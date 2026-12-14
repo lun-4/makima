@@ -98,7 +98,7 @@ These invariants cover the actor, manager and agent frontends as they are curren
 ## Current scope boundary
 
 67. Actor config covers model, prompt, tools, permissions, modes, and request options. Do not add a second writable copy of those values in a frontend or coordinator; read them from the actor.
-68. Active invocations, live resources, and pending permission prompts do not survive restart. Recovery continues unfinished root and child turns by default. It retries only in-flight tools marked resumable; other calls get the restart interruption result. `MAKIMA_CONTINUE_ALL_AGENTS=0` records unfinished turns as `Interrupted`.
+68. Active invocations, live resources, and pending permission prompts do not survive restart. Recovery continues unfinished root and child turns by default. It retries only in-flight tools marked resumable; other calls get the restart interruption result. A background call without a saved result gets an interruption notice. Neither that notice nor an undelivered background result starts a turn. `MAKIMA_CONTINUE_ALL_AGENTS=0` records unfinished turns as `Interrupted`.
 69. Do not weaken these current invariants to imitate a future design. Land the future ownership model first, migrate all affected callers, and update these docs with the new verified contract.
 
 ## Journal and recovery
@@ -106,7 +106,7 @@ These invariants cover the actor, manager and agent frontends as they are curren
 70. Agent revisions and state changes share one session journal sequence. Config, rules, context, plugin state, admissions, outcomes, and deliveries must not acquire independent competing orders.
 71. Teardown never records Closed or Retired for an open durable agent. Detachment revokes the old incarnation and retains ownership through tool completion and cleanup before making resources reusable.
 72. TUI, SDK, ACP, and print use the [shared session pipeline](agent-system.md#opening-and-continuing-a-session) and backend. For saved sessions, the lease protects loading and publication. The pipeline installs the recovered journal before activating the runtime.
-73. Delivery deduplication keys by `(AgentId, TurnId)` and records consumed, withdrawn, or dropped disposition durably. Restart and compaction must not redeliver a terminally disposed result from retained state.
+73. Delivery deduplication keys by `(AgentId, TurnId)` for child reports and by the call's own key for background results, and records consumed, withdrawn, or dropped disposition durably. Restart and compaction must not redeliver a terminally disposed result from retained state.
 74. Plugin state uses registered, versioned JSON slots in explicit agent or session scope. Mutations validate authority and expected revision. Migration changes publish with the same journal transaction before observers run.
 75. Session saves write v3; v2 import has no downgrade path. The first v3 release writes an empty header feature set. Unknown versions, unsupported feature names, and complete unsupported record schemas fail closed.
 76. History epochs are opaque ordered identities within one namespace. Import remints distinct saved epochs while preserving order, equality, and all retained references. Independent imported namespaces must never be merged by equal raw epoch numbers.

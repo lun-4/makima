@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use crate::support::{self, RestartHost, TestSession};
+use makima_agent::agent::RESTART_TOOL_INTERRUPTION;
 use makima_agent::session::coordinator::SessionCoordinatorHandle;
 use makima_agent::{AgentEvent, AgentId, ToolDoneEvent};
 use makima_domain::id::SessionRef;
@@ -21,6 +22,11 @@ const PLUGIN: &str = "background";
 const TASK_PLUGIN: &str = "task";
 const TASK_SOURCE: &str = include_str!("../../../plugins/task/init.lua");
 const TASK_STOP: &str = "task_stop";
+const DELEGATE: &str = "delegate";
+const MESSAGE: &str = "message";
+const DRIVER: &str = "driver";
+const CHILD: &str = "worker";
+const GRANDCHILD: &str = "helper";
 const COMMAND: &str = "/background";
 const TOOL: &str = "gated";
 const OUTPUT: &str = "output the subagent waits for";
@@ -28,9 +34,38 @@ const PREFIX: &str = "[background]";
 const CALL: &str = "call_moved";
 const OTHER_CALL: &str = "call_other";
 const REPLY: &str = "noted";
-/// `start NAME` runs a child on one prompt and `close NAME` closes it. A call
-/// of `gated` runs until `release GATE` opens its gate.
+/// `start NAME` runs a child on one prompt, `send NAME` prompts it again and
+/// `close NAME` closes it. A call of `gated` runs until `release GATE` opens
+/// its gate. `delegate` runs another agent on a prompt, and `message` prompts
+/// any descendant.
 const SOURCE: &str = r#"
+local function spawn(ctx)
+    local tools = {}
+    for _, name in ipairs({ "gated", "delegate", "message", "task_stop" }) do
+        table.insert(tools, { name = name, description = name,
+            input_schema = { type = "object", properties = {} } })
+    end
+    return assert(makima.agent.spawn(ctx, {
+        inherit_provider = true, mcp = false, auto_deliver = false, tools = tools,
+    }))
+end
+makima.api.register_tool({
+    name = "delegate", description = "delegate",
+    schema = { type = "object", properties = { prompt = { type = "string" } } },
+    handler = function(input, ctx)
+        assert(spawn(ctx):send(ctx, input.prompt, { when = "idle" }))
+        return "delegated"
+    end,
+})
+makima.api.register_tool({
+    name = "message", description = "message",
+    schema = { type = "object", properties = { agent = { type = "string" } } },
+    handler = function(input, ctx)
+        local agent = assert(makima.agent.get(ctx, input.agent))
+        assert(agent:send(ctx, "what happened?", { when = "join" }))
+        return "sent"
+    end,
+})
 local gates, held = {}, {}
 for _, name in ipairs({ "first", "second" }) do
     gates[name] = makima.async.semaphore(1)
@@ -57,18 +92,15 @@ makima.api.register_command({
         elseif action == "close" then
             local child = assert(makima.agent.get(ctx, assert(makima.fs.read(path))))
             assert(child:close(ctx))
+        elseif action == "send" then
+            local child = assert(makima.agent.get(ctx, assert(makima.fs.read(path))))
+            local ticket = assert(child:send(ctx, name, { when = "idle" }))
+            assert(assert(ticket:wait(ctx)).status == "completed")
         else
             for gate, semaphore in pairs(gates) do
                 held[gate] = held[gate] or semaphore:acquire()
             end
-            local function tool(tool_name)
-                return { name = tool_name, description = tool_name,
-                    input_schema = { type = "object", properties = {} } }
-            end
-            local child = assert(makima.agent.spawn(ctx, {
-                inherit_provider = true, mcp = false, auto_deliver = false,
-                tools = { tool("gated"), tool("task_stop") },
-            }))
+            local child = spawn(ctx)
             assert(makima.fs.write(path, child:id()))
             local ticket = assert(child:send(ctx, name, { when = "idle" }))
             assert(assert(ticket:wait(ctx)).status == "completed")
@@ -77,9 +109,10 @@ makima.api.register_command({
 })
 "#;
 
-/// Plays {replies} in order to every agent, then answers with text.
+/// Answers a request with the next reply for its first prompt, and with text
+/// when there is none.
 struct Scripted {
-    replies: Mutex<VecDeque<StreamResponse>>,
+    replies: Mutex<VecDeque<(&'static str, StreamResponse)>>,
     requests: flume::Sender<(AgentId, Vec<Message>)>,
 }
 
@@ -99,14 +132,18 @@ impl Provider for Scripted {
         Box::pin(async move {
             let agent = invocation.agent_id.as_ref().unwrap().parse().unwrap();
             self.requests.send((agent, messages.to_vec())).unwrap();
-            let reply = self.replies.lock().unwrap().pop_front();
-            Ok(reply.unwrap_or_else(|| support::canned_reply(REPLY)))
+            let prompt = messages.iter().find_map(Message::user_text).unwrap();
+            let mut replies = self.replies.lock().unwrap();
+            let next = replies.iter().position(|(key, _)| prompt.contains(key));
+            let reply = next.and_then(|index| replies.remove(index));
+            Ok(reply.map_or_else(|| support::canned_reply(REPLY), |(_, reply)| reply))
         })
     }
 }
 
 struct Session {
     host: RestartHost,
+    provider: Arc<Scripted>,
     requests: flume::Receiver<(AgentId, Vec<Message>)>,
     directory: tempfile::TempDir,
 }
@@ -126,7 +163,12 @@ fn moved_call() -> StreamResponse {
 }
 
 impl Session {
+    /// Plays {replies} in order, whichever agent asks.
     fn open(replies: Vec<StreamResponse>) -> Self {
+        Self::scripted(replies.into_iter().map(|reply| ("", reply)).collect())
+    }
+
+    fn scripted(replies: VecDeque<(&'static str, StreamResponse)>) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
         let mut session = TestSession::new(support::default_model().id, path.to_str().unwrap());
@@ -138,18 +180,20 @@ impl Session {
             fs.seed(&file, source.as_bytes().to_vec());
         }
         let (requests_tx, requests) = flume::unbounded();
+        let provider = Arc::new(Scripted {
+            replies: Mutex::new(replies),
+            requests: requests_tx,
+        });
         let host = RestartHost::open_with_provider(
             path,
             session.id,
             fs,
             vec![TASK_PLUGIN.into(), PLUGIN.into()],
-            Arc::new(Scripted {
-                replies: Mutex::new(replies.into()),
-                requests: requests_tx,
-            }),
+            provider.clone(),
         );
         Self {
             host,
+            provider,
             requests,
             directory,
         }
@@ -296,6 +340,69 @@ fn task_stop_ends_a_call_and_its_owner_gets_the_result(own: bool) {
         };
         assert!(result.starts_with(&header("failed")), "{result}");
         session.assert_settled_without_the_root().await;
+    });
+}
+
+/// Opening a session runs nobody. A message wakes the dormant agent that made
+/// the call, however deep it is, and only then it learns about the call. Both
+/// calls have the same id.
+#[test]
+fn after_a_restart_an_ancestors_message_tells_a_subagent_about_its_call() {
+    let gated = |gate| tool_call(CALL, TOOL, json!({ "gate": gate, "background": true }));
+    let delegate = |prompt| tool_call(OTHER_CALL, DELEGATE, json!({ "prompt": prompt }));
+    let session = Session::scripted(VecDeque::from([
+        (DRIVER, delegate(CHILD)),
+        (CHILD, delegate(GRANDCHILD)),
+        (CHILD, gated("first")),
+        (GRANDCHILD, gated("second")),
+    ]));
+    let manager = &session.host.manager;
+    smol::block_on(async {
+        session.run("start driver").await;
+        bounded_at("settled graph", manager.wait_settled()).await;
+    });
+    let path = session.directory.path();
+    let log = session.host.capture_journal(path);
+    smol::block_on(async {
+        session.run("release first").await;
+        session.run("release second").await;
+    });
+    let holders = manager.journal().snapshot().fold().unwrap().agents;
+    let holder = |depth| {
+        holders
+            .values()
+            .find(|agent| agent.depth == depth)
+            .unwrap()
+            .id
+    };
+    let holders = [holder(2), holder(3)];
+
+    let host = session.host.restart_from(path, log);
+    let session = Session { host, ..session };
+    let manager = &session.host.manager;
+    smol::block_on(async {
+        while session.requests.try_recv().is_ok() {}
+        session.assert_settled_without_the_root().await;
+        for holder in holders {
+            assert!(!manager.is_live(holder));
+        }
+        assert!(session.requests.is_empty());
+
+        for holder in holders {
+            let input = json!({ "agent": holder });
+            let replies = &session.provider.replies;
+            replies
+                .lock()
+                .unwrap()
+                .push_back((DRIVER, tool_call(OTHER_CALL, MESSAGE, input)));
+            session.run("send driver").await;
+            let (agent, results) = session.next_delivery().await;
+            assert_eq!(agent, holder);
+            let interrupted = header("was interrupted") + RESTART_TOOL_INTERRUPTION;
+            assert_eq!(results, [interrupted]);
+            session.assert_settled_without_the_root().await;
+            while session.requests.try_recv().is_ok() {}
+        }
     });
 }
 

@@ -49,6 +49,9 @@ pub(crate) struct ActorState {
     pub(crate) delivery_seen: VecDeque<TurnId>,
     pub(crate) delivery_runs: HashMap<TurnId, Vec<MakimaId>>,
     pub(crate) delivery_suspended: bool,
+    /// The main agent was not told yet which subagents hold the result of a
+    /// call from before the restart.
+    pub(super) restored_calls_unreported: bool,
     pub(super) input_held: bool,
     pub(super) preambles: Vec<(MakimaId, String)>,
     pub(crate) delivery_held: bool,
@@ -475,6 +478,7 @@ impl ActorState {
             delivery_seen: VecDeque::new(),
             delivery_runs: HashMap::new(),
             delivery_suspended: false,
+            restored_calls_unreported: false,
             input_held: false,
             preambles: Vec::new(),
             delivery_held: false,

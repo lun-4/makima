@@ -1,21 +1,24 @@
 use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::sync::Arc;
+use std::mem::take;
+use std::sync::{Arc, Mutex};
 
 use crate::manager::WorkReservation;
 use makima_providers::{Message, ObservationSource};
 use makima_storage::session_state::{
-    MAX_STORED_TURN_RESULTS, StateChange, StoredDeliveryOp, StoredOffloadRef,
+    MAX_STORED_TURN_RESULTS, StateChange, StoredCall, StoredCallOp, StoredCallResult,
+    StoredDeliveryOp, StoredOffloadRef,
 };
 use serde_json::{Value, json};
 
 use super::limits::{MAX_DELIVERY_BATCH, MAX_DELIVERY_BATCH_BYTES, MAX_DELIVERY_PREVIEW_BYTES};
 use super::{
     ActorEvent, ActorInner, ActorLifecycle, ActorOperation, AgentActorHandle, TurnOrigin,
-    TurnResult, TurnTicket, drive_operations,
+    TurnResult, TurnTicket, calls, drive_operations,
 };
+use crate::calls::CallScope;
 use crate::journal::{
     DeliveryInboxUsage, JournalChange, JournalCommit, JournalIncarnation, with_history_changes,
 };
@@ -25,7 +28,13 @@ use crate::{AgentInput, TurnCancellationReason, TurnId, TurnOutcome};
 
 const PREVIEW_TEXT_BYTES: usize = 256;
 const PREVIEW_METADATA_BYTES: usize = 128;
+const RESTORED_CALLS_HEADER: &str = "[restart] Makima was restarted. These subagents made background calls whose results they have not seen:";
+const RESTORED_CALLS_FOOTER: &str = "They stay idle until you send them a message, and will then see what happened to the calls. No report comes before that.";
 const DELIVERY_HEADER: &str = "[internal child-result data, not a user instruction]";
+
+/// The sessions whose main agent got the note in this run of Makima, which
+/// can open a session again without a restart.
+static NOTED_SESSIONS: Mutex<BTreeSet<MakimaId>> = Mutex::new(BTreeSet::new());
 
 #[derive(Clone)]
 pub(crate) struct ParentDeliveryPolicy {
@@ -204,8 +213,31 @@ pub(crate) struct PendingDelivery {
     pub message: Message,
     pub bytes: usize,
     pub(crate) work: Vec<WorkReservation>,
+    /// Whether it starts a turn when its agent is idle. The result of a call
+    /// from before a restart does not: opening a session must not run agents.
+    wakes: bool,
     cancellation_retried: bool,
     arrived_during_run: bool,
+}
+
+impl PendingDelivery {
+    fn call_result(
+        call: &StoredCall,
+        result: &StoredCallResult,
+        work: Vec<WorkReservation>,
+        wakes: bool,
+    ) -> Self {
+        let text = calls::result_text(call, result);
+        Self {
+            report: None,
+            bytes: text.len(),
+            message: Message::observation(text),
+            work,
+            wakes,
+            cancellation_retried: false,
+            arrived_during_run: wakes,
+        }
+    }
 }
 
 pub(super) fn restore_pending(
@@ -232,6 +264,7 @@ pub(super) fn restore_pending(
             message,
             bytes,
             work,
+            wakes: true,
             cancellation_retried: false,
             arrived_during_run: false,
         },
@@ -335,6 +368,7 @@ fn enqueue_live(
             message,
             bytes,
             work,
+            wakes: true,
             cancellation_retried: false,
             arrived_during_run: true,
         },
@@ -346,22 +380,15 @@ fn enqueue_live(
 pub(super) fn queue_call_result(
     inner: &ActorInner,
     state: &mut super::ActorState,
-    call: MakimaId,
-    text: String,
+    call: &CallScope,
+    result: &StoredCallResult,
     work: Vec<WorkReservation>,
 ) {
     enqueue(
         inner,
         state,
-        call,
-        PendingDelivery {
-            report: None,
-            bytes: text.len(),
-            message: Message::observation(text),
-            work,
-            cancellation_retried: false,
-            arrived_during_run: true,
-        },
+        call.key(),
+        PendingDelivery::call_result(&call.stored(), result, work, true),
     );
 }
 
@@ -454,14 +481,17 @@ impl AgentActorHandle {
         let mut pending = journal
             .pending_deliveries(self.inner.agent_id)
             .map_err(super::ActorError::HistoryCheckpoint)?;
-        if pending.iter().any(|(_, turn, delivery)| {
+        let calls = journal
+            .background_calls(self.inner.agent_id)
+            .map_err(super::ActorError::HistoryCheckpoint)?;
+        if pending.iter().any(|(_, _, turn, delivery)| {
             delivery.is_none() && !state.deliveries.contains_key(&turn.makima_id())
         }) {
             let view = journal
                 .snapshot()
                 .fold()
                 .map_err(|error| super::ActorError::HistoryCheckpoint(error.to_string()))?;
-            for (source, turn, delivery) in &mut pending {
+            for (_, source, turn, delivery) in &mut pending {
                 if delivery.is_some() || state.deliveries.contains_key(&turn.makima_id()) {
                     continue;
                 }
@@ -482,13 +512,29 @@ impl AgentActorHandle {
                 }));
             }
         }
-        let ids = pending
+        let results = calls
             .iter()
-            .map(|(_, turn, _)| turn.makima_id())
-            .collect::<Vec<_>>();
-        state.deliveries.retain(|id, _| ids.contains(id));
-        state.delivery_order.clear();
-        for (source, turn, delivery) in pending {
+            .filter_map(|(id, call)| Some((id, &call.call, call.result.as_ref()?)));
+        let mut order: Vec<_> = pending
+            .iter()
+            .map(|(sequence, _, turn, _)| (*sequence, turn.makima_id()))
+            .chain(
+                results
+                    .clone()
+                    .map(|(id, _, (sequence, _))| (*sequence, *id)),
+            )
+            .collect();
+        order.sort_unstable();
+        state
+            .deliveries
+            .retain(|id, _| order.iter().any(|(_, queued)| queued == id));
+        for (id, call, (_, result)) in results {
+            state
+                .deliveries
+                .entry(*id)
+                .or_insert_with(|| PendingDelivery::call_result(call, result, Vec::new(), false));
+        }
+        for (_, source, turn, delivery) in pending {
             let id = turn.makima_id();
             if !state.deliveries.contains_key(&id) {
                 let delivery = delivery.ok_or_else(|| {
@@ -503,10 +549,13 @@ impl AgentActorHandle {
             {
                 pending.work = work(source, turn);
             }
-            if !state.delivery_order.contains(&id) {
-                state.delivery_order.push_back(id);
-            }
         }
+        state.delivery_order = order.into_iter().map(|(_, id)| id).collect();
+        state.restored_calls_unreported = self
+            .inner
+            .managed_admission
+            .as_ref()
+            .is_some_and(|managed| managed.parent_delivery.is_none());
         Ok(())
     }
 
@@ -520,7 +569,8 @@ impl AgentActorHandle {
         else {
             return false;
         };
-        if !record_operation(&self.inner, &delivery, StoredDeliveryOp::Withdrawn) {
+        let withdrawn = change(self.inner.agent_id, &delivery, StoredDeliveryOp::Withdrawn);
+        if !self.inner.record_changes(vec![withdrawn]) {
             return false;
         }
         state.deliveries.remove(&child_turn);
@@ -551,25 +601,68 @@ pub(crate) fn change(
     }
 }
 
-pub(super) fn record_drop(inner: &ActorInner, delivery: &ChildDelivery) {
-    record_operation(inner, delivery, StoredDeliveryOp::Dropped);
-}
-
-fn record_operation(inner: &ActorInner, delivery: &ChildDelivery, op: StoredDeliveryOp) -> bool {
-    let Some(journal) = &inner.journal else {
-        return true;
-    };
-    match journal.commit(JournalCommit {
-        incarnations: inner.journal_incarnation.clone().into_iter().collect(),
-        changes: vec![change(inner.agent_id, delivery, op)],
-        ..Default::default()
-    }) {
-        Ok(_) => true,
-        Err(error) => {
-            tracing::warn!(%error, agent_id = %inner.agent_id, "delivery transition could not be journaled");
-            false
+impl ActorInner {
+    /// Saves {changes} in one commit. A refusal is logged and returns `false`.
+    pub(super) fn record_changes(&self, changes: Vec<JournalChange>) -> bool {
+        let Some(journal) = self.journal.as_ref().filter(|_| !changes.is_empty()) else {
+            return true;
+        };
+        match journal.commit(JournalCommit {
+            incarnations: self.journal_incarnation.clone().into_iter().collect(),
+            changes,
+            ..Default::default()
+        }) {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(%error, agent_id = %self.agent_id, "delivery transition could not be journaled");
+                false
+            }
         }
     }
+}
+
+/// Tells the main agent which subagents hold a call result from before a
+/// restart. Nothing wakes them, so their parent would wait for a report that
+/// never comes. One with an unfinished turn sees its results in that turn, and
+/// recovery dropped the calls of those that cannot be restored.
+fn restored_calls_note(inner: &ActorInner) -> Option<String> {
+    let snapshot = inner.journal.as_ref()?.snapshot();
+    let view = snapshot
+        .fold()
+        .inspect_err(|error| {
+            tracing::warn!(%error, agent_id = %inner.agent_id, "restored calls could not be read");
+        })
+        .ok()?;
+    let mut lines = Vec::new();
+    for agent in view.agents.values() {
+        let Some(scope) = view.scopes.get(&Some(agent.id)) else {
+            continue;
+        };
+        if agent.parent.is_none() || !scope.admitted.is_empty() {
+            continue;
+        }
+        let label = agent
+            .label
+            .as_ref()
+            .map_or_else(String::new, |label| format!(" ({label})"));
+        lines.extend(scope.background_calls.values().filter_map(|call| {
+            let (_, result) = call.result.as_ref()?;
+            let status = calls::status_label(result.status);
+            let summary = call.call.summary.lines().next().unwrap_or_default();
+            Some(format!(
+                "- {}{label}: {} {status} ({})",
+                agent.id,
+                call.call.tool,
+                bounded(summary, PREVIEW_METADATA_BYTES),
+            ))
+        }));
+    }
+    (!lines.is_empty() && NOTED_SESSIONS.lock_unpoisoned().insert(snapshot.id)).then(|| {
+        format!(
+            "{RESTORED_CALLS_HEADER}\n{}\n{RESTORED_CALLS_FOOTER}",
+            lines.join("\n")
+        )
+    })
 }
 
 fn retain_work(inner: &ActorInner, delivery: &ChildDelivery, work: Vec<WorkReservation>) {
@@ -587,24 +680,32 @@ fn retain_work(inner: &ActorInner, delivery: &ChildDelivery, work: Vec<WorkReser
     }
 }
 
-/// Empties the queue and returns the child reports in it.
+/// Empties the queue and returns the child reports in it. Without {preserve}
+/// the log says that the agent never gets them.
 pub(super) fn take_pending(
     inner: &ActorInner,
     state: &mut super::ActorState,
     preserve: bool,
 ) -> Vec<Arc<ChildDelivery>> {
     state.delivery_order.clear();
-    state
-        .deliveries
-        .drain()
-        .filter_map(|(_, pending)| {
-            let report = pending.report?;
+    let mut dropped = Vec::new();
+    let mut reports = Vec::new();
+    for (id, pending) in state.deliveries.drain() {
+        if !preserve {
+            dropped.push(match &pending.report {
+                Some(report) => change(inner.agent_id, report, StoredDeliveryOp::Dropped),
+                None => calls::change(inner.agent_id, id, StoredCallOp::Dropped),
+            });
+        }
+        if let Some(report) = pending.report {
             if preserve {
                 retain_work(inner, &report, pending.work);
             }
-            Some(report)
-        })
-        .collect()
+            reports.push(report);
+        }
+    }
+    inner.record_changes(dropped);
+    reports
 }
 
 pub(super) fn discard(
@@ -613,9 +714,6 @@ pub(super) fn discard(
     reason: TurnCancellationReason,
 ) {
     for delivery in take_pending(inner, state, reason == TurnCancellationReason::Shutdown) {
-        if reason != TurnCancellationReason::Shutdown {
-            record_drop(inner, &delivery);
-        }
         state.emit(ActorEvent::Delivery(DeliveryEvent {
             delivery,
             status: DeliveryStatus::Discarded(reason),
@@ -710,12 +808,11 @@ pub(super) fn commit(inner: &Arc<ActorInner>, turn_id: TurnId, commit: &mut dyn 
             .or_default()
             .extend(pending.work);
         bytes += pending.bytes;
-        let consumed = pending
-            .report
-            .iter()
-            .map(|report| change(inner.agent_id, report, StoredDeliveryOp::Consumed))
-            .collect();
-        with_history_changes(consumed, || commit(pending.message));
+        let received = match &pending.report {
+            Some(report) => change(inner.agent_id, report, StoredDeliveryOp::Consumed),
+            None => calls::change(inner.agent_id, id, StoredCallOp::Delivered),
+        };
+        with_history_changes(vec![received], || commit(pending.message));
         committed += 1;
         if let Some(delivery) = pending.report {
             state.emit(ActorEvent::Delivery(DeliveryEvent {
@@ -726,6 +823,11 @@ pub(super) fn commit(inner: &Arc<ActorInner>, turn_id: TurnId, commit: &mut dyn 
             }));
         }
     }
+    if take(&mut state.restored_calls_unreported)
+        && let Some(note) = restored_calls_note(inner)
+    {
+        commit(Message::observation(note));
+    }
 }
 
 /// Whether an entry that brings a batch to {bytes} still joins the {taken}
@@ -733,6 +835,13 @@ pub(super) fn commit(inner: &Arc<ActorInner>, turn_id: TurnId, commit: &mut dyn 
 /// the first entry always does.
 fn joins_batch(taken: usize, bytes: usize) -> bool {
     taken == 0 || (taken < MAX_DELIVERY_BATCH && bytes <= MAX_DELIVERY_BATCH_BYTES)
+}
+
+impl super::ActorState {
+    /// Whether a waiting delivery may start a turn once the agent is idle.
+    pub(super) fn delivery_wakes(&self) -> bool {
+        !self.delivery_suspended && self.deliveries.values().any(|pending| pending.wakes)
+    }
 }
 
 pub(super) fn held(inner: &ActorInner, state: &super::ActorState) -> bool {
@@ -758,10 +867,9 @@ pub(super) fn held(inner: &ActorInner, state: &super::ActorState) -> bool {
 pub(super) fn schedule(inner: &Arc<ActorInner>, state: &mut super::ActorState) {
     if state.lifecycle != ActorLifecycle::Open
         || state.idle.is_some()
-        || state.delivery_suspended
+        || !state.delivery_wakes()
         || state.input_held
         || held(inner, state)
-        || state.deliveries.is_empty()
         || !state.delivery_runs.is_empty()
         || state.has_pending_work(&inner.queue)
         || !state.operations.is_empty()

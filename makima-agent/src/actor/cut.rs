@@ -1,6 +1,7 @@
 use tracing::info;
 
 use super::actor_error::ActorError;
+use super::calls::change;
 use super::delivery::{ChildDelivery, DeliveryEvent, DeliveryStatus};
 use super::finalize::{cancelled_outcome, finalize_turn, terminalize_work};
 use super::history_edit::HistoryEditWork;
@@ -17,7 +18,9 @@ use crate::CancelTrigger;
 use crate::cancel::{CancelToken, PublicationGuard, ReasonedCancelToken, ReasonedCancelTrigger};
 use crate::types::{TurnCancellationReason, TurnId};
 use makima_domain::LockExt;
+use makima_storage::session_state::StoredCallOp;
 use std::collections::{HashSet, VecDeque};
+use std::mem::take;
 use std::sync::Arc;
 
 pub(crate) struct ActorCloseCut {
@@ -524,11 +527,6 @@ impl AgentActorHandle {
             state.cancel_prepared_where(|_| true);
             state.cut_inboxes(|_| true);
             let deliveries = delivery::take_pending(&self.inner, &mut state, shutdown);
-            if !shutdown {
-                for delivery in &deliveries {
-                    delivery::record_drop(&self.inner, delivery);
-                }
-            }
             state.lifecycle = lifecycle;
             state.tool_attachments.clear();
             state.tool_mailboxes.clear();
@@ -562,7 +560,16 @@ impl AgentActorHandle {
             // After the turn's own cancel: a call that moved before it is still
             // here, and one that tries to move after it is refused.
             if !shutdown {
-                for call in state.calls.drain(..) {
+                let calls = take(&mut state.calls);
+                let dropped = calls
+                    .iter()
+                    .filter(|call| call.receipted)
+                    .map(|call| {
+                        change(self.inner.agent_id, call.scope.key(), StoredCallOp::Dropped)
+                    })
+                    .collect();
+                self.inner.record_changes(dropped);
+                for call in calls {
                     call.scope.end();
                 }
             }

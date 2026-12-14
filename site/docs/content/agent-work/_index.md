@@ -11,7 +11,7 @@ The main agent and its subagents use the same message queue and input controls. 
 
 ## Persistence and resume
 
-A saved session retains the main agent and its subagents as a graph. Each agent has a durable ID, distinct from the session ID and its turn IDs. `task_id` is the durable agent ID. History, committed configuration, recorded context, retained turn results, and recorded child-report delivery state survive a restart.
+A saved session retains the main agent and its subagents as a graph. Each agent has a durable ID, distinct from the session ID and its turn IDs. `task_id` is the durable agent ID. History, committed configuration, recorded context, retained turn results, recorded child-report delivery state, and background results that were not delivered survive a restart.
 
 An open agent without a running instance is dormant. Loading a session restores its graph. An agent that was idle stays dormant until it receives work. Missing providers, models, tools, or MCP servers can prevent reactivation. Children that depend on local Lua tool closures cannot reactivate after a restart. Legacy child transcripts remain readable but cannot resume work.
 
@@ -21,7 +21,7 @@ When a saved session is reopened after a quit or crash, unfinished turns continu
 
 > This tool call was interrupted when makima stopped. It may have partly run. Check the current state before retrying, then continue your task.
 
-`MAKIMA_CONTINUE_ALL_AGENTS` defaults to `1`. Set it to `0` to record unfinished turns as `Interrupted` and drop queued compactions instead. This setting does not discard held messages. When turns continue, Makima shows `continuing N interrupted turns (set MAKIMA_CONTINUE_ALL_AGENTS=0 to stop this)`. A subagent that cannot continue reports the reason to its parent. If the saved root mode cannot be restored, Makima warns, switches to read-only mode, and waits for input instead of resuming the root turn automatically.
+`MAKIMA_CONTINUE_ALL_AGENTS` defaults to `1`. Set it to `0` to record unfinished turns as `Interrupted` and drop queued compactions instead. This setting does not discard held messages. When turns continue, Makima shows `continuing N interrupted turns (set MAKIMA_CONTINUE_ALL_AGENTS=0 to stop this)`. When background calls were interrupted, the same line says `background calls interrupted: N (their agents are told in their next turn)`. [Background calls](#background-calls) explains what the agents see. A subagent that cannot continue reports the reason to its parent. If the saved root mode cannot be restored, Makima warns, switches to read-only mode, and waits for input instead of resuming the root turn automatically.
 
 Pending child reports keep their delivery state. A report the parent already read is not delivered again. Reading a saved transcript or result does not rerun its turn.
 
@@ -96,9 +96,11 @@ A busy agent receives the result before its next model request. An idle agent re
 
 Cancelling a turn does not stop the calls it moved to the background. `task_stop` stops one, and its final result still arrives. Closing an agent cancels its background calls and discards their results.
 
-A subagent's turn does not wait for its background calls. Its parent can receive a report of that turn, and another one after the result arrives. An agent with a background call counts as active for the agent limits, and it cannot be retired until the call ends.
+A subagent's turn does not wait for its background calls. Its parent can receive a report of that turn, and another one after the result arrives. An agent with a background call counts as active for the agent limits, and it cannot be retired until the result is delivered.
 
-A background call does not survive a restart, and its agent is not told that the call was lost.
+A background call ends when Makima stops. Once the session is open again, a message waits for the agent that made the call. It says that the call was interrupted and may have partly run. A result that was not delivered before the restart waits in the same way. Opening a session starts no turn for either, so you can look at a session without paying for it. The agent gets the message in its next turn, whatever starts that turn.
+
+A subagent with such a message stays idle until somebody prompts it, and its parent would wait for a report that never comes. The first turn of the main agent after the restart therefore carries a note that lists these subagents and their calls. A subagent that cannot reactivate after a restart never gets the message, and the note does not list it.
 
 ## Task waits
 

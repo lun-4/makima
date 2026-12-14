@@ -40,8 +40,8 @@ use makima_providers::{Model, StopReason};
 use makima_storage::checkpoint::{CheckpointWriter, ClaimingWriter};
 use makima_storage::session_state::ParentLink;
 use makima_storage::session_state::{
-    StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredOptions,
-    StoredStateRecord, StoredTurnOrigin,
+    StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredCall,
+    StoredCallOp, StoredOptions, StoredStateRecord, StoredTurnOrigin,
 };
 use makima_storage::sessions::{HistorySnapshot, Prefs, SessionMeta, StoredEffect, StoredRule};
 use std::collections::BTreeMap;
@@ -1770,6 +1770,21 @@ fn protocol_interrupt_cancels_continuing_root_before_any_prompt() {
             origin: StoredTurnOrigin::User,
         },
     });
+    saved.push_state(StoredStateRecord {
+        seq: 3,
+        agent: Some(root_id),
+        generation: 0,
+        change: StateChange::BackgroundCall {
+            id: MakimaId::generate(),
+            op: StoredCallOp::Moved {
+                call: StoredCall {
+                    tool_use_id: SDK_ROOT_PROMPT.into(),
+                    tool: SDK_ROOT_PROMPT.into(),
+                    summary: SDK_ROOT_PROMPT.into(),
+                },
+            },
+        },
+    });
     saved.save(&storage).unwrap();
 
     let (entered, requests) = flume::unbounded();
@@ -1807,7 +1822,7 @@ fn protocol_interrupt_cancels_continuing_root_before_any_prompt() {
     assert_eq!(notice["subtype"], "warning");
     assert_eq!(
         notice["message"],
-        makima_agent::session::recovery::continuation_notice(1).unwrap()
+        makima_agent::session::recovery::continuation_notice(1, 1).unwrap()
     );
     requests.recv_timeout(HANG_GUARD).unwrap();
     let ticket = runtime.root.target.turn_ticket(turn).unwrap();

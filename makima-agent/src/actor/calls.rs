@@ -5,10 +5,15 @@
 use std::sync::Arc;
 
 use makima_domain::LockExt;
-use makima_domain::id::{MakimaId, TurnId};
+use makima_domain::id::{AgentId, MakimaId, TurnId};
+use makima_storage::session_state::{
+    StateChange, StoredCall, StoredCallOp, StoredCallResult, StoredCallStatus,
+};
 
 use super::{ActorInner, ActorLifecycle, AgentActorHandle, delivery};
+use crate::agent::RESTART_TOOL_INTERRUPTION;
 use crate::calls::CallScope;
+use crate::journal::{JournalChange, take_history_changes, with_history_changes};
 use crate::manager::WorkReservation;
 
 pub(crate) struct AgentCall {
@@ -16,6 +21,49 @@ pub(crate) struct AgentCall {
     /// Shares the work of the turn that made the call, so the agent stays
     /// active while the call runs and the limits cannot refuse its result.
     work: Vec<WorkReservation>,
+    /// The model was told that the call moved, so its result can follow.
+    pub(super) receipted: bool,
+    /// What a moved call returned before its receipt was saved.
+    result: Option<StoredCallResult>,
+}
+
+pub(crate) fn change(agent: AgentId, call: MakimaId, op: StoredCallOp) -> JournalChange {
+    JournalChange {
+        agent: Some(agent),
+        generation: 0,
+        change: StateChange::BackgroundCall { id: call, op },
+    }
+}
+
+pub(super) fn status_label(status: StoredCallStatus) -> &'static str {
+    match status {
+        StoredCallStatus::Finished => "finished",
+        StoredCallStatus::Failed => "failed",
+        StoredCallStatus::Lost => "was lost",
+        StoredCallStatus::Interrupted => "was interrupted",
+    }
+}
+
+/// The message that gives an agent the {result} of its background {call}.
+pub(super) fn result_text(call: &StoredCall, result: &StoredCallResult) -> String {
+    let StoredCall {
+        tool_use_id,
+        tool,
+        summary,
+    } = call;
+    let text = &result.text;
+    let status = status_label(result.status);
+    match result.status {
+        StoredCallStatus::Finished | StoredCallStatus::Failed => {
+            format!("[background] {tool} {status} (call {tool_use_id}, {summary}):\n{text}")
+        }
+        StoredCallStatus::Lost => format!(
+            "[background] {tool} (call {tool_use_id}, {summary}) {status} before it could report a result:\n{text}"
+        ),
+        StoredCallStatus::Interrupted => format!(
+            "[background] {tool} {status} (call {tool_use_id}, {summary}):\n{RESTART_TOOL_INTERRUPTION}"
+        ),
+    }
 }
 
 /// A call its agent holds. Dropping it makes the agent forget the call.
@@ -25,21 +73,31 @@ pub(crate) struct RegisteredCall {
 }
 
 impl RegisteredCall {
-    /// Queues the result of a moved call for its agent. A closed agent holds
-    /// no calls, so the result of one it made is discarded.
-    pub(crate) fn settle(self, text: String) {
+    /// Saves the {result} of a moved call and queues it for its agent. A
+    /// closed agent holds no calls, so the result of one it made is discarded.
+    pub(crate) fn settle(self, result: StoredCallResult) {
         let mut state = self.inner.state.lock_unpoisoned();
         if state.lifecycle != ActorLifecycle::Open {
             return;
         }
-        if let Some(index) = state
+        let Some(index) = state
             .calls
             .iter()
             .position(|call| call.scope.key() == self.key)
-        {
-            let call = state.calls.remove(index);
-            delivery::queue_call_result(&self.inner, &mut state, self.key, text, call.work);
+        else {
+            return;
+        };
+        if !state.calls[index].receipted {
+            state.calls[index].result = Some(result);
+            return;
         }
+        let call = state.calls.remove(index);
+        let finished = StoredCallOp::Finished {
+            result: result.clone(),
+        };
+        self.inner
+            .record_changes(vec![change(self.inner.agent_id, self.key, finished)]);
+        delivery::queue_call_result(&self.inner, &mut state, &call.scope, &result, call.work);
     }
 }
 
@@ -49,7 +107,7 @@ impl Drop for RegisteredCall {
             .state
             .lock_unpoisoned()
             .calls
-            .retain(|call| call.scope.key() != self.key);
+            .retain(|call| call.scope.key() != self.key || call.result.is_some());
     }
 }
 
@@ -58,11 +116,53 @@ impl AgentActorHandle {
         let key = scope.key();
         let mut state = self.inner.state.lock_unpoisoned();
         let work = state.turn_work.get(&turn).cloned().unwrap_or_default();
-        state.calls.push(AgentCall { scope, work });
+        state.calls.push(AgentCall {
+            scope,
+            work,
+            receipted: false,
+            result: None,
+        });
         RegisteredCall {
             inner: Arc::clone(&self.inner),
             key,
         }
+    }
+
+    /// Saves that {moved} went to the background, in one commit with the
+    /// history message that {push} adds. Then queues the results of those that
+    /// already ended, so that a result never comes before its receipt.
+    pub(crate) fn save_receipts<T>(&self, moved: &[Arc<CallScope>], push: impl FnOnce() -> T) -> T {
+        let mut state = self.inner.state.lock_unpoisoned();
+        let mut changes = Vec::new();
+        let mut ended = Vec::new();
+        if state.lifecycle != ActorLifecycle::Closed {
+            for scope in moved {
+                let mut record = |op| changes.push(change(self.inner.agent_id, scope.key(), op));
+                record(StoredCallOp::Moved {
+                    call: scope.stored(),
+                });
+                let Some(index) = state
+                    .calls
+                    .iter()
+                    .position(|call| call.scope.key() == scope.key())
+                else {
+                    continue;
+                };
+                state.calls[index].receipted = true;
+                if let Some(result) = state.calls[index].result.take() {
+                    record(StoredCallOp::Finished {
+                        result: result.clone(),
+                    });
+                    ended.push((state.calls.remove(index), result));
+                }
+            }
+        }
+        let (pushed, unsaved) = with_history_changes(changes, || (push(), take_history_changes()));
+        self.inner.record_changes(unsaved);
+        for (call, result) in ended {
+            delivery::queue_call_result(&self.inner, &mut state, &call.scope, &result, call.work);
+        }
+        pushed
     }
 
     pub(crate) fn calls(&self) -> Vec<Arc<CallScope>> {

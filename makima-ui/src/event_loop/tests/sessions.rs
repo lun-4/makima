@@ -1,6 +1,8 @@
 use super::*;
+use makima_agent::session::recovery::continuation_notice;
 use makima_domain::{ModelSelectionPatch, ModelSettingsPatch};
 use makima_providers::PreparedProvider;
+use makima_storage::session_state::{StoredCall, StoredCallOp};
 use test_case::test_case;
 
 use crate::model_id;
@@ -891,6 +893,47 @@ fn a_failed_publication_does_not_make_the_retry_a_reopen() {
         let store = DefaultsStore::shared(&storage);
         assert_eq!(store.current().model, Some(model_id(PREPARED_MODEL)));
         drop(runtime);
+    });
+}
+
+/// No turn tells the user about the calls, as none starts because of them.
+#[test]
+fn a_reopened_session_shows_that_background_calls_were_interrupted() {
+    const CALL: &str = "call";
+    with_event_loop(|event_loop| {
+        let ctx = event_loop.ctx.clone();
+        let root = AgentId::generate();
+        let mut stored = AppSession::new(model_id(PREPARED_MODEL), &ctx.workspace_cwd);
+        stored.bind_root_id(root).unwrap();
+        stored.push_message(Message::user(STARTUP_PROMPT.into()));
+        stored.push_state(StoredStateRecord {
+            seq: stored.next_state_seq(),
+            agent: Some(root),
+            generation: 0,
+            change: StateChange::BackgroundCall {
+                id: MakimaId::generate(),
+                op: StoredCallOp::Moved {
+                    call: StoredCall {
+                        tool_use_id: CALL.into(),
+                        tool: CALL.into(),
+                        summary: CALL.into(),
+                    },
+                },
+            },
+        });
+        stored.save(&ctx.storage).unwrap();
+        let mut runtime = ctx
+            .prepare_runtime(AppSession::load(stored.id, &ctx.storage).unwrap())
+            .and_then(|prepared| prepared.activate(&ctx.model_slot, None))
+            .unwrap();
+
+        runtime.activate_deferred();
+        let notice = continuation_notice(0, 1);
+        assert_eq!(runtime.app.status_bar.flash_text(), notice.as_deref());
+        let (manager, root) = runtime.handles.manager_and_root();
+        smol::block_on(manager.wait_settled());
+        let actor = manager.reference(root).actor().unwrap();
+        assert!(actor.latest_ticket().is_none());
     });
 }
 

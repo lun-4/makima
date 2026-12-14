@@ -868,8 +868,8 @@ fn pending_delivery_view_includes_unconverted_runtime_envelopes_and_respects_tom
     assert!(journal.snapshot().state.iter().next().is_none());
     let pending = journal.pending_deliveries(parent).unwrap();
     assert_eq!(pending.len(), 1);
-    assert_eq!((pending[0].0, pending[0].1), (child, turn));
-    assert!(Arc::ptr_eq(pending[0].2.as_ref().unwrap(), &delivery));
+    assert_eq!((pending[0].1, pending[0].2), (child, turn));
+    assert!(Arc::ptr_eq(pending[0].3.as_ref().unwrap(), &delivery));
     journal
         .commit(JournalCommit {
             changes: vec![JournalChange {

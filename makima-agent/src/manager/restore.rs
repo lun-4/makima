@@ -180,6 +180,15 @@ impl AgentManagerHandle {
             .sum())
     }
 
+    pub fn interrupted_call_count(&self) -> Result<usize, ManagerError> {
+        self.0
+            .journal
+            .snapshot()
+            .fold()
+            .map(|view| view.interrupted_calls())
+            .map_err(|error| ManagerError::InvalidGraph(error.to_string()))
+    }
+
     pub fn suppress_root_continuations(&self) -> Result<usize, ManagerError> {
         self.fail_pending_continuations(self.root_id()?, TurnCancellationReason::Interrupted)
     }

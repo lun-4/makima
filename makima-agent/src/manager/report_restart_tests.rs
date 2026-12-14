@@ -9,6 +9,7 @@ use crate::{
     actor::{
         ActorHistory, ChildDelivery, EffectiveAgentConfig, MAX_DELIVERY_PREVIEW_BYTES,
         MAX_PENDING_DELIVERIES, MAX_PENDING_PREVIEW_BYTES, TurnProvenance, TurnResult,
+        calls::change,
     },
     journal::{JournalChange, JournalCommit, SessionJournal},
     session::recovery::{
@@ -18,13 +19,14 @@ use crate::{
     test_util::MockBackend,
 };
 use futures_lite::future::or;
-use makima_domain::ModelId;
+use makima_domain::{ModelId, id::MakimaId};
 use makima_providers::{Message, Model, ObservationSource, TokenUsage, provider::unconfigured};
 use makima_storage::{
     checkpoint::CheckpointPublication,
     session_state::{
         StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredAgentSpec,
-        StoredDeliveryOp, StoredModeCeiling, StoredTurnOrigin, StoredTurnStatus,
+        StoredCall, StoredCallOp, StoredCallResult, StoredCallStatus, StoredDeliveryOp,
+        StoredModeCeiling, StoredTurnOrigin, StoredTurnStatus,
     },
     sessions::Session,
     test_util::test_record,
@@ -46,6 +48,8 @@ const REPORT: &str = "disk-backed child report";
 const REACTIVATION_FAILURE: &str = "restored model is unavailable";
 const SUMMARY: &str = "compacted retained history";
 const CHILD_KEY: &str = "restart-child";
+const CALL: &str = "call";
+const CALL_OUTPUT: &str = "output of a background call";
 const UNPUBLISHED: &str = "unpublished-after-checkpoint";
 const PLUGIN_VERSION: u32 = 1;
 const PRESENTATION_ID: u64 = 71;
@@ -604,6 +608,88 @@ fn child_report_survives_every_durable_prefix(failure: Option<&'static str>) {
         ));
     });
     assert!(saw_admitted && saw_queued && saw_consumed);
+}
+
+/// The result of a call from before the restart starts no turn, but it neither
+/// delays a report that does nor changes their order in the log.
+#[test_case(true; "result_first")]
+#[test_case(false; "report_first")]
+fn a_report_starts_the_turn_that_a_waiting_call_result_joins(result_first: bool) {
+    smol::block_on(async {
+        let (session, journal, delivery) = seed();
+        let parent = session.root_agent_id().unwrap();
+        let call = MakimaId::generate();
+        let moved = StoredCallOp::Moved {
+            call: StoredCall {
+                tool_use_id: CALL.into(),
+                tool: CALL.into(),
+                summary: CALL.into(),
+            },
+        };
+        let finished = StoredCallOp::Finished {
+            result: StoredCallResult {
+                status: StoredCallStatus::Finished,
+                text: CALL_OUTPUT.into(),
+            },
+        };
+        let record = |op| {
+            journal
+                .commit(JournalCommit {
+                    changes: vec![change(parent, call, op)],
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        let manager = restore(&journal);
+        record(moved);
+        if result_first {
+            record(finished);
+            manager.deliver(parent, Arc::clone(&delivery)).unwrap();
+        } else {
+            manager.deliver(parent, Arc::clone(&delivery)).unwrap();
+            record(finished);
+        }
+
+        let (delivered, texts) = flume::unbounded();
+        let backend = MockBackend::STRICT.with_turn(move |_, context, _, _| {
+            let delivered = delivered.clone();
+            Box::pin(async move {
+                let messages = context.inbox.unwrap().drain_completions();
+                let texts = messages.iter().filter_map(Message::user_text);
+                delivered
+                    .send(texts.map(str::to_owned).collect::<Vec<_>>())
+                    .unwrap();
+                BackendResult::EnteredRun(TurnOutcome::completed(
+                    context.agent_id,
+                    context.turn_id.unwrap(),
+                    TokenUsage::default(),
+                    0,
+                    DoneReason::EndTurn,
+                ))
+            })
+        });
+        manager
+            .ensure_resident_with(parent, |_| async { Ok(resident_agent(backend, None)) })
+            .await
+            .unwrap();
+        manager.wait_settled().await;
+        let turns: Vec<_> = texts.drain().collect();
+        let [turn] = &turns[..] else {
+            panic!("{turns:?}");
+        };
+        let mut expected = [CALL_OUTPUT, REPORT];
+        if !result_first {
+            expected.reverse();
+        }
+        assert_eq!(turn.len(), expected.len());
+        assert!(
+            turn.iter()
+                .zip(expected)
+                .all(|(text, part)| text.contains(part)),
+            "{turn:?}"
+        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
 }
 
 async fn write_consumed_report(

@@ -1,12 +1,13 @@
 use crate::SubmitWhen;
 use makima_domain::ModelId;
-use makima_domain::id::MakimaId;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use makima_providers::{Message, TokenUsage};
-use makima_storage::session_state::{SessionStateView, StoredDeliveryOp};
+use makima_providers::TokenUsage;
+use makima_storage::session_state::{
+    SessionStateView, StoredCallResult, StoredCallStatus, StoredDeliveryOp,
+};
 use test_case::test_case;
 
 use super::{ChildDelivery, DeliveryRejection, DeliveryStatus, admit_delivery};
@@ -14,13 +15,16 @@ use crate::actor::{
     ActorBackend, ActorEvent, ActorHistory, BackendResult, MAX_PENDING_DELIVERIES,
     MAX_PENDING_PREVIEW_BYTES, TurnContext, TurnProvenance, TurnResult, WorkKind,
 };
+use crate::calls::CallScope;
 use crate::test_util::{HANG_GUARD, MockBackend, poll_until};
 use crate::{
-    AgentActorHandle, AgentId, AgentInput, History, TurnCancellationReason, TurnId, TurnOutcome,
+    AgentActorHandle, AgentId, AgentInput, CancelToken, History, TurnCancellationReason, TurnId,
+    TurnOutcome,
 };
 
 const CHILD_TEXT: &str = "child result";
 const LABEL: &str = "research";
+const CALL: &str = "call";
 const CORRELATION: &str = "child correlation";
 const CONVERSION_TIMEOUT_MESSAGE: &str = "delivery conversion did not settle";
 
@@ -1495,15 +1499,22 @@ fn bounded_admission_and_internal_observation() {
     });
 }
 
+/// Queues a call result whose message ends with {text}.
 fn queue_call_result(actor: &AgentActorHandle, text: String) {
-    let mut state = actor.inner.state.lock().unwrap();
-    super::queue_call_result(
-        &actor.inner,
-        &mut state,
-        MakimaId::generate(),
-        text,
-        Vec::new(),
+    let call = CallScope::new(
+        CALL.into(),
+        CALL.into(),
+        CALL.into(),
+        Some(actor.agent_id()),
+        &CancelToken::none(),
+        None,
     );
+    let result = StoredCallResult {
+        status: StoredCallStatus::Finished,
+        text,
+    };
+    let mut state = actor.inner.state.lock().unwrap();
+    super::queue_call_result(&actor.inner, &mut state, &call, &result, Vec::new());
 }
 
 #[test]
@@ -1545,8 +1556,10 @@ fn a_call_result_over_the_batch_limit_is_delivered_alone() {
         let ticket = schedule_ticket(&actor);
         for expected in [long.as_str(), CHILD_TEXT] {
             let delivered = super::drain(&actor.inner, ticket.turn_id());
-            let texts: Vec<_> = delivered.iter().map(Message::user_text).collect();
-            assert_eq!(texts, [Some(expected)]);
+            let [message] = &delivered[..] else {
+                panic!("{delivered:?}");
+            };
+            assert!(message.user_text().unwrap().ends_with(expected));
         }
         actor.close();
         task.await;

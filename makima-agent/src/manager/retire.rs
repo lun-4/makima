@@ -27,7 +27,7 @@ impl AgentManagerHandle {
         self.retire_inner(agent.agent_id, None).await
     }
 
-    pub(super) async fn retire_inner(
+    pub(crate) async fn retire_inner(
         &self,
         agent_id: AgentId,
         current: Option<&CurrentManagedTurn>,
@@ -169,7 +169,13 @@ impl AgentManagerHandle {
                 (*source == agent_id || *target == Some(agent_id))
                     && matches!(delivery, StoredDeliveryOp::Queued(_))
             })
-        }) {
+        }) || !self
+            .0
+            .journal
+            .background_calls(agent_id)
+            .map_err(ManagerError::InvalidGraph)?
+            .is_empty()
+        {
             return Err(ManagerError::BusySubtree(agent_id));
         }
         Ok(Some((

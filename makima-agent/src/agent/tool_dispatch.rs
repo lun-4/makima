@@ -33,6 +33,7 @@ use crate::{
 use makima_config::ToolKey;
 use makima_domain::id::SessionRef;
 use makima_providers::StreamResponse;
+use makima_storage::session_state::{StoredCallResult, StoredCallStatus};
 
 const MOVED_PERMISSION_ERR: &str = "tool moved to the background before permission was answered";
 const BACKGROUND_RECEIPT: &str =
@@ -1529,7 +1530,14 @@ async fn execute_tool_calls(
                 // receipt. Either way the result arrives as a message.
                 let _ = task_scope.claim_receipt();
                 if let Some(registered) = registered {
-                    registered.settle(background_text(&task_scope, &done, lost));
+                    registered.settle(StoredCallResult {
+                        status: match (lost, done.is_error) {
+                            (true, _) => StoredCallStatus::Lost,
+                            (false, true) => StoredCallStatus::Failed,
+                            (false, false) => StoredCallStatus::Finished,
+                        },
+                        text: done.output.as_text().to_string(),
+                    });
                 }
                 event_tx_clone.try_send(AgentEvent::BackgroundDone(Box::new(done)));
             }
@@ -1546,6 +1554,7 @@ async fn execute_tool_calls(
     }
 
     let mut results = immediate_errors;
+    let mut moved = Vec::new();
     while !pending.is_empty() {
         let next = futures_lite::future::or(
             async {
@@ -1578,6 +1587,10 @@ async fn execute_tool_calls(
         match next {
             Next::Cancelled => {
                 if !cancel_reason.is_some_and(ReasonedCancelToken::is_suspended) {
+                    moved = scopes.into_values().filter(|call| call.receipt()).collect();
+                    if let Some((actor, _)) = &owner {
+                        actor.save_receipts(&moved, || ());
+                    }
                     return Err(AgentError::Cancelled);
                 }
                 results.extend(result_rx.try_iter());
@@ -1606,6 +1619,7 @@ async fn execute_tool_calls(
                     tool: Arc::from(scope.tool()),
                     summary: scope.summary().to_owned(),
                 });
+                moved.push(Arc::clone(scope));
                 results.push(ToolDoneEvent {
                     id,
                     tool: Arc::from(scope.tool()),
@@ -1628,11 +1642,14 @@ async fn execute_tool_calls(
     let suspended = cancel_reason.is_some_and(ReasonedCancelToken::is_suspended);
     if !results.is_empty() {
         let tool_msg = crate::types::tool_results(results);
-        history
-            .push_observation(tool_msg.clone())
-            .map_err(|error| AgentError::Config {
-                message: error.to_string(),
-            })?;
+        let mut push = || history.push_observation(tool_msg.clone());
+        match &owner {
+            Some((actor, _)) if !moved.is_empty() => actor.save_receipts(&moved, push),
+            _ => push(),
+        }
+        .map_err(|error| AgentError::Config {
+            message: error.to_string(),
+        })?;
         if !suspended {
             event_tx.send(AgentEvent::ToolResultsSubmitted {
                 message: Box::new(tool_msg),
@@ -1663,26 +1680,6 @@ fn moved_receipt(scope: &CallScope) -> &'static str {
         Some(MovedBy::User) => USER_BACKGROUND_RECEIPT,
         _ => BACKGROUND_RECEIPT,
     }
-}
-
-fn background_text(scope: &CallScope, done: &ToolDoneEvent, lost: bool) -> String {
-    if lost {
-        return format!(
-            "[background] {} (call {}, {}) was lost before it could report a result:\n{}",
-            scope.tool(),
-            scope.id(),
-            scope.summary(),
-            done.output.as_text()
-        );
-    }
-    let status = if done.is_error { "failed" } else { "finished" };
-    format!(
-        "[background] {} {status} (call {}, {}):\n{}",
-        scope.tool(),
-        scope.id(),
-        scope.summary(),
-        done.output.as_text()
-    )
 }
 
 fn panic_to_string(payload: Box<dyn std::any::Any + Send>) -> String {

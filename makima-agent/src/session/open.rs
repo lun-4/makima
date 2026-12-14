@@ -148,6 +148,7 @@ pub struct SessionHandle {
     was_existing: bool,
     continuing_root: BTreeSet<TurnId>,
     continuation_count: usize,
+    interrupted_calls: usize,
     opening_history: Arc<Vec<Message>>,
     opening_cost: Option<f64>,
     cwd: PathBuf,
@@ -231,7 +232,7 @@ impl SessionHandle {
     }
 
     pub fn continuation_notice(&self) -> Option<String> {
-        continuation_notice(self.continuation_count)
+        continuation_notice(self.continuation_count, self.interrupted_calls)
     }
 
     pub fn opening_history(&self) -> &[Message] {
@@ -481,6 +482,7 @@ pub async fn prepare(
     let mut was_existing = false;
     let mut continuing_root = BTreeSet::new();
     let mut continuation_count = 0;
+    let mut interrupted_calls = 0;
     let mut persisted_options = Default::default();
     let mut checkpoint = None;
     let mut publication = None;
@@ -638,6 +640,7 @@ pub async fn prepare(
             .values()
             .map(|scope| scope.admitted.len())
             .sum();
+        interrupted_calls = state.interrupted_calls();
         if let Some(scope) = state.scopes.get(&Some(root)) {
             continuing_root.extend(scope.admitted.keys().copied());
         }
@@ -847,6 +850,7 @@ pub async fn prepare(
         was_existing,
         continuing_root,
         continuation_count,
+        interrupted_calls,
         opening_history,
         opening_cost,
         cwd,

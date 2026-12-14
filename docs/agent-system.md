@@ -74,6 +74,7 @@ An actor commit publishes its identity, generation, and full configuration to fr
 | Transcripts and observations | `Msg` records with stable message and agent IDs. Compactions and forks are separate records. |
 | Tool outputs and posts | `Out` and `Post` records. Posts refer to messages by ID. |
 | Turn admissions, outcomes and deliveries | Journal records. Recovery continues unfinished turns by default. Terminal delivery records prevent duplicate observations after restart and compaction. |
+| Background calls and their undelivered results | Journal records. Recovery marks a call without a result as interrupted. Its agent receives the result or the notice in its next turn, but neither starts one. |
 | Queued compact requests | `CompactQueued` and `CompactSettled` records. Recovery queues unsettled requests again in queue order with continued turns, or settles them when continuation is off. A completed compaction settles its request in the same commit as its `Compaction` record, whether it ran alone or was pulled into a running turn, so it never runs twice. A request whose compaction did not complete is settled when its run or turn ends, unless the agent is suspending; after a crash before then, it runs again. A compaction rolled back after settling its request is queued again when the agent is suspending. Cancelling or removing a request settles it under the same lock that removes it, so a later suspension cannot keep it. Two windows are accepted limits. A compaction already taken off the queue and cancelled by the user is settled only when its run ends, so quitting before then keeps it and it runs once more after restart. A compaction rolled back while suspending writes the rollback and the requeue separately, so a crash between the two writes loses that one request. |
 | Model, thinking, effective fast setting, workflow, cwd and resolved mode | Per-agent `Config` records. Provider instances, model capabilities, runtime generations and caches are rebuilt. The spawn ceiling remains separate from mutable mode configuration. |
 | Deferred fast intent | A model-pinned internal Config option. Discovery consumes the intent with the committed setting change. |
@@ -82,7 +83,7 @@ An actor commit publishes its identity, generation, and full configuration to fr
 | Plan path, written status, approved content and staged implementation selection | The session-scoped `plan/state` slot records per-agent entries. Legacy metadata migrates into this slot. Approval that clears context creates an implementation session with a durable parent link. |
 | Title, draft and billed usage | Journal records and the shared projection. Draft attachments and pending compaction requests are not retained. |
 | Held input and pending `!` results | Journal state retains input holds and shell preambles per agent. See [Messages and turns](#shared-ordinary-message-submission). |
-| Provider sessions, MCP transports, background invocations and session locks | Rebuilt or interrupted. No live resource handle is deserialized. |
+| Provider sessions, MCP transports, running tool calls and session locks | Rebuilt or interrupted. No live resource handle is deserialized. |
 | Plugin registrations, callbacks, timers and VM tables | Rebuilt when plugins load. `makima.state` stores registered, versioned JSON values in agent or session scope. VM tables, callbacks, timers and registrations are not stored. |
 | Focus, panels, scroll position and expanded rows | Transient UI state, except the existing persisted tool presentation state. Input history retains its separate storage. |
 
@@ -112,7 +113,13 @@ TUI, SDK, ACP, and print use `makima_agent::session::{open, prepare}`. `prepare`
 
 Recovery rebuilds runtime providers, tools, permissions, and authority from current registrations and saved state. It continues unfinished turns with their recorded turn IDs, including child turns and parents waiting on them. It requests a cut-off streaming reply again. It reissues only in-flight tool calls marked resumable and inserts an interruption result for the rest. `MAKIMA_CONTINUE_ALL_AGENTS=0` records unfinished turns as `Interrupted` instead. See [Restart](../site/docs/content/agent-work/_index.md#restart) for the user-visible notice and tool result.
 
-Child result and delivery records key by `(AgentId, TurnId)`. Recovery reconstructs pending deliveries but does not deliver a consumed or withdrawn result again. This is independent of best-effort presentation events. `/reload-context` can run from any agent. It reloads the session's recorded context and journals it on the root. Children retain the system prompt resolved at spawn.
+Child result and delivery records key by `(AgentId, TurnId)`. Recovery reconstructs pending deliveries but does not deliver a consumed or withdrawn result again. This is independent of best-effort presentation events.
+
+Background calls use `StateChange::BackgroundCall` records, keyed by `CallScope::key`, because providers repeat their call ids. `moved` is in the same log line as the receipt, and `delivered` in the same line as the result message, so a crash cannot separate them. `finished` holds the output and how the call ended. `dropped` means that the agent closed first. The first `finished` record counts, and the reducer ignores a record for a call it does not know. Recovery adds a `finished` record with the status `interrupted` for each call that has none. It drops the calls of closed agents and of agents that are not restorable.
+
+A restored call result never starts a turn or reactivates an agent, so that opening a session runs nothing because of it. `ActorState::delivery_wakes` skips it, while child reports wake their parent as before. The first turn of the root after a restart adds a note that lists the open descendants that hold a restored result. It is built from the journal at that moment, and a process-wide set of session ids keeps it from repeating when the same process opens the session again. It leaves out agents with an unfinished turn, which see their results in that turn.
+
+`/reload-context` can run from any agent. It reloads the session's recorded context and journals it on the root. Children retain the system prompt resolved at spawn.
 
 ### Legacy import identity
 
@@ -206,6 +213,8 @@ The actor of the agent that makes a tool call holds the call while it runs. Ctrl
 The result of a moved call enters the delivery queue that also holds child reports. Scheduling, batching and wakes are therefore the same for both. An active turn takes waiting results before its next request. This includes a continuation that started for earlier deliveries, whereas such a continuation takes only the child reports it started for. The limits on waiting child reports do not apply to results, and results do not count towards them.
 
 A registered call shares the work reservation of its turn. The agent stays active until the result is delivered, so a capacity limit cannot prevent the turn that the result starts. Closing the agent cancels its calls and discards their results. `SessionMailbox` carries only `makima.session.notify` messages for the root.
+
+A call can end before its receipt is saved, because the receipt waits for the other calls of the same reply. `AgentCall` then keeps the result until `save_receipts` has written the receipt. The result never precedes its receipt in the history or in the log.
 
 ## The manager and graph
 

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use event_listener::Event;
 use makima_domain::id::MakimaId;
+use makima_storage::session_state::StoredCall;
 use thiserror::Error;
 
 use crate::cancel::{CancelToken, CancelTrigger};
@@ -107,6 +108,14 @@ impl CallScope {
 
     pub fn summary(&self) -> &str {
         &self.summary
+    }
+
+    pub(crate) fn stored(&self) -> StoredCall {
+        StoredCall {
+            tool_use_id: self.id.clone(),
+            tool: self.tool.as_ref().to_owned(),
+            summary: self.summary.clone(),
+        }
     }
 
     pub fn agent(&self) -> Option<AgentId> {
