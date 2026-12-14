@@ -49,7 +49,7 @@ These invariants cover the actor, manager and agent frontends as they are curren
 32. Child closure never closes ancestors or siblings. Dropping ordinary handles never cancels work.
 33. A descendant's runtime cancellation is independent of the parent turn. A background child may outlive the turn that spawned it.
 34. Interactive child cancellation is reusable. `task_despawn`, `Agent:close`, and subtree close durably close the subtree. `/task-retire` and `Agent:retire` retire eligible accessible quiescent leaf identities and release retained capacity. Outer-session teardown and shutdown stop execution without recording durable closure.
-    - A tool call moved to the background belongs to the agent that made it. Its result enters the delivery queue of that agent only, and no limit refuses it. Cancelling the turn does not stop the call. Closing the owner cancels the call and discards its result.
+    - A tool call moved to the background belongs to the agent that made it. Its result enters the delivery queue of that agent only, and no limit refuses it. Cancelling the turn does not stop the call. Closing the owner cancels the call and discards its result. Suspending the session or detaching the owner records the call as interrupted and then cancels it.
 
 ## Manager graph and factories
 

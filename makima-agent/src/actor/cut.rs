@@ -20,7 +20,6 @@ use crate::types::{TurnCancellationReason, TurnId};
 use makima_domain::LockExt;
 use makima_storage::session_state::StoredCallOp;
 use std::collections::{HashSet, VecDeque};
-use std::mem::take;
 use std::sync::Arc;
 
 pub(crate) struct ActorCloseCut {
@@ -559,20 +558,24 @@ impl AgentActorHandle {
             }
             // After the turn's own cancel: a call that moved before it is still
             // here, and one that tries to move after it is refused.
-            if !shutdown {
-                let calls = take(&mut state.calls);
-                let dropped = calls
-                    .iter()
-                    .filter(|call| call.receipted)
-                    .map(|call| {
-                        change(self.inner.agent_id, call.scope.key(), StoredCallOp::Dropped)
-                    })
-                    .collect();
-                self.inner.record_changes(dropped);
-                for call in calls {
-                    call.scope.end();
-                }
+            let end = if shutdown {
+                StoredCallOp::interrupted()
+            } else {
+                StoredCallOp::Dropped
+            };
+            let ended = state
+                .calls
+                .iter()
+                .filter(|call| call.receipted)
+                .map(|call| change(self.inner.agent_id, call.scope.key(), end.clone()))
+                .collect();
+            self.inner.record_changes(ended);
+            for call in &state.calls {
+                call.scope.end();
             }
+            // A suspended turn can still save a receipt, together with the
+            // result of a call that ended before it.
+            state.calls.retain(|call| shutdown && !call.receipted);
             let deferred = state.operations.drain(..).collect::<Vec<_>>();
             self.inner.settle_drained_compacts(
                 &mut state,

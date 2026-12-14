@@ -438,6 +438,18 @@ pub enum StoredCallOp {
     Dropped,
 }
 
+impl StoredCallOp {
+    /// The end of a call that Makima stopped.
+    pub fn interrupted() -> Self {
+        Self::Finished {
+            result: StoredCallResult {
+                status: StoredCallStatus::Interrupted,
+                text: String::new(),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredCall {
     /// The provider's id, which can repeat between calls.

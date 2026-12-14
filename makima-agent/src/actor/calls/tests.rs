@@ -794,6 +794,47 @@ fn stop_takes_the_callers_own_call_first_and_then_any_in_the_session() {
     });
 }
 
+/// The result of a cancelled call comes too late. A call whose turn was still
+/// waiting for another one keeps the result it had.
+#[test]
+fn suspending_interrupts_running_calls_and_keeps_earlier_results() {
+    smol::block_on(async {
+        let (manager, root, child) = family().await;
+        let child_actor = child.actor().unwrap();
+        let result = |text: &str| StoredCallResult {
+            status: StoredCallStatus::Finished,
+            text: text.into(),
+        };
+        let (_, root_registered) = background_call(&root);
+        let (running, running_registered) = background_call(&child);
+        child_actor.save_receipts(&[Arc::clone(&running)], || ());
+        let (ended, ended_registered) = background_call(&child);
+        ended_registered.settle(result(OUTPUT));
+
+        assert!(manager.suspend(HANG_GUARD).await.timed_out.is_empty());
+        assert!(running.cancel().is_cancelled());
+        running_registered.settle(result(FAILURE));
+        child_actor.save_receipts(&[Arc::clone(&ended)], || ());
+        drop(root_registered);
+
+        let saved: HashMap<_, _> = manager
+            .journal()
+            .background_calls(child.id())
+            .unwrap()
+            .into_iter()
+            .map(|(id, call)| (id, call.result.unwrap().1))
+            .collect();
+        let StoredCallOp::Finished {
+            result: interrupted,
+        } = StoredCallOp::interrupted()
+        else {
+            unreachable!()
+        };
+        let expected = [(running.key(), interrupted), (ended.key(), result(OUTPUT))];
+        assert_eq!(saved, HashMap::from(expected));
+    });
+}
+
 #[test]
 fn closing_the_owner_cancels_its_call_and_nobody_gets_a_result() {
     smol::block_on(async {

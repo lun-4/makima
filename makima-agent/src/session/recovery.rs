@@ -22,7 +22,6 @@ use makima_storage::{
     session_lock::LockHeartbeat, session_lock::OPEN_ELSEWHERE_MSG, session_lock::ResumeBlock,
     session_lock::SessionPublicationGuard, session_state::ParentLink, session_state::StateChange,
     session_state::StoredAgentLifecycle, session_state::StoredCallOp,
-    session_state::StoredCallResult, session_state::StoredCallStatus,
     session_state::StoredCancellationReason, session_state::StoredDelivery,
     session_state::StoredDeliveryOp, session_state::StoredPayload,
     session_state::StoredStateRecord, session_state::StoredTurnFailure,
@@ -636,12 +635,7 @@ impl RecoveryCandidate {
                 let op = if !has_future {
                     StoredCallOp::Dropped
                 } else if call.result.is_none() {
-                    StoredCallOp::Finished {
-                        result: StoredCallResult {
-                            status: StoredCallStatus::Interrupted,
-                            text: String::new(),
-                        },
-                    }
+                    StoredCallOp::interrupted()
                 } else {
                     return None;
                 };

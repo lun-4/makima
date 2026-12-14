@@ -5,10 +5,12 @@ use std::sync::{Arc, Mutex};
 
 use crate::support::{self, RestartHost, TestSession};
 use makima_agent::agent::RESTART_TOOL_INTERRUPTION;
+use makima_agent::manager::AgentResidency;
 use makima_agent::session::coordinator::SessionCoordinatorHandle;
+use makima_agent::test_util::poll_until;
 use makima_agent::{AgentEvent, AgentId, ToolDoneEvent};
 use makima_domain::id::SessionRef;
-use makima_lua::test_support::{InMemoryFs, bounded_at, run_command};
+use makima_lua::test_support::{HANG_GUARD, InMemoryFs, bounded_at, run_command};
 use makima_providers::{
     AgentError, ContentBlock, Invocation, Message, Model, ModelSettings, ProviderEvent,
     RequestDelivery, StreamResponse,
@@ -345,9 +347,11 @@ fn task_stop_ends_a_call_and_its_owner_gets_the_result(own: bool) {
 
 /// Opening a session runs nobody. A message wakes the dormant agent that made
 /// the call, however deep it is, and only then it learns about the call. Both
-/// calls have the same id.
-#[test]
-fn after_a_restart_an_ancestors_message_tells_a_subagent_about_its_call() {
+/// calls have the same id. Neither ends by itself, so a suspend that waits for
+/// them would not return.
+#[test_case(false; "crash")]
+#[test_case(true; "suspend")]
+fn after_a_restart_an_ancestors_message_tells_a_subagent_about_its_call(suspend: bool) {
     let gated = |gate| tool_call(CALL, TOOL, json!({ "gate": gate, "background": true }));
     let delegate = |prompt| tool_call(OTHER_CALL, DELEGATE, json!({ "prompt": prompt }));
     let session = Session::scripted(VecDeque::from([
@@ -361,12 +365,6 @@ fn after_a_restart_an_ancestors_message_tells_a_subagent_about_its_call() {
         session.run("start driver").await;
         bounded_at("settled graph", manager.wait_settled()).await;
     });
-    let path = session.directory.path();
-    let log = session.host.capture_journal(path);
-    smol::block_on(async {
-        session.run("release first").await;
-        session.run("release second").await;
-    });
     let holders = manager.journal().snapshot().fold().unwrap().agents;
     let holder = |depth| {
         holders
@@ -377,7 +375,17 @@ fn after_a_restart_an_ancestors_message_tells_a_subagent_about_its_call() {
     };
     let holders = [holder(2), holder(3)];
 
-    let host = session.host.restart_from(path, log);
+    let path = session.directory.path();
+    let host = if suspend {
+        let suspended = manager.suspend(HANG_GUARD);
+        let report = smol::block_on(bounded_at("suspend", suspended));
+        assert!(report.timed_out.is_empty(), "{report:?}");
+        let view = manager.journal().snapshot().fold().unwrap();
+        assert_eq!(view.interrupted_calls(), holders.len());
+        session.host.restart_host(path)
+    } else {
+        session.host.crash_restart_host(path)
+    };
     let session = Session { host, ..session };
     let manager = &session.host.manager;
     smol::block_on(async {
@@ -403,6 +411,33 @@ fn after_a_restart_an_ancestors_message_tells_a_subagent_about_its_call() {
             session.assert_settled_without_the_root().await;
             while session.requests.try_recv().is_ok() {}
         }
+    });
+}
+
+/// Reloading the plugin that spawned an agent stops the agent but not the
+/// session.
+#[test]
+fn an_agent_whose_plugin_stopped_it_during_a_call_can_run_again() {
+    let session = Session::open(vec![moved_call()]);
+    let manager = &session.host.manager;
+    smol::block_on(session.run("start owner"));
+    let owner = session.child("owner");
+    let incarnation = manager.incarnation(owner).unwrap();
+    manager.detach_incarnation(&incarnation).unwrap();
+    let dormant = || {
+        let node = manager.node(owner).unwrap();
+        (node.residency == AgentResidency::Dormant).then_some(())
+    };
+    smol::block_on(poll_until(HANG_GUARD, dormant)).unwrap();
+
+    smol::block_on(async {
+        session.run("send owner").await;
+        let (agent, results) = session.next_delivery().await;
+        assert_eq!(agent, owner);
+        assert_eq!(
+            results,
+            [header("was interrupted") + RESTART_TOOL_INTERRUPTION]
+        );
     });
 }
 
