@@ -96,6 +96,7 @@ use makima_lua::orchestration::PinnedCommandTarget;
 use makima_lua::{
     BuiltinAction, CompletionCtx, EventHandle, FloatConfig, HintReader, HintSnapshot, ItemSpec,
     KeymapReader, Split, StatusContentReader, StatusContentSnapshot, WinCommand, WinEvent, WinView,
+    normalize_key,
 };
 #[cfg(test)]
 use makima_providers::Model;
@@ -2394,10 +2395,7 @@ impl App {
     }
 
     fn dispatch_override(&self, key: KeyEvent) -> Option<u64> {
-        let (code, modifiers) = match key.code {
-            KeyCode::BackTab => (KeyCode::Tab, key.modifiers | KeyModifiers::SHIFT),
-            _ => (key.code, key.modifiers),
-        };
+        let (code, modifiers) = normalize_key(key.code, key.modifiers);
         self.keymap_reader
             .load()
             .entries
