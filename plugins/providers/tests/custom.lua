@@ -96,6 +96,66 @@ t.case("openai_protocol_streams_chat_with_a_bearer_key", function()
   t.eq(body.thinking, nil)
 end)
 
+t.case("thinking_fields_replace_the_standard_thinking_controls", function()
+  local off = { chat_template_kwargs = { enable_thinking = false } }
+  local on = { chat_template_kwargs = { enable_thinking = true, effort = "xhigh" } }
+  for _, case in ipairs({
+    { { off = off, high = on }, { kind = "off" }, off },
+    { { off = off, high = on }, { kind = "effort", level = "max" }, on },
+    { { off = off, high = on }, { kind = "effort", level = "minimal" }, on },
+    { { off = off, high = on }, { kind = "budget", tokens = 8192 }, on },
+    { { off = off, high = on }, { kind = "adaptive" }, {} },
+    { { adaptive = on }, { kind = "adaptive" }, on },
+    { { adaptive = on }, { kind = "effort", level = "low" }, on },
+    { { adaptive = on }, { kind = "budget", tokens = 8192 }, on },
+    { { adaptive = on }, { kind = "off" }, {} },
+  }) do
+    local config = section({ models = { { id = "qwen", thinking_fields = case[1] } } })
+    local body = makima.json.decode(sent(config, "qwen", nil, nil, case[2]).body)
+    t.same({
+      chat_template_kwargs = body.chat_template_kwargs,
+      reasoning_effort = body.reasoning_effort,
+      thinking = body.thinking,
+      thinking_budget_tokens = body.thinking_budget_tokens,
+    }, case[3], case[2].kind)
+  end
+end)
+
+-- Prepares the only model of a provider for {protocol}.
+local function prepare_with_fields(protocol, fields)
+  local config = section({ protocol = protocol, models = { { id = "qwen", thinking_fields = fields } } })
+  local instance, err
+  t.with_env({ [KEY_ENV] = "k" }, function()
+    instance, err = custom.provider(ID, config).prepare(t.provider_ctx({}), { id = "qwen" }, config)
+  end)
+  return instance, err
+end
+
+t.case("malformed_thinking_fields_are_a_config_error", function()
+  for _, fields in ipairs({ { hight = { think = true } }, { high = "xhigh" }, "high" }) do
+    local instance, err = prepare_with_fields("openai", fields)
+    t.eq(instance, nil)
+    t.eq(err.kind, http.CONFIG_KIND)
+    t.has(err.message, "my-proxy/qwen: thinking_fields")
+  end
+end)
+
+t.case("thinking_fields_warn_outside_the_openai_protocol", function()
+  local warn, warnings = makima.log.warn, {}
+  makima.log.warn = function(message)
+    warnings[#warnings + 1] = message
+  end
+  local ok, err = pcall(function()
+    for protocol in pairs(custom.PROTOCOLS) do
+      assert(prepare_with_fields(protocol, { high = { think = true } }))
+      local ignored = protocol ~= "openai" and custom.THINKING_FIELDS_IGNORED:format(ID, "qwen") or nil
+      t.eq(table.remove(warnings), ignored, protocol)
+    end
+  end)
+  makima.log.warn = warn
+  assert(ok, err)
+end)
+
 t.case("key_env_base_url_override_and_headers", function()
   local config = section({ api_key_env = "OTHER_KEY", headers = { ["X-Gateway"] = "${GATEWAY}" } })
   local req = sent(config, "fast-v1", nil, {
