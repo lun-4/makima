@@ -68,7 +68,7 @@ ACP applies the global flags too, so `makima --allowed-tools read,grep --yolo ac
 | `--system-prompt <TEXT>` | Replace the system prompt entirely |
 | `--append-system-prompt <TEXT>` | Append to the built-in system prompt |
 | `--permission-mode <MODE>` | SDK: `default`, `acceptEdits`, `plan`, or `bypassPermissions` |
-| `--include-partial-messages` | Stream partial deltas in SDK mode |
+| `--include-partial-messages` | Stream the root agent's partial deltas in SDK mode |
 
 ### Tool name lists
 

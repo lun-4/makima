@@ -18,9 +18,12 @@ use makima_agent::state::{StateError, StateRevision, StateScope, StateSlotSpec};
 use makima_agent::test_util::HANG_GUARD;
 use makima_agent::tools::ToolRegistry;
 use makima_agent::{AgentConfig, PermissionsConfig};
-use makima_agent::{AgentError, AgentId, AgentRef, ModeDef, ModeRegistry};
+use makima_agent::{
+    AgentError, AgentId, AgentRef, ModeDef, ModeRegistry, SubagentInfo, ToolStartEvent,
+    TurnCompleteEvent,
+};
 use makima_commands::{CommandError, CommandFuture, TargetCapabilities, TargetCapability};
-use makima_config::{ProjectConfig, SessionDefaults};
+use makima_config::{ProjectConfig, SessionDefaults, ToolKey};
 use makima_domain::ModelPolicy;
 use makima_domain::StoredThinking;
 use makima_domain::conversation::{ConversationRelation, ConversationState};
@@ -53,6 +56,7 @@ const SDK_UNAUTHORIZED_STATUS: u16 = 401;
 const SDK_AUTH_RESULT_TIMEOUT: &str = "SDK did not report a result after HTTP 401";
 const SDK_ERROR_RESULT_SUBTYPE: &str = "error_during_execution";
 const SDK_NESTED_TOOL: &str = "sdk_nested_task";
+const SDK_PARENT_TOOL_USE: &str = "sdk_parent_tool_use";
 const SDK_NESTED_RESPONSE_USAGE: TokenUsage = TokenUsage {
     input: 11,
     output: 7,
@@ -3856,6 +3860,128 @@ fn content_images_extracts_base64_blocks() {
     assert!(content_images(&bad).is_empty());
 }
 
+fn subagent_info() -> SubagentInfo {
+    SubagentInfo {
+        agent_id: AgentId::generate(),
+        parent_agent_id: None,
+        parent_tool_use_id: SDK_PARENT_TOOL_USE.into(),
+        name: "research".into(),
+        prompt: None,
+        model: None,
+        opts: None,
+        cancel: None,
+    }
+}
+
+/// A subagent runs a whole response while the root agent's is open: the
+/// partial messages show one unbroken root response, and the subagent's
+/// complete message and permission request still go out.
+#[test]
+fn partial_messages_stream_only_the_root_agent() {
+    const TOOL_USE: &str = "child_tool";
+    let (out_tx, out_rx) = flume::unbounded();
+    let answers = AnswerRouter::default();
+    let ask = answers.register(AgentId::generate());
+    let mut pump = EventPump {
+        writer: SdkWriter {
+            session_id: SessionRef::generate(),
+            out_tx,
+        },
+        shared: Arc::new(Mutex::new(Shared::new())),
+        read: unbound_coordinator(MakimaId::generate()).read(),
+        permissions: Arc::new(test_permissions()),
+        answers,
+        include_partial_messages: true,
+        synth: StreamSynth::new(),
+        tool_inputs: HashMap::new(),
+        result_text: String::new(),
+        cost: None,
+        outside_turns_cost: None,
+        terminal_run_id: None,
+    };
+    let mut handle = |subagent: Option<&SubagentInfo>, event| {
+        pump.handle(Envelope {
+            event,
+            subagent: subagent.cloned(),
+            identity: None,
+        })
+        .unwrap();
+    };
+    let thinking = |text: &str| AgentEvent::ThinkingDelta { text: text.into() };
+    let turn_complete = || {
+        AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+            message: Message::default(),
+            usage: TokenUsage::default(),
+            model: model_id(STARTUP_MODEL),
+            cost: None,
+            context_size: None,
+            context_window: 0,
+        }))
+    };
+    let tool_input = serde_json::json!({ "command": "true" });
+    let subagent = subagent_info();
+
+    handle(None, thinking(SDK_ROOT_RESPONSE));
+    for event in [
+        thinking(SDK_CHILD_RESPONSE),
+        AgentEvent::ThinkingBlockEnd,
+        AgentEvent::TextDelta {
+            text: SDK_CHILD_RESPONSE.into(),
+        },
+        AgentEvent::ToolStart(Box::new(ToolStartEvent {
+            id: TOOL_USE.into(),
+            tool: SDK_NESTED_TOOL.into(),
+            summary: String::new(),
+            render_header: None,
+            annotation: None,
+            input: None,
+            raw_input: Some(tool_input.clone()),
+            output: None,
+        })),
+        AgentEvent::PermissionRequest {
+            id: TOOL_USE.into(),
+            ask: ask.key(),
+            tool: ToolKey::native(SDK_NESTED_TOOL),
+            scopes: Vec::new(),
+        },
+        turn_complete(),
+    ] {
+        handle(Some(&subagent), event);
+    }
+    handle(None, thinking(SDK_ROOT_RESPONSE));
+    handle(None, turn_complete());
+
+    let (partial, complete): (Vec<Value>, Vec<Value>) = out_rx
+        .try_iter()
+        .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+        .partition(|record| record["type"] == "stream_event");
+    let partial: Vec<_> = partial
+        .iter()
+        .map(|record| record["event"].clone())
+        .collect();
+    assert_eq!(
+        types(&partial),
+        [
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "message_stop"
+        ]
+    );
+    assert_eq!(partial[2]["delta"]["thinking"], SDK_ROOT_RESPONSE);
+    assert_eq!(partial[3]["delta"]["thinking"], SDK_ROOT_RESPONSE);
+    assert_eq!(
+        types(&complete),
+        ["control_request", "assistant", "assistant"]
+    );
+    assert_eq!(complete[0]["request"]["input"], tool_input);
+    assert_eq!(complete[1]["parent_tool_use_id"], SDK_PARENT_TOOL_USE);
+    assert!(complete[2]["parent_tool_use_id"].is_null());
+}
+
 #[test]
 fn subagent_outcome_does_not_retire_sdk_turn() {
     let (out_tx, out_rx) = flume::unbounded();
@@ -3890,16 +4016,7 @@ fn subagent_outcome_does_not_retire_sdk_turn() {
     };
     pump.handle(Envelope {
         event: AgentEvent::TurnOutcome(outcome()),
-        subagent: Some(makima_agent::SubagentInfo {
-            agent_id: makima_agent::AgentId::generate(),
-            parent_agent_id: None,
-            parent_tool_use_id: "task".into(),
-            name: "research".into(),
-            prompt: None,
-            model: None,
-            opts: None,
-            cancel: None,
-        }),
+        subagent: Some(subagent_info()),
         identity: None,
     })
     .unwrap();
