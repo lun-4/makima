@@ -2,6 +2,7 @@
 //! SQLite. One write connection and one heartbeat connection live as long as
 //! the store; every read opens its own short-lived connection.
 
+mod bulk;
 mod connection;
 mod journal;
 mod migrations;
@@ -18,6 +19,7 @@ use makima_domain::LockExt;
 use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior, params};
 use tracing::warn;
 
+pub(crate) use self::bulk::{PluginEntry, WRITE_CHUNK_BYTES};
 pub use self::connection::DB_FILE;
 use self::connection::{Role, incremental_vacuum};
 use self::journal::{DELETING, IMPORTING, LIVE};
@@ -64,8 +66,9 @@ fn beat(
     Ok(journal::reclaimed(claimed))
 }
 
+/// Runs after every chunk transaction of an import or a delete commits.
 #[cfg(test)]
-type ChunkHook = Box<dyn FnMut() + Send>;
+pub(crate) type ChunkHook = Box<dyn FnMut() + Send>;
 
 pub struct SqliteStore {
     root: PathBuf,
@@ -102,7 +105,7 @@ impl SqliteStore {
         Ok(store)
     }
 
-    fn now(&self) -> SystemTime {
+    pub(crate) fn now(&self) -> SystemTime {
         (self.clock)()
     }
 
@@ -170,10 +173,7 @@ impl SqliteStore {
                 )?;
                 Ok(deleted)
             })?;
-            #[cfg(test)]
-            if let Some(hook) = self.chunk_hook.lock_unpoisoned().as_mut() {
-                hook();
-            }
+            self.chunk_committed();
             if deleted < DELETE_CHUNK_ROWS {
                 break;
             }
@@ -186,6 +186,13 @@ impl SqliteStore {
             tx.execute("DELETE FROM sessions WHERE id = ?1", [session_id])?;
             Ok(())
         })
+    }
+
+    fn chunk_committed(&self) {
+        #[cfg(test)]
+        if let Some(hook) = self.chunk_hook.lock_unpoisoned().as_mut() {
+            hook();
+        }
     }
 
     /// Backups and offloaded output go with the session; failing to sweep

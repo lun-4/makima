@@ -1,0 +1,593 @@
+//! One-time import of legacy `sessions/<id>.jsonl` logs into `makima.db`.
+//! Every log of every readable version is copied verbatim, one record per
+//! line, checked byte for byte against its source, and only then moved to
+//! `archive/<id>/v{v}.jsonl`. Nothing is deleted except the legacy lock files
+//! of a session that made it in; whatever fails stays where it was and is
+//! tried again on the next start.
+
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use makima_domain::id::MakimaId;
+use serde::Deserialize;
+use tracing::{info, warn};
+
+use crate::lock::{Lock, LockError};
+use crate::plugin_session::PLUGIN_STATE_DIR;
+use crate::sessions::{ARCHIVE_DIR, LOG_FORMAT_VERSION, SESSIONS_DIR};
+use crate::store::clock::is_fresh;
+use crate::store::sqlite::{IMPORT_LOCK_FILE, PluginEntry, WRITE_CHUNK_BYTES};
+use crate::store::summary::SummaryFold;
+use crate::store::{CwdKey, LOAD_PAGE_BYTES, NewSession, RecordIn, SqliteStore, Store, StoreError};
+use crate::{StateDir, retry_rename, sync_directory};
+
+pub const WAITING_MSG: &str = "waiting for another makima to finish migrating...";
+/// Under `sessions/archive/`: the legacy state files the store replaced.
+pub(crate) const ARCHIVE_STATE_DIR: &str = "state";
+const LEGACY_INDEX_FILES: [&str; 2] = ["scan_cache.json", "cwd_latest.json"];
+const LOG_EXTENSION: &str = "jsonl";
+const PLUGIN_RECORD_EXTENSION: &str = "json";
+const LOCK_SUFFIX: &str = ".lock";
+const OWNER_SUFFIX: &str = ".lock.owner";
+const HEADER_TAG: &str = "header";
+const OLDEST_LOG_FORMAT_VERSION: u32 = 2;
+const IMPORT_LOCK_POLL: Duration = Duration::from_millis(200);
+const COMPARE_BLOCK_BYTES: u64 = 1 << 20;
+
+/// Progress while the import runs, for a terminal line each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportEvent {
+    /// Another makima holds the import lock; this one waits for it.
+    Waiting,
+    Started {
+        total: usize,
+    },
+    Progress {
+        index: usize,
+        total: usize,
+        session_id: String,
+    },
+}
+
+impl ImportEvent {
+    pub fn line(&self) -> String {
+        match self {
+            Self::Waiting => WAITING_MSG.to_owned(),
+            Self::Started { total } => format!("migrating {total} sessions to makima.db..."),
+            Self::Progress {
+                index,
+                total,
+                session_id,
+            } => format!("[{index}/{total}] {session_id}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportFailure {
+    pub session_id: String,
+    pub error: String,
+}
+
+/// `skipped` are sessions another makima still had open; they are imported
+/// on a later start.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportSummary {
+    pub imported: usize,
+    pub skipped: Vec<String>,
+    pub failed: Vec<ImportFailure>,
+}
+
+/// The closing report; empty when there was nothing to import.
+pub fn import_report_lines(summary: &ImportSummary) -> Vec<String> {
+    if *summary == ImportSummary::default() {
+        return Vec::new();
+    }
+    vec![format!(
+        "migrated {}, {} still open in another makima (will retry next start), {} failed (see log)",
+        summary.imported,
+        summary.skipped.len(),
+        summary.failed.len()
+    )]
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ImportError {
+    #[error("file name is not a session id")]
+    NotSessionId,
+    #[error("log is empty")]
+    Empty,
+    #[error("unreadable header: {0}")]
+    Header(serde_json::Error),
+    #[error("first record is not a header")]
+    NotHeader,
+    #[error("log format v{0} cannot be imported")]
+    Version(u32),
+    #[error("log requires unsupported features: {0:?}")]
+    Features(BTreeSet<String>),
+    #[error("header names session {0}, not the one in the file name")]
+    IdMismatch(String),
+    #[error("line {0} is not UTF-8")]
+    NotUtf8(u64),
+    #[error("makima.db already holds a different journal for this session")]
+    StoredJournalDiffers,
+    #[error("the archive already holds a different log of this version")]
+    ArchiveDiffers,
+    #[error("the archive already holds plugin state for this session")]
+    PluginArchiveExists,
+    #[error("imported records differ from the log; the import was rolled back")]
+    VerificationFailed,
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+enum Outcome {
+    Imported { records: u64 },
+    Skipped,
+}
+
+#[derive(Deserialize)]
+struct LegacyHeader {
+    t: String,
+    v: u32,
+    id: String,
+    model: serde_json::Value,
+    cwd: String,
+    created_at: u64,
+    #[serde(default)]
+    parent: Option<LegacyParent>,
+    #[serde(default)]
+    features: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+struct LegacyParent {
+    session: String,
+}
+
+#[derive(Deserialize)]
+struct Tagged<'a> {
+    #[serde(borrow)]
+    t: Cow<'a, str>,
+}
+
+/// The complete, non-empty lines of a log without their newline. A torn last
+/// line, one a crash cut before its newline, is not part of the log.
+struct LogLines {
+    reader: BufReader<File>,
+    line: u64,
+}
+
+impl LogLines {
+    fn open(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            reader: BufReader::new(File::open(path)?),
+            line: 0,
+        })
+    }
+}
+
+impl Iterator for LogLines {
+    type Item = Result<String, ImportError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let mut bytes = Vec::new();
+            if let Err(error) = self.reader.read_until(b'\n', &mut bytes) {
+                return Some(Err(error.into()));
+            }
+            if bytes.pop() != Some(b'\n') {
+                return None;
+            }
+            self.line += 1;
+            if !bytes.is_empty() {
+                let line = self.line;
+                return Some(String::from_utf8(bytes).map_err(|_| ImportError::NotUtf8(line)));
+            }
+        }
+    }
+}
+
+/// The legacy `<id>.lock`, held through the import of one log so an older
+/// makima can neither claim the session nor publish to its log meanwhile.
+/// Dropping it releases the lock.
+struct LegacyLock {
+    _file: File,
+}
+
+/// `None` while another makima holds the lock or keeps its lease fresh: a
+/// pid record with a recent mtime, exactly what older binaries honor.
+fn claim_legacy_lock(path: &Path, now: SystemTime) -> io::Result<Option<LegacyLock>> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(None),
+        Err(TryLockError::Error(error)) => return Err(error),
+    }
+    let mut record = String::new();
+    file.read_to_string(&mut record)?;
+    let held = record.trim().parse::<u32>().is_ok()
+        && file
+            .metadata()?
+            .modified()
+            .is_ok_and(|mtime| is_fresh(mtime, now));
+    Ok((!held).then_some(LegacyLock { _file: file }))
+}
+
+/// Only after the lock is released: Windows refuses to delete a file this
+/// process still holds open.
+fn remove_legacy_lock_files(sessions: &Path, session_id: &str) {
+    for suffix in [LOCK_SUFFIX, OWNER_SUFFIX] {
+        let path = sessions.join(format!("{session_id}{suffix}"));
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => warn!(path = %path.display(), %error, "legacy session lock file remains"),
+        }
+    }
+}
+
+fn acquire_import_lock(
+    path: &Path,
+    report: &mut dyn FnMut(ImportEvent),
+) -> Result<Lock, StoreError> {
+    let mut wait = Duration::ZERO;
+    loop {
+        match Lock::acquire_within(path, wait, IMPORT_LOCK_POLL) {
+            Ok(lock) => return Ok(lock),
+            Err(LockError::Held { .. }) if wait.is_zero() => {
+                report(ImportEvent::Waiting);
+                wait = IMPORT_LOCK_POLL;
+            }
+            Err(LockError::Held { .. }) => {}
+            Err(error) => return Err(StoreError::Io(error.to_string())),
+        }
+    }
+}
+
+fn legacy_logs(sessions: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+    let entries = match fs::read_dir(sessions) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut logs = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type()?.is_file() || path.extension() != Some(OsStr::new(LOG_EXTENSION)) {
+            continue;
+        }
+        if let Some(id) = path.file_stem().and_then(OsStr::to_str) {
+            logs.push((id.to_owned(), path));
+        }
+    }
+    logs.sort();
+    Ok(logs)
+}
+
+fn read_header(log: &Path, session_id: &str) -> Result<NewSession, ImportError> {
+    let first = LogLines::open(log)?.next().ok_or(ImportError::Empty)??;
+    let header: LegacyHeader = serde_json::from_str(&first).map_err(ImportError::Header)?;
+    if header.t != HEADER_TAG {
+        return Err(ImportError::NotHeader);
+    }
+    if !(OLDEST_LOG_FORMAT_VERSION..=LOG_FORMAT_VERSION).contains(&header.v) {
+        return Err(ImportError::Version(header.v));
+    }
+    if !header.features.is_empty() {
+        return Err(ImportError::Features(header.features));
+    }
+    if header.id != session_id {
+        return Err(ImportError::IdMismatch(header.id));
+    }
+    Ok(NewSession {
+        id: header.id,
+        cwd: CwdKey::new(&header.cwd),
+        parent_id: header.parent.map(|parent| parent.session),
+        model: header.model.to_string(),
+        log_version: header.v,
+        created_at: header.created_at,
+    })
+}
+
+/// The `t` tag, or empty for a line that is not a tagged record: such a line
+/// is kept verbatim and fails when the session is opened, as it did before.
+fn kind_of(line: &str) -> String {
+    serde_json::from_str::<Tagged>(line)
+        .map(|tagged| tagged.t.into_owned())
+        .unwrap_or_default()
+}
+
+fn insert_log(store: &SqliteStore, session_id: &str, log: &Path) -> Result<u64, ImportError> {
+    let mut fold = SummaryFold::default();
+    let mut chunk = Vec::new();
+    let mut chunk_bytes = 0;
+    let mut next_ord = 0;
+    let mut flush = |chunk: &mut Vec<RecordIn>, next_ord: &mut u64| {
+        store.import_chunk(session_id, *next_ord, chunk, &mut fold)?;
+        *next_ord += chunk.len() as u64;
+        chunk.clear();
+        Ok::<_, StoreError>(())
+    };
+    for line in LogLines::open(log)? {
+        let line = line?;
+        if !chunk.is_empty() && chunk_bytes + line.len() > WRITE_CHUNK_BYTES {
+            flush(&mut chunk, &mut next_ord)?;
+            chunk_bytes = 0;
+        }
+        chunk_bytes += line.len();
+        chunk.push(RecordIn {
+            kind: kind_of(&line),
+            payload: line,
+        });
+    }
+    if !chunk.is_empty() {
+        flush(&mut chunk, &mut next_ord)?;
+    }
+    store.import_finish(session_id, &fold, next_ord)?;
+    Ok(next_ord)
+}
+
+/// Pages through the stored journal and the log side by side.
+fn journal_matches(store: &SqliteStore, session_id: &str, log: &Path) -> Result<bool, ImportError> {
+    let mut lines = LogLines::open(log)?;
+    let mut after = None;
+    loop {
+        let page = store.records(session_id, after, LOAD_PAGE_BYTES)?;
+        for record in page.records {
+            if lines
+                .next()
+                .transpose()?
+                .is_none_or(|line| line != record.payload)
+            {
+                return Ok(false);
+            }
+        }
+        match page.next_after {
+            Some(next) => after = Some(next),
+            None => return Ok(lines.next().transpose()?.is_none()),
+        }
+    }
+}
+
+/// Inserts the log under a hidden row, then verifies it; any failure on the
+/// way drops the rows again.
+fn copy_log(store: &SqliteStore, session: &NewSession, log: &Path) -> Result<u64, ImportError> {
+    store.import_begin(session)?;
+    let copied = insert_log(store, &session.id, log).and_then(|records| {
+        if journal_matches(store, &session.id, log)? {
+            Ok(records)
+        } else {
+            Err(ImportError::VerificationFailed)
+        }
+    });
+    if copied.is_err()
+        && let Err(error) = store.import_abort(&session.id)
+    {
+        warn!(session_id = session.id, %error, "rolling back a failed import failed; the next start clears it");
+    }
+    copied
+}
+
+fn next_block(file: &mut File, block: &mut Vec<u8>) -> io::Result<()> {
+    block.clear();
+    file.by_ref().take(COMPARE_BLOCK_BYTES).read_to_end(block)?;
+    Ok(())
+}
+
+fn same_bytes(left: &Path, right: &Path) -> io::Result<bool> {
+    if fs::metadata(left)?.len() != fs::metadata(right)?.len() {
+        return Ok(false);
+    }
+    let (mut left, mut right) = (File::open(left)?, File::open(right)?);
+    let (mut left_block, mut right_block) = (Vec::new(), Vec::new());
+    loop {
+        next_block(&mut left, &mut left_block)?;
+        next_block(&mut right, &mut right_block)?;
+        if left_block != right_block {
+            return Ok(false);
+        }
+        if left_block.is_empty() {
+            return Ok(true);
+        }
+    }
+}
+
+fn exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// `true` when an earlier run already left this exact log in the archive.
+fn already_archived(log: &Path, archived: &Path) -> Result<bool, ImportError> {
+    if !exists(archived)? {
+        return Ok(false);
+    }
+    if same_bytes(log, archived)? {
+        Ok(true)
+    } else {
+        Err(ImportError::ArchiveDiffers)
+    }
+}
+
+fn read_plugin_state(dir: &Path) -> io::Result<Vec<PluginEntry>> {
+    let mut entries = Vec::new();
+    for plugin in fs::read_dir(dir)? {
+        let plugin = plugin?;
+        let Ok(name) = plugin.file_name().into_string() else {
+            continue;
+        };
+        if !plugin.file_type()?.is_dir() {
+            continue;
+        }
+        for record in fs::read_dir(plugin.path())? {
+            let record = record?;
+            let path = record.path();
+            if !record.file_type()?.is_file()
+                || path.extension() != Some(OsStr::new(PLUGIN_RECORD_EXTENSION))
+            {
+                continue;
+            }
+            if let Some(key) = path.file_stem().and_then(OsStr::to_str) {
+                entries.push(PluginEntry {
+                    plugin: name.clone(),
+                    key: key.to_owned(),
+                    value: fs::read_to_string(&path)?,
+                });
+            }
+        }
+    }
+    Ok(entries)
+}
+
+fn sync_best_effort(dir: &Path) {
+    if let Err(error) = sync_directory(dir) {
+        warn!(dir = %dir.display(), %error, "directory sync after import move failed");
+    }
+}
+
+fn import_session(
+    store: &SqliteStore,
+    sessions: &Path,
+    session_id: &str,
+    log: &Path,
+) -> Result<Outcome, ImportError> {
+    if session_id.parse::<MakimaId>().is_err() {
+        return Err(ImportError::NotSessionId);
+    }
+    let lock_path = sessions.join(format!("{session_id}{LOCK_SUFFIX}"));
+    let Some(lock) = claim_legacy_lock(&lock_path, store.now())? else {
+        return Ok(Outcome::Skipped);
+    };
+    let session = read_header(log, session_id)?;
+    let archive = sessions.join(ARCHIVE_DIR).join(session_id);
+    let archived_log = archive.join(format!("v{}.{LOG_EXTENSION}", session.log_version));
+    let archived = already_archived(log, &archived_log)?;
+    let plugin_dir = sessions.join(PLUGIN_STATE_DIR).join(session_id);
+    let archived_plugin_dir = archive.join(PLUGIN_STATE_DIR);
+    let has_plugin_state = exists(&plugin_dir)?;
+    if has_plugin_state && exists(&archived_plugin_dir)? {
+        return Err(ImportError::PluginArchiveExists);
+    }
+
+    let records = match store.journal_head(session_id)? {
+        Some(head) if journal_matches(store, session_id, log)? => head.next_ord,
+        Some(_) => return Err(ImportError::StoredJournalDiffers),
+        None => copy_log(store, &session, log)?,
+    };
+
+    fs::create_dir_all(&archive)?;
+    if has_plugin_state {
+        store.import_plugin_state(session_id, &read_plugin_state(&plugin_dir)?)?;
+        retry_rename(&plugin_dir, &archived_plugin_dir)?;
+    }
+    if archived {
+        fs::remove_file(log)?;
+    } else {
+        retry_rename(log, &archived_log)?;
+    }
+    sync_best_effort(&archive);
+    sync_best_effort(sessions);
+    drop(lock);
+    remove_legacy_lock_files(sessions, session_id);
+    Ok(Outcome::Imported { records })
+}
+
+/// The scan cache and cwd index only describe JSONL logs, so they go once
+/// no log is left to describe.
+fn archive_legacy_indexes(sessions: &Path) -> io::Result<()> {
+    if !legacy_logs(sessions)?.is_empty() {
+        return Ok(());
+    }
+    let target = sessions.join(ARCHIVE_DIR).join(ARCHIVE_STATE_DIR);
+    for name in LEGACY_INDEX_FILES {
+        let source = sessions.join(name);
+        if exists(&source)? {
+            fs::create_dir_all(&target)?;
+            retry_rename(&source, &target.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+/// Imports every legacy log under `dir`, holding the import lock throughout
+/// so concurrent makimas import each session once. Per-session problems end
+/// up in the summary; only failing to start at all is an error.
+pub fn import_legacy(
+    store: &SqliteStore,
+    dir: &StateDir,
+    report: &mut dyn FnMut(ImportEvent),
+) -> Result<ImportSummary, StoreError> {
+    let _import = acquire_import_lock(&dir.path().join(IMPORT_LOCK_FILE), report)?;
+    let sessions = dir.path().join(SESSIONS_DIR);
+    let logs = legacy_logs(&sessions)?;
+    let total = logs.len();
+    let mut summary = ImportSummary::default();
+    if total > 0 {
+        report(ImportEvent::Started { total });
+    }
+    for (index, (session_id, log)) in logs.into_iter().enumerate() {
+        report(ImportEvent::Progress {
+            index: index + 1,
+            total,
+            session_id: session_id.clone(),
+        });
+        let started = Instant::now();
+        let bytes = fs::metadata(&log).map_or(0, |metadata| metadata.len());
+        let outcome = import_session(store, &sessions, &session_id, &log);
+        let elapsed_ms = started.elapsed().as_millis();
+        match outcome {
+            Ok(Outcome::Imported { records }) => {
+                info!(
+                    session_id,
+                    bytes,
+                    records,
+                    outcome = "imported",
+                    elapsed_ms,
+                    "legacy session import"
+                );
+                summary.imported += 1;
+            }
+            Ok(Outcome::Skipped) => {
+                info!(
+                    session_id,
+                    bytes,
+                    outcome = "skipped",
+                    elapsed_ms,
+                    "legacy session import"
+                );
+                summary.skipped.push(session_id);
+            }
+            Err(error) => {
+                warn!(session_id, bytes, outcome = "failed", elapsed_ms, %error, "legacy session import");
+                summary.failed.push(ImportFailure {
+                    session_id,
+                    error: error.to_string(),
+                });
+            }
+        }
+    }
+    if let Err(error) = archive_legacy_indexes(&sessions) {
+        warn!(%error, "legacy session indexes remain");
+    }
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests;
