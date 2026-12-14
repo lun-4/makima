@@ -1346,6 +1346,7 @@ fn markdown_style(span: &MarkdownSpan) -> SpanStyle {
             });
         }
         StyleToken::CodeBar => "code_gutter",
+        StyleToken::QuoteBar => "quote_bar",
         StyleToken::Heading => "heading",
         StyleToken::ListMarker => "list_marker",
         StyleToken::TableBorder => "table_border",

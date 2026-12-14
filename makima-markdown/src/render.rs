@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 use std::iter;
 use std::mem;
+use std::ops::Range;
 
 use makima_highlight::{CodeHighlighter, StyledSegment};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -39,6 +40,7 @@ pub enum StyleToken {
         underline: bool,
     },
     CodeBar,
+    QuoteBar,
     Heading,
     ListMarker,
     TableBorder,
@@ -154,7 +156,7 @@ impl Renderer {
     }
 
     /// Skip paragraph/heading/list wrapping (ratatui re-wraps those at
-    /// paint time). Code blocks and tables still wrap.
+    /// paint time). Code blocks, tables and quotes still wrap.
     pub fn unwrapped() -> Self {
         Self {
             wrap_paragraphs: false,
@@ -316,6 +318,24 @@ fn render_block(
             ensure_blank_line(lines);
             state.table_idx += 1;
         }
+        Block::Quote(blocks) => {
+            let width = ctx.width.saturating_sub(CODE_BAR.width() as u16);
+            let ctx = RenderCtx {
+                width,
+                wrap_paragraphs: false,
+            };
+            let mut quoted = Vec::new();
+            for block in blocks {
+                render_block(block, &mut quoted, state, &ctx);
+            }
+            finalize_lines(&mut quoted);
+            lines.extend(
+                quoted
+                    .into_iter()
+                    .skip_while(Line::is_blank)
+                    .flat_map(|line| quote_line(line, width as usize)),
+            );
+        }
     }
 }
 
@@ -417,6 +437,83 @@ fn render_line_block(lb: &LineBlock, lines: &mut Vec<Line>, ctx: &RenderCtx) {
             spans,
         });
     }
+}
+
+/// Draws the bar of one quote level in front of `line`, wrapping it if needed.
+///
+/// As in code, only continuation rows open with `CODE_BAR_WRAP`, which is how
+/// copying rejoins them. A space swallowed at the break goes in the last column
+/// of the gutter, styled as text, so that copying keeps it.
+fn quote_line(mut line: Line, width: usize) -> Vec<Line> {
+    let bar = |text: &str| Span::new(text, StyleToken::QuoteBar);
+    if width == 0 || line.width() <= width {
+        if line.spans.first().is_some_and(|s| s.text == CODE_BAR_WRAP) {
+            line.spans.splice(0..0, [bar(CODE_BAR_WRAP), bar(" ")]);
+        } else {
+            line.spans.insert(0, bar(CODE_BAR));
+        }
+        return vec![line];
+    }
+
+    let marker = line
+        .spans
+        .first()
+        .is_some_and(|s| s.style == StyleToken::ListMarker && s.text.width() < width);
+    let marker = marker.then(|| line.spans.remove(0));
+    let indent = marker.as_ref().map(|m| bar(&" ".repeat(m.text.width())));
+    let width = width - indent.as_ref().map_or(0, |i| i.text.width());
+    let text: String = line.spans.iter().map(|s| s.text.as_str()).collect();
+
+    let mut rows = Vec::new();
+    let mut spans: Vec<Span> = iter::once(bar(CODE_BAR)).chain(marker).collect();
+    let mut start = 0;
+    while start < text.len() {
+        let end = start + row_len(&text[start..], width);
+        spans.extend(clip_spans(&line.spans, start..end));
+        rows.push(Line {
+            kind: line.kind.clone(),
+            spans,
+        });
+        let swallowed = text[end..].starts_with(' ');
+        let last_column = if swallowed {
+            Span::new(" ", StyleToken::Text)
+        } else {
+            bar(" ")
+        };
+        spans = iter::once(bar(CODE_BAR_WRAP))
+            .chain(indent.clone())
+            .chain([last_column])
+            .collect();
+        start = end + usize::from(swallowed);
+    }
+    rows
+}
+
+/// Bytes of `text` that go on its first row: up to the last space that fits,
+/// or part of a word too long for any row. Never zero.
+fn row_len(text: &str, width: usize) -> usize {
+    let fits = |end: &usize| text[..*end].width() <= width;
+    let spaces = text.match_indices(' ').map(|(i, _)| i);
+    let mut chars = text.char_indices().map(|(i, c)| i + c.len_utf8());
+    let first_char = chars.next().unwrap_or(text.len());
+    spaces
+        .chain([text.len()])
+        .take_while(fits)
+        .last()
+        .filter(|&end| end > 0)
+        .or_else(|| chars.take_while(fits).last())
+        .unwrap_or(first_char)
+}
+
+fn clip_spans(spans: &[Span], range: Range<usize>) -> impl Iterator<Item = Span> {
+    let mut offset = 0;
+    spans.iter().filter_map(move |span| {
+        let start = range.start.saturating_sub(offset).min(span.text.len());
+        let end = range.end.saturating_sub(offset).min(span.text.len());
+        offset += span.text.len();
+        (start < end)
+            .then(|| Span::with_emphasis(&span.text[start..end], span.style.clone(), span.emphasis))
+    })
 }
 
 fn finalize_lines(lines: &mut Vec<Line>) {
@@ -1053,6 +1150,7 @@ mod tests {
             "```rust\nfn main() {}\n```",
             "| H1 | H2 |\n| --- | --- |\n| a | b |\n| c | d |",
             "## title with `code`\n\n- one\n- two\n- three\n\n```py\nx=1\ny=2\n```\nend",
+            "> quoted words that wrap\n>\n> ```py\n> x=1\n> y=2\n> ```\n>> | a |\n>> | --- |\n>> | b |\n\nend",
         ];
         const WIDTHS: &[u16] = &[20, 40, 80];
         for text in CORPUS {
@@ -1225,6 +1323,76 @@ mod tests {
             .collect();
         assert_eq!(reassembled, long_word);
         assert!(wrapped.iter().all(|row| spans_width(row) <= 10));
+    }
+
+    #[test]
+    fn quote_levels_wrap_behind_their_gutters() {
+        const QUOTE_WIDTH: u16 = 12;
+        for mut renderer in [Renderer::new(), Renderer::unwrapped()] {
+            let lines = renderer.render("> quoted text\n>> quoted once more", QUOTE_WIDTH);
+            assert_eq!(
+                lines_text(&lines),
+                ["│ quoted", "│ text", "│ │ quoted", "│ │ once", "│ │ more"]
+            );
+        }
+    }
+
+    #[test_case("> a", &["│ a"]; "one_level")]
+    #[test_case(">a", &["│ a"]; "no_space_after_marker")]
+    #[test_case(">> a", &["│ │ a"]; "two_levels")]
+    #[test_case("> > a", &["│ │ a"]; "two_levels_spaced")]
+    #[test_case("   > a", &["│ a"]; "indented_marker")]
+    #[test_case("    > a", &["    > a"]; "indented_too_far")]
+    #[test_case("a > b", &["a > b"]; "mid_line")]
+    #[test_case("```\n> a\n```", &["", "│ > a"]; "inside_code_block")]
+    #[test_case("a\n> b\nc", &["a", "│ b", "c"]; "tight_neighbours")]
+    #[test_case("a\n\n> b\n\nc", &["a", "", "│ b", "", "c"]; "spaced_neighbours")]
+    #[test_case("> a\n\n> b", &["│ a", "", "│ b"]; "separate_quotes")]
+    #[test_case("> a\n>\n>\n> b\n>", &["│ a", "│ ", "│ b"]; "blank_lines")]
+    #[test_case("> - a\n>   - b", &["│ • a", "│   • b"]; "list")]
+    #[test_case("> ```\n> > a\n> ```\n> b", &["│ │ > a", "│ ", "│ b"]; "code_block")]
+    #[test_case("> | a |\n> |---|\n> | b |", &["│ a", "│ b"]; "table_in_narrow_quote")]
+    fn quote_layout(text: &str, expected: &[&str]) {
+        assert_eq!(lines_text(&render(text, 10)), expected);
+    }
+
+    #[test_case("> one `two` three", &["│ one two", "│ three"]; "word_after_code")]
+    #[test_case("> one tw**ice** three", &["│ one", "│ twice", "│ three"]; "word_across_spans")]
+    #[test_case("> one 1234\u{26a0}\u{fe0f}", &["│ one", "│ 1234\u{26a0}\u{fe0f}"]; "emoji_presentation")]
+    #[test_case("> abcdefghijkl", &["│ abcdefgh", "│ ijkl"]; "long_word")]
+    #[test_case("> - one two three", &["│ • one", "│   two", "│   three"]; "list_item")]
+    fn quote_wraps_between_words(text: &str, expected: &[&str]) {
+        assert_eq!(lines_text(&render(text, 10)), expected);
+    }
+
+    #[test]
+    fn quote_content_keeps_its_own_styles() {
+        let lines = render("> # **h** `c`", TEST_WIDTH);
+        assert_eq!(lines[0].kind, LineKind::Heading);
+        assert_eq!(lines[0].spans[0], Span::new(CODE_BAR, StyleToken::QuoteBar));
+        let bold = find_span(&lines, "h").unwrap();
+        assert_eq!(bold.style, StyleToken::Heading);
+        assert_eq!(bold.emphasis, Emphasis::BOLD);
+        assert_eq!(
+            find_span(&lines, "c").unwrap().style,
+            StyleToken::InlineCode
+        );
+    }
+
+    #[test]
+    fn streamed_quote_never_shows_its_marker() {
+        const TEXT: &str = "a\n> **b** c\n>\n>> d\n> - e";
+        let mut streamer = Renderer::streaming();
+        for end in 1..=TEXT.len() {
+            let rows = lines_text(&streamer.render(&TEXT[..end], TEST_WIDTH));
+            assert!(!rows.concat().contains('>'), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn long_marker_run_does_not_exhaust_the_stack() {
+        let lines = render(&">".repeat(100_000), 0);
+        assert!(lines_text(&lines)[0].ends_with('>'));
     }
 
     #[test]

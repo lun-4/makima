@@ -371,6 +371,7 @@ const STYLE_HR: &str = "horizontal_rule";
 const STYLE_PLAIN: &str = "";
 const STYLE_CODE: &str = "inline_code";
 const STYLE_CODE_BAR: &str = "code_gutter";
+const STYLE_QUOTE_BAR: &str = "quote_bar";
 const STYLE_ITALIC: &str = "italic";
 const STYLE_STRIKE: &str = "strikethrough";
 const STYLE_TABLE_BORDER: &str = "table_border";
@@ -406,6 +407,7 @@ fn span_text(line: &Table, idx: usize) -> String {
 #[test_case("~~gone~~", &[("gone", STYLE_STRIKE)] ; "strikethrough")]
 #[test_case("1. foo", &[("1. ", STYLE_LIST_MARKER), ("foo", STYLE_PLAIN)] ; "ordered_list_marker")]
 #[test_case("1. **item**", &[("1. ", STYLE_LIST_MARKER), ("item", STYLE_BOLD)] ; "ordered_list_marker_with_bold_content")]
+#[test_case("> **item**", &[("│ ", STYLE_QUOTE_BAR), ("item", STYLE_BOLD)] ; "quote_bar_with_bold_content")]
 fn markdown_inline_spans(input: &str, expected: &[(&str, &str)]) {
     let lua = Lua::new();
     let result = render_markdown(&lua, input);

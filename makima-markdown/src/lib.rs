@@ -10,6 +10,9 @@ const BULLET: &str = "• ";
 const LIST_INDENT_STEP: usize = 2;
 const MAX_HEADING_LEVEL: u8 = 6;
 const FENCE_MIN: usize = 3;
+const MAX_QUOTE_INDENT: usize = 3;
+/// Quote levels recurse, so a long run of `>` must not set the stack depth.
+const MAX_QUOTE_DEPTH: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Emphasis {
@@ -124,15 +127,20 @@ pub enum Block {
         rows: Vec<Vec<String>>,
         header_end: usize,
     },
+    Quote(Vec<Block>),
 }
 
 pub fn parse(text: &str) -> Vec<Block> {
+    parse_quoted(text, 0)
+}
+
+fn parse_quoted(text: &str, quote_depth: usize) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut rest = text;
     while let Some(fence) = find_code_fence(rest) {
         let before = rest[..fence.before_end].trim_end_matches('\n');
         if !before.is_empty() {
-            blocks.extend(split_normal_blocks(before));
+            blocks.extend(split_quotes(before, quote_depth));
         }
         blocks.push(Block::Code {
             lang: fence.lang.to_owned(),
@@ -143,9 +151,37 @@ pub fn parse(text: &str) -> Vec<Block> {
         rest = &rest[skip..];
     }
     if !rest.is_empty() {
-        blocks.extend(split_normal_blocks(rest));
+        blocks.extend(split_quotes(rest, quote_depth));
     }
     blocks
+}
+
+fn split_quotes(text: &str, quote_depth: usize) -> Vec<Block> {
+    if quote_depth == MAX_QUOTE_DEPTH {
+        return split_normal_blocks(text);
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut blocks = Vec::new();
+    for run in lines.chunk_by(|a, b| quote_content(a).is_some() == quote_content(b).is_some()) {
+        let quoted: Option<Vec<&str>> = run.iter().map(|line| quote_content(line)).collect();
+        match quoted {
+            Some(quoted) => {
+                let inner = parse_quoted(&quoted.join("\n"), quote_depth + 1);
+                blocks.push(Block::Quote(inner));
+            }
+            None => blocks.extend(split_normal_blocks(&run.join("\n"))),
+        }
+    }
+    blocks
+}
+
+fn quote_content(line: &str) -> Option<&str> {
+    let content = line.trim_start_matches(' ');
+    if line.len() - content.len() > MAX_QUOTE_INDENT {
+        return None;
+    }
+    let content = content.strip_prefix('>')?;
+    Some(content.strip_prefix(' ').unwrap_or(content))
 }
 
 fn split_normal_blocks(text: &str) -> Vec<Block> {
@@ -182,7 +218,7 @@ fn split_normal_blocks(text: &str) -> Vec<Block> {
                 if let Some(ns) = normal_start.take() {
                     let start = lines_with_offsets[ns].0;
                     let end = lines_with_offsets[table_start].0;
-                    let slice = text[start..end].trim_matches('\n');
+                    let slice = text[start..end].trim_end_matches('\n');
                     if !slice.is_empty() {
                         blocks.push(Block::Lines(lines_to_blocks(slice)));
                     }
@@ -223,7 +259,7 @@ fn split_normal_blocks(text: &str) -> Vec<Block> {
 
     if let Some(ns) = normal_start {
         let start = lines_with_offsets[ns].0;
-        let content = text[start..].trim_start_matches('\n');
+        let content = &text[start..];
         if !content.is_empty() {
             blocks.push(Block::Lines(lines_to_blocks(content)));
         }
