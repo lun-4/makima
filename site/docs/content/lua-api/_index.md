@@ -6709,7 +6709,7 @@ parser language for a given filetype later with `get_lang()`.
 **Example:**
 
 ```lua
-makima.treesitter.language.register("typescript", { "ts", "tsx" })
+makima.treesitter.language.register("tsx", { "tsx", "jsx" })
 ```
 
 ---
@@ -6733,8 +6733,8 @@ a grammar with that name exists. Returns nil when nothing matches.
 **Example:**
 
 ```lua
-local lang = makima.treesitter.language.get_lang("tsx")
-if lang then print(lang) end -- "typescript"
+makima.treesitter.language.register("tsx", { "tsx", "jsx" })
+local lang = makima.treesitter.language.get_lang("jsx") -- "tsx"
 ```
 
 ---
@@ -6756,8 +6756,8 @@ Returns all filetypes that have been registered for {lang}.
 **Example:**
 
 ```lua
-local fts = makima.treesitter.language.get_filetypes("typescript")
--- { "ts", "tsx" }
+makima.treesitter.language.register("tsx", { "tsx", "jsx" })
+local fts = makima.treesitter.language.get_filetypes("tsx") -- { "tsx", "jsx" }
 ```
 
 ---

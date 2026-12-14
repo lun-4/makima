@@ -3,13 +3,14 @@ local trim = require("makima.lines").trim
 local FIELD_TRUNCATE_THRESHOLD = 8
 local LINE_WRAP_THRESHOLD = 120
 local MAX_INT = math.maxinteger or (2 ^ 53)
+local PARSE_ERROR = "no entries found, and parts of the file could not be parsed; use read instead"
 
 local EXT_TO_LANG = {
   rs = "rust",
   py = "python",
   pyi = "python",
   ts = "typescript",
-  tsx = "typescript",
+  tsx = "tsx",
   js = "javascript",
   jsx = "javascript",
   mjs = "javascript",
@@ -74,9 +75,11 @@ local FILENAME_TO_LANG = {
   ["Makefile"] = "make",
 }
 
+-- JavaScript files may contain JSX, which the plain TypeScript grammar rejects.
+-- TypeScript keeps that grammar because TSX rejects `<T>expr` type assertions.
 local LANG_TO_PARSER = {
   lua_lang = "lua",
-  javascript = "typescript",
+  javascript = "tsx",
   bazel_build = "starlark",
   bazel_module = "starlark",
   bazel_bzl = "starlark",
@@ -855,6 +858,7 @@ end
 
 local LANG_ALIASES = {
   javascript = "typescript",
+  tsx = "typescript",
 }
 
 local KNOWN_LANGS = {}
@@ -899,7 +903,13 @@ local function index_source(source, lang_name)
   end
   local parser = makima.treesitter.get_parser(source, parser_name(lang_name))
   local root = parser:parse()[1]:root()
-  return extractor(source, root)
+  local skeleton, meta = extractor(source, root)
+  -- `has_error` is too broad: valid files set it when the grammar fills in an
+  -- omitted token or trips over a detail inside a statement.
+  if skeleton == "" and (root:type() == "ERROR" or find_child(root, "ERROR")) then
+    return nil, PARSE_ERROR
+  end
+  return skeleton, meta
 end
 
 local LANG_TO_EXT = {}
@@ -915,4 +925,5 @@ return {
   LANG_TO_EXT = LANG_TO_EXT,
   FILENAME_TO_LANG = FILENAME_TO_LANG,
   TRUNCATED_SUFFIX = TRUNCATED_SUFFIX,
+  PARSE_ERROR = PARSE_ERROR,
 }
