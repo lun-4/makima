@@ -10,7 +10,7 @@ use color_eyre::eyre::{Context, bail};
 
 use makima_agent::mcp::{TOOL_SEARCH_TOOL_NAME, internal_tool_name};
 use makima_agent::model_tiers;
-use makima_agent::tools::{BUNDLED_TOOLS, ToolRegistry};
+use makima_agent::tools::ToolRegistry;
 use makima_config::project::ProjectConfig;
 use makima_config::{Config, PermissionsConfig, is_valid_server_name, load_permissions};
 use makima_lua::PluginHost;
@@ -23,7 +23,8 @@ use crate::update;
 
 const CWD_ERR: &str = "cannot read the current directory (was it deleted?)";
 const UNMATCHED_RULE_WARNING: &str = "permission rule matches no tool in this project";
-const UNKNOWN_DISALLOWED_ERR: &str = "unknown tool in --disallowed-tools";
+const UNKNOWN_DISALLOWED_ERR: &str =
+    "--disallowed-tools names a tool that no loaded plugin provides";
 const MCP_DISALLOWED_ERR: &str = "--disallowed-tools does not support MCP tools yet";
 
 fn startup_cwd() -> Result<PathBuf> {
@@ -95,20 +96,17 @@ fn unmatched_permission_rules(permissions: &PermissionsConfig) -> Vec<String> {
         .collect()
 }
 
-/// Fails on a `--disallowed-tools` name that is no tool, so a script cannot
-/// carry on with a tool it meant to block. A bundled tool that is turned off
-/// passes, being blocked already. Call once every plugin has registered its
-/// tools.
+/// Fails on a `--disallowed-tools` name that no loaded plugin registered, so a
+/// script cannot carry on with a tool it meant to block. A tool that its plugin
+/// registered as off passes, being blocked already. Call once every plugin has
+/// registered its tools.
 fn check_disallowed_tools(cli: &Cli, registry: &ToolRegistry) -> Result<()> {
     let (mcp, unknown): (Vec<&str>, Vec<&str>) = cli
         .disallowed_tools
         .iter()
         .map(String::as_str)
         .filter(|name| {
-            !name.is_empty()
-                && !tool_name_forms(name).iter().any(|form| {
-                    registry.get(form).is_some() || BUNDLED_TOOLS.contains(&form.as_str())
-                })
+            !name.is_empty() && !tool_name_forms(name).iter().any(|form| registry.has(form))
         })
         .partition(|name| {
             *name == TOOL_SEARCH_TOOL_NAME
@@ -118,7 +116,12 @@ fn check_disallowed_tools(cli: &Cli, registry: &ToolRegistry) -> Result<()> {
         });
     let mut errors = Vec::new();
     if !unknown.is_empty() {
-        let mut available = registry.names();
+        let tools = registry.iter();
+        let mut available: Vec<&str> = tools
+            .iter()
+            .filter(|entry| entry.tool.enabled_by_default())
+            .map(|entry| entry.name())
+            .collect();
         available.sort_unstable();
         errors.push(format!(
             "{UNKNOWN_DISALLOWED_ERR}: '{}'. Available tools: {}",
@@ -248,12 +251,13 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
 mod tests {
     use super::*;
     use crate::BUNDLE;
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     use clap::Parser;
     use test_case::test_case;
 
-    use makima_config::RawConfig;
+    use makima_config::{PluginsConfig, RawConfig};
     use makima_lua::ui_sink::{HeadlessUi, HostUi};
 
     const ALLOWED: &str = "Read";
@@ -264,6 +268,8 @@ mod tests {
     const EXISTING_DISALLOWED: &str = "read";
     const UNKNOWN_TOOL: &str = "Bogus";
     const CAPITALS_TOOL: &str = "myDeploy";
+    const OFF_TOOL: &str = "insert_lines";
+    const LOADED_PLUGINS: [&str; 4] = ["bash", "edit", "plan_submit_tool", "task"];
     const MAX_TURNS: &str = "3";
     const MAX_TURNS_VALUE: u32 = 3;
 
@@ -399,17 +405,23 @@ mod tests {
         }
     }
 
-    /// Runs the check with {CAPITALS_TOOL} as the only registered tool, so a
-    /// bundled one is there by name alone, as when its plugin is off.
+    /// Runs the check with {LOADED_PLUGINS} and a user plugin's {CAPITALS_TOOL}
+    /// loaded. Every other bundled plugin is off.
     fn check_disallowed(names: &str) -> Result<()> {
         let registry = Arc::new(ToolRegistry::new());
-        let host = PluginHost::with_jit(
+        let mut host = PluginHost::with_jit(
             BUNDLE,
             Arc::clone(&registry),
             true,
             HostUi::Sink(Box::new(HeadlessUi)),
         )
         .expect("live host boots");
+        host.load_builtins(&PluginsConfig {
+            enabled: true,
+            names: LOADED_PLUGINS.map(str::to_owned).to_vec(),
+            opts: HashMap::new(),
+        })
+        .expect("builtins load");
         let tool = format!(
             r#"makima.api.register_tool({{
                 name = "{CAPITALS_TOOL}", description = "Deploys",
@@ -424,14 +436,15 @@ mod tests {
 
     #[test_case(CAPITALS_TOOL ; "plugin_tool_with_capitals")]
     #[test_case("task_spawn,plan_submit" ; "plugin_named_differently")]
-    #[test_case("insert_lines" ; "off_by_default")]
-    #[test_case("Bash,TodoWrite" ; "pascal_case")]
+    #[test_case(OFF_TOOL ; "registered_as_off")]
+    #[test_case("Bash,TaskSpawn" ; "pascal_case")]
     #[test_case("" ; "empty")]
     fn known_disallowed_tools_pass(names: &str) {
         check_disallowed(names).unwrap();
     }
 
     #[test_case("bash,Bogus", UNKNOWN_DISALLOWED_ERR, "Bogus" ; "unknown")]
+    #[test_case("webfetch", UNKNOWN_DISALLOWED_ERR, "webfetch" ; "plugin_is_disabled")]
     #[test_case("WebFetch,Task", UNKNOWN_DISALLOWED_ERR, "WebFetch', 'Task" ; "pascal_case_of_no_tool")]
     #[test_case("providers", UNKNOWN_DISALLOWED_ERR, "providers" ; "plugin_without_tools")]
     #[test_case("Bash(./run.sh:*)", UNKNOWN_DISALLOWED_ERR, "Bash(./run.sh:*)" ; "claude_code_rule")]
@@ -447,6 +460,13 @@ mod tests {
             message.contains(&format!("{error}: '{rejected}'")),
             "{message}"
         );
+    }
+
+    #[test]
+    fn unknown_disallowed_tool_error_lists_the_tools_that_are_on() {
+        let message = check_disallowed(UNKNOWN_TOOL).unwrap_err().to_string();
+        assert!(message.contains(CAPITALS_TOOL), "{message}");
+        assert!(!message.contains(OFF_TOOL), "{message}");
     }
 
     #[test]

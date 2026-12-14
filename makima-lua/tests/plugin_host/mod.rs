@@ -13,10 +13,10 @@ use makima_agent::tools::hook::{
 use makima_agent::tools::offload::OffloadStore;
 use makima_agent::tools::truncation::LINE_CUT_PREFIX;
 use makima_agent::tools::{
-    BUNDLED_TOOLS, BoxFuture, CallOrigin, Deadline, DescriptionContext, ExecFuture,
-    FILE_TRUNCATED_MARKER, HeaderFuture, HeaderResult, ParseError, QuestionMode, Tool,
-    ToolAudience, ToolContext, ToolExecResult, ToolFilter, ToolInvocation, ToolLive, ToolRegistry,
-    ToolSource, TurnToolBindings, format_line_truncated_marker, test_support::stub_ctx_with,
+    BoxFuture, CallOrigin, Deadline, DescriptionContext, ExecFuture, FILE_TRUNCATED_MARKER,
+    HeaderFuture, HeaderResult, ParseError, QuestionMode, Tool, ToolAudience, ToolContext,
+    ToolExecResult, ToolFilter, ToolInvocation, ToolLive, ToolRegistry, ToolSource,
+    TurnToolBindings, format_line_truncated_marker, test_support::stub_ctx_with,
     timeout_annotation,
 };
 use makima_agent::{
@@ -25,8 +25,8 @@ use makima_agent::{
 };
 use makima_commands::{CommandOutcome, InputDispatch, TargetCapabilities};
 use makima_config::{
-    AlwaysThinking, EDIT_SUB_TOOLS, Effect, PermissionRule, PermissionsConfig, PluginFileConfig,
-    PluginsConfig, ProjectConfig, ToolKey, ToolOutputLines,
+    AlwaysThinking, Effect, PermissionRule, PermissionsConfig, PluginsConfig, ProjectConfig,
+    ToolKey, ToolOutputLines,
 };
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::agent_errors::AgentApiError;

@@ -19,39 +19,6 @@ pub const TODOWRITE_TOOL_NAME: &str = "todo_write";
 pub const VIEW_IMAGE_TOOL_NAME: &str = "view_image";
 pub const WRITE_TOOL_NAME: &str = "write";
 
-/// Every tool the bundled plugins can register, for telling one whose plugin or
-/// option is off from a name that does not exist.
-pub const BUNDLED_TOOLS: &[&str] = &[
-    "bash",
-    "batch",
-    "code_execution",
-    "edit",
-    "edit_lines",
-    "glob",
-    "goal",
-    "grep",
-    "index",
-    "insert_lines",
-    "list",
-    "memory",
-    "multiedit",
-    "plan_submit",
-    "question",
-    "read",
-    "skill",
-    "task_despawn",
-    "task_list",
-    "task_send",
-    "task_spawn",
-    "task_stop",
-    "task_wait",
-    "todo_write",
-    "view_image",
-    "webfetch",
-    "websearch",
-    "write",
-];
-
 /// The tools the system prompt calls the most efficient.
 pub const EFFICIENT_TOOLS: [&str; 3] = [
     BATCH_TOOL_NAME,

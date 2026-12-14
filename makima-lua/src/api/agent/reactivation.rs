@@ -331,7 +331,7 @@ mod tests {
     use makima_agent::mcp::test_support::stub_session;
     use makima_agent::modes::{ModeDef, ModeId};
     use makima_agent::tools::registry::{ToolRegistry, ToolSource};
-    use makima_agent::tools::test_support::{mock_tool, stub_ctx};
+    use makima_agent::tools::test_support::{mock_off_tool, mock_tool, stub_ctx};
     use makima_agent::tools::{
         ToolAudience, ToolFilter, TurnToolBindings, TurnToolRoute, local_tool,
     };
@@ -507,23 +507,25 @@ mod tests {
     }
 
     /// Each saved schema of a fork is bound to its current registration; a
-    /// schema whose tool, server or local handler is gone is dropped, and so
-    /// is an attachment, which only its live owner could re-pin.
+    /// schema whose tool, server or local handler is gone or off is dropped,
+    /// and so is an attachment, which only its live owner could re-pin.
     #[test]
     fn fork_reactivation_drops_unresolved_schemas() {
         const GONE: &str = "gone_tool";
+        const OFF: &str = "off_tool";
         const FROZEN_SYSTEM: &str = "frozen fork system";
         let mut template = stub_ctx(&AgentMode::Build);
         template.registry = Arc::new(ToolRegistry::new());
-        template
-            .registry
-            .register(
-                mock_tool(TOOL, ToolAudience::MODEL),
-                ToolSource::Lua {
-                    plugin: TOOL.into(),
-                },
-            )
-            .unwrap();
+        for tool in [
+            mock_tool(TOOL, ToolAudience::MODEL),
+            mock_off_tool(OFF, ToolAudience::MODEL),
+        ] {
+            let plugin = TOOL.into();
+            template
+                .registry
+                .register(tool, ToolSource::Lua { plugin })
+                .unwrap();
+        }
         template.mcp = Some(stub_session(&[("server.lookup", SAVED_DESCRIPTION)]).fresh());
         let saved = |name: &str, route: StoredToolRoute, mcp_server: Option<&str>| StoredForkTool {
             schema: json!({"name": name, "description": SAVED_DESCRIPTION}),
@@ -543,6 +545,7 @@ mod tests {
                 kept.clone(),
                 vec![
                     saved(GONE, StoredToolRoute::Native, None),
+                    saved(OFF, StoredToolRoute::Native, None),
                     saved(ROOT_LOCAL, StoredToolRoute::Local, None),
                     saved(TOOL, StoredToolRoute::Attachment, None),
                 ],

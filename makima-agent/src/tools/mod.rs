@@ -23,11 +23,11 @@ pub use file_locks::FileWriteLocks;
 pub use file_tracker::{FileReadTracker, STALE_READ_MSG};
 pub use hook::{Authority, HookCall, HookStage, ToolAbort, ToolHook, Verdict};
 pub use names::{
-    BASH_TOOL_NAME, BATCH_TOOL_NAME, BUNDLED_TOOLS, CODE_EXECUTION_TOOL_NAME, EDIT_TOOL_NAME,
-    EFFICIENT_TOOLS, GLOB_TOOL_NAME, GREP_TOOL_NAME, MEMORY_TOOL_NAME, MULTIEDIT_TOOL_NAME,
-    QUESTION_TOOL_NAME, READ_TOOL_NAME, TASK_SPAWN_TOOL_NAME, TODOWRITE_TOOL_NAME,
-    VIEW_IMAGE_TOOL_NAME, WRITE_TOOL_NAME, all_builtin_tool_names, canonical_tool_name,
-    capability_exclusions, is_builtin_tool, is_file_write_tool,
+    BASH_TOOL_NAME, BATCH_TOOL_NAME, CODE_EXECUTION_TOOL_NAME, EDIT_TOOL_NAME, EFFICIENT_TOOLS,
+    GLOB_TOOL_NAME, GREP_TOOL_NAME, MEMORY_TOOL_NAME, MULTIEDIT_TOOL_NAME, QUESTION_TOOL_NAME,
+    READ_TOOL_NAME, TASK_SPAWN_TOOL_NAME, TODOWRITE_TOOL_NAME, VIEW_IMAGE_TOOL_NAME,
+    WRITE_TOOL_NAME, all_builtin_tool_names, canonical_tool_name, capability_exclusions,
+    is_builtin_tool, is_file_write_tool,
 };
 pub use registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes,
@@ -849,12 +849,22 @@ pub mod test_support {
         Arc::new(MockTool {
             name: name.to_owned(),
             audience,
+            enabled_by_default: true,
+        })
+    }
+
+    pub fn mock_off_tool(name: &str, audience: ToolAudience) -> Arc<dyn registry::Tool> {
+        Arc::new(MockTool {
+            name: name.to_owned(),
+            audience,
+            enabled_by_default: false,
         })
     }
 
     struct MockTool {
         name: String,
         audience: ToolAudience,
+        enabled_by_default: bool,
     }
 
     struct MockInvocation;
@@ -877,6 +887,9 @@ pub mod test_support {
         }
         fn schema(&self) -> Value {
             serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false})
+        }
+        fn enabled_by_default(&self) -> bool {
+            self.enabled_by_default
         }
         fn audience(&self) -> ToolAudience {
             self.audience
