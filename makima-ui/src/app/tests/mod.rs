@@ -569,7 +569,13 @@ fn root_submissions(app: &App) -> Vec<String> {
 }
 
 fn commit_root_config(app: &App, change: makima_agent::actor::ConfigChange) {
-    let actor = root_actor(app);
+    commit_config(&root_actor(app), change);
+}
+
+fn commit_config(
+    actor: &makima_agent::actor::AgentActorHandle,
+    change: makima_agent::actor::ConfigChange,
+) {
     smol::block_on(
         actor
             .reserve_prepared_operation(None)
@@ -621,8 +627,12 @@ fn set_root_mode(app: &mut App, mode: Mode) {
 }
 
 fn commit_root_model(app: &App, model: Model) {
-    commit_root_config(
-        app,
+    commit_model(&root_actor(app), model);
+}
+
+fn commit_model(actor: &makima_agent::actor::AgentActorHandle, model: Model) {
+    commit_config(
+        actor,
         makima_agent::actor::ConfigChange::Patch(makima_agent::actor::ConfigPatch {
             model: Some(PreparedProvider {
                 provider: cli_tool_ctx(std::env::current_dir().unwrap()).provider,

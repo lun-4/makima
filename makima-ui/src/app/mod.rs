@@ -473,6 +473,7 @@ pub struct App {
     pub(crate) permissions: Arc<PermissionManager>,
     pub(crate) coordinator: Option<makima_agent::session::coordinator::SessionCoordinatorHandle>,
     pub(crate) model_policy: Arc<ModelPolicy>,
+    providers: Arc<ProviderRegistry>,
     pub(crate) lua_event_handle: EventHandle,
     tool_filter: ToolFilter,
     pub(super) keymap_reader: KeymapReader,
@@ -614,7 +615,7 @@ impl App {
             theme_picker: ThemePicker::new(Arc::clone(&theme_provider)),
             model_picker: ModelPicker::new(
                 Arc::clone(&model_picker_models),
-                providers,
+                Arc::clone(&providers),
                 model_capabilities,
             ),
             model_picker_purpose: ModelPickerPurpose::Session,
@@ -677,6 +678,7 @@ impl App {
             permissions,
             coordinator: None,
             model_policy: Arc::clone(&model_policy),
+            providers,
             lua_event_handle,
             hints: Watch::seeded(hint_reader.load_full()),
             status_content: Watch::seeded(status_content_reader.load_full()),
@@ -816,6 +818,19 @@ impl App {
                     .clone()
                     .unwrap_or_else(|| self.root_config().model.id.clone())
             })
+    }
+
+    /// A dormant subagent has no live config, so the registry describes
+    /// the model it wakes with.
+    pub(super) fn focused_supports_vision(&self) -> bool {
+        match self.focused_config() {
+            Some(config) => config.model.supports_vision(),
+            None if self.is_main_chat() => self.root_config().model.supports_vision(),
+            None => self
+                .providers
+                .model(&self.focused_model())
+                .is_ok_and(|model| model.supports_vision()),
+        }
     }
 
     pub(super) fn focused_mode(&self) -> Mode {
