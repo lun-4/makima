@@ -10,8 +10,11 @@
 pub mod clock;
 #[cfg(any(test, feature = "test-support"))]
 pub mod contract;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fault;
 pub mod netfs;
 mod registry;
+pub mod settings;
 pub mod sqlite;
 pub mod summary;
 
