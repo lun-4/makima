@@ -754,9 +754,9 @@ fn restored_actor_hydrates_exact_history_and_tickets_before_start() {
             assert!(state.turn_work.is_empty());
             assert_eq!(
                 state.delivery_order.iter().copied().collect::<Vec<_>>(),
-                vec![pending_turn]
+                vec![pending_turn.makima_id()]
             );
-            assert!(state.deliveries.contains_key(&pending_turn));
+            assert!(state.deliveries.contains_key(&pending_turn.makima_id()));
             assert!(state.delivery_seen.contains(&seen_turn));
             assert!(state.delivery_seen.contains(&pending_turn));
         }
@@ -6906,7 +6906,7 @@ fn wait_and_automatic_delivery_claim_race(first: Claim) {
             let mut state = parent.inner.state.lock().unwrap();
             super::delivery::schedule(&parent.inner, &mut state);
             let (&continuation, batch) = state.delivery_runs.iter().next().unwrap();
-            assert_eq!(batch, &vec![child_turn]);
+            assert_eq!(batch, &vec![child_turn.makima_id()]);
             continuation
         };
         let continuation_ticket = parent.latest_ticket().unwrap();
@@ -7032,7 +7032,7 @@ fn delivery_arrival_during_finalization() {
         super::delivery::admit_delivery(&parent.inner, envelope).unwrap();
         {
             let state = parent.inner.state.lock().unwrap();
-            assert!(state.deliveries.contains_key(&child_turn));
+            assert!(state.deliveries.contains_key(&child_turn.makima_id()));
             assert!(state.delivery_runs.is_empty());
         }
 
@@ -7047,8 +7047,8 @@ fn delivery_arrival_during_finalization() {
             let state = parent.inner.state.lock().unwrap();
             assert_eq!(state.delivery_runs.len(), 1);
             let (&continuation, batch) = state.delivery_runs.iter().next().unwrap();
-            assert_eq!(batch, &vec![child_turn]);
-            assert!(state.deliveries.contains_key(&child_turn));
+            assert_eq!(batch, &vec![child_turn.makima_id()]);
+            assert!(state.deliveries.contains_key(&child_turn.makima_id()));
             continuation
         };
         assert_ne!(continuation, finished.turn_id());

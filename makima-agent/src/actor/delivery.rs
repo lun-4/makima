@@ -1,4 +1,5 @@
 use makima_domain::LockExt;
+use makima_domain::id::MakimaId;
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
@@ -10,15 +11,14 @@ use makima_storage::session_state::{
 };
 use serde_json::{Value, json};
 
-use super::limits::{
-    MAX_DELIVERY_BATCH, MAX_DELIVERY_BATCH_BYTES, MAX_DELIVERY_PREVIEW_BYTES,
-    MAX_PENDING_DELIVERIES, MAX_PENDING_PREVIEW_BYTES,
-};
+use super::limits::{MAX_DELIVERY_BATCH, MAX_DELIVERY_BATCH_BYTES, MAX_DELIVERY_PREVIEW_BYTES};
 use super::{
     ActorEvent, ActorInner, ActorLifecycle, ActorOperation, AgentActorHandle, TurnOrigin,
     TurnResult, TurnTicket, drive_operations,
 };
-use crate::journal::{JournalChange, JournalCommit, JournalIncarnation, with_history_changes};
+use crate::journal::{
+    DeliveryInboxUsage, JournalChange, JournalCommit, JournalIncarnation, with_history_changes,
+};
 use crate::tools::offload::OffloadStore;
 use crate::types::{ActorWorkIdentity, ActorWorkKind};
 use crate::{AgentInput, TurnCancellationReason, TurnId, TurnOutcome};
@@ -199,7 +199,8 @@ pub struct DeliveryEvent {
 }
 
 pub(crate) struct PendingDelivery {
-    pub delivery: Arc<ChildDelivery>,
+    /// The report of a child; `None` for the result of a background call.
+    pub report: Option<Arc<ChildDelivery>>,
     pub message: Message,
     pub bytes: usize,
     pub(crate) work: Vec<WorkReservation>,
@@ -212,21 +213,22 @@ pub(super) fn restore_pending(
     delivery: Arc<ChildDelivery>,
     work: Vec<WorkReservation>,
 ) {
-    let id = delivery.result.outcome.turn_id();
+    let turn = delivery.result.outcome.turn_id();
+    let id = turn.makima_id();
     if state.deliveries.contains_key(&id) {
         return;
     }
     let preview = Arc::new(delivery.preview(None));
     let message = preview.input().preamble.remove(0);
     let bytes = message.first_text_content().map_or(0, str::len);
-    if !state.delivery_seen.contains(&id) {
-        state.delivery_seen.push_back(id);
+    if !state.delivery_seen.contains(&turn) {
+        state.delivery_seen.push_back(turn);
     }
     state.delivery_order.push_back(id);
     state.deliveries.insert(
         id,
         PendingDelivery {
-            delivery: preview,
+            report: Some(preview),
             message,
             bytes,
             work,
@@ -286,24 +288,22 @@ pub(crate) fn admit_delivery_bound(
         return Err(DeliveryRejection::ParentClosed);
     }
     let id = delivery.result.outcome.turn_id();
-    if state.deliveries.contains_key(&id) || state.delivery_seen.contains(&id) {
+    if state.deliveries.contains_key(&id.makima_id()) || state.delivery_seen.contains(&id) {
         return Ok(());
     }
     if let Some(journal) = &inner.journal {
         if !journal.queue_delivery_for(inner.agent_id, Arc::clone(&delivery), bytes, &bindings)? {
             return Ok(());
         }
-    } else if bytes > MAX_DELIVERY_PREVIEW_BYTES
-        || state.deliveries.len() >= MAX_PENDING_DELIVERIES
-        || state
-            .deliveries
-            .values()
-            .map(|pending| pending.bytes)
-            .sum::<usize>()
-            + bytes
-            > MAX_PENDING_PREVIEW_BYTES
-    {
-        return Err(DeliveryRejection::Overflow);
+    } else {
+        DeliveryInboxUsage::from_sizes(
+            state
+                .deliveries
+                .values()
+                .filter(|pending| pending.report.is_some())
+                .map(|pending| pending.bytes),
+        )
+        .admit(bytes)?;
     }
     enqueue_live(inner, &mut state, preview, message, bytes, work);
     Ok(())
@@ -318,16 +318,20 @@ fn enqueue_live(
     work: Vec<WorkReservation>,
 ) {
     let id = delivery.result.outcome.turn_id();
-    state.delivery_suspended = false;
     state.delivery_seen.push_back(id);
     if state.delivery_seen.len() > MAX_STORED_TURN_RESULTS {
         state.delivery_seen.pop_front();
     }
-    state.delivery_order.push_back(id);
-    state.deliveries.insert(
-        id,
+    state.emit(ActorEvent::Delivery(DeliveryEvent {
+        delivery: Arc::clone(&delivery),
+        status: DeliveryStatus::Accepted,
+    }));
+    enqueue(
+        inner,
+        state,
+        id.makima_id(),
         PendingDelivery {
-            delivery: Arc::clone(&delivery),
+            report: Some(delivery),
             message,
             bytes,
             work,
@@ -335,10 +339,41 @@ fn enqueue_live(
             arrived_during_run: true,
         },
     );
-    state.emit(ActorEvent::Delivery(DeliveryEvent {
-        delivery,
-        status: DeliveryStatus::Accepted,
-    }));
+}
+
+/// Queues the result of a background call. The agent was told to expect it, so
+/// the limits on waiting child reports neither refuse it nor count it.
+pub(super) fn queue_call_result(
+    inner: &ActorInner,
+    state: &mut super::ActorState,
+    call: MakimaId,
+    text: String,
+    work: Vec<WorkReservation>,
+) {
+    enqueue(
+        inner,
+        state,
+        call,
+        PendingDelivery {
+            report: None,
+            bytes: text.len(),
+            message: Message::observation(text),
+            work,
+            cancellation_retried: false,
+            arrived_during_run: true,
+        },
+    );
+}
+
+fn enqueue(
+    inner: &ActorInner,
+    state: &mut super::ActorState,
+    id: MakimaId,
+    pending: PendingDelivery,
+) {
+    state.delivery_suspended = false;
+    state.delivery_order.push_back(id);
+    state.deliveries.insert(id, pending);
     inner.queue.notify();
 }
 
@@ -419,16 +454,15 @@ impl AgentActorHandle {
         let mut pending = journal
             .pending_deliveries(self.inner.agent_id)
             .map_err(super::ActorError::HistoryCheckpoint)?;
-        if pending
-            .iter()
-            .any(|(_, turn, delivery)| delivery.is_none() && !state.deliveries.contains_key(turn))
-        {
+        if pending.iter().any(|(_, turn, delivery)| {
+            delivery.is_none() && !state.deliveries.contains_key(&turn.makima_id())
+        }) {
             let view = journal
                 .snapshot()
                 .fold()
                 .map_err(|error| super::ActorError::HistoryCheckpoint(error.to_string()))?;
             for (source, turn, delivery) in &mut pending {
-                if delivery.is_some() || state.deliveries.contains_key(turn) {
+                if delivery.is_some() || state.deliveries.contains_key(&turn.makima_id()) {
                     continue;
                 }
                 let Some(StoredDeliveryOp::Queued(stored)) = view
@@ -448,11 +482,15 @@ impl AgentActorHandle {
                 }));
             }
         }
-        let ids = pending.iter().map(|(_, turn, _)| *turn).collect::<Vec<_>>();
-        state.deliveries.retain(|turn, _| ids.contains(turn));
+        let ids = pending
+            .iter()
+            .map(|(_, turn, _)| turn.makima_id())
+            .collect::<Vec<_>>();
+        state.deliveries.retain(|id, _| ids.contains(id));
         state.delivery_order.clear();
         for (source, turn, delivery) in pending {
-            if !state.deliveries.contains_key(&turn) {
+            let id = turn.makima_id();
+            if !state.deliveries.contains_key(&id) {
                 let delivery = delivery.ok_or_else(|| {
                     super::ActorError::HistoryCheckpoint(
                         "stored delivery was not hydrated before initialization".into(),
@@ -460,13 +498,13 @@ impl AgentActorHandle {
                 })?;
                 restore_pending(&mut state, delivery, work(source, turn));
             }
-            if let Some(pending) = state.deliveries.get_mut(&turn)
+            if let Some(pending) = state.deliveries.get_mut(&id)
                 && pending.work.is_empty()
             {
                 pending.work = work(source, turn);
             }
-            if !state.delivery_order.contains(&turn) {
-                state.delivery_order.push_back(turn);
+            if !state.delivery_order.contains(&id) {
+                state.delivery_order.push_back(id);
             }
         }
         Ok(())
@@ -474,19 +512,21 @@ impl AgentActorHandle {
 
     pub fn withdraw_child_delivery(&self, child_turn: TurnId) -> bool {
         let mut state = self.inner.state.lock_unpoisoned();
-        let Some(pending) = state.deliveries.get(&child_turn) else {
+        let child_turn = child_turn.makima_id();
+        let Some(delivery) = state
+            .deliveries
+            .get(&child_turn)
+            .and_then(|pending| pending.report.clone())
+        else {
             return false;
         };
-        if !record_operation(&self.inner, &pending.delivery, StoredDeliveryOp::Withdrawn) {
+        if !record_operation(&self.inner, &delivery, StoredDeliveryOp::Withdrawn) {
             return false;
         }
-        let pending = state
-            .deliveries
-            .remove(&child_turn)
-            .expect("checked under actor lock");
+        state.deliveries.remove(&child_turn);
         state.delivery_order.retain(|id| *id != child_turn);
         state.emit(ActorEvent::Delivery(DeliveryEvent {
-            delivery: pending.delivery,
+            delivery,
             status: DeliveryStatus::Discarded(TurnCancellationReason::Withdrawn),
         }));
         true
@@ -547,6 +587,7 @@ fn retain_work(inner: &ActorInner, delivery: &ChildDelivery, work: Vec<WorkReser
     }
 }
 
+/// Empties the queue and returns the child reports in it.
 pub(super) fn take_pending(
     inner: &ActorInner,
     state: &mut super::ActorState,
@@ -556,11 +597,12 @@ pub(super) fn take_pending(
     state
         .deliveries
         .drain()
-        .map(|(_, pending)| {
+        .filter_map(|(_, pending)| {
+            let report = pending.report?;
             if preserve {
-                retain_work(inner, &pending.delivery, pending.work);
+                retain_work(inner, &report, pending.work);
             }
-            pending.delivery
+            Some(report)
         })
         .collect()
 }
@@ -645,17 +687,16 @@ pub(super) fn commit(inner: &Arc<ActorInner>, turn_id: TurnId, commit: &mut dyn 
     let mut committed = 0;
     let mut bytes = 0;
     while let Some(id) = state.delivery_order.front().copied() {
-        if committed == MAX_DELIVERY_BATCH {
-            break;
-        }
-        if eligible.as_ref().is_some_and(|batch| !batch.contains(&id)) {
-            break;
-        }
         let Some(pending) = state.deliveries.get(&id) else {
             state.delivery_order.pop_front();
             continue;
         };
-        if bytes + pending.bytes > MAX_DELIVERY_BATCH_BYTES {
+        // A continuation takes the reports it was started for. Call results
+        // join it like any other turn, as its own calls can end while it runs.
+        if pending.report.is_some() && eligible.as_ref().is_some_and(|batch| !batch.contains(&id)) {
+            break;
+        }
+        if !joins_batch(committed, bytes + pending.bytes) {
             break;
         }
         let pending = state
@@ -669,22 +710,29 @@ pub(super) fn commit(inner: &Arc<ActorInner>, turn_id: TurnId, commit: &mut dyn 
             .or_default()
             .extend(pending.work);
         bytes += pending.bytes;
-        with_history_changes(
-            vec![change(
-                inner.agent_id,
-                &pending.delivery,
-                StoredDeliveryOp::Consumed,
-            )],
-            || commit(pending.message),
-        );
+        let consumed = pending
+            .report
+            .iter()
+            .map(|report| change(inner.agent_id, report, StoredDeliveryOp::Consumed))
+            .collect();
+        with_history_changes(consumed, || commit(pending.message));
         committed += 1;
-        state.emit(ActorEvent::Delivery(DeliveryEvent {
-            delivery: pending.delivery,
-            status: DeliveryStatus::Executed {
-                parent_turn_id: turn_id,
-            },
-        }));
+        if let Some(delivery) = pending.report {
+            state.emit(ActorEvent::Delivery(DeliveryEvent {
+                delivery,
+                status: DeliveryStatus::Executed {
+                    parent_turn_id: turn_id,
+                },
+            }));
+        }
     }
+}
+
+/// Whether an entry that brings a batch to {bytes} still joins the {taken}
+/// entries before it. A call result can exceed the byte limit by itself, so
+/// the first entry always does.
+fn joins_batch(taken: usize, bytes: usize) -> bool {
+    taken == 0 || (taken < MAX_DELIVERY_BATCH && bytes <= MAX_DELIVERY_BATCH_BYTES)
 }
 
 pub(super) fn held(inner: &ActorInner, state: &super::ActorState) -> bool {
@@ -727,11 +775,12 @@ pub(super) fn schedule(inner: &Arc<ActorInner>, state: &mut super::ActorState) {
         .delivery_order
         .iter()
         .copied()
-        .take(MAX_DELIVERY_BATCH)
-        .take_while(|id| {
+        .enumerate()
+        .take_while(|(taken, id)| {
             bytes += state.deliveries.get(id).map_or(0, |pending| pending.bytes);
-            bytes <= MAX_DELIVERY_BATCH_BYTES
+            joins_batch(*taken, bytes)
         })
+        .map(|(_, id)| id)
         .collect();
     let work = batch
         .iter()

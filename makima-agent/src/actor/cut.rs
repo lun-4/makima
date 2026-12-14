@@ -559,6 +559,13 @@ impl AgentActorHandle {
                     active.fire(active_reason);
                 }
             }
+            // After the turn's own cancel: a call that moved before it is still
+            // here, and one that tries to move after it is refused.
+            if !shutdown {
+                for call in state.calls.drain(..) {
+                    call.scope.end();
+                }
+            }
             let deferred = state.operations.drain(..).collect::<Vec<_>>();
             self.inner.settle_drained_compacts(
                 &mut state,

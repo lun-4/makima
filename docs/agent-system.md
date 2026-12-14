@@ -199,6 +199,14 @@ The reusable cancellation cut spans active removal and queue draining under the 
 
 Ordinary completion, failure, and user cancellation do not close an actor.
 
+### Background calls
+
+The actor of the agent that makes a tool call holds the call while it runs. Ctrl+B, `ctx:background()` and an expired deadline move the call off its turn through `CallScope::move_home`. The turn then continues with a receipt, and the call keeps its own cancel trigger.
+
+The result of a moved call enters the delivery queue that also holds child reports. Scheduling, batching and wakes are therefore the same for both. An active turn takes waiting results before its next request. This includes a continuation that started for earlier deliveries, whereas such a continuation takes only the child reports it started for. The limits on waiting child reports do not apply to results, and results do not count towards them.
+
+A registered call shares the work reservation of its turn. The agent stays active until the result is delivered, so a capacity limit cannot prevent the turn that the result starts. Closing the agent cancels its calls and discards their results. `SessionMailbox` carries only `makima.session.notify` messages for the root.
+
 ## The manager and graph
 
 `AgentManagerHandle` owns one graph for one outer session. It is the production factory for that root and all descendants created from managed Lua tool execution or trusted plugin handlers.
@@ -261,7 +269,7 @@ The manager enforces these per-outer-session limits:
 | `agent.max_active_agents` | 64 | Agents with outstanding work, including the root when active |
 | `agent.max_retained_agents` | 1024 | Non-retired durable identities; imported legacy agents are exempt |
 
-Every value must be at least one. The work ledger reserves active-agent and direct-child capacity atomically at admission and retains it through queued, running, delivery, and cleanup work. Reporting descendant work also retains capacity for its reporting ancestors. Idle resident and dormant agents consume neither limit. Retired identities release retained capacity. `max_live_agents` is an input alias for `max_active_agents`; new configuration uses the latter name. The manager's `max_concurrent_agent_turns` limiter is the only cross-agent turn limit.
+Every value must be at least one. The work ledger reserves active-agent and direct-child capacity atomically at admission and retains it through queued, running, background-call, delivery, and cleanup work. Reporting descendant work also retains capacity for its reporting ancestors. Idle resident and dormant agents consume neither limit. Retired identities release retained capacity. `max_live_agents` is an input alias for `max_active_agents`; new configuration uses the latter name. The manager's `max_concurrent_agent_turns` limiter is the only cross-agent turn limit.
 
 ### Managed turn authority
 
@@ -372,6 +380,8 @@ Live execution resources, pending permission prompts, shell processes, and plugi
 | Queue and interrupt extraction | `makima-agent/src/actor/queue.rs` |
 | Actor execution state machine | `makima-agent/src/actor/runner.rs` |
 | Tickets and exact waits | `makima-agent/src/actor/tickets.rs` |
+| Tool calls of an agent, their move to the background and `task_stop` | `makima-agent/src/actor/calls.rs`, `makima-agent/src/calls/call_scope.rs`, `makima-agent/src/manager/calls.rs` |
+| Delivery queue of child reports and background results | `makima-agent/src/actor/delivery.rs` |
 | Backend and work types | `makima-agent/src/actor/types.rs` |
 | Manager graph and permit machinery | `makima-agent/src/manager/mod.rs` |
 | Manager public projections | `makima-agent/src/manager/types.rs` |

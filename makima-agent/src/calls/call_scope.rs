@@ -32,6 +32,8 @@ pub struct CallHome {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum MoveError {
+    #[error("no running tool call to move")]
+    NothingRunning,
     #[error("call already moved to the background")]
     AlreadyMoved,
     #[error("call already ended")]
@@ -48,10 +50,11 @@ struct CallState {
 }
 
 pub struct CallScope {
+    /// Orders calls by their start and stays unique when providers repeat `id`.
+    key: MakimaId,
     id: String,
     tool: Arc<str>,
     summary: String,
-    session: Option<MakimaId>,
     agent: Option<AgentId>,
     run: CancelToken,
     cancel: CancelToken,
@@ -61,22 +64,21 @@ pub struct CallScope {
 }
 
 impl CallScope {
-    #[allow(clippy::too_many_arguments)]
+    /// {agent} gets the result of the call if it moves; without one it cannot.
     pub fn new(
         id: String,
         tool: Arc<str>,
         summary: String,
-        session: Option<MakimaId>,
         agent: Option<AgentId>,
         run: &CancelToken,
         move_tx: Option<flume::Sender<String>>,
     ) -> Self {
         let (trigger, cancel) = run.child();
         Self {
+            key: MakimaId::generate(),
             id,
             tool,
             summary,
-            session,
             agent,
             run: run.clone(),
             cancel,
@@ -91,6 +93,10 @@ impl CallScope {
         }
     }
 
+    pub(crate) fn key(&self) -> MakimaId {
+        self.key
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -101,10 +107,6 @@ impl CallScope {
 
     pub fn summary(&self) -> &str {
         &self.summary
-    }
-
-    pub fn session(&self) -> Option<MakimaId> {
-        self.session
     }
 
     pub fn agent(&self) -> Option<AgentId> {
@@ -123,6 +125,17 @@ impl CallScope {
         self.state.lock_unpoisoned().home.is_some()
     }
 
+    pub(crate) fn can_move(&self) -> bool {
+        let state = self.state.lock_unpoisoned();
+        state.home.is_none() && state.trigger.is_some() && !state.foreground
+    }
+
+    /// Whether the call runs in the background and nothing ended it yet.
+    pub(crate) fn runs_in_background(&self) -> bool {
+        let state = self.state.lock_unpoisoned();
+        state.home.is_some() && state.trigger.is_some()
+    }
+
     pub fn moved_listener(&self) -> event_listener::EventListener {
         self.moved.listen()
     }
@@ -134,34 +147,32 @@ impl CallScope {
         }
     }
 
-    /// Detaches the call from the turn and hands its trigger to the mover.
-    pub fn move_to(&self, home: CallHome) -> Result<CancelTrigger, MoveError> {
-        let trigger = {
+    /// Detaches the call from its turn, which no longer cancels it.
+    pub fn move_to(&self, home: CallHome) -> Result<(), MoveError> {
+        {
             let mut state = self.state.lock_unpoisoned();
-            if state.home.is_some() || state.trigger.is_none() || state.foreground {
+            if state.home.is_some() {
                 return Err(MoveError::AlreadyMoved);
             }
+            if state.trigger.is_none() || state.foreground {
+                return Err(MoveError::Cancelled);
+            }
+            // Unlink before the check: a turn firing after this point cannot
+            // reach the call, and one that fired before it is seen here.
+            self.cancel.unlink(&self.run);
             if self.cancel.is_cancelled() {
                 return Err(MoveError::Cancelled);
             }
-            state.trigger.take().ok_or(MoveError::AlreadyMoved)?
-        };
-        // Unlink before setting the home: a turn firing after this point
-        // cannot reach the call, and one that fired before it is seen here.
-        self.cancel.unlink(&self.run);
-        if self.cancel.is_cancelled() {
-            drop(trigger);
-            return Err(MoveError::Cancelled);
+            state.home = Some(home);
         }
-        self.state.lock_unpoisoned().home = Some(home);
         if let Some(tx) = &self.move_tx {
             let _ = tx.try_send(self.id.clone());
         }
         self.moved.notify(usize::MAX);
-        Ok(trigger)
+        Ok(())
     }
 
-    pub fn move_home(&self, moved_by: MovedBy) -> Result<CancelTrigger, MoveError> {
+    pub fn move_home(&self, moved_by: MovedBy) -> Result<(), MoveError> {
         self.move_to(CallHome {
             id: self.id.clone(),
             tool: Arc::clone(&self.tool),
@@ -192,25 +203,19 @@ impl CallScope {
         }
     }
 
-    /// The model holds a receipt, so the task's result belongs to the mailbox.
+    /// The model holds a receipt, so the task's result arrives as a message.
     pub fn receipt(&self) -> bool {
         self.state.lock_unpoisoned().receipt
     }
 
-    /// Ends the call unless a move took it first. `false` when the move won.
-    pub fn end(&self) -> bool {
+    /// Cancels the call, moved or not.
+    pub fn end(&self) {
         let trigger = self.state.lock_unpoisoned().trigger.take();
-        match trigger {
-            Some(trigger) => {
-                trigger.cancel();
-                true
-            }
-            None => false,
-        }
+        drop(trigger);
     }
 }
 
-/// Fires the call's trigger when the call ends, unless a move took it first.
+/// Ends the call with the task that runs it, so nothing under it outlives it.
 pub struct CallGuard(Arc<CallScope>);
 
 impl CallGuard {
@@ -238,7 +243,6 @@ mod tests {
             CALL_ID.to_owned(),
             Arc::from(TOOL),
             "cargo test".into(),
-            None,
             None,
             run,
             None,
@@ -268,16 +272,21 @@ mod tests {
     }
 
     #[test]
-    fn a_move_takes_the_trigger_so_the_guard_does_nothing() {
+    fn a_moved_call_runs_until_its_task_or_a_stop_ends_it() {
         let (_run_trigger, run) = CancelToken::new();
-        let (scope, guard) = scope_under(&run);
-        let trigger = scope.move_to(home()).unwrap();
+        for stop in [false, true] {
+            let (scope, guard) = scope_under(&run);
+            scope.move_to(home()).unwrap();
+            assert!(scope.runs_in_background());
 
-        drop(guard);
-        assert!(!scope.cancel().is_cancelled());
-
-        drop(trigger);
-        assert!(scope.cancel().is_cancelled());
+            if stop {
+                scope.end();
+            } else {
+                drop(guard);
+            }
+            assert!(scope.cancel().is_cancelled());
+            assert!(!scope.runs_in_background());
+        }
     }
 
     #[test]
@@ -285,7 +294,7 @@ mod tests {
         let (run_trigger, run) = CancelToken::new();
         let (scope, _guard) = scope_under(&run);
         let (_nested_trigger, nested) = scope.cancel().child();
-        let _trigger = scope.move_to(home()).unwrap();
+        scope.move_to(home()).unwrap();
 
         run_trigger.cancel();
         assert!(!scope.cancel().is_cancelled());
@@ -302,20 +311,17 @@ mod tests {
         assert!(matches!(scope.move_to(home()), Err(MoveError::Cancelled)));
     }
 
-    #[test_case(true ; "after_a_move")]
-    #[test_case(false ; "after_the_call_ended")]
-    fn a_move_without_the_trigger_is_refused(already_moved: bool) {
+    #[test_case(true, MoveError::AlreadyMoved ; "after_a_move")]
+    #[test_case(false, MoveError::Cancelled ; "after_the_call_ended")]
+    fn a_second_or_late_move_is_refused(already_moved: bool, expected: MoveError) {
         let (_run_trigger, run) = CancelToken::new();
         let (scope, guard) = scope_under(&run);
         if already_moved {
-            let _first = scope.move_to(home()).unwrap();
+            scope.move_to(home()).unwrap();
         } else {
             drop(guard);
         }
-        assert!(matches!(
-            scope.move_to(home()),
-            Err(MoveError::AlreadyMoved)
-        ));
+        assert_eq!(scope.move_to(home()), Err(expected));
     }
 
     #[test]
@@ -325,7 +331,7 @@ mod tests {
         let listener = scope.moved_listener();
         assert!(!scope.is_moved());
 
-        let _trigger = scope.move_to(home()).unwrap();
+        scope.move_to(home()).unwrap();
         smol::block_on(listener);
         assert_eq!(scope.home(), Some(home()));
     }
@@ -336,17 +342,14 @@ mod tests {
         let (scope, _guard) = scope_under(&run);
         assert!(scope.claim_foreground());
         assert!(!scope.claim_receipt());
-        assert!(matches!(
-            scope.move_to(home()),
-            Err(MoveError::AlreadyMoved)
-        ));
+        assert_eq!(scope.move_to(home()), Err(MoveError::Cancelled));
     }
 
     #[test]
     fn a_moved_call_owes_a_receipt_until_it_finishes_in_the_background() {
         let (_run_trigger, run) = CancelToken::new();
         let (scope, _guard) = scope_under(&run);
-        let _trigger = scope.move_to(home()).unwrap();
+        scope.move_to(home()).unwrap();
         assert!(scope.claim_receipt());
         assert!(!scope.claim_foreground());
     }
@@ -360,12 +363,11 @@ mod tests {
             Arc::from(TOOL),
             "cargo test".into(),
             None,
-            None,
             &run,
             Some(tx),
         ));
         let _guard = CallGuard::new(Arc::clone(&scope));
-        let _trigger = scope.move_home(MovedBy::User).unwrap();
+        scope.move_home(MovedBy::User).unwrap();
         assert_eq!(rx.try_recv().as_deref(), Ok(CALL_ID));
     }
 }

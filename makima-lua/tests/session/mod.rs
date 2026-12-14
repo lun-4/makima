@@ -1,3 +1,4 @@
+mod background;
 mod events_slots;
 mod managed;
 mod real_plugins_restore;

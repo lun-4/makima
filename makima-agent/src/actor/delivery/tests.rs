@@ -1,19 +1,18 @@
 use crate::SubmitWhen;
 use makima_domain::ModelId;
+use makima_domain::id::MakimaId;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use makima_providers::TokenUsage;
+use makima_providers::{Message, TokenUsage};
 use makima_storage::session_state::{SessionStateView, StoredDeliveryOp};
 use test_case::test_case;
 
-use super::{
-    ChildDelivery, DeliveryRejection, DeliveryStatus, MAX_PENDING_DELIVERIES, admit_delivery,
-};
+use super::{ChildDelivery, DeliveryRejection, DeliveryStatus, admit_delivery};
 use crate::actor::{
-    ActorBackend, ActorEvent, ActorHistory, BackendResult, TurnContext, TurnProvenance, TurnResult,
-    WorkKind,
+    ActorBackend, ActorEvent, ActorHistory, BackendResult, MAX_PENDING_DELIVERIES,
+    MAX_PENDING_PREVIEW_BYTES, TurnContext, TurnProvenance, TurnResult, WorkKind,
 };
 use crate::test_util::{HANG_GUARD, MockBackend, poll_until};
 use crate::{
@@ -298,7 +297,7 @@ fn manager_delivery_preserves_preview_byte_bound(resident: bool) {
             .first_text_content()
             .unwrap()
             .len();
-        let count = super::MAX_PENDING_PREVIEW_BYTES / bytes;
+        let count = MAX_PENDING_PREVIEW_BYTES / bytes;
         assert!(count < MAX_PENDING_DELIVERIES);
         for _ in 0..count {
             envelope.result.outcome = TurnOutcome::cancelled(
@@ -758,8 +757,9 @@ fn completion_preview_and_pending_byte_bounds() {
             let state = actor.inner.state.lock().unwrap();
             let pending = state.deliveries.values().next().unwrap();
             assert!(pending.bytes <= super::MAX_DELIVERY_PREVIEW_BYTES);
-            assert_ne!(pending.delivery.result.text, canonical_text);
-            assert_eq!(pending.delivery.to_json()["output"][0]["truncated"], true);
+            let report = pending.report.as_ref().unwrap();
+            assert_ne!(report.result.text, canonical_text);
+            assert_eq!(report.to_json()["output"][0]["truncated"], true);
             let text = pending
                 .message
                 .first_text_content()
@@ -832,7 +832,7 @@ fn delivery_budget_preserves_fifo_and_explicit_work() {
         )));
         assert_eq!(
             actor.inner.state.lock().unwrap().delivery_order.front(),
-            ids.last()
+            ids.last().map(TurnId::makima_id).as_ref()
         );
         assert_eq!(source.drain_completions().len(), 1);
         assert!(source.drain_completions().is_empty());
@@ -981,12 +981,12 @@ fn unrelated_plugin_turn_completes_with_restored_held_reports() {
                 assert_eq!(state.deliveries.len(), reports.len());
                 assert_eq!(
                     state.delivery_order.iter().copied().collect::<Vec<_>>(),
-                    ids
+                    ids.iter().map(TurnId::makima_id).collect::<Vec<_>>()
                 );
                 assert_eq!(state.delivery_seen.iter().copied().collect::<Vec<_>>(), ids);
                 for report in &reports {
-                    let pending = &state.deliveries[&report.result.outcome.turn_id()];
-                    assert_eq!(pending.delivery.to_json(), report.to_json());
+                    let pending = &state.deliveries[&report.result.outcome.turn_id().makima_id()];
+                    assert_eq!(pending.report.as_ref().unwrap().to_json(), report.to_json());
                     assert!(!pending.cancellation_retried);
                     assert!(!pending.arrived_during_run);
                 }
@@ -1124,7 +1124,14 @@ fn failed_continuation_recovery_is_bounded(arrival_during_finalization: bool) {
         if !arrival_during_finalization {
             let first = {
                 let state = actor.inner.state.lock().unwrap();
-                Arc::clone(&state.deliveries.values().next().unwrap().delivery)
+                state
+                    .deliveries
+                    .values()
+                    .next()
+                    .unwrap()
+                    .report
+                    .clone()
+                    .unwrap()
             };
             admit_delivery(&actor.inner, first).unwrap();
             assert!(actor.inner.state.lock().unwrap().delivery_suspended);
@@ -1365,8 +1372,10 @@ fn cancelled_parent_resumes_and_reports_upward() {
             let state = ancestor.inner.state.lock().unwrap();
             assert_eq!(state.deliveries.len(), 1);
             assert!(matches!(
-                state.deliveries[&continuation.turn_id()]
-                    .delivery
+                state.deliveries[&continuation.turn_id().makima_id()]
+                    .report
+                    .as_ref()
+                    .unwrap()
                     .result
                     .outcome,
                 TurnOutcome::Completed { .. }
@@ -1482,6 +1491,64 @@ fn bounded_admission_and_internal_observation() {
             admit_delivery(&actor.inner, envelope),
             Err(DeliveryRejection::ParentClosed)
         ));
+        task.await;
+    });
+}
+
+fn queue_call_result(actor: &AgentActorHandle, text: String) {
+    let mut state = actor.inner.state.lock().unwrap();
+    super::queue_call_result(
+        &actor.inner,
+        &mut state,
+        MakimaId::generate(),
+        text,
+        Vec::new(),
+    );
+}
+
+#[test]
+fn waiting_call_results_do_not_use_up_the_inbox_of_child_reports() {
+    smol::block_on(async {
+        let (_start, rx) = flume::bounded(1);
+        let (actor, task) = AgentActorHandle::spawn_inner(
+            AgentId::generate(),
+            Vec::new(),
+            None,
+            Box::new(MockBackend::STRICT),
+            None,
+            None,
+            Some(rx),
+        );
+        for _ in 0..=MAX_PENDING_DELIVERIES {
+            queue_call_result(&actor, CHILD_TEXT.repeat(super::MAX_DELIVERY_BATCH_BYTES));
+        }
+        admit_delivery(&actor.inner, delivery(actor.agent_id())).unwrap();
+        assert_eq!(
+            actor.inner.state.lock().unwrap().deliveries.len(),
+            MAX_PENDING_DELIVERIES + 2
+        );
+        actor.close();
+        task.await;
+    });
+}
+
+/// A call result is as long as its tool allows, which can be more than a
+/// whole batch of reports.
+#[test]
+fn a_call_result_over_the_batch_limit_is_delivered_alone() {
+    smol::block_on(async {
+        let manager = crate::AgentManagerHandle::new(Default::default()).unwrap();
+        let (actor, task, _start) = deferred_actor(&manager, None);
+        let long = "x".repeat(super::MAX_DELIVERY_BATCH_BYTES + 1);
+        queue_call_result(&actor, long.clone());
+        queue_call_result(&actor, CHILD_TEXT.into());
+        let ticket = schedule_ticket(&actor);
+        for expected in [long.as_str(), CHILD_TEXT] {
+            let delivered = super::drain(&actor.inner, ticket.turn_id());
+            let texts: Vec<_> = delivered.iter().map(Message::user_text).collect();
+            assert_eq!(texts, [Some(expected)]);
+        }
+        actor.close();
         task.await;
     });
 }

@@ -1,4 +1,5 @@
 use super::actor_error::ActorError;
+use super::calls::AgentCall;
 use super::config::ConfigCommit;
 use super::cut::ActiveCancel;
 use super::idle::IdleReservation;
@@ -41,10 +42,12 @@ use tracing::info;
 pub(crate) struct ActorState {
     pub(super) instructions: HashMap<TurnId, inbox::InstructionInbox>,
     pub(crate) turn_work: HashMap<TurnId, Vec<WorkReservation>>,
-    pub(crate) deliveries: HashMap<TurnId, delivery::PendingDelivery>,
-    pub(crate) delivery_order: VecDeque<TurnId>,
+    pub(super) calls: Vec<AgentCall>,
+    /// Keyed by the child's turn for a report, by the call's key for a result.
+    pub(crate) deliveries: HashMap<MakimaId, delivery::PendingDelivery>,
+    pub(crate) delivery_order: VecDeque<MakimaId>,
     pub(crate) delivery_seen: VecDeque<TurnId>,
-    pub(crate) delivery_runs: HashMap<TurnId, Vec<TurnId>>,
+    pub(crate) delivery_runs: HashMap<TurnId, Vec<MakimaId>>,
     pub(crate) delivery_suspended: bool,
     pub(super) input_held: bool,
     pub(super) preambles: Vec<(MakimaId, String)>,
@@ -466,6 +469,7 @@ impl ActorState {
         Self {
             instructions: HashMap::new(),
             turn_work: HashMap::new(),
+            calls: Vec::new(),
             deliveries: HashMap::new(),
             delivery_order: VecDeque::new(),
             delivery_seen: VecDeque::new(),

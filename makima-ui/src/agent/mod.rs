@@ -16,8 +16,7 @@ use makima_agent::session::coordinator::ModelPreparer;
 use makima_agent::session::{SessionHandle, SessionSubscription};
 use makima_agent::tools::{ToolContext, offload::OffloadStore};
 use makima_agent::{
-    AgentManagerHandle, CancelScope, Envelope, McpCommand, McpHandle, SessionMailbox,
-    SharedMessages,
+    AgentManagerHandle, CancelScope, Envelope, McpCommand, McpHandle, SharedMessages,
 };
 use makima_domain::id::SessionRef;
 use makima_providers::provider::{BoxFuture, Provider};
@@ -289,10 +288,6 @@ impl RuntimeChannels {
 
     pub(crate) fn release_runner(&self) {
         self.session.activate();
-    }
-
-    pub(crate) fn mailbox(&self) -> Option<SessionMailbox> {
-        Some(self.session.mailbox().clone())
     }
 
     pub(crate) fn cwd_slot(&self) -> Arc<ArcSwap<PathBuf>> {

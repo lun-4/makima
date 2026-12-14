@@ -1351,7 +1351,7 @@ fn history_replacement_serializes_concurrent_child_report() {
         {
             let mut state = actor.inner.state.lock().unwrap();
             super::super::delivery::schedule(&actor.inner, &mut state);
-            assert!(state.deliveries.contains_key(&turn_id));
+            assert!(state.deliveries.contains_key(&turn_id.makima_id()));
             assert!(state.pop_work(&actor.inner.queue).is_none());
         }
         assert_eq!(actor.inner.history.load().messages.len(), 1);

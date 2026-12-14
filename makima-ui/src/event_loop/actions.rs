@@ -25,7 +25,6 @@ use super::{
 
 pub(super) const REWIND_UNCERTAIN: &str = "Rewind applied, but durability is uncertain";
 
-const NO_MAILBOX_ERR: &str = "no live session to move a tool call in";
 const MOVED_BACKGROUND_PREFIX: &str = "Moved to the background: ";
 
 pub(super) enum WakeOperation {
@@ -184,14 +183,10 @@ impl EventLoop<'_> {
                 self.sessions[idx].notifications.reset();
             }
             Action::MoveToBackground { agent } => {
-                let moved = self.sessions[idx]
-                    .handles
-                    .mailbox()
-                    .map(|mailbox| mailbox.move_latest_for(agent));
-                let message = match moved {
-                    Some(Ok(id)) => format!("{MOVED_BACKGROUND_PREFIX}{id}"),
-                    Some(Err(error)) => error.to_string(),
-                    None => NO_MAILBOX_ERR.into(),
+                let (manager, _) = self.sessions[idx].handles.manager_and_root();
+                let message = match manager.move_latest_call(agent) {
+                    Ok(id) => format!("{MOVED_BACKGROUND_PREFIX}{id}"),
+                    Err(error) => error.to_string(),
                 };
                 self.sessions[idx].app.flash(message);
             }

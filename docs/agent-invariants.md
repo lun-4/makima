@@ -49,13 +49,14 @@ These invariants cover the actor, manager and agent frontends as they are curren
 32. Child closure never closes ancestors or siblings. Dropping ordinary handles never cancels work.
 33. A descendant's runtime cancellation is independent of the parent turn. A background child may outlive the turn that spawned it.
 34. Interactive child cancellation is reusable. `task_despawn`, `Agent:close`, and subtree close durably close the subtree. `/task-retire` and `Agent:retire` retire eligible accessible quiescent leaf identities and release retained capacity. Outer-session teardown and shutdown stop execution without recording durable closure.
+    - A tool call moved to the background belongs to the agent that made it. Its result enters the delivery queue of that agent only, and no limit refuses it. Cancelling the turn does not stop the call. Closing the owner cancels the call and discards its result.
 
 ## Manager graph and factories
 
 35. Each outer session (TUI, print, SDK or ACP) owns exactly one manager and exactly one root. Every managed descendant, including grandchildren, is created through that manager.
 36. The manager owns topology, runner tasks, wait watchers, limits, and global turn permits. It must not duplicate actor queue, history, lifecycle scheduling, tickets, or outcome storage.
 37. Root depth is zero. Parent, root, and depth relationships are immutable after reservation.
-38. Work admission reserves active-agent and direct-child capacity atomically. Queued, executing, delivery, and cleanup work retain capacity until settlement. Idle resident and dormant actors consume neither active-work limit; non-retired identities consume retained capacity except imported legacy records.
+38. Work admission reserves active-agent and direct-child capacity atomically. Queued, executing, background-call, delivery, and cleanup work retain capacity until settlement. Idle resident and dormant actors consume neither active-work limit; non-retired identities consume retained capacity except imported legacy records.
 39. Actor/backend factories run outside the graph lock. Returned errors, panics, concurrent closure, and failed commit all roll reservations back exactly once.
 40. The graph lock may enclose synchronous actor state operations such as cut capture. Drop it before applying a cut, awaiting, invoking a factory or backend, joining a task, or re-entering tool dispatch.
 41. Durable agent records retain topology, spawn specification, lifecycle, usage, and identity across restart. Runtime residency and incarnation reservations are separate. Reactivation installs at most one resident actor and must reject a stale reservation or closed, retired, or unrestorable record.

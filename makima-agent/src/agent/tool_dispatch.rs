@@ -27,8 +27,8 @@ use crate::tools::{
     truncate_scope,
 };
 use crate::{
-    AgentError, AgentEvent, EventSender, ReasonedCancelToken, SessionMailbox, ToolDoneEvent,
-    ToolOutput, ToolRun, ToolStartEvent,
+    AgentError, AgentEvent, EventSender, ReasonedCancelToken, ToolDoneEvent, ToolOutput, ToolRun,
+    ToolStartEvent,
 };
 use makima_config::ToolKey;
 use makima_domain::id::SessionRef;
@@ -1441,10 +1441,13 @@ async fn execute_tool_calls(
         event_tx.try_send(AgentEvent::ToolDone(Box::new(err.clone())));
     }
 
-    let mailbox = ctx.session_id.as_ref().and_then(|session| {
-        SessionMailbox::open(session.id())
-            .inspect_err(|error| warn!(%error, "no mailbox for background tool results"))
-            .ok()
+    let owner = ctx.managed_turn.as_ref().and_then(|turn| {
+        let actor = turn
+            .manager()
+            .actor(turn.agent_id())
+            .inspect_err(|error| warn!(%error, "tool calls cannot move to the background"))
+            .ok()?;
+        Some((actor, turn.turn_id()))
     });
     let (move_tx, move_rx) = flume::unbounded::<String>();
     let (result_tx, result_rx) = flume::unbounded::<ToolDoneEvent>();
@@ -1457,14 +1460,13 @@ async fn execute_tool_calls(
             id.clone(),
             Arc::clone(&tool_name),
             call_summary(&ctx.registry, &name, &input),
-            ctx.session_id.as_ref().map(SessionRef::id),
-            ctx.execution_agent_id,
+            owner.as_ref().map(|(actor, _)| actor.agent_id()),
             &ctx.cancel,
             Some(move_tx.clone()),
         ));
-        if let Some(mailbox) = &mailbox {
-            mailbox.register_call(Arc::clone(&scope));
-        }
+        let registered = owner
+            .as_ref()
+            .map(|(actor, turn)| actor.register_call(*turn, Arc::clone(&scope)));
         let mut tool_ctx = ToolContext {
             tool_use_id: Some(id.clone()),
             call: Some(Arc::clone(&scope)),
@@ -1477,7 +1479,6 @@ async fn execute_tool_calls(
         let guard = CallGuard::new(Arc::clone(&scope));
         let event_tx_clone = ctx.event_tx.clone();
         let result_tx_clone = result_tx.clone();
-        let mailbox_clone = mailbox.clone();
         let task_scope = Arc::clone(&scope);
         let cancel_reason = cancel_reason.cloned();
         let journal = journal.clone();
@@ -1513,9 +1514,7 @@ async fn execute_tool_calls(
                 journal.record_tool_output(&done.id, &done.output);
             }
             if task_scope.claim_foreground() {
-                if let Some(mailbox) = &mailbox_clone {
-                    mailbox.finish_call(task_scope.id());
-                }
+                drop(registered);
                 let publish = || {
                     let _ = result_tx_clone.send(done.clone());
                 };
@@ -1527,15 +1526,10 @@ async fn execute_tool_calls(
                 event_tx_clone.try_send(AgentEvent::ToolDone(Box::new(done)));
             } else {
                 // A move took the call, or the dispatcher already claimed the
-                // receipt. Either way the result belongs to the mailbox.
+                // receipt. Either way the result arrives as a message.
                 let _ = task_scope.claim_receipt();
-                if let Some(mailbox) = &mailbox_clone {
-                    let text = background_text(&task_scope, &done, lost);
-                    if lost {
-                        mailbox.lose_call(task_scope.id(), text, true);
-                    } else {
-                        mailbox.settle_call(task_scope.id(), text, true);
-                    }
+                if let Some(registered) = registered {
+                    registered.settle(background_text(&task_scope, &done, lost));
                 }
                 event_tx_clone.try_send(AgentEvent::BackgroundDone(Box::new(done)));
             }
@@ -1602,9 +1596,6 @@ async fn execute_tool_calls(
                     continue;
                 }
                 if !scope.claim_receipt() && !scope.receipt() {
-                    if let Some(mailbox) = &mailbox {
-                        mailbox.forget_receipt(&id);
-                    }
                     continue;
                 }
                 if let Some(task) = pending.remove(&id) {

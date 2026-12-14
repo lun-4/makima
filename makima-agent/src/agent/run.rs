@@ -59,7 +59,7 @@ const INSTRUCTION_BUDGET_EXHAUSTED: &str =
     "The request budget was exhausted before all accepted instructions reached the provider.";
 const REQUIRED_OUTPUT_BUDGET_EXHAUSTED: &str =
     "turn budget exhausted before required output was reported";
-const LATE_REPORTS_NOTE: &str = "[system: subagents you started finished after your last answer; their results follow. Reply with your complete final answer, updated with these results.]";
+const LATE_REPORTS_NOTE: &str = "[system: work you started finished after your last answer; its results follow. Reply with your complete final answer, updated with these results.]";
 type CompletionCheck = Arc<dyn Fn() -> Result<Option<String>, String> + Send + Sync>;
 type CompletionExhausted = Arc<dyn Fn() -> String + Send + Sync>;
 const NUDGE_PROMPT: &str = "You just executed tool calls but returned an empty response. Please process the tool results above and continue with the task.";
@@ -1049,8 +1049,8 @@ impl<'h> Agent<'h> {
             let history_len_before = self.history.len();
             self.process_tool_calls(response, attachments).await?;
             self.check_tool_abort()?;
-            // A moved call's result can land between tool rounds; the model
-            // gets it with the results instead of waiting for the next turn.
+            // A plugin's note can land between tool rounds; the model gets it
+            // with the results instead of waiting for the next turn.
             self.land_mailbox().await;
             self.context_size +=
                 estimate_message_tokens(&self.history.as_slice()[history_len_before..]);

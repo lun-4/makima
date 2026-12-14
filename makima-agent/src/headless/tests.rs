@@ -444,7 +444,7 @@ fn scripted_registry() -> Arc<ToolRegistry> {
     registry
 }
 
-fn interactive_params(session_id: MakimaId, history: Vec<Message>) -> InteractiveParams {
+pub(crate) fn interactive_params(session_id: MakimaId, history: Vec<Message>) -> InteractiveParams {
     InteractiveParams {
         model: Model::from_id(ModelId::parse(TEST_MODEL).unwrap()),
         providers: Arc::default(),

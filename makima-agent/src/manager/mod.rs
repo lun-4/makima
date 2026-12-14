@@ -22,6 +22,7 @@ use crate::test_util::Checkpoints;
 #[cfg(debug_assertions)]
 pub use test_support::ManagerCheckpoint;
 mod activation;
+mod calls;
 mod managed;
 mod types;
 mod work;

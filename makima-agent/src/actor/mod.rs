@@ -12,6 +12,7 @@
 //! edits have no turn identity. Removed queued turns receive a terminal outcome.
 
 mod actor_error;
+mod calls;
 mod config;
 pub use config::{ConfigChange, ConfigCommit, ConfigPatch, ModeCeiling, rediscovered_model};
 pub(crate) mod delivery;

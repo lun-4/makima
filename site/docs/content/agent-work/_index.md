@@ -88,6 +88,18 @@ Late reports can resume an idle or locally cancelled parent. A continuation has 
 
 A failed continuation keeps reports it has not consumed, without retrying automatically. Explicit work or a newly completed child turn can trigger recovery. Cancellation also preserves pending reports and allows a later continuation. Recorded pending reports survive a restart with their delivery state.
 
+## Background calls
+
+A running tool call can move to the background. The user moves it with `Ctrl+B`. The `bash` tool moves its own call with `background = true`, or at its timeout when [`background_on_timeout`](/docs/configuration/) is on. The turn continues with a receipt, and the result arrives later as a message to the agent that made the call. The result of a subagent's call does not go to its parent.
+
+A busy agent receives the result before its next model request. An idle agent receives it in a new turn, in the TUI, SDK mode and ACP. Results arrive in the order the calls ended. One model request takes up to 8 waiting results and reports, or fewer when they are long. The rest follow with later requests, and no limit discards a result.
+
+Cancelling a turn does not stop the calls it moved to the background. `task_stop` stops one, and its final result still arrives. Closing an agent cancels its background calls and discards their results.
+
+A subagent's turn does not wait for its background calls. Its parent can receive a report of that turn, and another one after the result arrives. An agent with a background call counts as active for the agent limits, and it cannot be retired until the call ends.
+
+A background call does not survive a restart, and its agent is not told that the call was lost.
+
 ## Task waits
 
 `task_wait` observes one exact turn. Without a `turn_id`, it selects the task's latest turn once, including a continuation started to process child reports. Messages that join that turn extend its work. A wait never follows a later turn. A waiting agent releases its turn capacity so its descendants can run.
