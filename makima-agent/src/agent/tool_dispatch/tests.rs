@@ -117,6 +117,21 @@ fn doom_loop_detection(name: &str, history: &[(&str, &str)], expected: bool) {
     assert_eq!(recent_calls(&entries).is_doom_loop(name, &input), expected);
 }
 
+#[test_case("read", json!({"path": "/a", "offset": 1}), json!({"offset": 1, "path": "/a"}), true ; "reordered_keys")]
+#[test_case("bash", json!({"command": "ls"}), json!({"command": "\n ls "}), true ; "padded_string")]
+#[test_case("todo_write", json!({"todos": [{"content": "a", "status": "pending"}]}), json!({"todos": [{"status": "pending", "content": " a"}]}), true ; "nested_in_array")]
+#[test_case("edit", json!({"path": "/a", "new_string": "x"}), json!({"new_string": "x", "path": "/a"}), true ; "reordered_keys_in_file_write")]
+#[test_case("edit", json!({"path": "/a", "new_string": "x"}), json!({"path": "/a", "new_string": "    x"}), false ; "reindented_file_write")]
+#[test_case("functions.edit", json!({"path": "/a", "new_string": "x"}), json!({"path": "/a", "new_string": "    x"}), false ; "reindented_file_write_with_prefixed_name")]
+#[test_case("batch", json!({"tool_calls": [{"tool": "edit", "new_string": "x"}]}), json!({"tool_calls": [{"tool": "edit", "new_string": "    x"}]}), false ; "reindented_file_write_in_batch")]
+#[test_case("bash", json!({"command": "grep 'a  b'"}), json!({"command": "grep 'a b'"}), false ; "interior_whitespace")]
+#[test_case("read", json!({"path": "/a", "offset": 1}), json!({"path": "/a", "offset": 201}), false ; "paginated_read")]
+#[test_case("batch", json!({"tool_calls": ["a", "b"]}), json!({"tool_calls": ["b", "a"]}), false ; "reordered_array")]
+fn doom_loop_input_normalization(name: &str, input: Value, variant: Value, expected: bool) {
+    let history = [(name, input.clone()), (name, variant)];
+    assert_eq!(recent_calls(&history).is_doom_loop(name, &input), expected);
+}
+
 const DEFERRED_TOOL: &str = "deferred_output_probe";
 const DEFERRED_SECRET: &str = "sensitive content";
 const DEFERRED_REDACTED: &str = "[redacted]";

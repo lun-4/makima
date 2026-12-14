@@ -22,8 +22,9 @@ use crate::tools::hook::{
 use crate::tools::offload::{OutputLimitOptions, OutputLimits, PreviewShape};
 use crate::tools::registry::{InstalledHook, RegisteredTool, ToolExecResult, ToolInvocation};
 use crate::tools::{
-    CallOrigin, DEADLINE_EXCEEDED, Deadline, LocalTool, LocalToolFn, ToolAudience, ToolContext,
-    ToolOutputMode, TurnToolRoute, canonical_tool_name, is_file_write_tool, truncate_scope,
+    BATCH_TOOL_NAME, CallOrigin, DEADLINE_EXCEEDED, Deadline, LocalTool, LocalToolFn, ToolAudience,
+    ToolContext, ToolOutputMode, TurnToolRoute, canonical_tool_name, is_file_write_tool,
+    truncate_scope,
 };
 use crate::{
     AgentError, AgentEvent, EventSender, ReasonedCancelToken, SessionMailbox, ToolDoneEvent,
@@ -57,7 +58,7 @@ const HOOK_CHAIN_MAX: Duration = Duration::from_secs(60);
 
 fn doom_loop_message() -> String {
     format!(
-        "You have called this tool with identical input {DOOM_LOOP_THRESHOLD} times in a row. You are stuck in a loop. Break out and try a different approach."
+        "You have called this tool with the same (or nearly identical) input {DOOM_LOOP_THRESHOLD} times in a row. You are stuck in a loop. Break out and try a different approach."
     )
 }
 
@@ -68,14 +69,23 @@ impl RecentCalls {
         Self(VecDeque::new())
     }
 
-    fn hash_input(input: &Value) -> u64 {
+    /// Key order never matters, as `Value` hashes objects by sorted key.
+    /// Whitespace around a string does not either, except to a tool that writes
+    /// files, or a batch that may hold one: there a call may differ only in the
+    /// indentation it corrects.
+    fn hash_input(name: &str, input: &Value) -> u64 {
+        let name = canonical_tool_name(name);
+        let mut input = Cow::Borrowed(input);
+        if !is_file_write_tool(name) && name != BATCH_TOOL_NAME {
+            trim_strings(input.to_mut());
+        }
         let mut h = DefaultHasher::new();
-        input.to_string().hash(&mut h);
+        input.hash(&mut h);
         h.finish()
     }
 
     fn is_doom_loop(&self, name: &str, input: &Value) -> bool {
-        let hash = Self::hash_input(input);
+        let hash = Self::hash_input(name, input);
         self.0.len() >= DOOM_LOOP_THRESHOLD - 1
             && self
                 .0
@@ -86,10 +96,20 @@ impl RecentCalls {
     }
 
     fn record(&mut self, name: String, input: &Value) {
-        self.0.push_back((name, Self::hash_input(input)));
+        let hash = Self::hash_input(&name, input);
+        self.0.push_back((name, hash));
         if self.0.len() > DOOM_LOOP_THRESHOLD {
             self.0.pop_front();
         }
+    }
+}
+
+fn trim_strings(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = text.trim().to_owned(),
+        Value::Array(items) => items.iter_mut().for_each(trim_strings),
+        Value::Object(fields) => fields.values_mut().for_each(trim_strings),
+        _ => {}
     }
 }
 
