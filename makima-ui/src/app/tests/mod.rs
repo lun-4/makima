@@ -1159,6 +1159,31 @@ fn settle_command_palette(app: &mut App) {
     );
 }
 
+#[test]
+fn undo_takes_back_a_paste_then_the_typed_words() {
+    let mut app = test_app();
+    for c in "fix  this ".chars() {
+        app.update(Msg::Key(key(KeyCode::Char(c))));
+    }
+    app.update(Msg::Paste("pasted\nacross\nlines".into()));
+
+    for expected in ["fix  this ", "fix  ", ""] {
+        app.update(Msg::Key(kb::UNDO.to_key_event()));
+        assert_eq!(app.input_box.buffer.value(), expected);
+    }
+}
+
+#[test]
+fn undo_does_not_bring_back_a_sent_prompt() {
+    let mut app = test_app();
+    type_and_submit(&mut app, "sent prompt");
+    assert!(app.input_box.is_empty());
+
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+
+    assert!(app.input_box.is_empty());
+}
+
 fn type_slash(app: &mut App) {
     app.update(Msg::Key(key(KeyCode::Char('/'))));
     settle_command_palette(app);
