@@ -12,6 +12,7 @@ pub mod clock;
 pub mod contract;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fault;
+pub mod import_state;
 pub mod netfs;
 mod registry;
 pub mod settings;

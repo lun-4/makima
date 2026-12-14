@@ -31,7 +31,7 @@ use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
@@ -51,7 +51,9 @@ use makima_storage::plans::{
 use makima_storage::session_state::{
     StateChange, StoredCancellationReason, StoredStateRecord, StoredTurnOrigin, StoredTurnStatus,
 };
-use makima_storage::sessions::{HistorySnapshot, Prefs, SESSIONS_DIR, Session, read_prefs};
+use makima_storage::sessions::{
+    HistorySnapshot, Prefs, SESSIONS_DIR, Session, read_prefs, write_prefs,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
@@ -100,7 +102,6 @@ const HIGH: &str = "high";
 const LOW: &str = "low";
 const OFF_EFFORT: &str = "none";
 const APP_DIR: &str = makima_storage::paths::APP_NAME;
-const PREFS_FILE: &str = "prefs.json";
 const CATALOG_CACHE_FILE: &str = "models-dev-catalog.json";
 /// Any request that leaves loopback dies here instead of reaching the network.
 const DEAD_PROXY: &str = "http://127.0.0.1:1";
@@ -456,8 +457,9 @@ fn scenario_reaches_the_provider_alike(frontend: Frontend, scenario: Scenario) {
     let state = state_dir(home.path());
     if let Some(output) = print_output {
         assert_eq!(output.join().unwrap(), REPLY, "{log}");
-        assert!(
-            !prefs_path(home.path()).exists(),
+        assert_eq!(
+            read_prefs(&state).default_thinking,
+            None,
             "print saves no preferences"
         );
         assert_eq!(read_model(&state), None, "print saves no preferences");
@@ -511,15 +513,11 @@ fn bad_thinking_level_fails_the_command(frontend: Frontend) {
     }
     drop(stdin);
     assert!(wait_exit(child).success(), "{}", stderr.join().unwrap());
-    assert!(!prefs_path(home.path()).exists());
+    assert_eq!(read_prefs(&state_dir(home.path())).default_thinking, None);
 }
 
 fn state_dir(home: &Path) -> StateDir {
     StateDir::from_path(home.join(".local/state").join(APP_DIR))
-}
-
-fn prefs_path(home: &Path) -> PathBuf {
-    state_dir(home).path().join(PREFS_FILE)
 }
 
 /// `echo prompt | makima`: input ends right after the prompt, yet the turn
@@ -1548,7 +1546,7 @@ fn write_config(home: &Path, base_url: &str, setup: Setup) {
         let prefs = Prefs {
             default_thinking: Some(StoredThinking::Effort { level }),
         };
-        std::fs::write(state.join(PREFS_FILE), serde_json::to_vec(&prefs).unwrap()).unwrap();
+        write_prefs(&StateDir::from_path(state), &prefs).unwrap();
     }
 }
 

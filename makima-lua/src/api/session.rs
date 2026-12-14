@@ -451,7 +451,6 @@ mod tests {
     use super::*;
     use crate::api::env::StateDirOverride;
     use crate::api::util::command::NO_UI_ERR;
-    use std::fs;
 
     use crate::session_snapshot::not_live;
     use makima_providers::{ContentBlock, Role};
@@ -465,11 +464,13 @@ mod tests {
     use makima_storage::checkpoint::{CheckpointWriter, accept_all};
     use makima_storage::defaults::SUPERSEDED;
     use makima_storage::sessions::{Prefs, read_prefs, write_prefs};
+    use makima_storage::store::fault::FaultStore;
+    use makima_storage::store::{SqliteStore, Store, StoreError, install};
     use mlua::{LuaSerdeExt, Table, Value};
     use serde_json::json;
     use test_case::test_case;
 
-    const PREFS_FILE: &str = "prefs.json";
+    const STORE_FAILURE: &str = "broken";
     const WRONG_TYPE_ERR: &str = "invalid type: string, expected table";
     const INVALID_ID_ERR: &str = "invalid base58";
 
@@ -507,8 +508,15 @@ mod tests {
     #[test_case(true ; "write_failure")]
     fn set_default_thinking_returns_once_the_write_settled(blocked: bool) {
         let directory = tempfile::TempDir::new().unwrap();
+        let fault = Arc::new(FaultStore::new(Arc::new(
+            SqliteStore::open(directory.path()).unwrap(),
+        )));
+        install(
+            &StateDir::from_path(directory.path().to_path_buf()),
+            Arc::clone(&fault) as Arc<dyn Store>,
+        );
         if blocked {
-            fs::create_dir(directory.path().join(PREFS_FILE)).unwrap();
+            fault.fail_writes(Some(StoreError::Io(STORE_FAILURE.to_owned())));
         }
         let lua = lua_with_session(None);
         lua.set_app_data(StateDirOverride(directory.path().to_path_buf()));

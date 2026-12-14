@@ -632,10 +632,6 @@ impl InputBox {
         self.last_total_lines
     }
 
-    pub fn history(&self) -> &InputHistory {
-        &self.history
-    }
-
     pub(crate) fn replace_history_from(&mut self, other: &mut Self) {
         self.history = mem::take(&mut other.history);
     }

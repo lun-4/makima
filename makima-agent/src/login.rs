@@ -12,9 +12,9 @@ use makima_providers::login::{
 };
 use makima_providers::registry::{Entry, ProviderRegistry};
 use makima_providers::{AgentError, ModelId, ModelTier};
+use makima_storage::StateDir;
 use makima_storage::auth::{delete_credentials, load_credentials, save_credentials};
-use makima_storage::defaults::DefaultsStore;
-use makima_storage::{StateDir, StorageError};
+use makima_storage::defaults::{DefaultsStore, is_transient};
 use serde_json::Value;
 use tracing::warn;
 
@@ -127,7 +127,8 @@ pub async fn drive_login(
     .filter(|model| policy.allows(model));
     if let Some(model) = &model {
         match DefaultsStore::shared(storage).save(Some(model), None) {
-            Ok(()) | Err(StorageError::LockBusy(_)) => {}
+            Ok(()) => {}
+            Err(error) if is_transient(&error) => {}
             Err(error) => {
                 warn!(provider = %id, %model, error = %error, "login default model not saved")
             }

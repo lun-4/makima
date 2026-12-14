@@ -1,15 +1,21 @@
+//! Submitted prompts, newest last. Each entry is stored as it is pushed, so
+//! two makimas sharing a state dir keep each other's entries.
+
 use std::collections::VecDeque;
-use std::fs;
 
-use crate::{StateDir, StorageError, atomic_write};
+use tracing::warn;
 
-const HISTORY_FILE: &str = "input_history.json";
+use crate::StateDir;
+
+pub(crate) const HISTORY_FILE: &str = "input_history.json";
 pub const MAX_ENTRIES: usize = 100;
 
 #[derive(Debug)]
 pub struct InputHistory {
     entries: VecDeque<String>,
     max_entries: usize,
+    /// Where pushes are stored; `None` keeps the history in memory only.
+    dir: Option<StateDir>,
 }
 
 impl Default for InputHistory {
@@ -17,54 +23,46 @@ impl Default for InputHistory {
         Self {
             entries: VecDeque::new(),
             max_entries: MAX_ENTRIES,
+            dir: None,
         }
     }
 }
 
 impl InputHistory {
+    /// The newest `max_entries` stored in `dir`, which later pushes are
+    /// stored in too.
     pub fn load(dir: &StateDir, max_entries: usize) -> Self {
-        let path = dir.path().join(HISTORY_FILE);
-        let data = match fs::read(&path) {
-            Ok(d) => d,
-            Err(_) => {
-                return Self {
-                    entries: VecDeque::new(),
-                    max_entries,
-                };
-            }
-        };
-        let items: Vec<String> = serde_json::from_slice(&data).unwrap_or_default();
-        let mut history = Self {
-            entries: VecDeque::with_capacity(max_entries),
+        let entries = dir
+            .store()
+            .and_then(|store| store.input_history(max_entries))
+            .unwrap_or_else(|error| {
+                warn!(%error, "input history unreadable, starting empty");
+                Vec::new()
+            });
+        Self {
+            entries: entries.into(),
             max_entries,
-        };
-        for entry in items {
-            history.push_inner(entry);
+            dir: Some(dir.clone()),
         }
-        history
     }
 
-    pub fn save(&self, dir: &StateDir) -> Result<(), StorageError> {
-        let data = serde_json::to_vec(&self.entries)?;
-        atomic_write(&dir.path().join(HISTORY_FILE), &data)
-    }
-
+    /// Blocking: a loaded history stores the entry before it returns.
     pub fn push(&mut self, entry: String) {
-        let trimmed = entry.trim().to_string();
-        if trimmed.is_empty() {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() || self.entries.back().is_some_and(|last| last == trimmed) {
             return;
         }
-        self.push_inner(trimmed);
-    }
-
-    fn push_inner(&mut self, entry: String) {
-        if self.entries.back().is_some_and(|last| *last == entry) {
-            return;
+        if let Some(dir) = &self.dir
+            && let Err(error) = dir
+                .store()
+                .and_then(|store| store.push_input_history(trimmed, self.max_entries))
+        {
+            warn!(%error, "input history entry not saved");
         }
         if self.entries.len() == self.max_entries {
             self.entries.pop_front();
         }
-        self.entries.push_back(entry);
+        self.entries.push_back(trimmed.to_owned());
     }
 
     pub fn len(&self) -> usize {
@@ -83,12 +81,17 @@ impl InputHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use test_case::test_case;
+
+    const OVERFLOW: usize = 50;
 
     fn tmp_dir() -> (tempfile::TempDir, StateDir) {
         let tmp = tempfile::tempdir().unwrap();
         let dir = StateDir::from_path(tmp.path().to_path_buf());
         (tmp, dir)
+    }
+
+    fn entries(history: &InputHistory) -> Vec<&str> {
+        (0..history.len()).filter_map(|i| history.get(i)).collect()
     }
 
     #[test]
@@ -98,17 +101,14 @@ mod tests {
         history.push("a".into());
         history.push("b".into());
         history.push("c".into());
-        history.save(&dir).unwrap();
         let loaded = InputHistory::load(&dir, MAX_ENTRIES);
-        assert_eq!(loaded.len(), 3);
-        assert_eq!(loaded.get(0), Some("a"));
-        assert_eq!(loaded.get(2), Some("c"));
+        assert_eq!(entries(&loaded), ["a", "b", "c"]);
     }
 
     #[test]
     fn truncates_to_max_entries() {
         let mut history = InputHistory::default();
-        for i in 0..150 {
+        for i in 0..MAX_ENTRIES + OVERFLOW {
             history.push(format!("entry{i}"));
         }
         assert_eq!(history.len(), MAX_ENTRIES);
@@ -117,17 +117,29 @@ mod tests {
     }
 
     #[test]
+    fn input_history_trimmed_in_the_store() {
+        let (_tmp, dir) = tmp_dir();
+        let mut history = InputHistory::load(&dir, MAX_ENTRIES);
+        for i in 0..MAX_ENTRIES + OVERFLOW {
+            history.push(format!("entry{i}"));
+        }
+        let loaded = InputHistory::load(&dir, MAX_ENTRIES + OVERFLOW);
+        assert_eq!(loaded.len(), MAX_ENTRIES);
+        assert_eq!(loaded.get(0), Some("entry50"));
+    }
+
+    #[test]
     fn rejects_consecutive_duplicates() {
-        let mut history = InputHistory::default();
-        history.push("a".into());
-        history.push("a".into());
-        history.push("b".into());
-        history.push("b".into());
-        history.push("a".into());
-        assert_eq!(history.len(), 3);
-        assert_eq!(history.get(0), Some("a"));
-        assert_eq!(history.get(1), Some("b"));
-        assert_eq!(history.get(2), Some("a"));
+        let (_tmp, dir) = tmp_dir();
+        let mut history = InputHistory::load(&dir, MAX_ENTRIES);
+        for entry in ["a", "a", "b", "b", "a"] {
+            history.push(entry.into());
+        }
+        assert_eq!(entries(&history), ["a", "b", "a"]);
+        assert_eq!(
+            entries(&InputHistory::load(&dir, MAX_ENTRIES)),
+            ["a", "b", "a"]
+        );
     }
 
     #[test]
@@ -142,14 +154,22 @@ mod tests {
         assert_eq!(history.get(0), Some("hello"));
     }
 
-    #[test_case(None      ; "missing_file")]
-    #[test_case(Some(b"not json" as &[u8]) ; "corrupt_file")]
-    fn load_bad_state_returns_empty(content: Option<&[u8]>) {
+    #[test]
+    fn missing_history_loads_empty() {
         let (_tmp, dir) = tmp_dir();
-        if let Some(data) = content {
-            fs::write(dir.path().join(HISTORY_FILE), data).unwrap();
-        }
-        let history = InputHistory::load(&dir, MAX_ENTRIES);
-        assert!(history.is_empty());
+        assert!(InputHistory::load(&dir, MAX_ENTRIES).is_empty());
+    }
+
+    #[test]
+    fn two_histories_keep_each_others_entries() {
+        let (_tmp, dir) = tmp_dir();
+        let mut first = InputHistory::load(&dir, MAX_ENTRIES);
+        let mut second = InputHistory::load(&dir, MAX_ENTRIES);
+        first.push("from first".into());
+        second.push("from second".into());
+        assert_eq!(
+            entries(&InputHistory::load(&dir, MAX_ENTRIES)),
+            ["from first", "from second"]
+        );
     }
 }

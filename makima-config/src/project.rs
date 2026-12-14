@@ -616,7 +616,11 @@ fn git_checkout_boundary(cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use makima_storage::trusted_folders::{DOCUMENT_FILE, LOCK_FILE, TrustStatus};
+    use std::sync::Arc;
+
+    use makima_storage::store::fault::FaultStore;
+    use makima_storage::store::{SqliteStore, Store, StoreError, install};
+    use makima_storage::trusted_folders::TrustStatus;
 
     use crate::TrustFileConfig;
     use test_case::test_case;
@@ -635,7 +639,7 @@ mod tests {
     const CANNOT_ASK: Option<TrustAnswer> = None;
     const PROJECTS_DIR: &str = "projects";
     const PROJECT_STATE_DIR: &str = "project-cbf29ce484222325";
-    const UNREADABLE_STORE: &str = "broken";
+    const STORE_FAILURE: &str = "broken";
     const GIT_DIR: &str = ".git";
     const GIT_FILE_POINTER: &str = "gitdir: ../main/.git/worktrees/linked\n";
     const HOME_ITSELF: &str = "";
@@ -702,6 +706,18 @@ mod tests {
         .unwrap();
         let storage = StateDir::from_path(state.path().to_path_buf());
         (state, project, storage)
+    }
+
+    /// Installs a store on `storage` whose reads or writes fail on demand.
+    fn faulty(storage: &StateDir, state: &Path) -> Arc<FaultStore> {
+        let inner: Arc<dyn Store> = Arc::new(SqliteStore::open(state).unwrap());
+        let fault = Arc::new(FaultStore::new(inner));
+        install(storage, Arc::clone(&fault) as Arc<dyn Store>);
+        fault
+    }
+
+    fn broken() -> Option<StoreError> {
+        Some(StoreError::Io(STORE_FAILURE.to_owned()))
     }
 
     fn record_prior(prior: Prior, storage: &StateDir, state: &Path, folder: &CanonicalFolder) {
@@ -1212,7 +1228,7 @@ mod tests {
         if store_trust {
             TrustedFolders::new(&storage).add(&folder, &[]).unwrap();
         } else {
-            fs::write(state.path().join(DOCUMENT_FILE), UNREADABLE_STORE).unwrap();
+            faulty(&storage, state.path()).fail_reads(broken());
         }
         fs::remove_dir_all(project.path().join(PROJECT_DIR)).unwrap();
 
@@ -1235,7 +1251,8 @@ mod tests {
     #[test]
     fn corrupt_state_skips_config_but_a_failed_save_keeps_session_trust() {
         let (state, project, storage) = setup();
-        fs::write(state.path().join(DOCUMENT_FILE), UNREADABLE_STORE).unwrap();
+        let fault = faulty(&storage, state.path());
+        fault.fail_reads(broken());
 
         let answered = answer_question(
             &storage,
@@ -1245,8 +1262,8 @@ mod tests {
         assert!(!answered.config.is_trusted());
         assert!(answered.warning.contains(SKIPPED), "{:?}", answered.warning);
 
-        fs::remove_file(state.path().join(DOCUMENT_FILE)).unwrap();
-        fs::create_dir(state.path().join(LOCK_FILE)).unwrap();
+        fault.fail_reads(None);
+        fault.fail_writes(broken());
 
         // Invariant 5's one documented exception: the grant the user just gave
         // holds for this process, and the failure to save it is reported.

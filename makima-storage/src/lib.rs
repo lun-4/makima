@@ -91,8 +91,8 @@ pub enum StorageError {
     NotFound(String),
     #[error("slug collision after max attempts")]
     SlugCollision,
-    #[error("{} is held by another process", .0.display())]
-    LockBusy(PathBuf),
+    #[error(transparent)]
+    Store(#[from] store::StoreError),
 }
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), StorageError> {
@@ -132,13 +132,6 @@ pub(crate) fn atomic_write_owner_only(path: &Path, data: &[u8]) -> Result<(), St
     persist(tmp, &path)
 }
 
-/// The trimmed content of a one-value file, `None` when missing or blank.
-pub(crate) fn read_trimmed(path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
-    let value = raw.trim();
-    (!value.is_empty()).then(|| value.to_owned())
-}
-
 /// `into_parts` drops the auto-cleanup-on-drop guarantee, but we need the
 /// File handle closed (Windows can't rename an open file) and tempfile's
 /// `persist()` doesn't support the fibonacci backoff retry that Windows
@@ -176,7 +169,7 @@ pub fn sync_directory(_path: &Path) -> io::Result<()> {
 /// permissions problem (different user, immutable flag, etc.) that
 /// retrying will not fix, so we just call rename once.
 #[cfg(windows)]
-fn retry_rename(src: &Path, dest: &Path) -> std::io::Result<()> {
+pub(crate) fn retry_rename(src: &Path, dest: &Path) -> std::io::Result<()> {
     let mut a: u64 = 0;
     let mut b: u64 = 1;
     for _ in 0..RENAME_ATTEMPTS {
@@ -195,7 +188,7 @@ fn retry_rename(src: &Path, dest: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn retry_rename(src: &Path, dest: &Path) -> std::io::Result<()> {
+pub(crate) fn retry_rename(src: &Path, dest: &Path) -> std::io::Result<()> {
     fs::rename(src, dest)
 }
 

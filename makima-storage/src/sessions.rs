@@ -31,6 +31,7 @@ use crate::session_state::{
     StoredStateRecord, StoredTurnResult,
 };
 use crate::store::StoreError;
+use crate::store::settings;
 use crate::store::summary::SummaryFold;
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
@@ -322,19 +323,25 @@ pub struct Prefs {
     pub default_thinking: Option<StoredThinking>,
 }
 
-pub const PREFS_FILE: &str = "prefs.json";
+pub(crate) const PREFS_FILE: &str = "prefs.json";
 
 pub fn read_prefs(state_dir: &StateDir) -> Prefs {
-    let path = state_dir.path().join(PREFS_FILE);
-    fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
+    state_dir
+        .store()
+        .and_then(|store| settings::read_json(store.as_ref(), settings::PREFS))
+        .unwrap_or_else(|error| {
+            warn!(%error, "preferences unreadable, using defaults");
+            None
+        })
         .unwrap_or_default()
 }
 
 pub fn write_prefs(state_dir: &StateDir, prefs: &Prefs) -> Result<(), StorageError> {
-    let path = state_dir.path().join(PREFS_FILE);
-    atomic_write(&path, &serde_json::to_vec_pretty(prefs)?)
+    Ok(settings::write_json(
+        state_dir.store()?.as_ref(),
+        settings::PREFS,
+        prefs,
+    )?)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
