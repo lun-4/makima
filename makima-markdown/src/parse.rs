@@ -5,9 +5,8 @@ use std::ops::Range;
 use pulldown_cmark::{CodeBlockKind, Event, OffsetIter, Options, Parser, Tag, TagEnd};
 
 use crate::mask::{is_line_break, mask};
-use crate::{Block, Emphasis, InlineLine, InlineSpan, SpanKind};
+use crate::{Block, Emphasis, InlineLine, InlineSpan, Marker, Row, SpanKind};
 
-const BULLET: &str = "• ";
 /// Quotes and list items recurse, so a long run of markers must not set the stack depth.
 const MAX_DEPTH: usize = 16;
 const BLANKS: [char; 2] = [' ', '\t'];
@@ -15,7 +14,7 @@ const LINE_ENDS: [char; 2] = ['\n', '\r'];
 const TAB_STOP: usize = 4;
 /// With more blanks than this after a list marker, the item starts with indented code.
 const MAX_MARKER_PADDING: usize = 4;
-const ESCAPED_PIPE: &str = "\\|";
+pub(crate) const ESCAPED_PIPE: &str = "\\|";
 
 pub fn parse(text: &str) -> Vec<Block> {
     let masked = mask(text);
@@ -54,7 +53,7 @@ pub fn block_starts(text: &str) -> Vec<usize> {
     starts
 }
 
-fn events(masked: &str) -> OffsetIter<'_> {
+pub(crate) fn events(masked: &str) -> OffsetIter<'_> {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     Parser::new_ext(masked, options).into_offset_iter()
@@ -73,6 +72,33 @@ fn columns(text: &str) -> usize {
 
 fn blanks(text: &str) -> usize {
     text.len() - text.trim_start_matches(BLANKS).len()
+}
+
+/// A code span without its backticks, and without the blank on each side that is only
+/// padding, as in "`` ` ``".
+pub(crate) fn code_in_span(text: &str, range: Range<usize>) -> Range<usize> {
+    let source = &text[range.clone()];
+    let ticks = source.len() - source.trim_start_matches('`').len();
+    let code = range.start + ticks..range.end - ticks;
+    let inner = &text[code.clone()];
+    if inner.starts_with(' ') && inner.ends_with(' ') && !inner.trim_matches(' ').is_empty() {
+        code.start + 1..code.end - 1
+    } else {
+        code
+    }
+}
+
+fn empty_line(start: usize) -> InlineLine {
+    InlineLine {
+        range: start..start,
+        spans: Vec::new(),
+    }
+}
+
+/// Where the source of the first event of a line starts. The range of an escaped
+/// character leaves out its backslash.
+fn inline_start(text: &str, event: &Range<usize>) -> usize {
+    event.start - usize::from(text[..event.start].ends_with('\\'))
 }
 
 fn is_inline(event: &Event<'_>) -> bool {
@@ -111,9 +137,7 @@ impl Reader<'_> {
         let mut blocks = Vec::new();
         while let Some((event, range)) = self.events.peek() {
             if is_inline(event) {
-                // The range of an escaped character leaves out its backslash.
-                let escape = usize::from(self.text[..range.start].ends_with('\\'));
-                let start = range.start - escape;
+                let start = inline_start(self.text, range);
                 self.gap(start, &mut blocks);
                 blocks.extend(self.paragraph(start).into_iter().map(Block::Line));
                 continue;
@@ -130,15 +154,22 @@ impl Reader<'_> {
             match event {
                 // Its text follows, as it does right in the item of a tight list.
                 Event::Start(Tag::Paragraph) => {}
-                Event::Start(Tag::Heading { .. }) => {
-                    let lines = self.inline(vec![InlineLine::new()]);
+                Event::Start(Tag::Heading { level, .. }) => {
+                    let start = match self.events.peek() {
+                        Some((event, text)) if is_inline(event) => inline_start(self.text, text),
+                        _ => range.start,
+                    };
+                    let lines = self.inline(vec![empty_line(start)]);
                     self.events.next();
                     self.cursor = range.end;
-                    blocks.extend(lines.into_iter().map(Block::Heading));
+                    blocks.extend(lines.into_iter().map(|line| Block::Heading {
+                        level: level as usize,
+                        line,
+                    }));
                 }
                 Event::Rule => {
                     self.cursor = range.end;
-                    blocks.push(Block::Rule);
+                    blocks.push(Block::Rule(range));
                 }
                 Event::Start(Tag::CodeBlock(kind)) => blocks.push(self.code_block(kind, range)),
                 Event::Start(Tag::Table(_)) => self.table(range.end, &mut blocks),
@@ -159,7 +190,7 @@ impl Reader<'_> {
                     }
                     self.cursor = range.end;
                     let text = &self.text[range.clone()];
-                    let mut lines = vec![InlineLine::new()];
+                    let mut lines = vec![empty_line(range.start)];
                     self.push_text(&mut lines, range.start..range.start + text.trim_end().len());
                     blocks.extend(lines.into_iter().map(Block::Line));
                 }
@@ -210,11 +241,12 @@ impl Reader<'_> {
                 text_start..text_start
             };
             if indent.end < end {
-                let mut lines = vec![InlineLine::new()];
+                let mut lines = vec![empty_line(indent.start)];
                 self.push_text(&mut lines, indent.start..end);
                 blocks.extend(lines.into_iter().map(Block::Line));
             } else if opens_line && line.ends_with('\n') {
-                blocks.push(Block::Line(InlineLine::new()));
+                let line_end = start + line.trim_end_matches(LINE_ENDS).len();
+                blocks.push(Block::Line(empty_line(line_end)));
             }
         }
     }
@@ -239,12 +271,10 @@ impl Reader<'_> {
                 .trim_start_matches(|c: char| c.is_ascii_digit())
                 .len();
         let marker_end = self.text.len() - source.len() + digits + 1;
-        let marker = match number {
-            Some(number) => {
-                let delimiter = &self.text[marker_end - 1..marker_end];
-                format!("{:indent$}{number}{delimiter} ", "")
-            }
-            None => format!("{:indent$}{BULLET}", ""),
+        let marker = Marker {
+            indent,
+            number,
+            range: marker_end - digits - 1..marker_end,
         };
 
         let padding = blanks(&self.text[marker_end..]);
@@ -277,38 +307,36 @@ impl Reader<'_> {
         }
         self.events.next();
         self.cursor = range.end;
-        let lang = match kind {
-            CodeBlockKind::Indented => String::new(),
+        let fence = match kind {
+            CodeBlockKind::Indented => None,
             CodeBlockKind::Fenced(_) => {
                 let Some((fence, _)) = self.text[range.start..].split_once('\n') else {
                     // The fence is still streaming in, or is all there is.
-                    let mut line = vec![InlineLine::new()];
-                    self.push_text(&mut line, range);
-                    return Block::Line(line.remove(0));
+                    let mut lines = vec![empty_line(range.start)];
+                    self.push_text(&mut lines, range);
+                    return Block::Line(lines.remove(0));
                 };
-                fence.trim_start_matches(['`', '~']).trim().to_owned()
+                Some(range.start..range.start + fence.trim_end().len())
             }
         };
-        Block::Code { lang, code }
+        Block::Code { fence, code }
     }
 
     fn table(&mut self, end: usize, blocks: &mut Vec<Block>) {
-        blocks.push(Block::Table {
-            rows: Vec::new(),
-            header_end: 1,
-        });
+        let mut is_header = true;
         self.in_table = true;
         while let Some((_, range)) = self
             .events
             .next_if(|(event, _)| matches!(event, Event::Start(_)))
         {
-            let mut row = Vec::new();
+            let mut cells = Vec::new();
             while let Some((_, cell)) = self
                 .events
                 .next_if(|(event, _)| matches!(event, Event::Start(_)))
             {
                 self.cursor = cell.start;
-                row.push(self.inline(vec![InlineLine::new()]));
+                let start = cell.start + blanks(&self.text[cell]);
+                cells.push(self.inline(vec![empty_line(start)]));
                 self.events.next();
             }
             self.events.next();
@@ -317,20 +345,31 @@ impl Reader<'_> {
             let rest = self.text[self.cursor..range.end].trim_end();
             let rest = rest.strip_suffix('|').unwrap_or(rest).trim_end();
             if rest.contains(|c: char| c != '|' && !c.is_whitespace())
-                && let Some(last) = row.last_mut()
+                && let Some(last) = cells.last_mut()
             {
                 self.push_text(last, self.cursor..self.cursor + rest.len());
             }
 
-            let has_pipe = self.masked[range].contains('|');
+            let has_pipe = self.masked[range.clone()].contains('|');
+            let row_end = range.start + self.text[range.clone()].trim_end().len();
+            let row = Row {
+                range: range.start..row_end,
+                cells,
+            };
             match blocks.last_mut() {
-                Some(Block::Table { rows, .. }) if has_pipe || rows.is_empty() => rows.push(row),
+                _ if mem::take(&mut is_header) => blocks.push(Block::Table {
+                    separator: self.line_at(range.end),
+                    rows: vec![row],
+                    header_end: 1,
+                }),
+                Some(Block::Table { rows, .. }) if has_pipe => rows.push(row),
                 _ if has_pipe => blocks.push(Block::Table {
+                    separator: range.end..range.end,
                     rows: vec![row],
                     header_end: 0,
                 }),
                 // Text right below a table is not part of it.
-                _ => blocks.extend(row.into_iter().take(1).flatten().map(Block::Line)),
+                _ => blocks.extend(row.cells.into_iter().take(1).flatten().map(Block::Line)),
             }
         }
         self.in_table = false;
@@ -344,7 +383,10 @@ impl Reader<'_> {
             && let Some((_, next)) = self.events.peek()
             && next.start == row_start
         {
-            rows.push(vec![vec![InlineLine::new()]]);
+            rows.push(Row {
+                range: row_start..self.text.len(),
+                cells: vec![vec![empty_line(row_start)]],
+            });
             self.events
                 .next_if(|(event, _)| matches!(event, Event::Start(Tag::Paragraph)));
             self.inline(Vec::new());
@@ -352,9 +394,10 @@ impl Reader<'_> {
     }
 
     fn paragraph(&mut self, start: usize) -> Vec<InlineLine> {
-        let mut lines = vec![InlineLine::new()];
         let indent = self.indent(line_start(self.text, start));
+        let mut lines = vec![empty_line(start)];
         if indent.end == start {
+            lines = vec![empty_line(indent.start)];
             self.push_text(&mut lines, indent);
         }
         self.inline(lines)
@@ -392,19 +435,26 @@ impl Reader<'_> {
                 Event::TaskListMarker(checked) => {
                     let kind = SpanKind::Checkbox { checked };
                     self.push(&mut lines, range.clone(), kind, emphasis);
+                    // It belongs to the marker of the item, so the text starts after it.
+                    if let Some(line) = lines.last_mut() {
+                        let start = range.end + blanks(&self.text[range.end..]);
+                        line.range = start..start;
+                    }
                 }
                 Event::SoftBreak | Event::HardBreak => {
+                    end_line(&mut lines, range.start);
                     self.break_line(&mut lines, range.end);
                 }
                 _ if self.is_line_break(&event, &range) => {
                     // At the end of a line, the tag and the line end are one break.
                     let rest = self.text[range.end..].trim_start_matches(BLANKS);
                     if !rest.is_empty() && !rest.starts_with(LINE_ENDS) {
-                        lines.push(InlineLine::new());
+                        end_line(&mut lines, range.end);
+                        lines.push(empty_line(self.text.len() - rest.len()));
                     }
                 }
                 _ => {
-                    let at_start = lines.last().is_none_or(Vec::is_empty);
+                    let at_start = lines.last().is_none_or(|line| line.spans.is_empty());
                     let skip = if at_start {
                         blanks(&self.text[range.clone()])
                     } else {
@@ -416,6 +466,7 @@ impl Reader<'_> {
             }
             self.cursor = range.end;
         }
+        end_line(&mut lines, self.cursor);
         lines
     }
 
@@ -430,14 +481,7 @@ impl Reader<'_> {
     }
 
     fn push_code(&self, lines: &mut Vec<InlineLine>, range: Range<usize>, emphasis: Emphasis) {
-        let source = &self.text[range.clone()];
-        let ticks = source.len() - source.trim_start_matches('`').len();
-        let mut code = range.start + ticks..range.end - ticks;
-        // One blank on each side is padding, as in "`` ` ``".
-        let inner = &self.text[code.clone()];
-        if inner.starts_with(' ') && inner.ends_with(' ') && !inner.trim_matches(' ').is_empty() {
-            code = code.start + 1..code.end - 1;
-        }
+        let mut code = code_in_span(self.text, range);
         while self.in_table
             && let Some(pipe) = self.text[code.clone()].find(ESCAPED_PIPE)
         {
@@ -471,6 +515,7 @@ impl Reader<'_> {
                     emphasis,
                 },
             );
+            end_line(lines, range.start + line.len());
             range.start = self.break_line(lines, newline + 1).min(range.end);
         }
         push_span(
@@ -487,7 +532,7 @@ impl Reader<'_> {
     fn break_line(&self, lines: &mut Vec<InlineLine>, start: usize) -> usize {
         let indent = self.indent(start);
         let text_start = indent.end;
-        lines.push(InlineLine::new());
+        lines.push(empty_line(indent.start));
         self.push_text(lines, indent);
         text_start
     }
@@ -508,8 +553,21 @@ impl Reader<'_> {
         end - extra.min(blanks)..end
     }
 
+    /// The rest of a line without what its containers put in front of it.
+    fn line_at(&self, line_start: usize) -> Range<usize> {
+        let start = self.indent(line_start).end;
+        let line = self.text[start..].lines().next().unwrap_or_default();
+        start..start + line.trim_end().len()
+    }
+
     fn column_of(&self, offset: usize) -> usize {
         columns(&self.text[line_start(self.text, offset)..offset])
+    }
+}
+
+fn end_line(lines: &mut [InlineLine], end: usize) {
+    if let Some(line) = lines.last_mut() {
+        line.range.end = end.max(line.range.start);
     }
 }
 
@@ -520,7 +578,8 @@ fn push_span(lines: &mut [InlineLine], span: InlineSpan) {
     if span.range.is_empty() {
         return;
     }
-    match line.last_mut() {
+    line.range.end = span.range.end;
+    match line.spans.last_mut() {
         Some(last)
             if last.range.end == span.range.start
                 && last.kind == span.kind
@@ -528,6 +587,6 @@ fn push_span(lines: &mut [InlineLine], span: InlineSpan) {
         {
             last.range.end = span.range.end;
         }
-        _ => line.push(span),
+        _ => line.spans.push(span),
     }
 }

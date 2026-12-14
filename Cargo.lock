@@ -3321,6 +3321,7 @@ dependencies = [
  "color-eyre",
  "criterion",
  "crossterm",
+ "fastrand",
  "flume 0.11.1",
  "futures-lite",
  "ignore",

@@ -608,16 +608,15 @@ fn emphasis_style_name_combos(
 #[test]
 fn markdown_style_highlight_is_inline() {
     for (bold, italic, underline) in [(true, false, false), (true, true, true)] {
-        let span = makima_markdown::render::Span {
-            text: "tok".into(),
-            style: makima_markdown::render::StyleToken::Highlight {
+        let span = makima_markdown::render::Span::new(
+            "tok",
+            makima_markdown::render::StyleToken::Highlight {
                 fg: (255, 128, 0),
                 bold,
                 italic,
                 underline,
             },
-            emphasis: makima_markdown::Emphasis::default(),
-        };
+        );
         assert_eq!(
             markdown_style(&span),
             SpanStyle::Inline(InlineStyle {

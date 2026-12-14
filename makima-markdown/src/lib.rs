@@ -8,12 +8,16 @@
 //! italic, strike). They compose freely, so `***x***` is bold+italic, and code inside
 //! bold keeps both.
 
+mod copy;
 mod mask;
 mod parse;
 pub mod render;
+#[cfg(test)]
+mod test_documents;
 
 use std::ops::Range;
 
+pub use copy::{Position, Selection, starts_with_text};
 pub use parse::{block_starts, parse};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -75,30 +79,95 @@ pub struct InlineSpan {
     pub emphasis: Emphasis,
 }
 
-pub type InlineLine = Vec<InlineSpan>;
+/// `range` is the source of the line with its delimiters, and without what its containers
+/// put in front of it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct InlineLine {
+    pub range: Range<usize>,
+    pub spans: Vec<InlineSpan>,
+}
 
 /// More than one line only where the source has a `<br>`.
 pub type Cell = Vec<InlineLine>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Row {
+    pub range: Range<usize>,
+    pub cells: Vec<Cell>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Marker {
+    /// Blanks in front of the list, beyond what its container asks for.
+    pub indent: usize,
+    /// The number to show, which can differ from the one in the source.
+    pub number: Option<u64>,
+    pub range: Range<usize>,
+}
+
+impl Marker {
+    /// The marker with the blank that follows it. `bullet` is used for unordered items.
+    pub(crate) fn text(&self, source: &str, bullet: &str) -> String {
+        let indent = " ".repeat(self.indent);
+        match self.number {
+            Some(number) => {
+                let delimiter = &source[self.range.end - 1..self.range.end];
+                format!("{indent}{number}{delimiter} ")
+            }
+            None => format!("{indent}{bullet} "),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Block {
-    /// One line of a paragraph, as broken in the source. Empty for a blank line.
+    /// One line of a paragraph, as broken in the source. Without spans for a blank line.
     Line(InlineLine),
-    Heading(InlineLine),
-    Rule,
+    Heading {
+        level: usize,
+        line: InlineLine,
+    },
+    Rule(Range<usize>),
     Code {
-        lang: String,
+        /// The opening fence with its language. Indented code has none.
+        fence: Option<Range<usize>>,
         /// In a list or quote, every line is a piece of its own.
         code: Vec<Range<usize>>,
     },
     Table {
-        rows: Vec<Vec<Cell>>,
+        /// The row of dashes below the header.
+        separator: Range<usize>,
+        rows: Vec<Row>,
         header_end: usize,
     },
     Quote(Vec<Block>),
     Item {
-        /// Drawn in front of the first line, with the indentation of the list.
-        marker: String,
+        marker: Marker,
         blocks: Vec<Block>,
     },
+}
+
+/// Fence characters in front of the language.
+pub(crate) fn split_fence(fence: &str) -> (&str, &str) {
+    let lang = fence.trim_start_matches(['`', '~']);
+    (&fence[..fence.len() - lang.len()], lang.trim())
+}
+
+/// The lines of a code block, without their line ends.
+pub(crate) fn code_lines(text: &str, code: &[Range<usize>]) -> Vec<Range<usize>> {
+    let mut lines: Vec<Range<usize>> = Vec::new();
+    let mut continues = false;
+    for piece in code {
+        let mut start = piece.start;
+        for line in text[piece.clone()].split_inclusive('\n') {
+            let end = start + line.trim_end_matches('\n').len();
+            match lines.last_mut() {
+                Some(last) if continues => last.end = end.max(last.end),
+                _ => lines.push(start..end),
+            }
+            start += line.len();
+            continues = !line.ends_with('\n');
+        }
+    }
+    lines
 }

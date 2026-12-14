@@ -116,6 +116,7 @@ pub struct MessagesPanel {
     lua_event_handle: EventHandle,
     restore_event_tx: Option<EventSender>,
     restore_target: Option<AgentRef>,
+    copy_markdown: bool,
     thinking_lines: i64,
     default_thinking_collapsed: bool,
     thinking_collapsed: bool,
@@ -200,6 +201,7 @@ impl MessagesPanel {
             lua_event_handle,
             restore_event_tx: None,
             restore_target: None,
+            copy_markdown: ui_config.copy_markdown,
             thinking_lines: ui_config.thinking_lines,
             default_thinking_collapsed: ui_config.thinking_lines != -1,
             thinking_collapsed: ui_config.thinking_lines != -1,
@@ -770,7 +772,7 @@ impl MessagesPanel {
             msg.result_expanded = true;
             let lines = build_message_lines(msg, width);
             if let Some(seg) = self.cache.get_mut(segment_index) {
-                seg.set_lines(lines);
+                seg.set_message_lines(lines, width);
             }
         }
         let offset = self
@@ -874,7 +876,7 @@ impl MessagesPanel {
                 let Some(seg) = self.cache.get_mut(seg_idx) else {
                     return false;
                 };
-                seg.set_lines(lines);
+                seg.set_message_lines(lines, width);
                 let new_height = seg.height(width);
                 if let Some((anchor_idx, rel)) = anchor
                     && anchor_idx == seg_idx
@@ -1436,7 +1438,12 @@ impl MessagesPanel {
     }
 
     pub fn extract_selection_text(&self, sel: &Selection, msg_area: Rect) -> String {
-        selection::extract_selection_text(&self.cache, self.viewport_width, sel, msg_area)
+        let width = self.viewport_width;
+        if self.copy_markdown {
+            selection::extract_markdown(&self.cache, &self.messages, width, sel, msg_area)
+        } else {
+            selection::extract_selection_text(&self.cache, width, sel, msg_area)
+        }
     }
 
     fn tool_in_progress(&self, tool_id: &str) -> bool {
@@ -1804,7 +1811,7 @@ impl MessagesPanel {
             .position(|s| s.msg_index == Some(msg_idx) && s.tool_id.is_none());
         let Some(seg_idx) = seg_idx else { return };
         if let Some(seg) = self.cache.get_mut(seg_idx) {
-            seg.set_lines(lines);
+            seg.set_message_lines(lines, width);
         }
     }
 
@@ -1905,12 +1912,15 @@ impl MessagesPanel {
                     let lines =
                         self.build_cached_thinking_indicator(&text, &prefix, self.viewport_width);
                     self.cache.push_spacer_if_needed();
-                    self.cache.push(Segment::with_lines(lines, Some(i)));
+                    let mut seg = Segment::with_lines(lines, Some(i));
+                    seg.layout_width = self.viewport_width;
+                    self.cache.push(seg);
                     continue;
                 }
                 let lines = build_message_lines(msg, self.viewport_width);
                 self.cache.push_spacer_if_needed();
                 let mut seg = Segment::with_lines(lines, Some(i));
+                seg.layout_width = self.viewport_width;
                 seg.set_images(message_images(msg));
                 self.cache.push(seg);
             }
@@ -2050,7 +2060,7 @@ impl MessagesPanel {
         let Some(seg) = self.cache.get_mut(seg_idx) else {
             return;
         };
-        seg.set_lines(lines);
+        seg.set_message_lines(lines, width);
     }
 }
 
@@ -2085,7 +2095,9 @@ fn message_search_text(msg: &DisplayMessage) -> String {
 }
 
 fn visible_message_text(msg: &DisplayMessage) -> &str {
-    if !msg.result_expanded {
+    if !msg.images.is_empty() && msg.text == IMAGE_PLACEHOLDER {
+        ""
+    } else if !msg.result_expanded {
         msg.result_preview.as_deref().unwrap_or(&msg.text)
     } else {
         &msg.text
@@ -2153,11 +2165,7 @@ fn logical_line_count(text: &str) -> usize {
 fn build_message_lines(msg: &DisplayMessage, width: u16) -> Vec<Line<'static>> {
     let style = message_style(&msg.role);
     let prefix = message_prefix(msg, &style);
-    let text = if !msg.images.is_empty() && msg.text == IMAGE_PLACEHOLDER {
-        ""
-    } else {
-        visible_message_text(msg)
-    };
+    let text = visible_message_text(msg);
     let mut lines = if msg.result_preview.is_some() {
         child_result_lines(text)
     } else if style.use_markdown {

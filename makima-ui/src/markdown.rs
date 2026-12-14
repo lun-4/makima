@@ -110,6 +110,7 @@ fn paint_line(line: &RLine, text_style: Style, t: &Theme) -> Line<'static> {
                  text,
                  style,
                  emphasis,
+                 ..
              }| {
                 Span::styled(
                     text.clone(),
@@ -159,7 +160,7 @@ fn prefix_line(prefix: &str, style: Style) -> Line<'static> {
 /// Inline block kinds (paragraph, heading, list) share line 1 with their
 /// prefix. Standalone kinds (code, table, hr) and quotes need a separate leader
 /// line.
-fn shares_line_with_prefix(line: &RLine) -> bool {
+pub(crate) fn shares_line_with_prefix(line: &RLine) -> bool {
     matches!(
         line.kind,
         LineKind::Paragraph | LineKind::Heading | LineKind::ListItem | LineKind::Blank
@@ -236,16 +237,23 @@ pub fn text_to_lines(
     width: u16,
     max_line_bytes: Option<usize>,
 ) -> Vec<Line<'static>> {
-    let truncated;
-    let text = match max_line_bytes {
-        Some(limit) => {
-            truncated = render::truncate_long_lines_at(text, limit);
-            truncated.as_ref()
-        }
-        None => text,
-    };
-    let semantic = render::Renderer::unwrapped().render(text, width);
+    let (_, semantic) = render_message(text, width, max_line_bytes);
     paint_semantic(&semantic, prefix, text_style, prefix_style)
+}
+
+/// The lines of a message before they are painted, and the text they are drawn from,
+/// in which long lines can be cut.
+pub(crate) fn render_message(
+    text: &str,
+    width: u16,
+    max_line_bytes: Option<usize>,
+) -> (Cow<'_, str>, Vec<RLine>) {
+    let text = match max_line_bytes {
+        Some(limit) => render::truncate_long_lines_at(text, limit),
+        None => Cow::Borrowed(text),
+    };
+    let lines = render::Renderer::unwrapped().render(&text, width);
+    (text, lines)
 }
 
 pub struct TruncatedOutput<'a> {
