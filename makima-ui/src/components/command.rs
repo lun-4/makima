@@ -24,7 +24,7 @@ use crate::components::coherent_completion::{Publication, Published};
 use crate::components::file_completion::{
     CompletionGridItem, CompletionGridState, render_completion_grid,
 };
-use crate::components::list_view::{accent_match, highlighted_spans};
+use crate::components::list_view::{ListViewport, accent_match, highlighted_spans};
 use crate::{
     repaint::{Cadence, Dirty},
     theme,
@@ -67,7 +67,7 @@ struct Match {
 }
 
 pub struct CommandPalette {
-    command_selected: usize,
+    command_viewport: ListViewport,
     command_query: String,
     argument_selected: usize,
     argument_scroll_offset: usize,
@@ -186,7 +186,7 @@ impl CommandPalette {
     ) -> Self {
         let nucleo = Self::build_nucleo(&snapshot);
         Self {
-            command_selected: 0,
+            command_viewport: ListViewport::default(),
             command_query: String::new(),
             argument_selected: 0,
             argument_scroll_offset: 0,
@@ -400,7 +400,7 @@ impl CommandPalette {
                     }
                     return self.accept_argument(input, range, &item, true);
                 }
-                if let Some(item) = self.filtered.get(self.command_selected) {
+                if let Some(item) = self.filtered.get(self.command_viewport.selected) {
                     let name = item.command.invoked_name().to_string();
                     let text = if self.item_has_args(item) {
                         format!("{name} ")
@@ -430,7 +430,7 @@ impl CommandPalette {
 
     pub(crate) fn selected_command(&self) -> Option<ResolvedCommand> {
         self.filtered
-            .get(self.command_selected)
+            .get(self.command_viewport.selected)
             .map(|item| item.command.clone())
     }
 
@@ -610,9 +610,13 @@ impl CommandPalette {
         }
         self.argument_publication.commit_sync(
             ArgumentRequest {
-                command_id: self.filtered[self.command_selected].command.command_id(),
+                command_id: self.filtered[self.command_viewport.selected]
+                    .command
+                    .command_id(),
                 invoked_name: Arc::from(
-                    self.filtered[self.command_selected].command.invoked_name(),
+                    self.filtered[self.command_viewport.selected]
+                        .command
+                        .invoked_name(),
                 ),
                 argument_index: 0,
                 query: String::new(),
@@ -1345,12 +1349,11 @@ impl CommandPalette {
             .collect();
 
         if self.command_query != query {
-            self.command_selected = 0;
+            self.command_viewport.reset();
             self.command_query = query.to_owned();
         } else {
-            self.command_selected = self
-                .command_selected
-                .min(self.filtered.len().saturating_sub(1));
+            let len = self.filtered.len();
+            self.command_viewport.clamp_selection(len, len);
         }
         // Argument items survive here: sync_arguments follows every sync
         // and clears them when their session ends.
@@ -1376,26 +1379,19 @@ impl CommandPalette {
     }
 
     pub fn move_up(&mut self) {
-        if self.filtered.is_empty() {
-            return;
-        }
-        self.command_selected = if self.command_selected == 0 {
-            self.filtered.len() - 1
-        } else {
-            self.command_selected - 1
-        };
-        self.resync_selected_arguments();
+        self.move_selection(-1);
     }
 
     pub fn move_down(&mut self) {
-        if self.filtered.is_empty() {
+        self.move_selection(1);
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let len = self.filtered.len();
+        if len == 0 {
             return;
         }
-        self.command_selected = if self.command_selected == self.filtered.len() - 1 {
-            0
-        } else {
-            self.command_selected + 1
-        };
+        self.command_viewport.move_wrapping(delta, len, len);
         self.resync_selected_arguments();
     }
 
@@ -1508,11 +1504,8 @@ impl CommandPalette {
     }
 
     pub fn select_command(&mut self, index: usize) -> bool {
-        if index >= self.filtered.len() {
-            return false;
-        }
-        self.command_selected = index;
-        true
+        let len = self.filtered.len();
+        self.command_viewport.select(index, len, len)
     }
 
     pub fn select_argument(&mut self, index: usize) -> bool {
@@ -1556,6 +1549,11 @@ impl CommandPalette {
         if popup_height == 0 {
             return None;
         }
+        let visible_rows = usize::from(popup_height);
+        self.command_viewport.height = visible_rows;
+        self.command_viewport
+            .reveal(self.command_viewport.selected, filtered.len());
+        let offset = self.command_viewport.offset;
 
         const GAP: usize = 2;
         let max_name = filtered
@@ -1582,9 +1580,11 @@ impl CommandPalette {
         let lines: Vec<Line> = filtered
             .iter()
             .enumerate()
+            .skip(offset)
+            .take(visible_rows)
             .map(|(i, m)| {
                 let name = m.command.invoked_name().to_string();
-                let selected = i == self.command_selected;
+                let selected = i == self.command_viewport.selected;
                 let name_pad = max_name - name.len() + GAP;
 
                 if selected {
@@ -1613,12 +1613,12 @@ impl CommandPalette {
             Paragraph::new(lines).style(Style::new().bg(t.background)),
             popup,
         );
-        self.last_hits = (0..popup_height as usize)
-            .map(|index| HitTarget {
-                rect: Rect::new(popup.x, popup.y + index as u16, popup.width, 1),
+        self.last_hits = (0..popup_height)
+            .map(|row| HitTarget {
+                rect: Rect::new(popup.x, popup.y + row, popup.width, 1),
                 target: ClickTarget::CompletionRow {
                     grid: CompletionGrid::PaletteCommands,
-                    index,
+                    index: offset + usize::from(row),
                 },
             })
             .collect();
@@ -1908,6 +1908,7 @@ fn argument_at_cursor(input: &str, cursor: usize) -> Option<(usize, usize, Strin
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
     use std::sync::{Arc, Mutex, mpsc};
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1916,13 +1917,15 @@ mod tests {
         CommandDocs, CommandError, CommandFuture, CommandInvocation, CommandOutcome,
         CommandRegistry, CommandSpec, CompletionContext, CompletionError, CompletionItem,
         CompletionItemNavigation, CompletionKind, CompletionPolicy, CompletionProviders,
-        CompletionPublisher, HostResponse, PositionalArgument, ProducerPrecedence, QuoteStyle,
-        Registration, TargetCapabilities, encode_completion_value,
+        CompletionPublisher, HostResponse, PositionalArgument, Producer, ProducerPrecedence,
+        QuoteStyle, Registration, TargetCapabilities, encode_completion_value,
     };
     use makima_config::DEFAULT_AUTOCOMPLETE_HEIGHT;
     use ratatui::Terminal;
+    use ratatui::buffer::{Buffer, Cell};
 
     use crate::repaint::Cadence;
+    use crate::theme;
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
     use test_case::test_case;
@@ -1933,6 +1936,9 @@ mod tests {
         MAX_COMPLETION_CANDIDATES, Normalization, argument_at_cursor, argument_visible_rows,
         command_args, completion_match, typed_argument_at_cursor,
     };
+
+    const COMMAND_WIDTH: u16 = 20;
+
     struct Noop;
 
     struct StaticCompletion(Vec<CompletionItem>);
@@ -3095,12 +3101,12 @@ mod tests {
         palette
     }
 
-    fn rendered_rows(
+    fn rendered_buffer(
         palette: &mut CommandPalette,
         width: u16,
         height: u16,
         input_y: u16,
-    ) -> Vec<String> {
+    ) -> Buffer {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| {
@@ -3111,14 +3117,117 @@ mod tests {
                 );
             })
             .unwrap();
-        let buffer = terminal.backend().buffer();
-        (0..height)
-            .map(|y| {
-                (0..width)
-                    .map(|x| buffer.cell((x, y)).unwrap().symbol().to_string())
-                    .collect()
-            })
+        terminal.backend().buffer().clone()
+    }
+
+    fn rendered_rows(
+        palette: &mut CommandPalette,
+        width: u16,
+        height: u16,
+        input_y: u16,
+    ) -> Vec<String> {
+        buffer_rows(&rendered_buffer(palette, width, height, input_y))
+    }
+
+    fn buffer_rows(buffer: &Buffer) -> Vec<String> {
+        buffer
+            .content()
+            .chunks(buffer.area.width.into())
+            .map(|row| row.iter().map(Cell::symbol).collect())
             .collect()
+    }
+
+    fn numbered_commands(count: usize) -> Vec<Registration> {
+        (0..count)
+            .map(|number| registration(&format!("/cmd-{number:02}"), ""))
+            .collect()
+    }
+
+    fn numbered_command_palette(count: usize) -> (CommandPalette, Producer) {
+        let registry = CommandRegistry::new();
+        let producer = registry.create_producer(ProducerPrecedence::Plugin);
+        producer.replace(numbered_commands(count)).unwrap();
+        let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
+        let mut palette = CommandPalette::new(registry, target);
+        let _ = palette.sync("/");
+        settle(&mut palette);
+        (palette, producer)
+    }
+
+    fn press_and_render(palette: &mut CommandPalette, code: KeyCode, times: usize, rows: u16) {
+        for _ in 0..times {
+            palette.handle_key(KeyEvent::new(code, KeyModifiers::NONE), "/");
+            rendered_buffer(palette, COMMAND_WIDTH, rows + 1, rows);
+        }
+    }
+
+    #[track_caller]
+    fn assert_command_window(
+        palette: &mut CommandPalette,
+        window: Range<usize>,
+        highlighted: usize,
+    ) {
+        let rows = window.len() as u16;
+        let buffer = rendered_buffer(palette, COMMAND_WIDTH, rows + 1, rows);
+        let highlight = theme::current().item_selected.bg;
+        let rendered: Vec<(String, bool)> = buffer_rows(&buffer)
+            .iter()
+            .zip(0..rows)
+            .map(|(row, y)| {
+                (
+                    row.trim().to_owned(),
+                    buffer[(0, y)].style().bg == highlight,
+                )
+            })
+            .collect();
+        let expected: Vec<(String, bool)> = window
+            .map(|number| (format!("/cmd-{number:02}"), number == highlighted))
+            .collect();
+        assert_eq!(rendered, expected);
+    }
+
+    #[test_case(&[], 0..5, 0 ; "first_row")]
+    #[test_case(&[(KeyCode::Down, 4)], 0..5, 4 ; "last_visible_row_does_not_scroll")]
+    #[test_case(&[(KeyCode::Down, 5)], 1..6, 5 ; "past_the_window_scrolls_one_row")]
+    #[test_case(&[(KeyCode::Down, 19)], 15..20, 19 ; "last_row")]
+    #[test_case(&[(KeyCode::Down, 19), (KeyCode::Up, 4)], 15..20, 15 ; "up_inside_the_window_does_not_scroll")]
+    #[test_case(&[(KeyCode::Down, 19), (KeyCode::Up, 5)], 14..19, 14 ; "up_past_the_window_scrolls_back")]
+    #[test_case(&[(KeyCode::Down, 20)], 0..5, 0 ; "down_wraps_to_first")]
+    #[test_case(&[(KeyCode::Up, 1)], 15..20, 19 ; "up_wraps_to_last")]
+    fn command_window_follows_selection(
+        moves: &[(KeyCode, usize)],
+        window: Range<usize>,
+        highlighted: usize,
+    ) {
+        let (mut palette, _producer) = numbered_command_palette(20);
+        for &(code, times) in moves {
+            press_and_render(&mut palette, code, times, window.len() as u16);
+        }
+        assert_command_window(&mut palette, window, highlighted);
+    }
+
+    #[test]
+    fn command_window_follows_resize() {
+        let (mut palette, _producer) = numbered_command_palette(20);
+        press_and_render(&mut palette, KeyCode::Up, 1, 5);
+        assert_command_window(&mut palette, 15..20, 19);
+        assert_command_window(&mut palette, 10..20, 19);
+        assert_command_window(&mut palette, 17..20, 19);
+    }
+
+    #[test]
+    fn command_window_follows_shrinking_list() {
+        let (mut palette, producer) = numbered_command_palette(20);
+        press_and_render(&mut palette, KeyCode::Up, 1, 5);
+
+        producer.replace(numbered_commands(8)).unwrap();
+        let _ = palette.sync("/");
+        settle(&mut palette);
+        assert_command_window(&mut palette, 3..8, 7);
+
+        let _ = palette.sync("/cmd-0");
+        settle(&mut palette);
+        assert_command_window(&mut palette, 0..5, 0);
     }
 
     #[test]
@@ -3137,10 +3246,10 @@ mod tests {
         settle(&mut palette);
 
         palette.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), "/");
-        assert_eq!(palette.command_selected, 1);
+        assert_eq!(palette.command_viewport.selected, 1);
         palette.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), "/");
         palette.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), "/");
-        assert_eq!(palette.command_selected, 1);
+        assert_eq!(palette.command_viewport.selected, 1);
     }
 
     #[test]
