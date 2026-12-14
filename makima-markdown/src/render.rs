@@ -12,9 +12,7 @@ use std::ops::Range;
 use makima_highlight::{CodeHighlighter, StyledSegment};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::{
-    Block, BlockKind, Emphasis, InlineSpan, LineBlock, SpanKind, block_prefix, parse, parse_inline,
-};
+use crate::{Block, Cell, Emphasis, InlineLine, InlineSpan, SpanKind, parse};
 
 pub const CODE_BAR: &str = "│ ";
 pub const CODE_BAR_WRAP: &str = "│";
@@ -24,6 +22,8 @@ pub const TOOL_OUTPUT_MAX_LINE_BYTES: usize = 1_500;
 const HR_CHAR: char = '─';
 const MIN_COL_WIDTH: usize = 5;
 const LONG_LINE_SUFFIX: &str = "...";
+const CHECKED_BOX: &str = "☑ ";
+const UNCHECKED_BOX: &str = "☐ ";
 
 /// Semantic style token. Emphasis (bold/italic/strike/underline) lives on
 /// the `Span`, not here, so they compose independently.
@@ -105,22 +105,14 @@ impl Line {
     pub fn is_blank(&self) -> bool {
         self.spans.is_empty() || self.spans.iter().all(|s| s.text.is_empty())
     }
-}
 
-pub fn code_block_start(text: &str, offset: usize) -> usize {
-    let mut base = 0;
-    while let Some(fence) = crate::find_code_fence(&text[base..]) {
-        let open = base + fence.before_end;
-        if offset <= open {
-            break;
-        }
-        if offset < base + fence.block_end {
-            return open;
-        }
-        base += fence.block_end;
-        base += text[base..].len() - text[base..].trim_start_matches('\n').len();
+    /// Whether this is a further row of the code or quote line above it. In a list, the
+    /// indentation comes before its bar.
+    fn is_bar_continuation(&self) -> bool {
+        let is_indent = |s: &&Span| s.style == StyleToken::QuoteBar && s.text.trim().is_empty();
+        let bar = self.spans.iter().find(|s| !is_indent(s));
+        bar.is_some_and(|s| s.text == CODE_BAR_WRAP)
     }
-    offset
 }
 
 pub fn render(text: &str, width: u16) -> Vec<Line> {
@@ -198,6 +190,7 @@ impl Renderer {
             incremental: self.incremental,
         };
         let ctx = RenderCtx {
+            text,
             width,
             wrap_paragraphs: self.wrap_paragraphs,
         };
@@ -213,7 +206,8 @@ impl Renderer {
     }
 }
 
-struct RenderCtx {
+struct RenderCtx<'a> {
+    text: &'a str,
     width: u16,
     wrap_paragraphs: bool,
 }
@@ -271,17 +265,19 @@ fn render_block(
     block: &Block,
     lines: &mut Vec<Line>,
     state: &mut RenderState<'_>,
-    ctx: &RenderCtx,
+    ctx: &RenderCtx<'_>,
 ) {
     match block {
-        Block::Lines(line_blocks) => {
-            for lb in line_blocks {
-                render_line_block(lb, lines, ctx);
-            }
-        }
+        Block::Line(line) => render_line(line, LineKind::Paragraph, lines, ctx),
+        Block::Heading(line) => render_line(line, LineKind::Heading, lines, ctx),
+        Block::Rule => lines.push(Line {
+            kind: LineKind::HorizontalRule,
+            spans: vec![Span::new(hr_text(ctx.width), StyleToken::HorizontalRule)],
+        }),
         Block::Code { lang, code } => {
             ensure_blank_line(lines);
-            let segments = state.code_segments(lang, code);
+            let code: String = code.iter().map(|piece| &ctx.text[piece.clone()]).collect();
+            let segments = state.code_segments(lang, &code);
             let start = lines.len();
             for segs in segments {
                 let mut spans = vec![Span::new(CODE_BAR, StyleToken::CodeBar)];
@@ -314,13 +310,15 @@ fn render_block(
                     .resize_with(state.table_idx + 1, Vec::new);
             }
             let pw = &mut state.table_col_widths[state.table_idx];
-            lines.extend(render_table(rows, *header_end, ctx.width, pw));
+            lines.extend(render_table(rows, *header_end, ctx, pw));
             ensure_blank_line(lines);
             state.table_idx += 1;
         }
+        Block::Item { marker, blocks } => render_item(marker, blocks, lines, state, ctx),
         Block::Quote(blocks) => {
             let width = ctx.width.saturating_sub(CODE_BAR.width() as u16);
             let ctx = RenderCtx {
+                text: ctx.text,
                 width,
                 wrap_paragraphs: false,
             };
@@ -339,103 +337,99 @@ fn render_block(
     }
 }
 
-fn render_line_block(lb: &LineBlock, lines: &mut Vec<Line>, ctx: &RenderCtx) {
-    if matches!(lb.kind, BlockKind::HorizontalRule) {
-        lines.push(Line {
-            kind: LineKind::HorizontalRule,
-            spans: vec![Span::new(hr_text(ctx.width), StyleToken::HorizontalRule)],
-        });
-        return;
-    }
-
-    let marker = block_prefix(&lb.kind).map(|p| Span::new(p, StyleToken::ListMarker));
-
-    let is_heading = matches!(lb.kind, BlockKind::Heading(_));
-    let kind = match &lb.kind {
-        BlockKind::Heading(_) => LineKind::Heading,
-        BlockKind::UnorderedListItem { .. } | BlockKind::OrderedListItem { .. } => {
-            LineKind::ListItem
-        }
-        _ => LineKind::Paragraph,
+fn render_item(
+    marker: &str,
+    blocks: &[Block],
+    lines: &mut Vec<Line>,
+    state: &mut RenderState<'_>,
+    ctx: &RenderCtx<'_>,
+) {
+    // A marker wider than the line gets its own row. Otherwise it shares the first one,
+    // and the others are indented to align.
+    let fits = ctx.width == 0 || marker.width() < ctx.width as usize;
+    let indent = if fits { marker.width() } else { 0 };
+    let ctx = RenderCtx {
+        text: ctx.text,
+        width: ctx.width.saturating_sub(indent as u16),
+        wrap_paragraphs: ctx.wrap_paragraphs,
     };
-
-    let mut content_spans: Vec<Span> = Vec::new();
-    for InlineSpan {
-        text,
-        kind: sk,
-        emphasis,
-    } in parse_inline(&lb.inline)
-    {
-        // Code keeps its own token inside headings so consumers can layer
-        // code colours on top. The Lua bridge collapses to one name per span.
-        let style = if sk == SpanKind::Code {
-            StyleToken::InlineCode
-        } else if is_heading {
-            StyleToken::Heading
-        } else {
-            StyleToken::Text
-        };
-        content_spans.push(Span::with_emphasis(text, style, emphasis));
+    let mut item = Vec::new();
+    for block in blocks {
+        render_block(block, &mut item, state, &ctx);
+    }
+    if item.is_empty() || !fits {
+        item.insert(0, Line::blank());
     }
 
-    let marker_width = marker.as_ref().map_or(0, |m| m.text.width());
-    let width = ctx.width as usize;
-
-    if width == 0 || !ctx.wrap_paragraphs {
-        let mut spans = Vec::new();
-        if let Some(m) = marker {
-            spans.push(m);
+    let first = &mut item[0];
+    if matches!(first.kind, LineKind::Paragraph | LineKind::Blank) {
+        first.kind = LineKind::ListItem;
+    }
+    let marker = if fits { marker } else { marker.trim_start() };
+    prepend(first, marker, StyleToken::ListMarker);
+    if fits {
+        let indent = " ".repeat(indent);
+        for line in item.iter_mut().skip(1).filter(|line| !line.is_blank()) {
+            // Copying drops a bar, so the blanks in front of it are dropped too.
+            let style = match line.spans[0].style {
+                StyleToken::CodeBar | StyleToken::QuoteBar => StyleToken::QuoteBar,
+                _ => StyleToken::ListMarker,
+            };
+            prepend(line, &indent, style);
         }
-        spans.extend(content_spans);
+    }
+    lines.append(&mut item);
+}
+
+fn prepend(line: &mut Line, text: &str, style: StyleToken) {
+    match line.spans.first_mut() {
+        Some(first) if first.style == style && style == StyleToken::ListMarker => {
+            first.text.insert_str(0, text);
+        }
+        _ => line.spans.insert(0, Span::new(text, style)),
+    }
+}
+
+fn render_line(line: &InlineLine, kind: LineKind, lines: &mut Vec<Line>, ctx: &RenderCtx<'_>) {
+    let style = if kind == LineKind::Heading {
+        StyleToken::Heading
+    } else {
+        StyleToken::Text
+    };
+    let spans = inline_spans(line, ctx.text, &style);
+    if ctx.width == 0 || !ctx.wrap_paragraphs {
         lines.push(Line { kind, spans });
         return;
     }
-
-    // If the marker is wider than the line, it gets its own row.
-    // Otherwise it shares row 1 and continuations indent to align.
-    let (first_row_marker, cont_indent, content_width) = if marker_width >= width {
-        if let Some(mut mk) = marker {
-            mk.text = mk.text.trim_start_matches(' ').to_owned();
-            lines.push(Line {
+    lines.extend(
+        wrap_spans(spans, ctx.width as usize)
+            .into_iter()
+            .map(|spans| Line {
                 kind: kind.clone(),
-                spans: vec![mk],
-            });
-        }
-        (None, None, width)
-    } else {
-        let indent = marker
-            .as_ref()
-            .map(|_| Span::new(" ".repeat(marker_width), StyleToken::ListMarker));
-        (marker, indent, width - marker_width)
-    };
+                spans,
+            }),
+    );
+}
 
-    let wrapped = wrap_spans(content_spans, content_width);
+/// Code keeps its own token inside headings so consumers can layer code colours on
+/// top. The Lua bridge collapses to one name per span.
+fn inline_spans(line: &InlineLine, text: &str, style: &StyleToken) -> Vec<Span> {
+    line.iter()
+        .map(|span| {
+            let style = match span.kind {
+                SpanKind::Code => StyleToken::InlineCode,
+                _ => style.clone(),
+            };
+            Span::with_emphasis(drawn_text(span, text), style, span.emphasis)
+        })
+        .collect()
+}
 
-    if wrapped.is_empty() {
-        if let Some(m) = first_row_marker {
-            lines.push(Line {
-                kind,
-                spans: vec![m],
-            });
-        }
-        return;
-    }
-
-    let mut first_row_marker = first_row_marker;
-    for (i, row) in wrapped.into_iter().enumerate() {
-        let mut spans = Vec::new();
-        if i == 0 {
-            if let Some(m) = first_row_marker.take() {
-                spans.push(m);
-            }
-        } else if let Some(ref ind) = cont_indent {
-            spans.push(ind.clone());
-        }
-        spans.extend(row);
-        lines.push(Line {
-            kind: kind.clone(),
-            spans,
-        });
+fn drawn_text<'a>(span: &InlineSpan, text: &'a str) -> &'a str {
+    match span.kind {
+        SpanKind::Checkbox { checked: true } => CHECKED_BOX,
+        SpanKind::Checkbox { checked: false } => UNCHECKED_BOX,
+        SpanKind::Text | SpanKind::Code => &text[span.range.clone()],
     }
 }
 
@@ -447,7 +441,7 @@ fn render_line_block(lb: &LineBlock, lines: &mut Vec<Line>, ctx: &RenderCtx) {
 fn quote_line(mut line: Line, width: usize) -> Vec<Line> {
     let bar = |text: &str| Span::new(text, StyleToken::QuoteBar);
     if width == 0 || line.width() <= width {
-        if line.spans.first().is_some_and(|s| s.text == CODE_BAR_WRAP) {
+        if line.is_bar_continuation() {
             line.spans.splice(0..0, [bar(CODE_BAR_WRAP), bar(" ")]);
         } else {
             line.spans.insert(0, bar(CODE_BAR));
@@ -643,8 +637,11 @@ fn split_line_with_bar(line: Line, width: usize) -> Vec<Line> {
     result
 }
 
-fn cell_display_width(cell: &str) -> usize {
-    parse_inline(cell).iter().map(|s| s.text.width()).sum()
+fn cell_display_width(cell: &Cell, text: &str) -> usize {
+    cell.iter()
+        .map(|line| line.iter().map(|s| drawn_text(s, text).width()).sum())
+        .max()
+        .unwrap_or(0)
 }
 
 fn constrain_col_widths(col_widths: &mut [usize], available: usize) {
@@ -735,34 +732,18 @@ fn spans_width(spans: &[Span]) -> usize {
     spans.iter().map(|s| s.text.width()).sum()
 }
 
-fn cell_spans(cell: &str, header: bool) -> Vec<Span> {
-    parse_inline(cell)
-        .into_iter()
-        .map(
-            |InlineSpan {
-                 text,
-                 kind,
-                 emphasis,
-             }| {
-                let mut emphasis = emphasis;
-                if header {
-                    emphasis.bold = true;
-                }
-                let style = if kind == SpanKind::Code {
-                    StyleToken::InlineCode
-                } else {
-                    StyleToken::Text
-                };
-                Span::with_emphasis(text, style, emphasis)
-            },
-        )
-        .collect()
+fn cell_spans(line: &InlineLine, text: &str, header: bool) -> Vec<Span> {
+    let mut spans = inline_spans(line, text, &StyleToken::Text);
+    for span in &mut spans {
+        span.emphasis.bold |= header;
+    }
+    spans
 }
 
 fn render_table(
-    rows: &[Vec<String>],
+    rows: &[Vec<Cell>],
     header_end: usize,
-    width: u16,
+    ctx: &RenderCtx<'_>,
     persistent_widths: &mut Vec<usize>,
 ) -> Vec<Line> {
     let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(0);
@@ -772,18 +753,18 @@ fn render_table(
 
     let overhead = col_count * 3 + 1;
     let min_box_width = overhead + col_count * MIN_COL_WIDTH;
-    if (width as usize) < min_box_width {
-        return render_table_compact(rows, header_end, width);
+    if (ctx.width as usize) < min_box_width {
+        return render_table_compact(rows, header_end, ctx);
     }
 
     let mut col_widths = vec![0usize; col_count];
     for row in rows {
         for (c, cell) in row.iter().enumerate() {
-            col_widths[c] = col_widths[c].max(cell_display_width(cell));
+            col_widths[c] = col_widths[c].max(cell_display_width(cell, ctx.text));
         }
     }
 
-    let available = (width as usize) - overhead;
+    let available = (ctx.width as usize) - overhead;
 
     persistent_widths.resize(persistent_widths.len().max(col_count), 0);
     for (i, w) in col_widths.iter_mut().enumerate() {
@@ -817,8 +798,11 @@ fn render_table(
 
         let wrapped_cells: Vec<Vec<Vec<Span>>> = (0..col_count)
             .map(|c| {
-                let cell = row.get(c).map(String::as_str).unwrap_or("");
-                wrap_spans(cell_spans(cell, header), col_widths[c])
+                row.get(c)
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|line| wrap_spans(cell_spans(line, ctx.text, header), col_widths[c]))
+                    .collect()
             })
             .collect();
 
@@ -902,7 +886,7 @@ pub fn truncate_long_lines_at(text: &str, max_bytes: usize) -> Cow<'_, str> {
 }
 
 /// Fallback when the terminal is too narrow for box-drawing borders.
-fn render_table_compact(rows: &[Vec<String>], header_end: usize, width: u16) -> Vec<Line> {
+fn render_table_compact(rows: &[Vec<Cell>], header_end: usize, ctx: &RenderCtx<'_>) -> Vec<Line> {
     const CELL_SEP: &str = " | ";
     let mut lines = Vec::new();
     for (ri, row) in rows.iter().enumerate() {
@@ -912,9 +896,14 @@ fn render_table_compact(rows: &[Vec<String>], header_end: usize, width: u16) -> 
             if c > 0 {
                 spans.push(Span::new(CELL_SEP, StyleToken::TableBorder));
             }
-            spans.extend(cell_spans(cell, header));
+            for (i, line) in cell.iter().enumerate() {
+                if i > 0 {
+                    spans.push(Span::new(" ", StyleToken::Text));
+                }
+                spans.extend(cell_spans(line, ctx.text, header));
+            }
         }
-        for row_spans in wrap_spans(spans, width as usize) {
+        for row_spans in wrap_spans(spans, ctx.width as usize) {
             lines.push(Line {
                 kind: LineKind::TableRow,
                 spans: row_spans,
@@ -927,17 +916,18 @@ fn render_table_compact(rows: &[Vec<String>], header_end: usize, width: u16) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block_starts;
     use test_case::test_case;
 
     const TEST_WIDTH: u16 = 80;
-
-    #[test_case("intro\n```rust\nlet a = 1;\n```\nafter", 14 => 6; "inside_fence")]
-    #[test_case("intro\n```rust\nlet a = 1;\n```\nafter", 29 => 29; "after_fence")]
-    #[test_case("````\n```\ninside\n", 9 => 0; "nested_ticks")]
-    #[test_case("  ```\nnot code\n", 6 => 6; "indented_ticks")]
-    fn code_block_start_matches_parser(text: &str, offset: usize) -> usize {
-        code_block_start(text, offset)
-    }
+    const PLAIN: Emphasis = Emphasis {
+        bold: false,
+        ..Emphasis::BOLD
+    };
+    const BOLD_ITALIC: Emphasis = Emphasis {
+        italic: true,
+        ..Emphasis::BOLD
+    };
 
     fn lines_text(lines: &[Line]) -> Vec<String> {
         lines
@@ -1342,10 +1332,10 @@ mod tests {
     #[test_case(">> a", &["│ │ a"]; "two_levels")]
     #[test_case("> > a", &["│ │ a"]; "two_levels_spaced")]
     #[test_case("   > a", &["│ a"]; "indented_marker")]
-    #[test_case("    > a", &["    > a"]; "indented_too_far")]
+    #[test_case("    > a", &["", "│ > a"]; "indented_too_far")]
     #[test_case("a > b", &["a > b"]; "mid_line")]
     #[test_case("```\n> a\n```", &["", "│ > a"]; "inside_code_block")]
-    #[test_case("a\n> b\nc", &["a", "│ b", "c"]; "tight_neighbours")]
+    #[test_case("a\n> b\nc", &["a", "│ b", "│ c"]; "tight_neighbours")]
     #[test_case("a\n\n> b\n\nc", &["a", "", "│ b", "", "c"]; "spaced_neighbours")]
     #[test_case("> a\n\n> b", &["│ a", "", "│ b"]; "separate_quotes")]
     #[test_case("> a\n>\n>\n> b\n>", &["│ a", "│ ", "│ b"]; "blank_lines")]
@@ -1363,6 +1353,216 @@ mod tests {
     #[test_case("> - one two three", &["│ • one", "│   two", "│   three"]; "list_item")]
     fn quote_wraps_between_words(text: &str, expected: &[&str]) {
         assert_eq!(lines_text(&render(text, 10)), expected);
+    }
+
+    #[test_case("a\nb  \nc\\\nd", &["a", "b", "c", "d"]; "line_breaks")]
+    #[test_case("a\r\nb\r\n\r\nc\rd", &["a", "b", "", "c\rd"]; "carriage_returns")]
+    #[test_case("a\n\n\n \nb", &["a", "", "b"]; "blank_lines")]
+    #[test_case("a/\n  b\n      c", &["a/", "  b", "      c"]; "indented_lines_of_a_paragraph")]
+    #[test_case("a\n\n      b\n    c", &["a", "", "│   b", "│ c"]; "indented_code")]
+    #[test_case("a\n---\nb", &["a", "────────────", "b"]; "rule_below_text")]
+    #[test_case("a\n===\nb\n--\nc\n-", &["a", "===", "b", "--", "c", "-"]; "underlines_stay_text")]
+    #[test_case("# a ##\n#b", &["a", "#b"]; "headings")]
+    #[test_case("Vec<T>\n<b>c</b>", &["Vec<T>", "<b>c</b>"]; "html")]
+    #[test_case("<a>\n- *b*\n\n</a>", &["<a>", "• b", "", "</a>"]; "markdown_below_a_tag")]
+    #[test_case("<a x=\"*b*\">", &["<a x=\"*b*\">"]; "markup_in_a_tag")]
+    #[test_case("a<br>b <BR /> c<br>\nd", &["a", "b ", "c", "d"]; "br")]
+    #[test_case("a\n<br>\nb \\<br>", &["a", "", "b <br>"]; "br_alone_and_escaped")]
+    #[test_case("[`a`](b_c_d)\n![e](f)\n<g:h>", &["[a](b_c_d)", "![e](f)", "<g:h>"]; "links")]
+    #[test_case("[a]\n\n[a]: _b_\n'c'\n\nd", &["[a]", "", "[a]: _b_", "'c'", "", "d"]; "link_definition")]
+    #[test_case("> - [a]: b\n>\n> c", &["│ • [a]: b", "│ ", "│ c"]; "link_definition_in_containers")]
+    #[test_case("&amp; \\*a\\*", &["&amp; *a*"]; "entities_and_escapes")]
+    #[test_case("\\*a", &["*a"]; "escape_first")]
+    #[test_case("~~~ c\na\n~~~", &["", "│ a"]; "tilde_fence")]
+    #[test_case("```\na\n\n```", &["", "│ a", "│ "]; "blank_last_line_of_code")]
+    #[test_case("```rust", &["```rust"]; "fence_without_a_line_end")]
+    fn layout(text: &str, expected: &[&str]) {
+        assert_eq!(lines_text(&render(text, 12)), expected);
+    }
+
+    #[test_case("1. a\n1. b\n5) c", &["1. a", "2. b", "5) c"]; "numbers_count_up")]
+    #[test_case("- a\n\n  - b\n\n\n- c", &["• a", "", "  • b", "", "• c"]; "blank_lines_as_in_the_source")]
+    #[test_case("1. a\n    - b\n      c", &["1. a", "    • b", "      c"]; "nested_four_spaces")]
+    #[test_case("  - a\n  - b", &["  • a", "  • b"]; "indented_list")]
+    #[test_case("- a\n\t- b", &["• a", "  • b"]; "tab")]
+    #[test_case("-   a\nb\n      c", &["• a", "  b", "    c"]; "lazy_and_deeper_lines")]
+    #[test_case("- one two three", &["• one two", "  three"]; "wrapped")]
+    #[test_case("- [ ] a\n- [x] b\n- [y] c", &["• ☐ a", "• ☑ b", "• [y] c"]; "checkboxes")]
+    #[test_case("- a\n  ```\n  b\n\n   c\n  ```\n- d", &["• a", "", "  │ b", "  │ ", "  │  c", "", "• d"]; "fence")]
+    #[test_case("1. ```\n   a\n   ```", &["1. ", "   │ a"]; "fence_first")]
+    #[test_case("- ```\n\ta\n  ```", &["• ", "  │   a"]; "tab_in_code")]
+    #[test_case("- a\n  > b\n  c", &["• a", "  │ b", "  │ c"]; "quote")]
+    #[test_case("> - a\n>   ```\n>   bcdefghijk\n>   ```", &["│ • a", "│ ", "│   │ bcdefg", "│   │hijk"]; "wrapped_code_in_quote")]
+    #[test_case("-\n- b", &["• ", "• b"]; "empty_item")]
+    fn list_layout(text: &str, expected: &[&str]) {
+        assert_eq!(lines_text(&render(text, 12)), expected);
+    }
+
+    #[test_case("a\n|b|\n|-|", &["a", "", "╭───╮", "│ b │", "╰───╯"]; "header_only")]
+    #[test_case("|a|\n|-|\nb\nc", &["", "╭───╮", "│ a │", "╰───╯", "", "b", "c"]; "text_below")]
+    #[test_case("|a|\n|-|\n|b<br>c|", &["", "╭───╮", "│ a │", "├───┤", "│ b │", "│ c │", "╰───╯"]; "br")]
+    #[test_case("|a|\n|-|\n|b|c|", &["", "╭─────╮", "│ a   │", "├─────┤", "│ b|c │", "╰─────╯"]; "extra_cell")]
+    #[test_case("|`a|b`|\n|-|\n|`c\\|d`|", &["", "╭─────╮", "│ a|b │", "├─────┤", "│ c|d │", "╰─────╯"]; "pipe_in_code")]
+    #[test_case("- a\n\n  |b|\n  |-|", &["• a", "", "  ╭───╮", "  │ b │", "  ╰───╯"]; "in_list")]
+    #[test_case("|a|\n|-|\n|", &["", "╭───╮", "│ a │", "├───┤", "│   │", "╰───╯"]; "row_that_has_only_begun")]
+    fn table_layout(text: &str, expected: &[&str]) {
+        assert_eq!(lines_text(&render(text, 20)), expected);
+    }
+
+    #[test_case("a **b** *c* _d_ ~~e~~", &[("a ", PLAIN), ("b", Emphasis::BOLD), (" ", PLAIN), ("c", Emphasis::ITALIC), (" ", PLAIN), ("d", Emphasis::ITALIC), (" ", PLAIN), ("e", Emphasis::STRIKE)]; "each_kind")]
+    #[test_case("*a **b** c*", &[("a ", Emphasis::ITALIC), ("b", BOLD_ITALIC), (" c", Emphasis::ITALIC)]; "nested")]
+    #[test_case("***a** b*", &[("a", BOLD_ITALIC), (" b", Emphasis::ITALIC)]; "nested_at_the_start")]
+    #[test_case("**a `*b*` c**", &[("a ", Emphasis::BOLD), ("*b*", Emphasis::BOLD), (" c", Emphasis::BOLD)]; "code_in_bold")]
+    #[test_case("``a ` b`` ` `` `", &[("a ` b", PLAIN), (" ", PLAIN), ("``", PLAIN)]; "backticks_in_code")]
+    #[test_case("**a:**b **`c`**d 好**“e”**好", &[("a:", Emphasis::BOLD), ("b ", PLAIN), ("c", Emphasis::BOLD), ("d 好", PLAIN), ("“e”", Emphasis::BOLD), ("好", PLAIN)]; "bold_next_to_a_letter")]
+    #[test_case("~~a:~~b *c:*d", &[("a:", Emphasis::STRIKE), ("b ", PLAIN), ("c:", Emphasis::ITALIC), ("d", PLAIN)]; "strike_and_italics_next_to_a_letter")]
+    #[test_case("a*b*c *d*e ~f~ __g__ h_i_j", &[("a*b*c ", PLAIN), ("d", Emphasis::ITALIC), ("e ~f~ __g__ h_i_j", PLAIN)]; "names_and_products")]
+    #[test_case("f(**a) g(**b) c ** d", &[("f(**a) g(**b) c ** d", PLAIN)]; "stars_of_arguments")]
+    #[test_case("**a*", &[("**a*", PLAIN)]; "closing_stars_still_streaming")]
+    fn inline_emphasis(text: &str, expected: &[(&str, Emphasis)]) {
+        let lines = render(text, 0);
+        let spans: Vec<_> = lines[0]
+            .spans
+            .iter()
+            .map(|span| (span.text.as_str(), span.emphasis))
+            .collect();
+        assert_eq!(spans, expected);
+    }
+
+    #[test]
+    fn emphasis_and_code_continue_on_the_next_line() {
+        let lines = render("> **a\n> b** `c\n> d`", TEST_WIDTH);
+        assert_eq!(lines_text(&lines), ["│ a", "│ b c", "│ d"]);
+        assert_eq!(find_span(&lines, "a").unwrap().emphasis, Emphasis::BOLD);
+        assert_eq!(find_span(&lines, "b").unwrap().emphasis, Emphasis::BOLD);
+        assert_eq!(
+            find_span(&lines, "d").unwrap().style,
+            StyleToken::InlineCode
+        );
+    }
+
+    #[test_case("Intro:\n- a\n- b\n\nc"; "list_below_text")]
+    #[test_case("- a\n  ```rs\n  b\n  ```\n- c"; "code_in_list")]
+    #[test_case("a\n---\nb\n===\nc"; "underlines")]
+    #[test_case("> a\n> - b\n>\n> c\n\nd"; "quote")]
+    #[test_case("<a>\n- b\n\n[c]: d\n\n**e** f"; "tags_and_definitions")]
+    fn finished_lines_keep_their_look_while_streaming(text: &str) {
+        let mut streamer = Renderer::streaming();
+        let mut shown: Vec<Line> = Vec::new();
+        for end in 1..=text.len() {
+            let lines = streamer.render(&text[..end], TEST_WIDTH);
+            assert_eq!(
+                lines,
+                Renderer::unwrapped().render(&text[..end], TEST_WIDTH)
+            );
+            // The last line may still change.
+            let finished = shown.len().saturating_sub(1);
+            let same = shown.iter().zip(&lines).take_while(|(a, b)| a == b).count();
+            assert!(same >= finished, "{:?}", &text[..end]);
+            shown = lines;
+        }
+    }
+
+    const FRAGMENTS: &[&str] = &[
+        "- ",
+        "* ",
+        "1. ",
+        "-",
+        "> ",
+        ">",
+        "  ",
+        "    ",
+        "\t",
+        "\n",
+        "\n",
+        "\n\n",
+        "\r\n",
+        "\r",
+        "```",
+        "~~~",
+        "`",
+        "``",
+        "|",
+        "\\|",
+        "\n|a|\n|-|\n|",
+        "|---|---|\n",
+        "---",
+        "--",
+        "===",
+        "***",
+        "**",
+        "*",
+        "_",
+        "__",
+        "~",
+        "~~",
+        "# ",
+        "<br>",
+        "<b>",
+        "</b>",
+        "<",
+        "<!--",
+        "[",
+        "]",
+        "](u)",
+        "[x]: ",
+        "[x]: /u\n",
+        "![",
+        "[ ] ",
+        "[x] ",
+        "\\",
+        "&amp;",
+        "é",
+        "：",
+        "\u{a0}",
+        "\0",
+        " ",
+    ];
+
+    /// Random mixes of markup and numbered words, the words all different.
+    fn random_documents() -> impl Iterator<Item = (String, Vec<String>)> {
+        let mut rng = fastrand::Rng::with_seed(0xC0FFEE);
+        iter::repeat_with(move || {
+            let mut text = String::new();
+            let mut words = Vec::new();
+            for _ in 0..rng.usize(1..25) {
+                if rng.u8(..3) == 0 {
+                    let word = format!("w{}w", words.len());
+                    text.push_str(&word);
+                    words.push(word);
+                } else {
+                    text.push_str(rng.choice(FRAGMENTS).unwrap());
+                }
+            }
+            (text, words)
+        })
+        .take(2_000)
+    }
+
+    #[test]
+    fn no_word_disappears() {
+        for (text, words) in random_documents() {
+            let shown = lines_text(&render(&text, 0)).concat();
+            for word in words {
+                // What follows a fence on its line names the language, which is not shown.
+                let before = text.lines().find_map(|line| line.split_once(&word));
+                let is_language =
+                    before.is_some_and(|(line, _)| line.contains("```") || line.contains("~~~"));
+                assert!(shown.contains(&word) || is_language, "{word} in {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rendering_can_start_at_any_block_start() {
+        for (text, _) in random_documents() {
+            let full = render(&text, TEST_WIDTH);
+            for start in block_starts(&text) {
+                let tail = render(&text[start..], TEST_WIDTH);
+                let tail: Vec<_> = tail.into_iter().skip_while(Line::is_blank).collect();
+                assert!(full.ends_with(&tail), "{start} in {text:?}");
+            }
+        }
     }
 
     #[test]
@@ -1389,10 +1589,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn long_marker_run_does_not_exhaust_the_stack() {
-        let lines = render(&">".repeat(100_000), 0);
-        assert!(lines_text(&lines)[0].ends_with('>'));
+    #[test_case(">", ">"; "quotes")]
+    #[test_case("+ ", "+"; "lists")]
+    #[test_case("> 1. ", "1."; "both")]
+    fn long_marker_run_does_not_exhaust_the_stack(marker: &str, end: &str) {
+        let lines = render(&marker.repeat(50_000), 0);
+        assert!(lines_text(&lines)[0].ends_with(end));
     }
 
     #[test]

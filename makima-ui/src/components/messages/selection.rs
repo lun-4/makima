@@ -161,7 +161,11 @@ mod tests {
     #[test_case("> one\n>\n> two", "one\n\ntwo"; "blank_line")]
     #[test_case("> a\n> ```\n> abcdefghijklmn\n> ```", "a\n\nabcdefghijklmn"; "code_block")]
     #[test_case("> | a |\n> |---|", "╭───╮\n│ a │\n╰───╯"; "table_keeps_its_border")]
-    fn copying_a_quote_drops_its_bars(text: &str, expected: &str) {
+    #[test_case("- a\n  ```\n  bcdefghijklmn\n    o\n  ```", "• a\n\nbcdefghijklmn\n  o"; "code_block_in_list")]
+    #[test_case("- a\n  > one two three", "• a\none two three"; "quote_in_list")]
+    #[test_case("> - a\n>   ```\n>   bcdefghijklmn\n>   ```", "• a\n\nbcdefghijklmn"; "code_block_in_quoted_list")]
+    #[test_case("- a\n  │\n  └ b", "• a\n  │\n  └ b"; "drawing_in_list")]
+    fn copying_drops_bars(text: &str, expected: &str) {
         const WIDTH: u16 = 12;
         let _guard = theme::theme_test_guard();
         let style = Style::default();
