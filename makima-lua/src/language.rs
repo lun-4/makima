@@ -16,6 +16,10 @@ const LANGUAGES: &[LanguageEntry] = &[
         grammar: || tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
     },
     LanguageEntry {
+        names: &["tsx"],
+        grammar: || tree_sitter_typescript::LANGUAGE_TSX.into(),
+    },
+    LanguageEntry {
         names: &["javascript"],
         grammar: || tree_sitter_javascript::LANGUAGE.into(),
     },
