@@ -2470,7 +2470,11 @@ impl App {
                         data: image.data,
                     })
                     .collect();
-                self.input_box.discard();
+                self.input_box.record_and_discard(format!(
+                    "{} {}",
+                    cmd.command.invoked_name(),
+                    cmd.args
+                ));
                 self.file_completion.close();
                 return self
                     .dispatch_confirmed_command(
@@ -2531,6 +2535,15 @@ impl App {
             InputAction::Submit(sub) => {
                 self.file_completion.close();
                 self.handle_submit(sub)
+            }
+            // An open palette would take the next arrow key from the history,
+            // and Enter could swap the recalled argument for a completion.
+            InputAction::PaletteSync(_) | InputAction::CursorMoved
+                if self.input_box.holds_recalled_command() =>
+            {
+                self.close_command_palette();
+                self.file_completion.close();
+                vec![]
             }
             InputAction::PaletteSync(val) => {
                 self.pending_dirty |= self.command_palette.sync(&val);
@@ -3735,8 +3748,10 @@ impl App {
             SESSION_CWD_CHANGED_EVENT,
             serde_json::json!({ "cwd": path.to_string_lossy() }),
         );
-        let input = self.input_box.buffer.value();
-        self.sync_command_arguments(&input, self.input_box.buffer.cursor_byte_offset());
+        if !self.input_box.holds_recalled_command() {
+            let input = self.input_box.buffer.value();
+            self.sync_command_arguments(&input, self.input_box.buffer.cursor_byte_offset());
+        }
         if self.file_completion.is_active() {
             self.sync_file_completion();
         }

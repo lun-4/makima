@@ -1,4 +1,5 @@
 use super::*;
+use std::iter;
 use test_case::test_case;
 
 #[test_case(COMPLETION_PREVIEW_CHARS - 1, false, false; "short")]
@@ -260,6 +261,90 @@ fn leading_whitespace_palette_command_preserves_arguments() {
         actions.as_slice(),
         [Action::Btw(question, images)] if question == "describe this" && images.is_empty()
     ));
+}
+
+#[test_case("/model test/some-model", "/model test/some-model" ; "name_with_argument")]
+#[test_case("/he", "/help" ; "partial_name")]
+#[test_case("  /btw \"two  words\" 'x'", "/btw \"two  words\" 'x'" ; "quoted_arguments")]
+fn up_arrow_recalls_palette_command(typed: &str, recalled: &str) {
+    let mut app = test_app();
+
+    type_and_submit(&mut app, typed);
+    assert!(app.input_box.is_empty());
+    app.close_all_overlays();
+    app.update(Msg::Key(key(KeyCode::Up)));
+
+    assert_eq!(app.input_box.buffer.value(), recalled);
+}
+
+#[test_case("prod" ; "single_line")]
+#[test_case("'prod\neast and west'" ; "multi_line")]
+fn recalled_command_keeps_history_navigation_and_runs_unchanged(args: &str) {
+    const OLDER: &str = "older prompt";
+    const NEWER: &str = "newer prompt";
+    let (mut app, probe, _producer) = lifecycle_app();
+    app.command_palette.close();
+    let command = format!("/deploy {args}");
+    let command = command.as_str();
+    for entry in [OLDER, command, NEWER] {
+        app.input_box.record_and_discard(entry.into());
+    }
+
+    let lines = command.lines().count();
+    let steps = iter::once((KeyCode::Up, NEWER))
+        .chain(iter::repeat_n((KeyCode::Up, command), lines))
+        .chain([(KeyCode::Up, OLDER)])
+        .chain(iter::repeat_n((KeyCode::Down, command), lines))
+        .chain([(KeyCode::Down, NEWER), (KeyCode::Up, command)]);
+    for (code, expected) in steps {
+        app.update(Msg::Key(key(code)));
+        settle_command_matcher(&mut app);
+        assert_eq!(app.input_box.buffer.value(), expected);
+    }
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert_eq!(
+        probe.recv_command(SETTLE_TIMEOUT),
+        Some(("/deploy".into(), args.into(), 0))
+    );
+}
+
+#[test_case(click_end_of_input ; "mouse_click")]
+#[test_case(|app| set_completion_cwd(app, Path::new("/")) ; "directory_change")]
+fn recalled_command_keeps_palette_closed(event: fn(&mut App)) {
+    const COMMAND: &str = "/cd src";
+    let (_tmp, mut app, _backend) = completion_app();
+    app.input_box.record_and_discard(COMMAND.into());
+    app.update(Msg::Key(key(KeyCode::Up)));
+
+    event(&mut app);
+
+    assert_eq!(app.input_box.buffer.value(), COMMAND);
+    assert!(!app.command_palette.is_active());
+}
+
+fn click_end_of_input(app: &mut App) {
+    render_app(app, 80, 24);
+    let area = app.zones.find(SelectionZone::Input).unwrap().area;
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.update(mouse_event(kind, area.right() - 1, area.y));
+    }
+}
+
+#[test]
+fn editing_recalled_command_reopens_palette() {
+    let mut app = test_app();
+    app.input_box.record_and_discard("/help".into());
+    app.update(Msg::Key(key(KeyCode::Up)));
+    assert!(!app.command_palette.is_active());
+
+    app.update(Msg::Key(key(KeyCode::Backspace)));
+    settle_command_palette(&mut app);
+
+    assert!(app.command_palette.is_active());
 }
 
 #[test]

@@ -10,6 +10,7 @@ use crate::text_buffer::{EditResult, is_newline_key};
 use crate::theme;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use makima_commands::{SlashClass, classify_input};
 use makima_storage::input_history::InputHistory;
 use std::cell::{RefCell, RefMut};
 use std::collections::HashSet;
@@ -318,9 +319,22 @@ impl InputBox {
 
     pub(crate) fn accept_submission(&mut self, sub: &Submission) {
         if self.current_submission().as_ref() == Some(sub) {
-            self.history.push(sub.text.clone());
-            self.discard();
+            self.record_and_discard(sub.text.clone());
         }
+    }
+
+    pub(crate) fn record_and_discard(&mut self, entry: String) {
+        self.history.push(entry);
+        self.discard();
+    }
+
+    pub(crate) fn holds_recalled_command(&self) -> bool {
+        self.history_index
+            .and_then(|index| self.history.get(index))
+            .is_some_and(|entry| {
+                matches!(classify_input(entry), SlashClass::Command(_))
+                    && entry == self.buffer.value()
+            })
     }
 
     #[cfg(test)]
