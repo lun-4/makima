@@ -30,6 +30,8 @@ use crate::session_state::{
     StoredAgentLifecycle, StoredAgentRecord, StoredDeliveryOp, StoredModeSnapshot, StoredOptions,
     StoredStateRecord, StoredTurnResult,
 };
+use crate::store::StoreError;
+use crate::store::summary::SummaryFold;
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_domain::title::normalize_title;
@@ -43,7 +45,7 @@ use crate::{
     sync_directory,
 };
 
-const LOG_FORMAT_VERSION: u32 = 4;
+pub(crate) const LOG_FORMAT_VERSION: u32 = 4;
 const LEGACY_LOG_FORMAT_VERSION: u32 = 2;
 /// Names models by `provider/model-id` text; see [`legacy_models`].
 const SPEC_LOG_FORMAT_VERSION: u32 = 3;
@@ -63,11 +65,10 @@ const TAIL_BUF: u64 = 4096;
 pub const DEFAULT_TITLE: &str = "New session";
 const FILE_CHANGED_UNDERNEATH: &str = "file changed underneath";
 /// Original v2 and v3 logs retained during one-time migration.
-const ARCHIVE_DIR: &str = "archive";
+pub(crate) const ARCHIVE_DIR: &str = "archive";
 /// Full tool output saved instead of being cut, as `offload/<id>/`. It goes
 /// with the session, so references to it in the history stay valid.
 pub const OFFLOAD_DIR: &str = "offload";
-const MSG_PREFIX: &[u8] = br#"{"t":"msg""#;
 
 /// Hands out the token that tags one append-only run of a message list.
 /// Process wide, so two runs never pick the same number.
@@ -105,6 +106,8 @@ pub enum SessionError {
     InvalidForkTarget { target: MakimaId },
     #[error("session is open in another terminal; close it there first")]
     OpenElsewhere,
+    #[error(transparent)]
+    Store(#[from] StoreError),
     #[error(
         "session log {path} line {line} holds a record this makima cannot read ({reason}); \
          the session is not loaded so that saving it cannot drop that record"
@@ -277,7 +280,7 @@ pub struct Session<M, U, T> {
     checkpoint_required: Arc<AtomicBool>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub id: MakimaId,
     pub title: String,
@@ -1581,29 +1584,6 @@ struct JsonlHeader {
     features: BTreeSet<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "t", rename_all = "snake_case")]
-enum ScanRecord {
-    Group {
-        records: Vec<Self>,
-    },
-    Msg,
-    Input {
-        messages: Vec<serde::de::IgnoredAny>,
-    },
-    Title {
-        title: String,
-    },
-    Meta {
-        title: String,
-        updated_at: u64,
-        #[serde(default)]
-        message_count: Option<usize>,
-    },
-    #[serde(other)]
-    Other,
-}
-
 /// Cached scan result for one session file, keyed by file name and validated
 /// by (size, mtime): stale entries are rescanned, deleted files pruned.
 /// `header: None` marks files that failed to scan (wrong version, foreign
@@ -1629,33 +1609,6 @@ struct ScannedHeader {
     title: String,
     updated_at: u64,
     message_count: usize,
-}
-
-impl ScannedHeader {
-    fn apply(&mut self, record: ScanRecord) {
-        match record {
-            ScanRecord::Group { records } => {
-                for record in records {
-                    self.apply(record);
-                }
-            }
-            ScanRecord::Msg => self.message_count += 1,
-            ScanRecord::Input { messages } => self.message_count += messages.len(),
-            ScanRecord::Title { title } => self.title = normalize_title(&title),
-            ScanRecord::Meta {
-                title,
-                updated_at,
-                message_count,
-            } => {
-                self.title = title;
-                self.updated_at = updated_at;
-                if let Some(count) = message_count {
-                    self.message_count = count;
-                }
-            }
-            ScanRecord::Other => {}
-        }
-    }
 }
 
 type ScanCache = HashMap<String, ScanCacheEntry>;
@@ -1776,14 +1729,7 @@ fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
         return None;
     }
 
-    let mut summary = ScannedHeader {
-        id: header.id,
-        parent: header.parent,
-        cwd: header.cwd,
-        title: DEFAULT_TITLE.to_string(),
-        updated_at: 0,
-        message_count: 0,
-    };
+    let mut summary = SummaryFold::default();
     loop {
         line.clear();
         match reader.read_until(b'\n', &mut line) {
@@ -1800,14 +1746,17 @@ fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
         if !line.ends_with(b"\n") {
             break;
         }
-        if line.starts_with(MSG_PREFIX) {
-            summary.message_count += 1;
-        } else if let Ok(record) = serde_json::from_slice::<ScanRecord>(&line) {
-            summary.apply(record);
-        }
+        summary.push(&line);
     }
 
-    Some(summary)
+    Some(ScannedHeader {
+        id: header.id,
+        parent: header.parent,
+        cwd: header.cwd,
+        title: summary.title(),
+        updated_at: summary.updated_at,
+        message_count: summary.message_count,
+    })
 }
 
 fn session_entries(dir: &Path) -> Result<Vec<PathBuf>, StorageError> {

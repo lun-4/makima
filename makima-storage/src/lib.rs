@@ -19,6 +19,7 @@ mod resources;
 pub mod session_lock;
 pub mod session_state;
 pub mod sessions;
+pub mod store;
 #[cfg(debug_assertions)]
 pub mod test_util;
 pub mod theme;

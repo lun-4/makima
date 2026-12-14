@@ -1,0 +1,228 @@
+use rusqlite::{Connection, Transaction, TransactionBehavior};
+
+use super::connection::prepare_file;
+use crate::store::StoreError;
+
+type Migration = fn(&Transaction) -> rusqlite::Result<()>;
+
+/// `MIGRATIONS[i]` moves `user_version` from `i` to `i + 1`.
+pub(super) const MIGRATIONS: &[Migration] = &[initial_schema];
+
+const INITIAL_SCHEMA: &str = "
+CREATE TABLE sessions (
+  id TEXT PRIMARY KEY,
+  cwd TEXT NOT NULL,
+  cwd_canonical TEXT NOT NULL,
+  parent_id TEXT,
+  model TEXT NOT NULL,
+  log_version INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  message_count INTEGER NOT NULL,
+  phase TEXT NOT NULL CHECK (phase IN ('importing', 'live', 'deleting')),
+  phase_at_ms INTEGER NOT NULL,
+  next_ord INTEGER NOT NULL,
+  next_seq INTEGER NOT NULL
+) STRICT;
+CREATE INDEX sessions_by_cwd ON sessions(cwd_canonical, updated_at DESC);
+CREATE INDEX sessions_by_updated ON sessions(updated_at DESC);
+
+CREATE TABLE records (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  ord INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  UNIQUE (session_id, ord)
+) STRICT;
+
+CREATE TABLE session_leases (
+  session_id TEXT PRIMARY KEY,
+  owner_token TEXT NOT NULL,
+  pid INTEGER NOT NULL,
+  holder TEXT NOT NULL,
+  heartbeat_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE recent_models (
+  model TEXT PRIMARY KEY,
+  used_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE input_history (
+  id INTEGER PRIMARY KEY,
+  entry TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE trusted_folders (
+  path TEXT PRIMARY KEY,
+  decision TEXT NOT NULL CHECK (decision IN ('trusted', 'rejected')),
+  files TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE plugin_state (
+  session_id TEXT NOT NULL,
+  plugin TEXT NOT NULL,
+  key TEXT NOT NULL,
+  value TEXT NOT NULL,
+  PRIMARY KEY (session_id, plugin, key)
+) STRICT;
+";
+
+fn initial_schema(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(INITIAL_SCHEMA)
+}
+
+fn user_version(conn: &Connection) -> rusqlite::Result<u32> {
+    conn.pragma_query_value(None, "user_version", |row| row.get(0))
+}
+
+fn supported() -> u32 {
+    MIGRATIONS.len() as u32
+}
+
+fn refuse_newer(found: u32) -> Result<(), StoreError> {
+    if found > supported() {
+        return Err(StoreError::SchemaTooNew {
+            found,
+            supported: supported(),
+        });
+    }
+    Ok(())
+}
+
+/// Brings the file to this build's schema. A file from a newer makima is
+/// refused before anything in it changes.
+pub(super) fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
+    refuse_newer(user_version(conn)?)?;
+    prepare_file(conn)?;
+    let tx = Transaction::new(conn, TransactionBehavior::Immediate)?;
+    let found = user_version(&tx)?;
+    refuse_newer(found)?;
+    for migration in &MIGRATIONS[found as usize..] {
+        migration(&tx)?;
+    }
+    tx.pragma_update(None, "user_version", supported())?;
+    Ok(tx.commit()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use test_case::test_case;
+
+    use super::*;
+    use crate::store::sqlite::connection::{DB_FILE, Role, open};
+
+    const TABLES: &[&str] = &[
+        "input_history",
+        "plugin_state",
+        "recent_models",
+        "records",
+        "session_leases",
+        "sessions",
+        "settings",
+        "trusted_folders",
+    ];
+    const AUTO_VACUUM_INCREMENTAL: i64 = 2;
+
+    fn table_names(conn: &Connection) -> Vec<String> {
+        let mut statement = conn
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn strict_tables(conn: &Connection) -> Vec<String> {
+        let mut statement = conn
+            .prepare("SELECT name FROM pragma_table_list WHERE strict = 1 AND schema = 'main' ORDER BY name")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn fresh_db_has_expected_pragmas_and_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = open(&dir.path().join(DB_FILE), Role::Write).unwrap();
+        migrate(&mut conn).unwrap();
+
+        let journal_mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        let auto_vacuum: i64 = conn
+            .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal_mode, "wal");
+        assert_eq!(auto_vacuum, AUTO_VACUUM_INCREMENTAL);
+        assert_eq!(user_version(&conn).unwrap(), supported());
+        assert_eq!(table_names(&conn), TABLES);
+        assert_eq!(strict_tables(&conn), TABLES);
+    }
+
+    #[test_case(0; "from_empty")]
+    fn migrates_from_every_prior_version(from: u32) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_FILE);
+        {
+            let mut conn = open(&path, Role::Write).unwrap();
+            prepare_file(&conn).unwrap();
+            let tx = Transaction::new(&mut conn, TransactionBehavior::Immediate).unwrap();
+            for migration in &MIGRATIONS[..from as usize] {
+                migration(&tx).unwrap();
+            }
+            tx.pragma_update(None, "user_version", from).unwrap();
+            tx.commit().unwrap();
+        }
+        let mut conn = open(&path, Role::Write).unwrap();
+        migrate(&mut conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), supported());
+        assert_eq!(table_names(&conn), TABLES);
+    }
+
+    #[test]
+    fn refuses_newer_schema_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_FILE);
+        let newer = supported() + 1;
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", newer).unwrap();
+        }
+        let before = fs::read(&path).unwrap();
+
+        let mut conn = open(&path, Role::Write).unwrap();
+        let error = migrate(&mut conn).unwrap_err();
+        drop(conn);
+
+        assert_eq!(
+            error,
+            StoreError::SchemaTooNew {
+                found: newer,
+                supported: supported(),
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "makima.db was upgraded by a newer makima (schema {newer}, this build supports {}); update makima",
+                supported()
+            )
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+}

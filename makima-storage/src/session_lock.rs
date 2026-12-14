@@ -23,10 +23,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
 use fs2::FileExt;
+use serde::{Deserialize, Serialize};
 use tracing::warn;
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
 
+use crate::store::clock::is_fresh;
 use makima_domain::id::MakimaId;
 
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
@@ -405,7 +407,7 @@ impl Drop for LockHeartbeat {
 }
 
 /// Outcome of a `heartbeat` call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LockBeat {
     /// The lock was absent, stale, or malformed and we now hold it.
     Claimed,
@@ -416,19 +418,6 @@ pub enum LockBeat {
     /// beating (or surface the loss to the user); a later beat may still
     /// observe the lock going stale and reclaim it.
     Lost,
-}
-
-/// A lock is fresh while its mtime is within `STALE_AFTER` of `now` on
-/// either side: a small future skew (coarse clocks, timezone-clobbered mtimes)
-/// still counts as fresh, but a far-future mtime goes stale like any other so
-/// a skewed lock cannot block a session forever.
-fn is_fresh(mtime: SystemTime, now: SystemTime) -> bool {
-    let skew = if mtime > now {
-        mtime.duration_since(now).unwrap_or_default()
-    } else {
-        now.duration_since(mtime).unwrap_or_default()
-    };
-    skew <= STALE_AFTER
 }
 
 /// Claim the lock if it is absent, stale, or malformed, returning its sole lease.
@@ -556,14 +545,6 @@ mod tests {
     #[test]
     fn open_elsewhere_display_uses_the_shared_message() {
         assert_eq!(ResumeBlock::OpenElsewhere.to_string(), OPEN_ELSEWHERE_MSG);
-    }
-
-    #[test_case(0, true; "now")]
-    #[test_case(4, true; "just_under_stale")]
-    #[test_case(6, false; "past_stale")]
-    fn is_fresh_threshold(age_secs: u64, fresh: bool) {
-        let now = SystemTime::now();
-        assert_eq!(is_fresh(now - Duration::from_secs(age_secs), now), fresh);
     }
 
     fn legacy_holder_pid(path: &Path) -> Option<u32> {

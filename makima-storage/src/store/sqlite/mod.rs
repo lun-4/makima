@@ -1,0 +1,483 @@
+//! The local [`Store`] on `<state>/makima.db`, and the only code that touches
+//! SQLite. One write connection and one heartbeat connection live as long as
+//! the store; every read opens its own short-lived connection.
+
+mod connection;
+mod journal;
+mod migrations;
+mod state;
+
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use event_listener::{Event, EventListener};
+use makima_domain::LockExt;
+use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior, params};
+use tracing::warn;
+
+pub use self::connection::DB_FILE;
+use self::connection::{Role, incremental_vacuum};
+use self::journal::{DELETING, IMPORTING, LIVE};
+use crate::lock::Lock;
+use crate::offload_cleanup::Root;
+use crate::plugin_session::PLUGIN_STATE_DIR;
+use crate::sessions::{ARCHIVE_DIR, OFFLOAD_DIR, SESSIONS_DIR, SessionSummary};
+use crate::store::clock::{Clock, epoch_ms, from_epoch_ms, is_fresh, system_clock};
+use crate::store::{
+    AppendAck, CwdKey, JournalHead, LeaseToken, ListFilter, LockBeat, NewSession, RecordIn,
+    RecordPage, Setting, Store, StoreError, StoreStatus, TrustedFolder,
+};
+
+/// Held by an import for its whole run; the open-time sweep only runs while
+/// it can take it.
+pub(crate) const IMPORT_LOCK_FILE: &str = "import.lock";
+pub const LOCAL_HOLDER: &str = "local";
+/// Rows per delete transaction, so a heartbeat never waits for a whole session.
+const DELETE_CHUNK_ROWS: usize = 5000;
+/// A delete refreshes its row every chunk; one this quiet was interrupted.
+const ABANDONED_AFTER: Duration = Duration::from_secs(60);
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        match error.sqlite_error_code() {
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => Self::Busy,
+            _ => Self::Sqlite(error.to_string()),
+        }
+    }
+}
+
+fn beat(
+    conn: &mut Connection,
+    lease: &LeaseToken,
+    holder: &str,
+    now: SystemTime,
+) -> Result<LockBeat, StoreError> {
+    if journal::refresh(conn, lease, now)? {
+        return Ok(LockBeat::Held);
+    }
+    let tx = Transaction::new(conn, TransactionBehavior::Immediate)?;
+    let claimed = journal::claim(&tx, &lease.session_id, lease.pid, Some(lease), holder, now)?;
+    tx.commit()?;
+    Ok(journal::reclaimed(claimed))
+}
+
+#[cfg(test)]
+type ChunkHook = Box<dyn FnMut() + Send>;
+
+pub struct SqliteStore {
+    root: PathBuf,
+    clock: Clock,
+    write: Mutex<Connection>,
+    heartbeat: Mutex<Connection>,
+    status: Event,
+    #[cfg(test)]
+    chunk_hook: Mutex<Option<ChunkHook>>,
+}
+
+impl SqliteStore {
+    pub fn open(root: &Path) -> Result<Self, StoreError> {
+        Self::open_with_clock(root, system_clock())
+    }
+
+    /// Opens or creates `makima.db` under `root`, brings it to this build's
+    /// schema, and finishes what interrupted imports and deletes left behind.
+    pub fn open_with_clock(root: &Path, clock: Clock) -> Result<Self, StoreError> {
+        fs::create_dir_all(root)?;
+        let path = root.join(DB_FILE);
+        let mut write = connection::open(&path, Role::Write)?;
+        migrations::migrate(&mut write)?;
+        let store = Self {
+            root: root.to_path_buf(),
+            clock,
+            write: Mutex::new(write),
+            heartbeat: Mutex::new(connection::open(&path, Role::Heartbeat)?),
+            status: Event::new(),
+            #[cfg(test)]
+            chunk_hook: Mutex::new(None),
+        };
+        store.sweep()?;
+        Ok(store)
+    }
+
+    fn now(&self) -> SystemTime {
+        (self.clock)()
+    }
+
+    fn read(&self) -> Result<Connection, StoreError> {
+        Ok(connection::open(&self.root.join(DB_FILE), Role::Read)?)
+    }
+
+    fn write<T>(
+        &self,
+        f: impl FnOnce(&Transaction) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut conn = self.write.lock_unpoisoned();
+        let tx = Transaction::new(&mut conn, TransactionBehavior::Immediate)?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    /// A snapshot read: every query in `f` sees the same commit.
+    fn snapshot<T>(
+        &self,
+        f: impl FnOnce(&Transaction) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut conn = self.read()?;
+        let tx = conn.transaction()?;
+        f(&tx)
+    }
+
+    /// `claim` for a holder other than this process, such as a remote client;
+    /// `holder` only names it in diagnostics.
+    pub fn claim_as(
+        &self,
+        session_id: &str,
+        pid: u32,
+        previous: Option<&LeaseToken>,
+        holder: &str,
+    ) -> Result<Option<LeaseToken>, StoreError> {
+        let now = self.now();
+        self.write(|tx| journal::claim(tx, session_id, pid, previous, holder, now))
+    }
+
+    /// Beats on its own connection, so a beat never queues behind this
+    /// process's writes. A busy database is a missed beat, not a lost lease:
+    /// whoever holds the write lock cannot take the lease while we wait.
+    pub fn heartbeat_as(&self, lease: &LeaseToken, holder: &str) -> Result<LockBeat, StoreError> {
+        let now = self.now();
+        match beat(&mut self.heartbeat.lock_unpoisoned(), lease, holder, now) {
+            Err(StoreError::Busy) => Ok(LockBeat::Held),
+            beat => beat,
+        }
+    }
+
+    fn delete_chunks(&self, session_id: &str) -> Result<(), StoreError> {
+        loop {
+            let now = epoch_ms(self.now());
+            let deleted = self.write(|tx| {
+                let deleted = tx.execute(
+                    "DELETE FROM records WHERE rowid IN
+                       (SELECT rowid FROM records WHERE session_id = ?1 LIMIT ?2)",
+                    params![session_id, DELETE_CHUNK_ROWS],
+                )?;
+                tx.execute(
+                    "UPDATE sessions SET phase_at_ms = ?2 WHERE id = ?1",
+                    params![session_id, now],
+                )?;
+                Ok(deleted)
+            })?;
+            #[cfg(test)]
+            if let Some(hook) = self.chunk_hook.lock_unpoisoned().as_mut() {
+                hook();
+            }
+            if deleted < DELETE_CHUNK_ROWS {
+                break;
+            }
+        }
+        self.write(|tx| {
+            tx.execute(
+                "DELETE FROM session_leases WHERE session_id = ?1",
+                [session_id],
+            )?;
+            tx.execute("DELETE FROM sessions WHERE id = ?1", [session_id])?;
+            Ok(())
+        })
+    }
+
+    /// Backups and offloaded output go with the session; failing to sweep
+    /// them must not fail a delete whose journal is already gone.
+    fn remove_session_files(&self, session_id: &str) {
+        let sessions =
+            match Root::open(&self.root).and_then(|root| root.directory(Path::new(SESSIONS_DIR))) {
+                Ok(sessions) => sessions,
+                Err(error) if error.kind() == ErrorKind::NotFound => return,
+                Err(error) => {
+                    warn!(%error, session_id, "session files remain after delete");
+                    return;
+                }
+            };
+        for dir in [OFFLOAD_DIR, ARCHIVE_DIR, PLUGIN_STATE_DIR] {
+            if let Err(error) = sessions.remove(&Path::new(dir).join(session_id)) {
+                warn!(%error, session_id, dir, "session files remain after delete");
+            }
+        }
+    }
+
+    fn vacuum(&self) {
+        if let Err(error) = incremental_vacuum(&self.write.lock_unpoisoned()) {
+            warn!(%error, "makima.db incremental vacuum failed");
+        }
+    }
+
+    /// Finishes deletes that stopped and drops imports that never finished,
+    /// plus plugin state of sessions that were claimed but never published.
+    /// Runs only while no import holds the import lock, since an import's rows
+    /// are in those phases while it works.
+    fn sweep(&self) -> Result<(), StoreError> {
+        let Ok(_import) = Lock::acquire(&self.root.join(IMPORT_LOCK_FILE)) else {
+            return Ok(());
+        };
+        let now = self.now();
+        let abandoned_before = epoch_ms(now.checked_sub(ABANDONED_AFTER).unwrap_or(UNIX_EPOCH));
+        let unfinished: Vec<(String, String)> = self.snapshot(|tx| {
+            let mut statement = tx.prepare(
+                "SELECT id, phase FROM sessions
+                 WHERE phase = ?1 OR (phase = ?2 AND phase_at_ms < ?3)",
+            )?;
+            let rows = statement
+                .query_map(params![IMPORTING, DELETING, abandoned_before], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            Ok(rows)
+        })?;
+        for (session_id, phase) in &unfinished {
+            self.delete_chunks(session_id)?;
+            if phase == DELETING {
+                self.remove_session_files(session_id);
+            }
+        }
+        self.write(|tx| {
+            let mut statement = tx.prepare(
+                "SELECT DISTINCT p.session_id, l.heartbeat_at_ms FROM plugin_state p
+                 LEFT JOIN session_leases l ON l.session_id = p.session_id
+                 WHERE p.session_id NOT IN (SELECT id FROM sessions)",
+            )?;
+            let orphans: Vec<(String, Option<u64>)> = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            for (session_id, beat) in orphans {
+                if beat.is_none_or(|at| !is_fresh(from_epoch_ms(at), now)) {
+                    tx.execute(
+                        "DELETE FROM plugin_state WHERE session_id = ?1",
+                        [&session_id],
+                    )?;
+                }
+            }
+            Ok(())
+        })?;
+        if !unfinished.is_empty() {
+            self.vacuum();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SqliteStore {
+    fn drop(&mut self) {
+        if let Err(error) = self
+            .write
+            .lock_unpoisoned()
+            .execute_batch("PRAGMA optimize")
+        {
+            warn!(%error, "makima.db optimize on close failed");
+        }
+    }
+}
+
+impl Store for SqliteStore {
+    fn publish_session(
+        &self,
+        lease: &LeaseToken,
+        head: NewSession,
+        records: Vec<RecordIn>,
+    ) -> Result<AppendAck, StoreError> {
+        let now = self.now();
+        self.write(|tx| journal::publish(tx, lease, &head, &records, now))
+    }
+
+    fn append(
+        &self,
+        lease: &LeaseToken,
+        session_id: &str,
+        base_ord: u64,
+        records: Vec<RecordIn>,
+    ) -> Result<AppendAck, StoreError> {
+        self.write(|tx| journal::append(tx, lease, session_id, base_ord, &records))
+    }
+
+    fn rewrite_legacy(
+        &self,
+        lease: &LeaseToken,
+        session_id: &str,
+        expected_log_version: u32,
+        expected_next_ord: u64,
+        records: Vec<RecordIn>,
+    ) -> Result<AppendAck, StoreError> {
+        self.write(|tx| {
+            journal::rewrite_legacy(
+                tx,
+                lease,
+                session_id,
+                expected_log_version,
+                expected_next_ord,
+                &records,
+            )
+        })
+    }
+
+    fn journal_head(&self, session_id: &str) -> Result<Option<JournalHead>, StoreError> {
+        journal::journal_head(&self.read()?, session_id)
+    }
+
+    fn records(
+        &self,
+        session_id: &str,
+        after_ord: Option<u64>,
+        limit_bytes: usize,
+    ) -> Result<RecordPage, StoreError> {
+        self.snapshot(|tx| journal::records(tx, session_id, after_ord, limit_bytes))
+    }
+
+    fn list(&self, filter: &ListFilter) -> Result<Vec<SessionSummary>, StoreError> {
+        journal::list(&self.read()?, filter, self.now())
+    }
+
+    fn latest(&self, cwd: &CwdKey) -> Result<Option<String>, StoreError> {
+        journal::latest(&self.read()?, cwd)
+    }
+
+    fn delete_session(&self, session_id: &str, own: Option<&LeaseToken>) -> Result<(), StoreError> {
+        let now = self.now();
+        self.write(|tx| {
+            match journal::head(tx, session_id)? {
+                Some(head) if head.phase == LIVE || head.phase == DELETING => {}
+                _ => return Err(StoreError::NotFound(session_id.to_owned())),
+            }
+            if journal::held_elsewhere(tx, session_id, own, now)? {
+                return Err(StoreError::OpenElsewhere);
+            }
+            tx.execute(
+                "UPDATE sessions SET phase = ?2, phase_at_ms = ?3 WHERE id = ?1",
+                params![session_id, DELETING, epoch_ms(now)],
+            )?;
+            tx.execute(
+                "DELETE FROM session_leases WHERE session_id = ?1",
+                [session_id],
+            )?;
+            tx.execute(
+                "DELETE FROM plugin_state WHERE session_id = ?1",
+                [session_id],
+            )?;
+            Ok(())
+        })?;
+        self.delete_chunks(session_id)?;
+        self.remove_session_files(session_id);
+        self.vacuum();
+        Ok(())
+    }
+
+    fn claim(
+        &self,
+        session_id: &str,
+        pid: u32,
+        previous: Option<&LeaseToken>,
+    ) -> Result<Option<LeaseToken>, StoreError> {
+        self.claim_as(session_id, pid, previous, LOCAL_HOLDER)
+    }
+
+    fn heartbeat(&self, lease: &LeaseToken) -> Result<LockBeat, StoreError> {
+        self.heartbeat_as(lease, LOCAL_HOLDER)
+    }
+
+    fn release(&self, lease: &LeaseToken) -> Result<(), StoreError> {
+        self.write(|tx| journal::release(tx, lease))
+    }
+
+    fn open_elsewhere(
+        &self,
+        session_id: &str,
+        own: Option<&LeaseToken>,
+    ) -> Result<bool, StoreError> {
+        journal::held_elsewhere(&self.read()?, session_id, own, self.now())
+    }
+
+    fn settings(&self, keys: &[String]) -> Result<Vec<Setting>, StoreError> {
+        self.snapshot(|tx| state::settings(tx, keys))
+    }
+
+    fn put_settings(&self, expected: &[Setting], writes: &[Setting]) -> Result<bool, StoreError> {
+        self.write(|tx| state::put_settings(tx, expected, writes))
+    }
+
+    fn push_recent_model(&self, model: &str, max: usize) -> Result<Vec<String>, StoreError> {
+        let now = self.now();
+        self.write(|tx| state::push_recent_model(tx, model, max, now))
+    }
+
+    fn recent_models(&self, limit: usize) -> Result<Vec<String>, StoreError> {
+        state::recent_models(&self.read()?, limit)
+    }
+
+    fn push_input_history(&self, entry: &str, cap: usize) -> Result<(), StoreError> {
+        let now = self.now();
+        self.write(|tx| state::push_input_history(tx, entry, cap, now))
+    }
+
+    fn input_history(&self, limit: usize) -> Result<Vec<String>, StoreError> {
+        state::input_history(&self.read()?, limit)
+    }
+
+    fn trusted_folders(&self) -> Result<Vec<TrustedFolder>, StoreError> {
+        state::trusted_folders(&self.read()?)
+    }
+
+    fn trust_folder(&self, path: &str, files: &[String]) -> Result<bool, StoreError> {
+        self.write(|tx| state::trust_folder(tx, path, files))
+    }
+
+    fn cover_trusted_file(&self, path: &str, file: &str) -> Result<bool, StoreError> {
+        self.write(|tx| state::cover_trusted_file(tx, path, file))
+    }
+
+    fn reject_folder(&self, path: &str) -> Result<bool, StoreError> {
+        self.write(|tx| state::reject_folder(tx, path))
+    }
+
+    fn forget_folder(&self, candidates: &[String]) -> Result<bool, StoreError> {
+        self.write(|tx| state::forget_folder(tx, candidates))
+    }
+
+    fn plugin_state_get(
+        &self,
+        lease: &LeaseToken,
+        plugin: &str,
+        key: &str,
+    ) -> Result<Option<String>, StoreError> {
+        self.snapshot(|tx| state::plugin_state_get(tx, lease, plugin, key))
+    }
+
+    fn plugin_state_put(
+        &self,
+        lease: &LeaseToken,
+        plugin: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<(), StoreError> {
+        self.write(|tx| state::plugin_state_put(tx, lease, plugin, key, value))
+    }
+
+    fn plugin_state_delete(
+        &self,
+        lease: &LeaseToken,
+        plugin: &str,
+        key: &str,
+    ) -> Result<(), StoreError> {
+        self.write(|tx| state::plugin_state_delete(tx, lease, plugin, key))
+    }
+
+    fn status(&self) -> StoreStatus {
+        StoreStatus::Connected
+    }
+
+    fn subscribe_status(&self) -> EventListener {
+        self.status.listen()
+    }
+}
+
+#[cfg(test)]
+mod tests;

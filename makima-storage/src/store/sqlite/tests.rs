@@ -1,0 +1,294 @@
+use std::sync::mpsc;
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+use makima_domain::id::MakimaId;
+use test_case::test_case;
+
+use super::*;
+use crate::sessions::LOG_FORMAT_VERSION;
+use crate::store::contract::{ContractStore, ManualClock};
+
+const PID: u32 = 7;
+const CWD: &str = "/work/project";
+const PLUGIN: &str = "plugin";
+const PLUGIN_KEY: &str = "slot";
+const PLUGIN_VALUE: &str = "{}";
+const VACUUM_RECORDS: usize = 64;
+const VACUUM_RECORD_BYTES: usize = 16 * 1024;
+const HISTORY_CAP: usize = 10;
+const BEAT_STEP: Duration = Duration::from_secs(1);
+
+fn sqlite_store(clock: Clock) -> ContractStore {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open_with_clock(dir.path(), clock).unwrap();
+    ContractStore {
+        store: Arc::new(store),
+        root: dir.path().to_path_buf(),
+        keep: Box::new(dir),
+    }
+}
+
+crate::store_contract_tests!(sqlite_store);
+
+fn msg(seq: usize, text: &str) -> RecordIn {
+    RecordIn {
+        kind: "msg".to_owned(),
+        payload: format!(r#"{{"t":"msg","d":{{"text":"{text}"}},"seq":{seq}}}"#),
+    }
+}
+
+fn published(store: &SqliteStore, records: Vec<RecordIn>) -> (String, LeaseToken) {
+    let id = MakimaId::generate().to_string();
+    let lease = store.claim(&id, PID, None).unwrap().unwrap();
+    let head = NewSession {
+        id: id.clone(),
+        cwd: CwdKey::new(CWD),
+        parent_id: None,
+        model: "{}".to_owned(),
+        log_version: LOG_FORMAT_VERSION,
+        created_at: 1,
+    };
+    store.publish_session(&lease, head, records).unwrap();
+    (id, lease)
+}
+
+fn set_phase(store: &SqliteStore, session_id: &str, phase: &str, at: SystemTime) {
+    store
+        .write
+        .lock_unpoisoned()
+        .execute(
+            "UPDATE sessions SET phase = ?2, phase_at_ms = ?3 WHERE id = ?1",
+            params![session_id, phase, epoch_ms(at)],
+        )
+        .unwrap();
+}
+
+fn count(store: &SqliteStore, sql: &str, session_id: &str) -> u64 {
+    store
+        .read()
+        .unwrap()
+        .query_row(sql, [session_id], |row| row.get(0))
+        .unwrap()
+}
+
+fn session_rows(store: &SqliteStore, session_id: &str) -> u64 {
+    count(
+        store,
+        "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+        session_id,
+    )
+}
+
+fn plugin_rows(store: &SqliteStore, session_id: &str) -> u64 {
+    count(
+        store,
+        "SELECT COUNT(*) FROM plugin_state WHERE session_id = ?1",
+        session_id,
+    )
+}
+
+fn beat_at(store: &SqliteStore, session_id: &str) -> u64 {
+    count(
+        store,
+        "SELECT heartbeat_at_ms FROM session_leases WHERE session_id = ?1",
+        session_id,
+    )
+}
+
+fn archive(root: &Path, session_id: &str) -> PathBuf {
+    root.join(SESSIONS_DIR).join(ARCHIVE_DIR).join(session_id)
+}
+
+#[test_case(IMPORTING; "importing")]
+#[test_case(DELETING; "deleting")]
+fn non_live_sessions_are_hidden(phase: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let (id, lease) = published(&store, vec![msg(0, "a")]);
+    set_phase(&store, &id, phase, clock.clock()());
+
+    assert!(store.list(&ListFilter::default()).unwrap().is_empty());
+    assert_eq!(store.latest(&CwdKey::new(CWD)).unwrap(), None);
+    assert_eq!(store.journal_head(&id).unwrap(), None);
+    assert_eq!(
+        store.records(&id, None, usize::MAX),
+        Err(StoreError::NotFound(id.clone()))
+    );
+    assert_eq!(store.claim(&id, PID, Some(&lease)).unwrap(), None);
+    assert_eq!(
+        store.append(&lease, &id, 1, vec![msg(1, "b")]),
+        Err(StoreError::NotFound(id.clone()))
+    );
+}
+
+fn open(root: &Path, clock: &ManualClock) -> SqliteStore {
+    SqliteStore::open_with_clock(root, clock.clock()).unwrap()
+}
+
+fn page_count(store: &SqliteStore) -> u64 {
+    store
+        .read()
+        .unwrap()
+        .pragma_query_value(None, "page_count", |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn delete_shrinks_file_after_incremental_vacuum() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path(), &ManualClock::default());
+    let text = "x".repeat(VACUUM_RECORD_BYTES);
+    let (id, lease) = published(
+        &store,
+        (0..VACUUM_RECORDS).map(|seq| msg(seq, &text)).collect(),
+    );
+    let before = page_count(&store);
+
+    store.delete_session(&id, Some(&lease)).unwrap();
+
+    assert!(page_count(&store) < before);
+}
+
+#[test]
+fn input_history_concurrent_pushes_keep_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let stores = [open(dir.path(), &clock), open(dir.path(), &clock)];
+    let barrier = Barrier::new(stores.len());
+
+    thread::scope(|scope| {
+        for (index, store) in stores.iter().enumerate() {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                store
+                    .push_input_history(&index.to_string(), HISTORY_CAP)
+                    .unwrap();
+            });
+        }
+    });
+
+    let mut entries = stores[0].input_history(HISTORY_CAP).unwrap();
+    entries.sort();
+    assert_eq!(entries, ["0", "1"]);
+}
+
+#[test]
+fn heartbeat_busy_reports_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path(), &ManualClock::default());
+    let lease = store
+        .claim(&MakimaId::generate().to_string(), PID, None)
+        .unwrap()
+        .unwrap();
+    store
+        .heartbeat
+        .lock_unpoisoned()
+        .busy_timeout(Duration::ZERO)
+        .unwrap();
+    let mut blocker = connection::open(&dir.path().join(DB_FILE), Role::Write).unwrap();
+    let busy = Transaction::new(&mut blocker, TransactionBehavior::Immediate).unwrap();
+    busy.execute("DELETE FROM session_leases", []).unwrap();
+
+    assert_eq!(store.heartbeat(&lease).unwrap(), LockBeat::Held);
+    busy.rollback().unwrap();
+    assert_eq!(store.heartbeat(&lease).unwrap(), LockBeat::Held);
+}
+
+#[test]
+fn heartbeat_commits_between_delete_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let beating = open(dir.path(), &clock);
+    let (id, lease) = published(
+        &store,
+        (0..=DELETE_CHUNK_ROWS).map(|seq| msg(seq, "a")).collect(),
+    );
+    let other = beating
+        .claim(&MakimaId::generate().to_string(), PID, None)
+        .unwrap()
+        .unwrap();
+    let (beats_tx, beats_rx) = mpsc::channel();
+    let hook_clock = clock.clone();
+    *store.chunk_hook.lock_unpoisoned() = Some(Box::new(move || {
+        hook_clock.advance(BEAT_STEP);
+        let beat = beating.heartbeat(&other).unwrap();
+        let landed = beat_at(&beating, &other.session_id) == epoch_ms(hook_clock.clock()());
+        beats_tx.send((beat, landed)).unwrap();
+    }));
+
+    store.delete_session(&id, Some(&lease)).unwrap();
+    drop(store.chunk_hook.lock_unpoisoned().take());
+
+    let beats: Vec<_> = beats_rx.iter().collect();
+    assert_eq!(beats, [(LockBeat::Held, true), (LockBeat::Held, true)]);
+}
+
+fn plugin_state_for(store: &SqliteStore, session_id: &str) -> LeaseToken {
+    let lease = store.claim(session_id, PID, None).unwrap().unwrap();
+    store
+        .plugin_state_put(&lease, PLUGIN, PLUGIN_KEY, PLUGIN_VALUE)
+        .unwrap();
+    lease
+}
+
+#[test]
+fn open_sweeps_orphans_and_unfinished_phases() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let (importing, _) = published(&store, vec![msg(0, "a")]);
+    let (deleting, _) = published(&store, vec![msg(0, "a")]);
+    set_phase(&store, &importing, IMPORTING, clock.clock()());
+    set_phase(&store, &deleting, DELETING, clock.clock()());
+    for id in [&importing, &deleting] {
+        fs::create_dir_all(archive(dir.path(), id)).unwrap();
+    }
+    let unpublished = MakimaId::generate().to_string();
+    let released = plugin_state_for(&store, &unpublished);
+    store.release(&released).unwrap();
+    clock.advance(ABANDONED_AFTER + BEAT_STEP);
+    let claimed = MakimaId::generate().to_string();
+    plugin_state_for(&store, &claimed);
+
+    let reopened = open(dir.path(), &clock);
+
+    assert_eq!(session_rows(&reopened, &importing), 0);
+    assert_eq!(session_rows(&reopened, &deleting), 0);
+    assert!(archive(dir.path(), &importing).exists());
+    assert!(!archive(dir.path(), &deleting).exists());
+    assert_eq!(plugin_rows(&reopened, &unpublished), 0);
+    assert_eq!(plugin_rows(&reopened, &claimed), 1);
+}
+
+#[test_case(Duration::ZERO, 1; "sweep_leaves_recent_delete_alone")]
+#[test_case(ABANDONED_AFTER + BEAT_STEP, 0; "sweep_finishes_abandoned_deleting_row")]
+fn sweep_deleting_row(age: Duration, rows_left: u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let (id, _) = published(&store, vec![msg(0, "a")]);
+    set_phase(&store, &id, DELETING, clock.clock()());
+    clock.advance(age);
+
+    let reopened = open(dir.path(), &clock);
+
+    assert_eq!(session_rows(&reopened, &id), rows_left);
+}
+
+#[test]
+fn sweep_skips_rows_owned_by_running_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let (id, _) = published(&store, vec![msg(0, "a")]);
+    set_phase(&store, &id, IMPORTING, clock.clock()());
+    let _import = Lock::acquire(&dir.path().join(IMPORT_LOCK_FILE)).unwrap();
+
+    let reopened = open(dir.path(), &clock);
+
+    assert_eq!(session_rows(&reopened, &id), 1);
+}
