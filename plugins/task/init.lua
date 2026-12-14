@@ -22,7 +22,9 @@ local RETENTION_LIMIT_ERR = "retention_limit:"
 local RETENTION_LIMIT_HINT =
   ". Ask the user to free finished tasks with /task-retire <task_id> (task_list shows the ids) or raise agent.max_retained_agents."
 local DETAILS_HINT = "Details (click to expand)"
-local BODY_INDENT_COLS = 4
+-- Sized for a batch child, the narrowest body: the tool and batch indents
+-- (2 + 2), plus the column the transcript always keeps for its scrollbar.
+local BODY_CHROME_COLS = 5
 local MIN_MD_WIDTH = 20
 
 local description = [[Launch an autonomous subagent to perform tasks independently. Best combined with batch.
@@ -441,7 +443,7 @@ local function markdown_preview(text, ctx, prefix, on_rendered)
   end
   append_lines(plain)
   local prefix_cols = prefix and utf8.len(prefix) or 0
-  local width = math.max(makima.ui.terminal_size().cols - BODY_INDENT_COLS - prefix_cols, MIN_MD_WIDTH)
+  local width = math.max(makima.ui.terminal_size().cols - BODY_CHROME_COLS - prefix_cols, MIN_MD_WIDTH)
   makima.async.run(function()
     local lines = tool_text.markdown(text, width)
     if not lines then
