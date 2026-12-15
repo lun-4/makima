@@ -23,7 +23,7 @@ use crate::protocol::{
     Request, RpcRequest, RpcResponse, STORE_PATH, UNAUTHORIZED, UNAUTHORIZED_MSG, Welcome,
     generate_token, mismatch_message, ws_config,
 };
-use crate::server::Server;
+use crate::server::{Server, holder};
 
 const LOOPBACK: &str = "127.0.0.1:0";
 const PID: u32 = 11;
@@ -398,4 +398,11 @@ fn heartbeat_timeout_is_missed_beat() {
 
     drop(client);
     server.join().unwrap();
+}
+
+#[test]
+fn reconnect_from_the_same_port_gets_a_new_holder() {
+    const PEER: &str = "10.0.0.2:51000";
+    let peer: SocketAddr = PEER.parse().unwrap();
+    assert_ne!(holder(peer, 0), holder(peer, 1));
 }

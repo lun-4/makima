@@ -158,7 +158,7 @@ impl Server {
             Ping,
             Stop,
         }
-        let holder: Arc<str> = holder(peer).into();
+        let holder: Arc<str> = holder(peer, generation).into();
         let mut ping = Timer::interval(PING_INTERVAL);
         let mut missed_pongs = 0;
         let mut ready = false;
@@ -300,7 +300,7 @@ impl Server {
             return;
         }
         let store = Arc::clone(&self.store);
-        let holder = holder(peer);
+        let holder = holder(peer, generation);
         smol::unblock(move || {
             for lease in held {
                 if let Err(error) = store.release_as(&lease, &holder) {
@@ -312,8 +312,10 @@ impl Server {
     }
 }
 
-fn holder(peer: SocketAddr) -> String {
-    format!("{HOLDER_PREFIX}{peer}")
+/// Unique per connection: a client reconnecting from the same source port
+/// must not match the holder its old connection claimed under.
+pub(crate) fn holder(peer: SocketAddr, generation: u64) -> String {
+    format!("{HOLDER_PREFIX}{peer}#{generation}")
 }
 
 fn check_path(
