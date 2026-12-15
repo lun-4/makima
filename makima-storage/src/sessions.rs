@@ -5,7 +5,6 @@
 //! contexts, remain in the journal.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use makima_domain::{ModelId, Post, StoredThinking, StoredTokenUsage};
 
-use crate::{StateDir, StorageError, atomic_write, now_epoch, session_lock};
+use crate::{StateDir, StorageError, now_epoch, session_lock};
 
 pub(crate) const LOG_FORMAT_VERSION: u32 = 4;
 const LEGACY_LOG_FORMAT_VERSION: u32 = 2;
