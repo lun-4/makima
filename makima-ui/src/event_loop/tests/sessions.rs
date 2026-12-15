@@ -1,8 +1,12 @@
 use super::*;
 use makima_domain::{ModelSelectionPatch, ModelSettingsPatch};
 use makima_providers::PreparedProvider;
+use makima_storage::store::fault::FaultStore;
+use makima_storage::store::install;
 use test_case::test_case;
 
+use super::super::lifecycle::{LOAD_FOCUS_ACTION, LOAD_PLANNING_ACTION};
+use super::super::runtime::disconnected_flash;
 use crate::model_id;
 
 #[test_case(false; "session_picker")]
@@ -18,6 +22,9 @@ fn in_tui_switch_rejects_a_session_from_another_workspace(planning: bool) {
 
         if planning {
             event_loop.back_to_planning(0, session.id);
+            pump_until(event_loop, |event_loop| {
+                event_loop.sessions[0].app.flash_text().is_some()
+            });
             assert_eq!(
                 event_loop.sessions[0].app.flash_text(),
                 Some(expected.as_str())
@@ -30,10 +37,57 @@ fn in_tui_switch_rejects_a_session_from_another_workspace(planning: bool) {
                 },
                 reply,
             );
+            pump_until(event_loop, |_| !result.is_empty());
             assert_eq!(result.try_recv().unwrap().unwrap_err(), expected);
         }
         assert_eq!(event_loop.sessions.len(), 1);
         assert_eq!(event_loop.sessions[event_loop.focused].id(), current);
+    });
+}
+
+#[test_case(true; "back_to_planning")]
+#[test_case(false; "focus")]
+fn disconnected_store_flashes_when_a_stored_session_cannot_load(planning: bool) {
+    with_event_loop(|event_loop| {
+        let current = event_loop.sessions[0].id();
+        let storage = event_loop.ctx.storage.clone();
+        let model = event_loop.ctx.model_slot.load().model.id.clone();
+        let mut session = AppSession::new(model, &event_loop.ctx.workspace_cwd);
+        session.save(&storage).unwrap();
+        let inner = storage.store().unwrap();
+        let fault = Arc::new(FaultStore::new(Arc::clone(&inner)));
+        fault.fail_reads(Some(StoreError::Disconnected));
+        install(&storage, fault);
+        let (reply, result) = flume::bounded(1);
+        if planning {
+            event_loop.back_to_planning(0, session.id);
+        } else {
+            event_loop.handle_session_request(
+                SessionRequest::Focus {
+                    id: session.id.to_string(),
+                },
+                reply,
+            );
+        }
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[0].app.flash_text().is_some()
+        });
+        install(&storage, inner);
+
+        let expected = disconnected_flash(if planning {
+            LOAD_PLANNING_ACTION
+        } else {
+            LOAD_FOCUS_ACTION
+        });
+        assert_eq!(
+            event_loop.sessions[0].app.flash_text(),
+            Some(expected.as_str())
+        );
+        if !planning {
+            assert_eq!(result.try_recv().unwrap(), Err(expected));
+        }
+        assert_eq!(event_loop.sessions.len(), 1);
+        assert_eq!(event_loop.sessions[0].id(), current);
     });
 }
 

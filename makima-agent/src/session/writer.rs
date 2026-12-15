@@ -11,6 +11,7 @@ use makima_domain::id::MakimaId;
 use makima_providers::{Message, TokenUsage};
 use makima_storage::{
     StateDir, StorageError,
+    paths::canonicalize_clean,
     session_lock::{self, ClaimedSessionLock, SessionPublicationGuard},
     sessions::{
         Session, SessionError, SessionRecord, append_record, initialize_session, journal_records,
@@ -161,7 +162,10 @@ impl SessionWriter {
         session: &StoredSession,
         lease: Option<&mut ClaimedSessionLock>,
     ) -> Result<Self, WriterError> {
-        let key = (state.path().to_path_buf(), session.id);
+        let store = state
+            .store()
+            .map_err(|error| writer_error(session.id, error))?;
+        let key = writer_key(state, session.id);
         let guard = lease.as_deref().map(ClaimedSessionLock::publication_guard);
         let mut writers = WRITERS.lock_unpoisoned();
         if let Some(writer) = writers.get(&key)
@@ -169,9 +173,6 @@ impl SessionWriter {
         {
             return Ok(writer.clone());
         }
-        let store = state
-            .store()
-            .map_err(|error| writer_error(session.id, error))?;
         let writer = Self::spawn(
             STALL_WARNING_AFTER,
             Target {
@@ -811,7 +812,7 @@ pub fn delete(state: &StateDir, session_id: MakimaId) -> Result<(), SessionError
 }
 
 pub fn forget(state: &StateDir, session_id: MakimaId) -> Result<(), SessionError> {
-    let key = (state.path().to_path_buf(), session_id);
+    let key = writer_key(state, session_id);
     let writer = WRITERS.lock_unpoisoned().get(&key).cloned();
     if let Some(writer) = writer {
         smol::block_on(writer.close())
@@ -819,6 +820,11 @@ pub fn forget(state: &StateDir, session_id: MakimaId) -> Result<(), SessionError
         evict(&key, &writer);
     }
     Ok(())
+}
+
+/// Keyed like the store registry, so every spelling of one root shares a writer.
+fn writer_key(state: &StateDir, session_id: MakimaId) -> WriterKey {
+    (canonicalize_clean(state.path()), session_id)
 }
 
 fn evict(key: &WriterKey, writer: &SessionWriter) {

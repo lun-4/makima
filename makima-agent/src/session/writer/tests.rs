@@ -34,6 +34,7 @@ const MODEL: &str = "writer-test-model";
 const CWD: &str = "/writer-test";
 const INJECTED: &str = "injected store failure";
 const LEGACY_VERSION: u32 = 2;
+const ROOT_ALIAS: &str = "alias";
 const LEGACY_SUFFIXES: [&str; 5] = [
     ".jsonl",
     ".lock",
@@ -297,6 +298,43 @@ fn bound_publication_guard_fences_plain_appends(initialized: bool) {
         assert_eq!(store.load_all(&session.id.to_string()).ok(), before);
         forget(&dir, session.id).unwrap();
     });
+}
+
+#[derive(Clone, Copy)]
+enum RootSpelling {
+    ParentSegment,
+    #[cfg(unix)]
+    Symlink,
+}
+
+#[cfg_attr(unix, test_case(RootSpelling::Symlink; "symlink"))]
+#[test_case(RootSpelling::ParentSegment; "parent_segment")]
+fn two_spellings_of_one_root_share_a_writer(spelling: RootSpelling) {
+    let (tmp, dir) = state();
+    #[cfg(unix)]
+    let links = tempfile::tempdir().unwrap();
+    let alias = match spelling {
+        RootSpelling::ParentSegment => {
+            let child = tmp.path().join(ROOT_ALIAS);
+            fs::create_dir(&child).unwrap();
+            child.join("..")
+        }
+        #[cfg(unix)]
+        RootSpelling::Symlink => {
+            let link = links.path().join(ROOT_ALIAS);
+            std::os::unix::fs::symlink(tmp.path(), &link).unwrap();
+            link
+        }
+    };
+    let aliased = StateDir::from_path(alias);
+    let session = session();
+    let writer = SessionWriter::open_session(&dir, &session).unwrap();
+    let shared = SessionWriter::open_session(&aliased, &session).unwrap();
+    assert!(Arc::ptr_eq(&writer.0, &shared.0));
+    forget(&aliased, session.id).unwrap();
+    let reopened = SessionWriter::open_session(&dir, &session).unwrap();
+    assert!(!Arc::ptr_eq(&writer.0, &reopened.0));
+    forget(&dir, session.id).unwrap();
 }
 
 #[test]

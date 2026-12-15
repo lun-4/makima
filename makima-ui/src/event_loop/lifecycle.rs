@@ -15,7 +15,10 @@ use makima_domain::id::MakimaId;
 use makima_lua::{SessionRequest, UiReply};
 use makima_providers::provider::Provider;
 use makima_providers::{ConversationEnd, ModelId, PreparedProvider};
+use makima_storage::StateDir;
 use makima_storage::session_lock::{self};
+use makima_storage::sessions::SessionError;
+use makima_storage::store::StoreError;
 use serde_json::json;
 use tracing::warn;
 
@@ -24,6 +27,7 @@ use crate::agent::ProviderSlot;
 use crate::app::SubmitOutcome;
 use crate::components::{SessionReplacementKind, SessionReplacementRequest};
 
+use super::runtime::{StoreFailure, disconnected_flash, session_store_disconnected};
 use super::{
     AGENT_SHUTDOWN_TIMEOUT, EventLoop, InternalEvent, LOCK_LOST_REPLACEMENT_ERR,
     PreparedSessionRuntime, RuntimeTarget, SessionRuntime, SpawnCtx, assign_session_focus,
@@ -33,6 +37,8 @@ use super::{
 
 const RUNTIME_GONE_ERR: &str = "session closed while its model was preparing";
 const FOCUS_CHECK_FAILED: &str = "could not check whether the session is open elsewhere";
+pub(super) const LOAD_PLANNING_ACTION: &str = "load the planning session";
+pub(super) const LOAD_FOCUS_ACTION: &str = "load the session";
 
 /// Why a blank tab is being opened, settled once its provider is prepared.
 pub(super) enum NewTab {
@@ -545,25 +551,63 @@ impl EventLoop<'_> {
             .fire_autocmd("SessionReset", json!({ "session_id": ended_id }));
     }
 
+    /// Returns to a live planning session at once; a stored one loads off
+    /// the loop and lands in [`Self::complete_back_to_planning`].
     pub(super) fn back_to_planning(&mut self, idx: usize, id: MakimaId) {
         self.sessions[idx].app.persist_input();
-        if let Some(parent) = self.position(id) {
-            self.set_focused(parent);
-            let old = self.remove_runtime(idx);
-            smol::spawn(old.park()).detach();
+        if self.focus_live_planning(idx, id) {
             return;
         }
-        match AppSession::load(id, &self.ctx.storage) {
+        let runtime = self.sessions[idx].handles.identity();
+        let storage = self.ctx.storage.clone();
+        let internal_tx = self.internal_tx.clone();
+        smol::unblock(move || {
+            let result = AppSession::load(id, &storage).map(Box::new);
+            let _ = internal_tx.send(InternalEvent::PlanningLoaded {
+                runtime,
+                id,
+                result,
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn complete_back_to_planning(
+        &mut self,
+        runtime: &ActorIdentity,
+        id: MakimaId,
+        result: Result<Box<AppSession>, SessionError>,
+    ) {
+        let Some(idx) = self.runtime_position(runtime) else {
+            return;
+        };
+        if self.focus_live_planning(idx, id) {
+            return;
+        }
+        match result {
             Ok(session) => self.request_replacement(
                 idx,
                 SessionReplacementRequest {
-                    session,
+                    session: *session,
                     kind: SessionReplacementKind::Planning,
                     provider: None,
                 },
             ),
+            Err(error) if session_store_disconnected(&error) => self.sessions[idx]
+                .app
+                .flash(disconnected_flash(LOAD_PLANNING_ACTION)),
             Err(error) => self.sessions[idx].app.flash(error.to_string()),
         }
+    }
+
+    fn focus_live_planning(&mut self, idx: usize, id: MakimaId) -> bool {
+        let Some(parent) = self.position(id) else {
+            return false;
+        };
+        self.set_focused(parent);
+        let old = self.remove_runtime(idx);
+        smol::spawn(old.park()).detach();
+        true
     }
 
     pub(super) fn request_replacement(&mut self, idx: usize, request: SessionReplacementRequest) {
@@ -602,34 +646,59 @@ impl EventLoop<'_> {
         );
     }
 
-    /// Focus a live session, or bring a stored one up: in place when the
-    /// focused session is a blank idle one (nothing worth keeping), otherwise
-    /// as a new runtime so the session you came from stays live. A stored
-    /// session from another directory, or one held open by a live process
-    /// elsewhere, is rejected.
-    pub(super) fn request_focus(
-        &mut self,
-        id: MakimaId,
-        reply: flume::Sender<UiReply>,
-    ) -> Result<(), String> {
+    /// Focus a live session, or load a stored one off the loop and bring it
+    /// up in [`Self::complete_focus`].
+    pub(super) fn request_focus(&mut self, id: MakimaId, reply: flume::Sender<UiReply>) {
         if let Some(i) = self.position(id) {
             self.set_focused(i);
             let _ = reply.send(Ok(json!(true)));
-            return Ok(());
+            return;
         }
-        let session = AppSession::load(id, &self.ctx.storage)
-            .map_err(|e| format!("Failed to load session: {e}"))?;
-        let open_elsewhere = session_lock::open_elsewhere(&self.ctx.storage, &id)
-            .map_err(|error| format!("{FOCUS_CHECK_FAILED}: {error}"))?;
+        let storage = self.ctx.storage.clone();
+        let internal_tx = self.internal_tx.clone();
+        smol::unblock(move || {
+            let result = load_for_focus(&storage, id);
+            let _ = internal_tx.send(InternalEvent::FocusLoaded { id, reply, result });
+        })
+        .detach();
+    }
+
+    /// Brings a loaded session up in place when the focused session is a
+    /// blank idle one (nothing worth keeping), otherwise as a new runtime so
+    /// the session you came from stays live. A stored session from another
+    /// directory, or one held open by a live process elsewhere, is rejected.
+    pub(super) fn complete_focus(
+        &mut self,
+        id: MakimaId,
+        reply: flume::Sender<UiReply>,
+        result: Result<(Box<AppSession>, bool), StoreFailure>,
+    ) {
+        if let Some(i) = self.position(id) {
+            self.set_focused(i);
+            let _ = reply.send(Ok(json!(true)));
+            return;
+        }
+        let (session, open_elsewhere) = match result {
+            Ok(loaded) => loaded,
+            Err(failure) => {
+                if failure.disconnected {
+                    self.focused_app().flash(failure.message.clone());
+                }
+                let _ = reply.send(Err(failure.message));
+                return;
+            }
+        };
         if let Some(block) =
             session_lock::resume_block(&session.cwd, &self.ctx.workspace_cwd, open_elsewhere)
         {
-            return Err(block.to_string());
+            let _ = reply.send(Err(block.to_string()));
+            return;
         }
         let target = if self.blank_and_idle(self.focused) {
             let current = &self.sessions[self.focused];
             if current.lock_lost {
-                return Err(LOCK_LOST_REPLACEMENT_ERR.into());
+                let _ = reply.send(Err(LOCK_LOST_REPLACEMENT_ERR.into()));
+                return;
             }
             let runtime = current.handles.identity();
             self.sessions[self.focused].app.persist_input();
@@ -641,7 +710,28 @@ impl EventLoop<'_> {
         } else {
             RuntimeTarget::Open { reply }
         };
-        self.bring_up(target, session);
-        Ok(())
+        self.bring_up(target, *session);
     }
+}
+
+/// Blocking: the stored session and whether a live process elsewhere holds it.
+fn load_for_focus(
+    storage: &StateDir,
+    id: MakimaId,
+) -> Result<(Box<AppSession>, bool), StoreFailure> {
+    let session = AppSession::load(id, storage).map_err(|error| {
+        StoreFailure::new(
+            session_store_disconnected(&error),
+            LOAD_FOCUS_ACTION,
+            || format!("Failed to load session: {error}"),
+        )
+    })?;
+    let open_elsewhere = session_lock::open_elsewhere(storage, &id).map_err(|error| {
+        StoreFailure::new(
+            matches!(error, StoreError::Disconnected),
+            LOAD_FOCUS_ACTION,
+            || format!("{FOCUS_CHECK_FAILED}: {error}"),
+        )
+    })?;
+    Ok((Box::new(session), open_elsewhere))
 }

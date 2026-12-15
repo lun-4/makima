@@ -17,8 +17,11 @@ use makima_agent::{AgentRef, CancelToken, CancelTrigger, McpHandle};
 use makima_domain::id::MakimaId;
 use makima_lua::UiReply;
 use makima_providers::PreparedProvider;
+use makima_storage::StorageError;
 use makima_storage::plugin_session::PluginSession;
 use makima_storage::session_lock::{ClaimedSessionLock, SessionPublicationGuard};
+use makima_storage::sessions::SessionError;
+use makima_storage::store::StoreError;
 use tracing::warn;
 
 use crate::agent::{
@@ -38,6 +41,42 @@ use super::{
 };
 
 pub(super) const SESSION_OP_TIMEOUT_ERR: &str = "session operation timed out";
+pub(super) const STORAGE_DISCONNECTED_FLASH: &str = "storage disconnected";
+pub(super) const CONFIRM_OWNERSHIP_ACTION: &str = "confirm this process still owns the session";
+
+/// A store failure an operation run off the loop hands back to it.
+#[derive(Debug)]
+pub(super) struct StoreFailure {
+    pub(super) message: String,
+    pub(super) disconnected: bool,
+}
+
+impl StoreFailure {
+    /// A disconnected store reads the same whatever failed, naming {action}.
+    pub(super) fn new(disconnected: bool, action: &str, message: impl FnOnce() -> String) -> Self {
+        let message = if disconnected {
+            disconnected_flash(action)
+        } else {
+            message()
+        };
+        Self {
+            message,
+            disconnected,
+        }
+    }
+}
+
+pub(super) fn disconnected_flash(action: &str) -> String {
+    format!("{STORAGE_DISCONNECTED_FLASH}: could not {action}")
+}
+
+pub(super) fn session_store_disconnected(error: &SessionError) -> bool {
+    matches!(
+        error,
+        SessionError::Store(StoreError::Disconnected)
+            | SessionError::Storage(StorageError::Store(StoreError::Disconnected))
+    )
+}
 
 pub(super) fn rollback_startup_runtimes(mut runtimes: Vec<SessionRuntime>) {
     for runtime in &mut runtimes {
@@ -182,17 +221,20 @@ impl PreparedSessionRuntime {
         {
             return Err((error, session_lock));
         }
-        if let Err(error) = validate_publication_guard(&guard) {
-            return Err((error, session_lock));
-        }
         let checkpoint = self
             .prepared
             .session()
             .writer()
             .expect("persistent session");
-        let session = match smol::block_on(self.prepared.publish()) {
+        let prepared = self.prepared;
+        let probe = guard.clone();
+        let published = smol::block_on(async move {
+            validate_publication_guard(probe).await?;
+            prepared.publish().await.map_err(|error| error.to_string())
+        });
+        let session = match published {
             Ok(session) => session,
-            Err(error) => return Err((error.to_string(), session_lock)),
+            Err(error) => return Err((error, session_lock)),
         };
         self.opened.insert(session.session_id.id());
         if let Some(provider) = self.provider {
@@ -241,10 +283,14 @@ impl PreparedSessionRuntime {
     }
 }
 
-pub(super) fn validate_publication_guard(guard: &SessionPublicationGuard) -> Result<(), String> {
-    match guard.owned() {
+/// Probes the store on the blocking pool, never on the awaiting thread.
+pub(super) async fn validate_publication_guard(
+    guard: SessionPublicationGuard,
+) -> Result<(), String> {
+    match smol::unblock(move || guard.owned()).await {
         Ok(true) => Ok(()),
         Ok(false) => Err(LOCK_LOST_REPLACEMENT_ERR.into()),
+        Err(StoreError::Disconnected) => Err(disconnected_flash(CONFIRM_OWNERSHIP_ACTION)),
         Err(error) => Err(error.to_string()),
     }
 }
@@ -319,7 +365,7 @@ pub(super) fn replace_session_runtime(
                     .session_lock
                     .as_ref()
                     .and_then(SessionLockState::publication_guard)
-                    && validate_publication_guard(&guard).is_err()
+                    && smol::block_on(validate_publication_guard(guard)).is_err()
                 {
                     stop_runtime_after_recovery_failure(current, LOCK_LOST_REPLACEMENT_ERR);
                     return Err(LOCK_LOST_REPLACEMENT_ERR.into());

@@ -1,7 +1,7 @@
 use std::sync::{Arc, Once};
 
 use color_eyre::Result;
-use color_eyre::eyre::eyre;
+use color_eyre::eyre::{Report, eyre};
 use makima_agent::McpConfigErrors;
 use makima_agent::session::PrepareOptions;
 use makima_providers::{Model, PreparedProvider};
@@ -13,10 +13,13 @@ use crate::theme::ThemesProvider;
 
 use super::StartupSessions;
 use super::models::StartupPrepare;
-use super::runtime::{SessionRuntime, rollback_startup_runtimes};
+use super::runtime::{
+    SessionRuntime, disconnected_flash, rollback_startup_runtimes, session_store_disconnected,
+};
 use super::spawn::SpawnCtx;
 
 const NO_SESSIONS_ERR: &str = "event loop needs at least one session";
+const RELOAD_ACTION: &str = "reload the open sessions";
 
 static PROCESS_WARMUP: Once = Once::new();
 
@@ -57,12 +60,22 @@ pub(super) fn open_runtimes(
 ) -> Result<(Vec<SessionRuntime>, Vec<StartupPrepare>)> {
     let (sessions, reloading) = match sessions {
         StartupSessions::Open(session) => (vec![*session], false),
-        StartupSessions::Reload(ids) => (
-            ids.into_iter()
-                .map(|id| AppSession::load(id, &ctx.storage))
-                .collect::<Result<Vec<_>, _>>()?,
-            true,
-        ),
+        StartupSessions::Reload(ids) => {
+            let storage = ctx.storage.clone();
+            let loaded = smol::block_on(smol::unblock(move || {
+                ids.into_iter()
+                    .map(|id| AppSession::load(id, &storage))
+                    .collect::<Result<Vec<_>, _>>()
+            }));
+            let sessions = loaded.map_err(|error| {
+                if session_store_disconnected(&error) {
+                    eyre!(disconnected_flash(RELOAD_ACTION))
+                } else {
+                    Report::new(error)
+                }
+            })?;
+            (sessions, true)
+        }
     };
     let mut runtimes = Vec::with_capacity(sessions.len());
     let mut on_startup_provider = Vec::new();

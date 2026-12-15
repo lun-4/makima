@@ -324,7 +324,9 @@ impl InputBox {
     }
 
     pub(crate) fn record_and_discard(&mut self, entry: String) {
-        self.history.push(entry);
+        if let Some(save) = self.history.push(entry) {
+            smol::unblock(move || save.save()).detach();
+        }
         self.discard();
     }
 

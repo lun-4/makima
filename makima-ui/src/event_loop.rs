@@ -580,6 +580,15 @@ impl<'t> EventLoop<'t> {
                 };
                 complete_runtime_heartbeat(&mut self.sessions[idx]);
             }
+            InternalEvent::PlanningLoaded {
+                runtime,
+                id,
+                result,
+            } => self.complete_back_to_planning(&runtime, id, result),
+            InternalEvent::FocusLoaded { id, reply, result } => {
+                self.complete_focus(id, reply, result)
+            }
+            InternalEvent::StorageFlash(message) => self.focused_app().flash(message),
         }
     }
 
