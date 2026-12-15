@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use event_listener::EventListener;
+use event_listener::{Event, EventListener};
 use makima_domain::LockExt;
 
 use super::{
@@ -15,6 +15,8 @@ pub struct FaultStore {
     inner: Arc<dyn Store>,
     reads: Mutex<Option<StoreError>>,
     writes: Mutex<Option<StoreError>>,
+    status: Mutex<Option<StoreStatus>>,
+    status_changed: Event,
 }
 
 impl FaultStore {
@@ -23,7 +25,16 @@ impl FaultStore {
             inner,
             reads: Mutex::default(),
             writes: Mutex::default(),
+            status: Mutex::default(),
+            status_changed: Event::new(),
         }
+    }
+
+    /// Reports `status` and notifies subscribers; `None` reports the inner
+    /// store's status again. Only these changes notify.
+    pub fn set_status(&self, status: Option<StoreStatus>) {
+        *self.status.lock_unpoisoned() = status;
+        self.status_changed.notify(usize::MAX);
     }
 
     /// Every later read fails with `error`; `None` heals them.
@@ -211,10 +222,12 @@ impl Store for FaultStore {
     }
 
     fn status(&self) -> StoreStatus {
-        self.inner.status()
+        self.status
+            .lock_unpoisoned()
+            .unwrap_or_else(|| self.inner.status())
     }
 
     fn subscribe_status(&self) -> EventListener {
-        self.inner.subscribe_status()
+        self.status_changed.listen()
     }
 }

@@ -17,6 +17,7 @@ use makima_lua::{UiAction, UiReply};
 use makima_providers::provider::BoxFuture;
 use makima_providers::{Model, ModelId, PreparedProvider};
 use makima_storage::sessions::SessionError;
+use makima_storage::store::StoreStatus;
 
 use crate::AppSession;
 use crate::agent::ProviderChanged;
@@ -29,6 +30,8 @@ use super::runtime::StoreFailure;
 use super::{ApprovalStep, EventLoop, NewTab, RuntimeTarget, SessionOpKind, WakeOperation};
 
 pub(super) enum InternalEvent {
+    /// The store went away or came back.
+    StorageStatus(StoreStatus),
     AgentWoken {
         runtime: ActorIdentity,
         agent: AgentId,

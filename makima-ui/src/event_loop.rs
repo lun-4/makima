@@ -38,6 +38,7 @@ use makima_providers::{Model, ProviderRegistry};
 use makima_storage::StateDir;
 use makima_storage::defaults::DefaultsStore;
 use makima_storage::session_lock;
+use makima_storage::store::{Store, StoreStatus};
 use tracing::{info, warn};
 
 use crate::AppSession;
@@ -110,6 +111,26 @@ use wake::{InternalEvent, Wake};
 
 const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(30);
 const NOT_LIVE_ERR: &str = "session not live";
+
+/// Posts every change of the store's status until the loop is gone. Local
+/// stores never change; a remote one does when its connection drops.
+fn watch_storage_status(store: Arc<dyn Store>, events: flume::Sender<InternalEvent>) {
+    smol::spawn(async move {
+        let mut last = StoreStatus::Connected;
+        loop {
+            let changed = store.subscribe_status();
+            let status = store.status();
+            if status != last {
+                if events.send(InternalEvent::StorageStatus(status)).is_err() {
+                    return;
+                }
+                last = status;
+            }
+            changed.await;
+        }
+    })
+    .detach();
+}
 
 pub(crate) struct ShutdownReport {
     pub exit: ExitRequest,
@@ -307,6 +328,10 @@ impl<'t> EventLoop<'t> {
             opened_sessions,
         };
 
+        match ctx.storage.store() {
+            Ok(store) => watch_storage_status(store, internal_tx.clone()),
+            Err(error) => warn!(%error, "storage status is not watched"),
+        }
         let (mut runtimes, prepares) =
             startup::open_runtimes(&ctx, sessions, &model, startup_pending)?;
         ctx.initial_model_override = false;
@@ -492,6 +517,11 @@ impl<'t> EventLoop<'t> {
 
     fn handle_internal(&mut self, event: InternalEvent) {
         match event {
+            InternalEvent::StorageStatus(status) => {
+                for runtime in &mut self.sessions {
+                    runtime.app.storage_status = status;
+                }
+            }
             InternalEvent::AgentWoken {
                 runtime,
                 agent,

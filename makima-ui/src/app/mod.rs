@@ -106,6 +106,7 @@ use makima_providers::{
 use makima_storage::StateDir;
 use makima_storage::input_history::InputHistory;
 use makima_storage::session_state::StoredAgentLifecycle;
+use makima_storage::store::StoreStatus;
 
 use crate::theme::ThemesProvider;
 #[cfg(test)]
@@ -417,6 +418,7 @@ pub struct App {
     plan_form_target: Option<AgentId>,
     plan_forms: HashMap<Option<AgentId>, (PlanForm, bool)>,
     pub(super) status_bar: StatusBar,
+    pub(crate) storage_status: StoreStatus,
     pub(super) menu: Menu,
     pub status: Status,
     pub(crate) state: session_state::SessionState,
@@ -634,6 +636,7 @@ impl App {
             plan_form_target: None,
             plan_forms: HashMap::new(),
             status_bar: StatusBar::new(flash, config.context.cwd().to_path_buf()),
+            storage_status: StoreStatus::Connected,
             menu: Menu::default(),
             status: Status::Idle,
             state,
@@ -4171,6 +4174,7 @@ impl App {
                 self.status_for_chat(self.active_chat),
                 self.restoring.load(Ordering::Relaxed),
                 self.focused_retry().is_some(),
+                self.storage_status,
             ),
             self.selection_state
                 .as_ref()

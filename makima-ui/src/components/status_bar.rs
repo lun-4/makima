@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{RetryInfo, Status};
 use makima_agent::AgentId;
@@ -14,6 +14,7 @@ use crate::components::truncate;
 use crate::theme;
 
 use makima_providers::format_tokens;
+use makima_storage::store::StoreStatus;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -33,6 +34,9 @@ const NORMAL_LABEL: &str = " [normal]";
 const YOLO_LABEL: &str = " [yolo]";
 const YOLO_DIM_FACTOR: f32 = 0.15;
 const SUBAGENT_LABEL_PREFIX: &str = "\u{21b3} ";
+pub(crate) const STORAGE_DISCONNECTED_LABEL: &str = "storage disconnected";
+const SECS_PER_MINUTE: u64 = 60;
+const SECS_PER_HOUR: u64 = 3600;
 
 /// Distinct footer badge for a focused subagent chat, contrasted with the
 /// plain `[name]` used for the main chat.
@@ -76,6 +80,7 @@ pub struct StatusBarContext<'a> {
     pub suppress_status_content: bool,
     pub hover: Option<ClickTarget>,
     pub thinking_supported: bool,
+    pub storage: StoreStatus,
 }
 
 pub struct StatusBar {
@@ -174,11 +179,20 @@ impl StatusBar {
     }
 
     /// The bar spins for a whole turn, again while a restore is in flight, and
-    /// it counts a retry down by the second. It sits next to [`Self::view`] so
-    /// a new moving span cannot forget to claim its frames.
-    pub fn cadence(status: &Status, restoring: bool, retrying: bool) -> Cadence {
+    /// it counts a retry down and a storage outage up by the second. It sits
+    /// next to [`Self::view`] so a new moving span cannot forget to claim its
+    /// frames.
+    pub fn cadence(
+        status: &Status,
+        restoring: bool,
+        retrying: bool,
+        storage: StoreStatus,
+    ) -> Cadence {
         Cadence::when(
-            *status == Status::Streaming || restoring || retrying,
+            *status == Status::Streaming
+                || restoring
+                || retrying
+                || matches!(storage, StoreStatus::Disconnected { .. }),
             Cadence::SPINNER,
         )
     }
@@ -261,6 +275,13 @@ impl StatusBar {
             left_spans.push(Span::styled(
                 format!(" · retrying in {secs}s (#{})", retry.attempt),
                 theme::current().status_retry_info,
+            ));
+        }
+
+        if let StoreStatus::Disconnected { since_ms } = ctx.storage {
+            left_spans.push(Span::styled(
+                format!(" {}", disconnected_label(since_ms, now_ms())),
+                theme::current().error,
             ));
         }
 
@@ -469,6 +490,28 @@ impl StatusBar {
     }
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+fn disconnected_label(since_ms: u64, now_ms: u64) -> String {
+    let secs = now_ms.saturating_sub(since_ms) / 1000;
+    let elapsed = if secs < SECS_PER_MINUTE {
+        format!("{secs}s")
+    } else if secs < SECS_PER_HOUR {
+        format!("{}m{}s", secs / SECS_PER_MINUTE, secs % SECS_PER_MINUTE)
+    } else {
+        format!(
+            "{}h{}m",
+            secs / SECS_PER_HOUR,
+            secs % SECS_PER_HOUR / SECS_PER_MINUTE
+        )
+    };
+    format!("{STORAGE_DISCONNECTED_LABEL} {elapsed}")
+}
+
 fn span_rect(area: Rect, spans: &[Span], index: usize) -> Option<Rect> {
     let span = spans.get(index)?;
     let x = area.x + spans[..index].iter().map(Span::width).sum::<usize>() as u16;
@@ -670,6 +713,7 @@ mod tests {
             suppress_status_content: false,
             hover: None,
             thinking_supported: false,
+            storage: StoreStatus::Connected,
         }
     }
 
@@ -1060,6 +1104,30 @@ mod tests {
         assert_eq!(bar.set_writer_warning(Some(WARNING.into())), Dirty::NO);
         assert_eq!(bar.set_writer_warning(None), Dirty::YES);
         assert!(bar.writer_warning.is_none());
+    }
+
+    #[test_case(StoreStatus::Disconnected { since_ms: 0 } => true ; "disconnected_shows_the_outage")]
+    #[test_case(StoreStatus::Connected => false ; "connected_stays_quiet")]
+    fn status_bar_renders_storage_disconnected(storage: StoreStatus) -> bool {
+        let ctx = StatusBarContext {
+            storage,
+            ..context(&Status::Idle)
+        };
+        let (text, buffer, _) = draw(&StatusBar::new(FLASH_TTL, test_cwd()), &ctx, BAR_WIDTH);
+        let Some(column) = text.find(STORAGE_DISCONNECTED_LABEL) else {
+            return false;
+        };
+        let cell = &buffer[(text[..column].chars().count() as u16, 0)];
+        assert_eq!(cell.fg, theme::current().error.fg.unwrap());
+        true
+    }
+
+    #[test_case(1_000, 6_500 => "storage disconnected 5s" ; "seconds")]
+    #[test_case(0, 125_000 => "storage disconnected 2m5s" ; "minutes")]
+    #[test_case(0, 3_720_000 => "storage disconnected 1h2m" ; "hours")]
+    #[test_case(9_000, 1_000 => "storage disconnected 0s" ; "clock_went_back")]
+    fn disconnected_label_cases(since_ms: u64, now_ms: u64) -> String {
+        disconnected_label(since_ms, now_ms)
     }
 
     #[test_case("task1", " [↳ task1]"            ; "named_subagent")]
