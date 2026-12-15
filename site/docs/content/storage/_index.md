@@ -27,7 +27,7 @@ Older makimas wrote each session to `sessions/<id>.jsonl`, plus a set of small s
 
 ```
 migrating 798 sessions to makima.db...
-[1/798] 0193f0c2-...
+[1/798] CfSJUx9LKFnMxrFDFYfuo
 ...
 migrated 797, 1 still open in another makima (will retry next start), 0 failed (see log)
 ```
@@ -44,8 +44,8 @@ When two makimas start at the same moment, the second one prints `waiting for an
 `makima storage export <id>` writes one session to stdout as JSONL, the same format the old session files used. Use it to inspect a session or keep a copy:
 
 ```bash
-makima storage export 0193f0c2-... | jq -c 'select(.t == "msg")'
-makima storage export 0193f0c2-... > session.jsonl
+makima storage export CfSJUx9LKFnMxrFDFYfuo | jq -c 'select(.t == "msg")'
+makima storage export CfSJUx9LKFnMxrFDFYfuo > session.jsonl
 ```
 
 ## Free the archive
