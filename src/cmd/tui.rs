@@ -27,7 +27,7 @@ use makima_ui::{AppSession, RunOutcome, StartupSessions};
 use super::load_config;
 use crate::cli::Cli;
 use crate::headless::HeadlessParams;
-use crate::{logging, setup};
+use crate::setup;
 
 const CONFIG_FALLBACK_WARNING: &str = "config reload failed, using previous config";
 const MODEL_FALLBACK_WARNING: &str = "model resolution failed, keeping previous model";
@@ -144,7 +144,7 @@ fn build_stack(
         &mut warnings,
     )?;
 
-    if let Err(e) = plugin_host.load_configured_builtins(&config) {
+    if let Err(e) = super::start_logging_and_load_builtins(&mut plugin_host, &config) {
         let e = color_eyre::eyre::Report::from(e).wrap_err("load builtin plugins");
         if reloading {
             warnings.push(format!("{e:#}"));
@@ -339,7 +339,6 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
         build_startup_stack(&cli, &cwd, &storage, &tiers, |question| {
             can_ask.then(|| makima_ui::ask_trust(question))
         })?;
-    logging::init(&stack.config.storage);
     startup_warnings.extend(super::unmatched_permission_rules(&stack.config.permissions));
 
     if cli.is_sdk_mode() || cli.print {
