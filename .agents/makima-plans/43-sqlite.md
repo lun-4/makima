@@ -16,7 +16,7 @@ Ship a makima whose sessions (journal, listing, leases) and machine state live i
 | Q2 | SQLite is the source of truth for sessions. JSONL is only an import source and an export format. |
 | Q4 | `rusqlite` with the `bundled` feature. |
 | Q5 | One DB: `<state>/makima.db`. |
-| Q6 | `synchronous=FULL` for journal writes. Heartbeats use their own `synchronous=NORMAL` connection (see Q9/Q24 discussion). |
+| Q6 | **Revised 2026-12-15:** `synchronous=NORMAL` on every connection plus a per-store background WAL checkpointer (see "Durability: NORMAL + background checkpointer" below). Commits that order file moves (import batch barrier, session delete before removing its dirs, state-file import before archiving) stay explicit FULL commits. The original decision was `synchronous=FULL` for journal writes. |
 | Q7/Q16 | Journal is an append-only log: `records` only gets `INSERT`, plus `DELETE` when the user deletes a session. `sessions` (summary) and `session_leases` are mutable. |
 | Q8/Q22 | Payloads are JSON TEXT, uncompressed. Compression is a later, measured change. |
 | Q9 | Leases live in the DB; ownership check and append happen in one `BEGIN IMMEDIATE` transaction. Same timings as today (heartbeat 2 s, stale after 5 s). |
@@ -104,7 +104,8 @@ store/
 1. **Connection setup** (`connection.rs`), one helper used by every connection:
    - Before any table exists on a fresh file: `PRAGMA auto_vacuum = INCREMENTAL` (must precede the first `CREATE TABLE`), then `PRAGMA journal_mode = WAL` (persistent).
    - Every connection: `busy_timeout = 5000`, `foreign_keys = ON`, `temp_store = MEMORY`, `cache_size = -6000`, `journal_size_limit = 67108864`.
-   - Write connection: `synchronous = FULL`. Heartbeat connection: `synchronous = NORMAL`. Read connections: `synchronous = FULL` (irrelevant for reads, keeps one default), opened per read call (Q28).
+   - Every connection: `synchronous = NORMAL` (Q6, revised). Read connections are opened per read call (Q28).
+   - Writer and heartbeat connections: `wal_autocheckpoint = 0`; checkpoints belong to the background checkpointer (see "Durability" below). A `write_durable` helper runs one commit with `synchronous = FULL` for the few commits that must be on disk before files move.
    - `PRAGMA optimize` when the write connection is dropped.
    - All write transactions use `Transaction::new(conn, TransactionBehavior::Immediate)`.
    - Consts at the top of the file: `BUSY_TIMEOUT_MS`, `CACHE_SIZE_KIB`, `JOURNAL_SIZE_LIMIT_BYTES`, `DB_FILE = "makima.db"`.
@@ -194,7 +195,7 @@ store/
    - `claim(session_id, pid, previous)`: immediate txn; take the row if it is absent, stale, malformed, or already holds `previous`'s token. When `previous` is given the row keeps that token, so the writer's `LeaseToken` stays valid across a remote reconnect; otherwise a new random 128-bit `owner_token` (`getrandom`, already in `makima-storage/Cargo.toml`). Return `None` when a fresh row holds another token.
    - `heartbeat` (heartbeat connection): `UPDATE ... SET heartbeat_at_ms = now WHERE session_id = ? AND owner_token = ?` → `Held`; 0 rows and row absent/stale → `claim(.., Some(token))` → `Claimed`; else `Lost`. Same `LockBeat` enum as today (session_lock.rs:409). `SQLITE_BUSY` on a heartbeat is not `Lost`: report `Held` and try again next tick (a competing claimer needs the same write lock, so it cannot steal while we are blocked).
    - Short transactions are what keep leases alive: no write transaction may hold the lock for more than one chunk (`WRITE_CHUNK_BYTES` = 8 MiB of payload, `DELETE_CHUNK_ROWS` = 5000), so a heartbeat waits well under `STALE_AFTER`. Import and delete are chunked (steps 8 and 9).
-   - Durability note: the heartbeat connection's `synchronous=NORMAL` commits are not fsynced; a heartbeat lost on power loss is harmless because the lease is stale after a reboot anyway, and the shared WAL is still fsynced by the next FULL commit.
+   - Durability note: heartbeats, like every commit, use `synchronous=NORMAL`; a heartbeat lost on power loss is harmless because the lease is stale after a reboot anyway.
    - `release`: delete own row.
    - `open_elsewhere`: fresh row whose token is not ours. `list` computes it with a `LEFT JOIN session_leases` and the freshness rule evaluated in Rust on the returned `heartbeat_at_ms`.
 8. **Delete** (`delete_session`):
@@ -340,7 +341,7 @@ See Documentation Strategy. Regenerate with `MIRROR=sqlite .ssh/safe-run.sh remo
 
 ## Acceptance Criteria
 
-- **AC.1** A fresh state dir gets `makima.db` with `journal_mode=wal`, `auto_vacuum=2` (incremental), `user_version` equal to `MIGRATIONS.len()`, and every table `STRICT`; each connection reports `foreign_keys=1`, `busy_timeout=5000`, and the write connection `synchronous=2` (FULL).
+- **AC.1** A fresh state dir gets `makima.db` with `journal_mode=wal`, `auto_vacuum=2` (incremental), `user_version` equal to `MIGRATIONS.len()`, and every table `STRICT`; each connection reports `foreign_keys=1`, `busy_timeout=5000` and `synchronous=1` (NORMAL), and the writer and heartbeat connections `wal_autocheckpoint=0`.
 - **AC.2** A DB at `user_version = m < n` is migrated through `m+1..=n` in one transaction; a DB with `user_version > n` is refused with `StoreError::SchemaTooNew` and the exact update message, without modifying the file.
 - **AC.3** `Session::list/list_in/list_all/list_all_in/latest/latest_in` return the same `SessionSummary` values (title normalization, message_count rules including `meta` override and `input.messages`, `updated_at` ordering, cwd matching with symlink aliases, `open_elsewhere`) as the pre-change implementation, and no `.jsonl`, `scan_cache.json` or `cwd_latest.json` is read or written.
 - **AC.4** A session written through the agent writer (messages, groups, forks, compactions, state and agent revisions, outputs, usage, meta) and loaded back from the store yields the same `Session` as loading the equivalent JSONL with `load_jsonl`.
@@ -365,13 +366,14 @@ See Documentation Strategy. Regenerate with `MIRROR=sqlite .ssh/safe-run.sh remo
 - **AC.23** No write transaction exceeds one chunk: while a session larger than `WRITE_CHUNK_BYTES` is imported or deleted, a heartbeat from another connection commits between chunks and the lease stays `Held`; a heartbeat that hits `SQLITE_BUSY` reports `Held`. Two processes importing the same state dir at once import each session exactly once, and an open-time sweep never touches rows owned by a running import or a recent delete.
 - **AC.24** An append whose commit landed before its lease was taken over acks on retry (already durable) instead of returning `LeaseLost`; a gap or a partial overlap returns `AppendConflict`; `next_seq` after any sequence of appends equals the highest JSON `seq` + 1; `claim` with a previous token keeps it when the row is absent, stale or already ours, and returns `None` on a fresh foreign row; `importing` and `deleting` sessions are invisible to `list`, `records`, `claim` and `append`.
 - **AC.25** A `storage-server.json` left behind by a crashed server or a previous boot of the same host does not change the host's mode (local), and is removed once its lock is free; a file from another hostname makes a makima connect to the server, and an unreachable server is a hard error naming the file and URL.
+- **AC.26** Every connection runs `synchronous=NORMAL`; writer and heartbeat connections have `wal_autocheckpoint=0`; a commit is followed by a background `PASSIVE` checkpoint within `CHECKPOINT_DELAY`, an idle store runs none, bulk import pauses the checkpointer and dropping its guard resumes it; the import batch barrier, the final session-delete commit and the state-file import commit are FULL commits made before any file moves.
 ## Test Strategy
 
 Conventions: `#[test_case]` with snake_case names, tests in-file under `#[cfg(test)]` or the existing `tests.rs` modules, message consts shared between code and asserts, no sleeps (injected `Clock`, channels and gates), tempdir state roots via `paths::init_shared_for_test`/`StateDir::from_path`.
 
 | AC | Layer | Tests (location) |
 |---|---|---|
-| AC.1 | unit | `fresh_db_has_expected_pragmas_and_schema`, `connection_pragmas` (test_case over write/read/heartbeat connections, asserting `synchronous` 2/2/1) (`store/sqlite/connection.rs`) |
+| AC.1 | unit | `fresh_db_has_expected_pragmas_and_schema`, `connection_pragmas` (test_case over write/read/heartbeat connections, asserting `synchronous` 1 everywhere and `wal_autocheckpoint` 0 on writer and heartbeat), plus the checkpointer tests listed under AC.26 (`store/sqlite/connection.rs`) |
 | AC.2 | unit | `migrates_from_every_prior_version` (test_case per m), `refuses_newer_schema_without_writing` (`migrations.rs`) |
 | AC.3 | unit + ported | `summary_fold_matches_scan_rules` (test_case table moved from the scan tests, `summary.rs`); ported `sessions/tests.rs` listing tests (`list_filters_by_cwd`, `list_all_in_returns_every_cwd_with_directory`, `list_in_flags_open_elsewhere`, message-count tests around :2182-:2380); new `list_matches_symlinked_cwd`, `latest_in_without_cwd_index`, `listing_ignores_stray_jsonl_and_scan_cache` (plants a poisoned `scan_cache.json`, `cwd_latest.json` and a stray `.jsonl`, asserts the listing ignores them and the files are untouched) |
 | AC.4 | integration (storage+agent) | `journal_round_trip_all_record_kinds` (makima-agent writer tests with a real `SqliteStore`: writes the same records through the writer and as a JSONL fixture, asserts `Session::load` equals `load_jsonl`); ported fork/compaction replay tests |
@@ -396,6 +398,7 @@ Conventions: `#[test_case]` with snake_case names, tests in-file under `#[cfg(te
 | AC.23 | integration | `heartbeat_commits_between_import_chunks` and `heartbeat_commits_between_delete_chunks` (a test hook called between chunks runs a heartbeat on a second connection and asserts `Held`), `heartbeat_busy_reports_held` (holds an immediate txn on another connection), `import_two_processes_race` (two `SqliteStore` handles + threads with a barrier, each session imported once, all files archived), `sweep_skips_rows_owned_by_running_import` (import paused by the chunk hook while a second handle opens), `sweep_leaves_recent_delete_alone` and `sweep_finishes_abandoned_deleting_row` (injected clock), `open_sweeps_orphans_and_unfinished_phases` |
 | AC.24 | contract (runs for both stores via AC.14) | `append_retry_after_takeover_acks`, `append_gap_is_conflict`, `append_partial_overlap_is_conflict`, `next_seq_tracks_highest_seq`, `claim_with_previous_keeps_token` (test_case absent/stale/ours/fresh foreign), `non_live_sessions_are_hidden` (test_case importing/deleting), `session_error_wraps_store_error`, `rewrite_legacy_upgrades_once`, `rewrite_legacy_rejects_stale_expectation`, `rewrite_legacy_is_idempotent` |
 | AC.25 | unit + integration | `classify_discovery` (test_case: other hostname → Foreign, same host other boot → Stale, same boot lock free → Stale, same boot lock held → Local), `stale_discovery_file_is_ignored_and_removed`, `live_discovery_file_keeps_host_local`, `foreign_discovery_unreachable_is_hard_error` |
+| AC.26 | unit + integration + benchmark | checkpointer tests in `store/sqlite` (commit wakes a checkpoint, idle store never checkpoints, bulk import pauses and resumes it, `import_durable` and the durable delete/state-import commits use FULL, drop stops the thread); contention benchmark N = 1/5/10/30 on kotys |
 
 Infrastructure built in this PR (it does not exist today): the injected `Clock` (today lock freshness calls `SystemTime::now()` directly, session_lock.rs:453/484/582), the `GateStore` test double (replaces `gate_io.rs`), and the shared `store_contract` suite. Each is exercised by the tests above. Gap: real VM-over-virtiofs behavior is not automatable here; it is covered by luna's manual smoke test (see Review Strategy) and the loopback integration tests.
 
@@ -411,6 +414,28 @@ Infrastructure built in this PR (it does not exist today): the injected `Clock` 
 - Generated: `--storage-server` and the CLI and commands pages for `storage serve|prune-archive|export` via `just gen-docs`. Update the state-files paragraph in the configuration generator source (it lists `auth/<provider>.json` and model-tier overrides around the rendered lines 346-356) to mention `makima.db`.
 - `AGENTS.md`: update the `makima-storage` bullet (SQLite `makima.db`, `Store` trait, append-only `records`, leases in DB, offload stays files) and add a `makima-store-remote` bullet; add the invariants "only makima-storage touches rusqlite" and "never open makima.db on a shared mount; remote access goes through `Store`".
 - Save a project memory note about the store architecture and the shared-mount rule once merged.
+
+## Durability: NORMAL + background checkpointer (decided 2026-12-15)
+
+Why the change. With `synchronous=FULL` every commit fsyncs the WAL while it holds SQLite's single write lock (one writer per file across all processes). On kotys (XFS on a Kingston NV2) that is about 15 ms per append, so 30 independent makima instances sharing one `makima.db` would serialize every append behind an fsync. Measured single-process (6 KB `out` records, medians of 5 interleaved runs):
+
+| Variant | append p50 | p99 | worst | appends/s | 50-record batch records/s |
+|---|---|---|---|---|---|
+| FULL (original) | 15.2 ms | 29.6 ms | 67 ms | 66 | 2,700 |
+| FULL + background checkpointer | 15.1 ms | 20.4 ms | 38 ms | 69 | 3,000 |
+| NORMAL | 0.14 ms | 15.0 ms | 62-95 ms | 1,550 | 12,900 |
+| NORMAL + background checkpointer | 0.15 ms | 0.26 ms | 1.2 ms | 6,480 | 40,500 |
+
+The import (76 s for luna's 798 logs) does not change: it already used relaxed commits plus one FULL barrier per batch.
+
+Design:
+- Every connection uses `synchronous=NORMAL`: a commit writes its WAL frames without an fsync. In WAL mode this never corrupts the database; a power loss or kernel crash can only roll back the newest commits, and recovery keeps a consistent prefix of transactions (WAL frames carry chained checksums and commit markers). An application crash or kill loses nothing.
+- Each `SqliteStore` owns a background checkpointer thread with its own connection. Every commit marks the store dirty and wakes it; it waits `CHECKPOINT_DELAY` (200 ms), then runs `PRAGMA wal_checkpoint(PASSIVE)`, which fsyncs the WAL before backfilling and the database after. That bounds the power-loss window to about 200 ms plus one checkpoint. An idle store never wakes. `PASSIVE` never blocks writers or readers; a checkpoint covers every process's frames, and a concurrent attempt just returns busy, so many instances do not multiply fsyncs.
+- Writer and heartbeat connections set `wal_autocheckpoint=0` so no append ever pays an inline checkpoint. Bulk import pauses the checkpointer and keeps its own bulk checkpoint settings; dropping the guard resumes it. Dropping the store stops the thread, joins it, and runs a final checkpoint.
+- Commits that order a filesystem change stay durable: the import batch barrier (`import_durable`), the final delete commit before a session's offload and archive dirs are removed, and the state-file import before files move to `archive/state/`. They use `write_durable` (one FULL commit).
+- Bound (bound-agents/bound) runs plain NORMAL with SQLite's default autocheckpoint and no background checkpointer; this design keeps its per-commit speed without its checkpoint stalls or unbounded loss window.
+
+Verification: AC.26 and the multi-process contention benchmark (N = 1, 5, 10, 30 processes appending to one `makima.db`, FULL vs NORMAL + checkpointer), recorded in the implementation notes.
 
 ## Risks, Blockers, and Required Decisions
 
