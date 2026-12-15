@@ -3144,19 +3144,20 @@ makima.base64.encode("hello") -- "aGVsbG8="
 makima.base64.decode({str})
 ```
 
-Decode a Base64-encoded {str} back to its original bytes. Like `vim.base64.decode`.
-Throws if {str} is not valid Base64.
+Decode a Base64-encoded {str} back to its original bytes. Like `vim.base64.decode`,
+but invalid Base64 returns nil plus an error instead of throwing.
 
 **Parameters:**
 
 - `{str}` (`string|buffer`) Base64-encoded text.
 
-**Returns:** (`string`) Decoded bytes as a string.
+**Returns:** (`string?`, `string?`) Decoded bytes as a string, or nil plus an error.
 
 **Example:**
 
 ```lua
-makima.base64.decode("aGVsbG8=") -- "hello"
+local bytes, err = makima.base64.decode("aGVsbG8=")
+print(bytes) -- hello
 ```
 
 
