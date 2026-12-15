@@ -1,5 +1,6 @@
 use super::*;
 use crate::BUNDLE;
+use crate::components::keybindings::key;
 use crate::model_id;
 use makima_agent::SubmitWhen;
 use makima_lua::test_support::PluginHostTestExt;
@@ -1441,9 +1442,13 @@ fn replacement_preserves_unsaved_input_history(reset: bool) {
     release_runtime(runtime);
 }
 
-#[test_case(false; "lua_send")]
-#[test_case(true; "typed_input")]
-fn reactivation_persists_plan_fallback_before_first_provider_call(typed: bool) {
+#[test_case(false, false; "lua_send")]
+#[test_case(true, false; "typed_input")]
+#[test_case(true, true; "typed_input_cleared_while_waking")]
+fn reactivation_persists_plan_fallback_before_first_provider_call(
+    typed: bool,
+    cleared_while_waking: bool,
+) {
     use makima_agent::manager::{AgentResidency, GraphLifecycle};
     use makima_agent::tools::ToolAudience;
     use makima_storage::session_state::{
@@ -1631,6 +1636,10 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(typed: bool) {
                     KeyModifiers::NONE,
                 )));
                 assert_eq!(event_loop.sessions[0].app.input_box.buffer.value(), INPUT);
+                if cleared_while_waking {
+                    event_loop.handle_input(Event::Key(key::QUIT.to_key_event()));
+                    assert!(event_loop.sessions[0].app.input_box.is_empty());
+                }
                 loop {
                     let completion = event_loop.internal_rx.recv_timeout(PUMP_TIMEOUT).unwrap();
                     let woke = if let InternalEvent::AgentWoken { agent, result, .. } = &completion
@@ -1646,6 +1655,7 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(typed: bool) {
                         break;
                     }
                 }
+                event_loop.handle_input(Event::Key(key::UNDO.to_key_event()));
                 let app = &event_loop.sessions[0].app;
                 assert!(app.input_box.is_empty(), "{:?}", app.flash_text());
             } else {

@@ -62,7 +62,7 @@ use crate::components::{
 use crate::image;
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
-use crate::text_buffer::is_newline_key;
+use crate::text_buffer::{EditKind, is_newline_key};
 use arc_swap::ArcSwapOption;
 #[cfg(test)]
 pub(crate) use crossterm::event::KeyEventKind;
@@ -1998,7 +1998,8 @@ impl App {
                 }
                 self.quit()
             } else {
-                self.input_box.discard();
+                self.input_box.clear();
+                self.file_completion.close();
                 vec![]
             });
         }
@@ -2508,16 +2509,14 @@ impl App {
             CommandAction::AcceptArgument { text, cursor } => {
                 self.pending_dirty |= self.command_palette.sync(&text);
                 self.refresh_at_ref_labels(&text);
-                self.input_box.set_input(text.clone());
-                self.input_box.buffer.set_cursor_byte_offset(cursor);
+                self.input_box.edit_input(&text, cursor);
                 self.sync_file_completion();
                 return vec![];
             }
             CommandAction::Complete { text, cursor } => {
                 self.pending_dirty |= self.command_palette.sync(&text);
                 self.refresh_at_ref_labels(&text);
-                self.input_box.set_input(text.clone());
-                self.input_box.buffer.set_cursor_byte_offset(cursor);
+                self.input_box.edit_input(&text, cursor);
                 self.sync_command_arguments(&text, cursor);
                 self.sync_file_completion();
                 return vec![];
@@ -2720,9 +2719,9 @@ impl App {
         if close {
             self.file_completion.close();
         }
-        self.input_box
-            .buffer
-            .replace_range_on_current_line(start, end, &replacement);
+        self.input_box.buffer.edit(EditKind::Single, |buf| {
+            buf.replace_range_on_current_line(start, end, &replacement)
+        });
         let value = self.input_box.buffer.value();
         self.pending_dirty |= self.command_palette.sync(&value);
         self.sync_command_arguments(&value, self.input_box.buffer.cursor_byte_offset());

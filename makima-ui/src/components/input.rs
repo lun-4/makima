@@ -6,7 +6,7 @@ use crate::app::shell::parse_shell_prefix;
 use crate::highlight;
 use crate::text_buffer::TextBuffer;
 use crate::text_buffer::layout::{Layout, Row};
-use crate::text_buffer::{EditResult, is_newline_key};
+use crate::text_buffer::{ClearedInput, EditKind, EditResult, is_newline_key};
 use crate::theme;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -27,6 +27,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use super::apply_scroll_delta;
+use super::keybindings::key;
 use super::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
 use crate::selection::LineBreaks;
 
@@ -149,7 +150,7 @@ impl InputBox {
                 return InputAction::Passthrough(key);
             }
             _ if is_newline_key(&key) => {
-                self.buffer.add_line();
+                self.buffer.edit(EditKind::Single, TextBuffer::add_line);
                 return InputAction::ContinueLine;
             }
             KeyCode::Enter if self.char_before_cursor_is_backslash() => {
@@ -162,6 +163,7 @@ impl InputBox {
                     None => InputAction::Submit(Submission::empty()),
                 };
             }
+            _ if key::UNDO.matches(key) => return self.undo(),
             _ => {}
         }
 
@@ -172,10 +174,23 @@ impl InputBox {
         }
     }
 
+    fn undo(&mut self) -> InputAction {
+        let Some(cleared) = self.buffer.undo() else {
+            return InputAction::None;
+        };
+        if let Some(cleared) = cleared {
+            self.pending_images.splice(0..0, cleared.images);
+            self.history_index = cleared.history_index;
+            self.draft = cleared.draft;
+        }
+        InputAction::PaletteSync(self.buffer.value())
+    }
+
     pub fn handle_paste(&mut self, text: &str) -> InputAction {
         self.follow_cursor = true;
         self.preferred_column = None;
-        self.buffer.insert_text(text);
+        self.buffer
+            .edit(EditKind::Single, |buf| buf.insert_text(text));
         InputAction::PaletteSync(self.buffer.value())
     }
 
@@ -302,8 +317,10 @@ impl InputBox {
     }
 
     pub fn continue_line(&mut self) {
-        self.buffer.remove_char();
-        self.buffer.add_line();
+        self.buffer.edit(EditKind::Single, |buf| {
+            buf.remove_char();
+            buf.add_line();
+        });
     }
 
     fn current_submission(&self) -> Option<Submission> {
@@ -320,6 +337,9 @@ impl InputBox {
     pub(crate) fn accept_submission(&mut self, sub: &Submission) {
         if self.current_submission().as_ref() == Some(sub) {
             self.record_and_discard(sub.text.clone());
+        } else if !sub.is_empty() {
+            // It was cleared or changed while it waited for its agent to wake.
+            self.buffer.forget_undo();
         }
     }
 
@@ -348,6 +368,15 @@ impl InputBox {
         mem::take(&mut self.pending_images)
     }
 
+    /// Clears the input as one undo step, unlike [`Self::discard`].
+    pub fn clear(&mut self) {
+        self.buffer.clear_undoable(ClearedInput {
+            images: mem::take(&mut self.pending_images),
+            history_index: self.history_index.take(),
+            draft: mem::take(&mut self.draft),
+        });
+    }
+
     pub fn discard(&mut self) {
         self.pending_images.clear();
         self.history_index = None;
@@ -364,9 +393,18 @@ impl InputBox {
         self.pending_images.push(source);
     }
 
+    /// Starts over with `s`, so undo cannot reach the text it replaces.
     pub fn set_input(&mut self, s: String) {
         self.preferred_column = None;
         self.buffer = TextBuffer::new(s);
+    }
+
+    /// Like [`Self::set_input`], for a change to the same prompt that undo can
+    /// take back.
+    pub fn edit_input(&mut self, text: &str, cursor: usize) {
+        self.preferred_column = None;
+        self.buffer
+            .edit(EditKind::Single, |buf| buf.replace_text(text, cursor));
     }
 
     pub fn history_up(&mut self) {
@@ -1191,6 +1229,73 @@ abcdef"
 
     fn shift(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::SHIFT)
+    }
+
+    const UNDO_BEFORE: &str = "first\\";
+
+    #[test_case(|i| { i.handle_key(shift(KeyCode::Enter)); } ; "newline")]
+    #[test_case(|i| { i.handle_key(KeyEvent::from(KeyCode::Enter)); } ; "backslash_newline")]
+    #[test_case(|i| { i.handle_paste("two\nlines"); } ; "paste")]
+    #[test_case(|i| i.edit_input("a longer\nedited prompt", 4) ; "external_editor")]
+    fn undo_takes_back_one_input_edit(edit: fn(&mut InputBox)) {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        input.set_input(UNDO_BEFORE.into());
+        input.buffer.move_to_end();
+        edit(&mut input);
+        assert_ne!(input.buffer.value(), UNDO_BEFORE);
+
+        let action = input.handle_key(key::UNDO.to_key_event());
+
+        assert!(matches!(action, InputAction::PaletteSync(value) if value == UNDO_BEFORE));
+        assert_eq!(input.buffer.value(), UNDO_BEFORE);
+        assert_eq!(input.buffer.x(), UNDO_BEFORE.len());
+    }
+
+    #[test]
+    fn undoing_a_clear_keeps_images_attached_after_it() {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        input.attach_image(test_image());
+        input.clear();
+        assert!(input.is_empty(), "an image without text is cleared too");
+        input.attach_image(test_image());
+
+        input.handle_key(key::UNDO.to_key_event());
+
+        assert_eq!(input.take_pending_images().len(), 2);
+    }
+
+    /// A prompt waits here while its agent wakes up, and is sent even when
+    /// the input is cleared meanwhile.
+    #[test]
+    fn undo_does_not_bring_back_a_prompt_sent_after_its_clear() {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        input.handle_paste("waiting");
+        let sub = input.current_submission().unwrap();
+        input.clear();
+
+        input.accept_submission(&sub);
+        input.handle_key(key::UNDO.to_key_event());
+
+        assert!(input.is_empty());
+    }
+
+    #[test_case(|i| { i.submit(); } ; "sent")]
+    #[test_case(InputBox::discard ; "discarded")]
+    #[test_case(InputBox::history_up ; "recalled")]
+    #[test_case(|i| { i.history_up(); i.history_down(); } ; "draft_restored")]
+    #[test_case(|i| i.set_input("other".into()) ; "replaced")]
+    fn undo_never_reaches_past_a_replaced_input(replace: fn(&mut InputBox)) {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        submit_text(&mut input, "older");
+        input.handle_paste("one");
+        input.handle_paste(" two");
+        replace(&mut input);
+        let replaced = input.buffer.value();
+
+        let action = input.handle_key(key::UNDO.to_key_event());
+
+        assert!(matches!(action, InputAction::None));
+        assert_eq!(input.buffer.value(), replaced);
     }
 
     /// Up on the first row has nothing to move over, so Shift+Up must not fall
