@@ -10,8 +10,9 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read};
+use std::mem;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use makima_domain::id::MakimaId;
 use serde::Deserialize;
@@ -39,6 +40,10 @@ const HEADER_TAG: &str = "header";
 const OLDEST_LOG_FORMAT_VERSION: u32 = 2;
 const IMPORT_LOCK_POLL: Duration = Duration::from_millis(200);
 const COMPARE_BLOCK_BYTES: u64 = 1 << 20;
+const READ_BUFFER_BYTES: usize = 1 << 20;
+/// Staged logs per durable commit: one fsync covers the whole batch.
+const BATCH_SESSIONS: usize = 64;
+const BATCH_BYTES: u64 = 256 << 20;
 
 /// Progress while the import runs, for a terminal line each.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,9 +135,17 @@ enum ImportError {
     Io(#[from] io::Error),
 }
 
-enum Outcome {
-    Imported { records: u64 },
-    Skipped,
+/// A log copied into the store whose rows await the next durable commit.
+struct Staged {
+    session_id: String,
+    log: PathBuf,
+    bytes: u64,
+    records: u64,
+    archive: PathBuf,
+    archived_log: PathBuf,
+    already_archived: bool,
+    plugin_dirs: Option<(PathBuf, PathBuf)>,
+    lock: LegacyLock,
 }
 
 #[derive(Deserialize)]
@@ -170,7 +183,7 @@ struct LogLines {
 impl LogLines {
     fn open(path: &Path) -> io::Result<Self> {
         Ok(Self {
-            reader: BufReader::new(File::open(path)?),
+            reader: BufReader::with_capacity(READ_BUFFER_BYTES, File::open(path)?),
             line: 0,
         })
     }
@@ -496,23 +509,36 @@ fn sync_best_effort(dir: &Path) {
     }
 }
 
-fn import_session(
+/// Archive moves are synced once, after the whole import: the session is
+/// durable in the store before its log moves, and a move a crash undoes only
+/// leaves the log for the next start, which finds it stored and archives it.
+fn sync_archive_moves(sessions: &Path, archives: &[PathBuf]) {
+    for archive in archives {
+        sync_best_effort(archive);
+    }
+    sync_best_effort(&sessions.join(ARCHIVE_DIR));
+    sync_best_effort(sessions);
+}
+
+/// Copies the log into the store without making it durable yet, keeping the
+/// legacy lock until [`archive_session`] moves the log away.
+fn stage_session(
     store: &SqliteStore,
     sessions: &Path,
     session_id: &str,
     log: &Path,
-) -> Result<Outcome, ImportError> {
+) -> Result<Option<Staged>, ImportError> {
     if session_id.parse::<MakimaId>().is_err() {
         return Err(ImportError::NotSessionId);
     }
     let lock_path = sessions.join(format!("{session_id}{LOCK_SUFFIX}"));
     let Some(lock) = claim_legacy_lock(&lock_path, store.now())? else {
-        return Ok(Outcome::Skipped);
+        return Ok(None);
     };
     let session = read_header(log, session_id)?;
     let archive = sessions.join(ARCHIVE_DIR).join(session_id);
     let archived_log = archive.join(format!("v{}.{LOG_EXTENSION}", session.log_version));
-    let archived = already_archived(log, &archived_log)?;
+    let already_archived = already_archived(log, &archived_log)?;
     let plugin_dir = sessions.join(PLUGIN_STATE_DIR).join(session_id);
     let archived_plugin_dir = archive.join(PLUGIN_STATE_DIR);
     let has_plugin_state = exists(&plugin_dir)?;
@@ -525,22 +551,102 @@ fn import_session(
         Some(_) => return Err(ImportError::StoredJournalDiffers),
         None => copy_log(store, &session, log)?,
     };
-
-    fs::create_dir_all(&archive)?;
     if has_plugin_state {
         store.import_plugin_state(session_id, &read_plugin_state(&plugin_dir)?)?;
-        retry_rename(&plugin_dir, &archived_plugin_dir)?;
     }
-    if archived {
-        fs::remove_file(log)?;
+    Ok(Some(Staged {
+        session_id: session_id.to_owned(),
+        log: log.to_path_buf(),
+        bytes: fs::metadata(log)?.len(),
+        records,
+        archive,
+        archived_log,
+        already_archived,
+        plugin_dirs: has_plugin_state.then_some((plugin_dir, archived_plugin_dir)),
+        lock,
+    }))
+}
+
+/// Moves a staged log and its plugin state into the archive. Only after the
+/// store made the staged rows durable.
+fn archive_session(sessions: &Path, staged: Staged) -> Result<(), ImportError> {
+    fs::create_dir_all(&staged.archive)?;
+    if let Some((plugin_dir, archived_plugin_dir)) = &staged.plugin_dirs {
+        retry_rename(plugin_dir, archived_plugin_dir)?;
+    }
+    if staged.already_archived {
+        fs::remove_file(&staged.log)?;
     } else {
-        retry_rename(log, &archived_log)?;
+        retry_rename(&staged.log, &staged.archived_log)?;
     }
-    sync_best_effort(&archive);
-    sync_best_effort(sessions);
-    drop(lock);
-    remove_legacy_lock_files(sessions, session_id);
-    Ok(Outcome::Imported { records })
+    drop(staged.lock);
+    remove_legacy_lock_files(sessions, &staged.session_id);
+    Ok(())
+}
+
+/// Logs staged since the last durable commit.
+#[derive(Default)]
+struct Batch {
+    staged: Vec<Staged>,
+    bytes: u64,
+}
+
+impl Batch {
+    fn is_full(&self) -> bool {
+        self.staged.len() >= BATCH_SESSIONS || self.bytes >= BATCH_BYTES
+    }
+
+    /// One durable commit for the whole batch, then the moves it allows. If
+    /// that commit fails no log moves: the next start finds each one stored
+    /// and archives it then.
+    fn archive(
+        &mut self,
+        store: &SqliteStore,
+        sessions: &Path,
+        summary: &mut ImportSummary,
+        archives: &mut Vec<PathBuf>,
+    ) {
+        self.bytes = 0;
+        let staged = mem::take(&mut self.staged);
+        if let Some(last) = staged.last()
+            && let Err(error) = store.import_durable(&last.session_id)
+        {
+            let error = ImportError::from(error);
+            for staged in staged {
+                summary.fail(staged.session_id, &error);
+            }
+            return;
+        }
+        for staged in staged {
+            let (session_id, bytes, records) =
+                (staged.session_id.clone(), staged.bytes, staged.records);
+            let archive = staged.archive.clone();
+            match archive_session(sessions, staged) {
+                Ok(()) => {
+                    info!(
+                        session_id,
+                        bytes,
+                        records,
+                        outcome = "imported",
+                        "legacy session import"
+                    );
+                    archives.push(archive);
+                    summary.imported += 1;
+                }
+                Err(error) => summary.fail(session_id, &error),
+            }
+        }
+    }
+}
+
+impl ImportSummary {
+    fn fail(&mut self, session_id: String, error: &ImportError) {
+        warn!(session_id, outcome = "failed", %error, "legacy session import");
+        self.failed.push(ImportFailure {
+            session_id,
+            error: error.to_string(),
+        });
+    }
 }
 
 /// The scan cache and cwd index only describe JSONL logs, so they go once
@@ -569,10 +675,13 @@ pub fn import_legacy(
     report: &mut dyn FnMut(ImportEvent),
 ) -> Result<ImportSummary, StoreError> {
     let _import = acquire_import_lock(&dir.path().join(IMPORT_LOCK_FILE), report)?;
+    let _bulk = store.bulk_import()?;
     let sessions = dir.path().join(SESSIONS_DIR);
     let logs = legacy_logs(&sessions)?;
     let total = logs.len();
     let mut summary = ImportSummary::default();
+    let mut archives = Vec::new();
+    let mut batch = Batch::default();
     if total > 0 {
         report(ImportEvent::Started { total });
     }
@@ -582,41 +691,23 @@ pub fn import_legacy(
             total,
             session_id: session_id.clone(),
         });
-        let started = Instant::now();
-        let bytes = fs::metadata(&log).map_or(0, |metadata| metadata.len());
-        let outcome = import_session(store, &sessions, &session_id, &log);
-        let elapsed_ms = started.elapsed().as_millis();
-        match outcome {
-            Ok(Outcome::Imported { records }) => {
-                info!(
-                    session_id,
-                    bytes,
-                    records,
-                    outcome = "imported",
-                    elapsed_ms,
-                    "legacy session import"
-                );
-                summary.imported += 1;
+        match stage_session(store, &sessions, &session_id, &log) {
+            Ok(Some(staged)) => {
+                batch.bytes += staged.bytes;
+                batch.staged.push(staged);
+                if batch.is_full() {
+                    batch.archive(store, &sessions, &mut summary, &mut archives);
+                }
             }
-            Ok(Outcome::Skipped) => {
-                info!(
-                    session_id,
-                    bytes,
-                    outcome = "skipped",
-                    elapsed_ms,
-                    "legacy session import"
-                );
+            Ok(None) => {
+                info!(session_id, outcome = "skipped", "legacy session import");
                 summary.skipped.push(session_id);
             }
-            Err(error) => {
-                warn!(session_id, bytes, outcome = "failed", elapsed_ms, %error, "legacy session import");
-                summary.failed.push(ImportFailure {
-                    session_id,
-                    error: error.to_string(),
-                });
-            }
+            Err(error) => summary.fail(session_id, &error),
         }
     }
+    batch.archive(store, &sessions, &mut summary, &mut archives);
+    sync_archive_moves(&sessions, &archives);
     if let Err(error) = archive_legacy_indexes(&sessions) {
         warn!(%error, "legacy session indexes remain");
     }

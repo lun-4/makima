@@ -571,3 +571,19 @@ fn failure(session_id: &str) -> ImportFailure {
 fn import_report_lines(summary: ImportSummary, lines: &[&str]) {
     assert_eq!(crate::store::import::import_report_lines(&summary), lines);
 }
+
+#[test]
+fn import_spanning_several_batches_archives_every_log() {
+    let fx = Fixture::new();
+    let ids: Vec<String> = (0..=BATCH_SESSIONS).map(|_| new_id()).collect();
+    for id in &ids {
+        fx.write_log(id, &log_lines(id, LOG_FORMAT_VERSION), "");
+    }
+
+    assert_eq!(fx.import(), imported(ids.len()));
+
+    for id in &ids {
+        assert!(!fx.log(id).exists());
+        assert_eq!(fx.payloads(id), log_lines(id, LOG_FORMAT_VERSION));
+    }
+}

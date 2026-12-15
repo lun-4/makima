@@ -2,13 +2,14 @@
 //! stay out of the `Store` trait: only the importer, under the import lock,
 //! may call them.
 
-#[cfg(test)]
 use makima_domain::LockExt;
 use rusqlite::params;
+use tracing::warn;
 
 #[cfg(test)]
 use super::ChunkHook;
 use super::SqliteStore;
+use super::connection;
 use super::journal::{self, IMPORTING, LIVE};
 use crate::store::clock::epoch_ms;
 use crate::store::summary::SummaryFold;
@@ -18,6 +19,19 @@ use crate::store::{NewSession, RecordIn, StoreError};
 /// whole session.
 pub(crate) const WRITE_CHUNK_BYTES: usize = 8 << 20;
 
+/// Spaces checkpoints out for as long as an import runs; dropping it
+/// restores the default.
+pub(crate) struct BulkImport<'a>(&'a SqliteStore);
+
+impl Drop for BulkImport<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = connection::set_bulk_checkpoints(&self.0.write.lock_unpoisoned(), false)
+        {
+            warn!(%error, "restore the checkpoint interval after an import");
+        }
+    }
+}
+
 /// One `plugin-state/<id>/<plugin>/<key>.json` sidecar.
 pub(crate) struct PluginEntry {
     pub plugin: String,
@@ -26,6 +40,11 @@ pub(crate) struct PluginEntry {
 }
 
 impl SqliteStore {
+    pub(crate) fn bulk_import(&self) -> Result<BulkImport<'_>, StoreError> {
+        connection::set_bulk_checkpoints(&self.write.lock_unpoisoned(), true)?;
+        Ok(BulkImport(self))
+    }
+
     /// Creates the session hidden as `importing`, first clearing whatever an
     /// interrupted import left under its id.
     pub(crate) fn import_begin(&self, session: &NewSession) -> Result<(), StoreError> {
@@ -40,7 +59,7 @@ impl SqliteStore {
             }
         }
         let now = self.now();
-        self.write(|tx| journal::insert_session(tx, session, IMPORTING, now))
+        self.write_relaxed(|tx| journal::insert_session(tx, session, IMPORTING, now))
     }
 
     pub(crate) fn import_chunk(
@@ -51,7 +70,7 @@ impl SqliteStore {
         fold: &mut SummaryFold,
     ) -> Result<(), StoreError> {
         let now = epoch_ms(self.now());
-        self.write(|tx| {
+        self.write_relaxed(|tx| {
             journal::insert_records(tx, session_id, base_ord, records, fold)?;
             tx.execute(
                 "UPDATE sessions SET phase_at_ms = ?2 WHERE id = ?1",
@@ -63,7 +82,8 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Applies the folded summary and makes the session visible.
+    /// Applies the folded summary and makes the session visible, durable
+    /// only after the next [`Self::import_durable`].
     pub(crate) fn import_finish(
         &self,
         session_id: &str,
@@ -71,7 +91,7 @@ impl SqliteStore {
         next_ord: u64,
     ) -> Result<(), StoreError> {
         let now = epoch_ms(self.now());
-        self.write(|tx| {
+        self.write_relaxed(|tx| {
             journal::write_summary(tx, session_id, fold, next_ord)?;
             tx.execute(
                 "UPDATE sessions SET phase = ?2, phase_at_ms = ?3 WHERE id = ?1",
@@ -101,7 +121,7 @@ impl SqliteStore {
         session_id: &str,
         entries: &[PluginEntry],
     ) -> Result<(), StoreError> {
-        self.write(|tx| {
+        self.write_relaxed(|tx| {
             let mut statement = tx.prepare(
                 "INSERT INTO plugin_state (session_id, plugin, key, value) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT (session_id, plugin, key) DO UPDATE SET value = excluded.value",
@@ -109,6 +129,19 @@ impl SqliteStore {
             for entry in entries {
                 statement.execute(params![session_id, entry.plugin, entry.key, entry.value])?;
             }
+            Ok(())
+        })
+    }
+
+    /// A full commit, which syncs every relaxed import commit before it:
+    /// once it returns, the logs staged so far may move to the archive.
+    pub(crate) fn import_durable(&self, session_id: &str) -> Result<(), StoreError> {
+        let now = epoch_ms(self.now());
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE sessions SET phase_at_ms = ?2 WHERE id = ?1",
+                params![session_id, now],
+            )?;
             Ok(())
         })
     }

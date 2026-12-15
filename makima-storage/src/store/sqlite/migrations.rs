@@ -119,7 +119,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::store::sqlite::connection::{DB_FILE, Role, open};
+    use crate::store::sqlite::connection::{DB_FILE, PAGE_SIZE_BYTES, Role, open};
 
     const TABLES: &[&str] = &[
         "input_history",
@@ -169,6 +169,10 @@ mod tests {
             .unwrap();
         assert_eq!(journal_mode, "wal");
         assert_eq!(auto_vacuum, AUTO_VACUUM_INCREMENTAL);
+        let page_size: i64 = conn
+            .pragma_query_value(None, "page_size", |row| row.get(0))
+            .unwrap();
+        assert_eq!(page_size, PAGE_SIZE_BYTES);
         assert_eq!(user_version(&conn).unwrap(), supported());
         assert_eq!(table_names(&conn), TABLES);
         assert_eq!(strict_tables(&conn), TABLES);

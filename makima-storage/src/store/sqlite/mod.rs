@@ -124,6 +124,25 @@ impl SqliteStore {
         Ok(value)
     }
 
+    /// A write without its own fsync: only for rows a later [`Self::write`]
+    /// commit makes durable before anything depends on them.
+    fn write_relaxed<T>(
+        &self,
+        f: impl FnOnce(&Transaction) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut conn = self.write.lock_unpoisoned();
+        connection::set_relaxed(&conn, true)?;
+        let result = Transaction::new(&mut conn, TransactionBehavior::Immediate)
+            .map_err(StoreError::from)
+            .and_then(|tx| {
+                let value = f(&tx)?;
+                tx.commit()?;
+                Ok(value)
+            });
+        connection::set_relaxed(&conn, false)?;
+        result
+    }
+
     /// A snapshot read: every query in `f` sees the same commit.
     fn snapshot<T>(
         &self,

@@ -7,6 +7,14 @@ pub const DB_FILE: &str = "makima.db";
 const BUSY_TIMEOUT_MS: u64 = 5000;
 const CACHE_SIZE_KIB: i64 = 6000;
 const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 << 20;
+/// Records average kilobytes and reach megabytes: bigger pages mean fewer
+/// overflow pages and syscalls per record.
+pub(super) const PAGE_SIZE_BYTES: i64 = 16 << 10;
+const UNLIMITED: i64 = -1;
+pub(super) const DEFAULT_CHECKPOINT_PAGES: i64 = 1000;
+/// Lets a bulk import grow the WAL to 256 MiB between checkpoints, each of
+/// which costs an fsync of both files.
+pub(super) const BULK_CHECKPOINT_PAGES: i64 = (256 << 20) / PAGE_SIZE_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Role {
@@ -44,11 +52,39 @@ pub(super) fn open(path: &Path, role: Role) -> rusqlite::Result<Connection> {
 /// set ahead of the migrations; on a file that already has tables it is a
 /// no-op, as is switching a WAL file to WAL.
 pub(super) fn prepare_file(conn: &Connection) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "page_size", PAGE_SIZE_BYTES)?;
     conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
     conn.pragma_update(None, "journal_mode", "WAL")
 }
 
 /// Every step of `incremental_vacuum` frees one page, so it runs to the end.
+/// `relaxed` commits skip the fsync (`synchronous = NORMAL`); a later full
+/// commit makes them durable, since it syncs every WAL frame before it.
+pub(super) fn set_relaxed(conn: &Connection, relaxed: bool) -> rusqlite::Result<()> {
+    let synchronous = if relaxed {
+        "NORMAL"
+    } else {
+        Role::Write.synchronous()
+    };
+    conn.pragma_update(None, "synchronous", synchronous)
+}
+
+/// Rarer checkpoints, and no WAL truncation after each: shrinking a large
+/// WAL costs more than reusing it. Leaving bulk mode truncates it once.
+pub(super) fn set_bulk_checkpoints(conn: &Connection, bulk: bool) -> rusqlite::Result<()> {
+    let (pages, size_limit) = if bulk {
+        (BULK_CHECKPOINT_PAGES, UNLIMITED)
+    } else {
+        (DEFAULT_CHECKPOINT_PAGES, JOURNAL_SIZE_LIMIT_BYTES)
+    };
+    conn.pragma_update(None, "wal_autocheckpoint", pages)?;
+    conn.pragma_update(None, "journal_size_limit", size_limit)?;
+    if !bulk {
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    }
+    Ok(())
+}
+
 pub(super) fn incremental_vacuum(conn: &Connection) -> rusqlite::Result<()> {
     let mut statement = conn.prepare("PRAGMA incremental_vacuum")?;
     let mut rows = statement.query([])?;

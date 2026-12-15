@@ -8,6 +8,7 @@ use test_case::test_case;
 use super::*;
 use crate::sessions::LOG_FORMAT_VERSION;
 use crate::store::contract::{ContractStore, ManualClock};
+use crate::store::sqlite::connection::{BULK_CHECKPOINT_PAGES, DEFAULT_CHECKPOINT_PAGES};
 
 const PID: u32 = 7;
 const CWD: &str = "/work/project";
@@ -291,4 +292,33 @@ fn sweep_skips_rows_owned_by_running_import() {
     let reopened = open(dir.path(), &clock);
 
     assert_eq!(session_rows(&reopened, &id), 1);
+}
+
+fn write_pragma(store: &SqliteStore, name: &str) -> i64 {
+    store
+        .write
+        .lock_unpoisoned()
+        .pragma_query_value(None, name, |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn bulk_import_relaxes_only_while_it_runs() {
+    const SYNCHRONOUS_FULL: i64 = 2;
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path()).unwrap();
+
+    let bulk = store.bulk_import().unwrap();
+    assert_eq!(
+        write_pragma(&store, "wal_autocheckpoint"),
+        BULK_CHECKPOINT_PAGES
+    );
+    store.write_relaxed(|_| Ok(())).unwrap();
+    assert_eq!(write_pragma(&store, "synchronous"), SYNCHRONOUS_FULL);
+    drop(bulk);
+
+    assert_eq!(
+        write_pragma(&store, "wal_autocheckpoint"),
+        DEFAULT_CHECKPOINT_PAGES
+    );
 }
