@@ -79,7 +79,9 @@ makima storage serve --listen 10.0.2.1:7744
 
 The default is `127.0.0.1:7744`, which only the host itself can reach. To listen on every interface, pass `--listen 0.0.0.0:7744` together with the address the VMs should dial, `--advertise ws://10.0.2.1:7744/v1/store`.
 
-The server first finishes any pending upgrade, then writes `storage-server.json` into the state dir with its address and a fresh token. That is all the VMs need: a makima inside a VM sees the file on the shared mount and connects by itself, no config. Makima on the host keeps opening `makima.db` directly next to the server, which is safe on one machine.
+The server first finishes any pending upgrade, then writes `storage-server.json` into the state dir with its address and token. That is all the VMs need: a makima inside a VM sees the file on the shared mount and connects by itself, no config. Makima on the host keeps opening `makima.db` directly next to the server, which is safe on one machine.
+
+The token lives in `storage-server.token` and stays the same across restarts, so you can restart or update the server while VMs keep running: they reconnect on their own. Delete that file to rotate the token; makimas that are still running then need a restart.
 
 A few rules keep this working:
 

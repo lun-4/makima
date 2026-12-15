@@ -22,7 +22,7 @@ pub const HELLO_ID: u64 = 0;
 pub const PING_INTERVAL: Duration = Duration::from_secs(10);
 pub const MAX_MISSED_PONGS: u32 = 2;
 const JSONRPC: &str = "2.0";
-const TOKEN_BYTES: usize = 32;
+pub(crate) const TOKEN_BYTES: usize = 32;
 
 /// A store call failed; `data` carries the `StoreError` itself.
 pub const STORE_ERROR: i64 = -32000;

@@ -19,7 +19,7 @@ use makima_storage::sessions::{ARCHIVE_DIR, SESSIONS_DIR};
 use makima_storage::store::netfs::shared_mount;
 use makima_storage::store::{LOAD_PAGE_BYTES, SqliteStore, StoreError};
 use makima_store_remote::discovery::{self, DiscoveryFile, HostId, SERVER_LOCK_FILE};
-use makima_store_remote::protocol::{PROTOCOL_VERSION, STORE_PATH, generate_token};
+use makima_store_remote::protocol::{PROTOCOL_VERSION, STORE_PATH};
 use makima_store_remote::serve_blocking;
 
 use crate::storage_setup::import;
@@ -111,7 +111,7 @@ pub fn prepare_serve(
         Some(url) => url,
         None => format!("ws://{}{STORE_PATH}", listener.local_addr()?),
     };
-    let token = generate_token();
+    let token = discovery::server_token(dir)?;
     discovery::write(
         dir,
         &DiscoveryFile {
@@ -359,6 +359,19 @@ mod tests {
 
         assert_eq!(discovery::read(&dir).unwrap(), None);
         prepare_serve(&dir, loopback(), None, &mut Vec::new()).unwrap();
+    }
+
+    #[test]
+    fn serve_keeps_its_token_across_restarts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = state_dir(&tmp);
+        let first = prepare_serve(&dir, loopback(), None, &mut Vec::new()).unwrap();
+        let token = discovery::read(&dir).unwrap().unwrap().token;
+        first.run(async {}).unwrap();
+
+        prepare_serve(&dir, loopback(), None, &mut Vec::new()).unwrap();
+
+        assert_eq!(discovery::read(&dir).unwrap().unwrap().token, token);
     }
 
     #[test]
