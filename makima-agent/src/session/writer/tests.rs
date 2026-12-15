@@ -13,11 +13,13 @@ use makima_storage::StateDir;
 use makima_storage::session_lock;
 use makima_storage::session_state::StateChange;
 use makima_storage::sessions::{LegacyPlan, SESSIONS_DIR, SessionMeta, StoredPost, load_jsonl};
-use makima_storage::store::{CwdKey, NewSession, RecordIn, SqliteStore, Store, StoreError};
+use makima_storage::store::{
+    CwdKey, NewSession, RecordIn, SqliteStore, Store, StoreError, WRITE_BATCH_BYTES,
+};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
-    fs,
+    fs, mem,
     path::Path,
     sync::{
         Arc,
@@ -36,6 +38,10 @@ const CWD: &str = "/writer-test";
 const INJECTED: &str = "injected store failure";
 const LEGACY_VERSION: u32 = 2;
 const ROOT_ALIAS: &str = "alias";
+const BLOCKER: &str = "blocker";
+/// Big appends queued behind a blocked write; three of them overflow one batch.
+const QUEUED_BIG_APPENDS: usize = 6;
+const BIG_OUTPUT_BYTES: usize = WRITE_BATCH_BYTES / 3;
 const LEGACY_SUFFIXES: [&str; 5] = [
     ".jsonl",
     ".lock",
@@ -420,6 +426,67 @@ fn initialization_stops_retrying_after_max_attempts() {
         assert_eq!(status.unsaved_records, 2);
         assert!(status.error.unwrap().message.contains(ABANDONED));
         writer.close().await.unwrap();
+    });
+}
+
+#[test]
+fn coalesced_appends_split_at_batch_budget() {
+    smol::block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session();
+        let (entered, writing) = flume::unbounded();
+        let (release, gate) = flume::bounded(1);
+        let (sizes_tx, sizes) = flume::unbounded();
+        let mut blocked = false;
+        let (writer, store) = gated_writer(tmp.path(), &session, move |call| {
+            if let GateCall::Append(records) = call {
+                let bytes: usize = records.iter().map(|record| record.payload.len()).sum();
+                sizes_tx.send(bytes).unwrap();
+                if !mem::replace(&mut blocked, true) {
+                    entered.send(()).unwrap();
+                    gate.recv().unwrap();
+                }
+            }
+            Ok(())
+        });
+        writer.append(Vec::new()).await.unwrap();
+        let blocker = writer.append(vec![output(BLOCKER)]);
+        writing.recv_async().await.unwrap();
+        let ids: Vec<String> = (0..QUEUED_BIG_APPENDS)
+            .map(|index| format!("big-{index}"))
+            .collect();
+        let receipts: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                writer.append(vec![Record::Out {
+                    id: id.as_str().into(),
+                    d: crate::ToolOutput::Plain("x".repeat(BIG_OUTPUT_BYTES).into()),
+                }])
+            })
+            .collect();
+
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        for receipt in receipts {
+            receipt.await.unwrap();
+        }
+
+        let batches: Vec<usize> = sizes.try_iter().skip(1).collect();
+        assert!(batches.len() > 1, "{batches:?}");
+        assert!(
+            batches.iter().all(|bytes| *bytes <= WRITE_BATCH_BYTES),
+            "{batches:?}"
+        );
+        let records = stored_records(&*store, &session, 0);
+        let stored: Vec<&str> = outputs(&records)
+            .iter()
+            .map(|record| record["id"].as_str().unwrap())
+            .collect();
+        let expected: Vec<&str> = [BLOCKER]
+            .into_iter()
+            .chain(ids.iter().map(String::as_str))
+            .collect();
+        assert_eq!(stored, expected);
     });
 }
 

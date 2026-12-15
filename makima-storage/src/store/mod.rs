@@ -28,13 +28,16 @@ use serde::{Deserialize, Serialize};
 use crate::paths::canonicalize_clean;
 pub use crate::session_lock::LockBeat;
 pub use crate::sessions::SessionSummary;
-pub use registry::install;
 pub(crate) use registry::key as root_key;
 #[cfg(any(test, feature = "test-support"))]
 pub use registry::uninstall;
+pub use registry::{install, local};
 pub use sqlite::SqliteStore;
 
 pub const LOAD_PAGE_BYTES: usize = 4 << 20;
+/// Payload bytes one journal write call carries at most, so a remote request
+/// stays far below its message cap even when JSON escaping doubles it.
+pub const WRITE_BATCH_BYTES: usize = 8 << 20;
 
 /// Identity of one claimed session lease. Appends and plugin state writes
 /// carry it, and the store refuses them once another owner holds the session.
@@ -204,16 +207,27 @@ pub trait Store: Send + Sync {
         base_ord: u64,
         records: Vec<RecordIn>,
     ) -> Result<AppendAck, StoreError>;
-    /// Replaces a v2 or v3 journal with its v4 rewrite: the one write that
-    /// is not an append. Refused unless the journal still has the expected
-    /// version and length.
-    fn rewrite_legacy(
+    /// Stages `records` of a v4 rewrite of a v2 or v3 journal at `base_ord`,
+    /// dropping whatever was staged from there on. Against a journal that
+    /// already holds these records as v4 it acks without writing.
+    fn rewrite_legacy_stage(
+        &self,
+        lease: &LeaseToken,
+        session_id: &str,
+        base_ord: u64,
+        records: Vec<RecordIn>,
+    ) -> Result<(), StoreError>;
+    /// Replaces the journal with the `staged_count` staged records: the one
+    /// write that is not an append. Refused unless the journal still has the
+    /// expected version and length and exactly that many records are staged.
+    /// A v4 journal of that length acks, since every stage of it matched.
+    fn rewrite_legacy_commit(
         &self,
         lease: &LeaseToken,
         session_id: &str,
         expected_log_version: u32,
         expected_next_ord: u64,
-        records: Vec<RecordIn>,
+        staged_count: u64,
     ) -> Result<AppendAck, StoreError>;
     fn journal_head(&self, session_id: &str) -> Result<Option<JournalHead>, StoreError>;
     /// Always returns at least one record while any remain past `after_ord`.

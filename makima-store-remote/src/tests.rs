@@ -323,6 +323,29 @@ fn reconnect_after_takeover_is_lease_lost() {
 }
 
 #[test]
+fn old_socket_beat_after_reclaim_keeps_lease() {
+    let harness = Harness::new();
+    let running = harness.start();
+    let old = harness.client();
+    let lease = publish(&old);
+    let new = harness.client();
+    assert_eq!(
+        new.claim(SESSION, PID, Some(&lease)).unwrap(),
+        Some(lease.clone())
+    );
+    assert_eq!(old.heartbeat(&lease).unwrap(), LockBeat::Held);
+
+    let closed = harness.server.closed.listen();
+    drop(old);
+    assert!(closed.wait_timeout(TEST_WAIT).is_some());
+
+    new.append(&lease, SESSION, 1, vec![msg(0)]).unwrap();
+    assert_eq!(harness.store.claim(SESSION, THIEF_PID, None).unwrap(), None);
+    drop(new);
+    running.stop();
+}
+
+#[test]
 fn silent_connection_lease_goes_stale() {
     let harness = Harness::new();
     let running = harness.start();

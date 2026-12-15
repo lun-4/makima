@@ -158,9 +158,8 @@ fn open_store_on(
     let found = discover(state_dir, host);
     match choose(selection, state_dir, host, found)? {
         Mode::Local => {
-            let local = Arc::new(SqliteStore::open(state_dir.path())?);
+            let local = store::local(state_dir)?;
             let warnings = import(&local, state_dir, report)?;
-            store::install(state_dir, local);
             Ok(StoreSetup {
                 warnings,
                 remote: false,
@@ -476,6 +475,21 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn local_store_opens_once_per_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = state_dir(&tmp);
+        let lazy = dir.store().unwrap();
+
+        for _ in 0..2 {
+            open_store_on(&StorageServer::Auto, &dir, &host(None), &mut Vec::new()).unwrap();
+        }
+
+        assert!(Arc::ptr_eq(&lazy, &dir.store().unwrap()));
+        let local: Arc<dyn Store> = store::local(&dir).unwrap();
+        assert!(Arc::ptr_eq(&lazy, &local));
     }
 
     #[test]

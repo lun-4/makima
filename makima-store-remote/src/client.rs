@@ -421,20 +421,35 @@ impl Store for RemoteStore {
         })
     }
 
-    fn rewrite_legacy(
+    fn rewrite_legacy_stage(
+        &self,
+        lease: &LeaseToken,
+        session_id: &str,
+        base_ord: u64,
+        records: Vec<RecordIn>,
+    ) -> Result<(), StoreError> {
+        self.request(Request::RewriteLegacyStage {
+            lease: lease.clone(),
+            session_id: session_id.to_owned(),
+            base_ord,
+            records,
+        })
+    }
+
+    fn rewrite_legacy_commit(
         &self,
         lease: &LeaseToken,
         session_id: &str,
         expected_log_version: u32,
         expected_next_ord: u64,
-        records: Vec<RecordIn>,
+        staged_count: u64,
     ) -> Result<AppendAck, StoreError> {
-        self.request(Request::RewriteLegacy {
+        self.request(Request::RewriteLegacyCommit {
             lease: lease.clone(),
             session_id: session_id.to_owned(),
             expected_log_version,
             expected_next_ord,
-            records,
+            staged_count,
         })
     }
 

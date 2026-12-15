@@ -97,22 +97,33 @@ impl Store for Unblocked {
         self.run(move |store| store.append(&lease, &session_id, base_ord, records))
     }
 
-    fn rewrite_legacy(
+    fn rewrite_legacy_stage(
+        &self,
+        lease: &LeaseToken,
+        session_id: &str,
+        base_ord: u64,
+        records: Vec<RecordIn>,
+    ) -> Result<(), StoreError> {
+        let (lease, session_id) = (lease.clone(), session_id.to_owned());
+        self.run(move |store| store.rewrite_legacy_stage(&lease, &session_id, base_ord, records))
+    }
+
+    fn rewrite_legacy_commit(
         &self,
         lease: &LeaseToken,
         session_id: &str,
         expected_log_version: u32,
         expected_next_ord: u64,
-        records: Vec<RecordIn>,
+        staged_count: u64,
     ) -> Result<AppendAck, StoreError> {
         let (lease, session_id) = (lease.clone(), session_id.to_owned());
         self.run(move |store| {
-            store.rewrite_legacy(
+            store.rewrite_legacy_commit(
                 &lease,
                 &session_id,
                 expected_log_version,
                 expected_next_ord,
-                records,
+                staged_count,
             )
         })
     }

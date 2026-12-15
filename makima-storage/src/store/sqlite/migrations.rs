@@ -25,8 +25,8 @@ CREATE TABLE sessions (
   next_ord INTEGER NOT NULL,
   next_seq INTEGER NOT NULL
 ) STRICT;
-CREATE INDEX sessions_by_cwd ON sessions(cwd_canonical, updated_at DESC);
-CREATE INDEX sessions_by_updated ON sessions(updated_at DESC);
+CREATE INDEX sessions_by_cwd ON sessions(cwd_canonical, updated_at DESC, created_at DESC, id DESC);
+CREATE INDEX sessions_by_updated ON sessions(updated_at DESC, created_at DESC, id DESC);
 
 CREATE TABLE records (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -34,6 +34,14 @@ CREATE TABLE records (
   kind TEXT NOT NULL,
   payload TEXT NOT NULL,
   UNIQUE (session_id, ord)
+) STRICT;
+
+CREATE TABLE legacy_rewrites (
+  session_id TEXT NOT NULL,
+  ord INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  PRIMARY KEY (session_id, ord)
 ) STRICT;
 
 CREATE TABLE session_leases (
@@ -123,6 +131,7 @@ mod tests {
 
     const TABLES: &[&str] = &[
         "input_history",
+        "legacy_rewrites",
         "plugin_state",
         "recent_models",
         "records",

@@ -16,7 +16,7 @@ use makima_storage::{
     sessions::{
         Session, SessionError, SessionRecord, append_record, initialize_session, journal_records,
     },
-    store::{AppendAck as StoreAck, LeaseToken, RecordIn, Store, StoreError},
+    store::{AppendAck as StoreAck, LeaseToken, RecordIn, Store, StoreError, WRITE_BATCH_BYTES},
 };
 use serde_json::Value;
 use std::{
@@ -535,8 +535,9 @@ impl Actor {
         }
     }
 
-    /// Takes the next batch off the queue: one atomic request, or every
-    /// consecutive plain append under the same lease.
+    /// Takes the next batch off the queue: one atomic request, or the
+    /// consecutive plain appends under the same lease that fit in
+    /// `WRITE_BATCH_BYTES`, so one store call stays small after an outage.
     fn next_batch(&mut self) -> Option<Batch> {
         let Request {
             payload,
@@ -570,9 +571,17 @@ impl Actor {
         let mut replies = vec![reply];
         while !atomic
             && let Some(next) = self.pending.front()
-            && matches!(next.payload, Payload::Records(_))
+            && let Payload::Records(records) = &next.payload
             && next.guard.as_ref().map(SessionPublicationGuard::lease) == lease.as_ref()
         {
+            let mut next_seq = seq;
+            let encoded = encode_payload(records, false, &mut next_seq);
+            if encoded
+                .as_ref()
+                .is_ok_and(|more| bytes.len() + more.len() > WRITE_BATCH_BYTES)
+            {
+                break;
+            }
             let Some(Request {
                 payload: Payload::Records(records),
                 reply,
@@ -581,8 +590,9 @@ impl Actor {
             else {
                 unreachable!("front is a plain append");
             };
-            match encode_payload(&records, false, &mut seq) {
+            match encoded {
                 Ok(more) => {
+                    seq = next_seq;
                     bytes.extend(more);
                     count += records.len();
                     replies.push(reply);

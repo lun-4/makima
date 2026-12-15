@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,16 +38,17 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 const HOLDER_PREFIX: &str = "remote:";
 const REPEATED_HELLO_MSG: &str = "hello was already accepted";
 
-/// Every lease a connection holds, by session, with the connection that
-/// holds it: a client that reconnects before the server notices its old
-/// socket died takes its leases over, and the old socket's close must not
-/// release them.
-type Leases = Arc<Mutex<HashMap<String, (SocketAddr, LeaseToken)>>>;
+/// Every lease a connection holds, by session, with the generation of the
+/// connection that holds it. A client that reconnects before the server
+/// notices its old socket died takes its leases over on the newer
+/// connection, and nothing the old socket still runs moves them back.
+type Leases = Arc<Mutex<HashMap<String, (u64, LeaseToken)>>>;
 
 pub struct Server {
     store: Arc<SqliteStore>,
     token: String,
     leases: Leases,
+    generations: AtomicU64,
     #[cfg(test)]
     pub(crate) closed: event_listener::Event,
 }
@@ -68,6 +70,7 @@ impl Server {
             store,
             token,
             leases: Leases::default(),
+            generations: AtomicU64::new(0),
             #[cfg(test)]
             closed: event_listener::Event::new(),
         }
@@ -115,7 +118,7 @@ impl Server {
 
     async fn connection(&self, stream: TcpStream, peer: SocketAddr, stop: Receiver<()>) {
         let handshake = accept_hdr_async_with_config(stream, check_path, Some(ws_config()));
-        let reason = match handshake
+        let (reason, generation) = match handshake
             .or(async {
                 stop.recv().await.ok();
                 Err(io::Error::from(io::ErrorKind::Interrupted).into())
@@ -126,16 +129,17 @@ impl Server {
                 info!(%peer, "storage client connected");
                 let (sender, receiver) = ws.split();
                 let (out_tx, out_rx) = channel::unbounded();
-                let reader = self.read_loop(receiver, peer, out_tx, stop);
+                let generation = self.generations.fetch_add(1, Ordering::Relaxed);
+                let reader = self.read_loop(receiver, peer, generation, out_tx, stop);
                 let (reason, ()) = zip(reader, write_loop(sender, out_rx)).await;
-                reason
+                (reason, generation)
             }
             Err(error) => {
                 debug!(%peer, %error, "storage handshake failed");
                 return;
             }
         };
-        self.release_all(peer).await;
+        self.release_all(peer, generation).await;
         info!(%peer, reason, "storage client disconnected");
         #[cfg(test)]
         self.closed.notify(usize::MAX);
@@ -145,6 +149,7 @@ impl Server {
         &self,
         mut receiver: WebSocketReceiver<TcpStream>,
         peer: SocketAddr,
+        generation: u64,
         out: Sender<Message>,
         stop: Receiver<()>,
     ) -> &'static str {
@@ -153,7 +158,7 @@ impl Server {
             Ping,
             Stop,
         }
-        let holder: Arc<str> = format!("{HOLDER_PREFIX}{peer}").into();
+        let holder: Arc<str> = holder(peer).into();
         let mut ping = Timer::interval(PING_INTERVAL);
         let mut missed_pongs = 0;
         let mut ready = false;
@@ -213,7 +218,11 @@ impl Server {
                 }
             }
             calls.retain(|call| !call.is_finished());
-            calls.push(self.call(request, peer, Arc::clone(&holder), out.clone()));
+            let held = HeldLeases {
+                leases: Arc::clone(&self.leases),
+                generation,
+            };
+            calls.push(self.call(request, peer, Arc::clone(&holder), held, out.clone()));
         };
         for call in calls {
             call.await;
@@ -250,19 +259,15 @@ impl Server {
         request: RpcRequest,
         peer: SocketAddr,
         holder: Arc<str>,
+        held: HeldLeases,
         out: Sender<Message>,
     ) -> Task<()> {
         let store = Arc::clone(&self.store);
-        let leases = Arc::clone(&self.leases);
         smol::unblock(move || {
             let started = Instant::now();
             let RpcRequest { id, request, .. } = request;
             let method = request.method();
             let session_id = request.session_id().map(str::to_owned);
-            let held = HeldLeases {
-                leases: &leases,
-                peer,
-            };
             let outcome = dispatch(&store, &holder, &held, request);
             debug!(
                 %peer,
@@ -280,10 +285,12 @@ impl Server {
         })
     }
 
-    async fn release_all(&self, peer: SocketAddr) {
+    /// Releases only leases this connection claimed last, so one another
+    /// connection reclaimed meanwhile stays.
+    async fn release_all(&self, peer: SocketAddr, generation: u64) {
         let mut held = Vec::new();
         self.leases.lock_unpoisoned().retain(|_, (holder, lease)| {
-            let ours = *holder == peer;
+            let ours = *holder == generation;
             if ours {
                 held.push(lease.clone());
             }
@@ -293,15 +300,20 @@ impl Server {
             return;
         }
         let store = Arc::clone(&self.store);
+        let holder = holder(peer);
         smol::unblock(move || {
             for lease in held {
-                if let Err(error) = store.release(&lease) {
+                if let Err(error) = store.release_as(&lease, &holder) {
                     warn!(%peer, %error, session_id = lease.session_id, "lease release on disconnect failed");
                 }
             }
         })
         .await;
     }
+}
+
+fn holder(peer: SocketAddr) -> String {
+    format!("{HOLDER_PREFIX}{peer}")
 }
 
 fn check_path(
@@ -340,23 +352,29 @@ fn reply(value: impl Serialize) -> Result<Value, StoreError> {
 }
 
 /// The server's lease map as seen by one connection.
-struct HeldLeases<'a> {
-    leases: &'a Mutex<HashMap<String, (SocketAddr, LeaseToken)>>,
-    peer: SocketAddr,
+struct HeldLeases {
+    leases: Leases,
+    generation: u64,
 }
 
-impl HeldLeases<'_> {
+impl HeldLeases {
+    /// Takes the entry unless a newer connection holds it: a call the old
+    /// socket still runs after a reconnect never moves a lease back.
     fn hold(&self, lease: LeaseToken) {
-        self.leases
-            .lock_unpoisoned()
-            .insert(lease.session_id.clone(), (self.peer, lease));
+        let mut leases = self.leases.lock_unpoisoned();
+        if leases
+            .get(&lease.session_id)
+            .is_none_or(|(holder, _)| *holder <= self.generation)
+        {
+            leases.insert(lease.session_id.clone(), (self.generation, lease));
+        }
     }
 
     fn drop_ours(&self, session_id: &str) {
         let mut leases = self.leases.lock_unpoisoned();
         if leases
             .get(session_id)
-            .is_some_and(|(holder, _)| *holder == self.peer)
+            .is_some_and(|(holder, _)| *holder == self.generation)
         {
             leases.remove(session_id);
         }
@@ -386,18 +404,24 @@ fn dispatch(
             base_ord,
             records,
         } => reply(store.append(&lease, &session_id, base_ord, records)?),
-        Request::RewriteLegacy {
+        Request::RewriteLegacyStage {
+            lease,
+            session_id,
+            base_ord,
+            records,
+        } => reply(store.rewrite_legacy_stage(&lease, &session_id, base_ord, records)?),
+        Request::RewriteLegacyCommit {
             lease,
             session_id,
             expected_log_version,
             expected_next_ord,
-            records,
-        } => reply(store.rewrite_legacy(
+            staged_count,
+        } => reply(store.rewrite_legacy_commit(
             &lease,
             &session_id,
             expected_log_version,
             expected_next_ord,
-            records,
+            staged_count,
         )?),
         Request::JournalHead { session_id } => reply(store.journal_head(&session_id)?),
         Request::Records {
@@ -432,7 +456,7 @@ fn dispatch(
             reply(beat)
         }
         Request::Release { lease } => {
-            store.release(&lease)?;
+            store.release_as(&lease, holder)?;
             leases.drop_ours(&lease.session_id);
             reply(())
         }

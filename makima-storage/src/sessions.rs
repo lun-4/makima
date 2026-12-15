@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, ErrorKind, Write};
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,7 +20,8 @@ use crate::session_state::{
     StoredStateRecord, StoredTurnResult,
 };
 use crate::store::{
-    AppendAck, CwdKey, LeaseToken, ListFilter, NewSession, RecordIn, Store, StoreError, settings,
+    AppendAck, CwdKey, JournalHead, LeaseToken, ListFilter, NewSession, RecordIn, Store,
+    StoreError, WRITE_BATCH_BYTES, settings,
 };
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
@@ -475,9 +477,47 @@ pub fn initialize_session<M: Serialize, U: Serialize, T: Serialize>(
     write_full_session(&mut bytes, session)?;
     let records = journal_records(&bytes)?;
     Ok(match head {
-        Some(head) => store.rewrite_legacy(lease, &id, head.log_version, head.next_ord, records)?,
+        Some(head) => rewrite_legacy(store, lease, &id, head, records)?,
         None => store.publish_session(lease, new_session(session)?, records)?,
     })
+}
+
+/// Stages the rewrite in calls of at most `WRITE_BATCH_BYTES` of payload,
+/// then swaps it in at once.
+fn rewrite_legacy(
+    store: &dyn Store,
+    lease: &LeaseToken,
+    id: &str,
+    head: JournalHead,
+    records: Vec<RecordIn>,
+) -> Result<AppendAck, StoreError> {
+    let mut staged = 0;
+    for chunk in byte_chunks(records, WRITE_BATCH_BYTES) {
+        let len = chunk.len() as u64;
+        store.rewrite_legacy_stage(lease, id, staged, chunk)?;
+        staged += len;
+    }
+    store.rewrite_legacy_commit(lease, id, head.log_version, head.next_ord, staged)
+}
+
+/// Splits `records` into runs of at most `budget` payload bytes; a record
+/// larger than that runs alone.
+fn byte_chunks(records: Vec<RecordIn>, budget: usize) -> Vec<Vec<RecordIn>> {
+    let mut chunks = Vec::new();
+    let mut chunk: Vec<RecordIn> = Vec::new();
+    let mut bytes = 0;
+    for record in records {
+        if !chunk.is_empty() && bytes + record.payload.len() > budget {
+            chunks.push(mem::take(&mut chunk));
+            bytes = 0;
+        }
+        bytes += record.payload.len();
+        chunk.push(record);
+    }
+    if !chunk.is_empty() {
+        chunks.push(chunk);
+    }
+    chunks
 }
 
 fn new_session<M, U, T>(session: &Session<M, U, T>) -> Result<NewSession, SessionError> {

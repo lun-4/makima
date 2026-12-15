@@ -31,6 +31,7 @@ const UNKNOWN_VERSION_HEADER: &str =
     r#"{"t":"header","v":9,"id":"x","model":"m","cwd":"/p","created_at":1}"#;
 const TAMPERED: &str = "tampered";
 const RACING_SESSIONS: usize = 3;
+const STAGED_SESSIONS: usize = 3;
 const BEAT_STEP: Duration = Duration::from_secs(1);
 const PAST_STALE: Duration = Duration::from_secs(STALE_AFTER.as_secs() + 1);
 
@@ -570,6 +571,41 @@ fn failure(session_id: &str) -> ImportFailure {
 )]
 fn import_report_lines(summary: ImportSummary, lines: &[&str]) {
     assert_eq!(crate::store::import::import_report_lines(&summary), lines);
+}
+
+#[test]
+fn failed_durable_commit_moves_no_log_until_next_import() {
+    let fx = Fixture::new();
+    let mut ids: Vec<String> = (0..STAGED_SESSIONS).map(|_| new_id()).collect();
+    ids.sort();
+    for id in &ids {
+        fx.write_log(id, &log_lines(id, LOG_FORMAT_VERSION), "");
+    }
+    let db = fx.db();
+    fx.store.set_durable_hook(Some(Box::new(move || {
+        db.execute_batch("DELETE FROM records; DELETE FROM sessions;")
+            .unwrap();
+    })));
+
+    let summary = fx.import();
+    fx.store.set_durable_hook(None);
+
+    let mut failed: Vec<String> = summary
+        .failed
+        .into_iter()
+        .map(|failure| failure.session_id)
+        .collect();
+    failed.sort();
+    assert_eq!(failed, ids);
+    for id in &ids {
+        assert!(fx.log(id).exists());
+        assert!(!fx.archive(id).exists());
+    }
+    assert_eq!(fx.import(), imported(ids.len()));
+    for id in &ids {
+        assert!(!fx.log(id).exists());
+        assert_eq!(fx.payloads(id), log_lines(id, LOG_FORMAT_VERSION));
+    }
 }
 
 #[test]

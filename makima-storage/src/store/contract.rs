@@ -12,8 +12,8 @@ use makima_domain::id::MakimaId;
 
 use super::clock::Clock;
 use super::{
-    CwdKey, FolderDecision, LeaseToken, ListFilter, LockBeat, NewSession, RecordIn, Setting, Store,
-    StoreError, TrustedFolder,
+    AppendAck, CwdKey, FolderDecision, LeaseToken, ListFilter, LockBeat, NewSession, RecordIn,
+    Setting, Store, StoreError, TrustedFolder,
 };
 use crate::paths::normalize_path;
 use crate::plugin_session::PLUGIN_STATE_DIR;
@@ -26,6 +26,9 @@ const OTHER_CWD: &str = "/work/other";
 const START_SECS: u64 = 1_700_000_000;
 const PAST_STALE: Duration = Duration::from_secs(STALE_AFTER.as_secs() + 1);
 const LEGACY_VERSION: u32 = 2;
+const LEGACY_NEXT_ORD: u64 = 3;
+const TIED_SESSIONS: usize = 3;
+const TIED_UPDATED_AT: u64 = 10;
 const PLUGIN: &str = "plugin";
 const PLUGIN_KEY: &str = "slot";
 const PLUGIN_VALUE: &str = r#"{"n":1}"#;
@@ -91,9 +94,11 @@ macro_rules! store_contract_tests {
             list_reports_open_elsewhere_only_for_fresh_foreign,
             list_filters_by_cwd_newest_first,
             latest_is_newest_in_cwd,
+            latest_breaks_ties_deterministically,
             delete_cascades_rows_and_files,
             delete_refuses_open_elsewhere,
             rewrite_legacy_upgrades_once,
+            rewrite_legacy_stages_in_chunks,
             rewrite_legacy_rejects_stale_expectation,
             rewrite_legacy_is_idempotent,
             settings_round_trip,
@@ -555,6 +560,28 @@ pub fn latest_is_newest_in_cwd(make: &MakeStore) {
     assert_eq!(store.latest(&CwdKey::new(CWD)).unwrap(), Some(newer));
 }
 
+pub fn latest_breaks_ties_deterministically(make: &MakeStore) {
+    let h = make(ManualClock::default().clock());
+    let store = &*h.store;
+    let mut tied: Vec<String> = (0..TIED_SESSIONS)
+        .map(|_| listed_session(store, CWD, "tied", TIED_UPDATED_AT))
+        .collect();
+    tied.sort_unstable_by(|a, b| b.cmp(a));
+
+    let listed: Vec<String> = store
+        .list(&ListFilter::default())
+        .unwrap()
+        .into_iter()
+        .map(|summary| summary.id.to_string())
+        .collect();
+
+    assert_eq!(listed, tied);
+    assert_eq!(
+        store.latest(&CwdKey::new(CWD)).unwrap().as_ref(),
+        tied.first()
+    );
+}
+
 pub fn delete_cascades_rows_and_files(make: &MakeStore) {
     let h = make(ManualClock::default().clock());
     let store = &*h.store;
@@ -620,16 +647,39 @@ fn legacy_session(store: &dyn Store) -> (String, LeaseToken, Vec<RecordIn>) {
     (id, lease, upgraded)
 }
 
+/// Stages `records` `per_stage` at a time, then commits them.
+fn rewrite(
+    store: &dyn Store,
+    lease: &LeaseToken,
+    id: &str,
+    expected_log_version: u32,
+    records: &[RecordIn],
+    per_stage: usize,
+) -> Result<AppendAck, StoreError> {
+    let mut staged = 0;
+    for chunk in records.chunks(per_stage) {
+        store.rewrite_legacy_stage(lease, id, staged, chunk.to_vec())?;
+        staged += chunk.len() as u64;
+    }
+    store.rewrite_legacy_commit(lease, id, expected_log_version, LEGACY_NEXT_ORD, staged)
+}
+
 pub fn rewrite_legacy_upgrades_once(make: &MakeStore) {
     let h = make(ManualClock::default().clock());
     let store = &*h.store;
     let (id, lease, upgraded) = legacy_session(store);
 
-    let ack = store
-        .rewrite_legacy(&lease, &id, LEGACY_VERSION, 3, upgraded.clone())
-        .unwrap();
+    let ack = rewrite(
+        store,
+        &lease,
+        &id,
+        LEGACY_VERSION,
+        &upgraded,
+        upgraded.len(),
+    )
+    .unwrap();
 
-    assert_eq!(ack.next_ord, 3);
+    assert_eq!(ack.next_ord, LEGACY_NEXT_ORD);
     assert_eq!(ack.next_seq, 2);
     let head = store.journal_head(&id).unwrap().unwrap();
     assert_eq!(head.log_version, LOG_FORMAT_VERSION);
@@ -639,14 +689,35 @@ pub fn rewrite_legacy_upgrades_once(make: &MakeStore) {
         (summary.title.as_str(), summary.message_count),
         ("Upgraded", 1)
     );
-    assert!(is_conflict(store.rewrite_legacy(
+    let shorter = [header(&id, LOG_FORMAT_VERSION)];
+    assert!(is_conflict(rewrite(
+        store,
         &lease,
         &id,
         LEGACY_VERSION,
-        3,
-        vec![header(&id, LOG_FORMAT_VERSION)]
+        &shorter,
+        shorter.len()
     )));
     assert_eq!(payloads(store, &id), texts(&upgraded));
+}
+
+pub fn rewrite_legacy_stages_in_chunks(make: &MakeStore) {
+    let h = make(ManualClock::default().clock());
+    let store = &*h.store;
+    let (id, lease, upgraded) = legacy_session(store);
+    let abandoned: Vec<RecordIn> = (0..=LEGACY_NEXT_ORD).map(|seq| msg(seq, "stale")).collect();
+    store
+        .rewrite_legacy_stage(&lease, &id, 0, abandoned)
+        .unwrap();
+
+    let ack = rewrite(store, &lease, &id, LEGACY_VERSION, &upgraded, 1).unwrap();
+
+    assert_eq!(ack.next_ord, LEGACY_NEXT_ORD);
+    assert_eq!(payloads(store, &id), texts(&upgraded));
+    assert_eq!(
+        store.journal_head(&id).unwrap().unwrap().log_version,
+        LOG_FORMAT_VERSION
+    );
 }
 
 pub fn rewrite_legacy_rejects_stale_expectation(make: &MakeStore) {
@@ -654,15 +725,19 @@ pub fn rewrite_legacy_rejects_stale_expectation(make: &MakeStore) {
     let store = &*h.store;
     let (id, lease, upgraded) = legacy_session(store);
     let before = payloads(store, &id);
+    store
+        .rewrite_legacy_stage(&lease, &id, 0, upgraded.clone())
+        .unwrap();
+    let staged = upgraded.len() as u64;
 
-    for (version, next_ord) in [(LEGACY_VERSION, 2), (LEGACY_VERSION + 1, 3)] {
-        assert!(is_conflict(store.rewrite_legacy(
-            &lease,
-            &id,
-            version,
-            next_ord,
-            upgraded.clone()
-        )));
+    for (version, next_ord, count) in [
+        (LEGACY_VERSION, LEGACY_NEXT_ORD - 1, staged),
+        (LEGACY_VERSION + 1, LEGACY_NEXT_ORD, staged),
+        (LEGACY_VERSION, LEGACY_NEXT_ORD, staged - 1),
+    ] {
+        assert!(is_conflict(
+            store.rewrite_legacy_commit(&lease, &id, version, next_ord, count)
+        ));
     }
 
     assert_eq!(payloads(store, &id), before);
@@ -670,6 +745,10 @@ pub fn rewrite_legacy_rejects_stale_expectation(make: &MakeStore) {
         store.journal_head(&id).unwrap().unwrap().log_version,
         LEGACY_VERSION
     );
+    store
+        .rewrite_legacy_commit(&lease, &id, LEGACY_VERSION, LEGACY_NEXT_ORD, staged)
+        .unwrap();
+    assert_eq!(payloads(store, &id), texts(&upgraded));
 }
 
 pub fn rewrite_legacy_is_idempotent(make: &MakeStore) {
@@ -677,16 +756,20 @@ pub fn rewrite_legacy_is_idempotent(make: &MakeStore) {
     let h = make(clock.clock());
     let store = &*h.store;
     let (id, lease, upgraded) = legacy_session(store);
-    let ack = store
-        .rewrite_legacy(&lease, &id, LEGACY_VERSION, 3, upgraded.clone())
-        .unwrap();
+    let ack = rewrite(
+        store,
+        &lease,
+        &id,
+        LEGACY_VERSION,
+        &upgraded,
+        upgraded.len(),
+    )
+    .unwrap();
     clock.advance(PAST_STALE);
     claim(store, &id);
 
     assert_eq!(
-        store
-            .rewrite_legacy(&lease, &id, LEGACY_VERSION, 3, upgraded.clone())
-            .unwrap(),
+        rewrite(store, &lease, &id, LEGACY_VERSION, &upgraded, 1).unwrap(),
         ack
     );
     assert_eq!(payloads(store, &id), texts(&upgraded));

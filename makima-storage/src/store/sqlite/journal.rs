@@ -274,20 +274,49 @@ pub(super) fn insert_session(
     Ok(())
 }
 
-pub(super) fn rewrite_legacy(
+/// Like an append, a stage that already landed acks even after a takeover.
+pub(super) fn rewrite_stage(
+    conn: &Connection,
+    lease: &LeaseToken,
+    session_id: &str,
+    base_ord: u64,
+    records: &[RecordIn],
+) -> Result<(), StoreError> {
+    let head = live_head(conn, session_id)?;
+    let end = batch_end(session_id, base_ord, records)?;
+    if head.log_version == LOG_FORMAT_VERSION
+        && end <= head.next_ord
+        && stored_equal(conn, session_id, base_ord, records)?
+    {
+        return Ok(());
+    }
+    fence(conn, lease, session_id)?;
+    if head.log_version >= LOG_FORMAT_VERSION {
+        return Err(conflict(session_id, base_ord));
+    }
+    conn.execute(
+        "DELETE FROM legacy_rewrites WHERE session_id = ?1 AND ord >= ?2",
+        params![session_id, base_ord],
+    )?;
+    let mut statement = conn.prepare_cached(
+        "INSERT INTO legacy_rewrites (session_id, ord, kind, payload) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (ord, record) in (base_ord..).zip(records) {
+        statement.execute(params![session_id, ord, record.kind, record.payload])?;
+    }
+    Ok(())
+}
+
+pub(super) fn rewrite_commit(
     conn: &Connection,
     lease: &LeaseToken,
     session_id: &str,
     expected_log_version: u32,
     expected_next_ord: u64,
-    records: &[RecordIn],
+    staged_count: u64,
 ) -> Result<AppendAck, StoreError> {
     let head = live_head(conn, session_id)?;
-    let end = batch_end(session_id, 0, records)?;
-    if head.log_version == LOG_FORMAT_VERSION
-        && head.next_ord == end
-        && stored_equal(conn, session_id, 0, records)?
-    {
+    if head.log_version == LOG_FORMAT_VERSION && head.next_ord == staged_count {
         return Ok(head.ack());
     }
     fence(conn, lease, session_id)?;
@@ -297,14 +326,37 @@ pub(super) fn rewrite_legacy(
     {
         return Err(conflict(session_id, head.next_ord));
     }
+    let (count, end): (u64, u64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(ord) + 1, 0) FROM legacy_rewrites WHERE session_id = ?1",
+        [session_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if count != staged_count || end != staged_count {
+        return Err(conflict(session_id, count));
+    }
     conn.execute("DELETE FROM records WHERE session_id = ?1", [session_id])?;
     conn.execute(
         "UPDATE sessions SET log_version = ?2 WHERE id = ?1",
         params![session_id, LOG_FORMAT_VERSION],
     )?;
+    conn.execute(
+        "INSERT INTO records (session_id, ord, kind, payload)
+         SELECT session_id, ord, kind, payload FROM legacy_rewrites WHERE session_id = ?1
+         ORDER BY ord",
+        [session_id],
+    )?;
+    conn.execute(
+        "DELETE FROM legacy_rewrites WHERE session_id = ?1",
+        [session_id],
+    )?;
     let mut fold = SummaryFold::default();
-    insert_records(conn, session_id, 0, records, &mut fold)?;
-    write_summary(conn, session_id, &fold, end)
+    let mut statement =
+        conn.prepare("SELECT payload FROM records WHERE session_id = ?1 ORDER BY ord")?;
+    let mut rows = statement.query([session_id])?;
+    while let Some(row) = rows.next()? {
+        fold.push(row.get::<_, String>(0)?.as_bytes());
+    }
+    write_summary(conn, session_id, &fold, staged_count)
 }
 
 pub(super) fn journal_head(
@@ -369,7 +421,7 @@ pub(super) fn list(
         "SELECT s.id, s.title, s.updated_at, s.cwd, s.message_count, l.owner_token, l.heartbeat_at_ms
          FROM sessions s LEFT JOIN session_leases l ON l.session_id = s.id
          WHERE s.phase = ?1 AND (?2 IS NULL OR s.cwd = ?2 OR s.cwd_canonical = ?3)
-         ORDER BY s.updated_at DESC",
+         ORDER BY s.updated_at DESC, s.created_at DESC, s.id DESC",
     )?;
     let mut rows = statement.query(params![LIVE, cwd, canonical])?;
     let mut summaries = Vec::new();
@@ -401,7 +453,7 @@ pub(super) fn latest(conn: &Connection, cwd: &CwdKey) -> Result<Option<String>, 
     Ok(conn
         .query_row(
             "SELECT id FROM sessions WHERE phase = ?1 AND (cwd = ?2 OR cwd_canonical = ?3)
-             ORDER BY updated_at DESC LIMIT 1",
+             ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1",
             params![LIVE, cwd.cwd, cwd.canonical],
             |row| row.get(0),
         )
@@ -474,10 +526,17 @@ pub(super) fn reclaimed(lease: Option<LeaseToken>) -> LockBeat {
     }
 }
 
-pub(super) fn release(conn: &Connection, lease: &LeaseToken) -> Result<(), StoreError> {
+/// With `holder`, only a lease that holder claimed last goes: the same token
+/// reclaimed by another holder stays.
+pub(super) fn release(
+    conn: &Connection,
+    lease: &LeaseToken,
+    holder: Option<&str>,
+) -> Result<(), StoreError> {
     conn.execute(
-        "DELETE FROM session_leases WHERE session_id = ?1 AND owner_token = ?2",
-        params![lease.session_id, lease.token],
+        "DELETE FROM session_leases WHERE session_id = ?1 AND owner_token = ?2
+           AND (?3 IS NULL OR holder = ?3)",
+        params![lease.session_id, lease.token, holder],
     )?;
     Ok(())
 }

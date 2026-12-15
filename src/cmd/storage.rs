@@ -17,7 +17,7 @@ use makima_storage::StateDir;
 use makima_storage::lock::{Lock, LockError};
 use makima_storage::sessions::{ARCHIVE_DIR, SESSIONS_DIR};
 use makima_storage::store::netfs::shared_mount;
-use makima_storage::store::{LOAD_PAGE_BYTES, SqliteStore, StoreError};
+use makima_storage::store::{self, LOAD_PAGE_BYTES, SqliteStore, StoreError};
 use makima_store_remote::discovery::{self, DiscoveryFile, HostId, SERVER_LOCK_FILE};
 use makima_store_remote::protocol::{PROTOCOL_VERSION, STORE_PATH};
 use makima_store_remote::serve_blocking;
@@ -102,7 +102,7 @@ pub fn prepare_serve(
         },
         Err(error) => return Err(error.into()),
     };
-    let store = Arc::new(SqliteStore::open(dir.path())?);
+    let store = store::local(dir)?;
     for warning in import(&store, dir, report)? {
         writeln!(report, "warning: {warning}")?;
     }

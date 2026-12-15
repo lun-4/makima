@@ -19,6 +19,9 @@ const VACUUM_RECORDS: usize = 64;
 const VACUUM_RECORD_BYTES: usize = 16 * 1024;
 const HISTORY_CAP: usize = 10;
 const BEAT_STEP: Duration = Duration::from_secs(1);
+const LEGACY_VERSION: u32 = 2;
+const OLD_HOLDER: &str = "remote:old";
+const NEW_HOLDER: &str = "remote:new";
 
 fn sqlite_store(clock: Clock) -> ContractStore {
     let dir = tempfile::tempdir().unwrap();
@@ -40,6 +43,14 @@ fn msg(seq: usize, text: &str) -> RecordIn {
 }
 
 fn published(store: &SqliteStore, records: Vec<RecordIn>) -> (String, LeaseToken) {
+    published_as(store, records, LOG_FORMAT_VERSION)
+}
+
+fn published_as(
+    store: &SqliteStore,
+    records: Vec<RecordIn>,
+    log_version: u32,
+) -> (String, LeaseToken) {
     let id = MakimaId::generate().to_string();
     let lease = store.claim(&id, PID, None).unwrap().unwrap();
     let head = NewSession {
@@ -47,7 +58,7 @@ fn published(store: &SqliteStore, records: Vec<RecordIn>) -> (String, LeaseToken
         cwd: CwdKey::new(CWD),
         parent_id: None,
         model: "{}".to_owned(),
-        log_version: LOG_FORMAT_VERSION,
+        log_version,
         created_at: 1,
     };
     store.publish_session(&lease, head, records).unwrap();
@@ -292,6 +303,66 @@ fn sweep_skips_rows_owned_by_running_import() {
     let reopened = open(dir.path(), &clock);
 
     assert_eq!(session_rows(&reopened, &id), 1);
+}
+
+fn staged_rewrite(store: &SqliteStore) -> (String, LeaseToken) {
+    let (id, lease) = published_as(store, vec![msg(0, "old")], LEGACY_VERSION);
+    store
+        .rewrite_legacy_stage(&lease, &id, 0, vec![msg(0, "new")])
+        .unwrap();
+    (id, lease)
+}
+
+fn staged_rows(store: &SqliteStore, session_id: &str) -> u64 {
+    count(
+        store,
+        "SELECT COUNT(*) FROM legacy_rewrites WHERE session_id = ?1",
+        session_id,
+    )
+}
+
+#[test_case(false, 1; "sweep_keeps_staged_rewrite_of_fresh_lease")]
+#[test_case(true, 0; "sweep_drops_staged_rewrite_without_lease")]
+fn sweep_staged_rewrite(released: bool, rows_left: u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let (id, lease) = staged_rewrite(&store);
+    if released {
+        store.release(&lease).unwrap();
+    }
+
+    let reopened = open(dir.path(), &clock);
+
+    assert_eq!(staged_rows(&reopened, &id), rows_left);
+}
+
+#[test]
+fn delete_drops_staged_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path(), &ManualClock::default());
+    let (id, lease) = staged_rewrite(&store);
+
+    store.delete_session(&id, Some(&lease)).unwrap();
+
+    assert_eq!(staged_rows(&store, &id), 0);
+}
+
+#[test]
+fn release_as_spares_lease_another_holder_reclaimed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path(), &ManualClock::default());
+    let id = MakimaId::generate().to_string();
+    let lease = store.claim_as(&id, PID, None, OLD_HOLDER).unwrap().unwrap();
+    store
+        .claim_as(&id, PID, Some(&lease), NEW_HOLDER)
+        .unwrap()
+        .unwrap();
+
+    store.release_as(&lease, OLD_HOLDER).unwrap();
+    assert!(store.open_elsewhere(&id, None).unwrap());
+    store.release_as(&lease, NEW_HOLDER).unwrap();
+    assert!(!store.open_elsewhere(&id, None).unwrap());
 }
 
 fn write_pragma(store: &SqliteStore, name: &str) -> i64 {

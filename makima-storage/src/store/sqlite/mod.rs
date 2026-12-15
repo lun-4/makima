@@ -66,6 +66,30 @@ fn beat(
     Ok(journal::reclaimed(claimed))
 }
 
+/// Deletes the rows of `table` matching `filter` (on alias `t`) whose session
+/// has no fresh lease.
+fn drop_unleased(
+    tx: &Transaction,
+    table: &str,
+    filter: &str,
+    now: SystemTime,
+) -> Result<(), StoreError> {
+    let mut statement = tx.prepare(&format!(
+        "SELECT DISTINCT t.session_id, l.heartbeat_at_ms FROM {table} t
+         LEFT JOIN session_leases l ON l.session_id = t.session_id {filter}"
+    ))?;
+    let candidates: Vec<(String, Option<u64>)> = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut delete = tx.prepare(&format!("DELETE FROM {table} WHERE session_id = ?1"))?;
+    for (session_id, beat) in candidates {
+        if beat.is_none_or(|at| !is_fresh(from_epoch_ms(at), now)) {
+            delete.execute([&session_id])?;
+        }
+    }
+    Ok(())
+}
+
 /// Runs after every chunk transaction of an import or a delete commits.
 #[cfg(test)]
 pub(crate) type ChunkHook = Box<dyn FnMut() + Send>;
@@ -78,6 +102,8 @@ pub struct SqliteStore {
     status: Event,
     #[cfg(test)]
     chunk_hook: Mutex<Option<ChunkHook>>,
+    #[cfg(test)]
+    durable_hook: Mutex<Option<ChunkHook>>,
 }
 
 impl SqliteStore {
@@ -100,6 +126,8 @@ impl SqliteStore {
             status: Event::new(),
             #[cfg(test)]
             chunk_hook: Mutex::new(None),
+            #[cfg(test)]
+            durable_hook: Mutex::new(None),
         };
         store.sweep()?;
         Ok(store)
@@ -166,6 +194,11 @@ impl SqliteStore {
         self.write(|tx| journal::claim(tx, session_id, pid, previous, holder, now))
     }
 
+    /// `release` of a lease only while `holder` claimed it last.
+    pub fn release_as(&self, lease: &LeaseToken, holder: &str) -> Result<(), StoreError> {
+        self.write(|tx| journal::release(tx, lease, Some(holder)))
+    }
+
     /// Beats on its own connection, so a beat never queues behind this
     /// process's writes. A busy database is a missed beat, not a lost lease:
     /// whoever holds the write lock cannot take the lease while we wait.
@@ -200,6 +233,10 @@ impl SqliteStore {
         self.write(|tx| {
             tx.execute(
                 "DELETE FROM session_leases WHERE session_id = ?1",
+                [session_id],
+            )?;
+            tx.execute(
+                "DELETE FROM legacy_rewrites WHERE session_id = ?1",
                 [session_id],
             )?;
             tx.execute("DELETE FROM sessions WHERE id = ?1", [session_id])?;
@@ -240,7 +277,8 @@ impl SqliteStore {
     }
 
     /// Finishes deletes that stopped and drops imports that never finished,
-    /// plus plugin state of sessions that were claimed but never published.
+    /// plus plugin state of sessions that were claimed but never published
+    /// and staged rewrites no fresh lease is still writing.
     /// Runs only while no import holds the import lock, since an import's rows
     /// are in those phases while it works.
     fn sweep(&self) -> Result<(), StoreError> {
@@ -268,23 +306,13 @@ impl SqliteStore {
             }
         }
         self.write(|tx| {
-            let mut statement = tx.prepare(
-                "SELECT DISTINCT p.session_id, l.heartbeat_at_ms FROM plugin_state p
-                 LEFT JOIN session_leases l ON l.session_id = p.session_id
-                 WHERE p.session_id NOT IN (SELECT id FROM sessions)",
+            drop_unleased(
+                tx,
+                "plugin_state",
+                "WHERE t.session_id NOT IN (SELECT id FROM sessions)",
+                now,
             )?;
-            let orphans: Vec<(String, Option<u64>)> = statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<Result<_, _>>()?;
-            for (session_id, beat) in orphans {
-                if beat.is_none_or(|at| !is_fresh(from_epoch_ms(at), now)) {
-                    tx.execute(
-                        "DELETE FROM plugin_state WHERE session_id = ?1",
-                        [&session_id],
-                    )?;
-                }
-            }
-            Ok(())
+            drop_unleased(tx, "legacy_rewrites", "", now)
         })?;
         if !unfinished.is_empty() {
             self.vacuum();
@@ -326,22 +354,32 @@ impl Store for SqliteStore {
         self.write(|tx| journal::append(tx, lease, session_id, base_ord, &records))
     }
 
-    fn rewrite_legacy(
+    fn rewrite_legacy_stage(
+        &self,
+        lease: &LeaseToken,
+        session_id: &str,
+        base_ord: u64,
+        records: Vec<RecordIn>,
+    ) -> Result<(), StoreError> {
+        self.write(|tx| journal::rewrite_stage(tx, lease, session_id, base_ord, &records))
+    }
+
+    fn rewrite_legacy_commit(
         &self,
         lease: &LeaseToken,
         session_id: &str,
         expected_log_version: u32,
         expected_next_ord: u64,
-        records: Vec<RecordIn>,
+        staged_count: u64,
     ) -> Result<AppendAck, StoreError> {
         self.write(|tx| {
-            journal::rewrite_legacy(
+            journal::rewrite_commit(
                 tx,
                 lease,
                 session_id,
                 expected_log_version,
                 expected_next_ord,
-                &records,
+                staged_count,
             )
         })
     }
@@ -411,7 +449,7 @@ impl Store for SqliteStore {
     }
 
     fn release(&self, lease: &LeaseToken) -> Result<(), StoreError> {
-        self.write(|tx| journal::release(tx, lease))
+        self.write(|tx| journal::release(tx, lease, None))
     }
 
     fn open_elsewhere(

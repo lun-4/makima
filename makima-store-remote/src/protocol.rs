@@ -109,12 +109,18 @@ requests! {
     "hello" => Hello { token: String, protocol_version: u32, makima_version: String },
     "session.publish" => PublishSession { lease: LeaseToken, head: NewSession, records: Vec<RecordIn> },
     "session.append" => Append { lease: LeaseToken, session_id: String, base_ord: u64, records: Vec<RecordIn> },
-    "session.rewrite_legacy" => RewriteLegacy {
+    "session.rewrite_legacy_stage" => RewriteLegacyStage {
+        lease: LeaseToken,
+        session_id: String,
+        base_ord: u64,
+        records: Vec<RecordIn>,
+    },
+    "session.rewrite_legacy_commit" => RewriteLegacyCommit {
         lease: LeaseToken,
         session_id: String,
         expected_log_version: u32,
         expected_next_ord: u64,
-        records: Vec<RecordIn>,
+        staged_count: u64,
     },
     "session.head" => JournalHead { session_id: String },
     "session.records" => Records { session_id: String, after_ord: Option<u64>, limit_bytes: usize },
@@ -160,7 +166,8 @@ impl Request {
             | Self::PluginStatePut { lease, .. }
             | Self::PluginStateDelete { lease, .. } => Some(&lease.session_id),
             Self::Append { session_id, .. }
-            | Self::RewriteLegacy { session_id, .. }
+            | Self::RewriteLegacyStage { session_id, .. }
+            | Self::RewriteLegacyCommit { session_id, .. }
             | Self::JournalHead { session_id }
             | Self::Records { session_id, .. }
             | Self::DeleteSession { session_id, .. }

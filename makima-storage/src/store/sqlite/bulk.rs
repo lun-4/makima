@@ -134,20 +134,33 @@ impl SqliteStore {
     }
 
     /// A full commit, which syncs every relaxed import commit before it:
-    /// once it returns, the logs staged so far may move to the archive.
+    /// once it returns, the logs staged so far may move to the archive. A
+    /// commit that changes nothing syncs nothing, so a vanished row fails.
     pub(crate) fn import_durable(&self, session_id: &str) -> Result<(), StoreError> {
+        #[cfg(test)]
+        if let Some(hook) = self.durable_hook.lock_unpoisoned().as_mut() {
+            hook();
+        }
         let now = epoch_ms(self.now());
         self.write(|tx| {
-            tx.execute(
+            match tx.execute(
                 "UPDATE sessions SET phase_at_ms = ?2 WHERE id = ?1",
                 params![session_id, now],
-            )?;
-            Ok(())
+            )? {
+                0 => Err(StoreError::NotFound(session_id.to_owned())),
+                _ => Ok(()),
+            }
         })
     }
 
     #[cfg(test)]
     pub(crate) fn set_chunk_hook(&self, hook: Option<ChunkHook>) {
         *self.chunk_hook.lock_unpoisoned() = hook;
+    }
+
+    /// Runs before each durable import commit.
+    #[cfg(test)]
+    pub(crate) fn set_durable_hook(&self, hook: Option<ChunkHook>) {
+        *self.durable_hook.lock_unpoisoned() = hook;
     }
 }

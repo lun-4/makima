@@ -1,5 +1,5 @@
 use super::{
-    ARCHIVE_DIR, DEFAULT_TITLE, LOG_FORMAT_VERSION, SESSIONS_DIR, initialize_session,
+    ARCHIVE_DIR, DEFAULT_TITLE, LOG_FORMAT_VERSION, SESSIONS_DIR, byte_chunks, initialize_session,
     journal_records, load_jsonl, offload_dir, root_record, write_full_session,
 };
 use super::{
@@ -16,7 +16,7 @@ use crate::session_state::{
     StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredModeSnapshot, StoredOptions,
     StoredStateRecord,
 };
-use crate::store::{CwdKey, LeaseToken, NewSession, Store};
+use crate::store::{CwdKey, LeaseToken, NewSession, RecordIn, Store};
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId};
 use makima_domain::{
@@ -2749,4 +2749,23 @@ fn prefs_overlay_round_trips_and_defaults_on_missing_file() {
         read_prefs(&state).default_thinking,
         Some(StoredThinking::Off)
     );
+}
+
+#[test_case(&[1, 2, 3], 3, &[2, 1]; "fills_up_to_the_budget")]
+#[test_case(&[5, 1], 3, &[1, 1]; "oversized_record_runs_alone")]
+#[test_case(&[], 3, &[]; "nothing_to_split")]
+fn byte_chunks_respect_budget(sizes: &[usize], budget: usize, chunk_lens: &[usize]) {
+    let records: Vec<RecordIn> = sizes
+        .iter()
+        .map(|size| RecordIn {
+            kind: String::new(),
+            payload: "x".repeat(*size),
+        })
+        .collect();
+
+    let chunks = byte_chunks(records.clone(), budget);
+
+    let lens: Vec<usize> = chunks.iter().map(Vec::len).collect();
+    assert_eq!(lens, chunk_lens);
+    assert_eq!(chunks.concat(), records);
 }
