@@ -1212,7 +1212,9 @@ pub(crate) fn correlation_run_id(correlation: &str) -> Option<u64> {
 
 pub struct RestoredTurnAdmission {
     pub turn_id: TurnId,
-    pub input: AgentInput,
+    /// The input of a turn that never started; a started turn's input is
+    /// already in its history.
+    pub input: Option<AgentInput>,
     pub provenance: TurnProvenance,
     pub(crate) work: Vec<WorkReservation>,
     pub(crate) joined: Vec<(MakimaId, AgentInput, Option<usize>)>,
@@ -1469,13 +1471,14 @@ impl AgentActorHandle {
                 let presentation = state.reserve_presentation(0);
                 let mut inbox = inbox::InstructionInbox::new(ticket.clone(), presentation);
                 inbox.operation = operation_id;
-                inbox.batchable = crate::batchable(&admission.input);
-                if state.input_held {
-                    inbox.initial = Some(state.pending_submission(
-                        turn_id,
-                        &admission.input,
-                        Default::default(),
-                    ));
+                let queued = admission.input.is_some();
+                let input = admission
+                    .input
+                    .unwrap_or_else(|| AgentInput::new(String::new(), Vec::new()));
+                inbox.batchable = crate::batchable(&input);
+                if queued || state.input_held {
+                    inbox.initial =
+                        Some(state.pending_submission(turn_id, &input, Default::default()));
                 }
                 for (id, input, notice) in admission.joined {
                     let presentation = state.pending_submission(
@@ -1503,7 +1506,7 @@ impl AgentActorHandle {
                     .insert(turn_id, ticket.clone());
                 state.operations.push_back(ActorOperation::Turn {
                     id: operation_id,
-                    input: Box::new(admission.input),
+                    input: Box::new(input),
                     event_sender: None,
                     correlation: turn_id.to_string(),
                     ticket: Box::new(ticket),

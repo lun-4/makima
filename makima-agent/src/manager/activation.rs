@@ -334,8 +334,7 @@ impl AgentManagerHandle {
                             ManagerError::InvalidGraph(format!(
                                 "invalid saved input for {turn_id}: {error}"
                             ))
-                        })?
-                        .unwrap_or_else(|| crate::AgentInput::new(String::new(), Vec::new())),
+                        })?,
                     joined: scope
                         .and_then(|scope| scope.joined_inputs.get(turn_id))
                         .into_iter()

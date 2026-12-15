@@ -2830,6 +2830,100 @@ fn restored_admission_continues_original_turn_without_duplicate_input(child: boo
     });
 }
 
+#[test_case(false; "root")]
+#[test_case(true; "child")]
+fn restored_queued_input_is_listed_before_it_runs(child: bool) {
+    const QUEUED: [&str; 2] = ["first queued", "second queued"];
+    smol::block_on(async {
+        let records = records();
+        let id = records[usize::from(child)].id;
+        let journal = journal(&records);
+        let started = TurnId::generate();
+        let queued = QUEUED.map(|text| (TurnId::generate(), text));
+        let changes = [StateChange::Admitted {
+            turn: started,
+            origin: StoredTurnOrigin::User,
+        }]
+        .into_iter()
+        .chain(queued.iter().flat_map(|&(turn, text)| {
+            [
+                StateChange::Admitted {
+                    turn,
+                    origin: StoredTurnOrigin::User,
+                },
+                StateChange::TurnInput {
+                    turn,
+                    input: Some(
+                        serde_json::to_value(AgentInput::new(text.into(), Vec::new())).unwrap(),
+                    ),
+                    promoted: None,
+                    preambles: Vec::new(),
+                    after_message: None,
+                },
+            ]
+        }));
+        journal
+            .commit(JournalCommit {
+                changes: changes
+                    .map(|change| JournalChange {
+                        agent: Some(id),
+                        generation: 0,
+                        change,
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .unwrap();
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        let (release, ready) = flume::bounded(1);
+        manager
+            .ensure_resident_with(id, |_| async {
+                Ok(ResidentAgent {
+                    start: Some(ready),
+                    backend: Box::new(completing_backend()),
+                    initialize: Some(Box::new(|initialization| {
+                        Box::pin(async move {
+                            initialization
+                                .configure_parent_delivery(false)
+                                .map_err(|error| {
+                                    ReactivationError::Initialization(error.to_string())
+                                })
+                        })
+                    })),
+                    ..resident()
+                })
+            })
+            .await
+            .unwrap();
+        let actor = manager.actor(id).unwrap();
+        let listed: Vec<_> = actor
+            .pending_queue()
+            .into_iter()
+            .map(|entry| match entry {
+                crate::PendingQueueEntry::Message(message) => (message.turn_id, message.text),
+                crate::PendingQueueEntry::Compact { .. } => panic!("no compact was queued"),
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            queued.map(|(turn, text)| (turn, text.to_owned())).to_vec()
+        );
+        let tickets: Vec<_> = [started]
+            .into_iter()
+            .chain(queued.map(|(turn, _)| turn))
+            .map(|turn| actor.turn_ticket(turn).unwrap())
+            .collect();
+        release.send(()).unwrap();
+        for ticket in tickets {
+            assert!(matches!(
+                ticket.wait().await,
+                crate::TurnOutcome::Completed { .. }
+            ));
+        }
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
 #[test_case(false; "activated")]
 #[test_case(true; "activation_failed")]
 fn restored_exact_and_latest_waits_pin_the_admission_before_activation(fail: bool) {
