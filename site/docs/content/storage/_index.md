@@ -1,0 +1,106 @@
++++
+title = "Storage"
+weight = 24
+[extra]
+group = "Guides"
++++
+
+# Storage
+
+Makima keeps your sessions and its own small settings in one SQLite database, `makima.db`, inside the state directory (`~/.local/state/makima/` on Linux and macOS, `%APPDATA%\makima\` on Windows; see [Configuration](/docs/configuration/#directory-layout)). This page explains what lives there, how older state moves in, and how to share one state directory between a host and its VMs.
+
+## What lives where
+
+| In `makima.db` | Still plain files in the state dir |
+|----------------|------------------------------------|
+| sessions: every message, fork, compaction, and summary | `auth/`: provider credentials, readable only by you |
+| which makima holds which session open (leases) | `plans/`: plan files from plan mode |
+| last model, recent models, model-tier overrides | `sessions/offload/<id>/`: tool output too big for the context |
+| theme, preferences, input history | `projects/<id>/memories/`: memory notes |
+| trusted and rejected folders, plugin session state | |
+
+A session is an append-only log: makima only adds records to it, and removes them when you delete the session. Two makimas can never write the same session, because a session belongs to the makima that holds its lease.
+
+## Upgrading from session files
+
+Older makimas wrote each session to `sessions/<id>.jsonl`, plus a set of small state files. The first makima that starts on a state dir moves all of it into `makima.db` before it opens the UI, and prints its progress:
+
+```
+migrating 798 sessions to makima.db...
+[1/798] 0193f0c2-...
+...
+migrated 797, 1 still open in another makima (will retry next start), 0 failed (see log)
+```
+
+- A session that an older makima still has open is skipped. Makima tries it again on every start until none are left.
+- Each imported log moves to `sessions/archive/<id>/v{N}.jsonl`, where `N` is its old format version. State files move to `sessions/archive/state/`. Nothing is deleted.
+- A log that cannot be read stays where it is and is named in the log file.
+- The upgrade goes one way. An older makima no longer sees the sessions that were imported, so update every makima that shares this state dir.
+
+When two makimas start at the same moment, the second one prints `waiting for another makima to finish migrating...` and then finds nothing left to do.
+
+## Export a session
+
+`makima storage export <id>` writes one session to stdout as JSONL, the same format the old session files used. Use it to inspect a session or keep a copy:
+
+```bash
+makima storage export 0193f0c2-... | jq -c 'select(.t == "msg")'
+makima storage export 0193f0c2-... > session.jsonl
+```
+
+## Free the archive
+
+Once you are happy with the upgrade, the archive is only taking space. `makima storage prune-archive` shows its size and asks before it deletes `sessions/archive/`. Add `--yes` to skip the question. Run it on the machine that owns the database, not inside a VM.
+
+## Running makima in VMs
+
+Say you run makima on a host and inside a few VMs, and every VM mounts the host's state dir so they all share sessions. SQLite must never be opened over a shared mount (virtiofs, 9p, NFS, SMB, and friends): file locks do not cross that boundary, and two machines writing the same file will corrupt it. Instead, the host serves the database and the VMs talk to it over the network.
+
+```
+ host                                      VM (its own hostname)
++-------------------------------------+   +-----------------------------+
+| makima storage serve                |   | makima                      |
+|   listens on 10.0.2.1:7744  <-------+---+-- sessions, settings, trust |
+|   opens makima.db locally           |   |                             |
+| makima (host) -> makima.db          |   |                             |
+|                                     |   |                             |
+| ~/.local/state/makima/  <-----------+---+-- /mnt/makima-state (mount) |
+|   makima.db        (host only)      |   |   auth/ plans/ offload/     |
+|   storage-server.json               |   |   storage-server.json       |
+|   auth/ plans/ sessions/offload/    |   |                             |
++-------------------------------------+   +-----------------------------+
+```
+
+On the host, start the server on an address the VMs can reach, such as the bridge IP:
+
+```bash
+makima storage serve --listen 10.0.2.1:7744
+```
+
+The default is `127.0.0.1:7744`, which only the host itself can reach. To listen on every interface, pass `--listen 0.0.0.0:7744` together with the address the VMs should dial, `--advertise ws://10.0.2.1:7744/v1/store`.
+
+The server first finishes any pending upgrade, then writes `storage-server.json` into the state dir with its address and a fresh token. That is all the VMs need: a makima inside a VM sees the file on the shared mount and connects by itself, no config. Makima on the host keeps opening `makima.db` directly next to the server, which is safe on one machine.
+
+A few rules keep this working:
+
+- Every VM needs its own hostname. Makima tells the host's file apart from its own by the hostname inside it.
+- `storage-server.json` is readable only by its owner. When the VM user has a different uid and cannot read it, copy the token from the host into `MAKIMA_STORAGE_TOKEN` in the VM.
+- `auth/`, `plans/`, and `sessions/offload/` stay plain files, and VMs read and write them on the mount as before.
+- Containers share the host's kernel, so they open `makima.db` locally and need no server.
+- Use this only on networks you trust. The connection has no TLS, and the token travels in clear text.
+
+### Choosing the mode yourself
+
+Makima picks local or remote storage on its own: remote when the state dir is on a shared mount or when the server file was written by another host. When detection gets it wrong, choose with the `--storage-server` flag or the `MAKIMA_STORAGE_SERVER` variable (the flag wins):
+
+| Value | Effect |
+|-------|--------|
+| `auto` | the default, detect as described above |
+| `off` | always open `makima.db` locally; refused on a shared mount |
+| `ws://10.0.2.1:7744/v1/store` | connect to this server; the token comes from `MAKIMA_STORAGE_TOKEN` or the server file |
+
+### When the connection drops
+
+If a VM loses the server, the status bar shows `storage disconnected` with how long ago it happened. The makima keeps working and holds new session records in memory, then writes them once the server is back. Nothing is lost while the makima keeps running.
+
+If a VM refuses to start because the storage server is unreachable (the error names the URL and `storage-server.json`), the server is not running, often after a host reboot or crash. Start `makima storage serve` on the host again; it writes a fresh `storage-server.json` and the VMs follow.
