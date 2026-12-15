@@ -8,7 +8,7 @@ use makima_agent::agent::{CANCEL_MARKER, RESTART_TOOL_INTERRUPTION};
 use makima_agent::journal::{JournalChange, JournalCommit};
 use makima_agent::{
     ActorLifecycle, AgentEvent, AgentId, AgentInput, TurnAdmissionOptions, TurnCancellationReason,
-    TurnId, TurnOutcome, actor::ActorStatus,
+    TurnId, TurnOrigin, TurnOutcome, TurnProvenance, actor::ActorStatus,
 };
 use makima_domain::id::SessionRef;
 use makima_lua::test_support::{InMemoryFs, run_command};
@@ -172,6 +172,12 @@ makima.api.register_command({
             local ids = read()
             local parent = assert(makima.agent.get(ctx, ids.parent))
             ids.probe = assert(parent:send(ctx, "plugin input must not release restored report", { when = "idle" })):id()
+            write(ids)
+        elseif action == "second" then
+            local ids = read()
+            ids.second = assert(makima.agent.spawn(ctx, {
+                inherit_provider = true, tools = {}, mcp = false, auto_deliver = false,
+            })):id()
             write(ids)
         elseif action == "publish" then
             assert(root:set_option(ctx, "yolo", "enabled"))
@@ -1403,4 +1409,133 @@ fn crash_before_settlement_compacts_before_first_request() {
         &host.capture_journal(tmp.path()),
         ticket.turn_id()
     ));
+}
+
+#[test]
+fn queued_user_prompts_and_parent_send_run_once_in_order_after_crash() {
+    const USER_RUNNING: &str = "crash running user prompt";
+    const USER_QUEUED: [&str; 2] = ["crash first queued prompt", "crash second queued prompt"];
+    let tmp = tempfile::tempdir().unwrap();
+    let state = StateDir::from_path(tmp.path().into());
+    let mut session = TestSession::new(support::default_model().id, tmp.path().to_str().unwrap());
+    session.save(&state).unwrap();
+    let session_id = session.id;
+    let fs = Arc::new(InMemoryFs::new());
+    fs.seed(
+        &tmp.path().join("plugins").join(format!("{PLUGIN}.lua")),
+        SOURCE
+            .replace("__IDS_PATH__", &json!(tmp.path().join(IDS)).to_string())
+            .into_bytes(),
+    );
+    let (send, requests) = flume::unbounded();
+    let provider = Arc::new(GatedProvider {
+        requests: send,
+        calls: AtomicUsize::new(0),
+        first_stream_drop: None,
+    });
+    let host = RestartHost::open_with_provider(
+        tmp.path(),
+        session_id,
+        fs,
+        vec![PLUGIN.into()],
+        provider.clone(),
+    );
+    command(&host, "running");
+    let child_running = request(&requests, "child running before crash");
+    assert!(contains(&child_running, RUNNING));
+    command(&host, "second");
+    let second: AgentId = ids(&host)["second"].as_str().unwrap().parse().unwrap();
+    let actor = host.manager.actor(second).unwrap();
+    let submit = |text: &str| {
+        actor
+            .submit(
+                AgentInput::new(text.into(), Vec::new()),
+                None,
+                text.into(),
+                TurnAdmissionOptions {
+                    when: SubmitWhen::Queue,
+                    provenance: TurnProvenance {
+                        origin: TurnOrigin::User,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .turn_id()
+    };
+    let user_turns: Vec<TurnId> = [USER_RUNNING]
+        .into_iter()
+        .chain(USER_QUEUED)
+        .map(submit)
+        .collect();
+    let user_running = request(&requests, "user prompt running before crash");
+    assert!(contains(&user_running, USER_RUNNING));
+    assert_eq!(actor.snapshot().queued, USER_QUEUED.len());
+    drop(actor);
+    let calls = provider.calls.load(Ordering::SeqCst);
+    let host = host.crash_restart_host(tmp.path());
+    drop((child_running, user_running));
+    let mut prompts: BTreeMap<bool, Vec<&str>> = BTreeMap::new();
+    for stage in 0..USER_QUEUED.len() + 3 {
+        let next = restored_request(&host, &requests, &format!("restored request {stage}"));
+        let last_user = serde_json::to_string(
+            next.messages
+                .iter()
+                .rfind(|message| message.role == Role::User)
+                .unwrap(),
+        )
+        .unwrap();
+        let prompt = [RUNNING, QUEUED, USER_RUNNING]
+            .into_iter()
+            .chain(USER_QUEUED)
+            .find(|prompt| last_user.contains(prompt))
+            .unwrap();
+        prompts
+            .entry(contains(&next, RUNNING))
+            .or_default()
+            .push(prompt);
+        next.reply.send(support::canned_reply(REPLY)).unwrap();
+    }
+    assert_eq!(prompts[&true], [RUNNING, QUEUED]);
+    assert_eq!(
+        prompts[&false],
+        [USER_RUNNING]
+            .into_iter()
+            .chain(USER_QUEUED)
+            .collect::<Vec<_>>()
+    );
+    command(&host, "wait_all");
+    let actor = host.manager.actor(second).unwrap();
+    for turn in user_turns {
+        let ticket = actor.turn_ticket(turn).unwrap();
+        assert!(matches!(
+            smol::block_on(bounded(ticket.wait())),
+            TurnOutcome::Completed { .. }
+        ));
+    }
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        calls + USER_QUEUED.len() + 3
+    );
+    assert!(requests.is_empty());
+    smol::block_on(bounded(host.manager.journal().flush())).unwrap();
+    let recovered = TestSession::load(session_id, &state).unwrap();
+    let transcripts = child_transcripts(&recovered);
+    for text in [RUNNING, QUEUED, USER_RUNNING]
+        .into_iter()
+        .chain(USER_QUEUED)
+    {
+        assert_eq!(
+            transcripts
+                .values()
+                .flat_map(|messages| messages.iter())
+                .filter(|message| message.role == Role::User
+                    && message.content.iter().any(
+                        |block| matches!(block, ContentBlock::Text { text: found } if found.contains(text))
+                    ))
+                .count(),
+            1
+        );
+    }
 }
