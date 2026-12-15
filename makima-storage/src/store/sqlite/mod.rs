@@ -305,15 +305,25 @@ impl SqliteStore {
                 self.remove_session_files(session_id);
             }
         }
-        self.write(|tx| {
-            drop_unleased(
-                tx,
-                "plugin_state",
-                "WHERE t.session_id NOT IN (SELECT id FROM sessions)",
-                now,
-            )?;
-            drop_unleased(tx, "legacy_rewrites", "", now)
+        let leftovers: bool = self.snapshot(|tx| {
+            Ok(tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM plugin_state WHERE session_id NOT IN (SELECT id FROM sessions))
+                     OR EXISTS (SELECT 1 FROM legacy_rewrites)",
+                [],
+                |row| row.get(0),
+            )?)
         })?;
+        if leftovers {
+            self.write(|tx| {
+                drop_unleased(
+                    tx,
+                    "plugin_state",
+                    "WHERE t.session_id NOT IN (SELECT id FROM sessions)",
+                    now,
+                )?;
+                drop_unleased(tx, "legacy_rewrites", "", now)
+            })?;
+        }
         if !unfinished.is_empty() {
             self.vacuum();
         }

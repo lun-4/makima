@@ -108,8 +108,14 @@ fn refuse_newer(found: u32) -> Result<(), StoreError> {
 /// Brings the file to this build's schema. A file from a newer makima is
 /// refused before anything in it changes.
 pub(super) fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
-    refuse_newer(user_version(conn)?)?;
-    prepare_file(conn)?;
+    let current = user_version(conn)?;
+    refuse_newer(current)?;
+    if current == supported() {
+        return Ok(());
+    }
+    if current == 0 {
+        prepare_file(conn)?;
+    }
     let tx = Transaction::new(conn, TransactionBehavior::Immediate)?;
     let found = user_version(&tx)?;
     refuse_newer(found)?;
@@ -205,6 +211,24 @@ mod tests {
         migrate(&mut conn).unwrap();
         assert_eq!(user_version(&conn).unwrap(), supported());
         assert_eq!(table_names(&conn), TABLES);
+    }
+
+    #[test]
+    fn current_schema_opens_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_FILE);
+        migrate(&mut open(&path, Role::Write).unwrap()).unwrap();
+        let mut conn = open(&path, Role::Write).unwrap();
+        let data_version = |conn: &Connection| -> i64 {
+            conn.pragma_query_value(None, "data_version", |row| row.get(0))
+                .unwrap()
+        };
+        let observer = open(&path, Role::Read).unwrap();
+        let before = data_version(&observer);
+
+        migrate(&mut conn).unwrap();
+
+        assert_eq!(data_version(&observer), before);
     }
 
     #[test]

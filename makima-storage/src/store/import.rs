@@ -675,9 +675,11 @@ pub fn import_legacy(
     report: &mut dyn FnMut(ImportEvent),
 ) -> Result<ImportSummary, StoreError> {
     let _import = acquire_import_lock(&dir.path().join(IMPORT_LOCK_FILE), report)?;
-    let _bulk = store.bulk_import()?;
     let sessions = dir.path().join(SESSIONS_DIR);
     let logs = legacy_logs(&sessions)?;
+    let _bulk = (!logs.is_empty())
+        .then(|| store.bulk_import())
+        .transpose()?;
     let total = logs.len();
     let mut summary = ImportSummary::default();
     let mut archives = Vec::new();
