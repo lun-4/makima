@@ -298,10 +298,9 @@ impl EventLoop<'_> {
                 }
                 let storage = self.ctx.storage.clone();
                 let reply_tx = reply_tx.clone();
-                smol::spawn(async move {
+                self.retire_in_background(async move {
                     let _ = reply_tx.send(delete_session(runtime, storage, id).await);
-                })
-                .detach();
+                });
                 None
             }
             SessionRequest::Live => {

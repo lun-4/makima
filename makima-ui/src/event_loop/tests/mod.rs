@@ -461,13 +461,33 @@ fn run_event_loop(
     test: impl FnOnce(&mut EventLoop<'_>),
 ) {
     let runtime = runtime(&mut harness);
+    let mut terminal = test_tty();
+    let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
+    test(&mut event_loop);
+    smol::block_on(
+        event_loop
+            .model_discovery
+            .wait_active(TEST_DISCOVERY_TIMEOUT),
+    );
+    drop(event_loop.model_discovery);
+    for runtime in event_loop.sessions.drain(..) {
+        release_runtime(runtime);
+    }
+    harness.ctx = Some(event_loop.ctx);
+}
+
+/// An event loop on {runtime} that takes over the harness context.
+fn event_loop_on<'t>(
+    harness: &mut RuntimeHarness,
+    runtime: SessionRuntime,
+    terminal: &'t mut DefaultTerminal,
+) -> EventLoop<'t> {
     let ctx = harness.ctx.take().unwrap();
     let initial_provider = ctx.model_slot.load().provider.identity();
-    let mut terminal = test_tty();
     let (internal_tx, internal_rx) = flume::unbounded();
     let (warn_tx, warn_rx) = flume::unbounded();
-    let mut event_loop = EventLoop {
-        terminal: &mut terminal,
+    EventLoop {
+        terminal,
         sessions: vec![runtime],
         focused: 0,
         session_picker: false,
@@ -497,18 +517,8 @@ fn run_event_loop(
         internal_rx,
         model_discovery: Discovery::idle(),
         startup_prepares: Vec::new(),
-    };
-    test(&mut event_loop);
-    smol::block_on(
-        event_loop
-            .model_discovery
-            .wait_active(TEST_DISCOVERY_TIMEOUT),
-    );
-    drop(event_loop.model_discovery);
-    for runtime in event_loop.sessions.drain(..) {
-        release_runtime(runtime);
+        retiring: Vec::new(),
     }
-    harness.ctx = Some(event_loop.ctx);
 }
 
 pub(super) fn select_child_chat(event_loop: &mut EventLoop<'_>, child: AgentId, name: &str) {

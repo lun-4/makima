@@ -290,6 +290,62 @@ fn graceful_cleanup_joins_in_flight_heartbeat_and_releases_lock() {
     release_runtime(runtime);
 }
 
+/// A runtime whose writer never confirms another append, so draining it
+/// waits out its whole bound.
+fn runtime_with_stuck_drain(
+    harness: &RuntimeHarness,
+    stuck: flume::Receiver<()>,
+) -> SessionRuntime {
+    const STUCK_PROMPT: &str = "never confirmed";
+
+    let mut session = harness.session();
+    session.push_message(Message::user(STUCK_PROMPT.into()));
+    let ctx = harness.ctx();
+    let prepared = ctx.prepare_runtime(session).unwrap();
+    let mut runtime = prepared.activate(&ctx.model_slot, None).unwrap();
+    let stored = AppSession::load(runtime.id(), &ctx.storage).unwrap();
+    let store = GateStore::new(ctx.storage.store().unwrap(), move |call| {
+        if let GateCall::Append(_) = call {
+            let _ = stuck.recv();
+        }
+        Ok(())
+    });
+    let writer = SessionWriter::with_store(Arc::new(store), &stored);
+    writer.bind_publication_guard(runtime.session_lock.as_ref().unwrap().publication_guard());
+    drop(writer.append(vec![SessionRecord::Title {
+        title: STUCK_PROMPT.into(),
+    }]));
+    runtime.checkpoint = SessionPersistence::from_writer(Arc::new(writer.clone()));
+    runtime
+        .handles
+        .session
+        .manager
+        .journal()
+        .replace_writer_for_test(writer);
+    runtime
+}
+
+#[test]
+fn shutdown_releases_the_lease_of_a_runtime_still_retiring() {
+    let (_unstick, stuck) = flume::bounded::<()>(0);
+    let mut harness = RuntimeHarness::new();
+    let old = runtime_with_stuck_drain(&harness, stuck);
+    let prepared = harness.prepare();
+    let ids = [old.id(), prepared.app.session_id()];
+    let storage = harness.ctx().storage.clone();
+    let mut terminal = test_tty();
+    let mut event_loop = event_loop_on(&mut harness, old, &mut terminal);
+
+    event_loop.replace_prepared_runtime(0, prepared).unwrap();
+    event_loop.shutdown();
+
+    let store = storage.store().unwrap();
+    for id in ids {
+        assert!(!store.open_elsewhere(&id.to_string(), None).unwrap());
+        assert!(session_lock::held(&storage, &id).is_none());
+    }
+}
+
 #[test]
 fn shutdown_retains_held_lock_through_storage_drain() {
     const FINAL_MESSAGE: &str = "final checkpoint";

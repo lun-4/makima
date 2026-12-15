@@ -7,6 +7,7 @@
 //! waits on every event source at once and wakes the moment a plugin action,
 //! agent event, or keypress arrives instead of sleeping in `event::poll`.
 
+use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -110,6 +111,9 @@ use spawn::SpawnCtx;
 use wake::{InternalEvent, Wake};
 
 const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(30);
+/// A retiring runtime suspends its agents and drains its writer, each within
+/// `AGENT_SHUTDOWN_TIMEOUT`, then releases its lease.
+const RETIREMENT_TIMEOUT: Duration = AGENT_SHUTDOWN_TIMEOUT.saturating_mul(3);
 const NOT_LIVE_ERR: &str = "session not live";
 
 /// Posts every change of the store's status until the loop is gone. Local
@@ -205,6 +209,9 @@ pub(crate) struct EventLoop<'t> {
     internal_rx: flume::Receiver<InternalEvent>,
     model_discovery: Discovery,
     startup_prepares: Vec<smol::Task<()>>,
+    /// Runtimes stopping off the loop, each holding its session lease until
+    /// it is released; shutdown waits for them.
+    retiring: Vec<smol::Task<()>>,
 }
 
 impl<'t> EventLoop<'t> {
@@ -388,6 +395,7 @@ impl<'t> EventLoop<'t> {
             next_wake_source: 0,
             model_discovery,
             startup_prepares,
+            retiring: Vec::new(),
         };
         event_loop.sync_orchestration();
         for runtime in &mut event_loop.sessions {
@@ -805,6 +813,31 @@ impl<'t> EventLoop<'t> {
             .map_or(&self.ctx.model_slot, |rt| &rt.model_slot)
     }
 
+    /// Runs {work}, which stops a runtime and releases its lease, off the
+    /// loop; shutdown waits for it instead of exiting with the lease held.
+    fn retire_in_background(&mut self, work: impl Future<Output = ()> + Send + 'static) {
+        self.retiring.retain(|task| !task.is_finished());
+        self.retiring.push(smol::spawn(work));
+    }
+
+    /// Waits for the runtimes still retiring, then cancels the rest, which
+    /// drops and so releases the leases they hold.
+    fn join_retiring(&mut self) {
+        let retiring = mem::take(&mut self.retiring);
+        let joined = smol::block_on(bounded_session_op(
+            async {
+                for task in retiring {
+                    task.await;
+                }
+                Ok(())
+            },
+            RETIREMENT_TIMEOUT,
+        ));
+        if let Err(error) = joined {
+            warn!(%error, "retiring sessions did not stop before shutdown");
+        }
+    }
+
     fn shutdown(mut self) -> ShutdownReport {
         self.startup_prepares.clear();
         self.model_discovery = Discovery::idle();
@@ -864,6 +897,7 @@ impl<'t> EventLoop<'t> {
         }
         let save_sessions_ms = lap();
         crate::agent::join_all(agent_tasks, AGENT_SHUTDOWN_TIMEOUT);
+        self.join_retiring();
         // Dropping the handles is the teardown: the coordinator's loop ends
         // when its channel closes and unregisters on the way out, and `Close`
         // persists nothing. Awaiting it would buy nothing and could hang exit

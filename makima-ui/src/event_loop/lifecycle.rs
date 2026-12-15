@@ -97,20 +97,19 @@ impl EventLoop<'_> {
     }
 
     pub(super) fn discard_rejected_runtime(
-        &self,
+        &mut self,
         runtime: SessionRuntime,
         error: String,
         reply: flume::Sender<UiReply>,
     ) {
         let storage = self.ctx.storage.clone();
-        smol::spawn(async move {
+        self.retire_in_background(async move {
             let error = match discard_session(runtime, storage).await {
                 Ok(()) => error,
                 Err(cleanup) => format!("{error}; new-session cleanup failed: {cleanup}"),
             };
             let _ = reply.send(Err(error));
-        })
-        .detach();
+        });
     }
 
     /// A blank tab starts on the saved default model, reusing the provider of
@@ -376,7 +375,7 @@ impl EventLoop<'_> {
                 replace_session_runtime(&mut self.sessions[idx], prepared, &self.ctx.model_slot)?;
             self.sync_orchestration();
             self.sessions[idx].activate_deferred();
-            smol::spawn(old.park()).detach();
+            self.retire_in_background(old.park());
         } else {
             self.replace_prepared_runtime(idx, prepared)?;
         }
@@ -479,7 +478,8 @@ impl EventLoop<'_> {
         let old = replace_session_runtime(&mut self.sessions[idx], prepared, &self.ctx.model_slot)?;
         self.sync_orchestration();
         self.sessions[idx].activate_deferred();
-        smol::spawn(self.retire_runtime(idx, old, ())).detach();
+        let retirement = self.retire_runtime(idx, old, ());
+        self.retire_in_background(retirement);
         Ok(())
     }
 
@@ -606,7 +606,7 @@ impl EventLoop<'_> {
         };
         self.set_focused(parent);
         let old = self.remove_runtime(idx);
-        smol::spawn(old.park()).detach();
+        self.retire_in_background(old.park());
         true
     }
 
