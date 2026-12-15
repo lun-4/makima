@@ -21,6 +21,7 @@ use crate::lock::{Lock, LockError};
 use crate::plugin_session::PLUGIN_STATE_DIR;
 use crate::sessions::{ARCHIVE_DIR, LOG_FORMAT_VERSION, SESSIONS_DIR};
 use crate::store::clock::is_fresh;
+use crate::store::import_state::{StateImportOutcome, import_state_files};
 use crate::store::sqlite::{IMPORT_LOCK_FILE, PluginEntry, WRITE_CHUNK_BYTES};
 use crate::store::summary::SummaryFold;
 use crate::store::{CwdKey, LOAD_PAGE_BYTES, NewSession, RecordIn, SqliteStore, Store, StoreError};
@@ -75,17 +76,18 @@ pub struct ImportFailure {
 }
 
 /// `skipped` are sessions another makima still had open; they are imported
-/// on a later start.
+/// on a later start. `state` has one outcome per legacy state file found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportSummary {
     pub imported: usize,
     pub skipped: Vec<String>,
     pub failed: Vec<ImportFailure>,
+    pub state: Vec<StateImportOutcome>,
 }
 
 /// The closing report; empty when there was nothing to import.
 pub fn import_report_lines(summary: &ImportSummary) -> Vec<String> {
-    if *summary == ImportSummary::default() {
+    if summary.imported == 0 && summary.skipped.is_empty() && summary.failed.is_empty() {
         return Vec::new();
     }
     vec![format!(
@@ -526,8 +528,8 @@ fn archive_legacy_indexes(sessions: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Imports every legacy log under `dir`, holding the import lock throughout
-/// so concurrent makimas import each session once. Per-session problems end
+/// Imports every legacy log and then the legacy state files under `dir`,
+/// holding the import lock throughout so concurrent makimas import each once. Per-session problems end
 /// up in the summary; only failing to start at all is an error.
 pub fn import_legacy(
     store: &SqliteStore,
@@ -586,6 +588,7 @@ pub fn import_legacy(
     if let Err(error) = archive_legacy_indexes(&sessions) {
         warn!(%error, "legacy session indexes remain");
     }
+    summary.state = import_state_files(store, dir);
     Ok(summary)
 }
 

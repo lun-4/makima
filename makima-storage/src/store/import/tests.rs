@@ -539,7 +539,7 @@ fn failure(session_id: &str) -> ImportFailure {
 #[test_case(ImportSummary::default(), &[]; "nothing_to_import")]
 #[test_case(imported(3), &["migrated 3, 0 still open in another makima (will retry next start), 0 failed (see log)"]; "all_imported")]
 #[test_case(
-    ImportSummary { imported: 1, skipped: vec!["a".into(), "b".into()], failed: vec![failure("c")] },
+    ImportSummary { imported: 1, skipped: vec!["a".into(), "b".into()], failed: vec![failure("c")], state: Vec::new() },
     &["migrated 1, 2 still open in another makima (will retry next start), 1 failed (see log)"];
     "mixed_outcomes"
 )]
