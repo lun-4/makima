@@ -14,8 +14,8 @@ use makima_providers::ModelId;
 use makima_storage::StateDir;
 
 use crate::cli::Cli;
+use crate::setup;
 use crate::storage_setup::open_store_or_warn;
-use crate::{logging, setup};
 
 pub fn run(
     cli: &Cli,
@@ -51,8 +51,7 @@ pub fn run(
         eprintln!("warning: {warning}");
     }
 
-    plugin_host
-        .load_configured_builtins(&config)
+    super::start_logging_and_load_builtins(&mut plugin_host, &config)
         .context("load builtin plugins")?;
 
     let timeouts = makima_domain::Timeouts::from(&config.provider);
@@ -63,7 +62,6 @@ pub fn run(
     let model_arg = model_arg.as_ref().or(cli.model.as_ref());
     let model = setup::resolve_model(&providers, model_arg, &config.provider, &storage)?;
 
-    logging::init(&config.storage);
     for warning in super::unmatched_permission_rules(&config.permissions) {
         eprintln!("warning: {warning}");
     }

@@ -11,6 +11,8 @@
 //! on, and fold a message sent mid-turn into the running turn; a resumed SDK
 //! session comes back in the mode it was saved in, and one resumed with
 //! continuation opted out settles its interrupted turns once, without a request.
+//! Each frontend, and the subcommands that load plugins, log what the plugins
+//! log while they load.
 //!
 //! The TUI cannot join without a pty. Its in-process tests in makima-ui check
 //! the same scenarios at the provider:
@@ -39,6 +41,8 @@ use std::time::Duration;
 use makima_agent::permissions::PERMISSION_DENIED_PREFIX;
 use makima_agent::tools::{BASH_TOOL_NAME, TASK_SPAWN_TOOL_NAME};
 use makima_agent::{AgentInput, AgentMode, ModeDef, ModeId, ToolOutput};
+use makima_config::PROJECT_DIR;
+use makima_config::project::GatedFile;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_domain::{Effort, StoredThinking};
 use makima_lua::ui_sink::NO_UI_ERR;
@@ -102,6 +106,12 @@ const LOW: &str = "low";
 const OFF_EFFORT: &str = "none";
 const APP_DIR: &str = makima_storage::paths::APP_NAME;
 const CATALOG_CACHE_FILE: &str = "models-dev-catalog.json";
+const LOGS_DIR: &str = ".local/logs";
+const LOG_FILE: &str = "makima.log";
+const UNREGISTRABLE_PROVIDER: &str = "misspelled";
+const LEFT_OUT: &str = "left out";
+const MODELS_COMMAND: &str = "models";
+const PROMPT_COMMAND: &str = "prompt";
 /// Any request that leaves loopback dies here instead of reaching the network.
 const DEAD_PROXY: &str = "http://127.0.0.1:1";
 const LOOPBACK: &str = "127.0.0.1,localhost";
@@ -227,6 +237,64 @@ fn unknown_disallowed_tool_stops_startup(frontend: Frontend) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     assert!(stderr.contains(UNKNOWN_TOOL), "{stderr}");
+}
+
+/// The providers plugin leaves out a `providers.toml` section it cannot
+/// register and logs why while it loads, so the warning must reach the log
+/// file once per load. A project the trust policy grants at startup loads the
+/// plugins twice.
+#[test_case(frontend_args(Frontend::Print), false, 1 ; "print")]
+#[test_case(frontend_args(Frontend::Print), true, 2 ; "print_in_a_project_trusted_at_startup")]
+#[test_case(frontend_args(Frontend::Sdk), false, 1 ; "sdk")]
+#[test_case(frontend_args(Frontend::Acp), false, 1 ; "acp")]
+#[test_case(vec![MODELS_COMMAND.to_owned()], false, 1 ; "models_subcommand")]
+#[test_case(vec![PROMPT_COMMAND.to_owned()], false, 1 ; "prompt_subcommand")]
+fn unregistrable_provider_reaches_the_log(
+    args: Vec<String>,
+    trusted_at_startup: bool,
+    loads: usize,
+) {
+    let (base_url, _bodies) = mock_server();
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &base_url, BLANK);
+    let config = home.path().join(".config").join(APP_DIR);
+    let mut providers = OpenOptions::new()
+        .append(true)
+        .open(config.join("providers.toml"))
+        .unwrap();
+    write!(
+        providers,
+        "\n[{UNREGISTRABLE_PROVIDER}]\nprotocol = \"opnai\"\n"
+    )
+    .unwrap();
+    let work = home.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    if trusted_at_startup {
+        let project = work.join(PROJECT_DIR);
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join(GatedFile::InitLua.file_name()), "").unwrap();
+        let folder = std::fs::canonicalize(&work).unwrap();
+        std::fs::write(
+            config.join("init.lua"),
+            format!(
+                "makima.setup({{ trust = {{ paths = {{ \"{}\" }} }} }})",
+                folder.display()
+            ),
+        )
+        .unwrap();
+    }
+
+    let output = makima_command(home.path(), &work, args).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let log_path = home.path().join(LOGS_DIR).join(APP_DIR).join(LOG_FILE);
+    let log = std::fs::read_to_string(log_path).unwrap_or_default();
+    let warning = format!("provider {UNREGISTRABLE_PROVIDER} {LEFT_OUT}");
+    assert_eq!(
+        log.matches(&warning).count(),
+        loads,
+        "stderr:\n{stderr}\nlog:\n{log}"
+    );
 }
 
 /// Runs one turn through {frontend} with an isolated home and {flags}, and

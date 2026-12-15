@@ -95,6 +95,10 @@ pub fn is_ctrl(key: &KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT)
 }
 
+pub fn is_alt(key: &KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::ALT) && !key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
 /// True when the cursor key should move word-wise in the prompt buffer
 /// instead of navigating an open menu (ctrl, alt, and super all have
 /// buffer-level bindings for Left/Right).

@@ -343,7 +343,7 @@ impl EventLoop<'_> {
                 }) {
                     Ok(edited) => {
                         self.sessions[idx].app.refresh_at_ref_labels(&edited);
-                        self.sessions[idx].app.input_box.set_input(edited);
+                        self.sessions[idx].app.input_box.edit_input(&edited, 0);
                     }
                     Err(e) => self.sessions[idx].app.flash(e),
                 }

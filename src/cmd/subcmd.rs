@@ -305,8 +305,7 @@ pub fn provider_host(
     .context("initialize lua plugin host")?;
     let mut warnings: Vec<String> = trust.warning.clone().into_iter().collect();
     let config = load_effective_config(&host, no_plugins, &trust.project_config, &mut warnings)?;
-    host.load_configured_builtins(&config)
-        .context("load builtin plugins")?;
+    super::start_logging_and_load_builtins(&mut host, &config).context("load builtin plugins")?;
     let providers = host
         .provider_registry(Timeouts::from(&config.provider), tiers)
         .context("build provider registry")?;
@@ -393,8 +392,7 @@ pub fn index(
     config.permissions = load_permissions(&trust.project_config)?;
     config.validate()?;
 
-    host.load_configured_builtins(&config)
-        .context("load builtin plugins")?;
+    super::start_logging_and_load_builtins(&mut host, &config).context("load builtin plugins")?;
 
     let abs_path = Path::new(path)
         .canonicalize()
@@ -495,8 +493,7 @@ pub fn prompt(
         template::IDENTITY_NAME_VAR,
         config.agent.identity_name.clone(),
     );
-    host.load_configured_builtins(&config)
-        .context("load builtin plugins")?;
+    super::start_logging_and_load_builtins(&mut host, &config).context("load builtin plugins")?;
 
     if tools {
         let ctx = DescriptionContext {

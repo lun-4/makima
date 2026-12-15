@@ -15,7 +15,7 @@ use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
 use makima_config::project::ProjectConfig;
 use makima_config::{Config, PermissionsConfig, is_valid_server_name, load_permissions};
-use makima_lua::PluginHost;
+use makima_lua::{PluginError, PluginHost};
 use makima_storage::StateDir;
 use tracing::warn;
 
@@ -24,7 +24,7 @@ use crate::cli::{
 };
 use crate::project_trust;
 use crate::storage_setup::{StorageServer, open_store_or_warn};
-use crate::update;
+use crate::{logging, update};
 
 const CWD_ERR: &str = "cannot read the current directory (was it deleted?)";
 const UNMATCHED_RULE_WARNING: &str = "permission rule matches no tool in this project";
@@ -84,6 +84,16 @@ pub fn load_config(
     config.permissions = load_permissions(project_config)?;
     apply_cli_overrides(cli, &mut config)?;
     Ok(config)
+}
+
+/// Starts logging first, so what the bundled plugins log while they load
+/// reaches the log file.
+fn start_logging_and_load_builtins(
+    plugin_host: &mut PluginHost,
+    config: &Config,
+) -> Result<(), PluginError> {
+    logging::init(&config.storage);
+    plugin_host.load_configured_builtins(config)
 }
 
 /// Logs each permission rule whose tool nothing registered, and returns it as

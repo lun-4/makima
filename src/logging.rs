@@ -1,6 +1,6 @@
 use makima_domain::LockExt;
 use std::io::{self, Write};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, Once};
 
 use makima_storage::log::RotatingFileWriter;
 use tracing_subscriber::EnvFilter;
@@ -11,10 +11,16 @@ const LOG_ENV: &str = "MAKIMA_LOG";
 const LOG_ENV_SHARED: &str = "RUST_LOG";
 const DEFAULT_LOG_LEVEL: LevelFilter = LevelFilter::INFO;
 
-/// Starts logging to the log file and logs every panic through it.
+static STARTED: Once = Once::new();
+
+/// Starts logging to the log file and logs every panic through it. Only the
+/// first call does anything: the global subscriber can be set once, and a
+/// startup that trusts the project loads the plugins twice.
 pub fn init(storage_config: &makima_config::StorageConfig) {
-    init_logging(storage_config);
-    install_panic_log_hook();
+    STARTED.call_once(|| {
+        init_logging(storage_config);
+        install_panic_log_hook();
+    });
 }
 
 fn install_panic_log_hook() {
