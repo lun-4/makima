@@ -241,6 +241,31 @@ fn import_removes_legacy_lock_files(record: &str, age: Duration) {
 }
 
 #[test]
+fn import_removes_orphaned_legacy_locks_unless_held() {
+    let fx = Fixture::new();
+    let (stale, owner_only, held) = (new_id(), new_id(), new_id());
+    let stale_lock = fx.lock(&stale, LOCK_SUFFIX);
+    fs::write(&stale_lock, LEGACY_PID).unwrap();
+    fs::write(fx.lock(&stale, OWNER_SUFFIX), format!("{LEGACY_PID} token")).unwrap();
+    set_mtime(&stale_lock, fx.clock.clock()() - PAST_STALE);
+    fs::write(
+        fx.lock(&owner_only, OWNER_SUFFIX),
+        format!("{LEGACY_PID} token"),
+    )
+    .unwrap();
+    let held_lock = fx.lock(&held, LOCK_SUFFIX);
+    fs::write(&held_lock, LEGACY_PID).unwrap();
+    set_mtime(&held_lock, fx.clock.clock()());
+
+    assert_eq!(fx.import(), ImportSummary::default());
+
+    assert!(!stale_lock.exists());
+    assert!(!fx.lock(&stale, OWNER_SUFFIX).exists());
+    assert!(!fx.lock(&owner_only, OWNER_SUFFIX).exists());
+    assert!(held_lock.exists());
+}
+
+#[test]
 fn import_skips_fresh_legacy_lock_then_imports_later() {
     let fx = Fixture::new();
     let id = new_id();

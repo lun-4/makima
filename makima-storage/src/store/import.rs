@@ -241,6 +241,38 @@ fn remove_legacy_lock_files(sessions: &Path, session_id: &str) {
     }
 }
 
+/// Older makimas left `<id>.lock` files behind for sessions whose log is long
+/// gone. Each one that no running makima holds is removed; a log still waiting
+/// for import keeps its lock.
+fn remove_orphan_legacy_locks(sessions: &Path, now: SystemTime) -> io::Result<()> {
+    let entries = match fs::read_dir(sessions) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut orphans = BTreeSet::new();
+    for entry in entries {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let id = name
+            .strip_suffix(OWNER_SUFFIX)
+            .or_else(|| name.strip_suffix(LOCK_SUFFIX));
+        if let Some(id) = id
+            && !exists(&sessions.join(format!("{id}.{LOG_EXTENSION}")))?
+        {
+            orphans.insert(id.to_owned());
+        }
+    }
+    for id in orphans {
+        let lock = sessions.join(format!("{id}{LOCK_SUFFIX}"));
+        if exists(&lock)? && claim_legacy_lock(&lock, now)?.is_none() {
+            continue;
+        }
+        remove_legacy_lock_files(sessions, &id);
+    }
+    Ok(())
+}
+
 fn acquire_import_lock(
     path: &Path,
     report: &mut dyn FnMut(ImportEvent),
@@ -587,6 +619,9 @@ pub fn import_legacy(
     }
     if let Err(error) = archive_legacy_indexes(&sessions) {
         warn!(%error, "legacy session indexes remain");
+    }
+    if let Err(error) = remove_orphan_legacy_locks(&sessions, store.now()) {
+        warn!(%error, "orphaned legacy session locks remain");
     }
     summary.state = import_state_files(store, dir);
     Ok(summary)
