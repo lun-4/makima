@@ -19,6 +19,7 @@ use tracing::warn;
 
 use crate::cli::{AuthAction, Cli, Command, McpAction, TrustAction, tool_name_forms};
 use crate::project_trust;
+use crate::storage_setup::open_store_or_warn;
 use crate::update;
 
 const CWD_ERR: &str = "cannot read the current directory (was it deleted?)";
@@ -145,6 +146,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
     match cli.command.take() {
         Some(Command::Auth { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
+            open_store_or_warn(&storage)?;
             let (_host, providers, config) = subcmd::provider_host(
                 &startup_cwd()?,
                 cli.no_plugins,
@@ -183,10 +185,12 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
         )?,
         Some(Command::Sessions { json }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
+            open_store_or_warn(&storage)?;
             subcmd::sessions(&storage, json)?;
         }
         Some(Command::Mcp { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
+            open_store_or_warn(&storage)?;
             match action {
                 McpAction::Auth { server } => {
                     subcmd::mcp_auth(&startup_cwd()?, &server, &storage, trust_mode)?
@@ -211,6 +215,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
         }
         Some(Command::Trust { action }) => {
             let storage = StateDir::resolve().context("resolve state directory")?;
+            open_store_or_warn(&storage)?;
             match action {
                 TrustAction::Add { path, yes } => {
                     project_trust::add(&storage, path.as_deref(), yes)?

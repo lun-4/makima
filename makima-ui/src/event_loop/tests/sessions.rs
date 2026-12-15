@@ -47,7 +47,8 @@ fn offload_uses_supplied_storage_root_and_session_deletion() {
     let runtime = harness.runtime(session);
     smol::block_on(runtime.handles.manager_and_root().0.journal().flush()).unwrap();
     let store = Arc::clone(runtime.handles.offload.as_ref().unwrap());
-    let expected = makima_storage::sessions::offload_dir(&harness.ctx().sessions_dir, id);
+    let expected =
+        makima_storage::sessions::offload_dir(&harness.ctx().storage.path().join(SESSIONS_DIR), id);
     assert_eq!(store.dir(), expected);
     let saved = store.put(BODY).unwrap();
     let artifact = store.path_of(&saved);
@@ -139,14 +140,16 @@ fn background_deletion_drains_in_flight_offload_persistence(lose_ownership: bool
     const BODY: &str = "pending background session output";
     const EXISTING_BODY: &str = "referenced output retained if deletion is rejected";
     const ARTIFACT_NAME: &str = "existing-output.txt";
-    const REPLACEMENT_PID: &str = "4294967295";
     with_event_loop(|event_loop| {
         let mut session = AppSession::new(
             event_loop.ctx.model_slot.load().model.id.clone(),
             &event_loop.ctx.workspace_cwd,
         );
         let id = session.id;
-        let dir = makima_storage::sessions::offload_dir(&event_loop.ctx.sessions_dir, id);
+        let dir = makima_storage::sessions::offload_dir(
+            &event_loop.ctx.storage.path().join(SESSIONS_DIR),
+            id,
+        );
         let artifact = dir.join(ARTIFACT_NAME);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&artifact, EXISTING_BODY).unwrap();
@@ -185,21 +188,14 @@ fn background_deletion_drains_in_flight_offload_persistence(lose_ownership: bool
         assert!(reply_rx.is_empty());
         assert!(AppSession::load(id, &event_loop.ctx.storage).is_ok());
         assert!(
-            session_lock::claim(&event_loop.ctx.sessions_dir, &id)
+            session_lock::claim(&event_loop.ctx.storage, &id)
                 .unwrap()
                 .is_none()
         );
         assert_eq!(std::fs::read_to_string(&artifact).unwrap(), EXISTING_BODY);
         if lose_ownership {
-            let path = session_lock::lock_path(&event_loop.ctx.sessions_dir, &id);
-            std::fs::remove_file(&path).unwrap();
-            let replacement = path.with_extension("replacement");
-            std::fs::write(&replacement, REPLACEMENT_PID).unwrap();
-            std::fs::rename(replacement, path).unwrap();
-            assert!(session_lock::open_elsewhere(
-                &event_loop.ctx.sessions_dir,
-                &id
-            ));
+            hand_lease_to_another_process(&event_loop.ctx.storage, &id);
+            assert!(session_lock::open_elsewhere(&event_loop.ctx.storage, &id).unwrap());
         }
         release_tx.send(()).unwrap();
         let saved = worker.join().unwrap().unwrap();
@@ -269,7 +265,7 @@ fn deleting_the_focused_session_leaves_a_live_session(next: bool) {
             AppSession::load(id, &event_loop.ctx.storage),
             Err(SessionError::Storage(StorageError::NotFound(_)))
         ));
-        let lease = session_lock::claim(&event_loop.ctx.sessions_dir, &id)
+        let lease = session_lock::claim(&event_loop.ctx.storage, &id)
             .unwrap()
             .expect("deleted session lock released");
         lease.release().unwrap();

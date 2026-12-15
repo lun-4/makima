@@ -242,10 +242,11 @@ impl PreparedSessionRuntime {
 }
 
 pub(super) fn validate_publication_guard(guard: &SessionPublicationGuard) -> Result<(), String> {
-    guard
-        .publish(|| ())
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| LOCK_LOST_REPLACEMENT_ERR.into())
+    match guard.owned() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(LOCK_LOST_REPLACEMENT_ERR.into()),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 pub(super) fn ensure_replacement_lock_available(

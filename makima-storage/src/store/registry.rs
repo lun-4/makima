@@ -16,7 +16,8 @@ use crate::paths::canonicalize_clean;
 
 static STORES: LazyLock<Mutex<HashMap<PathBuf, Arc<dyn Store>>>> = LazyLock::new(Mutex::default);
 
-fn key(dir: &StateDir) -> PathBuf {
+/// The canonical root a state dir's store is installed under.
+pub(crate) fn key(dir: &StateDir) -> PathBuf {
     canonicalize_clean(dir.path())
 }
 

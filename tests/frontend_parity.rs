@@ -51,7 +51,8 @@ use makima_storage::plans::{
 use makima_storage::session_state::{
     StateChange, StoredCancellationReason, StoredStateRecord, StoredTurnOrigin, StoredTurnStatus,
 };
-use makima_storage::sessions::{HistorySnapshot, Prefs, SESSIONS_DIR, Session, read_prefs};
+use makima_storage::sessions::{HistorySnapshot, Prefs, Session, read_prefs};
+use makima_storage::store::StoredRecord;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
@@ -1216,13 +1217,9 @@ fn opted_out_recovery_settles_turns_once(frontend: Frontend) {
     }
     session.meta.input_draft = Some(DRAFT.into());
     session.save(&storage).unwrap();
-    let path = storage
-        .path()
-        .join(SESSIONS_DIR)
-        .join(format!("{}.jsonl", session.id));
     let opt_out = [(CONTINUE_ALL_AGENTS_ENV, "0")];
 
-    let mut first: Option<(Vec<u8>, Vec<StoredStateRecord>)> = None;
+    let mut first: Option<(Vec<StoredRecord>, Vec<StoredStateRecord>)> = None;
     for _ in 0..2 {
         resume_until_eof(frontend, home.path(), &work, session.id, None, &opt_out);
         let saved = Session::<Message, TokenUsage, ToolOutput>::load(session.id, &storage).unwrap();
@@ -1260,13 +1257,17 @@ fn opted_out_recovery_settles_turns_once(frontend: Frontend) {
                 status => panic!("unexpected recovered status {status:?}"),
             }
         }
-        let bytes = std::fs::read(&path).unwrap();
+        let records = storage
+            .store()
+            .unwrap()
+            .load_all(&session.id.to_string())
+            .unwrap();
         match &first {
-            Some((first_bytes, first_settled)) => {
-                assert!(bytes.starts_with(first_bytes));
+            Some((first_records, first_settled)) => {
+                assert!(records.starts_with(first_records));
                 assert_eq!(&settled, first_settled);
             }
-            None => first = Some((bytes, settled)),
+            None => first = Some((records, settled)),
         }
     }
     assert!(bodies.try_recv().is_err());

@@ -1,37 +1,27 @@
-//! Session persistence with append-only JSONL log format.
+//! Session persistence as an append-only journal of JSON records.
 //!
-//! Each session is stored as `{id}.jsonl`, one JSON record per line. An incomplete
-//! final line is ignored on load and truncated before append. Complete records,
-//! including replaced contexts, remain in the log.
+//! Each session is a run of records in the store, one JSON record each, the
+//! same lines a JSONL log holds. Complete records, including replaced
+//! contexts, remain in the journal.
 
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, ErrorKind, Write};
-#[cfg(windows)]
-use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+use std::fs;
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::UNIX_EPOCH;
 
-use tempfile::NamedTempFile;
 use tracing::warn;
-#[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_TEMPORARY, FILE_BASIC_INFO, FileBasicInfo,
-    SetFileInformationByHandle,
-};
 
-use crate::offload_cleanup::Root;
 use crate::plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot};
 use crate::session_state::{
     ParentLink, SessionStateView, StateChange, StateFoldError, StoredAgentConfig,
     StoredAgentLifecycle, StoredAgentRecord, StoredDeliveryOp, StoredModeSnapshot, StoredOptions,
     StoredStateRecord, StoredTurnResult,
 };
-use crate::store::StoreError;
-use crate::store::summary::SummaryFold;
+use crate::store::{
+    AppendAck, CwdKey, LeaseToken, ListFilter, NewSession, RecordIn, Store, StoreError,
+};
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_domain::title::normalize_title;
@@ -40,10 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use makima_domain::{ModelId, Post, StoredThinking, StoredTokenUsage};
 
-use crate::{
-    StateDir, StorageError, atomic_destination, atomic_write, now_epoch, session_lock,
-    sync_directory,
-};
+use crate::{StateDir, StorageError, atomic_write, now_epoch, session_lock};
 
 pub(crate) const LOG_FORMAT_VERSION: u32 = 4;
 const LEGACY_LOG_FORMAT_VERSION: u32 = 2;
@@ -57,14 +44,11 @@ const READABLE_LOG_FORMAT_VERSIONS: [u32; 3] = [
 const LEGACY_CHILD_UNRESTORABLE: &str = "legacy child has no stored spawn specification";
 const LEGACY_PLAN_SLOT: &str = "makima.plan";
 pub const SESSIONS_DIR: &str = "sessions";
-const CWD_INDEX_FILE: &str = "cwd_latest.json";
-const SCAN_CACHE_FILE: &str = "scan_cache.json";
-const SCAN_CACHE_VERSION: u32 = 5;
-#[cfg(test)]
-const TAIL_BUF: u64 = 4096;
 pub const DEFAULT_TITLE: &str = "New session";
-const FILE_CHANGED_UNDERNEATH: &str = "file changed underneath";
-/// Original v2 and v3 logs retained during one-time migration.
+/// How a store journal is named where a log path used to be.
+const DB_SESSION_PREFIX: &str = "makima.db session ";
+const RECORD_TAG_PREFIX: &str = "{\"t\":\"";
+/// Original logs retained by the one-time import into the store.
 pub(crate) const ARCHIVE_DIR: &str = "archive";
 /// Full tool output saved instead of being cut, as `offload/<id>/`. It goes
 /// with the session, so references to it in the history stay valid.
@@ -464,92 +448,76 @@ impl<M, U, T> SessionRecord<M, U, T> {
     }
 }
 
-fn sync_dir_and_ancestors(path: &Path) -> Result<(), StorageError> {
-    for directory in path.ancestors().take(3) {
-        sync_directory(directory)?;
-    }
-    Ok(())
-}
-
-/// Initializes a new log or migrates an older one. Current logs are never
-/// changed here.
-pub fn initialize_session_log<M: Serialize, U: Serialize, T: Serialize>(
-    directory: &Path,
+/// Brings the store's journal for `session` up to date before appending: a
+/// new session is published whole, and a v2 or v3 journal is replaced by its
+/// v4 rewrite of the loaded `session`. A current journal is never changed.
+pub fn initialize_session<M: Serialize, U: Serialize, T: Serialize>(
+    store: &dyn Store,
+    lease: &LeaseToken,
     session: &Session<M, U, T>,
-) -> Result<(), SessionError> {
-    let path = jsonl_path(directory, session.id);
-    match fs::metadata(&path) {
-        Ok(metadata) if metadata.len() > 0 => migrate_before_append(directory, session),
-        Ok(_) => initialize_empty_log(directory, session),
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            initialize_empty_log(directory, session)
-        }
-        Err(error) => Err(StorageError::from(error).into()),
-    }
-}
-
-fn initialize_empty_log<M: Serialize, U: Serialize, T: Serialize>(
-    directory: &Path,
-    session: &Session<M, U, T>,
-) -> Result<(), SessionError> {
-    fs::create_dir_all(directory).map_err(StorageError::from)?;
-    let mut bytes = Vec::new();
-    write_full_session(&mut bytes, session)?;
-    update_cwd_index(directory, &session.cwd, session.id)?;
-    publish_once(&jsonl_path(directory, session.id), &bytes)?;
-    sync_dir_and_ancestors(directory)?;
-    Ok(())
-}
-
-/// Performs the only supported full rewrite, archiving an existing v2 or v3
-/// log first.
-pub fn migrate_before_append<M: Serialize, U: Serialize, T: Serialize>(
-    directory: &Path,
-    session: &Session<M, U, T>,
-) -> Result<(), SessionError> {
-    let path = jsonl_path(directory, session.id);
-    let existing = match fs::read(&path) {
-        Ok(existing) => existing,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(StorageError::from(error).into()),
-    };
-    let legacy = complete_prefix(&existing)
-        .split(|byte| *byte == b'\n')
-        .next()
-        .and_then(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
-        .and_then(|header| header["v"].as_u64())
-        .filter(|version| {
-            [LEGACY_LOG_FORMAT_VERSION, SPEC_LOG_FORMAT_VERSION]
-                .map(u64::from)
-                .contains(version)
+) -> Result<AppendAck, SessionError> {
+    let id = session.id.to_string();
+    let head = store.journal_head(&id)?;
+    if let Some(head) = &head
+        && head.log_version >= LOG_FORMAT_VERSION
+    {
+        return Ok(AppendAck {
+            next_ord: head.next_ord,
+            next_seq: head.next_seq,
         });
-    let Some(legacy) = legacy else {
-        return Ok(());
-    };
-    let archive = directory.join(ARCHIVE_DIR).join(session.id.to_string());
-    fs::create_dir_all(&archive).map_err(StorageError::from)?;
-    let archive_path = archive.join(format!("v{legacy}.jsonl"));
-    match fs::read(&archive_path) {
-        Ok(archived) if archived == existing => {}
-        Ok(_) => {
-            return Err(SessionError::LogDiverged {
-                reason: FILE_CHANGED_UNDERNEATH,
-            });
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            stage_log(&archive_path, &existing)?
-                .into_temp_path()
-                .persist_noclobber(&archive_path)
-                .map_err(|error| StorageError::from(error.error))?;
-        }
-        Err(error) => return Err(StorageError::from(error).into()),
     }
-    sync_dir_and_ancestors(&archive)?;
     let mut bytes = Vec::new();
     write_full_session(&mut bytes, session)?;
-    publish_once(&path, &bytes)?;
-    sync_dir_and_ancestors(directory)?;
-    Ok(())
+    let records = journal_records(&bytes)?;
+    Ok(match head {
+        Some(head) => store.rewrite_legacy(lease, &id, head.log_version, head.next_ord, records)?,
+        None => store.publish_session(lease, new_session(session)?, records)?,
+    })
+}
+
+fn new_session<M, U, T>(session: &Session<M, U, T>) -> Result<NewSession, SessionError> {
+    let (model, cwd) = session.header_cache()?;
+    Ok(NewSession {
+        id: session.id.to_string(),
+        cwd: CwdKey::new(&cwd),
+        parent_id: session
+            .parent
+            .as_ref()
+            .map(|parent| parent.session.to_string()),
+        model: serde_json::to_string(&model).map_err(StorageError::from)?,
+        log_version: LOG_FORMAT_VERSION,
+        created_at: session.created_at,
+    })
+}
+
+/// The `t` tag of an encoded record, which `append_record` writes first.
+fn record_kind(line: &str) -> &str {
+    line.strip_prefix(RECORD_TAG_PREFIX)
+        .and_then(|rest| rest.split_once('"'))
+        .map_or("", |(kind, _)| kind)
+}
+
+/// Splits newline-terminated encoded records into store records.
+pub fn journal_records(bytes: &[u8]) -> Result<Vec<RecordIn>, SessionError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| StorageError::Io(io::Error::new(ErrorKind::InvalidData, error)))?;
+    Ok(text
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| RecordIn {
+            kind: record_kind(line).to_owned(),
+            payload: line.to_owned(),
+        })
+        .collect())
+}
+
+/// Maps the store's answers onto the errors session callers already handle.
+fn session_error(error: StoreError) -> SessionError {
+    match error {
+        StoreError::NotFound(id) => StorageError::NotFound(id).into(),
+        StoreError::OpenElsewhere => SessionError::OpenElsewhere,
+        error => SessionError::Store(error),
+    }
 }
 
 fn complete_prefix(data: &[u8]) -> &[u8] {
@@ -673,60 +641,6 @@ pub fn context_message_ids(events: &[serde_json::Value], agent: AgentId) -> Vec<
     context_entries(events, agent)
         .map(|entries| entries.iter().map(ContextEntry::id).collect())
         .unwrap_or_default()
-}
-
-fn stage_log(path: &Path, bytes: &[u8]) -> Result<NamedTempFile, StorageError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut temporary = NamedTempFile::new_in(parent)?;
-    temporary.write_all(bytes)?;
-    if let Ok(metadata) = fs::metadata(path) {
-        fs::set_permissions(temporary.path(), metadata.permissions())?;
-    }
-    #[cfg(windows)]
-    clear_temporary_attribute(temporary.as_file())?;
-    temporary.as_file().sync_all()?;
-    Ok(temporary)
-}
-
-// Close the temporary handle before rename. The writer retries outside the lease lock.
-fn publish_once(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
-    let path = atomic_destination(path)?;
-    let mut temporary = stage_log(&path, bytes)?.into_temp_path();
-    fs::rename(&temporary, &path)?;
-    temporary.disable_cleanup(true);
-    if let Some(parent) = path.parent() {
-        sync_directory(parent)?;
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn clear_temporary_attribute(file: &File) -> io::Result<()> {
-    let attributes = file.metadata()?.file_attributes();
-    if attributes & FILE_ATTRIBUTE_TEMPORARY == 0 {
-        return Ok(());
-    }
-    let remaining = attributes & !FILE_ATTRIBUTE_TEMPORARY;
-    let info = FILE_BASIC_INFO {
-        FileAttributes: if remaining == 0 {
-            FILE_ATTRIBUTE_NORMAL
-        } else {
-            remaining
-        },
-        ..Default::default()
-    };
-    let success = unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileBasicInfo,
-            (&raw const info).cast(),
-            size_of::<FILE_BASIC_INFO>() as u32,
-        )
-    };
-    if success == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 fn meta_record<M, U, T>(session: &Session<M, U, T>) -> Result<Vec<u8>, SessionError>
@@ -1022,7 +936,25 @@ enum LegacyPostAnchor {
     Position(usize),
 }
 
-fn load_jsonl<M, U, T>(data: &[u8], display_path: &str) -> Result<Session<M, U, T>, SessionError>
+/// Loads a session from JSONL bytes, ignoring an incomplete last line.
+pub fn load_jsonl<M, U, T>(
+    data: &[u8],
+    display_path: &str,
+) -> Result<Session<M, U, T>, SessionError>
+where
+    M: DeserializeOwned,
+    U: DeserializeOwned + Default,
+    T: DeserializeOwned,
+{
+    load_records(complete_prefix(data).split(|&b| b == b'\n'), display_path)
+}
+
+/// Replays journal lines in order. A bad line before the header is skipped;
+/// after it, any unreadable line refuses the whole load.
+fn load_records<'a, M, U, T>(
+    lines: impl Iterator<Item = &'a [u8]>,
+    display_path: &str,
+) -> Result<Session<M, U, T>, SessionError>
 where
     M: DeserializeOwned,
     U: DeserializeOwned + Default,
@@ -1063,7 +995,7 @@ where
     let mut agent_revisions = Vec::new();
     let mut sequence_high_water = None;
     let mut history_epochs = BTreeMap::new();
-    for line in complete_prefix(data).split(|&b| b == b'\n') {
+    for line in lines {
         line_count += 1;
         if line.is_empty() {
             continue;
@@ -1512,57 +1444,8 @@ fn visit_history_epochs(
     }
 }
 
-fn load_cwd_index(dir: &Path) -> HashMap<String, String> {
-    fs::read(dir.join(CWD_INDEX_FILE))
-        .ok()
-        .and_then(|data| serde_json::from_slice(&data).ok())
-        .unwrap_or_default()
-}
-
-fn update_cwd_index(dir: &Path, cwd: &str, session_id: MakimaId) -> Result<(), StorageError> {
-    let mut index = load_cwd_index(dir);
-    let id_str = session_id.to_string();
-    if index.get(cwd).is_some_and(|v| *v == id_str)
-        && !index
-            .iter()
-            .any(|(key, value)| key != cwd && *value == id_str)
-    {
-        return Ok(());
-    }
-    index.retain(|key, value| key == cwd || *value != id_str);
-    index.insert(cwd.to_string(), id_str);
-    publish_once(&dir.join(CWD_INDEX_FILE), &serde_json::to_vec(&index)?)
-}
-
 pub fn offload_dir(sessions_dir: &Path, id: MakimaId) -> PathBuf {
     sessions_dir.join(OFFLOAD_DIR).join(id.to_string())
-}
-
-fn jsonl_path(dir: &Path, id: MakimaId) -> PathBuf {
-    dir.join(format!("{id}.jsonl"))
-}
-
-fn is_jsonl(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e == "jsonl")
-}
-
-fn try_remove(path: &Path) -> Result<bool, StorageError> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
-    }
-}
-
-fn remove_from_cwd_index(dir: &Path, session_id: MakimaId) -> Result<(), StorageError> {
-    let mut index = load_cwd_index(dir);
-    let before = index.len();
-    let id = session_id.to_string();
-    index.retain(|_, v| *v != id);
-    if index.len() != before {
-        atomic_write(&dir.join(CWD_INDEX_FILE), &serde_json::to_vec(&index)?)?;
-    }
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1571,215 +1454,6 @@ struct HeaderCompatibility {
     v: u32,
     #[serde(default)]
     features: BTreeSet<String>,
-}
-
-#[derive(Deserialize)]
-struct JsonlHeader {
-    v: u32,
-    id: MakimaId,
-    cwd: String,
-    #[serde(default)]
-    parent: Option<ParentLink>,
-    #[serde(default)]
-    features: BTreeSet<String>,
-}
-
-/// Cached scan result for one session file, keyed by file name and validated
-/// by (size, mtime): stale entries are rescanned, deleted files pruned.
-/// `header: None` marks files that failed to scan (wrong version, foreign
-/// format), so they are not re-read on every list either.
-#[derive(Serialize, Deserialize)]
-struct ScanCacheEntry {
-    size: u64,
-    mtime_ms: u64,
-    header: Option<ScannedHeader>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ScanCacheFile {
-    version: u32,
-    entries: ScanCache,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ScannedHeader {
-    id: MakimaId,
-    parent: Option<ParentLink>,
-    cwd: String,
-    title: String,
-    updated_at: u64,
-    message_count: usize,
-}
-
-type ScanCache = HashMap<String, ScanCacheEntry>;
-
-fn load_scan_cache(dir: &Path) -> (ScanCache, bool) {
-    let path = dir.join(SCAN_CACHE_FILE);
-    let data = match fs::read(&path) {
-        Ok(data) => data,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return (ScanCache::new(), false);
-        }
-        Err(error) => {
-            warn!(path = %path.display(), %error, "session scan cache unreadable, rebuilding");
-            return (ScanCache::new(), true);
-        }
-    };
-    match serde_json::from_slice::<ScanCacheFile>(&data) {
-        Ok(cache) if cache.version == SCAN_CACHE_VERSION => (cache.entries, false),
-        Ok(_) => (ScanCache::new(), true),
-        Err(error) => {
-            warn!(path = %path.display(), %error, "session scan cache corrupt, rebuilding");
-            (ScanCache::new(), true)
-        }
-    }
-}
-
-/// `None` for a file that is gone by the time it is looked at.
-fn file_signature(path: &Path) -> Option<(u64, u64)> {
-    let meta = match fs::metadata(path) {
-        Ok(meta) => meta,
-        Err(error) => {
-            if error.kind() != io::ErrorKind::NotFound {
-                warn!(path = %path.display(), %error, "session file metadata unreadable, skipping");
-            }
-            return None;
-        }
-    };
-    let mtime_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)?;
-    Some((meta.len(), mtime_ms))
-}
-
-fn scan_headers(cwd: Option<&str>, dir: &Path) -> Result<Vec<SessionSummary>, StorageError> {
-    let (mut cache, cache_needs_rewrite) = load_scan_cache(dir);
-    let mut fresh = ScanCache::new();
-    let mut dirty = cache_needs_rewrite;
-    let mut out = Vec::new();
-    for path in session_entries(dir)? {
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Some((size, mtime_ms)) = file_signature(&path) else {
-            continue;
-        };
-        let entry = match cache.remove(name) {
-            Some(e) if e.size == size && e.mtime_ms == mtime_ms => e,
-            _ => {
-                dirty = true;
-                ScanCacheEntry {
-                    size,
-                    mtime_ms,
-                    header: scan_jsonl_header(&path),
-                }
-            }
-        };
-        if let Some(h) = &entry.header
-            && cwd.is_none_or(|c| crate::paths::dirs_equal(&h.cwd, c))
-        {
-            out.push(SessionSummary {
-                id: h.id,
-                title: normalize_title(&h.title),
-                updated_at: h.updated_at,
-                cwd: h.cwd.clone(),
-                // Recomputed from the lock file on every scan: the summary
-                // cache must not pin a stale open-elsewhere flag.
-                message_count: h.message_count,
-                open_elsewhere: session_lock::open_elsewhere(dir, &h.id),
-            });
-        }
-        fresh.insert(name.to_owned(), entry);
-    }
-    // Leftover cache entries belong to deleted files; rewriting prunes them.
-    if (dirty || !cache.is_empty())
-        && let Ok(data) = serde_json::to_vec(&ScanCacheFile {
-            version: SCAN_CACHE_VERSION,
-            entries: fresh,
-        })
-        && let Err(e) = atomic_write(&dir.join(SCAN_CACHE_FILE), &data)
-    {
-        warn!(error = %e, "failed to write session scan cache");
-    }
-    Ok(out)
-}
-
-fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
-    let unreadable = |error: io::Error| {
-        if error.kind() != io::ErrorKind::NotFound {
-            warn!(path = %path.display(), %error, "session file unreadable, skipping");
-        }
-    };
-    let mut reader = match File::open(path) {
-        Ok(file) => BufReader::new(file),
-        Err(error) => {
-            unreadable(error);
-            return None;
-        }
-    };
-    let mut line = Vec::new();
-    if let Err(error) = reader.read_until(b'\n', &mut line) {
-        unreadable(error);
-        return None;
-    }
-    let header: JsonlHeader = serde_json::from_slice(line.trim_ascii_end()).ok()?;
-    if !READABLE_LOG_FORMAT_VERSIONS.contains(&header.v) || !header.features.is_empty() {
-        return None;
-    }
-
-    let mut summary = SummaryFold::default();
-    loop {
-        line.clear();
-        match reader.read_until(b'\n', &mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            // A partial read would cache a wrong count and a stale title, so
-            // an unreadable file fails the scan: the session is left unlisted
-            // rather than appearing with a bogus count.
-            Err(error) => {
-                unreadable(error);
-                return None;
-            }
-        }
-        if !line.ends_with(b"\n") {
-            break;
-        }
-        summary.push(&line);
-    }
-
-    Some(ScannedHeader {
-        id: header.id,
-        parent: header.parent,
-        cwd: header.cwd,
-        title: summary.title(),
-        updated_at: summary.updated_at,
-        message_count: summary.message_count,
-    })
-}
-
-fn session_entries(dir: &Path) -> Result<Vec<PathBuf>, StorageError> {
-    Ok(fs::read_dir(dir)?
-        .map(|e| e.map(|e| e.path()))
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter(|p| is_jsonl(p))
-        .collect())
-}
-
-fn load_session_at<M, U, T>(path: &Path) -> Result<Session<M, U, T>, SessionError>
-where
-    M: DeserializeOwned,
-    U: DeserializeOwned + Default,
-    T: DeserializeOwned,
-{
-    let data = fs::read(path).map_err(StorageError::from)?;
-    // Decodes the same image payload once per record that mentions it.
-    let _intern = makima_domain::intern::Scope::enter();
-    let mut session: Session<M, U, T> = load_jsonl(&data, &path.display().to_string())?;
-    session.title = normalize_title(&session.title);
-    Ok(session)
 }
 
 impl<M, U, T> Session<M, U, T> {
@@ -2934,151 +2608,91 @@ where
         }
     }
 
+    /// Writes a complete fixture, replacing what the store holds for this
+    /// session. Runtime persistence uses the agent's session writer.
     #[cfg(debug_assertions)]
     pub fn save(&mut self, dir: &StateDir) -> Result<(), SessionError> {
-        let sessions_dir = dir.ensure_subdir(SESSIONS_DIR)?;
-        self.save_to(&sessions_dir)
-    }
-
-    /// Writes a complete fixture. Runtime persistence uses the agent's session writer.
-    #[cfg(debug_assertions)]
-    pub fn save_to(&mut self, dir: &Path) -> Result<(), SessionError> {
-        fs::create_dir_all(dir).map_err(StorageError::from)?;
         let mut bytes = Vec::new();
         write_full_session(&mut bytes, self)?;
-        atomic_write(&jsonl_path(dir, self.id), &bytes)?;
-        update_cwd_index(dir, &self.cwd, self.id)?;
+        let records = journal_records(&bytes)?;
+        let head = new_session(self)?;
+        let store = dir.store()?;
+        let id = self.id.to_string();
+        let replace = |lease: &LeaseToken| -> Result<(), StoreError> {
+            if store.journal_head(&id)?.is_some() {
+                store.delete_session(&id, Some(lease))?;
+                store.claim(&id, lease.pid, Some(lease))?;
+            }
+            store.publish_session(lease, head, records).map(drop)
+        };
+        match session_lock::held(dir, &self.id) {
+            Some(lease) => replace(&lease)?,
+            None => {
+                let lease = store
+                    .claim(&id, std::process::id(), None)?
+                    .ok_or(SessionError::OpenElsewhere)?;
+                let replaced = replace(&lease);
+                store.release(&lease)?;
+                replaced?;
+            }
+        }
         self.checkpoint_required.store(true, Ordering::Release);
         Ok(())
     }
 
+    /// Blocks on the store.
     pub fn load(id: MakimaId, dir: &StateDir) -> Result<Self, SessionError> {
-        let sessions_dir = dir.ensure_subdir(SESSIONS_DIR)?;
-        Self::load_from(id, &sessions_dir)
+        let records = dir
+            .store()?
+            .load_all(&id.to_string())
+            .map_err(session_error)?;
+        // Decodes the same image payload once per record that mentions it.
+        let _intern = makima_domain::intern::Scope::enter();
+        let mut session: Self = load_records(
+            records.iter().map(|record| record.payload.as_bytes()),
+            &format!("{DB_SESSION_PREFIX}{id}"),
+        )?;
+        session.title = normalize_title(&session.title);
+        Ok(session)
     }
 
-    pub fn load_from(id: MakimaId, dir: &Path) -> Result<Self, SessionError> {
-        let path = jsonl_path(dir, id);
-        if !path.exists() {
-            return Err(StorageError::NotFound(id.to_string()).into());
-        }
-        load_session_at::<M, U, T>(&path)
-    }
-
+    /// Newest first. Blocks on the store.
     pub fn list(cwd: &str, dir: &StateDir) -> Result<Vec<SessionSummary>, SessionError> {
-        let sessions_dir = dir.ensure_subdir(SESSIONS_DIR)?;
-        Self::list_in(cwd, &sessions_dir)
+        Self::list_where(Some(CwdKey::new(cwd)), dir)
     }
 
-    pub fn list_in(cwd: &str, dir: &Path) -> Result<Vec<SessionSummary>, SessionError> {
-        let mut summaries = scan_headers(Some(cwd), dir)?;
-        summaries.sort_unstable_by_key(|s| Reverse(s.updated_at));
-        Ok(summaries)
-    }
-
+    /// Newest first. Blocks on the store.
     pub fn list_all(dir: &StateDir) -> Result<Vec<SessionSummary>, SessionError> {
-        let sessions_dir = dir.ensure_subdir(SESSIONS_DIR)?;
-        Self::list_all_in(&sessions_dir)
+        Self::list_where(None, dir)
     }
 
-    pub fn list_all_in(dir: &Path) -> Result<Vec<SessionSummary>, SessionError> {
-        let mut summaries = scan_headers(None, dir)?;
-        summaries.sort_unstable_by_key(|s| Reverse(s.updated_at));
-        Ok(summaries)
-    }
-
-    pub fn latest(cwd: &str, dir: &StateDir) -> Result<Option<Self>, SessionError> {
-        let sessions_dir = dir.ensure_subdir(SESSIONS_DIR)?;
-        Self::latest_in(cwd, &sessions_dir)
-    }
-
-    pub fn latest_in(cwd: &str, dir: &Path) -> Result<Option<Self>, SessionError> {
-        let cached = load_cwd_index(dir)
-            .remove(cwd)
-            .and_then(|s| match s.parse::<MakimaId>() {
-                Ok(id) => Some(id),
-                Err(e) => {
-                    warn!(error = %e, cwd, "indexed session id unparseable; rescanning");
-                    None
-                }
-            });
-        if let Some(id) = cached {
-            match Self::load_from(id, dir) {
-                Ok(s) if crate::paths::dirs_equal(&s.cwd, cwd) => return Ok(Some(s)),
-                Ok(_) => {}
-                Err(e) => warn!(error = %e, cwd, "indexed session missing on disk; rescanning"),
-            }
-        }
-
-        scan_headers(Some(cwd), dir)?
-            .into_iter()
-            .max_by_key(|s| s.updated_at)
-            .map(|s| Self::load_from(s.id, dir).map(Some))
-            .unwrap_or(Ok(None))
-    }
-
-    pub fn delete(id: MakimaId, dir: &StateDir) -> Result<(), SessionError> {
-        fs::create_dir_all(dir.path()).map_err(StorageError::from)?;
-        let state_root = fs::canonicalize(dir.path()).map_err(StorageError::from)?;
-        let root = Root::open(&state_root).map_err(StorageError::from)?;
-        let cleanup_root = match root.directory(Path::new(SESSIONS_DIR)) {
-            Ok(root) => Ok(root),
-            Err(error) if error.kind() == ErrorKind::NotFound => Err(error),
-            Err(error) => return Err(StorageError::from(error).into()),
+    fn list_where(
+        cwd: Option<CwdKey>,
+        dir: &StateDir,
+    ) -> Result<Vec<SessionSummary>, SessionError> {
+        let filter = ListFilter {
+            cwd,
+            own_tokens: session_lock::held_tokens(dir),
         };
-        Self::delete_from_with_cleanup(id, &state_root.join(SESSIONS_DIR), cleanup_root)
+        dir.store()?.list(&filter).map_err(session_error)
     }
 
-    pub fn delete_from(id: MakimaId, dir: &Path) -> Result<(), SessionError> {
-        Self::delete_from_with_cleanup(id, dir, Root::open(dir))
+    /// Blocks on the store.
+    pub fn latest(cwd: &str, dir: &StateDir) -> Result<Option<Self>, SessionError> {
+        let Some(id) = dir.store()?.latest(&CwdKey::new(cwd))? else {
+            return Ok(None);
+        };
+        let id = id
+            .parse::<MakimaId>()
+            .map_err(|error| StorageError::NotFound(format!("{id}: {error}")))?;
+        Self::load(id, dir).map(Some)
     }
 
-    fn delete_from_with_cleanup(
-        id: MakimaId,
-        dir: &Path,
-        cleanup_root: io::Result<Root>,
-    ) -> Result<(), SessionError> {
-        if session_lock::open_elsewhere(dir, &id) {
-            return Err(SessionError::OpenElsewhere);
-        }
-        let removed = try_remove(&jsonl_path(dir, id))?;
-        // Backups, not the session: failing to sweep them must not fail a
-        // delete whose log is already gone, and their presence alone does not
-        // make a session exist.
-        let session_id = id.to_string();
-        let paths = [
-            (Path::new(ARCHIVE_DIR).join(&session_id), "archives"),
-            (
-                Path::new(crate::plugin_session::PLUGIN_STATE_DIR).join(&session_id),
-                "plugin sidecars",
-            ),
-            (
-                Path::new(OFFLOAD_DIR).join(&session_id),
-                "offloaded tool output",
-            ),
-        ];
-        match &cleanup_root {
-            Ok(root) => {
-                for (path, what) in paths {
-                    if let Err(error) = root.remove(&path)
-                        && error.kind() != ErrorKind::NotFound
-                    {
-                        warn!(error = %error, session_id = %id, what, "session data remains after delete");
-                    }
-                }
-            }
-            Err(error) if error.kind() != ErrorKind::NotFound => {
-                for (_, what) in paths {
-                    warn!(error = %error, session_id = %id, what, "session data remains after delete");
-                }
-            }
-            Err(_) => {}
-        }
-        if !removed {
-            return Err(StorageError::NotFound(id.to_string()).into());
-        }
-        remove_from_cwd_index(dir, id)?;
-        Ok(())
+    /// Refused while another owner holds the session. Blocks on the store.
+    pub fn delete(id: MakimaId, dir: &StateDir) -> Result<(), SessionError> {
+        dir.store()?
+            .delete_session(&id.to_string(), session_lock::held(dir, &id).as_ref())
+            .map_err(session_error)
     }
 }
 

@@ -24,6 +24,7 @@ use crate::paths::canonicalize_clean;
 pub use crate::session_lock::LockBeat;
 pub use crate::sessions::SessionSummary;
 pub use registry::install;
+pub(crate) use registry::key as root_key;
 #[cfg(any(test, feature = "test-support"))]
 pub use registry::uninstall;
 pub use sqlite::SqliteStore;

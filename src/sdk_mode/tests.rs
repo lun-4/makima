@@ -15,7 +15,7 @@ use makima_agent::session::options::{
     SessionOptionValue,
 };
 use makima_agent::state::{StateError, StateRevision, StateScope, StateSlotSpec};
-use makima_agent::test_util::HANG_GUARD;
+use makima_agent::test_util::{GateCall, GateStore, HANG_GUARD};
 use makima_agent::tools::ToolRegistry;
 use makima_agent::{AgentConfig, PermissionsConfig};
 use makima_agent::{
@@ -44,6 +44,7 @@ use makima_storage::session_state::{
     StoredStateRecord, StoredTurnOrigin,
 };
 use makima_storage::sessions::{HistorySnapshot, Prefs, SessionMeta, StoredEffect, StoredRule};
+use makima_storage::store::{CwdKey, NewSession, RecordIn, StoreError, StoredRecord};
 use std::collections::BTreeMap;
 use std::iter::from_fn;
 use std::path::PathBuf;
@@ -96,34 +97,65 @@ const LEGACY_PLAN_CONTENT: &str = "preserved legacy SDK plan";
 const UNSUPPORTED_SUBTYPE_ERROR: &str = "unsupported: future";
 const INVALID_PERMISSION_MODE_ERROR: &str = "invalid permission mode: bogus";
 const INVALID_MODEL_ERROR: &str = "invalid model";
+const LEGACY_LOG_VERSION: u32 = 2;
 
-struct TerminalSyncGate {
-    file: std::fs::File,
+/// Holds the first journal write carrying `response` until the test releases it.
+fn terminal_sync_gate(
     response: &'static str,
-    buffered: Vec<u8>,
-    gate: Option<(Sender<()>, Receiver<()>)>,
+    gate: (Sender<()>, Receiver<()>),
+) -> impl FnMut(GateCall<'_>) -> Result<(), StoreError> + Send + 'static {
+    let mut gate = Some(gate);
+    move |call| {
+        if let GateCall::Append(records) = call
+            && records
+                .iter()
+                .any(|record| record.payload.contains(response))
+            && let Some((entered, release)) = gate.take()
+        {
+            entered
+                .send(())
+                .map_err(|error| StoreError::Io(error.to_string()))?;
+            release
+                .recv()
+                .map_err(|error| StoreError::Io(error.to_string()))?;
+        }
+        Ok(())
+    }
 }
 
-impl makima_agent::session::writer::SessionIo for TerminalSyncGate {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let written = Write::write(&mut self.file, bytes)?;
-        self.buffered.extend_from_slice(&bytes[..written]);
-        Ok(written)
-    }
+fn stored_journal(storage: &StateDir, id: MakimaId) -> Result<Vec<StoredRecord>, StoreError> {
+    storage.store()?.load_all(&id.to_string())
+}
 
-    fn position(&mut self) -> std::io::Result<u64> {
-        self.file.metadata().map(|metadata| metadata.len())
-    }
-
-    fn sync(&mut self) -> std::io::Result<()> {
-        if String::from_utf8_lossy(&self.buffered).contains(self.response)
-            && let Some((entered, release)) = self.gate.take()
-        {
-            entered.send(()).map_err(std::io::Error::other)?;
-            release.recv().map_err(std::io::Error::other)?;
-        }
-        self.file.sync_all()
-    }
+/// Replaces the stored journal of `session` with `records`, as a journal
+/// written at `log_version`.
+fn replace_stored_journal(
+    storage: &StateDir,
+    session: &StoredSession,
+    log_version: u32,
+    records: &[Value],
+) {
+    let store = storage.store().unwrap();
+    let id = session.id.to_string();
+    store.delete_session(&id, None).unwrap();
+    let lease = store.claim(&id, std::process::id(), None).unwrap().unwrap();
+    let head = NewSession {
+        id,
+        cwd: CwdKey::new(&session.cwd),
+        parent_id: session.parent().map(|parent| parent.session.to_string()),
+        model: serde_json::to_string(&session.model).unwrap(),
+        log_version,
+        created_at: session.created_at,
+    };
+    let records = records
+        .iter()
+        .map(|record| RecordIn {
+            kind: record["t"].as_str().unwrap().to_owned(),
+            payload: record.to_string(),
+        })
+        .collect();
+    store.publish_session(&lease, head, records).unwrap();
+    store.release(&lease).unwrap();
 }
 
 fn reset_sdk_params(cwd: PathBuf) -> HeadlessParams {
@@ -384,17 +416,13 @@ fn sdk_legacy_v2_plan_resume_preserves_saved_path_and_written_state_before_idle_
     );
     saved.replace_messages(vec![Message::user(SDK_ROOT_PROMPT.into())]);
     saved.save(&storage).unwrap();
-    let path = storage
-        .path()
-        .join(SESSIONS_DIR)
-        .join(format!("{}.jsonl", saved.id));
-    let records = std::fs::read_to_string(&path).unwrap();
-    let mut records: Vec<Value> = records
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
+    let mut records: Vec<Value> = stored_journal(&storage, saved.id)
+        .unwrap()
+        .iter()
+        .map(|record| serde_json::from_str(&record.payload).unwrap())
         .collect();
     records.retain(|record| !matches!(record["t"].as_str(), Some("agent" | "state")));
-    records[0]["v"] = Value::from(2);
+    records[0]["v"] = Value::from(LEGACY_LOG_VERSION);
     records[0]["model"] = Value::from(RESET_RESTORED_MODEL);
     let meta = records
         .iter_mut()
@@ -403,14 +431,7 @@ fn sdk_legacy_v2_plan_resume_preserves_saved_path_and_written_state_before_idle_
     meta["mode"] = Value::String(ModeId::Plan.key().into());
     meta["plan_path"] = serde_json::to_value(&plan).unwrap();
     meta["plan_written"] = Value::Bool(true);
-    std::fs::write(
-        &path,
-        records
-            .iter()
-            .map(|record| format!("{record}\n"))
-            .collect::<String>(),
-    )
-    .unwrap();
+    replace_stored_journal(&storage, &saved, LEGACY_LOG_VERSION, &records);
     let mut params = reset_sdk_params(directory.path().to_path_buf());
     params.cli = Cli::parse_from(["makima", "-c", &saved.id.to_string()]);
     let (out_tx, _out_rx) = flume::unbounded();
@@ -508,10 +529,7 @@ fn sdk_open_loads_checkpoint_published_after_source_selection(flag: &str, existi
         }
         let cli = Cli::parse_from(args);
         let source = sdk_session_source(&cli, &cwd, &storage, model_id(STARTUP_MODEL)).unwrap();
-        let sessions_dir = storage.ensure_subdir(SESSIONS_DIR).unwrap();
-        let competing_lease = session_lock::claim(&sessions_dir, &saved.id)
-            .unwrap()
-            .unwrap();
+        let competing_lease = session_lock::claim(&storage, &saved.id).unwrap().unwrap();
         let root = AgentId::generate();
         saved.bind_root_id(root).unwrap();
         saved.set_model(model_id(RESTORED_MODEL));
@@ -538,8 +556,7 @@ fn sdk_open_loads_checkpoint_published_after_source_selection(flag: &str, existi
             change: StateChange::Config(config.clone()),
         });
         saved.save(&storage).unwrap();
-        let path = sessions_dir.join(format!("{}.jsonl", saved.id));
-        let before_recovery = std::fs::read(&path).unwrap();
+        let before_recovery = stored_journal(&storage, saved.id).unwrap();
         competing_lease.release().unwrap();
 
         let params = idle_params();
@@ -559,7 +576,11 @@ fn sdk_open_loads_checkpoint_published_after_source_selection(flag: &str, existi
         assert_eq!(opening.model.id.to_string(), RESTORED_MODEL);
         let (checkpoint, lease, recovered) = opening.recover(&storage, &modes).await.unwrap();
         checkpoint.drain().await.unwrap();
-        assert!(std::fs::read(&path).unwrap().starts_with(&before_recovery));
+        assert!(
+            stored_journal(&storage, saved.id)
+                .unwrap()
+                .starts_with(&before_recovery)
+        );
         let durable = StoredSession::load(saved.id, &storage).unwrap();
         for session in [recovered.session(), &durable] {
             assert_eq!(session.model, model_id(RESTORED_MODEL));
@@ -665,11 +686,7 @@ fn sdk_fork_preserves_v3_root_config_and_rules(
         &HistorySnapshot::new(vec![Message::user(SDK_CHILD_PROMPT.into())]),
     ));
     source.save(&storage).unwrap();
-    let source_path = storage
-        .path()
-        .join(SESSIONS_DIR)
-        .join(format!("{}.jsonl", source.id));
-    let source_bytes = std::fs::read(&source_path).unwrap();
+    let source_bytes = stored_journal(&storage, source.id).unwrap();
     let mut params = reset_sdk_params(if latest {
         directory.path().to_path_buf()
     } else {
@@ -798,7 +815,7 @@ fn sdk_fork_preserves_v3_root_config_and_rules(
             "default"
         })
     );
-    assert_eq!(std::fs::read(source_path).unwrap(), source_bytes);
+    assert_eq!(stored_journal(&storage, source.id).unwrap(), source_bytes);
     smol::block_on(runtime.close()).unwrap();
 }
 
@@ -815,12 +832,8 @@ fn sdk_recovery_does_not_recreate_previously_resolved_missing_session() {
         saved.save(&storage).unwrap();
         let cli = Cli::parse_from(["makima", "-c", &saved.id.to_string()]);
         let source = sdk_session_source(&cli, &cwd, &storage, model_id(STARTUP_MODEL)).unwrap();
-        let sessions_dir = storage.ensure_subdir(SESSIONS_DIR).unwrap();
-        let competing_lease = session_lock::claim(&sessions_dir, &saved.id)
-            .unwrap()
-            .unwrap();
-        let path = sessions_dir.join(format!("{}.jsonl", saved.id));
-        std::fs::remove_file(&path).unwrap();
+        let competing_lease = session_lock::claim(&storage, &saved.id).unwrap().unwrap();
+        StoredSession::delete(saved.id, &storage).unwrap();
         competing_lease.release().unwrap();
 
         let params = idle_params();
@@ -843,12 +856,15 @@ fn sdk_recovery_does_not_recreate_previously_resolved_missing_session() {
                 )
             ))
         ));
-        assert!(!path.exists());
         assert!(
-            session_lock::claim(&sessions_dir, &saved.id)
+            storage
+                .store()
                 .unwrap()
-                .is_some()
+                .journal_head(&saved.id.to_string())
+                .unwrap()
+                .is_none()
         );
+        assert!(session_lock::claim(&storage, &saved.id).unwrap().is_some());
     });
 }
 
@@ -2091,16 +2107,8 @@ fn sdk_resolve_session_rejects_conflicting_destination(latest: bool, existing: b
     if existing {
         destination.save(&storage).unwrap();
     }
-    let source_path = storage
-        .path()
-        .join(SESSIONS_DIR)
-        .join(format!("{}.jsonl", source.id));
-    let destination_path = storage
-        .path()
-        .join(SESSIONS_DIR)
-        .join(format!("{}.jsonl", destination.id));
-    let source_bytes = std::fs::read(&source_path).unwrap();
-    let destination_bytes = std::fs::read(&destination_path).ok();
+    let source_bytes = stored_journal(&storage, source.id).unwrap();
+    let destination_bytes = stored_journal(&storage, destination.id).ok();
     let mut args = vec!["makima".to_owned()];
     if latest {
         args.push("-l".to_owned());
@@ -2113,8 +2121,11 @@ fn sdk_resolve_session_rejects_conflicting_destination(latest: bool, existing: b
         .map(|_| ())
         .unwrap_err();
     assert_eq!(error.to_string(), SESSION_ID_CONFLICT);
-    assert_eq!(std::fs::read(source_path).unwrap(), source_bytes);
-    assert_eq!(std::fs::read(destination_path).ok(), destination_bytes);
+    assert_eq!(stored_journal(&storage, source.id).unwrap(), source_bytes);
+    assert_eq!(
+        stored_journal(&storage, destination.id).ok(),
+        destination_bytes
+    );
 }
 
 #[test]
@@ -2127,11 +2138,7 @@ fn sdk_fork_rejects_existing_destination() {
     source.save(&storage).unwrap();
     let mut destination = StoredSession::new(model_id(RESTORED_MODEL), THIS_CWD);
     destination.save(&storage).unwrap();
-    let destination_path = storage
-        .path()
-        .join(SESSIONS_DIR)
-        .join(format!("{}.jsonl", destination.id));
-    let before = std::fs::read(&destination_path).unwrap();
+    let before = stored_journal(&storage, destination.id).unwrap();
     let cli = Cli::parse_from([
         "makima",
         "-c",
@@ -2144,7 +2151,7 @@ fn sdk_fork_rejects_existing_destination() {
         .map(|_| ())
         .unwrap_err();
     assert_eq!(error.to_string(), FORK_DESTINATION_EXISTS);
-    assert_eq!(std::fs::read(destination_path).unwrap(), before);
+    assert_eq!(stored_journal(&storage, destination.id).unwrap(), before);
 }
 
 #[test_case("-c"; "valued_continue")]
@@ -2152,14 +2159,12 @@ fn sdk_fork_rejects_existing_destination() {
 #[test_case("-l"; "last")]
 fn sdk_open_rejects_session_open_elsewhere(flag: &str) {
     use clap::Parser;
-    use std::fs;
     use tempfile::tempdir;
 
     let tmp = tempdir().unwrap();
     let storage = StateDir::from_path(tmp.path().to_path_buf());
     let mut session = StoredSession::new(model_id(STARTUP_MODEL), THIS_CWD);
     session.save(&storage).unwrap();
-    let sessions_dir = storage.ensure_subdir(SESSIONS_DIR).unwrap();
 
     let mut args = vec!["makima".to_string()];
     args.push(flag.to_string());
@@ -2173,11 +2178,12 @@ fn sdk_open_rejects_session_open_elsewhere(flag: &str) {
     assert_eq!(resolved.session.id, session.id);
     drop(resolved);
 
-    fs::write(
-        session_lock::lock_path(&sessions_dir, &session.id),
-        FAKE_PID.to_string(),
-    )
-    .unwrap();
+    storage
+        .store()
+        .unwrap()
+        .claim(&session.id.to_string(), FAKE_PID, None)
+        .unwrap()
+        .unwrap();
     let err = open_test_session(&cli, THIS_CWD, &storage)
         .map(|_| ())
         .expect_err("a session locked by another instance must be rejected");
@@ -2235,13 +2241,9 @@ fn sdk_restoration_preserves_compacted_history(fork: bool, legacy: bool, latest:
     });
     session.adopt_history(&compacted);
     session.save(&storage).unwrap();
-    let source_path = storage
-        .path()
-        .join(SESSIONS_DIR)
-        .join(format!("{}.jsonl", session.id));
     if legacy {
         let header = serde_json::json!({
-            "t": "header", "v": 2, "id": session.id,
+            "t": "header", "v": LEGACY_LOG_VERSION, "id": session.id,
             "model": STARTUP_MODEL, "cwd": cwd, "created_at": 1,
         });
         let mut records = vec![header];
@@ -2264,16 +2266,9 @@ fn sdk_restoration_preserves_compacted_history(fork: bool, legacy: bool, latest:
             }]),
         );
         records.push(Value::Object(meta.clone()));
-        std::fs::write(
-            &source_path,
-            records
-                .iter()
-                .map(|record| format!("{record}\n"))
-                .collect::<String>(),
-        )
-        .unwrap();
+        replace_stored_journal(&storage, &session, LEGACY_LOG_VERSION, &records);
     }
-    let source_bytes = std::fs::read(&source_path).unwrap();
+    let source_bytes = stored_journal(&storage, session.id).unwrap();
     let source_anchor = StoredSession::load(session.id, &storage)
         .unwrap()
         .last_message_id();
@@ -2417,7 +2412,7 @@ fn sdk_restoration_preserves_compacted_history(fork: bool, legacy: bool, latest:
             assert!(child_ids.iter().all(|id| saved.agents().contains_key(id)));
         }
         if fork {
-            assert_eq!(std::fs::read(source_path).unwrap(), source_bytes);
+            assert_eq!(stored_journal(&storage, session.id).unwrap(), source_bytes);
         }
         assert!(entering.is_empty());
         handle.task.cancel().await;
@@ -2829,27 +2824,15 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
     let mut child_seed = StoredSession::new(model_id(STARTUP_MODEL), &cwd.to_string_lossy());
     child_seed.id = id;
     child_seed.save(&child_storage).unwrap();
-    let child_path = child_storage
-        .path()
-        .join(SESSIONS_DIR)
-        .join(format!("{id}.jsonl"));
-    let next_seq = StoredSession::load(id, &child_storage)
-        .unwrap()
-        .sequence_high_water()
-        .unwrap_or_default()
-        + 1;
-    let child_checkpoint = Arc::new(SessionWriter::with_io(
-        id,
-        TerminalSyncGate {
-            file: std::fs::OpenOptions::new()
-                .append(true)
-                .open(child_path)
-                .unwrap(),
-            response: SDK_ROOT_RESPONSE,
-            buffered: Vec::new(),
-            gate: Some((terminal_started.clone(), terminal_resume.clone())),
-        },
-        next_seq,
+    let child_checkpoint = Arc::new(SessionWriter::with_store(
+        Arc::new(GateStore::new(
+            child_storage.store().unwrap(),
+            terminal_sync_gate(
+                SDK_ROOT_RESPONSE,
+                (terminal_started.clone(), terminal_resume.clone()),
+            ),
+        )),
+        &child_seed,
     ));
     smol::block_on(child_checkpoint.bind_journal(handle.manager.journal())).unwrap();
     let catalog = ModelCatalog::default();

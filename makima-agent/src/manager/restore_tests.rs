@@ -24,6 +24,7 @@ use futures_lite::future::{or, poll_once, yield_now};
 use makima_domain::id::MakimaId;
 use makima_providers::{Message, Model, ObservationSource, provider::unconfigured};
 use makima_providers::{TokenUsage, provider::BoxFuture};
+use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::session_state::{
     StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredAgentSpec,
@@ -282,8 +283,9 @@ fn detach_after_publication_waits_for_install_and_runtime_finalization() {
         session.bind_root_id(id).unwrap();
         let mut token = journal.prepare(publication_commit(&binding)).await.unwrap();
         token.snapshot().apply_to(&mut session).unwrap();
-        session.save_to(directory.path()).unwrap();
-        let published = StoredSession::load_from(session.id, directory.path()).unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        session.save(&state).unwrap();
+        let published = StoredSession::load(session.id, &state).unwrap();
         let published_view = published.latest_state().unwrap();
         let candidate = &published_view.scopes[&Some(id)].plugins[PUBLICATION_PLUGIN];
         assert_eq!(candidate.version, PUBLICATION_VERSION);
@@ -335,8 +337,8 @@ fn detach_after_publication_waits_for_install_and_runtime_finalization() {
             .unwrap()
             .apply_to(&mut session)
             .unwrap();
-        session.save_to(directory.path()).unwrap();
-        let saved = StoredSession::load_from(session.id, directory.path()).unwrap();
+        session.save(&state).unwrap();
+        let saved = StoredSession::load(session.id, &state).unwrap();
         assert_eq!(
             &saved.latest_state().unwrap().scopes[&Some(id)].plugins[PUBLICATION_PLUGIN],
             candidate
@@ -2583,6 +2585,7 @@ fn shell_preamble_survives_reopen_and_is_consumed_once(child: bool, when: Submit
 
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
         write(directory.path().join("shell-fixture"), OUTPUT).unwrap();
         let records = records();
         let target = records[usize::from(child)].id;
@@ -2598,7 +2601,7 @@ fn shell_preamble_survives_reopen_and_is_consumed_once(child: bool, when: Submit
         let reopen = || {
             let journal = Arc::new(SessionJournal::from_session(&stored).unwrap());
             journal
-                .bind_writer(SessionWriter::open_session(directory.path(), &stored).unwrap())
+                .bind_writer(SessionWriter::open_session(&state, &stored).unwrap())
                 .unwrap();
             let manager = restore(&journal, AgentLimits::default()).unwrap();
             (journal, manager)
@@ -2654,7 +2657,7 @@ fn shell_preamble_survives_reopen_and_is_consumed_once(child: bool, when: Submit
         drop(manager);
         drop(journal);
 
-        let stored = StoredSession::load_from(stored.id, directory.path()).unwrap();
+        let stored = StoredSession::load(stored.id, &state).unwrap();
         let journal = Arc::new(SessionJournal::from_session(&stored).unwrap());
         let manager = restore(&journal, AgentLimits::default()).unwrap();
         let (tx, rx) = flume::unbounded();

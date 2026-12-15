@@ -47,7 +47,6 @@ pub(super) struct SpawnCtx {
     pub(super) prepare_provider: ModelPreparer,
     pub(super) providers: Arc<ProviderRegistry>,
     pub(super) storage: StateDir,
-    pub(super) sessions_dir: PathBuf,
     pub(super) config: AgentConfig,
     pub(super) ui_config: UiConfig,
     pub(super) input_history_size: usize,

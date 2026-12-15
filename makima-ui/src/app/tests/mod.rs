@@ -765,11 +765,7 @@ fn tempdir_app() -> (TempDir, StateDir, SessionWriter, App) {
     let root = parked_root();
     app.edit_session_fixture(|session| session.bind_root_id(root.id()).unwrap());
     bind_root(&mut app, root);
-    let writer = SessionWriter::open_session(
-        &tmp.path().join(makima_storage::sessions::SESSIONS_DIR),
-        &app.session_fixture(),
-    )
-    .unwrap();
+    let writer = SessionWriter::open_session(&dir, &app.session_fixture()).unwrap();
     app.journal().unwrap().bind_writer(writer.clone()).unwrap();
     (tmp, dir, writer, app)
 }

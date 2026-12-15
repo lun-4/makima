@@ -8,10 +8,9 @@ use makima_domain::id::{AgentId, TurnId};
 use makima_storage::{
     StateDir, checkpoint::CheckpointClaim, checkpoint::CheckpointPublication,
     plans::PLAN_STATE_KEY, plans::PLAN_STATE_VERSION, plans::PlanEntry, plans::PlanSlot,
-    session_state::StoredAgentConfig, session_state::StoredTurnOrigin, sessions::SESSIONS_DIR,
+    session_state::StoredAgentConfig, session_state::StoredTurnOrigin, sessions::load_jsonl,
 };
 use serde_json::json;
-use std::{fs, path::Path};
 use tempfile::TempDir;
 use test_case::test_case;
 
@@ -46,18 +45,29 @@ fn stored_config(model: &str) -> StoredAgentConfig {
     .unwrap()
 }
 
+fn stored_payloads(storage: &StateDir, id: MakimaId) -> Vec<String> {
+    storage
+        .store()
+        .unwrap()
+        .load_all(&id.to_string())
+        .unwrap()
+        .into_iter()
+        .map(|record| record.payload)
+        .collect()
+}
+
 pub(crate) fn for_each_durable_prefix(
-    path: &Path,
+    storage: &StateDir,
+    id: MakimaId,
     continue_turns: bool,
     mut check: impl FnMut(RecoveryCandidate),
 ) {
-    let bytes = fs::read(path).unwrap();
-    let id = path.file_stem().unwrap().to_str().unwrap().parse().unwrap();
-    let directory = TempDir::new().unwrap();
-    let copy = directory.path().join(path.file_name().unwrap());
-    for (index, _) in bytes.iter().enumerate().filter(|(_, byte)| **byte == b'\n') {
-        fs::write(&copy, &bytes[..=index]).unwrap();
-        let session = StoredSession::load_from(id, directory.path()).unwrap();
+    let display = id.to_string();
+    let mut bytes = Vec::new();
+    for payload in stored_payloads(storage, id) {
+        bytes.extend_from_slice(payload.as_bytes());
+        bytes.push(b'\n');
+        let session = load_jsonl(&bytes, &display).unwrap();
         check(RecoveryCandidate::prepare_with_continuation(session, continue_turns).unwrap());
     }
 }
@@ -597,17 +607,15 @@ fn recovery_terminalization_is_durable_and_idempotent() {
         let id = session.id;
         session.save(&storage).unwrap();
         let original_state = session.state().to_vec();
-        let sessions = storage.ensure_subdir(SESSIONS_DIR).unwrap();
-        let path = sessions.join(format!("{id}.jsonl"));
-        let original = std::fs::read(&path).unwrap();
+        let original = stored_payloads(&storage, id);
         let loaded = StoredSession::load(id, &storage).unwrap();
-        let writer = SessionWriter::open_session(&sessions, &loaded).unwrap();
+        let writer = SessionWriter::open_session(&storage, &loaded).unwrap();
         let recovered = RecoveryCandidate::prepare_with_continuation(loaded, false)
             .unwrap()
             .publish(&writer, CheckpointPublication::default(), claim())
             .await
             .unwrap();
-        assert!(std::fs::read(&path).unwrap().starts_with(&original));
+        assert!(stored_payloads(&storage, id).starts_with(&original));
         assert_eq!(
             &recovered.session().state()[..original_state.len()],
             &original_state
@@ -659,18 +667,18 @@ fn recovery_terminalization_is_durable_and_idempotent() {
                     })
             );
         }
-        let durable_bytes = std::fs::read(&path).unwrap();
+        let durable_records = stored_payloads(&storage, id);
         let durable_scopes = recovered.session().latest_state().unwrap().scopes;
         let durable_state = recovered.session().state().to_vec();
         drop(writer);
         let loaded = StoredSession::load(id, &storage).unwrap();
-        let writer = SessionWriter::open_session(&sessions, &loaded).unwrap();
+        let writer = SessionWriter::open_session(&storage, &loaded).unwrap();
         let again = RecoveryCandidate::prepare_with_continuation(loaded, false)
             .unwrap()
             .publish(&writer, CheckpointPublication::default(), claim())
             .await
             .unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), durable_bytes);
+        assert_eq!(stored_payloads(&storage, id), durable_records);
         let after = again.session().latest_state().unwrap();
         assert_eq!(durable_state.len(), again.session().state().len());
         assert_eq!(durable_scopes, after.scopes);
@@ -703,10 +711,9 @@ fn disabled_continuation_durably_discards_queued_compacts(continue_turns: bool) 
         }
         let id = session.id;
         session.save(&storage).unwrap();
-        let sessions = storage.ensure_subdir(SESSIONS_DIR).unwrap();
         for reopen_continues in [continue_turns, true] {
             let loaded = StoredSession::load(id, &storage).unwrap();
-            let writer = SessionWriter::open_session(&sessions, &loaded).unwrap();
+            let writer = SessionWriter::open_session(&storage, &loaded).unwrap();
             let recovered = RecoveryCandidate::prepare_with_continuation(loaded, reopen_continues)
                 .unwrap()
                 .publish(&writer, CheckpointPublication::default(), claim())
@@ -727,8 +734,9 @@ fn disabled_continuation_durably_discards_queued_compacts(continue_turns: bool) 
 fn recovery_rejects_a_writer_for_another_session() {
     smol::block_on(async {
         let directory = TempDir::new().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
         let writer_session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
-        let writer = SessionWriter::open_session(directory.path(), &writer_session).unwrap();
+        let writer = SessionWriter::open_session(&storage, &writer_session).unwrap();
         let (session, _, _, _, _) = fixture();
         let result = writer
             .recover(
@@ -749,13 +757,12 @@ fn staged_recovery_acknowledges_and_attaches_only_on_success(owned: bool) {
     smol::block_on(async {
         const KEY: &str = "staged-recovery-test";
         let directory = TempDir::new().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
         let session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
-        let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
         let previous = Arc::new(SessionJournal::from_session(&session).unwrap());
         writer.attach_journal(&previous);
-        let lease = session_lock::claim(directory.path(), &session.id)
-            .unwrap()
-            .unwrap();
+        let lease = session_lock::claim(&storage, &session.id).unwrap().unwrap();
         let guard = lease.publication_guard();
         let candidate = RecoveryCandidate::prepare_with_continuation(session, false).unwrap();
         let journal = candidate.journal();
@@ -802,10 +809,8 @@ fn rejected_recovery_does_not_publish_or_expose_results() {
         let (mut session, root, _, _, _) = fixture();
         let id = session.id;
         session.save(&storage).unwrap();
-        let sessions = storage.ensure_subdir(SESSIONS_DIR).unwrap();
-        let path = sessions.join(format!("{id}.jsonl"));
-        let original = std::fs::read(&path).unwrap();
-        let writer = SessionWriter::open_session(&sessions, &session).unwrap();
+        let original = stored_payloads(&storage, id);
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
         let claim: CheckpointClaim = Arc::new(|_| Err(Arc::from(CLAIM_REJECTED)));
         assert!(
             writer
@@ -813,7 +818,7 @@ fn rejected_recovery_does_not_publish_or_expose_results() {
                 .await
                 .is_err()
         );
-        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(stored_payloads(&storage, id), original);
         let stored = StoredSession::load(id, &storage).unwrap();
         assert!(
             stored.latest_state().unwrap().scopes[&Some(root)]

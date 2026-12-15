@@ -14,7 +14,6 @@ serde_json = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-fs2 = { workspace = true }
 rusqlite = { workspace = true }
 etcetera = { workspace = true }
 

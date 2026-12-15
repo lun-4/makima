@@ -1,5 +1,10 @@
 use super::*;
 use crate::model_id;
+use makima_storage::store::sqlite::DB_FILE;
+
+const STORE_COMPANION_SUFFIXES: [&str; 2] = ["-wal", "-shm"];
+const IMPORT_LOCK_FILE: &str = "import.lock";
+const LOCK_FILE_SUFFIXES: [&str; 3] = [".lock", ".lock.owner", ".jsonl"];
 
 #[test]
 fn a_blank_tab_prepares_its_saved_model_without_blocking_the_loop() {
@@ -69,8 +74,7 @@ fn deleting_the_last_tab_prepares_its_replacement_without_blocking_the_loop() {
 fn lost_session_lock_stops_without_saving() {
     let harness = RuntimeHarness::new();
     let mut runtime = harness.runtime(harness.session());
-    let path = session_lock::lock_path(&harness.ctx().sessions_dir, &runtime.id());
-    std::fs::write(&path, format!("{} replacement", std::process::id())).unwrap();
+    hand_lease_to_another_process(&harness.ctx().storage, &runtime.id());
 
     let lease = match runtime.session_lock.take().unwrap() {
         SessionLockState::Held(mut lease) => {
@@ -101,7 +105,6 @@ fn prepared_replacement_cannot_reset_lock_lost_or_save() {
     let harness = RuntimeHarness::new();
     let mut session = harness.session();
     let id = session.id;
-    let path = session_lock::lock_path(&harness.ctx().sessions_dir, &id);
     session.push_message(Message::user("kept".into()));
     session.push_message(Message::user("truncated".into()));
     session.save(&harness.ctx().storage).unwrap();
@@ -113,7 +116,7 @@ fn prepared_replacement_cannot_reset_lock_lost_or_save() {
             panic!("heartbeat was already in flight")
         }
     };
-    std::fs::write(&path, format!("{} replacement", std::process::id())).unwrap();
+    hand_lease_to_another_process(&harness.ctx().storage, &id);
     runtime.lock_lost = true;
     session.truncate_messages(1);
     session.model = runtime.app.root_config().model.id.clone();
@@ -165,7 +168,7 @@ fn heartbeat_tick_then_delayed_notification_keeps_lock_held() {
             Some(SessionLockState::Held(_))
         ));
         assert!(
-            session_lock::claim(&event_loop.sessions_dir, &id)
+            session_lock::claim(&event_loop.ctx.storage, &id)
                 .unwrap()
                 .is_none()
         );
@@ -177,7 +180,7 @@ fn heartbeat_tick_then_delayed_notification_keeps_lock_held() {
         ));
         assert!(!event_loop.sessions[0].lock_lost);
         assert!(
-            session_lock::claim(&event_loop.sessions_dir, &id)
+            session_lock::claim(&event_loop.ctx.storage, &id)
                 .unwrap()
                 .is_none()
         );
@@ -272,17 +275,14 @@ fn graceful_cleanup_joins_in_flight_heartbeat_and_releases_lock() {
     };
     cleanup.join().unwrap();
     assert!(
-        session_lock::claim(&harness.ctx().sessions_dir, &id)
+        session_lock::claim(&harness.ctx().storage, &id)
             .unwrap()
             .is_none(),
         "settlement released the held lease"
     );
     lease.release().unwrap();
-    assert!(!session_lock::open_elsewhere(
-        &harness.ctx().sessions_dir,
-        &id
-    ));
-    session_lock::claim(&harness.ctx().sessions_dir, &id)
+    assert!(!session_lock::open_elsewhere(&harness.ctx().storage, &id).unwrap());
+    session_lock::claim(&harness.ctx().storage, &id)
         .unwrap()
         .unwrap()
         .release()
@@ -311,20 +311,19 @@ fn shutdown_retains_held_lock_through_storage_drain() {
     shutdown_manager(&manager);
     let ctx = harness.ctx.take().unwrap();
     let storage = ctx.storage.clone();
-    let sessions_dir = storage.path().join(SESSIONS_DIR);
     drop(ctx);
     assert!(
-        session_lock::claim(&sessions_dir, &id).unwrap().is_none(),
+        session_lock::claim(&storage, &id).unwrap().is_none(),
         "lock released before storage drain"
     );
     smol::block_on(writer.drain()).ok();
     assert!(
-        session_lock::claim(&sessions_dir, &id).unwrap().is_none(),
+        session_lock::claim(&storage, &id).unwrap().is_none(),
         "lock released by storage drain"
     );
 
     lease.release().unwrap();
-    let claimed = session_lock::claim(&sessions_dir, &id)
+    let claimed = session_lock::claim(&storage, &id)
         .unwrap()
         .expect("lock claim succeeds after release");
     claimed.release().unwrap();
@@ -411,7 +410,7 @@ fn shutdown_does_not_checkpoint_when_in_flight_heartbeat_times_out() {
     heartbeat_release_tx.send(()).unwrap();
     smol::block_on(futures_lite::future::race(
         async {
-            while session_lock::open_elsewhere(&harness.ctx().sessions_dir, &id) {
+            while session_lock::held(&harness.ctx().storage, &id).is_some() {
                 smol::future::yield_now().await;
             }
         },
@@ -473,14 +472,10 @@ fn startup_rollback_releases_previously_claimed_locks() {
 
     rollback_startup_runtimes(vec![first, second]);
 
-    assert!(!session_lock::open_elsewhere(
-        &harness.ctx().sessions_dir,
-        &first_id
-    ));
-    assert!(!session_lock::open_elsewhere(
-        &harness.ctx().sessions_dir,
-        &second_id
-    ));
+    for id in [first_id, second_id] {
+        assert!(session_lock::held(&harness.ctx().storage, &id).is_none());
+        claim_as_another_process(&harness.ctx().storage, &id);
+    }
 }
 
 #[test]
@@ -489,8 +484,7 @@ fn same_id_replacement_transfers_the_exact_lock_without_io() {
     let session = harness.session();
     let id = session.id;
     let mut runtime = harness.runtime(session.clone());
-    let path = session_lock::lock_path(&harness.ctx().sessions_dir, &id);
-    let owner_before = std::fs::read(&path).unwrap();
+    let owner_before = session_lock::held(&harness.ctx().storage, &id).unwrap();
     let prepared = harness
         .ctx()
         .prepare_replacement_runtime(session, None, &runtime)
@@ -500,7 +494,10 @@ fn same_id_replacement_transfers_the_exact_lock_without_io() {
 
     assert!(old.session_lock.is_none());
     assert!(runtime.session_lock.is_some());
-    assert_eq!(std::fs::read(&path).unwrap(), owner_before);
+    assert_eq!(
+        session_lock::held(&harness.ctx().storage, &id),
+        Some(owner_before)
+    );
     release_runtime(old);
     release_runtime(runtime);
 }
@@ -510,30 +507,22 @@ fn different_id_activation_releases_old_lock_only_after_swap() {
     let harness = RuntimeHarness::new();
     let mut runtime = harness.runtime(harness.session());
     let old_id = runtime.id();
-    let old_path = session_lock::lock_path(&harness.ctx().sessions_dir, &old_id);
     let target = harness.session();
     let target_id = target.id;
-    let target_path = session_lock::lock_path(&harness.ctx().sessions_dir, &target_id);
+    let storage = &harness.ctx().storage;
     let prepared = harness.ctx().prepare_runtime(target).unwrap();
 
     let mut old = replace_and_activate(&mut runtime, prepared, &harness.ctx().model_slot).unwrap();
 
     assert_eq!(runtime.id(), target_id);
     assert!(runtime.session_lock.is_some());
-    assert!(target_path.exists());
+    assert!(session_lock::held(storage, &target_id).is_some());
     assert!(old.session_lock.is_some());
-    assert!(old_path.exists());
+    assert!(session_lock::held(storage, &old_id).is_some());
     release_lock_state(old.session_lock.take()).unwrap();
-    assert!(!session_lock::open_elsewhere(
-        &harness.ctx().sessions_dir,
-        &old_id
-    ));
-    assert!(
-        session_lock::claim(&harness.ctx().sessions_dir, &old_id)
-            .unwrap()
-            .is_some()
-    );
-    assert!(target_path.exists());
+    assert!(!session_lock::open_elsewhere(storage, &old_id).unwrap());
+    assert!(session_lock::claim(storage, &old_id).unwrap().is_some());
+    assert!(session_lock::held(storage, &target_id).is_some());
     release_runtime(old);
     release_runtime(runtime);
 }
@@ -547,12 +536,11 @@ fn different_id_claim_failure_preserves_the_complete_runtime() {
     let (old_manager, old_root) = runtime.handles.manager_and_root();
     let old_provider = harness.ctx().model_slot.load().provider.identity();
     let old_target_count = harness.target_count();
-    let old_lock_path = session_lock::lock_path(&harness.ctx().sessions_dir, &old_id);
-    let old_owner = std::fs::read(&old_lock_path).unwrap();
+    let storage = &harness.ctx().storage;
+    let old_owner = session_lock::held(storage, &old_id).unwrap();
     let target = harness.session();
     let target_id = target.id;
-    let target_path = session_lock::lock_path(&harness.ctx().sessions_dir, &target_id);
-    std::fs::write(&target_path, "4294967294").unwrap();
+    let foreign = claim_as_another_process(storage, &target_id);
     let error = harness
         .ctx()
         .prepare_runtime(target)
@@ -572,8 +560,59 @@ fn different_id_claim_failure_preserves_the_complete_runtime() {
         old_provider
     );
     assert_eq!(harness.target_count(), old_target_count);
-    assert_eq!(std::fs::read(&old_lock_path).unwrap(), old_owner);
-    assert_eq!(std::fs::read_to_string(&target_path).unwrap(), "4294967294");
-    std::fs::remove_file(target_path).unwrap();
+    assert_eq!(session_lock::held(storage, &old_id), Some(old_owner));
+    assert!(session_lock::open_elsewhere(storage, &target_id).unwrap());
+    storage.store().unwrap().release(&foreign).unwrap();
     release_runtime(runtime);
+}
+
+fn is_store_file(name: &str) -> bool {
+    name == DB_FILE
+        || name == IMPORT_LOCK_FILE
+        || STORE_COMPANION_SUFFIXES
+            .iter()
+            .any(|suffix| name.strip_suffix(suffix) == Some(DB_FILE))
+}
+
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .map(|entry| entry.unwrap().path())
+        .flat_map(|path| {
+            if path.is_dir() {
+                files_under(&path)
+            } else {
+                vec![path]
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn claim_lock_creates_no_files() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let storage = StateDir::from_path(temp_dir.path().to_path_buf());
+    let lease = claim_lock(&storage, &MakimaId::generate()).unwrap();
+
+    let stray: Vec<_> = fs::read_dir(temp_dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_type().unwrap().is_file())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| !is_store_file(name))
+        .collect();
+    assert!(stray.is_empty(), "{stray:?}");
+    let lock_files: Vec<_> = files_under(&temp_dir.path().join(SESSIONS_DIR))
+        .into_iter()
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            LOCK_FILE_SUFFIXES
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
+        })
+        .collect();
+    assert!(lock_files.is_empty(), "{lock_files:?}");
+    lease.release().unwrap();
 }

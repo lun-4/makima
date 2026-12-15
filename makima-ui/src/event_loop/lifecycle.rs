@@ -32,6 +32,7 @@ use super::{
 };
 
 const RUNTIME_GONE_ERR: &str = "session closed while its model was preparing";
+const FOCUS_CHECK_FAILED: &str = "could not check whether the session is open elsewhere";
 
 /// Why a blank tab is being opened, settled once its provider is prepared.
 pub(super) enum NewTab {
@@ -95,9 +96,9 @@ impl EventLoop<'_> {
         error: String,
         reply: flume::Sender<UiReply>,
     ) {
-        let sessions_dir = self.ctx.sessions_dir.clone();
+        let storage = self.ctx.storage.clone();
         smol::spawn(async move {
-            let error = match discard_session(runtime, sessions_dir).await {
+            let error = match discard_session(runtime, storage).await {
                 Ok(()) => error,
                 Err(cleanup) => format!("{error}; new-session cleanup failed: {cleanup}"),
             };
@@ -618,7 +619,8 @@ impl EventLoop<'_> {
         }
         let session = AppSession::load(id, &self.ctx.storage)
             .map_err(|e| format!("Failed to load session: {e}"))?;
-        let open_elsewhere = session_lock::open_elsewhere(&self.sessions_dir, &id);
+        let open_elsewhere = session_lock::open_elsewhere(&self.ctx.storage, &id)
+            .map_err(|error| format!("{FOCUS_CHECK_FAILED}: {error}"))?;
         if let Some(block) =
             session_lock::resume_block(&session.cwd, &self.ctx.workspace_cwd, open_elsewhere)
         {

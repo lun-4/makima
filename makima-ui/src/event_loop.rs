@@ -38,7 +38,6 @@ use makima_providers::{Model, ProviderRegistry};
 use makima_storage::StateDir;
 use makima_storage::defaults::DefaultsStore;
 use makima_storage::session_lock;
-use makima_storage::sessions::SESSIONS_DIR;
 use tracing::{info, warn};
 
 use crate::AppSession;
@@ -170,7 +169,6 @@ pub(crate) struct EventLoop<'t> {
     orchestration: Arc<AgentOrchestration>,
     orchestration_revisions: Vec<OrchestrationRevision>,
     orchestration_focus: Option<usize>,
-    sessions_dir: PathBuf,
     last_heartbeat: Instant,
     input: InputReader,
     next_wake_source: usize,
@@ -252,7 +250,6 @@ impl<'t> EventLoop<'t> {
             move |message| warn_tx.try_send(message.to_owned()).is_ok()
         });
         let catalog = ModelCatalog::offline(Arc::clone(&providers), &model_policy);
-        let sessions_dir = storage.ensure_subdir(SESSIONS_DIR)?;
 
         let notifier = terminal::TerminalNotifier::new(ui_config.notifications);
         let model_capabilities = ModelCapabilityCache::provider_adjusted(Arc::clone(&providers), {
@@ -284,7 +281,6 @@ impl<'t> EventLoop<'t> {
             prepare_provider,
             providers,
             storage,
-            sessions_dir: sessions_dir.clone(),
             config,
             ui_config,
             input_history_size,
@@ -352,7 +348,6 @@ impl<'t> EventLoop<'t> {
             orchestration,
             orchestration_revisions: Vec::new(),
             orchestration_focus: None,
-            sessions_dir,
             last_heartbeat: Instant::now(),
             input: input(),
             warn_rx,

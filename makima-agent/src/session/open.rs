@@ -16,7 +16,6 @@ use makima_storage::checkpoint::{
 use makima_storage::session_lock::{ClaimedSessionLock, LockHeartbeat, SessionPublicationGuard};
 use makima_storage::session_state::StateChange;
 use makima_storage::session_state::StoredOptions;
-use makima_storage::sessions::SESSIONS_DIR;
 use smol::Task;
 use tracing::warn;
 
@@ -40,8 +39,8 @@ use crate::session::coordinator::{
 };
 use crate::session::options::MODEL_OPTION_ID;
 use crate::session::recovery::{
-    OpenModel, OpenSessionError, RecoveryCandidate, SessionSource, continuation_notice,
-    open_session, resolve_legacy_mode,
+    OpenModel, OpenSessionError, RecoveryCandidate, SessionSource, claim_source,
+    continuation_notice, resolve_legacy_mode,
 };
 use crate::session::writer::{SessionWriter, StoredSession, WriterStatus};
 use crate::tools::offload::{OffloadCleanup, OffloadStore};
@@ -414,9 +413,10 @@ impl PreparedSession {
                 .as_ref()
                 .ok_or_else(|| OpenSessionError::Compose(REUSE_UNAVAILABLE.into()))?;
             let id = session.session_id.id();
-            guard
-                .publish(|| ())?
-                .ok_or(OpenSessionError::LockLost(id))?;
+            let probe = guard.clone();
+            if !smol::unblock(move || probe.owned()).await? {
+                return Err(OpenSessionError::LockLost(id));
+            }
             recovery.publish_staged(writer, guard.clone()).await?;
             if let Some(lease) = lease {
                 let coordinator = session.coordinator.clone();
@@ -524,17 +524,18 @@ pub async fn prepare(
                 Some(reuse.coordinator),
             )
         } else {
-            let opening = open_session(
-                storage,
-                source,
-                OpenModel {
-                    startup: &params.model,
-                    explicit: explicit_model,
-                    providers: &params.providers,
-                    policy: &params.model_policy,
-                },
-                expected_cwd,
-            )?;
+            let claiming = (storage.clone(), expected_cwd.map(str::to_owned));
+            let opening = smol::unblock(move || {
+                let (storage, expected_cwd) = claiming;
+                claim_source(&storage, source, expected_cwd.as_deref())
+            })
+            .await?
+            .into_opening(OpenModel {
+                startup: &params.model,
+                explicit: explicit_model,
+                providers: &params.providers,
+                policy: &params.model_policy,
+            })?;
             was_existing = opening.resumed;
             warnings.extend(opening.warning.clone());
             params.model = opening.model.clone();
@@ -666,11 +667,10 @@ pub async fn prepare(
         let writer = match writer {
             Some(writer) => writer,
             None => {
-                let directory = storage.ensure_subdir(SESSIONS_DIR)?;
                 let lease = lease
                     .as_mut()
                     .ok_or_else(|| OpenSessionError::Compose(REUSE_UNAVAILABLE.into()))?;
-                let writer = Arc::new(SessionWriter::open_leased(&directory, &stored, lease)?);
+                let writer = Arc::new(SessionWriter::open_leased(storage, &stored, lease)?);
                 writer.append(Vec::new()).await?;
                 writer
             }

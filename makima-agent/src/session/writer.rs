@@ -1,84 +1,57 @@
-//! Ordered, retrying durability queue for one session log.
+//! Ordered, retrying durability queue for one session journal in the store.
+//!
+//! One actor per session sends one batch at a time and awaits it before the
+//! next, so records land in enqueue order. A batch is encoded once and the
+//! identical records are re-sent until the store acknowledges them: appends
+//! are idempotent, so a retry after an unknown outcome cannot duplicate them.
 
 use crate::{ToolOutput, journal::SessionJournal};
 use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
 use makima_providers::{Message, TokenUsage};
 use makima_storage::{
-    StorageError, session_lock::ClaimedSessionLock, session_lock::SessionPublicationGuard,
-    sessions::Session, sessions::SessionError, sessions::SessionRecord, sessions::append_record,
-    sessions::initialize_session_log, sync_directory,
+    StateDir, StorageError,
+    session_lock::{self, ClaimedSessionLock, SessionPublicationGuard},
+    sessions::{
+        Session, SessionError, SessionRecord, append_record, initialize_session, journal_records,
+    },
+    store::{AppendAck as StoreAck, LeaseToken, RecordIn, Store, StoreError},
 };
 use serde_json::Value;
 use std::{
     collections::{HashMap, VecDeque},
-    fs::{File, OpenOptions, create_dir_all},
     future::Future,
-    io::{self, Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf, absolute},
+    mem,
+    path::PathBuf,
     pin::{Pin, pin},
-    sync::{Arc, Mutex, OnceLock, Weak},
+    process, slice,
+    sync::{Arc, LazyLock, Mutex, Weak},
     task::{Context, Poll},
     thread,
     time::Duration,
 };
 use tracing::warn;
 
+#[cfg(not(test))]
 const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
+/// Retries in this crate's tests run past the attempt limit within moments.
+#[cfg(test)]
+const INITIAL_BACKOFF: Duration = Duration::from_millis(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
-const MAX_INITIALIZE_ATTEMPTS: u32 = 5;
+/// Failures a write may meet before the writer gives up. An unreachable
+/// store does not count: its writes stay queued until it comes back.
+const MAX_ATTEMPTS: u32 = 5;
 const STALL_WARNING_AFTER: Duration = Duration::from_secs(10);
 const CLOSED: &str = "session writer closed";
 const ABANDONED: &str = "restart makima to retry";
-const STALLED: &str = "the disk has not confirmed a write";
-static WRITERS: OnceLock<Mutex<HashMap<PathBuf, SessionWriter>>> = OnceLock::new();
+const STALLED: &str = "the store has not confirmed a write";
+const SEQUENCE_EXHAUSTED: &str = "session sequence exhausted";
+const FORK_NEEDS_APPEND_FORK: &str = "fork records require append_fork";
+const APPEND_FORK_NEEDS_FORK: &str = "append_fork requires a fork record";
 
-pub(crate) type OpenedSessionIo = (Box<dyn SessionIo>, u64);
+type WriterKey = (PathBuf, MakimaId);
 
-pub trait SessionIo: Send + 'static {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize>;
-    fn sync(&mut self) -> io::Result<()>;
-
-    /// Returns the end of the log and positions the next write there.
-    fn position(&mut self) -> io::Result<u64> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-
-    /// Truncates the log and positions the next write at `len`. The caller syncs separately.
-    fn truncate(&mut self, _len: u64) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-}
-
-struct SessionFile {
-    file: File,
-    unsynced_directory: Option<PathBuf>,
-}
-
-impl SessionIo for SessionFile {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        Write::write(&mut self.file, bytes)
-    }
-
-    fn sync(&mut self) -> io::Result<()> {
-        self.file.sync_all()?;
-        if let Some(directory) = &self.unsynced_directory {
-            sync_directory(directory)?;
-            self.unsynced_directory = None;
-        }
-        Ok(())
-    }
-
-    fn position(&mut self) -> io::Result<u64> {
-        self.file.seek(SeekFrom::End(0))
-    }
-
-    fn truncate(&mut self, len: u64) -> io::Result<()> {
-        self.file.set_len(len)?;
-        self.file.seek(SeekFrom::Start(len))?;
-        Ok(())
-    }
-}
+static WRITERS: LazyLock<Mutex<HashMap<WriterKey, SessionWriter>>> = LazyLock::new(Mutex::default);
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("session {session_id} was not saved: {message}")]
@@ -90,7 +63,6 @@ pub struct WriterError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppendAck {
     pub next_seq: u64,
-    pub(crate) warning: Option<WriterError>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -100,6 +72,7 @@ pub struct WriterStatus {
 }
 
 type ReceiptFuture = Pin<Box<dyn Future<Output = Result<AppendAck, WriterError>> + Send>>;
+type Reply = flume::Sender<Result<AppendAck, WriterError>>;
 
 pub struct Receipt(ReceiptFuture);
 
@@ -114,7 +87,7 @@ impl Future for Receipt {
 struct Request {
     payload: Payload,
     guard: Option<SessionPublicationGuard>,
-    reply: flume::Sender<Result<AppendAck, WriterError>>,
+    reply: Reply,
 }
 
 enum Payload {
@@ -142,18 +115,6 @@ impl Payload {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-enum AtomicWriteError {
-    #[error(transparent)]
-    Io(#[from] io::Error),
-    #[error("atomic append failed ({write}); rollback failed ({rollback}); writer fenced")]
-    Rollback {
-        write: io::Error,
-        rollback: io::Error,
-        batch_visible: bool,
-    },
-}
-
 pub type StoredSession = Session<Message, TokenUsage, ToolOutput>;
 pub type Record = SessionRecord<Message, TokenUsage, ToolOutput>;
 
@@ -168,107 +129,100 @@ struct WriterHandle {
 #[derive(Clone)]
 pub struct SessionWriter(Arc<WriterHandle>);
 
+/// Where a writer's batches go. `state` names the state dir whose held
+/// leases an unleased writer may write under.
+struct Target {
+    store: Arc<dyn Store>,
+    state: Option<StateDir>,
+    session: StoredSession,
+}
+
 impl SessionWriter {
     pub fn session_id(&self) -> MakimaId {
         self.0.session_id
     }
 
-    pub fn open(path: &Path, session_id: MakimaId) -> Result<Self, WriterError> {
-        Self::open_initialized(path, session_id, None, None)
-    }
-
-    pub fn open_session(directory: &Path, session: &StoredSession) -> Result<Self, WriterError> {
-        Self::open_initialized(
-            &directory.join(format!("{}.jsonl", session.id)),
-            session.id,
-            Some(session),
-            None,
-        )
+    /// A writer without its own lease writes under the one this process holds
+    /// on the session, or else takes a lease for each write alone.
+    pub fn open_session(state: &StateDir, session: &StoredSession) -> Result<Self, WriterError> {
+        Self::open_initialized(state, session, None)
     }
 
     pub fn open_leased(
-        directory: &Path,
+        state: &StateDir,
         session: &StoredSession,
         lease: &mut ClaimedSessionLock,
     ) -> Result<Self, WriterError> {
-        Self::open_initialized(
-            &directory.join(format!("{}.jsonl", session.id)),
-            session.id,
-            Some(session),
-            Some(lease),
-        )
+        Self::open_initialized(state, session, Some(lease))
     }
 
     fn open_initialized(
-        path: &Path,
-        session_id: MakimaId,
-        session: Option<&StoredSession>,
+        state: &StateDir,
+        session: &StoredSession,
         lease: Option<&mut ClaimedSessionLock>,
     ) -> Result<Self, WriterError> {
-        let path = absolute(path).map_err(|error| writer_error(session_id, error))?;
+        let key = (state.path().to_path_buf(), session.id);
         let guard = lease.as_deref().map(ClaimedSessionLock::publication_guard);
-        let mut writers = WRITERS.get_or_init(Mutex::default).lock_unpoisoned();
-        if let Some(writer) = writers.get(&path)
+        let mut writers = WRITERS.lock_unpoisoned();
+        if let Some(writer) = writers.get(&key)
             && (guard.is_none() || *writer.0.publication_guard.lock_unpoisoned() == guard)
         {
             return Ok(writer.clone());
         }
-        let session = session.cloned();
-        let log_path = path.clone();
-        let writer = Self::with_factory(session_id, move || {
-            let directory = log_path.parent().unwrap_or_else(|| Path::new("."));
-            create_dir_all(directory)?;
-            if let Some(session) = &session {
-                initialize_session_log(directory, session).map_err(io::Error::other)?;
-            }
-            let (file, next_seq) = open_log(&log_path)?;
-            Ok((
-                Box::new(SessionFile {
-                    file,
-                    unsynced_directory: Some(directory.to_owned()),
-                }),
-                next_seq,
-            ))
-        });
+        let store = state
+            .store()
+            .map_err(|error| writer_error(session.id, error))?;
+        let writer = Self::spawn(
+            STALL_WARNING_AFTER,
+            Target {
+                store,
+                state: Some(state.clone()),
+                session: session.clone(),
+            },
+        );
         writer.bind_publication_guard(guard);
-        writers.insert(path.clone(), writer.clone());
+        writers.insert(key.clone(), writer.clone());
         if let Some(lease) = lease {
             let leased_writer = writer.clone();
             lease.on_release(move || {
-                evict(&path, &leased_writer);
+                evict(&key, &leased_writer);
                 drop(leased_writer.close());
             });
         }
         Ok(writer)
     }
 
-    pub(crate) fn with_factory(
-        session_id: MakimaId,
-        factory: impl FnMut() -> io::Result<OpenedSessionIo> + Send + 'static,
-    ) -> Self {
-        Self::spawn(session_id, STALL_WARNING_AFTER, factory)
+    /// A writer on `store` alone, outside the per-state-dir registry.
+    #[cfg(debug_assertions)]
+    pub fn with_store(store: Arc<dyn Store>, session: &StoredSession) -> Self {
+        Self::spawn(
+            STALL_WARNING_AFTER,
+            Target {
+                store,
+                state: None,
+                session: session.clone(),
+            },
+        )
     }
 
-    fn spawn(
-        session_id: MakimaId,
-        stall_after: Duration,
-        factory: impl FnMut() -> io::Result<OpenedSessionIo> + Send + 'static,
-    ) -> Self {
+    fn spawn(stall_after: Duration, target: Target) -> Self {
+        let session_id = target.session.id;
         let (tx, rx) = flume::unbounded();
         let status = Arc::new(Mutex::new(WriterStatus::default()));
         let journals = Arc::new(Mutex::new(Vec::new()));
-        let worker_status = Arc::clone(&status);
-        let worker_journals = Arc::clone(&journals);
-        thread::spawn(move || {
-            smol::block_on(initialize(
-                session_id,
-                stall_after,
-                Box::new(factory),
-                rx,
-                worker_status,
-                worker_journals,
-            ));
-        });
+        let actor = Actor {
+            session_id,
+            stall_after,
+            store: Arc::clone(&target.store),
+            state: target.state,
+            rx,
+            status: Arc::clone(&status),
+            journals: Arc::clone(&journals),
+            pending: VecDeque::new(),
+            next_ord: 0,
+            next_seq: 0,
+        };
+        thread::spawn(move || smol::block_on(actor.run(target.session)));
         Self(Arc::new(WriterHandle {
             session_id,
             tx,
@@ -287,7 +241,6 @@ impl SessionWriter {
         self.enqueue(Payload::Records(records), None)
     }
 
-    /// A visible fork whose durability cannot be confirmed returns an acknowledgment with a warning.
     pub(crate) fn append_fork(&self, record: Record) -> Receipt {
         self.enqueue(Payload::Fork(Box::new(record)), None)
     }
@@ -368,421 +321,54 @@ fn writer_error(session_id: MakimaId, error: impl ToString) -> WriterError {
     }
 }
 
-pub(crate) fn open_log(path: &Path) -> io::Result<(File, u64)> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let complete = bytes
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(0, |index| index + 1);
-    let mut next_seq = 0;
-    for line in bytes[..complete]
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-    {
-        let record: Value = serde_json::from_slice(line)?;
-        if let Some(seq) = record.get("seq").and_then(Value::as_u64) {
-            next_seq = next_seq.max(
-                seq.checked_add(1)
-                    .ok_or_else(|| io::Error::other("session sequence exhausted"))?,
-            );
-        }
-    }
-    file.set_len(complete as u64)?;
-    file.seek(SeekFrom::End(0))?;
-    Ok((file, next_seq))
+/// How a failed store call is retried.
+#[derive(PartialEq, Eq)]
+enum Failure {
+    /// The store could not be reached or did not answer: retried forever.
+    Unreachable,
+    /// Counts toward `MAX_ATTEMPTS`.
+    Transient,
+    /// Another owner took the session, or the journal moved underneath.
+    Terminal,
 }
 
-async fn initialize(
+fn failure(error: &SessionError) -> Failure {
+    match error {
+        SessionError::Store(StoreError::Disconnected | StoreError::Timeout) => Failure::Unreachable,
+        SessionError::Store(StoreError::LeaseLost { .. } | StoreError::AppendConflict { .. }) => {
+            Failure::Terminal
+        }
+        _ => Failure::Transient,
+    }
+}
+
+/// Runs `write` under `lease`, else the lease this process holds on the
+/// session, else a lease taken for this write alone. Blocks on the store.
+fn with_lease<T>(
+    store: &dyn Store,
+    state: Option<&StateDir>,
     session_id: MakimaId,
-    stall_after: Duration,
-    mut factory: Box<dyn FnMut() -> io::Result<OpenedSessionIo> + Send>,
-    rx: flume::Receiver<Request>,
-    status: Arc<Mutex<WriterStatus>>,
-    journals: Arc<Mutex<Vec<Weak<SessionJournal>>>>,
-) {
-    let mut pending = Vec::new();
-    let mut backoff = INITIAL_BACKOFF;
-    let mut ordinary_error: Option<WriterError> = None;
-    let mut failed_attempts = 0;
-    loop {
-        if pending.is_empty() {
-            let Ok(request) = rx.recv_async().await else {
-                return;
-            };
-            pending.push(request);
-            backoff = INITIAL_BACKOFF;
-        }
-        pending.extend(rx.try_iter());
-        if let Some(index) = pending
-            .iter()
-            .position(|request| matches!(request.payload, Payload::Close))
-        {
-            let request = pending.swap_remove(index);
-            disconnect(rx, &status);
-            let _ = request.reply.send(Ok(AppendAck {
-                next_seq: 0,
-                warning: None,
-            }));
-            return;
-        }
-        if let Some(error) = &ordinary_error {
-            pending.retain(|request| {
-                if request.payload.is_atomic() {
-                    status.lock_unpoisoned().unsaved_records -= request.payload.count();
-                    let _ = request.reply.send(Err(error.clone()));
-                    return false;
-                }
-                true
-            });
-        }
-        let guard = pending.iter().find_map(|request| request.guard.clone());
-        let opening = smol::unblock(move || {
-            let result = publish(guard.as_ref(), &mut factory);
-            (factory, result)
-        });
-        let (returned_factory, opened) =
-            flag_stall(opening, stall_after, session_id, &status, &journals).await;
-        factory = returned_factory;
-        match opened {
-            Ok((io, next_seq)) => {
-                drop(factory);
-                run(
-                    session_id,
-                    stall_after,
-                    (io, next_seq),
-                    rx,
-                    status,
-                    journals,
-                    pending.into(),
-                )
-                .await;
-                return;
-            }
-            Err(error) => {
-                failed_attempts += 1;
-                if failed_attempts == MAX_INITIALIZE_ATTEMPTS {
-                    give_up(session_id, error, pending, rx, &status, &journals).await;
-                    return;
-                }
-                let error = writer_error(session_id, error);
-                status.lock_unpoisoned().error = Some(error.clone());
-                update_journals(&journals, Some(error.to_string()));
-                pending.retain_mut(|request| {
-                    let atomic = request.payload.is_atomic();
-                    if atomic {
-                        status.lock_unpoisoned().unsaved_records -= request.payload.count();
-                    }
-                    let _ = request.reply.try_send(Err(error.clone()));
-                    if !atomic {
-                        let (reply, receiver) = flume::bounded(1);
-                        drop(receiver);
-                        request.reply = reply;
-                    }
-                    !atomic
-                });
-                if !pending.is_empty() {
-                    warn!(%session_id, %error, "session initialization failed; retrying retained records");
-                    ordinary_error = Some(error);
-                    smol::Timer::after(backoff).await;
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
-                }
-            }
-        }
+    lease: Option<&LeaseToken>,
+    write: impl FnOnce(&LeaseToken) -> Result<T, SessionError>,
+) -> Result<T, SessionError> {
+    if let Some(lease) = lease {
+        return write(lease);
     }
+    if let Some(held) = state.and_then(|state| session_lock::held(state, &session_id)) {
+        return write(&held);
+    }
+    let transient = store
+        .claim(&session_id.to_string(), process::id(), None)?
+        .ok_or(StoreError::OpenElsewhere)?;
+    let result = write(&transient);
+    if let Err(error) = store.release(&transient) {
+        warn!(%session_id, %error, "transient session lease release failed; it lapses on its own");
+    }
+    result
 }
 
-/// Each initialization reads and parses the whole log, so a failure that does not
-/// clear on its own stops retrying. Ordinary records stay counted as unsaved.
-async fn give_up(
-    session_id: MakimaId,
-    error: io::Error,
-    pending: Vec<Request>,
-    rx: flume::Receiver<Request>,
-    status: &Mutex<WriterStatus>,
-    journals: &Mutex<Vec<Weak<SessionJournal>>>,
-) {
-    let error = writer_error(
-        session_id,
-        format!("{error}; gave up after {MAX_INITIALIZE_ATTEMPTS} attempts, {ABANDONED}"),
-    );
-    warn!(%session_id, %error, attempts = MAX_INITIALIZE_ATTEMPTS, "session initialization abandoned");
-    status.lock_unpoisoned().error = Some(error.clone());
-    update_journals(journals, Some(error.to_string()));
-    let mut pending = pending.into_iter();
-    loop {
-        let request = match pending.next() {
-            Some(request) => request,
-            None => match rx.recv_async().await {
-                Ok(request) => request,
-                Err(_) => return,
-            },
-        };
-        if matches!(request.payload, Payload::Close) {
-            disconnect(rx, status);
-            let _ = request.reply.send(Ok(AppendAck {
-                next_seq: 0,
-                warning: None,
-            }));
-            return;
-        }
-        if request.payload.is_atomic() {
-            status.lock_unpoisoned().unsaved_records -= request.payload.count();
-        }
-        let _ = request.reply.send(Err(error.clone()));
-    }
-}
-
-async fn run(
-    session_id: MakimaId,
-    stall_after: Duration,
-    opened: OpenedSessionIo,
-    rx: flume::Receiver<Request>,
-    status: Arc<Mutex<WriterStatus>>,
-    journals: Arc<Mutex<Vec<Weak<SessionJournal>>>>,
-    mut pending: VecDeque<Request>,
-) {
-    let (mut io, mut next_seq) = opened;
-    let mut bytes = Vec::new();
-    let mut written = 0;
-    let mut retained = 0;
-    let mut needs_sync = false;
-    let mut replies = Vec::new();
-    let mut publication_guard = None;
-    let mut backoff = INITIAL_BACKOFF;
-    let mut ordinary_error: Option<WriterError> = None;
-    loop {
-        if !needs_sync && pending.is_empty() {
-            match rx.recv_async().await {
-                Ok(request) => pending.push_back(request),
-                Err(_) => return,
-            }
-        }
-        while let Some(request) = pending.pop_front().or_else(|| rx.try_recv().ok()) {
-            let Request {
-                payload,
-                guard,
-                reply,
-            } = request;
-            match payload {
-                Payload::Close => {
-                    drop(io);
-                    disconnect(rx, &status);
-                    let _ = reply.send(Ok(AppendAck {
-                        next_seq,
-                        warning: None,
-                    }));
-                    return;
-                }
-                payload @ (Payload::Fork(_) | Payload::Recovery(_) | Payload::AgentRevision(_)) => {
-                    let count = payload.count();
-                    if let Some(error) = &ordinary_error {
-                        status.lock_unpoisoned().unsaved_records -= count;
-                        let _ = reply.send(Err(error.clone()));
-                        continue;
-                    }
-                    if needs_sync {
-                        pending.push_front(Request {
-                            payload,
-                            guard,
-                            reply,
-                        });
-                        break;
-                    }
-                    let mut candidate_seq = next_seq;
-                    let mut encoded = Vec::new();
-                    let fork = matches!(payload, Payload::Fork(_));
-                    let accept_visible = fork || matches!(payload, Payload::AgentRevision(_));
-                    let records = match &payload {
-                        Payload::Fork(record) | Payload::AgentRevision(record) => {
-                            std::slice::from_ref(record.as_ref())
-                        }
-                        Payload::Recovery(records) => records.as_slice(),
-                        _ => unreachable!(),
-                    };
-                    let encoded_result =
-                        records.iter().try_for_each(|record| match (fork, record) {
-                            (false, Record::Fork { .. }) => {
-                                Err(io::Error::other("fork records require append_fork"))
-                            }
-                            (true, Record::Fork { .. }) | (false, _) => {
-                                encode_record(record, &mut candidate_seq, &mut encoded)
-                            }
-                            (true, _) => {
-                                Err(io::Error::other("append_fork requires a fork record"))
-                            }
-                        });
-                    if let Err(error) = encoded_result {
-                        status.lock_unpoisoned().unsaved_records -= count;
-                        let _ = reply.send(Err(writer_error(session_id, error)));
-                        continue;
-                    }
-                    let writing = smol::unblock(move || {
-                        let result = publish(guard.as_ref(), || write_atomic(&mut *io, &encoded));
-                        (io, result)
-                    });
-                    let (returned_io, result) =
-                        flag_stall(writing, stall_after, session_id, &status, &journals).await;
-                    io = returned_io;
-                    let fenced = matches!(&result, Err(AtomicWriteError::Rollback { .. }));
-                    let visible = accept_visible
-                        && matches!(
-                            &result,
-                            Err(AtomicWriteError::Rollback {
-                                batch_visible: true,
-                                ..
-                            })
-                        );
-                    let error = result.err().map(|error| writer_error(session_id, error));
-                    let receipt = if let Some(error) = &error
-                        && !visible
-                    {
-                        Err(error.clone())
-                    } else {
-                        next_seq = candidate_seq;
-                        Ok(AppendAck {
-                            next_seq,
-                            warning: error.clone(),
-                        })
-                    };
-                    {
-                        let mut status = status.lock_unpoisoned();
-                        status.unsaved_records -= count;
-                        status.error = error.clone();
-                    }
-                    update_journals(&journals, error.as_ref().map(ToString::to_string));
-                    let _ = reply.send(receipt);
-                    if fenced && let Some(error) = error {
-                        drop(io);
-                        // The durable tail is unknown. Keep this writer fenced, including against close/reopen.
-                        warn!(%session_id, %error, "session writer fenced");
-                        loop {
-                            let request = match pending.pop_front() {
-                                Some(request) => request,
-                                None => match rx.recv_async().await {
-                                    Ok(request) => request,
-                                    Err(_) => return,
-                                },
-                            };
-                            status.lock_unpoisoned().unsaved_records -= request.payload.count();
-                            let _ = request.reply.send(Err(error.clone()));
-                        }
-                    }
-                }
-                Payload::Records(records) => {
-                    if guard.is_some() {
-                        publication_guard = guard;
-                    }
-                    let mut encoded = Vec::new();
-                    let mut seq = next_seq;
-                    let result = records.iter().try_for_each(|record| {
-                        if matches!(record, Record::Fork { .. }) {
-                            return Err(io::Error::other("fork records require append_fork"));
-                        }
-                        encode_record(record, &mut seq, &mut encoded)
-                    });
-                    if let Err(error) = result {
-                        status.lock_unpoisoned().unsaved_records -= records.len();
-                        let _ = reply.send(Err(writer_error(session_id, error)));
-                        continue;
-                    }
-                    next_seq = seq;
-                    retained += records.len();
-                    bytes.extend(encoded);
-                    replies.push(reply);
-                    needs_sync = true;
-                }
-            }
-        }
-        if !needs_sync {
-            continue;
-        }
-        let writing = smol::unblock(move || {
-            let result = publish(publication_guard.as_ref(), || {
-                write_and_sync(&mut *io, &bytes, &mut written)
-            });
-            (io, bytes, written, publication_guard, result)
-        });
-        let result = flag_stall(writing, stall_after, session_id, &status, &journals).await;
-        (io, bytes, written, publication_guard) = (result.0, result.1, result.2, result.3);
-        match result.4 {
-            Ok(()) => {
-                {
-                    let mut status = status.lock_unpoisoned();
-                    status.unsaved_records -= retained;
-                    status.error = None;
-                }
-                update_journals(&journals, None);
-                for reply in replies.drain(..) {
-                    let _ = reply.send(Ok(AppendAck {
-                        next_seq,
-                        warning: None,
-                    }));
-                }
-                bytes.clear();
-                written = 0;
-                retained = 0;
-                needs_sync = false;
-                publication_guard = None;
-                ordinary_error = None;
-                backoff = INITIAL_BACKOFF;
-            }
-            Err(error) => {
-                let error = writer_error(session_id, error);
-                let degraded = writer_error(
-                    session_id,
-                    format!("{}; retrying {retained} records", error.message),
-                );
-                status.lock_unpoisoned().error = Some(degraded.clone());
-                update_journals(&journals, Some(degraded.to_string()));
-                warn!(%session_id, %error, retained, "session has unsaved records; retrying");
-                for reply in replies.drain(..) {
-                    let _ = reply.send(Err(error.clone()));
-                }
-                ordinary_error = Some(error);
-                smol::Timer::after(backoff).await;
-                backoff = (backoff * 2).min(MAX_BACKOFF);
-            }
-        }
-    }
-}
-
-/// A write the disk never confirms raises no error, so flag it as degraded once it
-/// outlives `stall_after`. Completion replaces the flag with its outcome.
-async fn flag_stall<T>(
-    work: impl Future<Output = T>,
-    stall_after: Duration,
-    session_id: MakimaId,
-    status: &Mutex<WriterStatus>,
-    journals: &Mutex<Vec<Weak<SessionJournal>>>,
-) -> T {
-    let mut work = pin!(work);
-    let finished = smol::future::or(async { Some(work.as_mut().await) }, async {
-        smol::Timer::after(stall_after).await;
-        None
-    })
-    .await;
-    if let Some(output) = finished {
-        return output;
-    }
-    let error = writer_error(
-        session_id,
-        format!("{STALLED} after {stall_after:?}; changes are waiting in memory"),
-    );
-    warn!(%session_id, after = ?stall_after, "session write stalled");
-    status.lock_unpoisoned().error = Some(error.clone());
-    update_journals(journals, Some(error.to_string()));
-    work.await
-}
-
-fn encode_record(record: &Record, seq: &mut u64, encoded: &mut Vec<u8>) -> io::Result<()> {
-    let mut record = serde_json::to_value(record)?;
+fn encode_record(record: &Record, seq: &mut u64, encoded: &mut Vec<u8>) -> Result<(), String> {
+    let mut record = serde_json::to_value(record).map_err(|error| error.to_string())?;
     if record["t"] == "agent"
         && let Some(object) = record.as_object_mut()
         && let Some(journal_seq) = object.remove("seq")
@@ -790,66 +376,412 @@ fn encode_record(record: &Record, seq: &mut u64, encoded: &mut Vec<u8>) -> io::R
         object.insert("journal_seq".into(), journal_seq);
     }
     record["seq"] = Value::from(*seq);
-    *seq = seq
-        .checked_add(1)
-        .ok_or_else(|| io::Error::other("session sequence exhausted"))?;
-    append_record(encoded, &record).map_err(io::Error::other)
+    *seq = seq.checked_add(1).ok_or(SEQUENCE_EXHAUSTED)?;
+    append_record(encoded, &record).map_err(|error| error.to_string())
 }
 
-fn publish<T, E: From<io::Error>>(
-    guard: Option<&SessionPublicationGuard>,
-    write: impl FnOnce() -> Result<T, E>,
-) -> Result<T, E> {
-    match guard {
-        Some(guard) => guard
-            .publish(write)?
-            .unwrap_or_else(|| Err(io::Error::other("session ownership lost").into())),
-        None => write(),
-    }
-}
-
-fn write_and_sync(io: &mut dyn SessionIo, bytes: &[u8], written: &mut usize) -> io::Result<()> {
-    while *written < bytes.len() {
-        match io.write(&bytes[*written..]) {
-            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
-            Ok(count) => *written += count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
+/// Encodes `records` from `seq`, which advances only when all of them encode.
+fn encode_payload(records: &[Record], fork: bool, seq: &mut u64) -> Result<Vec<u8>, String> {
+    let mut candidate = *seq;
+    let mut encoded = Vec::new();
+    for record in records {
+        match (fork, matches!(record, Record::Fork { .. })) {
+            (false, true) => return Err(FORK_NEEDS_APPEND_FORK.into()),
+            (true, false) => return Err(APPEND_FORK_NEEDS_FORK.into()),
+            _ => encode_record(record, &mut candidate, &mut encoded)?,
         }
     }
-    io.sync()
+    *seq = candidate;
+    Ok(encoded)
 }
 
-fn write_atomic(io: &mut dyn SessionIo, bytes: &[u8]) -> Result<(), AtomicWriteError> {
-    let position = io.position()?;
-    let mut written = 0;
-    if let Err(write) = write_and_sync(io, bytes, &mut written) {
-        let (rollback, batch_visible) = match io.truncate(position) {
-            Ok(()) => (io.sync(), false),
-            Err(error) => {
-                let batch_visible = io.position().map_or(written == bytes.len(), |end| {
-                    end.saturating_sub(position) >= bytes.len() as u64
-                });
-                (Err(error), batch_visible)
+/// One store write: the records of one or more requests, encoded once.
+struct Batch {
+    atomic: bool,
+    lease: Option<LeaseToken>,
+    records: Vec<RecordIn>,
+    count: usize,
+    replies: Vec<Reply>,
+}
+
+struct Actor {
+    session_id: MakimaId,
+    stall_after: Duration,
+    store: Arc<dyn Store>,
+    state: Option<StateDir>,
+    rx: flume::Receiver<Request>,
+    status: Arc<Mutex<WriterStatus>>,
+    journals: Arc<Mutex<Vec<Weak<SessionJournal>>>>,
+    pending: VecDeque<Request>,
+    next_ord: u64,
+    next_seq: u64,
+}
+
+impl Actor {
+    async fn run(mut self, session: StoredSession) {
+        if !self.initialize(session).await {
+            return;
+        }
+        loop {
+            if !self.receive().await {
+                return;
+            }
+            if let Some(batch) = self.next_batch()
+                && !self.write(batch).await
+            {
+                return;
+            }
+        }
+    }
+
+    /// Waits for work and takes everything queued. False once the writer
+    /// closed or every handle is gone.
+    async fn receive(&mut self) -> bool {
+        if self.pending.is_empty() {
+            match self.rx.recv_async().await {
+                Ok(request) => self.pending.push_back(request),
+                Err(_) => return false,
+            }
+        }
+        self.pending.extend(self.rx.try_iter());
+        !self.close_if_requested()
+    }
+
+    /// A close discards whatever is still queued, wherever it sits.
+    fn close_if_requested(&mut self) -> bool {
+        let Some(index) = self
+            .pending
+            .iter()
+            .position(|request| matches!(request.payload, Payload::Close))
+        else {
+            return false;
+        };
+        let close = self.pending.remove(index).expect("close request");
+        self.pending.clear();
+        let mut status = self.status.lock_unpoisoned();
+        drop(self.rx.drain());
+        status.unsaved_records = 0;
+        drop(status);
+        let _ = close.reply.send(Ok(AppendAck {
+            next_seq: self.next_seq,
+        }));
+        true
+    }
+
+    /// Publishes the session, or upgrades its legacy journal, and learns the
+    /// journal head. False when the writer closed or gave up meanwhile.
+    async fn initialize(&mut self, session: StoredSession) -> bool {
+        let session = Arc::new(session);
+        let mut attempts = 0;
+        let mut backoff = INITIAL_BACKOFF;
+        let mut ordinary_error: Option<WriterError> = None;
+        loop {
+            if !self.receive().await {
+                return false;
+            }
+            if let Some(error) = &ordinary_error {
+                self.fail_atomic(error);
+            }
+            let lease = self
+                .pending
+                .iter()
+                .find_map(|request| request.guard.as_ref().map(|guard| guard.lease().clone()));
+            let (store, state, session, id) = (
+                Arc::clone(&self.store),
+                self.state.clone(),
+                Arc::clone(&session),
+                self.session_id,
+            );
+            let result = self
+                .stalled(smol::unblock(move || {
+                    with_lease(&*store, state.as_ref(), id, lease.as_ref(), |lease| {
+                        initialize_session(&*store, lease, &session)
+                    })
+                }))
+                .await;
+            let error = match result {
+                Ok(StoreAck { next_ord, next_seq }) => {
+                    self.next_ord = next_ord;
+                    self.next_seq = next_seq;
+                    return true;
+                }
+                Err(error) => error,
+            };
+            let kind = failure(&error);
+            if kind != Failure::Unreachable {
+                attempts += 1;
+            }
+            if kind == Failure::Terminal || attempts == MAX_ATTEMPTS {
+                let error = self.abandon(&error, attempts);
+                self.refuse(error).await;
+                return false;
+            }
+            let error = writer_error(self.session_id, error);
+            self.report(Some(error.clone()));
+            self.fail_atomic(&error);
+            for request in &mut self.pending {
+                let _ = request.reply.try_send(Err(error.clone()));
+                let (reply, receiver) = flume::bounded(1);
+                drop(receiver);
+                request.reply = reply;
+            }
+            if !self.pending.is_empty() {
+                warn!(session_id = %self.session_id, %error, "session initialization failed; retrying retained records");
+                ordinary_error = Some(error);
+                smol::Timer::after(backoff).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+        }
+    }
+
+    /// Takes the next batch off the queue: one atomic request, or every
+    /// consecutive plain append under the same lease.
+    fn next_batch(&mut self) -> Option<Batch> {
+        let Request {
+            payload,
+            guard,
+            reply,
+        } = self.pending.pop_front()?;
+        let lease = guard.map(|guard| guard.lease().clone());
+        let count = payload.count();
+        let atomic = payload.is_atomic();
+        let mut seq = self.next_seq;
+        let encoded = match &payload {
+            Payload::Close => unreachable!("close is taken before batching"),
+            Payload::Records(records) | Payload::Recovery(records) => {
+                encode_payload(records, false, &mut seq)
+            }
+            Payload::Fork(record) => {
+                encode_payload(slice::from_ref(record.as_ref()), true, &mut seq)
+            }
+            Payload::AgentRevision(record) => {
+                encode_payload(slice::from_ref(record.as_ref()), false, &mut seq)
             }
         };
-        return match rollback {
-            Ok(()) => Err(write.into()),
-            Err(rollback) => Err(AtomicWriteError::Rollback {
-                write,
-                rollback,
-                batch_visible,
-            }),
+        let mut bytes = match encoded {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.reject(count, reply, &error);
+                return None;
+            }
         };
+        let mut count = count;
+        let mut replies = vec![reply];
+        while !atomic
+            && let Some(next) = self.pending.front()
+            && matches!(next.payload, Payload::Records(_))
+            && next.guard.as_ref().map(SessionPublicationGuard::lease) == lease.as_ref()
+        {
+            let Some(Request {
+                payload: Payload::Records(records),
+                reply,
+                ..
+            }) = self.pending.pop_front()
+            else {
+                unreachable!("front is a plain append");
+            };
+            match encode_payload(&records, false, &mut seq) {
+                Ok(more) => {
+                    bytes.extend(more);
+                    count += records.len();
+                    replies.push(reply);
+                }
+                Err(error) => self.reject(records.len(), reply, &error),
+            }
+        }
+        match journal_records(&bytes) {
+            Ok(records) => Some(Batch {
+                atomic,
+                lease,
+                records,
+                count,
+                replies,
+            }),
+            Err(error) => {
+                self.status.lock_unpoisoned().unsaved_records -= count;
+                for reply in replies {
+                    self.reject(0, reply, &error);
+                }
+                None
+            }
+        }
     }
-    Ok(())
-}
 
-fn disconnect(rx: flume::Receiver<Request>, status: &Mutex<WriterStatus>) {
-    let mut status = status.lock_unpoisoned();
-    drop(rx.drain());
-    drop(rx);
-    status.unsaved_records = 0;
+    fn reject(&self, count: usize, reply: Reply, error: impl ToString) {
+        self.status.lock_unpoisoned().unsaved_records -= count;
+        let _ = reply.send(Err(writer_error(self.session_id, error)));
+    }
+
+    /// Sends `batch` until the store acknowledges it. False when the writer
+    /// closed or gave up meanwhile.
+    async fn write(&mut self, mut batch: Batch) -> bool {
+        if batch.records.is_empty() {
+            self.acknowledge(batch);
+            return true;
+        }
+        let mut attempts = 0;
+        let mut backoff = INITIAL_BACKOFF;
+        loop {
+            let (store, state, id, base_ord) = (
+                Arc::clone(&self.store),
+                self.state.clone(),
+                self.session_id,
+                self.next_ord,
+            );
+            let (lease, records) = (batch.lease.clone(), batch.records.clone());
+            let result = self
+                .stalled(smol::unblock(move || {
+                    with_lease(&*store, state.as_ref(), id, lease.as_ref(), |lease| {
+                        Ok(store.append(lease, &id.to_string(), base_ord, records)?)
+                    })
+                }))
+                .await;
+            let error = match result {
+                Ok(ack) => {
+                    self.next_ord = ack.next_ord;
+                    self.next_seq = ack.next_seq;
+                    self.acknowledge(batch);
+                    return true;
+                }
+                Err(error) => error,
+            };
+            let kind = failure(&error);
+            if kind != Failure::Unreachable {
+                attempts += 1;
+            }
+            if batch.atomic && kind == Failure::Transient {
+                let error = writer_error(self.session_id, error);
+                self.status.lock_unpoisoned().unsaved_records -= batch.count;
+                self.report(Some(error.clone()));
+                for reply in batch.replies {
+                    let _ = reply.send(Err(error.clone()));
+                }
+                return true;
+            }
+            if kind == Failure::Terminal || attempts == MAX_ATTEMPTS {
+                let error = self.abandon(&error, attempts);
+                if batch.atomic {
+                    self.status.lock_unpoisoned().unsaved_records -= batch.count;
+                }
+                for reply in batch.replies {
+                    let _ = reply.send(Err(error.clone()));
+                }
+                self.refuse(error).await;
+                return false;
+            }
+            let error = writer_error(self.session_id, error);
+            let retained = batch.count;
+            let degraded = writer_error(
+                self.session_id,
+                format!("{}; retrying {retained} records", error.message),
+            );
+            self.report(Some(degraded));
+            warn!(session_id = %self.session_id, %error, retained, "session has unsaved records; retrying");
+            if !batch.atomic {
+                for reply in mem::take(&mut batch.replies) {
+                    let _ = reply.send(Err(error.clone()));
+                }
+            }
+            smol::Timer::after(backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+            self.pending.extend(self.rx.try_iter());
+            if self.close_if_requested() {
+                return false;
+            }
+            if !batch.atomic {
+                self.fail_atomic(&error);
+            }
+        }
+    }
+
+    fn acknowledge(&self, batch: Batch) {
+        {
+            let mut status = self.status.lock_unpoisoned();
+            status.unsaved_records -= batch.count;
+            status.error = None;
+        }
+        update_journals(&self.journals, None);
+        for reply in batch.replies {
+            let _ = reply.send(Ok(AppendAck {
+                next_seq: self.next_seq,
+            }));
+        }
+    }
+
+    /// While plain records wait for a retry, atomic writes queued behind them
+    /// fail at once instead of waiting.
+    fn fail_atomic(&mut self, error: &WriterError) {
+        let status = &self.status;
+        self.pending.retain(|request| {
+            if !request.payload.is_atomic() {
+                return true;
+            }
+            status.lock_unpoisoned().unsaved_records -= request.payload.count();
+            let _ = request.reply.send(Err(error.clone()));
+            false
+        });
+    }
+
+    fn report(&self, error: Option<WriterError>) {
+        self.status.lock_unpoisoned().error = error.clone();
+        update_journals(&self.journals, error.map(|error| error.to_string()));
+    }
+
+    fn abandon(&self, error: &SessionError, attempts: u32) -> WriterError {
+        let error = writer_error(
+            self.session_id,
+            format!("{error}; gave up after {attempts} attempts, {ABANDONED}"),
+        );
+        warn!(session_id = %self.session_id, %error, attempts, "session writer abandoned");
+        self.report(Some(error.clone()));
+        error
+    }
+
+    /// Fails every request from now on, until a close. Plain records stay
+    /// counted as unsaved: they never reached the store.
+    async fn refuse(&mut self, error: WriterError) {
+        loop {
+            let request = match self.pending.pop_front() {
+                Some(request) => request,
+                None => match self.rx.recv_async().await {
+                    Ok(request) => request,
+                    Err(_) => return,
+                },
+            };
+            if matches!(request.payload, Payload::Close) {
+                self.pending.push_back(request);
+                self.close_if_requested();
+                return;
+            }
+            if request.payload.is_atomic() {
+                self.status.lock_unpoisoned().unsaved_records -= request.payload.count();
+            }
+            let _ = request.reply.send(Err(error.clone()));
+        }
+    }
+
+    /// A write the store never confirms raises no error, so flag it as
+    /// degraded once it outlives `stall_after`. Completion replaces the flag
+    /// with its outcome.
+    async fn stalled<T>(&self, work: impl Future<Output = T>) -> T {
+        let mut work = pin!(work);
+        let stall_after = self.stall_after;
+        let finished = smol::future::or(async { Some(work.as_mut().await) }, async {
+            smol::Timer::after(stall_after).await;
+            None
+        })
+        .await;
+        if let Some(output) = finished {
+            return output;
+        }
+        let error = writer_error(
+            self.session_id,
+            format!("{STALLED} after {stall_after:?}; changes are waiting in memory"),
+        );
+        warn!(session_id = %self.session_id, after = ?stall_after, "session write stalled");
+        self.report(Some(error));
+        work.await
+    }
 }
 
 fn update_journals(journals: &Mutex<Vec<Weak<SessionJournal>>>, error: Option<String>) {
@@ -871,34 +803,31 @@ fn update_journals(journals: &Mutex<Vec<Weak<SessionJournal>>>, error: Option<St
     }
 }
 
-pub fn delete(directory: &Path, session_id: MakimaId) -> Result<(), SessionError> {
-    forget(directory, session_id)?;
-    StoredSession::delete_from(session_id, directory)
+/// Closes the session's writer, then deletes the session from the store.
+/// Blocks on the store.
+pub fn delete(state: &StateDir, session_id: MakimaId) -> Result<(), SessionError> {
+    forget(state, session_id)?;
+    StoredSession::delete(session_id, state)
 }
 
-pub fn forget(directory: &Path, session_id: MakimaId) -> Result<(), SessionError> {
-    let path =
-        absolute(directory.join(format!("{session_id}.jsonl"))).map_err(StorageError::from)?;
-    let writer = WRITERS
-        .get_or_init(Mutex::default)
-        .lock_unpoisoned()
-        .get(&path)
-        .cloned();
+pub fn forget(state: &StateDir, session_id: MakimaId) -> Result<(), SessionError> {
+    let key = (state.path().to_path_buf(), session_id);
+    let writer = WRITERS.lock_unpoisoned().get(&key).cloned();
     if let Some(writer) = writer {
         smol::block_on(writer.close())
-            .map_err(|error| StorageError::from(io::Error::other(error)))?;
-        evict(&path, &writer);
+            .map_err(|error| StorageError::from(std::io::Error::other(error)))?;
+        evict(&key, &writer);
     }
     Ok(())
 }
 
-fn evict(path: &Path, writer: &SessionWriter) {
-    let mut writers = WRITERS.get_or_init(Mutex::default).lock_unpoisoned();
+fn evict(key: &WriterKey, writer: &SessionWriter) {
+    let mut writers = WRITERS.lock_unpoisoned();
     if writers
-        .get(path)
+        .get(key)
         .is_some_and(|current| Arc::ptr_eq(&current.0, &writer.0))
     {
-        writers.remove(path);
+        writers.remove(key);
     }
 }
 

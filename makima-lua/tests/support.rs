@@ -9,7 +9,7 @@ use makima_agent::SubmitWhen;
 use makima_lua::test_support::PluginHostTestExt;
 use makima_providers::PreparedProvider;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use makima_agent::actor::{AgentContextSnapshot, EffectiveAgentConfig};
@@ -50,12 +50,15 @@ use makima_providers::{
 use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::session_state::{StateChange, StoredOptions, StoredStateRecord};
-use makima_storage::sessions::{SESSIONS_DIR, Session};
+use makima_storage::sessions::{SESSIONS_DIR, Session, journal_records, load_jsonl};
+use makima_storage::store::{CwdKey, NewSession};
 use serde_json::Value;
 
 pub static BUNDLE: Bundle = Bundle::new(&makima_plugins::PLUGINS);
 
 const PARKED_ROOT_PROMPT: &str = "parked root turn";
+const CRASH_PREFIX: &str = "crash prefix";
+const PARKED_SESSIONS_DIR: &str = "sessions.parked";
 
 /// A provider that hands back canned single-turn responses so a run completes
 /// deterministically without any network or credentials. It records the
@@ -550,10 +553,7 @@ impl RestartHost {
             snapshot.histories,
         )
         .unwrap();
-        let checkpoint = Arc::new(
-            SessionWriter::open_session(&state.ensure_subdir(SESSIONS_DIR).unwrap(), &session)
-                .unwrap(),
-        );
+        let checkpoint = Arc::new(SessionWriter::open_session(&state, &session).unwrap());
         context
             .permissions
             .bind_journal(Arc::clone(&journal), None)
@@ -722,25 +722,26 @@ impl RestartHost {
         self.restart_from(state_dir, published)
     }
 
-    fn journal_path(&self, state_dir: &Path) -> PathBuf {
-        state_dir
-            .join(SESSIONS_DIR)
-            .join(format!("{}.jsonl", self.session.id))
-    }
-
     pub fn capture_journal(&self, state_dir: &Path) -> Vec<u8> {
         smol::block_on(bounded_at(
             "crash restart capture durable prefix",
             self.manager.journal().flush(),
         ))
         .unwrap();
-        std::fs::read(self.journal_path(state_dir)).unwrap()
+        StateDir::from_path(state_dir.into())
+            .store()
+            .unwrap()
+            .load_all(&self.session.id.to_string())
+            .unwrap()
+            .into_iter()
+            .flat_map(|record| [record.payload.into_bytes(), vec![b'\n']])
+            .flatten()
+            .collect()
     }
 
-    /// Suspends this host and restarts from `published`, the journal bytes a
-    /// crash would have left on disk.
+    /// Suspends this host and restarts from `published`, the journal records
+    /// a crash would have left in the store.
     pub fn restart_from(self, state_dir: &Path, published: Vec<u8>) -> Self {
-        let path = self.journal_path(state_dir);
         let files = self.fs.files();
         let plugins = self.plugins.clone();
         let session_id = self.session.id;
@@ -752,13 +753,11 @@ impl RestartHost {
         ));
         assert!(report.timed_out.is_empty(), "{report:?}");
         drop(self);
-        forget(&state_dir.join(SESSIONS_DIR), session_id).unwrap();
-        std::fs::write(&path, published).unwrap();
         let state = StateDir::from_path(state_dir.into());
-        let seed = TestSession::load(session_id, &state).unwrap();
-        let checkpoint =
-            SessionWriter::open_session(&state.ensure_subdir(SESSIONS_DIR).unwrap(), &seed)
-                .unwrap();
+        forget(&state, session_id).unwrap();
+        let seed: TestSession = load_jsonl(&published, CRASH_PREFIX).unwrap();
+        republish(&state, &seed, &published);
+        let checkpoint = SessionWriter::open_session(&state, &seed).unwrap();
         smol::block_on(bounded_at(
             "crash restart publish recovery",
             checkpoint.recover(
@@ -815,6 +814,35 @@ impl RestartHost {
             None => Self::open(state_dir, session_id, fs, plugins),
         }
     }
+}
+
+/// Replaces the stored journal of `seed` with the `published` records. The
+/// sessions dir is moved aside meanwhile, so the delete keeps the offloaded
+/// tool output a crash would have left.
+fn republish(state: &StateDir, seed: &TestSession, published: &[u8]) {
+    let store = state.store().unwrap();
+    let id = seed.id.to_string();
+    let log_version = store.journal_head(&id).unwrap().unwrap().log_version;
+    let sessions = state.path().join(SESSIONS_DIR);
+    let parked = state.path().join(PARKED_SESSIONS_DIR);
+    let moved = std::fs::rename(&sessions, &parked).is_ok();
+    store.delete_session(&id, None).unwrap();
+    if moved {
+        std::fs::rename(&parked, &sessions).unwrap();
+    }
+    let lease = store.claim(&id, std::process::id(), None).unwrap().unwrap();
+    let head = NewSession {
+        id,
+        cwd: CwdKey::new(&seed.cwd),
+        parent_id: seed.parent().map(|parent| parent.session.to_string()),
+        model: serde_json::to_string(&seed.model).unwrap(),
+        log_version,
+        created_at: seed.created_at,
+    };
+    store
+        .publish_session(&lease, head, journal_records(published).unwrap())
+        .unwrap();
+    store.release(&lease).unwrap();
 }
 
 /// Installs a root on {host} running {config}, parked inside one managed

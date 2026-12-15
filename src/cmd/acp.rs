@@ -14,6 +14,7 @@ use makima_providers::ModelId;
 use makima_storage::StateDir;
 
 use crate::cli::Cli;
+use crate::storage_setup::open_store_or_warn;
 use crate::{logging, setup};
 
 pub fn run(
@@ -23,6 +24,7 @@ pub fn run(
     trust_mode: TrustMode,
 ) -> Result<()> {
     let storage = StateDir::resolve().context("resolve data directory")?;
+    open_store_or_warn(&storage)?;
 
     let trust = project::resolve(&storage, &cwd, trust_mode);
     load_env_files(&trust.project_config);

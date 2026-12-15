@@ -2293,10 +2293,7 @@ impl SessionJournal {
         for address in Self::state_addresses(&commit) {
             state.plugin_state.reservations.remove(&address);
         }
-        if let Ok(ack) = &ack {
-            if let Some(error) = &ack.warning {
-                tracing::warn!(%error, "agent revision is visible but durability is uncertain");
-            }
+        if ack.is_ok() {
             let histories = commit.histories.keys().copied().collect();
             let history_epochs = Self::changed_history_epochs(&entry.snapshot, &commit);
             let merge = |snapshot: &mut SessionJournalSnapshot| {

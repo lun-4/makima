@@ -11,6 +11,7 @@ use crate::session::AnswerKey;
 use makima_config::locations::{PERMISSIONS_FILE, PROJECT_DIR};
 use makima_domain::id::AgentId;
 use makima_providers::{Message, TokenUsage};
+use makima_storage::StateDir;
 use makima_storage::session_state::StateChange;
 use makima_storage::sessions::Session;
 use std::sync::Barrier;
@@ -1257,10 +1258,10 @@ fn permission_rules_restart_from_disk_without_duplicate_records(yolo: Option<boo
     manager.bind_journal(Arc::clone(&journal), None).unwrap();
     manager.add_session_rule(allow_rule("cargo *"));
     journal.snapshot().apply_to(&mut session).unwrap();
-    session.save_to(directory.path()).unwrap();
+    let state = StateDir::from_path(directory.path().to_path_buf());
+    session.save(&state).unwrap();
     let loaded =
-        Session::<Message, TokenUsage, crate::ToolOutput>::load_from(session.id, directory.path())
-            .unwrap();
+        Session::<Message, TokenUsage, crate::ToolOutput>::load(session.id, &state).unwrap();
     let folded = loaded.latest_state().unwrap();
     let restored = seeded_mgr(false);
     let folded = folded.scopes.get(&None).unwrap();

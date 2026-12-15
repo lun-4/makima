@@ -1,7 +1,6 @@
 use crate::BUNDLE;
 use makima_agent::rewind::RewindOutcome;
 
-use super::actions::REWIND_UNCERTAIN;
 use super::commands::{command_target_index, live_session_row};
 use super::config::CONFIG_EXPIRED_ERR;
 use super::config::{ConfigTarget, reserve_config_change};
@@ -32,6 +31,7 @@ use makima_agent::session::options::{
     DISABLED_VALUE, ENABLED_VALUE, FAST_OPTION_ID, WORKFLOW_OPTION_ID,
 };
 use makima_agent::session::{SessionEvent, SessionPersistence};
+use makima_agent::test_util::{GateCall, GateStore};
 use makima_commands::{BuiltinOperation, CommandError, HostResponse};
 use makima_lua::orchestration::{PinnedCommandTarget, TrustedTarget};
 use makima_lua::session_snapshot::{STATUS_IDLE, STATUS_WORKING};
@@ -39,6 +39,7 @@ use makima_lua::{SessionRequest, UiReply};
 use makima_providers::{Message, ModelId, PreparedProvider};
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::session_lock::SessionPublicationGuard;
+use makima_storage::store::{LeaseToken, RecordIn, SqliteStore, Store, StoreError};
 use serde_json::json;
 use std::sync::Mutex;
 
@@ -51,7 +52,7 @@ use makima_agent::session::writer::SessionWriter;
 use makima_agent::tools::offload::OffloadStore;
 use makima_domain::id::SessionRef;
 use makima_storage::StorageError;
-use makima_storage::sessions::{SessionError, SessionRecord};
+use makima_storage::sessions::{SESSIONS_DIR, SessionError, SessionRecord};
 
 mod config;
 mod discovery;
@@ -192,8 +193,6 @@ use makima_agent::session::options::{
     SessionOptionsSnapshot, YOLO_OPTION_ID,
 };
 
-use makima_agent::session::writer::SessionIo;
-
 use makima_agent::tools::ToolRegistry;
 
 use makima_agent::tools::offload::{MAX_OFFLOAD_SESSION_BYTES, OffloadBackend, OffloadError};
@@ -217,13 +216,7 @@ use makima_providers::{Effort, ModelCapabilities, TokenUsage};
 
 use ratatui::{Terminal, backend::TestBackend};
 
-use std::{
-    fs,
-    io::{Seek, SeekFrom, Write},
-    mem,
-    pin::Pin,
-    sync::atomic::AtomicBool,
-};
+use std::{fs, mem, pin::Pin, sync::atomic::AtomicBool};
 
 use tempfile::TempDir;
 
@@ -396,6 +389,11 @@ pub(super) fn pump_until(
 }
 
 const TEST_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// A pid no live process on this machine has.
+const FAKE_PID: u32 = u32::MAX - 1;
+/// SQLite rebuilds the WAL index from the copied WAL, so a crash snapshot
+/// never carries the live process's shared memory.
+const WAL_INDEX_SUFFIX: &str = "-shm";
 
 pub(super) type DiscoveredModels = Arc<std::sync::Mutex<Vec<makima_providers::ModelInfo>>>;
 
@@ -475,7 +473,6 @@ fn run_event_loop(
         last_focused: None,
         terminal_focused: true,
         notifier: None,
-        sessions_dir: ctx.sessions_dir.clone(),
         orchestration: {
             let orchestration = Arc::new(AgentOrchestration::new(ctx.catalog.models()));
             ctx.catalog.attach(&orchestration);
@@ -591,7 +588,6 @@ impl RuntimeHarness {
         catalog: ModelCatalog,
     ) -> Self {
         let storage = StateDir::from_path(temp_dir.path().to_path_buf());
-        let sessions_dir = storage.ensure_subdir(SESSIONS_DIR).unwrap();
         let command_registry = makima_commands::CommandRegistry::new();
         let command_runtime = Arc::new(CommandRuntime::new_for_test(
             &[],
@@ -627,7 +623,6 @@ impl RuntimeHarness {
             prepare_provider: default_model_preparer(Arc::clone(&providers)),
             providers,
             storage,
-            sessions_dir,
             config: AgentConfig::default(),
             ui_config: UiConfig::default(),
             input_history_size: 100,
@@ -712,7 +707,7 @@ impl RuntimeHarness {
             )
             .collect();
         records.sort_by_key(|(seq, _)| *seq);
-        let writer = SessionWriter::open_session(&self.ctx().sessions_dir, session).unwrap();
+        let writer = SessionWriter::open_session(&self.ctx().storage, session).unwrap();
         smol::block_on(writer.append_owned(
             records.into_iter().map(|(_, record)| record).collect(),
             guard,
@@ -740,7 +735,12 @@ impl RuntimeHarness {
 
     fn snapshot_crash(self, runtime: SessionRuntime) -> Self {
         let recovery = tempfile::tempdir().unwrap();
+        let lease = session_lock::held(&self.ctx().storage, &runtime.id()).unwrap();
         copy_crash_snapshot(self._temp_dir.path(), recovery.path());
+        SqliteStore::open(recovery.path())
+            .unwrap()
+            .release(&lease)
+            .unwrap();
         release_runtime(runtime);
         drop(self);
         Self::in_dir(recovery, PermissionsConfig::default())
@@ -760,7 +760,7 @@ fn copy_crash_snapshot(source: &Path, destination: &Path) {
         let entry = entry.unwrap();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.ends_with(".lock") || name_str.ends_with(".lock.owner") {
+        if name_str.ends_with(WAL_INDEX_SUFFIX) {
             continue;
         }
         let target = destination.join(&name);
@@ -772,6 +772,34 @@ fn copy_crash_snapshot(source: &Path, destination: &Path) {
             fs::copy(entry.path(), target).unwrap();
         }
     }
+}
+
+/// Moves the lease this process holds on `id` to a live foreign owner.
+fn hand_lease_to_another_process(storage: &StateDir, id: &MakimaId) {
+    let store = storage.store().unwrap();
+    let lease = session_lock::held(storage, id).expect("this process holds the lease");
+    store.release(&lease).unwrap();
+    claim_as_another_process(storage, id);
+}
+
+fn claim_as_another_process(storage: &StateDir, id: &MakimaId) -> LeaseToken {
+    storage
+        .store()
+        .unwrap()
+        .claim(&id.to_string(), FAKE_PID, None)
+        .unwrap()
+        .expect("foreign claim succeeds")
+}
+
+fn stored_payloads(storage: &StateDir, id: &MakimaId) -> Vec<String> {
+    storage
+        .store()
+        .unwrap()
+        .load_all(&id.to_string())
+        .unwrap()
+        .into_iter()
+        .map(|record| record.payload)
+        .collect()
 }
 
 pub(super) fn shutdown_manager(manager: &makima_agent::AgentManagerHandle) {

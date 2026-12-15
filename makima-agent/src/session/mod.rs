@@ -1,6 +1,8 @@
 use makima_providers::PreparedProvider;
 use std::{path::Path, sync::Arc};
 
+use makima_storage::StateDir;
+
 use makima_domain::id::MakimaId;
 use makima_domain::title::normalize_title;
 use makima_domain::{ModelId, StoredThinking};
@@ -91,18 +93,24 @@ impl ResetSeed {
 }
 
 pub async fn set_title(
-    directory: &Path,
+    storage: &StateDir,
     id: MakimaId,
     title: String,
 ) -> Result<(), OpenSessionError> {
-    let mut lease = session_lock::claim(directory, &id)?.ok_or(OpenSessionError::Busy(id))?;
-    let session = StoredSession::load_from(id, directory)?;
-    let writer = SessionWriter::open_leased(directory, &session, &mut lease)?;
+    let claiming = storage.clone();
+    let (mut lease, session) = smol::unblock(move || {
+        let lease = session_lock::claim(&claiming, &id)?.ok_or(OpenSessionError::Busy(id))?;
+        let session = StoredSession::load(id, &claiming)?;
+        Ok::<_, OpenSessionError>((lease, session))
+    })
+    .await?;
+    let writer = SessionWriter::open_leased(storage, &session, &mut lease)?;
     writer
         .append(vec![SessionRecord::Title {
             title: normalize_title(&title),
         }])
         .await?;
+    smol::unblock(move || lease.release()).await?;
     Ok(())
 }
 

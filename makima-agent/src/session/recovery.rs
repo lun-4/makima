@@ -26,13 +26,12 @@ use makima_storage::{
     session_state::StoredStateRecord, session_state::StoredTurnFailure,
     session_state::StoredTurnFailureKind, session_state::StoredTurnOutcome,
     session_state::StoredTurnProvenance, session_state::StoredTurnResult,
-    session_state::StoredTurnStatus, sessions::HistorySnapshot, sessions::SESSIONS_DIR,
-    sessions::Session, sessions::SessionError, sessions::SessionRecord, sessions::next_epoch,
+    session_state::StoredTurnStatus, sessions::HistorySnapshot, sessions::Session,
+    sessions::SessionError, sessions::SessionRecord, sessions::next_epoch, store::StoreError,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, io,
-    path::PathBuf,
+    env,
     sync::Arc,
 };
 
@@ -77,7 +76,7 @@ pub enum OpenSessionError {
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error(transparent)]
-    Lock(#[from] io::Error),
+    Store(#[from] StoreError),
     #[error(transparent)]
     Writer(#[from] WriterError),
     #[error(transparent)]
@@ -90,26 +89,37 @@ pub struct SessionOpening {
     pub resumed: bool,
     pub warning: Option<String>,
     lease: ClaimedSessionLock,
-    directory: PathBuf,
 }
 
+/// A session claimed and loaded (or seeded), before its model is chosen.
+pub struct ClaimedSource {
+    session: StoredSession,
+    resumed: bool,
+    lease: ClaimedSessionLock,
+}
+
+/// Blocks on the store; see [`claim_source`] for async callers.
 pub fn open_session(
     storage: &StateDir,
     source: SessionSource,
     model: OpenModel<'_>,
     resume_cwd: Option<&str>,
 ) -> Result<SessionOpening, OpenSessionError> {
+    claim_source(storage, source, resume_cwd)?.into_opening(model)
+}
+
+/// Claims the session's lease and loads it. Blocks on the store.
+pub fn claim_source(
+    storage: &StateDir,
+    source: SessionSource,
+    resume_cwd: Option<&str>,
+) -> Result<ClaimedSource, OpenSessionError> {
     let id = match &source {
         SessionSource::Existing(id) => *id,
         SessionSource::New(seed) | SessionSource::ExistingOrNew(seed) => seed.id,
     };
-    let directory = storage.ensure_subdir(SESSIONS_DIR)?;
-    let lease = session_lock::claim(&directory, &id)?.ok_or(OpenSessionError::Busy(id))?;
-    let loaded = lease
-        .publication_guard()
-        .publish(|| StoredSession::load_from(id, &directory))?
-        .ok_or(OpenSessionError::LockLost(id))?;
-    let (mut session, resumed) = match (source, loaded) {
+    let lease = session_lock::claim(storage, &id)?.ok_or(OpenSessionError::Busy(id))?;
+    let (session, resumed) = match (source, StoredSession::load(id, storage)) {
         (SessionSource::New(_), Ok(_)) => return Err(OpenSessionError::Exists(id)),
         (_, Ok(session)) => {
             if let Some(cwd) = resume_cwd
@@ -125,33 +135,48 @@ pub fn open_session(
         ) => (seed, false),
         (_, Err(error)) => return Err(error.into()),
     };
-    let (selected, warning) = model.select(&session)?;
-    if resumed
-        && (session.token_usage != TokenUsage::default() || !session.usage_by_model().is_empty())
-    {
-        let view = session.latest_state()?;
-        let fast = view
-            .scopes
-            .get(&session.root_agent_id())
-            .and_then(|scope| scope.config.as_ref())
-            .map_or(session.meta.fast, |config| config.fast);
-        let tokens = session.token_usage;
-        settle_session(
-            &tokens,
-            session.usage_by_model_mut(),
-            &selected,
-            fast,
-            model.providers,
-        );
-    }
-    Ok(SessionOpening {
+    Ok(ClaimedSource {
         session,
-        model: selected,
         resumed,
-        warning,
         lease,
-        directory,
     })
+}
+
+impl ClaimedSource {
+    pub fn into_opening(self, model: OpenModel<'_>) -> Result<SessionOpening, OpenSessionError> {
+        let Self {
+            mut session,
+            resumed,
+            lease,
+        } = self;
+        let (selected, warning) = model.select(&session)?;
+        if resumed
+            && (session.token_usage != TokenUsage::default()
+                || !session.usage_by_model().is_empty())
+        {
+            let view = session.latest_state()?;
+            let fast = view
+                .scopes
+                .get(&session.root_agent_id())
+                .and_then(|scope| scope.config.as_ref())
+                .map_or(session.meta.fast, |config| config.fast);
+            let tokens = session.token_usage;
+            settle_session(
+                &tokens,
+                session.usage_by_model_mut(),
+                &selected,
+                fast,
+                model.providers,
+            );
+        }
+        Ok(SessionOpening {
+            session,
+            model: selected,
+            resumed,
+            warning,
+            lease,
+        })
+    }
 }
 
 impl OpenModel<'_> {
@@ -215,7 +240,7 @@ impl SessionOpening {
             tracing::warn!(%warning, "legacy mode restoration fell back to read-only");
         }
         let writer = Arc::new(SessionWriter::open_leased(
-            &self.directory,
+            storage,
             &self.session,
             &mut self.lease,
         )?);

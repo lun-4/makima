@@ -291,10 +291,10 @@ impl EventLoop<'_> {
                 if let Some(store) = runtime.as_ref().and_then(|rt| rt.handles.offload.as_ref()) {
                     store.request_close();
                 }
-                let sessions_dir = self.ctx.sessions_dir.clone();
+                let storage = self.ctx.storage.clone();
                 let reply_tx = reply_tx.clone();
                 smol::spawn(async move {
-                    let _ = reply_tx.send(delete_session(runtime, sessions_dir, id).await);
+                    let _ = reply_tx.send(delete_session(runtime, storage, id).await);
                 })
                 .detach();
                 None
@@ -343,7 +343,7 @@ impl EventLoop<'_> {
                     }
                     runtime.app.set_title(title);
                 } else {
-                    smol::block_on(set_title(&self.ctx.sessions_dir, id, title))
+                    smol::block_on(set_title(&self.ctx.storage, id, title))
                         .map_err(|error| error.to_string())?;
                 }
                 Ok(json!(true))

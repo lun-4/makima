@@ -1,11 +1,11 @@
-use std::io;
-use std::path::Path;
 use std::time::Duration;
 
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use makima_domain::id::MakimaId;
+use makima_storage::StateDir;
 use makima_storage::session_lock::{self, ClaimedSessionLock, SessionPublicationGuard};
+use makima_storage::store::StoreError;
 use tracing::warn;
 
 use crate::components::ExitRequest;
@@ -17,6 +17,7 @@ pub(super) const LOCK_LOST_MSG: &str =
 pub(super) const LOCK_LOST_REPLACEMENT_ERR: &str = "session lock was lost; replacement is disabled";
 pub(super) const LOCK_UNAVAILABLE_REPLACEMENT_ERR: &str =
     "session lock ownership is unavailable; replacement is disabled";
+const HEARTBEAT_TIMED_OUT: &str = "session lock heartbeat did not finish before shutdown timeout";
 
 pub(super) enum SessionLockState {
     Held(ClaimedSessionLock),
@@ -24,7 +25,7 @@ pub(super) enum SessionLockState {
 }
 
 pub(super) struct HeartbeatCompletion {
-    pub(super) result: io::Result<session_lock::LockBeat>,
+    pub(super) result: Result<session_lock::LockBeat, StoreError>,
     pub(super) lease: Option<ClaimedSessionLock>,
 }
 
@@ -120,8 +121,12 @@ pub(super) fn start_runtime_heartbeat_with<F>(
     internal_tx: &flume::Sender<InternalEvent>,
     heartbeat: F,
 ) where
-    F: FnOnce(ClaimedSessionLock) -> (ClaimedSessionLock, io::Result<session_lock::LockBeat>)
-        + Send
+    F: FnOnce(
+            ClaimedSessionLock,
+        ) -> (
+            ClaimedSessionLock,
+            Result<session_lock::LockBeat, StoreError>,
+        ) + Send
         + 'static,
 {
     let lease = match runtime.session_lock.take() {
@@ -188,17 +193,15 @@ pub(super) fn settle_lock_state(
     }
 }
 
-pub(super) fn release_lock_state(state: Option<SessionLockState>) -> io::Result<()> {
+pub(super) fn release_lock_state(state: Option<SessionLockState>) -> Result<()> {
     match settle_lock_state(state, AGENT_SHUTDOWN_TIMEOUT) {
-        LockSettlement::Held(lease) => lease.release(),
+        LockSettlement::Held(lease) => Ok(lease.release()?),
         LockSettlement::Lost | LockSettlement::None => Ok(()),
-        LockSettlement::TimedOut => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "session lock heartbeat did not finish before shutdown timeout",
-        )),
+        LockSettlement::TimedOut => Err(eyre!(HEARTBEAT_TIMED_OUT)),
     }
 }
 
-pub(super) fn claim_lock(dir: &Path, id: &MakimaId) -> Result<ClaimedSessionLock> {
+/// Blocks on the store.
+pub(super) fn claim_lock(dir: &StateDir, id: &MakimaId) -> Result<ClaimedSessionLock> {
     session_lock::claim(dir, id)?.ok_or_else(|| eyre!(session_lock::OPEN_ELSEWHERE_MSG))
 }
