@@ -8,7 +8,8 @@ use makima_domain::id::{AgentId, TurnId};
 use makima_storage::{
     StateDir, checkpoint::CheckpointClaim, checkpoint::CheckpointPublication,
     plans::PLAN_STATE_KEY, plans::PLAN_STATE_VERSION, plans::PlanEntry, plans::PlanSlot,
-    session_state::StoredAgentConfig, session_state::StoredTurnOrigin, sessions::load_jsonl,
+    session_state::StoredAgentConfig, session_state::StoredTurnOrigin, sessions::encode_records,
+    sessions::journal_records, sessions::load_jsonl, store::CwdKey, store::NewSession,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -858,4 +859,78 @@ fn rejected_recovery_does_not_publish_or_expose_results() {
                 .is_empty()
         );
     });
+}
+
+#[test_case(2, true; "v2_meta")]
+#[test_case(2, false; "v2_record")]
+#[test_case(3, false; "v3_record")]
+fn legacy_queued_records_restore_as_held_root_input(version: u32, in_meta: bool) {
+    const QUEUED: [&str; 2] = ["first queued prompt", "second queued prompt"];
+    let tmp = TempDir::new().unwrap();
+    let storage = StateDir::from_path(tmp.path().to_path_buf());
+    let id = MakimaId::generate();
+    let mut meta = json!({"t":"meta", "title":"legacy", "token_usage":TokenUsage::default(), "updated_at":2, "input_draft":DRAFT});
+    let mut records =
+        vec![json!({"t":"header", "v":version, "id":id, "model":MODEL, "cwd":CWD, "created_at":1})];
+    if in_meta {
+        meta["queued_messages"] = json!(QUEUED);
+        records.push(meta);
+    } else {
+        records.push(meta);
+        records.push(json!({"t":"queued", "messages":QUEUED}));
+    }
+    let store = storage.store().unwrap();
+    let lease = store.claim(&id.to_string(), 0, None).unwrap().unwrap();
+    store
+        .publish_session(
+            &lease,
+            NewSession {
+                id: id.to_string(),
+                cwd: CwdKey::new(CWD),
+                parent_id: None,
+                model: json!(MODEL).to_string(),
+                log_version: version,
+                created_at: 1,
+            },
+            journal_records(&encode_records(&records).unwrap()).unwrap(),
+        )
+        .unwrap();
+    store.release(&lease).unwrap();
+    let startup = Model::from_id(ModelId::parse(MODEL).unwrap());
+    let providers = makima_providers::test_util::offline_ids(&["test"]);
+    let policy = ModelPolicy::new(&[], &[]).unwrap();
+    for _reopen in 0..2 {
+        let opening = open_session(
+            &storage,
+            SessionSource::Existing(id),
+            OpenModel {
+                startup: &startup,
+                explicit: false,
+                providers: &providers,
+                policy: &policy,
+            },
+            Some(CWD),
+        )
+        .unwrap();
+        let (writer, lease, recovered) =
+            smol::block_on(opening.recover(&storage, &ModeRegistry::builtin())).unwrap();
+        let session = recovered.session();
+        assert_eq!(session.meta.input_draft.as_deref(), Some(DRAFT));
+        let root = session.root_agent_id().unwrap();
+        let view = session.latest_state().unwrap();
+        let scope = &view.scopes[&Some(root)];
+        assert!(scope.input_held);
+        let queued: Vec<String> = scope
+            .admitted
+            .iter()
+            .map(|(turn, origin)| {
+                assert!(scope.holds_input(origin, false));
+                serde_json::from_value::<AgentInput>(scope.turn_inputs[turn].clone())
+                    .unwrap()
+                    .message
+            })
+            .collect();
+        assert_eq!(queued, QUEUED);
+        drop((writer, lease));
+    }
 }

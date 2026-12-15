@@ -11,7 +11,7 @@ use crate::{
 use makima_domain::ModelPolicy;
 use makima_domain::{
     conversation::{ConversationRelation, ConversationState},
-    id::MakimaId,
+    id::{MakimaId, TurnId},
 };
 use makima_providers::{
     ContentBlock, Message, Model, ProviderRegistry, Role, TokenUsage, settle_session,
@@ -24,10 +24,11 @@ use makima_storage::{
     session_state::StoredCancellationReason, session_state::StoredDelivery,
     session_state::StoredDeliveryOp, session_state::StoredPayload,
     session_state::StoredStateRecord, session_state::StoredTurnFailure,
-    session_state::StoredTurnFailureKind, session_state::StoredTurnOutcome,
-    session_state::StoredTurnProvenance, session_state::StoredTurnResult,
-    session_state::StoredTurnStatus, sessions::HistorySnapshot, sessions::Session,
-    sessions::SessionError, sessions::SessionRecord, sessions::next_epoch, store::StoreError,
+    session_state::StoredTurnFailureKind, session_state::StoredTurnOrigin,
+    session_state::StoredTurnOutcome, session_state::StoredTurnProvenance,
+    session_state::StoredTurnResult, session_state::StoredTurnStatus, sessions::HistorySnapshot,
+    sessions::Session, sessions::SessionError, sessions::SessionRecord, sessions::next_epoch,
+    store::StoreError,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -234,6 +235,7 @@ impl SessionOpening {
             .root_agent_id()
             .unwrap_or_else(AgentId::generate);
         self.session.bind_root_id(root)?;
+        adopt_legacy_queue(&mut self.session, root)?;
         if self.resumed
             && let Some(warning) = resolve_legacy_mode(&mut self.session, modes, storage)?
         {
@@ -309,6 +311,51 @@ pub fn seed_fork(
         seed.push_state(StoredStateRecord {
             seq: seed.next_state_seq(),
             agent,
+            generation,
+            change,
+        });
+    }
+    Ok(())
+}
+
+/// Records the prompts a v2 or v3 log queued for the root as held root input,
+/// so they reopen in its queue. Run before the writer opens: the v4 rewrite
+/// then carries them, and the next open finds no legacy queue.
+pub(crate) fn adopt_legacy_queue(
+    session: &mut StoredSession,
+    root: AgentId,
+) -> Result<(), SessionError> {
+    let queue = session.take_legacy_queue();
+    if queue.is_empty() {
+        return Ok(());
+    }
+    let generation = session
+        .latest_state()?
+        .scopes
+        .get(&Some(root))
+        .map_or(0, |scope| scope.generation);
+    let mut changes = Vec::with_capacity(queue.len() * 2 + 1);
+    for message in queue {
+        let turn = TurnId::generate();
+        let input = serde_json::to_value(AgentInput::new(message, Vec::new()))
+            .map_err(StorageError::from)?;
+        changes.push(StateChange::Admitted {
+            turn,
+            origin: StoredTurnOrigin::User,
+        });
+        changes.push(StateChange::TurnInput {
+            turn,
+            input: Some(input),
+            promoted: None,
+            preambles: Vec::new(),
+            after_message: None,
+        });
+    }
+    changes.push(StateChange::InputHold { held: true });
+    for change in changes {
+        session.push_state(StoredStateRecord {
+            seq: session.next_state_seq(),
+            agent: Some(root),
             generation,
             change,
         });

@@ -246,6 +246,8 @@ pub struct Session<M, U, T> {
     agents: BTreeMap<AgentId, StoredAgentRecord>,
     legacy_root_unpublished: bool,
     legacy_config: Option<LegacyConfig>,
+    /// Prompts a v2 or v3 log queued for the root, which no v4 record holds.
+    legacy_queue: Vec<String>,
     parent: Option<ParentLink>,
     features: BTreeSet<String>,
     usage_by_model: HashMap<ModelId, StoredTokenUsage>,
@@ -1106,6 +1108,21 @@ where
                 } else if let Some(models) = &mut legacy_resolver {
                     models.upgrade_record(&mut value)?;
                 }
+                if version != LOG_FORMAT_VERSION {
+                    match value["t"].as_str() {
+                        Some("queued") => {
+                            legacy_queue =
+                                serde_json::from_value::<LegacyQueuedRecord>(value)?.messages;
+                            return Ok(None);
+                        }
+                        Some("meta") => {
+                            legacy_queue =
+                                serde_json::from_value::<LegacyQueueMeta>(value.clone())?
+                                    .queued_messages;
+                        }
+                        _ => {}
+                    }
+                }
                 if version == LEGACY_LOG_FORMAT_VERSION {
                     match value["t"].as_str() {
                         Some("sub_msg") => {
@@ -1118,16 +1135,8 @@ where
                             legacy_posts.push(serde_json::from_value(value["d"].take())?);
                             return Ok(None);
                         }
-                        Some("queued") => {
-                            legacy_queue =
-                                serde_json::from_value::<LegacyQueuedRecord>(value)?.messages;
-                            return Ok(None);
-                        }
                         Some("meta") => {
                             legacy_children = serde_json::from_value(value.clone())?;
-                            legacy_queue =
-                                serde_json::from_value::<LegacyQueueMeta>(value.clone())?
-                                    .queued_messages;
                         }
                         _ => {}
                     }
@@ -1308,16 +1317,6 @@ where
         });
     };
 
-    if version == LEGACY_LOG_FORMAT_VERSION {
-        for queued in legacy_queue {
-            let draft = meta.input_draft.get_or_insert_with(String::new);
-            if !draft.is_empty() {
-                draft.push_str("\n\n");
-            }
-            draft.push_str(&queued);
-        }
-    }
-
     let agents = latest_agents(&agent_revisions);
     let root = agents
         .values()
@@ -1411,6 +1410,7 @@ where
         agents,
         legacy_root_unpublished: version == LEGACY_LOG_FORMAT_VERSION,
         legacy_config,
+        legacy_queue,
         agent_revisions,
         parent,
         features,
@@ -1918,6 +1918,7 @@ where
             agents: BTreeMap::new(),
             legacy_root_unpublished: false,
             legacy_config: None,
+            legacy_queue: Vec::new(),
             parent: None,
             features: BTreeSet::new(),
             usage_by_model: HashMap::new(),
@@ -2022,6 +2023,13 @@ where
         self.legacy_root_unpublished = false;
         self.rewrite();
         Ok(())
+    }
+
+    /// The root's queued prompts a v2 or v3 log kept, oldest first. They stay
+    /// until taken: the caller records them as state before the log is
+    /// rewritten, since the rewrite carries no queue of its own.
+    pub fn take_legacy_queue(&mut self) -> Vec<String> {
+        mem::take(&mut self.legacy_queue)
     }
 
     pub fn resolve_legacy_mode(

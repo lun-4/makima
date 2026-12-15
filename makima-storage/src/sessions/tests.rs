@@ -962,12 +962,18 @@ fn plan_metadata_is_load_only_and_root_rekey_preserves_plan_map(version: u32) {
     assert_eq!(loaded.state(), session.state());
 }
 
-#[test_case(None, false, false; "metadata_only")]
-#[test_case(Some(&["replacement prompt", "second prompt"]), false, false; "replace_queue")]
-#[test_case(Some(&[]), false, false; "clear_queue")]
-#[test_case(Some(&["superseded prompt"]), true, false; "reset_from_meta")]
-#[test_case(None, false, true; "clear_on_root_fork")]
-fn v2_queue_folds_into_draft_on_load_and_migration(
+#[test_case(2, None, false, false; "v2_metadata_only")]
+#[test_case(2, Some(&["replacement prompt", "second prompt"]), false, false; "v2_replace_queue")]
+#[test_case(2, Some(&[]), false, false; "v2_clear_queue")]
+#[test_case(2, Some(&["superseded prompt"]), true, false; "v2_reset_from_meta")]
+#[test_case(2, None, false, true; "v2_clear_on_root_fork")]
+#[test_case(3, None, false, false; "v3_metadata_only")]
+#[test_case(3, Some(&["replacement prompt", "second prompt"]), false, false; "v3_replace_queue")]
+#[test_case(3, Some(&[]), false, false; "v3_clear_queue")]
+#[test_case(3, Some(&["superseded prompt"]), true, false; "v3_reset_from_meta")]
+#[test_case(3, None, false, true; "v3_clear_on_root_fork")]
+fn legacy_queue_is_exposed_on_load_and_dropped_by_migration(
+    version: u32,
     queued_record: Option<&[&str]>,
     reset_meta: bool,
     root_fork: bool,
@@ -978,7 +984,7 @@ fn v2_queue_folds_into_draft_on_load_and_migration(
     let (_tmp, dir) = state_dir();
     let id: MakimaId = FIXTURE_ID.parse().unwrap();
     let mut legacy = vec![
-        serde_json::json!({"t":"header", "v":2, "id":id, "model":"p/model", "cwd":"/tmp", "created_at":1}),
+        serde_json::json!({"t":"header", "v":version, "id":id, "model":"p/model", "cwd":"/tmp", "created_at":1}),
         serde_json::json!({"t":"meta", "title":"legacy", "token_usage":null, "updated_at":2, "input_draft":PENDING_DRAFT, "queued_messages":[QUEUED]}),
     ];
     if let Some(messages) = queued_record {
@@ -1000,29 +1006,23 @@ fn v2_queue_folds_into_draft_on_load_and_migration(
         };
         legacy.push(serde_json::to_value(fork).unwrap());
     }
-    let expected_draft = if reset_meta {
-        PENDING_DRAFT.to_owned()
+    let (expected_draft, expected_queue) = if reset_meta {
+        (PENDING_DRAFT, Vec::new())
     } else if root_fork {
-        NEW_DRAFT.to_owned()
+        (NEW_DRAFT, Vec::new())
     } else if let Some(messages) = queued_record {
-        [NEW_DRAFT]
-            .into_iter()
-            .chain(messages.iter().copied())
-            .collect::<Vec<_>>()
-            .join("\n\n")
+        (NEW_DRAFT, messages.to_vec())
     } else {
-        format!("{PENDING_DRAFT}\n\n{QUEUED}")
+        (PENDING_DRAFT, vec![QUEUED])
     };
     let legacy = encode_records(&legacy).unwrap();
     publish_jsonl(&dir, &legacy);
 
-    let session = TestSession::load(id, &dir).unwrap();
-    assert_eq!(
-        session.meta.input_draft.as_deref(),
-        Some(expected_draft.as_str())
-    );
+    let mut session = TestSession::load(id, &dir).unwrap();
+    assert_eq!(session.meta.input_draft.as_deref(), Some(expected_draft));
     assert_eq!(session.messages().len(), usize::from(root_fork));
     assert_eq!(stored_payloads(&dir, id), jsonl_payloads(&legacy));
+    assert_eq!(session.take_legacy_queue(), expected_queue);
 
     initialize(&dir, &session);
     assert!(
@@ -1030,12 +1030,10 @@ fn v2_queue_folds_into_draft_on_load_and_migration(
             .iter()
             .all(|record| { record["t"] != "queued" && record.get("queued_messages").is_none() })
     );
-    let migrated = TestSession::load(id, &dir).unwrap();
-    assert_eq!(
-        migrated.meta.input_draft.as_deref(),
-        Some(expected_draft.as_str())
-    );
+    let mut migrated = TestSession::load(id, &dir).unwrap();
+    assert_eq!(migrated.meta.input_draft.as_deref(), Some(expected_draft));
     assert_eq!(migrated.messages(), session.messages());
+    assert!(migrated.take_legacy_queue().is_empty());
 }
 
 #[test_case("unique", true; "unique_child")]
@@ -2489,7 +2487,7 @@ fn replay_and_listing_expand_group_in_order() {
 #[test_case(b"{\"t\":\"future_type\",\"d\":{}}\n" ; "unknown_record_type")]
 #[test_case(b"{\"t\":\"sub_msg\",\"sub\":\"child\",\"d\":null}\n" ; "v2_child_record_in_v3_log")]
 #[test_case(b"{\"t\":\"meta\",\"title\":7}\n" ; "record_with_a_field_of_the_wrong_shape")]
-#[test_case(b"{\"t\":\"queued\",\"messages\":[]}\n" ; "retired_queued_record_in_v3_log")]
+#[test_case(b"{\"t\":\"queued\",\"messages\":[]}\n" ; "retired_queued_record_in_v4_log")]
 fn record_another_version_wrote_refuses_the_load_and_stays_stored(record: &[u8]) {
     let (_tmp, dir) = state_dir();
     let mut session: TestSession = Session::new(ModelId::new("p", "m"), "/project");

@@ -10,7 +10,7 @@ use makima_storage::{session_lock, sessions::SessionRecord};
 
 use crate::permissions::{PermissionManager, PermissionSnapshot};
 use crate::session::writer::{SessionWriter, StoredSession};
-use crate::{AgentRef, EffectiveAgentConfig, ManagerError};
+use crate::{AgentId, AgentRef, EffectiveAgentConfig, ManagerError};
 
 mod answers;
 pub mod checkpoint;
@@ -98,12 +98,15 @@ pub async fn set_title(
     title: String,
 ) -> Result<(), OpenSessionError> {
     let claiming = storage.clone();
-    let (mut lease, session) = smol::unblock(move || {
+    let (mut lease, mut session) = smol::unblock(move || {
         let lease = session_lock::claim(&claiming, &id)?.ok_or(OpenSessionError::Busy(id))?;
         let session = StoredSession::load(id, &claiming)?;
         Ok::<_, OpenSessionError>((lease, session))
     })
     .await?;
+    let root = session.root_agent_id().unwrap_or_else(AgentId::generate);
+    session.bind_root_id(root)?;
+    recovery::adopt_legacy_queue(&mut session, root)?;
     let writer = SessionWriter::open_leased(storage, &session, &mut lease)?;
     writer
         .append(vec![SessionRecord::Title {

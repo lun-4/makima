@@ -39,8 +39,8 @@ use crate::session::coordinator::{
 };
 use crate::session::options::MODEL_OPTION_ID;
 use crate::session::recovery::{
-    OpenModel, OpenSessionError, RecoveryCandidate, SessionSource, claim_source,
-    continuation_notice, resolve_legacy_mode,
+    OpenModel, OpenSessionError, RecoveryCandidate, SessionSource, adopt_legacy_queue,
+    claim_source, continuation_notice, resolve_legacy_mode,
 };
 use crate::session::writer::{SessionWriter, StoredSession, WriterStatus};
 use crate::tools::offload::{OffloadCleanup, OffloadStore};
@@ -545,6 +545,7 @@ pub async fn prepare(
         };
         let root = stored.root_agent_id().unwrap_or_else(AgentId::generate);
         stored.bind_root_id(root)?;
+        adopt_legacy_queue(&mut stored, root)?;
         let carries_config = stored
             .latest_state()?
             .scopes
