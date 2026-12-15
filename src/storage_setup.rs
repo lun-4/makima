@@ -143,10 +143,17 @@ pub fn open_store(
 pub fn open_store_or_warn(selection: &StorageServer, state_dir: &StateDir) -> Result<StoreSetup> {
     let mut stderr = io::stderr();
     let setup = open_store(selection, state_dir, &mut stderr)?;
-    for warning in &setup.warnings {
-        writeln!(stderr, "warning: {warning}")?;
-    }
+    write_warnings(&setup.warnings, &mut stderr)?;
     Ok(setup)
+}
+
+/// Writes startup warnings to a report stream, for entry points without a
+/// startup warnings view.
+pub fn write_warnings(warnings: &[String], report: &mut dyn Write) -> io::Result<()> {
+    for warning in warnings {
+        writeln!(report, "warning: {warning}")?;
+    }
+    Ok(())
 }
 
 fn open_store_on(
@@ -368,6 +375,7 @@ pub(crate) mod tests {
     const URL: &str = "ws://10.0.0.1:7744/v1/store";
     const ENV_URL: &str = "ws://10.0.0.2:7744/v1/store";
     const LEGACY_PID: &str = "4242";
+    const STILL_OPEN: &str = "still open in another makima";
     const PENDING_LOGS: usize = 2;
 
     pub(crate) fn state_dir(tmp: &tempfile::TempDir) -> StateDir {
@@ -535,6 +543,24 @@ pub(crate) mod tests {
 
         assert_eq!(setup.warnings, [format!("1 {SKIPPED_WARNING}: {id}")]);
         assert!(log.exists());
+    }
+
+    #[test]
+    fn skipped_session_is_reported_once_on_stderr() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = state_dir(&tmp);
+        let skipped = MakimaId::generate().to_string();
+        let log = plant_log(&dir, &skipped);
+        fs::write(log.with_extension("lock"), LEGACY_PID).unwrap();
+        plant_log(&dir, &MakimaId::generate().to_string());
+        let mut report = Vec::new();
+
+        let setup = open_store_on(&StorageServer::Auto, &dir, &host(None), &mut report).unwrap();
+        write_warnings(&setup.warnings, &mut report).unwrap();
+
+        let report = String::from_utf8(report).unwrap();
+        assert_eq!(report.matches(STILL_OPEN).count(), 1);
+        assert!(report.contains(&format!("{SKIPPED_WARNING}: {skipped}")));
     }
 
     #[test_case(None, None => StorageServer::Auto; "nothing_is_auto")]

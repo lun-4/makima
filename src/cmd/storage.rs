@@ -22,7 +22,7 @@ use makima_store_remote::discovery::{self, DiscoveryFile, HostId, SERVER_LOCK_FI
 use makima_store_remote::protocol::{PROTOCOL_VERSION, STORE_PATH};
 use makima_store_remote::serve_blocking;
 
-use crate::storage_setup::import;
+use crate::storage_setup::{import, write_warnings};
 
 pub const UNSPECIFIED_LISTEN_ERR: &str =
     "listening on every interface needs --advertise with the ws:// url clients connect to";
@@ -103,9 +103,7 @@ pub fn prepare_serve(
         Err(error) => return Err(error.into()),
     };
     let store = store::local(dir)?;
-    for warning in import(&store, dir, report)? {
-        writeln!(report, "warning: {warning}")?;
-    }
+    write_warnings(&import(&store, dir, report)?, report)?;
     let listener = TcpListener::bind(listen).with_context(|| format!("listen on {listen}"))?;
     let url = match advertise {
         Some(url) => url,

@@ -92,13 +92,12 @@ pub struct ImportSummary {
 
 /// The closing report; empty when there was nothing to import.
 pub fn import_report_lines(summary: &ImportSummary) -> Vec<String> {
-    if summary.imported == 0 && summary.skipped.is_empty() && summary.failed.is_empty() {
+    if summary.imported == 0 && summary.failed.is_empty() {
         return Vec::new();
     }
     vec![format!(
-        "migrated {}, {} still open in another makima (will retry next start), {} failed (see log)",
+        "migrated {}, {} failed (see log)",
         summary.imported,
-        summary.skipped.len(),
         summary.failed.len()
     )]
 }
