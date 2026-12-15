@@ -60,10 +60,13 @@ impl Checkpointer {
         }
     }
 
+    /// Resuming always checkpoints once: whatever ran while paused (a bulk
+    /// import and its final checkpoint) may have left frames behind.
     pub(super) fn set_paused(&self, paused: bool) {
         let mut state = self.shared.state.lock_unpoisoned();
         state.paused = paused;
-        if !paused && state.dirty {
+        if !paused {
+            state.dirty = true;
             self.shared.wake.notify_all();
         }
     }
@@ -113,18 +116,27 @@ fn run(shared: &Shared, conn: &Connection) {
         }
         state.dirty = false;
         drop(state);
-        let _frames = checkpoint(conn);
+        let frames = checkpoint(conn);
         state = shared.state.lock_unpoisoned();
+        if !is_complete(frames) {
+            state.dirty = true;
+        }
         #[cfg(test)]
         {
-            state.checkpoints.push(_frames);
+            state.checkpoints.push(frames);
             shared.wake.notify_all();
         }
     }
 }
 
-/// Backfills what no reader still needs. Another process checkpointing or
-/// holding a snapshot is busy, not an error: the next checkpoint catches up.
+/// A checkpoint that could not backfill every frame (a reader in any process
+/// still needs older pages, or another checkpoint held the lock) did not sync
+/// the newest frames, so the thread tries again after the next delay.
+fn is_complete(frames: Option<WalFrames>) -> bool {
+    frames.is_some_and(|(log, backfilled)| backfilled >= log)
+}
+
+/// Backfills what no reader still needs. Busy is not an error.
 pub(super) fn checkpoint(conn: &Connection) -> Option<WalFrames> {
     match conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
         Ok((row.get(1)?, row.get(2)?))
@@ -146,14 +158,27 @@ pub(super) fn checkpoint(conn: &Connection) -> Option<WalFrames> {
 impl Checkpointer {
     /// The checkpoints the thread ran, once there are at least `count`.
     pub(super) fn wait_for(&self, count: usize, timeout: Duration) -> Vec<Option<WalFrames>> {
+        self.wait_until(timeout, |checkpoints| checkpoints.len() >= count)
+    }
+
+    /// The checkpoints the thread ran, once `done` accepts them.
+    pub(super) fn wait_until(
+        &self,
+        timeout: Duration,
+        done: impl Fn(&[Option<WalFrames>]) -> bool,
+    ) -> Vec<Option<WalFrames>> {
         let state = self.shared.state.lock_unpoisoned();
         self.shared
             .wake
-            .wait_timeout_while(state, timeout, |state| state.checkpoints.len() < count)
+            .wait_timeout_while(state, timeout, |state| !done(&state.checkpoints))
             .unwrap_or_else(PoisonError::into_inner)
             .0
             .checkpoints
             .clone()
+    }
+
+    pub(super) fn ran(&self) -> Vec<Option<WalFrames>> {
+        self.shared.state.lock_unpoisoned().checkpoints.clone()
     }
 
     pub(super) fn is_paused(&self) -> bool {

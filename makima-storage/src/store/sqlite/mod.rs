@@ -185,7 +185,9 @@ impl SqliteStore {
                 .push(tx.pragma_query_value(None, "synchronous", |row| row.get(0))?);
             f(tx)
         });
-        connection::set_durable(&conn, false)?;
+        if let Err(error) = connection::set_durable(&conn, false) {
+            warn!(%error, "makima.db writer stays at synchronous=FULL");
+        }
         result.inspect(|_| self.checkpointer.committed())
     }
 

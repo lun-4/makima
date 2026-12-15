@@ -407,16 +407,60 @@ fn background_checkpoints(commit: bool, paused: bool, expected: usize) {
             .unwrap();
     }
 
-    store.checkpointer.wait_for(expected, CHECKPOINT_WAIT);
+    if expected > 0 {
+        store.checkpointer.wait_for(expected, CHECKPOINT_WAIT);
+    }
     store.checkpointer.stop();
 
-    let ran = store.checkpointer.wait_for(0, Duration::ZERO);
+    let ran = store.checkpointer.ran();
     assert_eq!(ran.len(), expected);
     for frames in ran {
         let (log, backfilled) = frames.unwrap();
         assert!(log > 0);
         assert_eq!(backfilled, log);
     }
+}
+
+#[test]
+fn checkpoint_a_reader_blocks_is_retried_after_it_leaves() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path()).unwrap();
+    let reader = store.read().unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
+        .unwrap();
+    store
+        .push_input_history(HISTORY_ENTRY, HISTORY_CAP)
+        .unwrap();
+
+    let blocked = store.checkpointer.wait_for(1, CHECKPOINT_WAIT);
+    assert!(!blocked[0].is_some_and(|(log, backfilled)| backfilled >= log));
+    reader.execute_batch("COMMIT").unwrap();
+
+    let ran = store.checkpointer.wait_until(CHECKPOINT_WAIT, |ran| {
+        ran.last().is_some_and(|frames| {
+            frames.is_some_and(|(log, backfilled)| log > 0 && backfilled == log)
+        })
+    });
+    assert!(ran.len() > 1);
+}
+
+#[test]
+fn sync_commits_even_when_nothing_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path()).unwrap();
+    let observer = store.read().unwrap();
+    let data_version = || -> i64 {
+        observer
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .unwrap()
+    };
+    let before = data_version();
+
+    store.sync().unwrap();
+
+    assert_ne!(data_version(), before);
 }
 
 #[test]
