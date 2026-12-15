@@ -22,6 +22,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
     time::Duration,
 };
@@ -203,10 +204,23 @@ fn failed_append_retries_without_another_append() {
     smol::block_on(async {
         let tmp = tempfile::tempdir().unwrap();
         let session = session();
-        let (gate, _) = failing_appends(1, injected());
+        let (release, released) = mpsc::channel::<()>();
+        let mut appends = 0;
+        let gate = move |call: GateCall<'_>| {
+            if let GateCall::Append(_) = call {
+                appends += 1;
+                match appends {
+                    1 => return Err(injected()),
+                    2 => released.recv().unwrap(),
+                    _ => {}
+                }
+            }
+            Ok(())
+        };
         let (writer, store) = gated_writer(tmp.path(), &session, gate);
         assert!(writer.append(vec![output("retried")]).await.is_err());
         assert!(writer.status().error.is_some());
+        release.send(()).unwrap();
         poll_until(HANG_GUARD, || {
             (!outputs(&stored_records(&*store, &session, 0)).is_empty()).then_some(())
         })
