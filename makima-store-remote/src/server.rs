@@ -1,0 +1,466 @@
+//! `storage serve`: one [`SqliteStore`] shared by many remote makimas. Each
+//! call runs on the blocking pool and lease times come from the store's own
+//! clock, so host and VM clocks never mix. A connection's leases are released
+//! when it closes.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_tungstenite::tungstenite::handshake::server::{
+    ErrorResponse, Request as HttpRequest, Response as HttpResponse,
+};
+use async_tungstenite::tungstenite::http::StatusCode;
+use async_tungstenite::tungstenite::{Error as WsError, Message};
+use async_tungstenite::{WebSocketReceiver, WebSocketSender, accept_hdr_async_with_config};
+use futures_lite::future::zip;
+use futures_lite::{FutureExt, StreamExt};
+use makima_domain::LockExt;
+use makima_storage::store::{LeaseToken, LockBeat, SqliteStore, Store, StoreError};
+use serde::Serialize;
+use serde_json::Value;
+use smol::channel::{self, Receiver, Sender};
+use smol::net::{TcpListener, TcpStream};
+use smol::{LocalExecutor, Task, Timer};
+use tracing::{debug, info, warn};
+
+use crate::protocol::{
+    INVALID_REQUEST, MAKIMA_VERSION, MAX_MISSED_PONGS, NOT_READY, NOT_READY_MSG, PING_INTERVAL,
+    PROTOCOL_MISMATCH, PROTOCOL_VERSION, Request, RpcError, RpcRequest, RpcResponse, STORE_PATH,
+    UNAUTHORIZED, UNAUTHORIZED_MSG, Welcome, mismatch_message, token_matches, ws_config,
+};
+
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+const HOLDER_PREFIX: &str = "remote:";
+const REPEATED_HELLO_MSG: &str = "hello was already accepted";
+
+/// Every lease a connection holds, by session, with the connection that
+/// holds it: a client that reconnects before the server notices its old
+/// socket died takes its leases over, and the old socket's close must not
+/// release them.
+type Leases = Arc<Mutex<HashMap<String, (SocketAddr, LeaseToken)>>>;
+
+pub struct Server {
+    store: Arc<SqliteStore>,
+    token: String,
+    leases: Leases,
+    #[cfg(test)]
+    pub(crate) closed: event_listener::Event,
+}
+
+/// Serves until `shutdown` resolves, on the calling thread.
+pub fn serve_blocking(
+    store: Arc<SqliteStore>,
+    listener: std::net::TcpListener,
+    token: String,
+    shutdown: impl Future<Output = ()>,
+) -> io::Result<()> {
+    let listener = TcpListener::try_from(listener)?;
+    smol::block_on(Server::new(store, token).serve(&listener, shutdown))
+}
+
+impl Server {
+    pub fn new(store: Arc<SqliteStore>, token: String) -> Self {
+        Self {
+            store,
+            token,
+            leases: Leases::default(),
+            #[cfg(test)]
+            closed: event_listener::Event::new(),
+        }
+    }
+
+    /// Accepts until `shutdown` resolves, then closes every connection,
+    /// releasing its leases, before returning.
+    pub async fn serve(
+        &self,
+        listener: &TcpListener,
+        shutdown: impl Future<Output = ()>,
+    ) -> io::Result<()> {
+        let executor = LocalExecutor::new();
+        let (stop_tx, stop_rx) = channel::bounded::<()>(1);
+        let mut connections: Vec<Task<()>> = Vec::new();
+        let accept = async {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, peer)) => {
+                        connections.retain(|task| !task.is_finished());
+                        connections.push(executor.spawn(self.connection(
+                            stream,
+                            peer,
+                            stop_rx.clone(),
+                        )));
+                    }
+                    Err(error) => {
+                        warn!(%error, "storage server accept failed");
+                        Timer::after(ACCEPT_RETRY).await;
+                    }
+                }
+            }
+        };
+        executor.run(accept.or(shutdown)).await;
+        drop(stop_tx);
+        executor
+            .run(async {
+                for connection in connections {
+                    connection.await;
+                }
+            })
+            .await;
+        Ok(())
+    }
+
+    async fn connection(&self, stream: TcpStream, peer: SocketAddr, stop: Receiver<()>) {
+        let handshake = accept_hdr_async_with_config(stream, check_path, Some(ws_config()));
+        let reason = match handshake
+            .or(async {
+                stop.recv().await.ok();
+                Err(io::Error::from(io::ErrorKind::Interrupted).into())
+            })
+            .await
+        {
+            Ok(ws) => {
+                info!(%peer, "storage client connected");
+                let (sender, receiver) = ws.split();
+                let (out_tx, out_rx) = channel::unbounded();
+                let reader = self.read_loop(receiver, peer, out_tx, stop);
+                let (reason, ()) = zip(reader, write_loop(sender, out_rx)).await;
+                reason
+            }
+            Err(error) => {
+                debug!(%peer, %error, "storage handshake failed");
+                return;
+            }
+        };
+        self.release_all(peer).await;
+        info!(%peer, reason, "storage client disconnected");
+        #[cfg(test)]
+        self.closed.notify(usize::MAX);
+    }
+
+    async fn read_loop(
+        &self,
+        mut receiver: WebSocketReceiver<TcpStream>,
+        peer: SocketAddr,
+        out: Sender<Message>,
+        stop: Receiver<()>,
+    ) -> &'static str {
+        enum Step {
+            Frame(Option<Result<Message, WsError>>),
+            Ping,
+            Stop,
+        }
+        let holder: Arc<str> = format!("{HOLDER_PREFIX}{peer}").into();
+        let mut ping = Timer::interval(PING_INTERVAL);
+        let mut missed_pongs = 0;
+        let mut ready = false;
+        let mut calls: Vec<Task<()>> = Vec::new();
+        let reason = loop {
+            let step = async { Step::Frame(receiver.next().await) }
+                .or(async {
+                    ping.next().await;
+                    Step::Ping
+                })
+                .or(async {
+                    stop.recv().await.ok();
+                    Step::Stop
+                })
+                .await;
+            let text = match step {
+                Step::Frame(Some(Ok(Message::Text(text)))) => text,
+                Step::Frame(Some(Ok(Message::Pong(_)))) => {
+                    missed_pongs = 0;
+                    continue;
+                }
+                Step::Frame(Some(Ok(Message::Close(_)) | Err(_)) | None) => break "closed",
+                Step::Frame(Some(Ok(_))) => continue,
+                Step::Ping if !ready => break "no hello",
+                Step::Ping if missed_pongs >= MAX_MISSED_PONGS => break "missed pongs",
+                Step::Ping => {
+                    missed_pongs += 1;
+                    send(&out, Message::Ping(Default::default()));
+                    continue;
+                }
+                Step::Stop => break "server shutdown",
+            };
+            let request = match serde_json::from_str::<RpcRequest>(&text) {
+                Ok(request) => request,
+                Err(error) => {
+                    respond(
+                        &out,
+                        None,
+                        Err(RpcError::new(INVALID_REQUEST, error.to_string())),
+                    );
+                    continue;
+                }
+            };
+            if !ready {
+                let id = request.id;
+                match self.hello(request.request) {
+                    Ok(welcome) => {
+                        respond(&out, Some(id), Ok(welcome));
+                        ready = true;
+                        continue;
+                    }
+                    Err(error) => {
+                        warn!(%peer, code = error.code, message = %error.message, "storage client refused");
+                        respond(&out, Some(id), Err(error));
+                        break "refused";
+                    }
+                }
+            }
+            calls.retain(|call| !call.is_finished());
+            calls.push(self.call(request, peer, Arc::clone(&holder), out.clone()));
+        };
+        for call in calls {
+            call.await;
+        }
+        reason
+    }
+
+    fn hello(&self, request: Request) -> Result<Value, RpcError> {
+        let Request::Hello {
+            token,
+            protocol_version,
+            makima_version,
+        } = request
+        else {
+            return Err(RpcError::new(NOT_READY, NOT_READY_MSG));
+        };
+        if !token_matches(&self.token, &token) {
+            return Err(RpcError::new(UNAUTHORIZED, UNAUTHORIZED_MSG));
+        }
+        if protocol_version != PROTOCOL_VERSION {
+            let message = mismatch_message(
+                MAKIMA_VERSION,
+                PROTOCOL_VERSION,
+                &makima_version,
+                protocol_version,
+            );
+            return Err(RpcError::new(PROTOCOL_MISMATCH, message));
+        }
+        Ok(serde_json::to_value(Welcome::default()).expect("welcome serializes"))
+    }
+
+    fn call(
+        &self,
+        request: RpcRequest,
+        peer: SocketAddr,
+        holder: Arc<str>,
+        out: Sender<Message>,
+    ) -> Task<()> {
+        let store = Arc::clone(&self.store);
+        let leases = Arc::clone(&self.leases);
+        smol::unblock(move || {
+            let started = Instant::now();
+            let RpcRequest { id, request, .. } = request;
+            let method = request.method();
+            let session_id = request.session_id().map(str::to_owned);
+            let held = HeldLeases {
+                leases: &leases,
+                peer,
+            };
+            let outcome = dispatch(&store, &holder, &held, request);
+            debug!(
+                %peer,
+                method,
+                session_id,
+                elapsed_ms = started.elapsed().as_millis(),
+                error = outcome.as_ref().err().map(tracing::field::display),
+                "storage call"
+            );
+            respond(
+                &out,
+                Some(id),
+                outcome.map_err(|error| RpcError::from(&error)),
+            );
+        })
+    }
+
+    async fn release_all(&self, peer: SocketAddr) {
+        let mut held = Vec::new();
+        self.leases.lock_unpoisoned().retain(|_, (holder, lease)| {
+            let ours = *holder == peer;
+            if ours {
+                held.push(lease.clone());
+            }
+            !ours
+        });
+        if held.is_empty() {
+            return;
+        }
+        let store = Arc::clone(&self.store);
+        smol::unblock(move || {
+            for lease in held {
+                if let Err(error) = store.release(&lease) {
+                    warn!(%peer, %error, session_id = lease.session_id, "lease release on disconnect failed");
+                }
+            }
+        })
+        .await;
+    }
+}
+
+fn check_path(
+    request: &HttpRequest,
+    response: HttpResponse,
+) -> Result<HttpResponse, ErrorResponse> {
+    if request.uri().path() == STORE_PATH {
+        return Ok(response);
+    }
+    let mut error = ErrorResponse::new(Some(format!("this server only serves {STORE_PATH}")));
+    *error.status_mut() = StatusCode::NOT_FOUND;
+    Err(error)
+}
+
+async fn write_loop(mut sender: WebSocketSender<TcpStream>, out: Receiver<Message>) {
+    while let Ok(message) = out.recv().await {
+        if sender.send(message).await.is_err() {
+            return;
+        }
+    }
+    sender.close(None).await.ok();
+}
+
+fn send(out: &Sender<Message>, message: Message) {
+    out.try_send(message).ok();
+}
+
+fn respond(out: &Sender<Message>, id: Option<u64>, outcome: Result<Value, RpcError>) {
+    let response = RpcResponse::new(id, outcome);
+    let text = serde_json::to_string(&response).expect("responses serialize");
+    send(out, Message::text(text));
+}
+
+fn reply(value: impl Serialize) -> Result<Value, StoreError> {
+    serde_json::to_value(value).map_err(|error| StoreError::Protocol(error.to_string()))
+}
+
+/// The server's lease map as seen by one connection.
+struct HeldLeases<'a> {
+    leases: &'a Mutex<HashMap<String, (SocketAddr, LeaseToken)>>,
+    peer: SocketAddr,
+}
+
+impl HeldLeases<'_> {
+    fn hold(&self, lease: LeaseToken) {
+        self.leases
+            .lock_unpoisoned()
+            .insert(lease.session_id.clone(), (self.peer, lease));
+    }
+
+    fn drop_ours(&self, session_id: &str) {
+        let mut leases = self.leases.lock_unpoisoned();
+        if leases
+            .get(session_id)
+            .is_some_and(|(holder, _)| *holder == self.peer)
+        {
+            leases.remove(session_id);
+        }
+    }
+
+    fn forget(&self, session_id: &str) {
+        self.leases.lock_unpoisoned().remove(session_id);
+    }
+}
+
+fn dispatch(
+    store: &SqliteStore,
+    holder: &str,
+    leases: &HeldLeases,
+    request: Request,
+) -> Result<Value, StoreError> {
+    match request {
+        Request::Hello { .. } => Err(StoreError::Protocol(REPEATED_HELLO_MSG.to_owned())),
+        Request::PublishSession {
+            lease,
+            head,
+            records,
+        } => reply(store.publish_session(&lease, head, records)?),
+        Request::Append {
+            lease,
+            session_id,
+            base_ord,
+            records,
+        } => reply(store.append(&lease, &session_id, base_ord, records)?),
+        Request::RewriteLegacy {
+            lease,
+            session_id,
+            expected_log_version,
+            expected_next_ord,
+            records,
+        } => reply(store.rewrite_legacy(
+            &lease,
+            &session_id,
+            expected_log_version,
+            expected_next_ord,
+            records,
+        )?),
+        Request::JournalHead { session_id } => reply(store.journal_head(&session_id)?),
+        Request::Records {
+            session_id,
+            after_ord,
+            limit_bytes,
+        } => reply(store.records(&session_id, after_ord, limit_bytes)?),
+        Request::List { filter } => reply(store.list(&filter)?),
+        Request::Latest { cwd } => reply(store.latest(&cwd)?),
+        Request::DeleteSession { session_id, own } => {
+            store.delete_session(&session_id, own.as_ref())?;
+            leases.forget(&session_id);
+            reply(())
+        }
+        Request::Claim {
+            session_id,
+            pid,
+            previous,
+        } => {
+            let won = store.claim_as(&session_id, pid, previous.as_ref(), holder)?;
+            if let Some(lease) = &won {
+                leases.hold(lease.clone());
+            }
+            reply(won)
+        }
+        Request::Heartbeat { lease } => {
+            let beat = store.heartbeat_as(&lease, holder)?;
+            match beat {
+                LockBeat::Lost => leases.drop_ours(&lease.session_id),
+                LockBeat::Held | LockBeat::Claimed => leases.hold(lease),
+            }
+            reply(beat)
+        }
+        Request::Release { lease } => {
+            store.release(&lease)?;
+            leases.drop_ours(&lease.session_id);
+            reply(())
+        }
+        Request::OpenElsewhere { session_id, own } => {
+            reply(store.open_elsewhere(&session_id, own.as_ref())?)
+        }
+        Request::Settings { keys } => reply(store.settings(&keys)?),
+        Request::PutSettings { expected, writes } => reply(store.put_settings(&expected, &writes)?),
+        Request::PushRecentModel { model, max } => reply(store.push_recent_model(&model, max)?),
+        Request::RecentModels { limit } => reply(store.recent_models(limit)?),
+        Request::PushInputHistory { entry, cap } => reply(store.push_input_history(&entry, cap)?),
+        Request::InputHistory { limit } => reply(store.input_history(limit)?),
+        Request::TrustedFolders {} => reply(store.trusted_folders()?),
+        Request::TrustFolder { path, files } => reply(store.trust_folder(&path, &files)?),
+        Request::CoverTrustedFile { path, file } => reply(store.cover_trusted_file(&path, &file)?),
+        Request::RejectFolder { path } => reply(store.reject_folder(&path)?),
+        Request::ForgetFolder { candidates } => reply(store.forget_folder(&candidates)?),
+        Request::PluginStateGet { lease, plugin, key } => {
+            reply(store.plugin_state_get(&lease, &plugin, &key)?)
+        }
+        Request::PluginStatePut {
+            lease,
+            plugin,
+            key,
+            value,
+        } => reply(store.plugin_state_put(&lease, &plugin, &key, &value)?),
+        Request::PluginStateDelete { lease, plugin, key } => {
+            reply(store.plugin_state_delete(&lease, &plugin, &key)?)
+        }
+    }
+}
