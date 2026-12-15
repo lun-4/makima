@@ -48,7 +48,7 @@ pub const DEFAULT_TITLE: &str = "New session";
 const DB_SESSION_PREFIX: &str = "makima.db session ";
 const RECORD_TAG_PREFIX: &str = "{\"t\":\"";
 /// Original logs retained by the one-time import into the store.
-pub(crate) const ARCHIVE_DIR: &str = "archive";
+pub const ARCHIVE_DIR: &str = "archive";
 /// Full tool output saved instead of being cut, as `offload/<id>/`. It goes
 /// with the session, so references to it in the history stay valid.
 pub const OFFLOAD_DIR: &str = "offload";

@@ -326,7 +326,8 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     let explicit_model = cli.model.is_some();
     let mut apply_explicit_model = explicit_model;
     let storage = StateDir::resolve().context("resolve data directory")?;
-    let store_warnings = open_store(&storage, &mut io::stderr())?.warnings;
+    let store_warnings =
+        open_store(&cli.storage_selection()?, &storage, &mut io::stderr())?.warnings;
     let (cwd, resumed) = initial_workspace(&cli, launch_cwd.clone(), &storage)?;
     if cwd != launch_cwd {
         env::set_current_dir(&cwd)

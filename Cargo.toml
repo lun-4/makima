@@ -25,6 +25,7 @@ makima-config = { workspace = true }
 makima-commands = { workspace = true }
 makima-providers = { workspace = true }
 makima-storage = { workspace = true }
+makima-store-remote = { workspace = true }
 makima-lua = { workspace = true }
 makima-plugins = { workspace = true }
 clap = { workspace = true }
@@ -44,8 +45,10 @@ uuid = { workspace = true }
 flume = { workspace = true }
 event-listener = { workspace = true }
 open = { workspace = true }
+async-signal = { workspace = true }
 
 [dev-dependencies]
+makima-storage = { workspace = true, features = ["test-support"] }
 test-case = { workspace = true }
 tree-sitter = { workspace = true }
 tree-sitter-rust = { workspace = true }
@@ -149,6 +152,7 @@ toml_edit = "0.22"
 smol = "2"
 async-process = "2"
 async-lock = "3"
+async-signal = "0.2"
 arc-swap = "1"
 imbl = "7.0.2"
 bitflags = "2"

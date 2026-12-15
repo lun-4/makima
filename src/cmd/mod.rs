@@ -1,8 +1,10 @@
 mod acp;
+mod storage;
 mod subcmd;
 mod tui;
 
 use std::env;
+use std::io;
 use std::path::PathBuf;
 
 use color_eyre::Result;
@@ -17,9 +19,11 @@ use makima_lua::PluginHost;
 use makima_storage::StateDir;
 use tracing::warn;
 
-use crate::cli::{AuthAction, Cli, Command, McpAction, TrustAction, tool_name_forms};
+use crate::cli::{
+    AuthAction, Cli, Command, McpAction, StorageAction, TrustAction, tool_name_forms,
+};
 use crate::project_trust;
-use crate::storage_setup::open_store_or_warn;
+use crate::storage_setup::{StorageServer, open_store_or_warn};
 use crate::update;
 
 const CWD_ERR: &str = "cannot read the current directory (was it deleted?)";
@@ -143,10 +147,11 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
     // `--trust` and `--no-project` hold for this process, so every entry
     // point under them reads the same shared project config the TUI would.
     let trust_mode = cli.trust_mode();
+    let selection = cli.storage_selection()?;
     match cli.command.take() {
         Some(Command::Auth { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
-            open_store_or_warn(&storage)?;
+            open_store_or_warn(&selection, &storage)?;
             let (_host, providers, config) = subcmd::provider_host(
                 &startup_cwd()?,
                 cli.no_plugins,
@@ -185,12 +190,12 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
         )?,
         Some(Command::Sessions { json }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
-            open_store_or_warn(&storage)?;
+            open_store_or_warn(&selection, &storage)?;
             subcmd::sessions(&storage, json)?;
         }
         Some(Command::Mcp { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
-            open_store_or_warn(&storage)?;
+            open_store_or_warn(&selection, &storage)?;
             match action {
                 McpAction::Auth { server } => {
                     subcmd::mcp_auth(&startup_cwd()?, &server, &storage, trust_mode)?
@@ -213,9 +218,13 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             cli.automode |= automode;
             acp::run(&cli, startup_cwd()?, model, trust_mode)?;
         }
+        Some(Command::Storage { action }) => {
+            let storage = StateDir::resolve().context("resolve state directory")?;
+            storage_command(action, &selection, &storage)?;
+        }
         Some(Command::Trust { action }) => {
             let storage = StateDir::resolve().context("resolve state directory")?;
-            open_store_or_warn(&storage)?;
+            open_store_or_warn(&selection, &storage)?;
             match action {
                 TrustAction::Add { path, yes } => {
                     project_trust::add(&storage, path.as_deref(), yes)?
@@ -250,6 +259,31 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn storage_command(
+    action: StorageAction,
+    selection: &StorageServer,
+    storage: &StateDir,
+) -> Result<()> {
+    match action {
+        StorageAction::Serve { listen, advertise } => storage::serve(storage, listen, advertise),
+        StorageAction::Export { session_id } => {
+            open_store_or_warn(selection, storage)?;
+            storage::export(storage, &session_id, &mut io::stdout().lock())
+        }
+        StorageAction::PruneArchive { yes } => {
+            if open_store_or_warn(selection, storage)?.remote {
+                bail!(storage::REMOTE_PRUNE_ERR);
+            }
+            storage::prune_archive(
+                storage,
+                yes,
+                &mut io::stdin().lock(),
+                &mut io::stdout().lock(),
+            )
+        }
+    }
 }
 
 #[cfg(test)]

@@ -24,7 +24,7 @@ pub fn run(
     trust_mode: TrustMode,
 ) -> Result<()> {
     let storage = StateDir::resolve().context("resolve data directory")?;
-    open_store_or_warn(&storage)?;
+    open_store_or_warn(&cli.storage_selection()?, &storage)?;
 
     let trust = project::resolve(&storage, &cwd, trust_mode);
     load_env_files(&trust.project_config);
