@@ -861,23 +861,20 @@ fn rejected_recovery_does_not_publish_or_expose_results() {
     });
 }
 
-#[test_case(2, true; "v2_meta")]
-#[test_case(2, false; "v2_record")]
-#[test_case(3, false; "v3_record")]
-fn legacy_queued_records_restore_as_held_root_input(version: u32, in_meta: bool) {
-    const QUEUED: [&str; 2] = ["first queued prompt", "second queued prompt"];
-    let tmp = TempDir::new().unwrap();
-    let storage = StateDir::from_path(tmp.path().to_path_buf());
+const LEGACY_QUEUED: [&str; 2] = ["first queued prompt", "second queued prompt"];
+
+/// A v2 or v3 session whose log queued [`LEGACY_QUEUED`] for the root.
+fn publish_legacy_queue(storage: &StateDir, version: u32, in_meta: bool) -> MakimaId {
     let id = MakimaId::generate();
     let mut meta = json!({"t":"meta", "title":"legacy", "token_usage":TokenUsage::default(), "updated_at":2, "input_draft":DRAFT});
     let mut records =
         vec![json!({"t":"header", "v":version, "id":id, "model":MODEL, "cwd":CWD, "created_at":1})];
     if in_meta {
-        meta["queued_messages"] = json!(QUEUED);
+        meta["queued_messages"] = json!(LEGACY_QUEUED);
         records.push(meta);
     } else {
         records.push(meta);
-        records.push(json!({"t":"queued", "messages":QUEUED}));
+        records.push(json!({"t":"queued", "messages":LEGACY_QUEUED}));
     }
     let store = storage.store().unwrap();
     let lease = store.claim(&id.to_string(), 0, None).unwrap().unwrap();
@@ -896,6 +893,34 @@ fn legacy_queued_records_restore_as_held_root_input(version: u32, in_meta: bool)
         )
         .unwrap();
     store.release(&lease).unwrap();
+    id
+}
+
+/// The root's held queue, oldest first.
+fn held_root_queue(session: &StoredSession) -> Vec<String> {
+    let root = session.root_agent_id().unwrap();
+    let view = session.latest_state().unwrap();
+    let scope = &view.scopes[&Some(root)];
+    assert!(scope.input_held);
+    scope
+        .admitted
+        .iter()
+        .map(|(turn, origin)| {
+            assert!(scope.holds_input(origin, false));
+            serde_json::from_value::<AgentInput>(scope.turn_inputs[turn].clone())
+                .unwrap()
+                .message
+        })
+        .collect()
+}
+
+#[test_case(2, true; "v2_meta")]
+#[test_case(2, false; "v2_record")]
+#[test_case(3, false; "v3_record")]
+fn legacy_queued_records_restore_as_held_root_input(version: u32, in_meta: bool) {
+    let tmp = TempDir::new().unwrap();
+    let storage = StateDir::from_path(tmp.path().to_path_buf());
+    let id = publish_legacy_queue(&storage, version, in_meta);
     let startup = Model::from_id(ModelId::parse(MODEL).unwrap());
     let providers = makima_providers::test_util::offline_ids(&["test"]);
     let policy = ModelPolicy::new(&[], &[]).unwrap();
@@ -916,21 +941,20 @@ fn legacy_queued_records_restore_as_held_root_input(version: u32, in_meta: bool)
             smol::block_on(opening.recover(&storage, &ModeRegistry::builtin())).unwrap();
         let session = recovered.session();
         assert_eq!(session.meta.input_draft.as_deref(), Some(DRAFT));
-        let root = session.root_agent_id().unwrap();
-        let view = session.latest_state().unwrap();
-        let scope = &view.scopes[&Some(root)];
-        assert!(scope.input_held);
-        let queued: Vec<String> = scope
-            .admitted
-            .iter()
-            .map(|(turn, origin)| {
-                assert!(scope.holds_input(origin, false));
-                serde_json::from_value::<AgentInput>(scope.turn_inputs[turn].clone())
-                    .unwrap()
-                    .message
-            })
-            .collect();
-        assert_eq!(queued, QUEUED);
+        assert_eq!(held_root_queue(session), LEGACY_QUEUED);
         drop((writer, lease));
     }
+}
+
+#[test]
+fn fork_of_a_legacy_session_keeps_its_queued_prompts() {
+    let tmp = TempDir::new().unwrap();
+    let storage = StateDir::from_path(tmp.path().to_path_buf());
+    let source = StoredSession::load(publish_legacy_queue(&storage, 3, false), &storage).unwrap();
+    let mut seed = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
+
+    seed_fork(&mut seed, &source, CWD).unwrap();
+
+    assert_eq!(held_root_queue(&seed), LEGACY_QUEUED);
+    assert_eq!(source.legacy_queue(), LEGACY_QUEUED);
 }

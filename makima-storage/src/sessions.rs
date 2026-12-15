@@ -102,6 +102,11 @@ pub enum SessionError {
         line: usize,
         reason: String,
     },
+    #[error(
+        "session {session_id} still holds queued prompts from its legacy log; \
+         they must be recorded as root input before the log is rewritten"
+    )]
+    LegacyQueueNotAdopted { session_id: MakimaId },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -465,6 +470,11 @@ pub fn initialize_session<M: Serialize, U: Serialize, T: Serialize>(
     lease: &LeaseToken,
     session: &Session<M, U, T>,
 ) -> Result<AppendAck, SessionError> {
+    if !session.legacy_queue.is_empty() {
+        return Err(SessionError::LegacyQueueNotAdopted {
+            session_id: session.id,
+        });
+    }
     let id = session.id.to_string();
     let head = store.journal_head(&id)?;
     if let Some(head) = &head
@@ -896,6 +906,14 @@ pub fn append_record<R: Serialize>(buf: &mut Vec<u8>, record: &R) -> Result<(), 
     Ok(())
 }
 
+/// A blank queued prompt is no prompt: it would run as an empty turn.
+fn non_empty(messages: Vec<String>) -> Vec<String> {
+    messages
+        .into_iter()
+        .filter(|message| !message.trim().is_empty())
+        .collect()
+}
+
 fn decode_log_record(mut record: serde_json::Value) -> serde_json::Value {
     let is_agent = record["t"] == "agent";
     if let Some(object) = record.as_object_mut() {
@@ -1111,14 +1129,16 @@ where
                 if version != LOG_FORMAT_VERSION {
                     match value["t"].as_str() {
                         Some("queued") => {
-                            legacy_queue =
-                                serde_json::from_value::<LegacyQueuedRecord>(value)?.messages;
+                            legacy_queue = non_empty(
+                                serde_json::from_value::<LegacyQueuedRecord>(value)?.messages,
+                            );
                             return Ok(None);
                         }
                         Some("meta") => {
-                            legacy_queue =
+                            legacy_queue = non_empty(
                                 serde_json::from_value::<LegacyQueueMeta>(value.clone())?
-                                    .queued_messages;
+                                    .queued_messages,
+                            );
                         }
                         _ => {}
                     }
@@ -2030,6 +2050,10 @@ where
     /// rewritten, since the rewrite carries no queue of its own.
     pub fn take_legacy_queue(&mut self) -> Vec<String> {
         mem::take(&mut self.legacy_queue)
+    }
+
+    pub fn legacy_queue(&self) -> &[String] {
+        &self.legacy_queue
     }
 
     pub fn resolve_legacy_mode(

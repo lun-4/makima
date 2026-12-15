@@ -972,6 +972,7 @@ fn plan_metadata_is_load_only_and_root_rekey_preserves_plan_map(version: u32) {
 #[test_case(3, Some(&[]), false, false; "v3_clear_queue")]
 #[test_case(3, Some(&["superseded prompt"]), true, false; "v3_reset_from_meta")]
 #[test_case(3, None, false, true; "v3_clear_on_root_fork")]
+#[test_case(3, Some(&["", "  ", "kept prompt"]), false, false; "v3_blank_prompts_dropped")]
 fn legacy_queue_is_exposed_on_load_and_dropped_by_migration(
     version: u32,
     queued_record: Option<&[&str]>,
@@ -1011,7 +1012,14 @@ fn legacy_queue_is_exposed_on_load_and_dropped_by_migration(
     } else if root_fork {
         (NEW_DRAFT, Vec::new())
     } else if let Some(messages) = queued_record {
-        (NEW_DRAFT, messages.to_vec())
+        (
+            NEW_DRAFT,
+            messages
+                .iter()
+                .copied()
+                .filter(|message| !message.trim().is_empty())
+                .collect(),
+        )
     } else {
         (PENDING_DRAFT, vec![QUEUED])
     };
@@ -1034,6 +1042,27 @@ fn legacy_queue_is_exposed_on_load_and_dropped_by_migration(
     assert_eq!(migrated.meta.input_draft.as_deref(), Some(expected_draft));
     assert_eq!(migrated.messages(), session.messages());
     assert!(migrated.take_legacy_queue().is_empty());
+}
+
+#[test]
+fn rewrite_refuses_a_legacy_queue_nobody_adopted() {
+    let (_tmp, dir) = state_dir();
+    let id: MakimaId = FIXTURE_ID.parse().unwrap();
+    let legacy = encode_records(&[
+        serde_json::json!({"t":"header", "v":3, "id":id, "model":"p/model", "cwd":"/tmp", "created_at":1}),
+        serde_json::json!({"t":"queued", "messages":["queued prompt"]}),
+    ])
+    .unwrap();
+    publish_jsonl(&dir, &legacy);
+    let session = TestSession::load(id, &dir).unwrap();
+
+    with_lease(&dir, &id.to_string(), |store, lease| {
+        let error = initialize_session(store, lease, &session).unwrap_err();
+        assert!(
+            matches!(error, SessionError::LegacyQueueNotAdopted { session_id } if session_id == id)
+        );
+    });
+    assert_eq!(stored_payloads(&dir, id), jsonl_payloads(&legacy));
 }
 
 #[test_case("unique", true; "unique_child")]

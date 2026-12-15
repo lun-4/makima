@@ -315,7 +315,7 @@ pub fn seed_fork(
             change,
         });
     }
-    Ok(())
+    record_held_root_input(seed, root, source.legacy_queue().to_vec())
 }
 
 /// Records the prompts a v2 or v3 log queued for the root as held root input,
@@ -326,6 +326,15 @@ pub(crate) fn adopt_legacy_queue(
     root: AgentId,
 ) -> Result<(), SessionError> {
     let queue = session.take_legacy_queue();
+    record_held_root_input(session, root, queue)
+}
+
+/// `queue` as held root turns, oldest first.
+fn record_held_root_input(
+    session: &mut StoredSession,
+    root: AgentId,
+    queue: Vec<String>,
+) -> Result<(), SessionError> {
     if queue.is_empty() {
         return Ok(());
     }
