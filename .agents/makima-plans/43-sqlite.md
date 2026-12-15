@@ -435,7 +435,16 @@ Design:
 - Commits that order a filesystem change stay durable: the import batch barrier (`import_durable`), the final delete commit before a session's offload and archive dirs are removed, and the state-file import before files move to `archive/state/`. They use `write_durable` (one FULL commit).
 - Bound (bound-agents/bound) runs plain NORMAL with SQLite's default autocheckpoint and no background checkpointer; this design keeps its per-commit speed without its checkpoint stalls or unbounded loss window.
 
-Verification: AC.26 and the multi-process contention benchmark (N = 1, 5, 10, 30 processes appending to one `makima.db`, FULL vs NORMAL + checkpointer), recorded in the implementation notes.
+Verification: AC.26 and a multi-process contention benchmark (implemented in 886af12e1). N processes each append 300 × 6 KB records to one shared `makima.db` on kotys, medians of 3 interleaved runs on a fresh state dir. "Failed" counts processes that died on `SQLITE_BUSY` after the 5 s busy timeout.
+
+| N | FULL appends/s | FULL p50 / p99 | FULL failed | NORMAL + ckpt appends/s | NORMAL + ckpt p50 / p99 | NORMAL + ckpt failed |
+|---|---|---|---|---|---|---|
+| 1 | 63 | 15.1 / 23.6 ms | 0 | 2,083 | 0.16 / 0.29 ms | 0 |
+| 5 | 38 | 55.6 / 1,551 ms | 6 of 15 | 3,074 | 0.16 / 0.36 ms | 0 |
+| 10 | 40 | 56.7 / 1,788 ms | 17 of 30 | 3,769 | 0.16 / 18.6 ms | 0 |
+| 30 | 35 | 58.0 / 2,266 ms | 74 of 90 | 4,541 | 0.16 / 129 ms | 0 |
+
+FULL holds the write lock through each fsync, so writers queue, total throughput stays flat at 35-70 appends/s, and from 5 processes up some die on `SQLITE_BUSY`. With NORMAL + checkpointer throughput grows with N, p50 stays at 0.16 ms, the worst single append was 1.6 s (under the 5 s timeout), and no process failed. A copy of the real 6 GB database behaves the same. Some of FULL's failures happen while N processes create the same new database at once, a worst case.
 
 ## Risks, Blockers, and Required Decisions
 
