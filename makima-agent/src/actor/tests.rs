@@ -7126,6 +7126,73 @@ fn unjournaled_admission_is_refused() {
     });
 }
 
+#[test_case(false; "journaled_with_config")]
+#[test_case(true; "refused_when_unjournaled")]
+fn prepared_turn_admission_commits_with_its_config(stale: bool) {
+    const PROMPT: &str = "implement the approved plan";
+    smol::block_on(async {
+        let manager = AgentManagerHandle::new(Default::default()).unwrap();
+        let agent = manager
+            .create_root(Vec::new(), None, Box::new(ScriptedBackend::new()))
+            .await
+            .unwrap();
+        let actor = agent.actor().unwrap();
+        actor
+            .initialize_config(super::EffectiveAgentConfig::new(
+                policy(false),
+                AgentMode::Build,
+            ))
+            .unwrap();
+        let reservation = actor
+            .reserve_prepared_operation(Some(super::PreparedTurn {
+                input: input(PROMPT),
+                event_sender: None,
+                correlation: PROMPT.into(),
+            }))
+            .unwrap();
+        reservation
+            .resolve(Some(super::ConfigChange::ToggleWorkflow))
+            .unwrap();
+        reservation.wait_ready().await.unwrap();
+        let journal = manager.journal();
+        if stale {
+            let incarnation = journal.incarnation(agent.id());
+            journal.set_incarnation(agent.id(), incarnation.reservation.wrapping_add(1));
+        }
+        let before = journal.snapshot();
+        let committed = reservation.commit();
+        let after = journal.snapshot();
+        if stale {
+            assert!(
+                matches!(committed, Err(ActorError::HistoryCheckpoint(error))
+                if error == JournalError::StaleIncarnation(agent.id()).to_string())
+            );
+            assert!(actor.latest_ticket().is_none());
+            assert_eq!(actor.snapshot().queued, 0);
+            assert_eq!(after.state, before.state);
+        } else {
+            let ticket = committed.unwrap().ticket.unwrap();
+            assert_eq!(after.revision, before.revision + 1);
+            let changes: Vec<_> = after
+                .state
+                .iter()
+                .skip(before.state.iter().len())
+                .map(|record| &record.change)
+                .collect();
+            assert!(matches!(
+                changes.as_slice(),
+                [
+                    StateChange::Config(_),
+                    StateChange::Admitted { turn, .. },
+                    StateChange::TurnInput { input: Some(_), .. },
+                ] if *turn == ticket.turn_id()
+            ));
+            ticket.wait().await;
+        }
+        actor.shutdown();
+    });
+}
+
 #[test]
 fn queued_compacts_are_journaled_until_removed_or_run() {
     const RUNNING: &str = "running";

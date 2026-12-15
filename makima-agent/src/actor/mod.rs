@@ -442,7 +442,7 @@ impl ActorInner {
             .map_err(ActorError::WorkAdmission)
     }
 
-    fn register_ticket(&self, turn_id: TurnId, ticket: TurnTicket) {
+    pub(super) fn register_ticket(&self, turn_id: TurnId, ticket: TurnTicket) {
         self.tickets.lock_unpoisoned().insert(turn_id, ticket);
         *self.latest_admitted.lock_unpoisoned() = Some(turn_id);
     }
@@ -456,43 +456,48 @@ impl ActorInner {
         release_input: bool,
         generation: u64,
     ) -> Result<(), String> {
-        let input = input
-            .map(serde_json::to_value)
-            .transpose()
+        let changes = self
+            .admission_changes(turn_id, ticket, input, release_input, generation)
             .map_err(|error| error.to_string())?;
         journal
             .commit(JournalCommit {
                 incarnations: self.journal_incarnation.clone().into_iter().collect(),
-                changes: vec![JournalChange {
-                    agent: Some(self.agent_id),
-                    generation,
-                    change: StateChange::Admitted {
-                        turn: turn_id,
-                        origin: ticket.provenance().origin.clone().into(),
-                    },
-                }]
-                .into_iter()
-                .chain(input.map(|input| JournalChange {
-                    agent: Some(self.agent_id),
-                    generation,
-                    change: StateChange::TurnInput {
-                        turn: turn_id,
-                        input: Some(input),
-                        promoted: None,
-                        preambles: Vec::new(),
-                        after_message: None,
-                    },
-                }))
-                .chain(release_input.then_some(JournalChange {
-                    agent: Some(self.agent_id),
-                    generation,
-                    change: StateChange::InputHold { held: false },
-                }))
-                .collect(),
+                changes,
                 ..Default::default()
             })
             .map(|_| ())
             .map_err(|error| error.to_string())
+    }
+
+    pub(super) fn admission_changes(
+        &self,
+        turn_id: TurnId,
+        ticket: &TurnTicket,
+        input: Option<&AgentInput>,
+        release_input: bool,
+        generation: u64,
+    ) -> Result<Vec<JournalChange>, serde_json::Error> {
+        let input = input.map(serde_json::to_value).transpose()?;
+        let change = |change| JournalChange {
+            agent: Some(self.agent_id),
+            generation,
+            change,
+        };
+        Ok([StateChange::Admitted {
+            turn: turn_id,
+            origin: ticket.provenance().origin.clone().into(),
+        }]
+        .into_iter()
+        .chain(input.map(|input| StateChange::TurnInput {
+            turn: turn_id,
+            input: Some(input),
+            promoted: None,
+            preambles: Vec::new(),
+            after_message: None,
+        }))
+        .chain(release_input.then_some(StateChange::InputHold { held: false }))
+        .map(change)
+        .collect())
     }
 
     fn admit_input(

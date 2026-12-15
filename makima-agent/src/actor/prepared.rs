@@ -830,9 +830,25 @@ impl PreparedOperation {
             return Err(ActorError::PolicyPending);
         }
         let commit = self.config_commit(inner, state);
+        let ticket = TurnTicket::new(self.turn_id, inner.identity.clone());
         if let Some(journal) = &inner.journal {
             let config = stored_agent_config(&commit.config, StoredOptions::default())
                 .map_err(|error| ActorError::InvalidConfig(error.to_string()))?;
+            let admission = self
+                .turn
+                .as_ref()
+                .map(|turn| {
+                    inner.admission_changes(
+                        self.turn_id,
+                        &ticket,
+                        Some(&turn.input),
+                        false,
+                        commit.generation,
+                    )
+                })
+                .transpose()
+                .map_err(|_| ActorError::InvalidInstruction)?
+                .unwrap_or_default();
             let options = self.clear_pending_fast.then(|| {
                 let mut options = journal
                     .snapshot()
@@ -858,6 +874,7 @@ impl PreparedOperation {
                     config,
                     options,
                     context_updates,
+                    admission,
                 )
                 .map_err(|error| ActorError::HistoryCheckpoint(error.to_string()))?;
         } else if !context_updates.is_empty() && !inner.is_temporary() {
@@ -888,13 +905,7 @@ impl PreparedOperation {
         let ticket = self.turn.take().map(|turn| {
             let turn_id = self.turn_id;
             state.turn_work.insert(turn_id, self.work);
-            let ticket = TurnTicket::new(turn_id, inner.identity.clone());
-            inner.admit_ticket_flagging_failure(
-                turn_id,
-                ticket.clone(),
-                Some(&turn.input),
-                state.policy_generation,
-            );
+            inner.register_ticket(turn_id, ticket.clone());
             materialize(
                 inner,
                 state,

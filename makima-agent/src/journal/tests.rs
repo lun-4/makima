@@ -313,7 +313,15 @@ impl SessionJournal {
         config: StoredAgentConfig,
         options: Option<StoredOptions>,
     ) -> Result<u64, JournalError> {
-        self.record_config_bound(None, agent, generation, config, options, Vec::new())
+        self.record_config_bound(
+            None,
+            agent,
+            generation,
+            config,
+            options,
+            Vec::new(),
+            Vec::new(),
+        )
     }
 }
 
