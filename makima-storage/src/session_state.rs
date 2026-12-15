@@ -245,6 +245,15 @@ pub enum StoredTurnOrigin {
     Plugin,
 }
 
+impl StoredTurnOrigin {
+    /// Whether an input hold keeps a turn from this origin waiting. A child
+    /// gets every turn from outside, so its hold keeps them all; the root's
+    /// keeps only the user's.
+    pub fn waits_on_input_hold(&self, child: bool) -> bool {
+        child || *self == Self::User
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredTurnProvenance {
     pub origin: StoredTurnOrigin,
@@ -466,8 +475,8 @@ pub struct StoredScopeState {
 }
 
 impl StoredScopeState {
-    pub fn holds_input(&self, origin: &StoredTurnOrigin) -> bool {
-        self.input_held && *origin == StoredTurnOrigin::User
+    pub fn holds_input(&self, origin: &StoredTurnOrigin, child: bool) -> bool {
+        self.input_held && origin.waits_on_input_hold(child)
     }
 
     /// Whether a restored agent has any queued work, including input held
@@ -477,12 +486,12 @@ impl StoredScopeState {
     }
 
     /// Whether restoring this scope has work to run without waiting for the user.
-    pub fn has_pending_continuation(&self) -> bool {
+    pub fn has_pending_continuation(&self, child: bool) -> bool {
         !self.compacts.is_empty()
             || self
                 .admitted
                 .values()
-                .any(|origin| !self.holds_input(origin))
+                .any(|origin| !self.holds_input(origin, child))
     }
 }
 
@@ -867,6 +876,12 @@ pub enum StateFoldError {
 }
 
 impl SessionStateView {
+    pub fn is_child(&self, agent: AgentId) -> bool {
+        self.agents
+            .get(&agent)
+            .is_some_and(|record| record.parent.is_some())
+    }
+
     pub fn fold(
         state: &[StoredStateRecord],
         revisions: &[(u64, StoredAgentRecord)],

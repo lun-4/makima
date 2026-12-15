@@ -41,15 +41,19 @@ impl From<&ActorWork> for QueueProjection {
 /// One lock-backed FIFO deque of [`ActorWork`]. Shared through `Arc`.
 pub struct ActorQueue {
     items: Mutex<VecDeque<ActorWork>>,
+    /// A child gets every turn from outside, so its input hold keeps them all
+    /// waiting; the root's keeps only the user's.
+    holds_every_turn: bool,
     notify_tx: flume::Sender<()>,
     notify_rx: Mutex<Option<flume::Receiver<()>>>,
 }
 
 impl ActorQueue {
-    pub fn new() -> Self {
+    pub fn new(holds_every_turn: bool) -> Self {
         let (notify_tx, notify_rx) = flume::bounded::<()>(1);
         Self {
             items: Mutex::new(VecDeque::new()),
+            holds_every_turn,
             notify_tx,
             notify_rx: Mutex::new(Some(notify_rx)),
         }
@@ -66,13 +70,20 @@ impl ActorQueue {
         self.items.lock_unpoisoned().pop_front()
     }
 
-    fn runs_during_input_hold(work: &ActorWork) -> bool {
-        !matches!(work, ActorWork::Turn(admission) if admission.ticket.provenance().origin == TurnOrigin::User)
+    /// Whether an input hold keeps a turn from `origin` waiting.
+    pub(super) fn holds(&self, origin: &TurnOrigin) -> bool {
+        self.holds_every_turn || *origin == TurnOrigin::User
+    }
+
+    fn runs_during_input_hold(&self, work: &ActorWork) -> bool {
+        !matches!(work, ActorWork::Turn(admission) if self.holds(&admission.ticket.provenance().origin))
     }
 
     pub(super) fn pop_unheld(&self) -> Option<ActorWork> {
         let mut items = self.items.lock_unpoisoned();
-        let index = items.iter().position(Self::runs_during_input_hold)?;
+        let index = items
+            .iter()
+            .position(|work| self.runs_during_input_hold(work))?;
         items.remove(index)
     }
 
@@ -80,7 +91,7 @@ impl ActorQueue {
         self.items
             .lock_unpoisoned()
             .iter()
-            .any(Self::runs_during_input_hold)
+            .any(|work| self.runs_during_input_hold(work))
     }
 
     #[cfg(debug_assertions)]
@@ -88,7 +99,7 @@ impl ActorQueue {
         self.items
             .lock_unpoisoned()
             .iter()
-            .filter(|work| Self::runs_during_input_hold(work))
+            .filter(|work| self.runs_during_input_hold(work))
             .count()
     }
 
@@ -304,7 +315,7 @@ impl ActorQueue {
 
 impl Default for ActorQueue {
     fn default() -> Self {
-        Self::new()
+        Self::new(false)
     }
 }
 
@@ -401,7 +412,7 @@ mod tests {
     #[test_case::test_case(1, true; "same_generation")]
     #[test_case::test_case(2, false; "different_generation")]
     fn compaction_interrupt_respects_policy_generation(generation: u64, compatible: bool) {
-        let queue = ActorQueue::new();
+        let queue = ActorQueue::new(false);
         queue.push(compact(1));
         let extracted = queue.pop_interrupt(generation);
         assert_eq!(extracted.is_some(), compatible);
@@ -415,7 +426,7 @@ mod tests {
 
     #[test]
     fn compaction_interrupt_does_not_cross_queued_turn() {
-        let queue = ActorQueue::new();
+        let queue = ActorQueue::new(false);
         let turn_id = TurnId::generate();
         queue.push(ActorWork::Turn(Box::new(TurnAdmission {
             turn_id,
@@ -448,7 +459,7 @@ mod tests {
 
     #[test]
     fn compaction_interrupt_preserves_fifo_across_policy_boundary() {
-        let queue = ActorQueue::new();
+        let queue = ActorQueue::new(false);
         queue.push(compact(1));
         queue.push(compact(2));
         assert!(queue.pop_interrupt(2).is_none());

@@ -1,7 +1,7 @@
 #[cfg(test)]
 use crate::journal::SessionJournalSnapshot;
 use crate::{
-    AgentId, AgentMode, ModeId, ModeRegistry, ToolOutput,
+    AgentId, AgentInput, AgentMode, ModeId, ModeRegistry, ToolOutput,
     agent::UNAVAILABLE_RESULT,
     journal::{DeliveryInboxUsage, SessionJournal, restored_preview_bytes},
     modes, plan_state,
@@ -542,14 +542,21 @@ impl RecoveryCandidate {
         let mut inbox_usage = BTreeMap::new();
         for (&agent, scope) in &view.scopes {
             let Some(agent) = agent else { continue };
+            let child = view
+                .agents
+                .get(&agent)
+                .filter(|record| record.parent.is_some());
+            let mut hold = false;
             for (&turn, origin) in &scope.admitted {
-                if continue_turns || scope.holds_input(origin) {
+                if continue_turns || scope.holds_input(origin, child.is_some()) {
                     continue;
                 }
-                let child = view
-                    .agents
-                    .get(&agent)
-                    .filter(|record| record.parent.is_some());
+                if scope.turn_inputs.contains_key(&turn)
+                    && origin.waits_on_input_hold(child.is_some())
+                {
+                    hold = true;
+                    continue;
+                }
                 let status = if child.is_some() {
                     StoredTurnStatus::Failed {
                         failure: StoredTurnFailure {
@@ -645,6 +652,19 @@ impl RecoveryCandidate {
                 session.push_state(record.clone());
                 commit.push(SessionRecord::State { d: record });
                 records.extend(SessionRecord::group(commit));
+            }
+            if hold {
+                seq = seq
+                    .checked_add(1)
+                    .ok_or_else(|| failure(SEQUENCE_EXHAUSTED.into()))?;
+                let record = StoredStateRecord {
+                    seq,
+                    agent: Some(agent),
+                    generation: scope.generation,
+                    change: StateChange::InputHold { held: true },
+                };
+                session.push_state(record.clone());
+                records.push(SessionRecord::State { d: record });
             }
             if continue_turns {
                 continue;

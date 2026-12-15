@@ -5,7 +5,7 @@ use super::idle::IdleReservation;
 use super::inbox::{PendingSubmission, SubmissionId};
 use super::limits::{MAX_PENDING_INSTRUCTION_BYTES, MAX_PENDING_INSTRUCTIONS};
 use super::queue::QueueProjection;
-use super::tickets::{CompactionHandle, TurnOrigin, TurnTicket};
+use super::tickets::{CompactionHandle, TurnTicket};
 use super::tool_lifecycle::ToolMailbox;
 use super::types::{ActorLifecycle, ActorStatus, EffectiveAgentConfig};
 use super::{
@@ -168,7 +168,7 @@ impl ActorState {
             && self.instructions.iter().any(|(id, inbox)| {
                 Some(*id) != failed
                     && self.processing.as_ref().and_then(|work| work.turn_id) != Some(*id)
-                    && inbox.ticket.provenance().origin == TurnOrigin::User
+                    && inner.queue.holds(&inbox.ticket.provenance().origin)
             })
         {
             self.set_input_hold(inner, true);

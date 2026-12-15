@@ -570,32 +570,64 @@ fn recovery_preserves_held_user_admission(continue_turns: bool) {
     }
     let candidate = RecoveryCandidate::prepare_with_continuation(session, continue_turns).unwrap();
     let view = candidate.session().latest_state().unwrap();
-    let root_scope = &view.scopes[&Some(root)];
-    assert!(root_scope.holds_input(&StoredTurnOrigin::User));
-    assert_eq!(
-        root_scope.admitted.get(&root_turn),
-        Some(&StoredTurnOrigin::User)
-    );
-    assert!(
-        !root_scope
-            .results
-            .iter()
-            .any(|(turn, _)| *turn == root_turn)
-    );
+    for (agent, turn) in [(root, root_turn), (child, child_turn)] {
+        let scope = &view.scopes[&Some(agent)];
+        let origin = &scope.admitted[&turn];
+        assert!(scope.holds_input(origin, view.is_child(agent)));
+        assert!(!scope.results.iter().any(|(id, _)| *id == turn));
+    }
     assert_eq!(candidate.session().meta.input_draft.as_deref(), Some(DRAFT));
+}
 
-    let child_scope = &view.scopes[&Some(child)];
-    assert_eq!(
-        child_scope.admitted.contains_key(&child_turn),
-        continue_turns
-    );
-    assert_eq!(
-        child_scope
-            .results
-            .iter()
-            .any(|(turn, _)| *turn == child_turn),
-        !continue_turns
-    );
+#[test_case(false; "continuation_disabled")]
+#[test_case(true; "continuation_enabled")]
+fn disabled_continuation_holds_unstarted_input_on_its_agent(continue_turns: bool) {
+    const QUEUED: &str = "queued prompt";
+    let (mut session, root, child, root_started, child_started) = fixture();
+    let unstarted = [
+        (root, StoredTurnOrigin::User),
+        (child, StoredTurnOrigin::Plugin),
+    ]
+    .map(|(agent, origin)| {
+        let turn = TurnId::generate();
+        for change in [
+            StateChange::Admitted { turn, origin },
+            StateChange::TurnInput {
+                turn,
+                input: Some(
+                    serde_json::to_value(AgentInput::new(QUEUED.into(), Vec::new())).unwrap(),
+                ),
+                promoted: None,
+                preambles: Vec::new(),
+                after_message: None,
+            },
+        ] {
+            session.push_state(StoredStateRecord {
+                seq: session.next_state_seq(),
+                agent: Some(agent),
+                generation: 0,
+                change,
+            });
+        }
+        (agent, turn)
+    });
+    let candidate = RecoveryCandidate::prepare_with_continuation(session, continue_turns).unwrap();
+    let view = candidate.session().latest_state().unwrap();
+    for (agent, turn) in unstarted {
+        let scope = &view.scopes[&Some(agent)];
+        assert_eq!(scope.input_held, !continue_turns);
+        assert!(scope.admitted.contains_key(&turn));
+        assert!(scope.turn_inputs.contains_key(&turn));
+        assert!(!scope.results.iter().any(|(id, _)| *id == turn));
+    }
+    for (agent, turn) in [(root, root_started), (child, child_started)] {
+        let scope = &view.scopes[&Some(agent)];
+        assert_eq!(scope.admitted.contains_key(&turn), continue_turns);
+        assert_eq!(
+            scope.results.iter().any(|(id, _)| *id == turn),
+            !continue_turns
+        );
+    }
 }
 
 #[test]

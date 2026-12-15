@@ -2370,6 +2370,22 @@ fn continuation_backend() -> MockBackend {
         })
 }
 
+fn completing_backend() -> MockBackend {
+    MockBackend::STRICT
+        .with_noop_compact()
+        .with_turn(|_, context, _, _| {
+            Box::pin(async move {
+                BackendResult::EnteredRun(crate::TurnOutcome::completed(
+                    context.agent_id,
+                    context.turn_id.unwrap(),
+                    TokenUsage::default(),
+                    0,
+                    crate::DoneReason::EndTurn,
+                ))
+            })
+        })
+}
+
 fn queued_compacts(journal: &SessionJournal, agent: AgentId) -> usize {
     journal
         .snapshot()
@@ -2504,11 +2520,12 @@ fn suppressed_root_continuations_settle_queued_compacts() {
     assert!(manager.pending_continuation_agents().unwrap().is_empty());
 }
 
-#[test]
-fn restored_held_input_waits_for_user_submit() {
+#[test_case(false, TurnOrigin::User; "root_user_input")]
+#[test_case(true, TurnOrigin::Plugin; "child_parent_send")]
+fn restored_held_input_waits_for_the_next_submit(child: bool, origin: TurnOrigin) {
     smol::block_on(async {
         let records = records();
-        let id = records[0].id;
+        let id = records[usize::from(child)].id;
         let journal = journal(&records);
         let turn = TurnId::generate();
         journal
@@ -2516,7 +2533,7 @@ fn restored_held_input_waits_for_user_submit() {
                 changes: [
                     StateChange::Admitted {
                         turn,
-                        origin: StoredTurnOrigin::User,
+                        origin: origin.clone().into(),
                     },
                     StateChange::InputHold { held: true },
                 ]
@@ -2535,7 +2552,16 @@ fn restored_held_input_waits_for_user_submit() {
         manager
             .ensure_resident_with(id, |_| async {
                 Ok(ResidentAgent {
-                    backend: Box::new(continuation_backend()),
+                    backend: Box::new(completing_backend()),
+                    initialize: Some(Box::new(|initialization| {
+                        Box::pin(async move {
+                            initialization
+                                .configure_parent_delivery(false)
+                                .map_err(|error| {
+                                    ReactivationError::Initialization(error.to_string())
+                                })
+                        })
+                    })),
                     ..resident()
                 })
             })
@@ -2554,7 +2580,7 @@ fn restored_held_input_waits_for_user_submit() {
                 TurnAdmissionOptions {
                     when: SubmitWhen::Queue,
                     provenance: TurnProvenance {
-                        origin: TurnOrigin::User,
+                        origin,
                         ..Default::default()
                     },
                     ..Default::default()
@@ -2949,5 +2975,53 @@ fn root_continuation_suppression_preserves_children_and_survives_restart() {
         journal.snapshot().fold().unwrap().scopes[&Some(root)]
             .admitted
             .is_empty()
+    );
+}
+
+#[test]
+fn root_continuation_suppression_holds_unstarted_input() {
+    let records = records();
+    let journal = journal(&records);
+    let root = records[0].id;
+    let [started, unstarted] = [TurnId::generate(), TurnId::generate()];
+    journal
+        .commit(JournalCommit {
+            changes: [
+                StateChange::Admitted {
+                    turn: started,
+                    origin: StoredTurnOrigin::User,
+                },
+                StateChange::Admitted {
+                    turn: unstarted,
+                    origin: StoredTurnOrigin::User,
+                },
+                StateChange::TurnInput {
+                    turn: unstarted,
+                    input: Some(
+                        serde_json::to_value(AgentInput::new(String::new(), Vec::new())).unwrap(),
+                    ),
+                    promoted: None,
+                    preambles: Vec::new(),
+                    after_message: None,
+                },
+            ]
+            .into_iter()
+            .map(|change| JournalChange {
+                agent: Some(root),
+                generation: 0,
+                change,
+            })
+            .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+    let manager = restore(&journal, AgentLimits::default()).unwrap();
+    assert_eq!(manager.suppress_root_continuations().unwrap(), 1);
+    assert_eq!(manager.suppress_root_continuations().unwrap(), 0);
+    let scope = &journal.snapshot().fold().unwrap().scopes[&Some(root)];
+    assert!(scope.input_held);
+    assert_eq!(
+        scope.admitted.keys().copied().collect::<Vec<_>>(),
+        [unstarted]
     );
 }

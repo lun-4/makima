@@ -504,7 +504,7 @@ impl ActorInner {
     ) -> Result<usize, ActorError> {
         let turn = ticket.turn_id();
         let user = eligible && ticket.provenance().origin == TurnOrigin::User;
-        let release = user && state.input_held;
+        let release = eligible && state.input_held && self.queue.holds(&ticket.provenance().origin);
         let pending = user && !state.preambles.is_empty();
         if pending {
             input.preamble.splice(
@@ -1398,7 +1398,11 @@ impl AgentActorHandle {
             policy_changed: Event::new(),
             drained: Event::new(),
             config_waiters: Mutex::default(),
-            queue: Arc::new(ActorQueue::new()),
+            queue: Arc::new(ActorQueue::new(
+                managed_admission
+                    .as_ref()
+                    .is_some_and(|managed| managed.is_child),
+            )),
             outcomes: Mutex::new(HashMap::new()),
             tickets: Mutex::new(HashMap::new()),
             retained_tickets: Mutex::new(HashMap::new()),
