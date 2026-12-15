@@ -8,7 +8,7 @@ use test_case::test_case;
 use super::*;
 use crate::sessions::LOG_FORMAT_VERSION;
 use crate::store::contract::{ContractStore, ManualClock};
-use crate::store::sqlite::connection::{BULK_CHECKPOINT_PAGES, DEFAULT_CHECKPOINT_PAGES};
+use crate::store::sqlite::connection::{AUTOCHECKPOINT_OFF, BULK_CHECKPOINT_PAGES};
 
 const PID: u32 = 7;
 const CWD: &str = "/work/project";
@@ -22,6 +22,10 @@ const BEAT_STEP: Duration = Duration::from_secs(1);
 const LEGACY_VERSION: u32 = 2;
 const OLD_HOLDER: &str = "remote:old";
 const NEW_HOLDER: &str = "remote:new";
+const HISTORY_ENTRY: &str = "entry";
+const CHECKPOINT_WAIT: Duration = Duration::from_secs(10);
+const SYNCHRONOUS_NORMAL: i64 = 1;
+const SYNCHRONOUS_FULL: i64 = 2;
 
 fn sqlite_store(clock: Clock) -> ContractStore {
     let dir = tempfile::tempdir().unwrap();
@@ -373,9 +377,50 @@ fn write_pragma(store: &SqliteStore, name: &str) -> i64 {
         .unwrap()
 }
 
+fn pragma(conn: &Mutex<Connection>, name: &str) -> i64 {
+    conn.lock_unpoisoned()
+        .pragma_query_value(None, name, |row| row.get(0))
+        .unwrap()
+}
+
 #[test]
-fn bulk_import_relaxes_only_while_it_runs() {
-    const SYNCHRONOUS_FULL: i64 = 2;
+fn store_connections_commit_without_fsync_or_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path()).unwrap();
+
+    for conn in [&store.write, &store.heartbeat] {
+        assert_eq!(pragma(conn, "synchronous"), SYNCHRONOUS_NORMAL);
+        assert_eq!(pragma(conn, "wal_autocheckpoint"), AUTOCHECKPOINT_OFF);
+    }
+}
+
+#[test_case(false, false, 0; "idle")]
+#[test_case(true, false, 1; "after_commit")]
+#[test_case(true, true, 0; "paused")]
+fn background_checkpoints(commit: bool, paused: bool, expected: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SqliteStore::open(dir.path()).unwrap();
+    store.checkpointer.set_paused(paused);
+    if commit {
+        store
+            .push_input_history(HISTORY_ENTRY, HISTORY_CAP)
+            .unwrap();
+    }
+
+    store.checkpointer.wait_for(expected, CHECKPOINT_WAIT);
+    store.checkpointer.stop();
+
+    let ran = store.checkpointer.wait_for(0, Duration::ZERO);
+    assert_eq!(ran.len(), expected);
+    for frames in ran {
+        let (log, backfilled) = frames.unwrap();
+        assert!(log > 0);
+        assert_eq!(backfilled, log);
+    }
+}
+
+#[test]
+fn bulk_import_pauses_the_checkpointer() {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(dir.path()).unwrap();
 
@@ -384,12 +429,41 @@ fn bulk_import_relaxes_only_while_it_runs() {
         write_pragma(&store, "wal_autocheckpoint"),
         BULK_CHECKPOINT_PAGES
     );
-    store.write_relaxed(|_| Ok(())).unwrap();
-    assert_eq!(write_pragma(&store, "synchronous"), SYNCHRONOUS_FULL);
+    assert!(store.checkpointer.is_paused());
+    store
+        .push_input_history(HISTORY_ENTRY, HISTORY_CAP)
+        .unwrap();
     drop(bulk);
 
     assert_eq!(
         write_pragma(&store, "wal_autocheckpoint"),
-        DEFAULT_CHECKPOINT_PAGES
+        AUTOCHECKPOINT_OFF
     );
+    assert!(!store.checkpointer.is_paused());
+    assert_eq!(store.checkpointer.wait_for(1, CHECKPOINT_WAIT).len(), 1);
+}
+
+#[derive(Clone, Copy)]
+enum DurableOp {
+    ImportDurable,
+    Delete,
+    Sync,
+}
+
+#[test_case(DurableOp::ImportDurable; "import_durable")]
+#[test_case(DurableOp::Delete; "delete")]
+#[test_case(DurableOp::Sync; "sync")]
+fn durable_ops_commit_once_with_full_sync(op: DurableOp) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path(), &ManualClock::default());
+    let (id, lease) = published(&store, vec![msg(0, "durable")]);
+
+    match op {
+        DurableOp::ImportDurable => store.import_durable(&id).unwrap(),
+        DurableOp::Delete => store.delete_session(&id, Some(&lease)).unwrap(),
+        DurableOp::Sync => store.sync().unwrap(),
+    }
+
+    assert_eq!(*store.durable_commits.lock_unpoisoned(), [SYNCHRONOUS_FULL]);
+    assert_eq!(write_pragma(&store, "synchronous"), SYNCHRONOUS_NORMAL);
 }

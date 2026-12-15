@@ -1,8 +1,10 @@
 //! The local [`Store`] on `<state>/makima.db`, and the only code that touches
-//! SQLite. One write connection and one heartbeat connection live as long as
-//! the store; every read opens its own short-lived connection.
+//! SQLite. One write connection, one heartbeat connection and the
+//! checkpointer live as long as the store; every read opens its own
+//! short-lived connection.
 
 mod bulk;
+mod checkpointer;
 mod connection;
 mod journal;
 mod migrations;
@@ -20,6 +22,7 @@ use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior, params};
 use tracing::warn;
 
 pub(crate) use self::bulk::{PluginEntry, WRITE_CHUNK_BYTES};
+use self::checkpointer::{Checkpointer, checkpoint};
 pub use self::connection::DB_FILE;
 use self::connection::{Role, incremental_vacuum};
 use self::journal::{DELETING, IMPORTING, LIVE};
@@ -49,6 +52,16 @@ impl From<rusqlite::Error> for StoreError {
             _ => Self::Sqlite(error.to_string()),
         }
     }
+}
+
+fn commit<T>(
+    conn: &mut Connection,
+    f: impl FnOnce(&Transaction) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let tx = Transaction::new(conn, TransactionBehavior::Immediate)?;
+    let value = f(&tx)?;
+    tx.commit()?;
+    Ok(value)
 }
 
 fn beat(
@@ -100,10 +113,14 @@ pub struct SqliteStore {
     write: Mutex<Connection>,
     heartbeat: Mutex<Connection>,
     status: Event,
+    checkpointer: Checkpointer,
     #[cfg(test)]
     chunk_hook: Mutex<Option<ChunkHook>>,
     #[cfg(test)]
     durable_hook: Mutex<Option<ChunkHook>>,
+    /// The `synchronous` level each durable commit ran at.
+    #[cfg(test)]
+    durable_commits: Mutex<Vec<i64>>,
 }
 
 impl SqliteStore {
@@ -122,12 +139,15 @@ impl SqliteStore {
             root: root.to_path_buf(),
             clock,
             write: Mutex::new(write),
-            heartbeat: Mutex::new(connection::open(&path, Role::Heartbeat)?),
+            heartbeat: Mutex::new(connection::open(&path, Role::Write)?),
             status: Event::new(),
+            checkpointer: Checkpointer::spawn(connection::open(&path, Role::Read)?)?,
             #[cfg(test)]
             chunk_hook: Mutex::new(None),
             #[cfg(test)]
             durable_hook: Mutex::new(None),
+            #[cfg(test)]
+            durable_commits: Mutex::new(Vec::new()),
         };
         store.sweep()?;
         Ok(store)
@@ -145,30 +165,38 @@ impl SqliteStore {
         &self,
         f: impl FnOnce(&Transaction) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        let mut conn = self.write.lock_unpoisoned();
-        let tx = Transaction::new(&mut conn, TransactionBehavior::Immediate)?;
-        let value = f(&tx)?;
-        tx.commit()?;
+        let value = commit(&mut self.write.lock_unpoisoned(), f)?;
+        self.checkpointer.committed();
         Ok(value)
     }
 
-    /// A write without its own fsync: only for rows a later [`Self::write`]
-    /// commit makes durable before anything depends on them.
-    fn write_relaxed<T>(
+    /// A commit that survives power loss, and with it every commit before:
+    /// for rows something outside the database is about to depend on.
+    fn write_durable<T>(
         &self,
         f: impl FnOnce(&Transaction) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         let mut conn = self.write.lock_unpoisoned();
-        connection::set_relaxed(&conn, true)?;
-        let result = Transaction::new(&mut conn, TransactionBehavior::Immediate)
-            .map_err(StoreError::from)
-            .and_then(|tx| {
-                let value = f(&tx)?;
-                tx.commit()?;
-                Ok(value)
-            });
-        connection::set_relaxed(&conn, false)?;
-        result
+        connection::set_durable(&conn, true)?;
+        let result = commit(&mut conn, |tx| {
+            #[cfg(test)]
+            self.durable_commits
+                .lock_unpoisoned()
+                .push(tx.pragma_query_value(None, "synchronous", |row| row.get(0))?);
+            f(tx)
+        });
+        connection::set_durable(&conn, false)?;
+        result.inspect(|_| self.checkpointer.committed())
+    }
+
+    /// Makes every commit so far survive power loss. A commit that changes
+    /// nothing syncs nothing, so it rewrites the schema version.
+    pub(crate) fn sync(&self) -> Result<(), StoreError> {
+        self.write_durable(|tx| {
+            let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            tx.pragma_update(None, "user_version", version)?;
+            Ok(())
+        })
     }
 
     /// A snapshot read: every query in `f` sees the same commit.
@@ -205,8 +233,12 @@ impl SqliteStore {
     pub fn heartbeat_as(&self, lease: &LeaseToken, holder: &str) -> Result<LockBeat, StoreError> {
         let now = self.now();
         match beat(&mut self.heartbeat.lock_unpoisoned(), lease, holder, now) {
+            Ok(beat) => {
+                self.checkpointer.committed();
+                Ok(beat)
+            }
             Err(StoreError::Busy) => Ok(LockBeat::Held),
-            beat => beat,
+            Err(error) => Err(error),
         }
     }
 
@@ -230,7 +262,9 @@ impl SqliteStore {
                 break;
             }
         }
-        self.write(|tx| {
+        // Durable, since callers remove the session's files next: a delete
+        // lost to power loss would bring the session back without them.
+        self.write_durable(|tx| {
             tx.execute(
                 "DELETE FROM session_leases WHERE session_id = ?1",
                 [session_id],
@@ -271,8 +305,9 @@ impl SqliteStore {
     }
 
     fn vacuum(&self) {
-        if let Err(error) = incremental_vacuum(&self.write.lock_unpoisoned()) {
-            warn!(%error, "makima.db incremental vacuum failed");
+        match incremental_vacuum(&self.write.lock_unpoisoned()) {
+            Ok(()) => self.checkpointer.committed(),
+            Err(error) => warn!(%error, "makima.db incremental vacuum failed"),
         }
     }
 
@@ -333,13 +368,12 @@ impl SqliteStore {
 
 impl Drop for SqliteStore {
     fn drop(&mut self) {
-        if let Err(error) = self
-            .write
-            .lock_unpoisoned()
-            .execute_batch("PRAGMA optimize")
-        {
+        self.checkpointer.stop();
+        let conn = self.write.lock_unpoisoned();
+        if let Err(error) = conn.execute_batch("PRAGMA optimize") {
             warn!(%error, "makima.db optimize on close failed");
         }
+        checkpoint(&conn);
     }
 }
 

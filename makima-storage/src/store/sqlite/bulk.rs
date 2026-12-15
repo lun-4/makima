@@ -19,8 +19,8 @@ use crate::store::{NewSession, RecordIn, StoreError};
 /// whole session.
 pub(crate) const WRITE_CHUNK_BYTES: usize = 8 << 20;
 
-/// Spaces checkpoints out for as long as an import runs; dropping it
-/// restores the default.
+/// Leaves checkpoints to the write connection, spaced out, for as long as an
+/// import runs; dropping it hands them back to the checkpointer.
 pub(crate) struct BulkImport<'a>(&'a SqliteStore);
 
 impl Drop for BulkImport<'_> {
@@ -29,6 +29,7 @@ impl Drop for BulkImport<'_> {
         {
             warn!(%error, "restore the checkpoint interval after an import");
         }
+        self.0.checkpointer.set_paused(false);
     }
 }
 
@@ -42,6 +43,7 @@ pub(crate) struct PluginEntry {
 impl SqliteStore {
     pub(crate) fn bulk_import(&self) -> Result<BulkImport<'_>, StoreError> {
         connection::set_bulk_checkpoints(&self.write.lock_unpoisoned(), true)?;
+        self.checkpointer.set_paused(true);
         Ok(BulkImport(self))
     }
 
@@ -59,7 +61,7 @@ impl SqliteStore {
             }
         }
         let now = self.now();
-        self.write_relaxed(|tx| journal::insert_session(tx, session, IMPORTING, now))
+        self.write(|tx| journal::insert_session(tx, session, IMPORTING, now))
     }
 
     pub(crate) fn import_chunk(
@@ -70,7 +72,7 @@ impl SqliteStore {
         fold: &mut SummaryFold,
     ) -> Result<(), StoreError> {
         let now = epoch_ms(self.now());
-        self.write_relaxed(|tx| {
+        self.write(|tx| {
             journal::insert_records(tx, session_id, base_ord, records, fold)?;
             tx.execute(
                 "UPDATE sessions SET phase_at_ms = ?2 WHERE id = ?1",
@@ -91,7 +93,7 @@ impl SqliteStore {
         next_ord: u64,
     ) -> Result<(), StoreError> {
         let now = epoch_ms(self.now());
-        self.write_relaxed(|tx| {
+        self.write(|tx| {
             journal::write_summary(tx, session_id, fold, next_ord)?;
             tx.execute(
                 "UPDATE sessions SET phase = ?2, phase_at_ms = ?3 WHERE id = ?1",
@@ -121,7 +123,7 @@ impl SqliteStore {
         session_id: &str,
         entries: &[PluginEntry],
     ) -> Result<(), StoreError> {
-        self.write_relaxed(|tx| {
+        self.write(|tx| {
             let mut statement = tx.prepare(
                 "INSERT INTO plugin_state (session_id, plugin, key, value) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT (session_id, plugin, key) DO UPDATE SET value = excluded.value",
@@ -133,7 +135,7 @@ impl SqliteStore {
         })
     }
 
-    /// A full commit, which syncs every relaxed import commit before it:
+    /// A durable commit, which syncs every import commit before it:
     /// once it returns, the logs staged so far may move to the archive. A
     /// commit that changes nothing syncs nothing, so a vanished row fails.
     pub(crate) fn import_durable(&self, session_id: &str) -> Result<(), StoreError> {
@@ -142,7 +144,7 @@ impl SqliteStore {
             hook();
         }
         let now = epoch_ms(self.now());
-        self.write(|tx| {
+        self.write_durable(|tx| {
             match tx.execute(
                 "UPDATE sessions SET phase_at_ms = ?2 WHERE id = ?1",
                 params![session_id, now],

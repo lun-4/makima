@@ -11,27 +11,20 @@ const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 << 20;
 /// overflow pages and syscalls per record.
 pub(super) const PAGE_SIZE_BYTES: i64 = 16 << 10;
 const UNLIMITED: i64 = -1;
-pub(super) const DEFAULT_CHECKPOINT_PAGES: i64 = 1000;
+/// Commits leave checkpoints to the store's checkpointer.
+pub(super) const AUTOCHECKPOINT_OFF: i64 = 0;
 /// Lets a bulk import grow the WAL to 256 MiB between checkpoints, each of
 /// which costs an fsync of both files.
 pub(super) const BULK_CHECKPOINT_PAGES: i64 = (256 << 20) / PAGE_SIZE_BYTES;
+/// Commits skip the fsync; the checkpointer's next checkpoint syncs them.
+const SYNCHRONOUS: &str = "NORMAL";
+const SYNCHRONOUS_DURABLE: &str = "FULL";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Role {
+    /// Commits, so it never checkpoints inline.
     Write,
     Read,
-    /// Beats are not worth an fsync: a beat lost to power loss only makes a
-    /// lease stale, which it is after a reboot anyway.
-    Heartbeat,
-}
-
-impl Role {
-    fn synchronous(self) -> &'static str {
-        match self {
-            Self::Write | Self::Read => "FULL",
-            Self::Heartbeat => "NORMAL",
-        }
-    }
 }
 
 /// Opens a connection with the pragmas every connection shares. Persistent
@@ -44,7 +37,10 @@ pub(super) fn open(path: &Path, role: Role) -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "cache_size", -CACHE_SIZE_KIB)?;
     conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)?;
-    conn.pragma_update(None, "synchronous", role.synchronous())?;
+    conn.pragma_update(None, "synchronous", SYNCHRONOUS)?;
+    if role == Role::Write {
+        conn.pragma_update(None, "wal_autocheckpoint", AUTOCHECKPOINT_OFF)?;
+    }
     Ok(conn)
 }
 
@@ -57,14 +53,12 @@ pub(super) fn prepare_file(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "journal_mode", "WAL")
 }
 
-/// Every step of `incremental_vacuum` frees one page, so it runs to the end.
-/// `relaxed` commits skip the fsync (`synchronous = NORMAL`); a later full
-/// commit makes them durable, since it syncs every WAL frame before it.
-pub(super) fn set_relaxed(conn: &Connection, relaxed: bool) -> rusqlite::Result<()> {
-    let synchronous = if relaxed {
-        "NORMAL"
+/// A durable commit fsyncs the WAL, and with it every commit before it.
+pub(super) fn set_durable(conn: &Connection, durable: bool) -> rusqlite::Result<()> {
+    let synchronous = if durable {
+        SYNCHRONOUS_DURABLE
     } else {
-        Role::Write.synchronous()
+        SYNCHRONOUS
     };
     conn.pragma_update(None, "synchronous", synchronous)
 }
@@ -75,7 +69,7 @@ pub(super) fn set_bulk_checkpoints(conn: &Connection, bulk: bool) -> rusqlite::R
     let (pages, size_limit) = if bulk {
         (BULK_CHECKPOINT_PAGES, UNLIMITED)
     } else {
-        (DEFAULT_CHECKPOINT_PAGES, JOURNAL_SIZE_LIMIT_BYTES)
+        (AUTOCHECKPOINT_OFF, JOURNAL_SIZE_LIMIT_BYTES)
     };
     conn.pragma_update(None, "wal_autocheckpoint", pages)?;
     conn.pragma_update(None, "journal_size_limit", size_limit)?;
@@ -85,6 +79,7 @@ pub(super) fn set_bulk_checkpoints(conn: &Connection, bulk: bool) -> rusqlite::R
     Ok(())
 }
 
+/// Every step of `incremental_vacuum` frees one page, so it runs to the end.
 pub(super) fn incremental_vacuum(conn: &Connection) -> rusqlite::Result<()> {
     let mut statement = conn.prepare("PRAGMA incremental_vacuum")?;
     let mut rows = statement.query([])?;
@@ -98,18 +93,17 @@ mod tests {
 
     use super::*;
 
-    const SYNCHRONOUS_FULL: i64 = 2;
     const SYNCHRONOUS_NORMAL: i64 = 1;
+    const DEFAULT_AUTOCHECKPOINT: i64 = 1000;
 
     fn pragma(conn: &Connection, name: &str) -> i64 {
         conn.pragma_query_value(None, name, |row| row.get(0))
             .unwrap()
     }
 
-    #[test_case(Role::Write, SYNCHRONOUS_FULL; "write")]
-    #[test_case(Role::Read, SYNCHRONOUS_FULL; "read")]
-    #[test_case(Role::Heartbeat, SYNCHRONOUS_NORMAL; "heartbeat")]
-    fn connection_pragmas(role: Role, synchronous: i64) {
+    #[test_case(Role::Write, AUTOCHECKPOINT_OFF; "write")]
+    #[test_case(Role::Read, DEFAULT_AUTOCHECKPOINT; "read")]
+    fn connection_pragmas(role: Role, autocheckpoint: i64) {
         let dir = tempfile::tempdir().unwrap();
         let conn = open(&dir.path().join(DB_FILE), role).unwrap();
         assert_eq!(pragma(&conn, "foreign_keys"), 1);
@@ -119,6 +113,7 @@ mod tests {
             pragma(&conn, "journal_size_limit"),
             JOURNAL_SIZE_LIMIT_BYTES
         );
-        assert_eq!(pragma(&conn, "synchronous"), synchronous);
+        assert_eq!(pragma(&conn, "synchronous"), SYNCHRONOUS_NORMAL);
+        assert_eq!(pragma(&conn, "wal_autocheckpoint"), autocheckpoint);
     }
 }

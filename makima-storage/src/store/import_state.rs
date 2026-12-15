@@ -70,8 +70,10 @@ pub fn import_state_files(store: &SqliteStore, dir: &StateDir) -> Vec<StateImpor
     outcomes
 }
 
+/// The import commits durably before the file moves: the archive must never
+/// hold the only copy of a setting.
 fn import_file(
-    store: &dyn Store,
+    store: &SqliteStore,
     dir: &StateDir,
     file: &'static str,
     import: Importer,
@@ -82,6 +84,7 @@ fn import_file(
         Ok(raw) if raw.trim().is_empty() => Ok(()),
         Ok(raw) => import(store, &raw),
     }
+    .and_then(|()| Ok(store.sync()?))
     .and_then(|()| Ok(archive_state_file(dir, file)?));
     Some(match result {
         Ok(()) => {
