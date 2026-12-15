@@ -175,7 +175,7 @@ pub enum StoreError {
     #[error("storage protocol: {0}")]
     Protocol(String),
     #[error(
-        "state dir {path} is on a shared mount ({fstype}); run `makima storage serve` on the host, or set MAKIMA_STATE_DIR to a local directory"
+        "state dir {path} is on a shared mount ({fstype}); run `makima storage serve` on the host so this makima connects to it, or keep the state dir on a local disk"
     )]
     NetworkFilesystem { path: String, fstype: String },
 }
