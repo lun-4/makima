@@ -154,7 +154,7 @@ fn stored_equal(
     Ok(expected.next().is_none())
 }
 
-fn insert_records(
+pub(super) fn insert_records(
     conn: &Connection,
     session_id: &str,
     base_ord: u64,
@@ -171,7 +171,7 @@ fn insert_records(
     Ok(())
 }
 
-fn write_summary(
+pub(super) fn write_summary(
     conn: &Connection,
     session_id: &str,
     fold: &SummaryFold,
@@ -235,6 +235,25 @@ pub(super) fn publish(
         None => {}
     }
     fence(conn, lease, &session.id)?;
+    insert_session(conn, session, LIVE, now)?;
+    let mut fold = SummaryFold::default();
+    insert_records(conn, &session.id, 0, records, &mut fold)?;
+    write_summary(
+        conn,
+        &session.id,
+        &fold,
+        batch_end(&session.id, 0, records)?,
+    )
+}
+
+/// An empty journal: the summary columns start at the defaults the first
+/// `write_summary` replaces.
+pub(super) fn insert_session(
+    conn: &Connection,
+    session: &NewSession,
+    phase: &str,
+    now: SystemTime,
+) -> Result<(), StoreError> {
     conn.execute(
         "INSERT INTO sessions (id, cwd, cwd_canonical, parent_id, model, log_version, title,
            created_at, updated_at, message_count, phase, phase_at_ms, next_ord, next_seq)
@@ -248,18 +267,11 @@ pub(super) fn publish(
             session.log_version,
             DEFAULT_TITLE,
             session.created_at,
-            LIVE,
+            phase,
             epoch_ms(now)
         ],
     )?;
-    let mut fold = SummaryFold::default();
-    insert_records(conn, &session.id, 0, records, &mut fold)?;
-    write_summary(
-        conn,
-        &session.id,
-        &fold,
-        batch_end(&session.id, 0, records)?,
-    )
+    Ok(())
 }
 
 pub(super) fn rewrite_legacy(

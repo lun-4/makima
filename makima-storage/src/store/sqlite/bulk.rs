@@ -1,0 +1,120 @@
+//! Bulk writes for the legacy importer. They bypass the lease fence, so they
+//! stay out of the `Store` trait: only the importer, under the import lock,
+//! may call them.
+
+#[cfg(test)]
+use makima_domain::LockExt;
+use rusqlite::params;
+
+#[cfg(test)]
+use super::ChunkHook;
+use super::SqliteStore;
+use super::journal::{self, IMPORTING, LIVE};
+use crate::store::clock::epoch_ms;
+use crate::store::summary::SummaryFold;
+use crate::store::{NewSession, RecordIn, StoreError};
+
+/// Payload bytes per import transaction, so a heartbeat never waits for a
+/// whole session.
+pub(crate) const WRITE_CHUNK_BYTES: usize = 8 << 20;
+
+/// One `plugin-state/<id>/<plugin>/<key>.json` sidecar.
+pub(crate) struct PluginEntry {
+    pub plugin: String,
+    pub key: String,
+    pub value: String,
+}
+
+impl SqliteStore {
+    /// Creates the session hidden as `importing`, first clearing whatever an
+    /// interrupted import left under its id.
+    pub(crate) fn import_begin(&self, session: &NewSession) -> Result<(), StoreError> {
+        match journal::head(&self.read()?, &session.id)?.map(|head| head.phase) {
+            None => {}
+            Some(phase) if phase == IMPORTING => self.delete_chunks(&session.id)?,
+            Some(_) => {
+                return Err(StoreError::AppendConflict {
+                    session_id: session.id.clone(),
+                    ord: 0,
+                });
+            }
+        }
+        let now = self.now();
+        self.write(|tx| journal::insert_session(tx, session, IMPORTING, now))
+    }
+
+    pub(crate) fn import_chunk(
+        &self,
+        session_id: &str,
+        base_ord: u64,
+        records: &[RecordIn],
+        fold: &mut SummaryFold,
+    ) -> Result<(), StoreError> {
+        let now = epoch_ms(self.now());
+        self.write(|tx| {
+            journal::insert_records(tx, session_id, base_ord, records, fold)?;
+            tx.execute(
+                "UPDATE sessions SET phase_at_ms = ?2 WHERE id = ?1",
+                params![session_id, now],
+            )?;
+            Ok(())
+        })?;
+        self.chunk_committed();
+        Ok(())
+    }
+
+    /// Applies the folded summary and makes the session visible.
+    pub(crate) fn import_finish(
+        &self,
+        session_id: &str,
+        fold: &SummaryFold,
+        next_ord: u64,
+    ) -> Result<(), StoreError> {
+        let now = epoch_ms(self.now());
+        self.write(|tx| {
+            journal::write_summary(tx, session_id, fold, next_ord)?;
+            tx.execute(
+                "UPDATE sessions SET phase = ?2, phase_at_ms = ?3 WHERE id = ?1",
+                params![session_id, LIVE, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Hides the session again and drops its rows chunk by chunk. Unlike a
+    /// delete it leaves every file alone: the source log and any archive
+    /// under the id stay where they are.
+    pub(crate) fn import_abort(&self, session_id: &str) -> Result<(), StoreError> {
+        let now = epoch_ms(self.now());
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE sessions SET phase = ?2, phase_at_ms = ?3 WHERE id = ?1",
+                params![session_id, IMPORTING, now],
+            )?;
+            Ok(())
+        })?;
+        self.delete_chunks(session_id)
+    }
+
+    pub(crate) fn import_plugin_state(
+        &self,
+        session_id: &str,
+        entries: &[PluginEntry],
+    ) -> Result<(), StoreError> {
+        self.write(|tx| {
+            let mut statement = tx.prepare(
+                "INSERT INTO plugin_state (session_id, plugin, key, value) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (session_id, plugin, key) DO UPDATE SET value = excluded.value",
+            )?;
+            for entry in entries {
+                statement.execute(params![session_id, entry.plugin, entry.key, entry.value])?;
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_chunk_hook(&self, hook: Option<ChunkHook>) {
+        *self.chunk_hook.lock_unpoisoned() = hook;
+    }
+}

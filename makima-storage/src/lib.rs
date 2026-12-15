@@ -176,7 +176,7 @@ pub fn sync_directory(_path: &Path) -> io::Result<()> {
 /// permissions problem (different user, immutable flag, etc.) that
 /// retrying will not fix, so we just call rename once.
 #[cfg(windows)]
-fn retry_rename(src: &Path, dest: &Path) -> std::io::Result<()> {
+pub(crate) fn retry_rename(src: &Path, dest: &Path) -> std::io::Result<()> {
     let mut a: u64 = 0;
     let mut b: u64 = 1;
     for _ in 0..RENAME_ATTEMPTS {
@@ -195,7 +195,7 @@ fn retry_rename(src: &Path, dest: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn retry_rename(src: &Path, dest: &Path) -> std::io::Result<()> {
+pub(crate) fn retry_rename(src: &Path, dest: &Path) -> std::io::Result<()> {
     fs::rename(src, dest)
 }
 
