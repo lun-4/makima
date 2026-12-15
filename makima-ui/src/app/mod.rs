@@ -2749,7 +2749,6 @@ impl App {
     }
 
     fn quit_with(&mut self, req: ExitRequest) -> Vec<Action> {
-        self.save_input_history();
         self.exit_request = req;
         vec![Action::ManualExit]
     }

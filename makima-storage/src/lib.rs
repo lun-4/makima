@@ -91,8 +91,8 @@ pub enum StorageError {
     NotFound(String),
     #[error("slug collision after max attempts")]
     SlugCollision,
-    #[error("{} is held by another process", .0.display())]
-    LockBusy(PathBuf),
+    #[error(transparent)]
+    Store(#[from] store::StoreError),
 }
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), StorageError> {
@@ -130,13 +130,6 @@ pub(crate) fn atomic_write_owner_only(path: &Path, data: &[u8]) -> Result<(), St
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(OWNER_ONLY_MODE))?;
     tmp.as_file().sync_all()?;
     persist(tmp, &path)
-}
-
-/// The trimmed content of a one-value file, `None` when missing or blank.
-pub(crate) fn read_trimmed(path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
-    let value = raw.trim();
-    (!value.is_empty()).then(|| value.to_owned())
 }
 
 /// `into_parts` drops the auto-cleanup-on-drop guarantee, but we need the
