@@ -177,6 +177,20 @@ impl AgentActorHandle {
         pushed
     }
 
+    pub(crate) fn has_moved_calls(&self) -> bool {
+        let state = self.inner.state.lock_unpoisoned();
+        state.lifecycle == ActorLifecycle::Open
+            && state.calls.iter().any(|call| call.scope.is_moved())
+    }
+
+    pub(crate) fn has_call_results(&self) -> bool {
+        let state = self.inner.state.lock_unpoisoned();
+        state
+            .deliveries
+            .values()
+            .any(|pending| pending.report.is_none())
+    }
+
     pub(crate) fn calls(&self) -> Vec<Arc<CallScope>> {
         self.inner
             .state

@@ -1164,17 +1164,37 @@ impl AgentManagerHandle {
     /// new input arrives. Rechecks if an actor drains mid-pass, since it may
     /// have handed work to an actor already checked.
     pub async fn wait_settled(&self) {
-        loop {
-            let actors: Vec<_> = self
-                .list()
+        let actors = || {
+            self.list()
                 .into_iter()
                 .filter_map(|agent| agent.actor().ok())
-                .collect();
+                .collect()
+        };
+        self.wait_until(actors, AgentActorHandle::is_settled).await;
+    }
+
+    /// Also waits for background calls, however long they run, and for the
+    /// turns their results start, those of temporary agents included.
+    pub async fn wait_finished(&self) {
+        self.wait_until(
+            || self.actors(),
+            |actor| !actor.has_moved_calls() && actor.is_settled(),
+        )
+        .await;
+    }
+
+    async fn wait_until(
+        &self,
+        actors: impl Fn() -> Vec<AgentActorHandle>,
+        settled: impl Fn(&AgentActorHandle) -> bool,
+    ) {
+        loop {
+            let actors = actors();
             let mut drained: Vec<_> = actors
                 .iter()
                 .map(|actor| actor.inner.drained.listen())
                 .collect();
-            if actors.iter().all(AgentActorHandle::is_settled) {
+            if actors.iter().all(&settled) {
                 let mut changed = false;
                 for listener in &mut drained {
                     changed |= futures_lite::future::poll_once(listener).await.is_some();

@@ -27,7 +27,9 @@ use crate::calls::{CallScope, MovedBy};
 use crate::headless::tests::interactive_params;
 use crate::headless::{InteractiveHandle, spawn_interactive_with_binding};
 use crate::journal::{JournalChange, JournalCommit, SessionJournal};
-use crate::manager::{ManagerError, ReactivationError, ResidentAgent, WakeError};
+use crate::manager::{
+    ManagerError, ReactivationError, ResidentAgent, SpawnPublication, UsageLedger, WakeError,
+};
 use crate::session::recovery::RecoveryCandidate;
 use crate::session::writer::{SessionWriter, StoredSession};
 use crate::test_util::{HANG_GUARD, MockBackend};
@@ -854,6 +856,45 @@ fn suspending_interrupts_running_calls_and_keeps_earlier_results() {
         };
         let expected = [(running.key(), interrupted), (ended.key(), result(OUTPUT))];
         assert_eq!(saved, HashMap::from(expected));
+    });
+}
+
+/// What SDK mode and ACP wait for once their input ends, unlike `/new` in
+/// SDK mode, which must not wait for a call that never ends.
+#[test_case(false; "durable")]
+#[test_case(true; "temporary")]
+fn waiting_for_the_end_covers_the_background_calls_of_subagents(temporary: bool) {
+    smol::block_on(async {
+        let (manager, root, durable) = family().await;
+        let child = if temporary {
+            let backend =
+                |_| Ok::<_, String>(Box::new(MockBackend::STRICT) as Box<dyn ActorBackend>);
+            let config = root.actor().unwrap().effective_config().unwrap();
+            manager
+                .spawn_child_trusted_with_publication(
+                    &root,
+                    (*config).clone(),
+                    AgentMetadata::default(),
+                    Vec::new(),
+                    None,
+                    SpawnPublication::Temporary(UsageLedger::Agent(root.id())),
+                    backend,
+                )
+                .await
+                .unwrap()
+        } else {
+            durable
+        };
+        let (call, _registered) = background_call(&child);
+        child.actor().unwrap().save_receipts(&[call], || ());
+        let mut finished = Box::pin(manager.wait_finished());
+        assert!(future::poll_once(&mut finished).await.is_none());
+        assert!(future::poll_once(manager.wait_settled()).await.is_some());
+        assert!(manager.awaits_background_calls());
+
+        manager.close_subtree(child.id()).unwrap();
+        bounded(finished).await;
+        assert!(!manager.awaits_background_calls());
     });
 }
 

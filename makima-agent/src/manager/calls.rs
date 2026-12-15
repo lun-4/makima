@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
+use makima_storage::session_state::StoredCall;
+
 use super::AgentManagerHandle;
-use crate::AgentId;
 use crate::calls::{CallScope, MoveError, MovedBy};
+use crate::{AgentActorHandle, AgentId};
 
 impl AgentManagerHandle {
     /// Moves the call that started last to the background, and returns its id.
@@ -40,20 +42,37 @@ impl AgentManagerHandle {
         })
     }
 
+    /// The background calls that did not end yet, in the order they started.
+    pub fn background_calls(&self) -> Vec<StoredCall> {
+        let mut calls = self.calls();
+        calls.retain(|(_, call)| call.is_moved());
+        calls.sort_by_key(|(_, call)| call.key());
+        calls.iter().map(|(_, call)| call.stored()).collect()
+    }
+
+    /// Whether a background call runs, or its result did not reach its agent.
+    pub fn awaits_background_calls(&self) -> bool {
+        self.actors()
+            .iter()
+            .any(|actor| actor.has_moved_calls() || actor.has_call_results())
+    }
+
     /// The calls of every agent, temporary ones included.
     fn calls(&self) -> Vec<(AgentId, Arc<CallScope>)> {
-        let actors: Vec<_> = self
-            .lock_graph()
-            .nodes
-            .values()
-            .filter_map(|node| node.actor.clone())
-            .collect();
-        actors
+        self.actors()
             .into_iter()
             .flat_map(|actor| {
                 let owner = actor.agent_id();
                 actor.calls().into_iter().map(move |call| (owner, call))
             })
+            .collect()
+    }
+
+    pub(super) fn actors(&self) -> Vec<AgentActorHandle> {
+        self.lock_graph()
+            .nodes
+            .values()
+            .filter_map(|node| node.actor.clone())
             .collect()
     }
 }

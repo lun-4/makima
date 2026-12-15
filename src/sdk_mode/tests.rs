@@ -5,6 +5,7 @@ use makima_lua::orchestration::AgentOrchestration;
 use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 
 use super::*;
+use makima_agent::MovedBy;
 use makima_agent::TurnOutcome;
 use makima_agent::actor::{ActorLifecycle, ActorStatus};
 use makima_agent::actor::{ConfigChange, ConfigPatch};
@@ -16,7 +17,7 @@ use makima_agent::session::options::{
 };
 use makima_agent::state::{StateError, StateRevision, StateScope, StateSlotSpec};
 use makima_agent::test_util::HANG_GUARD;
-use makima_agent::tools::ToolRegistry;
+use makima_agent::tools::{ToolAudience, ToolRegistry, local_tool};
 use makima_agent::{AgentConfig, PermissionsConfig};
 use makima_agent::{
     AgentError, AgentId, AgentRef, ModeDef, ModeRegistry, SubagentInfo, ToolStartEvent,
@@ -47,6 +48,7 @@ use makima_storage::sessions::{HistorySnapshot, Prefs, SessionMeta, StoredEffect
 use std::collections::BTreeMap;
 use std::iter::from_fn;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 use test_case::test_case;
 
@@ -75,6 +77,8 @@ const SDK_SETTLEMENT_TIMEOUT: &str = "SDK managed turn did not settle";
 const RESET_INITIALIZATION_TIMEOUT: &str = "SDK reset session initialization did not settle";
 const RESET_DISPATCH_TIMEOUT: &str = "SDK reset or queued command dispatch did not settle";
 const SDK_GATED_REPLY: &str = "released reply";
+const BACKGROUND_TOOL: &str = "sdk_background";
+const BACKGROUND_OUTPUT: &str = "output of the background call";
 const CHECKPOINT_FAILED: &str = "checkpoint failed";
 
 const REJECTED_ATTACHMENT: &str = "command rejected attachment";
@@ -1308,12 +1312,23 @@ struct PendingSdkSession {
 fn pending_sdk_session() -> PendingSdkSession {
     let (entered, entering) = flume::bounded(1);
     let (release, released) = flume::unbounded();
-    let provider: Arc<dyn Provider> = Arc::new(GatedProvider {
+    let provider = Arc::new(GatedProvider {
         entered,
         release: released,
     });
+    sdk_session(idle_params(), provider, entering, release)
+}
+
+/// An SDK session on {provider}, with one turn admitted once {entering} says
+/// that its first request arrived. {release} lets the test end the input.
+fn sdk_session(
+    params: InteractiveParams,
+    provider: Arc<dyn Provider>,
+    entering: Receiver<()>,
+    release: Sender<()>,
+) -> PendingSdkSession {
     let handle = headless::spawn_interactive_with_binding(
-        idle_params(),
+        params,
         Box::new(move |model| Box::pin(async move { Ok(PreparedProvider { model, provider }) })),
         None,
         None,
@@ -1437,6 +1452,85 @@ fn input_end_finishes_in_flight_turn_then_exits() {
     assert_eq!(results[0]["is_error"], false);
     assert_eq!(results[0]["result"], SDK_GATED_REPLY);
     assert_eq!(pending.try_recv().unwrap(), PermissionAnswer::Deny.encode());
+}
+
+/// Answers with a call of [`BACKGROUND_TOOL`], then with its text.
+struct BackgroundCallProvider {
+    entered: Sender<()>,
+    calls: AtomicUsize,
+}
+
+impl Provider for BackgroundCallProvider {
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        events: &'a Sender<ProviderEvent>,
+        _: ModelSettings,
+        _: Option<&'a SessionRef>,
+        _: &'a Invocation,
+        _: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        Box::pin(async move {
+            let _ = self.entered.try_send(());
+            let (content, stop_reason) = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                let call = ContentBlock::tool_use(BACKGROUND_TOOL, BACKGROUND_TOOL, Value::Null);
+                (call, StopReason::ToolUse)
+            } else {
+                let text = SDK_GATED_REPLY.to_owned();
+                events
+                    .send(ProviderEvent::TextDelta { text: text.clone() })
+                    .unwrap();
+                (ContentBlock::Text { text }, StopReason::EndTurn)
+            };
+            Ok(StreamResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![content],
+                    ..Default::default()
+                },
+                usage: TokenUsage::default(),
+                stop_reason: Some(stop_reason),
+            })
+        })
+    }
+}
+
+/// The input ends while a call runs in the background: its result still
+/// arrives and starts a turn, which reports before the session ends.
+#[test]
+fn input_end_waits_for_a_background_call() {
+    let (entered, entering) = flume::bounded(1);
+    let (release, released) = flume::bounded(1);
+    let tool = local_tool(ToolAudience::all(), move |_, ctx| {
+        let released = released.clone();
+        Box::pin(async move {
+            ctx.call.unwrap().move_home(MovedBy::Tool).unwrap();
+            released.recv_async().await.unwrap();
+            Ok(BACKGROUND_OUTPUT.into())
+        })
+    });
+    let mut params = idle_params();
+    params.local_tools = Arc::new(HashMap::from([(BACKGROUND_TOOL.to_owned(), tool)]));
+    let provider = Arc::new(BackgroundCallProvider {
+        entered,
+        calls: AtomicUsize::new(0),
+    });
+    let session = sdk_session(params, provider, entering, release);
+    session.admit();
+    let root = smol::block_on(session.handle.initialized_root()).unwrap();
+    let first_turn = root.actor().unwrap().latest_ticket().unwrap();
+    smol::block_on(first_turn.wait());
+    let results = session.end_input();
+    let [first, woken] = &results[..] else {
+        panic!("{results:?}");
+    };
+    for result in [first, woken] {
+        assert_eq!(result["is_error"], false);
+        assert_eq!(result["result"], SDK_GATED_REPLY);
+    }
 }
 
 /// The parent died mid-turn: stdout broke and the pump stopped before the

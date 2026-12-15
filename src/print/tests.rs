@@ -5,12 +5,12 @@ use makima_agent::command;
 use makima_agent::session::coordinator::SessionCoordinatorHandle;
 use makima_agent::test_util::HANG_GUARD;
 use makima_agent::{
-    ActorLifecycle, ActorStatus, AgentError, AgentId, AgentManagerHandle, GraphLifecycle,
+    ActorLifecycle, ActorStatus, AgentError, AgentId, AgentManagerHandle, GraphLifecycle, MovedBy,
     SubagentInfo, ToolOutput, TurnCancellationReason, TurnFailure, TurnId, TurnOutcome,
     manager::AgentResidency,
     tools::{
-        DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolContext,
-        ToolInvocation, ToolRegistry, ToolSource,
+        DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolAudience,
+        ToolContext, ToolInvocation, ToolRegistry, ToolSource, local_tool,
         offload::{OffloadBackend, OffloadError, OffloadStore},
     },
 };
@@ -30,9 +30,11 @@ use makima_providers::{
     provider::{BoxFuture, ModelBatch, Provider},
 };
 use makima_storage::sessions::{SESSIONS_DIR, offload_dir};
+use serde_json::json;
 use std::borrow::Cow;
-use std::io::Write;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use test_case::test_case;
 
@@ -46,6 +48,14 @@ const ROOT_RESPONSE: &str = "root response";
 const PRINT_NESTED_TOOL: &str = "print_nested_task";
 const PRINT_PROMPT: &str = "print request";
 const PRINT_RESPONSE: &str = "done";
+const BACKGROUND_TOOL: &str = "print_background";
+const BACKGROUND_STOP: &str = "call_stop";
+const BACKGROUND_OUTPUT: &str = "output of the background call";
+const BACKGROUND_STOPPED: &str = "the background call was stopped";
+const FIRST_CALL: &str = "call_first";
+const SECOND_CALL: &str = "call_second";
+const FIRST_REPLY: &str = "the call runs";
+const LAST_REPLY: &str = "the call ended";
 const PRINT_SETTLEMENT_TIMEOUT: &str = "print turn did not settle";
 const CHILD_PROMPT: &str = "print child request";
 const GRANDCHILD_PROMPT: &str = "print grandchild request";
@@ -627,6 +637,228 @@ fn print_failure_cancels_pending_headless_before_next_tool(panic: bool) {
     assert!(SessionCoordinatorHandle::resolve(session_id).is_err());
     let _ = release.send(());
     assert!(execution.try_recv().is_err());
+}
+
+enum Reply {
+    /// Calls the background tool with each id.
+    Calls(&'static [&'static str]),
+    /// Stops a background call once the gate opens.
+    Stop(&'static str, Receiver<()>),
+    Text(&'static str),
+    Fail,
+}
+
+struct BackgroundProvider {
+    replies: Mutex<VecDeque<Reply>>,
+    requests: Sender<Vec<Message>>,
+}
+
+impl Provider for BackgroundProvider {
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        messages: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        events: &'a Sender<ProviderEvent>,
+        _: ModelSettings,
+        _: Option<&'a SessionRef>,
+        _: &'a Invocation,
+        _: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        Box::pin(async move {
+            self.requests.send(messages.to_vec()).unwrap();
+            let reply = self.replies.lock().unwrap().pop_front();
+            let content = match reply.unwrap_or(Reply::Text(LAST_REPLY)) {
+                Reply::Calls(ids) => ids
+                    .iter()
+                    .map(|id| ContentBlock::tool_use(*id, BACKGROUND_TOOL, json!({ "run": id })))
+                    .collect(),
+                Reply::Stop(id, gate) => {
+                    gate.recv_async().await.unwrap();
+                    vec![ContentBlock::tool_use(
+                        BACKGROUND_STOP,
+                        BACKGROUND_TOOL,
+                        json!({ "stop": id }),
+                    )]
+                }
+                Reply::Text(text) => {
+                    let delta = ProviderEvent::TextDelta { text: text.into() };
+                    events.send(delta).unwrap();
+                    vec![ContentBlock::Text { text: text.into() }]
+                }
+                Reply::Fail => {
+                    return Err(AgentError::Config {
+                        message: OUTPUT_ERROR.into(),
+                    });
+                }
+            };
+            let uses_tools = !matches!(content[..], [ContentBlock::Text { .. }]);
+            Ok(StreamResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    content,
+                    ..Default::default()
+                },
+                usage: TokenUsage::default(),
+                stop_reason: Some(if uses_tools {
+                    StopReason::ToolUse
+                } else {
+                    StopReason::EndTurn
+                }),
+            })
+        })
+    }
+}
+
+/// Opens the next gate with each line that the run writes to it.
+struct Stderr {
+    text: Vec<u8>,
+    gates: VecDeque<Sender<()>>,
+}
+
+impl Write for Stderr {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.text.extend(bytes);
+        if bytes.contains(&b'\n') {
+            self.gates.pop_front().unwrap().send(()).unwrap();
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct BackgroundRun {
+    reply: PrintTurnState,
+    stderr: String,
+    last_request: Vec<Message>,
+}
+
+/// Runs {replies} as a print session does. The first call of the background
+/// tool ends once the run says that it waits, and the second never does.
+fn run_background(from_prompt: bool, replies: Vec<Reply>, gates: Vec<Sender<()>>) -> BackgroundRun {
+    let (end, ended) = flume::bounded(1);
+    let tool = local_tool(ToolAudience::all(), move |input, ctx| {
+        let ended = ended.clone();
+        Box::pin(async move {
+            if let Some(id) = input["stop"].as_str() {
+                let turn = ctx.managed_turn.unwrap();
+                turn.manager().stop_call(turn.agent_id(), id)?;
+                return Ok(String::new());
+            }
+            ctx.call.unwrap().move_home(MovedBy::Tool).unwrap();
+            let ends = async {
+                if input["run"] == FIRST_CALL {
+                    ended.recv_async().await.unwrap();
+                } else {
+                    std::future::pending().await
+                }
+            };
+            ctx.cancel
+                .race(ends)
+                .await
+                .map(|()| BACKGROUND_OUTPUT.into())
+                .map_err(|_| BACKGROUND_STOPPED.into())
+        })
+    });
+    let (requests, received) = flume::unbounded();
+    let mut params = print_params(&std::env::temp_dir(), None);
+    params.local_tools = Arc::new(HashMap::from([(BACKGROUND_TOOL.to_owned(), tool)]));
+    let provider = BackgroundProvider {
+        replies: Mutex::new(replies.into()),
+        requests,
+    };
+    let session = spawn_started(params, PRINT_PROMPT, Arc::new(provider));
+    let (finished, result) = flume::bounded(1);
+    std::thread::spawn(move || {
+        let mut stderr = Stderr {
+            text: Vec::new(),
+            gates: [end].into_iter().chain(gates).collect(),
+        };
+        let reply = with_print_session(session, |session| {
+            if !from_prompt {
+                let root = session.root.target.actor().unwrap();
+                smol::block_on(root.latest_ticket().unwrap().wait());
+            }
+            collect_turns(session, from_prompt, &mut None, &mut stderr)
+        });
+        finished.send((reply.unwrap().0, stderr.text)).unwrap();
+    });
+    let (reply, stderr) = result
+        .recv_timeout(HANG_GUARD)
+        .expect(PRINT_SETTLEMENT_TIMEOUT);
+    BackgroundRun {
+        reply,
+        stderr: String::from_utf8(stderr).unwrap(),
+        last_request: received.drain().last().unwrap(),
+    }
+}
+
+fn received(messages: &[Message], output: &str) -> usize {
+    messages
+        .iter()
+        .filter(|message| message.is_observation())
+        .filter_map(Message::user_text)
+        .filter(|text| text.contains(output))
+        .count()
+}
+
+#[test_case(true; "prompt")]
+#[test_case(false; "turn_of_a_command")]
+fn a_run_waits_for_its_background_call_and_replies_to_the_result(from_prompt: bool) {
+    let replies = vec![Reply::Calls(&[FIRST_CALL]), Reply::Text(FIRST_REPLY)];
+    let run = run_background(from_prompt, replies, Vec::new());
+    assert_eq!(
+        run.stderr,
+        format!(
+            "waiting for background calls: {BACKGROUND_TOOL}: {BACKGROUND_TOOL} ({FIRST_CALL})\n"
+        )
+    );
+    assert!(!run.reply.is_error);
+    assert_eq!(run.reply.result_text, LAST_REPLY);
+    assert_eq!(received(&run.last_request, BACKGROUND_OUTPUT), 1);
+}
+
+/// The first result starts a turn that stops the call that never ends.
+#[test]
+fn a_run_ends_once_its_agent_stops_the_last_background_call() {
+    let (proceed, gate) = flume::bounded(1);
+    let replies = vec![
+        Reply::Calls(&[FIRST_CALL, SECOND_CALL]),
+        Reply::Text(FIRST_REPLY),
+        Reply::Stop(SECOND_CALL, gate),
+    ];
+    let run = run_background(true, replies, vec![proceed]);
+    let [both, remaining] = run.stderr.lines().collect::<Vec<_>>()[..] else {
+        panic!("{}", run.stderr);
+    };
+    assert!(both.contains(FIRST_CALL) && both.contains(SECOND_CALL));
+    assert!(!remaining.contains(FIRST_CALL) && remaining.contains(SECOND_CALL));
+    assert!(!run.reply.is_error);
+    assert!(run.reply.result_text.ends_with(LAST_REPLY));
+    for output in [BACKGROUND_OUTPUT, BACKGROUND_STOPPED] {
+        assert_eq!(received(&run.last_request, output), 1);
+    }
+}
+
+/// The second call never ends, so a run that waited for it would hang.
+#[test_case(false, 0; "first_turn")]
+#[test_case(true, 1; "turn_of_a_result")]
+fn a_failed_turn_ends_the_run_at_once(succeeds_first: bool, notices: usize) {
+    let mut replies = vec![Reply::Calls(&[FIRST_CALL, SECOND_CALL]), Reply::Fail];
+    if succeeds_first {
+        replies.insert(1, Reply::Text(FIRST_REPLY));
+    }
+    // The first call can end before its turn failed, so a second notice can follow.
+    let (spare, _spare) = flume::bounded(1);
+    let run = run_background(true, replies, vec![spare]);
+    assert!(run.reply.is_error);
+    assert!(run.reply.result_text.contains(OUTPUT_ERROR));
+    assert!(run.stderr.lines().count() >= notices);
+    assert_eq!(run.stderr.is_empty(), notices == 0);
 }
 
 /// The run's own provider is discovered before the session is handed

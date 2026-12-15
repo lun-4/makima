@@ -812,8 +812,8 @@ fn refuse_asks(session: &SessionState) {
 }
 
 /// The client closed its input but still reads the output: the work in
-/// flight runs to its end and reports, background subagents and the turns
-/// their results start included, while the asks it can no longer get
+/// flight runs to its end and reports, background subagents and calls and the
+/// turns their results start included, while the asks it can no longer get
 /// answered are refused.
 async fn finish_in_flight(session: &SessionState) {
     refuse_asks(session);
@@ -827,7 +827,7 @@ async fn finish_in_flight(session: &SessionState) {
         };
         settled.await;
     }
-    session.manager().wait_settled().await;
+    session.manager().wait_finished().await;
 }
 
 async fn close_session(srv: &mut Server) {

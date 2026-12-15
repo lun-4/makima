@@ -1530,8 +1530,8 @@ fn close_output(shared: &Mutex<Shared>) {
 
 /// Stdin ended but stdout is still read: the user messages already read are
 /// dispatched ({dispatched}), and the work in flight runs to its end and
-/// reports, background subagents in {graph} and the turns their results start
-/// included, while permission asks nobody can answer any more are denied.
+/// reports, background subagents and calls in {graph} and the turns their
+/// results start included, while permission asks nobody can answer any more are denied.
 /// Once stdout is gone too, nothing is left to wait for, a dispatch still
 /// waiting on a command's handler included: it is dropped.
 async fn finish_in_flight(
@@ -1564,7 +1564,7 @@ async fn finish_in_flight(
     })
     .await;
     until(Shared::idle).await;
-    smol::future::or(graph.wait_settled(), until(|shared| shared.output_closed)).await;
+    smol::future::or(graph.wait_finished(), until(|shared| shared.output_closed)).await;
     dispatched
 }
 
