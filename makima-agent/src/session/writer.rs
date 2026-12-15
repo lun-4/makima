@@ -6,6 +6,7 @@
 //! are idempotent, so a retry after an unknown outcome cannot duplicate them.
 
 use crate::{ToolOutput, journal::SessionJournal};
+use event_listener::EventListener;
 use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
 use makima_providers::{Message, TokenUsage};
@@ -16,7 +17,10 @@ use makima_storage::{
     sessions::{
         Session, SessionError, SessionRecord, append_record, initialize_session, journal_records,
     },
-    store::{AppendAck as StoreAck, LeaseToken, RecordIn, Store, StoreError, WRITE_BATCH_BYTES},
+    store::{
+        AppendAck as StoreAck, LeaseToken, RecordIn, Store, StoreError, StoreStatus,
+        WRITE_BATCH_BYTES,
+    },
 };
 use serde_json::Value;
 use std::{
@@ -175,6 +179,7 @@ impl SessionWriter {
         }
         let writer = Self::spawn(
             STALL_WARNING_AFTER,
+            INITIAL_BACKOFF,
             Target {
                 store,
                 state: Some(state.clone()),
@@ -198,6 +203,7 @@ impl SessionWriter {
     pub fn with_store(store: Arc<dyn Store>, session: &StoredSession) -> Self {
         Self::spawn(
             STALL_WARNING_AFTER,
+            INITIAL_BACKOFF,
             Target {
                 store,
                 state: None,
@@ -206,7 +212,7 @@ impl SessionWriter {
         )
     }
 
-    fn spawn(stall_after: Duration, target: Target) -> Self {
+    fn spawn(stall_after: Duration, initial_backoff: Duration, target: Target) -> Self {
         let session_id = target.session.id;
         let (tx, rx) = flume::unbounded();
         let status = Arc::new(Mutex::new(WriterStatus::default()));
@@ -214,6 +220,7 @@ impl SessionWriter {
         let actor = Actor {
             session_id,
             stall_after,
+            initial_backoff,
             store: Arc::clone(&target.store),
             state: target.state,
             rx,
@@ -408,6 +415,7 @@ struct Batch {
 struct Actor {
     session_id: MakimaId,
     stall_after: Duration,
+    initial_backoff: Duration,
     store: Arc<dyn Store>,
     state: Option<StateDir>,
     rx: flume::Receiver<Request>,
@@ -474,7 +482,7 @@ impl Actor {
     async fn initialize(&mut self, session: StoredSession) -> bool {
         let session = Arc::new(session);
         let mut attempts = 0;
-        let mut backoff = INITIAL_BACKOFF;
+        let mut backoff = self.initial_backoff;
         let mut ordinary_error: Option<WriterError> = None;
         loop {
             if !self.receive().await {
@@ -487,6 +495,7 @@ impl Actor {
                 .pending
                 .iter()
                 .find_map(|request| request.guard.as_ref().map(|guard| guard.lease().clone()));
+            let status_changed = self.store.subscribe_status();
             let (store, state, session, id) = (
                 Arc::clone(&self.store),
                 self.state.clone(),
@@ -529,7 +538,8 @@ impl Actor {
             if !self.pending.is_empty() {
                 warn!(session_id = %self.session_id, %error, "session initialization failed; retrying retained records");
                 ordinary_error = Some(error);
-                smol::Timer::after(backoff).await;
+                self.back_off(backoff, status_changed, kind == Failure::Unreachable)
+                    .await;
                 backoff = (backoff * 2).min(MAX_BACKOFF);
             }
         }
@@ -631,8 +641,9 @@ impl Actor {
             return true;
         }
         let mut attempts = 0;
-        let mut backoff = INITIAL_BACKOFF;
+        let mut backoff = self.initial_backoff;
         loop {
+            let status_changed = self.store.subscribe_status();
             let (store, state, id, base_ord) = (
                 Arc::clone(&self.store),
                 self.state.clone(),
@@ -688,12 +699,13 @@ impl Actor {
             );
             self.report(Some(degraded));
             warn!(session_id = %self.session_id, %error, retained, "session has unsaved records; retrying");
+            let unreachable = kind == Failure::Unreachable;
             if !batch.atomic {
                 for reply in mem::take(&mut batch.replies) {
                     let _ = reply.send(Err(error.clone()));
                 }
             }
-            smol::Timer::after(backoff).await;
+            self.back_off(backoff, status_changed, unreachable).await;
             backoff = (backoff * 2).min(MAX_BACKOFF);
             self.pending.extend(self.rx.try_iter());
             if self.close_if_requested() {
@@ -769,6 +781,33 @@ impl Actor {
             }
             let _ = request.reply.send(Err(error.clone()));
         }
+    }
+
+    /// Waits out `backoff` before a retry. An unreachable store cuts it short
+    /// once it reports itself connected again, so queued records land as soon
+    /// as it is back. `status_changed` was taken before the failed call.
+    async fn back_off(
+        &self,
+        backoff: Duration,
+        mut status_changed: EventListener,
+        unreachable: bool,
+    ) {
+        let timer = async {
+            smol::Timer::after(backoff).await;
+        };
+        if !unreachable {
+            return timer.await;
+        }
+        let reconnected = async {
+            loop {
+                status_changed.await;
+                status_changed = self.store.subscribe_status();
+                if self.store.status() == StoreStatus::Connected {
+                    return;
+                }
+            }
+        };
+        smol::future::or(timer, reconnected).await;
     }
 
     /// A write the store never confirms raises no error, so flag it as

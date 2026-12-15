@@ -1,6 +1,6 @@
 use super::{
-    ABANDONED, CLOSED, MAX_ATTEMPTS, Record, STALLED, SessionWriter, StoredSession, Target,
-    WriterStatus, forget,
+    ABANDONED, CLOSED, INITIAL_BACKOFF, MAX_ATTEMPTS, Record, STALLED, SessionWriter,
+    StoredSession, Target, WriterStatus, forget,
 };
 use crate::journal::{JournalChange, JournalCommit, SessionJournal};
 use crate::test_util::{GateCall, GateStore, HANG_GUARD, gated_writer, poll_until, stored_records};
@@ -14,7 +14,8 @@ use makima_storage::session_lock;
 use makima_storage::session_state::StateChange;
 use makima_storage::sessions::{LegacyPlan, SESSIONS_DIR, SessionMeta, StoredPost, load_jsonl};
 use makima_storage::store::{
-    CwdKey, NewSession, RecordIn, SqliteStore, Store, StoreError, WRITE_BATCH_BYTES,
+    CwdKey, NewSession, RecordIn, SqliteStore, Store, StoreError, StoreStatus, WRITE_BATCH_BYTES,
+    fault::FaultStore,
 };
 use serde_json::{Value, json};
 use std::{
@@ -291,6 +292,69 @@ fn writer_retries_remote_timeout() {
     });
 }
 
+/// A backoff no test outlives: only the store's reconnect can end it.
+const ENDLESS_BACKOFF: Duration = Duration::from_secs(3600);
+const NEVER_CLEARED: &str = "the not-saved notice outlived the reconnect";
+
+#[test_case(true; "reconnect_during_append_backoff")]
+#[test_case(false; "reconnect_during_initialization_backoff")]
+fn reconnect_ends_backoff_and_clears_not_saved_notice(initialized: bool) {
+    smol::block_on(async {
+        const QUEUED: &str = "queued while disconnected";
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session();
+        let sqlite: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
+        let fault = Arc::new(FaultStore::new(sqlite));
+        let mut disconnected = false;
+        let store = Arc::new(GateStore::new(
+            Arc::clone(&fault) as Arc<dyn Store>,
+            move |call| {
+                let first_write = match call {
+                    GateCall::Append(_) => initialized,
+                    GateCall::Head | GateCall::Publish(_) => !initialized,
+                };
+                if first_write && !disconnected {
+                    disconnected = true;
+                    return Err(StoreError::Disconnected);
+                }
+                Ok(())
+            },
+        ));
+        let writer = SessionWriter::spawn(
+            HANG_GUARD,
+            ENDLESS_BACKOFF,
+            Target {
+                store: Arc::clone(&store) as Arc<dyn Store>,
+                state: None,
+                session: session.clone(),
+            },
+        );
+        let journal = journal();
+        writer.attach_journal(&journal);
+        if initialized {
+            writer.append(Vec::new()).await.unwrap();
+        }
+        fault.set_status(Some(StoreStatus::Disconnected { since_ms: 0 }));
+
+        let receipt = writer.append(vec![output(QUEUED)]);
+        assert!(receipt.await.is_err());
+        assert!(writer.status().error.is_some());
+        assert!(journal.persistence_error().is_some());
+
+        fault.set_status(None);
+        poll_until(HANG_GUARD, || {
+            journal.persistence_error().is_none().then_some(())
+        })
+        .await
+        .expect(NEVER_CLEARED);
+        let status = writer.status();
+        assert_eq!(status.unsaved_records, 0);
+        assert!(status.error.is_none());
+        let records = stored_records(&*store, &session, 0);
+        assert_eq!(outputs(&records).len(), 1);
+    });
+}
+
 #[test_case(false; "lost_before_initialization")]
 #[test_case(true; "lost_after_initialization")]
 fn bound_publication_guard_fences_plain_appends(initialized: bool) {
@@ -507,6 +571,7 @@ fn stalled_write_is_flagged_until_it_completes() {
         });
         let writer = SessionWriter::spawn(
             Duration::ZERO,
+            INITIAL_BACKOFF,
             Target {
                 store: Arc::new(store),
                 state: None,
