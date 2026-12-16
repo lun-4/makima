@@ -1,8 +1,8 @@
 # Vision
 
-makima is a self-modifiable AI coding harness for professionals, built on a small, durable Rust kernel and a programmable Luau guest environment, and designed to scale with the user's needs. This document defines its target architecture and design principles.
+makima is a self-modifiable AI coding harness for professionals, designed to scale with the user's needs. It pairs a small, durable Rust kernel with a programmable Luau guest environment. This document defines its target architecture and design principles.
 
-The Rust kernel provides durable state persistence and concurrent execution, and agent behavior lives in guest plugins built on public contracts so every part of the workflow can be customized or replaced. A decoupled session engine and a durable actor graph let a single runtime grow from one interactive prompt to a coordinated swarm of subagents across any frontend.
+The Rust kernel provides durable state persistence and concurrent execution. Agent behavior lives in guest plugins built on public contracts, allowing every part of the workflow to be customized or replaced. A decoupled session engine and a durable actor graph let a single runtime grow from one interactive prompt to a coordinated swarm of subagents across any frontend.
 
 makima began as a hardfork of [maki](https://github.com/tontinton/maki) with no obligation to preserve upstream compatibility, freeing every subsystem and API to serve its own architecture.
 
@@ -79,16 +79,16 @@ Sessions run on a durable parent-child actor topology with capability-scoped han
 
 This foundation opens three axes for multi-model, multi-agent orchestration:
 
-- **Multi-model coordination and accounting:** [tier-based model profiles](https://github.com/lun-4/makima/issues/89), structured per-agent and per-session state management, and usage and cost accounting (including cache hit rates and list vs. billed costs) let workflows route work across models and track what each run consumes.
+- **Multi-model coordination and accounting:** [tier-based model profiles](https://github.com/lun-4/makima/issues/89) and structured per-agent and per-session state management let workflows route work across models. Usage and cost accounting tracks cache hit rates and list vs. billed costs for each run.
 - **Flexible agent meshes:** [interprocess and inter-agent mailboxes](https://github.com/lun-4/makima/issues/30) enable peer-to-peer coordination, and [external agents driven over ACP as providers](https://github.com/lun-4/makima/issues/371) let heterogeneous harnesses participate as first-class nodes.
-- **Programmatic orchestration:** combining async subagent primitives with a sandboxed Python interpreter and Luau workflows lets agents fan out work, filter intermediate results in code, and pass structured outputs between agents while isolating intermediate data from the root context.
+- **Programmatic orchestration:** async subagent primitives combine with a sandboxed Python interpreter and Luau workflows to fan out work and filter intermediate results in code. Agents pass structured outputs between each other while isolating intermediate data from the root context.
 
 ## Guided UX and context hygiene
 
 makima keeps the operator in control while work is in flight and treats prompt-cache economics as a core systems invariant:
 
 - **Extensible intent routing:** uniform `@`-completion and [inline intent tokens](https://github.com/lun-4/makima/issues/378) with [plugin-registered spans](https://github.com/lun-4/makima/issues/379) let users bind models, skills, subagents, or custom capabilities directly in any input surface.
-- **Live steerability and inspectable artifacts:** configuration changes, side-queries, [conversation forking](https://github.com/lun-4/makima/issues/278), and subagent inspection happen mid-flight, backed by plain-data prompts, modes, skills, and handoffs that users can inspect and edit.
+- **Live steerability and inspectable artifacts:** configuration changes, side-queries, [conversation forking](https://github.com/lun-4/makima/issues/278), and subagent inspection happen mid-flight. Plain-data prompts, modes, skills, and handoffs remain inspectable and editable by the user.
 - **Prefix invariance:** keeping the [request prefix append-only](https://github.com/lun-4/makima/issues/252) and [tool schemas immutable within a compaction segment](https://github.com/lun-4/makima/issues/363) preserves provider prompt-cache hits across long sessions.
 - **Programmable context management:** oversized tool outputs offload to session storage, and [guest-defined compaction strategies](https://github.com/lun-4/makima/pull/369) with [model-aware dynamic thresholds](https://github.com/lun-4/makima/issues/376) tailor context reduction to the workflow.
 
