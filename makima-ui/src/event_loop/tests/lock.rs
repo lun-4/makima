@@ -358,6 +358,41 @@ fn shutdown_releases_the_lease_of_a_runtime_still_retiring() {
     }
 }
 
+/// Shutdown keeps each held lease beating until the writers drained and the
+/// saves flushed, and a writer that never drains takes no time from the
+/// saves: this one lands only after the lease beat twice.
+#[test]
+fn shutdown_beats_leases_through_the_storage_drain() {
+    const BEATS_BEFORE_SAVE: usize = 2;
+    let mut harness = RuntimeHarness::new();
+    let storage = harness.ctx().storage.clone();
+    let (beat_tx, beats) = flume::unbounded();
+    let store = GateStore::new(storage.store().unwrap(), move |call| {
+        if let GateCall::Heartbeat(_) = call {
+            let _ = beat_tx.send(());
+        }
+        Ok(())
+    });
+    makima_storage::store::install(&storage, Arc::new(store));
+    let (_unstick, stuck) = flume::bounded::<()>(0);
+    let runtime = runtime_with_stuck_drain(&harness, stuck);
+    let saves = OrderedSaves::default();
+    let saved = Arc::new(AtomicBool::new(false));
+    let save = Arc::clone(&saved);
+    saves.queue(move || {
+        for _ in 0..BEATS_BEFORE_SAVE {
+            beats.recv_timeout(HANG_GUARD).unwrap();
+        }
+        save.store(true, Ordering::SeqCst);
+    });
+    let mut terminal = test_tty();
+    let event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
+
+    event_loop.shutdown();
+
+    assert!(saved.load(Ordering::SeqCst));
+}
+
 #[test]
 fn shutdown_retains_held_lock_through_storage_drain() {
     const FINAL_MESSAGE: &str = "final checkpoint";

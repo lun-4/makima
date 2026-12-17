@@ -41,7 +41,7 @@ use makima_providers::{Model, ProviderRegistry};
 use makima_storage::StateDir;
 use makima_storage::defaults::DefaultsStore;
 use makima_storage::ordered_saves::OrderedSaves;
-use makima_storage::session_lock;
+use makima_storage::session_lock::{self, LockHeartbeat};
 use makima_storage::store::{Store, StoreStatus};
 use tracing::{info, warn};
 
@@ -136,6 +136,29 @@ fn report_unsaved(writer: &SessionPersistence) {
                 .unwrap_or_default()
         );
     }
+}
+
+/// Waits for every writer at once, each at most `AGENT_SHUTDOWN_TIMEOUT`, so
+/// one stalled writer takes no time from the others.
+fn drain_writers(writers: &[SessionPersistence]) {
+    let drains: Vec<_> = writers
+        .iter()
+        .cloned()
+        .map(|writer| {
+            smol::spawn(async move {
+                bounded_session_op(
+                    async { writer.drain().await.map_err(|error| error.to_string()) },
+                    AGENT_SHUTDOWN_TIMEOUT,
+                )
+                .await
+            })
+        })
+        .collect();
+    smol::block_on(async {
+        for drain in drains {
+            let _ = drain.await;
+        }
+    });
 }
 
 /// Posts every change of the store's status until the loop is gone. Local
@@ -946,7 +969,7 @@ impl<'t> EventLoop<'t> {
         let mut tabs = Vec::with_capacity(self.sessions.len());
         let mut agent_tasks = Vec::with_capacity(self.sessions.len());
         let mut coordinators = Vec::with_capacity(self.sessions.len());
-        let mut session_leases = Vec::with_capacity(self.sessions.len());
+        let mut heartbeats = Vec::with_capacity(self.sessions.len());
         let mut writers = Vec::with_capacity(self.sessions.len());
         for rt in self.sessions.drain(..) {
             let SessionRuntime {
@@ -966,7 +989,7 @@ impl<'t> EventLoop<'t> {
                     if !lock_lost {
                         app.persist_input();
                     }
-                    session_leases.push((app.state.projection.id, lease));
+                    heartbeats.push(LockHeartbeat::spawn(lease, || {}));
                 }
                 LockSettlement::TimedOut => {
                     warn!(id = %app.state.projection.id, "session lock heartbeat timed out during shutdown");
@@ -995,23 +1018,13 @@ impl<'t> EventLoop<'t> {
             smol::block_on(h.shutdown());
         }
         let mcp_shutdown_ms = lap();
-        let drain_deadline = Instant::now() + AGENT_SHUTDOWN_TIMEOUT;
-        for writer in writers {
-            let _ = smol::block_on(bounded_session_op(
-                async { writer.drain().await.map_err(|error| error.to_string()) },
-                drain_deadline.saturating_duration_since(Instant::now()),
-            ));
-            report_unsaved(&writer);
-        }
-        if !OrderedSaves::flush_all(drain_deadline.saturating_duration_since(Instant::now())) {
+        drain_writers(&writers);
+        writers.iter().for_each(report_unsaved);
+        if !OrderedSaves::flush_all(AGENT_SHUTDOWN_TIMEOUT) {
             warn!("settings and input history saves did not finish before shutdown");
         }
         let storage_drain_ms = lap();
-        for (id, lease) in session_leases {
-            if let Err(error) = lease.release() {
-                warn!(%id, %error, "session lock release failed");
-            }
-        }
+        drop(heartbeats);
         let release_locks_ms = lap();
         info!(
             kill_mcp_ms,
