@@ -29,12 +29,12 @@ Older makimas wrote each session to `sessions/<id>.jsonl`, plus a set of small s
 migrating 798 sessions to makima.db...
 [1/798] CfSJUx9LKFnMxrFDFYfuo
 ...
-migrated 797, 0 failed (see log)
+migrated 797, 0 failed (see warnings)
 ```
 
 - A session that an older makima still has open is skipped, and makima warns about it once: in the UI, or on stderr when there is no UI. Makima tries it again on every start until none are left.
 - Each imported log moves to `sessions/archive/<id>/v{N}.jsonl`, where `N` is its old format version. State files move to `sessions/archive/state/`. Nothing is deleted.
-- A log that cannot be read stays where it is and is named in the log file.
+- A log that cannot be imported stays where it is. Makima warns about it with the reason, in the same places, on every start until you fix or remove it.
 - The upgrade goes one way. An older makima no longer sees the sessions that were imported, so update every makima that shares this state dir.
 
 When two makimas start at the same moment, the second one prints `waiting for another makima to finish migrating...` and then finds nothing left to do.

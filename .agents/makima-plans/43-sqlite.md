@@ -219,7 +219,7 @@ store/
    - After sessions: if no `*.jsonl` remains, move `scan_cache.json` and `cwd_latest.json` to `archive/state/`. Phase 3 state files are imported here too (Phase 3 step 3).
    - `ImportEvent` is rendered by `pub fn import_report_lines(&ImportSummary) -> Vec<String>`, pure, with consts for the messages:
      - start: `"migrating {n} sessions to makima.db..."`, progress `"[{i}/{n}] {id}"`
-     - end: `"migrated {ok}, {skipped} still open in another makima (will retry next start), {failed} failed (see log)"`.
+     - end: `"migrated {ok}, {skipped} still open in another makima (will retry next start), {failed} failed (see warnings)"`.
    - Structured `tracing` events per session (`session_id`, `bytes`, `records`, `outcome`, `elapsed_ms`).
 
 ### Phase 2: Cut over sessions to the store

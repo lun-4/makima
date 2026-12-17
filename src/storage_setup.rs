@@ -39,6 +39,7 @@ pub const PENDING_JSONL_WARNING: &str =
     "sessions are not migrated yet; they will be migrated when makima runs on the host";
 pub const SKIPPED_WARNING: &str = "sessions are still open in another makima and were not migrated yet; the next start retries them";
 pub const STATE_IMPORT_WARNING: &str = "state file was not migrated";
+pub const FAILED_WARNING: &str = "was not migrated and stays in sessions/";
 pub const OFF_FOREIGN_ERR: &str =
     "--storage-server off, but a storage server on another machine shares this state dir";
 pub const NO_TOKEN_ERR: &str = "no token for the storage server: set MAKIMA_STORAGE_TOKEN";
@@ -196,13 +197,19 @@ fn import_warnings(summary: &ImportSummary) -> Vec<String> {
             summary.skipped.join(", ")
         )
     });
+    let failed = summary.failed.iter().map(|failure| {
+        format!(
+            "session {} {FAILED_WARNING}: {}",
+            failure.session_id, failure.error
+        )
+    });
     let state = summary.state.iter().filter_map(|outcome| match outcome {
         StateImportOutcome::Failed { file, error } => {
             Some(format!("{STATE_IMPORT_WARNING}: {file}: {error}"))
         }
         StateImportOutcome::Imported { .. } => None,
     });
-    skipped.into_iter().chain(state).collect()
+    skipped.into_iter().chain(failed).chain(state).collect()
 }
 
 /// The server file, classified. The server lock is only probed on a local
@@ -376,6 +383,7 @@ pub(crate) mod tests {
     const ENV_URL: &str = "ws://10.0.0.2:7744/v1/store";
     const LEGACY_PID: &str = "4242";
     const STILL_OPEN: &str = "still open in another makima";
+    const UNSUPPORTED_LOG_VERSION: u32 = 99;
     const PENDING_LOGS: usize = 2;
 
     pub(crate) fn state_dir(tmp: &tempfile::TempDir) -> StateDir {
@@ -542,6 +550,34 @@ pub(crate) mod tests {
             open_store_on(&StorageServer::Auto, &dir, &host(None), &mut Vec::new()).unwrap();
 
         assert_eq!(setup.warnings, [format!("1 {SKIPPED_WARNING}: {id}")]);
+        assert!(log.exists());
+    }
+
+    #[test]
+    fn startup_warns_about_failed_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = state_dir(&tmp);
+        let id = MakimaId::generate().to_string();
+        let log = dir
+            .path()
+            .join(SESSIONS_DIR)
+            .join(format!("{id}.{LOG_EXTENSION}"));
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(
+            &log,
+            format!("{{\"t\":\"header\",\"v\":{UNSUPPORTED_LOG_VERSION},\"id\":\"{id}\",\"model\":\"m\",\"cwd\":\"/p\",\"created_at\":1}}\n"),
+        )
+        .unwrap();
+
+        let setup =
+            open_store_on(&StorageServer::Auto, &dir, &host(None), &mut Vec::new()).unwrap();
+
+        assert_eq!(
+            setup.warnings,
+            [format!(
+                "session {id} {FAILED_WARNING}: log format v{UNSUPPORTED_LOG_VERSION} cannot be imported"
+            )]
+        );
         assert!(log.exists());
     }
 
