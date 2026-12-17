@@ -9,6 +9,7 @@ use test_case::test_case;
 use super::*;
 use crate::sessions::LOG_FORMAT_VERSION;
 use crate::store::contract::{ContractStore, ManualClock};
+use crate::store::sqlite::checkpointer::WalFrames;
 use crate::store::sqlite::connection::{AUTOCHECKPOINT_OFF, BULK_CHECKPOINT_PAGES};
 
 const PID: u32 = 7;
@@ -36,6 +37,10 @@ thread_local! {
     /// The connection holding the write lock and the clock to move once a
     /// store connection waits for it.
     static BLOCKER: RefCell<Option<(Connection, ManualClock)>> = const { RefCell::new(None) };
+    /// The reader a FULL checkpoint waits for, and the connection that runs
+    /// a PASSIVE checkpoint meanwhile.
+    static CHECKPOINT_RACE: RefCell<Option<(Connection, Connection)>> = const { RefCell::new(None) };
+    static RACED: RefCell<Option<Option<WalFrames>>> = const { RefCell::new(None) };
 }
 
 fn sqlite_store(clock: Clock) -> ContractStore {
@@ -702,4 +707,43 @@ fn lease_time_is_read_after_the_lock(op: LeaseOp) {
 
     assert!(BLOCKER.with_borrow(Option::is_none));
     assert_eq!(beat_at(&store, &id), epoch_ms(clock.clock()()));
+}
+
+/// Busy handler of a FULL checkpoint waiting for a reader, so it holds the
+/// checkpoint lock: runs a PASSIVE one, then lets the reader go.
+fn passive_checkpoint_during_full(_attempt: i32) -> bool {
+    CHECKPOINT_RACE.with_borrow_mut(|race| {
+        if let Some((reader, passive)) = race.take() {
+            RACED.set(Some(checkpoint(&passive)));
+            drop(reader);
+        }
+    });
+    true
+}
+
+#[test]
+fn checkpoint_that_found_another_running_is_incomplete() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path(), &ManualClock::default());
+    store.checkpointer.set_paused(true);
+    let path = dir.path().join(DB_FILE);
+    published(&store, vec![msg(0, "a")]);
+    let reader = connection::open(&path, Role::Read).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+        .unwrap();
+    published(&store, vec![msg(0, "b")]);
+    let mut full = connection::open(&path, Role::Write).unwrap();
+    full.busy_handler(Some(passive_checkpoint_during_full))
+        .unwrap();
+    CHECKPOINT_RACE.set(Some((reader, connection::open(&path, Role::Read).unwrap())));
+
+    full.query_row("PRAGMA wal_checkpoint(FULL)", [], |_| Ok(()))
+        .unwrap();
+
+    let raced = RACED
+        .take()
+        .expect("the FULL checkpoint waited for the reader");
+    assert_eq!(raced, None);
 }
