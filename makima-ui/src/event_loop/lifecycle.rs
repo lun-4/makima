@@ -261,7 +261,9 @@ impl EventLoop<'_> {
         let _ = reply.send(Ok(json!(id)));
     }
 
-    pub(super) fn push_runtime(&mut self, rt: SessionRuntime) -> usize {
+    pub(super) fn push_runtime(&mut self, mut rt: SessionRuntime) -> usize {
+        rt.app.storage_status = self.storage.0;
+        rt.app.storage_refusal.clone_from(&self.storage.1);
         if self.pending_status_invalidation.is_some() {
             rt.app
                 .suppress_status_content

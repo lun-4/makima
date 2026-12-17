@@ -238,6 +238,8 @@ pub(crate) struct EventLoop<'t> {
     retiring: Vec<(smol::Task<()>, Option<SessionPersistence>)>,
     /// Runtimes opening off the loop; shutdown parks what they open.
     openings: Vec<smol::Task<()>>,
+    /// The store's last status and refusal, which a new tab starts with.
+    storage: (StoreStatus, Option<String>),
 }
 
 impl<'t> EventLoop<'t> {
@@ -423,6 +425,7 @@ impl<'t> EventLoop<'t> {
             startup_prepares,
             retiring: Vec::new(),
             openings: Vec::new(),
+            storage: (StoreStatus::Connected, None),
         };
         event_loop.sync_orchestration();
         for runtime in &mut event_loop.sessions {
@@ -557,6 +560,7 @@ impl<'t> EventLoop<'t> {
                     runtime.app.storage_status = status;
                     runtime.app.storage_refusal.clone_from(&refusal);
                 }
+                self.storage = (status, refusal);
             }
             InternalEvent::AgentWoken {
                 runtime,

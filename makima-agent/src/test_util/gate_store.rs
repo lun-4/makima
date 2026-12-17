@@ -37,13 +37,16 @@ impl Drop for ForbidStoreCalls {
     }
 }
 
-/// A journal or lease call the gate sees before the wrapped store does.
+/// A journal, lease or plugin-state call the gate sees before the wrapped
+/// store does.
 pub enum GateCall<'a> {
     Head,
     Publish(&'a [RecordIn]),
     Append(&'a [RecordIn]),
     /// A lease claim on the session with this id.
     Claim(&'a str),
+    /// A plugin-state read, write or delete.
+    PluginState,
 }
 
 type Gate = Box<dyn FnMut(GateCall<'_>) -> Result<(), StoreError> + Send>;
@@ -263,7 +266,7 @@ impl Store for GateStore {
         plugin: &str,
         key: &str,
     ) -> Result<Option<String>, StoreError> {
-        check_thread();
+        self.pass(GateCall::PluginState)?;
         self.inner.plugin_state_get(lease, plugin, key)
     }
 
@@ -274,7 +277,7 @@ impl Store for GateStore {
         key: &str,
         value: &str,
     ) -> Result<(), StoreError> {
-        check_thread();
+        self.pass(GateCall::PluginState)?;
         self.inner.plugin_state_put(lease, plugin, key, value)
     }
 
@@ -284,7 +287,7 @@ impl Store for GateStore {
         plugin: &str,
         key: &str,
     ) -> Result<(), StoreError> {
-        check_thread();
+        self.pass(GateCall::PluginState)?;
         self.inner.plugin_state_delete(lease, plugin, key)
     }
 

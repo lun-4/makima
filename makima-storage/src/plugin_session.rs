@@ -1,7 +1,11 @@
 //! Bounded plugin records owned by a specific live session lease. The store
 //! fences every read and write by the lease, so a replaced runtime can no
 //! longer touch the session's records.
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+
+use makima_domain::LockExt;
 
 use serde_json::Map;
 use serde_json::Value;
@@ -22,13 +26,31 @@ const LEASE_LOST: &str = "plugin session lease lost";
 
 pub type PluginRecord = Map<String, Value>;
 
+/// One call order per session, shared by every binding of it in this
+/// process, so a retired runtime's call under way finishes before a
+/// replacement's first call starts.
+static CALL_ORDERS: LazyLock<Mutex<HashMap<MakimaId, Weak<Mutex<()>>>>> =
+    LazyLock::new(Mutex::default);
+
+fn call_order(id: MakimaId) -> Arc<Mutex<()>> {
+    let mut orders = CALL_ORDERS.lock_unpoisoned();
+    if let Some(order) = orders.get(&id).and_then(Weak::upgrade) {
+        return order;
+    }
+    orders.retain(|_, order| order.strong_count() > 0);
+    let order = Arc::default();
+    orders.insert(id, Arc::downgrade(&order));
+    order
+}
+
 /// A host binding, not a discoverable session ID. Clones keep the original
 /// lease and runtime validity even when a replacement opens the same ID.
 #[derive(Clone)]
 pub struct PluginSession {
     id: MakimaId,
     lease: SessionPublicationGuard,
-    live: Arc<Mutex<bool>>,
+    live: Arc<AtomicBool>,
+    calls: Arc<Mutex<()>>,
 }
 
 fn validate(names: [&str; 2]) -> Result<(), String> {
@@ -57,7 +79,8 @@ impl PluginSession {
         (lease.session_id() == id.to_string()).then(|| Self {
             id,
             lease,
-            live: Arc::new(Mutex::new(true)),
+            live: Arc::new(AtomicBool::new(true)),
+            calls: call_order(id),
         })
     }
 
@@ -65,18 +88,20 @@ impl PluginSession {
         self.id
     }
 
+    /// No call starts after this returns. It never waits, so the UI thread
+    /// can retire while a call is stuck on the store; that call still ends
+    /// before any call of a replacement binding starts.
     pub fn retire(&self) {
-        *self.live.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.live.store(false, Ordering::Release);
     }
 
-    /// Holds the liveness lock across the store call, so a retire waits for
-    /// a write already under way and no write starts after it.
+    /// Takes the session's call order, then checks liveness under it.
     fn with_lease<T>(
         &self,
         f: impl FnOnce(&SessionPublicationGuard) -> Result<T, StoreError>,
     ) -> Result<T, String> {
-        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
-        if !*live {
+        let _order = self.calls.lock_unpoisoned();
+        if !self.live.load(Ordering::Acquire) {
             return Err(RETIRED.into());
         }
         f(&self.lease).map_err(store_error)

@@ -35,6 +35,9 @@ const YOLO_LABEL: &str = " [yolo]";
 const YOLO_DIM_FACTOR: f32 = 0.15;
 const SUBAGENT_LABEL_PREFIX: &str = "\u{21b3} ";
 pub(crate) const STORAGE_DISCONNECTED_LABEL: &str = "storage disconnected";
+/// The refusal reason takes at most this share of the bar, so the model and
+/// context chips keep their room; the full reason is in the log.
+const REFUSAL_BAR_SHARE: u16 = 4;
 const SECS_PER_MINUTE: u64 = 60;
 const SECS_PER_HOUR: u64 = 3600;
 
@@ -282,6 +285,8 @@ impl StatusBar {
         if let StoreStatus::Disconnected { since_ms } = ctx.storage {
             let mut label = disconnected_label(since_ms, now_ms());
             if let Some(refusal) = ctx.storage_refusal {
+                let room = usize::from(area.width / REFUSAL_BAR_SHARE);
+                let refusal = truncate::ellipsize_end(refusal, room, TRUNCATE_PREFIX);
                 label = format!("{label}: {refusal}");
             }
             left_spans.push(Span::styled(format!(" {label}"), theme::current().error));
@@ -1128,7 +1133,7 @@ mod tests {
     #[test_case(StoreStatus::Disconnected { since_ms: 0 } => true ; "disconnected_says_why")]
     #[test_case(StoreStatus::Connected => false ; "connected_says_nothing")]
     fn status_bar_renders_storage_refusal(storage: StoreStatus) -> bool {
-        const REFUSAL: &str = "the storage token was rotated";
+        const REFUSAL: &str = "token rotated";
         let ctx = StatusBarContext {
             storage,
             storage_refusal: Some(REFUSAL),
@@ -1136,6 +1141,22 @@ mod tests {
         };
         let (text, _, _) = draw(&StatusBar::new(FLASH_TTL, test_cwd()), &ctx, BAR_WIDTH);
         text.contains(STORAGE_DISCONNECTED_LABEL) && text.contains(&format!(": {REFUSAL}"))
+    }
+
+    /// A long refusal is cut short, so the model chip keeps its room.
+    #[test]
+    fn long_storage_refusal_leaves_the_model_chip() {
+        const REFUSAL_WORD: &str = "refused ";
+        const REFUSAL_REPEATS: usize = 100;
+        let refusal = REFUSAL_WORD.repeat(REFUSAL_REPEATS);
+        let ctx = StatusBarContext {
+            storage: StoreStatus::Disconnected { since_ms: 0 },
+            storage_refusal: Some(&refusal),
+            ..context(&Status::Idle)
+        };
+        let (text, _, _) = draw(&StatusBar::new(FLASH_TTL, test_cwd()), &ctx, BAR_WIDTH);
+        assert!(text.contains(REFUSAL_WORD));
+        assert!(text.contains(MODEL_ID));
     }
 
     #[test_case(1_000, 6_500 => "storage disconnected 5s" ; "seconds")]

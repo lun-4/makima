@@ -526,6 +526,7 @@ fn event_loop_on<'t>(
         startup_prepares: Vec::new(),
         retiring: Vec::new(),
         openings: Vec::new(),
+        storage: (StoreStatus::Connected, None),
     }
 }
 

@@ -331,6 +331,11 @@ pub(super) fn install_runtime(
     mut runtime: SessionRuntime,
 ) -> SessionRuntime {
     runtime.app.exit_on_done = current.app.exit_on_done;
+    runtime.app.storage_status = current.app.storage_status;
+    runtime
+        .app
+        .storage_refusal
+        .clone_from(&current.app.storage_refusal);
     runtime
         .app
         .input_box

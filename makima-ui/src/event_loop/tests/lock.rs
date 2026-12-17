@@ -1,6 +1,7 @@
 use super::*;
 use crate::event_loop::lifecycle::RUNTIME_GONE_ERR;
 use crate::model_id;
+use makima_storage::plugin_session::PluginSession;
 use makima_storage::store::sqlite::DB_FILE;
 
 const STORE_COMPANION_SUFFIXES: [&str; 2] = ["-wal", "-shm"];
@@ -829,4 +830,55 @@ fn runtime_opened_after_its_tab_closed_is_parked() {
         event_loop.join_retiring();
         assert!(session_lock::claim(&storage, &opening).unwrap().is_some());
     });
+}
+
+/// Closing a tab retires its plugin session on the loop thread; a plugin
+/// write stuck on the store must not hold that up, and no write starts
+/// after it.
+#[test]
+fn retiring_a_plugin_session_does_not_wait_for_a_stuck_write() {
+    const PLUGIN: &str = "owner";
+    const KEY: &str = "record";
+    const RETIRE_WAITED: &str = "retire waited for the stuck plugin write";
+    let tmp = tempfile::tempdir().unwrap();
+    let storage = StateDir::from_path(tmp.path().to_path_buf());
+    let (entered_tx, entered) = flume::bounded(1);
+    let (release, released) = flume::bounded::<()>(1);
+    let mut stuck = false;
+    let store = GateStore::new(storage.store().unwrap(), move |call| {
+        if let GateCall::PluginState = call
+            && !stuck
+        {
+            stuck = true;
+            entered_tx.send(()).unwrap();
+            released.recv().unwrap();
+        }
+        Ok(())
+    });
+    makima_storage::store::install(&storage, Arc::new(store));
+    let id = MakimaId::generate();
+    let lease = session_lock::claim(&storage, &id).unwrap().unwrap();
+    let session = PluginSession::new(id, lease.publication_guard()).unwrap();
+    let record = serde_json::Map::new();
+    let writing = std::thread::spawn({
+        let (session, record) = (session.clone(), record.clone());
+        move || session.write(PLUGIN, KEY, &record)
+    });
+    entered.recv_timeout(HANG_GUARD).unwrap();
+
+    let (retired_tx, retired) = flume::bounded(1);
+    std::thread::spawn({
+        let session = session.clone();
+        move || {
+            let _ui = ForbidStoreCalls::on_this_thread();
+            session.retire();
+            retired_tx.send(()).unwrap();
+        }
+    });
+    let waited = retired.recv_timeout(HANG_GUARD).is_err();
+    release.send(()).unwrap();
+    assert!(!waited, "{RETIRE_WAITED}");
+
+    assert_eq!(writing.join().unwrap(), Ok(()));
+    assert!(session.write(PLUGIN, KEY, &record).is_err());
 }
