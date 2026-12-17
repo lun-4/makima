@@ -368,13 +368,16 @@ pub(super) fn guard_store(storage: &StateDir) {
     makima_storage::store::install(storage, store);
 }
 
-/// Runs the loop's internal, agent and tick work until {done} holds.
+/// Runs the loop's internal, agent and tick work until {done} holds. The
+/// loop's work runs under `ForbidStoreCalls`, as on the real loop thread;
+/// {done} is test code and may read the store.
 pub(super) fn pump_until(
     event_loop: &mut EventLoop<'_>,
     mut done: impl FnMut(&EventLoop<'_>) -> bool,
 ) {
     let deadline = Instant::now() + PUMP_TIMEOUT;
     loop {
+        let ui = ForbidStoreCalls::on_this_thread();
         while let Ok(event) = event_loop.internal_rx.try_recv() {
             event_loop.handle_internal(event);
         }
@@ -388,6 +391,7 @@ pub(super) fn pump_until(
             }
         }
         let _ = event_loop.tick();
+        drop(ui);
         if done(event_loop) {
             return;
         }
@@ -467,6 +471,7 @@ fn run_event_loop(
     runtime: impl FnOnce(&mut RuntimeHarness) -> SessionRuntime,
     test: impl FnOnce(&mut EventLoop<'_>),
 ) {
+    guard_store(&harness.ctx().storage);
     let runtime = runtime(&mut harness);
     let mut terminal = test_tty();
     let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
@@ -799,7 +804,7 @@ fn copy_crash_snapshot(source: &Path, destination: &Path) {
 /// one step: a release first would let this process's heartbeat reclaim it.
 fn hand_lease_to_another_process(storage: &StateDir, id: &MakimaId) {
     assert!(session_lock::held(storage, id).is_some());
-    makima_storage::store::local(storage)
+    SqliteStore::open(storage.path())
         .unwrap()
         .take_over_lease(&id.to_string(), FAKE_PID)
         .unwrap();

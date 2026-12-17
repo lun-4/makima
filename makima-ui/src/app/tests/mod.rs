@@ -400,6 +400,11 @@ fn build_app_in(
     handle: makima_lua::EventHandle,
     ui: UiConfig,
 ) -> App {
+    // `App::new` prepares under `ForbidStoreCalls`, which only a
+    // `GateStore` enforces. A shared temp dir may hold no usable store.
+    if let Ok(store) = dir.store() {
+        install(&dir, Arc::new(GateStore::new(store, |_| Ok(()))));
+    }
     let model = test_model();
     let command_runtime = Arc::new(crate::command_runtime::CommandRuntime::new_for_test(
         &[],
