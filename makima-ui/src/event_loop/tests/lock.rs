@@ -714,3 +714,42 @@ fn abandoned_heartbeat_releases_its_lease_off_the_calling_thread() {
     }))
     .expect(NEVER_RELEASED);
 }
+
+/// A retirement that ends with records its writer could not save keeps the
+/// writer, so the writer retries them and shutdown reports them.
+#[test]
+fn retired_writer_with_unsaved_records_stays_until_shutdown() {
+    const UNSAVED: &str = "never saved";
+    const RETIREMENT_NEVER_ENDED: &str = "the retirement task never finished";
+    with_event_loop(|event_loop| {
+        let stored =
+            AppSession::load(event_loop.sessions[0].id(), &event_loop.ctx.storage).unwrap();
+        let store = GateStore::new(event_loop.ctx.storage.store().unwrap(), |call| match call {
+            GateCall::Append(_) => Err(StoreError::Io(UNSAVED.into())),
+            _ => Ok(()),
+        });
+        let writer = SessionWriter::with_store(Arc::new(store), &stored);
+        assert!(
+            smol::block_on(writer.append(vec![SessionRecord::Title {
+                title: UNSAVED.into(),
+            }]))
+            .is_err()
+        );
+        let writer = SessionPersistence::from_writer(Arc::new(writer));
+        event_loop.retire_in_background(Some(writer), async {});
+        smol::block_on(poll_until(HANG_GUARD, || {
+            event_loop.retiring[0].0.is_finished().then_some(())
+        }))
+        .expect(RETIREMENT_NEVER_ENDED);
+
+        event_loop.retire_in_background(None, async {});
+
+        assert!(
+            event_loop
+                .retiring
+                .iter()
+                .flat_map(|(_, writer)| writer)
+                .any(|writer| writer.status().unsaved_records == 1)
+        );
+    });
+}
