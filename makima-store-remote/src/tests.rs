@@ -35,6 +35,8 @@ const OTHER_VERSION: &str = "0.0.1-other";
 const WRONG_TOKEN: &str = "not-the-token";
 /// Bounds every wait on a notification; reaching it fails the test.
 const TEST_WAIT: Duration = Duration::from_secs(30);
+const LEGACY_LOG_VERSION: u32 = 3;
+const CURRENT_LOG_VERSION: u32 = 4;
 const PAST_STALE: Duration = Duration::from_secs(STALE_AFTER.as_secs() + 1);
 
 struct Harness {
@@ -465,6 +467,43 @@ fn release_while_disconnected_is_not_reclaimed() {
     wait_for(&client, true);
 
     assert!(!harness.store.open_elsewhere(SESSION, None).unwrap());
+    drop(client);
+    running.stop();
+}
+
+#[test]
+fn retry_after_a_rewrite_failed_midway_sees_it_finished() {
+    let harness = Harness::new();
+    let running = harness.start();
+    let client = harness.client();
+    let lease = client.claim(SESSION, PID, None).unwrap().unwrap();
+    let head = NewSession {
+        id: SESSION.to_owned(),
+        cwd: CwdKey::new(CWD),
+        parent_id: None,
+        model: r#"{"provider":"p","id":"m"}"#.to_owned(),
+        log_version: LEGACY_LOG_VERSION,
+        created_at: 1,
+    };
+    client.publish_session(&lease, head, vec![msg(0)]).unwrap();
+    let upgraded = vec![msg(0), msg(1)];
+    client
+        .rewrite_legacy_stage(&lease, SESSION, 0, upgraded.clone())
+        .unwrap();
+    harness.store.fail_rewrite_steps(Some(StoreError::Busy));
+    assert_eq!(
+        client.rewrite_legacy_commit(&lease, SESSION, LEGACY_LOG_VERSION, 1, 2),
+        Err(StoreError::Busy)
+    );
+    harness.store.fail_rewrite_steps(None);
+
+    let head = client.journal_head(SESSION).unwrap().unwrap();
+
+    assert_eq!((head.log_version, head.next_ord), (CURRENT_LOG_VERSION, 2));
+    assert_eq!(
+        harness.store.load_all(SESSION).unwrap().len(),
+        upgraded.len()
+    );
     drop(client);
     running.stop();
 }

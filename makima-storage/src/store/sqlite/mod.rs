@@ -133,6 +133,9 @@ pub struct SqliteStore {
     checkpointer: Checkpointer,
     #[cfg(test)]
     chunk_hook: Mutex<Option<ChunkHook>>,
+    /// Fails every rewrite step while set, as a failing disk would.
+    #[cfg(any(test, feature = "test-support"))]
+    rewrite_fault: Mutex<Option<StoreError>>,
     #[cfg(test)]
     durable_hook: Mutex<Option<ChunkHook>>,
     /// The `synchronous` level each durable commit ran at.
@@ -161,6 +164,8 @@ impl SqliteStore {
             checkpointer: Checkpointer::spawn(connection::open(&path, Role::Read)?)?,
             #[cfg(test)]
             chunk_hook: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            rewrite_fault: Mutex::new(None),
             #[cfg(test)]
             durable_hook: Mutex::new(None),
             #[cfg(test)]
@@ -237,7 +242,7 @@ impl SqliteStore {
         previous: Option<&LeaseToken>,
         holder: &str,
     ) -> Result<Option<LeaseToken>, StoreError> {
-        self.finish_stale_rewrites()?;
+        self.finish_if_rewriting(session_id)?;
         self.write(|tx| journal::claim(tx, session_id, pid, previous, holder, self.now()))
     }
 
@@ -311,6 +316,10 @@ impl SqliteStore {
                 "DELETE FROM legacy_rewrites WHERE session_id = ?1",
                 [session_id],
             )?;
+            tx.execute(
+                "DELETE FROM imported_logs WHERE session_id = ?1",
+                [session_id],
+            )?;
             tx.execute("DELETE FROM sessions WHERE id = ?1", [session_id])?;
             Ok(())
         })
@@ -366,6 +375,8 @@ impl SqliteStore {
     /// (a live one refreshes `phase_at_ms` every step). A process that died
     /// mid-rewrite would otherwise hide the session until the next store
     /// open, which a long-lived `storage serve` may not do for weeks.
+    /// A rewrite that keeps failing is logged and left for the next call, so
+    /// it cannot fail every listing.
     fn finish_stale_rewrites(&self) -> Result<(), StoreError> {
         let stale_before = epoch_ms(
             self.now()
@@ -381,14 +392,38 @@ impl SqliteStore {
             Ok(rows)
         })?;
         for session_id in &stale {
+            if let Err(error) = self.finish_rewrite(session_id) {
+                warn!(%error, session_id, "finishing an abandoned legacy rewrite failed");
+            }
+        }
+        Ok(())
+    }
+
+    /// A session caught mid-rewrite (its writer failed or timed out between
+    /// steps) is rolled forward before anyone reads or claims it, so the
+    /// retry sees the finished v4 journal instead of no session at all.
+    fn finish_if_rewriting(&self, session_id: &str) -> Result<(), StoreError> {
+        let rewriting = self.snapshot(|tx| {
+            Ok(journal::head(tx, session_id)?.is_some_and(|head| head.phase == REWRITING))
+        })?;
+        if rewriting {
             self.finish_rewrite(session_id)?;
         }
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_rewrite_steps(&self, error: Option<StoreError>) {
+        *self.rewrite_fault.lock_unpoisoned() = error;
+    }
+
     /// Runs a begun rewrite to its end in chunk transactions.
     fn finish_rewrite(&self, session_id: &str) -> Result<AppendAck, StoreError> {
         loop {
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(error) = self.rewrite_fault.lock_unpoisoned().clone() {
+                return Err(error);
+            }
             let step =
                 self.write(|tx| journal::rewrite_step(tx, session_id, &REWRITE_CHUNK, self.now()))?;
             match step {
@@ -538,6 +573,7 @@ impl Store for SqliteStore {
     }
 
     fn journal_head(&self, session_id: &str) -> Result<Option<JournalHead>, StoreError> {
+        self.finish_if_rewriting(session_id)?;
         journal::journal_head(&self.read()?, session_id)
     }
 

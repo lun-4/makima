@@ -16,7 +16,7 @@ use crate::session_state::{
     StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredModeSnapshot, StoredOptions,
     StoredStateRecord,
 };
-use crate::store::{CwdKey, LeaseToken, NewSession, RecordIn, Store};
+use crate::store::{self, CwdKey, LeaseToken, NewSession, RecordIn, Store, StoreError};
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId};
 use makima_domain::{
@@ -1042,6 +1042,46 @@ fn legacy_queue_is_exposed_on_load_and_dropped_by_migration(
     assert_eq!(migrated.meta.input_draft.as_deref(), Some(expected_draft));
     assert_eq!(migrated.messages(), session.messages());
     assert!(migrated.take_legacy_queue().is_empty());
+}
+
+#[test_case(false; "retry_finishes_it")]
+#[test_case(true; "owner_reclaim_finishes_it")]
+fn retried_rewrite_finishes_an_interrupted_swap(reclaim_first: bool) {
+    let (_tmp, dir) = state_dir();
+    let id: MakimaId = FIXTURE_ID.parse().unwrap();
+    let legacy = encode_records(&[
+        serde_json::json!({"t":"header", "v":3, "id":id, "model":"p/model", "cwd":"/tmp", "created_at":1}),
+        serde_json::json!({"t":"meta", "title":"legacy", "token_usage":null, "updated_at":2}),
+    ])
+    .unwrap();
+    publish_jsonl(&dir, &legacy);
+    let session = TestSession::load(id, &dir).unwrap();
+    let local = store::local(&dir).unwrap();
+
+    with_lease(&dir, &id.to_string(), |store, lease| {
+        local.fail_rewrite_steps(Some(StoreError::Busy));
+        assert!(matches!(
+            initialize_session(store, lease, &session),
+            Err(SessionError::Store(StoreError::Busy))
+        ));
+        local.fail_rewrite_steps(None);
+        if reclaim_first {
+            assert_eq!(
+                store
+                    .claim(&id.to_string(), lease.pid, Some(lease))
+                    .unwrap(),
+                Some(lease.clone())
+            );
+        }
+
+        let ack = initialize_session(store, lease, &session).unwrap();
+
+        let head = store.journal_head(&id.to_string()).unwrap().unwrap();
+        assert_eq!(
+            (head.log_version, head.next_ord),
+            (LOG_FORMAT_VERSION, ack.next_ord)
+        );
+    });
 }
 
 #[test]
