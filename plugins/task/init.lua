@@ -782,25 +782,7 @@ local function activity_feed(agent_id, buf)
   end
 end
 
-local function wait_handler(input, ctx)
-  local task, access_err, agent = resolve_task(input.task_id, ctx)
-  local state = task and { description = task.description } or nil
-  local stop_feed = function() end
-  local function reply(output, is_error)
-    stop_feed()
-    return rendered_reply(wait_view(input, output, is_error, ctx, state), output, is_error, state)
-  end
-  if not task then
-    return reply(access_err, true)
-  end
-  ctx:agent_link(task_link(input, state))
-  local waiting = makima.ui.buf()
-  stop_feed = activity_feed(agent:id(), waiting)
-  ctx:live_buf(waiting)
-  makima.async.on_cancel(function(reason)
-    stop_feed()
-    waiting:set_lines({ { { "Wait failed: " .. reason, "error" } } })
-  end)
+local function await_turn(input, ctx, agent)
   local ticket, turn_err
   if input.turn_id then
     ticket, turn_err = agent:turn(ctx, input.turn_id)
@@ -811,23 +793,49 @@ local function wait_handler(input, ctx)
     if turn_err and turn_err:sub(1, #TURN_UNAVAILABLE_ERR) == TURN_UNAVAILABLE_ERR then
       turn_err = TURN_UNAVAILABLE_ERR
     end
-    return reply(turn_err or TURN_UNAVAILABLE_ERR, true)
+    return turn_err or TURN_UNAVAILABLE_ERR, true
   end
   local result, wait_err = ticket:wait(ctx, { timeout = input.timeout })
   if result then
     result = project_result(result)
   end
   if wait_err == TURN_WAIT_TIMEOUT then
-    return reply(makima.json.encode({ status = "running" }))
+    return makima.json.encode({ status = "running" })
   end
   if wait_err then
-    return reply(tostring(wait_err), true)
+    return tostring(wait_err), true
   end
-  return reply(makima.json.encode(result and {
+  return makima.json.encode(result and {
     status = "done",
     result = result,
     error = result.error,
-  } or { status = "running" }))
+  } or { status = "running" })
+end
+
+local function wait_handler(input, ctx)
+  local task, access_err, agent = resolve_task(input.task_id, ctx)
+  local state = task and { description = task.description } or nil
+  local function reply(output, is_error)
+    return rendered_reply(wait_view(input, output, is_error, ctx, state), output, is_error, state)
+  end
+  if not task then
+    return reply(access_err, true)
+  end
+  ctx:agent_link(task_link(input, state))
+  local waiting = makima.ui.buf()
+  local stop_feed = activity_feed(agent:id(), waiting)
+  ctx:live_buf(waiting)
+  makima.async.on_cancel(function(reason)
+    stop_feed()
+    waiting:set_lines({ { { "Wait failed: " .. reason, "error" } } })
+  end)
+  -- The feed outlives the handler unless every exit stops it, a raise included.
+  local ok, output, is_error = pcall(await_turn, input, ctx, agent)
+  stop_feed()
+  if not ok then
+    error(output, 0)
+  end
+  return reply(output, is_error)
 end
 
 local function restore_wait(input, output, is_error, ctx)
