@@ -376,6 +376,10 @@ impl EventLoop<'_> {
         let Some(idx) = self.runtime_position(runtime) else {
             return self.report_placement(target, Err(RUNTIME_GONE_ERR.into()));
         };
+        if let Some(open) = self.position(session.id).filter(|open| *open != idx) {
+            self.set_focused(open);
+            return self.report_placement(target, Ok(()));
+        }
         // Taking a blank tab was decided before the model was prepared; the
         // user may have typed or started work there since, so look again.
         if kind.is_none() && !self.blank_and_idle(idx) {
@@ -534,9 +538,10 @@ impl EventLoop<'_> {
         self.finish_new_tab(runtime, tab);
     }
 
-    /// Installs a runtime opened off the loop at {target}, unless the tab
-    /// it was meant for is gone, lost its lease, or is no longer blank;
-    /// then it opens as a tab of its own, or is parked again.
+    /// Installs a runtime opened off the loop at {target}. When the tab it
+    /// was meant for is no longer blank, or gone while only a blank tab was
+    /// to be taken, it opens as a tab of its own; when that tab is gone or
+    /// lost its lease otherwise, it is parked again.
     fn place_opened(
         &mut self,
         target: &RuntimeTarget,
@@ -544,33 +549,29 @@ impl EventLoop<'_> {
         implementation: Option<String>,
         replace: bool,
     ) -> Result<(), String> {
-        let replaced = match target {
+        let (idx, kind) = match target {
             RuntimeTarget::Replace {
                 runtime: old, kind, ..
-            } if replace => self.runtime_position(old).map(|idx| (idx, *kind)),
-            _ => None,
-        };
-        let Some((idx, kind)) = replaced else {
-            if replace {
-                self.retire_opened(runtime);
-                return Err(RUNTIME_GONE_ERR.into());
-            }
-            if let Some(idx) = self.position(runtime.id()) {
-                self.retire_opened(runtime);
-                self.set_focused(idx);
-                return Ok(());
-            }
-            let idx = self.push_runtime(runtime);
-            self.set_focused(idx);
-            return Ok(());
+            } if replace => match self.runtime_position(old) {
+                Some(idx) => (idx, *kind),
+                None if kind.is_none() => return Ok(self.place_as_tab(runtime)),
+                None => {
+                    self.retire_opened(runtime);
+                    return Err(RUNTIME_GONE_ERR.into());
+                }
+            },
+            _ => return Ok(self.place_as_tab(runtime)),
         };
         if self.sessions[idx].lock_lost {
             self.retire_opened(runtime);
             return Err(LOCK_LOST_REPLACEMENT_ERR.into());
         }
         if kind.is_none() && !self.blank_and_idle(idx) {
-            let idx = self.push_runtime(runtime);
-            self.set_focused(idx);
+            return Ok(self.place_as_tab(runtime));
+        }
+        if let Some(open) = self.position(runtime.id()).filter(|open| *open != idx) {
+            self.retire_opened(runtime);
+            self.set_focused(open);
             return Ok(());
         }
         let draft = self.sessions[idx].app.input_box.buffer.value().to_owned();
@@ -581,7 +582,23 @@ impl EventLoop<'_> {
             app.input_box.set_input(draft);
             app.flash(DRAFT_CARRIED.into());
         }
+        if kind.is_none() {
+            self.set_focused(idx);
+        }
         Ok(())
+    }
+
+    /// Focuses {runtime} in a tab of its own, or the tab that already shows
+    /// its session.
+    fn place_as_tab(&mut self, runtime: SessionRuntime) {
+        let idx = match self.position(runtime.id()) {
+            Some(idx) => {
+                self.retire_opened(runtime);
+                idx
+            }
+            None => self.push_runtime(runtime),
+        };
+        self.set_focused(idx);
     }
 
     /// Reports {target} with the open of {session} already in flight, which
@@ -594,8 +611,9 @@ impl EventLoop<'_> {
         true
     }
 
-    /// Lets the tab {target} names take input again after its replacement
-    /// failed.
+    /// Lets the tab {target} names take input again once its replacement
+    /// failed or the session went elsewhere; a tab it replaced is gone
+    /// already.
     fn end_replacement_hold(&mut self, target: &RuntimeTarget) {
         if let RuntimeTarget::Replace {
             runtime,
@@ -687,15 +705,14 @@ impl EventLoop<'_> {
         });
         session.quiescent()
             && actor_idle
+            && !session.app.replacement_pending
             && !session.app.has_content()
             && manager.journal().snapshot().posts.is_empty()
             && session.app.input_box.buffer.value().is_empty()
     }
 
     pub(super) fn report_placement(&mut self, target: RuntimeTarget, result: Result<(), String>) {
-        if result.is_err() {
-            self.end_replacement_hold(&target);
-        }
+        self.end_replacement_hold(&target);
         match target {
             RuntimeTarget::Open { reply }
             | RuntimeTarget::Replace {

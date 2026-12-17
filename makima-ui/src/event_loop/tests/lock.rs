@@ -880,8 +880,136 @@ fn shutdown_parks_a_runtime_still_opening() {
     });
 }
 
+/// A runtime opened for a tab that closed meanwhile is parked, unless it
+/// was only to take that tab because it was blank: then it opens as a tab
+/// of its own.
+#[test_case(Some(SessionReplacementKind::Linked); "replacement_is_parked")]
+#[test_case(None; "blank_tab_reuse_opens_a_tab")]
+fn runtime_opened_after_its_tab_closed(kind: Option<SessionReplacementKind>) {
+    with_event_loop(|event_loop| {
+        let storage = event_loop.ctx.storage.clone();
+        let spare = event_loop
+            .ctx
+            .spawn_runtime(event_loop.blank_seed(None).0, None)
+            .unwrap();
+        let idx = event_loop.push_runtime(spare);
+        let (entered, release) = hold_next_claim(&storage);
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        let parks = kind.is_some();
+        let target = RuntimeTarget::Replace {
+            runtime: event_loop.sessions[idx].handles.identity(),
+            kind,
+            reply: Some(reply_tx),
+            saved_thinking: None,
+        };
+        let session = AppSession::new(
+            event_loop.ctx.model_slot.load().model.id.clone(),
+            &event_loop.ctx.workspace_cwd,
+        );
+        event_loop.place_runtime(target, session, None);
+        pump_until(event_loop, |_| !entered.is_empty());
+        let opening = entered.try_recv().unwrap();
+        release_runtime(event_loop.remove_runtime(idx));
+        release.send(()).unwrap();
+
+        pump_until(event_loop, |_| !reply_rx.is_empty());
+        let reply = reply_rx.try_recv().unwrap();
+        if !parks {
+            assert_eq!(reply, Ok(json!(true)));
+            let opened = event_loop.position(opening).unwrap();
+            assert_eq!(event_loop.focused, opened);
+            return;
+        }
+        assert_eq!(reply, Err(RUNTIME_GONE_ERR.into()));
+        event_loop.join_retiring(Instant::now() + RETIREMENT_TIMEOUT);
+        assert!(AppSession::load(opening, &storage).is_err());
+        assert!(session_lock::claim(&storage, &opening).unwrap().is_some());
+    });
+}
+
+/// A blank tab another replacement is already on its way to is not blank.
 #[test]
-fn runtime_opened_after_its_tab_closed_is_parked() {
+fn tab_with_a_replacement_pending_is_not_blank() {
+    with_event_loop(|event_loop| {
+        assert!(event_loop.blank_and_idle(0));
+        event_loop.sessions[0].app.replacement_pending = true;
+        assert!(!event_loop.blank_and_idle(0));
+    });
+}
+
+/// A tab whose replacement joined an open already in flight takes input
+/// again once that open lands elsewhere.
+#[test]
+fn replacement_joining_an_open_ends_its_hold_when_it_lands() {
+    with_event_loop(|event_loop| {
+        let storage = event_loop.ctx.storage.clone();
+        let (entered, release) = hold_next_claim(&storage);
+        let session = AppSession::new(
+            event_loop.ctx.model_slot.load().model.id.clone(),
+            &event_loop.ctx.workspace_cwd,
+        );
+        let (open_tx, open_rx) = flume::bounded(1);
+        event_loop.place_runtime(
+            RuntimeTarget::Open { reply: open_tx },
+            session.clone(),
+            None,
+        );
+        pump_until(event_loop, |_| !entered.is_empty());
+        let (replace_tx, replace_rx) = flume::bounded(1);
+        event_loop.sessions[0].app.replacement_pending = true;
+        let target = RuntimeTarget::Replace {
+            runtime: event_loop.sessions[0].handles.identity(),
+            kind: Some(SessionReplacementKind::Planning),
+            reply: Some(replace_tx),
+            saved_thinking: None,
+        };
+        event_loop.place_runtime(target, session, None);
+        release.send(()).unwrap();
+
+        pump_until(event_loop, |_| {
+            !open_rx.is_empty() && !replace_rx.is_empty()
+        });
+        assert_eq!(replace_rx.try_recv().unwrap(), Ok(json!(true)));
+        assert!(!event_loop.sessions[0].app.replacement_pending);
+    });
+}
+
+/// A replacement by a session another tab already shows focuses that tab
+/// instead of opening the session twice.
+#[test]
+fn replacement_by_a_session_open_in_another_tab_focuses_it() {
+    with_event_loop(|event_loop| {
+        let spare = event_loop
+            .ctx
+            .spawn_runtime(event_loop.blank_seed(None).0, None)
+            .unwrap();
+        let idx = event_loop.push_runtime(spare);
+        let shown = event_loop.sessions[0].id();
+        let session = AppSession::load(shown, &event_loop.ctx.storage).unwrap();
+        event_loop.set_focused(idx);
+        event_loop.sessions[idx].app.replacement_pending = true;
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        let target = RuntimeTarget::Replace {
+            runtime: event_loop.sessions[idx].handles.identity(),
+            kind: Some(SessionReplacementKind::Planning),
+            reply: Some(reply_tx),
+            saved_thinking: None,
+        };
+
+        event_loop.place_runtime(target, session, None);
+
+        assert_eq!(reply_rx.try_recv().unwrap(), Ok(json!(true)));
+        assert_eq!(event_loop.focused, 0);
+        assert!(event_loop.opening_sessions.is_empty());
+        assert!(!event_loop.sessions[idx].app.replacement_pending);
+        assert_eq!(event_loop.sessions.len(), 2);
+    });
+}
+
+/// A blank tab taken over by a session the user asked to focus is focused
+/// once the session lands, even if the user moved away meanwhile.
+#[test]
+fn blank_tab_taken_by_a_focus_request_is_focused() {
     with_event_loop(|event_loop| {
         let storage = event_loop.ctx.storage.clone();
         let spare = event_loop
@@ -904,14 +1032,13 @@ fn runtime_opened_after_its_tab_closed_is_parked() {
         event_loop.place_runtime(target, session, None);
         pump_until(event_loop, |_| !entered.is_empty());
         let opening = entered.try_recv().unwrap();
-        release_runtime(event_loop.remove_runtime(idx));
+        event_loop.set_focused(0);
         release.send(()).unwrap();
 
         pump_until(event_loop, |_| !reply_rx.is_empty());
-        assert_eq!(reply_rx.try_recv().unwrap(), Err(RUNTIME_GONE_ERR.into()));
-        event_loop.join_retiring(Instant::now() + RETIREMENT_TIMEOUT);
-        assert!(AppSession::load(opening, &storage).is_err());
-        assert!(session_lock::claim(&storage, &opening).unwrap().is_some());
+        assert_eq!(reply_rx.try_recv().unwrap(), Ok(json!(true)));
+        assert_eq!(event_loop.position(opening), Some(idx));
+        assert_eq!(event_loop.focused, idx);
     });
 }
 
