@@ -953,6 +953,21 @@ mod tests {
     }
 
     #[test]
+    fn resolve_reports_the_kept_level_while_requests_send_none() {
+        let mut model = test_model();
+        model.thinking_support = None;
+        let settings = ModelSettings {
+            thinking: ThinkingConfig::Effort(High),
+            fast: false,
+        };
+        assert_eq!(model.clamp(settings).thinking, ThinkingConfig::Off);
+        assert_eq!(
+            model.resolve(settings).settings.thinking,
+            ThinkingConfig::Effort(High)
+        );
+    }
+
+    #[test]
     fn clamp_fast_requires_model_support() {
         let model = Model {
             fast_support: None,

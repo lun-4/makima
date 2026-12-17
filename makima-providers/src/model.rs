@@ -383,9 +383,11 @@ impl Model {
         ModelSelection::new(self.id.clone(), self.clamp(settings))
     }
 
-    /// The same selection, carrying the whole model.
+    /// The selection an agent keeps on this model, carrying the whole model:
+    /// settings as [`Self::reconcile`] leaves them, so a level chosen before
+    /// discovery answers reads as chosen, not as the request sends it.
     pub fn resolve(self, settings: ModelSettings) -> ModelResolved {
-        let settings = self.clamp(settings);
+        let settings = self.reconcile(settings);
         ModelSelection::new(self, settings)
     }
 
