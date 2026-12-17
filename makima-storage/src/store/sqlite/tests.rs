@@ -7,6 +7,7 @@ use makima_domain::id::MakimaId;
 use test_case::test_case;
 
 use super::*;
+use crate::session_lock::STALE_AFTER;
 use crate::sessions::LOG_FORMAT_VERSION;
 use crate::store::contract::{ContractStore, ManualClock};
 use crate::store::sqlite::checkpointer::WalFrames;
@@ -28,6 +29,7 @@ const HISTORY_ENTRY: &str = "entry";
 const CHECKPOINT_WAIT: Duration = Duration::from_secs(10);
 const SYNCHRONOUS_NORMAL: i64 = 1;
 const SYNCHRONOUS_FULL: i64 = 2;
+const PAST_STALE: Duration = Duration::from_secs(STALE_AFTER.as_secs() + 1);
 const ONE_ROW: ChunkLimits = ChunkLimits {
     bytes: usize::MAX,
     rows: 1,
@@ -134,7 +136,6 @@ fn archive(root: &Path, session_id: &str) -> PathBuf {
 
 #[test_case(IMPORTING; "importing")]
 #[test_case(DELETING; "deleting")]
-#[test_case(REWRITING; "rewriting")]
 fn non_live_sessions_are_hidden(phase: &str) {
     let dir = tempfile::tempdir().unwrap();
     let clock = ManualClock::default();
@@ -154,6 +155,28 @@ fn non_live_sessions_are_hidden(phase: &str) {
         store.append(&lease, &id, 1, vec![msg(1, "b")]),
         Err(StoreError::NotFound(id.clone()))
     );
+}
+
+#[test]
+fn rewriting_session_is_hidden_until_its_head_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let (id, lease) = published(&store, vec![msg(0, "a")]);
+    set_phase(&store, &id, REWRITING, clock.clock()());
+
+    assert!(store.list(&ListFilter::default()).unwrap().is_empty());
+    assert_eq!(store.latest(&CwdKey::new(CWD)).unwrap(), None);
+    assert_eq!(
+        store.records(&id, None, usize::MAX),
+        Err(StoreError::NotFound(id.clone()))
+    );
+    assert_eq!(
+        store.append(&lease, &id, 1, vec![msg(1, "b")]),
+        Err(StoreError::NotFound(id.clone()))
+    );
+    assert!(store.journal_head(&id).unwrap().is_some());
+    assert_eq!(store.list(&ListFilter::default()).unwrap().len(), 1);
 }
 
 fn open(root: &Path, clock: &ManualClock) -> SqliteStore {
@@ -573,7 +596,7 @@ fn heartbeat_commits_between_rewrite_chunks() {
         hook_clock.advance(BEAT_STEP);
         let beat = beating.heartbeat(&other).unwrap();
         let landed = beat_at(&beating, &other.session_id) == epoch_ms(hook_clock.clock()());
-        let hidden = beating.journal_head(&hidden_id).unwrap().is_none();
+        let hidden = beating.records(&hidden_id, None, usize::MAX).is_err();
         beats_tx.send((beat, landed, hidden)).unwrap();
     }));
 
@@ -658,6 +681,73 @@ fn open_finishes_interrupted_rewrite() {
     assert_eq!(staged_rows(&reopened, &id), 0);
     let head = reopened.journal_head(&id).unwrap().unwrap();
     assert_eq!((head.log_version, head.next_ord), (LOG_FORMAT_VERSION, 2));
+}
+
+#[test]
+fn failing_abandoned_rewrite_leaves_listing_and_claims_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let (other, _) = published(&store, vec![msg(0, "a")]);
+    let (id, lease) = published_as(&store, vec![msg(0, "old")], LEGACY_VERSION);
+    store
+        .rewrite_legacy_stage(&lease, &id, 0, vec![msg(0, "new")])
+        .unwrap();
+    let expected = RewriteExpectation {
+        log_version: LEGACY_VERSION,
+        next_ord: 1,
+        staged_count: 1,
+    };
+    store
+        .write(|tx| journal::rewrite_begin(tx, &lease, &id, expected, clock.clock()()))
+        .unwrap();
+    store.fail_rewrite_steps(Some(StoreError::Busy));
+    clock.advance(ABANDONED_AFTER + BEAT_STEP);
+
+    let listed: Vec<String> = store
+        .list(&ListFilter::default())
+        .unwrap()
+        .into_iter()
+        .map(|summary| summary.id.to_string())
+        .collect();
+
+    assert_eq!(listed, [other]);
+    assert!(
+        store
+            .claim(&MakimaId::generate().to_string(), PID, None)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test_case(false; "on_open")]
+#[test_case(true; "on_list")]
+fn stale_lease_of_unpublished_session_is_dropped(on_list: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let stale = MakimaId::generate().to_string();
+    store.claim(&stale, PID, None).unwrap().unwrap();
+    clock.advance(PAST_STALE);
+    let fresh = MakimaId::generate().to_string();
+    store.claim(&fresh, PID, None).unwrap().unwrap();
+
+    let store = if on_list {
+        store.list(&ListFilter::default()).unwrap();
+        store
+    } else {
+        drop(store);
+        open(dir.path(), &clock)
+    };
+
+    let leases = |id: &str| {
+        count(
+            &store,
+            "SELECT COUNT(*) FROM session_leases WHERE session_id = ?1",
+            id,
+        )
+    };
+    assert_eq!((leases(&stale), leases(&fresh)), (0, 1));
 }
 
 #[test]

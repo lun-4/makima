@@ -3,7 +3,7 @@
 //! may call them.
 
 use makima_domain::LockExt;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use tracing::warn;
 
 #[cfg(test)]
@@ -91,6 +91,7 @@ impl SqliteStore {
         session_id: &str,
         fold: &SummaryFold,
         next_ord: u64,
+        fingerprint: &str,
     ) -> Result<(), StoreError> {
         let now = epoch_ms(self.now());
         self.write(|tx| {
@@ -99,8 +100,28 @@ impl SqliteStore {
                 "UPDATE sessions SET phase = ?2, phase_at_ms = ?3 WHERE id = ?1",
                 params![session_id, LIVE, now],
             )?;
+            tx.execute(
+                "INSERT INTO imported_logs (session_id, sha256) VALUES (?1, ?2)
+                 ON CONFLICT (session_id) DO UPDATE SET sha256 = excluded.sha256",
+                params![session_id, fingerprint],
+            )?;
             Ok(())
         })
+    }
+
+    /// The fingerprint of the log `session_id` was imported from.
+    pub(crate) fn imported_fingerprint(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .read()?
+            .query_row(
+                "SELECT sha256 FROM imported_logs WHERE session_id = ?1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// Hides the session again and drops its rows chunk by chunk. Unlike a

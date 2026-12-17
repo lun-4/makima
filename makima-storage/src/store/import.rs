@@ -16,6 +16,7 @@ use std::time::{Duration, SystemTime};
 
 use makima_domain::id::MakimaId;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::lock::{Lock, LockError};
@@ -368,8 +369,10 @@ fn insert_log(store: &SqliteStore, session_id: &str, log: &Path) -> Result<u64, 
         chunk.clear();
         Ok::<_, StoreError>(())
     };
+    let mut fingerprint = Fingerprint::default();
     for line in LogLines::open(log)? {
         let line = line?;
+        fingerprint.push(&line);
         if !chunk.is_empty() && chunk_bytes + line.len() > WRITE_CHUNK_BYTES {
             flush(&mut chunk, &mut next_ord)?;
             chunk_bytes = 0;
@@ -383,8 +386,32 @@ fn insert_log(store: &SqliteStore, session_id: &str, log: &Path) -> Result<u64, 
     if !chunk.is_empty() {
         flush(&mut chunk, &mut next_ord)?;
     }
-    store.import_finish(session_id, &fold, next_ord)?;
+    store.import_finish(session_id, &fold, next_ord, &fingerprint.finish())?;
     Ok(next_ord)
+}
+
+/// A hash of the lines an import stored, so a log met again later counts as
+/// imported only while an older makima has not appended to it since.
+#[derive(Default)]
+struct Fingerprint(Sha256);
+
+impl Fingerprint {
+    fn push(&mut self, line: &str) {
+        self.0.update(line.as_bytes());
+        self.0.update(b"\n");
+    }
+
+    fn finish(self) -> String {
+        format!("{:x}", self.0.finalize())
+    }
+
+    fn of(log: &Path) -> Result<String, ImportError> {
+        let mut fingerprint = Self::default();
+        for line in LogLines::open(log)? {
+            fingerprint.push(&line?);
+        }
+        Ok(fingerprint.finish())
+    }
 }
 
 enum Overlap {
@@ -556,13 +583,17 @@ fn stage_session(
         return Err(ImportError::PluginArchiveExists);
     }
 
-    // A stored journal at a newer version than the log was upgraded from
-    // it: makima writes no new v2 or v3 logs, so such a log is the one
-    // imported before.
+    // A stored journal that no longer holds the log (it was upgraded to v4
+    // since) still owns it while the log is byte for byte what was imported.
+    // A log an older makima appended to since is never archived silently.
     let records = match store.journal_head(session_id)? {
-        Some(head) if head.log_version > session.log_version => head.next_ord,
         Some(head) => match compare_journal(store, session_id, log)? {
             Overlap::Same | Overlap::LogIsPrefix => head.next_ord,
+            Overlap::Differs
+                if store.imported_fingerprint(session_id)? == Some(Fingerprint::of(log)?) =>
+            {
+                head.next_ord
+            }
             Overlap::Differs => return Err(ImportError::StoredJournalDiffers),
         },
         None => copy_log(store, &session, log)?,

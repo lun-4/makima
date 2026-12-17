@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_tungstenite::tungstenite::Message;
 use async_tungstenite::{WebSocketStream, accept_async, client_async_with_config};
 use event_listener::Listener;
-use futures_lite::StreamExt;
+use futures_lite::{AsyncReadExt, FutureExt, StreamExt};
 use makima_domain::LockExt;
 use makima_storage::session_lock::STALE_AFTER;
 use makima_storage::store::contract::ManualClock;
@@ -20,11 +20,11 @@ use tempfile::TempDir;
 
 use crate::client::{ConnectError, Endpoint, RemoteStore};
 use crate::protocol::{
-    HELLO_ID, MAKIMA_VERSION, NOT_READY, NOT_READY_MSG, PROTOCOL_MISMATCH, PROTOCOL_VERSION,
-    Request, RpcRequest, RpcResponse, STORE_PATH, UNAUTHORIZED, UNAUTHORIZED_MSG, Welcome,
-    generate_token, mismatch_message, ws_config,
+    HELLO_ID, INVALID_REQUEST, MAKIMA_VERSION, MAX_MESSAGE_BYTES, NOT_READY, NOT_READY_MSG,
+    PROTOCOL_MISMATCH, PROTOCOL_VERSION, Request, RpcError, RpcRequest, RpcResponse, STORE_PATH,
+    UNAUTHORIZED, UNAUTHORIZED_MSG, Welcome, generate_token, mismatch_message, ws_config,
 };
-use crate::server::Server;
+use crate::server::{Limits, Server};
 
 const LOOPBACK: &str = "127.0.0.1:0";
 const PID: u32 = 11;
@@ -35,7 +35,16 @@ const OTHER_VERSION: &str = "0.0.1-other";
 const WRONG_TOKEN: &str = "not-the-token";
 /// Bounds every wait on a notification; reaching it fails the test.
 const TEST_WAIT: Duration = Duration::from_secs(30);
+const LEGACY_LOG_VERSION: u32 = 3;
+const CURRENT_LOG_VERSION: u32 = 4;
 const PAST_STALE: Duration = Duration::from_secs(STALE_AFTER.as_secs() + 1);
+const SHORT_HANDSHAKE: Duration = Duration::from_millis(50);
+const SMALL_REPLY_BYTES: usize = 4096;
+const BIG_RECORD_BYTES: usize = 4 << 20;
+const UNREAD_REQUESTS: u64 = 32;
+const UNKNOWN_METHOD_ID: u64 = 7;
+const UNKNOWN_METHOD: &str = r#"{"jsonrpc":"2.0","id":7,"method":"no_such_method"}"#;
+const UNNAMED_ERROR: &str = "the server could not read a request";
 
 struct Harness {
     server: Arc<Server>,
@@ -62,6 +71,10 @@ impl Running {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_limits(Limits::default())
+    }
+
+    fn with_limits(limits: Limits) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let clock = ManualClock::default();
         let store = Arc::new(SqliteStore::open_with_clock(dir.path(), clock.clock()).unwrap());
@@ -69,7 +82,11 @@ impl Harness {
         let listener = smol::block_on(TcpListener::bind(LOOPBACK)).unwrap();
         let addr = listener.local_addr().unwrap();
         Self {
-            server: Arc::new(Server::new(Arc::clone(&store), token.clone())),
+            server: Arc::new(Server::with_limits(
+                Arc::clone(&store),
+                token.clone(),
+                limits,
+            )),
             store,
             listener: Arc::new(listener),
             addr,
@@ -418,6 +435,20 @@ fn wait_for_refusal(store: &RemoteStore) -> String {
     }
 }
 
+/// Waits until the client no longer reports a refusal.
+fn wait_for_no_refusal(store: &RemoteStore) {
+    loop {
+        let changed = store.subscribe_status();
+        if store.refusal().is_none() {
+            return;
+        }
+        assert!(
+            changed.wait_timeout(TEST_WAIT).is_some(),
+            "the refusal never cleared"
+        );
+    }
+}
+
 #[test]
 fn reconnect_rereads_the_endpoint() {
     let harness = Harness::new();
@@ -467,4 +498,261 @@ fn release_while_disconnected_is_not_reclaimed() {
     assert!(!harness.store.open_elsewhere(SESSION, None).unwrap());
     drop(client);
     running.stop();
+}
+
+#[test]
+fn retry_after_a_rewrite_failed_midway_sees_it_finished() {
+    let harness = Harness::new();
+    let running = harness.start();
+    let client = harness.client();
+    let lease = client.claim(SESSION, PID, None).unwrap().unwrap();
+    let head = NewSession {
+        id: SESSION.to_owned(),
+        cwd: CwdKey::new(CWD),
+        parent_id: None,
+        model: r#"{"provider":"p","id":"m"}"#.to_owned(),
+        log_version: LEGACY_LOG_VERSION,
+        created_at: 1,
+    };
+    client.publish_session(&lease, head, vec![msg(0)]).unwrap();
+    let upgraded = vec![msg(0), msg(1)];
+    client
+        .rewrite_legacy_stage(&lease, SESSION, 0, upgraded.clone())
+        .unwrap();
+    harness.store.fail_rewrite_steps(Some(StoreError::Busy));
+    assert_eq!(
+        client.rewrite_legacy_commit(&lease, SESSION, LEGACY_LOG_VERSION, 1, 2),
+        Err(StoreError::Busy)
+    );
+    harness.store.fail_rewrite_steps(None);
+
+    let head = client.journal_head(SESSION).unwrap().unwrap();
+
+    assert_eq!((head.log_version, head.next_ord), (CURRENT_LOG_VERSION, 2));
+    assert_eq!(
+        harness.store.load_all(SESSION).unwrap().len(),
+        upgraded.len()
+    );
+    drop(client);
+    running.stop();
+}
+
+#[test]
+fn oversized_request_is_too_large_without_a_round_trip() {
+    let harness = Harness::new();
+    let running = harness.start();
+    let client = harness.client();
+    let lease = publish(&client);
+    let huge = record("msg", "x".repeat(MAX_MESSAGE_BYTES));
+
+    let result = client.append(&lease, SESSION, 1, vec![huge]);
+
+    assert!(matches!(
+        result,
+        Err(StoreError::TooLarge {
+            limit: MAX_MESSAGE_BYTES,
+            ..
+        })
+    ));
+    assert!(matches!(client.status(), StoreStatus::Connected));
+    drop(client);
+    running.stop();
+}
+
+#[test]
+fn refusal_clears_once_the_server_is_simply_gone() {
+    let harness = Harness::new();
+    let running = harness.start();
+    let found = Arc::new(Mutex::new(None));
+    let rediscover = {
+        let found = Arc::clone(&found);
+        Box::new(move || found.lock_unpoisoned().clone())
+    };
+    let client = RemoteStore::connect_with(&harness.url, &harness.token, rediscover).unwrap();
+    running.stop();
+    wait_for(&client, false);
+    let rotated = harness.start_server(Arc::new(Server::new(
+        Arc::clone(&harness.store),
+        generate_token(),
+    )));
+    wait_for_refusal(&client);
+    let gone = StdTcpListener::bind(LOOPBACK).unwrap();
+    let gone_url = format!("ws://{}{STORE_PATH}", gone.local_addr().unwrap());
+    drop(gone);
+
+    *found.lock_unpoisoned() = Some(Endpoint {
+        url: gone_url,
+        token: harness.token.clone(),
+    });
+
+    wait_for_no_refusal(&client);
+    assert!(matches!(client.status(), StoreStatus::Disconnected { .. }));
+    drop(client);
+    rotated.stop();
+}
+
+/// Reads until the peer closes the socket; `false` if it stays open.
+fn closed_by_peer(mut stream: TcpStream) -> bool {
+    smol::block_on(
+        async {
+            let mut buffer = [0_u8; 1024];
+            while stream.read(&mut buffer).await.is_ok_and(|read| read > 0) {}
+            true
+        }
+        .or(async {
+            smol::Timer::after(TEST_WAIT).await;
+            false
+        }),
+    )
+}
+
+#[test]
+fn stalled_upgrade_is_dropped() {
+    let harness = Harness::with_limits(Limits {
+        handshake_timeout: SHORT_HANDSHAKE,
+        ..Limits::default()
+    });
+    let running = harness.start();
+
+    let silent = smol::block_on(TcpStream::connect(harness.addr)).unwrap();
+
+    assert!(closed_by_peer(silent));
+    running.stop();
+}
+
+#[test]
+fn unreadable_request_error_names_its_id() {
+    let harness = Harness::new();
+    let running = harness.start();
+
+    let reply = smol::block_on(async {
+        let mut ws = raw_socket(harness.addr, &harness.url).await;
+        let hello = RpcRequest::new(HELLO_ID, Request::hello(&harness.token));
+        ws.send(Message::text(serde_json::to_string(&hello).unwrap()))
+            .await
+            .unwrap();
+        ws.send(Message::text(UNKNOWN_METHOD)).await.unwrap();
+        loop {
+            let Some(Ok(Message::Text(text))) = ws.next().await else {
+                panic!("the server closed before answering");
+            };
+            let reply: RpcResponse = serde_json::from_str(&text).unwrap();
+            if reply.id != Some(HELLO_ID) {
+                return reply;
+            }
+        }
+    });
+
+    assert_eq!(reply.id, Some(UNKNOWN_METHOD_ID));
+    assert_eq!(error_code(&reply).0, INVALID_REQUEST);
+    running.stop();
+}
+
+#[test]
+fn oversized_reply_is_an_error_reply() {
+    let harness = Harness::with_limits(Limits {
+        max_reply_bytes: SMALL_REPLY_BYTES,
+        ..Limits::default()
+    });
+    let running = harness.start();
+    let client = harness.client();
+    let lease = publish(&client);
+    let big = record("msg", "x".repeat(SMALL_REPLY_BYTES));
+    client.append(&lease, SESSION, 1, vec![big]).unwrap();
+
+    let page = client.records(SESSION, None, usize::MAX);
+
+    assert!(matches!(
+        page,
+        Err(StoreError::TooLarge {
+            limit: SMALL_REPLY_BYTES,
+            ..
+        })
+    ));
+    assert!(client.journal_head(SESSION).unwrap().is_some());
+    drop(client);
+    running.stop();
+}
+
+#[test]
+fn client_that_does_not_read_is_dropped() {
+    let harness = Harness::with_limits(Limits {
+        outbound_queue: 1,
+        ..Limits::default()
+    });
+    let running = harness.start();
+    let lease = publish(harness.store.as_ref());
+    harness
+        .store
+        .append(
+            &lease,
+            SESSION,
+            1,
+            vec![record("msg", "x".repeat(BIG_RECORD_BYTES))],
+        )
+        .unwrap();
+    let closed = harness.server.closed.listen();
+
+    let _unread = smol::block_on(async {
+        let mut ws = raw_socket(harness.addr, &harness.url).await;
+        let hello = RpcRequest::new(HELLO_ID, Request::hello(&harness.token));
+        ws.send(Message::text(serde_json::to_string(&hello).unwrap()))
+            .await
+            .unwrap();
+        for id in 1..=UNREAD_REQUESTS {
+            let page = RpcRequest::new(
+                id,
+                Request::Records {
+                    session_id: SESSION.to_owned(),
+                    after_ord: None,
+                    limit_bytes: usize::MAX,
+                },
+            );
+            ws.send(Message::text(serde_json::to_string(&page).unwrap()))
+                .await
+                .unwrap();
+        }
+        ws
+    });
+
+    assert!(closed.wait_timeout(TEST_WAIT).is_some());
+    running.stop();
+}
+
+/// A server that welcomes the client, then fails its first call without
+/// naming it.
+fn unnamed_error_server(listener: TcpListener) -> JoinHandle<()> {
+    thread::spawn(move || {
+        smol::block_on(async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            for reply in [
+                RpcResponse::new(
+                    Some(HELLO_ID),
+                    Ok(serde_json::to_value(Welcome::default()).unwrap()),
+                ),
+                RpcResponse::new(None, Err(RpcError::new(INVALID_REQUEST, UNNAMED_ERROR))),
+            ] {
+                ws.next().await.unwrap().unwrap();
+                ws.send(Message::text(serde_json::to_string(&reply).unwrap()))
+                    .await
+                    .unwrap();
+            }
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+    })
+}
+
+#[test]
+fn unnamed_error_fails_calls_in_flight_at_once() {
+    let listener = smol::block_on(TcpListener::bind(LOOPBACK)).unwrap();
+    let url = format!("ws://{}{STORE_PATH}", listener.local_addr().unwrap());
+    let server = unnamed_error_server(listener);
+    let client = RemoteStore::connect(&url, &generate_token()).unwrap();
+
+    let listed = client.list(&ListFilter::default());
+
+    assert_eq!(listed, Err(StoreError::Protocol(UNNAMED_ERROR.to_owned())));
+    drop(client);
+    server.join().unwrap();
 }

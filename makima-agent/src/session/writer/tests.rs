@@ -40,6 +40,7 @@ const INJECTED: &str = "injected store failure";
 const LEGACY_VERSION: u32 = 2;
 const ROOT_ALIAS: &str = "alias";
 const BLOCKER: &str = "blocker";
+const OVERSIZED_BYTES: usize = 1 << 20;
 /// Big appends queued behind a blocked write; three of them overflow one batch.
 const QUEUED_BIG_APPENDS: usize = 6;
 const BIG_OUTPUT_BYTES: usize = WRITE_BATCH_BYTES / 3;
@@ -363,6 +364,27 @@ fn plain_appends_retry_past_attempt_limit(error: StoreError) {
         let status = writer.status();
         assert_eq!(status.unsaved_records, 0);
         assert!(status.error.is_none());
+    });
+}
+
+#[test]
+fn oversized_append_fails_without_retrying() {
+    smol::block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session();
+        let too_large = StoreError::TooLarge {
+            bytes: OVERSIZED_BYTES,
+            limit: OVERSIZED_BYTES - 1,
+        };
+        let (gate, appends) = failing_appends(usize::MAX, too_large.clone());
+        let (writer, _store) = gated_writer(tmp.path(), &session, gate);
+        writer.append(Vec::new()).await.unwrap();
+
+        let error = writer.append(vec![output("huge")]).await.unwrap_err();
+
+        assert!(error.message.contains(&too_large.to_string()), "{error:?}");
+        assert!(writer.append(vec![output("later")]).await.is_err());
+        assert_eq!(appends.load(Ordering::SeqCst), 1);
     });
 }
 

@@ -1,13 +1,13 @@
 //! Whether a directory sits on a filesystem shared with other machines,
 //! where SQLite's locks cannot be trusted and `makima.db` must not be opened.
 
+use std::io;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
 use std::path::Component;
 use std::path::{Path, PathBuf};
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use tracing::warn;
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
@@ -41,13 +41,24 @@ const MOUNTINFO: &str = "/proc/self/mountinfo";
 /// Separates the mount fields from the filesystem fields in a mountinfo line.
 const MOUNTINFO_SEPARATOR: &str = " - ";
 const MOUNT_POINT_FIELD: usize = 4;
+pub const UNKNOWN_MOUNT_WARNING: &str = "cannot tell whether the state dir is on a shared mount, so it counts as local; if it is shared, run `makima storage serve` on the host";
 #[cfg(windows)]
 const REMOTE_DRIVE: &str = "remote";
 
 /// The fstype of the shared filesystem holding `path`, `None` when it is
-/// local or cannot be told.
+/// local. Fails when the filesystem cannot be told, as in a sandbox that
+/// hides mountinfo.
+pub fn probe(path: &Path) -> io::Result<Option<String>> {
+    Ok(fstype(&canonicalize_clean(path))?.filter(|fstype| is_shared(fstype)))
+}
+
+/// [`probe`], counting a filesystem that cannot be told as local rather
+/// than leaving makima unable to open any store.
 pub fn shared_mount(path: &Path) -> Option<String> {
-    fstype(&canonicalize_clean(path)).filter(|fstype| is_shared(fstype))
+    probe(path).unwrap_or_else(|error| {
+        warn!(%error, path = %path.display(), "{UNKNOWN_MOUNT_WARNING}");
+        None
+    })
 }
 
 pub fn is_shared(fstype: &str) -> bool {
@@ -55,44 +66,35 @@ pub fn is_shared(fstype: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn fstype(path: &Path) -> Option<String> {
+fn fstype(path: &Path) -> io::Result<Option<String>> {
     fstype_in(path, Path::new(MOUNTINFO))
 }
 
-/// A sandbox may hide mountinfo; the state dir then counts as local rather
-/// than leaving makima unable to open any store.
 #[cfg(target_os = "linux")]
-fn fstype_in(path: &Path, mountinfo: &Path) -> Option<String> {
-    match std::fs::read_to_string(mountinfo) {
-        Ok(mountinfo) => fstype_for(path, &mountinfo).map(str::to_owned),
-        Err(error) => {
-            warn!(%error, mountinfo = %mountinfo.display(), "cannot read mountinfo; treating the state dir as local");
-            None
-        }
-    }
+fn fstype_in(path: &Path, mountinfo: &Path) -> io::Result<Option<String>> {
+    let mountinfo = std::fs::read_to_string(mountinfo).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("read {}: {error}", mountinfo.display()),
+        )
+    })?;
+    Ok(fstype_for(path, &mountinfo).map(str::to_owned))
 }
 
-/// Like a hidden mountinfo on Linux, a failed `statfs` counts as local.
 #[cfg(target_os = "macos")]
-fn fstype(path: &Path) -> Option<String> {
-    let stat = match rustix::fs::statfs(path) {
-        Ok(stat) => stat,
-        Err(error) => {
-            warn!(%error, path = %path.display(), "cannot statfs the state dir; treating it as local");
-            return None;
-        }
-    };
+fn fstype(path: &Path) -> io::Result<Option<String>> {
+    let stat = rustix::fs::statfs(path)?;
     let name: Vec<u8> = stat
         .f_fstypename
         .iter()
         .take_while(|byte| **byte != 0)
         .map(|byte| *byte as u8)
         .collect();
-    Some(String::from_utf8_lossy(&name).into_owned())
+    Ok(Some(String::from_utf8_lossy(&name).into_owned()))
 }
 
 #[cfg(windows)]
-fn fstype(path: &Path) -> Option<String> {
+fn fstype(path: &Path) -> io::Result<Option<String>> {
     let mut root = PathBuf::new();
     for component in path.components() {
         match component {
@@ -103,12 +105,12 @@ fn fstype(path: &Path) -> Option<String> {
     let wide: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call.
     let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
-    (drive_type == DRIVE_REMOTE).then(|| REMOTE_DRIVE.to_owned())
+    Ok((drive_type == DRIVE_REMOTE).then(|| REMOTE_DRIVE.to_owned()))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn fstype(_path: &Path) -> Option<String> {
-    None
+fn fstype(_path: &Path) -> io::Result<Option<String>> {
+    Ok(None)
 }
 
 /// The fstype of the mount holding `path`: the longest mount point that
@@ -222,11 +224,15 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn unreadable_mountinfo_counts_as_local() {
+    fn unreadable_mountinfo_names_the_file() {
         let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join(MISSING_MOUNTINFO);
 
-        let fstype = fstype_in(dir.path(), &dir.path().join(MISSING_MOUNTINFO));
+        let error = fstype_in(dir.path(), &missing).unwrap_err();
 
-        assert_eq!(fstype, None);
+        assert!(
+            error.to_string().contains(&missing.display().to_string()),
+            "{error}"
+        );
     }
 }
