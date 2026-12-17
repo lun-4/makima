@@ -20,6 +20,7 @@ use makima_agent::command::CustomCommand;
 use makima_agent::headless::default_model_preparer;
 use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::permissions::PermissionManager;
+use makima_agent::session::SessionPersistence;
 use makima_agent::session::coordinator::ModelPreparer;
 use makima_agent::tools::FileWriteLocks;
 use makima_agent::{AgentConfig, AgentEvent, mcp};
@@ -116,6 +117,24 @@ const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(30);
 const RETIREMENT_TIMEOUT: Duration = AGENT_SHUTDOWN_TIMEOUT.saturating_mul(3);
 const NOT_LIVE_ERR: &str = "session not live";
 
+fn has_unsaved(writer: &SessionPersistence) -> bool {
+    writer.status().unsaved_records > 0
+}
+
+fn report_unsaved(writer: &SessionPersistence) {
+    let status = writer.status();
+    if status.unsaved_records > 0 {
+        eprintln!(
+            "Warning: exiting with {} unsaved session records{}",
+            status.unsaved_records,
+            status
+                .error
+                .map(|error| format!(": {error}"))
+                .unwrap_or_default()
+        );
+    }
+}
+
 /// Posts every change of the store's status until the loop is gone. Local
 /// stores never change; a remote one does when its connection drops.
 fn watch_storage_status(store: Arc<dyn Store>, events: flume::Sender<InternalEvent>) {
@@ -211,7 +230,8 @@ pub(crate) struct EventLoop<'t> {
     startup_prepares: Vec<smol::Task<()>>,
     /// Runtimes stopping off the loop, each holding its session lease until
     /// it is released; shutdown waits for them.
-    retiring: Vec<smol::Task<()>>,
+    /// Each with the writer whose records it leaves, reported at shutdown.
+    retiring: Vec<(smol::Task<()>, Option<SessionPersistence>)>,
 }
 
 impl<'t> EventLoop<'t> {
@@ -815,18 +835,27 @@ impl<'t> EventLoop<'t> {
 
     /// Runs {work}, which stops a runtime and releases its lease, off the
     /// loop; shutdown waits for it instead of exiting with the lease held.
-    fn retire_in_background(&mut self, work: impl Future<Output = ()> + Send + 'static) {
-        self.retiring.retain(|task| !task.is_finished());
-        self.retiring.push(smol::spawn(work));
+    /// A retired {writer} that still holds unsaved records keeps retrying
+    /// them, and shutdown reports them.
+    fn retire_in_background(
+        &mut self,
+        writer: Option<SessionPersistence>,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) {
+        self.retiring.retain(|(task, writer)| {
+            !task.is_finished() || writer.as_ref().is_some_and(|writer| has_unsaved(writer))
+        });
+        self.retiring.push((smol::spawn(work), writer));
     }
 
     /// Waits for the runtimes still retiring, then cancels the rest, which
-    /// drops and so releases the leases they hold.
+    /// drops and so releases the leases they hold, and reports the records
+    /// their writers could not save.
     fn join_retiring(&mut self) {
-        let retiring = mem::take(&mut self.retiring);
+        let (tasks, writers): (Vec<_>, Vec<_>) = mem::take(&mut self.retiring).into_iter().unzip();
         let joined = smol::block_on(bounded_session_op(
             async {
-                for task in retiring {
+                for task in tasks {
                     task.await;
                 }
                 Ok(())
@@ -836,6 +865,7 @@ impl<'t> EventLoop<'t> {
         if let Err(error) = joined {
             warn!(%error, "retiring sessions did not stop before shutdown");
         }
+        writers.iter().flatten().for_each(report_unsaved);
     }
 
     fn shutdown(mut self) -> ShutdownReport {
@@ -913,17 +943,7 @@ impl<'t> EventLoop<'t> {
                 async { writer.drain().await.map_err(|error| error.to_string()) },
                 AGENT_SHUTDOWN_TIMEOUT,
             ));
-            let status = writer.status();
-            if status.unsaved_records > 0 {
-                eprintln!(
-                    "Warning: exiting with {} unsaved session records{}",
-                    status.unsaved_records,
-                    status
-                        .error
-                        .map(|error| format!(": {error}"))
-                        .unwrap_or_default()
-                );
-            }
+            report_unsaved(&writer);
         }
         let storage_drain_ms = lap();
         for (id, lease) in session_leases {

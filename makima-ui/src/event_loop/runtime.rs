@@ -393,11 +393,21 @@ impl SessionRuntime {
         async move {
             let session_lock = self.session_lock.take();
             self.handles.suspend().await;
-            if let Err(error) = self.checkpoint.drain().await {
+            if let Err(error) = bounded_session_op(
+                async {
+                    self.checkpoint
+                        .drain()
+                        .await
+                        .map_err(|error| error.to_string())
+                },
+                AGENT_SHUTDOWN_TIMEOUT,
+            )
+            .await
+            {
                 warn!(%error, "planning switch writer drain failed");
             }
             close_coordinator(&self.coordinator).await;
-            if let Err(error) = release_lock_state(session_lock) {
+            if let Err(error) = smol::unblock(move || release_lock_state(session_lock)).await {
                 warn!(%error, "planning switch lock release failed");
             }
         }

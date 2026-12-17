@@ -672,3 +672,45 @@ fn claim_lock_creates_no_files() {
     assert!(lock_files.is_empty(), "{lock_files:?}");
     lease.release().unwrap();
 }
+
+/// Makes `storage` resolve to a `GateStore`, so a store call on a thread
+/// marked with `ForbidStoreCalls` panics.
+fn guard_store(storage: &StateDir) {
+    let store = Arc::new(GateStore::new(storage.store().unwrap(), |_| Ok(())));
+    makima_storage::store::install(storage, store);
+}
+
+#[test]
+fn park_releases_the_lease_off_the_calling_thread() {
+    let harness = RuntimeHarness::new();
+    let storage = harness.ctx().storage.clone();
+    guard_store(&storage);
+    let runtime = harness.runtime(harness.session());
+    let id = runtime.id();
+    {
+        let _executor = ForbidStoreCalls::on_this_thread();
+        smol::block_on(runtime.park());
+    }
+    assert!(session_lock::claim(&storage, &id).unwrap().is_some());
+}
+
+#[test]
+fn abandoned_heartbeat_releases_its_lease_off_the_calling_thread() {
+    const NEVER_RELEASED: &str = "the abandoned heartbeat kept its lease";
+    let tmp = tempfile::tempdir().unwrap();
+    let storage = StateDir::from_path(tmp.path().to_path_buf());
+    guard_store(&storage);
+    let id = MakimaId::generate();
+    let lease = session_lock::claim(&storage, &id).unwrap().unwrap();
+    {
+        let _ui = ForbidStoreCalls::on_this_thread();
+        drop(HeartbeatCompletion {
+            result: Ok(session_lock::LockBeat::Held),
+            lease: Some(lease),
+        });
+    }
+    smol::block_on(poll_until(HANG_GUARD, || {
+        session_lock::claim(&storage, &id).unwrap()
+    }))
+    .expect(NEVER_RELEASED);
+}

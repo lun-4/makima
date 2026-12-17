@@ -13,7 +13,7 @@ use crate::{StateDir, StorageError};
 
 pub(crate) const MODEL_FILE: &str = "model";
 pub(crate) const RECENT_FILE: &str = "recent-models";
-const MAX_RECENTS: usize = 4;
+pub const MAX_RECENTS: usize = 4;
 
 /// A stored model: the structured form, or the text earlier versions wrote.
 #[derive(Deserialize)]
@@ -88,18 +88,9 @@ fn decode_recents(rows: Vec<String>) -> Vec<ModelId> {
         .collect()
 }
 
-pub fn push_recent(dir: &StateDir, model: &ModelId) -> Vec<ModelId> {
-    let pushed = dir
-        .store()
-        .map_err(StorageError::from)
-        .and_then(|store| push_recent_row(store.as_ref(), model));
-    match pushed {
-        Ok(rows) => decode_recents(rows),
-        Err(error) => {
-            warn!(%error, "recent models not saved");
-            vec![model.clone()]
-        }
-    }
+/// Blocking: stores `model` as the most recent one.
+pub fn push_recent(dir: &StateDir, model: &ModelId) -> Result<(), StorageError> {
+    push_recent_row(dir.store()?.as_ref(), model).map(drop)
 }
 
 pub(crate) fn push_recent_row(
@@ -191,11 +182,11 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = state_dir(&tmp);
 
-        push_recent(&dir, &sonnet());
-        push_recent(&dir, &nano());
+        push_recent(&dir, &sonnet()).unwrap();
+        push_recent(&dir, &nano()).unwrap();
         assert_eq!(read_recents(&dir), [nano(), sonnet()]);
 
-        push_recent(&dir, &sonnet());
+        push_recent(&dir, &sonnet()).unwrap();
         assert_eq!(read_recents(&dir), [sonnet(), nano()]);
     }
 
@@ -205,7 +196,7 @@ mod tests {
         let dir = state_dir(&tmp);
 
         for i in 0..(MAX_RECENTS + 3) {
-            push_recent(&dir, &ModelId::new("p", format!("model-{i}")));
+            push_recent(&dir, &ModelId::new("p", format!("model-{i}"))).unwrap();
         }
         let recents = read_recents(&dir);
         assert_eq!(recents.len(), MAX_RECENTS);
@@ -213,16 +204,6 @@ mod tests {
             recents[0],
             ModelId::new("p", format!("model-{}", MAX_RECENTS + 2))
         );
-    }
-
-    #[test]
-    fn push_recent_returns_final_list() {
-        let tmp = TempDir::new().unwrap();
-        let dir = state_dir(&tmp);
-
-        let recents = push_recent(&dir, &sonnet());
-        assert_eq!(recents, vec![sonnet()]);
-        assert_eq!(recents, read_recents(&dir));
     }
 
     #[test]

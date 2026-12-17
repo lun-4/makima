@@ -103,7 +103,7 @@ impl EventLoop<'_> {
         reply: flume::Sender<UiReply>,
     ) {
         let storage = self.ctx.storage.clone();
-        self.retire_in_background(async move {
+        self.retire_in_background(None, async move {
             let error = match discard_session(runtime, storage).await {
                 Ok(()) => error,
                 Err(cleanup) => format!("{error}; new-session cleanup failed: {cleanup}"),
@@ -375,7 +375,7 @@ impl EventLoop<'_> {
                 replace_session_runtime(&mut self.sessions[idx], prepared, &self.ctx.model_slot)?;
             self.sync_orchestration();
             self.sessions[idx].activate_deferred();
-            self.retire_in_background(old.park());
+            self.retire_in_background(Some(old.checkpoint.clone()), old.park());
         } else {
             self.replace_prepared_runtime(idx, prepared)?;
         }
@@ -478,8 +478,9 @@ impl EventLoop<'_> {
         let old = replace_session_runtime(&mut self.sessions[idx], prepared, &self.ctx.model_slot)?;
         self.sync_orchestration();
         self.sessions[idx].activate_deferred();
+        let writer = old.checkpoint.clone();
         let retirement = self.retire_runtime(idx, old, ());
-        self.retire_in_background(retirement);
+        self.retire_in_background(Some(writer), retirement);
         Ok(())
     }
 
@@ -606,7 +607,7 @@ impl EventLoop<'_> {
         };
         self.set_focused(parent);
         let old = self.remove_runtime(idx);
-        self.retire_in_background(old.park());
+        self.retire_in_background(Some(old.checkpoint.clone()), old.park());
         true
     }
 

@@ -32,6 +32,7 @@ use makima_agent::rewind::{RewindTarget, RewindTargetId};
 use makima_agent::session::recovery::{OpenModel, SessionSource, open_session};
 use makima_agent::session::writer::SessionWriter;
 use makima_agent::session::{AnswerKey, AnswerRouter, PendingAnswer};
+use makima_agent::test_util::{ForbidStoreCalls, GateStore};
 use makima_agent::tools::{
     TASK_SPAWN_TOOL_NAME, ToolAudience, ToolRegistry, cli_tool_ctx, local_tool,
 };
@@ -61,6 +62,8 @@ use makima_storage::session_state::{
     StoredTurnOrigin, StoredTurnOutcome, StoredTurnProvenance, StoredTurnResult, StoredTurnStatus,
 };
 use makima_storage::sessions::{HistorySnapshot as StoredHistorySnapshot, StoredMode, StoredPost};
+use makima_storage::store::fault::FaultStore;
+use makima_storage::store::{StoreError, install};
 use ratatui::layout::Rect;
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -97,6 +100,7 @@ const MISSING_DIR: &str = "gone";
 const WALK_TIMEOUT: Duration = Duration::from_secs(30);
 const TEST_IMAGE_DATA: &str = "dGVzdA==";
 const IMAGE_PATH_PASTE: &str = "file:///tmp/nonexistent.png";
+const STORED_PROMPT: &str = "a prompt from an earlier run";
 const LOCAL_COMMAND_ATTACHMENTS_ERROR: &str =
     "command failed: local commands cannot include non-text content";
 const RUNNING_TURN_TEXT: &str = "running turn";
@@ -2760,3 +2764,43 @@ mod shell;
 mod subagents;
 mod turns;
 mod view;
+
+#[test]
+fn stored_input_state_never_blocks_the_ui_thread() {
+    let tmp = TempDir::new().unwrap();
+    let dir = StateDir::from_path(tmp.path().to_path_buf());
+    let local = dir.store().unwrap();
+    local.push_input_history(STORED_PROMPT, 100).unwrap();
+    makima_storage::model::push_recent(&dir, &model_id(MODEL_SPEC_GLM4)).unwrap();
+    install(&dir, Arc::new(GateStore::new(local, |_| Ok(()))));
+    let mut app = build_app(dir, None);
+    let _ui = ForbidStoreCalls::on_this_thread();
+
+    app.record_recent_model(&model_id(MODEL_SPEC_GPT9));
+    let _ = app.tick();
+
+    assert_eq!(
+        app.model_picker.recents(),
+        [model_id(MODEL_SPEC_GPT9), model_id(MODEL_SPEC_GLM4)]
+    );
+    app.input_box.history_up();
+    assert_eq!(app.input_box.buffer.value(), STORED_PROMPT);
+}
+
+#[test]
+fn recent_model_recorded_while_the_store_is_unreachable_keeps_the_list() {
+    let tmp = TempDir::new().unwrap();
+    let dir = StateDir::from_path(tmp.path().to_path_buf());
+    let fault = Arc::new(FaultStore::new(dir.store().unwrap()));
+    install(&dir, fault.clone());
+    let mut app = build_app(dir, None);
+    app.record_recent_model(&model_id(MODEL_SPEC_GLM4));
+    fault.fail_writes(Some(StoreError::Disconnected));
+
+    app.record_recent_model(&model_id(MODEL_SPEC_GPT9));
+
+    assert_eq!(
+        app.model_picker.recents(),
+        [model_id(MODEL_SPEC_GPT9), model_id(MODEL_SPEC_GLM4)]
+    );
+}

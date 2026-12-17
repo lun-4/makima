@@ -31,7 +31,7 @@ use makima_agent::session::options::{
     DISABLED_VALUE, ENABLED_VALUE, FAST_OPTION_ID, WORKFLOW_OPTION_ID,
 };
 use makima_agent::session::{SessionEvent, SessionPersistence};
-use makima_agent::test_util::{GateCall, GateStore};
+use makima_agent::test_util::{ForbidStoreCalls, GateCall, GateStore, poll_until};
 use makima_commands::{BuiltinOperation, CommandError, HostResponse};
 use makima_lua::orchestration::{PinnedCommandTarget, TrustedTarget};
 use makima_lua::session_snapshot::{STATUS_IDLE, STATUS_WORKING};

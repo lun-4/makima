@@ -38,12 +38,17 @@ impl SessionLockState {
     }
 }
 
+/// Releasing blocks on the store, and the completion can drop on the UI
+/// loop, so the release runs off it.
 impl Drop for HeartbeatCompletion {
     fn drop(&mut self) {
-        if let Some(lease) = self.lease.take()
-            && let Err(error) = lease.release()
-        {
-            warn!(%error, "abandoned heartbeat lease release failed");
+        if let Some(lease) = self.lease.take() {
+            smol::unblock(move || {
+                if let Err(error) = lease.release() {
+                    warn!(%error, "abandoned heartbeat lease release failed");
+                }
+            })
+            .detach();
         }
     }
 }

@@ -16,6 +16,7 @@ use makima_agent::config_change::ConfigChangeError;
 use makima_agent::journal::{JournalChange, JournalCommit};
 use makima_agent::session::SessionEvent;
 use makima_agent::session::options::SessionOptionError;
+use makima_agent::test_util::poll_until;
 use makima_agent::tools::ToolRegistry;
 use makima_agent::{AgentInput, AgentMode, ModeId};
 use makima_domain::id::{AgentId, SessionRef};
@@ -60,6 +61,9 @@ mod pending_fast;
 const SOURCE_MODEL: &str = "anthropic/claude-opus-4-6";
 const TARGET_MODEL: &str = "openai/gpt-5";
 const HISTORY: &str = "existing planning conversation";
+/// Only guards against hangs: recent models are stored off the UI thread.
+const RECENT_MODEL_TIMEOUT: Duration = Duration::from_secs(30);
+const RECENT_MODEL_NEVER_STORED: &str = "the implementation model never became the most recent one";
 const PLAN: &str = "# Implementation\n\nImplement the regression tests.\n";
 const RESPONSE: &str = "implementation finished";
 const PROVIDER_FAILURE: &str = "approval provider preparation failed";
@@ -1577,10 +1581,11 @@ fn dispatch_uses_selected_provider_and_persists_completion(fresh: bool, prior_co
             event_loop.sessions[index].app.run_id,
             manager.actor(root).unwrap().presentation_id()
         );
-        assert_eq!(
-            read_recents(&event_loop.ctx.storage).first(),
-            Some(&model_id(TARGET_MODEL))
-        );
+        let storage = event_loop.ctx.storage.clone();
+        smol::block_on(poll_until(RECENT_MODEL_TIMEOUT, || {
+            (read_recents(&storage).first() == Some(&model_id(TARGET_MODEL))).then_some(())
+        }))
+        .expect(RECENT_MODEL_NEVER_STORED);
         let saved = saved_defaults(event_loop);
         assert_eq!(saved.model, Some(model_id(TARGET_MODEL)));
         assert_eq!(

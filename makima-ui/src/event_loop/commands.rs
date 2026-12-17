@@ -298,7 +298,7 @@ impl EventLoop<'_> {
                 }
                 let storage = self.ctx.storage.clone();
                 let reply_tx = reply_tx.clone();
-                self.retire_in_background(async move {
+                self.retire_in_background(None, async move {
                     let _ = reply_tx.send(delete_session(runtime, storage, id).await);
                 });
                 None

@@ -1,5 +1,9 @@
 //! The user's tier overrides, saved in the store across runs.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use makima_domain::LockExt;
 use makima_providers::{ModelTiers, TierOverrides};
 use makima_storage::StateDir;
 use makima_storage::store::settings;
@@ -9,11 +13,24 @@ use tracing::warn;
 // matching the in-memory map. Tier-keyed storage preserves a model assigned to
 // multiple tiers; a model-keyed map would collapse them to a single entry.
 
-/// The assignments saved for {dir}, where every later change is saved.
+/// The assignments saved for {dir}, where every later change is saved. A
+/// change is saved off the caller's thread, which may be the UI loop, and a
+/// save that lands after a newer one is skipped.
 pub fn load(dir: &StateDir) -> ModelTiers {
     let saved = dir.clone();
+    let changes = AtomicU64::new(0);
+    let written = Arc::new(Mutex::new(0));
     ModelTiers::new(read_overrides(dir), move |overrides| {
-        write_overrides(&saved, overrides)
+        let change = changes.fetch_add(1, Ordering::Relaxed) + 1;
+        let (dir, written, overrides) = (saved.clone(), Arc::clone(&written), overrides.clone());
+        smol::unblock(move || {
+            let mut written = written.lock_unpoisoned();
+            if change > *written {
+                write_overrides(&dir, &overrides);
+                *written = change;
+            }
+        })
+        .detach();
     })
 }
 
@@ -42,6 +59,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::test_util::{ForbidStoreCalls, GateStore, HANG_GUARD, poll_until};
+    use makima_storage::store::{SqliteStore, Store, install};
 
     const PROVIDER: &str = "p";
 
@@ -59,18 +78,28 @@ mod tests {
         assert!(read_overrides(&state(&tmp)).is_empty());
     }
 
+    /// Assignments come from the UI loop: saving them never blocks it on
+    /// the store.
     #[test]
-    fn assignments_persist_across_loads() {
+    fn assignments_persist_across_loads_off_the_calling_thread() {
         let tmp = TempDir::new().unwrap();
         let dir = state(&tmp);
+        let local: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
+        install(&dir, Arc::new(GateStore::new(local, |_| Ok(()))));
         let tiers = load(&dir);
-        tiers.assign(model("a"), ModelTier::Strong);
-        tiers.assign(model("b"), ModelTier::Weak);
-        tiers.unassign(&model("b"), ModelTier::Weak);
+        {
+            let _ui = ForbidStoreCalls::on_this_thread();
+            tiers.assign(model("a"), ModelTier::Strong);
+            tiers.assign(model("b"), ModelTier::Weak);
+            tiers.unassign(&model("b"), ModelTier::Weak);
+        }
 
-        let reloaded = load(&dir);
-        assert_eq!(reloaded.tier_override(ModelTier::Strong), Some(model("a")));
-        assert_eq!(reloaded.tier_override(ModelTier::Weak), None);
+        let mut expected = TierOverrides::new();
+        expected.insert(ModelTier::Strong, model("a"));
+        let persisted = smol::block_on(poll_until(HANG_GUARD, || {
+            (read_overrides(&dir) == expected).then_some(())
+        }));
+        assert!(persisted.is_some());
     }
 
     #[test]

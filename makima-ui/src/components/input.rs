@@ -94,6 +94,8 @@ pub struct InputBox {
     /// the input text.
     pub(crate) at_ref_labels: Vec<String>,
     history: InputHistory,
+    /// The stored history while it loads off the UI thread.
+    stored_history: Option<flume::Receiver<InputHistory>>,
     history_index: Option<usize>,
     draft: String,
     scroll_y: u16,
@@ -235,6 +237,7 @@ impl InputBox {
             layout: RefCell::default(),
             at_ref_labels: Vec::new(),
             history,
+            stored_history: None,
             history_index: None,
             draft: String::new(),
             scroll_y: 0,
@@ -674,6 +677,46 @@ impl InputBox {
 
     pub(crate) fn replace_history_from(&mut self, other: &mut Self) {
         self.history = mem::take(&mut other.history);
+        self.stored_history = other.stored_history.take();
+    }
+
+    /// Adopts the history `stored` delivers once it loads; until then
+    /// entries stay in memory.
+    pub(crate) fn load_history(&mut self, stored: flume::Receiver<InputHistory>) {
+        self.stored_history = Some(stored);
+    }
+
+    /// Takes the stored history once it has loaded.
+    pub(crate) fn poll_history(&mut self) {
+        if let Some(loaded) = self
+            .stored_history
+            .as_ref()
+            .and_then(|stored| stored.try_recv().ok())
+        {
+            self.adopt_history(loaded);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_history(&mut self) {
+        if let Some(stored) = &self.stored_history {
+            let loaded = stored.recv().expect("stored input history");
+            self.adopt_history(loaded);
+        }
+    }
+
+    /// Entries submitted while the stored history loaded go after it and
+    /// are stored now.
+    fn adopt_history(&mut self, loaded: InputHistory) {
+        self.stored_history = None;
+        let early = mem::replace(&mut self.history, loaded);
+        for entry in (0..early.len()).filter_map(|index| early.get(index)) {
+            if let Some(save) = self.history.push(entry.to_owned()) {
+                smol::unblock(move || save.save()).detach();
+            }
+        }
+        let shift = self.history.len().saturating_sub(early.len());
+        self.history_index = self.history_index.map(|index| index + shift);
     }
 
     pub fn scroll(&mut self, delta: i32) {
