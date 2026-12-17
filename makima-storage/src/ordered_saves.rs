@@ -2,10 +2,13 @@
 //! they were queued, so an older value never lands after a newer one.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, LazyLock, Mutex, Weak};
-use std::time::Duration;
+use std::mem;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use makima_domain::LockExt;
+use tracing::warn;
 
 type Save = Box<dyn FnOnce() + Send>;
 
@@ -17,8 +20,15 @@ pub struct OrderedSaves(Arc<Shared>);
 
 #[derive(Default)]
 struct Shared {
-    queue: Mutex<VecDeque<Save>>,
-    writing: Mutex<()>,
+    queue: Mutex<Queue>,
+    idle: Condvar,
+}
+
+/// `scheduled` while a worker runs the saves, until the queue is empty.
+#[derive(Default)]
+struct Queue {
+    saves: VecDeque<Save>,
+    scheduled: bool,
 }
 
 impl Default for OrderedSaves {
@@ -36,39 +46,60 @@ impl OrderedSaves {
     /// most `timeout`; false when time ran out first. Shutdown calls it so a
     /// change made just before quitting is not lost.
     pub fn flush_all(timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
         let queues: Vec<_> = QUEUES
             .lock_unpoisoned()
             .iter()
             .filter_map(Weak::upgrade)
             .collect();
-        let drained = smol::unblock(move || queues.iter().for_each(|queue| queue.drain()));
-        smol::block_on(smol::future::or(
-            async {
-                drained.await;
-                true
-            },
-            async {
-                smol::Timer::after(timeout).await;
-                false
-            },
-        ))
+        queues.iter().all(|queue| queue.wait_idle(deadline))
     }
 
-    /// Queues `save` behind every save queued before it, on the blocking
-    /// pool.
+    /// Queues `save` behind every save queued before it. One worker on the
+    /// blocking pool runs a queue's saves until it is empty.
     pub fn queue(&self, save: impl FnOnce() + Send + 'static) {
-        self.0.queue.lock_unpoisoned().push_back(Box::new(save));
-        let shared = Arc::clone(&self.0);
-        smol::unblock(move || shared.drain()).detach();
+        let mut queue = self.0.queue.lock_unpoisoned();
+        queue.saves.push_back(Box::new(save));
+        if !mem::replace(&mut queue.scheduled, true) {
+            let shared = Arc::clone(&self.0);
+            smol::unblock(move || shared.work()).detach();
+        }
     }
 }
 
 impl Shared {
-    fn drain(&self) {
-        let _writing = self.writing.lock_unpoisoned();
-        while let Some(save) = self.queue.lock_unpoisoned().pop_front() {
-            save();
+    /// A save that panics is logged and the ones behind it still run.
+    fn work(&self) {
+        loop {
+            let save = {
+                let mut queue = self.queue.lock_unpoisoned();
+                let Some(save) = queue.saves.pop_front() else {
+                    queue.scheduled = false;
+                    self.idle.notify_all();
+                    return;
+                };
+                save
+            };
+            if panic::catch_unwind(AssertUnwindSafe(save)).is_err() {
+                warn!("a queued save panicked; the saves behind it still run");
+            }
         }
+    }
+
+    fn wait_idle(&self, deadline: Instant) -> bool {
+        let mut queue = self.queue.lock_unpoisoned();
+        while queue.scheduled {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            queue = self
+                .idle
+                .wait_timeout(queue, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
     }
 }
 
@@ -127,5 +158,25 @@ mod tests {
         release.send(()).unwrap();
         assert!(OrderedSaves::flush_all(HANG_GUARD));
         assert_eq!(*ran.lock_unpoisoned(), 2);
+    }
+
+    /// A save that panics neither stops the saves behind it nor a flush.
+    #[test]
+    fn panicking_save_leaves_the_queue_running() {
+        const SAVE_BUG: &str = "save bug";
+        let saves = OrderedSaves::default();
+        let (release, released) = mpsc::channel::<()>();
+        saves.queue(move || {
+            released.recv_timeout(HANG_GUARD).unwrap();
+            panic!("{SAVE_BUG}");
+        });
+        let ran = Arc::new(Mutex::new(false));
+        let after = Arc::clone(&ran);
+        saves.queue(move || *after.lock_unpoisoned() = true);
+
+        release.send(()).unwrap();
+
+        assert!(OrderedSaves::flush_all(HANG_GUARD));
+        assert!(*ran.lock_unpoisoned());
     }
 }
