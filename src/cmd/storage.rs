@@ -16,7 +16,7 @@ use futures_lite::StreamExt;
 use makima_storage::StateDir;
 use makima_storage::lock::{Lock, LockError};
 use makima_storage::sessions::{ARCHIVE_DIR, SESSIONS_DIR};
-use makima_storage::store::netfs::shared_mount;
+use makima_storage::store::netfs::{UNKNOWN_MOUNT_WARNING, probe};
 use makima_storage::store::{self, LOAD_PAGE_BYTES, SqliteStore, StoreError};
 use makima_store_remote::discovery::{self, DiscoveryFile, HostId, SERVER_LOCK_FILE};
 use makima_store_remote::protocol::{PROTOCOL_VERSION, STORE_PATH};
@@ -79,12 +79,16 @@ pub fn prepare_serve(
         bail!("{UNSPECIFIED_LISTEN_ERR} (--listen {listen})");
     }
     fs::create_dir_all(dir.path()).with_context(|| format!("create {}", dir.path().display()))?;
-    if let Some(fstype) = shared_mount(dir.path()) {
-        return Err(StoreError::NetworkFilesystem {
-            path: dir.path().display().to_string(),
-            fstype,
+    match probe(dir.path()) {
+        Ok(Some(fstype)) => {
+            return Err(StoreError::NetworkFilesystem {
+                path: dir.path().display().to_string(),
+                fstype,
+            }
+            .into());
         }
-        .into());
+        Ok(None) => {}
+        Err(error) => write_warnings(&[format!("{UNKNOWN_MOUNT_WARNING}: {error}")], report)?,
     }
     let lock = match Lock::acquire_within(
         &dir.path().join(SERVER_LOCK_FILE),

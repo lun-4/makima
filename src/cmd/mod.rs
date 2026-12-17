@@ -14,7 +14,9 @@ use makima_agent::mcp::{TOOL_SEARCH_TOOL_NAME, internal_tool_name};
 use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
 use makima_config::project::ProjectConfig;
-use makima_config::{Config, PermissionsConfig, is_valid_server_name, load_permissions};
+use makima_config::{
+    Config, PermissionsConfig, StorageConfig, is_valid_server_name, load_permissions,
+};
 use makima_lua::{PluginError, PluginHost};
 use makima_storage::StateDir;
 use tracing::warn;
@@ -274,7 +276,10 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
 
 fn storage_command(action: StorageAction, cli: &Cli, storage: &StateDir) -> Result<()> {
     match action {
-        StorageAction::Serve { listen, advertise } => storage::serve(storage, listen, advertise),
+        StorageAction::Serve { listen, advertise } => {
+            logging::init(&StorageConfig::default());
+            storage::serve(storage, listen, advertise)
+        }
         StorageAction::Export { session_id } => {
             open_store_or_warn(&cli.storage_selection()?, storage)?;
             storage::export(storage, &session_id, &mut io::stdout().lock())

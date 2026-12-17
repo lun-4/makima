@@ -20,7 +20,7 @@ use makima_storage::lock::Lock;
 use makima_storage::sessions::SESSIONS_DIR;
 use makima_storage::store::import::{ImportSummary, import_legacy, import_report_lines};
 use makima_storage::store::import_state::StateImportOutcome;
-use makima_storage::store::netfs::shared_mount;
+use makima_storage::store::netfs::{UNKNOWN_MOUNT_WARNING, probe};
 use makima_storage::store::{self, SqliteStore, Store, StoreError, StoreStatus};
 use makima_store_remote::discovery::{
     self, Discovery, DiscoveryFile, HostId, SERVER_LOCK_FILE, classify,
@@ -95,14 +95,21 @@ pub struct StoreSetup {
 /// What decides the store besides the selection.
 struct Host {
     shared: Option<String>,
+    /// Why the state dir's filesystem could not be told; it counts as local.
+    unknown_mount: Option<String>,
     token: Option<String>,
     id: HostId,
 }
 
 impl Host {
     fn detect(dir: &StateDir) -> Result<Self> {
+        let (shared, unknown_mount) = match probe(dir.path()) {
+            Ok(shared) => (shared, None),
+            Err(error) => (None, Some(error.to_string())),
+        };
         Ok(Self {
-            shared: shared_mount(dir.path()),
+            shared,
+            unknown_mount,
             token: env::var(STORAGE_TOKEN_ENV)
                 .ok()
                 .filter(|token| !token.is_empty()),
@@ -167,7 +174,14 @@ fn open_store_on(
     match choose(selection, state_dir, host, found)? {
         Mode::Local => {
             let local = store::local(state_dir)?;
-            let warnings = import(&local, state_dir, report)?;
+            let mount = host
+                .unknown_mount
+                .as_ref()
+                .map(|error| format!("{UNKNOWN_MOUNT_WARNING}: {error}"));
+            let warnings = mount
+                .into_iter()
+                .chain(import(&local, state_dir, report)?)
+                .collect();
             Ok(StoreSetup {
                 warnings,
                 remote: false,
@@ -414,6 +428,7 @@ pub(crate) mod tests {
     const UNSUPPORTED_LOG_VERSION: u32 = 99;
     const PENDING_LOGS: usize = 2;
     const ROTATED_TOKEN: &str = "rotated";
+    const MOUNT_ERROR: &str = "read /proc/self/mountinfo: permission denied";
     const ENV_TOKEN: &str = "from-env";
 
     pub(crate) fn state_dir(tmp: &tempfile::TempDir) -> StateDir {
@@ -423,6 +438,7 @@ pub(crate) mod tests {
     fn host(shared: Option<&str>) -> Host {
         Host {
             shared: shared.map(str::to_owned),
+            unknown_mount: None,
             token: None,
             id: HostId {
                 hostname: HOSTNAME.to_owned(),
@@ -613,6 +629,23 @@ pub(crate) mod tests {
         }
 
         rediscover()
+    }
+
+    #[test]
+    fn startup_warns_when_the_mount_cannot_be_told() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = state_dir(&tmp);
+        let host = Host {
+            unknown_mount: Some(MOUNT_ERROR.to_owned()),
+            ..host(None)
+        };
+
+        let setup = open_store_on(&StorageServer::Auto, &dir, &host, &mut Vec::new()).unwrap();
+
+        assert_eq!(
+            setup.warnings,
+            [format!("{UNKNOWN_MOUNT_WARNING}: {MOUNT_ERROR}")]
+        );
     }
 
     #[test]
