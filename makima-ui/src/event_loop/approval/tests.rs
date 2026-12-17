@@ -2370,6 +2370,7 @@ fn without_override_uses_actor_predecessor(fresh: bool) {
         );
         event_loop.ctx.prepare_provider =
             sync_preparer(|_| panic!("no-override approval must reuse actor provider"));
+        let planning = event_loop.sessions[index].id();
         approve(event_loop, index, fresh);
         let ready = next_ready(event_loop);
         if let InternalEvent::PlanApprovalReady {
@@ -2381,7 +2382,9 @@ fn without_override_uses_actor_predecessor(fresh: bool) {
         event_loop.handle_internal(ready);
         pump_until(event_loop, |event_loop| {
             let app = &event_loop.sessions[index].app;
-            if !app.plan_approval_pending {
+            // A fresh context opens its session off the loop.
+            let placed = !fresh || event_loop.sessions[index].id() != planning;
+            if !app.plan_approval_pending && placed {
                 assert_eq!(
                     app.root_mode(),
                     Mode::Build,
@@ -2393,6 +2396,7 @@ fn without_override_uses_actor_predecessor(fresh: bool) {
             let (current_manager, current_root) = runtime.handles.manager_and_root();
             let current_actor = current_manager.actor(current_root).unwrap();
             !app.plan_approval_pending
+                && placed
                 && app.status == Status::Idle
                 && current_actor.snapshot().status == ActorStatus::Idle
                 && matches!(

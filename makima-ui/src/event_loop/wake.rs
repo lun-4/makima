@@ -29,7 +29,10 @@ use crate::components::SessionReplacementRequest;
 use crate::provider_usage::{ProviderIdentity, ProviderUsageFetchId, ProviderUsageFetchResult};
 
 use super::runtime::StoreFailure;
-use super::{ApprovalStep, EventLoop, NewTab, RuntimeTarget, SessionOpKind, WakeOperation};
+use super::{
+    ApprovalStep, EventLoop, NewTab, Opening, RuntimeTarget, SessionOpKind, SessionRuntime,
+    WakeOperation,
+};
 
 pub(super) enum InternalEvent {
     /// The store went away or came back; `refusal` is why the server turns
@@ -105,6 +108,12 @@ pub(super) enum InternalEvent {
     NewTabDefaultsRead {
         tab: NewTab,
         saved: Option<ModelId>,
+    },
+    /// A runtime was opened and published off the loop; see
+    /// [`EventLoop::open_off_loop`].
+    RuntimeOpened {
+        opening: Opening,
+        result: Result<Box<SessionRuntime>, String>,
     },
     NewTabPrepared {
         session: Box<AppSession>,

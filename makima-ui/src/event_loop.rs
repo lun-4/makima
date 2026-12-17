@@ -92,7 +92,7 @@ use config::{
 };
 use deletion::{delete_session, discard_session};
 use input::{assign_session_focus, prepare_terminal_handoff};
-use lifecycle::NewTab;
+use lifecycle::{NewTab, Opening};
 use lock::{
     LOCK_LOST_MSG, LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR, LockSettlement,
     SessionLockState, claim_lock, complete_runtime_heartbeat, release_lock_state,
@@ -611,6 +611,7 @@ impl<'t> EventLoop<'t> {
                 result,
             } => self.complete_bring_up(target, *session, result),
             InternalEvent::NewTabDefaultsRead { tab, saved } => self.open_new_tab_on(tab, saved),
+            InternalEvent::RuntimeOpened { opening, result } => self.complete_open(opening, result),
             InternalEvent::NewTabPrepared {
                 session,
                 tab,

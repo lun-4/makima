@@ -969,13 +969,12 @@ fn new_command_starts_on_the_saved_defaults(explicit_model: bool) {
             provider: None,
         };
         guard_store(&event_loop.ctx.storage);
-        {
-            let _ui = ForbidStoreCalls::on_this_thread();
-            event_loop.request_replacement(0, request);
-        }
+        let ui = ForbidStoreCalls::on_this_thread();
+        event_loop.request_replacement(0, request);
         pump_until(event_loop, |event_loop| {
             event_loop.sessions[0].id() != ended_id
         });
+        drop(ui);
         let config = event_loop.sessions[0].app.root_config();
         assert_eq!(config.model.id, model_id(PREPARED_MODEL));
         assert_eq!(StoredThinking::from(config.thinking), high);
@@ -1060,6 +1059,7 @@ fn deferred_blank_tab_replacement_keeps_a_tab_that_gained_a_draft() {
         };
 
         event_loop.complete_bring_up(target, session, Ok(provider));
+        pump_until(event_loop, |_| !reply_rx.is_empty());
 
         assert!(reply_rx.try_recv().unwrap().is_ok());
         assert_eq!(event_loop.sessions.len(), 2);

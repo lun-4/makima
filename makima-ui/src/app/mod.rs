@@ -470,6 +470,8 @@ pub struct App {
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
     /// The stored recent models while they load off the UI thread.
     stored_recents: Option<flume::Receiver<Vec<ModelId>>>,
+    /// A `/trust` grant while it is stored off the UI thread.
+    trust_grant: Option<flume::Receiver<Result<TrustQuestion, String>>>,
     #[cfg(test)]
     fixture_journal: Option<Arc<SessionJournal>>,
     pub(crate) message_labels: MessageLabels,
@@ -684,6 +686,7 @@ impl App {
             shared_history: None,
             image_paste_rx: vec![],
             stored_recents: Some(stored_recents),
+            trust_grant: None,
             #[cfg(test)]
             fixture_journal: None,
             message_labels: MessageLabels::new(lua_event_handle.clone()),
@@ -2806,13 +2809,36 @@ impl App {
             self.flash(NOTHING_TO_TRUST_MSG.into());
             return Vec::new();
         };
-        if let Err(error) = project::grant(&self.storage, &question) {
-            self.flash(error);
-            return Vec::new();
-        }
+        let (granted, grant) = flume::bounded(1);
+        let storage = self.storage.clone();
+        smol::unblock(move || {
+            let _ = granted.send(project::grant(&storage, &question).map(|()| question));
+        })
+        .detach();
+        self.trust_grant = Some(grant);
+        Vec::new()
+    }
+
+    /// Reloads once a `/trust` grant is stored, so the trusted files load.
+    pub fn poll_trust_grant(&mut self) -> (Dirty, Vec<Action>) {
+        let Some(granted) = self
+            .trust_grant
+            .as_ref()
+            .and_then(|grant| grant.try_recv().ok())
+        else {
+            return (Dirty::NO, Vec::new());
+        };
+        self.trust_grant = None;
+        let question = match granted {
+            Ok(question) => question,
+            Err(error) => {
+                self.flash(error);
+                return (Dirty::YES, Vec::new());
+            }
+        };
         let covered: Vec<String> = question.present.iter().map(GatedFile::to_string).collect();
         self.flash(format!("{TRUSTED_PREFIX}{}", covered.join(", ")));
-        self.quit_with(ExitRequest::Reload)
+        (Dirty::YES, self.quit_with(ExitRequest::Reload))
     }
 
     fn quit_with(&mut self, req: ExitRequest) -> Vec<Action> {

@@ -29,12 +29,13 @@ use crate::agent::ProviderSlot;
 use crate::app::SubmitOutcome;
 use crate::components::{SessionReplacementKind, SessionReplacementRequest};
 
+use super::runtime::install_runtime;
 use super::runtime::{StoreFailure, disconnected_flash, session_store_disconnected};
 use super::{
-    AGENT_SHUTDOWN_TIMEOUT, EventLoop, InternalEvent, LOCK_LOST_REPLACEMENT_ERR,
-    PreparedSessionRuntime, RuntimeTarget, SessionRuntime, SpawnCtx, assign_session_focus,
-    bounded_session_op, close_coordinator, discard_session, drain_session_tool_lifecycles,
-    ensure_replacement_lock_available, release_lock_state, replace_session_runtime,
+    AGENT_SHUTDOWN_TIMEOUT, EventLoop, InternalEvent, LOCK_LOST_REPLACEMENT_ERR, RuntimeTarget,
+    SessionRuntime, SpawnCtx, assign_session_focus, bounded_session_op, close_coordinator,
+    discard_session, drain_session_tool_lifecycles, ensure_replacement_lock_available,
+    release_lock_state, replace_session_runtime,
 };
 
 const RUNTIME_GONE_ERR: &str = "session closed while its model was preparing";
@@ -43,6 +44,21 @@ pub(super) const LOAD_PLANNING_ACTION: &str = "load the planning session";
 pub(super) const LOAD_FOCUS_ACTION: &str = "load the session";
 
 /// Why a blank tab is being opened, settled once its provider is prepared.
+/// What a runtime opened off the loop is for.
+pub(super) enum Opening {
+    NewTab {
+        tab: NewTab,
+        warning: Option<String>,
+    },
+    /// At {target}: in place of its runtime when {replace}, else a tab of
+    /// its own.
+    Placed {
+        target: RuntimeTarget,
+        implementation: Option<String>,
+        replace: bool,
+    },
+}
+
 pub(super) enum NewTab {
     /// A `makima.session.new` call, answered once the tab is open.
     Requested {
@@ -176,12 +192,11 @@ impl EventLoop<'_> {
         if provider.is_none() && session.model != self.ctx.model_slot.load().model.id {
             return self.prepare_new_tab(session, tab);
         }
-        match self.ctx.spawn_runtime(session, provider) {
-            Ok(runtime) => self.finish_new_tab(runtime, tab),
-            Err(error) => {
-                let _ = tab.reply().send(Err(error.to_string()));
-            }
-        }
+        self.open_off_loop(
+            &self.ctx.clone(),
+            Opening::NewTab { tab, warning: None },
+            move |ctx| ctx.spawn_runtime(session, provider),
+        );
     }
 
     /// A saved model whose provider cannot be prepared opens the tab on the
@@ -213,17 +228,11 @@ impl EventLoop<'_> {
                 )
             }
         };
-        match self.ctx.spawn_runtime(session, provider) {
-            Ok(mut runtime) => {
-                if let Some(warning) = warning {
-                    runtime.app.flash(warning);
-                }
-                self.finish_new_tab(runtime, tab);
-            }
-            Err(error) => {
-                let _ = tab.reply().send(Err(error.to_string()));
-            }
-        }
+        self.open_off_loop(
+            &self.ctx.clone(),
+            Opening::NewTab { tab, warning },
+            move |ctx| ctx.spawn_runtime(session, provider),
+        );
     }
 
     pub(super) fn finish_new_tab(&mut self, mut runtime: SessionRuntime, tab: NewTab) {
@@ -286,8 +295,7 @@ impl EventLoop<'_> {
             Err(error) => return self.report_placement(target, Err(error.to_string())),
         };
         if selected.id == startup.id {
-            let result = self.place_runtime(&target, session, None);
-            return self.report_placement(target, result);
+            return self.place_runtime(target, session, None);
         }
         let model = selected.id;
         let prepare = Arc::clone(&self.ctx.prepare_provider);
@@ -309,8 +317,8 @@ impl EventLoop<'_> {
         session: AppSession,
         result: Result<PreparedProvider, (ModelId, ConfigChangeError)>,
     ) {
-        let result = match result {
-            Ok(provider) => self.place_runtime(&target, session, Some(provider)),
+        match result {
+            Ok(provider) => self.place_runtime(target, session, Some(provider)),
             Err((model, error)) => {
                 // The checkpoint may have changed since prefetch. Reuse the error
                 // only if shared preparation selects the same model under its lease.
@@ -325,82 +333,245 @@ impl EventLoop<'_> {
                     }
                     prepare(selected)
                 });
-                self.place_runtime_with(&ctx, &target, session, None)
+                self.place_runtime_with(&ctx, target, session, None)
             }
-        };
-        self.report_placement(target, result);
+        }
     }
 
     pub(super) fn place_runtime(
         &mut self,
-        target: &RuntimeTarget,
+        target: RuntimeTarget,
         session: AppSession,
         provider: Option<PreparedProvider>,
-    ) -> Result<(), String> {
+    ) {
         self.place_runtime_with(&self.ctx.clone(), target, session, provider)
     }
 
+    /// Places {session} at {target}. Claiming, loading and publishing it
+    /// touch the store, so they run off the loop and the runtime lands in
+    /// [`Self::complete_open`]; only a same-session replacement, which hands
+    /// over the lease the current runtime holds, stays on the loop.
     pub(super) fn place_runtime_with(
         &mut self,
         ctx: &SpawnCtx,
-        target: &RuntimeTarget,
+        target: RuntimeTarget,
         session: AppSession,
         provider: Option<PreparedProvider>,
-    ) -> Result<(), String> {
-        let (runtime, kind, saved_thinking) = match target {
-            RuntimeTarget::Open { .. } => return self.open_runtime(ctx, session, provider),
-            RuntimeTarget::Replace {
-                runtime,
-                kind,
-                saved_thinking,
-                ..
-            } => (runtime, kind, *saved_thinking),
+    ) {
+        let RuntimeTarget::Replace {
+            runtime,
+            kind,
+            saved_thinking,
+            ..
+        } = &target
+        else {
+            return self.open_runtime(ctx, target, session, provider);
         };
-        let idx = self.runtime_position(runtime).ok_or(RUNTIME_GONE_ERR)?;
+        let Some(idx) = self.runtime_position(runtime) else {
+            return self.report_placement(target, Err(RUNTIME_GONE_ERR.into()));
+        };
         // Taking a blank tab was decided before the model was prepared; the
         // user may have typed or started work there since, so look again.
         if kind.is_none() && !self.blank_and_idle(idx) {
-            return self.open_runtime(ctx, session, provider);
+            return self.open_runtime(ctx, target, session, provider);
         }
         if self.sessions[idx].lock_lost {
-            return Err(LOCK_LOST_REPLACEMENT_ERR.into());
+            return self.report_placement(target, Err(LOCK_LOST_REPLACEMENT_ERR.into()));
         }
         let implementation = matches!(kind, Some(SessionReplacementKind::Linked))
             .then(|| session.meta.input_draft.clone())
             .flatten();
-        let prepared = if matches!(kind, Some(SessionReplacementKind::Reset { .. })) {
-            let runtime = &self.sessions[idx];
-            let reset =
-                ResetSeed::from_root(runtime.handles.session.root(), &runtime.app.permissions)
-                    .map_err(|error| error.to_string())?
-                    .with_session(session.clone());
-            let reset =
-                ctx.on_saved_defaults(reset, &session.model, provider.as_ref(), saved_thinking);
-            ctx.prepare_runtime_with_options(
-                session,
-                provider,
-                PrepareOptions {
-                    permission_base: Some(Arc::clone(&runtime.app.permissions)),
-                    reset: Some(reset),
-                    expected_cwd: Some(self.ctx.workspace_cwd.clone()),
-                    ..Default::default()
-                },
-                None,
-            )
-            .map_err(|error| error.to_string())?
-        } else {
-            ctx.prepare_replacement_runtime(session, provider, &self.sessions[idx])?
+        if session.id == self.sessions[idx].id() {
+            let result = ctx
+                .prepare_replacement_runtime(session, provider, &self.sessions[idx])
+                .and_then(|prepared| {
+                    replace_session_runtime(&mut self.sessions[idx], prepared, &self.ctx.model_slot)
+                })
+                .and_then(|old| {
+                    let kind = *kind;
+                    self.finish_replacement(idx, old, kind.as_ref(), implementation)
+                });
+            return self.report_placement(target, result);
+        }
+        let current = &self.sessions[idx];
+        let mut options = PrepareOptions {
+            permission_base: Some(Arc::clone(&current.app.permissions)),
+            expected_cwd: Some(self.ctx.workspace_cwd.clone()),
+            ..Default::default()
         };
+        if matches!(kind, Some(SessionReplacementKind::Reset { .. })) {
+            let reset = match ResetSeed::from_root(
+                current.handles.session.root(),
+                &current.app.permissions,
+            ) {
+                Ok(reset) => reset.with_session(session.clone()),
+                Err(error) => return self.report_placement(target, Err(error.to_string())),
+            };
+            options.reset = Some(ctx.on_saved_defaults(
+                reset,
+                &session.model,
+                provider.as_ref(),
+                *saved_thinking,
+            ));
+        }
+        self.open_off_loop(
+            ctx,
+            Opening::Placed {
+                target,
+                implementation,
+                replace: true,
+            },
+            move |ctx| {
+                ctx.prepare_runtime_with_options(session, provider, options, None)
+                    .and_then(|prepared| prepared.activate(&ctx.model_slot, None))
+            },
+        );
+    }
+
+    pub(super) fn open_runtime(
+        &mut self,
+        ctx: &SpawnCtx,
+        target: RuntimeTarget,
+        session: AppSession,
+        provider: Option<PreparedProvider>,
+    ) {
+        if let Some(idx) = self.position(session.id) {
+            self.set_focused(idx);
+            return self.report_placement(target, Ok(()));
+        }
+        self.open_off_loop(
+            ctx,
+            Opening::Placed {
+                target,
+                implementation: None,
+                replace: false,
+            },
+            move |ctx| {
+                ctx.prepare_runtime_with_provider(session, provider)
+                    .and_then(|prepared| prepared.activate(&ctx.model_slot, None))
+            },
+        );
+    }
+
+    /// Runs {open} on the blocking pool and hands its runtime to
+    /// [`Self::complete_open`]; the loop keeps rendering meanwhile.
+    pub(super) fn open_off_loop(
+        &self,
+        ctx: &SpawnCtx,
+        opening: Opening,
+        open: impl FnOnce(&SpawnCtx) -> Result<SessionRuntime> + Send + 'static,
+    ) {
+        let ctx = ctx.clone();
+        let internal_tx = self.internal_tx.clone();
+        smol::unblock(move || {
+            let result = open(&ctx).map(Box::new).map_err(|error| error.to_string());
+            let _ = internal_tx.send(InternalEvent::RuntimeOpened { opening, result });
+        })
+        .detach();
+    }
+
+    pub(super) fn complete_open(
+        &mut self,
+        opening: Opening,
+        result: Result<Box<SessionRuntime>, String>,
+    ) {
+        match opening {
+            Opening::NewTab { tab, warning } => match result {
+                Ok(runtime) => self.place_new_tab(*runtime, tab, warning),
+                Err(error) => {
+                    let _ = tab.reply().send(Err(error));
+                }
+            },
+            Opening::Placed {
+                target,
+                implementation,
+                replace,
+            } => {
+                let result = result.and_then(|runtime| {
+                    self.place_opened(&target, *runtime, implementation, replace)
+                });
+                self.report_placement(target, result);
+            }
+        }
+    }
+
+    fn place_new_tab(&mut self, mut runtime: SessionRuntime, tab: NewTab, warning: Option<String>) {
+        let tab = match tab {
+            NewTab::ReplacingDeleted { id, reply } if self.sessions.len() > 1 => {
+                self.retire_in_background(Some(runtime.checkpoint.clone()), runtime.park());
+                return self.handle_session_request(SessionRequest::Delete { id }, reply);
+            }
+            tab => tab,
+        };
+        if let Some(warning) = warning {
+            runtime.app.flash(warning);
+        }
+        self.finish_new_tab(runtime, tab);
+    }
+
+    /// Installs a runtime opened off the loop at {target}, unless the tab
+    /// it was meant for is gone, lost its lease, or is no longer blank;
+    /// then it opens as a tab of its own, or is parked again.
+    fn place_opened(
+        &mut self,
+        target: &RuntimeTarget,
+        runtime: SessionRuntime,
+        implementation: Option<String>,
+        replace: bool,
+    ) -> Result<(), String> {
+        let replaced = match target {
+            RuntimeTarget::Replace {
+                runtime: old, kind, ..
+            } if replace => self.runtime_position(old).map(|idx| (idx, *kind)),
+            _ => None,
+        };
+        let Some((idx, kind)) = replaced else {
+            if replace {
+                self.retire_in_background(Some(runtime.checkpoint.clone()), runtime.park());
+                return Err(RUNTIME_GONE_ERR.into());
+            }
+            if let Some(idx) = self.position(runtime.id()) {
+                self.retire_in_background(Some(runtime.checkpoint.clone()), runtime.park());
+                self.set_focused(idx);
+                return Ok(());
+            }
+            let idx = self.push_runtime(runtime);
+            self.set_focused(idx);
+            return Ok(());
+        };
+        if self.sessions[idx].lock_lost {
+            self.retire_in_background(Some(runtime.checkpoint.clone()), runtime.park());
+            return Err(LOCK_LOST_REPLACEMENT_ERR.into());
+        }
+        if kind.is_none() && !self.blank_and_idle(idx) {
+            let idx = self.push_runtime(runtime);
+            self.set_focused(idx);
+            return Ok(());
+        }
+        let old = install_runtime(&mut self.sessions[idx], runtime);
+        self.finish_replacement(idx, old, kind.as_ref(), implementation)
+    }
+
+    /// Everything after the runtime at {idx} replaced {old}: the old one
+    /// retires off the loop, a linked session submits its implementation
+    /// prompt, and a reset tells plugins.
+    fn finish_replacement(
+        &mut self,
+        idx: usize,
+        old: SessionRuntime,
+        kind: Option<&SessionReplacementKind>,
+        implementation: Option<String>,
+    ) -> Result<(), String> {
+        self.sync_orchestration();
+        self.sessions[idx].activate_deferred();
         let reset_journal = matches!(kind, Some(SessionReplacementKind::Reset { .. }))
-            .then(|| self.sessions[idx].handles.manager_and_root().0.journal());
+            .then(|| old.handles.manager_and_root().0.journal());
+        let writer = old.checkpoint.clone();
         if matches!(kind, Some(SessionReplacementKind::Planning)) {
-            let old =
-                replace_session_runtime(&mut self.sessions[idx], prepared, &self.ctx.model_slot)?;
-            self.sync_orchestration();
-            self.sessions[idx].activate_deferred();
-            self.retire_in_background(Some(old.checkpoint.clone()), old.park());
+            self.retire_in_background(Some(writer), old.park());
         } else {
-            self.replace_prepared_runtime(idx, prepared)?;
+            let retirement = self.retire_runtime(idx, old, ());
+            self.retire_in_background(Some(writer), retirement);
         }
         if let Some(message) = implementation {
             let runtime = &mut self.sessions[idx];
@@ -426,25 +597,6 @@ impl EventLoop<'_> {
             Some(SessionReplacementKind::Load) => {}
             None => {}
         }
-        Ok(())
-    }
-
-    pub(super) fn open_runtime(
-        &mut self,
-        ctx: &SpawnCtx,
-        session: AppSession,
-        provider: Option<PreparedProvider>,
-    ) -> Result<(), String> {
-        if let Some(idx) = self.position(session.id) {
-            self.set_focused(idx);
-            return Ok(());
-        }
-        let runtime = ctx
-            .prepare_runtime_with_provider(session, provider)
-            .and_then(|prepared| prepared.activate(&ctx.model_slot, None))
-            .map_err(|error| error.to_string())?;
-        let idx = self.push_runtime(runtime);
-        self.set_focused(idx);
         Ok(())
     }
 
@@ -493,18 +645,14 @@ impl EventLoop<'_> {
             .position(|session| session.handles.identity() == *runtime)
     }
 
+    #[cfg(test)]
     pub(super) fn replace_prepared_runtime(
         &mut self,
         idx: usize,
-        prepared: PreparedSessionRuntime,
+        prepared: super::PreparedSessionRuntime,
     ) -> Result<(), String> {
         let old = replace_session_runtime(&mut self.sessions[idx], prepared, &self.ctx.model_slot)?;
-        self.sync_orchestration();
-        self.sessions[idx].activate_deferred();
-        let writer = old.checkpoint.clone();
-        let retirement = self.retire_runtime(idx, old, ());
-        self.retire_in_background(Some(writer), retirement);
-        Ok(())
+        self.finish_replacement(idx, old, None, None)
     }
 
     /// Retains the outgoing lease until agent shutdown and the final writer drain.
@@ -692,8 +840,7 @@ impl EventLoop<'_> {
             saved_thinking,
         };
         if let Some(provider) = provider {
-            let result = self.place_runtime(&target, session, Some(provider));
-            self.report_placement(target, result);
+            self.place_runtime(target, session, Some(provider));
         } else {
             self.bring_up(target, session);
         }

@@ -320,7 +320,16 @@ pub(super) fn swap_session_runtime(
     target_lock: Option<SessionLockState>,
     model_slot: &ProviderSlot,
 ) -> std::result::Result<SessionRuntime, (String, Option<SessionLockState>)> {
-    let mut runtime = prepared.publish(model_slot, target_lock)?;
+    let runtime = prepared.publish(model_slot, target_lock)?;
+    Ok(install_runtime(current, runtime))
+}
+
+/// Puts the published {runtime} in place of {current}, carrying over what
+/// belongs to the tab, and hands back the outgoing runtime.
+pub(super) fn install_runtime(
+    current: &mut SessionRuntime,
+    mut runtime: SessionRuntime,
+) -> SessionRuntime {
     runtime.app.exit_on_done = current.app.exit_on_done;
     runtime
         .app
@@ -331,7 +340,7 @@ pub(super) fn swap_session_runtime(
     old.app
         .command_runtime
         .finish_theme_preview(old.app.command_target.id(), false);
-    Ok(old)
+    old
 }
 
 pub(super) fn replace_session_runtime(
@@ -568,7 +577,10 @@ pub(super) fn drain_session_tool_lifecycles<'a>(
 }
 
 pub(super) fn tick_session(app: &mut App, focused: bool, now: Instant) -> (Dirty, Vec<Action>) {
-    let (mut dirty, actions) = app.poll_login_picker();
+    let (mut dirty, mut actions) = app.poll_login_picker();
+    let (trusted, reload) = app.poll_trust_grant();
+    dirty |= trusted;
+    actions.extend(reload);
     if focused {
         dirty |= app.tick_at(now);
     } else {

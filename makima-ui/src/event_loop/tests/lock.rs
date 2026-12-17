@@ -15,16 +15,14 @@ fn a_blank_tab_prepares_its_saved_model_without_blocking_the_loop() {
             .record(Some(&model_id(PREPARED_MODEL)), None);
         guard_store(&event_loop.ctx.storage);
         let (reply_tx, reply_rx) = flume::bounded(1);
-        {
-            let _ui = ForbidStoreCalls::on_this_thread();
-            event_loop.handle_session_request(
-                SessionRequest::New {
-                    prompt: None,
-                    focus: true,
-                },
-                reply_tx,
-            );
-        }
+        let _ui = ForbidStoreCalls::on_this_thread();
+        event_loop.handle_session_request(
+            SessionRequest::New {
+                prompt: None,
+                focus: true,
+            },
+            reply_tx,
+        );
         pump_until(event_loop, |_| !started.is_empty());
         started.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
         let _ = event_loop.tick();

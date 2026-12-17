@@ -16,6 +16,7 @@ use makima_storage::checkpoint::{
 use makima_storage::session_lock::{ClaimedSessionLock, LockHeartbeat, SessionPublicationGuard};
 use makima_storage::session_state::StateChange;
 use makima_storage::session_state::{StoredOptions, StoredScopeState};
+use makima_storage::sessions::Prefs;
 use smol::Task;
 use tracing::warn;
 
@@ -554,7 +555,7 @@ pub async fn prepare(
         if permission_base.is_some() && !carries_config {
             let defaults = defaults::resolve(
                 params.defaults,
-                &defaults::saved_prefs(storage),
+                &saved_prefs(storage).await,
                 &stored.meta,
                 stored.messages().is_empty(),
                 &params.model,
@@ -595,7 +596,7 @@ pub async fn prepare(
         } else {
             defaults::resolve(
                 params.defaults,
-                &defaults::saved_prefs(storage),
+                &saved_prefs(storage).await,
                 &stored.meta,
                 snapshot.messages.is_empty(),
                 &params.model,
@@ -895,6 +896,13 @@ pub async fn prepare(
         publication,
         warnings,
     })
+}
+
+/// The saved prefs, read on the blocking pool: opening runs on an executor
+/// or behind the UI loop.
+async fn saved_prefs(storage: &StateDir) -> Prefs {
+    let storage = storage.clone();
+    smol::unblock(move || defaults::saved_prefs(&storage)).await
 }
 
 /// The admitted turns a reopen runs again: every one not held for input.

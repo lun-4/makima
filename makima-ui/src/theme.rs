@@ -217,6 +217,9 @@ pub(crate) struct DiskThemesProvider {
     storage: Option<StateDir>,
     themes_root: PathBuf,
     current: Mutex<Option<String>>,
+    /// The saved name, read from the store once (at startup, by the first
+    /// theme) and kept current by `persist`, so the UI loop never reads it.
+    persisted: Mutex<Option<Option<String>>>,
 }
 
 impl DiskThemesProvider {
@@ -229,6 +232,7 @@ impl DiskThemesProvider {
                 .map(|d| d.join("themes"))
                 .unwrap_or_default(),
             current: Mutex::new(None),
+            persisted: Mutex::new(None),
         }
     }
 
@@ -239,6 +243,7 @@ impl DiskThemesProvider {
             storage,
             themes_root,
             current: Mutex::new(None),
+            persisted: Mutex::new(None),
         }
     }
 }
@@ -272,9 +277,15 @@ impl ThemesProvider for DiskThemesProvider {
     }
 
     fn persisted_name(&self) -> Option<String> {
-        self.storage
-            .as_ref()
-            .and_then(makima_storage::theme::read_theme_name)
+        self.persisted
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| {
+                self.storage
+                    .as_ref()
+                    .and_then(makima_storage::theme::read_theme_name)
+            })
+            .clone()
     }
 
     fn select(&self, name: &str) {
@@ -283,8 +294,10 @@ impl ThemesProvider for DiskThemesProvider {
 
     fn persist(&self, name: &str) {
         self.select(name);
-        if let Some(dir) = self.storage.as_ref() {
-            makima_storage::theme::persist_theme_name(dir, name);
+        *self.persisted.lock().unwrap() = Some(Some(name.to_owned()));
+        if let Some(dir) = self.storage.clone() {
+            let name = name.to_owned();
+            smol::unblock(move || makima_storage::theme::persist_theme_name(&dir, &name)).detach();
         }
     }
 
@@ -1045,6 +1058,8 @@ fn brighten_toward(style: Style, from: Color, to: Color, t: f32) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use makima_agent::test_util::{ForbidStoreCalls, GateStore, HANG_GUARD, poll_until};
+    use makima_storage::store::install;
     use test_case::test_case;
 
     const MAKIMA_BG: Color = Color::Rgb(0x12, 0x0c, 0x0c);
@@ -1707,16 +1722,22 @@ background = \"#000000\"
     #[test]
     fn disk_provider_persist_round_trip() {
         let (_tmp, p) = disk_provider_fixture();
+        let dir = p.storage.clone().unwrap();
+        install(
+            &dir,
+            Arc::new(GateStore::new(dir.store().unwrap(), |_| Ok(()))),
+        );
         assert_eq!(p.persisted_name(), None);
+        let ui = ForbidStoreCalls::on_this_thread();
         p.persist("gruvbox");
         assert_eq!(p.persisted_name().as_deref(), Some("gruvbox"));
         assert_eq!(p.current_name().as_deref(), Some("gruvbox"));
         assert_eq!(p.current_theme_name(), "gruvbox");
-        let dir = p.storage.clone().unwrap();
-        assert_eq!(
-            makima_storage::theme::read_theme_name(&dir).as_deref(),
-            Some("gruvbox")
-        );
+        drop(ui);
+        let stored = smol::block_on(poll_until(HANG_GUARD, || {
+            makima_storage::theme::read_theme_name(&dir).filter(|name| name == "gruvbox")
+        }));
+        assert!(stored.is_some());
     }
 
     #[test]

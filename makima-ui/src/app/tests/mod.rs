@@ -32,7 +32,7 @@ use makima_agent::rewind::{RewindTarget, RewindTargetId};
 use makima_agent::session::recovery::{OpenModel, SessionSource, open_session};
 use makima_agent::session::writer::SessionWriter;
 use makima_agent::session::{AnswerKey, AnswerRouter, PendingAnswer};
-use makima_agent::test_util::{ForbidStoreCalls, GateStore};
+use makima_agent::test_util::{ForbidStoreCalls, GateStore, poll_until};
 use makima_agent::tools::{
     TASK_SPAWN_TOOL_NAME, ToolAudience, ToolRegistry, cli_tool_ctx, local_tool,
 };
@@ -43,6 +43,7 @@ use makima_agent::{
     ModeRegistry, Post, PostLevel, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
     TurnContext, TurnFailure, TurnFailureKind, TurnId, TurnOutcome,
 };
+use makima_config::project::{GatedFile, TrustQuestion};
 use makima_config::{PermissionsConfig, ProjectConfig, UiConfig};
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::test_support::EventHandleTestExt;
@@ -100,6 +101,7 @@ const MISSING_DIR: &str = "gone";
 const WALK_TIMEOUT: Duration = Duration::from_secs(30);
 const TEST_IMAGE_DATA: &str = "dGVzdA==";
 const IMAGE_PATH_PASTE: &str = "file:///tmp/nonexistent.png";
+const TRUST_NEVER_GRANTED: &str = "the trust grant never landed";
 const STORED_PROMPT: &str = "a prompt from an earlier run";
 const LOCAL_COMMAND_ATTACHMENTS_ERROR: &str =
     "command failed: local commands cannot include non-text content";
@@ -2803,4 +2805,39 @@ fn recent_model_recorded_while_the_store_is_unreachable_keeps_the_list() {
         app.model_picker.recents(),
         [model_id(MODEL_SPEC_GPT9), model_id(MODEL_SPEC_GLM4)]
     );
+}
+
+/// `/trust` stores the grant off the UI thread, then reloads.
+#[test]
+fn trust_grant_is_stored_off_the_ui_thread_before_the_reload() {
+    let tmp = TempDir::new().unwrap();
+    let dir = StateDir::from_path(tmp.path().join("state"));
+    let folder = tmp.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    install(
+        &dir,
+        Arc::new(GateStore::new(dir.store().unwrap(), |_| Ok(()))),
+    );
+    let mut app = build_app(dir.clone(), None);
+    app.trust_question = Some(TrustQuestion {
+        folder: makima_storage::trusted_folders::CanonicalFolder::resolve(&folder).unwrap(),
+        present: vec![GatedFile::InitLua],
+        added: Vec::new(),
+    });
+    let ui = ForbidStoreCalls::on_this_thread();
+
+    assert!(app.trust_folder().is_empty());
+    let actions = smol::block_on(poll_until(SETTLE_TIMEOUT, || {
+        let (_, actions) = app.poll_trust_grant();
+        (!actions.is_empty()).then_some(actions)
+    }))
+    .expect(TRUST_NEVER_GRANTED);
+    drop(ui);
+
+    assert!(matches!(actions.as_slice(), [Action::ManualExit]));
+    assert_eq!(app.exit_request, ExitRequest::Reload);
+    let trusted = makima_storage::trusted_folders::TrustedFolders::new(&dir)
+        .list()
+        .unwrap();
+    assert_eq!(trusted.len(), 1);
 }
