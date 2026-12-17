@@ -4,7 +4,7 @@
 //! default. Running it again finds nothing left to import.
 
 use std::error::Error;
-use std::fs;
+use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind};
 use std::path::Path;
 
@@ -52,7 +52,7 @@ pub enum StateImportOutcome {
 }
 
 /// One outcome per state file found in `dir`. The lock files the state
-/// files needed are deleted.
+/// files needed are deleted once no older makima holds them.
 pub fn import_state_files(store: &SqliteStore, dir: &StateDir) -> Vec<StateImportOutcome> {
     let outcomes = IMPORTERS
         .into_iter()
@@ -60,14 +60,34 @@ pub fn import_state_files(store: &SqliteStore, dir: &StateDir) -> Vec<StateImpor
         .collect();
     for lock in RETIRED_LOCKS {
         let path = dir.path().join(lock);
-        match fs::remove_file(&path) {
-            Err(error) if error.kind() != ErrorKind::NotFound => {
-                warn!(path = %path.display(), %error, "retired lock file not removed");
+        match remove_if_unlocked(&path) {
+            Ok(true) => {}
+            Ok(false) => {
+                info!(path = %path.display(), "retired lock file still held by an older makima, left in place")
             }
-            _ => {}
+            Err(error) => warn!(path = %path.display(), %error, "retired lock file not removed"),
         }
     }
     outcomes
+}
+
+/// Deletes a lock file no one holds; `false` while someone does. Windows
+/// cannot delete an open file, so the lock goes first there.
+fn remove_if_unlocked(path: &Path) -> io::Result<bool> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(false),
+        Err(TryLockError::Error(error)) => return Err(error),
+    }
+    #[cfg(windows)]
+    drop(file);
+    fs::remove_file(path)?;
+    Ok(true)
 }
 
 /// The import commits durably before the file moves: the archive must never
@@ -420,6 +440,22 @@ mod tests {
         for lock in RETIRED_LOCKS {
             assert!(!fixture.dir.path().join(lock).exists(), "{lock}");
         }
+    }
+
+    #[test]
+    fn retired_lock_file_an_older_makima_holds_stays() {
+        let fixture = Fixture::new();
+        fixture.plant(DEFAULTS_LOCK_FILE, "");
+        let path = fixture.dir.path().join(DEFAULTS_LOCK_FILE);
+        let held = File::open(&path).unwrap();
+        held.lock().unwrap();
+
+        fixture.import();
+        assert!(path.exists());
+        drop(held);
+        fixture.import();
+
+        assert!(!path.exists());
     }
 
     #[test]
