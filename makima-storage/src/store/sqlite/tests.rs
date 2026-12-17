@@ -643,12 +643,12 @@ fn write_state_rolls_back_everything_when_it_fails() {
 
 #[derive(Clone, Copy)]
 enum DurableOp {
-    ImportDurable,
+    ImportCommit,
     Delete,
     WriteState,
 }
 
-#[test_case(DurableOp::ImportDurable; "import_durable")]
+#[test_case(DurableOp::ImportCommit; "import_commit")]
 #[test_case(DurableOp::Delete; "delete")]
 #[test_case(DurableOp::WriteState; "write_state")]
 fn durable_ops_commit_once_with_full_sync(op: DurableOp) {
@@ -657,7 +657,12 @@ fn durable_ops_commit_once_with_full_sync(op: DurableOp) {
     let (id, lease) = published(&store, vec![msg(0, "durable")]);
 
     match op {
-        DurableOp::ImportDurable => store.import_durable(&id).unwrap(),
+        DurableOp::ImportCommit => store
+            .import_commit(&[ImportedLog {
+                session_id: &id,
+                fingerprint: None,
+            }])
+            .unwrap(),
         DurableOp::Delete => store.delete_session(&id, Some(&lease)).unwrap(),
         DurableOp::WriteState => store
             .write_state(|state| state.put_setting(SETTING_KEY, Some(SETTING_VALUE.to_owned())))
@@ -712,7 +717,9 @@ fn heartbeat_commits_between_rewrite_chunks() {
         hook_clock.advance(BEAT_STEP);
         let beat = beating.heartbeat(&other).unwrap();
         let landed = beat_at(&beating, &other.session_id) == epoch_ms(hook_clock.clock()());
-        let hidden = beating.records(&hidden_id, None, usize::MAX).is_err();
+        let hidden = beating
+            .snapshot(|tx| journal::records(tx, &hidden_id, LIVE, None, usize::MAX))
+            .is_err();
         beats_tx.send((beat, landed, hidden)).unwrap();
     }));
 

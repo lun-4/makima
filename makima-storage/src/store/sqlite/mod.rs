@@ -21,7 +21,7 @@ use makima_domain::LockExt;
 use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior, params};
 use tracing::warn;
 
-pub(crate) use self::bulk::{PluginEntry, WRITE_CHUNK_BYTES};
+pub(crate) use self::bulk::{ImportedLog, PluginEntry, WRITE_CHUNK_BYTES};
 use self::checkpointer::{Checkpointer, checkpoint};
 pub use self::connection::DB_FILE;
 use self::connection::{Role, incremental_vacuum_step};
@@ -622,7 +622,7 @@ impl Store for SqliteStore {
         limit_bytes: usize,
     ) -> Result<RecordPage, StoreError> {
         self.finish_if_rewriting(session_id)?;
-        self.snapshot(|tx| journal::records(tx, session_id, after_ord, limit_bytes))
+        self.snapshot(|tx| journal::records(tx, session_id, LIVE, after_ord, limit_bytes))
     }
 
     fn list(&self, filter: &ListFilter) -> Result<Vec<SessionSummary>, StoreError> {

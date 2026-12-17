@@ -467,13 +467,18 @@ pub(super) fn journal_head(
         }))
 }
 
+/// A page of a session in `phase`; any other phase is `NotFound`.
 pub(super) fn records(
     conn: &Connection,
     session_id: &str,
+    phase: &str,
     after_ord: Option<u64>,
     limit_bytes: usize,
 ) -> Result<RecordPage, StoreError> {
-    live_head(conn, session_id)?;
+    let log_version = match head(conn, session_id)? {
+        Some(head) if head.phase == phase => head.log_version,
+        _ => return Err(StoreError::NotFound(session_id.to_owned())),
+    };
     let mut statement = conn.prepare(
         "SELECT ord, payload FROM records WHERE session_id = ?1 AND (?2 IS NULL OR ord > ?2)
          ORDER BY ord",
@@ -488,6 +493,7 @@ pub(super) fn records(
             return Ok(RecordPage {
                 records,
                 next_after,
+                log_version,
             });
         }
         bytes += payload.len();
@@ -499,6 +505,7 @@ pub(super) fn records(
     Ok(RecordPage {
         records,
         next_after: None,
+        log_version,
     })
 }
 

@@ -24,9 +24,11 @@ use crate::plugin_session::PLUGIN_STATE_DIR;
 use crate::sessions::{ARCHIVE_DIR, LOG_FORMAT_VERSION, SESSIONS_DIR};
 use crate::store::clock::is_fresh;
 use crate::store::import_state::{StateImportOutcome, import_state_files, pending_state_files};
-use crate::store::sqlite::{IMPORT_LOCK_FILE, PluginEntry, WRITE_CHUNK_BYTES};
+use crate::store::sqlite::{IMPORT_LOCK_FILE, ImportedLog, PluginEntry, WRITE_CHUNK_BYTES};
 use crate::store::summary::SummaryFold;
-use crate::store::{CwdKey, LOAD_PAGE_BYTES, NewSession, RecordIn, SqliteStore, Store, StoreError};
+use crate::store::{
+    CwdKey, LOAD_PAGE_BYTES, NewSession, RecordIn, RecordPage, SqliteStore, Store, StoreError,
+};
 use crate::{StateDir, retry_rename, sync_directory};
 
 pub const WAITING_MSG: &str = "waiting for another makima to finish migrating...";
@@ -141,6 +143,8 @@ struct Staged {
     log: PathBuf,
     bytes: u64,
     records: u64,
+    /// Set when this run copied the log, which then awaits being shown.
+    fingerprint: Option<String>,
     archive: PathBuf,
     archived_log: PathBuf,
     already_archived: bool,
@@ -364,7 +368,12 @@ fn kind_of(line: &str) -> String {
         .unwrap_or_default()
 }
 
-fn insert_log(store: &SqliteStore, session_id: &str, log: &Path) -> Result<u64, ImportError> {
+/// The records stored and the fingerprint of the lines they came from.
+fn insert_log(
+    store: &SqliteStore,
+    session_id: &str,
+    log: &Path,
+) -> Result<(u64, String), ImportError> {
     let mut fold = SummaryFold::default();
     let mut chunk = Vec::new();
     let mut chunk_bytes = 0;
@@ -392,8 +401,8 @@ fn insert_log(store: &SqliteStore, session_id: &str, log: &Path) -> Result<u64, 
     if !chunk.is_empty() {
         flush(&mut chunk, &mut next_ord)?;
     }
-    store.import_finish(session_id, &fold, next_ord, &fingerprint.finish())?;
-    Ok(next_ord)
+    store.import_finish(session_id, &fold, next_ord)?;
+    Ok((next_ord, fingerprint.finish()))
 }
 
 /// A hash of the lines an import stored, so a log met again later counts as
@@ -428,16 +437,16 @@ enum Overlap {
     Differs,
 }
 
-/// Pages through the stored journal and the log side by side.
+/// Pages through the stored journal, read by `page`, and the log side by
+/// side.
 fn compare_journal(
-    store: &SqliteStore,
-    session_id: &str,
+    mut page: impl FnMut(Option<u64>) -> Result<RecordPage, StoreError>,
     log: &Path,
 ) -> Result<Overlap, ImportError> {
     let mut lines = LogLines::open(log)?;
     let mut after = None;
     loop {
-        let page = store.records(session_id, after, LOAD_PAGE_BYTES)?;
+        let page = page(after)?;
         for record in page.records {
             match lines.next().transpose()? {
                 None => return Ok(Overlap::LogIsPrefix),
@@ -453,13 +462,19 @@ fn compare_journal(
     }
 }
 
-/// Inserts the log under a hidden row, then verifies it; any failure on the
-/// way drops the rows again.
-fn copy_log(store: &SqliteStore, session: &NewSession, log: &Path) -> Result<u64, ImportError> {
+/// Inserts the log under a hidden row, then verifies it while the row is
+/// still hidden, so no other makima can claim it and append meanwhile; any
+/// failure on the way drops the rows again.
+fn copy_log(
+    store: &SqliteStore,
+    session: &NewSession,
+    log: &Path,
+) -> Result<(u64, String), ImportError> {
     store.import_begin(session)?;
-    let copied = insert_log(store, &session.id, log).and_then(|records| {
-        if matches!(compare_journal(store, &session.id, log)?, Overlap::Same) {
-            Ok(records)
+    let copied = insert_log(store, &session.id, log).and_then(|copied| {
+        let page = |after| store.import_records(&session.id, after, LOAD_PAGE_BYTES);
+        if matches!(compare_journal(page, log)?, Overlap::Same) {
+            Ok(copied)
         } else {
             Err(ImportError::VerificationFailed)
         }
@@ -603,17 +618,21 @@ fn stage_session(
     // A stored journal that no longer holds the log (it was upgraded to v4
     // since) still owns it while the log is byte for byte what was imported.
     // A log an older makima appended to since is never archived silently.
-    let records = match store.journal_head(session_id)? {
-        Some(head) => match compare_journal(store, session_id, log)? {
-            Overlap::Same | Overlap::LogIsPrefix => head.next_ord,
+    let page = |after| store.records(session_id, after, LOAD_PAGE_BYTES);
+    let (records, fingerprint) = match store.journal_head(session_id)? {
+        Some(head) => match compare_journal(page, log)? {
+            Overlap::Same | Overlap::LogIsPrefix => (head.next_ord, None),
             Overlap::Differs
                 if store.imported_fingerprint(session_id)? == Some(Fingerprint::of(log)?) =>
             {
-                head.next_ord
+                (head.next_ord, None)
             }
             Overlap::Differs => return Err(ImportError::StoredJournalDiffers),
         },
-        None => copy_log(store, &session, log)?,
+        None => {
+            let (records, fingerprint) = copy_log(store, &session, log)?;
+            (records, Some(fingerprint))
+        }
     };
     if has_plugin_state {
         store.import_plugin_state(session_id, &read_plugin_state(&plugin_dir)?)?;
@@ -623,6 +642,7 @@ fn stage_session(
         log: log.to_path_buf(),
         bytes: fs::metadata(log)?.len(),
         records,
+        fingerprint,
         archive,
         archived_log,
         already_archived,
@@ -672,8 +692,15 @@ impl Batch {
     ) {
         self.bytes = 0;
         let staged = mem::take(&mut self.staged);
-        if let Some(last) = staged.last()
-            && let Err(error) = store.import_durable(&last.session_id)
+        let logs: Vec<ImportedLog<'_>> = staged
+            .iter()
+            .map(|staged| ImportedLog {
+                session_id: &staged.session_id,
+                fingerprint: staged.fingerprint.as_deref(),
+            })
+            .collect();
+        if !logs.is_empty()
+            && let Err(error) = store.import_commit(&logs)
         {
             let error = ImportError::from(error);
             for staged in staged {
