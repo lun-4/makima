@@ -111,6 +111,11 @@ impl SqliteStore {
         })
     }
 
+    /// Whether a user deleted the session: its log is archived, not imported.
+    pub(crate) fn deleted(&self, session_id: &str) -> Result<bool, StoreError> {
+        Ok(journal::deleted(&self.read()?, session_id)?.is_some())
+    }
+
     /// A page of a session still being imported, for its verification.
     pub(crate) fn import_records(
         &self,

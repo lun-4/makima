@@ -653,6 +653,7 @@ impl Store for SqliteStore {
                 "UPDATE sessions SET phase = ?2, phase_at_ms = ?3 WHERE id = ?1",
                 params![session_id, DELETING, epoch_ms(now)],
             )?;
+            journal::mark_deleted(tx, session_id, own)?;
             tx.execute(
                 "DELETE FROM session_leases WHERE session_id = ?1",
                 [session_id],

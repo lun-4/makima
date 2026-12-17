@@ -6,7 +6,12 @@ use crate::store::StoreError;
 type Migration = fn(&Transaction) -> rusqlite::Result<()>;
 
 /// `MIGRATIONS[i]` moves `user_version` from `i` to `i + 1`.
-pub(super) const MIGRATIONS: &[Migration] = &[initial_schema, rewriting_phase, imported_logs];
+pub(super) const MIGRATIONS: &[Migration] = &[
+    initial_schema,
+    rewriting_phase,
+    imported_logs,
+    deleted_sessions,
+];
 
 const INITIAL_SCHEMA: &str = "
 CREATE TABLE sessions (
@@ -124,6 +129,16 @@ CREATE TABLE IF NOT EXISTS imported_logs (
 ) STRICT;
 ";
 
+/// Sessions deleted and not published again since. `revoked_token` is the
+/// lease of another owner the delete dropped, so that owner's late beat
+/// cannot claim the id back as if it were a session not yet published.
+const DELETED_SESSIONS: &str = "
+CREATE TABLE deleted_sessions (
+  session_id TEXT PRIMARY KEY,
+  revoked_token TEXT
+) STRICT;
+";
+
 fn initial_schema(tx: &Transaction) -> rusqlite::Result<()> {
     tx.execute_batch(INITIAL_SCHEMA)
 }
@@ -134,6 +149,10 @@ fn rewriting_phase(tx: &Transaction) -> rusqlite::Result<()> {
 
 fn imported_logs(tx: &Transaction) -> rusqlite::Result<()> {
     tx.execute_batch(IMPORTED_LOGS)
+}
+
+fn deleted_sessions(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(DELETED_SESSIONS)
 }
 
 fn user_version(conn: &Connection) -> rusqlite::Result<u32> {
@@ -195,6 +214,7 @@ mod tests {
     use crate::store::sqlite::connection::{DB_FILE, PAGE_SIZE_BYTES, Role, open};
 
     const TABLES: &[&str] = &[
+        "deleted_sessions",
         "imported_logs",
         "input_history",
         "legacy_rewrites",
@@ -273,6 +293,7 @@ mod tests {
     #[test_case(0; "from_empty")]
     #[test_case(1; "from_initial_schema")]
     #[test_case(2; "from_rewriting_phase")]
+    #[test_case(3; "from_imported_logs")]
     fn migrates_from_every_prior_version(from: u32) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(DB_FILE);

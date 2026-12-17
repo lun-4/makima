@@ -805,6 +805,25 @@ fn deleting_a_staged_session_mid_import_keeps_the_batch() {
 }
 
 #[test]
+fn log_of_a_deleted_session_is_archived_not_imported() {
+    let fx = Fixture::new();
+    let id = new_id();
+    let source = fx.write_log(&id, &log_lines(&id, LOG_FORMAT_VERSION), "");
+    assert_eq!(fx.import(), imported(1));
+    fx.store.delete_session(&id, None).unwrap();
+    fs::write(fx.log(&id), &source).unwrap();
+
+    fx.import();
+
+    assert_eq!(fx.store.journal_head(&id).unwrap(), None);
+    assert!(!fx.log(&id).exists());
+    assert_eq!(
+        fs::read(fx.archived_log(&id, LOG_FORMAT_VERSION)).unwrap(),
+        source
+    );
+}
+
+#[test]
 fn import_spanning_several_batches_archives_every_log() {
     let fx = Fixture::new();
     let ids: Vec<String> = (0..=BATCH_SESSIONS).map(|_| new_id()).collect();

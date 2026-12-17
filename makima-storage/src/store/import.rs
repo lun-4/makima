@@ -618,8 +618,11 @@ fn stage_session(
     // A stored journal that no longer holds the log (it was upgraded to v4
     // since) still owns it while the log is byte for byte what was imported.
     // A log an older makima appended to since is never archived silently.
+    // The log of a session the user deleted is archived as it is.
+    let deleted = store.deleted(session_id)?;
     let page = |after| store.records(session_id, after, LOAD_PAGE_BYTES);
     let (records, fingerprint) = match store.journal_head(session_id)? {
+        _ if deleted => (0, None),
         Some(head) => match compare_journal(page, log)? {
             Overlap::Same | Overlap::LogIsPrefix => (head.next_ord, None),
             Overlap::Differs
@@ -634,7 +637,7 @@ fn stage_session(
             (records, Some(fingerprint))
         }
     };
-    if has_plugin_state {
+    if has_plugin_state && !deleted {
         store.import_plugin_state(session_id, &read_plugin_state(&plugin_dir)?)?;
     }
     Ok(Some(Staged {

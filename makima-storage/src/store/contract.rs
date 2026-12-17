@@ -433,6 +433,19 @@ pub fn heartbeat_states(make: &MakeStore) {
         LockBeat::Held,
         "reclaimed lease"
     );
+
+    let (deleted, stalled) = published(store);
+    clock.advance(PAST_STALE);
+    store.delete_session(&deleted, None).unwrap();
+    assert_eq!(
+        store.heartbeat(&stalled).unwrap(),
+        LockBeat::Lost,
+        "session deleted while its owner stalled"
+    );
+    assert!(
+        !store.open_elsewhere(&deleted, None).unwrap(),
+        "a lost beat leaves no lease behind"
+    );
 }
 
 pub fn claim_with_previous_keeps_token(make: &MakeStore) {

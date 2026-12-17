@@ -253,6 +253,10 @@ pub(super) fn publish(
         None => {}
     }
     fence(conn, lease, &session.id)?;
+    conn.execute(
+        "DELETE FROM deleted_sessions WHERE session_id = ?1",
+        [&session.id],
+    )?;
     insert_session(conn, session, LIVE, now)?;
     let mut fold = SummaryFold::default();
     insert_records(conn, &session.id, 0, records, &mut fold)?;
@@ -569,8 +573,42 @@ fn new_token() -> Result<String, StoreError> {
     Ok(token.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+/// `None` while the session was not deleted since it was last published;
+/// otherwise the lease token the delete took from another owner, if any.
+pub(super) fn deleted(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<Option<String>>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT revoked_token FROM deleted_sessions WHERE session_id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Records a delete and the lease it takes from an owner other than `own`.
+pub(super) fn mark_deleted(
+    conn: &Connection,
+    session_id: &str,
+    own: Option<&LeaseToken>,
+) -> Result<(), StoreError> {
+    let revoked = lease_row(conn, session_id)?
+        .map(|(token, _)| token)
+        .filter(|token| own.is_none_or(|own| own.token != *token));
+    conn.execute(
+        "INSERT OR REPLACE INTO deleted_sessions (session_id, revoked_token) VALUES (?1, ?2)",
+        params![session_id, revoked],
+    )?;
+    Ok(())
+}
+
 /// Takes the lease when it is absent, stale, or already `previous`'s, which
-/// then keeps its token. Sessions being imported or deleted cannot be claimed.
+/// then keeps its token. Sessions being imported or deleted cannot be
+/// claimed, nor can a deleted one with the lease its delete revoked: the
+/// stalled owner's beat would otherwise take it back as if it were a session
+/// not yet published.
 pub(super) fn claim(
     conn: &Connection,
     session_id: &str,
@@ -580,6 +618,11 @@ pub(super) fn claim(
     now: SystemTime,
 ) -> Result<Option<LeaseToken>, StoreError> {
     if head(conn, session_id)?.is_some_and(|head| head.phase != LIVE) {
+        return Ok(None);
+    }
+    if let Some(previous) = previous
+        && deleted(conn, session_id)?.flatten() == Some(previous.token.clone())
+    {
         return Ok(None);
     }
     let kept = previous
