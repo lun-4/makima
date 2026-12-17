@@ -31,8 +31,8 @@ use makima_agent::tools::test_support::stub_ctx;
 use makima_agent::tools::{DescriptionContext, RequestTools, ToolContext, ToolRegistry};
 use makima_agent::{
     ActorBackend, AgentEvent, AgentInput, AgentLimits, AgentManagerHandle, AgentMode, AgentRef,
-    BackendResult, Envelope, EventSender, McpSession, SessionMailbox, SharedMessages, ToolOutput,
-    TurnCancellationReason, TurnOutcome, modes,
+    BackendResult, DoneReason, Envelope, EventSender, McpSession, SessionMailbox, SharedMessages,
+    ToolOutput, TurnCancellationReason, TurnOutcome, modes,
 };
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::orchestration::{AgentOrchestration, TrustedTarget, child_persistence};
@@ -315,6 +315,56 @@ pub fn idle_root() -> MockBackend {
         .with_turn(|_, _, _, _| Box::pin(std::future::pending()))
 }
 
+/// Runs one root turn on the root's history, which ends with its input.
+pub type RootTurn = Arc<dyn Fn(Vec<Message>) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// A root that takes each turn's input into its history, as the agent does
+/// before it asks the provider, then runs `turn` until it ends or the turn
+/// is cancelled.
+fn scripted_root(turn: RootTurn) -> MockBackend {
+    MockBackend::STRICT
+        .with_noop_compact()
+        .with_turn(move |mut history, context, input, _| {
+            let turn = Arc::clone(&turn);
+            Box::pin(async move {
+                let (agent, turn_id) = (context.agent_id, context.turn_id.unwrap());
+                if !input.message.is_empty() {
+                    history
+                        .input_batch()
+                        .await
+                        .append_turn_input(turn_id, vec![Message::user(input.message)]);
+                }
+                let outcome = match context
+                    .cancel
+                    .race(turn(history.snapshot().messages.to_vec()))
+                    .await
+                {
+                    Ok(()) => TurnOutcome::completed(
+                        agent,
+                        turn_id,
+                        TokenUsage::default(),
+                        0,
+                        DoneReason::EndTurn,
+                    ),
+                    Err(_) => TurnOutcome::cancelled(
+                        agent,
+                        turn_id,
+                        TokenUsage::default(),
+                        0,
+                        TurnCancellationReason::Interrupted,
+                    ),
+                };
+                BackendResult::EnteredRun(outcome)
+            })
+        })
+}
+
+#[derive(Default)]
+struct RestartOptions {
+    mcp: Option<McpSession>,
+    root_turn: Option<RootTurn>,
+}
+
 pub type TestSession = Session<Message, TokenUsage, ToolOutput>;
 
 pub struct RestartHost {
@@ -328,6 +378,7 @@ pub struct RestartHost {
     plugins: Vec<String>,
     provider: Option<Arc<dyn Provider>>,
     providers: Option<Arc<ProviderRegistry>>,
+    root_turn: Option<RootTurn>,
     _cancel: CancelTrigger,
     shutdown: RestartShutdown,
 }
@@ -416,6 +467,7 @@ impl RestartHost {
             plugins,
             provider: None,
             providers: None,
+            root_turn: None,
             _cancel: cancel,
             shutdown: RestartShutdown {
                 manager: root_manager,
@@ -462,6 +514,49 @@ impl RestartHost {
         provider: Arc<dyn Provider>,
         providers: Arc<ProviderRegistry>,
         mcp: Option<McpSession>,
+    ) -> Self {
+        let options = RestartOptions {
+            mcp,
+            ..Default::default()
+        };
+        Self::open_with_options(
+            state_dir, session_id, fs, plugins, provider, providers, options,
+        )
+    }
+
+    /// Opens with a root whose turns run `root_turn`, here and after every
+    /// restart.
+    pub fn open_with_root_turn(
+        state_dir: &Path,
+        session_id: MakimaId,
+        fs: Arc<InMemoryFs>,
+        plugins: Vec<String>,
+        provider: Arc<dyn Provider>,
+        root_turn: RootTurn,
+    ) -> Self {
+        let options = RestartOptions {
+            root_turn: Some(root_turn),
+            ..Default::default()
+        };
+        Self::open_with_options(
+            state_dir,
+            session_id,
+            fs,
+            plugins,
+            provider,
+            test_providers(),
+            options,
+        )
+    }
+
+    fn open_with_options(
+        state_dir: &Path,
+        session_id: MakimaId,
+        fs: Arc<InMemoryFs>,
+        plugins: Vec<String>,
+        provider: Arc<dyn Provider>,
+        providers: Arc<ProviderRegistry>,
+        RestartOptions { mcp, root_turn }: RestartOptions,
     ) -> Self {
         let state = StateDir::from_path(state_dir.into());
         let mut session = TestSession::load(session_id, &state).unwrap();
@@ -562,6 +657,7 @@ impl RestartHost {
         let history: SharedMessages = Arc::default();
         let shared = Arc::clone(&history);
         let root_provider = Arc::clone(&provider);
+        let root_backend = root_turn.clone().map_or_else(idle_root, scripted_root);
         let modes = Arc::clone(&context.modes);
         let event_tx = context.event_tx.clone();
         let setup = TurnSetup {
@@ -593,7 +689,7 @@ impl RestartHost {
                     config = config.with_mode_authority(spec.mode_ceiling.into());
                 }
                 Ok(ResidentAgent {
-                    backend: Box::new(idle_root().with_setup(setup)),
+                    backend: Box::new(root_backend.with_setup(setup)),
                     config,
                     shared_messages: Some(shared),
                     start: None,
@@ -700,6 +796,7 @@ impl RestartHost {
             plugins,
             provider: Some(provider),
             providers: Some(providers),
+            root_turn,
             _cancel: cancel,
             shutdown: RestartShutdown {
                 manager,
@@ -747,6 +844,10 @@ impl RestartHost {
         let session_id = self.session.id;
         let provider = self.provider.clone().expect("crash fixture provider");
         let providers = self.providers.clone().unwrap();
+        let options = RestartOptions {
+            root_turn: self.root_turn.clone(),
+            ..Default::default()
+        };
         let report = smol::block_on(bounded_at(
             "crash restart manager suspend",
             self.manager.suspend(HANG_GUARD),
@@ -775,7 +876,9 @@ impl RestartHost {
         for (path, bytes) in files {
             fs.seed(&path, bytes);
         }
-        Self::open_with_provider_registry(state_dir, session_id, fs, plugins, provider, providers)
+        Self::open_with_options(
+            state_dir, session_id, fs, plugins, provider, providers, options,
+        )
     }
 
     pub fn restart_host_with_mcp(mut self, state_dir: &Path, mcp: Option<McpSession>) -> Self {
@@ -795,21 +898,24 @@ impl RestartHost {
         let session_id = self.session.id;
         let provider = self.provider.clone();
         let providers = self.providers.clone();
-        let mcp = self.root.template.mcp.clone();
+        let options = RestartOptions {
+            mcp: self.root.template.mcp.clone(),
+            root_turn: self.root_turn.clone(),
+        };
         drop(self);
         let fs = Arc::new(InMemoryFs::new());
         for (path, bytes) in files {
             fs.seed(&path, bytes);
         }
         match provider {
-            Some(provider) => Self::open_with_provider_registry_and_mcp(
+            Some(provider) => Self::open_with_options(
                 state_dir,
                 session_id,
                 fs,
                 plugins,
                 provider,
                 providers.unwrap(),
-                mcp,
+                options,
             ),
             None => Self::open(state_dir, session_id, fs, plugins),
         }

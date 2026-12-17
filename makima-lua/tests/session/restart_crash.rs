@@ -173,12 +173,6 @@ makima.api.register_command({
             local parent = assert(makima.agent.get(ctx, ids.parent))
             ids.probe = assert(parent:send(ctx, "plugin input must not release restored report", { when = "idle" })):id()
             write(ids)
-        elseif action == "second" then
-            local ids = read()
-            ids.second = assert(makima.agent.spawn(ctx, {
-                inherit_provider = true, tools = {}, mcp = false, auto_deliver = false,
-            })):id()
-            write(ids)
         elseif action == "publish" then
             assert(root:set_option(ctx, "yolo", "enabled"))
         elseif action == "wait_all" or action == "inspect" then
@@ -243,15 +237,16 @@ impl Provider for GatedProvider {
             let _ = events.send(ProviderEvent::TextDelta {
                 text: PARTIAL.into(),
             });
-            let (reply, response) = flume::bounded(1);
-            self.requests
-                .send(Request {
-                    messages: messages.to_vec(),
-                    reply,
-                })
-                .unwrap();
-            Ok(response.recv_async().await.unwrap())
+            Ok(self.request(messages.to_vec()).await)
         })
+    }
+}
+
+impl GatedProvider {
+    async fn request(&self, messages: Vec<Message>) -> StreamResponse {
+        let (reply, response) = flume::bounded(1);
+        self.requests.send(Request { messages, reply }).unwrap();
+        response.recv_async().await.unwrap()
     }
 }
 
@@ -1414,10 +1409,13 @@ fn crash_before_settlement_compacts_before_first_request() {
     ));
 }
 
+/// AC.27: a session killed with two prompts queued on the busy root and a
+/// parent's send queued on a busy child delivers each exactly once, in
+/// order, after it reopens.
 #[test]
-fn queued_user_prompts_and_parent_send_run_once_in_order_after_crash() {
-    const USER_RUNNING: &str = "crash running user prompt";
-    const USER_QUEUED: [&str; 2] = ["crash first queued prompt", "crash second queued prompt"];
+fn queued_root_prompts_and_parent_send_run_once_in_order_after_crash() {
+    const ROOT_RUNNING: &str = "crash running root prompt";
+    const ROOT_QUEUED: [&str; 2] = ["crash first queued prompt", "crash second queued prompt"];
     let tmp = tempfile::tempdir().unwrap();
     let state = StateDir::from_path(tmp.path().into());
     let mut session = TestSession::new(support::default_model().id, tmp.path().to_str().unwrap());
@@ -1436,19 +1434,26 @@ fn queued_user_prompts_and_parent_send_run_once_in_order_after_crash() {
         calls: AtomicUsize::new(0),
         first_stream_drop: None,
     });
-    let host = RestartHost::open_with_provider(
+    let root_provider = Arc::clone(&provider);
+    let host = RestartHost::open_with_root_turn(
         tmp.path(),
         session_id,
         fs,
         vec![PLUGIN.into()],
         provider.clone(),
+        Arc::new(move |messages| {
+            let provider = Arc::clone(&root_provider);
+            Box::pin(async move {
+                provider.calls.fetch_add(1, Ordering::SeqCst);
+                provider.request(messages).await;
+            })
+        }),
     );
     command(&host, "running");
     let child_running = request(&requests, "child running before crash");
     assert!(contains(&child_running, RUNNING));
-    command(&host, "second");
-    let second: AgentId = ids(&host)["second"].as_str().unwrap().parse().unwrap();
-    let actor = host.manager.actor(second).unwrap();
+    let root = host.root.target.id();
+    let actor = host.manager.actor(root).unwrap();
     let submit = |text: &str| {
         actor
             .submit(
@@ -1467,20 +1472,20 @@ fn queued_user_prompts_and_parent_send_run_once_in_order_after_crash() {
             .unwrap()
             .turn_id()
     };
-    let user_turns: Vec<TurnId> = [USER_RUNNING]
+    let root_turns: Vec<TurnId> = [ROOT_RUNNING]
         .into_iter()
-        .chain(USER_QUEUED)
+        .chain(ROOT_QUEUED)
         .map(submit)
         .collect();
-    let user_running = request(&requests, "user prompt running before crash");
-    assert!(contains(&user_running, USER_RUNNING));
-    assert_eq!(actor.snapshot().queued, USER_QUEUED.len());
+    let root_running = request(&requests, "root prompt running before crash");
+    assert!(contains(&root_running, ROOT_RUNNING));
+    assert_eq!(actor.snapshot().queued, ROOT_QUEUED.len());
     drop(actor);
     let calls = provider.calls.load(Ordering::SeqCst);
     let host = host.crash_restart_host(tmp.path());
-    drop((child_running, user_running));
+    drop((child_running, root_running));
     let mut prompts: BTreeMap<bool, Vec<&str>> = BTreeMap::new();
-    for stage in 0..USER_QUEUED.len() + 3 {
+    for stage in 0..ROOT_QUEUED.len() + 3 {
         let next = restored_request(&host, &requests, &format!("restored request {stage}"));
         let last_user = serde_json::to_string(
             next.messages
@@ -1489,9 +1494,9 @@ fn queued_user_prompts_and_parent_send_run_once_in_order_after_crash() {
                 .unwrap(),
         )
         .unwrap();
-        let prompt = [RUNNING, QUEUED, USER_RUNNING]
+        let prompt = [RUNNING, QUEUED, ROOT_RUNNING]
             .into_iter()
-            .chain(USER_QUEUED)
+            .chain(ROOT_QUEUED)
             .find(|prompt| last_user.contains(prompt))
             .unwrap();
         prompts
@@ -1503,14 +1508,14 @@ fn queued_user_prompts_and_parent_send_run_once_in_order_after_crash() {
     assert_eq!(prompts[&true], [RUNNING, QUEUED]);
     assert_eq!(
         prompts[&false],
-        [USER_RUNNING]
+        [ROOT_RUNNING]
             .into_iter()
-            .chain(USER_QUEUED)
+            .chain(ROOT_QUEUED)
             .collect::<Vec<_>>()
     );
     command(&host, "wait_all");
-    let actor = host.manager.actor(second).unwrap();
-    for turn in user_turns {
+    let actor = host.manager.actor(root).unwrap();
+    for turn in root_turns {
         let ticket = actor.turn_ticket(turn).unwrap();
         assert!(matches!(
             smol::block_on(bounded(ticket.wait())),
@@ -1519,26 +1524,31 @@ fn queued_user_prompts_and_parent_send_run_once_in_order_after_crash() {
     }
     assert_eq!(
         provider.calls.load(Ordering::SeqCst),
-        calls + USER_QUEUED.len() + 3
+        calls + ROOT_QUEUED.len() + 3
     );
     assert!(requests.is_empty());
     smol::block_on(bounded(host.manager.journal().flush())).unwrap();
     let recovered = TestSession::load(session_id, &state).unwrap();
     let transcripts = child_transcripts(&recovered);
-    for text in [RUNNING, QUEUED, USER_RUNNING]
-        .into_iter()
-        .chain(USER_QUEUED)
-    {
-        assert_eq!(
-            transcripts
-                .values()
-                .flat_map(|messages| messages.iter())
-                .filter(|message| message.role == Role::User
+    let user_texts = |messages: &[Message], text: &str| {
+        messages
+            .iter()
+            .filter(|message| {
+                message.role == Role::User
                     && message.content.iter().any(
-                        |block| matches!(block, ContentBlock::Text { text: found } if found.contains(text))
-                    ))
-                .count(),
-            1
-        );
+                        |block| matches!(block, ContentBlock::Text { text: found } if found.contains(text)),
+                    )
+            })
+            .count()
+    };
+    for text in [RUNNING, QUEUED] {
+        let count: usize = transcripts
+            .values()
+            .map(|messages| user_texts(messages, text))
+            .sum();
+        assert_eq!(count, 1);
+    }
+    for text in [ROOT_RUNNING].into_iter().chain(ROOT_QUEUED) {
+        assert_eq!(user_texts(recovered.messages(), text), 1);
     }
 }
