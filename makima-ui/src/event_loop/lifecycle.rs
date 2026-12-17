@@ -608,11 +608,13 @@ impl EventLoop<'_> {
         }
     }
 
-    /// Stops a runtime opened off the loop that has nowhere to go: a session
-    /// it created is deleted again, so no empty session is left behind; an
-    /// existing one is parked.
+    /// Stops a runtime opened off the loop that has nowhere to go: an empty
+    /// session it created is deleted again, so none is left behind; an
+    /// existing one, or one that carries a prompt such as an approved plan's
+    /// implementation, is parked and stays in the session list.
     pub(super) fn retire_opened(&mut self, runtime: SessionRuntime) {
-        if runtime.handles.session.was_existing() {
+        let carries = runtime.app.has_content() || !runtime.app.input_box.buffer.value().is_empty();
+        if runtime.handles.session.was_existing() || carries {
             self.retire_in_background(Some(runtime.checkpoint.clone()), runtime.park());
             return;
         }

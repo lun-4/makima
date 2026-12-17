@@ -1,9 +1,11 @@
 use super::*;
 use crate::app::{Msg, REPLACEMENT_IN_PROGRESS};
 use crate::event_loop::lifecycle::{DRAFT_CARRIED, OPEN_PANICKED, Opening, RUNTIME_GONE_ERR};
+use crate::event_loop::lock::mark_runtime_lock_lost;
 use crate::model_id;
 use makima_storage::plugin_session::PluginSession;
 use makima_storage::store::sqlite::DB_FILE;
+use test_case::test_case;
 
 const STORE_COMPANION_SUFFIXES: [&str; 2] = ["-wal", "-shm"];
 const IMPORT_LOCK_FILE: &str = "import.lock";
@@ -1059,5 +1061,77 @@ fn enter_right_after_new_is_held_before_defaults_load() {
             event_loop.sessions[0].id() != ended
         });
         assert_eq!(event_loop.sessions[0].app.input_box.buffer.value(), DRAFT);
+    });
+}
+
+const IMPLEMENTATION_PROMPT: &str = "implement the approved plan";
+
+/// Opens, for the tab at {idx}, a new session carrying an implementation
+/// prompt, as an approved plan does, and holds it at its lease claim.
+fn open_held_implementation(
+    event_loop: &mut EventLoop<'_>,
+    idx: usize,
+) -> (MakimaId, flume::Sender<()>, flume::Receiver<UiReply>) {
+    let storage = event_loop.ctx.storage.clone();
+    let (entered, release) = hold_next_claim(&storage);
+    let mut session = AppSession::new(
+        event_loop.ctx.model_slot.load().model.id.clone(),
+        &event_loop.ctx.workspace_cwd,
+    );
+    session.meta.input_draft = Some(IMPLEMENTATION_PROMPT.into());
+    let (reply_tx, reply_rx) = flume::bounded(1);
+    let target = RuntimeTarget::Replace {
+        runtime: event_loop.sessions[idx].handles.identity(),
+        kind: Some(SessionReplacementKind::Linked),
+        reply: Some(reply_tx),
+        saved_thinking: None,
+    };
+    event_loop.place_runtime(target, session, None);
+    pump_until(event_loop, |_| !entered.is_empty());
+    (entered.try_recv().unwrap(), release, reply_rx)
+}
+
+#[derive(Clone, Copy)]
+enum Interruption {
+    Quit,
+    TabClosed,
+    LeaseLost,
+}
+
+/// A session carrying an approved plan's prompt is never deleted when its
+/// open cannot finish: it is parked and stays in the session list.
+#[test_case(Interruption::Quit; "quit")]
+#[test_case(Interruption::TabClosed; "tab_closed")]
+#[test_case(Interruption::LeaseLost; "lease_lost")]
+fn opening_session_with_a_prompt_is_parked_not_deleted(interruption: Interruption) {
+    with_event_loop(|event_loop| {
+        let storage = event_loop.ctx.storage.clone();
+        let spare = event_loop
+            .ctx
+            .spawn_runtime(event_loop.blank_seed(None).0, None)
+            .unwrap();
+        let idx = event_loop.push_runtime(spare);
+        let (opening, release, reply_rx) = open_held_implementation(event_loop, idx);
+        match interruption {
+            Interruption::Quit => {}
+            Interruption::TabClosed => release_runtime(event_loop.remove_runtime(idx)),
+            Interruption::LeaseLost => mark_runtime_lock_lost(&mut event_loop.sessions[idx]),
+        }
+        release.send(()).unwrap();
+
+        match interruption {
+            Interruption::Quit => event_loop.settle_openings(Instant::now() + RETIREMENT_TIMEOUT),
+            Interruption::TabClosed | Interruption::LeaseLost => {
+                pump_until(event_loop, |_| !reply_rx.is_empty());
+                assert!(reply_rx.try_recv().unwrap().is_err());
+            }
+        }
+        event_loop.join_retiring(Instant::now() + RETIREMENT_TIMEOUT);
+
+        let parked = AppSession::load(opening, &storage).unwrap();
+        assert_eq!(
+            parked.meta.input_draft.as_deref(),
+            Some(IMPLEMENTATION_PROMPT)
+        );
     });
 }
