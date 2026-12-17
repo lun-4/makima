@@ -9,7 +9,7 @@ use crate::session_lock::STALE_AFTER;
 use crate::store::clock::epoch_ms;
 use crate::store::contract::ManualClock;
 use crate::store::sqlite::DB_FILE;
-use crate::store::{ListFilter, LockBeat};
+use crate::store::{LeaseToken, ListFilter, LockBeat};
 
 const CWD: &str = "/work/project";
 const PID: u32 = 7;
@@ -22,6 +22,7 @@ const TORN_TAIL: &str = r#"{"t":"msg","d":{"te"#;
 const PLUGIN: &str = "plugin";
 const PLUGIN_KEY: &str = "slot";
 const PLUGIN_VALUE: &str = r#"{"n":1}"#;
+const NEWER_PLUGIN_VALUE: &str = r#"{"n":2}"#;
 const NOT_JSON: &str = "not json";
 const FUTURE_FEATURE: &str = "future";
 const FEATURE_HEADER: &str =
@@ -338,7 +339,7 @@ fn import_reports_conflict_with_different_stored_journal() {
     fx.write_log(&id, &lines, "");
     fx.import();
     fs::remove_file(fx.archived_log(&id, LOG_FORMAT_VERSION)).unwrap();
-    let source = fx.write_log(&id, &lines[..1], "");
+    let source = fx.write_log(&id, &[lines[0].clone(), resumed_msg(TAMPERED)], "");
 
     let summary = fx.import();
 
@@ -351,6 +352,86 @@ fn import_reports_conflict_with_different_stored_journal() {
     );
     assert_eq!(fs::read(fx.log(&id)).unwrap(), source);
     assert_eq!(fx.payloads(&id), lines);
+}
+
+fn resumed_msg(text: &str) -> String {
+    format!(r#"{{"t":"msg","d":{{"role":"user","content":"{text}"}},"seq":9}}"#)
+}
+
+fn record(payload: String) -> RecordIn {
+    RecordIn {
+        kind: kind_of(&payload),
+        payload,
+    }
+}
+
+/// Imports a log, then leaves it in place as if moving it to the archive
+/// failed, and resumes the session: a v2 log is upgraded first.
+fn resume_unarchived(fx: &Fixture, id: &str, version: u32) -> (Vec<u8>, LeaseToken) {
+    let lines = log_lines(id, version);
+    let source = fx.write_log(id, &lines, "");
+    assert_eq!(fx.import(), imported(1));
+    fs::rename(fx.archived_log(id, version), fx.log(id)).unwrap();
+    let lease = fx.store.claim(id, PID, None).unwrap().unwrap();
+    let mut next_ord = lines.len() as u64;
+    if version < LOG_FORMAT_VERSION {
+        let upgraded: Vec<RecordIn> = log_lines(id, LOG_FORMAT_VERSION)
+            .into_iter()
+            .map(record)
+            .collect();
+        let staged = upgraded.len() as u64;
+        fx.store
+            .rewrite_legacy_stage(&lease, id, 0, upgraded)
+            .unwrap();
+        next_ord = fx
+            .store
+            .rewrite_legacy_commit(&lease, id, version, next_ord, staged)
+            .unwrap()
+            .next_ord;
+    }
+    fx.store
+        .append(&lease, id, next_ord, vec![record(resumed_msg("later"))])
+        .unwrap();
+    (source, lease)
+}
+
+#[test_case(2; "upgraded_v2")]
+#[test_case(LOG_FORMAT_VERSION; "grown_v4")]
+fn import_archives_log_of_session_resumed_before_its_move(version: u32) {
+    let fx = Fixture::new();
+    let id = new_id();
+    let (source, _) = resume_unarchived(&fx, &id, version);
+    let stored = fx.payloads(&id);
+
+    assert_eq!(fx.import(), imported(1));
+
+    assert!(!fx.log(&id).exists());
+    assert_eq!(fs::read(fx.archived_log(&id, version)).unwrap(), source);
+    assert_eq!(fx.payloads(&id), stored);
+}
+
+#[test]
+fn import_keeps_plugin_state_a_resumed_session_wrote() {
+    let fx = Fixture::new();
+    let id = new_id();
+    let (_, lease) = resume_unarchived(&fx, &id, LOG_FORMAT_VERSION);
+    let plugin_dir = fx.sessions().join(PLUGIN_STATE_DIR).join(&id);
+    fs::create_dir_all(plugin_dir.join(PLUGIN)).unwrap();
+    let file = Path::new(PLUGIN).join(format!("{PLUGIN_KEY}.{PLUGIN_RECORD_EXTENSION}"));
+    fs::write(plugin_dir.join(file), PLUGIN_VALUE).unwrap();
+    fx.store
+        .plugin_state_put(&lease, PLUGIN, PLUGIN_KEY, NEWER_PLUGIN_VALUE)
+        .unwrap();
+
+    assert_eq!(fx.import(), imported(1));
+
+    assert_eq!(
+        fx.store
+            .plugin_state_get(&lease, PLUGIN, PLUGIN_KEY)
+            .unwrap()
+            .as_deref(),
+        Some(NEWER_PLUGIN_VALUE)
+    );
 }
 
 #[test]
@@ -563,11 +644,11 @@ fn failure(session_id: &str) -> ImportFailure {
 }
 
 #[test_case(ImportSummary::default(), &[]; "nothing_to_import")]
-#[test_case(imported(3), &["migrated 3, 0 failed (see log)"]; "all_imported")]
+#[test_case(imported(3), &["migrated 3, 0 failed (see warnings)"]; "all_imported")]
 #[test_case(ImportSummary { skipped: vec!["a".into()], ..ImportSummary::default() }, &[]; "only_skipped")]
 #[test_case(
     ImportSummary { imported: 1, skipped: vec!["a".into(), "b".into()], failed: vec![failure("c")], state: Vec::new() },
-    &["migrated 1, 1 failed (see log)"];
+    &["migrated 1, 1 failed (see warnings)"];
     "mixed_outcomes"
 )]
 fn import_report_lines(summary: ImportSummary, lines: &[&str]) {

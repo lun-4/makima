@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::sync::mpsc;
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -8,6 +9,7 @@ use test_case::test_case;
 use super::*;
 use crate::sessions::LOG_FORMAT_VERSION;
 use crate::store::contract::{ContractStore, ManualClock};
+use crate::store::sqlite::checkpointer::WalFrames;
 use crate::store::sqlite::connection::{AUTOCHECKPOINT_OFF, BULK_CHECKPOINT_PAGES};
 
 const PID: u32 = 7;
@@ -26,6 +28,20 @@ const HISTORY_ENTRY: &str = "entry";
 const CHECKPOINT_WAIT: Duration = Duration::from_secs(10);
 const SYNCHRONOUS_NORMAL: i64 = 1;
 const SYNCHRONOUS_FULL: i64 = 2;
+const ONE_ROW: ChunkLimits = ChunkLimits {
+    bytes: usize::MAX,
+    rows: 1,
+};
+
+thread_local! {
+    /// The connection holding the write lock and the clock to move once a
+    /// store connection waits for it.
+    static BLOCKER: RefCell<Option<(Connection, ManualClock)>> = const { RefCell::new(None) };
+    /// The reader a FULL checkpoint waits for, and the connection that runs
+    /// a PASSIVE checkpoint meanwhile.
+    static CHECKPOINT_RACE: RefCell<Option<(Connection, Connection)>> = const { RefCell::new(None) };
+    static RACED: RefCell<Option<Option<WalFrames>>> = const { RefCell::new(None) };
+}
 
 fn sqlite_store(clock: Clock) -> ContractStore {
     let dir = tempfile::tempdir().unwrap();
@@ -118,6 +134,7 @@ fn archive(root: &Path, session_id: &str) -> PathBuf {
 
 #[test_case(IMPORTING; "importing")]
 #[test_case(DELETING; "deleting")]
+#[test_case(REWRITING; "rewriting")]
 fn non_live_sessions_are_hidden(phase: &str) {
     let dir = tempfile::tempdir().unwrap();
     let clock = ManualClock::default();
@@ -510,4 +527,223 @@ fn durable_ops_commit_once_with_full_sync(op: DurableOp) {
 
     assert_eq!(*store.durable_commits.lock_unpoisoned(), [SYNCHRONOUS_FULL]);
     assert_eq!(write_pragma(&store, "synchronous"), SYNCHRONOUS_NORMAL);
+}
+
+fn payloads(store: &SqliteStore, session_id: &str) -> Vec<String> {
+    store
+        .records(session_id, None, usize::MAX)
+        .unwrap()
+        .records
+        .into_iter()
+        .map(|record| record.payload)
+        .collect()
+}
+
+fn texts(records: &[RecordIn]) -> Vec<String> {
+    records
+        .iter()
+        .map(|record| record.payload.clone())
+        .collect()
+}
+
+#[test]
+fn heartbeat_commits_between_rewrite_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let beating = open(dir.path(), &clock);
+    let (id, lease) = published_as(
+        &store,
+        vec![msg(0, "old"), msg(1, "old"), msg(2, "old")],
+        LEGACY_VERSION,
+    );
+    let text = "x".repeat(WRITE_CHUNK_BYTES);
+    let upgraded = vec![msg(0, &text), msg(1, &text)];
+    store
+        .rewrite_legacy_stage(&lease, &id, 0, upgraded.clone())
+        .unwrap();
+    let other = beating
+        .claim(&MakimaId::generate().to_string(), PID, None)
+        .unwrap()
+        .unwrap();
+    let (beats_tx, beats_rx) = mpsc::channel();
+    let hook_clock = clock.clone();
+    let hidden_id = id.clone();
+    *store.chunk_hook.lock_unpoisoned() = Some(Box::new(move || {
+        hook_clock.advance(BEAT_STEP);
+        let beat = beating.heartbeat(&other).unwrap();
+        let landed = beat_at(&beating, &other.session_id) == epoch_ms(hook_clock.clock()());
+        let hidden = beating.journal_head(&hidden_id).unwrap().is_none();
+        beats_tx.send((beat, landed, hidden)).unwrap();
+    }));
+
+    let ack = store
+        .rewrite_legacy_commit(&lease, &id, LEGACY_VERSION, 3, 2)
+        .unwrap();
+    drop(store.chunk_hook.lock_unpoisoned().take());
+
+    let beats: Vec<_> = beats_rx.iter().collect();
+    assert_eq!(beats, [(LockBeat::Held, true, true); 3]);
+    assert_eq!(ack.next_ord, 2);
+    assert_eq!(payloads(&store, &id), texts(&upgraded));
+    assert_eq!(
+        store.journal_head(&id).unwrap().unwrap().log_version,
+        LOG_FORMAT_VERSION
+    );
+}
+
+#[test]
+fn open_finishes_interrupted_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let (id, lease) = published_as(
+        &store,
+        vec![msg(0, "old"), msg(1, "old"), msg(2, "old")],
+        LEGACY_VERSION,
+    );
+    let upgraded = vec![msg(0, "new"), msg(1, "new")];
+    store
+        .rewrite_legacy_stage(&lease, &id, 0, upgraded.clone())
+        .unwrap();
+    let expected = RewriteExpectation {
+        log_version: LEGACY_VERSION,
+        next_ord: 3,
+        staged_count: 2,
+    };
+    store
+        .write(|tx| journal::rewrite_begin(tx, &lease, &id, expected, clock.clock()()))
+        .unwrap();
+    store
+        .write(|tx| journal::rewrite_step(tx, &id, &ONE_ROW, clock.clock()()))
+        .unwrap();
+    drop(store);
+
+    let reopened = open(dir.path(), &clock);
+
+    assert_eq!(payloads(&reopened, &id), texts(&upgraded));
+    assert_eq!(staged_rows(&reopened, &id), 0);
+    let head = reopened.journal_head(&id).unwrap().unwrap();
+    assert_eq!((head.log_version, head.next_ord), (LOG_FORMAT_VERSION, 2));
+}
+
+#[test]
+fn heartbeat_commits_between_vacuum_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let beating = open(dir.path(), &clock);
+    let text = "x".repeat(WRITE_CHUNK_BYTES * 3 / 4);
+    let (id, lease) = published(&store, (0..2).map(|seq| msg(seq, &text)).collect());
+    let other = beating
+        .claim(&MakimaId::generate().to_string(), PID, None)
+        .unwrap()
+        .unwrap();
+    let (beats_tx, beats_rx) = mpsc::channel();
+    let hook_clock = clock.clone();
+    *store.chunk_hook.lock_unpoisoned() = Some(Box::new(move || {
+        hook_clock.advance(BEAT_STEP);
+        beats_tx.send(beating.heartbeat(&other).unwrap()).unwrap();
+    }));
+
+    store.delete_session(&id, Some(&lease)).unwrap();
+    drop(store.chunk_hook.lock_unpoisoned().take());
+
+    let delete_chunk_and_vacuum_step = [LockBeat::Held; 2];
+    assert_eq!(
+        beats_rx.iter().collect::<Vec<_>>(),
+        delete_chunk_and_vacuum_step
+    );
+    let free: i64 = store
+        .read()
+        .unwrap()
+        .pragma_query_value(None, "freelist_count", |row| row.get(0))
+        .unwrap();
+    assert_eq!(free, 0);
+}
+
+/// Busy handler: lets the blocked connection through only after the clock
+/// moved, so a time read before the wait is the old one.
+fn release_blocker(_attempt: i32) -> bool {
+    BLOCKER.with_borrow_mut(|blocker| {
+        if let Some((connection, clock)) = blocker.take() {
+            clock.advance(BEAT_STEP);
+            drop(connection);
+        }
+    });
+    true
+}
+
+enum LeaseOp {
+    Claim,
+    Heartbeat,
+}
+
+#[test_case(LeaseOp::Claim; "claim")]
+#[test_case(LeaseOp::Heartbeat; "heartbeat")]
+fn lease_time_is_read_after_the_lock(op: LeaseOp) {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let id = MakimaId::generate().to_string();
+    let lease =
+        matches!(op, LeaseOp::Heartbeat).then(|| store.claim(&id, PID, None).unwrap().unwrap());
+    let blocker = connection::open(&dir.path().join(DB_FILE), Role::Write).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    BLOCKER.set(Some((blocker, clock.clone())));
+    let waiting = match op {
+        LeaseOp::Claim => &store.write,
+        LeaseOp::Heartbeat => &store.heartbeat,
+    };
+    waiting
+        .lock_unpoisoned()
+        .busy_handler(Some(release_blocker))
+        .unwrap();
+
+    match &lease {
+        Some(lease) => assert_eq!(store.heartbeat(lease).unwrap(), LockBeat::Held),
+        None => assert!(store.claim(&id, PID, None).unwrap().is_some()),
+    }
+
+    assert!(BLOCKER.with_borrow(Option::is_none));
+    assert_eq!(beat_at(&store, &id), epoch_ms(clock.clock()()));
+}
+
+/// Busy handler of a FULL checkpoint waiting for a reader, so it holds the
+/// checkpoint lock: runs a PASSIVE one, then lets the reader go.
+fn passive_checkpoint_during_full(_attempt: i32) -> bool {
+    CHECKPOINT_RACE.with_borrow_mut(|race| {
+        if let Some((reader, passive)) = race.take() {
+            RACED.set(Some(checkpoint(&passive)));
+            drop(reader);
+        }
+    });
+    true
+}
+
+#[test]
+fn checkpoint_that_found_another_running_is_incomplete() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path(), &ManualClock::default());
+    store.checkpointer.set_paused(true);
+    let path = dir.path().join(DB_FILE);
+    published(&store, vec![msg(0, "a")]);
+    let reader = connection::open(&path, Role::Read).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+        .unwrap();
+    published(&store, vec![msg(0, "b")]);
+    let mut full = connection::open(&path, Role::Write).unwrap();
+    full.busy_handler(Some(passive_checkpoint_during_full))
+        .unwrap();
+    CHECKPOINT_RACE.set(Some((reader, connection::open(&path, Role::Read).unwrap())));
+
+    full.query_row("PRAGMA wal_checkpoint(FULL)", [], |_| Ok(()))
+        .unwrap();
+
+    let raced = RACED
+        .take()
+        .expect("the FULL checkpoint waited for the reader");
+    assert_eq!(raced, None);
 }

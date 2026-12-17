@@ -118,6 +118,8 @@ impl SqliteStore {
         self.delete_chunks(session_id)
     }
 
+    /// A row already stored wins: a session resumed before its plugin state
+    /// moved to the archive keeps what it wrote since.
     pub(crate) fn import_plugin_state(
         &self,
         session_id: &str,
@@ -126,7 +128,7 @@ impl SqliteStore {
         self.write(|tx| {
             let mut statement = tx.prepare(
                 "INSERT INTO plugin_state (session_id, plugin, key, value) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (session_id, plugin, key) DO UPDATE SET value = excluded.value",
+                 ON CONFLICT (session_id, plugin, key) DO NOTHING",
             )?;
             for entry in entries {
                 statement.execute(params![session_id, entry.plugin, entry.key, entry.value])?;

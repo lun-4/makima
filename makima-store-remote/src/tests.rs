@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -7,6 +7,7 @@ use async_tungstenite::tungstenite::Message;
 use async_tungstenite::{WebSocketStream, accept_async, client_async_with_config};
 use event_listener::Listener;
 use futures_lite::StreamExt;
+use makima_domain::LockExt;
 use makima_storage::session_lock::STALE_AFTER;
 use makima_storage::store::contract::ManualClock;
 use makima_storage::store::{
@@ -17,13 +18,13 @@ use smol::channel::{self, Sender};
 use smol::net::{TcpListener, TcpStream};
 use tempfile::TempDir;
 
-use crate::client::{ConnectError, RemoteStore};
+use crate::client::{ConnectError, Endpoint, RemoteStore};
 use crate::protocol::{
     HELLO_ID, MAKIMA_VERSION, NOT_READY, NOT_READY_MSG, PROTOCOL_MISMATCH, PROTOCOL_VERSION,
     Request, RpcRequest, RpcResponse, STORE_PATH, UNAUTHORIZED, UNAUTHORIZED_MSG, Welcome,
     generate_token, mismatch_message, ws_config,
 };
-use crate::server::{Server, holder};
+use crate::server::Server;
 
 const LOOPBACK: &str = "127.0.0.1:0";
 const PID: u32 = 11;
@@ -80,8 +81,11 @@ impl Harness {
     }
 
     fn start(&self) -> Running {
+        self.start_server(Arc::clone(&self.server))
+    }
+
+    fn start_server(&self, server: Arc<Server>) -> Running {
         let (stop, stopped) = channel::bounded::<()>(1);
-        let server = Arc::clone(&self.server);
         let listener = Arc::clone(&self.listener);
         let thread = thread::spawn(move || {
             smol::block_on(server.serve(&listener, async move {
@@ -400,9 +404,67 @@ fn heartbeat_timeout_is_missed_beat() {
     server.join().unwrap();
 }
 
+/// Waits until the client reports a refusal, as its status listeners see it.
+fn wait_for_refusal(store: &RemoteStore) -> String {
+    loop {
+        let changed = store.subscribe_status();
+        if let Some(refusal) = store.refusal() {
+            return refusal;
+        }
+        assert!(
+            changed.wait_timeout(TEST_WAIT).is_some(),
+            "the server never refused"
+        );
+    }
+}
+
 #[test]
-fn reconnect_from_the_same_port_gets_a_new_holder() {
-    const PEER: &str = "10.0.0.2:51000";
-    let peer: SocketAddr = PEER.parse().unwrap();
-    assert_ne!(holder(peer, 0), holder(peer, 1));
+fn reconnect_rereads_the_endpoint() {
+    let harness = Harness::new();
+    let running = harness.start();
+    let found = Arc::new(Mutex::new(None));
+    let rediscover = {
+        let found = Arc::clone(&found);
+        Box::new(move || found.lock_unpoisoned().clone())
+    };
+    let client = RemoteStore::connect_with(&harness.url, &harness.token, rediscover).unwrap();
+    let lease = publish(&client);
+
+    running.stop();
+    wait_for(&client, false);
+    let rotated = generate_token();
+    let running = harness.start_server(Arc::new(Server::new(
+        Arc::clone(&harness.store),
+        rotated.clone(),
+    )));
+    assert!(wait_for_refusal(&client).contains(UNAUTHORIZED_MSG));
+    assert!(matches!(client.status(), StoreStatus::Disconnected { .. }));
+    *found.lock_unpoisoned() = Some(Endpoint {
+        url: harness.url.clone(),
+        token: rotated,
+    });
+    wait_for(&client, true);
+
+    assert_eq!(client.refusal(), None);
+    client.append(&lease, SESSION, 1, vec![msg(0)]).unwrap();
+    drop(client);
+    running.stop();
+}
+
+#[test]
+fn release_while_disconnected_is_not_reclaimed() {
+    let harness = Harness::new();
+    let running = harness.start();
+    let client = harness.client();
+    let lease = client.claim(SESSION, PID, None).unwrap().unwrap();
+
+    running.stop();
+    wait_for(&client, false);
+    assert_eq!(client.release(&lease), Err(StoreError::Disconnected));
+    let running = harness.start();
+    wait_for(&client, true);
+
+    assert!(!harness.store.open_elsewhere(SESSION, None).unwrap());
+    drop(client);
+    running.stop();
 }

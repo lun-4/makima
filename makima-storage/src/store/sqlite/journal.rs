@@ -17,7 +17,25 @@ use crate::store::{
 pub(super) const LIVE: &str = "live";
 pub(super) const IMPORTING: &str = "importing";
 pub(super) const DELETING: &str = "deleting";
+pub(super) const REWRITING: &str = "rewriting";
 const TOKEN_BYTES: usize = 16;
+
+pub(super) struct RewriteExpectation {
+    pub log_version: u32,
+    pub next_ord: u64,
+    pub staged_count: u64,
+}
+
+/// What one chunk transaction may write at most.
+pub(super) struct ChunkLimits {
+    pub bytes: usize,
+    pub rows: usize,
+}
+
+pub(super) enum RewriteStep {
+    More,
+    Done(AppendAck),
+}
 
 pub(super) struct Head {
     pub phase: String,
@@ -307,22 +325,28 @@ pub(super) fn rewrite_stage(
     Ok(())
 }
 
-pub(super) fn rewrite_commit(
+/// Checks the staged rewrite and hides the session while it is swapped in,
+/// so no reader sees old and new records mixed. `Some` when the rewrite
+/// already landed.
+pub(super) fn rewrite_begin(
     conn: &Connection,
     lease: &LeaseToken,
     session_id: &str,
-    expected_log_version: u32,
-    expected_next_ord: u64,
-    staged_count: u64,
-) -> Result<AppendAck, StoreError> {
-    let head = live_head(conn, session_id)?;
-    if head.log_version == LOG_FORMAT_VERSION && head.next_ord == staged_count {
-        return Ok(head.ack());
+    expected: RewriteExpectation,
+    now: SystemTime,
+) -> Result<Option<AppendAck>, StoreError> {
+    let head = match head(conn, session_id)? {
+        Some(head) if head.phase == REWRITING => return Ok(None),
+        Some(head) if head.phase == LIVE => head,
+        _ => return Err(StoreError::NotFound(session_id.to_owned())),
+    };
+    if head.log_version == LOG_FORMAT_VERSION && head.next_ord == expected.staged_count {
+        return Ok(Some(head.ack()));
     }
     fence(conn, lease, session_id)?;
     if head.log_version >= LOG_FORMAT_VERSION
-        || head.log_version != expected_log_version
-        || head.next_ord != expected_next_ord
+        || head.log_version != expected.log_version
+        || head.next_ord != expected.next_ord
     {
         return Err(conflict(session_id, head.next_ord));
     }
@@ -331,32 +355,103 @@ pub(super) fn rewrite_commit(
         [session_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    if count != staged_count || end != staged_count {
+    if count != expected.staged_count || end != expected.staged_count {
         return Err(conflict(session_id, count));
     }
-    conn.execute("DELETE FROM records WHERE session_id = ?1", [session_id])?;
+    let fold = SummaryFold::default();
     conn.execute(
-        "UPDATE sessions SET log_version = ?2 WHERE id = ?1",
-        params![session_id, LOG_FORMAT_VERSION],
+        "UPDATE sessions SET phase = ?2, phase_at_ms = ?3, log_version = ?4, title = ?5,
+           updated_at = ?6, message_count = ?7, next_ord = 0, next_seq = ?8
+         WHERE id = ?1",
+        params![
+            session_id,
+            REWRITING,
+            epoch_ms(now),
+            LOG_FORMAT_VERSION,
+            fold.title(),
+            fold.updated_at,
+            fold.message_count,
+            fold.next_seq
+        ],
     )?;
+    Ok(None)
+}
+
+/// One short step of a begun rewrite: it moves the next staged records over
+/// the old ones, then drops the old records past the new end, then shows the
+/// session again. Every step reads its progress from the tables, so any
+/// process can resume a rewrite a crash interrupted.
+pub(super) fn rewrite_step(
+    conn: &Connection,
+    session_id: &str,
+    limits: &ChunkLimits,
+    now: SystemTime,
+) -> Result<RewriteStep, StoreError> {
+    let head = match head(conn, session_id)? {
+        Some(head) if head.phase == REWRITING => head,
+        Some(head) if head.phase == LIVE => return Ok(RewriteStep::Done(head.ack())),
+        _ => return Err(StoreError::NotFound(session_id.to_owned())),
+    };
     conn.execute(
-        "INSERT INTO records (session_id, ord, kind, payload)
-         SELECT session_id, ord, kind, payload FROM legacy_rewrites WHERE session_id = ?1
-         ORDER BY ord",
-        [session_id],
+        "UPDATE sessions SET phase_at_ms = ?2 WHERE id = ?1",
+        params![session_id, epoch_ms(now)],
     )?;
-    conn.execute(
-        "DELETE FROM legacy_rewrites WHERE session_id = ?1",
-        [session_id],
-    )?;
-    let mut fold = SummaryFold::default();
-    let mut statement =
-        conn.prepare("SELECT payload FROM records WHERE session_id = ?1 ORDER BY ord")?;
-    let mut rows = statement.query([session_id])?;
-    while let Some(row) = rows.next()? {
-        fold.push(row.get::<_, String>(0)?.as_bytes());
+    let staged = staged_chunk(conn, session_id, limits)?;
+    if let Some((last, _)) = staged.last() {
+        let next_ord = last + 1;
+        let mut fold = head.fold();
+        let mut upsert = conn.prepare_cached(
+            "INSERT INTO records (session_id, ord, kind, payload) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (session_id, ord) DO UPDATE SET kind = excluded.kind, payload = excluded.payload",
+        )?;
+        for (ord, record) in &staged {
+            upsert.execute(params![session_id, ord, record.kind, record.payload])?;
+            fold.push(record.payload.as_bytes());
+        }
+        conn.execute(
+            "DELETE FROM legacy_rewrites WHERE session_id = ?1 AND ord < ?2",
+            params![session_id, next_ord],
+        )?;
+        write_summary(conn, session_id, &fold, next_ord)?;
+        return Ok(RewriteStep::More);
     }
-    write_summary(conn, session_id, &fold, staged_count)
+    let trimmed = conn.execute(
+        "DELETE FROM records WHERE rowid IN
+           (SELECT rowid FROM records WHERE session_id = ?1 AND ord >= ?2 LIMIT ?3)",
+        params![session_id, head.next_ord, limits.rows],
+    )?;
+    if trimmed == limits.rows {
+        return Ok(RewriteStep::More);
+    }
+    conn.execute(
+        "UPDATE sessions SET phase = ?2 WHERE id = ?1",
+        params![session_id, LIVE],
+    )?;
+    Ok(RewriteStep::Done(head.ack()))
+}
+
+fn staged_chunk(
+    conn: &Connection,
+    session_id: &str,
+    limits: &ChunkLimits,
+) -> Result<Vec<(u64, RecordIn)>, StoreError> {
+    let mut statement = conn.prepare(
+        "SELECT ord, kind, payload FROM legacy_rewrites WHERE session_id = ?1 ORDER BY ord LIMIT ?2",
+    )?;
+    let mut rows = statement.query(params![session_id, limits.rows])?;
+    let mut chunk = Vec::new();
+    let mut bytes = 0;
+    while bytes < limits.bytes
+        && let Some(row) = rows.next()?
+    {
+        let record = RecordIn {
+            kind: row.get(1)?,
+            payload: row.get(2)?,
+        };
+        bytes += record.payload.len();
+        chunk.push((row.get(0)?, record));
+    }
+    Ok(chunk)
 }
 
 pub(super) fn journal_head(

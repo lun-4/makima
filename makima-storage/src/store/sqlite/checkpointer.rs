@@ -136,12 +136,14 @@ fn is_complete(frames: Option<WalFrames>) -> bool {
     frames.is_some_and(|(log, backfilled)| backfilled >= log)
 }
 
-/// Backfills what no reader still needs. Busy is not an error.
+/// Backfills what no reader still needs. Busy is not an error, and like
+/// one, a checkpoint that found another running backfilled nothing.
 pub(super) fn checkpoint(conn: &Connection) -> Option<WalFrames> {
     match conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
-        Ok((row.get(1)?, row.get(2)?))
+        Ok((row.get::<_, i64>(0)? != 0, row.get(1)?, row.get(2)?))
     }) {
-        Ok(frames) => Some(frames),
+        Ok((false, log, backfilled)) => Some((log, backfilled)),
+        Ok((true, ..)) => None,
         Err(error) => {
             if !matches!(
                 error.sqlite_error_code(),

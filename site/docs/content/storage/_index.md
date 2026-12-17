@@ -29,12 +29,12 @@ Older makimas wrote each session to `sessions/<id>.jsonl`, plus a set of small s
 migrating 798 sessions to makima.db...
 [1/798] CfSJUx9LKFnMxrFDFYfuo
 ...
-migrated 797, 0 failed (see log)
+migrated 797, 0 failed (see warnings)
 ```
 
 - A session that an older makima still has open is skipped, and makima warns about it once: in the UI, or on stderr when there is no UI. Makima tries it again on every start until none are left.
 - Each imported log moves to `sessions/archive/<id>/v{N}.jsonl`, where `N` is its old format version. State files move to `sessions/archive/state/`. Nothing is deleted.
-- A log that cannot be read stays where it is and is named in the log file.
+- A log that cannot be imported stays where it is. Makima warns about it with the reason, in the same places, on every start until you fix or remove it.
 - The upgrade goes one way. An older makima no longer sees the sessions that were imported, so update every makima that shares this state dir.
 
 When two makimas start at the same moment, the second one prints `waiting for another makima to finish migrating...` and then finds nothing left to do.
@@ -54,7 +54,7 @@ Once you are happy with the upgrade, the archive is only taking space. `makima s
 
 ## Running makima in VMs
 
-Say you run makima on a host and inside a few VMs, and every VM mounts the host's state dir so they all share sessions. SQLite must never be opened over a shared mount (virtiofs, 9p, NFS, SMB, and friends): file locks do not cross that boundary, and two machines writing the same file will corrupt it. Instead, the host serves the database and the VMs talk to it over the network.
+Say you run makima on a host and inside a few VMs, and every VM mounts the host's state dir so they all share sessions. SQLite must never be opened over a shared mount (virtiofs, 9p, NFS, SMB, VirtualBox, VMware and Parallels shared folders, Docker Desktop host mounts, and friends): file locks do not cross that boundary, and two machines writing the same file will corrupt it. Instead, the host serves the database and the VMs talk to it over the network.
 
 ```
  host                                      VM (its own hostname)
@@ -81,7 +81,7 @@ The default is `127.0.0.1:7744`, which only the host itself can reach. To listen
 
 The server first finishes any pending upgrade, then writes `storage-server.json` into the state dir with its address and token. That is all the VMs need: a makima inside a VM sees the file on the shared mount and connects by itself, no config. Makima on the host keeps opening `makima.db` directly next to the server, which is safe on one machine.
 
-The token lives in `storage-server.token` and stays the same across restarts, so you can restart or update the server while VMs keep running: they reconnect on their own. Delete that file to rotate the token; makimas that are still running then need a restart.
+The token lives in `storage-server.token` and stays the same across restarts, so you can restart or update the server while VMs keep running: they reconnect on their own. Delete that file to rotate the token. Running makimas read `storage-server.json` again each time they reconnect, so they pick up the new token by themselves. A makima that got its token from `MAKIMA_STORAGE_TOKEN` keeps that token, so update the variable and restart it.
 
 A few rules keep this working:
 
@@ -103,6 +103,6 @@ Makima picks local or remote storage on its own: remote when the state dir is on
 
 ### When the connection drops
 
-If a VM loses the server, the status bar shows `storage disconnected` with how long ago it happened. The makima keeps working and holds new session records in memory, then writes them once the server is back. Nothing is lost while the makima keeps running.
+If a VM loses the server, the status bar shows `storage disconnected` with how long ago it happened. The makima keeps working and holds new session records in memory, then writes them once the server is back. Nothing is lost while the makima keeps running. When the server answers but turns the makima away, for example because of an old token or a server from another makima version, makima logs the reason and keeps trying, so fixing the server is enough.
 
 If a VM refuses to start because the storage server is unreachable (the error names the URL and `storage-server.json`), the server is not running, often after a host reboot or crash. Start `makima storage serve` on the host again; it writes a fresh `storage-server.json` and the VMs follow.

@@ -6,7 +6,7 @@ use crate::store::StoreError;
 type Migration = fn(&Transaction) -> rusqlite::Result<()>;
 
 /// `MIGRATIONS[i]` moves `user_version` from `i` to `i + 1`.
-pub(super) const MIGRATIONS: &[Migration] = &[initial_schema];
+pub(super) const MIGRATIONS: &[Migration] = &[initial_schema, rewriting_phase];
 
 const INITIAL_SCHEMA: &str = "
 CREATE TABLE sessions (
@@ -83,8 +83,38 @@ CREATE TABLE plugin_state (
 ) STRICT;
 ";
 
+/// SQLite cannot alter a CHECK constraint, so the table is rebuilt; the
+/// caller turns foreign keys off, or dropping it would cascade to `records`.
+const REWRITING_PHASE: &str = "
+CREATE TABLE sessions_next (
+  id TEXT PRIMARY KEY,
+  cwd TEXT NOT NULL,
+  cwd_canonical TEXT NOT NULL,
+  parent_id TEXT,
+  model TEXT NOT NULL,
+  log_version INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  message_count INTEGER NOT NULL,
+  phase TEXT NOT NULL CHECK (phase IN ('importing', 'live', 'deleting', 'rewriting')),
+  phase_at_ms INTEGER NOT NULL,
+  next_ord INTEGER NOT NULL,
+  next_seq INTEGER NOT NULL
+) STRICT;
+INSERT INTO sessions_next SELECT * FROM sessions;
+DROP TABLE sessions;
+ALTER TABLE sessions_next RENAME TO sessions;
+CREATE INDEX sessions_by_cwd ON sessions(cwd_canonical, updated_at DESC, created_at DESC, id DESC);
+CREATE INDEX sessions_by_updated ON sessions(updated_at DESC, created_at DESC, id DESC);
+";
+
 fn initial_schema(tx: &Transaction) -> rusqlite::Result<()> {
     tx.execute_batch(INITIAL_SCHEMA)
+}
+
+fn rewriting_phase(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(REWRITING_PHASE)
 }
 
 fn user_version(conn: &Connection) -> rusqlite::Result<u32> {
@@ -116,6 +146,13 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     if current == 0 {
         prepare_file(conn)?;
     }
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let migrated = run_migrations(conn);
+    conn.pragma_update(None, "foreign_keys", true)?;
+    migrated
+}
+
+fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
     let tx = Transaction::new(conn, TransactionBehavior::Immediate)?;
     let found = user_version(&tx)?;
     refuse_newer(found)?;
@@ -129,6 +166,7 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
 
     use test_case::test_case;
 
@@ -147,6 +185,10 @@ mod tests {
         "trusted_folders",
     ];
     const AUTO_VACUUM_INCREMENTAL: i64 = 2;
+    const SESSION_WITH_RECORD: &str = "
+        INSERT INTO sessions VALUES ('s', '/w', '/w', NULL, '{}', 4, 't', 1, 1, 1, 'live', 1, 1, 1);
+        INSERT INTO records VALUES ('s', 0, 'msg', '{}');
+    ";
 
     fn table_names(conn: &Connection) -> Vec<String> {
         let mut statement = conn
@@ -193,24 +235,50 @@ mod tests {
         assert_eq!(strict_tables(&conn), TABLES);
     }
 
+    fn create_at_version(path: &Path, version: u32, rows: &str) {
+        let mut conn = open(path, Role::Write).unwrap();
+        prepare_file(&conn).unwrap();
+        let tx = Transaction::new(&mut conn, TransactionBehavior::Immediate).unwrap();
+        for migration in &MIGRATIONS[..version as usize] {
+            migration(&tx).unwrap();
+        }
+        tx.execute_batch(rows).unwrap();
+        tx.pragma_update(None, "user_version", version).unwrap();
+        tx.commit().unwrap();
+    }
+
     #[test_case(0; "from_empty")]
+    #[test_case(1; "from_initial_schema")]
     fn migrates_from_every_prior_version(from: u32) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(DB_FILE);
-        {
-            let mut conn = open(&path, Role::Write).unwrap();
-            prepare_file(&conn).unwrap();
-            let tx = Transaction::new(&mut conn, TransactionBehavior::Immediate).unwrap();
-            for migration in &MIGRATIONS[..from as usize] {
-                migration(&tx).unwrap();
-            }
-            tx.pragma_update(None, "user_version", from).unwrap();
-            tx.commit().unwrap();
-        }
+        create_at_version(&path, from, "");
         let mut conn = open(&path, Role::Write).unwrap();
         migrate(&mut conn).unwrap();
         assert_eq!(user_version(&conn).unwrap(), supported());
         assert_eq!(table_names(&conn), TABLES);
+        assert_eq!(strict_tables(&conn), TABLES);
+    }
+
+    #[test]
+    fn rewriting_phase_migration_keeps_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_FILE);
+        create_at_version(&path, 1, SESSION_WITH_RECORD);
+        let mut conn = open(&path, Role::Write).unwrap();
+
+        migrate(&mut conn).unwrap();
+
+        let records: i64 = conn
+            .query_row("SELECT COUNT(*) FROM records", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(records, 1);
+        let foreign_keys: i64 = conn
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .unwrap();
+        assert_eq!(foreign_keys, 1);
+        conn.execute("UPDATE sessions SET phase = 'rewriting'", [])
+            .unwrap();
     }
 
     #[test]

@@ -8,7 +8,7 @@ pub mod discovery;
 pub mod protocol;
 pub mod server;
 
-pub use client::{ConnectError, RemoteStore};
+pub use client::{ConnectError, Endpoint, Rediscover, RemoteStore};
 pub use server::{Server, serve_blocking};
 
 #[cfg(test)]

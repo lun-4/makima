@@ -10,6 +10,9 @@ pub const MODEL: &str = "model";
 pub const PREFS: &str = "prefs";
 pub const THEME: &str = "theme";
 pub const MODEL_TIERS: &str = "model_tiers";
+/// The entries of the last `input_history.json` imported, so an older makima
+/// still rewriting that file only adds what it wrote since.
+pub const HISTORY_IMPORTED: &str = "input_history_imported";
 
 pub fn setting(key: &str, value: Option<String>) -> Setting {
     Setting {

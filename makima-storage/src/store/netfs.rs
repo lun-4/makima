@@ -8,6 +8,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Component;
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+use tracing::warn;
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
 #[cfg(windows)]
@@ -28,6 +30,12 @@ const SHARED_FSTYPES: &[&str] = &[
     "fuse.sshfs",
     "webdav",
     "afpfs",
+    "vboxsf",
+    "vmhgfs",
+    "fuse.vmhgfs-fuse",
+    "prl_fs",
+    "fuse.grpcfuse",
+    "fakeowner",
 ];
 #[cfg(target_os = "linux")]
 const MOUNTINFO: &str = "/proc/self/mountinfo";
@@ -48,8 +56,20 @@ pub fn is_shared(fstype: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 fn fstype(path: &Path) -> io::Result<Option<String>> {
-    let mountinfo = std::fs::read_to_string(MOUNTINFO)?;
-    Ok(fstype_for(path, &mountinfo).map(str::to_owned))
+    Ok(fstype_in(path, Path::new(MOUNTINFO)))
+}
+
+/// A sandbox may hide mountinfo; the state dir then counts as local rather
+/// than leaving makima unable to open any store.
+#[cfg(target_os = "linux")]
+fn fstype_in(path: &Path, mountinfo: &Path) -> Option<String> {
+    match std::fs::read_to_string(mountinfo) {
+        Ok(mountinfo) => fstype_for(path, &mountinfo).map(str::to_owned),
+        Err(error) => {
+            warn!(%error, mountinfo = %mountinfo.display(), "cannot read mountinfo; treating the state dir as local");
+            None
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -141,6 +161,8 @@ mod tests {
 
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    const MISSING_MOUNTINFO: &str = "missing-mountinfo";
     const MOUNTINFO_FIXTURE: &str = "\
 22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
 23 22 0:21 / /proc rw,nosuid shared:5 - proc proc rw
@@ -149,6 +171,10 @@ mod tests {
 42 22 0:46 / /mnt/plan9 rw,relatime - 9p hostshare rw,trans=virtio
 43 22 0:47 / /mnt/nfs rw,relatime - nfs4 server:/export rw,vers=4.2
 44 22 0:48 / /mnt/smb rw,relatime - cifs //server/share rw
+48 22 0:52 / /media/sf_state rw,relatime - vboxsf state rw
+49 22 0:53 / /mnt/hgfs rw,relatime - fuse.vmhgfs-fuse vmhgfs-fuse rw
+50 22 0:54 / /media/psf rw,relatime - prl_fs none rw
+51 22 0:55 / /run/desktop/mnt/host rw,relatime - fakeowner grpcfuse rw
 45 22 0:49 / /mnt/with\\040space rw,relatime - nfs4 server:/spaced rw
 46 22 0:50 / /mnt/stacked rw,relatime - nfs4 server:/old rw
 47 46 0:51 / /mnt/stacked rw,relatime - ext4 /dev/sdb1 rw
@@ -161,6 +187,10 @@ mod tests {
     #[test_case("/mnt/plan9/state", Some("9p"); "plan9")]
     #[test_case("/mnt/nfs", Some("nfs4"); "nfs4_mount_point_itself")]
     #[test_case("/mnt/smb/x", Some("cifs"); "cifs")]
+    #[test_case("/media/sf_state/makima", Some("vboxsf"); "virtualbox_shared_folder")]
+    #[test_case("/mnt/hgfs/state", Some("fuse.vmhgfs-fuse"); "vmware_shared_folder")]
+    #[test_case("/media/psf/state", Some("prl_fs"); "parallels_shared_folder")]
+    #[test_case("/run/desktop/mnt/host/state", Some("fakeowner"); "docker_desktop_host_mount")]
     #[test_case("/mnt/with space/x", Some("nfs4"); "escaped_mount_point")]
     #[test_case("/mnt/stacked/x", Some("ext4"); "stacked_mount_takes_the_later_line")]
     fn fstype_for_mountinfo(path: &str, expected: Option<&str>) {
@@ -171,9 +201,25 @@ mod tests {
     #[test_case("9p", true; "plan9")]
     #[test_case("nfs4", true; "nfs4")]
     #[test_case("cifs", true; "cifs")]
+    #[test_case("vboxsf", true; "vboxsf")]
+    #[test_case("vmhgfs", true; "vmhgfs")]
+    #[test_case("fuse.vmhgfs-fuse", true; "vmhgfs_fuse")]
+    #[test_case("prl_fs", true; "prl_fs")]
+    #[test_case("fuse.grpcfuse", true; "grpcfuse")]
+    #[test_case("fakeowner", true; "fakeowner")]
     #[test_case("ext4", false; "ext4")]
     #[test_case("btrfs", false; "btrfs")]
     fn shared_fstypes(fstype: &str, shared: bool) {
         assert_eq!(is_shared(fstype), shared);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unreadable_mountinfo_counts_as_local() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let fstype = fstype_in(dir.path(), &dir.path().join(MISSING_MOUNTINFO));
+
+        assert_eq!(fstype, None);
     }
 }
