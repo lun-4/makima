@@ -399,6 +399,29 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Leases of sessions that were claimed but never published, once stale:
+    /// a fresh one may still belong to a session about to publish.
+    fn drop_orphan_leases(&self, now: SystemTime) -> Result<(), StoreError> {
+        let orphans: bool = self.snapshot(|tx| {
+            Ok(tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM session_leases WHERE session_id NOT IN (SELECT id FROM sessions))",
+                [],
+                |row| row.get(0),
+            )?)
+        })?;
+        if orphans {
+            self.write(|tx| {
+                drop_unleased(
+                    tx,
+                    "session_leases",
+                    "WHERE t.session_id NOT IN (SELECT id FROM sessions)",
+                    now,
+                )
+            })?;
+        }
+        Ok(())
+    }
+
     /// A session caught mid-rewrite (its writer failed or timed out between
     /// steps) is rolled forward before anyone reads or claims it, so the
     /// retry sees the finished v4 journal instead of no session at all.
@@ -494,6 +517,7 @@ impl SqliteStore {
                 )
             })?;
         }
+        self.drop_orphan_leases(now)?;
         if !unfinished.is_empty() {
             self.vacuum();
         }
@@ -588,6 +612,9 @@ impl Store for SqliteStore {
 
     fn list(&self, filter: &ListFilter) -> Result<Vec<SessionSummary>, StoreError> {
         self.finish_stale_rewrites()?;
+        if let Err(error) = self.drop_orphan_leases(self.now()) {
+            warn!(%error, "dropping stale leases of unpublished sessions failed");
+        }
         journal::list(&self.read()?, filter, self.now())
     }
 
