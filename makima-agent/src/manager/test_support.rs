@@ -188,7 +188,7 @@ impl AgentManagerHandle {
             .iter()
             .filter_map(|(agent, scope)| {
                 let agent = (*agent)?;
-                (scope.has_pending_continuation(view.is_child(agent))
+                (scope.has_pending_continuation()
                     && graph.nodes.get(&agent).is_some_and(|node| {
                         node.lifecycle == GraphLifecycle::Dormant
                             && node.residency == AgentResidency::Dormant

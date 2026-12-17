@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::{
@@ -41,24 +42,26 @@ impl From<&ActorWork> for QueueProjection {
 /// One lock-backed FIFO deque of [`ActorWork`]. Shared through `Arc`.
 pub struct ActorQueue {
     items: Mutex<VecDeque<ActorWork>>,
-    /// A child gets every turn from outside, so its input hold keeps them all
-    /// waiting; the root's keeps only the user's.
-    holds_every_turn: bool,
+    /// Whether the input hold keeps every turn waiting, as a restart with
+    /// continuation off holds a child's; a live hold keeps only the user's.
+    holds_every_turn: AtomicBool,
     notify_tx: flume::Sender<()>,
     notify_rx: Mutex<Option<flume::Receiver<()>>>,
 }
 
-impl ActorQueue {
-    pub fn new(holds_every_turn: bool) -> Self {
+impl Default for ActorQueue {
+    fn default() -> Self {
         let (notify_tx, notify_rx) = flume::bounded::<()>(1);
         Self {
             items: Mutex::new(VecDeque::new()),
-            holds_every_turn,
+            holds_every_turn: AtomicBool::new(false),
             notify_tx,
             notify_rx: Mutex::new(Some(notify_rx)),
         }
     }
+}
 
+impl ActorQueue {
     /// Pushes `work` at the back and wakes the runner.
     pub fn push(&self, work: ActorWork) {
         self.items.lock_unpoisoned().push_back(work);
@@ -72,7 +75,11 @@ impl ActorQueue {
 
     /// Whether an input hold keeps a turn from `origin` waiting.
     pub(super) fn holds(&self, origin: &TurnOrigin) -> bool {
-        self.holds_every_turn || *origin == TurnOrigin::User
+        self.holds_every_turn.load(Ordering::Relaxed) || *origin == TurnOrigin::User
+    }
+
+    pub(super) fn set_holds_every_turn(&self, every: bool) {
+        self.holds_every_turn.store(every, Ordering::Relaxed);
     }
 
     fn runs_during_input_hold(&self, work: &ActorWork) -> bool {
@@ -313,12 +320,6 @@ impl ActorQueue {
     }
 }
 
-impl Default for ActorQueue {
-    fn default() -> Self {
-        Self::new(false)
-    }
-}
-
 /// A scheduler-side [`InterruptSource`](crate::InterruptSource) for compaction
 /// commands handled between model requests.
 #[derive(Clone)]
@@ -412,7 +413,7 @@ mod tests {
     #[test_case::test_case(1, true; "same_generation")]
     #[test_case::test_case(2, false; "different_generation")]
     fn compaction_interrupt_respects_policy_generation(generation: u64, compatible: bool) {
-        let queue = ActorQueue::new(false);
+        let queue = ActorQueue::default();
         queue.push(compact(1));
         let extracted = queue.pop_interrupt(generation);
         assert_eq!(extracted.is_some(), compatible);
@@ -426,7 +427,7 @@ mod tests {
 
     #[test]
     fn compaction_interrupt_does_not_cross_queued_turn() {
-        let queue = ActorQueue::new(false);
+        let queue = ActorQueue::default();
         let turn_id = TurnId::generate();
         queue.push(ActorWork::Turn(Box::new(TurnAdmission {
             turn_id,
@@ -459,7 +460,7 @@ mod tests {
 
     #[test]
     fn compaction_interrupt_preserves_fifo_across_policy_boundary() {
-        let queue = ActorQueue::new(false);
+        let queue = ActorQueue::default();
         queue.push(compact(1));
         queue.push(compact(2));
         assert!(queue.pop_interrupt(2).is_none());

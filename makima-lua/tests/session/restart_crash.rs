@@ -705,7 +705,10 @@ fn child_with_only_held_input_wakes_and_cancels_after_crash() {
                     turn,
                     origin: StoredTurnOrigin::User,
                 },
-                StateChange::InputHold { held: true },
+                StateChange::InputHold {
+                    held: true,
+                    every_origin: false,
+                },
             ]
             .into_iter()
             .map(|change| JournalChange {

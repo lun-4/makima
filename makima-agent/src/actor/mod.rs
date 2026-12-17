@@ -495,7 +495,10 @@ impl ActorInner {
             preambles: Vec::new(),
             after_message: None,
         }))
-        .chain(release_input.then_some(StateChange::InputHold { held: false }))
+        .chain(release_input.then_some(StateChange::InputHold {
+            held: false,
+            every_origin: false,
+        }))
         .map(change)
         .collect())
     }
@@ -1225,6 +1228,7 @@ pub struct ActorRestoration {
     /// Queued compacts by journal id, in queue order.
     pub compacts: Vec<(MakimaId, Option<String>)>,
     pub input_held: bool,
+    pub hold_every_origin: bool,
     pub preambles: Vec<(MakimaId, String)>,
     pub history: HistorySnapshot,
     pub results: Vec<TurnResult>,
@@ -1405,11 +1409,7 @@ impl AgentActorHandle {
             policy_changed: Event::new(),
             drained: Event::new(),
             config_waiters: Mutex::default(),
-            queue: Arc::new(ActorQueue::new(
-                managed_admission
-                    .as_ref()
-                    .is_some_and(|managed| managed.is_child),
-            )),
+            queue: Arc::default(),
             outcomes: Mutex::new(HashMap::new()),
             tickets: Mutex::new(HashMap::new()),
             retained_tickets: Mutex::new(HashMap::new()),
@@ -1447,6 +1447,9 @@ impl AgentActorHandle {
             let mut state = inner.state.lock_unpoisoned();
             state.usage = restoration.usage;
             state.input_held = restoration.input_held;
+            inner
+                .queue
+                .set_holds_every_turn(restoration.hold_every_origin);
             state.preambles = restoration.preambles;
             state.policy_generation = restoration.generation;
             state.delivery_seen = restoration.delivery_seen.into();

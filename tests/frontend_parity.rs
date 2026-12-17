@@ -1211,7 +1211,10 @@ fn eof_preserves_held_input(frontend: Frontend) {
             preambles: Vec::new(),
             after_message: None,
         },
-        StateChange::InputHold { held: true },
+        StateChange::InputHold {
+            held: true,
+            every_origin: false,
+        },
     ] {
         session.push_state(StoredStateRecord {
             seq: session.next_state_seq(),

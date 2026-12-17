@@ -5,7 +5,7 @@ use super::idle::IdleReservation;
 use super::inbox::{PendingSubmission, SubmissionId};
 use super::limits::{MAX_PENDING_INSTRUCTION_BYTES, MAX_PENDING_INSTRUCTIONS};
 use super::queue::QueueProjection;
-use super::tickets::{CompactionHandle, TurnTicket};
+use super::tickets::{CompactionHandle, TurnOrigin, TurnTicket};
 use super::tool_lifecycle::ToolMailbox;
 use super::types::{ActorLifecycle, ActorStatus, EffectiveAgentConfig};
 use super::{
@@ -152,12 +152,17 @@ impl ActorState {
         if self.input_held == held {
             return;
         }
-        if let Err(error) =
-            inner.record_input_change(self.policy_generation, StateChange::InputHold { held })
-        {
+        if let Err(error) = inner.record_input_change(
+            self.policy_generation,
+            StateChange::InputHold {
+                held,
+                every_origin: false,
+            },
+        ) {
             tracing::warn!(%error, agent_id = %inner.agent_id, held, "input hold could not be journaled");
         }
         self.input_held = held;
+        inner.queue.set_holds_every_turn(false);
         inner.queue.notify();
     }
 
@@ -168,7 +173,7 @@ impl ActorState {
             && self.instructions.iter().any(|(id, inbox)| {
                 Some(*id) != failed
                     && self.processing.as_ref().and_then(|work| work.turn_id) != Some(*id)
-                    && inner.queue.holds(&inbox.ticket.provenance().origin)
+                    && inbox.ticket.provenance().origin == TurnOrigin::User
             })
         {
             self.set_input_hold(inner, true);

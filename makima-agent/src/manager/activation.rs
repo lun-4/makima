@@ -367,6 +367,7 @@ impl AgentManagerHandle {
                     .collect()
             }),
             input_held: scope.is_some_and(|scope| scope.input_held),
+            hold_every_origin: scope.is_some_and(|scope| scope.hold_every_origin),
             preambles: scope.map_or_else(Vec::new, |scope| scope.preambles.clone()),
             history,
             results,

@@ -360,7 +360,10 @@ fn record_held_root_input(
             after_message: None,
         });
     }
-    changes.push(StateChange::InputHold { held: true });
+    changes.push(StateChange::InputHold {
+        held: true,
+        every_origin: false,
+    });
     for change in changes {
         session.push_state(StoredStateRecord {
             seq: session.next_state_seq(),
@@ -604,7 +607,7 @@ impl RecoveryCandidate {
                 .filter(|record| record.parent.is_some());
             let mut hold = false;
             for (&turn, origin) in &scope.admitted {
-                if continue_turns || scope.holds_input(origin, child.is_some()) {
+                if continue_turns || scope.holds_input(origin) {
                     continue;
                 }
                 if scope.turn_inputs.contains_key(&turn)
@@ -717,7 +720,10 @@ impl RecoveryCandidate {
                     seq,
                     agent: Some(agent),
                     generation: scope.generation,
-                    change: StateChange::InputHold { held: true },
+                    change: StateChange::InputHold {
+                        held: true,
+                        every_origin: child.is_some(),
+                    },
                 };
                 session.push_state(record.clone());
                 records.push(SessionRecord::State { d: record });

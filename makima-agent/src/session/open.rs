@@ -15,7 +15,7 @@ use makima_storage::checkpoint::{
 };
 use makima_storage::session_lock::{ClaimedSessionLock, LockHeartbeat, SessionPublicationGuard};
 use makima_storage::session_state::StateChange;
-use makima_storage::session_state::StoredOptions;
+use makima_storage::session_state::{StoredOptions, StoredScopeState};
 use smol::Task;
 use tracing::warn;
 
@@ -638,10 +638,10 @@ pub async fn prepare(
         continuation_count = state
             .scopes
             .values()
-            .map(|scope| scope.admitted.len())
+            .map(|scope| continuing_turns(scope).count())
             .sum();
         if let Some(scope) = state.scopes.get(&Some(root)) {
-            continuing_root.extend(scope.admitted.keys().copied());
+            continuing_root.extend(continuing_turns(scope));
         }
         if let Some(config) = config {
             let restored = crate::plan_state::prepare_restore_for_agent(
@@ -895,6 +895,15 @@ pub async fn prepare(
         publication,
         warnings,
     })
+}
+
+/// The admitted turns a reopen runs again: every one not held for input.
+fn continuing_turns(scope: &StoredScopeState) -> impl Iterator<Item = TurnId> + '_ {
+    scope
+        .admitted
+        .iter()
+        .filter(|(_, origin)| !scope.holds_input(origin))
+        .map(|(turn, _)| *turn)
 }
 
 fn compose(error: impl ToString) -> OpenSessionError {

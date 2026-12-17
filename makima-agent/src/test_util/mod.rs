@@ -115,6 +115,7 @@ pub struct MockBackend {
     turn: Option<Box<MockTurn>>,
     setup: Option<TurnSetup>,
     noop_compact: bool,
+    hold_input: bool,
 }
 
 impl MockBackend {
@@ -122,6 +123,7 @@ impl MockBackend {
         turn: None,
         setup: None,
         noop_compact: false,
+        hold_input: false,
     };
 
     pub fn with_turn(
@@ -148,9 +150,19 @@ impl MockBackend {
         self.noop_compact = true;
         self
     }
+
+    /// Holds queued input after a failed turn, as the TUI does.
+    pub fn with_input_hold(mut self) -> Self {
+        self.hold_input = true;
+        self
+    }
 }
 
 impl ActorBackend for MockBackend {
+    fn hold_input_after_failure(&self) -> bool {
+        self.hold_input
+    }
+
     fn admission_preparation(&self) -> Option<AdmissionPreparation> {
         self.setup.clone().map(TurnSetup::preparation)
     }

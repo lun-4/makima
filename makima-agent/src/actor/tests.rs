@@ -719,6 +719,7 @@ fn restored_actor_hydrates_exact_history_and_tickets_before_start() {
             agent,
             super::ActorRestoration {
                 input_held: false,
+                hold_every_origin: false,
                 preambles: Vec::new(),
                 admitted: Vec::new(),
                 compacts: Vec::new(),
@@ -794,6 +795,7 @@ fn restored_actor_shuts_down_when_start_gate_drops_unfired() {
             agent,
             super::ActorRestoration {
                 input_held: false,
+                hold_every_origin: false,
                 preambles: Vec::new(),
                 admitted: Vec::new(),
                 compacts: Vec::new(),

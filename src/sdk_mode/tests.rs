@@ -403,6 +403,49 @@ fn protocol_reset_replaces_runtime_without_destroying_previous_state(
     });
 }
 
+/// A legacy log's queued prompts restore as held root input that waits for
+/// the user: they are not continuing turns, so an explicit permission mode
+/// still applies.
+#[test]
+fn sdk_held_legacy_queue_is_not_continuing() {
+    const QUEUED: [&str; 2] = ["first queued prompt", "second queued prompt"];
+    let directory = tempfile::tempdir().unwrap();
+    let storage = StateDir::from_path(directory.path().to_path_buf());
+    let mut saved = StoredSession::new(
+        model_id(RESET_RESTORED_MODEL),
+        &directory.path().to_string_lossy(),
+    );
+    saved.save(&storage).unwrap();
+    let mut records: Vec<Value> = stored_journal(&storage, saved.id)
+        .unwrap()
+        .iter()
+        .map(|record| serde_json::from_str(&record.payload).unwrap())
+        .collect();
+    records.retain(|record| !matches!(record["t"].as_str(), Some("agent" | "state")));
+    records[0]["v"] = Value::from(LEGACY_LOG_VERSION);
+    records[0]["model"] = Value::from(RESET_RESTORED_MODEL);
+    records.push(serde_json::json!({"t": "queued", "messages": QUEUED}));
+    replace_stored_journal(&storage, &saved, LEGACY_LOG_VERSION, &records);
+    let mut params = reset_sdk_params(directory.path().to_path_buf());
+    params.cli = Cli::parse_from([
+        "makima",
+        "-c",
+        &saved.id.to_string(),
+        "--permission-mode",
+        PermissionMode::BypassPermissions.as_str(),
+    ]);
+    let (out_tx, _out_rx) = flume::unbounded();
+    let session = SdkSession::new(params, storage, out_tx).unwrap();
+    let resumed = session.current();
+    assert!(resumed.handle.continuing_root().is_empty());
+    assert!(resumed.handle.continuation_notice().is_none());
+    assert!(resumed.handle.permissions.is_yolo());
+    let actor = resumed.root.target.actor().unwrap();
+    assert!(actor.input_held());
+    assert_eq!(actor.snapshot().queued, QUEUED.len());
+    smol::block_on(resumed.close()).unwrap();
+}
+
 #[test]
 fn sdk_legacy_v2_plan_resume_preserves_saved_path_and_written_state_before_idle_reset() {
     use clap::Parser;

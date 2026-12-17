@@ -566,7 +566,10 @@ fn recovery_preserves_held_user_admission(continue_turns: bool) {
             seq: session.next_state_seq(),
             agent: Some(agent),
             generation: 0,
-            change: StateChange::InputHold { held: true },
+            change: StateChange::InputHold {
+                held: true,
+                every_origin: agent == child,
+            },
         });
     }
     let candidate = RecoveryCandidate::prepare_with_continuation(session, continue_turns).unwrap();
@@ -574,7 +577,7 @@ fn recovery_preserves_held_user_admission(continue_turns: bool) {
     for (agent, turn) in [(root, root_turn), (child, child_turn)] {
         let scope = &view.scopes[&Some(agent)];
         let origin = &scope.admitted[&turn];
-        assert!(scope.holds_input(origin, view.is_child(agent)));
+        assert!(scope.holds_input(origin));
         assert!(!scope.results.iter().any(|(id, _)| *id == turn));
     }
     assert_eq!(candidate.session().meta.input_draft.as_deref(), Some(DRAFT));
@@ -617,7 +620,7 @@ fn disabled_continuation_holds_unstarted_input_on_its_agent(continue_turns: bool
     for (agent, turn) in unstarted {
         let scope = &view.scopes[&Some(agent)];
         assert_eq!(scope.input_held, !continue_turns);
-        assert!(scope.admitted.contains_key(&turn));
+        assert_eq!(scope.holds_input(&scope.admitted[&turn]), !continue_turns);
         assert!(scope.turn_inputs.contains_key(&turn));
         assert!(!scope.results.iter().any(|(id, _)| *id == turn));
     }
@@ -906,7 +909,7 @@ fn held_root_queue(session: &StoredSession) -> Vec<String> {
         .admitted
         .iter()
         .map(|(turn, origin)| {
-            assert!(scope.holds_input(origin, false));
+            assert!(scope.holds_input(origin));
             serde_json::from_value::<AgentInput>(scope.turn_inputs[turn].clone())
                 .unwrap()
                 .message

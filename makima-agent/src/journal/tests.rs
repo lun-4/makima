@@ -82,7 +82,10 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
                         },
                         options: StoredOptions::default(),
                     }),
-                    StateChange::InputHold { held: true },
+                    StateChange::InputHold {
+                        held: true,
+                        every_origin: false,
+                    },
                     StateChange::Preamble {
                         id: preamble,
                         message: OUTPUT.into(),

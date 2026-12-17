@@ -169,13 +169,12 @@ impl AgentManagerHandle {
             .map_err(|error| ManagerError::InvalidGraph(error.to_string()))?;
         Ok(view
             .scopes
-            .iter()
-            .map(|(agent, scope)| {
-                let child = agent.is_some_and(|agent| view.is_child(agent));
+            .values()
+            .map(|scope| {
                 scope
                     .admitted
                     .values()
-                    .filter(|origin| !scope.holds_input(origin, child))
+                    .filter(|origin| !scope.holds_input(origin))
                     .count()
             })
             .sum())
@@ -251,7 +250,7 @@ impl AgentManagerHandle {
         let mut held = false;
         let mut count = 0;
         for (&turn, origin) in &scope.admitted {
-            if scope.holds_input(origin, child) {
+            if scope.holds_input(origin) {
                 continue;
             }
             if hold_unstarted
@@ -317,7 +316,10 @@ impl AgentManagerHandle {
                         .compacts
                         .keys()
                         .map(|&id| StateChange::CompactSettled { id })
-                        .chain(held.then_some(StateChange::InputHold { held: true }))
+                        .chain(held.then_some(StateChange::InputHold {
+                            held: true,
+                            every_origin: child,
+                        }))
                         .map(|change| JournalChange {
                             agent: Some(agent_id),
                             generation: scope.generation,

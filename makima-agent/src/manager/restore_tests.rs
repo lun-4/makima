@@ -2535,7 +2535,10 @@ fn restored_held_input_waits_for_the_next_submit(child: bool, origin: TurnOrigin
                         turn,
                         origin: origin.clone().into(),
                     },
-                    StateChange::InputHold { held: true },
+                    StateChange::InputHold {
+                        held: true,
+                        every_origin: child,
+                    },
                 ]
                 .into_iter()
                 .map(|change| JournalChange {
@@ -2596,6 +2599,98 @@ fn restored_held_input_waits_for_the_next_submit(child: bool, origin: TurnOrigin
             crate::TurnOutcome::Completed { .. }
         ));
         assert!(!journal.snapshot().fold().unwrap().scopes[&Some(id)].input_held);
+        manager.shutdown(HANG_GUARD).await;
+    });
+}
+
+/// Live, a child's failed turn holds only the user's queued input, as on
+/// the root: a parent's queued send still runs.
+#[test_case(false; "parent_send_only")]
+#[test_case(true; "parent_send_and_user_input")]
+fn failed_child_turn_holds_only_user_input(user_queued: bool) {
+    smol::block_on(async {
+        const PARENT_SEND_HELD: &str = "the parent's send waited behind the input hold";
+        let records = records();
+        let id = records[1].id;
+        let journal = journal(&records);
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        let (release, released) = flume::bounded::<()>(1);
+        let mut turns = 0;
+        let backend = MockBackend::STRICT
+            .with_input_hold()
+            .with_turn(move |_, context, _, _| {
+                turns += 1;
+                let gate = (turns == 1).then(|| released.clone());
+                Box::pin(async move {
+                    if let Some(gate) = gate {
+                        gate.recv_async().await.unwrap();
+                        return BackendResult::SetupFailed(None);
+                    }
+                    BackendResult::EnteredRun(crate::TurnOutcome::completed(
+                        context.agent_id,
+                        context.turn_id.unwrap(),
+                        TokenUsage::default(),
+                        0,
+                        crate::DoneReason::EndTurn,
+                    ))
+                })
+            });
+        manager
+            .ensure_resident_with(id, |_| async {
+                Ok(ResidentAgent {
+                    backend: Box::new(backend),
+                    initialize: Some(Box::new(|initialization| {
+                        Box::pin(async move {
+                            initialization
+                                .configure_parent_delivery(false)
+                                .map_err(|error| {
+                                    ReactivationError::Initialization(error.to_string())
+                                })
+                        })
+                    })),
+                    ..resident()
+                })
+            })
+            .await
+            .unwrap();
+        let actor = manager.actor(id).unwrap();
+        let submit = |origin| {
+            actor
+                .submit(
+                    AgentInput::new(String::new(), Vec::new()),
+                    None,
+                    String::new(),
+                    TurnAdmissionOptions {
+                        when: SubmitWhen::Queue,
+                        provenance: TurnProvenance {
+                            origin,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        let failing = submit(TurnOrigin::Plugin);
+        let user = user_queued.then(|| submit(TurnOrigin::User));
+        let parent_send = submit(TurnOrigin::Plugin);
+        release.send(()).unwrap();
+        assert!(matches!(
+            failing.wait().await,
+            crate::TurnOutcome::Failed { .. }
+        ));
+        let completed = or(parent_send.wait(), async {
+            smol::Timer::after(HANG_GUARD).await;
+            panic!("{PARENT_SEND_HELD}");
+        })
+        .await;
+        assert!(matches!(completed, crate::TurnOutcome::Completed { .. }));
+        assert!(actor.runtime_barrier().await.unwrap().is_quiescent());
+        assert_eq!(actor.input_held(), user_queued);
+        if let Some(user) = user {
+            assert!(actor.outcome(user.turn_id()).is_none());
+            assert_eq!(actor.snapshot().queued, 1);
+        }
         manager.shutdown(HANG_GUARD).await;
     });
 }
@@ -2665,7 +2760,10 @@ fn shell_preamble_survives_reopen_and_is_consumed_once(child: bool, when: Submit
                         turn: held,
                         origin: StoredTurnOrigin::User,
                     },
-                    StateChange::InputHold { held: true },
+                    StateChange::InputHold {
+                        held: true,
+                        every_origin: false,
+                    },
                 ]
                 .into_iter()
                 .map(|change| JournalChange {
