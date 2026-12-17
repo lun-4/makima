@@ -16,6 +16,8 @@ use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
 
 use crate::paths::canonicalize_clean;
 
+/// What [`fstype`] reports on Windows for a mapped or UNC network drive.
+const REMOTE_DRIVE: &str = "remote";
 const SHARED_FSTYPES: &[&str] = &[
     "nfs",
     "nfs4",
@@ -35,6 +37,7 @@ const SHARED_FSTYPES: &[&str] = &[
     "prl_fs",
     "fuse.grpcfuse",
     "fakeowner",
+    REMOTE_DRIVE,
 ];
 #[cfg(target_os = "linux")]
 const MOUNTINFO: &str = "/proc/self/mountinfo";
@@ -42,8 +45,6 @@ const MOUNTINFO: &str = "/proc/self/mountinfo";
 const MOUNTINFO_SEPARATOR: &str = " - ";
 const MOUNT_POINT_FIELD: usize = 4;
 pub const UNKNOWN_MOUNT_WARNING: &str = "cannot tell whether the state dir is on a shared mount, so it counts as local; if it is shared, run `makima storage serve` on the host";
-#[cfg(windows)]
-const REMOTE_DRIVE: &str = "remote";
 
 /// The fstype of the shared filesystem holding `path`, `None` when it is
 /// local. Fails when the filesystem cannot be told, as in a sandbox that
@@ -216,6 +217,7 @@ mod tests {
     #[test_case("prl_fs", true; "prl_fs")]
     #[test_case("fuse.grpcfuse", true; "grpcfuse")]
     #[test_case("fakeowner", true; "fakeowner")]
+    #[test_case(REMOTE_DRIVE, true; "windows_remote_drive")]
     #[test_case("ext4", false; "ext4")]
     #[test_case("btrfs", false; "btrfs")]
     fn shared_fstypes(fstype: &str, shared: bool) {
