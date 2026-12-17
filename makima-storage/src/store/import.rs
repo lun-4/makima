@@ -96,7 +96,7 @@ pub fn import_report_lines(summary: &ImportSummary) -> Vec<String> {
         return Vec::new();
     }
     vec![format!(
-        "migrated {}, {} failed (see log)",
+        "migrated {}, {} failed (see warnings)",
         summary.imported,
         summary.failed.len()
     )]
@@ -387,24 +387,35 @@ fn insert_log(store: &SqliteStore, session_id: &str, log: &Path) -> Result<u64, 
     Ok(next_ord)
 }
 
+enum Overlap {
+    Same,
+    /// The stored journal holds the whole log and more: the session was
+    /// imported, then resumed before its log moved to the archive.
+    LogIsPrefix,
+    Differs,
+}
+
 /// Pages through the stored journal and the log side by side.
-fn journal_matches(store: &SqliteStore, session_id: &str, log: &Path) -> Result<bool, ImportError> {
+fn compare_journal(
+    store: &SqliteStore,
+    session_id: &str,
+    log: &Path,
+) -> Result<Overlap, ImportError> {
     let mut lines = LogLines::open(log)?;
     let mut after = None;
     loop {
         let page = store.records(session_id, after, LOAD_PAGE_BYTES)?;
         for record in page.records {
-            if lines
-                .next()
-                .transpose()?
-                .is_none_or(|line| line != record.payload)
-            {
-                return Ok(false);
+            match lines.next().transpose()? {
+                None => return Ok(Overlap::LogIsPrefix),
+                Some(line) if line != record.payload => return Ok(Overlap::Differs),
+                Some(_) => {}
             }
         }
         match page.next_after {
             Some(next) => after = Some(next),
-            None => return Ok(lines.next().transpose()?.is_none()),
+            None if lines.next().transpose()?.is_none() => return Ok(Overlap::Same),
+            None => return Ok(Overlap::Differs),
         }
     }
 }
@@ -414,7 +425,7 @@ fn journal_matches(store: &SqliteStore, session_id: &str, log: &Path) -> Result<
 fn copy_log(store: &SqliteStore, session: &NewSession, log: &Path) -> Result<u64, ImportError> {
     store.import_begin(session)?;
     let copied = insert_log(store, &session.id, log).and_then(|records| {
-        if journal_matches(store, &session.id, log)? {
+        if matches!(compare_journal(store, &session.id, log)?, Overlap::Same) {
             Ok(records)
         } else {
             Err(ImportError::VerificationFailed)
@@ -545,9 +556,15 @@ fn stage_session(
         return Err(ImportError::PluginArchiveExists);
     }
 
+    // A stored journal at a newer version than the log was upgraded from
+    // it: makima writes no new v2 or v3 logs, so such a log is the one
+    // imported before.
     let records = match store.journal_head(session_id)? {
-        Some(head) if journal_matches(store, session_id, log)? => head.next_ord,
-        Some(_) => return Err(ImportError::StoredJournalDiffers),
+        Some(head) if head.log_version > session.log_version => head.next_ord,
+        Some(head) => match compare_journal(store, session_id, log)? {
+            Overlap::Same | Overlap::LogIsPrefix => head.next_ord,
+            Overlap::Differs => return Err(ImportError::StoredJournalDiffers),
+        },
         None => copy_log(store, &session, log)?,
     };
     if has_plugin_state {
