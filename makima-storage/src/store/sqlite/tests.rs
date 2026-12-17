@@ -172,15 +172,47 @@ fn rewriting_session_is_hidden_until_its_head_is_read() {
     assert!(store.list(&ListFilter::default()).unwrap().is_empty());
     assert_eq!(store.latest(&CwdKey::new(CWD)).unwrap(), None);
     assert_eq!(
-        store.records(&id, None, usize::MAX),
-        Err(StoreError::NotFound(id.clone()))
-    );
-    assert_eq!(
         store.append(&lease, &id, 1, vec![msg(1, "b")]),
         Err(StoreError::NotFound(id.clone()))
     );
     assert!(store.journal_head(&id).unwrap().is_some());
     assert_eq!(store.list(&ListFilter::default()).unwrap().len(), 1);
+}
+
+enum AbandonedRewriteOp {
+    Latest,
+    Records,
+    Delete,
+}
+
+/// A writer that died mid-rewrite leaves the session `rewriting`; a
+/// long-lived store must not hide it from these until someone lists.
+#[test_case(AbandonedRewriteOp::Latest; "latest_finds_it")]
+#[test_case(AbandonedRewriteOp::Records; "records_reads_it")]
+#[test_case(AbandonedRewriteOp::Delete; "delete_removes_it")]
+fn abandoned_rewrite_is_finished_by(op: AbandonedRewriteOp) {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let (id, lease) = published(&store, vec![msg(0, "a")]);
+    set_phase(&store, &id, REWRITING, clock.clock()());
+    clock.advance(ABANDONED_AFTER + BEAT_STEP);
+
+    match op {
+        AbandonedRewriteOp::Latest => {
+            assert_eq!(store.latest(&CwdKey::new(CWD)).unwrap(), Some(id));
+        }
+        AbandonedRewriteOp::Records => {
+            assert_eq!(
+                store.records(&id, None, usize::MAX).unwrap().records.len(),
+                1
+            );
+        }
+        AbandonedRewriteOp::Delete => {
+            store.delete_session(&id, Some(&lease)).unwrap();
+            assert_eq!(session_rows(&store, &id), 0);
+        }
+    }
 }
 
 fn open(root: &Path, clock: &ManualClock) -> SqliteStore {
@@ -322,6 +354,36 @@ fn open_sweeps_orphans_and_unfinished_phases() {
     assert!(!archive(dir.path(), &deleting).exists());
     assert_eq!(plugin_rows(&reopened, &unpublished), 0);
     assert_eq!(plugin_rows(&reopened, &claimed), 1);
+}
+
+#[test]
+fn sweep_keeps_leases_beaten_while_it_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let beating = open(dir.path(), &clock);
+    let (importing, _) = published(&store, vec![msg(0, "a")]);
+    set_phase(&store, &importing, IMPORTING, clock.clock()());
+    let unpublished = MakimaId::generate().to_string();
+    let lease = plugin_state_for(&beating, &unpublished);
+    let hook_clock = clock.clone();
+    *store.chunk_hook.lock_unpoisoned() = Some(Box::new(move || {
+        hook_clock.advance(PAST_STALE);
+        assert_eq!(beating.heartbeat(&lease).unwrap(), LockBeat::Held);
+    }));
+
+    store.sweep().unwrap();
+    drop(store.chunk_hook.lock_unpoisoned().take());
+
+    assert_eq!(plugin_rows(&store, &unpublished), 1);
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM session_leases WHERE session_id = ?1",
+            &unpublished
+        ),
+        1
+    );
 }
 
 #[test_case(Duration::ZERO, 1; "sweep_leaves_recent_delete_alone")]
