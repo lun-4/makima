@@ -36,7 +36,7 @@ use super::{
     AGENT_SHUTDOWN_TIMEOUT, EventLoop, InternalEvent, LOCK_LOST_REPLACEMENT_ERR, RuntimeTarget,
     SessionRuntime, SpawnCtx, assign_session_focus, bounded_session_op, close_coordinator,
     discard_session, drain_session_tool_lifecycles, ensure_replacement_lock_available,
-    release_lock_state, replace_session_runtime,
+    release_when_saved, replace_session_runtime,
 };
 
 pub(super) const RUNTIME_GONE_ERR: &str = "session closed while its model was preparing";
@@ -780,7 +780,7 @@ impl EventLoop<'_> {
             {
                 warn!(%error, "old session writer drain failed");
             }
-            if let Err(error) = smol::unblock(move || release_lock_state(session_lock)).await {
+            if let Err(error) = release_when_saved(&checkpoint, session_lock).await {
                 warn!(%error, "old session lock release failed");
             }
             drop(held);

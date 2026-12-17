@@ -18,7 +18,7 @@ use makima_storage::{
         Session, SessionError, SessionRecord, append_record, initialize_session, journal_records,
     },
     store::{
-        AppendAck as StoreAck, LeaseToken, RecordIn, Store, StoreError, StoreStatus,
+        AppendAck as StoreAck, JournalHead, LeaseToken, RecordIn, Store, StoreError, StoreStatus,
         WRITE_BATCH_BYTES,
     },
 };
@@ -26,7 +26,7 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, VecDeque},
     fmt::Display,
-    future::Future,
+    future::{self, Future},
     mem,
     path::PathBuf,
     pin::{Pin, pin},
@@ -103,6 +103,8 @@ struct Request {
 
 enum Payload {
     Close,
+    /// Answered once every request before it is saved, or the writer stops.
+    Settle,
     Records(Vec<Record>),
     Fork(Box<Record>),
     Recovery(Vec<Record>),
@@ -112,7 +114,7 @@ enum Payload {
 impl Payload {
     fn count(&self) -> usize {
         match self {
-            Self::Close => 0,
+            Self::Close | Self::Settle => 0,
             Self::Records(records) | Self::Recovery(records) => records.len(),
             Self::Fork(_) | Self::AgentRevision(_) => 1,
         }
@@ -196,10 +198,7 @@ impl SessionWriter {
         writers.insert(key.clone(), writer.clone());
         if let Some(lease) = lease {
             let leased_writer = writer.clone();
-            lease.on_release(move || {
-                evict(&key, &leased_writer);
-                drop(leased_writer.close());
-            });
+            lease.on_release(move || evict(&key, &leased_writer));
         }
         Ok(writer)
     }
@@ -275,6 +274,13 @@ impl SessionWriter {
     /// Discards unsaved records and stops this writer. Use only before deletion.
     pub fn close(&self) -> Receipt {
         self.enqueue(Payload::Close, None)
+    }
+
+    /// Resolves once every record queued before it is saved, and fails only
+    /// once the writer gave up or closed. Unlike a drain, a failed write that
+    /// is still being retried does not answer it.
+    pub async fn settle(&self) -> Result<(), WriterError> {
+        self.enqueue(Payload::Settle, None).await.map(drop)
     }
 
     #[cfg(debug_assertions)]
@@ -420,9 +426,59 @@ fn encode_payload(records: &[Record], fork: bool, seq: &mut u64) -> Result<Vec<u
 
 enum Landed {
     Committed(StoreAck),
-    Missing,
+    /// With the journal head, when the session still exists.
+    Missing(Option<JournalHead>),
     /// Only a retry of the identical append can tell.
     Unknown,
+}
+
+/// How sending one chunk of a batch ended.
+enum Written {
+    Committed(StoreAck),
+    /// The batch ended without it; false once the writer stopped too.
+    Ended(bool),
+}
+
+/// Splits `records` into runs of at most `WRITE_BATCH_BYTES`; a larger
+/// record goes alone.
+fn chunked(records: Vec<RecordIn>) -> Vec<Vec<RecordIn>> {
+    let mut chunks: Vec<Vec<RecordIn>> = Vec::new();
+    let mut bytes = 0;
+    for record in records {
+        let size = record.payload.len();
+        match chunks.last_mut() {
+            Some(chunk) if bytes + size <= WRITE_BATCH_BYTES => chunk.push(record),
+            _ => {
+                chunks.push(vec![record]);
+                bytes = 0;
+            }
+        }
+        bytes += size;
+    }
+    chunks
+}
+
+/// Whether the journal holds exactly `expected` from `base_ord`. Blocks on
+/// the store.
+fn stored_from(
+    store: &dyn Store,
+    session_id: &str,
+    base_ord: u64,
+    expected: &[String],
+) -> Result<bool, StoreError> {
+    let limit = expected.iter().map(String::len).sum();
+    let mut after = base_ord.checked_sub(1);
+    let mut stored = Vec::with_capacity(expected.len());
+    while stored.len() < expected.len() {
+        let page = store.records(session_id, after, limit)?;
+        stored.extend(page.records.into_iter().map(|record| record.payload));
+        match page.next_after {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    stored.truncate(expected.len());
+    Ok(stored == expected)
 }
 
 /// One store write: the records of one or more requests, encoded once.
@@ -557,7 +613,11 @@ impl Actor {
             let error = writer_error(self.session_id, error);
             self.report(Some(error.clone()));
             self.fail_atomic(&error);
-            for request in &mut self.pending {
+            for request in self
+                .pending
+                .iter_mut()
+                .filter(|request| !matches!(request.payload, Payload::Settle))
+            {
                 let _ = request.reply.try_send(Err(error.clone()));
                 let (reply, receiver) = flume::bounded(1);
                 drop(receiver);
@@ -582,12 +642,18 @@ impl Actor {
             guard,
             reply,
         } = self.pending.pop_front()?;
+        if let Payload::Settle = payload {
+            let _ = reply.send(Ok(AppendAck {
+                next_seq: self.next_seq,
+            }));
+            return None;
+        }
         let lease = guard.map(|guard| guard.lease().clone());
         let count = payload.count();
         let atomic = payload.is_atomic();
         let mut seq = self.next_seq;
         let encoded = match &payload {
-            Payload::Close => unreachable!("close is taken before batching"),
+            Payload::Close | Payload::Settle => unreachable!("taken before batching"),
             Payload::Records(records) | Payload::Recovery(records) => {
                 encode_payload(records, false, &mut seq)
             }
@@ -661,13 +727,38 @@ impl Actor {
         let _ = reply.send(Err(writer_error(self.session_id, error)));
     }
 
-    /// Sends `batch` until the store acknowledges it. False when the writer
-    /// closed or gave up meanwhile.
+    /// Sends `batch` until the store acknowledges it. A plain batch goes in
+    /// chunks of at most `WRITE_BATCH_BYTES`, so one large append never
+    /// outgrows a store call; an atomic one goes whole. False when the
+    /// writer closed or gave up meanwhile.
     async fn write(&mut self, mut batch: Batch) -> bool {
         if batch.records.is_empty() {
             self.acknowledge(batch);
             return true;
         }
+        let records = mem::take(&mut batch.records);
+        let chunks = match batch.atomic {
+            true => vec![records],
+            false => chunked(records),
+        };
+        for chunk in chunks {
+            let saved = chunk.len();
+            match self.write_chunk(&mut batch, chunk).await {
+                Written::Committed(ack) => {
+                    self.next_ord = ack.next_ord;
+                    self.next_seq = ack.next_seq;
+                    batch.count -= saved;
+                    self.status.lock_unpoisoned().unsaved_records -= saved;
+                }
+                Written::Ended(go_on) => return go_on,
+            }
+        }
+        self.acknowledge(batch);
+        true
+    }
+
+    /// Sends one chunk of `batch` until the store acknowledges it.
+    async fn write_chunk(&mut self, batch: &mut Batch, chunk: Vec<RecordIn>) -> Written {
         let mut backoff = self.initial_backoff;
         let mut unknown = 0;
         loop {
@@ -678,7 +769,7 @@ impl Actor {
                 self.session_id,
                 self.next_ord,
             );
-            let (lease, records) = (batch.lease.clone(), batch.records.clone());
+            let (lease, records) = (batch.lease.clone(), chunk.clone());
             let result = self
                 .stalled(smol::unblock(move || {
                     with_lease(&*store, state.as_ref(), id, lease.as_ref(), |lease| {
@@ -687,19 +778,29 @@ impl Actor {
                 }))
                 .await;
             let error = match result {
-                Ok(ack) => return self.committed(ack, batch),
+                Ok(ack) => return Written::Committed(ack),
                 Err(error) => error,
             };
             let mut kind = failure(&error);
+            if batch.atomic && matches!(error, SessionError::Store(StoreError::TooLarge { .. })) {
+                return Written::Ended(self.fail_batch(batch, error));
+            }
             if batch.atomic && kind == Failure::Transient {
-                match self.landed(base_ord, batch.records.len()).await {
-                    Landed::Committed(ack) => return self.committed(ack, batch),
-                    Landed::Missing => return self.fail_batch(batch, error),
+                match self.landed(base_ord, &chunk).await {
+                    Landed::Committed(ack) => return Written::Committed(ack),
+                    Landed::Missing(head) => {
+                        if let Some(head) = head {
+                            self.next_ord = head.next_ord;
+                            self.next_seq = head.next_seq;
+                        }
+                        return Written::Ended(self.fail_batch(batch, error));
+                    }
                     Landed::Unknown => {
                         unknown += 1;
                         if unknown == MAX_UNKNOWN_ATOMIC_ATTEMPTS {
                             self.head_unknown = true;
-                            return self.fail_batch(batch, format!("{error}; {OUTCOME_UNKNOWN}"));
+                            let error = format!("{error}; {OUTCOME_UNKNOWN}");
+                            return Written::Ended(self.fail_batch(batch, error));
                         }
                         kind = Failure::Unreachable;
                     }
@@ -710,11 +811,11 @@ impl Actor {
                 if batch.atomic {
                     self.status.lock_unpoisoned().unsaved_records -= batch.count;
                 }
-                for reply in batch.replies {
+                for reply in mem::take(&mut batch.replies) {
                     let _ = reply.send(Err(error.clone()));
                 }
                 self.refuse(error).await;
-                return false;
+                return Written::Ended(false);
             }
             let error = writer_error(self.session_id, error);
             let retained = batch.count;
@@ -734,7 +835,7 @@ impl Actor {
             backoff = (backoff * 2).min(MAX_BACKOFF);
             self.pending.extend(self.rx.try_iter());
             if self.close_if_requested() {
-                return false;
+                return Written::Ended(false);
             }
             if !batch.atomic {
                 self.fail_atomic(&error);
@@ -743,11 +844,11 @@ impl Actor {
     }
 
     /// Fails every request of the atomic {batch}; the writer goes on.
-    fn fail_batch(&self, batch: Batch, error: impl ToString) -> bool {
+    fn fail_batch(&self, batch: &mut Batch, error: impl ToString) -> bool {
         let error = writer_error(self.session_id, error);
         self.status.lock_unpoisoned().unsaved_records -= batch.count;
         self.report(Some(error.clone()));
-        for reply in batch.replies {
+        for reply in mem::take(&mut batch.replies) {
             let _ = reply.send(Err(error.clone()));
         }
         true
@@ -785,13 +886,6 @@ impl Actor {
         }
     }
 
-    fn committed(&mut self, ack: StoreAck, batch: Batch) -> bool {
-        self.next_ord = ack.next_ord;
-        self.next_seq = ack.next_seq;
-        self.acknowledge(batch);
-        true
-    }
-
     fn acknowledge(&self, batch: Batch) {
         {
             let mut status = self.status.lock_unpoisoned();
@@ -825,18 +919,30 @@ impl Actor {
         update_journals(&self.journals, error.map(|error| error.to_string()));
     }
 
-    /// Whether a failed atomic append of `count` records at `base_ord`
-    /// committed anyway, which a transient error can hide.
-    async fn landed(&self, base_ord: u64, count: usize) -> Landed {
+    /// Whether a failed atomic append of `records` at `base_ord` committed
+    /// anyway, which a transient error can hide: the journal holds exactly
+    /// them from `base_ord`, whatever was appended after.
+    async fn landed(&self, base_ord: u64, records: &[RecordIn]) -> Landed {
         let (store, id) = (Arc::clone(&self.store), self.session_id.to_string());
-        match smol::unblock(move || store.journal_head(&id)).await {
-            Ok(Some(head)) if head.next_ord == base_ord + count as u64 => {
-                Landed::Committed(StoreAck {
-                    next_ord: head.next_ord,
-                    next_seq: head.next_seq,
-                })
-            }
-            Ok(_) => Landed::Missing,
+        let expected: Vec<String> = records
+            .iter()
+            .map(|record| record.payload.clone())
+            .collect();
+        let found = smol::unblock(move || {
+            let Some(head) = store.journal_head(&id)? else {
+                return Ok((None, false));
+            };
+            let end = base_ord + expected.len() as u64;
+            let stored = head.next_ord >= end && stored_from(&*store, &id, base_ord, &expected)?;
+            Ok::<_, StoreError>((Some(head), stored))
+        })
+        .await;
+        match found {
+            Ok((Some(head), true)) => Landed::Committed(StoreAck {
+                next_ord: head.next_ord,
+                next_seq: head.next_seq,
+            }),
+            Ok((head, _)) => Landed::Missing(head),
             Err(error) => {
                 warn!(session_id = %self.session_id, %error, "journal head unknown after a failed atomic append; retrying it");
                 Landed::Unknown
@@ -876,29 +982,42 @@ impl Actor {
 
     /// Waits out `backoff` before a retry. An unreachable store cuts it short
     /// once it reports itself connected again, so queued records land as soon
-    /// as it is back. `status_changed` was taken before the failed call.
+    /// as it is back, and a close cuts it short at once. Requests that arrive
+    /// meanwhile join the queue. `status_changed` was taken before the failed
+    /// call.
     async fn back_off(
-        &self,
+        &mut self,
         backoff: Duration,
         mut status_changed: EventListener,
         unreachable: bool,
     ) {
+        let (store, rx, pending) = (&self.store, &self.rx, &mut self.pending);
         let timer = async {
             smol::Timer::after(backoff).await;
         };
-        if !unreachable {
-            return timer.await;
-        }
         let reconnected = async {
+            if !unreachable {
+                return future::pending().await;
+            }
             loop {
                 status_changed.await;
-                status_changed = self.store.subscribe_status();
-                if self.store.status() == StoreStatus::Connected {
+                status_changed = store.subscribe_status();
+                if store.status() == StoreStatus::Connected {
                     return;
                 }
             }
         };
-        smol::future::or(timer, reconnected).await;
+        let closed = async {
+            while let Ok(request) = rx.recv_async().await {
+                let close = matches!(request.payload, Payload::Close);
+                pending.push_back(request);
+                if close {
+                    return;
+                }
+            }
+            future::pending().await
+        };
+        smol::future::or(timer, smol::future::or(reconnected, closed)).await;
     }
 
     /// A write the store never confirms raises no error, so flag it as

@@ -45,6 +45,8 @@ pub enum GateCall<'a> {
     Append(&'a [RecordIn]),
     /// A lease claim on the session with this id.
     Claim(&'a str),
+    /// A heartbeat of a lease on the session with this id.
+    Heartbeat(&'a str),
     /// A plugin-state read, write or delete.
     PluginState,
 }
@@ -187,7 +189,7 @@ impl Store for GateStore {
     }
 
     fn heartbeat(&self, lease: &LeaseToken) -> Result<LockBeat, StoreError> {
-        check_thread();
+        self.pass(GateCall::Heartbeat(&lease.session_id))?;
         self.inner.heartbeat(lease)
     }
 

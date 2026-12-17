@@ -4,7 +4,10 @@ use crate::event_loop::lifecycle::{DRAFT_CARRIED, OPEN_PANICKED, Opening, RUNTIM
 use crate::event_loop::lock::mark_runtime_lock_lost;
 use crate::model_id;
 use makima_storage::plugin_session::PluginSession;
+use makima_storage::store::fault::FaultStore;
 use makima_storage::store::sqlite::DB_FILE;
+use std::cell::OnceCell;
+use std::sync::atomic::AtomicBool;
 use test_case::test_case;
 
 const STORE_COMPANION_SUFFIXES: [&str; 2] = ["-wal", "-shm"];
@@ -753,6 +756,82 @@ fn retired_writer_with_unsaved_records_stays_until_shutdown() {
                 .flat_map(|(_, writer)| writer)
                 .any(|writer| writer.status().unsaved_records == 1)
         );
+    });
+}
+
+/// A tab parked while the store is unreachable keeps its lease beating and
+/// its writer's unsaved records: they land once the store is back, or
+/// shutdown reports them.
+#[test_case(true; "store_comes_back")]
+#[test_case(false; "shutdown_while_disconnected")]
+fn parked_tab_keeps_unsaved_records_through_an_outage(reconnects: bool) {
+    const UNSAVED: &str = "written while disconnected";
+    const NEVER_HELD: &str = "the retirement neither held its lease nor ended";
+    const NEVER_LANDED: &str = "the parked tab's records never landed";
+    let installed = OnceCell::new();
+    let runtime = |harness: &mut RuntimeHarness| {
+        let storage = harness.ctx().storage.clone();
+        let fault = Arc::new(FaultStore::new(storage.store().unwrap()));
+        let beaten = Arc::new(AtomicBool::new(false));
+        let beat = Arc::clone(&beaten);
+        let store = GateStore::new(Arc::clone(&fault) as Arc<dyn Store>, move |call| {
+            if let GateCall::Heartbeat(_) = call {
+                beat.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        });
+        makima_storage::store::install(&storage, Arc::new(store));
+        installed.set((fault, beaten)).ok().unwrap();
+        harness.runtime(harness.session())
+    };
+    with_event_loop_runtime(runtime, |event_loop| {
+        let (fault, beaten) = installed.get().unwrap();
+        let storage = event_loop.ctx.storage.clone();
+        let id = event_loop.sessions[0].id();
+        let stored = AppSession::load(id, &storage).unwrap();
+        let writer = SessionWriter::open_session(&storage, &stored).unwrap();
+        let spare = event_loop
+            .ctx
+            .spawn_runtime(event_loop.blank_seed(None).0, None)
+            .unwrap();
+        event_loop.push_runtime(spare);
+        fault.fail_writes(Some(StoreError::Disconnected));
+        fault.set_status(Some(StoreStatus::Disconnected { since_ms: 0 }));
+        let title = SessionRecord::Title {
+            title: UNSAVED.into(),
+        };
+        assert!(smol::block_on(writer.append(vec![title])).is_err());
+
+        let parked = event_loop.remove_runtime(0);
+        let persistence = parked.checkpoint.clone();
+        event_loop.retire_in_background(Some(persistence.clone()), parked.park());
+        smol::block_on(poll_until(HANG_GUARD, || {
+            (beaten.load(Ordering::SeqCst) || event_loop.retiring[0].0.is_finished()).then_some(())
+        }))
+        .expect(NEVER_HELD);
+        assert!(!event_loop.retiring[0].0.is_finished());
+        assert_eq!(persistence.status().unsaved_records, 1);
+
+        if !reconnects {
+            event_loop.join_retiring(Instant::now());
+            assert_eq!(persistence.status().unsaved_records, 1);
+        }
+        fault.fail_writes(None);
+        fault.set_status(None);
+        if !reconnects {
+            return;
+        }
+        smol::block_on(poll_until(HANG_GUARD, || {
+            event_loop.retiring[0].0.is_finished().then_some(())
+        }))
+        .expect(NEVER_LANDED);
+        let landed = stored_payloads(&storage, &id)
+            .iter()
+            .filter(|payload| payload.contains(UNSAVED))
+            .count();
+        assert_eq!(landed, 1);
+        assert_eq!(persistence.status().unsaved_records, 0);
+        assert!(session_lock::claim(&storage, &id).unwrap().is_some());
     });
 }
 

@@ -2,15 +2,18 @@ use std::time::Duration;
 
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
+use makima_agent::session::SessionPersistence;
 use makima_domain::id::MakimaId;
 use makima_storage::StateDir;
-use makima_storage::session_lock::{self, ClaimedSessionLock, SessionPublicationGuard};
+use makima_storage::session_lock::{
+    self, ClaimedSessionLock, LockHeartbeat, SessionPublicationGuard,
+};
 use makima_storage::store::StoreError;
 use tracing::warn;
 
 use crate::components::ExitRequest;
 
-use super::{AGENT_SHUTDOWN_TIMEOUT, InternalEvent, SessionRuntime};
+use super::{AGENT_SHUTDOWN_TIMEOUT, InternalEvent, SessionRuntime, has_unsaved};
 
 pub(super) const LOCK_LOST_MSG: &str =
     "Session lock lost to another process; stopping without saving";
@@ -204,6 +207,30 @@ pub(super) fn release_lock_state(state: Option<SessionLockState>) -> Result<()> 
         LockSettlement::Lost | LockSettlement::None => Ok(()),
         LockSettlement::TimedOut => Err(eyre!(HEARTBEAT_TIMED_OUT)),
     }
+}
+
+/// Releases {state} once {writer} saved what it still holds. While the store
+/// is out of reach that waits: the lease keeps beating meanwhile, so the
+/// records land under it once the store is back instead of being lost.
+pub(super) async fn release_when_saved(
+    writer: &SessionPersistence,
+    state: Option<SessionLockState>,
+) -> Result<()> {
+    if !has_unsaved(writer) {
+        return smol::unblock(move || release_lock_state(state)).await;
+    }
+    let lease = match smol::unblock(move || settle_lock_state(state, AGENT_SHUTDOWN_TIMEOUT)).await
+    {
+        LockSettlement::Held(lease) => lease,
+        LockSettlement::TimedOut => return Err(eyre!(HEARTBEAT_TIMED_OUT)),
+        LockSettlement::Lost | LockSettlement::None => return Ok(()),
+    };
+    let heartbeat = LockHeartbeat::spawn(lease, || {});
+    if let Err(error) = writer.settle().await {
+        warn!(%error, "retired session writer stopped with unsaved records");
+    }
+    smol::unblock(move || drop(heartbeat)).await;
+    Ok(())
 }
 
 /// Blocks on the store.

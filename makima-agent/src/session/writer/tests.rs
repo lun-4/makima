@@ -14,8 +14,8 @@ use makima_storage::session_lock;
 use makima_storage::session_state::StateChange;
 use makima_storage::sessions::{LegacyPlan, SESSIONS_DIR, SessionMeta, StoredPost, load_jsonl};
 use makima_storage::store::{
-    CwdKey, NewSession, RecordIn, SqliteStore, Store, StoreError, StoreStatus, WRITE_BATCH_BYTES,
-    fault::FaultStore,
+    CwdKey, LeaseToken, NewSession, RecordIn, SqliteStore, Store, StoreError, StoreStatus,
+    WRITE_BATCH_BYTES, fault::FaultStore,
 };
 use serde_json::{Value, json};
 use std::{
@@ -40,6 +40,7 @@ const INJECTED: &str = "injected store failure";
 const LEGACY_VERSION: u32 = 2;
 const ROOT_ALIAS: &str = "alias";
 const BLOCKER: &str = "blocker";
+const FOREIGN: &str = "foreign";
 const OVERSIZED_BYTES: usize = 1 << 20;
 /// Big appends queued behind a blocked write; three of them overflow one batch.
 const QUEUED_BIG_APPENDS: usize = 6;
@@ -453,7 +454,7 @@ fn reconnect_ends_backoff_and_clears_not_saved_notice(initialized: bool) {
                 let first_write = match call {
                     GateCall::Append(_) => initialized,
                     GateCall::Head | GateCall::Publish(_) => !initialized,
-                    GateCall::Claim(_) | GateCall::PluginState => false,
+                    GateCall::Claim(_) | GateCall::Heartbeat(_) | GateCall::PluginState => false,
                 };
                 if first_write && !disconnected {
                     disconnected = true;
@@ -699,6 +700,204 @@ fn coalesced_appends_split_at_batch_budget() {
             .chain(ids.iter().map(String::as_str))
             .collect();
         assert_eq!(stored, expected);
+    });
+}
+
+fn big_outputs(prefix: &str) -> Vec<Record> {
+    (0..QUEUED_BIG_APPENDS)
+        .map(|index| Record::Out {
+            id: format!("{prefix}-{index}").into(),
+            d: crate::ToolOutput::Plain("x".repeat(BIG_OUTPUT_BYTES).into()),
+        })
+        .collect()
+}
+
+#[test]
+fn one_append_over_batch_budget_goes_in_chunks() {
+    smol::block_on(async {
+        const PREFIX: &str = "big";
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session();
+        let (sizes_tx, sizes) = flume::unbounded();
+        let (writer, store) = gated_writer(tmp.path(), &session, move |call| {
+            if let GateCall::Append(records) = call {
+                let bytes: usize = records.iter().map(|record| record.payload.len()).sum();
+                sizes_tx.send(bytes).unwrap();
+            }
+            Ok(())
+        });
+        writer.append(Vec::new()).await.unwrap();
+
+        writer.append(big_outputs(PREFIX)).await.unwrap();
+
+        let calls: Vec<usize> = sizes.try_iter().collect();
+        assert!(calls.len() > 1, "{calls:?}");
+        assert!(
+            calls.iter().all(|bytes| *bytes <= WRITE_BATCH_BYTES),
+            "{calls:?}"
+        );
+        let records = stored_records(&*store, &session, 0);
+        let stored: Vec<&str> = outputs(&records)
+            .iter()
+            .map(|record| record["id"].as_str().unwrap())
+            .collect();
+        let expected: Vec<String> = (0..QUEUED_BIG_APPENDS)
+            .map(|index| format!("{PREFIX}-{index}"))
+            .collect();
+        assert_eq!(stored, expected);
+        assert_eq!(writer.status().unsaved_records, 0);
+    });
+}
+
+/// An atomic write stays one store call; one the store refuses as too large
+/// fails alone and the writer goes on.
+#[test]
+fn atomic_write_over_store_limit_fails_without_abandoning() {
+    smol::block_on(async {
+        const FOLLOWING: &str = "following";
+        let (tmp, dir) = state();
+        let session = session();
+        let lease = session_lock::claim(&dir, &session.id).unwrap().unwrap();
+        let too_large = StoreError::TooLarge {
+            bytes: WRITE_BATCH_BYTES + 1,
+            limit: WRITE_BATCH_BYTES,
+        };
+        let refused = too_large.clone();
+        let (writer, store) = gated_writer(tmp.path(), &session, move |call| match call {
+            GateCall::Append(records)
+                if records
+                    .iter()
+                    .map(|record| record.payload.len())
+                    .sum::<usize>()
+                    > WRITE_BATCH_BYTES =>
+            {
+                Err(refused.clone())
+            }
+            _ => Ok(()),
+        });
+        writer.bind_publication_guard(Some(lease.publication_guard()));
+        writer.append(Vec::new()).await.unwrap();
+        let published = store.load_all(&session.id.to_string()).unwrap().len();
+
+        let error = writer
+            .append_recovery(big_outputs("recovery"), lease.publication_guard())
+            .await
+            .unwrap_err();
+
+        assert!(error.message.contains(&too_large.to_string()), "{error:?}");
+        assert!(!error.message.contains(ABANDONED), "{error:?}");
+        writer.append(vec![output(FOLLOWING)]).await.unwrap();
+        let records = stored_records(&*store, &session, published);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["id"], FOLLOWING);
+        assert_eq!(writer.status().unsaved_records, 0);
+    });
+}
+
+/// Appends one record of another writer at the journal head under `lease`.
+fn append_foreign(store: &dyn Store, lease: &LeaseToken) {
+    let head = store.journal_head(&lease.session_id).unwrap().unwrap();
+    let record = RecordIn {
+        kind: "out".into(),
+        payload: json!({"t": "out", "id": FOREIGN, "d": FOREIGN, "seq": head.next_seq}).to_string(),
+    };
+    store
+        .append(lease, &lease.session_id, head.next_ord, vec![record])
+        .unwrap();
+}
+
+/// After an atomic write fails with its outcome unclear, the records at its
+/// place in the journal tell whether it landed, not the journal length:
+/// another append may have moved the head past it either way.
+#[test_case(true; "committed_then_another_append")]
+#[test_case(false; "another_append_instead")]
+fn atomic_outcome_is_read_from_the_records_it_wrote(committed: bool) {
+    smol::block_on(async {
+        const FOLLOWING: &str = "following";
+        const FORK: &str = "fork";
+        let (tmp, dir) = state();
+        let session = session();
+        let lease = session_lock::claim(&dir, &session.id).unwrap().unwrap();
+        let inner: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
+        let armed = Arc::new(AtomicBool::new(false));
+        let (gate_armed, after_armed) = (Arc::clone(&armed), Arc::clone(&armed));
+        let (gate_store, after_store) = (Arc::clone(&inner), Arc::clone(&inner));
+        let (gate_lease, after_lease) = (lease.lease().clone(), lease.lease().clone());
+        let store = Arc::new(
+            GateStore::new(inner, move |call| {
+                if let GateCall::Append(_) = call
+                    && !committed
+                    && gate_armed.swap(false, Ordering::SeqCst)
+                {
+                    append_foreign(&*gate_store, &gate_lease);
+                    return Err(injected());
+                }
+                Ok(())
+            })
+            .after_append(move || {
+                if committed && after_armed.swap(false, Ordering::SeqCst) {
+                    append_foreign(&*after_store, &after_lease);
+                    return Err(injected());
+                }
+                Ok(())
+            }),
+        );
+        let writer = SessionWriter::with_store(Arc::clone(&store) as Arc<dyn Store>, &session);
+        writer.bind_publication_guard(Some(lease.publication_guard()));
+        writer.append(Vec::new()).await.unwrap();
+        let published = store.load_all(&session.id.to_string()).unwrap().len();
+        armed.store(true, Ordering::SeqCst);
+
+        let forked = writer.append_fork(fork()).await;
+        assert_eq!(forked.is_ok(), committed, "{forked:?}");
+        writer.append(vec![output(FOLLOWING)]).await.unwrap();
+
+        let records = stored_records(&*store, &session, published);
+        let stored: Vec<&str> = records
+            .iter()
+            .map(|record| match record["t"].as_str().unwrap() {
+                "out" => record["id"].as_str().unwrap(),
+                kind => kind,
+            })
+            .collect();
+        let expected = match committed {
+            true => vec![FORK, FOREIGN, FOLLOWING],
+            false => vec![FOREIGN, FOLLOWING],
+        };
+        assert_eq!(stored, expected);
+        assert_eq!(writer.status().unsaved_records, 0);
+    });
+}
+
+/// A close during a retry's backoff stops the writer at once.
+#[test_case(StoreError::Disconnected; "unreachable")]
+#[test_case(injected(); "transient")]
+fn close_ends_backoff(error: StoreError) {
+    smol::block_on(async {
+        const NEVER_CLOSED: &str = "the close waited out the backoff";
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session();
+        let inner: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
+        let (gate, _appends) = failing_appends(usize::MAX, error);
+        let writer = SessionWriter::spawn(
+            HANG_GUARD,
+            ENDLESS_BACKOFF,
+            Target {
+                store: Arc::new(GateStore::new(inner, gate)),
+                state: None,
+                session: session.clone(),
+            },
+        );
+        writer.append(Vec::new()).await.unwrap();
+        assert!(writer.append(vec![output("retried")]).await.is_err());
+
+        or(writer.close(), async {
+            smol::Timer::after(HANG_GUARD).await;
+            panic!("{NEVER_CLOSED}");
+        })
+        .await
+        .unwrap();
+        assert_eq!(writer.status().unsaved_records, 0);
     });
 }
 
@@ -975,10 +1174,6 @@ fn lease_handoff_reopens_journal_and_preserves_record_order() {
         assert!(Arc::ptr_eq(&first.0, &shared.0));
         let first_ack = first.append(vec![output(FIRST)]).await.unwrap();
         first_lease.release().unwrap();
-        assert_eq!(
-            first.append(Vec::new()).await.unwrap_err().message.as_ref(),
-            CLOSED
-        );
 
         let other_lease = session_lock::claim(&dir, &id).unwrap().unwrap();
         let stored = StoredSession::load(id, &dir).unwrap();
@@ -995,6 +1190,7 @@ fn lease_handoff_reopens_journal_and_preserves_record_order() {
         let mut lease = session_lock::claim(&dir, &id).unwrap().unwrap();
         let stored = StoredSession::load(id, &dir).unwrap();
         let reopened = SessionWriter::open_leased(&dir, &stored, &mut lease).unwrap();
+        assert!(!Arc::ptr_eq(&first.0, &reopened.0));
         let last_ack = reopened.append(vec![output(LAST)]).await.unwrap();
         assert_eq!(last_ack.next_seq, first_ack.next_seq + 2);
         lease.release().unwrap();
@@ -1051,7 +1247,10 @@ fn close_resolves_queued_append_receipts(initialized: bool) {
             let gated = match call {
                 GateCall::Head => !initialized,
                 GateCall::Append(_) => initialized,
-                GateCall::Publish(_) | GateCall::Claim(_) | GateCall::PluginState => false,
+                GateCall::Publish(_)
+                | GateCall::Claim(_)
+                | GateCall::Heartbeat(_)
+                | GateCall::PluginState => false,
             };
             if !gated {
                 return Ok(());

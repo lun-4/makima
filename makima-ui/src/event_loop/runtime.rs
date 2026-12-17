@@ -38,7 +38,7 @@ use crate::repaint::Dirty;
 use super::{
     AGENT_SHUTDOWN_TIMEOUT, LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR,
     NOT_LIVE_ERR, PendingPlanApproval, RunNotificationState, SESSION_OP_TIMEOUT, SessionLockState,
-    SessionStatus, release_lock_state, stop_runtime_after_recovery_failure,
+    SessionStatus, release_lock_state, release_when_saved, stop_runtime_after_recovery_failure,
 };
 
 pub(super) const SESSION_OP_TIMEOUT_ERR: &str = "session operation timed out";
@@ -425,7 +425,7 @@ impl SessionRuntime {
                 warn!(%error, "planning switch writer drain failed");
             }
             close_coordinator(&self.coordinator).await;
-            if let Err(error) = smol::unblock(move || release_lock_state(session_lock)).await {
+            if let Err(error) = release_when_saved(&self.checkpoint, session_lock).await {
                 warn!(%error, "planning switch lock release failed");
             }
         }

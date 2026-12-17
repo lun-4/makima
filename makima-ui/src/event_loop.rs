@@ -98,7 +98,8 @@ use lifecycle::{NewTab, Opening};
 use lock::{
     LOCK_LOST_MSG, LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR, LockSettlement,
     SessionLockState, claim_lock, complete_runtime_heartbeat, release_lock_state,
-    settle_lock_state, start_runtime_heartbeat, stop_runtime_after_recovery_failure,
+    release_when_saved, settle_lock_state, start_runtime_heartbeat,
+    stop_runtime_after_recovery_failure,
 };
 use models::discover_models;
 use notify::{RunNotificationState, SessionStatus, is_current_top_level};

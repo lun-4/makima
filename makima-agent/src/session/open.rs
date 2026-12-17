@@ -331,6 +331,11 @@ impl SessionPersistence {
         Ok(())
     }
 
+    /// See [`SessionWriter::settle`].
+    pub async fn settle(&self) -> Result<(), OpenSessionError> {
+        Ok(self.0.settle().await?)
+    }
+
     pub fn status(&self) -> WriterStatus {
         self.0.status()
     }
