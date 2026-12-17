@@ -21,6 +21,7 @@ use makima_storage::store::{self, LOAD_PAGE_BYTES, SqliteStore, StoreError};
 use makima_store_remote::discovery::{self, DiscoveryFile, HostId, SERVER_LOCK_FILE};
 use makima_store_remote::protocol::{PROTOCOL_VERSION, STORE_PATH};
 use makima_store_remote::serve_blocking;
+use tracing::warn;
 
 use crate::storage_setup::{import, write_warnings};
 
@@ -48,13 +49,26 @@ const SHUTDOWN_SIGNALS: [Signal; 2] = [Signal::Int, Signal::Term];
 const SHUTDOWN_SIGNALS: [Signal; 1] = [Signal::Int];
 
 /// A server that imported, bound and announced itself; [`Serving::run`]
-/// serves it. Holds the server lock until dropped.
+/// serves it. Holds the server lock until dropped, and removes the server
+/// file before it lets the lock go.
 pub struct Serving {
-    dir: StateDir,
     store: Arc<SqliteStore>,
     listener: TcpListener,
     token: String,
+    _file: ServerFile,
     _lock: Lock,
+}
+
+/// `storage-server.json`, removed when dropped: a serve that fails or stops
+/// leaves no file naming a server that is not running.
+struct ServerFile(StateDir);
+
+impl Drop for ServerFile {
+    fn drop(&mut self) {
+        if let Err(error) = discovery::remove(&self.0) {
+            warn!(%error, "storage server file not removed");
+        }
+    }
 }
 
 /// `serve` with signals: runs until SIGINT or SIGTERM (Ctrl-C on Windows).
@@ -114,6 +128,7 @@ pub fn prepare_serve(
         None => format!("ws://{}{STORE_PATH}", listener.local_addr()?),
     };
     let token = discovery::server_token(dir)?;
+    let file = ServerFile(dir.clone());
     discovery::write(
         dir,
         &DiscoveryFile {
@@ -126,10 +141,10 @@ pub fn prepare_serve(
     )?;
     writeln!(report, "{SERVING_MSG} {url}")?;
     Ok(Serving {
-        dir: dir.clone(),
         store,
         listener,
         token,
+        _file: file,
         _lock: lock,
     })
 }
@@ -137,9 +152,12 @@ pub fn prepare_serve(
 impl Serving {
     /// Serves until `shutdown` resolves, then removes the server file.
     pub fn run(self, shutdown: impl Future<Output = ()>) -> Result<()> {
-        let served = serve_blocking(self.store, self.listener, self.token, shutdown);
-        discovery::remove(&self.dir).context("remove the storage server file")?;
-        Ok(served?)
+        Ok(serve_blocking(
+            self.store,
+            self.listener,
+            self.token,
+            shutdown,
+        )?)
     }
 }
 
@@ -310,6 +328,28 @@ mod tests {
         server.join().unwrap().unwrap();
     }
 
+    struct BrokenReport;
+
+    impl Write for BrokenReport {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(ErrorKind::BrokenPipe))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn serve_that_fails_after_announcing_itself_removes_the_server_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = state_dir(&tmp);
+
+        assert!(prepare_serve(&dir, loopback(), None, &mut BrokenReport).is_err());
+
+        assert_eq!(discovery::read(&dir).unwrap(), None);
+    }
+
     #[test]
     fn serve_refuses_second_instance() {
         let tmp = tempfile::tempdir().unwrap();
@@ -371,7 +411,7 @@ mod tests {
         let token = discovery::read(&dir).unwrap().unwrap().token;
         first.run(async {}).unwrap();
 
-        prepare_serve(&dir, loopback(), None, &mut Vec::new()).unwrap();
+        let _second = prepare_serve(&dir, loopback(), None, &mut Vec::new()).unwrap();
 
         assert_eq!(discovery::read(&dir).unwrap().unwrap().token, token);
     }

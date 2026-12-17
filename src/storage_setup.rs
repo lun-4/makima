@@ -25,6 +25,7 @@ use makima_storage::store::{self, SqliteStore, Store, StoreError, StoreStatus};
 use makima_store_remote::discovery::{
     self, Discovery, DiscoveryFile, HostId, SERVER_LOCK_FILE, classify,
 };
+use makima_store_remote::protocol::STORE_PATH;
 use makima_store_remote::{Endpoint, Rediscover, RemoteStore};
 use tracing::{info, warn};
 
@@ -35,6 +36,7 @@ const OFF: &str = "off";
 const WS_SCHEME: &str = "ws://";
 const LOG_EXTENSION: &str = "jsonl";
 pub const INVALID_SELECTION_ERR: &str = "expected auto, off or a ws:// url";
+pub const WRONG_STORE_PATH_ERR: &str = "a storage server only serves";
 pub const PENDING_JSONL_WARNING: &str =
     "sessions are not migrated yet; they will be migrated when makima runs on the host";
 pub const SKIPPED_WARNING: &str = "sessions are still open in another makima and were not migrated yet; the next start retries them";
@@ -48,6 +50,7 @@ pub const OFF_FOREIGN_HINT: &str =
     "if that server is gone for good, delete storage-server.json from the state dir";
 pub const NO_TOKEN_ERR: &str = "no token for the storage server: set MAKIMA_STORAGE_TOKEN";
 pub const UNREADABLE_DISCOVERY_ERR: &str = "cannot read the storage server file";
+pub const UNREADABLE_DISCOVERY_LOCAL: &str = "so this makima uses the local makima.db; if a storage server on another machine shares this state dir, make the file readable or pass --storage-server";
 pub const UNREACHABLE_HINT: &str =
     "start `makima storage serve` on the host again, or choose a store with --storage-server";
 pub const STALE_DISCOVERY_HINT: &str = "if no host serves this state dir anymore, delete";
@@ -67,10 +70,24 @@ pub fn parse_storage_server(value: &str) -> Result<StorageServer, String> {
     match value {
         AUTO => Ok(StorageServer::Auto),
         OFF => Ok(StorageServer::Off),
-        url if url.len() > WS_SCHEME.len() && url.starts_with(WS_SCHEME) => {
-            Ok(StorageServer::Url(url.to_owned()))
-        }
-        _ => Err(format!("{INVALID_SELECTION_ERR}, got '{value}'")),
+        url => store_url(url).map(StorageServer::Url),
+    }
+}
+
+/// A `ws://host:port` url, with the store path added when it has none: the
+/// server answers no other path.
+fn store_url(value: &str) -> Result<String, String> {
+    let rest = value
+        .strip_prefix(WS_SCHEME)
+        .filter(|rest| !rest.is_empty())
+        .ok_or_else(|| format!("{INVALID_SELECTION_ERR}, got '{value}'"))?;
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    match path {
+        "" | "/" => Ok(format!("{WS_SCHEME}{authority}{STORE_PATH}")),
+        STORE_PATH => Ok(value.to_owned()),
+        _ => Err(format!(
+            "{WRONG_STORE_PATH_ERR} {WS_SCHEME}{authority}{STORE_PATH}, got '{value}'"
+        )),
     }
 }
 
@@ -129,7 +146,8 @@ enum Found {
 }
 
 enum Mode {
-    Local,
+    /// With the warning the choice leaves, if any.
+    Local(Option<String>),
     Remote {
         url: String,
         token: String,
@@ -177,7 +195,7 @@ fn open_store_on(
 ) -> Result<StoreSetup> {
     let found = discover(state_dir, host);
     match choose(selection, state_dir, host, found)? {
-        Mode::Local => {
+        Mode::Local(warning) => {
             let local = store::local(state_dir)?;
             let mount = host
                 .unknown_mount
@@ -185,6 +203,7 @@ fn open_store_on(
                 .map(|error| format!("{UNKNOWN_MOUNT_WARNING}: {error}"));
             let warnings = mount
                 .into_iter()
+                .chain(warning)
                 .chain(import(&local, state_dir, report)?)
                 .collect();
             Ok(StoreSetup {
@@ -304,7 +323,7 @@ fn choose(
                     file.url
                 );
             }
-            Ok(Mode::Local)
+            Ok(Mode::Local(None))
         }
         StorageServer::Auto => match (found, &host.shared) {
             (Some(Found::File(file, kind)), shared)
@@ -321,7 +340,13 @@ fn choose(
                 path.display()
             ),
             (_, Some(fstype)) => Err(shared_mount_error(dir, fstype)),
-            _ => Ok(Mode::Local),
+            // A bind mount or a shared filesystem we cannot recognize looks
+            // local, so an unreadable file is told, never skipped silently.
+            (Some(Found::Unreadable(error)), None) => Ok(Mode::Local(Some(format!(
+                "{UNREADABLE_DISCOVERY_ERR} {}: {error}, {UNREADABLE_DISCOVERY_LOCAL}",
+                path.display()
+            )))),
+            _ => Ok(Mode::Local(None)),
         },
     }
 }
@@ -447,6 +472,10 @@ pub(crate) mod tests {
     const ROTATED_TOKEN: &str = "rotated";
     const MOUNT_ERROR: &str = "read /proc/self/mountinfo: permission denied";
     const ENV_TOKEN: &str = "from-env";
+    const UNREADABLE_SERVER_FILE: &str = "not json";
+    const BARE_URL: &str = "ws://10.0.0.1:7744";
+    const SLASH_URL: &str = "ws://10.0.0.1:7744/";
+    const OTHER_PATH_URL: &str = "ws://10.0.0.1:7744/v2/store";
 
     pub(crate) fn state_dir(tmp: &tempfile::TempDir) -> StateDir {
         StateDir::from_path(tmp.path().to_path_buf())
@@ -750,6 +779,9 @@ pub(crate) mod tests {
     #[test_case(&["--storage-server", "wss://x/v1/store"] => None; "tls_url_is_invalid")]
     #[test_case(&["--storage-server", "ws://"] => None; "bare_scheme_is_invalid")]
     #[test_case(&["--storage-server", "on"] => None; "unknown_word_is_invalid")]
+    #[test_case(&["--storage-server", BARE_URL] => Some(Some(StorageServer::Url(URL.to_owned()))); "bare_host_gets_the_store_path")]
+    #[test_case(&["--storage-server", SLASH_URL] => Some(Some(StorageServer::Url(URL.to_owned()))); "root_path_gets_the_store_path")]
+    #[test_case(&["--storage-server", OTHER_PATH_URL] => None; "other_path_is_invalid")]
     fn storage_server_flag_parses(args: &[&str]) -> Option<Option<StorageServer>> {
         Cli::try_parse_from(std::iter::once("makima").chain(args.iter().copied()))
             .ok()
@@ -917,6 +949,23 @@ pub(crate) mod tests {
         assert!(!setup.remote);
         assert!(tmp.path().join(DB_FILE).exists());
         assert_eq!(discovery::read(&dir).unwrap(), None);
+    }
+
+    #[test]
+    fn unreadable_server_file_on_a_local_mount_warns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = state_dir(&tmp);
+        fs::write(discovery::path(&dir), UNREADABLE_SERVER_FILE).unwrap();
+
+        let setup =
+            open_store_on(&StorageServer::Auto, &dir, &host(None), &mut Vec::new()).unwrap();
+
+        assert!(!setup.remote);
+        let [warning] = setup.warnings.as_slice() else {
+            panic!("expected one warning, got {:?}", setup.warnings);
+        };
+        assert!(warning.starts_with(UNREADABLE_DISCOVERY_ERR), "{warning}");
+        assert!(warning.ends_with(UNREADABLE_DISCOVERY_LOCAL), "{warning}");
     }
 
     #[test]
