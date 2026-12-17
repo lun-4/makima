@@ -328,7 +328,10 @@ async fn reconnect(endpoint: &mut Endpoint, rediscover: &mut Rediscover, shared:
                     shared.set_refusal(None);
                     return ws;
                 }
-                Err(reason) => warn!(url = endpoint.url, reason, "storage lease re-claim failed"),
+                Err(reason) => {
+                    shared.set_refusal(None);
+                    warn!(url = endpoint.url, reason, "storage lease re-claim failed");
+                }
             },
             Err(refused @ ConnectError::Refused { .. }) => {
                 let reason = refused.to_string();

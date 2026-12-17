@@ -42,6 +42,8 @@ pub const STATE_IMPORT_WARNING: &str = "state file was not migrated";
 pub const FAILED_WARNING: &str = "was not migrated and stays in sessions/";
 pub const OFF_FOREIGN_ERR: &str =
     "--storage-server off, but a storage server on another machine shares this state dir";
+pub const OFF_FOREIGN_HINT: &str =
+    "if that server is gone for good, delete storage-server.json from the state dir";
 pub const NO_TOKEN_ERR: &str = "no token for the storage server: set MAKIMA_STORAGE_TOKEN";
 pub const UNREADABLE_DISCOVERY_ERR: &str = "cannot read the storage server file";
 pub const UNREACHABLE_HINT: &str =
@@ -291,7 +293,11 @@ fn choose(
                 return Err(shared_mount_error(dir, fstype));
             }
             if let Some(Found::File(file, Discovery::Foreign)) = found {
-                bail!("{OFF_FOREIGN_ERR}: {} names {}", path.display(), file.url);
+                bail!(
+                    "{OFF_FOREIGN_ERR}: {} names {}; {OFF_FOREIGN_HINT}",
+                    path.display(),
+                    file.url
+                );
             }
             Ok(Mode::Local)
         }
@@ -784,6 +790,8 @@ pub(crate) mod tests {
             .to_string();
 
         assert!(error.starts_with(OFF_FOREIGN_ERR), "{error}");
+        assert!(error.ends_with(OFF_FOREIGN_HINT), "{error}");
+        assert!(OFF_FOREIGN_HINT.contains(discovery::DISCOVERY_FILE));
         assert!(!tmp.path().join(DB_FILE).exists());
     }
 

@@ -6,7 +6,7 @@ use crate::store::StoreError;
 type Migration = fn(&Transaction) -> rusqlite::Result<()>;
 
 /// `MIGRATIONS[i]` moves `user_version` from `i` to `i + 1`.
-pub(super) const MIGRATIONS: &[Migration] = &[initial_schema, rewriting_phase];
+pub(super) const MIGRATIONS: &[Migration] = &[initial_schema, rewriting_phase, imported_logs];
 
 const INITIAL_SCHEMA: &str = "
 CREATE TABLE sessions (
@@ -115,12 +115,25 @@ CREATE TABLE imported_logs (
 ) STRICT;
 ";
 
+/// Earlier builds of migration 2 lacked `imported_logs`; a database they
+/// left at version 2 gets it here, and one that has it is left alone.
+const IMPORTED_LOGS: &str = "
+CREATE TABLE IF NOT EXISTS imported_logs (
+  session_id TEXT PRIMARY KEY,
+  sha256 TEXT NOT NULL
+) STRICT;
+";
+
 fn initial_schema(tx: &Transaction) -> rusqlite::Result<()> {
     tx.execute_batch(INITIAL_SCHEMA)
 }
 
 fn rewriting_phase(tx: &Transaction) -> rusqlite::Result<()> {
     tx.execute_batch(REWRITING_PHASE)
+}
+
+fn imported_logs(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(IMPORTED_LOGS)
 }
 
 fn user_version(conn: &Connection) -> rusqlite::Result<u32> {
@@ -177,6 +190,8 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::store::Store;
+    use crate::store::sqlite::SqliteStore;
     use crate::store::sqlite::connection::{DB_FILE, PAGE_SIZE_BYTES, Role, open};
 
     const TABLES: &[&str] = &[
@@ -192,6 +207,7 @@ mod tests {
         "trusted_folders",
     ];
     const AUTO_VACUUM_INCREMENTAL: i64 = 2;
+    const STORED_SESSION: &str = "s";
     const SESSION_WITH_RECORD: &str = "
         INSERT INTO sessions VALUES ('s', '/w', '/w', NULL, '{}', 4, 't', 1, 1, 1, 'live', 1, 1, 1);
         INSERT INTO records VALUES ('s', 0, 'msg', '{}');
@@ -256,6 +272,7 @@ mod tests {
 
     #[test_case(0; "from_empty")]
     #[test_case(1; "from_initial_schema")]
+    #[test_case(2; "from_rewriting_phase")]
     fn migrates_from_every_prior_version(from: u32) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(DB_FILE);
@@ -265,6 +282,25 @@ mod tests {
         assert_eq!(user_version(&conn).unwrap(), supported());
         assert_eq!(table_names(&conn), TABLES);
         assert_eq!(strict_tables(&conn), TABLES);
+    }
+
+    /// A database an earlier build left at version 2 without
+    /// `imported_logs` migrates, and deleting and import lookups work.
+    #[test]
+    fn version_two_without_imported_logs_gets_the_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_FILE);
+        create_at_version(&path, 2, SESSION_WITH_RECORD);
+        open(&path, Role::Write)
+            .unwrap()
+            .execute_batch("DROP TABLE imported_logs")
+            .unwrap();
+
+        let store = SqliteStore::open(dir.path()).unwrap();
+
+        assert_eq!(store.imported_fingerprint(STORED_SESSION).unwrap(), None);
+        store.delete_session(STORED_SESSION, None).unwrap();
+        assert_eq!(store.journal_head(STORED_SESSION).unwrap(), None);
     }
 
     #[test]

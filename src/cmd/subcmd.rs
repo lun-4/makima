@@ -335,6 +335,22 @@ pub fn models(
     Ok(())
 }
 
+/// The user's global config alone. `storage serve` runs for the host, not
+/// a project, and reading project trust would open the store before it does.
+pub fn global_config(cwd: &Path, no_plugins: bool, no_jit: bool) -> Result<Config> {
+    let trust = project::resolve_noninteractive(cwd, TrustMode::Ignore);
+    let mut host = PluginHost::with_jit(
+        BUNDLE,
+        Arc::clone(ToolRegistry::global()),
+        !no_jit,
+        headless(),
+    )
+    .context("initialize lua plugin host")?;
+    let config = load_effective_config(&host, no_plugins, &trust.project_config, &mut Vec::new());
+    host.begin_shutdown();
+    config
+}
+
 fn load_effective_config(
     host: &PluginHost,
     no_plugins: bool,
@@ -555,6 +571,26 @@ mod tests {
     use test_case::test_case;
 
     const SESSION_ID_A: &str = "BWBeN28Vb7cMEx7Ym8AUzs";
+    const GLOBAL_INIT: &str = "init.lua";
+    const SERVE_LOG_FILES: u32 = 3;
+
+    /// `storage serve` logs by the user's storage settings from the global
+    /// init.lua, not the defaults.
+    #[test]
+    fn global_config_reads_the_user_storage_settings() {
+        makima_storage::paths::init_shared_for_test();
+        let config_dir = makima_storage::paths::config_dir().unwrap();
+        std::fs::write(
+            config_dir.join(GLOBAL_INIT),
+            format!("makima.setup({{ storage = {{ max_log_files = {SERVE_LOG_FILES} }} }})"),
+        )
+        .unwrap();
+        let cwd = TempDir::new().unwrap();
+
+        let config = global_config(cwd.path(), false, true).unwrap();
+
+        assert_eq!(config.storage.max_log_files, SERVE_LOG_FILES);
+    }
     const SESSION_ID_B: &str = "BWBeN28Vb7cMEx7Ym8AUzt";
     const PROVIDER: &str = "fake";
     const DISPLAY_NAME: &str = "Fake";

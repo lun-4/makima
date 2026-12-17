@@ -559,6 +559,58 @@ fn oversized_request_is_too_large_without_a_round_trip() {
     running.stop();
 }
 
+/// Once the server accepts the hello, it no longer refuses this makima,
+/// even when taking back a lease then fails.
+#[test]
+fn refusal_clears_when_the_hello_is_accepted_but_reclaim_fails() {
+    let harness = Harness::new();
+    let running = harness.start();
+    let found = Arc::new(Mutex::new(None));
+    let rediscover = {
+        let found = Arc::clone(&found);
+        Box::new(move || found.lock_unpoisoned().clone())
+    };
+    let client = RemoteStore::connect_with(&harness.url, &harness.token, rediscover).unwrap();
+    let lease = client.claim(SESSION, PID, None).unwrap().unwrap();
+    let head = NewSession {
+        id: SESSION.to_owned(),
+        cwd: CwdKey::new(CWD),
+        parent_id: None,
+        model: r#"{"provider":"p","id":"m"}"#.to_owned(),
+        log_version: LEGACY_LOG_VERSION,
+        created_at: 1,
+    };
+    client.publish_session(&lease, head, vec![msg(0)]).unwrap();
+    client
+        .rewrite_legacy_stage(&lease, SESSION, 0, vec![msg(0), msg(1)])
+        .unwrap();
+    harness.store.fail_rewrite_steps(Some(StoreError::Busy));
+    assert!(
+        client
+            .rewrite_legacy_commit(&lease, SESSION, LEGACY_LOG_VERSION, 1, 2)
+            .is_err()
+    );
+    running.stop();
+    wait_for(&client, false);
+    let rotated = generate_token();
+    let running = harness.start_server(Arc::new(Server::new(
+        Arc::clone(&harness.store),
+        rotated.clone(),
+    )));
+    wait_for_refusal(&client);
+
+    *found.lock_unpoisoned() = Some(Endpoint {
+        url: harness.url.clone(),
+        token: rotated,
+    });
+
+    wait_for_no_refusal(&client);
+    harness.store.fail_rewrite_steps(None);
+    wait_for(&client, true);
+    drop(client);
+    running.stop();
+}
+
 #[test]
 fn refusal_clears_once_the_server_is_simply_gone() {
     let harness = Harness::new();
