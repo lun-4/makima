@@ -149,18 +149,34 @@ fn import_recents(store: &dyn Store, raw: &str) -> ImportResult {
     Ok(())
 }
 
-/// Skipped when the store already ends with these entries: an import that
-/// stopped before the file was archived.
+/// An older makima next to this one rewrites the whole file, so only the
+/// entries past the longest overlap with the last import are new. They are
+/// skipped when the store already ends with them: an import that stopped
+/// before it recorded itself.
 fn import_history(store: &dyn Store, raw: &str) -> ImportResult {
     let entries: Vec<String> = serde_json::from_str(raw)?;
-    if store.input_history(entries.len())? == entries {
-        return Ok(());
+    let previous: Vec<String> =
+        settings::read_json(store, settings::HISTORY_IMPORTED)?.unwrap_or_default();
+    let new = &entries[overlap(&previous, &entries)..];
+    if !new.is_empty() && store.input_history(new.len())? != new {
+        let cap = entries.len().max(MAX_ENTRIES);
+        for entry in new {
+            store.push_input_history(entry, cap)?;
+        }
     }
-    let cap = entries.len().max(MAX_ENTRIES);
-    for entry in &entries {
-        store.push_input_history(entry, cap)?;
-    }
-    Ok(())
+    Ok(settings::write_json(
+        store,
+        settings::HISTORY_IMPORTED,
+        &entries,
+    )?)
+}
+
+/// The length of the longest end of `previous` that `entries` starts with.
+fn overlap(previous: &[String], entries: &[String]) -> usize {
+    (0..=previous.len().min(entries.len()))
+        .rev()
+        .find(|&len| previous[previous.len() - len..] == entries[..len])
+        .unwrap_or(0)
 }
 
 /// Rejections first: a folder the file lists both ways was trusted.
@@ -425,10 +441,39 @@ mod tests {
         );
     }
 
+    fn history(entries: &[&str]) -> String {
+        serde_json::to_string(entries).unwrap()
+    }
+
+    #[test_case(&["a", "b"], &["a", "b", "c"], &["a", "b", "c"]; "appended_entries_only")]
+    #[test_case(&["a", "b"], &["b", "c"], &["a", "b", "c"]; "front_trimmed_by_the_old_makima")]
+    #[test_case(&["a", "b"], &["a", "b"], &["a", "b"]; "unchanged_file")]
+    #[test_case(&["a", "b"], &["x"], &["a", "b", "x"]; "unrelated_file")]
+    fn input_history_rewritten_by_an_older_makima_adds_only_new_entries(
+        first: &[&str],
+        second: &[&str],
+        expected: &[&str],
+    ) {
+        let fixture = Fixture::new();
+        fixture.plant(HISTORY_FILE, &history(first));
+        fixture.import();
+        fixture.plant(HISTORY_FILE, &history(second));
+
+        fixture.import();
+
+        assert_eq!(fixture.store.input_history(MAX_ENTRIES).unwrap(), expected);
+    }
+
     #[test]
     fn input_history_is_not_imported_twice_after_a_crash_before_archiving() {
         let fixture = Fixture::new();
-        import_history(&fixture.store, HISTORY).unwrap();
+        let entries: Vec<String> = serde_json::from_str(HISTORY).unwrap();
+        for entry in &entries {
+            fixture
+                .store
+                .push_input_history(entry, MAX_ENTRIES)
+                .unwrap();
+        }
         fixture.plant(HISTORY_FILE, HISTORY);
 
         fixture.import();
