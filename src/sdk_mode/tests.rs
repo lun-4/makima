@@ -1702,8 +1702,10 @@ fn protocol_reports_auth_failure_without_an_answer() {
 #[test]
 fn sdk_continuation_off_holds_queued_root_prompts() {
     const QUEUED: [&str; 2] = ["first queued root prompt", "second queued root prompt"];
-    // SAFETY: nextest runs each test in its own process, and nothing else
-    // reads the environment before this line.
+    // SAFETY: `just test` runs nextest, which gives every test its own
+    // process, so no other test thread exists to read the environment, and
+    // this line runs before this test starts any thread. Under a shared
+    // `cargo test` process the variable would leak into other tests.
     unsafe { std::env::set_var(CONTINUE_ALL_AGENTS_ENV, CONTINUATION_OFF) };
     let directory = tempfile::tempdir().unwrap();
     let cwd = directory.path();

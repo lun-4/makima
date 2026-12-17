@@ -1,6 +1,6 @@
 use super::{
-    ABANDONED, CLOSED, INITIAL_BACKOFF, MAX_INITIALIZE_ATTEMPTS, Record, STALLED, SessionWriter,
-    StoredSession, Target, WriterStatus, forget,
+    ABANDONED, CLOSED, INITIAL_BACKOFF, MAX_INITIALIZE_ATTEMPTS, OUTCOME_UNKNOWN, Record, STALLED,
+    SessionWriter, StoredSession, Target, WriterStatus, forget,
 };
 use crate::journal::{JournalChange, JournalCommit, SessionJournal};
 use crate::test_util::{GateCall, GateStore, HANG_GUARD, gated_writer, poll_until, stored_records};
@@ -198,6 +198,54 @@ fn atomic_append_committed_before_transient_error_acks(recovery: bool) {
         let status = writer.status();
         assert_eq!(status.unsaved_records, 0);
         assert!(status.error.is_none());
+    });
+}
+
+/// An atomic write that committed while neither its reply nor the journal
+/// head comes back fails after a bounded number of attempts instead of
+/// retrying forever; the next write reads the head first, so it lands right
+/// after the committed records.
+#[test]
+fn atomic_write_of_unknown_outcome_fails_after_bounded_attempts() {
+    smol::block_on(async {
+        const FOLLOWING: &str = "following";
+        const NEVER_FAILED: &str = "the atomic write of unknown outcome never failed";
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session();
+        let broken = Arc::new(AtomicBool::new(false));
+        let (gate_broken, after_broken) = (Arc::clone(&broken), Arc::clone(&broken));
+        let inner: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
+        let store = Arc::new(
+            GateStore::new(inner, move |call| match call {
+                GateCall::Head if gate_broken.load(Ordering::SeqCst) => Err(injected()),
+                _ => Ok(()),
+            })
+            .after_append(move || match after_broken.load(Ordering::SeqCst) {
+                true => Err(injected()),
+                false => Ok(()),
+            }),
+        );
+        let writer = SessionWriter::with_store(Arc::clone(&store) as Arc<dyn Store>, &session);
+        writer.append(Vec::new()).await.unwrap();
+        let published = store.load_all(&session.id.to_string()).unwrap().len();
+        broken.store(true, Ordering::SeqCst);
+
+        let error = or(writer.append_fork(fork()), async {
+            smol::Timer::after(HANG_GUARD).await;
+            panic!("{NEVER_FAILED}");
+        })
+        .await
+        .unwrap_err();
+        assert!(error.message.contains(OUTCOME_UNKNOWN));
+        broken.store(false, Ordering::SeqCst);
+
+        writer.append(vec![output(FOLLOWING)]).await.unwrap();
+        let records = stored_records(&*store, &session, published);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["t"], "fork");
+        assert_eq!(records[1]["id"], FOLLOWING);
+        assert_eq!(records[1]["seq"], records[0]["seq"].as_u64().unwrap() + 1);
+        assert_eq!(writer.status().unsaved_records, 0);
     });
 }
 

@@ -361,7 +361,6 @@ const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const PUMP_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Runs the loop's internal, agent and tick work until {done} holds.
 /// Makes `storage` resolve to a `GateStore`, so a store call on a thread
 /// marked with `ForbidStoreCalls` panics.
 pub(super) fn guard_store(storage: &StateDir) {
@@ -369,6 +368,7 @@ pub(super) fn guard_store(storage: &StateDir) {
     makima_storage::store::install(storage, store);
 }
 
+/// Runs the loop's internal, agent and tick work until {done} holds.
 pub(super) fn pump_until(
     event_loop: &mut EventLoop<'_>,
     mut done: impl FnMut(&EventLoop<'_>) -> bool,

@@ -48,6 +48,10 @@ const MAX_BACKOFF: Duration = Duration::from_secs(10);
 /// unreachable store does not count: its writes stay queued until it comes
 /// back. Plain appends retry forever.
 const MAX_INITIALIZE_ATTEMPTS: u32 = 5;
+/// Attempts of an atomic write whose outcome stays unknown, because the
+/// journal head cannot be read either, before it fails.
+const MAX_UNKNOWN_ATOMIC_ATTEMPTS: u32 = 5;
+const OUTCOME_UNKNOWN: &str = "its outcome is unknown";
 const STALL_WARNING_AFTER: Duration = Duration::from_secs(10);
 const CLOSED: &str = "session writer closed";
 const ABANDONED: &str = "restart makima to retry";
@@ -231,6 +235,7 @@ impl SessionWriter {
             pending: VecDeque::new(),
             next_ord: 0,
             next_seq: 0,
+            head_unknown: false,
         };
         thread::spawn(move || smol::block_on(actor.run(target.session)));
         Self(Arc::new(WriterHandle {
@@ -338,7 +343,9 @@ enum Failure {
     /// retried forever.
     Unreachable,
     /// Plain appends retry it forever; it counts toward
-    /// `MAX_INITIALIZE_ATTEMPTS` and fails an atomic write at once.
+    /// `MAX_INITIALIZE_ATTEMPTS`. An atomic write fails at once unless the
+    /// journal head shows it committed; while the head cannot be read it
+    /// retries, up to `MAX_UNKNOWN_ATOMIC_ATTEMPTS`.
     Transient,
     /// Another owner took the session, or the journal moved underneath.
     Terminal,
@@ -437,6 +444,9 @@ struct Actor {
     pending: VecDeque<Request>,
     next_ord: u64,
     next_seq: u64,
+    /// An atomic write failed without its outcome known, so the journal head
+    /// is read again before the next batch is encoded.
+    head_unknown: bool,
 }
 
 impl Actor {
@@ -446,6 +456,9 @@ impl Actor {
         }
         loop {
             if !self.receive().await {
+                return;
+            }
+            if self.head_unknown && !self.resync().await {
                 return;
             }
             if let Some(batch) = self.next_batch()
@@ -654,6 +667,7 @@ impl Actor {
             return true;
         }
         let mut backoff = self.initial_backoff;
+        let mut unknown = 0;
         loop {
             let status_changed = self.store.subscribe_status();
             let (store, state, id, base_ord) = (
@@ -678,16 +692,15 @@ impl Actor {
             if batch.atomic && kind == Failure::Transient {
                 match self.landed(base_ord, batch.records.len()).await {
                     Landed::Committed(ack) => return self.committed(ack, batch),
-                    Landed::Missing => {
-                        let error = writer_error(self.session_id, error);
-                        self.status.lock_unpoisoned().unsaved_records -= batch.count;
-                        self.report(Some(error.clone()));
-                        for reply in batch.replies {
-                            let _ = reply.send(Err(error.clone()));
+                    Landed::Missing => return self.fail_batch(batch, error),
+                    Landed::Unknown => {
+                        unknown += 1;
+                        if unknown == MAX_UNKNOWN_ATOMIC_ATTEMPTS {
+                            self.head_unknown = true;
+                            return self.fail_batch(batch, format!("{error}; {OUTCOME_UNKNOWN}"));
                         }
-                        return true;
+                        kind = Failure::Unreachable;
                     }
-                    Landed::Unknown => kind = Failure::Unreachable,
                 }
             }
             if kind == Failure::Terminal {
@@ -723,6 +736,49 @@ impl Actor {
             }
             if !batch.atomic {
                 self.fail_atomic(&error);
+            }
+        }
+    }
+
+    /// Fails every request of the atomic {batch}; the writer goes on.
+    fn fail_batch(&self, batch: Batch, error: impl ToString) -> bool {
+        let error = writer_error(self.session_id, error);
+        self.status.lock_unpoisoned().unsaved_records -= batch.count;
+        self.report(Some(error.clone()));
+        for reply in batch.replies {
+            let _ = reply.send(Err(error.clone()));
+        }
+        true
+    }
+
+    /// Reads the journal head until the store answers, so the next batch is
+    /// encoded after whatever an atomic write of unknown outcome left.
+    /// Atomic writes queued meanwhile fail at once. False once the writer
+    /// closed.
+    async fn resync(&mut self) -> bool {
+        let mut backoff = self.initial_backoff;
+        loop {
+            let status_changed = self.store.subscribe_status();
+            let (store, id) = (Arc::clone(&self.store), self.session_id.to_string());
+            let error = match smol::unblock(move || store.journal_head(&id)).await {
+                Ok(Some(head)) => {
+                    self.next_ord = head.next_ord;
+                    self.next_seq = head.next_seq;
+                    self.head_unknown = false;
+                    return true;
+                }
+                Ok(None) => StoreError::NotFound(self.session_id.to_string()),
+                Err(error) => error,
+            };
+            let unreachable = failure(&SessionError::Store(error.clone())) == Failure::Unreachable;
+            let error = writer_error(self.session_id, error);
+            self.report(Some(error.clone()));
+            self.fail_atomic(&error);
+            self.back_off(backoff, status_changed, unreachable).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+            self.pending.extend(self.rx.try_iter());
+            if self.close_if_requested() {
+                return false;
             }
         }
     }
