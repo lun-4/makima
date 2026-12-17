@@ -19,8 +19,8 @@ pub(crate) mod view;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::iter;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::AppSession;
@@ -106,6 +106,7 @@ use makima_providers::{
 };
 use makima_storage::StateDir;
 use makima_storage::input_history::InputHistory;
+use makima_storage::ordered_saves::OrderedSaves;
 use makima_storage::session_state::StoredAgentLifecycle;
 use makima_storage::store::StoreStatus;
 
@@ -117,6 +118,8 @@ use makima_agent::session::writer::SessionWriter;
 use ratatui::layout::Position;
 
 const SUBAGENT_STREAMING_STATUS: Status = Status::Streaming;
+/// Every tab records into the one recent-models list, so they share the order.
+static RECENT_MODEL_SAVES: LazyLock<OrderedSaves> = LazyLock::new(OrderedSaves::default);
 const SUBAGENT_IDLE_STATUS: Status = Status::Idle;
 #[cfg(test)]
 use crate::chat::{COMPLETION_PREVIEW_CHARS, COMPLETION_TRUNCATED};
@@ -1088,12 +1091,11 @@ impl App {
             .collect();
         self.set_recents(recents);
         let (storage, model) = (self.storage.clone(), model.clone());
-        smol::unblock(move || {
+        RECENT_MODEL_SAVES.queue(move || {
             if let Err(error) = makima_storage::model::push_recent(&storage, &model) {
                 tracing::warn!(%error, %model, "recent model not saved");
             }
-        })
-        .detach();
+        });
     }
 
     /// Shows `recents`, newest first, without repeats or models the policy

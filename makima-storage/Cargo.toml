@@ -15,6 +15,7 @@ tempfile = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 rusqlite = { workspace = true }
+smol = { workspace = true }
 etcetera = { workspace = true }
 
 [features]
@@ -28,7 +29,6 @@ windows-sys = { workspace = true, features = ["Wdk_Foundation", "Wdk_Storage_Fil
 
 [dev-dependencies]
 flume = { workspace = true }
-smol = { workspace = true }
 test-case = { workspace = true }
 tempfile = { workspace = true }
 isahc = { workspace = true }

@@ -1,11 +1,8 @@
 //! The user's tier overrides, saved in the store across runs.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-
-use makima_domain::LockExt;
 use makima_providers::{ModelTiers, TierOverrides};
 use makima_storage::StateDir;
+use makima_storage::ordered_saves::OrderedSaves;
 use makima_storage::store::settings;
 use tracing::warn;
 
@@ -14,23 +11,14 @@ use tracing::warn;
 // multiple tiers; a model-keyed map would collapse them to a single entry.
 
 /// The assignments saved for {dir}, where every later change is saved. A
-/// change is saved off the caller's thread, which may be the UI loop, and a
-/// save that lands after a newer one is skipped.
+/// change is saved off the caller's thread, which may be the UI loop, in
+/// the order the changes were made.
 pub fn load(dir: &StateDir) -> ModelTiers {
     let saved = dir.clone();
-    let changes = AtomicU64::new(0);
-    let written = Arc::new(Mutex::new(0));
+    let saves = OrderedSaves::default();
     ModelTiers::new(read_overrides(dir), move |overrides| {
-        let change = changes.fetch_add(1, Ordering::Relaxed) + 1;
-        let (dir, written, overrides) = (saved.clone(), Arc::clone(&written), overrides.clone());
-        smol::unblock(move || {
-            let mut written = written.lock_unpoisoned();
-            if change > *written {
-                write_overrides(&dir, &overrides);
-                *written = change;
-            }
-        })
-        .detach();
+        let (dir, overrides) = (saved.clone(), overrides.clone());
+        saves.queue(move || write_overrides(&dir, &overrides));
     })
 }
 
@@ -55,6 +43,8 @@ fn write_overrides(dir: &StateDir, overrides: &TierOverrides) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use makima_providers::{ModelId, ModelTier};
     use tempfile::TempDir;
 
@@ -63,6 +53,9 @@ mod tests {
     use makima_storage::store::{SqliteStore, Store, install};
 
     const PROVIDER: &str = "p";
+    const RAPID_ASSIGNMENTS: usize = 20;
+    const SENTINEL: &str = "queued-last";
+    const NEVER_SAVED: &str = "the last tier assignment never landed";
 
     fn model(id: &str) -> ModelId {
         ModelId::new(PROVIDER, id)
@@ -70,6 +63,29 @@ mod tests {
 
     fn state(tmp: &TempDir) -> StateDir {
         StateDir::from_path(tmp.path().to_path_buf())
+    }
+
+    /// Quick assignments land in the order they were made: once the last
+    /// one queued is stored, every earlier one is too, and none after it.
+    #[test]
+    fn rapid_assignments_are_saved_in_order() {
+        let tmp = TempDir::new().unwrap();
+        let dir = state(&tmp);
+        let tiers = load(&dir);
+        for index in 0..RAPID_ASSIGNMENTS {
+            tiers.assign(model(&index.to_string()), ModelTier::Strong);
+        }
+        tiers.assign(model(SENTINEL), ModelTier::Weak);
+
+        let saved = smol::block_on(poll_until(HANG_GUARD, || {
+            let saved = read_overrides(&dir);
+            saved.contains_key(&ModelTier::Weak).then_some(saved)
+        }))
+        .expect(NEVER_SAVED);
+        assert_eq!(
+            saved.get(&ModelTier::Strong),
+            Some(&model(&(RAPID_ASSIGNMENTS - 1).to_string()))
+        );
     }
 
     #[test]

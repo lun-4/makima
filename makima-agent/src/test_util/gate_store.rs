@@ -37,19 +37,21 @@ impl Drop for ForbidStoreCalls {
     }
 }
 
-/// A journal call the gate sees before the wrapped store does.
+/// A journal or lease call the gate sees before the wrapped store does.
 pub enum GateCall<'a> {
     Head,
     Publish(&'a [RecordIn]),
     Append(&'a [RecordIn]),
+    /// A lease claim on the session with this id.
+    Claim(&'a str),
 }
 
 type Gate = Box<dyn FnMut(GateCall<'_>) -> Result<(), StoreError> + Send>;
 type AfterGate = Box<dyn FnMut() -> Result<(), StoreError> + Send>;
 
-/// Wraps a store and runs every journal call through a gate first, which can
-/// block on a channel, fail the call, or let it through. Calls run one at a
-/// time through the gate. Every call panics on a thread marked with
+/// Wraps a store and runs every journal call and lease claim through a gate
+/// first, which can block on a channel, fail the call, or let it through.
+/// Calls run one at a time through the gate. Every call panics on a thread marked with
 /// `ForbidStoreCalls`.
 pub struct GateStore {
     inner: Arc<dyn Store>,
@@ -177,7 +179,7 @@ impl Store for GateStore {
         pid: u32,
         previous: Option<&LeaseToken>,
     ) -> Result<Option<LeaseToken>, StoreError> {
-        check_thread();
+        self.pass(GateCall::Claim(session_id))?;
         self.inner.claim(session_id, pid, previous)
     }
 

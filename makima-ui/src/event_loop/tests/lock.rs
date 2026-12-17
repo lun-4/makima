@@ -1,4 +1,5 @@
 use super::*;
+use crate::event_loop::lifecycle::RUNTIME_GONE_ERR;
 use crate::model_id;
 use makima_storage::store::sqlite::DB_FILE;
 
@@ -748,5 +749,84 @@ fn retired_writer_with_unsaved_records_stays_until_shutdown() {
                 .flat_map(|(_, writer)| writer)
                 .any(|writer| writer.status().unsaved_records == 1)
         );
+    });
+}
+
+/// Holds the first lease claim made after it is installed, so a session
+/// opening off the loop stays in flight; hands back that session's id once
+/// the claim is entered, and a sender that lets the claim go on.
+fn hold_next_claim(storage: &StateDir) -> (flume::Receiver<MakimaId>, flume::Sender<()>) {
+    let (entered_tx, entered) = flume::bounded(1);
+    let (release, released) = flume::bounded::<()>(1);
+    let mut held = false;
+    let store = GateStore::new(storage.store().unwrap(), move |call| {
+        if let GateCall::Claim(id) = call
+            && !held
+        {
+            held = true;
+            entered_tx.send(id.parse().unwrap()).unwrap();
+            released.recv().unwrap();
+        }
+        Ok(())
+    });
+    makima_storage::store::install(storage, Arc::new(store));
+    (entered, release)
+}
+
+#[test]
+fn shutdown_parks_a_runtime_still_opening() {
+    with_event_loop(|event_loop| {
+        let storage = event_loop.ctx.storage.clone();
+        let (entered, release) = hold_next_claim(&storage);
+        let (reply_tx, _reply_rx) = flume::bounded(1);
+        event_loop.handle_session_request(
+            SessionRequest::New {
+                prompt: None,
+                focus: true,
+            },
+            reply_tx,
+        );
+        pump_until(event_loop, |_| !entered.is_empty());
+        let opening = entered.try_recv().unwrap();
+        release.send(()).unwrap();
+
+        event_loop.settle_openings();
+        event_loop.join_retiring();
+
+        assert!(session_lock::claim(&storage, &opening).unwrap().is_some());
+    });
+}
+
+#[test]
+fn runtime_opened_after_its_tab_closed_is_parked() {
+    with_event_loop(|event_loop| {
+        let storage = event_loop.ctx.storage.clone();
+        let spare = event_loop
+            .ctx
+            .spawn_runtime(event_loop.blank_seed(None).0, None)
+            .unwrap();
+        let idx = event_loop.push_runtime(spare);
+        let (entered, release) = hold_next_claim(&storage);
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        let target = RuntimeTarget::Replace {
+            runtime: event_loop.sessions[idx].handles.identity(),
+            kind: None,
+            reply: Some(reply_tx),
+            saved_thinking: None,
+        };
+        let session = AppSession::new(
+            event_loop.ctx.model_slot.load().model.id.clone(),
+            &event_loop.ctx.workspace_cwd,
+        );
+        event_loop.place_runtime(target, session, None);
+        pump_until(event_loop, |_| !entered.is_empty());
+        let opening = entered.try_recv().unwrap();
+        release_runtime(event_loop.remove_runtime(idx));
+        release.send(()).unwrap();
+
+        pump_until(event_loop, |_| !reply_rx.is_empty());
+        assert_eq!(reply_rx.try_recv().unwrap(), Err(RUNTIME_GONE_ERR.into()));
+        event_loop.join_retiring();
+        assert!(session_lock::claim(&storage, &opening).unwrap().is_some());
     });
 }

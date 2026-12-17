@@ -525,6 +525,7 @@ fn event_loop_on<'t>(
         model_discovery: Discovery::idle(),
         startup_prepares: Vec::new(),
         retiring: Vec::new(),
+        openings: Vec::new(),
     }
 }
 

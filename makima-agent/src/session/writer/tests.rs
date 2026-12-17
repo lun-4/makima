@@ -383,6 +383,7 @@ fn reconnect_ends_backoff_and_clears_not_saved_notice(initialized: bool) {
                 let first_write = match call {
                     GateCall::Append(_) => initialized,
                     GateCall::Head | GateCall::Publish(_) => !initialized,
+                    GateCall::Claim(_) => false,
                 };
                 if first_write && !disconnected {
                     disconnected = true;
@@ -980,7 +981,7 @@ fn close_resolves_queued_append_receipts(initialized: bool) {
             let gated = match call {
                 GateCall::Head => !initialized,
                 GateCall::Append(_) => initialized,
-                GateCall::Publish(_) => false,
+                GateCall::Publish(_) | GateCall::Claim(_) => false,
             };
             if !gated {
                 return Ok(());

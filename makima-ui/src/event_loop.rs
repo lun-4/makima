@@ -233,9 +233,11 @@ pub(crate) struct EventLoop<'t> {
     model_discovery: Discovery,
     startup_prepares: Vec<smol::Task<()>>,
     /// Runtimes stopping off the loop, each holding its session lease until
-    /// it is released; shutdown waits for them.
-    /// Each with the writer whose records it leaves, reported at shutdown.
+    /// it is released, and the writer whose records it leaves; shutdown
+    /// waits for them and reports those records.
     retiring: Vec<(smol::Task<()>, Option<SessionPersistence>)>,
+    /// Runtimes opening off the loop; shutdown parks what they open.
+    openings: Vec<smol::Task<()>>,
 }
 
 impl<'t> EventLoop<'t> {
@@ -420,6 +422,7 @@ impl<'t> EventLoop<'t> {
             model_discovery,
             startup_prepares,
             retiring: Vec::new(),
+            openings: Vec::new(),
         };
         event_loop.sync_orchestration();
         for runtime in &mut event_loop.sessions {
@@ -860,6 +863,34 @@ impl<'t> EventLoop<'t> {
         self.retiring.push((smol::spawn(work), writer));
     }
 
+    /// Waits for the runtimes still opening and parks what they opened, so
+    /// shutdown releases their leases with the rest.
+    fn settle_openings(&mut self) {
+        let openings = mem::take(&mut self.openings);
+        let joined = smol::block_on(bounded_session_op(
+            async {
+                for opening in openings {
+                    opening.await;
+                }
+                Ok(())
+            },
+            RETIREMENT_TIMEOUT,
+        ));
+        if let Err(error) = joined {
+            warn!(%error, "opening sessions did not finish before shutdown");
+        }
+        let opened: Vec<_> = self.internal_rx.try_iter().collect();
+        for event in opened {
+            if let InternalEvent::RuntimeOpened {
+                result: Ok(runtime),
+                ..
+            } = event
+            {
+                self.retire_in_background(Some(runtime.checkpoint.clone()), runtime.park());
+            }
+        }
+    }
+
     /// Waits for the runtimes still retiring, then cancels the rest, which
     /// drops and so releases the leases they hold, and reports the records
     /// their writers could not save.
@@ -939,6 +970,7 @@ impl<'t> EventLoop<'t> {
         }
         let save_sessions_ms = lap();
         crate::agent::join_all(agent_tasks, AGENT_SHUTDOWN_TIMEOUT);
+        self.settle_openings();
         self.join_retiring();
         // Dropping the handles is the teardown: the coordinator's loop ends
         // when its channel closes and unregisters on the way out, and `Close`

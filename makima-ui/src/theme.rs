@@ -5,6 +5,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use arc_swap::{ArcSwap, Guard};
 use makima_storage::StateDir;
+use makima_storage::ordered_saves::OrderedSaves;
 use ratatui::style::{Color, Modifier, Style};
 use serde::Deserialize;
 use syntect::highlighting::{
@@ -220,6 +221,7 @@ pub(crate) struct DiskThemesProvider {
     /// The saved name, read from the store once (at startup, by the first
     /// theme) and kept current by `persist`, so the UI loop never reads it.
     persisted: Mutex<Option<Option<String>>>,
+    saves: OrderedSaves,
 }
 
 impl DiskThemesProvider {
@@ -233,6 +235,7 @@ impl DiskThemesProvider {
                 .unwrap_or_default(),
             current: Mutex::new(None),
             persisted: Mutex::new(None),
+            saves: OrderedSaves::default(),
         }
     }
 
@@ -244,6 +247,7 @@ impl DiskThemesProvider {
             themes_root,
             current: Mutex::new(None),
             persisted: Mutex::new(None),
+            saves: OrderedSaves::default(),
         }
     }
 }
@@ -297,7 +301,8 @@ impl ThemesProvider for DiskThemesProvider {
         *self.persisted.lock().unwrap() = Some(Some(name.to_owned()));
         if let Some(dir) = self.storage.clone() {
             let name = name.to_owned();
-            smol::unblock(move || makima_storage::theme::persist_theme_name(&dir, &name)).detach();
+            self.saves
+                .queue(move || makima_storage::theme::persist_theme_name(&dir, &name));
         }
     }
 
@@ -1717,6 +1722,24 @@ background = \"#000000\"
         );
         let bundled = BUNDLED_THEMES.len();
         assert_eq!(names.len(), bundled + 1, "one new user theme, one override");
+    }
+
+    /// Quick picks reach the store in order, so the last one stays.
+    #[test]
+    fn rapid_theme_picks_are_saved_in_order() {
+        const PICKS: [&str; 6] = [
+            "gruvbox", "zenburn", "gruvbox", "zenburn", "gruvbox", "zenburn",
+        ];
+        let (_tmp, p) = disk_provider_fixture();
+        let dir = p.storage.clone().unwrap();
+        for name in PICKS {
+            p.persist(name);
+        }
+        p.persist(DEFAULT_THEME);
+        let stored = smol::block_on(poll_until(HANG_GUARD, || {
+            makima_storage::theme::read_theme_name(&dir).filter(|name| name == DEFAULT_THEME)
+        }));
+        assert!(stored.is_some());
     }
 
     #[test]

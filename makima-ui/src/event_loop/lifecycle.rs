@@ -38,7 +38,7 @@ use super::{
     release_lock_state, replace_session_runtime,
 };
 
-const RUNTIME_GONE_ERR: &str = "session closed while its model was preparing";
+pub(super) const RUNTIME_GONE_ERR: &str = "session closed while its model was preparing";
 const FOCUS_CHECK_FAILED: &str = "could not check whether the session is open elsewhere";
 pub(super) const LOAD_PLANNING_ACTION: &str = "load the planning session";
 pub(super) const LOAD_FOCUS_ACTION: &str = "load the session";
@@ -456,18 +456,18 @@ impl EventLoop<'_> {
     /// Runs {open} on the blocking pool and hands its runtime to
     /// [`Self::complete_open`]; the loop keeps rendering meanwhile.
     pub(super) fn open_off_loop(
-        &self,
+        &mut self,
         ctx: &SpawnCtx,
         opening: Opening,
         open: impl FnOnce(&SpawnCtx) -> Result<SessionRuntime> + Send + 'static,
     ) {
         let ctx = ctx.clone();
         let internal_tx = self.internal_tx.clone();
-        smol::unblock(move || {
+        self.openings.retain(|task| !task.is_finished());
+        self.openings.push(smol::unblock(move || {
             let result = open(&ctx).map(Box::new).map_err(|error| error.to_string());
             let _ = internal_tx.send(InternalEvent::RuntimeOpened { opening, result });
-        })
-        .detach();
+        }));
     }
 
     pub(super) fn complete_open(

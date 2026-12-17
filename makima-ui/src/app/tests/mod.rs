@@ -102,6 +102,7 @@ const WALK_TIMEOUT: Duration = Duration::from_secs(30);
 const TEST_IMAGE_DATA: &str = "dGVzdA==";
 const IMAGE_PATH_PASTE: &str = "file:///tmp/nonexistent.png";
 const TRUST_NEVER_GRANTED: &str = "the trust grant never landed";
+const RECENTS_NEVER_SAVED: &str = "the last recent model never landed";
 const STORED_PROMPT: &str = "a prompt from an earlier run";
 const LOCAL_COMMAND_ATTACHMENTS_ERROR: &str =
     "command failed: local commands cannot include non-text content";
@@ -2840,4 +2841,27 @@ fn trust_grant_is_stored_off_the_ui_thread_before_the_reload() {
         .list()
         .unwrap();
     assert_eq!(trusted.len(), 1);
+}
+
+/// Quick recordings reach the store in the order they were made, so the
+/// stored list matches the picker once the last one lands.
+#[test]
+fn rapid_recent_models_are_saved_in_order() {
+    const RECORDED: usize = 6;
+    let tmp = TempDir::new().unwrap();
+    let dir = StateDir::from_path(tmp.path().to_path_buf());
+    let mut app = build_app(dir.clone(), None);
+    let models: Vec<_> = (0..RECORDED)
+        .map(|index| model_id(&format!("{TEST_MODEL_PROVIDER}/recent-{index}")))
+        .collect();
+    for model in &models {
+        app.record_recent_model(model);
+    }
+
+    let stored = smol::block_on(poll_until(SETTLE_TIMEOUT, || {
+        let stored = makima_storage::model::read_recents(&dir);
+        (stored.first() == models.last()).then_some(stored)
+    }))
+    .expect(RECENTS_NEVER_SAVED);
+    assert_eq!(stored, app.model_picker.recents());
 }
