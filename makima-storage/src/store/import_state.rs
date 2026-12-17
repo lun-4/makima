@@ -1,19 +1,24 @@
 //! Moves the machine state files of earlier versions into the store. A file
 //! that imports is archived under `sessions/archive/state/`; one that does
 //! not parse stays where it is, is reported, and its setting keeps its
-//! default. Running it again finds nothing left to import.
+//! default. The import commits with a hash of the file, so a file whose move
+//! failed is not imported again over newer settings while it is unchanged.
 
 use std::error::Error;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind};
 use std::path::Path;
 
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
-use super::{SqliteStore, Store, settings};
+use super::sqlite::StateTx;
+use super::{SqliteStore, settings};
 use crate::input_history::{HISTORY_FILE, MAX_ENTRIES};
 use crate::model::{
-    MODEL_FILE, RECENT_FILE, parse_model, parse_recents, parse_tier_overrides, push_recent_row,
+    MAX_RECENTS, MODEL_FILE, RECENT_FILE, parse_model, parse_recents, parse_tier_overrides,
 };
 use crate::sessions::{ARCHIVE_DIR, PREFS_FILE, Prefs, SESSIONS_DIR};
 use crate::theme::THEME_FILE;
@@ -27,7 +32,7 @@ const UNREADABLE_MODEL: &str = "not a model id";
 const RETIRED_LOCKS: [&str; 2] = [DEFAULTS_LOCK_FILE, TRUST_LOCK_FILE];
 
 type ImportResult = Result<(), Box<dyn Error + Send + Sync>>;
-type Importer = fn(&dyn Store, &str) -> ImportResult;
+type Importer = fn(&StateTx, &str) -> ImportResult;
 
 const IMPORTERS: [(&str, Importer); 7] = [
     (MODEL_FILE, import_model),
@@ -43,6 +48,11 @@ const IMPORTERS: [(&str, Importer); 7] = [
 pub enum StateImportOutcome {
     Imported {
         file: &'static str,
+    },
+    /// Imported, but left in place; the next start retries only the move.
+    NotArchived {
+        file: &'static str,
+        error: String,
     },
     /// Left in place; `error` says why.
     Failed {
@@ -105,18 +115,22 @@ fn import_file(
     file: &'static str,
     import: Importer,
 ) -> Option<StateImportOutcome> {
-    let result = match fs::read_to_string(dir.path().join(file)) {
+    let imported = match fs::read_to_string(dir.path().join(file)) {
         Err(error) if error.kind() == ErrorKind::NotFound => return None,
         Err(error) => Err(error.into()),
-        Ok(raw) if raw.trim().is_empty() => Ok(()),
-        Ok(raw) => import(store, &raw),
-    }
-    .and_then(|()| Ok(store.sync()?))
-    .and_then(|()| Ok(archive_state_file(dir, file)?));
-    Some(match result {
-        Ok(()) => {
+        Ok(raw) => store.write_state(|state| import_once(state, file, &raw, import)),
+    };
+    Some(match imported.map(|()| archive_state_file(dir, file)) {
+        Ok(Ok(())) => {
             info!(file, "state file imported");
             StateImportOutcome::Imported { file }
+        }
+        Ok(Err(error)) => {
+            warn!(file, %error, "state file imported but not archived, left in place");
+            StateImportOutcome::NotArchived {
+                file,
+                error: error.to_string(),
+            }
         }
         Err(error) => {
             warn!(file, %error, "state file not imported, left in place");
@@ -126,6 +140,19 @@ fn import_file(
             }
         }
     })
+}
+
+/// Skips a file this store already imported as it is now.
+fn import_once(state: &StateTx, file: &str, raw: &str, import: Importer) -> ImportResult {
+    let key = format!("{}{file}", settings::STATE_FILE_IMPORTED);
+    let fingerprint = Value::String(format!("{:x}", Sha256::digest(raw))).to_string();
+    if state.setting(&key)?.as_deref() == Some(fingerprint.as_str()) {
+        return Ok(());
+    }
+    if !raw.trim().is_empty() {
+        import(state, raw)?;
+    }
+    Ok(state.put_setting(&key, Some(fingerprint))?)
 }
 
 /// Moves `dir/file` into the state archive, next to any earlier copy.
@@ -145,57 +172,53 @@ pub(crate) fn archive_state_file(dir: &StateDir, file: &str) -> io::Result<()> {
     retry_rename(&dir.path().join(file), &destination)
 }
 
-fn import_model(store: &dyn Store, raw: &str) -> ImportResult {
+fn put_json<T: Serialize + ?Sized>(state: &StateTx, key: &str, value: &T) -> ImportResult {
+    Ok(state.put_setting(key, Some(serde_json::to_string(value)?))?)
+}
+
+fn import_model(state: &StateTx, raw: &str) -> ImportResult {
     let model = parse_model(raw).ok_or(UNREADABLE_MODEL)?;
-    Ok(settings::write_json(store, settings::MODEL, &model)?)
+    put_json(state, settings::MODEL, &model)
 }
 
-fn import_prefs(store: &dyn Store, raw: &str) -> ImportResult {
+fn import_prefs(state: &StateTx, raw: &str) -> ImportResult {
     let prefs: Prefs = serde_json::from_str(raw)?;
-    Ok(settings::write_json(store, settings::PREFS, &prefs)?)
+    put_json(state, settings::PREFS, &prefs)
 }
 
-fn import_theme(store: &dyn Store, raw: &str) -> ImportResult {
-    Ok(settings::write_json(store, settings::THEME, raw.trim())?)
+fn import_theme(state: &StateTx, raw: &str) -> ImportResult {
+    put_json(state, settings::THEME, raw.trim())
 }
 
-fn import_tiers(store: &dyn Store, raw: &str) -> ImportResult {
-    let overrides = parse_tier_overrides(raw)?;
-    Ok(settings::write_json(
-        store,
-        settings::MODEL_TIERS,
-        &overrides,
-    )?)
+fn import_tiers(state: &StateTx, raw: &str) -> ImportResult {
+    put_json(state, settings::MODEL_TIERS, &parse_tier_overrides(raw)?)
 }
 
 /// Pushed oldest first, so the store ends up in the file's order.
-fn import_recents(store: &dyn Store, raw: &str) -> ImportResult {
+fn import_recents(state: &StateTx, raw: &str) -> ImportResult {
     for model in parse_recents(raw)?.iter().rev() {
-        push_recent_row(store, model)?;
+        state.push_recent_model(&serde_json::to_string(model)?, MAX_RECENTS)?;
     }
     Ok(())
 }
 
 /// An older makima next to this one rewrites the whole file, so only the
-/// entries past the longest overlap with the last import are new. They are
-/// skipped when the store already ends with them: an import that stopped
-/// before it recorded itself.
-fn import_history(store: &dyn Store, raw: &str) -> ImportResult {
+/// entries past the longest overlap with the last import are new, and of
+/// those only the ones past what the store already ends with.
+fn import_history(state: &StateTx, raw: &str) -> ImportResult {
     let entries: Vec<String> = serde_json::from_str(raw)?;
-    let previous: Vec<String> =
-        settings::read_json(store, settings::HISTORY_IMPORTED)?.unwrap_or_default();
+    let previous: Vec<String> = state
+        .setting(settings::HISTORY_IMPORTED)?
+        .map(|imported| serde_json::from_str(&imported))
+        .transpose()?
+        .unwrap_or_default();
     let new = &entries[overlap(&previous, &entries)..];
-    if !new.is_empty() && store.input_history(new.len())? != new {
-        let cap = entries.len().max(MAX_ENTRIES);
-        for entry in new {
-            store.push_input_history(entry, cap)?;
-        }
+    let new = &new[overlap(&state.input_history(new.len())?, new)..];
+    let cap = entries.len().max(MAX_ENTRIES);
+    for entry in new {
+        state.push_input_history(entry, cap)?;
     }
-    Ok(settings::write_json(
-        store,
-        settings::HISTORY_IMPORTED,
-        &entries,
-    )?)
+    put_json(state, settings::HISTORY_IMPORTED, &entries)
 }
 
 /// The length of the longest end of `previous` that `entries` starts with.
@@ -207,13 +230,13 @@ fn overlap(previous: &[String], entries: &[String]) -> usize {
 }
 
 /// Rejections first: a folder the file lists both ways was trusted.
-fn import_trusted_folders(store: &dyn Store, raw: &str) -> ImportResult {
+fn import_trusted_folders(state: &StateTx, raw: &str) -> ImportResult {
     let document = parse_document(Path::new(DOCUMENT_FILE), raw)?;
     for path in &document.rejected {
-        store.reject_folder(path)?;
+        state.reject_folder(path)?;
     }
     for folder in &document.folders {
-        store.trust_folder(&folder.path, &folder.files)?;
+        state.trust_folder(&folder.path, &folder.files)?;
     }
     Ok(())
 }
@@ -221,6 +244,7 @@ fn import_trusted_folders(store: &dyn Store, raw: &str) -> ImportResult {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::path::PathBuf;
 
     use makima_domain::{Effort, ModelId, StoredThinking};
     use tempfile::TempDir;
@@ -230,7 +254,7 @@ mod tests {
     use crate::input_history::InputHistory;
     use crate::model::{read_model, read_recents};
     use crate::sessions::read_prefs;
-    use crate::store::uninstall;
+    use crate::store::{Store, uninstall};
     use crate::theme::read_theme_name;
     use crate::trusted_folders::{FolderTrustDecision, TrustStatus, TrustedFolders};
 
@@ -274,13 +298,26 @@ mod tests {
             import_state_files(&self.store, &self.dir)
         }
 
-        fn archived(&self, name: &str) -> std::path::PathBuf {
+        fn archive(&self) -> PathBuf {
             self.dir
                 .path()
                 .join(SESSIONS_DIR)
                 .join(ARCHIVE_DIR)
                 .join(STATE_ARCHIVE_DIR)
-                .join(name)
+        }
+
+        fn archived(&self, name: &str) -> PathBuf {
+            self.archive().join(name)
+        }
+
+        /// A file where the archive directory goes fails every move.
+        fn block_archive(&self) {
+            fs::create_dir_all(self.archive().parent().unwrap()).unwrap();
+            fs::write(self.archive(), "").unwrap();
+        }
+
+        fn unblock_archive(&self) {
+            fs::remove_file(self.archive()).unwrap();
         }
     }
 
@@ -507,20 +544,89 @@ mod tests {
         assert_eq!(fixture.store.input_history(MAX_ENTRIES).unwrap(), expected);
     }
 
-    #[test]
-    fn input_history_is_not_imported_twice_after_a_crash_before_archiving() {
+    #[test_case(&["a", "b"], &["a", "b"] ; "whole_file")]
+    #[test_case(&["a", "b"], &["a", "b", "c"] ; "interrupted_after_some_entries")]
+    fn input_history_already_in_the_store_is_not_imported_twice(stored: &[&str], file: &[&str]) {
         let fixture = Fixture::new();
-        let entries: Vec<String> = serde_json::from_str(HISTORY).unwrap();
-        for entry in &entries {
+        for entry in stored {
             fixture
                 .store
                 .push_input_history(entry, MAX_ENTRIES)
                 .unwrap();
         }
-        fixture.plant(HISTORY_FILE, HISTORY);
+        fixture.plant(HISTORY_FILE, &history(file));
 
         fixture.import();
 
-        holds_history(&fixture.dir);
+        assert_eq!(fixture.store.input_history(MAX_ENTRIES).unwrap(), file);
+    }
+
+    fn assert_not_archived(outcomes: &[StateImportOutcome], file: &str) {
+        assert!(
+            matches!(outcomes, [StateImportOutcome::NotArchived { file: kept, .. }] if *kept == file),
+            "{outcomes:?}"
+        );
+    }
+
+    fn reject_trusted(store: &SqliteStore) {
+        store.reject_folder("/work/trusted").unwrap();
+    }
+
+    fn holds_rejected(dir: &StateDir) {
+        assert_eq!(
+            TrustedFolders::new(dir).list().unwrap(),
+            [
+                FolderTrustDecision {
+                    path: "/work/rejected".into(),
+                    status: TrustStatus::Rejected,
+                },
+                FolderTrustDecision {
+                    path: "/work/trusted".into(),
+                    status: TrustStatus::Rejected,
+                },
+            ]
+        );
+    }
+
+    fn pick_sonnet(store: &SqliteStore) {
+        settings::write_json(store, settings::MODEL, &sonnet()).unwrap();
+    }
+
+    #[test_case(DOCUMENT_FILE, TRUSTED, reject_trusted, holds_rejected ; "trust_revoked")]
+    #[test_case(MODEL_FILE, LEGACY_MODEL, pick_sonnet, holds_structured_model ; "model_changed")]
+    fn a_state_file_whose_move_failed_is_not_imported_again(
+        file: &'static str,
+        contents: &str,
+        change: fn(&SqliteStore),
+        check: fn(&StateDir),
+    ) {
+        let fixture = Fixture::new();
+        fixture.plant(file, contents);
+        fixture.block_archive();
+        assert_not_archived(&fixture.import(), file);
+        change(&fixture.store);
+
+        assert_not_archived(&fixture.import(), file);
+        fixture.unblock_archive();
+        assert_eq!(fixture.import(), [StateImportOutcome::Imported { file }]);
+
+        check(&fixture.dir);
+        assert_eq!(
+            fs::read_to_string(fixture.archived(file)).unwrap(),
+            contents
+        );
+    }
+
+    #[test]
+    fn a_state_file_changed_after_a_failed_move_is_imported_again() {
+        let fixture = Fixture::new();
+        fixture.plant(MODEL_FILE, STRUCTURED_MODEL);
+        fixture.block_archive();
+        fixture.import();
+        fixture.plant(MODEL_FILE, LEGACY_MODEL);
+
+        assert_not_archived(&fixture.import(), MODEL_FILE);
+
+        holds_legacy_model(&fixture.dir);
     }
 }

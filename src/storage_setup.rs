@@ -39,6 +39,8 @@ pub const PENDING_JSONL_WARNING: &str =
     "sessions are not migrated yet; they will be migrated when makima runs on the host";
 pub const SKIPPED_WARNING: &str = "sessions are still open in another makima and were not migrated yet; the next start retries them";
 pub const STATE_IMPORT_WARNING: &str = "state file was not migrated";
+pub const STATE_ARCHIVE_WARNING: &str =
+    "state file was migrated but could not be archived; the next start moves it again";
 pub const FAILED_WARNING: &str = "was not migrated and stays in sessions/";
 pub const OFF_FOREIGN_ERR: &str =
     "--storage-server off, but a storage server on another machine shares this state dir";
@@ -230,6 +232,9 @@ fn import_warnings(summary: &ImportSummary) -> Vec<String> {
     let state = summary.state.iter().filter_map(|outcome| match outcome {
         StateImportOutcome::Failed { file, error } => {
             Some(format!("{STATE_IMPORT_WARNING}: {file}: {error}"))
+        }
+        StateImportOutcome::NotArchived { file, error } => {
+            Some(format!("{STATE_ARCHIVE_WARNING}: {file}: {error}"))
         }
         StateImportOutcome::Imported { .. } => None,
     });
@@ -431,6 +436,8 @@ pub(crate) mod tests {
     const BOOT: &str = "boot-1";
     const OTHER_BOOT: &str = "boot-0";
     const SHARED_FSTYPE: &str = "virtiofs";
+    const STATE_FILE: &str = "theme";
+    const STATE_ERROR: &str = "permission denied";
     const URL: &str = "ws://10.0.0.1:7744/v1/store";
     const ENV_URL: &str = "ws://10.0.0.2:7744/v1/store";
     const LEGACY_PID: &str = "4242";
@@ -607,6 +614,20 @@ pub(crate) mod tests {
 
         assert_eq!(setup.warnings, [format!("1 {SKIPPED_WARNING}: {id}")]);
         assert!(log.exists());
+    }
+
+    #[test_case(StateImportOutcome::Failed { file: STATE_FILE, error: STATE_ERROR.to_owned() }, STATE_IMPORT_WARNING ; "not_imported")]
+    #[test_case(StateImportOutcome::NotArchived { file: STATE_FILE, error: STATE_ERROR.to_owned() }, STATE_ARCHIVE_WARNING ; "imported_not_archived")]
+    fn state_import_warning_names_what_failed(outcome: StateImportOutcome, warning: &str) {
+        let summary = ImportSummary {
+            state: vec![outcome],
+            ..ImportSummary::default()
+        };
+
+        assert_eq!(
+            import_warnings(&summary),
+            [format!("{warning}: {STATE_FILE}: {STATE_ERROR}")]
+        );
     }
 
     fn endpoint(url: &str, token: &str) -> Endpoint {

@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::SystemTime;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::journal::fence;
 use crate::paths::normalize_path;
@@ -13,6 +13,57 @@ use crate::store::{FolderDecision, LeaseToken, Setting, StoreError, TrustedFolde
 
 const TRUSTED: &str = "trusted";
 const REJECTED: &str = "rejected";
+
+/// The state writes of one [`super::SqliteStore::write_state`] commit.
+pub(crate) struct StateTx<'a> {
+    tx: &'a Transaction<'a>,
+    now: SystemTime,
+}
+
+impl<'a> StateTx<'a> {
+    pub(super) fn new(tx: &'a Transaction<'a>, now: SystemTime) -> Self {
+        Self { tx, now }
+    }
+
+    pub(crate) fn setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        setting(self.tx, key)
+    }
+
+    pub(crate) fn put_setting(&self, key: &str, value: Option<String>) -> Result<(), StoreError> {
+        put_settings(
+            self.tx,
+            &[],
+            &[Setting {
+                key: key.to_owned(),
+                value,
+            }],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn push_recent_model(&self, model: &str, max: usize) -> Result<(), StoreError> {
+        push_recent_model(self.tx, model, max, self.now)?;
+        Ok(())
+    }
+
+    pub(crate) fn push_input_history(&self, entry: &str, cap: usize) -> Result<(), StoreError> {
+        push_input_history(self.tx, entry, cap, self.now)
+    }
+
+    pub(crate) fn input_history(&self, limit: usize) -> Result<Vec<String>, StoreError> {
+        input_history(self.tx, limit)
+    }
+
+    pub(crate) fn trust_folder(&self, path: &str, files: &[String]) -> Result<(), StoreError> {
+        trust_folder(self.tx, path, files)?;
+        Ok(())
+    }
+
+    pub(crate) fn reject_folder(&self, path: &str) -> Result<(), StoreError> {
+        reject_folder(self.tx, path)?;
+        Ok(())
+    }
+}
 
 fn setting(conn: &Connection, key: &str) -> Result<Option<String>, StoreError> {
     Ok(conn

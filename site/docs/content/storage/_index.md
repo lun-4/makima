@@ -33,7 +33,7 @@ migrated 797, 0 failed (see warnings)
 ```
 
 - A session that an older makima still has open is skipped, and makima warns about it once: in the UI, or on stderr when there is no UI. Makima tries it again on every start until none are left.
-- Each imported log moves to `sessions/archive/<id>/v{N}.jsonl`, where `N` is its old format version. State files move to `sessions/archive/state/`. Nothing is deleted.
+- Each imported log moves to `sessions/archive/<id>/v{N}.jsonl`, where `N` is its old format version. State files move to `sessions/archive/state/`. Nothing is deleted. If a state file was imported but cannot move, makima warns and tries only the move again on the next start, so a setting you changed since then stays as you set it.
 - A log that cannot be imported stays where it is. Makima warns about it with the reason, in the same places, on every start until you fix or remove it.
 - The upgrade goes one way. An older makima no longer sees the sessions that were imported, so update every makima that shares this state dir.
 

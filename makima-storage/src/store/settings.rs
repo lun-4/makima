@@ -13,6 +13,9 @@ pub const MODEL_TIERS: &str = "model_tiers";
 /// The entries of the last `input_history.json` imported, so an older makima
 /// still rewriting that file only adds what it wrote since.
 pub const HISTORY_IMPORTED: &str = "input_history_imported";
+/// Prefixes the key holding the SHA-256 of the last import of a state file,
+/// so a file still in place after its move failed is not imported again.
+pub const STATE_FILE_IMPORTED: &str = "state_file_imported:";
 
 pub fn setting(key: &str, value: Option<String>) -> Setting {
     Setting {

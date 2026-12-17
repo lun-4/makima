@@ -28,6 +28,8 @@ const LEGACY_VERSION: u32 = 2;
 const OLD_HOLDER: &str = "remote:old";
 const NEW_HOLDER: &str = "remote:new";
 const HISTORY_ENTRY: &str = "entry";
+const SETTING_KEY: &str = "key";
+const SETTING_VALUE: &str = "\"value\"";
 const CHECKPOINT_WAIT: Duration = Duration::from_secs(10);
 const SYNCHRONOUS_NORMAL: i64 = 1;
 const SYNCHRONOUS_FULL: i64 = 2;
@@ -535,23 +537,6 @@ fn checkpoint_a_reader_blocks_is_retried_after_it_leaves() {
 }
 
 #[test]
-fn sync_commits_even_when_nothing_changed() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = SqliteStore::open(dir.path()).unwrap();
-    let observer = store.read().unwrap();
-    let data_version = || -> i64 {
-        observer
-            .pragma_query_value(None, "data_version", |row| row.get(0))
-            .unwrap()
-    };
-    let before = data_version();
-
-    store.sync().unwrap();
-
-    assert_ne!(data_version(), before);
-}
-
-#[test]
 fn bulk_import_pauses_the_checkpointer() {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(dir.path()).unwrap();
@@ -575,16 +560,35 @@ fn bulk_import_pauses_the_checkpointer() {
     assert_eq!(store.checkpointer.wait_for(1, CHECKPOINT_WAIT).len(), 1);
 }
 
+#[test]
+fn write_state_rolls_back_everything_when_it_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path()).unwrap();
+
+    let result = store.write_state(|state| {
+        state.put_setting(SETTING_KEY, Some(SETTING_VALUE.to_owned()))?;
+        state.push_input_history(HISTORY_ENTRY, HISTORY_CAP)?;
+        Err::<(), _>(StoreError::NotFound(SETTING_KEY.to_owned()))
+    });
+
+    assert_eq!(result, Err(StoreError::NotFound(SETTING_KEY.to_owned())));
+    assert_eq!(
+        store.settings(&[SETTING_KEY.to_owned()]).unwrap()[0].value,
+        None
+    );
+    assert!(store.input_history(HISTORY_CAP).unwrap().is_empty());
+}
+
 #[derive(Clone, Copy)]
 enum DurableOp {
     ImportDurable,
     Delete,
-    Sync,
+    WriteState,
 }
 
 #[test_case(DurableOp::ImportDurable; "import_durable")]
 #[test_case(DurableOp::Delete; "delete")]
-#[test_case(DurableOp::Sync; "sync")]
+#[test_case(DurableOp::WriteState; "write_state")]
 fn durable_ops_commit_once_with_full_sync(op: DurableOp) {
     let dir = tempfile::tempdir().unwrap();
     let store = open(dir.path(), &ManualClock::default());
@@ -593,7 +597,9 @@ fn durable_ops_commit_once_with_full_sync(op: DurableOp) {
     match op {
         DurableOp::ImportDurable => store.import_durable(&id).unwrap(),
         DurableOp::Delete => store.delete_session(&id, Some(&lease)).unwrap(),
-        DurableOp::Sync => store.sync().unwrap(),
+        DurableOp::WriteState => store
+            .write_state(|state| state.put_setting(SETTING_KEY, Some(SETTING_VALUE.to_owned())))
+            .unwrap(),
     }
 
     assert_eq!(*store.durable_commits.lock_unpoisoned(), [SYNCHRONOUS_FULL]);

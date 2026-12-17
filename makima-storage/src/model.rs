@@ -93,10 +93,7 @@ pub fn push_recent(dir: &StateDir, model: &ModelId) -> Result<(), StorageError> 
     push_recent_row(dir.store()?.as_ref(), model).map(drop)
 }
 
-pub(crate) fn push_recent_row(
-    store: &dyn Store,
-    model: &ModelId,
-) -> Result<Vec<String>, StorageError> {
+fn push_recent_row(store: &dyn Store, model: &ModelId) -> Result<Vec<String>, StorageError> {
     Ok(store.push_recent_model(&serde_json::to_string(model)?, MAX_RECENTS)?)
 }
 

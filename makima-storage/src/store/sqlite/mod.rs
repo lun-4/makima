@@ -28,6 +28,7 @@ use self::connection::{Role, incremental_vacuum_step};
 use self::journal::{
     ChunkLimits, DELETING, IMPORTING, LIVE, REWRITING, RewriteExpectation, RewriteStep,
 };
+pub(crate) use self::state::StateTx;
 use crate::lock::Lock;
 use crate::offload_cleanup::Root;
 use crate::plugin_session::PLUGIN_STATE_DIR;
@@ -60,13 +61,13 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
-fn commit<T>(
+fn commit<T, E: From<StoreError>>(
     conn: &mut Connection,
-    f: impl FnOnce(&Transaction) -> Result<T, StoreError>,
-) -> Result<T, StoreError> {
-    let tx = Transaction::new(conn, TransactionBehavior::Immediate)?;
+    f: impl FnOnce(&Transaction) -> Result<T, E>,
+) -> Result<T, E> {
+    let tx = Transaction::new(conn, TransactionBehavior::Immediate).map_err(StoreError::from)?;
     let value = f(&tx)?;
-    tx.commit()?;
+    tx.commit().map_err(StoreError::from)?;
     Ok(value)
 }
 
@@ -194,17 +195,18 @@ impl SqliteStore {
 
     /// A commit that survives power loss, and with it every commit before:
     /// for rows something outside the database is about to depend on.
-    fn write_durable<T>(
+    fn write_durable<T, E: From<StoreError>>(
         &self,
-        f: impl FnOnce(&Transaction) -> Result<T, StoreError>,
-    ) -> Result<T, StoreError> {
+        f: impl FnOnce(&Transaction) -> Result<T, E>,
+    ) -> Result<T, E> {
         let mut conn = self.write.lock_unpoisoned();
-        connection::set_durable(&conn, true)?;
+        connection::set_durable(&conn, true).map_err(StoreError::from)?;
         let result = commit(&mut conn, |tx| {
             #[cfg(test)]
-            self.durable_commits
-                .lock_unpoisoned()
-                .push(tx.pragma_query_value(None, "synchronous", |row| row.get(0))?);
+            self.durable_commits.lock_unpoisoned().push(
+                tx.pragma_query_value(None, "synchronous", |row| row.get(0))
+                    .map_err(StoreError::from)?,
+            );
             f(tx)
         });
         if let Err(error) = connection::set_durable(&conn, false) {
@@ -213,14 +215,14 @@ impl SqliteStore {
         result.inspect(|_| self.checkpointer.committed())
     }
 
-    /// Makes every commit so far survive power loss. A commit that changes
-    /// nothing syncs nothing, so it rewrites the schema version.
-    pub(crate) fn sync(&self) -> Result<(), StoreError> {
-        self.write_durable(|tx| {
-            let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            tx.pragma_update(None, "user_version", version)?;
-            Ok(())
-        })
+    /// Runs `f` in one durable commit; an error from `f` rolls all of it
+    /// back.
+    pub(crate) fn write_state<T, E: From<StoreError>>(
+        &self,
+        f: impl FnOnce(&StateTx) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let now = self.now();
+        self.write_durable(|tx| f(&StateTx::new(tx, now)))
     }
 
     /// A snapshot read: every query in `f` sees the same commit.
