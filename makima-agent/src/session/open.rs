@@ -274,8 +274,9 @@ impl SessionHandle {
         if let Some(mcp) = &self.mcp {
             mcp.shutdown().await;
         }
+        // Dropping the heartbeat joins its thread and releases the lease.
         let lock = self.lock.lock_unpoisoned().take();
-        drop(lock);
+        smol::unblock(move || drop(lock)).await;
         closed?;
         drained
     }
