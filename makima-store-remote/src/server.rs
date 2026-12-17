@@ -24,6 +24,7 @@ use makima_storage::store::{LeaseToken, LockBeat, SqliteStore, Store, StoreError
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use smol::channel::{self, Receiver, Sender, TrySendError};
+use smol::lock::{Semaphore, SemaphoreGuardArc};
 use smol::net::{TcpListener, TcpStream};
 use smol::{LocalExecutor, Task, Timer};
 use tracing::{debug, info, warn};
@@ -38,6 +39,12 @@ use crate::protocol::{
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 /// A peer that has not finished the WebSocket upgrade by then is dropped.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A peer that has not said hello by then is dropped, however many frames
+/// it sends meanwhile.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Calls one connection may run at once; past that its frames wait in the
+/// socket, so one client cannot fill the blocking pool.
+const MAX_CALLS: usize = 16;
 /// Replies waiting for a peer to read them; one that lets more pile up is
 /// not reading and is dropped.
 const OUTBOUND_QUEUE: usize = 256;
@@ -57,16 +64,20 @@ type Leases = Arc<Mutex<HashMap<String, (u64, LeaseToken)>>>;
 /// What one connection may cost the server.
 pub(crate) struct Limits {
     pub handshake_timeout: Duration,
+    pub hello_timeout: Duration,
     pub outbound_queue: usize,
     pub max_reply_bytes: usize,
+    pub max_calls: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
             handshake_timeout: HANDSHAKE_TIMEOUT,
+            hello_timeout: HELLO_TIMEOUT,
             outbound_queue: OUTBOUND_QUEUE,
             max_reply_bytes: MAX_MESSAGE_BYTES,
+            max_calls: MAX_CALLS,
         }
     }
 }
@@ -246,40 +257,52 @@ impl Server {
         stop: Receiver<()>,
     ) -> &'static str {
         enum Step {
-            Frame(Option<Result<Message, WsError>>),
+            Frame(Option<Result<Message, WsError>>, SemaphoreGuardArc),
             Ping,
+            NoHello,
             Stop,
             Overflow,
         }
         let holder: Arc<str> = holder(peer, generation).into();
         let mut ping = Timer::interval(PING_INTERVAL);
+        let mut hello_deadline = Timer::after(self.limits.hello_timeout);
+        let permits = Arc::new(Semaphore::new(self.limits.max_calls));
         let mut missed_pongs = 0;
         let mut ready = false;
         let mut calls: Vec<Task<()>> = Vec::new();
         let reason = loop {
-            let step = async { Step::Frame(receiver.next().await) }
-                .or(async {
-                    ping.next().await;
-                    Step::Ping
-                })
-                .or(async {
-                    stop.recv().await.ok();
-                    Step::Stop
-                })
-                .or(async {
-                    overflowed.recv().await.ok();
-                    Step::Overflow
-                })
-                .await;
-            let text = match step {
-                Step::Frame(Some(Ok(Message::Text(text)))) => text,
-                Step::Frame(Some(Ok(Message::Pong(_)))) => {
+            // Left first: a peer that keeps frames coming must not starve
+            // a stop, an overflow, the hello deadline or a ping.
+            let step = async {
+                stop.recv().await.ok();
+                Step::Stop
+            }
+            .or(async {
+                overflowed.recv().await.ok();
+                Step::Overflow
+            })
+            .or(async {
+                (&mut hello_deadline).await;
+                Step::NoHello
+            })
+            .or(async {
+                ping.next().await;
+                Step::Ping
+            })
+            .or(async {
+                let permit = permits.acquire_arc().await;
+                Step::Frame(receiver.next().await, permit)
+            })
+            .await;
+            let (text, permit) = match step {
+                Step::Frame(Some(Ok(Message::Text(text))), permit) => (text, permit),
+                Step::Frame(Some(Ok(Message::Pong(_))), _) => {
                     missed_pongs = 0;
                     continue;
                 }
-                Step::Frame(Some(Ok(Message::Close(_)) | Err(_)) | None) => break "closed",
-                Step::Frame(Some(Ok(_))) => continue,
-                Step::Ping if !ready => break "no hello",
+                Step::Frame(Some(Ok(Message::Close(_)) | Err(_)) | None, _) => break "closed",
+                Step::Frame(Some(Ok(_)), _) => continue,
+                Step::NoHello => break "no hello",
                 Step::Ping if missed_pongs >= MAX_MISSED_PONGS => break "missed pongs",
                 Step::Ping => {
                     missed_pongs += 1;
@@ -305,6 +328,7 @@ impl Server {
                     Ok(welcome) => {
                         out.respond(Some(id), Ok(welcome));
                         ready = true;
+                        hello_deadline = Timer::never();
                         continue;
                     }
                     Err(error) => {
@@ -319,7 +343,14 @@ impl Server {
                 leases: Arc::clone(&self.leases),
                 generation,
             };
-            calls.push(self.call(request, peer, Arc::clone(&holder), held, out.clone()));
+            calls.push(self.call(
+                request,
+                peer,
+                Arc::clone(&holder),
+                held,
+                out.clone(),
+                permit,
+            ));
         };
         for call in calls {
             call.await;
@@ -358,9 +389,11 @@ impl Server {
         holder: Arc<str>,
         held: HeldLeases,
         out: Outbox,
+        permit: SemaphoreGuardArc,
     ) -> Task<()> {
         let store = Arc::clone(&self.store);
         smol::unblock(move || {
+            let _permit = permit;
             let started = Instant::now();
             let RpcRequest { id, request, .. } = request;
             let method = request.method();

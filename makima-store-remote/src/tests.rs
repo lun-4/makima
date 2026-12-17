@@ -11,10 +11,12 @@ use makima_domain::LockExt;
 use makima_storage::session_lock::STALE_AFTER;
 use makima_storage::sessions::publish_new_session;
 use makima_storage::store::contract::ManualClock;
+use makima_storage::store::sqlite::DB_FILE;
 use makima_storage::store::{
     AppendAck, CwdKey, LeaseToken, ListFilter, LockBeat, NewSession, RecordIn, SqliteStore, Store,
     StoreError, StoreStatus,
 };
+use rusqlite::TransactionBehavior;
 use serde_json::Value;
 use smol::channel::{self, Sender};
 use smol::net::{TcpListener, TcpStream};
@@ -51,6 +53,10 @@ const SHORT_CALL: Duration = Duration::from_millis(100);
 const UNKNOWN_METHOD_ID: u64 = 7;
 const UNKNOWN_METHOD: &str = r#"{"jsonrpc":"2.0","id":7,"method":"no_such_method"}"#;
 const UNNAMED_ERROR: &str = "the server could not read a request";
+const FLOOD_FRAME: [u8; 16] = [0; 16];
+const STUCK_WRITE_ID: u64 = 1;
+const HISTORY_ENTRY: &str = "entry";
+const HISTORY_CAP: usize = 10;
 
 struct Harness {
     server: Arc<Server>,
@@ -952,6 +958,79 @@ fn stalled_upgrade_is_dropped() {
     let silent = smol::block_on(TcpStream::connect(harness.addr)).unwrap();
 
     assert!(closed_by_peer(silent));
+    running.stop();
+}
+
+/// The hello deadline holds even while the peer keeps frames coming.
+#[test]
+fn hello_deadline_holds_while_frames_keep_coming() {
+    let harness = Harness::with_limits(Limits {
+        hello_timeout: SHORT_HANDSHAKE,
+        ..Limits::default()
+    });
+    let running = harness.start();
+    let closed = harness.server.closed.listen();
+    let flood = thread::spawn({
+        let (addr, url) = (harness.addr, harness.url.clone());
+        move || {
+            smol::block_on(async {
+                let mut ws = raw_socket(addr, &url).await;
+                while ws.send(Message::binary(FLOOD_FRAME.to_vec())).await.is_ok() {}
+            });
+        }
+    });
+
+    assert!(closed.wait_timeout(TEST_WAIT).is_some());
+    flood.join().unwrap();
+    running.stop();
+}
+
+/// With its one call stuck on a busy database, the connection reads no
+/// further frame: a request the read loop would answer at once is answered
+/// only after the stuck call.
+#[test]
+fn calls_in_flight_are_bounded_per_connection() {
+    let harness = Harness::with_limits(Limits {
+        max_calls: 1,
+        ..Limits::default()
+    });
+    let running = harness.start();
+    let mut blocker = rusqlite::Connection::open(harness._dir.path().join(DB_FILE)).unwrap();
+    let busy = blocker
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+
+    let first = smol::block_on(async {
+        let mut ws = raw_socket(harness.addr, &harness.url).await;
+        let write = RpcRequest::new(
+            STUCK_WRITE_ID,
+            Request::PushInputHistory {
+                entry: HISTORY_ENTRY.to_owned(),
+                cap: HISTORY_CAP,
+            },
+        );
+        for request in [
+            RpcRequest::new(HELLO_ID, Request::hello(&harness.token)),
+            write,
+        ] {
+            ws.send(Message::text(serde_json::to_string(&request).unwrap()))
+                .await
+                .unwrap();
+        }
+        ws.send(Message::text(UNKNOWN_METHOD)).await.unwrap();
+        loop {
+            let Some(Ok(Message::Text(text))) = ws.next().await else {
+                panic!("the server closed before answering");
+            };
+            let reply: RpcResponse = serde_json::from_str(&text).unwrap();
+            if reply.id != Some(HELLO_ID) {
+                return reply;
+            }
+        }
+    });
+    drop(busy);
+
+    assert_eq!(first.id, Some(STUCK_WRITE_ID));
     running.stop();
 }
 
