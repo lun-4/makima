@@ -843,7 +843,7 @@ impl<'t> EventLoop<'t> {
         work: impl Future<Output = ()> + Send + 'static,
     ) {
         self.retiring.retain(|(task, writer)| {
-            !task.is_finished() || writer.as_ref().is_some_and(|writer| has_unsaved(writer))
+            !task.is_finished() || writer.as_ref().is_some_and(has_unsaved)
         });
         self.retiring.push((smol::spawn(work), writer));
     }
