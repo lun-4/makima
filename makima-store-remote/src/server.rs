@@ -48,8 +48,10 @@ const REPEATED_HELLO_MSG: &str = "hello was already accepted";
 
 /// Every lease a connection holds, by session, with the generation of the
 /// connection that holds it. A client that reconnects before the server
-/// notices its old socket died takes its leases over on the newer
-/// connection, and nothing the old socket still runs moves them back.
+/// notices its old socket died takes its leases over, same token, on the
+/// newer connection, and nothing the old socket still runs moves them back.
+/// A lease with a new token was claimed after the old one lapsed, so it
+/// moves to whichever connection claimed it, older or not.
 type Leases = Arc<Mutex<HashMap<String, (u64, LeaseToken)>>>;
 
 /// What one connection may cost the server.
@@ -445,25 +447,34 @@ struct HeldLeases {
 }
 
 impl HeldLeases {
-    /// Takes the entry unless a newer connection holds it: a call the old
-    /// socket still runs after a reconnect never moves a lease back.
+    /// Whether a newer connection took this very lease over: a call the old
+    /// socket still runs after a reconnect must not move it back.
+    fn superseded(&self, lease: &LeaseToken) -> bool {
+        self.leases
+            .lock_unpoisoned()
+            .get(&lease.session_id)
+            .is_some_and(|(holder, held)| held.token == lease.token && *holder > self.generation)
+    }
+
     fn hold(&self, lease: LeaseToken) {
         let mut leases = self.leases.lock_unpoisoned();
         if leases
             .get(&lease.session_id)
-            .is_none_or(|(holder, _)| *holder <= self.generation)
+            .is_none_or(|(holder, held)| held.token != lease.token || *holder <= self.generation)
         {
             leases.insert(lease.session_id.clone(), (self.generation, lease));
         }
     }
 
-    fn drop_ours(&self, session_id: &str) {
+    /// Only `lease` itself, held by this connection: a late answer about an
+    /// older lease of the session leaves the newer one tracked.
+    fn drop_ours(&self, lease: &LeaseToken) {
         let mut leases = self.leases.lock_unpoisoned();
         if leases
-            .get(session_id)
-            .is_some_and(|(holder, _)| *holder == self.generation)
+            .get(&lease.session_id)
+            .is_some_and(|(holder, held)| *holder == self.generation && held.token == lease.token)
         {
-            leases.remove(session_id);
+            leases.remove(&lease.session_id);
         }
     }
 
@@ -540,17 +551,18 @@ fn dispatch(
             }
             reply(won)
         }
+        Request::Heartbeat { lease } if leases.superseded(&lease) => reply(LockBeat::Held),
         Request::Heartbeat { lease } => {
             let beat = store.heartbeat_as(&lease, holder)?;
             match beat {
-                LockBeat::Lost => leases.drop_ours(&lease.session_id),
+                LockBeat::Lost => leases.drop_ours(&lease),
                 LockBeat::Held | LockBeat::Claimed => leases.hold(lease),
             }
             reply(beat)
         }
         Request::Release { lease } => {
             store.release_as(&lease, holder)?;
-            leases.drop_ours(&lease.session_id);
+            leases.drop_ours(&lease);
             reply(())
         }
         Request::OpenElsewhere { session_id, own } => {

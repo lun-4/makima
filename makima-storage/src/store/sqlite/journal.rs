@@ -710,15 +710,18 @@ pub(super) fn claim(
     }))
 }
 
-/// `true` when the beat refreshed a lease still ours.
+/// `true` when the beat refreshed a lease still ours. The lease moves to
+/// `holder`, so a holder that reconnected owns what it beats.
 pub(super) fn refresh(
     conn: &Connection,
     lease: &LeaseToken,
+    holder: &str,
     now: SystemTime,
 ) -> Result<bool, StoreError> {
     Ok(conn.execute(
-        "UPDATE session_leases SET heartbeat_at_ms = ?3 WHERE session_id = ?1 AND owner_token = ?2",
-        params![lease.session_id, lease.token, epoch_ms(now)],
+        "UPDATE session_leases SET heartbeat_at_ms = ?3, holder = ?4
+         WHERE session_id = ?1 AND owner_token = ?2",
+        params![lease.session_id, lease.token, epoch_ms(now), holder],
     )? == 1)
 }
 

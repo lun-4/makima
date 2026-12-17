@@ -1,5 +1,5 @@
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -15,6 +15,7 @@ use makima_storage::store::{
     AppendAck, CwdKey, LeaseToken, ListFilter, LockBeat, NewSession, RecordIn, SqliteStore, Store,
     StoreError, StoreStatus,
 };
+use serde_json::Value;
 use smol::channel::{self, Sender};
 use smol::net::{TcpListener, TcpStream};
 use tempfile::TempDir;
@@ -371,6 +372,47 @@ fn old_socket_beat_after_reclaim_keeps_lease() {
     running.stop();
 }
 
+/// A lease that went stale on a newer connection and was taken by an older
+/// one is tracked on the older one, so its disconnect releases it.
+#[test]
+fn older_connection_that_takes_a_stale_lease_releases_it_on_disconnect() {
+    let harness = Harness::new();
+    let running = harness.start();
+    let older = harness.client();
+    let newer = harness.client();
+    newer.claim(SESSION, PID, None).unwrap().unwrap();
+    harness.clock.advance(PAST_STALE);
+    older.claim(SESSION, THIEF_PID, None).unwrap().unwrap();
+
+    let closed = harness.server.closed.listen();
+    drop(older);
+    assert!(closed.wait_timeout(TEST_WAIT).is_some());
+
+    assert!(!harness.store.open_elsewhere(SESSION, None).unwrap());
+    drop(newer);
+    running.stop();
+}
+
+/// A late beat of a lease the connection already replaced answers `Lost`
+/// without untracking the lease that replaced it.
+#[test]
+fn lost_beat_of_a_replaced_lease_keeps_the_new_one_tracked() {
+    let harness = Harness::new();
+    let running = harness.start();
+    let client = harness.client();
+    let replaced = client.claim(SESSION, PID, None).unwrap().unwrap();
+    client.release(&replaced).unwrap();
+    client.claim(SESSION, PID, None).unwrap().unwrap();
+    assert_eq!(client.heartbeat(&replaced).unwrap(), LockBeat::Lost);
+
+    let closed = harness.server.closed.listen();
+    drop(client);
+    assert!(closed.wait_timeout(TEST_WAIT).is_some());
+
+    assert!(!harness.store.open_elsewhere(SESSION, None).unwrap());
+    running.stop();
+}
+
 #[test]
 fn silent_connection_lease_goes_stale() {
     let harness = Harness::new();
@@ -402,6 +444,145 @@ async fn welcome(listener: &TcpListener) -> WebSocketStream<TcpStream> {
         .await
         .unwrap();
     ws
+}
+
+async fn next_request(ws: &mut WebSocketStream<TcpStream>) -> Option<RpcRequest> {
+    loop {
+        match ws.next().await? {
+            Ok(Message::Text(text)) => return Some(serde_json::from_str(&text).unwrap()),
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+async fn answer(ws: &mut WebSocketStream<TcpStream>, id: u64, outcome: Result<Value, RpcError>) {
+    let reply = RpcResponse::new(Some(id), outcome);
+    ws.send(Message::text(serde_json::to_string(&reply).unwrap()))
+        .await
+        .unwrap();
+}
+
+/// Welcomes a client, grants its first claim `lease`, and once `claimed`
+/// says the client holds it, drops the client so it reconnects; then
+/// returns the next connection and the claim it re-sends.
+async fn reconnected_with_claim(
+    listener: &TcpListener,
+    lease: &LeaseToken,
+    claimed: &mpsc::Receiver<()>,
+) -> (WebSocketStream<TcpStream>, RpcRequest) {
+    let mut first = welcome(listener).await;
+    let claim = next_request(&mut first).await.unwrap();
+    answer(
+        &mut first,
+        claim.id,
+        Ok(serde_json::to_value(Some(lease)).unwrap()),
+    )
+    .await;
+    claimed.recv().unwrap();
+    drop(first);
+    let mut second = welcome(listener).await;
+    let reclaim = next_request(&mut second).await.unwrap();
+    (second, reclaim)
+}
+
+/// A reclaim the server refuses fails that reconnect: the client drops the
+/// socket and reconnects instead of reporting connected without its lease.
+#[test]
+fn refused_reclaim_reconnects_again() {
+    let listener = smol::block_on(TcpListener::bind(LOOPBACK)).unwrap();
+    let url = format!("ws://{}{STORE_PATH}", listener.local_addr().unwrap());
+    let lease = stranger_lease();
+    let (dropped_tx, dropped_rx) = mpsc::channel();
+    let (claimed_tx, claimed_rx) = mpsc::channel();
+    let server = thread::spawn({
+        let lease = lease.clone();
+        move || {
+            smol::block_on(async {
+                let (mut refused, reclaim) =
+                    reconnected_with_claim(&listener, &lease, &claimed_rx).await;
+                answer(
+                    &mut refused,
+                    reclaim.id,
+                    Err(RpcError::from(&StoreError::Busy)),
+                )
+                .await;
+                dropped_tx
+                    .send(next_request(&mut refused).await.is_none())
+                    .unwrap();
+                let mut third = welcome(&listener).await;
+                let reclaim = next_request(&mut third).await.unwrap();
+                answer(
+                    &mut third,
+                    reclaim.id,
+                    Ok(serde_json::to_value(Some(&lease)).unwrap()),
+                )
+                .await;
+                while next_request(&mut third).await.is_some() {}
+            });
+        }
+    });
+    let client = RemoteStore::connect(&url, &generate_token()).unwrap();
+    client.claim(SESSION, PID, None).unwrap().unwrap();
+    claimed_tx.send(()).unwrap();
+
+    assert!(dropped_rx.recv_timeout(TEST_WAIT).unwrap());
+    wait_for(&client, true);
+    drop(client);
+    server.join().unwrap();
+}
+
+/// A lease released while its reclaim was in flight is released again once
+/// the claim lands, since nothing beats it any more.
+#[test]
+fn release_during_reclaim_releases_the_reclaimed_lease() {
+    let listener = smol::block_on(TcpListener::bind(LOOPBACK)).unwrap();
+    let url = format!("ws://{}{STORE_PATH}", listener.local_addr().unwrap());
+    let lease = stranger_lease();
+    let (in_flight_tx, in_flight_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (after_tx, after_rx) = mpsc::channel();
+    let (claimed_tx, claimed_rx) = mpsc::channel();
+    let server = thread::spawn({
+        let lease = lease.clone();
+        move || {
+            smol::block_on(async {
+                let (mut ws, reclaim) =
+                    reconnected_with_claim(&listener, &lease, &claimed_rx).await;
+                in_flight_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                answer(
+                    &mut ws,
+                    reclaim.id,
+                    Ok(serde_json::to_value(Some(&lease)).unwrap()),
+                )
+                .await;
+                let after = next_request(&mut ws).await;
+                after_tx
+                    .send(after.as_ref().map(|after| after.request.clone()))
+                    .unwrap();
+                if let Some(after) = after {
+                    answer(&mut ws, after.id, Ok(Value::Null)).await;
+                }
+                while next_request(&mut ws).await.is_some() {}
+            });
+        }
+    });
+    let client = RemoteStore::connect(&url, &generate_token()).unwrap();
+    client.claim(SESSION, PID, None).unwrap().unwrap();
+    claimed_tx.send(()).unwrap();
+    in_flight_rx.recv_timeout(TEST_WAIT).unwrap();
+
+    assert_eq!(client.release(&lease), Err(StoreError::Disconnected));
+    go_tx.send(()).unwrap();
+
+    let after = after_rx.recv_timeout(TEST_WAIT).unwrap();
+    assert!(
+        matches!(&after, Some(Request::Release { lease: released }) if *released == lease),
+        "{after:?}"
+    );
+    drop(client);
+    server.join().unwrap();
 }
 
 /// A server that says hello and then never answers.

@@ -504,16 +504,24 @@ fn list_with_a_fresh_orphan_lease_takes_no_write_lock() {
     assert!(!WAITED_FOR_WRITE.load(Ordering::SeqCst));
 }
 
-#[test]
-fn release_as_spares_lease_another_holder_reclaimed() {
+#[test_case(false; "reclaimed")]
+#[test_case(true; "beaten")]
+fn release_as_spares_lease_another_holder_took(beat: bool) {
     let dir = tempfile::tempdir().unwrap();
     let store = open(dir.path(), &ManualClock::default());
     let id = MakimaId::generate().to_string();
     let lease = store.claim_as(&id, PID, None, OLD_HOLDER).unwrap().unwrap();
-    store
-        .claim_as(&id, PID, Some(&lease), NEW_HOLDER)
-        .unwrap()
-        .unwrap();
+    if beat {
+        assert_eq!(
+            store.heartbeat_as(&lease, NEW_HOLDER).unwrap(),
+            LockBeat::Held
+        );
+    } else {
+        store
+            .claim_as(&id, PID, Some(&lease), NEW_HOLDER)
+            .unwrap()
+            .unwrap();
+    }
 
     store.release_as(&lease, OLD_HOLDER).unwrap();
     assert!(store.open_elsewhere(&id, None).unwrap());

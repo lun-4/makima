@@ -81,7 +81,7 @@ fn beat(
 ) -> Result<LockBeat, StoreError> {
     let tx = Transaction::new(conn, TransactionBehavior::Immediate)?;
     let now = clock();
-    let beat = if journal::refresh(&tx, lease, now)? {
+    let beat = if journal::refresh(&tx, lease, holder, now)? {
         LockBeat::Held
     } else {
         journal::reclaimed(journal::claim(

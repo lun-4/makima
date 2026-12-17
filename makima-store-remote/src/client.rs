@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
+use std::ops::RangeFrom;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -104,6 +105,25 @@ impl Shared {
         self.changed.notify(usize::MAX);
     }
 
+    fn holds(&self, lease: &LeaseToken) -> bool {
+        self.leases
+            .lock_unpoisoned()
+            .get(&lease.session_id)
+            .is_some_and(|held| held.token == lease.token)
+    }
+
+    /// Only `lease` itself: a late answer about an older lease of the
+    /// session leaves the newer one to be re-claimed.
+    fn forget(&self, lease: &LeaseToken) {
+        let mut leases = self.leases.lock_unpoisoned();
+        if leases
+            .get(&lease.session_id)
+            .is_some_and(|held| held.token == lease.token)
+        {
+            leases.remove(&lease.session_id);
+        }
+    }
+
     /// `true` when the reason changed.
     fn set_refusal(&self, refusal: Option<String>) -> bool {
         let mut current = self.refusal.lock_unpoisoned();
@@ -196,10 +216,6 @@ impl RemoteStore {
             .leases
             .lock_unpoisoned()
             .insert(lease.session_id.clone(), lease.clone());
-    }
-
-    fn forget(&self, session_id: &str) {
-        self.shared.leases.lock_unpoisoned().remove(session_id);
     }
 }
 
@@ -397,36 +413,45 @@ async fn within_call_timeout(work: impl Future<Output = Result<(), String>>) -> 
 
 /// Takes back every lease held before the drop, keeping its token so the
 /// writer's queued appends stay valid. A lease someone else took meanwhile
-/// is dropped here; the store answers its next write with `LeaseLost`.
+/// is dropped here; the store answers its next write with `LeaseLost`. A
+/// claim the server refused fails the reconnect, which is then retried, so
+/// the store never reports connected with a lease it did not take back. A
+/// lease released while its claim was in flight is released again, since
+/// nothing would beat it.
 async fn reclaim(ws: &mut Ws, shared: &Shared) -> Result<(), String> {
     let held: Vec<LeaseToken> = shared.leases.lock_unpoisoned().values().cloned().collect();
-    for (id, lease) in (HELLO_ID + 1..).zip(held) {
+    let mut ids = HELLO_ID + 1..;
+    for lease in held {
         let request = Request::Claim {
             session_id: lease.session_id.clone(),
             pid: lease.pid,
             previous: Some(lease.clone()),
         };
-        let won: Result<Result<Option<LeaseToken>, _>, RpcError> = roundtrip(ws, id, request)
+        let won = roundtrip(ws, next_id(&mut ids), request)
             .await?
-            .map(serde_json::from_value);
-        match won {
-            Ok(Ok(Some(_))) => {}
-            Ok(Ok(None)) => {
+            .map_err(|error| error.message)?;
+        match serde_json::from_value::<Option<LeaseToken>>(won) {
+            Ok(Some(_)) if shared.holds(&lease) => {}
+            Ok(Some(_)) => {
+                roundtrip(ws, next_id(&mut ids), Request::Release { lease })
+                    .await?
+                    .map_err(|error| error.message)?;
+            }
+            Ok(None) => {
                 warn!(
                     session_id = lease.session_id,
                     "session lease was taken over while disconnected"
                 );
-                shared.leases.lock_unpoisoned().remove(&lease.session_id);
+                shared.forget(&lease);
             }
-            Ok(Err(error)) => return Err(error.to_string()),
-            Err(error) => warn!(
-                session_id = lease.session_id,
-                error = %error.message,
-                "session lease re-claim refused; the next heartbeat retries"
-            ),
+            Err(error) => return Err(error.to_string()),
         }
     }
     Ok(())
+}
+
+fn next_id(ids: &mut RangeFrom<u64>) -> u64 {
+    ids.next().expect("request ids never run out")
 }
 
 /// Serves calls on a live socket until it breaks or the store is dropped.
@@ -640,7 +665,7 @@ impl Store for RemoteStore {
             session_id: session_id.to_owned(),
             own: own.cloned(),
         })?;
-        self.forget(session_id);
+        self.shared.leases.lock_unpoisoned().remove(session_id);
         Ok(())
     }
 
@@ -674,7 +699,7 @@ impl Store for RemoteStore {
             beat => beat?,
         };
         match beat {
-            LockBeat::Lost => self.forget(&lease.session_id),
+            LockBeat::Lost => self.shared.forget(lease),
             LockBeat::Held | LockBeat::Claimed => self.hold(lease),
         }
         Ok(beat)
@@ -683,7 +708,7 @@ impl Store for RemoteStore {
     /// Forgotten first: a release that fails while disconnected must not
     /// have the reconnect claim the lease back for nobody.
     fn release(&self, lease: &LeaseToken) -> Result<(), StoreError> {
-        self.forget(&lease.session_id);
+        self.shared.forget(lease);
         self.request(Request::Release {
             lease: lease.clone(),
         })
