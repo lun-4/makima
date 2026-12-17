@@ -434,7 +434,7 @@ impl StatusBar {
                 continue;
             };
             let notice = truncate::ellipsize_end(&notice, room, TRUNCATE_PREFIX).into_owned();
-            room -= notice.width();
+            room = room.saturating_sub(notice.width());
             left_spans.push(Span::styled(notice, style));
         }
 
@@ -1179,6 +1179,27 @@ mod tests {
         let (text, _, _) = draw(&bar, &ctx, NARROW);
 
         assert!(text.contains(LONG_MODEL), "{text}");
+        assert!(text.contains(TRUNCATE_PREFIX), "{text}");
+    }
+
+    /// An emoji with a presentation selector is wider than its chars add up
+    /// to; notices full of them still shrink to the room they have.
+    #[test]
+    fn emoji_notices_fit_their_room() {
+        const HEART: &str = "❤\u{fe0f}";
+        const REPEATS: usize = 80;
+        let notice = HEART.repeat(REPEATS);
+        let mut bar = StatusBar::new(FLASH_TTL, test_cwd());
+        bar.flash(notice.clone());
+        let ctx = StatusBarContext {
+            storage: StoreStatus::Disconnected { since_ms: 0 },
+            storage_refusal: Some(&notice),
+            ..context(&Status::Idle)
+        };
+
+        let (text, _, _) = draw(&bar, &ctx, BAR_WIDTH);
+
+        assert!(text.contains(STORAGE_DISCONNECTED_LABEL), "{text}");
         assert!(text.contains(TRUNCATE_PREFIX), "{text}");
     }
 
