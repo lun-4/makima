@@ -42,6 +42,7 @@ const URL_SCHEME: &str = "ws://";
 const WORKER_NAME: &str = "makima-store-remote";
 const CONNECTION_CLOSED: &str = "connection closed before the reply";
 const TIMED_OUT: &str = "timed out";
+const UNNAMED_REPLY: &str = "a reply named no request";
 
 type Ws = WebSocketStream<TcpStream>;
 type Reply = SyncSender<Result<Value, StoreError>>;
@@ -409,13 +410,29 @@ async fn session(ws: &mut Ws, inbox: &Receiver<Call>) -> Ended {
         match step {
             Step::Frame(Some(Ok(Message::Text(text)))) => {
                 match serde_json::from_str::<RpcResponse>(&text) {
-                    Ok(response) => {
-                        if let Some(reply) = response.id.and_then(|id| pending.remove(&id)) {
-                            let outcome =
-                                response.into_outcome().map_err(RpcError::into_store_error);
-                            reply.try_send(outcome).ok();
+                    Ok(response) => match response.id {
+                        Some(id) => {
+                            if let Some(reply) = pending.remove(&id) {
+                                let outcome =
+                                    response.into_outcome().map_err(RpcError::into_store_error);
+                                reply.try_send(outcome).ok();
+                            }
                         }
-                    }
+                        // The server could not tell which request it failed, so
+                        // every call in flight fails now rather than time out.
+                        None => {
+                            let error = response
+                                .into_outcome()
+                                .err()
+                                .map_or_else(|| UNNAMED_REPLY.to_owned(), |error| error.message);
+                            warn!(error, "storage server failed a request it could not read");
+                            for (_, reply) in pending.drain() {
+                                reply
+                                    .try_send(Err(StoreError::Protocol(error.clone())))
+                                    .ok();
+                            }
+                        }
+                    },
                     Err(error) => warn!(%error, "unreadable storage server response"),
                 }
             }

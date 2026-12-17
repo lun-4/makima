@@ -21,20 +21,28 @@ use futures_lite::future::zip;
 use futures_lite::{FutureExt, StreamExt};
 use makima_domain::LockExt;
 use makima_storage::store::{LeaseToken, LockBeat, SqliteStore, Store, StoreError};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use smol::channel::{self, Receiver, Sender};
+use smol::channel::{self, Receiver, Sender, TrySendError};
 use smol::net::{TcpListener, TcpStream};
 use smol::{LocalExecutor, Task, Timer};
 use tracing::{debug, info, warn};
 
 use crate::protocol::{
-    INVALID_REQUEST, MAKIMA_VERSION, MAX_MISSED_PONGS, NOT_READY, NOT_READY_MSG, PING_INTERVAL,
-    PROTOCOL_MISMATCH, PROTOCOL_VERSION, Request, RpcError, RpcRequest, RpcResponse, STORE_PATH,
-    UNAUTHORIZED, UNAUTHORIZED_MSG, Welcome, mismatch_message, token_matches, ws_config,
+    INVALID_REQUEST, MAKIMA_VERSION, MAX_MESSAGE_BYTES, MAX_MISSED_PONGS, NOT_READY, NOT_READY_MSG,
+    PING_INTERVAL, PROTOCOL_MISMATCH, PROTOCOL_VERSION, Request, RpcError, RpcRequest, RpcResponse,
+    STORE_PATH, UNAUTHORIZED, UNAUTHORIZED_MSG, Welcome, mismatch_message, token_matches,
+    ws_config,
 };
 
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+/// A peer that has not finished the WebSocket upgrade by then is dropped.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Replies waiting for a peer to read them; one that lets more pile up is
+/// not reading and is dropped.
+const OUTBOUND_QUEUE: usize = 256;
+/// How long the replies queued when a connection ends may take to drain.
+const DRAIN_GRACE: Duration = Duration::from_secs(5);
 const HOLDER_PREFIX: &str = "remote:";
 const REPEATED_HELLO_MSG: &str = "hello was already accepted";
 
@@ -44,11 +52,66 @@ const REPEATED_HELLO_MSG: &str = "hello was already accepted";
 /// connection, and nothing the old socket still runs moves them back.
 type Leases = Arc<Mutex<HashMap<String, (u64, LeaseToken)>>>;
 
+/// What one connection may cost the server.
+pub(crate) struct Limits {
+    pub handshake_timeout: Duration,
+    pub outbound_queue: usize,
+    pub max_reply_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+            outbound_queue: OUTBOUND_QUEUE,
+            max_reply_bytes: MAX_MESSAGE_BYTES,
+        }
+    }
+}
+
+/// Where a connection's replies go. A full queue signals `overflow` instead
+/// of growing.
+#[derive(Clone)]
+struct Outbox {
+    messages: Sender<Message>,
+    overflow: Sender<()>,
+    max_reply_bytes: usize,
+}
+
+impl Outbox {
+    fn send(&self, message: Message) {
+        if let Err(TrySendError::Full(_)) = self.messages.try_send(message) {
+            self.overflow.try_send(()).ok();
+        }
+    }
+
+    /// A reply too large for one frame goes out as an error naming its size,
+    /// so the call fails at once and the connection stays up.
+    fn respond(&self, id: Option<u64>, outcome: Result<Value, RpcError>) {
+        let mut text = encode_response(id, outcome);
+        if text.len() > self.max_reply_bytes {
+            let too_large = StoreError::TooLarge {
+                bytes: text.len(),
+                limit: self.max_reply_bytes,
+            };
+            text = encode_response(id, Err(RpcError::from(&too_large)));
+        }
+        self.send(Message::text(text));
+    }
+}
+
+/// Just the id of a request that does not parse, so its error can name it.
+#[derive(Deserialize)]
+struct RequestId {
+    id: u64,
+}
+
 pub struct Server {
     store: Arc<SqliteStore>,
     token: String,
     leases: Leases,
     generations: AtomicU64,
+    limits: Limits,
     #[cfg(test)]
     pub(crate) closed: event_listener::Event,
 }
@@ -66,11 +129,16 @@ pub fn serve_blocking(
 
 impl Server {
     pub fn new(store: Arc<SqliteStore>, token: String) -> Self {
+        Self::with_limits(store, token, Limits::default())
+    }
+
+    pub(crate) fn with_limits(store: Arc<SqliteStore>, token: String, limits: Limits) -> Self {
         Self {
             store,
             token,
             leases: Leases::default(),
             generations: AtomicU64::new(0),
+            limits,
             #[cfg(test)]
             closed: event_listener::Event::new(),
         }
@@ -123,15 +191,36 @@ impl Server {
                 stop.recv().await.ok();
                 Err(io::Error::from(io::ErrorKind::Interrupted).into())
             })
+            .or(async {
+                Timer::after(self.limits.handshake_timeout).await;
+                Err(io::Error::from(io::ErrorKind::TimedOut).into())
+            })
             .await
         {
             Ok(ws) => {
                 info!(%peer, "storage client connected");
                 let (sender, receiver) = ws.split();
-                let (out_tx, out_rx) = channel::unbounded();
+                let (messages, queued) = channel::bounded(self.limits.outbound_queue);
+                let (overflow, overflowed) = channel::bounded(1);
+                let outbox = Outbox {
+                    messages,
+                    overflow,
+                    max_reply_bytes: self.limits.max_reply_bytes,
+                };
+                let (ended, reader_ended) = channel::bounded::<()>(1);
                 let generation = self.generations.fetch_add(1, Ordering::Relaxed);
-                let reader = self.read_loop(receiver, peer, generation, out_tx, stop);
-                let (reason, ()) = zip(reader, write_loop(sender, out_rx)).await;
+                let reader = async {
+                    let reason = self
+                        .read_loop(receiver, peer, generation, outbox, overflowed, stop)
+                        .await;
+                    drop(ended);
+                    reason
+                };
+                let writer = write_loop(sender, queued).or(async {
+                    reader_ended.recv().await.ok();
+                    Timer::after(DRAIN_GRACE).await;
+                });
+                let (reason, ()) = zip(reader, writer).await;
                 (reason, generation)
             }
             Err(error) => {
@@ -150,13 +239,15 @@ impl Server {
         mut receiver: WebSocketReceiver<TcpStream>,
         peer: SocketAddr,
         generation: u64,
-        out: Sender<Message>,
+        out: Outbox,
+        overflowed: Receiver<()>,
         stop: Receiver<()>,
     ) -> &'static str {
         enum Step {
             Frame(Option<Result<Message, WsError>>),
             Ping,
             Stop,
+            Overflow,
         }
         let holder: Arc<str> = holder(peer, generation).into();
         let mut ping = Timer::interval(PING_INTERVAL);
@@ -173,6 +264,10 @@ impl Server {
                     stop.recv().await.ok();
                     Step::Stop
                 })
+                .or(async {
+                    overflowed.recv().await.ok();
+                    Step::Overflow
+                })
                 .await;
             let text = match step {
                 Step::Frame(Some(Ok(Message::Text(text)))) => text,
@@ -186,19 +281,19 @@ impl Server {
                 Step::Ping if missed_pongs >= MAX_MISSED_PONGS => break "missed pongs",
                 Step::Ping => {
                     missed_pongs += 1;
-                    send(&out, Message::Ping(Default::default()));
+                    out.send(Message::Ping(Default::default()));
                     continue;
                 }
                 Step::Stop => break "server shutdown",
+                Step::Overflow => break "not reading its replies",
             };
             let request = match serde_json::from_str::<RpcRequest>(&text) {
                 Ok(request) => request,
                 Err(error) => {
-                    respond(
-                        &out,
-                        None,
-                        Err(RpcError::new(INVALID_REQUEST, error.to_string())),
-                    );
+                    let id = serde_json::from_str::<RequestId>(&text)
+                        .ok()
+                        .map(|request| request.id);
+                    out.respond(id, Err(RpcError::new(INVALID_REQUEST, error.to_string())));
                     continue;
                 }
             };
@@ -206,13 +301,13 @@ impl Server {
                 let id = request.id;
                 match self.hello(request.request) {
                     Ok(welcome) => {
-                        respond(&out, Some(id), Ok(welcome));
+                        out.respond(Some(id), Ok(welcome));
                         ready = true;
                         continue;
                     }
                     Err(error) => {
                         warn!(%peer, code = error.code, message = %error.message, "storage client refused");
-                        respond(&out, Some(id), Err(error));
+                        out.respond(Some(id), Err(error));
                         break "refused";
                     }
                 }
@@ -260,7 +355,7 @@ impl Server {
         peer: SocketAddr,
         holder: Arc<str>,
         held: HeldLeases,
-        out: Sender<Message>,
+        out: Outbox,
     ) -> Task<()> {
         let store = Arc::clone(&self.store);
         smol::unblock(move || {
@@ -277,11 +372,7 @@ impl Server {
                 error = outcome.as_ref().err().map(tracing::field::display),
                 "storage call"
             );
-            respond(
-                &out,
-                Some(id),
-                outcome.map_err(|error| RpcError::from(&error)),
-            );
+            out.respond(Some(id), outcome.map_err(|error| RpcError::from(&error)));
         })
     }
 
@@ -339,14 +430,8 @@ async fn write_loop(mut sender: WebSocketSender<TcpStream>, out: Receiver<Messag
     sender.close(None).await.ok();
 }
 
-fn send(out: &Sender<Message>, message: Message) {
-    out.try_send(message).ok();
-}
-
-fn respond(out: &Sender<Message>, id: Option<u64>, outcome: Result<Value, RpcError>) {
-    let response = RpcResponse::new(id, outcome);
-    let text = serde_json::to_string(&response).expect("responses serialize");
-    send(out, Message::text(text));
+fn encode_response(id: Option<u64>, outcome: Result<Value, RpcError>) -> String {
+    serde_json::to_string(&RpcResponse::new(id, outcome)).expect("responses serialize")
 }
 
 fn reply(value: impl Serialize) -> Result<Value, StoreError> {
