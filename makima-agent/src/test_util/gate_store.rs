@@ -116,6 +116,18 @@ impl Store for GateStore {
         Ok(ack)
     }
 
+    fn publish_stage(
+        &self,
+        lease: &LeaseToken,
+        session_id: &str,
+        base_ord: u64,
+        records: Vec<RecordIn>,
+    ) -> Result<(), StoreError> {
+        check_thread();
+        self.inner
+            .publish_stage(lease, session_id, base_ord, records)
+    }
+
     fn rewrite_legacy_stage(
         &self,
         lease: &LeaseToken,

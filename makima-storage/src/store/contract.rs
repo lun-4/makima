@@ -85,6 +85,7 @@ macro_rules! store_contract_tests {
             append_partial_overlap_is_conflict,
             next_seq_tracks_highest_seq,
             publish_is_idempotent,
+            publish_includes_staged_records,
             records_page_by_bytes,
             lease_claim_blocks_second_owner,
             stale_lease_is_stolen,
@@ -324,6 +325,58 @@ pub fn publish_is_idempotent(make: &MakeStore) {
         &lease,
         head,
         vec![header(&id, LEGACY_VERSION)]
+    )));
+}
+
+pub fn publish_includes_staged_records(make: &MakeStore) {
+    let h = make(ManualClock::default().clock());
+    let store = &*h.store;
+    let id = MakimaId::generate().to_string();
+    let lease = claim(store, &id);
+    store
+        .publish_stage(
+            &lease,
+            &id,
+            0,
+            vec![header(&id, LOG_FORMAT_VERSION), msg(0, "dropped")],
+        )
+        .unwrap();
+    store
+        .publish_stage(&lease, &id, 1, vec![msg(0, "staged")])
+        .unwrap();
+    assert_eq!(
+        store.journal_head(&id).unwrap(),
+        None,
+        "staging stays hidden"
+    );
+    let thief = claim(store, &MakimaId::generate().to_string());
+    assert!(is_lease_lost(store.publish_stage(
+        &thief,
+        &id,
+        0,
+        vec![msg(0, "x")]
+    )));
+
+    let ack = store
+        .publish_session(
+            &lease,
+            new_session(&id, CWD, LOG_FORMAT_VERSION),
+            vec![msg(1, "last")],
+        )
+        .unwrap();
+
+    let expected = [
+        header(&id, LOG_FORMAT_VERSION),
+        msg(0, "staged"),
+        msg(1, "last"),
+    ];
+    assert_eq!(ack.next_ord, expected.len() as u64);
+    assert_eq!(payloads(store, &id), texts(&expected));
+    assert!(is_conflict(store.publish_stage(
+        &lease,
+        &id,
+        ack.next_ord,
+        vec![msg(2, "late")]
     )));
 }
 

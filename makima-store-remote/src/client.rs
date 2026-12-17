@@ -559,6 +559,21 @@ impl Store for RemoteStore {
         })
     }
 
+    fn publish_stage(
+        &self,
+        lease: &LeaseToken,
+        session_id: &str,
+        base_ord: u64,
+        records: Vec<RecordIn>,
+    ) -> Result<(), StoreError> {
+        self.request(Request::PublishStage {
+            lease: lease.clone(),
+            session_id: session_id.to_owned(),
+            base_ord,
+            records,
+        })
+    }
+
     fn rewrite_legacy_stage(
         &self,
         lease: &LeaseToken,

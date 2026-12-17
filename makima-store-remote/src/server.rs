@@ -491,6 +491,12 @@ fn dispatch(
             base_ord,
             records,
         } => reply(store.append(&lease, &session_id, base_ord, records)?),
+        Request::PublishStage {
+            lease,
+            session_id,
+            base_ord,
+            records,
+        } => reply(store.publish_stage(&lease, &session_id, base_ord, records)?),
         Request::RewriteLegacyStage {
             lease,
             session_id,

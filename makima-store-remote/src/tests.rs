@@ -9,6 +9,7 @@ use event_listener::Listener;
 use futures_lite::{AsyncReadExt, FutureExt, StreamExt};
 use makima_domain::LockExt;
 use makima_storage::session_lock::STALE_AFTER;
+use makima_storage::sessions::publish_new_session;
 use makima_storage::store::contract::ManualClock;
 use makima_storage::store::{
     AppendAck, CwdKey, LeaseToken, ListFilter, LockBeat, NewSession, RecordIn, SqliteStore, Store,
@@ -593,6 +594,46 @@ fn retry_after_a_rewrite_failed_midway_sees_it_finished() {
     assert_eq!(
         harness.store.load_all(SESSION).unwrap().len(),
         upgraded.len()
+    );
+    drop(client);
+    running.stop();
+}
+
+/// A new session larger than one message is staged in parts and appears
+/// whole, never failing as too large.
+#[test]
+fn new_session_larger_than_a_message_is_published_whole() {
+    let harness = Harness::new();
+    let running = harness.start();
+    let client = harness.client();
+    let lease = client.claim(SESSION, PID, None).unwrap().unwrap();
+    let text = "x".repeat(BIG_RECORD_BYTES);
+    let records: Vec<RecordIn> = (0..=MAX_MESSAGE_BYTES / BIG_RECORD_BYTES)
+        .map(|seq| record("msg", format!(r#"{{"t":"msg","d":"{text}","seq":{seq}}}"#)))
+        .collect();
+    let head = NewSession {
+        id: SESSION.to_owned(),
+        cwd: CwdKey::new(CWD),
+        parent_id: None,
+        model: r#"{"provider":"p","id":"m"}"#.to_owned(),
+        log_version: CURRENT_LOG_VERSION,
+        created_at: 1,
+    };
+
+    let ack = publish_new_session(&client, &lease, head, records.clone()).unwrap();
+
+    assert_eq!(ack.next_ord, records.len() as u64);
+    let stored: Vec<String> = harness
+        .store
+        .load_all(SESSION)
+        .unwrap()
+        .into_iter()
+        .map(|record| record.payload)
+        .collect();
+    let expected: Vec<String> = records.into_iter().map(|record| record.payload).collect();
+    assert!(
+        stored == expected,
+        "stored journal differs from the published records"
     );
     drop(client);
     running.stop();

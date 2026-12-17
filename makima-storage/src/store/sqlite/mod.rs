@@ -571,6 +571,16 @@ impl Store for SqliteStore {
         self.write(|tx| journal::append(tx, lease, session_id, base_ord, &records))
     }
 
+    fn publish_stage(
+        &self,
+        lease: &LeaseToken,
+        session_id: &str,
+        base_ord: u64,
+        records: Vec<RecordIn>,
+    ) -> Result<(), StoreError> {
+        self.write(|tx| journal::publish_stage(tx, lease, session_id, base_ord, &records))
+    }
+
     fn rewrite_legacy_stage(
         &self,
         lease: &LeaseToken,

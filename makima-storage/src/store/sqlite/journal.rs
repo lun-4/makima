@@ -259,13 +259,81 @@ pub(super) fn publish(
     )?;
     insert_session(conn, session, LIVE, now)?;
     let mut fold = SummaryFold::default();
-    insert_records(conn, &session.id, 0, records, &mut fold)?;
+    let staged = move_staged(conn, &session.id, &mut fold)?;
+    insert_records(conn, &session.id, staged, records, &mut fold)?;
     write_summary(
         conn,
         &session.id,
         &fold,
-        batch_end(&session.id, 0, records)?,
+        batch_end(&session.id, staged, records)?,
     )
+}
+
+/// Staging shares `legacy_rewrites` with the legacy rewrite: only a
+/// published session is rewritten, so a session never has both.
+pub(super) fn publish_stage(
+    conn: &Connection,
+    lease: &LeaseToken,
+    session_id: &str,
+    base_ord: u64,
+    records: &[RecordIn],
+) -> Result<(), StoreError> {
+    if head(conn, session_id)?.is_some() {
+        return Err(conflict(session_id, base_ord));
+    }
+    fence(conn, lease, session_id)?;
+    batch_end(session_id, base_ord, records)?;
+    stage(conn, session_id, base_ord, records)
+}
+
+fn stage(
+    conn: &Connection,
+    session_id: &str,
+    base_ord: u64,
+    records: &[RecordIn],
+) -> Result<(), StoreError> {
+    conn.execute(
+        "DELETE FROM legacy_rewrites WHERE session_id = ?1 AND ord >= ?2",
+        params![session_id, base_ord],
+    )?;
+    let mut statement = conn.prepare_cached(
+        "INSERT INTO legacy_rewrites (session_id, ord, kind, payload) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (ord, record) in (base_ord..).zip(records) {
+        statement.execute(params![session_id, ord, record.kind, record.payload])?;
+    }
+    Ok(())
+}
+
+/// Moves what [`publish_stage`] staged into the journal; the count moved.
+fn move_staged(
+    conn: &Connection,
+    session_id: &str,
+    fold: &mut SummaryFold,
+) -> Result<u64, StoreError> {
+    let mut staged = conn.prepare(
+        "SELECT ord, kind, payload FROM legacy_rewrites WHERE session_id = ?1 ORDER BY ord",
+    )?;
+    let mut rows = staged.query([session_id])?;
+    let mut insert = conn.prepare_cached(
+        "INSERT INTO records (session_id, ord, kind, payload) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    let mut next_ord = 0;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, u64>(0)? != next_ord {
+            return Err(conflict(session_id, next_ord));
+        }
+        let (kind, payload): (String, String) = (row.get(1)?, row.get(2)?);
+        insert.execute(params![session_id, next_ord, kind, payload])?;
+        fold.push(payload.as_bytes());
+        next_ord += 1;
+    }
+    drop(rows);
+    conn.execute(
+        "DELETE FROM legacy_rewrites WHERE session_id = ?1",
+        [session_id],
+    )?;
+    Ok(next_ord)
 }
 
 /// An empty journal: the summary columns start at the defaults the first
@@ -316,17 +384,7 @@ pub(super) fn rewrite_stage(
     if head.log_version >= LOG_FORMAT_VERSION {
         return Err(conflict(session_id, base_ord));
     }
-    conn.execute(
-        "DELETE FROM legacy_rewrites WHERE session_id = ?1 AND ord >= ?2",
-        params![session_id, base_ord],
-    )?;
-    let mut statement = conn.prepare_cached(
-        "INSERT INTO legacy_rewrites (session_id, ord, kind, payload) VALUES (?1, ?2, ?3, ?4)",
-    )?;
-    for (ord, record) in (base_ord..).zip(records) {
-        statement.execute(params![session_id, ord, record.kind, record.payload])?;
-    }
-    Ok(())
+    stage(conn, session_id, base_ord, records)
 }
 
 /// Checks the staged rewrite and hides the session while it is swapped in,

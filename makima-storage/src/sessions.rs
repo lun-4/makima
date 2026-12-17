@@ -464,7 +464,8 @@ impl<M, U, T> SessionRecord<M, U, T> {
 
 /// Brings the store's journal for `session` up to date before appending: a
 /// new session is published whole, and a v2 or v3 journal is replaced by its
-/// v4 rewrite of the loaded `session`. A current journal is never changed.
+/// v4 rewrite of the loaded `session`. A current journal is never changed,
+/// which is why a new session never shows up half published.
 pub fn initialize_session<M: Serialize, U: Serialize, T: Serialize>(
     store: &dyn Store,
     lease: &LeaseToken,
@@ -490,8 +491,28 @@ pub fn initialize_session<M: Serialize, U: Serialize, T: Serialize>(
     let records = journal_records(&bytes)?;
     Ok(match head {
         Some(head) => rewrite_legacy(store, lease, &id, head, records)?,
-        None => store.publish_session(lease, new_session(session)?, records)?,
+        None => publish_new_session(store, lease, new_session(session)?, records)?,
     })
+}
+
+/// Stages all but the last `WRITE_BATCH_BYTES` of payload, then publishes
+/// the session with that last part in one call, so no call outgrows a
+/// remote message and the session appears complete or not at all.
+pub fn publish_new_session(
+    store: &dyn Store,
+    lease: &LeaseToken,
+    head: NewSession,
+    records: Vec<RecordIn>,
+) -> Result<AppendAck, StoreError> {
+    let mut chunks = byte_chunks(records, WRITE_BATCH_BYTES);
+    let last = chunks.pop().unwrap_or_default();
+    let mut staged = 0;
+    for chunk in chunks {
+        let len = chunk.len() as u64;
+        store.publish_stage(lease, &head.id, staged, chunk)?;
+        staged += len;
+    }
+    store.publish_session(lease, head, last)
 }
 
 /// Stages the rewrite in calls of at most `WRITE_BATCH_BYTES` of payload,

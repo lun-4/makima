@@ -199,14 +199,25 @@ impl From<std::io::Error> for StoreError {
 }
 
 pub trait Store: Send + Sync {
-    /// Creates the session and appends its first records at ord 0. Publishing
-    /// an existing session with identical records is a no-op.
+    /// Creates the session from the records [`Self::publish_stage`] staged
+    /// for it, followed by `records`, in one step. Publishing an existing
+    /// session with identical records is a no-op.
     fn publish_session(
         &self,
         lease: &LeaseToken,
         head: NewSession,
         records: Vec<RecordIn>,
     ) -> Result<AppendAck, StoreError>;
+    /// Stages `records` of a session not yet published at `base_ord`,
+    /// dropping whatever was staged from there on, so a session too large
+    /// for one call is published whole or not at all.
+    fn publish_stage(
+        &self,
+        lease: &LeaseToken,
+        session_id: &str,
+        base_ord: u64,
+        records: Vec<RecordIn>,
+    ) -> Result<(), StoreError>;
     /// Appends `records` at `base_ord`. A retry of a batch that already
     /// committed acks without writing, even after the lease moved on.
     fn append(
