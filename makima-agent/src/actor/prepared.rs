@@ -831,6 +831,9 @@ impl PreparedOperation {
         }
         let commit = self.config_commit(inner, state);
         let ticket = TurnTicket::new(self.turn_id, inner.identity.clone());
+        let release_input = self.turn.is_some()
+            && state.input_held
+            && inner.queue.holds(&ticket.provenance().origin);
         if let Some(journal) = &inner.journal {
             let config = stored_agent_config(&commit.config, StoredOptions::default())
                 .map_err(|error| ActorError::InvalidConfig(error.to_string()))?;
@@ -842,7 +845,7 @@ impl PreparedOperation {
                         self.turn_id,
                         &ticket,
                         Some(&turn.input),
-                        false,
+                        release_input,
                         commit.generation,
                     )
                 })
@@ -901,6 +904,7 @@ impl PreparedOperation {
             state.policy = Some(Arc::clone(&commit.config));
         }
         state.delivery_suspended = false;
+        state.input_held &= !release_input;
         inner.queue.notify();
         let ticket = self.turn.take().map(|turn| {
             let turn_id = self.turn_id;

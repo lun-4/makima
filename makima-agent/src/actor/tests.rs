@@ -676,6 +676,51 @@ fn prepared_work_reservation_is_released_on_abort_before_publication() {
     });
 }
 
+/// A prepared turn, such as an approved plan's implementation, runs on an
+/// actor whose input hold keeps every origin waiting, as a restored child's
+/// does, and ends that hold, as a user submit does.
+#[test]
+fn prepared_turn_runs_and_releases_a_hold_on_every_origin() {
+    smol::block_on(async {
+        const PREPARED: &str = "prepared under a hold";
+        const NEVER_RAN: &str = "the prepared turn stayed held";
+        let backend = ScriptedBackend::new();
+        let runs = Arc::clone(&backend.state);
+        let (manager, actor) = managed_actor(backend, None).await;
+        actor.inner.state.lock().unwrap().input_held = true;
+        actor.inner.queue.set_holds_every_turn(true);
+        let ticket = actor
+            .reserve_prepared_operation(Some(super::PreparedTurn {
+                input: input(PREPARED),
+                event_sender: None,
+                correlation: PREPARED.into(),
+            }))
+            .unwrap()
+            .commit_when_ready(None)
+            .await
+            .unwrap()
+            .ticket
+            .unwrap();
+
+        let result = futures_lite::future::or(ticket.wait_result(), async {
+            smol::Timer::after(HANG_GUARD).await;
+            panic!("{NEVER_RAN}");
+        })
+        .await;
+        assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
+        assert!(!actor.input_held());
+        let ran: Vec<String> = runs
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, text)| text.clone())
+            .collect();
+        assert_eq!(ran, [PREPARED]);
+        manager.shutdown(HANG_GUARD).await;
+    });
+}
+
 #[test]
 fn restored_actor_hydrates_exact_history_and_tickets_before_start() {
     smol::block_on(async {
