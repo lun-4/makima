@@ -24,8 +24,10 @@ use tracing::warn;
 pub(crate) use self::bulk::{PluginEntry, WRITE_CHUNK_BYTES};
 use self::checkpointer::{Checkpointer, checkpoint};
 pub use self::connection::DB_FILE;
-use self::connection::{Role, incremental_vacuum};
-use self::journal::{DELETING, IMPORTING, LIVE};
+use self::connection::{Role, incremental_vacuum_step};
+use self::journal::{
+    ChunkLimits, DELETING, IMPORTING, LIVE, REWRITING, RewriteExpectation, RewriteStep,
+};
 use crate::lock::Lock;
 use crate::offload_cleanup::Root;
 use crate::plugin_session::PLUGIN_STATE_DIR;
@@ -44,6 +46,10 @@ pub const LOCAL_HOLDER: &str = "local";
 const DELETE_CHUNK_ROWS: usize = 5000;
 /// A delete refreshes its row every chunk; one this quiet was interrupted.
 const ABANDONED_AFTER: Duration = Duration::from_secs(60);
+const REWRITE_CHUNK: ChunkLimits = ChunkLimits {
+    bytes: WRITE_CHUNK_BYTES,
+    rows: DELETE_CHUNK_ROWS,
+};
 
 impl From<rusqlite::Error> for StoreError {
     fn from(error: rusqlite::Error) -> Self {
@@ -64,19 +70,30 @@ fn commit<T>(
     Ok(value)
 }
 
+/// The clock is read once the write lock is ours: a beat stamped before a
+/// long wait would land already stale.
 fn beat(
     conn: &mut Connection,
     lease: &LeaseToken,
     holder: &str,
-    now: SystemTime,
+    clock: &Clock,
 ) -> Result<LockBeat, StoreError> {
-    if journal::refresh(conn, lease, now)? {
-        return Ok(LockBeat::Held);
-    }
     let tx = Transaction::new(conn, TransactionBehavior::Immediate)?;
-    let claimed = journal::claim(&tx, &lease.session_id, lease.pid, Some(lease), holder, now)?;
+    let now = clock();
+    let beat = if journal::refresh(&tx, lease, now)? {
+        LockBeat::Held
+    } else {
+        journal::reclaimed(journal::claim(
+            &tx,
+            &lease.session_id,
+            lease.pid,
+            Some(lease),
+            holder,
+            now,
+        )?)
+    };
     tx.commit()?;
-    Ok(journal::reclaimed(claimed))
+    Ok(beat)
 }
 
 /// Deletes the rows of `table` matching `filter` (on alias `t`) whose session
@@ -220,8 +237,7 @@ impl SqliteStore {
         previous: Option<&LeaseToken>,
         holder: &str,
     ) -> Result<Option<LeaseToken>, StoreError> {
-        let now = self.now();
-        self.write(|tx| journal::claim(tx, session_id, pid, previous, holder, now))
+        self.write(|tx| journal::claim(tx, session_id, pid, previous, holder, self.now()))
     }
 
     /// `release` of a lease only while `holder` claimed it last.
@@ -233,8 +249,12 @@ impl SqliteStore {
     /// process's writes. A busy database is a missed beat, not a lost lease:
     /// whoever holds the write lock cannot take the lease while we wait.
     pub fn heartbeat_as(&self, lease: &LeaseToken, holder: &str) -> Result<LockBeat, StoreError> {
-        let now = self.now();
-        match beat(&mut self.heartbeat.lock_unpoisoned(), lease, holder, now) {
+        match beat(
+            &mut self.heartbeat.lock_unpoisoned(),
+            lease,
+            holder,
+            &self.clock,
+        ) {
             Ok(beat) => {
                 self.checkpointer.committed();
                 Ok(beat)
@@ -306,14 +326,40 @@ impl SqliteStore {
         }
     }
 
+    /// Frees pages in steps of one chunk, each its own transaction.
     fn vacuum(&self) {
-        match incremental_vacuum(&self.write.lock_unpoisoned()) {
-            Ok(()) => self.checkpointer.committed(),
-            Err(error) => warn!(%error, "makima.db incremental vacuum failed"),
+        loop {
+            let step = incremental_vacuum_step(&self.write.lock_unpoisoned());
+            match step {
+                Ok(more) => {
+                    self.checkpointer.committed();
+                    if !more {
+                        return;
+                    }
+                    self.chunk_committed();
+                }
+                Err(error) => {
+                    warn!(%error, "makima.db incremental vacuum failed");
+                    return;
+                }
+            }
         }
     }
 
-    /// Finishes deletes that stopped and drops imports that never finished,
+    /// Runs a begun rewrite to its end in chunk transactions.
+    fn finish_rewrite(&self, session_id: &str) -> Result<AppendAck, StoreError> {
+        loop {
+            let step =
+                self.write(|tx| journal::rewrite_step(tx, session_id, &REWRITE_CHUNK, self.now()))?;
+            match step {
+                RewriteStep::More => self.chunk_committed(),
+                RewriteStep::Done(ack) => return Ok(ack),
+            }
+        }
+    }
+
+    /// Finishes deletes and rewrites that stopped, drops imports that never
+    /// finished,
     /// plus plugin state of sessions that were claimed but never published
     /// and staged rewrites no fresh lease is still writing.
     /// Runs only while no import holds the import lock, since an import's rows
@@ -327,16 +373,21 @@ impl SqliteStore {
         let unfinished: Vec<(String, String)> = self.snapshot(|tx| {
             let mut statement = tx.prepare(
                 "SELECT id, phase FROM sessions
-                 WHERE phase = ?1 OR (phase = ?2 AND phase_at_ms < ?3)",
+                 WHERE phase IN (?1, ?4) OR (phase = ?2 AND phase_at_ms < ?3)",
             )?;
             let rows = statement
-                .query_map(params![IMPORTING, DELETING, abandoned_before], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })?
+                .query_map(
+                    params![IMPORTING, DELETING, abandoned_before, REWRITING],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?
                 .collect::<Result<_, _>>()?;
             Ok(rows)
         })?;
         for (session_id, phase) in &unfinished {
+            if phase == REWRITING {
+                self.finish_rewrite(session_id)?;
+                continue;
+            }
             self.delete_chunks(session_id)?;
             if phase == DELETING {
                 self.remove_session_files(session_id);
@@ -358,7 +409,14 @@ impl SqliteStore {
                     "WHERE t.session_id NOT IN (SELECT id FROM sessions)",
                     now,
                 )?;
-                drop_unleased(tx, "legacy_rewrites", "", now)
+                drop_unleased(
+                    tx,
+                    "legacy_rewrites",
+                    &format!(
+                        "WHERE t.session_id NOT IN (SELECT id FROM sessions WHERE phase = '{REWRITING}')"
+                    ),
+                    now,
+                )
             })?;
         }
         if !unfinished.is_empty() {
@@ -418,16 +476,25 @@ impl Store for SqliteStore {
         expected_next_ord: u64,
         staged_count: u64,
     ) -> Result<AppendAck, StoreError> {
-        self.write(|tx| {
-            journal::rewrite_commit(
-                tx,
-                lease,
-                session_id,
-                expected_log_version,
-                expected_next_ord,
-                staged_count,
-            )
-        })
+        let expected = RewriteExpectation {
+            log_version: expected_log_version,
+            next_ord: expected_next_ord,
+            staged_count,
+        };
+        let begun =
+            self.write(|tx| journal::rewrite_begin(tx, lease, session_id, expected, self.now()))?;
+        if let Some(ack) = begun {
+            return Ok(ack);
+        }
+        self.chunk_committed();
+        let ack = self.finish_rewrite(session_id)?;
+        if ack.next_ord != staged_count {
+            return Err(StoreError::AppendConflict {
+                session_id: session_id.to_owned(),
+                ord: ack.next_ord,
+            });
+        }
+        Ok(ack)
     }
 
     fn journal_head(&self, session_id: &str) -> Result<Option<JournalHead>, StoreError> {
@@ -452,8 +519,8 @@ impl Store for SqliteStore {
     }
 
     fn delete_session(&self, session_id: &str, own: Option<&LeaseToken>) -> Result<(), StoreError> {
-        let now = self.now();
         self.write(|tx| {
+            let now = self.now();
             match journal::head(tx, session_id)? {
                 Some(head) if head.phase == LIVE || head.phase == DELETING => {}
                 _ => return Err(StoreError::NotFound(session_id.to_owned())),

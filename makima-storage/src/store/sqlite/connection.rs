@@ -11,6 +11,8 @@ const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 << 20;
 /// overflow pages and syscalls per record.
 pub(super) const PAGE_SIZE_BYTES: i64 = 16 << 10;
 const UNLIMITED: i64 = -1;
+/// Pages one vacuum transaction frees: the same 8 MiB a write chunk holds.
+pub(super) const VACUUM_STEP_PAGES: i64 = (8 << 20) / PAGE_SIZE_BYTES;
 /// Commits leave checkpoints to the store's checkpointer.
 pub(super) const AUTOCHECKPOINT_OFF: i64 = 0;
 /// Lets a bulk import grow the WAL to 256 MiB between checkpoints, each of
@@ -79,12 +81,16 @@ pub(super) fn set_bulk_checkpoints(conn: &Connection, bulk: bool) -> rusqlite::R
     Ok(())
 }
 
-/// Every step of `incremental_vacuum` frees one page, so it runs to the end.
-pub(super) fn incremental_vacuum(conn: &Connection) -> rusqlite::Result<()> {
-    let mut statement = conn.prepare("PRAGMA incremental_vacuum")?;
+/// Frees at most one chunk of pages in its own transaction; `true` while
+/// free pages remain. Every result row of `incremental_vacuum` frees one
+/// page, so it runs to the end.
+pub(super) fn incremental_vacuum_step(conn: &Connection) -> rusqlite::Result<bool> {
+    let mut statement = conn.prepare(&format!("PRAGMA incremental_vacuum({VACUUM_STEP_PAGES})"))?;
     let mut rows = statement.query([])?;
     while rows.next()?.is_some() {}
-    Ok(())
+    drop(rows);
+    let free: i64 = conn.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+    Ok(free > 0)
 }
 
 #[cfg(test)]
