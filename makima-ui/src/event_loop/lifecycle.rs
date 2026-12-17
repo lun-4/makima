@@ -1,6 +1,7 @@
 use makima_domain::LockExt;
 use std::future::Future;
 use std::iter;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -39,6 +40,7 @@ use super::{
 };
 
 pub(super) const RUNTIME_GONE_ERR: &str = "session closed while its model was preparing";
+pub(super) const OPEN_PANICKED: &str = "opening the session failed unexpectedly";
 pub(super) const DRAFT_CARRIED: &str = "Kept your unsent prompt in the new session";
 const FOCUS_CHECK_FAILED: &str = "could not check whether the session is open elsewhere";
 pub(super) const LOAD_PLANNING_ACTION: &str = "load the planning session";
@@ -491,7 +493,12 @@ impl EventLoop<'_> {
         let internal_tx = self.internal_tx.clone();
         self.openings.retain(|task| !task.is_finished());
         self.openings.push(smol::unblock(move || {
-            let result = open(&ctx).map(Box::new).map_err(|error| error.to_string());
+            // A panic still answers, or the session would stay opening and
+            // its tab held for good.
+            let result = match panic::catch_unwind(AssertUnwindSafe(|| open(&ctx))) {
+                Ok(opened) => opened.map(Box::new).map_err(|error| error.to_string()),
+                Err(_) => Err(OPEN_PANICKED.into()),
+            };
             let _ = internal_tx.send(InternalEvent::RuntimeOpened { opening, result });
         }));
     }

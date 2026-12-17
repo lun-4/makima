@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -21,6 +22,7 @@ const PLUGIN_VALUE: &str = "{}";
 const VACUUM_RECORDS: usize = 64;
 const VACUUM_RECORD_BYTES: usize = 16 * 1024;
 const HISTORY_CAP: usize = 10;
+const IMPORTED_SHA: &str = "imported-log-digest";
 const BEAT_STEP: Duration = Duration::from_secs(1);
 const LEGACY_VERSION: u32 = 2;
 const OLD_HOLDER: &str = "remote:old";
@@ -387,9 +389,55 @@ fn delete_drops_staged_rewrite() {
     let store = open(dir.path(), &ManualClock::default());
     let (id, lease) = staged_rewrite(&store);
 
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO imported_logs (session_id, sha256) VALUES (?1, ?2)",
+                [id.as_str(), IMPORTED_SHA],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
     store.delete_session(&id, Some(&lease)).unwrap();
 
     assert_eq!(staged_rows(&store, &id), 0);
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM imported_logs WHERE session_id = ?1",
+            &id
+        ),
+        0
+    );
+}
+
+/// A fresh lease of a session that never published is not dropped, so
+/// listing needs no write lock: it still answers while another connection
+/// holds one.
+#[test]
+fn list_with_a_fresh_orphan_lease_takes_no_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path(), &ManualClock::default());
+    let orphan = MakimaId::generate().to_string();
+    store.claim(&orphan, PID, None).unwrap().unwrap();
+    static WAITED_FOR_WRITE: AtomicBool = AtomicBool::new(false);
+    fn record_wait(_attempts: i32) -> bool {
+        WAITED_FOR_WRITE.store(true, Ordering::SeqCst);
+        false
+    }
+    store
+        .write
+        .lock_unpoisoned()
+        .busy_handler(Some(record_wait))
+        .unwrap();
+    let mut blocker = connection::open(&dir.path().join(DB_FILE), Role::Write).unwrap();
+    let busy = Transaction::new(&mut blocker, TransactionBehavior::Immediate).unwrap();
+    busy.execute("DELETE FROM input_history", []).unwrap();
+
+    assert!(store.list(&ListFilter::default()).unwrap().is_empty());
+    busy.rollback().unwrap();
+    assert!(!WAITED_FOR_WRITE.load(Ordering::SeqCst));
 }
 
 #[test]

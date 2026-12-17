@@ -147,6 +147,11 @@ store/
      holder TEXT NOT NULL,            -- "local" or "remote:<peer addr>", for error messages
      heartbeat_at_ms INTEGER NOT NULL
    ) STRICT;
+
+   CREATE TABLE imported_logs (       -- migration 2
+     session_id TEXT PRIMARY KEY,     -- no FK, like session_leases; a delete drops the row
+     sha256 TEXT NOT NULL             -- of the legacy log's complete lines when it was imported
+   ) STRICT;
    ```
 
    `ord` is store-assigned row order (the replay cursor, Q19). The JSON `seq` the writer stamps today stays inside `payload` and keeps its current meaning; `sessions.next_seq` persists the writer's counter so the writer no longer reads the whole log to find it (`open_log`, writer.rs:371).
@@ -189,7 +194,7 @@ store/
    3. New data: `base_ord == next_ord` → insert rows `ord = base_ord..base_ord + len`. Every other case (`base_ord > next_ord`, a gap; or `base_ord < next_ord < base_ord + len`, a partial overlap, which cannot come from a correct writer because a batch commits atomically) → `AppendConflict`.
    4. Update `sessions` via `SummaryFold` (below): summary columns, `next_ord`, and `next_seq` = max(`next_seq`, highest JSON `seq` in the batch + 1). The store is the single source of truth for `next_seq`; the writer reads it from `journal_head` and never sends it.
    - `publish_session` = insert the `sessions` row from `NewSession` (header fields + `CwdKey`) then the same append path with `base_ord = 0`. Re-publishing an existing id with identical records is a no-op (needed for retries and import recovery).
-   - `sessions` gets one more column, `phase TEXT NOT NULL CHECK (phase IN ('importing', 'live', 'deleting', 'rewriting'))` (`rewriting` added by migration 2, which rebuilds the table with foreign keys off). Only `live` rows are listed, loaded, claimed or appended to. This is what lets import, delete and the legacy rewrite run in short chunked transactions (step 8, step 9) without exposing half-written sessions.
+   - `sessions` gets one more column, `phase TEXT NOT NULL CHECK (phase IN ('importing', 'live', 'deleting', 'rewriting'))` (`rewriting` added by migration 2, which rebuilds the table with foreign keys off and also adds `imported_logs`, the fingerprint the importer checks a log against once its stored journal moved on to v4; see step 9.3). Only `live` rows are listed, loaded, claimed or appended to. This is what lets import, delete and the legacy rewrite run in short chunked transactions (step 8, step 9) without exposing half-written sessions.
 6. **`SummaryFold`** (`summary.rs`): a pure fold over `(kind, payload)` that also tracks the highest JSON `seq`, and reproduces exactly today's listing rules from `scan_jsonl_header` (sessions.rs:1756-1811) and `ScannedHeader` application (:1635-1658): `+1` per `msg`, `+N` per `input.messages`, `meta.message_count` overrides, last `meta.title`/`title` wins then `normalize_title`, `updated_at` from the last `meta` (0 if none), default title `DEFAULT_TITLE`. Used by both append and import so the two can never disagree. Move the existing rule code here instead of duplicating it.
 7. **Leases** (`journal.rs`), clock from `Clock` (injected; `SqliteStore::open_with_clock` for tests, `system_clock()` otherwise). Reuse the existing skew-tolerant `is_fresh(at, now)` (session_lock.rs:421-432) by moving it to `store/clock.rs`.
    - `claim(session_id, pid, previous)`: immediate txn; take the row if it is absent, stale, malformed, or already holds `previous`'s token. When `previous` is given the row keeps that token, so the writer's `LeaseToken` stays valid across a remote reconnect; otherwise a new random 128-bit `owner_token` (`getrandom`, already in `makima-storage/Cargo.toml`). Return `None` when a fresh row holds another token.

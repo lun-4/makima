@@ -402,14 +402,19 @@ impl SqliteStore {
     /// Leases of sessions that were claimed but never published, once stale:
     /// a fresh one may still belong to a session about to publish.
     fn drop_orphan_leases(&self, now: SystemTime) -> Result<(), StoreError> {
-        let orphans: bool = self.snapshot(|tx| {
-            Ok(tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM session_leases WHERE session_id NOT IN (SELECT id FROM sessions))",
-                [],
-                |row| row.get(0),
-            )?)
+        let stale = self.snapshot(|tx| {
+            let mut statement = tx.prepare(
+                "SELECT heartbeat_at_ms FROM session_leases
+                 WHERE session_id NOT IN (SELECT id FROM sessions)",
+            )?;
+            let beats: Vec<u64> = statement
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            Ok(beats
+                .into_iter()
+                .any(|at| !is_fresh(from_epoch_ms(at), now)))
         })?;
-        if orphans {
+        if stale {
             self.write(|tx| {
                 drop_unleased(
                     tx,

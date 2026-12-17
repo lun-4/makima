@@ -1,6 +1,6 @@
 use super::*;
 use crate::app::{Msg, REPLACEMENT_IN_PROGRESS};
-use crate::event_loop::lifecycle::{DRAFT_CARRIED, RUNTIME_GONE_ERR};
+use crate::event_loop::lifecycle::{DRAFT_CARRIED, OPEN_PANICKED, Opening, RUNTIME_GONE_ERR};
 use crate::model_id;
 use makima_storage::plugin_session::PluginSession;
 use makima_storage::store::sqlite::DB_FILE;
@@ -995,5 +995,41 @@ fn prompt_typed_during_a_replacement_moves_to_the_new_session() {
         let app = &event_loop.sessions[0].app;
         assert_eq!(app.input_box.buffer.value(), DRAFT);
         assert_eq!(app.status_bar.flash_text(), Some(DRAFT_CARRIED));
+    });
+}
+
+/// An open that panics still answers, so the session is not left opening
+/// and its tab not left refusing input.
+#[test]
+fn panicking_open_releases_its_session_and_tab() {
+    const OPEN_BUG: &str = "open bug";
+    with_event_loop(|event_loop| {
+        let session = MakimaId::generate();
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        let target = RuntimeTarget::Replace {
+            runtime: event_loop.sessions[0].handles.identity(),
+            kind: Some(SessionReplacementKind::Planning),
+            reply: Some(reply_tx),
+            saved_thinking: None,
+        };
+        event_loop.sessions[0].app.replacement_pending = true;
+        event_loop.opening_sessions.insert(session, Vec::new());
+        let ctx = event_loop.ctx.clone();
+        event_loop.open_off_loop(
+            &ctx,
+            Opening::Placed {
+                session,
+                target,
+                implementation: None,
+                replace: true,
+            },
+            |_| panic!("{OPEN_BUG}"),
+        );
+
+        pump_until(event_loop, |_| !reply_rx.is_empty());
+        assert_eq!(reply_rx.try_recv().unwrap(), Err(OPEN_PANICKED.into()));
+        assert!(!event_loop.sessions[0].app.replacement_pending);
+        assert!(!event_loop.opening_sessions.contains_key(&session));
+        event_loop.settle_openings(Instant::now() + RETIREMENT_TIMEOUT);
     });
 }
