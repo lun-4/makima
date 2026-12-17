@@ -302,8 +302,13 @@ pub trait Store: Send + Sync {
     ) -> Result<(), StoreError>;
 
     fn status(&self) -> StoreStatus;
-    /// Notified on every `status` change.
+    /// Notified on every `status` or `refusal` change.
     fn subscribe_status(&self) -> EventListener;
+    /// While disconnected, why the server turns this makima away (a rotated
+    /// token, another protocol version); `None` when it is just unreachable.
+    fn refusal(&self) -> Option<String> {
+        None
+    }
 
     fn load_all(&self, session_id: &str) -> Result<Vec<StoredRecord>, StoreError> {
         let mut records = Vec::new();

@@ -303,7 +303,9 @@ src/
    - On socket loss:
      - status becomes `Disconnected { since }` and `subscribe_status` listeners are notified;
      - in-flight and new calls fail with `StoreError::Disconnected`, which the writer retries forever (Phase 2 step 3);
-     - it reconnects with exponential backoff (100 ms → 10 s cap, forever);
+     - it reconnects with exponential backoff (100 ms → 10 s cap, forever), reading `storage-server.json` again before every attempt (`RemoteStore::connect_with` takes a `Rediscover` callback; an explicit `ws://` url and a `MAKIMA_STORAGE_TOKEN` token stay), so a rotated token or a moved server is picked up;
+     - a hello the server refuses (wrong token, protocol mismatch) is logged at error level once per reason and kept as `Store::refusal()` while the status stays `Disconnected`; it keeps retrying, so fixing the server is enough. Calls still fail with `Disconnected`, so writers keep their queued appends;
+     - `release` forgets the lease before sending, so a release that fails while disconnected is not re-claimed;
      - after re-handshake it re-claims every lease it held with `claim(session_id, pid, Some(previous_token))`, which keeps the same token so the writer's queued appends stay valid; `None` (a fresh foreign row) → those sessions get `LeaseLost`, surfaced exactly like a local lost lease;
      - then status flips to `Connected`.
 5. **Selection** (`src/storage_setup.rs`, Phase 2 step 8): precedence `--storage-server` flag (global flag on `Cli`) > `MAKIMA_STORAGE_SERVER` > `auto`. Store selection runs before config loading and project trust (`src/cmd/mod.rs:66-82`, `makima-config/src/project.rs:360-370`), so it cannot depend on `init.lua`.

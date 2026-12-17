@@ -81,7 +81,7 @@ The default is `127.0.0.1:7744`, which only the host itself can reach. To listen
 
 The server first finishes any pending upgrade, then writes `storage-server.json` into the state dir with its address and token. That is all the VMs need: a makima inside a VM sees the file on the shared mount and connects by itself, no config. Makima on the host keeps opening `makima.db` directly next to the server, which is safe on one machine.
 
-The token lives in `storage-server.token` and stays the same across restarts, so you can restart or update the server while VMs keep running: they reconnect on their own. Delete that file to rotate the token; makimas that are still running then need a restart.
+The token lives in `storage-server.token` and stays the same across restarts, so you can restart or update the server while VMs keep running: they reconnect on their own. Delete that file to rotate the token. Running makimas read `storage-server.json` again each time they reconnect, so they pick up the new token by themselves. A makima that got its token from `MAKIMA_STORAGE_TOKEN` keeps that token, so update the variable and restart it.
 
 A few rules keep this working:
 
@@ -103,6 +103,6 @@ Makima picks local or remote storage on its own: remote when the state dir is on
 
 ### When the connection drops
 
-If a VM loses the server, the status bar shows `storage disconnected` with how long ago it happened. The makima keeps working and holds new session records in memory, then writes them once the server is back. Nothing is lost while the makima keeps running.
+If a VM loses the server, the status bar shows `storage disconnected` with how long ago it happened. The makima keeps working and holds new session records in memory, then writes them once the server is back. Nothing is lost while the makima keeps running. When the server answers but turns the makima away, for example because of an old token or a server from another makima version, makima logs the reason and keeps trying, so fixing the server is enough.
 
 If a VM refuses to start because the storage server is unreachable (the error names the URL and `storage-server.json`), the server is not running, often after a host reboot or crash. Start `makima storage serve` on the host again; it writes a fresh `storage-server.json` and the VMs follow.

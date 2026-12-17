@@ -28,7 +28,7 @@ use serde_json::Value;
 use smol::Timer;
 use smol::channel::{self, Receiver, Sender};
 use smol::net::TcpStream;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::protocol::{
     HELLO_ID, MAX_MESSAGE_BYTES, MAX_MISSED_PONGS, PING_INTERVAL, Request, RpcError, RpcRequest,
@@ -62,6 +62,17 @@ pub enum ConnectError {
     Thread(#[from] io::Error),
 }
 
+/// Where the storage server is and how to authenticate with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    pub url: String,
+    pub token: String,
+}
+
+/// Looks up the endpoint again before each reconnect, so a rotated token or
+/// a moved server is picked up; `None` keeps the last one.
+pub type Rediscover = Box<dyn FnMut() -> Option<Endpoint> + Send>;
+
 struct Call {
     request: Request,
     reply: Reply,
@@ -72,12 +83,26 @@ struct Shared {
     changed: Event,
     /// Leases this makima holds, re-claimed after every reconnect.
     leases: Mutex<HashMap<String, LeaseToken>>,
+    /// Why the server turns reconnects away, while it does.
+    refusal: Mutex<Option<String>>,
 }
 
 impl Shared {
     fn set_status(&self, status: StoreStatus) {
         *self.status.lock_unpoisoned() = status;
         self.changed.notify(usize::MAX);
+    }
+
+    /// `true` when the reason changed.
+    fn set_refusal(&self, refusal: Option<String>) -> bool {
+        let mut current = self.refusal.lock_unpoisoned();
+        if *current == refusal {
+            return false;
+        }
+        *current = refusal;
+        drop(current);
+        self.changed.notify(usize::MAX);
+        true
     }
 }
 
@@ -91,17 +116,31 @@ impl RemoteStore {
     /// Connects and says hello before returning, so a wrong url, token or
     /// version fails here rather than on the first call.
     pub fn connect(url: &str, token: &str) -> Result<Self, ConnectError> {
+        Self::connect_with(url, token, Box::new(|| None))
+    }
+
+    /// [`connect`](Self::connect), asking `rediscover` for the endpoint
+    /// before every reconnect.
+    pub fn connect_with(
+        url: &str,
+        token: &str,
+        rediscover: Rediscover,
+    ) -> Result<Self, ConnectError> {
         let ws = smol::block_on(open(url, token))?;
         let shared = Arc::new(Shared {
             status: Mutex::new(StoreStatus::Connected),
             changed: Event::new(),
             leases: Mutex::default(),
+            refusal: Mutex::default(),
         });
         let (calls, inbox) = channel::unbounded();
         let worker = thread::Builder::new().name(WORKER_NAME.to_owned()).spawn({
             let shared = Arc::clone(&shared);
-            let (url, token) = (url.to_owned(), token.to_owned());
-            move || smol::block_on(run(&url, &token, ws, &shared, &inbox))
+            let endpoint = Endpoint {
+                url: url.to_owned(),
+                token: token.to_owned(),
+            };
+            move || smol::block_on(run(endpoint, rediscover, ws, &shared, &inbox))
         })?;
         Ok(Self {
             shared,
@@ -229,17 +268,26 @@ enum Ended {
     Shutdown,
 }
 
-async fn run(url: &str, token: &str, mut ws: Ws, shared: &Shared, inbox: &Receiver<Call>) {
+async fn run(
+    mut endpoint: Endpoint,
+    mut rediscover: Rediscover,
+    mut ws: Ws,
+    shared: &Shared,
+    inbox: &Receiver<Call>,
+) {
     loop {
         if let Ended::Shutdown = session(&mut ws, inbox).await {
             ws.close(None).await.ok();
             return;
         }
-        warn!(url, "storage server connection lost; reconnecting");
+        warn!(
+            url = endpoint.url,
+            "storage server connection lost; reconnecting"
+        );
         shared.set_status(StoreStatus::Disconnected {
             since_ms: epoch_ms(SystemTime::now()),
         });
-        let reconnected = async { Some(reconnect(url, token, shared).await) }
+        let reconnected = async { Some(reconnect(&mut endpoint, &mut rediscover, shared).await) }
             .or(async {
                 refuse_until_closed(inbox).await;
                 None
@@ -249,7 +297,7 @@ async fn run(url: &str, token: &str, mut ws: Ws, shared: &Shared, inbox: &Receiv
             return;
         };
         ws = next;
-        info!(url, "storage server connection restored");
+        info!(url = endpoint.url, "storage server connection restored");
         shared.set_status(StoreStatus::Connected);
     }
 }
@@ -261,14 +309,32 @@ async fn refuse_until_closed(inbox: &Receiver<Call>) {
     }
 }
 
-async fn reconnect(url: &str, token: &str, shared: &Shared) -> Ws {
+/// Retries forever: a refusal (a rotated token, a server of another
+/// version) is kept as the reason the store is down, and the next attempt
+/// may find it fixed.
+async fn reconnect(endpoint: &mut Endpoint, rediscover: &mut Rediscover, shared: &Shared) -> Ws {
     let mut backoff = MIN_BACKOFF;
     loop {
-        match open(url, token).await {
+        if let Some(found) = rediscover()
+            && found != *endpoint
+        {
+            info!(url = found.url, "storage server endpoint changed");
+            *endpoint = found;
+        }
+        match open(&endpoint.url, &endpoint.token).await {
             Ok(mut ws) => match within_call_timeout(reclaim(&mut ws, shared)).await {
-                Ok(()) => return ws,
-                Err(reason) => warn!(url, reason, "storage lease re-claim failed"),
+                Ok(()) => {
+                    shared.set_refusal(None);
+                    return ws;
+                }
+                Err(reason) => warn!(url = endpoint.url, reason, "storage lease re-claim failed"),
             },
+            Err(refused @ ConnectError::Refused { .. }) => {
+                let reason = refused.to_string();
+                if shared.set_refusal(Some(reason.clone())) {
+                    error!(reason, "storage server refuses this makima; retrying");
+                }
+            }
             Err(error) => warn!(%error, "storage reconnect failed"),
         }
         Timer::after(backoff).await;
@@ -527,12 +593,13 @@ impl Store for RemoteStore {
         Ok(beat)
     }
 
+    /// Forgotten first: a release that fails while disconnected must not
+    /// have the reconnect claim the lease back for nobody.
     fn release(&self, lease: &LeaseToken) -> Result<(), StoreError> {
-        self.request::<()>(Request::Release {
-            lease: lease.clone(),
-        })?;
         self.forget(&lease.session_id);
-        Ok(())
+        self.request(Request::Release {
+            lease: lease.clone(),
+        })
     }
 
     fn open_elsewhere(
@@ -658,6 +725,10 @@ impl Store for RemoteStore {
 
     fn subscribe_status(&self) -> EventListener {
         self.shared.changed.listen()
+    }
+
+    fn refusal(&self) -> Option<String> {
+        self.shared.refusal.lock_unpoisoned().clone()
     }
 }
 
