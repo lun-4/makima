@@ -1,5 +1,5 @@
 use super::{
-    ABANDONED, CLOSED, INITIAL_BACKOFF, MAX_ATTEMPTS, Record, STALLED, SessionWriter,
+    ABANDONED, CLOSED, INITIAL_BACKOFF, MAX_INITIALIZE_ATTEMPTS, Record, STALLED, SessionWriter,
     StoredSession, Target, WriterStatus, forget,
 };
 use crate::journal::{JournalChange, JournalCommit, SessionJournal};
@@ -24,7 +24,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -95,6 +95,19 @@ fn journal() -> Arc<SessionJournal> {
     Arc::new(SessionJournal::from_session(&session()).unwrap())
 }
 
+/// A writer whose appends commit and then pass through `after`, which can
+/// replace the ack with an error.
+fn committing_writer(
+    root: &Path,
+    session: &StoredSession,
+    after: impl FnMut() -> Result<(), StoreError> + Send + 'static,
+) -> (SessionWriter, Arc<GateStore>) {
+    let inner: Arc<dyn Store> = Arc::new(SqliteStore::open(root).unwrap());
+    let store = Arc::new(GateStore::new(inner, |_| Ok(())).after_append(after));
+    let writer = SessionWriter::with_store(Arc::clone(&store) as Arc<dyn Store>, session);
+    (writer, store)
+}
+
 /// Passes every call; fails the first `fail` appends with `error`.
 fn failing_appends(
     fail: usize,
@@ -146,6 +159,45 @@ fn failed_atomic_append_is_not_retried(recovery: bool) {
         assert_eq!(records[0]["id"], FOLLOWING);
         assert_eq!(records[0]["seq"], next_seq);
         assert!(writer.status().error.is_none());
+    });
+}
+
+#[test_case(false; "fork")]
+#[test_case(true; "recovery")]
+fn atomic_append_committed_before_transient_error_acks(recovery: bool) {
+    smol::block_on(async {
+        const FOLLOWING: &str = "following";
+        let (tmp, dir) = state();
+        let session = session();
+        let lease = session_lock::claim(&dir, &session.id).unwrap().unwrap();
+        let armed = Arc::new(AtomicBool::new(false));
+        let fail_once = Arc::clone(&armed);
+        let (writer, store) = committing_writer(tmp.path(), &session, move || {
+            match fail_once.swap(false, Ordering::SeqCst) {
+                true => Err(injected()),
+                false => Ok(()),
+            }
+        });
+        writer.bind_publication_guard(Some(lease.publication_guard()));
+        writer.append(Vec::new()).await.unwrap();
+        let published = store.load_all(&session.id.to_string()).unwrap().len();
+        armed.store(true, Ordering::SeqCst);
+
+        let receipt = if recovery {
+            writer.append_recovery(vec![output("first")], lease.publication_guard())
+        } else {
+            writer.append_fork(fork())
+        };
+        let next_seq = receipt.await.unwrap().next_seq;
+
+        let ack = writer.append(vec![output(FOLLOWING)]).await.unwrap();
+        assert_eq!(ack.next_seq, next_seq + 1);
+        let records = stored_records(&*store, &session, published);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1]["id"], FOLLOWING);
+        let status = writer.status();
+        assert_eq!(status.unsaved_records, 0);
+        assert!(status.error.is_none());
     });
 }
 
@@ -238,21 +290,24 @@ fn failed_append_retries_without_another_append() {
     });
 }
 
-#[test]
-fn writer_retries_disconnected_past_attempt_limit() {
+#[test_case(StoreError::Disconnected; "disconnected")]
+#[test_case(StoreError::Busy; "busy")]
+#[test_case(StoreError::Sqlite(INJECTED.into()); "sqlite")]
+#[test_case(injected(); "io")]
+fn plain_appends_retry_past_attempt_limit(error: StoreError) {
     smol::block_on(async {
-        const DISCONNECTED_APPENDS: usize = MAX_ATTEMPTS as usize * 2;
-        const QUEUED: &str = "queued while disconnected";
+        const FAILED_APPENDS: usize = MAX_INITIALIZE_ATTEMPTS as usize * 2;
+        const QUEUED: &str = "queued while failing";
         let tmp = tempfile::tempdir().unwrap();
         let session = session();
-        let (gate, appends) = failing_appends(DISCONNECTED_APPENDS, StoreError::Disconnected);
+        let (gate, appends) = failing_appends(FAILED_APPENDS, error);
         let (writer, store) = gated_writer(tmp.path(), &session, gate);
         writer.append(Vec::new()).await.unwrap();
 
         assert!(writer.append(vec![output(QUEUED)]).await.is_err());
         writer.append(Vec::new()).await.unwrap();
 
-        assert_eq!(appends.load(Ordering::SeqCst), DISCONNECTED_APPENDS + 1);
+        assert_eq!(appends.load(Ordering::SeqCst), FAILED_APPENDS + 1);
         let records = stored_records(&*store, &session, 0);
         let stored = outputs(&records);
         assert_eq!(stored.len(), 1);
@@ -265,30 +320,46 @@ fn writer_retries_disconnected_past_attempt_limit() {
 
 /// A timed-out append may have committed; the identical retry acks it once,
 /// and an atomic write answers only once its outcome is known.
-#[test]
-fn writer_retries_remote_timeout() {
+#[test_case(false; "before_commit")]
+#[test_case(true; "after_commit")]
+fn writer_retries_remote_timeout(committed: bool) {
     smol::block_on(async {
-        const TIMEOUTS: usize = MAX_ATTEMPTS as usize + 1;
+        const TIMEOUTS: usize = MAX_INITIALIZE_ATTEMPTS as usize + 1;
+        const PLAIN: &str = "plain";
         let tmp = tempfile::tempdir().unwrap();
         let session = session();
         let appends = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&appends);
-        let (writer, store) = gated_writer(tmp.path(), &session, move |call| match call {
-            GateCall::Append(_) if counted.fetch_add(1, Ordering::SeqCst) < TIMEOUTS => {
+        let timeout = move || {
+            if counted.fetch_add(1, Ordering::SeqCst) % (TIMEOUTS + 1) < TIMEOUTS {
                 Err(StoreError::Timeout)
+            } else {
+                Ok(())
             }
-            _ => Ok(()),
-        });
+        };
+        let (writer, store) = if committed {
+            committing_writer(tmp.path(), &session, timeout)
+        } else {
+            gated_writer(tmp.path(), &session, move |call| match call {
+                GateCall::Append(_) => timeout(),
+                _ => Ok(()),
+            })
+        };
         writer.append(Vec::new()).await.unwrap();
         let published = store.load_all(&session.id.to_string()).unwrap().len();
 
         writer.append_fork(fork()).await.unwrap();
+        assert!(writer.append(vec![output(PLAIN)]).await.is_err());
+        writer.append(Vec::new()).await.unwrap();
 
-        assert_eq!(appends.load(Ordering::SeqCst), TIMEOUTS + 1);
+        assert_eq!(appends.load(Ordering::SeqCst), 2 * (TIMEOUTS + 1));
         let records = stored_records(&*store, &session, published);
-        assert_eq!(records.len(), 1);
+        assert_eq!(records.len(), 2);
         assert_eq!(records[0]["t"], "fork");
-        assert_eq!(writer.status().unsaved_records, 0);
+        assert_eq!(records[1]["id"], PLAIN);
+        let status = writer.status();
+        assert_eq!(status.unsaved_records, 0);
+        assert!(status.error.is_none());
     });
 }
 
@@ -481,11 +552,17 @@ fn initialization_stops_retrying_after_max_attempts() {
             panic!("{NEVER_ABANDONED}");
         })
         .await;
-        assert_eq!(attempts.load(Ordering::SeqCst), MAX_ATTEMPTS as usize);
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            MAX_INITIALIZE_ATTEMPTS as usize
+        );
 
         let error = writer.append(vec![output("later")]).await.unwrap_err();
         assert!(error.message.contains(ABANDONED));
-        assert_eq!(attempts.load(Ordering::SeqCst), MAX_ATTEMPTS as usize);
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            MAX_INITIALIZE_ATTEMPTS as usize
+        );
         let status = writer.status();
         assert_eq!(status.unsaved_records, 2);
         assert!(status.error.unwrap().message.contains(ABANDONED));

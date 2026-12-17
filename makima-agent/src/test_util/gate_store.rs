@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 
 use event_listener::EventListener;
@@ -9,6 +10,30 @@ use makima_storage::store::{
     Setting, Store, StoreError, StoreStatus, TrustedFolder,
 };
 
+pub const STORE_CALL_ON_FORBIDDEN_THREAD: &str =
+    "store call on a thread that must never block on the store";
+
+thread_local! {
+    static FORBIDDEN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks the current thread, such as a UI or executor thread, as one where
+/// any `GateStore` call panics, until the guard drops.
+pub struct ForbidStoreCalls(());
+
+impl ForbidStoreCalls {
+    pub fn on_this_thread() -> Self {
+        FORBIDDEN.set(true);
+        Self(())
+    }
+}
+
+impl Drop for ForbidStoreCalls {
+    fn drop(&mut self) {
+        FORBIDDEN.set(false);
+    }
+}
+
 /// A journal call the gate sees before the wrapped store does.
 pub enum GateCall<'a> {
     Head,
@@ -17,13 +42,16 @@ pub enum GateCall<'a> {
 }
 
 type Gate = Box<dyn FnMut(GateCall<'_>) -> Result<(), StoreError> + Send>;
+type AfterGate = Box<dyn FnMut() -> Result<(), StoreError> + Send>;
 
 /// Wraps a store and runs every journal call through a gate first, which can
 /// block on a channel, fail the call, or let it through. Calls run one at a
-/// time through the gate.
+/// time through the gate. Every call panics on a thread marked with
+/// `ForbidStoreCalls`.
 pub struct GateStore {
     inner: Arc<dyn Store>,
     gate: Mutex<Gate>,
+    after_append: Mutex<Option<AfterGate>>,
 }
 
 impl GateStore {
@@ -34,10 +62,22 @@ impl GateStore {
         Self {
             inner,
             gate: Mutex::new(Box::new(gate)),
+            after_append: Mutex::new(None),
         }
     }
 
+    /// Runs `after` once an append committed in the wrapped store; an error
+    /// it returns replaces the ack, as when a reply is lost after a commit.
+    pub fn after_append(
+        self,
+        after: impl FnMut() -> Result<(), StoreError> + Send + 'static,
+    ) -> Self {
+        *self.after_append.lock_unpoisoned() = Some(Box::new(after));
+        self
+    }
+
     fn pass(&self, call: GateCall<'_>) -> Result<(), StoreError> {
+        check_thread();
         (self.gate.lock_unpoisoned())(call)
     }
 }
@@ -61,7 +101,11 @@ impl Store for GateStore {
         records: Vec<RecordIn>,
     ) -> Result<AppendAck, StoreError> {
         self.pass(GateCall::Append(&records))?;
-        self.inner.append(lease, session_id, base_ord, records)
+        let ack = self.inner.append(lease, session_id, base_ord, records)?;
+        if let Some(after) = self.after_append.lock_unpoisoned().as_mut() {
+            after()?;
+        }
+        Ok(ack)
     }
 
     fn rewrite_legacy_stage(
@@ -71,6 +115,7 @@ impl Store for GateStore {
         base_ord: u64,
         records: Vec<RecordIn>,
     ) -> Result<(), StoreError> {
+        check_thread();
         self.inner
             .rewrite_legacy_stage(lease, session_id, base_ord, records)
     }
@@ -83,6 +128,7 @@ impl Store for GateStore {
         expected_next_ord: u64,
         staged_count: u64,
     ) -> Result<AppendAck, StoreError> {
+        check_thread();
         self.inner.rewrite_legacy_commit(
             lease,
             session_id,
@@ -103,18 +149,22 @@ impl Store for GateStore {
         after_ord: Option<u64>,
         limit_bytes: usize,
     ) -> Result<RecordPage, StoreError> {
+        check_thread();
         self.inner.records(session_id, after_ord, limit_bytes)
     }
 
     fn list(&self, filter: &ListFilter) -> Result<Vec<SessionSummary>, StoreError> {
+        check_thread();
         self.inner.list(filter)
     }
 
     fn latest(&self, cwd: &CwdKey) -> Result<Option<String>, StoreError> {
+        check_thread();
         self.inner.latest(cwd)
     }
 
     fn delete_session(&self, session_id: &str, own: Option<&LeaseToken>) -> Result<(), StoreError> {
+        check_thread();
         self.inner.delete_session(session_id, own)
     }
 
@@ -124,14 +174,17 @@ impl Store for GateStore {
         pid: u32,
         previous: Option<&LeaseToken>,
     ) -> Result<Option<LeaseToken>, StoreError> {
+        check_thread();
         self.inner.claim(session_id, pid, previous)
     }
 
     fn heartbeat(&self, lease: &LeaseToken) -> Result<LockBeat, StoreError> {
+        check_thread();
         self.inner.heartbeat(lease)
     }
 
     fn release(&self, lease: &LeaseToken) -> Result<(), StoreError> {
+        check_thread();
         self.inner.release(lease)
     }
 
@@ -140,50 +193,62 @@ impl Store for GateStore {
         session_id: &str,
         own: Option<&LeaseToken>,
     ) -> Result<bool, StoreError> {
+        check_thread();
         self.inner.open_elsewhere(session_id, own)
     }
 
     fn settings(&self, keys: &[String]) -> Result<Vec<Setting>, StoreError> {
+        check_thread();
         self.inner.settings(keys)
     }
 
     fn put_settings(&self, expected: &[Setting], writes: &[Setting]) -> Result<bool, StoreError> {
+        check_thread();
         self.inner.put_settings(expected, writes)
     }
 
     fn push_recent_model(&self, model: &str, max: usize) -> Result<Vec<String>, StoreError> {
+        check_thread();
         self.inner.push_recent_model(model, max)
     }
 
     fn recent_models(&self, limit: usize) -> Result<Vec<String>, StoreError> {
+        check_thread();
         self.inner.recent_models(limit)
     }
 
     fn push_input_history(&self, entry: &str, cap: usize) -> Result<(), StoreError> {
+        check_thread();
         self.inner.push_input_history(entry, cap)
     }
 
     fn input_history(&self, limit: usize) -> Result<Vec<String>, StoreError> {
+        check_thread();
         self.inner.input_history(limit)
     }
 
     fn trusted_folders(&self) -> Result<Vec<TrustedFolder>, StoreError> {
+        check_thread();
         self.inner.trusted_folders()
     }
 
     fn trust_folder(&self, path: &str, files: &[String]) -> Result<bool, StoreError> {
+        check_thread();
         self.inner.trust_folder(path, files)
     }
 
     fn cover_trusted_file(&self, path: &str, file: &str) -> Result<bool, StoreError> {
+        check_thread();
         self.inner.cover_trusted_file(path, file)
     }
 
     fn reject_folder(&self, path: &str) -> Result<bool, StoreError> {
+        check_thread();
         self.inner.reject_folder(path)
     }
 
     fn forget_folder(&self, candidates: &[String]) -> Result<bool, StoreError> {
+        check_thread();
         self.inner.forget_folder(candidates)
     }
 
@@ -193,6 +258,7 @@ impl Store for GateStore {
         plugin: &str,
         key: &str,
     ) -> Result<Option<String>, StoreError> {
+        check_thread();
         self.inner.plugin_state_get(lease, plugin, key)
     }
 
@@ -203,6 +269,7 @@ impl Store for GateStore {
         key: &str,
         value: &str,
     ) -> Result<(), StoreError> {
+        check_thread();
         self.inner.plugin_state_put(lease, plugin, key, value)
     }
 
@@ -212,6 +279,7 @@ impl Store for GateStore {
         plugin: &str,
         key: &str,
     ) -> Result<(), StoreError> {
+        check_thread();
         self.inner.plugin_state_delete(lease, plugin, key)
     }
 
@@ -222,4 +290,8 @@ impl Store for GateStore {
     fn subscribe_status(&self) -> EventListener {
         self.inner.subscribe_status()
     }
+}
+
+fn check_thread() {
+    assert!(!FORBIDDEN.get(), "{STORE_CALL_ON_FORBIDDEN_THREAD}");
 }

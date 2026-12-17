@@ -25,6 +25,7 @@ use makima_storage::{
 use serde_json::Value;
 use std::{
     collections::{HashMap, VecDeque},
+    fmt::Display,
     future::Future,
     mem,
     path::PathBuf,
@@ -43,9 +44,10 @@ const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 #[cfg(test)]
 const INITIAL_BACKOFF: Duration = Duration::from_millis(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
-/// Failures a write may meet before the writer gives up. An unreachable
-/// store does not count: its writes stay queued until it comes back.
-const MAX_ATTEMPTS: u32 = 5;
+/// Failures initialization may meet before the writer gives up. An
+/// unreachable store does not count: its writes stay queued until it comes
+/// back. Plain appends retry forever.
+const MAX_INITIALIZE_ATTEMPTS: u32 = 5;
 const STALL_WARNING_AFTER: Duration = Duration::from_secs(10);
 const CLOSED: &str = "session writer closed";
 const ABANDONED: &str = "restart makima to retry";
@@ -332,9 +334,11 @@ fn writer_error(session_id: MakimaId, error: impl ToString) -> WriterError {
 /// How a failed store call is retried.
 #[derive(PartialEq, Eq)]
 enum Failure {
-    /// The store could not be reached or did not answer: retried forever.
+    /// The store could not be reached, did not answer or stayed locked:
+    /// retried forever.
     Unreachable,
-    /// Counts toward `MAX_ATTEMPTS`.
+    /// Plain appends retry it forever; it counts toward
+    /// `MAX_INITIALIZE_ATTEMPTS` and fails an atomic write at once.
     Transient,
     /// Another owner took the session, or the journal moved underneath.
     Terminal,
@@ -342,7 +346,9 @@ enum Failure {
 
 fn failure(error: &SessionError) -> Failure {
     match error {
-        SessionError::Store(StoreError::Disconnected | StoreError::Timeout) => Failure::Unreachable,
+        SessionError::Store(StoreError::Disconnected | StoreError::Timeout | StoreError::Busy) => {
+            Failure::Unreachable
+        }
         SessionError::Store(StoreError::LeaseLost { .. } | StoreError::AppendConflict { .. }) => {
             Failure::Terminal
         }
@@ -401,6 +407,13 @@ fn encode_payload(records: &[Record], fork: bool, seq: &mut u64) -> Result<Vec<u
     }
     *seq = candidate;
     Ok(encoded)
+}
+
+enum Landed {
+    Committed(StoreAck),
+    Missing,
+    /// Only a retry of the identical append can tell.
+    Unknown,
 }
 
 /// One store write: the records of one or more requests, encoded once.
@@ -521,8 +534,8 @@ impl Actor {
             if kind != Failure::Unreachable {
                 attempts += 1;
             }
-            if kind == Failure::Terminal || attempts == MAX_ATTEMPTS {
-                let error = self.abandon(&error, attempts);
+            if kind == Failure::Terminal || attempts == MAX_INITIALIZE_ATTEMPTS {
+                let error = self.abandon(format!("{error}; gave up after {attempts} attempts"));
                 self.refuse(error).await;
                 return false;
             }
@@ -640,7 +653,6 @@ impl Actor {
             self.acknowledge(batch);
             return true;
         }
-        let mut attempts = 0;
         let mut backoff = self.initial_backoff;
         loop {
             let status_changed = self.store.subscribe_status();
@@ -659,29 +671,27 @@ impl Actor {
                 }))
                 .await;
             let error = match result {
-                Ok(ack) => {
-                    self.next_ord = ack.next_ord;
-                    self.next_seq = ack.next_seq;
-                    self.acknowledge(batch);
-                    return true;
-                }
+                Ok(ack) => return self.committed(ack, batch),
                 Err(error) => error,
             };
-            let kind = failure(&error);
-            if kind != Failure::Unreachable {
-                attempts += 1;
-            }
+            let mut kind = failure(&error);
             if batch.atomic && kind == Failure::Transient {
-                let error = writer_error(self.session_id, error);
-                self.status.lock_unpoisoned().unsaved_records -= batch.count;
-                self.report(Some(error.clone()));
-                for reply in batch.replies {
-                    let _ = reply.send(Err(error.clone()));
+                match self.landed(base_ord, batch.records.len()).await {
+                    Landed::Committed(ack) => return self.committed(ack, batch),
+                    Landed::Missing => {
+                        let error = writer_error(self.session_id, error);
+                        self.status.lock_unpoisoned().unsaved_records -= batch.count;
+                        self.report(Some(error.clone()));
+                        for reply in batch.replies {
+                            let _ = reply.send(Err(error.clone()));
+                        }
+                        return true;
+                    }
+                    Landed::Unknown => kind = Failure::Unreachable,
                 }
-                return true;
             }
-            if kind == Failure::Terminal || attempts == MAX_ATTEMPTS {
-                let error = self.abandon(&error, attempts);
+            if kind == Failure::Terminal {
+                let error = self.abandon(&error);
                 if batch.atomic {
                     self.status.lock_unpoisoned().unsaved_records -= batch.count;
                 }
@@ -717,6 +727,13 @@ impl Actor {
         }
     }
 
+    fn committed(&mut self, ack: StoreAck, batch: Batch) -> bool {
+        self.next_ord = ack.next_ord;
+        self.next_seq = ack.next_seq;
+        self.acknowledge(batch);
+        true
+    }
+
     fn acknowledge(&self, batch: Batch) {
         {
             let mut status = self.status.lock_unpoisoned();
@@ -750,12 +767,28 @@ impl Actor {
         update_journals(&self.journals, error.map(|error| error.to_string()));
     }
 
-    fn abandon(&self, error: &SessionError, attempts: u32) -> WriterError {
-        let error = writer_error(
-            self.session_id,
-            format!("{error}; gave up after {attempts} attempts, {ABANDONED}"),
-        );
-        warn!(session_id = %self.session_id, %error, attempts, "session writer abandoned");
+    /// Whether a failed atomic append of `count` records at `base_ord`
+    /// committed anyway, which a transient error can hide.
+    async fn landed(&self, base_ord: u64, count: usize) -> Landed {
+        let (store, id) = (Arc::clone(&self.store), self.session_id.to_string());
+        match smol::unblock(move || store.journal_head(&id)).await {
+            Ok(Some(head)) if head.next_ord == base_ord + count as u64 => {
+                Landed::Committed(StoreAck {
+                    next_ord: head.next_ord,
+                    next_seq: head.next_seq,
+                })
+            }
+            Ok(_) => Landed::Missing,
+            Err(error) => {
+                warn!(session_id = %self.session_id, %error, "journal head unknown after a failed atomic append; retrying it");
+                Landed::Unknown
+            }
+        }
+    }
+
+    fn abandon(&self, error: impl Display) -> WriterError {
+        let error = writer_error(self.session_id, format!("{error}; {ABANDONED}"));
+        warn!(session_id = %self.session_id, %error, "session writer abandoned");
         self.report(Some(error.clone()));
         error
     }

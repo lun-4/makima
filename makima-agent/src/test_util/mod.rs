@@ -2,7 +2,7 @@ mod checkpoints;
 mod gate_store;
 
 pub use checkpoints::Checkpoints;
-pub use gate_store::{GateCall, GateStore};
+pub use gate_store::{ForbidStoreCalls, GateCall, GateStore, STORE_CALL_ON_FORBIDDEN_THREAD};
 
 use crate::CompactionOutcome;
 use crate::{
