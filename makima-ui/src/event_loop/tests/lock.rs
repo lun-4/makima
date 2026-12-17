@@ -1033,3 +1033,31 @@ fn panicking_open_releases_its_session_and_tab() {
         event_loop.settle_openings(Instant::now() + RETIREMENT_TIMEOUT);
     });
 }
+
+/// The hold starts as soon as `/new` is accepted: Enter before the saved
+/// defaults are even read keeps the prompt for the new session and starts
+/// no turn in the one being replaced.
+#[test]
+fn enter_right_after_new_is_held_before_defaults_load() {
+    const DRAFT: &str = "typed right after /new";
+    with_event_loop(|event_loop| {
+        let ended = event_loop.sessions[0].id();
+        event_loop.request_replacement(0, reset_request(event_loop));
+        let runtime = &mut event_loop.sessions[0];
+        runtime.app.input_box.set_input(DRAFT.into());
+        runtime.update(Msg::Key(crate::components::key(KeyCode::Enter)));
+        assert_eq!(
+            runtime.app.status_bar.flash_text(),
+            Some(REPLACEMENT_IN_PROGRESS)
+        );
+        let (manager, root) = runtime.handles.manager_and_root();
+        let snapshot = manager.actor(root).unwrap().snapshot();
+        assert!(snapshot.active_turn.is_none());
+        assert_eq!(snapshot.queued, 0);
+
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[0].id() != ended
+        });
+        assert_eq!(event_loop.sessions[0].app.input_box.buffer.value(), DRAFT);
+    });
+}

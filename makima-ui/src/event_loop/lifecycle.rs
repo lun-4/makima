@@ -387,12 +387,6 @@ impl EventLoop<'_> {
         if self.attach_to_opening(session.id, &target) {
             return;
         }
-        if kind.is_some() {
-            if self.sessions[idx].app.replacement_pending {
-                return self.report_placement(target, Err(REPLACEMENT_IN_PROGRESS.into()));
-            }
-            self.sessions[idx].app.replacement_pending = true;
-        }
         let implementation = matches!(kind, Some(SessionReplacementKind::Linked))
             .then(|| session.meta.input_draft.clone())
             .flatten();
@@ -406,9 +400,6 @@ impl EventLoop<'_> {
                     let kind = *kind;
                     self.finish_replacement(idx, old, kind.as_ref(), implementation)
                 });
-            if result.is_err() {
-                self.end_replacement_hold(&target);
-            }
             return self.report_placement(target, result);
         }
         let current = &self.sessions[idx];
@@ -423,10 +414,7 @@ impl EventLoop<'_> {
                 &current.app.permissions,
             ) {
                 Ok(reset) => reset.with_session(session.clone()),
-                Err(error) => {
-                    self.end_replacement_hold(&target);
-                    return self.report_placement(target, Err(error.to_string()));
-                }
+                Err(error) => return self.report_placement(target, Err(error.to_string())),
             };
             options.reset = Some(ctx.on_saved_defaults(
                 reset,
@@ -524,9 +512,6 @@ impl EventLoop<'_> {
                 let result = result.and_then(|runtime| {
                     self.place_opened(&target, *runtime, implementation, replace)
                 });
-                if result.is_err() {
-                    self.end_replacement_hold(&target);
-                }
                 for waiter in self.opening_sessions.remove(&session).unwrap_or_default() {
                     self.report_placement(waiter, result.clone());
                 }
@@ -612,7 +597,11 @@ impl EventLoop<'_> {
     /// Lets the tab {target} names take input again after its replacement
     /// failed.
     fn end_replacement_hold(&mut self, target: &RuntimeTarget) {
-        if let RuntimeTarget::Replace { runtime, .. } = target
+        if let RuntimeTarget::Replace {
+            runtime,
+            kind: Some(_),
+            ..
+        } = target
             && let Some(idx) = self.runtime_position(runtime)
         {
             self.sessions[idx].app.replacement_pending = false;
@@ -702,6 +691,9 @@ impl EventLoop<'_> {
     }
 
     pub(super) fn report_placement(&mut self, target: RuntimeTarget, result: Result<(), String>) {
+        if result.is_err() {
+            self.end_replacement_hold(&target);
+        }
         match target {
             RuntimeTarget::Open { reply }
             | RuntimeTarget::Replace {
@@ -867,7 +859,14 @@ impl EventLoop<'_> {
 
     /// A reset first reads the saved defaults off the loop and goes on in
     /// [`Self::complete_reset_defaults`].
+    /// The tab holds typed prompts from here on, until the replacement lands
+    /// or fails; a second replacement meanwhile is refused.
     pub(super) fn request_replacement(&mut self, idx: usize, request: SessionReplacementRequest) {
+        let app = &mut self.sessions[idx].app;
+        if app.replacement_pending {
+            return app.flash(REPLACEMENT_IN_PROGRESS.into());
+        }
+        app.replacement_pending = true;
         if matches!(request.kind, SessionReplacementKind::Reset { .. }) {
             let runtime = self.sessions[idx].handles.identity();
             let storage = self.ctx.storage.clone();
@@ -913,6 +912,7 @@ impl EventLoop<'_> {
             provider,
         } = request;
         if let Err(error) = ensure_replacement_lock_available(&self.sessions[idx], session.id) {
+            self.sessions[idx].app.replacement_pending = false;
             self.sessions[idx].app.flash(error.into());
             return;
         }
