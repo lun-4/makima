@@ -307,6 +307,7 @@ src/
    - Serves until SIGINT/SIGTERM (Ctrl-C on Windows), then removes the json file and exits 0.
 4. **Client** (`client.rs`): `RemoteStore::connect(url, token) -> Result<Self>` performs the handshake synchronously (startup failure is a hard error with the server URL and `storage-server.json` path in the message). Internally:
    - Owns a background thread running a smol executor with the socket. Trait calls send `(Request, oneshot)` over a channel and block on the reply; the threading rule (Phase 1 step 4) and the call-site audit (Phase 2 step 10) keep callers off executor and UI threads.
+   - Every frame the client writes (requests, pings) must go out within `SEND_TIMEOUT` (= `REMOTE_CALL_TIMEOUT`); a server that stops reading without closing the socket is a socket loss, so the reconnect and the `storage disconnected` status run as for a closed one. Dropping the store closes the call channel, bounds the close handshake by `CLOSE_TIMEOUT`, and waits at most `SHUTDOWN_TIMEOUT` for the thread before leaving it to end on its own. Tests: `server_that_stops_reading_is_a_lost_connection`, `dropping_the_store_during_a_stalled_write_returns`.
    - On socket loss:
      - status becomes `Disconnected { since }` and `subscribe_status` listeners are notified;
      - in-flight and new calls fail with `StoreError::Disconnected`, which the writer retries forever (Phase 2 step 3);

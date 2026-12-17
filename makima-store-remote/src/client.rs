@@ -36,6 +36,16 @@ use crate::protocol::{
 };
 
 pub const REMOTE_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// A frame the server has not taken in this long counts as a lost
+/// connection; the call it carried has timed out by then anyway.
+#[cfg(not(test))]
+const SEND_TIMEOUT: Duration = REMOTE_CALL_TIMEOUT;
+#[cfg(test)]
+const SEND_TIMEOUT: Duration = Duration::from_secs(2);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long dropping the store waits for its thread before leaving it to end
+/// on its own.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const MIN_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
 const URL_SCHEME: &str = "ws://";
@@ -111,6 +121,8 @@ pub struct RemoteStore {
     shared: Arc<Shared>,
     calls: Sender<Call>,
     worker: Option<JoinHandle<()>>,
+    /// Disconnects when the worker ends.
+    exited: Receiver<()>,
 }
 
 impl RemoteStore {
@@ -135,22 +147,27 @@ impl RemoteStore {
             refusal: Mutex::default(),
         });
         let (calls, inbox) = channel::unbounded();
+        let (exiting, exited) = channel::bounded::<()>(1);
         let worker = thread::Builder::new().name(WORKER_NAME.to_owned()).spawn({
             let shared = Arc::clone(&shared);
             let endpoint = Endpoint {
                 url: url.to_owned(),
                 token: token.to_owned(),
             };
-            move || smol::block_on(run(endpoint, rediscover, ws, &shared, &inbox))
+            move || {
+                smol::block_on(run(endpoint, rediscover, ws, &shared, &inbox));
+                drop(exiting);
+            }
         })?;
         Ok(Self {
             shared,
             calls,
             worker: Some(worker),
+            exited,
         })
     }
 
-    fn call<T: DeserializeOwned>(
+    pub(crate) fn call<T: DeserializeOwned>(
         &self,
         request: Request,
         timeout: Duration,
@@ -189,8 +206,23 @@ impl RemoteStore {
 impl Drop for RemoteStore {
     fn drop(&mut self) {
         self.calls.close();
-        if let Some(worker) = self.worker.take() {
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        let exited = smol::block_on(
+            async {
+                self.exited.recv().await.ok();
+                true
+            }
+            .or(async {
+                Timer::after(SHUTDOWN_TIMEOUT).await;
+                false
+            }),
+        );
+        if exited {
             worker.join().ok();
+        } else {
+            warn!("storage client still busy at shutdown; left to end on its own");
         }
     }
 }
@@ -278,7 +310,13 @@ async fn run(
 ) {
     loop {
         if let Ended::Shutdown = session(&mut ws, inbox).await {
-            ws.close(None).await.ok();
+            ws.close(None)
+                .or(async {
+                    Timer::after(CLOSE_TIMEOUT).await;
+                    Ok(())
+                })
+                .await
+                .ok();
             return;
         }
         warn!(
@@ -453,7 +491,7 @@ async fn session(ws: &mut Ws, inbox: &Receiver<Call>) -> Ended {
                         continue;
                     }
                 };
-                if ws.send(Message::text(frame)).await.is_err() {
+                if !send(ws, Message::text(frame)).await {
                     return Ended::Lost;
                 }
                 pending.insert(id, reply);
@@ -461,12 +499,23 @@ async fn session(ws: &mut Ws, inbox: &Receiver<Call>) -> Ended {
             Step::Ping if missed_pongs >= MAX_MISSED_PONGS => return Ended::Lost,
             Step::Ping => {
                 missed_pongs += 1;
-                if ws.send(Message::Ping(Default::default())).await.is_err() {
+                if !send(ws, Message::Ping(Default::default())).await {
                     return Ended::Lost;
                 }
             }
         }
     }
+}
+
+/// `false` once the connection is lost, including a server that stopped
+/// reading without closing it.
+async fn send(ws: &mut Ws, message: Message) -> bool {
+    async { ws.send(message).await.is_ok() }
+        .or(async {
+            Timer::after(SEND_TIMEOUT).await;
+            false
+        })
+        .await
 }
 
 fn encode(id: u64, request: Request) -> Result<String, StoreError> {

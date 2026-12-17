@@ -11,8 +11,8 @@ use makima_domain::LockExt;
 use makima_storage::session_lock::STALE_AFTER;
 use makima_storage::store::contract::ManualClock;
 use makima_storage::store::{
-    CwdKey, LeaseToken, ListFilter, LockBeat, NewSession, RecordIn, SqliteStore, Store, StoreError,
-    StoreStatus,
+    AppendAck, CwdKey, LeaseToken, ListFilter, LockBeat, NewSession, RecordIn, SqliteStore, Store,
+    StoreError, StoreStatus,
 };
 use smol::channel::{self, Sender};
 use smol::net::{TcpListener, TcpStream};
@@ -42,6 +42,10 @@ const SHORT_HANDSHAKE: Duration = Duration::from_millis(50);
 const SMALL_REPLY_BYTES: usize = 4096;
 const BIG_RECORD_BYTES: usize = 4 << 20;
 const UNREAD_REQUESTS: u64 = 32;
+/// Records of `BIG_RECORD_BYTES` in one append: more than loopback socket
+/// buffers hold, under `MAX_MESSAGE_BYTES`.
+const STALLING_RECORDS: usize = 8;
+const SHORT_CALL: Duration = Duration::from_millis(100);
 const UNKNOWN_METHOD_ID: u64 = 7;
 const UNKNOWN_METHOD: &str = r#"{"jsonrpc":"2.0","id":7,"method":"no_such_method"}"#;
 const UNNAMED_ERROR: &str = "the server could not read a request";
@@ -383,24 +387,86 @@ fn silent_connection_lease_goes_stale() {
     running.stop();
 }
 
+/// Accepts one client and welcomes it.
+async fn welcome(listener: &TcpListener) -> WebSocketStream<TcpStream> {
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut ws = accept_async(stream).await.unwrap();
+    let Some(Ok(Message::Text(hello))) = ws.next().await else {
+        panic!("expected a hello");
+    };
+    let hello: RpcRequest = serde_json::from_str(&hello).unwrap();
+    let welcome = serde_json::to_value(Welcome::default()).unwrap();
+    let reply = RpcResponse::new(Some(hello.id), Ok(welcome));
+    ws.send(Message::text(serde_json::to_string(&reply).unwrap()))
+        .await
+        .unwrap();
+    ws
+}
+
 /// A server that says hello and then never answers.
 fn mute_server(listener: TcpListener) -> JoinHandle<()> {
     thread::spawn(move || {
         smol::block_on(async {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = accept_async(stream).await.unwrap();
-            let Some(Ok(Message::Text(hello))) = ws.next().await else {
-                panic!("expected a hello");
-            };
-            let hello: RpcRequest = serde_json::from_str(&hello).unwrap();
-            let welcome = serde_json::to_value(Welcome::default()).unwrap();
-            let reply = RpcResponse::new(Some(hello.id), Ok(welcome));
-            ws.send(Message::text(serde_json::to_string(&reply).unwrap()))
-                .await
-                .unwrap();
+            let mut ws = welcome(&listener).await;
             while let Some(Ok(_)) = ws.next().await {}
         });
     })
+}
+
+/// A server that says hello and then stops reading, keeping the socket open
+/// for as long as the test holds the stream it returns.
+fn stalling_server(listener: &Arc<TcpListener>) -> JoinHandle<WebSocketStream<TcpStream>> {
+    let listener = Arc::clone(listener);
+    thread::spawn(move || smol::block_on(welcome(&listener)))
+}
+
+fn stranger_lease() -> LeaseToken {
+    LeaseToken {
+        session_id: SESSION.to_owned(),
+        token: generate_token(),
+        pid: PID,
+    }
+}
+
+fn stalling_records() -> Vec<RecordIn> {
+    vec![record("msg", "x".repeat(BIG_RECORD_BYTES)); STALLING_RECORDS]
+}
+
+#[test]
+fn server_that_stops_reading_is_a_lost_connection() {
+    let harness = Harness::new();
+    let server = stalling_server(&harness.listener);
+    let client = harness.client();
+    let _unread = server.join().unwrap();
+
+    let appended = client.append(&stranger_lease(), SESSION, 1, stalling_records());
+
+    assert_eq!(appended, Err(StoreError::Disconnected));
+    wait_for(&client, false);
+    let running = harness.start();
+    wait_for(&client, true);
+    drop(client);
+    running.stop();
+}
+
+#[test]
+fn dropping_the_store_during_a_stalled_write_returns() {
+    let harness = Harness::new();
+    let server = stalling_server(&harness.listener);
+    let client = harness.client();
+    let _unread = server.join().unwrap();
+    let append = Request::Append {
+        lease: stranger_lease(),
+        session_id: SESSION.to_owned(),
+        base_ord: 1,
+        records: stalling_records(),
+    };
+
+    assert_eq!(
+        client.call::<AppendAck>(append, SHORT_CALL),
+        Err(StoreError::Timeout)
+    );
+    drop(client);
 }
 
 #[test]
@@ -409,13 +475,8 @@ fn heartbeat_timeout_is_missed_beat() {
     let url = format!("ws://{}{STORE_PATH}", listener.local_addr().unwrap());
     let server = mute_server(listener);
     let client = RemoteStore::connect(&url, &generate_token()).unwrap();
-    let lease = LeaseToken {
-        session_id: SESSION.to_owned(),
-        token: generate_token(),
-        pid: PID,
-    };
 
-    assert_eq!(client.heartbeat(&lease).unwrap(), LockBeat::Held);
+    assert_eq!(client.heartbeat(&stranger_lease()).unwrap(), LockBeat::Held);
 
     drop(client);
     server.join().unwrap();
