@@ -82,15 +82,19 @@ pub(super) fn set_bulk_checkpoints(conn: &Connection, bulk: bool) -> rusqlite::R
 }
 
 /// Frees at most one chunk of pages in its own transaction; `true` while
-/// free pages remain. Every result row of `incremental_vacuum` frees one
-/// page, so it runs to the end.
+/// free pages remain and the step freed some. Every result row of
+/// `incremental_vacuum` frees one page, so it runs to the end. A database
+/// whose `auto_vacuum` is not incremental frees none, which ends the loop.
 pub(super) fn incremental_vacuum_step(conn: &Connection) -> rusqlite::Result<bool> {
     let mut statement = conn.prepare(&format!("PRAGMA incremental_vacuum({VACUUM_STEP_PAGES})"))?;
     let mut rows = statement.query([])?;
-    while rows.next()?.is_some() {}
+    let mut freed = 0;
+    while rows.next()?.is_some() {
+        freed += 1;
+    }
     drop(rows);
     let free: i64 = conn.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
-    Ok(free > 0)
+    Ok(freed > 0 && free > 0)
 }
 
 #[cfg(test)]
@@ -105,6 +109,26 @@ mod tests {
     fn pragma(conn: &Connection, name: &str) -> i64 {
         conn.pragma_query_value(None, name, |row| row.get(0))
             .unwrap()
+    }
+
+    /// A database made outside `prepare_file` keeps `auto_vacuum` off, where
+    /// a step frees nothing: the vacuum must stop instead of looping.
+    #[test]
+    fn vacuum_step_on_a_non_incremental_database_reports_done() {
+        const ROWS: usize = 200;
+        const ROW: &str = "free me";
+        let conn = Connection::open_in_memory().unwrap();
+        assert_eq!(pragma(&conn, "auto_vacuum"), 0);
+        conn.execute_batch("CREATE TABLE filler (data TEXT)")
+            .unwrap();
+        for _ in 0..ROWS {
+            conn.execute("INSERT INTO filler VALUES (?1)", [ROW.repeat(ROWS)])
+                .unwrap();
+        }
+        conn.execute_batch("DELETE FROM filler").unwrap();
+        assert!(pragma(&conn, "freelist_count") > 0);
+
+        assert!(!incremental_vacuum_step(&conn).unwrap());
     }
 
     #[test_case(Role::Write, AUTOCHECKPOINT_OFF; "write")]

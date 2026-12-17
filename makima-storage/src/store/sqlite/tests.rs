@@ -592,6 +592,39 @@ fn heartbeat_commits_between_rewrite_chunks() {
     );
 }
 
+/// A process that died mid-rewrite leaves the session hidden; once no one
+/// has stepped it for `ABANDONED_AFTER`, the next list or claim on the same
+/// long-lived store finishes it, while a fresh one is left to its writer.
+#[test_case(BEAT_STEP, false; "fresh_rewrite_stays_hidden")]
+#[test_case(ABANDONED_AFTER + BEAT_STEP, true; "stale_rewrite_rolls_forward")]
+fn list_finishes_stale_rewrite(age: Duration, finished: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let (id, lease) = published_as(&store, vec![msg(0, "old"), msg(1, "old")], LEGACY_VERSION);
+    let upgraded = vec![msg(0, "new")];
+    store
+        .rewrite_legacy_stage(&lease, &id, 0, upgraded.clone())
+        .unwrap();
+    let expected = RewriteExpectation {
+        log_version: LEGACY_VERSION,
+        next_ord: 2,
+        staged_count: 1,
+    };
+    store
+        .write(|tx| journal::rewrite_begin(tx, &lease, &id, expected, clock.clock()()))
+        .unwrap();
+    clock.advance(age);
+
+    let listed = store.list(&ListFilter::default()).unwrap();
+
+    assert_eq!(listed.len(), usize::from(finished));
+    if finished {
+        assert_eq!(payloads(&store, &id), texts(&upgraded));
+        assert_eq!(staged_rows(&store, &id), 0);
+    }
+}
+
 #[test]
 fn open_finishes_interrupted_rewrite() {
     let dir = tempfile::tempdir().unwrap();

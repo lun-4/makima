@@ -237,6 +237,7 @@ impl SqliteStore {
         previous: Option<&LeaseToken>,
         holder: &str,
     ) -> Result<Option<LeaseToken>, StoreError> {
+        self.finish_stale_rewrites()?;
         self.write(|tx| journal::claim(tx, session_id, pid, previous, holder, self.now()))
     }
 
@@ -344,6 +345,30 @@ impl SqliteStore {
                 }
             }
         }
+    }
+
+    /// Rolls forward rewrites no process has stepped for `ABANDONED_AFTER`
+    /// (a live one refreshes `phase_at_ms` every step). A process that died
+    /// mid-rewrite would otherwise hide the session until the next store
+    /// open, which a long-lived `storage serve` may not do for weeks.
+    fn finish_stale_rewrites(&self) -> Result<(), StoreError> {
+        let stale_before = epoch_ms(
+            self.now()
+                .checked_sub(ABANDONED_AFTER)
+                .unwrap_or(UNIX_EPOCH),
+        );
+        let stale: Vec<String> = self.snapshot(|tx| {
+            let mut statement =
+                tx.prepare("SELECT id FROM sessions WHERE phase = ?1 AND phase_at_ms < ?2")?;
+            let rows = statement
+                .query_map(params![REWRITING, stale_before], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            Ok(rows)
+        })?;
+        for session_id in &stale {
+            self.finish_rewrite(session_id)?;
+        }
+        Ok(())
     }
 
     /// Runs a begun rewrite to its end in chunk transactions.
@@ -511,6 +536,7 @@ impl Store for SqliteStore {
     }
 
     fn list(&self, filter: &ListFilter) -> Result<Vec<SessionSummary>, StoreError> {
+        self.finish_stale_rewrites()?;
         journal::list(&self.read()?, filter, self.now())
     }
 
