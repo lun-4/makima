@@ -780,3 +780,19 @@ fn checkpoint_that_found_another_running_is_incomplete() {
         .expect("the FULL checkpoint waited for the reader");
     assert_eq!(raced, None);
 }
+
+/// A release leaves the row free, so the old owner's next beat claims it
+/// back; a takeover replaces the owner at once, so that beat finds it lost.
+#[test_case(false => LockBeat::Claimed; "release_lets_the_old_beat_reclaim")]
+#[test_case(true => LockBeat::Lost; "takeover_sticks")]
+fn old_owner_beat_after_handover(take_over: bool) -> LockBeat {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path(), &ManualClock::default());
+    let (id, lease) = published(&store, vec![msg(0, "a")]);
+    if take_over {
+        store.take_over_lease(&id, PID + 1).unwrap();
+    } else {
+        store.release(&lease).unwrap();
+    }
+    store.heartbeat(&lease).unwrap()
+}

@@ -793,12 +793,14 @@ fn copy_crash_snapshot(source: &Path, destination: &Path) {
     }
 }
 
-/// Moves the lease this process holds on `id` to a live foreign owner.
+/// Moves the lease this process holds on `id` to a live foreign owner in
+/// one step: a release first would let this process's heartbeat reclaim it.
 fn hand_lease_to_another_process(storage: &StateDir, id: &MakimaId) {
-    let store = storage.store().unwrap();
-    let lease = session_lock::held(storage, id).expect("this process holds the lease");
-    store.release(&lease).unwrap();
-    claim_as_another_process(storage, id);
+    assert!(session_lock::held(storage, id).is_some());
+    makima_storage::store::local(storage)
+        .unwrap()
+        .take_over_lease(&id.to_string(), FAKE_PID)
+        .unwrap();
 }
 
 fn claim_as_another_process(storage: &StateDir, id: &MakimaId) -> LeaseToken {

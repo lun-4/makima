@@ -241,6 +241,21 @@ impl SqliteStore {
         self.write(|tx| journal::claim(tx, session_id, pid, previous, holder, self.now()))
     }
 
+    /// Gives the lease on `session_id` to a new owner in one transaction, as
+    /// another process taking over would, so no beat of the old owner can
+    /// reclaim it in between, as it may after a plain release.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn take_over_lease(&self, session_id: &str, pid: u32) -> Result<LeaseToken, StoreError> {
+        self.write(|tx| {
+            tx.execute(
+                "DELETE FROM session_leases WHERE session_id = ?1",
+                [session_id],
+            )?;
+            journal::claim(tx, session_id, pid, None, LOCAL_HOLDER, self.now())?
+                .ok_or(StoreError::OpenElsewhere)
+        })
+    }
+
     /// `release` of a lease only while `holder` claimed it last.
     pub fn release_as(&self, lease: &LeaseToken, holder: &str) -> Result<(), StoreError> {
         self.write(|tx| journal::release(tx, lease, Some(holder)))

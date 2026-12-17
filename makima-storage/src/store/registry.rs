@@ -11,7 +11,7 @@ use makima_domain::LockExt;
 use super::netfs::shared_mount;
 use super::{SqliteStore, Store, StoreError};
 use crate::StateDir;
-use crate::paths::canonicalize_clean;
+use crate::paths::{canonicalize_clean, normalize_path};
 
 static STORES: LazyLock<Mutex<HashMap<PathBuf, Entry>>> = LazyLock::new(Mutex::default);
 const OTHER_STORE_INSTALLED: &str = "another kind of store is installed for this state dir";
@@ -36,29 +36,43 @@ pub(crate) fn key(dir: &StateDir) -> PathBuf {
     canonicalize_clean(dir.path())
 }
 
+type Stores = HashMap<PathBuf, Entry>;
+
+/// The entry `dir` resolves to, looked up before anything touches the disk:
+/// first under the path as spelled, then under its canonical root. A late
+/// caller then never recreates a state dir that was removed.
+fn cached(stores: &Stores, dir: &StateDir) -> Option<Entry> {
+    stores
+        .get(&normalize_path(dir.path()))
+        .or_else(|| stores.get(&key(dir)))
+        .cloned()
+}
+
+fn remember(stores: &mut Stores, dir: &StateDir, entry: Entry) {
+    stores.insert(key(dir), entry.clone());
+    stores.insert(normalize_path(dir.path()), entry);
+}
+
 /// Makes `store` what `dir` resolves to for the rest of the process.
 pub fn install(dir: &StateDir, store: Arc<dyn Store>) {
-    STORES
-        .lock_unpoisoned()
-        .insert(key(dir), Entry::Installed(store));
+    remember(&mut STORES.lock_unpoisoned(), dir, Entry::Installed(store));
 }
 
 /// The one local store of `dir` in this process, opened on first use and
 /// shared with [`StateDir::store`]. Fails while a store of another kind is
 /// installed for `dir`.
 pub fn local(dir: &StateDir) -> Result<Arc<SqliteStore>, StoreError> {
-    fs::create_dir_all(dir.path())?;
-    let key = key(dir);
     let mut stores = STORES.lock_unpoisoned();
-    match stores.get(&key) {
-        Some(Entry::Local(store)) => Ok(Arc::clone(store)),
+    match cached(&stores, dir) {
+        Some(Entry::Local(store)) => Ok(store),
         Some(Entry::Installed(_)) => Err(StoreError::Io(format!(
             "{}: {OTHER_STORE_INSTALLED}",
-            key.display()
+            key(dir).display()
         ))),
         None => {
-            let store = Arc::new(SqliteStore::open(&key)?);
-            stores.insert(key, Entry::Local(Arc::clone(&store)));
+            fs::create_dir_all(dir.path())?;
+            let store = Arc::new(SqliteStore::open(&key(dir))?);
+            remember(&mut stores, dir, Entry::Local(Arc::clone(&store)));
             Ok(store)
         }
     }
@@ -66,7 +80,9 @@ pub fn local(dir: &StateDir) -> Result<Arc<SqliteStore>, StoreError> {
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn uninstall(dir: &StateDir) {
-    STORES.lock_unpoisoned().remove(&key(dir));
+    let mut stores = STORES.lock_unpoisoned();
+    stores.remove(&key(dir));
+    stores.remove(&normalize_path(dir.path()));
 }
 
 impl StateDir {
@@ -82,12 +98,12 @@ fn resolve(
     dir: &StateDir,
     detect: impl FnOnce(&Path) -> Option<String>,
 ) -> Result<Arc<dyn Store>, StoreError> {
-    fs::create_dir_all(dir.path())?;
-    let key = key(dir);
     let mut stores = STORES.lock_unpoisoned();
-    if let Some(entry) = stores.get(&key) {
+    if let Some(entry) = cached(&stores, dir) {
         return Ok(entry.store());
     }
+    fs::create_dir_all(dir.path())?;
+    let key = key(dir);
     if let Some(fstype) = detect(&key) {
         return Err(StoreError::NetworkFilesystem {
             path: key.display().to_string(),
@@ -95,7 +111,7 @@ fn resolve(
         });
     }
     let store = Arc::new(SqliteStore::open(&key)?);
-    stores.insert(key, Entry::Local(Arc::clone(&store)));
+    remember(&mut stores, dir, Entry::Local(Arc::clone(&store)));
     Ok(store)
 }
 
@@ -150,6 +166,27 @@ mod tests {
         let aliased = resolve(&StateDir(link), |_| None).unwrap();
 
         assert!(Arc::ptr_eq(&first, &aliased));
+        uninstall(&dir);
+    }
+
+    /// A task that outlives its state dir, such as a background save after
+    /// the dir was removed, gets the cached store and does not recreate the
+    /// dir.
+    #[cfg(unix)]
+    #[test]
+    fn cached_store_does_not_recreate_a_removed_state_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("state");
+        let dir = StateDir::from_path(root.clone());
+        let first = resolve(&dir, |_| None).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+
+        let again = dir.store().unwrap();
+        let local = local(&dir).unwrap();
+
+        assert!(Arc::ptr_eq(&first, &again));
+        assert!(Arc::ptr_eq(&first, &(local as Arc<dyn Store>)));
+        assert!(!root.exists());
         uninstall(&dir);
     }
 
