@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -20,9 +20,9 @@ use tempfile::TempDir;
 
 use crate::client::{ConnectError, Endpoint, RemoteStore};
 use crate::protocol::{
-    HELLO_ID, MAKIMA_VERSION, NOT_READY, NOT_READY_MSG, PROTOCOL_MISMATCH, PROTOCOL_VERSION,
-    Request, RpcRequest, RpcResponse, STORE_PATH, UNAUTHORIZED, UNAUTHORIZED_MSG, Welcome,
-    generate_token, mismatch_message, ws_config,
+    HELLO_ID, MAKIMA_VERSION, MAX_MESSAGE_BYTES, NOT_READY, NOT_READY_MSG, PROTOCOL_MISMATCH,
+    PROTOCOL_VERSION, Request, RpcRequest, RpcResponse, STORE_PATH, UNAUTHORIZED, UNAUTHORIZED_MSG,
+    Welcome, generate_token, mismatch_message, ws_config,
 };
 use crate::server::Server;
 
@@ -420,6 +420,20 @@ fn wait_for_refusal(store: &RemoteStore) -> String {
     }
 }
 
+/// Waits until the client no longer reports a refusal.
+fn wait_for_no_refusal(store: &RemoteStore) {
+    loop {
+        let changed = store.subscribe_status();
+        if store.refusal().is_none() {
+            return;
+        }
+        assert!(
+            changed.wait_timeout(TEST_WAIT).is_some(),
+            "the refusal never cleared"
+        );
+    }
+}
+
 #[test]
 fn reconnect_rereads_the_endpoint() {
     let harness = Harness::new();
@@ -506,4 +520,58 @@ fn retry_after_a_rewrite_failed_midway_sees_it_finished() {
     );
     drop(client);
     running.stop();
+}
+
+#[test]
+fn oversized_request_is_too_large_without_a_round_trip() {
+    let harness = Harness::new();
+    let running = harness.start();
+    let client = harness.client();
+    let lease = publish(&client);
+    let huge = record("msg", "x".repeat(MAX_MESSAGE_BYTES));
+
+    let result = client.append(&lease, SESSION, 1, vec![huge]);
+
+    assert!(matches!(
+        result,
+        Err(StoreError::TooLarge {
+            limit: MAX_MESSAGE_BYTES,
+            ..
+        })
+    ));
+    assert!(matches!(client.status(), StoreStatus::Connected));
+    drop(client);
+    running.stop();
+}
+
+#[test]
+fn refusal_clears_once_the_server_is_simply_gone() {
+    let harness = Harness::new();
+    let running = harness.start();
+    let found = Arc::new(Mutex::new(None));
+    let rediscover = {
+        let found = Arc::clone(&found);
+        Box::new(move || found.lock_unpoisoned().clone())
+    };
+    let client = RemoteStore::connect_with(&harness.url, &harness.token, rediscover).unwrap();
+    running.stop();
+    wait_for(&client, false);
+    let rotated = harness.start_server(Arc::new(Server::new(
+        Arc::clone(&harness.store),
+        generate_token(),
+    )));
+    wait_for_refusal(&client);
+    let gone = StdTcpListener::bind(LOOPBACK).unwrap();
+    let gone_url = format!("ws://{}{STORE_PATH}", gone.local_addr().unwrap());
+    drop(gone);
+
+    *found.lock_unpoisoned() = Some(Endpoint {
+        url: gone_url,
+        token: harness.token.clone(),
+    });
+
+    wait_for_no_refusal(&client);
+    assert!(matches!(client.status(), StoreStatus::Disconnected { .. }));
+    drop(client);
+    rotated.stop();
 }

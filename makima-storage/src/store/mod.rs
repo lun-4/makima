@@ -177,6 +177,9 @@ pub enum StoreError {
     Timeout,
     #[error("storage protocol: {0}")]
     Protocol(String),
+    /// Retrying cannot help: the same message is always too large.
+    #[error("a {bytes} byte storage message exceeds the {limit} byte limit")]
+    TooLarge { bytes: usize, limit: usize },
     #[error(
         "state dir {path} is on a shared mount ({fstype}); run `makima storage serve` on the host so this makima connects to it, or keep the state dir on a local disk"
     )]

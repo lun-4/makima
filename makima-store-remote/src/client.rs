@@ -335,7 +335,10 @@ async fn reconnect(endpoint: &mut Endpoint, rediscover: &mut Rediscover, shared:
                     error!(reason, "storage server refuses this makima; retrying");
                 }
             }
-            Err(error) => warn!(%error, "storage reconnect failed"),
+            Err(error) => {
+                shared.set_refusal(None);
+                warn!(%error, "storage reconnect failed");
+            }
         }
         Timer::after(backoff).await;
         backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -450,10 +453,10 @@ fn encode(id: u64, request: Request) -> Result<String, StoreError> {
     let frame = serde_json::to_string(&RpcRequest::new(id, request))
         .map_err(|error| StoreError::Protocol(error.to_string()))?;
     if frame.len() > MAX_MESSAGE_BYTES {
-        return Err(StoreError::Protocol(format!(
-            "a {} byte request exceeds the {MAX_MESSAGE_BYTES} byte limit",
-            frame.len()
-        )));
+        return Err(StoreError::TooLarge {
+            bytes: frame.len(),
+            limit: MAX_MESSAGE_BYTES,
+        });
     }
     Ok(frame)
 }

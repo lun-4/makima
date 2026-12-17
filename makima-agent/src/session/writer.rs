@@ -349,9 +349,11 @@ fn failure(error: &SessionError) -> Failure {
         SessionError::Store(StoreError::Disconnected | StoreError::Timeout | StoreError::Busy) => {
             Failure::Unreachable
         }
-        SessionError::Store(StoreError::LeaseLost { .. } | StoreError::AppendConflict { .. }) => {
-            Failure::Terminal
-        }
+        SessionError::Store(
+            StoreError::LeaseLost { .. }
+            | StoreError::AppendConflict { .. }
+            | StoreError::TooLarge { .. },
+        ) => Failure::Terminal,
         _ => Failure::Transient,
     }
 }
