@@ -753,30 +753,12 @@ fn bundled_thinking_command_updates_only_its_target_agent() {
             ._host
             .load_source(PLUGIN, include_str!("../../../plugins/thinking/init.lua"))
             .unwrap();
-        let flashes = target._host.ui_action_rx();
-        let state_dir = StateDir::from_path(target._state_dir.path().to_path_buf());
-        DefaultsStore::shared(&state_dir)
-            .record(None, Some(ThinkingConfig::Effort(Effort::High).into()));
         assert_eq!(
             run_command(&target._host.command_registry(), "/thinking low", 0, None)
                 .recv_timeout(HANG_GUARD)
                 .unwrap(),
             Ok(())
         );
-        let prefs = read_prefs(&StateDir::from_path(target._state_dir.path().to_path_buf()));
-        assert_eq!(
-            prefs.default_thinking.map(ThinkingConfig::from),
-            Some(ThinkingConfig::Effort(Effort::Low))
-        );
-        for expected in [
-            "Thinking: low (saving default…)",
-            "Thinking: low (default for new sessions)",
-        ] {
-            assert!(matches!(
-                flashes.recv_timeout(HANG_GUARD).unwrap(),
-                UiAction::Flash(message) if message == expected
-            ));
-        }
         let thinking = |fixture: &Fixture| {
             fixture
                 .manager

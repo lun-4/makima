@@ -19,8 +19,8 @@ use crate::terminal;
 use ratatui::DefaultTerminal;
 
 use super::{
-    ConfigTarget, EventLoop, InternalEvent, NOT_LIVE_ERR, SessionStatus, dispatch_mode_commit,
-    dispatch_option_change, prepare_terminal_handoff,
+    ConfigTarget, DefaultsSave, EventLoop, InternalEvent, NOT_LIVE_ERR, SessionStatus,
+    dispatch_mode_commit, dispatch_option_change, prepare_terminal_handoff,
 };
 
 pub(super) const REWIND_UNCERTAIN: &str = "Rewind applied, but durability is uncertain";
@@ -258,16 +258,30 @@ impl EventLoop<'_> {
                 self.selected_pinned_target(idx),
                 model.into(),
                 None,
-                true,
+                DefaultsSave::Named,
             ),
             Action::SelectPinnedModel { target, selection } => {
-                self.dispatch_model_selection(idx, Some(*target), selection, None, true);
+                self.dispatch_model_selection(
+                    idx,
+                    Some(*target),
+                    selection,
+                    None,
+                    DefaultsSave::WithModel,
+                );
             }
             Action::RunKeybind(id) => self.run_keybind(idx, id),
-            Action::SelectModel(selection) => {
+            Action::SelectModel {
+                selection,
+                model_picked,
+            } => {
                 self.note_if_deferred(idx, "model");
                 let target = self.selected_pinned_target(idx);
-                self.dispatch_model_selection(idx, target, selection, None, true);
+                let saves = if model_picked {
+                    DefaultsSave::WithModel
+                } else {
+                    DefaultsSave::Named
+                };
+                self.dispatch_model_selection(idx, target, selection, None, saves);
             }
             Action::ChangeMode(mode) => dispatch_mode_commit(
                 &self.sessions[idx],
@@ -283,10 +297,18 @@ impl EventLoop<'_> {
             Action::ApprovePlan {
                 clear_context,
                 selection,
+                model_picked,
                 parallel,
                 path,
             } => {
-                self.prepare_plan_approval(idx, clear_context, selection, parallel, path);
+                self.prepare_plan_approval(
+                    idx,
+                    clear_context,
+                    selection,
+                    model_picked,
+                    parallel,
+                    path,
+                );
             }
             Action::CancelPlanApproval => self.sessions[idx].end_plan_approval(),
             Action::RefreshProvider { slug } => self.refresh_provider(idx, slug),

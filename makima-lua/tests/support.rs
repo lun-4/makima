@@ -708,6 +708,16 @@ impl RestartHost {
         }
     }
 
+    /// Lets the root's explicit choices save the defaults for new sessions
+    /// in `state_dir`, as publishing a session does.
+    pub fn save_defaults_in(&self, state_dir: &Path) {
+        self.shutdown
+            .coordinator
+            .as_ref()
+            .unwrap()
+            .save_defaults_in(&StateDir::from_path(state_dir.into()));
+    }
+
     pub fn restart_host_with_provider_registry(
         mut self,
         state_dir: &Path,

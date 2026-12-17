@@ -22,10 +22,10 @@ local function selector(events, target)
     register_command = makima.api.register_command,
     keymap = makima.keymap.set,
     levels = makima.model.thinking_levels,
-    default = makima.session.set_default_thinking,
+    default = makima.session.confirm_default_thinking,
     saves = makima.session.saves_defaults,
   }
-  local command, committed, saved, flashed, closed
+  local command, committed, saved, flashed, closed, save_default
   local log = {}
   makima.api.register_command = function(spec)
     command = spec.handler
@@ -37,7 +37,7 @@ local function selector(events, target)
   makima.session.saves_defaults = function()
     return target.save_err ~= PRINT_SAVES_NOTHING
   end
-  makima.session.set_default_thinking = function(settings)
+  makima.session.confirm_default_thinking = function(settings)
     if target.save_err then
       return nil, target.save_err
     end
@@ -80,8 +80,9 @@ local function selector(events, target)
     config = function()
       return { model = { provider = "fixture", id = "model", thinking = "low", thinking_support = "yes" } }
     end,
-    set_model = function(_, _, patch)
+    set_model = function(_, _, patch, opts)
       committed = patch.thinking
+      save_default = opts and opts.save_default
       return { thinking = target.commits or patch.thinking }
     end,
   }
@@ -96,16 +97,17 @@ local function selector(events, target)
   makima.ui.buf, makima.ui.open_win, makima.ui.flash = originals.buf, originals.open_win, originals.flash
   makima.api.register_command, makima.keymap.set = originals.register_command, originals.keymap
   makima.model.thinking_levels = originals.levels
-  makima.session.set_default_thinking = originals.default
+  makima.session.confirm_default_thinking = originals.default
   makima.session.saves_defaults = originals.saves
   makima.agent.root = originals.root
   assert(ok, tostring(err))
-  return committed, saved, closed, flashed, log
+  return committed, saved, closed, flashed, log, save_default
 end
 
 case("click_on_the_root_saves_the_rendered_level_as_the_default", function()
-  local committed, saved, closed, flashed = selector(CLICK_HIGH)
+  local committed, saved, closed, flashed, _, save_default = selector(CLICK_HIGH)
   eq(committed, "high")
+  eq(save_default, true)
   eq(saved, "high")
   eq(closed, true)
   eq(flashed, "Thinking: high (default for new sessions)")

@@ -131,6 +131,13 @@ struct ForkOpts {
     unknown: BTreeMap<String, IgnoredAny>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetModelOpts {
+    #[serde(default)]
+    save_default: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum SendWhen {
@@ -151,7 +158,7 @@ struct CompactOpts {
     instructions: Option<String>,
 }
 
-from_lua_serde!(ForkOpts, SendOptions);
+from_lua_serde!(ForkOpts, SendOptions, SetModelOpts);
 into_lua_serde!(AgentStatus, Transcript);
 
 /// Read the durable agent ID, retained across session restart.
@@ -1086,9 +1093,17 @@ fn agent_latest_turn(
     ))
 }
 
-/// Switch model through a reserved actor configuration operation.
+/// Switch model through a reserved actor configuration operation. It saves
+/// no default for new sessions unless `opts.save_default` says the user chose
+/// this: then, on a session's main agent where the frontend saves defaults,
+/// the patched fields (model, thinking) are saved as committed, ordered where
+/// the change commits so a newer choice still wins. While nothing is saved
+/// yet, the other field is saved as committed too. The write runs in the
+/// background; `makima.session.confirm_default_thinking` reports its outcome.
+/// On a subagent, or in print, the option saves nothing.
 /// @param ctx LuaCtx Invocation context.
 /// @param patch table|string Partial selection `{provider?, id?, thinking?, fast?}` (provider and id together; any model or reported selection passes, its other keys ignored), or `"provider/model-id"` text.
+/// @param opts table? `save_default` (boolean, default false): save the choice as the default for new sessions.
 /// @return (table?, string?) The committed selection, reported as `Agent:config` reports `model`; it is accepted as a subsequent patch, subject to destination policy.
 #[lua_fn(name = "set_model")]
 async fn agent_set_model(
@@ -1096,6 +1111,7 @@ async fn agent_set_model(
     this: UserDataRef<LuaAgent>,
     ctx: UserDataRef<LuaCtx>,
     patch: LuaValue,
+    opts: Option<SetModelOpts>,
 ) -> mlua::Result<Pair<LuaValue>> {
     compaction_guard(&ctx, None)?;
     try_pair!(authorize(&lua, &ctx, &this));
@@ -1105,10 +1121,18 @@ async fn agent_set_model(
     let services =
         try_pair!(orchestration::services(&lua).ok_or(AgentApiError::NoOrchestrationServices));
     try_pair!(services.validate_target(&target));
+    let defaults = (opts.unwrap_or_default().save_default
+        && this.manager.root_id().is_ok_and(|root| root == this.id))
+    .then(|| session_coordinator(&lua, &this).ok())
+    .flatten();
+    let mut choice = None;
     let commit = orchestration::commit_config_change(
         &*services,
         &target,
         async |publication, predecessor| {
+            choice = defaults
+                .as_ref()
+                .and_then(SessionCoordinatorHandle::order_default_choice);
             let claim = ctx.agent_publication_claim(&lua, &target, &publication)?;
             let mut captured = template.to_tool_context();
             captured.apply_effective_config(&predecessor);
@@ -1126,6 +1150,13 @@ async fn agent_set_model(
     )
     .await;
     let commit = try_pair!(commit);
+    if let Some(choice) = choice {
+        choice.save(
+            &commit.config,
+            selection.model_id().is_some(),
+            selection.settings.thinking.is_some(),
+        );
+    }
     Ok((Some(to_lua(&lua, &model_report(&commit.config))?), None))
 }
 

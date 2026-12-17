@@ -357,15 +357,15 @@ impl Scenario {
     }
 
     /// Every interface but print saves what the user chose for the root
-    /// agent as the defaults for new sessions: a model switch also records
-    /// the thinking it ran with while none is saved, and `/thinking` saves
-    /// only the level. A mode change, or a plugin setting the model on its
-    /// own, saves nothing.
+    /// agent as the defaults for new sessions; while nothing is saved, a
+    /// model switch also records the thinking it ran with, and `/thinking`
+    /// the model. A mode change, or a plugin setting the model on its own,
+    /// saves nothing.
     fn check_saved_defaults(self, state: &StateDir) {
         let (model, thinking) = match self {
             Self::ModelSwitch => (Some(OTHER_MODEL), Some(StoredThinking::Off)),
             Self::ThinkingCommand => (
-                None,
+                Some(MODEL),
                 Some(StoredThinking::Effort {
                     level: Effort::High,
                 }),

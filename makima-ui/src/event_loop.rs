@@ -85,7 +85,7 @@ use actions::WakeOperation;
 use approval::{ApprovalStep, PendingPlanApproval};
 use commands::{CommandReply, completed};
 use config::{
-    ConfigTarget, SessionOpKind, dispatch_mode_commit, dispatch_option_change,
+    ConfigTarget, DefaultsSave, SessionOpKind, dispatch_mode_commit, dispatch_option_change,
     prepare_config_change, reserve_config_change, runtime_config_mutations,
 };
 use deletion::{delete_session, discard_session};

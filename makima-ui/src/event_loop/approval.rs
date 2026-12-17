@@ -121,6 +121,7 @@ impl Drop for ApprovalPresentation {
 struct PlanApprovalRequest {
     path: PathBuf,
     selection: ModelSelectionPatch,
+    model_picked: bool,
     parallel: bool,
     clear_context: bool,
     linked: bool,
@@ -306,7 +307,7 @@ impl EventLoop<'_> {
                 if let Some(choice) = defaults {
                     choice.save(
                         linked_config.as_ref().unwrap_or(&*committed.config.config),
-                        request.selection.model_id().is_some(),
+                        request.model_picked || request.selection.model_id().is_some(),
                         request.selection.settings.thinking.is_some(),
                     );
                 }
@@ -506,6 +507,7 @@ impl EventLoop<'_> {
         idx: usize,
         clear_context: bool,
         selection: ModelSelectionPatch,
+        model_picked: bool,
         parallel: bool,
         path: PathBuf,
     ) {
@@ -553,6 +555,7 @@ impl EventLoop<'_> {
             let request = PlanApprovalRequest {
                 path,
                 selection,
+                model_picked,
                 parallel,
                 clear_context,
                 linked,

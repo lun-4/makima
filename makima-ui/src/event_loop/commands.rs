@@ -21,7 +21,7 @@ use crate::app::App;
 use crate::command_runtime::CommandEvent;
 use crate::components::Action;
 
-use super::config::ConfigTarget;
+use super::config::{ConfigTarget, DefaultsSave};
 use super::{
     EventLoop, LOCK_LOST_REPLACEMENT_ERR, NOT_LIVE_ERR, NewTab, SessionStatus, delete_session,
 };
@@ -240,7 +240,13 @@ impl EventLoop<'_> {
         let Some(pinned) = admission else {
             return Some(Err(CommandError::StaleTarget));
         };
-        self.dispatch_model_selection(index, Some(*pinned), selection, Some(reply.clone()), true);
+        self.dispatch_model_selection(
+            index,
+            Some(*pinned),
+            selection,
+            Some(reply.clone()),
+            DefaultsSave::Named,
+        );
         None
     }
 

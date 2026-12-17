@@ -345,12 +345,14 @@ async fn set_title(
     roundtrip(lua, tx, req).await
 }
 
-/// Persists the default thinking setting for new sessions without changing
-/// any live session, as the newest choice. Every frontend starts a blank
-/// session on it, ahead of `always_thinking`. `Agent:set_model` never saves a
-/// default, so a command the user ran to pick a level calls this with the
-/// level it committed. `settings.thinking` is a thinking setting as
-/// `Agent:set_model` accepts it. It returns once the value is on disk, with the write error
+/// Writes the default thinking setting for new sessions directly, without
+/// changing any live session or the saved model. Every frontend starts a
+/// blank session on it, ahead of `always_thinking`. It is ordered as a choice
+/// made when it is called, so a later choice replaces it. To save a level the
+/// user just picked for the main agent, pass `{ save_default = true }` to
+/// `Agent:set_model` instead, which orders the choice where it commits and
+/// saves the model with it while none is saved. `settings.thinking` is a
+/// thinking setting as `Agent:set_model` accepts it. It returns once the value is on disk, with the write error
 /// when it is not, or an error when a newer choice replaced it. Print saves nothing, so there it returns an error and
 /// leaves the saved default alone.
 ///
@@ -370,7 +372,35 @@ async fn set_default_thinking(lua: Lua, settings: Value) -> LuaResult<Pair<Value
     let thinking = try_pair!(thinking_setting(settings));
     let state_dir = try_pair!(host_state_dir(&lua));
     let store = DefaultsStore::shared(&state_dir);
-    try_pair!(smol::unblock(move || store.save_thinking(thinking.into())).await);
+    let sequence = store.next_sequence();
+    try_pair!(smol::unblock(move || store.save_thinking(sequence, thinking.into())).await);
+    Ok((Some(settings_value(&lua, thinking)?), None))
+}
+
+/// Waits for the default thinking recorded so far to be written and answers
+/// whether the files hold `settings.thinking`. `Agent:set_model` with
+/// `{ save_default = true }` records the main agent's level as the default;
+/// this reports that save's outcome without recording again, so it cannot
+/// overwrite a newer choice another agent or process made since. It errors
+/// when that choice replaced that setting, or when the write failed. Print saves nothing, so there it returns an error.
+///
+/// @param settings table Model settings `{thinking}` that were just applied; the selection `Agent:set_model` returns passes as is.
+/// @return (table|nil, string|nil) `{thinking}` with the normalized setting, or nil and an error.
+/// @example
+/// local _, err = makima.session.confirm_default_thinking({ thinking = "medium" })
+#[lua_fn]
+async fn confirm_default_thinking(lua: Lua, settings: Value) -> LuaResult<Pair<Value>> {
+    if crate::runtime::in_delegated_tool(&lua) {
+        return Ok(err_pair(AgentApiError::DelegatedHostMutation));
+    }
+    try_pair!(crate::runtime::validate_plugin_effect(&lua));
+    if lua.app_data_ref::<NoPreferences>().is_some() {
+        return Ok(err_pair(NO_PREFERENCES_ERR));
+    }
+    let thinking = try_pair!(thinking_setting(settings));
+    let state_dir = try_pair!(host_state_dir(&lua));
+    let store = DefaultsStore::shared(&state_dir);
+    try_pair!(smol::unblock(move || store.confirm_thinking(thinking.into())).await);
     Ok((Some(settings_value(&lua, thinking)?), None))
 }
 
@@ -418,7 +448,7 @@ lua_table! {
     /// changes one session takes it explicitly; `ctx:session_id()` names the
     /// invocation's session.
     "makima.session" => pub(crate) fn create_session_table(tx: Option<flume::Sender<UiAction>>),
-    DOCS [list(tx), list_all(tx), live(tx), read(tx), messages(tx), focus(tx), delete(tx), new(tx), notify(), set_title(tx), set_default_thinking, saves_defaults]
+    DOCS [list(tx), list_all(tx), live(tx), read(tx), messages(tx), focus(tx), delete(tx), new(tx), notify(), set_title(tx), set_default_thinking, confirm_default_thinking, saves_defaults]
 }
 
 #[cfg(test)]
@@ -438,7 +468,8 @@ mod tests {
     use makima_providers::parse_thinking;
     use makima_storage::StateDir;
     use makima_storage::checkpoint::{CheckpointWriter, accept_all};
-    use makima_storage::sessions::read_prefs;
+    use makima_storage::defaults::SUPERSEDED;
+    use makima_storage::sessions::{Prefs, read_prefs, write_prefs};
     use mlua::{LuaSerdeExt, Table, Value};
     use serde_json::json;
     use test_case::test_case;
@@ -516,6 +547,34 @@ mod tests {
             store.current().thinking,
             Some(parse_thinking("high").unwrap().into())
         );
+    }
+
+    #[test]
+    fn confirm_default_thinking_reports_a_level_another_process_replaced() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let dir = StateDir::from_path(directory.path().to_path_buf());
+        let lua = lua_with_session(None);
+        lua.set_app_data(StateDirOverride(directory.path().to_path_buf()));
+        let confirm = |lua: &Lua| -> Option<String> {
+            let (_, error): (Option<Table>, Option<String>) = smol::block_on(
+                lua.load("return session.confirm_default_thinking({ thinking = 'high' })")
+                    .eval_async(),
+            )
+            .unwrap();
+            error
+        };
+        DefaultsStore::shared(&dir)
+            .save(None, Some(parse_thinking("high").unwrap().into()))
+            .unwrap();
+        assert_eq!(confirm(&lua), None);
+        write_prefs(
+            &dir,
+            &Prefs {
+                default_thinking: Some(parse_thinking("low").unwrap().into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(confirm(&lua).as_deref(), Some(SUPERSEDED));
     }
 
     #[test]

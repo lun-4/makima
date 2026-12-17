@@ -787,7 +787,7 @@ fn model_structured_selection_emits_one_atomic_action(args: String, expected: Mo
         0,
     );
     assert!(
-        matches!(actions.as_slice(), [Action::SelectModel(selection)] if selection == &expected)
+        matches!(actions.as_slice(), [Action::SelectModel { selection, .. }] if selection == &expected)
     );
     assert!(!app.model_picker.is_open());
 }
@@ -809,7 +809,7 @@ fn model_invalid_selection_emits_no_model_change(args: &str) {
     assert!(
         !actions
             .iter()
-            .any(|action| matches!(action, Action::SelectModel(_) | Action::ChangeModel(_)))
+            .any(|action| matches!(action, Action::SelectModel { .. } | Action::ChangeModel(_)))
     );
 }
 

@@ -514,6 +514,7 @@ fn historical_child_approval_never_falls_back_to_root(clear_context: bool) {
             clear_context,
             ModelSelectionPatch::default(),
             false,
+            false,
             path.clone(),
         );
         assert!(event_loop.sessions[index].pending_approval.is_none());
@@ -806,6 +807,7 @@ fn managed_child_approval(
                 clear_context,
                 implementation_selection(),
                 false,
+                false,
                 path.clone(),
             );
             let ready = next_ready(event_loop);
@@ -868,6 +870,7 @@ fn managed_child_approval(
             index,
             clear_context,
             implementation_selection(),
+            false,
             false,
             path.clone(),
         );
@@ -1085,6 +1088,7 @@ fn managed_child_approval(
                 clear_context,
                 implementation_selection(),
                 false,
+                false,
                 path.clone(),
             );
             assert!(event_loop.sessions[index].pending_approval.is_some());
@@ -1159,6 +1163,7 @@ fn managed_child_approval(
                 index,
                 clear_context,
                 implementation_selection(),
+                false,
                 false,
                 path.clone(),
             );
@@ -2146,6 +2151,7 @@ fn stale_plan_path_rejects_approval() {
             vec![Action::ApprovePlan {
                 clear_context: true,
                 selection: implementation_selection(),
+                model_picked: false,
                 parallel: true,
                 path: relative.clone(),
             }],

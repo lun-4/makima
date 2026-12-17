@@ -1457,7 +1457,7 @@ impl SessionCoordinatorHandle {
 
     /// Lets explicit choices on this session's root save the defaults for
     /// new sessions in {storage}. Publishing sets it once; print never does.
-    pub(crate) fn save_defaults_in(&self, storage: &StateDir) {
+    pub fn save_defaults_in(&self, storage: &StateDir) {
         let _ = self.read.defaults.set(DefaultsStore::shared(storage));
     }
 
