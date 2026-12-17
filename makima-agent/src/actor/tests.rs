@@ -146,6 +146,8 @@ fn rewritten(outcome: CompactionOutcome) -> CompactionReport {
 pub(super) struct ScriptedBackend {
     state: Arc<ScriptedState>,
     gate: Option<Arc<Gate>>,
+    /// Holds a turn before it does anything, journal writes included.
+    entry_gate: Option<Arc<Gate>>,
     compact_entry_gate: Option<Arc<Gate>>,
     compact_gate: Option<Arc<Gate>>,
     outcomes: Mutex<Vec<BackendResult>>,
@@ -196,6 +198,7 @@ impl ScriptedBackend {
         Self {
             state: Arc::new(ScriptedState::default()),
             gate: None,
+            entry_gate: None,
             compact_entry_gate: None,
             compact_gate: None,
             outcomes: Mutex::new(Vec::new()),
@@ -932,6 +935,9 @@ impl ActorBackend for ScriptedBackend {
         work: WorkKind,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
         Box::pin(async move {
+            if let Some(gate) = &self.entry_gate {
+                gate.wait().await;
+            }
             self.state
                 .runs
                 .lock()
@@ -7134,8 +7140,13 @@ fn prepared_turn_admission_commits_with_its_config(stale: bool) {
     const PROMPT: &str = "implement the approved plan";
     smol::block_on(async {
         let manager = AgentManagerHandle::new(Default::default()).unwrap();
+        let started = Gate::new();
+        let backend = ScriptedBackend {
+            entry_gate: Some(Arc::clone(&started)),
+            ..ScriptedBackend::new()
+        };
         let agent = manager
-            .create_root(Vec::new(), None, Box::new(ScriptedBackend::new()))
+            .create_root(Vec::new(), None, Box::new(backend))
             .await
             .unwrap();
         let actor = agent.actor().unwrap();
@@ -7189,6 +7200,7 @@ fn prepared_turn_admission_commits_with_its_config(stale: bool) {
                     StateChange::TurnInput { input: Some(_), .. },
                 ] if *turn == ticket.turn_id()
             ));
+            started.open();
             ticket.wait().await;
         }
         actor.shutdown();
