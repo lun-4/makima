@@ -83,8 +83,9 @@ CREATE TABLE plugin_state (
 ) STRICT;
 ";
 
-/// SQLite cannot alter a CHECK constraint, so the table is rebuilt; the
-/// caller turns foreign keys off, or dropping it would cascade to `records`.
+/// The `rewriting` phase and the fingerprints of imported logs. SQLite
+/// cannot alter a CHECK constraint, so `sessions` is rebuilt; the caller
+/// turns foreign keys off, or dropping it would cascade to `records`.
 const REWRITING_PHASE: &str = "
 CREATE TABLE sessions_next (
   id TEXT PRIMARY KEY,
@@ -107,6 +108,11 @@ DROP TABLE sessions;
 ALTER TABLE sessions_next RENAME TO sessions;
 CREATE INDEX sessions_by_cwd ON sessions(cwd_canonical, updated_at DESC, created_at DESC, id DESC);
 CREATE INDEX sessions_by_updated ON sessions(updated_at DESC, created_at DESC, id DESC);
+
+CREATE TABLE imported_logs (
+  session_id TEXT PRIMARY KEY,
+  sha256 TEXT NOT NULL
+) STRICT;
 ";
 
 fn initial_schema(tx: &Transaction) -> rusqlite::Result<()> {
@@ -174,6 +180,7 @@ mod tests {
     use crate::store::sqlite::connection::{DB_FILE, PAGE_SIZE_BYTES, Role, open};
 
     const TABLES: &[&str] = &[
+        "imported_logs",
         "input_history",
         "legacy_rewrites",
         "plugin_state",

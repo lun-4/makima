@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::sync::{Barrier, mpsc};
 use std::thread;
 
@@ -22,6 +23,8 @@ const TORN_TAIL: &str = r#"{"t":"msg","d":{"te"#;
 const PLUGIN: &str = "plugin";
 const PLUGIN_KEY: &str = "slot";
 const PLUGIN_VALUE: &str = r#"{"n":1}"#;
+/// The log format v0.7.4, the last release before the store, still writes.
+const OLDER_RELEASE_LOG_VERSION: u32 = 3;
 const NEWER_PLUGIN_VALUE: &str = r#"{"n":2}"#;
 const NOT_JSON: &str = "not json";
 const FUTURE_FEATURE: &str = "future";
@@ -396,6 +399,7 @@ fn resume_unarchived(fx: &Fixture, id: &str, version: u32) -> (Vec<u8>, LeaseTok
 }
 
 #[test_case(2; "upgraded_v2")]
+#[test_case(OLDER_RELEASE_LOG_VERSION; "upgraded_v3")]
 #[test_case(LOG_FORMAT_VERSION; "grown_v4")]
 fn import_archives_log_of_session_resumed_before_its_move(version: u32) {
     let fx = Fixture::new();
@@ -408,6 +412,28 @@ fn import_archives_log_of_session_resumed_before_its_move(version: u32) {
     assert!(!fx.log(&id).exists());
     assert_eq!(fs::read(fx.archived_log(&id, version)).unwrap(), source);
     assert_eq!(fx.payloads(&id), stored);
+}
+
+#[test]
+fn import_refuses_log_an_older_makima_appended_to_after_the_upgrade() {
+    let fx = Fixture::new();
+    let id = new_id();
+    resume_unarchived(&fx, &id, OLDER_RELEASE_LOG_VERSION);
+    let mut log = File::options().append(true).open(fx.log(&id)).unwrap();
+    writeln!(log, "{}", resumed_msg("written by the older makima")).unwrap();
+    let source = fs::read(fx.log(&id)).unwrap();
+
+    let summary = fx.import();
+
+    assert_eq!(
+        summary.failed,
+        [ImportFailure {
+            session_id: id.clone(),
+            error: ImportError::StoredJournalDiffers.to_string(),
+        }]
+    );
+    assert_eq!(fs::read(fx.log(&id)).unwrap(), source);
+    assert!(!fx.archived_log(&id, OLDER_RELEASE_LOG_VERSION).exists());
 }
 
 #[test]
