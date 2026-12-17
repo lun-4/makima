@@ -14,6 +14,7 @@ use makima_agent::actor::{ActorEvent, ActorIdentity, ConfigCommit, ToolLifecycle
 use makima_agent::session::coordinator::{SessionCoordinatorError, SessionCoordinatorHandle};
 use makima_agent::session::{PreparedSession, SessionPersistence};
 use makima_agent::{AgentRef, CancelToken, CancelTrigger, McpHandle};
+use makima_domain::StoredThinking;
 use makima_domain::id::MakimaId;
 use makima_lua::UiReply;
 use makima_providers::PreparedProvider;
@@ -169,6 +170,8 @@ pub(super) enum RuntimeTarget {
         runtime: ActorIdentity,
         kind: Option<SessionReplacementKind>,
         reply: Option<flume::Sender<UiReply>>,
+        /// A reset's saved default thinking, read off the loop.
+        saved_thinking: Option<StoredThinking>,
     },
 }
 

@@ -55,7 +55,21 @@ pub fn saved_model(
     providers: &ProviderRegistry,
     policy: &ModelPolicy,
 ) -> Option<Model> {
-    let saved = DefaultsStore::shared(storage).current().model?;
+    usable_model(
+        DefaultsStore::shared(storage).current().model,
+        providers,
+        policy,
+    )
+}
+
+/// The `saved` default model, when the policy allows it and a provider knows
+/// it.
+pub fn usable_model(
+    saved: Option<ModelId>,
+    providers: &ProviderRegistry,
+    policy: &ModelPolicy,
+) -> Option<Model> {
+    let saved = saved?;
     let model = policy
         .allows(&saved)
         .then(|| providers.model(&saved).ok())

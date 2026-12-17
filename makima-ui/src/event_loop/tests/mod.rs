@@ -362,6 +362,13 @@ const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const PUMP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Runs the loop's internal, agent and tick work until {done} holds.
+/// Makes `storage` resolve to a `GateStore`, so a store call on a thread
+/// marked with `ForbidStoreCalls` panics.
+pub(super) fn guard_store(storage: &StateDir) {
+    let store = Arc::new(GateStore::new(storage.store().unwrap(), |_| Ok(())));
+    makima_storage::store::install(storage, store);
+}
+
 pub(super) fn pump_until(
     event_loop: &mut EventLoop<'_>,
     mut done: impl FnMut(&EventLoop<'_>) -> bool,

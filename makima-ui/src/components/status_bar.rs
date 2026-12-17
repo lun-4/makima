@@ -81,6 +81,7 @@ pub struct StatusBarContext<'a> {
     pub hover: Option<ClickTarget>,
     pub thinking_supported: bool,
     pub storage: StoreStatus,
+    pub storage_refusal: Option<&'a str>,
 }
 
 pub struct StatusBar {
@@ -279,10 +280,11 @@ impl StatusBar {
         }
 
         if let StoreStatus::Disconnected { since_ms } = ctx.storage {
-            left_spans.push(Span::styled(
-                format!(" {}", disconnected_label(since_ms, now_ms())),
-                theme::current().error,
-            ));
+            let mut label = disconnected_label(since_ms, now_ms());
+            if let Some(refusal) = ctx.storage_refusal {
+                label = format!("{label}: {refusal}");
+            }
+            left_spans.push(Span::styled(format!(" {label}"), theme::current().error));
         }
 
         let mut right_spans = Vec::new();
@@ -714,6 +716,7 @@ mod tests {
             hover: None,
             thinking_supported: false,
             storage: StoreStatus::Connected,
+            storage_refusal: None,
         }
     }
 
@@ -1120,6 +1123,19 @@ mod tests {
         let cell = &buffer[(text[..column].chars().count() as u16, 0)];
         assert_eq!(cell.fg, theme::current().error.fg.unwrap());
         true
+    }
+
+    #[test_case(StoreStatus::Disconnected { since_ms: 0 } => true ; "disconnected_says_why")]
+    #[test_case(StoreStatus::Connected => false ; "connected_says_nothing")]
+    fn status_bar_renders_storage_refusal(storage: StoreStatus) -> bool {
+        const REFUSAL: &str = "the storage token was rotated";
+        let ctx = StatusBarContext {
+            storage,
+            storage_refusal: Some(REFUSAL),
+            ..context(&Status::Idle)
+        };
+        let (text, _, _) = draw(&StatusBar::new(FLASH_TTL, test_cwd()), &ctx, BAR_WIDTH);
+        text.contains(STORAGE_DISCONNECTED_LABEL) && text.contains(&format!(": {REFUSAL}"))
     }
 
     #[test_case(1_000, 6_500 => "storage disconnected 5s" ; "seconds")]

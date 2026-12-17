@@ -139,15 +139,19 @@ fn report_unsaved(writer: &SessionPersistence) {
 /// stores never change; a remote one does when its connection drops.
 fn watch_storage_status(store: Arc<dyn Store>, events: flume::Sender<InternalEvent>) {
     smol::spawn(async move {
-        let mut last = StoreStatus::Connected;
+        let mut last = (StoreStatus::Connected, None);
         loop {
             let changed = store.subscribe_status();
-            let status = store.status();
-            if status != last {
-                if events.send(InternalEvent::StorageStatus(status)).is_err() {
+            let current = (store.status(), store.refusal());
+            if current != last {
+                let (status, refusal) = current.clone();
+                if events
+                    .send(InternalEvent::StorageStatus { status, refusal })
+                    .is_err()
+                {
                     return;
                 }
-                last = status;
+                last = current;
             }
             changed.await;
         }
@@ -545,9 +549,10 @@ impl<'t> EventLoop<'t> {
 
     fn handle_internal(&mut self, event: InternalEvent) {
         match event {
-            InternalEvent::StorageStatus(status) => {
+            InternalEvent::StorageStatus { status, refusal } => {
                 for runtime in &mut self.sessions {
                     runtime.app.storage_status = status;
+                    runtime.app.storage_refusal.clone_from(&refusal);
                 }
             }
             InternalEvent::AgentWoken {
@@ -595,11 +600,17 @@ impl<'t> EventLoop<'t> {
                 result,
                 fallback_waiter,
             } => self.complete_startup_prepare(model, root, targets, result, fallback_waiter),
+            InternalEvent::ResetDefaultsRead {
+                runtime,
+                request,
+                defaults,
+            } => self.complete_reset_defaults(&runtime, *request, defaults),
             InternalEvent::RuntimePrepared {
                 target,
                 session,
                 result,
             } => self.complete_bring_up(target, *session, result),
+            InternalEvent::NewTabDefaultsRead { tab, saved } => self.open_new_tab_on(tab, saved),
             InternalEvent::NewTabPrepared {
                 session,
                 tab,

@@ -16,6 +16,7 @@ pub struct FaultStore {
     reads: Mutex<Option<StoreError>>,
     writes: Mutex<Option<StoreError>>,
     status: Mutex<Option<StoreStatus>>,
+    refusal: Mutex<Option<String>>,
     status_changed: Event,
 }
 
@@ -26,6 +27,7 @@ impl FaultStore {
             reads: Mutex::default(),
             writes: Mutex::default(),
             status: Mutex::default(),
+            refusal: Mutex::default(),
             status_changed: Event::new(),
         }
     }
@@ -34,6 +36,12 @@ impl FaultStore {
     /// store's status again. Only these changes notify.
     pub fn set_status(&self, status: Option<StoreStatus>) {
         *self.status.lock_unpoisoned() = status;
+        self.status_changed.notify(usize::MAX);
+    }
+
+    /// Reports `refusal` and notifies subscribers.
+    pub fn set_refusal(&self, refusal: Option<String>) {
+        *self.refusal.lock_unpoisoned() = refusal;
         self.status_changed.notify(usize::MAX);
     }
 
@@ -236,6 +244,10 @@ impl Store for FaultStore {
         self.status
             .lock_unpoisoned()
             .unwrap_or_else(|| self.inner.status())
+    }
+
+    fn refusal(&self) -> Option<String> {
+        self.refusal.lock_unpoisoned().clone()
     }
 
     fn subscribe_status(&self) -> EventListener {

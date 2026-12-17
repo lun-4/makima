@@ -13,14 +13,19 @@ fn a_blank_tab_prepares_its_saved_model_without_blocking_the_loop() {
         event_loop.ctx.prepare_provider = prepare;
         DefaultsStore::shared(&event_loop.ctx.storage)
             .record(Some(&model_id(PREPARED_MODEL)), None);
+        guard_store(&event_loop.ctx.storage);
         let (reply_tx, reply_rx) = flume::bounded(1);
-        event_loop.handle_session_request(
-            SessionRequest::New {
-                prompt: None,
-                focus: true,
-            },
-            reply_tx,
-        );
+        {
+            let _ui = ForbidStoreCalls::on_this_thread();
+            event_loop.handle_session_request(
+                SessionRequest::New {
+                    prompt: None,
+                    focus: true,
+                },
+                reply_tx,
+            );
+        }
+        pump_until(event_loop, |_| !started.is_empty());
         started.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
         let _ = event_loop.tick();
         assert!(reply_rx.is_empty());
@@ -53,6 +58,7 @@ fn deleting_the_last_tab_prepares_its_replacement_without_blocking_the_loop() {
             },
             reply_tx,
         );
+        pump_until(event_loop, |_| !started.is_empty());
         started.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
         let _ = event_loop.tick();
         assert!(reply_rx.is_empty());
@@ -671,13 +677,6 @@ fn claim_lock_creates_no_files() {
         .collect();
     assert!(lock_files.is_empty(), "{lock_files:?}");
     lease.release().unwrap();
-}
-
-/// Makes `storage` resolve to a `GateStore`, so a store call on a thread
-/// marked with `ForbidStoreCalls` panics.
-fn guard_store(storage: &StateDir) {
-    let store = Arc::new(GateStore::new(storage.store().unwrap(), |_| Ok(())));
-    makima_storage::store::install(storage, store);
 }
 
 #[test]

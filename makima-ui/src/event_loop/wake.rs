@@ -16,6 +16,7 @@ use makima_domain::id::MakimaId;
 use makima_lua::{UiAction, UiReply};
 use makima_providers::provider::BoxFuture;
 use makima_providers::{Model, ModelId, PreparedProvider};
+use makima_storage::defaults::SavedDefaults;
 use makima_storage::sessions::SessionError;
 use makima_storage::store::StoreStatus;
 
@@ -24,14 +25,19 @@ use crate::agent::ProviderChanged;
 use crate::agent::pending::PendingProvider;
 use crate::app::shell::ShellEvent;
 use crate::command_runtime::CommandEvent;
+use crate::components::SessionReplacementRequest;
 use crate::provider_usage::{ProviderIdentity, ProviderUsageFetchId, ProviderUsageFetchResult};
 
 use super::runtime::StoreFailure;
 use super::{ApprovalStep, EventLoop, NewTab, RuntimeTarget, SessionOpKind, WakeOperation};
 
 pub(super) enum InternalEvent {
-    /// The store went away or came back.
-    StorageStatus(StoreStatus),
+    /// The store went away or came back; `refusal` is why the server turns
+    /// this makima away, when it does.
+    StorageStatus {
+        status: StoreStatus,
+        refusal: Option<String>,
+    },
     AgentWoken {
         runtime: ActorIdentity,
         agent: AgentId,
@@ -80,6 +86,13 @@ pub(super) enum InternalEvent {
     },
     /// A session's model finished preparing off the loop; see
     /// [`EventLoop::bring_up`].
+    /// A reset's saved defaults were read off the loop; see
+    /// [`EventLoop::request_replacement`].
+    ResetDefaultsRead {
+        runtime: ActorIdentity,
+        request: Box<SessionReplacementRequest>,
+        defaults: SavedDefaults,
+    },
     RuntimePrepared {
         target: RuntimeTarget,
         session: Box<AppSession>,
@@ -87,6 +100,12 @@ pub(super) enum InternalEvent {
     },
     /// A blank tab's provider finished preparing off the loop; see
     /// [`EventLoop::prepare_new_tab`].
+    /// A blank tab's saved default model was read off the loop; see
+    /// [`EventLoop::open_new_tab`].
+    NewTabDefaultsRead {
+        tab: NewTab,
+        saved: Option<ModelId>,
+    },
     NewTabPrepared {
         session: Box<AppSession>,
         tab: NewTab,

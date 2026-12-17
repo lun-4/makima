@@ -295,10 +295,8 @@ fn deleting_the_focused_session_leaves_a_live_session(next: bool) {
 
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.handle_session_request(SessionRequest::Delete { id: id.to_string() }, reply_tx);
-        assert_eq!(
-            reply_rx.recv_timeout(PUMP_TIMEOUT).unwrap(),
-            Ok(json!(true))
-        );
+        pump_until(event_loop, |_| !reply_rx.is_empty());
+        assert_eq!(reply_rx.try_recv().unwrap(), Ok(json!(true)));
 
         assert_eq!(event_loop.sessions.len(), 1);
         let live_id = event_loop.sessions[event_loop.focused].id();
@@ -839,7 +837,7 @@ fn bringing_back_a_session_this_process_opened_saves_nothing() {
         store
             .save(elsewhere.model.as_ref(), elsewhere.thinking)
             .unwrap();
-        let (session, provider) = event_loop.blank_seed();
+        let (session, provider) = event_loop.blank_seed(store.current().model);
         let spare = event_loop
             .ctx
             .spawn_runtime_with_provider(session, provider)
@@ -891,6 +889,7 @@ fn a_tab_opened_meanwhile_spares_the_deleted_last_tab_a_replacement() {
             },
             reply_tx,
         );
+        pump_until(event_loop, |_| !started.is_empty());
         started.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
         let startup = event_loop.ctx.model_slot.load().model.id.clone();
         let other = event_loop
@@ -969,7 +968,11 @@ fn new_command_starts_on_the_saved_defaults(explicit_model: bool) {
             kind: SessionReplacementKind::Reset { ended_id },
             provider: None,
         };
-        event_loop.request_replacement(0, request);
+        guard_store(&event_loop.ctx.storage);
+        {
+            let _ui = ForbidStoreCalls::on_this_thread();
+            event_loop.request_replacement(0, request);
+        }
         pump_until(event_loop, |event_loop| {
             event_loop.sessions[0].id() != ended_id
         });
@@ -1000,6 +1003,7 @@ fn new_tab_starts_on_the_saved_defaults_not_the_focused_model() {
                 },
                 reply_tx,
             );
+            pump_until(event_loop, |_| !reply_rx.is_empty());
             reply_rx.try_recv().unwrap().unwrap();
             event_loop.sessions.len() - 1
         }
@@ -1047,6 +1051,7 @@ fn deferred_blank_tab_replacement_keeps_a_tab_that_gained_a_draft() {
             runtime: event_loop.sessions[0].handles.identity(),
             kind: None,
             reply: Some(reply_tx),
+            saved_thinking: None,
         };
         event_loop.sessions[0].app.input_box.set_input(DRAFT.into());
         let provider = PreparedProvider {

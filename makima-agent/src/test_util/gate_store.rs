@@ -18,19 +18,22 @@ thread_local! {
 }
 
 /// Marks the current thread, such as a UI or executor thread, as one where
-/// any `GateStore` call panics, until the guard drops.
-pub struct ForbidStoreCalls(());
+/// any `GateStore` call panics, until the guard drops. Guards nest.
+pub struct ForbidStoreCalls {
+    was_forbidden: bool,
+}
 
 impl ForbidStoreCalls {
     pub fn on_this_thread() -> Self {
-        FORBIDDEN.set(true);
-        Self(())
+        Self {
+            was_forbidden: FORBIDDEN.replace(true),
+        }
     }
 }
 
 impl Drop for ForbidStoreCalls {
     fn drop(&mut self) {
-        FORBIDDEN.set(false);
+        FORBIDDEN.set(self.was_forbidden);
     }
 }
 

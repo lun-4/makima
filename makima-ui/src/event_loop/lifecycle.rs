@@ -11,11 +11,13 @@ use makima_agent::config_change::ConfigChangeError;
 use makima_agent::end_conversation_detached;
 use makima_agent::session::recovery::OpenModel;
 use makima_agent::session::{PrepareOptions, ResetSeed};
+use makima_domain::StoredThinking;
 use makima_domain::id::MakimaId;
 use makima_lua::{SessionRequest, UiReply};
 use makima_providers::provider::Provider;
 use makima_providers::{ConversationEnd, ModelId, PreparedProvider};
 use makima_storage::StateDir;
+use makima_storage::defaults::{DefaultsStore, SavedDefaults};
 use makima_storage::session_lock::{self};
 use makima_storage::sessions::SessionError;
 use makima_storage::store::StoreError;
@@ -115,14 +117,17 @@ impl EventLoop<'_> {
     /// A blank tab starts on the saved default model, reusing the provider of
     /// a tab already on it (the focused one first); without a usable saved
     /// default it takes the focused tab's model. No provider means none is
-    /// prepared for that model yet.
-    pub(super) fn blank_seed(&self) -> (AppSession, Option<PreparedProvider>) {
+    /// prepared for that model yet. {saved} was read off the loop.
+    pub(super) fn blank_seed(
+        &self,
+        saved: Option<ModelId>,
+    ) -> (AppSession, Option<PreparedProvider>) {
         let cwd = &self.ctx.workspace_cwd;
         let from_slot = |slot: &ProviderSlot| {
             let (session, provider) = new_session_from_slot(slot, cwd);
             (session, Some(provider))
         };
-        match self.ctx.saved_model().map(|model| model.id) {
+        match self.ctx.usable_model(saved).map(|model| model.id) {
             None => from_slot(self.focused_model_slot()),
             Some(model) => iter::once(self.focused_model_slot())
                 .chain(self.sessions.iter().map(|rt| &rt.model_slot))
@@ -152,10 +157,22 @@ impl EventLoop<'_> {
         .detach();
     }
 
+    /// Reads the saved default model off the loop, then goes on in
+    /// [`Self::open_new_tab_on`].
+    pub(super) fn open_new_tab(&mut self, tab: NewTab) {
+        let storage = self.ctx.storage.clone();
+        let internal_tx = self.internal_tx.clone();
+        smol::unblock(move || {
+            let saved = DefaultsStore::shared(&storage).current().model;
+            let _ = internal_tx.send(InternalEvent::NewTabDefaultsRead { tab, saved });
+        })
+        .detach();
+    }
+
     /// Opens a blank tab now when its provider is at hand, else once it is
     /// prepared off the loop.
-    pub(super) fn open_new_tab(&mut self, tab: NewTab) {
-        let (session, provider) = self.blank_seed();
+    pub(super) fn open_new_tab_on(&mut self, tab: NewTab, saved: Option<ModelId>) {
+        let (session, provider) = self.blank_seed(saved);
         if provider.is_none() && session.model != self.ctx.model_slot.load().model.id {
             return self.prepare_new_tab(session, tab);
         }
@@ -330,9 +347,14 @@ impl EventLoop<'_> {
         session: AppSession,
         provider: Option<PreparedProvider>,
     ) -> Result<(), String> {
-        let (runtime, kind) = match target {
+        let (runtime, kind, saved_thinking) = match target {
             RuntimeTarget::Open { .. } => return self.open_runtime(ctx, session, provider),
-            RuntimeTarget::Replace { runtime, kind, .. } => (runtime, kind),
+            RuntimeTarget::Replace {
+                runtime,
+                kind,
+                saved_thinking,
+                ..
+            } => (runtime, kind, *saved_thinking),
         };
         let idx = self.runtime_position(runtime).ok_or(RUNTIME_GONE_ERR)?;
         // Taking a blank tab was decided before the model was prepared; the
@@ -352,7 +374,8 @@ impl EventLoop<'_> {
                 ResetSeed::from_root(runtime.handles.session.root(), &runtime.app.permissions)
                     .map_err(|error| error.to_string())?
                     .with_session(session.clone());
-            let reset = ctx.on_saved_defaults(reset, &session.model, provider.as_ref());
+            let reset =
+                ctx.on_saved_defaults(reset, &session.model, provider.as_ref(), saved_thinking);
             ctx.prepare_runtime_with_options(
                 session,
                 provider,
@@ -611,17 +634,53 @@ impl EventLoop<'_> {
         true
     }
 
+    /// A reset first reads the saved defaults off the loop and goes on in
+    /// [`Self::complete_reset_defaults`].
     pub(super) fn request_replacement(&mut self, idx: usize, request: SessionReplacementRequest) {
+        if matches!(request.kind, SessionReplacementKind::Reset { .. }) {
+            let runtime = self.sessions[idx].handles.identity();
+            let storage = self.ctx.storage.clone();
+            let internal_tx = self.internal_tx.clone();
+            smol::unblock(move || {
+                let defaults = DefaultsStore::shared(&storage).current();
+                let _ = internal_tx.send(InternalEvent::ResetDefaultsRead {
+                    runtime,
+                    request: Box::new(request),
+                    defaults,
+                });
+            })
+            .detach();
+            return;
+        }
+        self.replace_with(idx, request, None);
+    }
+
+    pub(super) fn complete_reset_defaults(
+        &mut self,
+        runtime: &ActorIdentity,
+        mut request: SessionReplacementRequest,
+        defaults: SavedDefaults,
+    ) {
+        let Some(idx) = self.runtime_position(runtime) else {
+            return;
+        };
+        if let Some(saved) = self.ctx.usable_model(defaults.model) {
+            request.session.model = saved.id;
+        }
+        self.replace_with(idx, request, defaults.thinking);
+    }
+
+    fn replace_with(
+        &mut self,
+        idx: usize,
+        request: SessionReplacementRequest,
+        saved_thinking: Option<StoredThinking>,
+    ) {
         let SessionReplacementRequest {
-            mut session,
+            session,
             kind,
             provider,
         } = request;
-        if matches!(kind, SessionReplacementKind::Reset { .. })
-            && let Some(saved) = self.ctx.saved_model()
-        {
-            session.model = saved.id;
-        }
         if let Err(error) = ensure_replacement_lock_available(&self.sessions[idx], session.id) {
             self.sessions[idx].app.flash(error.into());
             return;
@@ -630,6 +689,7 @@ impl EventLoop<'_> {
             runtime: self.sessions[idx].handles.identity(),
             kind: Some(kind),
             reply: None,
+            saved_thinking,
         };
         if let Some(provider) = provider {
             let result = self.place_runtime(&target, session, Some(provider));
@@ -707,6 +767,7 @@ impl EventLoop<'_> {
                 runtime,
                 kind: None,
                 reply: Some(reply),
+                saved_thinking: None,
             }
         } else {
             RuntimeTarget::Open { reply }

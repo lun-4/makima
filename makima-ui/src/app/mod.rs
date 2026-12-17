@@ -420,6 +420,7 @@ pub struct App {
     plan_forms: HashMap<Option<AgentId>, (PlanForm, bool)>,
     pub(super) status_bar: StatusBar,
     pub(crate) storage_status: StoreStatus,
+    pub(crate) storage_refusal: Option<String>,
     pub(super) menu: Menu,
     pub status: Status,
     pub(crate) state: session_state::SessionState,
@@ -646,6 +647,7 @@ impl App {
             plan_forms: HashMap::new(),
             status_bar: StatusBar::new(flash, config.context.cwd().to_path_buf()),
             storage_status: StoreStatus::Connected,
+            storage_refusal: None,
             menu: Menu::default(),
             status: Status::Idle,
             state,
@@ -757,6 +759,9 @@ impl App {
         if let Some(writer) = session_writer {
             journal.bind_writer(writer).unwrap();
         }
+        // Preparing runs on the UI thread, where a guarded test store refuses
+        // every call.
+        let ui = makima_agent::test_util::ForbidStoreCalls::on_this_thread();
         let mut app = Self::prepare(
             config,
             &AgentConfig::default(),
@@ -780,6 +785,7 @@ impl App {
         )
         .unwrap()
         .activate();
+        drop(ui);
         app.wait_for_stored_state();
         app.fixture_journal = Some(journal);
         app.refresh_session_projection();
