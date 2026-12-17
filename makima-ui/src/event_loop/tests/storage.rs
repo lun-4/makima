@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use makima_storage::store::fault::FaultStore;
 use makima_storage::store::{self, StoreStatus};
-use test_case::test_case;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use test_case::test_case;
 
 use super::*;
 use crate::components::status_bar::STORAGE_DISCONNECTED_LABEL;

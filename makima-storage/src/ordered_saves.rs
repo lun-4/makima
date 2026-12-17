@@ -2,13 +2,17 @@
 //! they were queued, so an older value never lands after a newer one.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::Duration;
 
 use makima_domain::LockExt;
 
 type Save = Box<dyn FnOnce() + Send>;
 
-#[derive(Clone, Default)]
+/// Every queue in the process, so shutdown can wait for all of them.
+static QUEUES: LazyLock<Mutex<Vec<Weak<Shared>>>> = LazyLock::new(Mutex::default);
+
+#[derive(Clone)]
 pub struct OrderedSaves(Arc<Shared>);
 
 #[derive(Default)]
@@ -17,7 +21,39 @@ struct Shared {
     writing: Mutex<()>,
 }
 
+impl Default for OrderedSaves {
+    fn default() -> Self {
+        let shared = Arc::new(Shared::default());
+        let mut queues = QUEUES.lock_unpoisoned();
+        queues.retain(|queue| queue.strong_count() > 0);
+        queues.push(Arc::downgrade(&shared));
+        Self(shared)
+    }
+}
+
 impl OrderedSaves {
+    /// Blocks until every save queued anywhere in the process has run, at
+    /// most `timeout`; false when time ran out first. Shutdown calls it so a
+    /// change made just before quitting is not lost.
+    pub fn flush_all(timeout: Duration) -> bool {
+        let queues: Vec<_> = QUEUES
+            .lock_unpoisoned()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let drained = smol::unblock(move || queues.iter().for_each(|queue| queue.drain()));
+        smol::block_on(smol::future::or(
+            async {
+                drained.await;
+                true
+            },
+            async {
+                smol::Timer::after(timeout).await;
+                false
+            },
+        ))
+    }
+
     /// Queues `save` behind every save queued before it, on the blocking
     /// pool.
     pub fn queue(&self, save: impl FnOnce() + Send + 'static) {
@@ -70,5 +106,26 @@ mod tests {
             done.recv_timeout(HANG_GUARD).unwrap();
         }
         assert_eq!(*order.lock_unpoisoned(), (0..SAVES).collect::<Vec<_>>());
+    }
+
+    /// Flushing waits for a stalled save, up to its timeout, and for every
+    /// save queued behind it.
+    #[test]
+    fn flush_all_waits_for_queued_saves() {
+        let saves = OrderedSaves::default();
+        let (release, released) = mpsc::channel::<()>();
+        let ran = Arc::new(Mutex::new(0));
+        let first = Arc::clone(&ran);
+        saves.queue(move || {
+            released.recv_timeout(HANG_GUARD).unwrap();
+            *first.lock_unpoisoned() += 1;
+        });
+        let second = Arc::clone(&ran);
+        saves.queue(move || *second.lock_unpoisoned() += 1);
+
+        assert!(!OrderedSaves::flush_all(Duration::ZERO));
+        release.send(()).unwrap();
+        assert!(OrderedSaves::flush_all(HANG_GUARD));
+        assert_eq!(*ran.lock_unpoisoned(), 2);
     }
 }

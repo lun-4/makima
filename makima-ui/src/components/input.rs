@@ -1,4 +1,5 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::LazyLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use unicode_width::UnicodeWidthChar;
 
@@ -12,6 +13,7 @@ use crate::theme;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use makima_commands::{SlashClass, classify_input};
 use makima_storage::input_history::InputHistory;
+use makima_storage::ordered_saves::OrderedSaves;
 use std::cell::{RefCell, RefMut};
 use std::collections::HashSet;
 use std::mem;
@@ -33,6 +35,8 @@ use crate::selection::LineBreaks;
 
 const CHEVRON: &str = super::CHEVRON;
 const NEWLINE_PAD: &str = "  ";
+/// Input history saves of every tab, in submission order.
+static HISTORY_SAVES: LazyLock<OrderedSaves> = LazyLock::new(OrderedSaves::default);
 const PREFIX_WIDTH: u16 = 2;
 const PLACEHOLDER_SUGGESTIONS: &[&str] = &[
     "research how something works",
@@ -348,7 +352,7 @@ impl InputBox {
 
     pub(crate) fn record_and_discard(&mut self, entry: String) {
         if let Some(save) = self.history.push(entry) {
-            smol::unblock(move || save.save()).detach();
+            HISTORY_SAVES.queue(move || save.save());
         }
         self.discard();
     }
@@ -697,6 +701,18 @@ impl InputBox {
         }
     }
 
+    /// Waits, until {deadline}, for a history still loading, so entries
+    /// submitted before it loaded are queued for the store before exit.
+    pub(crate) fn settle_history(&mut self, deadline: Instant) {
+        if let Some(loaded) = self
+            .stored_history
+            .as_ref()
+            .and_then(|stored| stored.recv_deadline(deadline).ok())
+        {
+            self.adopt_history(loaded);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn wait_for_history(&mut self) {
         if let Some(stored) = &self.stored_history {
@@ -712,7 +728,7 @@ impl InputBox {
         let early = mem::replace(&mut self.history, loaded);
         for entry in (0..early.len()).filter_map(|index| early.get(index)) {
             if let Some(save) = self.history.push(entry.to_owned()) {
-                smol::unblock(move || save.save()).detach();
+                HISTORY_SAVES.queue(move || save.save());
             }
         }
         let shift = self.history.len().saturating_sub(early.len());
@@ -1117,7 +1133,32 @@ mod tests {
     use crate::components::scrollbar::SCROLLBAR_THUMB;
     use ratatui::layout::Rect;
     use ratatui::style::Color;
+    use std::time::Duration;
     use test_case::test_case;
+
+    /// A prompt submitted before the stored history loaded is stored once
+    /// shutdown settles the history and flushes the saves.
+    #[test]
+    fn entry_submitted_before_the_history_loaded_is_stored_at_shutdown() {
+        const EARLY: &str = "submitted while the history loaded";
+        const HISTORY_SIZE: usize = 100;
+        const HANG_GUARD: Duration = Duration::from_secs(30);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = makima_storage::StateDir::from_path(tmp.path().to_path_buf());
+        let (stored_tx, stored) = flume::bounded(1);
+        let mut input = InputBox::new(InputHistory::default(), 5);
+        input.load_history(stored);
+        input.record_and_discard(EARLY.into());
+        stored_tx
+            .send(InputHistory::load(&dir, HISTORY_SIZE))
+            .unwrap();
+
+        input.settle_history(Instant::now() + HANG_GUARD);
+        assert!(OrderedSaves::flush_all(HANG_GUARD));
+
+        let reloaded = InputHistory::load(&dir, HISTORY_SIZE);
+        assert_eq!(reloaded.get(0), Some(EARLY));
+    }
 
     #[test_case(false; "text_only")]
     #[test_case(true; "with_image")]

@@ -39,6 +39,7 @@ use makima_providers::provider::Provider;
 use makima_providers::{Model, ProviderRegistry};
 use makima_storage::StateDir;
 use makima_storage::defaults::DefaultsStore;
+use makima_storage::ordered_saves::OrderedSaves;
 use makima_storage::session_lock;
 use makima_storage::store::{Store, StoreStatus};
 use tracing::{info, warn};
@@ -869,7 +870,7 @@ impl<'t> EventLoop<'t> {
 
     /// Waits for the runtimes still opening and parks what they opened, so
     /// shutdown releases their leases with the rest.
-    fn settle_openings(&mut self) {
+    fn settle_openings(&mut self, deadline: Instant) {
         let openings = mem::take(&mut self.openings);
         let joined = smol::block_on(bounded_session_op(
             async {
@@ -878,7 +879,7 @@ impl<'t> EventLoop<'t> {
                 }
                 Ok(())
             },
-            RETIREMENT_TIMEOUT,
+            deadline.saturating_duration_since(Instant::now()),
         ));
         if let Err(error) = joined {
             warn!(%error, "opening sessions did not finish before shutdown");
@@ -898,7 +899,7 @@ impl<'t> EventLoop<'t> {
     /// Waits for the runtimes still retiring, then cancels the rest, which
     /// drops and so releases the leases they hold, and reports the records
     /// their writers could not save.
-    fn join_retiring(&mut self) {
+    fn join_retiring(&mut self, deadline: Instant) {
         let (tasks, writers): (Vec<_>, Vec<_>) = mem::take(&mut self.retiring).into_iter().unzip();
         let joined = smol::block_on(bounded_session_op(
             async {
@@ -907,7 +908,7 @@ impl<'t> EventLoop<'t> {
                 }
                 Ok(())
             },
-            RETIREMENT_TIMEOUT,
+            deadline.saturating_duration_since(Instant::now()),
         ));
         if let Err(error) = joined {
             warn!(%error, "retiring sessions did not stop before shutdown");
@@ -951,6 +952,7 @@ impl<'t> EventLoop<'t> {
                 checkpoint,
                 ..
             } = rt;
+            app.input_box.settle_history(heartbeat_deadline);
             let heartbeat_timeout = heartbeat_deadline.saturating_duration_since(Instant::now());
             let settled_lock = settle_lock_state(session_lock, heartbeat_timeout);
             match settled_lock {
@@ -974,8 +976,9 @@ impl<'t> EventLoop<'t> {
         }
         let save_sessions_ms = lap();
         crate::agent::join_all(agent_tasks, AGENT_SHUTDOWN_TIMEOUT);
-        self.settle_openings();
-        self.join_retiring();
+        let retirement_deadline = Instant::now() + RETIREMENT_TIMEOUT;
+        self.settle_openings(retirement_deadline);
+        self.join_retiring(retirement_deadline);
         // Dropping the handles is the teardown: the coordinator's loop ends
         // when its channel closes and unregisters on the way out, and `Close`
         // persists nothing. Awaiting it would buy nothing and could hang exit
@@ -986,12 +989,16 @@ impl<'t> EventLoop<'t> {
             smol::block_on(h.shutdown());
         }
         let mcp_shutdown_ms = lap();
+        let drain_deadline = Instant::now() + AGENT_SHUTDOWN_TIMEOUT;
         for writer in writers {
             let _ = smol::block_on(bounded_session_op(
                 async { writer.drain().await.map_err(|error| error.to_string()) },
-                AGENT_SHUTDOWN_TIMEOUT,
+                drain_deadline.saturating_duration_since(Instant::now()),
             ));
             report_unsaved(&writer);
+        }
+        if !OrderedSaves::flush_all(drain_deadline.saturating_duration_since(Instant::now())) {
+            warn!("settings and input history saves did not finish before shutdown");
         }
         let storage_drain_ms = lap();
         for (id, lease) in session_leases {

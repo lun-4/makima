@@ -791,8 +791,8 @@ fn shutdown_parks_a_runtime_still_opening() {
         let opening = entered.try_recv().unwrap();
         release.send(()).unwrap();
 
-        event_loop.settle_openings();
-        event_loop.join_retiring();
+        event_loop.settle_openings(Instant::now() + RETIREMENT_TIMEOUT);
+        event_loop.join_retiring(Instant::now() + RETIREMENT_TIMEOUT);
 
         assert!(session_lock::claim(&storage, &opening).unwrap().is_some());
     });
@@ -827,7 +827,7 @@ fn runtime_opened_after_its_tab_closed_is_parked() {
 
         pump_until(event_loop, |_| !reply_rx.is_empty());
         assert_eq!(reply_rx.try_recv().unwrap(), Err(RUNTIME_GONE_ERR.into()));
-        event_loop.join_retiring();
+        event_loop.join_retiring(Instant::now() + RETIREMENT_TIMEOUT);
         assert!(session_lock::claim(&storage, &opening).unwrap().is_some());
     });
 }
