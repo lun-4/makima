@@ -54,7 +54,7 @@ Once you are happy with the upgrade, the archive is only taking space. `makima s
 
 ## Running makima in VMs
 
-Say you run makima on a host and inside a few VMs, and every VM mounts the host's state dir so they all share sessions. SQLite must never be opened over a shared mount (virtiofs, 9p, NFS, SMB, and friends): file locks do not cross that boundary, and two machines writing the same file will corrupt it. Instead, the host serves the database and the VMs talk to it over the network.
+Say you run makima on a host and inside a few VMs, and every VM mounts the host's state dir so they all share sessions. SQLite must never be opened over a shared mount (virtiofs, 9p, NFS, SMB, VirtualBox, VMware and Parallels shared folders, Docker Desktop host mounts, and friends): file locks do not cross that boundary, and two machines writing the same file will corrupt it. Instead, the host serves the database and the VMs talk to it over the network.
 
 ```
  host                                      VM (its own hostname)
