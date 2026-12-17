@@ -549,25 +549,30 @@ impl EventLoop<'_> {
         implementation: Option<String>,
         replace: bool,
     ) -> Result<(), String> {
-        let (idx, kind) = match target {
+        let replaced = match target {
             RuntimeTarget::Replace {
                 runtime: old, kind, ..
             } if replace => match self.runtime_position(old) {
-                Some(idx) => (idx, *kind),
-                None if kind.is_none() => return Ok(self.place_as_tab(runtime)),
-                None => {
+                Some(idx) => Some((idx, *kind)),
+                None if kind.is_some() => {
                     self.retire_opened(runtime);
                     return Err(RUNTIME_GONE_ERR.into());
                 }
+                None => None,
             },
-            _ => return Ok(self.place_as_tab(runtime)),
+            _ => None,
+        };
+        let Some((idx, kind)) = replaced else {
+            self.place_as_tab(runtime);
+            return Ok(());
         };
         if self.sessions[idx].lock_lost {
             self.retire_opened(runtime);
             return Err(LOCK_LOST_REPLACEMENT_ERR.into());
         }
         if kind.is_none() && !self.blank_and_idle(idx) {
-            return Ok(self.place_as_tab(runtime));
+            self.place_as_tab(runtime);
+            return Ok(());
         }
         if let Some(open) = self.position(runtime.id()).filter(|open| *open != idx) {
             self.retire_opened(runtime);

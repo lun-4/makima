@@ -706,7 +706,7 @@ fn coalesced_appends_split_at_batch_budget() {
 fn big_outputs(prefix: &str) -> Vec<Record> {
     (0..QUEUED_BIG_APPENDS)
         .map(|index| Record::Out {
-            id: format!("{prefix}-{index}").into(),
+            id: format!("{prefix}-{index}"),
             d: crate::ToolOutput::Plain("x".repeat(BIG_OUTPUT_BYTES).into()),
         })
         .collect()
