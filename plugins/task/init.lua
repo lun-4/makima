@@ -24,6 +24,11 @@ local RETENTION_LIMIT_HINT =
 local DETAILS_HINT = "Details (click to expand)"
 local BODY_INDENT_COLS = 4
 local MIN_MD_WIDTH = 20
+local WAITING_TEXT = "Waiting for the subagent…"
+local ACTIVITY_EVENTS = { "ToolStart", "ToolDone" }
+local TOOL_START_EVENT = "ToolStart"
+local ACTIVITY_LINES = 2
+local ACTIVITY_BULLET = "· "
 
 local description = [[Launch an autonomous subagent to perform tasks independently. Best combined with batch.
 
@@ -723,19 +728,77 @@ local function restore_stop(input, output, is_error, ctx)
   return stop_view(input, output, is_error, ctx:state())
 end
 
+-- Tool handlers cannot register autocmds, so one listener made at load
+-- routes each agent's tool events to the waits watching that agent.
+local activity_feeds = {}
+
+makima.api.create_autocmd(ACTIVITY_EVENTS, {
+  callback = function(ev)
+    for feed in pairs(activity_feeds[ev.data.agent_id] or {}) do
+      feed(ev)
+    end
+  end,
+})
+
+-- Keeps {buf} showing the subagent's last few tool calls, one header line
+-- each, and returns the function that stops watching.
+local function activity_feed(agent_id, buf)
+  local recent = {}
+  local max_bytes = math.max(makima.ui.terminal_size().cols - BODY_INDENT_COLS, MIN_MD_WIDTH)
+  local function render()
+    local lines = { { { WAITING_TEXT, "dim" } } }
+    for _, call in ipairs(recent) do
+      local style = call.is_error and "error" or (call.done and "dim" or nil)
+      lines[#lines + 1] = { { makima.text.truncate_line(ACTIVITY_BULLET .. call.summary, max_bytes), style } }
+    end
+    buf:set_lines(lines)
+  end
+  local function on_event(ev)
+    local data = ev.data
+    if ev.event == TOOL_START_EVENT then
+      local summary = (data.summary and data.summary ~= "") and data.summary or data.tool
+      table.insert(recent, { tool_id = data.tool_id, summary = summary })
+      if #recent > ACTIVITY_LINES then
+        table.remove(recent, 1)
+      end
+    else
+      for _, call in ipairs(recent) do
+        if call.tool_id == data.tool_id then
+          call.done, call.is_error = true, data.is_error
+        end
+      end
+    end
+    render()
+  end
+  render()
+  local feeds = activity_feeds[agent_id] or {}
+  activity_feeds[agent_id] = feeds
+  feeds[on_event] = true
+  return function()
+    feeds[on_event] = nil
+    if next(feeds) == nil and activity_feeds[agent_id] == feeds then
+      activity_feeds[agent_id] = nil
+    end
+  end
+end
+
 local function wait_handler(input, ctx)
   local task, access_err, agent = resolve_task(input.task_id, ctx)
   local state = task and { description = task.description } or nil
+  local stop_feed = function() end
   local function reply(output, is_error)
+    stop_feed()
     return rendered_reply(wait_view(input, output, is_error, ctx, state), output, is_error, state)
   end
   if not task then
     return reply(access_err, true)
   end
+  ctx:agent_link(task_link(input, state))
   local waiting = makima.ui.buf()
-  waiting:line({ { "Waiting for the subagent…", "dim" } })
+  stop_feed = activity_feed(agent:id(), waiting)
   ctx:live_buf(waiting)
   makima.async.on_cancel(function(reason)
+    stop_feed()
     waiting:set_lines({ { { "Wait failed: " .. reason, "error" } } })
   end)
   local ticket, turn_err

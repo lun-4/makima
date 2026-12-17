@@ -506,6 +506,7 @@ impl FromLua for ExecOpts {
 /// `"ConfigChanged"` adds `generation`, `selection` and `mode` (a `selection`
 /// is the model as `Agent:config` reports it);
 /// `"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`;
+/// `"ToolStart"` adds `summary`, the one-line header text the call shows;
 /// `"ToolDone"` adds `is_error` and `bytes`, the size of the text the model
 /// reads. A call that ran also has `input` (the input the tool received) and
 /// `duration_ms` (the execution alone, without the wait for a permission or a

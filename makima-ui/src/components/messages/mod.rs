@@ -516,6 +516,14 @@ impl MessagesPanel {
         self.store_snapshot(tool_id, snapshot, SnapshotPart::Header(link), theme_gen);
     }
 
+    pub fn tool_agent_link(&mut self, tool_id: &str, link: AgentId) {
+        let Some(msg) = self.find_tool_msg_mut(tool_id) else {
+            return;
+        };
+        msg.agent_link = Some(link);
+        self.rebuild_tool_segment(tool_id);
+    }
+
     /// A subagent stamps its own cumulative usage on the task header, and that
     /// header is usually the last tool of the turn, so an existing stamp wins.
     pub fn set_turn_usage_on_last_tool(&mut self, usage: String) {

@@ -4,6 +4,22 @@ local BACKGROUND_CALL_ID = "toolu_background"
 local DESCRIPTION = "Review the diff"
 local TURN_ID = "turn-1"
 local REPORT = "All good"
+local WAITING_TEXT = "Waiting for the subagent…"
+local OTHER_AGENT_ID = "agent-unwatched"
+local ERROR_STYLE = "error"
+local FEED_EVENTS = {
+  { event = "ToolStart", data = { agent_id = AGENT_ID, tool_id = "t1", tool = "read", summary = "a.rs" } },
+  { event = "ToolStart", data = { agent_id = AGENT_ID, tool_id = "t2", tool = "bash", summary = "cargo test" } },
+  { event = "ToolDone", data = { agent_id = AGENT_ID, tool_id = "t2", tool = "bash", is_error = true } },
+  { event = "ToolStart", data = { agent_id = OTHER_AGENT_ID, tool_id = "o1", tool = "bash", summary = "ls" } },
+  { event = "ToolStart", data = { agent_id = AGENT_ID, tool_id = "t3", tool = "grep", summary = "" } },
+}
+local LATE_EVENT = { event = "ToolStart", data = { agent_id = AGENT_ID, tool_id = "t4", tool = "read" } }
+local EXPECTED_FEED = {
+  { WAITING_TEXT, "dim" },
+  { "· cargo test", ERROR_STYLE },
+  { "· grep" },
+}
 
 local originals = {
   command = makima.api.register_command,
@@ -12,6 +28,7 @@ local originals = {
   get = makima.agent.get,
   register = makima.state.register,
   model = makima.agent.resolve_model,
+  create_autocmd = makima.api.create_autocmd,
   prompt = makima.agent.system_prompt,
   tools = makima.agent.tools,
   on_cancel = makima.async.on_cancel,
@@ -22,11 +39,17 @@ local function eq(actual, expected, label)
 end
 
 local tools, stored = {}, nil
+local linked, live, feed, feed_lines
 local ticket = {
   id = function()
     return TURN_ID
   end,
   wait = function()
+    eq(linked, AGENT_ID, "link set before the wait ends")
+    for _, ev in ipairs(FEED_EVENTS) do
+      feed(ev)
+    end
+    feed_lines = live:get_lines()
     return { status = "completed", text = REPORT, turn_id = TURN_ID }
   end,
 }
@@ -62,7 +85,12 @@ local context = {
   tool_output_lines = function()
     return {}
   end,
-  live_buf = function() end,
+  live_buf = function(_, buf)
+    live = buf
+  end,
+  agent_link = function(_, id)
+    linked = id
+  end,
   stop_background = function(_, id)
     stopped_background = id
     return true
@@ -77,6 +105,21 @@ local function restore(name, input, reply)
     end,
   }, { __index = context })
   return tools[name].restore(input, reply.llm_output, reply.is_error == true, restore_ctx)
+end
+
+local function assert_lines(lines, label)
+  eq(#lines, #EXPECTED_FEED, label .. " line count")
+  for i, expected in ipairs(EXPECTED_FEED) do
+    local span = lines[i][1]
+    eq(span[1], expected[1], label .. " line " .. i)
+    eq(span[2], expected[2], label .. " style " .. i)
+  end
+end
+
+local function assert_feed()
+  assert_lines(feed_lines, "feed")
+  feed(LATE_EVENT)
+  assert_lines(live:get_lines(), "feed after reply")
 end
 
 local function assert_link(name, input, expected)
@@ -118,12 +161,17 @@ local ok, err = pcall(function()
     return {}
   end
   makima.async.on_cancel = function() end
+  makima.api.create_autocmd = function(_, opts)
+    feed = opts.callback
+    return 1
+  end
   load_plugin()
 
   assert_link("task_spawn", { description = DESCRIPTION, prompt = "check it" }, AGENT_ID)
   eq(tools.task_wait.header({ task_id = AGENT_ID }), DESCRIPTION, "task_wait start header")
   local waited = assert_link("task_wait", { task_id = AGENT_ID, turn_id = TURN_ID }, AGENT_ID)
   eq(waited.header:get_lines()[1][1][1], DESCRIPTION, "task_wait header")
+  assert_feed()
   assert_link("task_send", { task_id = AGENT_ID, message = "more" }, AGENT_ID)
   assert_link("task_stop", { task_id = AGENT_ID }, AGENT_ID)
   assert_link("task_despawn", { task_id = AGENT_ID }, AGENT_ID)
@@ -138,6 +186,7 @@ makima.agent.spawn = originals.spawn
 makima.agent.get = originals.get
 makima.state.register = originals.register
 makima.agent.resolve_model = originals.model
+makima.api.create_autocmd = originals.create_autocmd
 makima.agent.system_prompt = originals.prompt
 makima.agent.tools = originals.tools
 makima.async.on_cancel = originals.on_cancel
