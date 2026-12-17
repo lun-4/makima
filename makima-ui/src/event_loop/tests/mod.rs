@@ -527,6 +527,7 @@ fn event_loop_on<'t>(
         retiring: Vec::new(),
         openings: Vec::new(),
         storage: (StoreStatus::Connected, None),
+        opening_sessions: HashMap::new(),
     }
 }
 

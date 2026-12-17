@@ -26,7 +26,7 @@ use tracing::warn;
 
 use crate::AppSession;
 use crate::agent::ProviderSlot;
-use crate::app::SubmitOutcome;
+use crate::app::{REPLACEMENT_IN_PROGRESS, SubmitOutcome};
 use crate::components::{SessionReplacementKind, SessionReplacementRequest};
 
 use super::runtime::install_runtime;
@@ -39,6 +39,7 @@ use super::{
 };
 
 pub(super) const RUNTIME_GONE_ERR: &str = "session closed while its model was preparing";
+pub(super) const DRAFT_CARRIED: &str = "Kept your unsent prompt in the new session";
 const FOCUS_CHECK_FAILED: &str = "could not check whether the session is open elsewhere";
 pub(super) const LOAD_PLANNING_ACTION: &str = "load the planning session";
 pub(super) const LOAD_FOCUS_ACTION: &str = "load the session";
@@ -49,9 +50,10 @@ pub(super) enum Opening {
         tab: NewTab,
         warning: Option<String>,
     },
-    /// At {target}: in place of its runtime when {replace}, else a tab of
-    /// its own.
+    /// Session {session} at {target}: in place of its runtime when
+    /// {replace}, else a tab of its own.
     Placed {
+        session: MakimaId,
         target: RuntimeTarget,
         implementation: Option<String>,
         replace: bool,
@@ -380,6 +382,15 @@ impl EventLoop<'_> {
         if self.sessions[idx].lock_lost {
             return self.report_placement(target, Err(LOCK_LOST_REPLACEMENT_ERR.into()));
         }
+        if self.attach_to_opening(session.id, &target) {
+            return;
+        }
+        if kind.is_some() {
+            if self.sessions[idx].app.replacement_pending {
+                return self.report_placement(target, Err(REPLACEMENT_IN_PROGRESS.into()));
+            }
+            self.sessions[idx].app.replacement_pending = true;
+        }
         let implementation = matches!(kind, Some(SessionReplacementKind::Linked))
             .then(|| session.meta.input_draft.clone())
             .flatten();
@@ -393,6 +404,9 @@ impl EventLoop<'_> {
                     let kind = *kind;
                     self.finish_replacement(idx, old, kind.as_ref(), implementation)
                 });
+            if result.is_err() {
+                self.end_replacement_hold(&target);
+            }
             return self.report_placement(target, result);
         }
         let current = &self.sessions[idx];
@@ -407,7 +421,10 @@ impl EventLoop<'_> {
                 &current.app.permissions,
             ) {
                 Ok(reset) => reset.with_session(session.clone()),
-                Err(error) => return self.report_placement(target, Err(error.to_string())),
+                Err(error) => {
+                    self.end_replacement_hold(&target);
+                    return self.report_placement(target, Err(error.to_string()));
+                }
             };
             options.reset = Some(ctx.on_saved_defaults(
                 reset,
@@ -416,9 +433,11 @@ impl EventLoop<'_> {
                 *saved_thinking,
             ));
         }
+        self.opening_sessions.insert(session.id, Vec::new());
         self.open_off_loop(
             ctx,
             Opening::Placed {
+                session: session.id,
                 target,
                 implementation,
                 replace: true,
@@ -441,9 +460,14 @@ impl EventLoop<'_> {
             self.set_focused(idx);
             return self.report_placement(target, Ok(()));
         }
+        if self.attach_to_opening(session.id, &target) {
+            return;
+        }
+        self.opening_sessions.insert(session.id, Vec::new());
         self.open_off_loop(
             ctx,
             Opening::Placed {
+                session: session.id,
                 target,
                 implementation: None,
                 replace: false,
@@ -485,6 +509,7 @@ impl EventLoop<'_> {
                 }
             },
             Opening::Placed {
+                session,
                 target,
                 implementation,
                 replace,
@@ -492,6 +517,12 @@ impl EventLoop<'_> {
                 let result = result.and_then(|runtime| {
                     self.place_opened(&target, *runtime, implementation, replace)
                 });
+                if result.is_err() {
+                    self.end_replacement_hold(&target);
+                }
+                for waiter in self.opening_sessions.remove(&session).unwrap_or_default() {
+                    self.report_placement(waiter, result.clone());
+                }
                 self.report_placement(target, result);
             }
         }
@@ -500,7 +531,7 @@ impl EventLoop<'_> {
     fn place_new_tab(&mut self, mut runtime: SessionRuntime, tab: NewTab, warning: Option<String>) {
         let tab = match tab {
             NewTab::ReplacingDeleted { id, reply } if self.sessions.len() > 1 => {
-                self.retire_in_background(Some(runtime.checkpoint.clone()), runtime.park());
+                self.retire_opened(runtime);
                 return self.handle_session_request(SessionRequest::Delete { id }, reply);
             }
             tab => tab,
@@ -529,11 +560,11 @@ impl EventLoop<'_> {
         };
         let Some((idx, kind)) = replaced else {
             if replace {
-                self.retire_in_background(Some(runtime.checkpoint.clone()), runtime.park());
+                self.retire_opened(runtime);
                 return Err(RUNTIME_GONE_ERR.into());
             }
             if let Some(idx) = self.position(runtime.id()) {
-                self.retire_in_background(Some(runtime.checkpoint.clone()), runtime.park());
+                self.retire_opened(runtime);
                 self.set_focused(idx);
                 return Ok(());
             }
@@ -542,7 +573,7 @@ impl EventLoop<'_> {
             return Ok(());
         };
         if self.sessions[idx].lock_lost {
-            self.retire_in_background(Some(runtime.checkpoint.clone()), runtime.park());
+            self.retire_opened(runtime);
             return Err(LOCK_LOST_REPLACEMENT_ERR.into());
         }
         if kind.is_none() && !self.blank_and_idle(idx) {
@@ -550,8 +581,51 @@ impl EventLoop<'_> {
             self.set_focused(idx);
             return Ok(());
         }
+        let draft = self.sessions[idx].app.input_box.buffer.value().to_owned();
         let old = install_runtime(&mut self.sessions[idx], runtime);
-        self.finish_replacement(idx, old, kind.as_ref(), implementation)
+        self.finish_replacement(idx, old, kind.as_ref(), implementation)?;
+        let app = &mut self.sessions[idx].app;
+        if !draft.is_empty() && app.input_box.buffer.value().is_empty() {
+            app.input_box.set_input(draft);
+            app.flash(DRAFT_CARRIED.into());
+        }
+        Ok(())
+    }
+
+    /// Reports {target} with the open of {session} already in flight, which
+    /// focuses it once it lands, instead of opening the session twice.
+    fn attach_to_opening(&mut self, session: MakimaId, target: &RuntimeTarget) -> bool {
+        let Some(waiters) = self.opening_sessions.get_mut(&session) else {
+            return false;
+        };
+        waiters.push(target.clone());
+        true
+    }
+
+    /// Lets the tab {target} names take input again after its replacement
+    /// failed.
+    fn end_replacement_hold(&mut self, target: &RuntimeTarget) {
+        if let RuntimeTarget::Replace { runtime, .. } = target
+            && let Some(idx) = self.runtime_position(runtime)
+        {
+            self.sessions[idx].app.replacement_pending = false;
+        }
+    }
+
+    /// Stops a runtime opened off the loop that has nowhere to go: a session
+    /// it created is deleted again, so no empty session is left behind; an
+    /// existing one is parked.
+    pub(super) fn retire_opened(&mut self, runtime: SessionRuntime) {
+        if runtime.handles.session.was_existing() {
+            self.retire_in_background(Some(runtime.checkpoint.clone()), runtime.park());
+            return;
+        }
+        let storage = self.ctx.storage.clone();
+        self.retire_in_background(None, async move {
+            if let Err(error) = discard_session(runtime, storage).await {
+                warn!(%error, "session opened for nowhere could not be discarded");
+            }
+        });
     }
 
     /// Everything after the runtime at {idx} replaced {old}: the old one

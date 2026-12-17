@@ -1,5 +1,6 @@
 use super::*;
-use crate::event_loop::lifecycle::RUNTIME_GONE_ERR;
+use crate::app::{Msg, REPLACEMENT_IN_PROGRESS};
+use crate::event_loop::lifecycle::{DRAFT_CARRIED, RUNTIME_GONE_ERR};
 use crate::model_id;
 use makima_storage::plugin_session::PluginSession;
 use makima_storage::store::sqlite::DB_FILE;
@@ -828,6 +829,7 @@ fn runtime_opened_after_its_tab_closed_is_parked() {
         pump_until(event_loop, |_| !reply_rx.is_empty());
         assert_eq!(reply_rx.try_recv().unwrap(), Err(RUNTIME_GONE_ERR.into()));
         event_loop.join_retiring(Instant::now() + RETIREMENT_TIMEOUT);
+        assert!(AppSession::load(opening, &storage).is_err());
         assert!(session_lock::claim(&storage, &opening).unwrap().is_some());
     });
 }
@@ -881,4 +883,117 @@ fn retiring_a_plugin_session_does_not_wait_for_a_stuck_write() {
 
     assert_eq!(writing.join().unwrap(), Ok(()));
     assert!(session.write(PLUGIN, KEY, &record).is_err());
+}
+
+#[test]
+fn second_open_of_a_session_in_flight_focuses_it() {
+    with_event_loop(|event_loop| {
+        let storage = event_loop.ctx.storage.clone();
+        let mut session = AppSession::new(
+            event_loop.ctx.model_slot.load().model.id.clone(),
+            &event_loop.ctx.workspace_cwd,
+        );
+        session.save(&storage).unwrap();
+        let (entered, release) = hold_next_claim(&storage);
+        let ctx = event_loop.ctx.clone();
+        let (first_tx, first) = flume::bounded(1);
+        let (second_tx, second) = flume::bounded(1);
+        event_loop.open_runtime(
+            &ctx,
+            RuntimeTarget::Open { reply: first_tx },
+            session.clone(),
+            None,
+        );
+        pump_until(event_loop, |_| !entered.is_empty());
+        event_loop.open_runtime(
+            &ctx,
+            RuntimeTarget::Open { reply: second_tx },
+            session.clone(),
+            None,
+        );
+        release.send(()).unwrap();
+
+        pump_until(event_loop, |_| !first.is_empty() && !second.is_empty());
+        assert_eq!(first.try_recv().unwrap(), Ok(json!(true)));
+        assert_eq!(second.try_recv().unwrap(), Ok(json!(true)));
+        let opened = event_loop
+            .sessions
+            .iter()
+            .filter(|rt| rt.id() == session.id);
+        assert_eq!(opened.count(), 1);
+        assert_eq!(event_loop.sessions[event_loop.focused].id(), session.id);
+    });
+}
+
+fn reset_request(event_loop: &EventLoop<'_>) -> SessionReplacementRequest {
+    SessionReplacementRequest {
+        session: AppSession::new(
+            event_loop.ctx.model_slot.load().model.id.clone(),
+            &event_loop.ctx.workspace_cwd,
+        ),
+        kind: SessionReplacementKind::Reset {
+            ended_id: event_loop.sessions[0].id(),
+        },
+        provider: None,
+    }
+}
+
+/// A second reset while the first one opens is refused, so no empty
+/// session is published and left behind.
+#[test]
+fn double_reset_leaves_no_orphan_session() {
+    with_event_loop(|event_loop| {
+        let storage = event_loop.ctx.storage.clone();
+        let cwd = event_loop.ctx.workspace_cwd.clone();
+        let ended = event_loop.sessions[0].id();
+        let before = AppSession::list(&cwd, &storage).unwrap().len();
+        let (entered, release) = hold_next_claim(&storage);
+        event_loop.request_replacement(0, reset_request(event_loop));
+        event_loop.request_replacement(0, reset_request(event_loop));
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[0].app.status_bar.flash_text() == Some(REPLACEMENT_IN_PROGRESS)
+        });
+        pump_until(event_loop, |_| !entered.is_empty());
+        release.send(()).unwrap();
+
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[0].id() != ended
+        });
+        event_loop.join_retiring(Instant::now() + RETIREMENT_TIMEOUT);
+        assert_eq!(AppSession::list(&cwd, &storage).unwrap().len(), before + 1);
+    });
+}
+
+/// A prompt typed while the tab opens another session in its place is
+/// refused and kept, then moves to the new session.
+#[test]
+fn prompt_typed_during_a_replacement_moves_to_the_new_session() {
+    const DRAFT: &str = "typed while the tab was being replaced";
+    with_event_loop(|event_loop| {
+        let storage = event_loop.ctx.storage.clone();
+        let ended = event_loop.sessions[0].id();
+        let (entered, release) = hold_next_claim(&storage);
+        event_loop.request_replacement(0, reset_request(event_loop));
+        pump_until(event_loop, |_| !entered.is_empty());
+        let runtime = &mut event_loop.sessions[0];
+        runtime.app.input_box.set_input(DRAFT.into());
+        runtime.update(Msg::Key(crate::components::key(KeyCode::Enter)));
+        assert_eq!(
+            runtime.app.status_bar.flash_text(),
+            Some(REPLACEMENT_IN_PROGRESS)
+        );
+        assert_eq!(runtime.app.input_box.buffer.value(), DRAFT);
+        assert_eq!(
+            runtime.submit_text(DRAFT.into()).err().as_deref(),
+            Some(REPLACEMENT_IN_PROGRESS)
+        );
+        release.send(()).unwrap();
+
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[0].id() != ended
+        });
+        let app = &event_loop.sessions[0].app;
+        assert_eq!(app.input_box.buffer.value(), DRAFT);
+        assert_eq!(app.status_bar.flash_text(), Some(DRAFT_CARRIED));
+    });
 }

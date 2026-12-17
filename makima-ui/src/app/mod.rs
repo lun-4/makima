@@ -131,7 +131,9 @@ pub(crate) use mode::{Mode, PlanState, PlanTrigger};
 #[cfg(test)]
 use mouse::EDGE_SCROLL_LINES;
 use mouse::{MIDDLE_SCROLL_INTERVAL, MiddleScroll};
-pub(crate) use queue::{EMPTY_PROMPT_ERR, MessageQueue, RESTORE_IN_PROGRESS, SubmitOutcome};
+pub(crate) use queue::{
+    EMPTY_PROMPT_ERR, MessageQueue, REPLACEMENT_IN_PROGRESS, RESTORE_IN_PROGRESS, SubmitOutcome,
+};
 pub(crate) use session::session_has_content;
 use session_state::{ConfigSource, SessionState};
 
@@ -479,6 +481,9 @@ pub struct App {
     fixture_journal: Option<Arc<SessionJournal>>,
     pub(crate) message_labels: MessageLabels,
     pub(crate) restore_in_progress: bool,
+    /// The tab is opening another session in its place; prompts wait in the
+    /// input box and move to the new session.
+    pub(crate) replacement_pending: bool,
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
     pub(crate) permissions: Arc<PermissionManager>,
@@ -694,6 +699,7 @@ impl App {
             fixture_journal: None,
             message_labels: MessageLabels::new(lua_event_handle.clone()),
             restore_in_progress: false,
+            replacement_pending: false,
             shell: shell::ShellState::default(),
             ui_config,
             permissions,
@@ -2881,6 +2887,10 @@ impl App {
         }
         if self.restore_in_progress {
             self.flash(RESTORE_IN_PROGRESS.into());
+            return vec![];
+        }
+        if self.replacement_pending {
+            self.flash(REPLACEMENT_IN_PROGRESS.into());
             return vec![];
         }
         if sub.text.trim() == "exit" {

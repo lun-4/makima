@@ -7,6 +7,7 @@
 //! waits on every event source at once and wakes the moment a plugin action,
 //! agent event, or keypress arrives instead of sleeping in `event::poll`.
 
+use std::collections::HashMap;
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -241,6 +242,9 @@ pub(crate) struct EventLoop<'t> {
     openings: Vec<smol::Task<()>>,
     /// The store's last status and refusal, which a new tab starts with.
     storage: (StoreStatus, Option<String>),
+    /// Sessions opening off the loop, each with the targets that asked for
+    /// it again meanwhile; they are answered when it lands.
+    opening_sessions: HashMap<MakimaId, Vec<RuntimeTarget>>,
 }
 
 impl<'t> EventLoop<'t> {
@@ -427,6 +431,7 @@ impl<'t> EventLoop<'t> {
             retiring: Vec::new(),
             openings: Vec::new(),
             storage: (StoreStatus::Connected, None),
+            opening_sessions: HashMap::new(),
         };
         event_loop.sync_orchestration();
         for runtime in &mut event_loop.sessions {
@@ -891,7 +896,7 @@ impl<'t> EventLoop<'t> {
                 ..
             } = event
             {
-                self.retire_in_background(Some(runtime.checkpoint.clone()), runtime.park());
+                self.retire_opened(*runtime);
             }
         }
     }

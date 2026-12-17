@@ -29,9 +29,9 @@ use crate::agent::{
     ProviderSlot, RuntimeChannels,
     shared_queue::{QueueItem, QueueSender},
 };
-use crate::app::EMPTY_PROMPT_ERR;
 use crate::app::shell::ShellEvent;
 use crate::app::{App, Msg, PreparedApp, SubmitOutcome};
+use crate::app::{EMPTY_PROMPT_ERR, REPLACEMENT_IN_PROGRESS};
 use crate::components::{Action, SessionReplacementKind};
 use crate::repaint::Dirty;
 
@@ -162,6 +162,7 @@ pub(super) struct SessionRuntime {
 }
 
 /// Where a session goes once the model it needs is prepared.
+#[derive(Clone)]
 pub(super) enum RuntimeTarget {
     /// A new focused tab, answering the `makima.session.focus` that asked.
     Open { reply: flume::Sender<UiReply> },
@@ -489,6 +490,9 @@ impl SessionRuntime {
         }
         if self.lock_lost {
             return Err(LOCK_LOST_REPLACEMENT_ERR.into());
+        }
+        if self.app.replacement_pending {
+            return Err(REPLACEMENT_IN_PROGRESS.into());
         }
         if text.trim().is_empty() {
             return Err(EMPTY_PROMPT_ERR.to_owned());
