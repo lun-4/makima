@@ -161,8 +161,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
     let trust_mode = cli.trust_mode();
     match cli.command.take() {
         Some(Command::Auth { action }) => {
-            let storage = StateDir::resolve().context("resolve data directory")?;
-            open_store_or_warn(&cli.storage_selection()?, &storage)?;
+            let storage = select_store(&cli)?;
             let (_host, providers, config) = subcmd::provider_host(
                 &startup_cwd()?,
                 cli.no_plugins,
@@ -184,6 +183,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             }
         }
         Some(Command::Index { path }) => {
+            select_store(&cli)?;
             subcmd::index(
                 &startup_cwd()?,
                 &path,
@@ -192,21 +192,22 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
                 trust_mode,
             )?;
         }
-        Some(Command::Models { refresh }) => subcmd::models(
-            &startup_cwd()?,
-            cli.no_plugins,
-            cli.no_jit,
-            refresh,
-            trust_mode,
-        )?,
+        Some(Command::Models { refresh }) => {
+            select_store(&cli)?;
+            subcmd::models(
+                &startup_cwd()?,
+                cli.no_plugins,
+                cli.no_jit,
+                refresh,
+                trust_mode,
+            )?
+        }
         Some(Command::Sessions { json }) => {
-            let storage = StateDir::resolve().context("resolve data directory")?;
-            open_store_or_warn(&cli.storage_selection()?, &storage)?;
+            let storage = select_store(&cli)?;
             subcmd::sessions(&storage, json)?;
         }
         Some(Command::Mcp { action }) => {
-            let storage = StateDir::resolve().context("resolve data directory")?;
-            open_store_or_warn(&cli.storage_selection()?, &storage)?;
+            let storage = select_store(&cli)?;
             match action {
                 McpAction::Auth { server } => {
                     subcmd::mcp_auth(&startup_cwd()?, &server, &storage, trust_mode)?
@@ -234,8 +235,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             storage_command(action, &cli, &storage)?;
         }
         Some(Command::Trust { action }) => {
-            let storage = StateDir::resolve().context("resolve state directory")?;
-            open_store_or_warn(&cli.storage_selection()?, &storage)?;
+            let storage = select_store(&cli)?;
             match action {
                 TrustAction::Add { path, yes } => {
                     project_trust::add(&storage, path.as_deref(), yes)?
@@ -254,6 +254,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             tools,
             names,
         }) => {
+            select_store(&cli)?;
             subcmd::prompt(
                 &startup_cwd()?,
                 &variant,
@@ -270,6 +271,15 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Opens the store the flag, the environment or a server file selects, so
+/// every command that reads stored state, even only through the shared
+/// state dir (trusted folders, saved models), reads the same one.
+fn select_store(cli: &Cli) -> Result<StateDir> {
+    let storage = StateDir::resolve().context("resolve data directory")?;
+    open_store_or_warn(&cli.storage_selection()?, &storage)?;
+    Ok(storage)
 }
 
 fn storage_command(action: StorageAction, cli: &Cli, storage: &StateDir) -> Result<()> {
@@ -565,6 +575,22 @@ mod tests {
         assert_eq!(config.agent.allowed_tools, [ALLOWED_NORMALIZED]);
         assert_eq!(config.agent.max_turns, Some(MAX_TURNS_VALUE));
         plugin_host.begin_shutdown();
+    }
+
+    #[test_case(&["index", "src/main.rs"]; "index")]
+    #[test_case(&["models"]; "models")]
+    #[test_case(&["prompt"]; "prompt")]
+    fn commands_reading_state_honor_the_storage_server_env(command: &[&str]) {
+        makima_storage::paths::init_shared_for_test();
+        // SAFETY: nextest runs every test in its own process, so no other
+        // thread reads the environment meanwhile.
+        unsafe { env::set_var(STORAGE_SERVER_ENV, INVALID_STORAGE_SERVER) };
+
+        let result = dispatch(Cli::parse_from(cli_args(&[], command, &[])));
+        unsafe { env::remove_var(STORAGE_SERVER_ENV) };
+
+        let error = result.expect_err("an invalid storage server fails the command");
+        assert!(error.to_string().contains(INVALID_SELECTION_ERR), "{error}");
     }
 
     #[test]
