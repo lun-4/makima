@@ -34,7 +34,7 @@ impl EffectiveAgentConfig {
                 "resolved mode definition does not match restored mode".into(),
             ));
         }
-        let options = prepared.model.clamp(ModelSettings {
+        let options = prepared.model.reconcile(ModelSettings {
             thinking: stored.thinking.into(),
             fast: stored.fast,
         });
@@ -308,7 +308,7 @@ impl ConfigChange {
         {
             return Err(crate::session::options::SessionOptionError::ThinkingUnsupported.into());
         }
-        let options = config.model.clamp(ModelSettings {
+        let options = config.model.reconcile(ModelSettings {
             thinking: patch.thinking.unwrap_or(config.thinking),
             fast: patch.fast.unwrap_or(config.fast),
         });

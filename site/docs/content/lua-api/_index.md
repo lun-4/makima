@@ -5643,8 +5643,10 @@ makima.session.set_default_thinking({settings})
 ```
 
 Persists the default thinking setting for new sessions without changing
-any live session. Every frontend starts a blank session on it, ahead of
-`always_thinking`. `settings.thinking` is a thinking setting as
+any live session, as the newest choice. Every frontend starts a blank
+session on it, ahead of `always_thinking`. `Agent:set_model` never saves a
+default, so a command the user ran to pick a level calls this with the
+level it committed. `settings.thinking` is a thinking setting as
 `Agent:set_model` accepts it. It returns once the value is on disk, with the write error
 when it is not, or an error when a newer choice replaced it. Print saves nothing, so there it returns an error and
 leaves the saved default alone.
@@ -5659,33 +5661,6 @@ leaves the saved default alone.
 
 ```lua
 makima.session.set_default_thinking({ thinking = "medium" })
-```
-
----
-
-### `makima.session.confirm_default_thinking()` {#makima-session-confirm_default_thinking}
-
-```lua
-makima.session.confirm_default_thinking({settings})
-```
-
-Waits for the default thinking recorded so far to be written and answers
-whether the files hold `settings.thinking`. Setting the main agent's thinking with
-`Agent:set_model` records it as the default; this reports that save's
-outcome without recording again, so it cannot overwrite a newer choice
-another agent or process made since. It errors when that choice replaced
-that setting, or when the write failed. Print saves nothing, so there it returns an error.
-
-**Parameters:**
-
-- `{settings}` (`table`) Model settings `{thinking}` that were just applied; `Agent:config(ctx).model` passes as is.
-
-**Returns:** (`table|nil`, `string|nil`) `{thinking}` with the normalized setting, or nil and an error.
-
-**Example:**
-
-```lua
-local _, err = makima.session.confirm_default_thinking({ thinking = "medium" })
 ```
 
 ---

@@ -934,6 +934,24 @@ mod tests {
         assert_eq!(model.clamp(settings).thinking, expected);
     }
 
+    #[test_case(None,                    ThinkingConfig::Adaptive, ThinkingConfig::Adaptive        ; "undeclared_keeps_choice")]
+    #[test_case(Some(Support::No),       ThinkingConfig::Adaptive, ThinkingConfig::Off             ; "unsupported_turns_off")]
+    #[test_case(Some(Support::Yes),      ThinkingConfig::Adaptive, ThinkingConfig::Adaptive        ; "supported_keeps_choice")]
+    #[test_case(Some(Support::Required), ThinkingConfig::Off,      ThinkingConfig::Effort(Minimal) ; "required_raises_off_to_minimal")]
+    fn reconcile_turns_thinking_off_only_when_known_unsupported(
+        thinking_support: Option<Support>,
+        thinking: ThinkingConfig,
+        expected: ThinkingConfig,
+    ) {
+        let mut model = test_model();
+        model.thinking_support = thinking_support;
+        let settings = ModelSettings {
+            thinking,
+            fast: false,
+        };
+        assert_eq!(model.reconcile(settings).thinking, expected);
+    }
+
     #[test]
     fn clamp_fast_requires_model_support() {
         let model = Model {

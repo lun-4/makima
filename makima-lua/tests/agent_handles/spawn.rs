@@ -755,9 +755,8 @@ fn bundled_thinking_command_updates_only_its_target_agent() {
             .unwrap();
         let flashes = target._host.ui_action_rx();
         let state_dir = StateDir::from_path(target._state_dir.path().to_path_buf());
-        // The fixture publishes no session, so no follower records the commit.
         DefaultsStore::shared(&state_dir)
-            .record(None, Some(ThinkingConfig::Effort(Effort::Low).into()));
+            .record(None, Some(ThinkingConfig::Effort(Effort::High).into()));
         assert_eq!(
             run_command(&target._host.command_registry(), "/thinking low", 0, None)
                 .recv_timeout(HANG_GUARD)

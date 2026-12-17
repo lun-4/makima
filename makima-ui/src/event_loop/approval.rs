@@ -7,6 +7,8 @@ use makima_agent::actor::{
 };
 use makima_agent::config_change::prepare_selection;
 use makima_agent::session::checkpoint::stored_agent_config;
+use makima_agent::session::coordinator::SessionCoordinatorHandle;
+use makima_agent::session::defaults::DefaultsChoice;
 use makima_agent::session::options::SessionOptionError;
 use makima_agent::{
     AgentId, AgentInput, AgentMode, AgentRef, CancelToken, EffectiveAgentConfig, EventSender,
@@ -71,6 +73,7 @@ pub(super) struct PreparedPlanApproval {
     idle: ActorIdleGuard,
     transaction: PreparedTransaction,
     linked_config: Option<EffectiveAgentConfig>,
+    defaults: Option<DefaultsChoice>,
 }
 
 pub(super) struct CommittedPlanApproval {
@@ -283,6 +286,7 @@ impl EventLoop<'_> {
                 operation,
                 transaction,
                 linked_config,
+                defaults,
             } = prepared;
             let replacement =
                 (request.clear_context && !request.linked).then(|| HistorySnapshot::<Message> {
@@ -299,6 +303,13 @@ impl EventLoop<'_> {
                     .commit_prepared_transaction_held(operation, replacement, transaction)
                     .await
                     .map_err(|error| error.to_string())?;
+                if let Some(choice) = defaults {
+                    choice.save(
+                        linked_config.as_ref().unwrap_or(&*committed.config.config),
+                        request.selection.model_id().is_some(),
+                        request.selection.settings.thinking.is_some(),
+                    );
+                }
                 let (presentation, linked) = if let Some(config) = linked_config {
                     let message = parent_message;
                     drop(idle);
@@ -532,6 +543,7 @@ impl EventLoop<'_> {
             let sender =
                 (target.id() == root).then(|| EventSender::new(runtime.handles.agent_tx.clone()));
             let linked = clear_context && target.id() == root;
+            let defaults = (target.id() == root).then(|| runtime.coordinator.clone());
             let operation = idle
                 .reserve_prepared_operation(
                     (!linked).then(|| implementation_turn(String::new(), sender)),
@@ -564,13 +576,24 @@ impl EventLoop<'_> {
                 operation,
                 publication,
                 transaction,
+                defaults,
             ))
         })();
-        let (target, request, source, template, mode, idle, operation, publication, transaction) =
-            match prepared {
-                Ok(prepared) => prepared,
-                Err(error) => return self.sessions[idx].abort_plan_approval(error),
-            };
+        let (
+            target,
+            request,
+            source,
+            template,
+            mode,
+            idle,
+            operation,
+            publication,
+            transaction,
+            defaults,
+        ) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return self.sessions[idx].abort_plan_approval(error),
+        };
         let absolute = if request.path.is_absolute() {
             request.path.clone()
         } else {
@@ -624,6 +647,9 @@ impl EventLoop<'_> {
                     None,
                 )
             };
+            let defaults = defaults
+                .as_ref()
+                .and_then(SessionCoordinatorHandle::order_default_choice);
             operation
                 .resolve(change)
                 .map_err(|error| error.to_string())?;
@@ -654,6 +680,7 @@ impl EventLoop<'_> {
                 operation,
                 transaction,
                 linked_config,
+                defaults,
             })))
         });
     }

@@ -345,20 +345,19 @@ impl DefaultsStore {
         self.persist()
     }
 
-    /// Saves `level` and answers whether it is what the files hold once the
-    /// write is done, so a newer choice that landed first is reported, not
-    /// hidden behind a success.
+    /// Saves `level` as the newest thinking choice and answers whether it is
+    /// what the files hold once the write is done, so a newer choice that
+    /// landed first is reported, not hidden behind a success.
     pub fn save_thinking(&self, level: StoredThinking) -> Result<(), ConfirmError> {
-        self.record(None, Some(level));
+        self.record_ordered(self.next_sequence(), || true, None, Some(level));
         self.confirm_thinking(level)
     }
 
     /// Waits for what is recorded to be written, then reports whether the
-    /// files hold `level` as the thinking default. The root's own commit
-    /// recorded it; a later commit by another root, or another process, may
-    /// have replaced it. Nothing is recorded here, so it cannot overwrite a
-    /// newer choice. The write and the answer come from the files under one
-    /// hold of the lock, never from pending memory.
+    /// files hold `level` as the thinking default; a newer choice, or
+    /// another process, may have replaced it. Nothing is recorded here, so it
+    /// cannot overwrite a newer choice. The write and the answer come from the
+    /// files under one hold of the lock, never from pending memory.
     pub fn confirm_thinking(&self, level: StoredThinking) -> Result<(), ConfirmError> {
         let saved = self
             .write_pending(false, None, true, || Self::read(&self.dir).thinking)

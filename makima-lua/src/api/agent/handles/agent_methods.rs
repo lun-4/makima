@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use makima_agent::actor::{ActorError, ActorLifecycle, ActorStatus, ConfigChange, ConfigPatch};
 use makima_agent::agent::compaction::{
@@ -8,7 +8,6 @@ use makima_agent::agent::compaction::{
 use makima_agent::config_change::prepare_selection;
 use makima_agent::manager::{AgentIncarnation, RetainedTurn};
 use makima_agent::session::coordinator::SessionCoordinatorHandle;
-use makima_agent::session::defaults as session_defaults;
 use makima_agent::session::options::{
     COMPACTION_OPTION_ID, DISABLED_VALUE, ENABLED_VALUE, FAST_OPTION_ID, MODEL_OPTION_ID,
     SessionOptionError, THINKING_OPTION_ID, WORKFLOW_OPTION_ID,
@@ -19,11 +18,9 @@ use makima_agent::{
     SubmitError, SubmitOptions, SubmitWhen, TranscriptRequest, TurnAdmissionOptions, TurnId,
     TurnOrigin, TurnProvenance, remove_orphaned_tool_results,
 };
-use makima_domain::LockExt;
 use makima_lua_macro::{lua_class, lua_fn};
 use makima_providers::{ModelReport, ModelSelection, ModelSettings, ProviderRegistry};
 use makima_storage::checkpoint::CheckpointPublication;
-use makima_storage::defaults::DefaultsStore;
 use mlua::{AnyUserData, Function, IntoLuaMulti, Lua, MultiValue, UserDataRef, Value as LuaValue};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
@@ -53,7 +50,6 @@ use crate::api::agent::{
 };
 use crate::api::compaction::{CompactionCancelled, raise_cancelled_as_table};
 use crate::api::env::host_state_dir;
-use crate::api::session::NoPreferences;
 use crate::api::session_option::{ensure_validation_not_in_progress, validate_option_value};
 use crate::api::util::convert::{json_to_lua, messages_from_lua};
 use crate::api::util::ctx::{AgentContext, LuaCtx};
@@ -1109,29 +1105,10 @@ async fn agent_set_model(
     let services =
         try_pair!(orchestration::services(&lua).ok_or(AgentApiError::NoOrchestrationServices));
     try_pair!(services.validate_target(&target));
-    let saves_default = selection.settings.thinking.is_some()
-        && this.manager.root_id().is_ok_and(|root| root == this.id)
-        && lua.app_data_ref::<NoPreferences>().is_none();
-    let reselection = saves_default
-        .then(|| {
-            let state_dir = host_state_dir(&lua).ok()?;
-            let coordinator = session_coordinator(&lua, &this).ok()?;
-            Some((state_dir, coordinator, target.actor().ok()?))
-        })
-        .flatten();
-    let predecessor_thinking = Arc::new(Mutex::new(None));
-    let reselection_order = reselection
-        .as_ref()
-        .map(|(state_dir, ..)| DefaultsStore::shared(state_dir));
-    let sequence = Arc::new(Mutex::new(0));
     let commit = orchestration::commit_config_change(
         &*services,
         &target,
         async |publication, predecessor| {
-            *predecessor_thinking.lock_unpoisoned() = Some(predecessor.thinking);
-            if let Some(store) = &reselection_order {
-                *sequence.lock_unpoisoned() = store.next_sequence();
-            }
             let claim = ctx.agent_publication_claim(&lua, &target, &publication)?;
             let mut captured = template.to_tool_context();
             captured.apply_effective_config(&predecessor);
@@ -1149,17 +1126,6 @@ async fn agent_set_model(
     )
     .await;
     let commit = try_pair!(commit);
-    if let Some((state_dir, coordinator, root)) = reselection
-        && *predecessor_thinking.lock_unpoisoned() == Some(commit.config.thinking)
-    {
-        session_defaults::reselect_thinking(
-            &state_dir,
-            &root,
-            &coordinator,
-            commit.config.thinking,
-            *sequence.lock_unpoisoned(),
-        );
-    }
     Ok((Some(to_lua(&lua, &model_report(&commit.config))?), None))
 }
 

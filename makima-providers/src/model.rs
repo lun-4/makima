@@ -345,13 +345,13 @@ impl Model {
         self.fast_support == Some(FastSupport::Pending)
     }
 
-    /// Reconciles settings with what the model supports. Called once before
-    /// every request so UI state, restored sessions, and subagent flags all go
-    /// through the same gate. Thinking clamps both ways: down to `Off` when
-    /// unsupported, up to minimal effort when required.
-    pub fn clamp(&self, settings: ModelSettings) -> ModelSettings {
+    /// Reconciles settings an agent keeps with what the model is known to
+    /// support. Thinking turns off only on a model known not to think, so a
+    /// choice survives until discovery answers, and rises to minimal effort
+    /// when required.
+    pub fn reconcile(&self, settings: ModelSettings) -> ModelSettings {
         ModelSettings {
-            thinking: if self.supports_thinking() != Some(true) {
+            thinking: if self.supports_thinking() == Some(false) {
                 ThinkingConfig::Off
             } else if self.requires_thinking() && !settings.thinking.enabled() {
                 ThinkingConfig::Effort(Effort::Minimal)
@@ -359,6 +359,22 @@ impl Model {
                 settings.thinking
             },
             fast: settings.fast && self.supports_fast(),
+        }
+    }
+
+    /// The settings a request sends: [`Self::reconcile`], with thinking off
+    /// until the model is known to think. Called once before every request so
+    /// UI state, restored sessions, and subagent flags all go through the same
+    /// gate.
+    pub fn clamp(&self, settings: ModelSettings) -> ModelSettings {
+        let settings = self.reconcile(settings);
+        ModelSettings {
+            thinking: if self.supports_thinking() == Some(true) {
+                settings.thinking
+            } else {
+                ThinkingConfig::Off
+            },
+            ..settings
         }
     }
 

@@ -32,10 +32,7 @@ use makima_providers::{
     Invocation, Message, Model, ModelSettings, ProviderEvent, RequestDelivery, StreamResponse,
     TokenUsage,
 };
-use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
-use makima_storage::defaults::DefaultsStore;
-use makima_storage::model::read_model;
 use makima_storage::session_state::{
     StateChange, StoredAgentLifecycle, StoredAgentSpec, StoredDelivery, StoredDeliveryOp,
     StoredModeCeiling, StoredTurnOrigin,
@@ -3661,69 +3658,6 @@ fn child_configuration_can_change_independently() {
         );
         gate.release(1);
         manager.shutdown(HANG_GUARD).await;
-    });
-}
-
-#[test]
-fn child_config_changes_leave_the_new_session_defaults() {
-    const ROOT_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
-    const CHILD_MODEL: &str = "anthropic/claude-opus-5";
-    smol::block_on(async {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(directory.path().to_path_buf());
-        let (manager, root, current, gate) = active_root_async(AgentLimits::default()).await;
-        let store = DefaultsStore::shared(&storage);
-        crate::session::defaults::follow_root(&storage, &root.actor().unwrap(), || true, true);
-        assert_eq!(
-            store.current().model,
-            Some(ModelId::parse(ROOT_MODEL).unwrap())
-        );
-        let child = current
-            .spawn_child_with_config(
-                config(ROOT_MODEL, false),
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                TestBackend::boxed(),
-            )
-            .await
-            .unwrap();
-        let switched = config(CHILD_MODEL, false);
-        child
-            .actor()
-            .unwrap()
-            .reserve_prepared_operation(None)
-            .unwrap()
-            .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
-                model: Some(PreparedProvider {
-                    provider: Arc::clone(&switched.provider),
-                    model: switched.model.clone(),
-                }),
-                ..Default::default()
-            })))
-            .await
-            .unwrap();
-        assert_eq!(
-            child
-                .effective_config()
-                .unwrap()
-                .unwrap()
-                .model
-                .id
-                .to_string(),
-            CHILD_MODEL
-        );
-        gate.release(1);
-        manager.shutdown(HANG_GUARD).await;
-        assert_eq!(
-            store.current().model,
-            Some(ModelId::parse(ROOT_MODEL).unwrap())
-        );
-        store.persist().unwrap();
-        assert_eq!(
-            read_model(&storage),
-            Some(ModelId::parse(ROOT_MODEL).unwrap())
-        );
     });
 }
 

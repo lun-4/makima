@@ -299,10 +299,6 @@ pub struct PrepareOptions {
     pub project_config: Option<ConfigProjector>,
     pub offload: Option<Arc<OffloadStore>>,
     pub startup: Option<PreparedProvider>,
-    /// The frontend already opened this session in this process, so opening
-    /// it again switches back to it rather than resuming it, and saves
-    /// nothing as the defaults for new sessions.
-    pub reopened: bool,
 }
 
 pub struct SessionReuse {
@@ -355,10 +351,6 @@ struct Publication {
     lease: Option<ClaimedSessionLock>,
     replacing: Option<SessionCoordinatorHandle>,
     preferences: StateDir,
-    /// The opening root config was resumed or carried in, like a plan
-    /// approved into a new session, not derived from the defaults, so it is
-    /// saved as them too.
-    save_opening: bool,
 }
 
 pub struct PreparedSession {
@@ -406,7 +398,6 @@ impl PreparedSession {
             lease,
             replacing: current,
             preferences: storage,
-            save_opening,
         }) = publication
         {
             let writer = session
@@ -424,21 +415,15 @@ impl PreparedSession {
                     Some(LockHeartbeat::spawn(lease, move || coordinator.retire()));
             }
             replacing = current;
-            preferences = Some((storage, save_opening));
+            preferences = Some(storage);
         }
         if let Some(current) = replacing {
             coordinator.activate_replacing(&current)?;
         } else {
             coordinator.activate()?;
         }
-        if let Some((storage, save_opening)) = preferences {
-            let coordinator = session.coordinator.clone();
-            defaults::follow_root(
-                &storage,
-                &session.root.actor().map_err(compose)?,
-                move || coordinator.is_published(),
-                save_opening,
-            );
+        if let Some(storage) = preferences {
+            session.coordinator.save_defaults_in(&storage);
         }
         Ok(session)
     }
@@ -475,7 +460,6 @@ pub async fn prepare(
         project_config,
         mut offload,
         startup,
-        reopened,
     } = settings;
     let mut warnings = Vec::new();
     let mut was_existing = false;
@@ -682,7 +666,6 @@ pub async fn prepare(
             lease,
             replacing,
             preferences: storage.clone(),
-            save_opening: !reopened && (was_existing || carries_config),
         });
     }
     services

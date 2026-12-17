@@ -240,7 +240,7 @@ impl EventLoop<'_> {
         let Some(pinned) = admission else {
             return Some(Err(CommandError::StaleTarget));
         };
-        self.dispatch_model_selection(index, Some(*pinned), selection, Some(reply.clone()));
+        self.dispatch_model_selection(index, Some(*pinned), selection, Some(reply.clone()), true);
         None
     }
 

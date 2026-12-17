@@ -258,15 +258,16 @@ impl EventLoop<'_> {
                 self.selected_pinned_target(idx),
                 model.into(),
                 None,
+                true,
             ),
             Action::SelectPinnedModel { target, selection } => {
-                self.dispatch_model_selection(idx, Some(*target), selection, None);
+                self.dispatch_model_selection(idx, Some(*target), selection, None, true);
             }
             Action::RunKeybind(id) => self.run_keybind(idx, id),
             Action::SelectModel(selection) => {
                 self.note_if_deferred(idx, "model");
                 let target = self.selected_pinned_target(idx);
-                self.dispatch_model_selection(idx, target, selection, None);
+                self.dispatch_model_selection(idx, target, selection, None, true);
             }
             Action::ChangeMode(mode) => dispatch_mode_commit(
                 &self.sessions[idx],

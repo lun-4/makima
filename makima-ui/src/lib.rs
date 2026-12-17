@@ -65,7 +65,7 @@ pub(crate) fn model_id(text: &str) -> ModelId {
     ModelId::parse(text).expect("test model id is provider/model")
 }
 
-pub use event_loop::{EventLoopParams, OpenedSessions, StartupSessions};
+pub use event_loop::{EventLoopParams, StartupSessions};
 
 pub enum RunOutcome {
     Exit {

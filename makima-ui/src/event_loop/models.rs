@@ -329,6 +329,12 @@ impl EventLoop<'_> {
         else {
             return;
         };
-        self.dispatch_model_selection(idx, self.selected_pinned_target(idx), model.into(), None);
+        self.dispatch_model_selection(
+            idx,
+            self.selected_pinned_target(idx),
+            model.into(),
+            None,
+            false,
+        );
     }
 }

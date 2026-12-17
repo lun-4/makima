@@ -698,25 +698,20 @@ fn live_session_requests_remain_independent_during_changes_and_restore(command: 
     });
 }
 
-const OTHER_SAVED_MODEL: &str = "openai/gpt-5-mini";
-
 #[test]
-fn only_a_resumed_session_saves_its_opening_config_as_the_defaults() {
+fn resuming_a_session_saves_nothing_as_the_defaults() {
     with_event_loop(|event_loop| {
         let storage = event_loop.ctx.storage.clone();
-        assert_eq!(read_model(&storage), None);
-        assert_eq!(read_prefs(&storage).default_thinking, None);
         event_loop.ctx.prepare_provider = sync_preparer(|model| {
             Ok(PreparedProvider {
                 model,
                 provider: Arc::new(StubProvider),
             })
         });
-        let high = StoredThinking::Effort {
-            level: Effort::High,
-        };
         let mut stored = AppSession::new(model_id(PREPARED_MODEL), &event_loop.ctx.workspace_cwd);
-        stored.meta.thinking = Some(high);
+        stored.meta.thinking = Some(StoredThinking::Effort {
+            level: Effort::High,
+        });
         stored.bind_root_id(AgentId::generate()).unwrap();
         stored
             .resolve_legacy_mode(
@@ -735,71 +730,10 @@ fn only_a_resumed_session_saves_its_opening_config_as_the_defaults() {
         pump_until(event_loop, |_| !reply_rx.is_empty());
         assert_eq!(reply_rx.try_recv().unwrap().unwrap(), json!(true));
         let store = DefaultsStore::shared(&storage);
-        assert_eq!(
-            store.current(),
-            SavedDefaults {
-                model: Some(model_id(PREPARED_MODEL)),
-                thinking: Some(high),
-            }
-        );
+        assert_eq!(store.current(), SavedDefaults::default());
         store.persist().unwrap();
-        assert_eq!(read_model(&storage), Some(model_id(PREPARED_MODEL)));
-        assert_eq!(read_prefs(&storage).default_thinking, Some(high));
-    });
-}
-
-#[test]
-fn bringing_back_a_session_this_process_opened_saves_nothing() {
-    with_event_loop(|event_loop| {
-        let storage = event_loop.ctx.storage.clone();
-        event_loop.ctx.prepare_provider = sync_preparer(|model| {
-            Ok(PreparedProvider {
-                model,
-                provider: Arc::new(StubProvider),
-            })
-        });
-        let mut stored = AppSession::new(model_id(PREPARED_MODEL), &event_loop.ctx.workspace_cwd);
-        stored.bind_root_id(AgentId::generate()).unwrap();
-        stored
-            .resolve_legacy_mode(
-                ModeDef::default_for(ModeId::Build).stored_snapshot(&AgentMode::Build),
-            )
-            .unwrap();
-        stored.push_message(Message::user(STARTUP_PROMPT.into()));
-        stored.save(&storage).unwrap();
-        let focus = |event_loop: &mut EventLoop<'_>| {
-            let (reply_tx, reply_rx) = flume::bounded(1);
-            event_loop.handle_session_request(
-                SessionRequest::Focus {
-                    id: stored.id.to_string(),
-                },
-                reply_tx,
-            );
-            pump_until(event_loop, |_| !reply_rx.is_empty());
-            reply_rx.try_recv().unwrap().unwrap();
-        };
-        focus(event_loop);
-        let store = DefaultsStore::shared(&storage);
-        assert_eq!(store.current().model, Some(model_id(PREPARED_MODEL)));
-
-        let elsewhere = SavedDefaults {
-            model: Some(model_id(OTHER_SAVED_MODEL)),
-            thinking: Some(StoredThinking::Off),
-        };
-        store
-            .save(elsewhere.model.as_ref(), elsewhere.thinking)
-            .unwrap();
-        let (session, provider) = event_loop.blank_seed();
-        let spare = event_loop
-            .ctx
-            .spawn_runtime_with_provider(session, provider)
-            .unwrap();
-        event_loop.push_runtime(spare);
-        let closed = event_loop.remove_runtime(event_loop.position(stored.id).unwrap());
-        smol::block_on(closed.close());
-        focus(event_loop);
-        assert!(event_loop.position(stored.id).is_some());
-        assert_eq!(store.current(), elsewhere);
+        assert_eq!(read_model(&storage), None);
+        assert_eq!(read_prefs(&storage).default_thinking, None);
     });
 }
 
@@ -858,39 +792,6 @@ fn a_tab_opened_meanwhile_spares_the_deleted_last_tab_a_replacement() {
         reply_rx.try_recv().unwrap().unwrap();
         assert_eq!(event_loop.sessions.len(), 1);
         assert_eq!(event_loop.sessions[0].id(), other_id);
-    });
-}
-
-#[test]
-fn a_failed_publication_does_not_make_the_retry_a_reopen() {
-    const FAILURE: &str = "publication failed";
-    with_event_loop(|event_loop| {
-        let storage = event_loop.ctx.storage.clone();
-        let mut stored = AppSession::new(model_id(PREPARED_MODEL), &event_loop.ctx.workspace_cwd);
-        stored.bind_root_id(AgentId::generate()).unwrap();
-        stored
-            .resolve_legacy_mode(
-                ModeDef::default_for(ModeId::Build).stored_snapshot(&AgentMode::Build),
-            )
-            .unwrap();
-        stored.push_message(Message::user(STARTUP_PROMPT.into()));
-        stored.save(&storage).unwrap();
-        let ctx = event_loop.ctx.clone();
-        let mut failing = ctx
-            .prepare_runtime(AppSession::load(stored.id, &storage).unwrap())
-            .unwrap();
-        failing.before_publish = Some(Box::new(|| Err(FAILURE.into())));
-        assert!(failing.activate(&ctx.model_slot, None).is_err());
-        assert!(!ctx.opened_sessions.contains(stored.id));
-
-        let runtime = ctx
-            .prepare_runtime(AppSession::load(stored.id, &storage).unwrap())
-            .and_then(|prepared| prepared.activate(&ctx.model_slot, None))
-            .unwrap();
-        assert!(ctx.opened_sessions.contains(stored.id));
-        let store = DefaultsStore::shared(&storage);
-        assert_eq!(store.current().model, Some(model_id(PREPARED_MODEL)));
-        drop(runtime);
     });
 }
 

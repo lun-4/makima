@@ -648,7 +648,6 @@ impl RuntimeHarness {
             command_runtime,
             model_capabilities: ModelCapabilityCache::new(|_| ModelCapabilities::NONE, || {}),
             trust_question: None,
-            opened_sessions: OpenedSessions::default(),
         };
         Self {
             _temp_dir: temp_dir,

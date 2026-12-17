@@ -72,6 +72,7 @@ const UI_COMMAND: &str = "/parity_ui";
 const THINKING_COMMAND: &str = "/thinking high";
 const BAD_THINKING_COMMAND: &str = "/thinking bogus";
 const PARITY_THINKING_COMMAND: &str = "/parity_thinking";
+const PLUGIN_THINKING_COMMAND: &str = "/parity_plugin_thinking";
 const UI_ANSWER: &str = "ui answered: ";
 const ASK_COMMAND: &str = "/parity_ask";
 const ASK_POST: &str = "Permission flow completed.";
@@ -330,6 +331,7 @@ enum Scenario {
     LuaMode,
     LuaUiRoundTrip,
     ThinkingCommand,
+    PluginThinking,
 }
 
 enum Step {
@@ -350,31 +352,31 @@ impl Scenario {
             (Self::LuaUiRoundTrip, _) => vec![prompt(UI_COMMAND)],
             (Self::ThinkingCommand, Frontend::Print) => vec![prompt(PARITY_THINKING_COMMAND)],
             (Self::ThinkingCommand, _) => vec![prompt(THINKING_COMMAND), prompt(PROMPT)],
+            (Self::PluginThinking, _) => vec![prompt(PLUGIN_THINKING_COMMAND)],
         }
     }
 
-    /// Every interface but print saves the root agent's model and thinking
-    /// as the defaults for new sessions once a change touches either; a mode
-    /// change saves nothing.
+    /// Every interface but print saves what the user chose for the root
+    /// agent as the defaults for new sessions: a model switch also records
+    /// the thinking it ran with while none is saved, and `/thinking` saves
+    /// only the level. A mode change, or a plugin setting the model on its
+    /// own, saves nothing.
     fn check_saved_defaults(self, state: &StateDir) {
-        let saved = match self {
-            Self::ModelSwitch => Some((OTHER_MODEL, StoredThinking::Off)),
-            Self::ThinkingCommand => Some((
-                MODEL,
-                StoredThinking::Effort {
+        let (model, thinking) = match self {
+            Self::ModelSwitch => (Some(OTHER_MODEL), Some(StoredThinking::Off)),
+            Self::ThinkingCommand => (
+                None,
+                Some(StoredThinking::Effort {
                     level: Effort::High,
-                },
-            )),
-            Self::LuaMode | Self::LuaUiRoundTrip => None,
+                }),
+            ),
+            Self::LuaMode | Self::LuaUiRoundTrip | Self::PluginThinking => (None, None),
         };
         assert_eq!(
             read_model(state),
-            saved.map(|(model, _)| ModelId::new(PROVIDER, model))
+            model.map(|model| ModelId::new(PROVIDER, model))
         );
-        assert_eq!(
-            read_prefs(state).default_thinking,
-            saved.map(|(_, thinking)| thinking)
-        );
+        assert_eq!(read_prefs(state).default_thinking, thinking);
     }
 
     fn check(self, bodies: &[Value], home: &Path) {
@@ -420,7 +422,7 @@ impl Scenario {
                 };
                 assert_eq!(last_user_text(body), format!("{UI_ANSWER}{NO_UI_ERR}"));
             }
-            Self::ThinkingCommand => {
+            Self::ThinkingCommand | Self::PluginThinking => {
                 let [body] = bodies else {
                     panic!("expected one request: {bodies:?}")
                 };
@@ -443,6 +445,9 @@ impl Scenario {
 #[test_case(Frontend::Print, Scenario::ThinkingCommand ; "print_thinking_command_sets_the_level")]
 #[test_case(Frontend::Sdk, Scenario::ThinkingCommand ; "sdk_thinking_command_sets_the_level")]
 #[test_case(Frontend::Acp, Scenario::ThinkingCommand ; "acp_thinking_command_sets_the_level")]
+#[test_case(Frontend::Print, Scenario::PluginThinking ; "print_plugin_sets_the_level")]
+#[test_case(Frontend::Sdk, Scenario::PluginThinking ; "sdk_plugin_sets_the_level")]
+#[test_case(Frontend::Acp, Scenario::PluginThinking ; "acp_plugin_sets_the_level")]
 fn scenario_reaches_the_provider_alike(frontend: Frontend, scenario: Scenario) {
     let (base_url, bodies) = mock_server();
     let home = TempDir::new().unwrap();
@@ -1621,7 +1626,7 @@ fn write_config(home: &Path, base_url: &str, setup: Setup) {
 }
 
 /// The Lua commands the scenarios run: switch the model between two turns,
-/// set plan mode (then prompt with any argument), prompt for a tool that
+/// set plan mode (then prompt with any argument), set thinking from a plugin, prompt for a tool that
 /// asks permission (on the root, or on a child), and prompt with what a UI
 /// round-trip answered.
 fn parity_commands() -> String {
@@ -1673,6 +1678,13 @@ makima.api.register_command({{
   name = "{PARITY_THINKING_COMMAND}", tui_only = false,
   handler = function(_, ctx)
     assert(makima.api.run_command(ctx, "{THINKING_COMMAND}"))
+    prompt(ctx, "{PROMPT}")
+  end,
+}})
+makima.api.register_command({{
+  name = "{PLUGIN_THINKING_COMMAND}", tui_only = false,
+  handler = function(_, ctx)
+    assert(assert(ctx:agent()):set_model(ctx, {{ thinking = "high" }}))
     prompt(ctx, "{PROMPT}")
   end,
 }})

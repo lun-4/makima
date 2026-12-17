@@ -5,17 +5,19 @@ use std::future::Future;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use makima_domain::ModelPolicy;
 use makima_domain::id::MakimaId;
 use makima_domain::{ModelId, ModelSelectionPatch};
 use makima_providers::provider::BoxFuture;
 use makima_providers::{Message, ThinkingConfig};
+use makima_storage::StateDir;
 use makima_storage::checkpoint::{
     CheckpointClaim, CheckpointError, CheckpointFuture, CheckpointPublication, CheckpointRequest,
     CheckpointVersion, CheckpointWriter,
 };
+use makima_storage::defaults::DefaultsStore;
 use makima_storage::session_state::StateChange;
 use makima_storage::session_state::StoredOptions;
 use makima_storage::sessions::HistorySnapshot;
@@ -38,6 +40,7 @@ use crate::journal::{
 use crate::manager::{AgentRef, ManagerError};
 use crate::permissions::{PermissionManager, PermissionSnapshot};
 use crate::session::checkpoint::{CheckpointFailure, stored_agent_config};
+use crate::session::defaults::DefaultsChoice;
 use crate::session::options::{
     DISABLED_VALUE, ENABLED_VALUE, FAST_OPTION_ID, FreeValueDomain, MODEL_OPTION_ID,
     SessionOptionCategory, SessionOptionDefinition, SessionOptionError, SessionOptionOwner,
@@ -416,6 +419,7 @@ pub struct SessionReadHandle {
     permissions: Arc<Mutex<Option<Arc<PermissionManager>>>>,
     checkpoint: Arc<Mutex<Arc<dyn CheckpointWriter<SessionCheckpoint>>>>,
     model_policy: Arc<ModelPolicy>,
+    defaults: Arc<OnceLock<Arc<DefaultsStore>>>,
 }
 
 struct CoordinatorState {
@@ -1056,13 +1060,19 @@ impl SessionCoordinatorHandle {
     ) -> Result<SessionOptionsSnapshot, ConfigChangeError> {
         let (binding, ticket) = self.reserve_actor_change(publication)?;
         let policy = &self.read.model_policy;
-        ticket
+        let (chose_model, chose_thinking) = (model.is_some(), patch.thinking.is_some());
+        let mut choice = None;
+        let commit = ticket
             .commit(async |_, _| {
+                choice = self.order_default_choice();
                 let patch =
                     prepare_patch(patch, model.as_ref(), policy, &binding.prepare_model).await?;
                 Ok((claim, ConfigChange::Patch(patch)))
             })
             .await?;
+        if let Some(choice) = choice {
+            choice.save(&commit.config, chose_model, chose_thinking);
+        }
         Ok(self.read.options())
     }
 
@@ -1445,6 +1455,22 @@ impl SessionCoordinatorHandle {
         !self.publication_lifetime.token.is_cancelled()
     }
 
+    /// Lets explicit choices on this session's root save the defaults for
+    /// new sessions in {storage}. Publishing sets it once; print never does.
+    pub(crate) fn save_defaults_in(&self, storage: &StateDir) {
+        let _ = self.read.defaults.set(DefaultsStore::shared(storage));
+    }
+
+    /// Orders a choice the user is making on the root's model or thinking.
+    /// Take it where the change commits, in the actor's config FIFO, and
+    /// save it once the commit succeeded. `None` when this session saves no
+    /// defaults or is no longer published.
+    pub fn order_default_choice(&self) -> Option<DefaultsChoice> {
+        let store = self.read.defaults.get()?;
+        self.is_published()
+            .then(|| DefaultsChoice::new(Arc::clone(store), self.clone()))
+    }
+
     pub fn retire(&self) {
         if self.ensure_live().is_err() {
             return;
@@ -1509,6 +1535,7 @@ impl PreparedSessionCoordinator {
             permissions: Arc::new(Mutex::new(None)),
             checkpoint: Arc::new(Mutex::new(checkpoint)),
             model_policy,
+            defaults: Arc::default(),
             state: Arc::new(Mutex::new(CoordinatorState {
                 checkpoint_revision: 0,
                 history_revision: 0,

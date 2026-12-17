@@ -6,7 +6,9 @@ use makima_agent::AgentActorHandle;
 use makima_agent::actor::{ConfigChange, EffectiveAgentConfig};
 use makima_agent::command::SessionCommandHost;
 use makima_agent::config_change::{ConfigChangeError, ConfigChangeTicket, prepare_selection};
-use makima_agent::session::coordinator::{ModelPreparer, canonical_directory, publication_claim};
+use makima_agent::session::coordinator::{
+    ModelPreparer, SessionCoordinatorHandle, canonical_directory, publication_claim,
+};
 use makima_commands::{
     BuiltinOperation, CommandError, CommandFuture, CommandHost, FrontendFeedback,
     HostContextRequest, HostContextResponse, HostRequest, HostResponse, ModelSelectionPatch,
@@ -292,13 +294,34 @@ async fn select_model(
 ) -> Result<HostResponse, CommandError> {
     let services = live(&services)?;
     let policy = Arc::clone(&target.template.model_policy);
-    reserve_pinned_change(&services, &target)
+    let defaults = root_coordinator(&target);
+    let mut choice = None;
+    let commit = reserve_pinned_change(&services, &target)
         .map_err(producer_error)?
         .commit(async |_, _| {
+            choice = defaults
+                .as_ref()
+                .and_then(SessionCoordinatorHandle::order_default_choice);
             let patch = prepare_selection(&selection, &policy, &prepare_model).await?;
             Ok::<_, ConfigChangeError>((publication_claim(), ConfigChange::Patch(patch)))
         })
         .await
         .map_err(producer_error)?;
+    if let Some(choice) = choice {
+        choice.save(
+            &commit.config,
+            selection.model_id().is_some(),
+            selection.settings.thinking.is_some(),
+        );
+    }
     Ok(HostResponse::Completed)
+}
+
+/// The coordinator of {target}'s session, when {target} is its root.
+fn root_coordinator(target: &TrustedTarget) -> Option<SessionCoordinatorHandle> {
+    let root = target.target.manager().root_id().ok()?;
+    let session = target.template.session_id.as_ref()?;
+    (root == target.target.id())
+        .then(|| SessionCoordinatorHandle::resolve(session.id()).ok())
+        .flatten()
 }
