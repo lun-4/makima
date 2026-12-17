@@ -43,7 +43,6 @@ const FOCUS_CHECK_FAILED: &str = "could not check whether the session is open el
 pub(super) const LOAD_PLANNING_ACTION: &str = "load the planning session";
 pub(super) const LOAD_FOCUS_ACTION: &str = "load the session";
 
-/// Why a blank tab is being opened, settled once its provider is prepared.
 /// What a runtime opened off the loop is for.
 pub(super) enum Opening {
     NewTab {
@@ -59,6 +58,7 @@ pub(super) enum Opening {
     },
 }
 
+/// Why a blank tab is being opened, settled once its provider is prepared.
 pub(super) enum NewTab {
     /// A `makima.session.new` call, answered once the tab is open.
     Requested {

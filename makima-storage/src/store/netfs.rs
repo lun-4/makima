@@ -1,14 +1,13 @@
 //! Whether a directory sits on a filesystem shared with other machines,
 //! where SQLite's locks cannot be trusted and `makima.db` must not be opened.
 
-use std::io;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
 use std::path::Component;
 use std::path::{Path, PathBuf};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use tracing::warn;
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
@@ -45,9 +44,10 @@ const MOUNT_POINT_FIELD: usize = 4;
 #[cfg(windows)]
 const REMOTE_DRIVE: &str = "remote";
 
-/// The fstype of the shared filesystem holding `path`, `None` when it is local.
-pub fn shared_mount(path: &Path) -> io::Result<Option<String>> {
-    Ok(fstype(&canonicalize_clean(path))?.filter(|fstype| is_shared(fstype)))
+/// The fstype of the shared filesystem holding `path`, `None` when it is
+/// local or cannot be told.
+pub fn shared_mount(path: &Path) -> Option<String> {
+    fstype(&canonicalize_clean(path)).filter(|fstype| is_shared(fstype))
 }
 
 pub fn is_shared(fstype: &str) -> bool {
@@ -55,8 +55,8 @@ pub fn is_shared(fstype: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn fstype(path: &Path) -> io::Result<Option<String>> {
-    Ok(fstype_in(path, Path::new(MOUNTINFO)))
+fn fstype(path: &Path) -> Option<String> {
+    fstype_in(path, Path::new(MOUNTINFO))
 }
 
 /// A sandbox may hide mountinfo; the state dir then counts as local rather
@@ -72,20 +72,27 @@ fn fstype_in(path: &Path, mountinfo: &Path) -> Option<String> {
     }
 }
 
+/// Like a hidden mountinfo on Linux, a failed `statfs` counts as local.
 #[cfg(target_os = "macos")]
-fn fstype(path: &Path) -> io::Result<Option<String>> {
-    let stat = rustix::fs::statfs(path)?;
+fn fstype(path: &Path) -> Option<String> {
+    let stat = match rustix::fs::statfs(path) {
+        Ok(stat) => stat,
+        Err(error) => {
+            warn!(%error, path = %path.display(), "cannot statfs the state dir; treating it as local");
+            return None;
+        }
+    };
     let name: Vec<u8> = stat
         .f_fstypename
         .iter()
         .take_while(|byte| **byte != 0)
         .map(|byte| *byte as u8)
         .collect();
-    Ok(Some(String::from_utf8_lossy(&name).into_owned()))
+    Some(String::from_utf8_lossy(&name).into_owned())
 }
 
 #[cfg(windows)]
-fn fstype(path: &Path) -> io::Result<Option<String>> {
+fn fstype(path: &Path) -> Option<String> {
     let mut root = PathBuf::new();
     for component in path.components() {
         match component {
@@ -96,12 +103,12 @@ fn fstype(path: &Path) -> io::Result<Option<String>> {
     let wide: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call.
     let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
-    Ok((drive_type == DRIVE_REMOTE).then(|| REMOTE_DRIVE.to_owned()))
+    (drive_type == DRIVE_REMOTE).then(|| REMOTE_DRIVE.to_owned())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn fstype(_path: &Path) -> io::Result<Option<String>> {
-    Ok(None)
+fn fstype(_path: &Path) -> Option<String> {
+    None
 }
 
 /// The fstype of the mount holding `path`: the longest mount point that

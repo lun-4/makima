@@ -102,7 +102,7 @@ struct Host {
 impl Host {
     fn detect(dir: &StateDir) -> Result<Self> {
         Ok(Self {
-            shared: shared_mount(dir.path())?,
+            shared: shared_mount(dir.path()),
             token: env::var(STORAGE_TOKEN_ENV)
                 .ok()
                 .filter(|token| !token.is_empty()),
@@ -308,7 +308,6 @@ fn shared_mount_error(dir: &StateDir, fstype: &str) -> color_eyre::Report {
     .into()
 }
 
-/// Remote makimas never import: the host does that.
 /// Before each reconnect the server file is read again, so a rotated token
 /// or a moved server is picked up. An explicit url stays, and so does a
 /// token from the environment that came with it.
@@ -324,6 +323,7 @@ fn rediscoverer(dir: StateDir, fixed: Option<(String, Option<String>)>) -> Redis
     })
 }
 
+/// Remote makimas never import: the host does that.
 fn open_remote(
     dir: &StateDir,
     url: &str,
@@ -583,14 +583,21 @@ pub(crate) mod tests {
         assert!(log.exists());
     }
 
-    #[test_case(true, None => Some((URL, ROTATED_TOKEN)); "auto_takes_the_server_file")]
-    #[test_case(true, Some((ENV_URL, None)) => Some((ENV_URL, ROTATED_TOKEN)); "explicit_url_stays")]
-    #[test_case(true, Some((ENV_URL, Some(ENV_TOKEN))) => Some((ENV_URL, ENV_TOKEN)); "env_token_stays")]
+    fn endpoint(url: &str, token: &str) -> Endpoint {
+        Endpoint {
+            url: url.into(),
+            token: token.into(),
+        }
+    }
+
+    #[test_case(true, None => Some(endpoint(URL, ROTATED_TOKEN)); "auto_takes_the_server_file")]
+    #[test_case(true, Some((ENV_URL, None)) => Some(endpoint(ENV_URL, ROTATED_TOKEN)); "explicit_url_stays")]
+    #[test_case(true, Some((ENV_URL, Some(ENV_TOKEN))) => Some(endpoint(ENV_URL, ENV_TOKEN)); "env_token_stays")]
     #[test_case(false, None => None; "no_server_file_keeps_the_endpoint")]
     fn rediscover_rereads_the_server_file(
         file: bool,
         fixed: Option<(&str, Option<&str>)>,
-    ) -> Option<(&'static str, &'static str)> {
+    ) -> Option<Endpoint> {
         let tmp = tempfile::tempdir().unwrap();
         let dir = state_dir(&tmp);
         let mut rediscover = rediscoverer(
@@ -605,16 +612,7 @@ pub(crate) mod tests {
             .unwrap();
         }
 
-        let found = rediscover()?;
-
-        [URL, ENV_URL]
-            .into_iter()
-            .find(|url| *url == found.url)
-            .zip(
-                [ROTATED_TOKEN, ENV_TOKEN]
-                    .into_iter()
-                    .find(|token| *token == found.token),
-            )
+        rediscover()
     }
 
     #[test]

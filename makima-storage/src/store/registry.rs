@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -81,7 +80,7 @@ impl StateDir {
 
 fn resolve(
     dir: &StateDir,
-    detect: impl FnOnce(&Path) -> io::Result<Option<String>>,
+    detect: impl FnOnce(&Path) -> Option<String>,
 ) -> Result<Arc<dyn Store>, StoreError> {
     fs::create_dir_all(dir.path())?;
     let key = key(dir);
@@ -89,7 +88,7 @@ fn resolve(
     if let Some(entry) = stores.get(&key) {
         return Ok(entry.store());
     }
-    if let Some(fstype) = detect(&key)? {
+    if let Some(fstype) = detect(&key) {
         return Err(StoreError::NetworkFilesystem {
             path: key.display().to_string(),
             fstype,
@@ -112,7 +111,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = StateDir::from_path(tmp.path().to_path_buf());
 
-        let error = resolve(&dir, |_| Ok(Some(SHARED_FSTYPE.to_owned()))).err();
+        let error = resolve(&dir, |_| Some(SHARED_FSTYPE.to_owned())).err();
 
         assert!(matches!(
             error,
@@ -126,7 +125,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = StateDir::from_path(tmp.path().to_path_buf());
 
-        let first = resolve(&dir, |_| Ok(None)).unwrap();
+        let first = resolve(&dir, |_| None).unwrap();
         let again = resolve(&dir, |_| {
             unreachable!("a cached store is not detected again")
         })
@@ -147,8 +146,8 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let dir = StateDir::from_path(real);
 
-        let first = resolve(&dir, |_| Ok(None)).unwrap();
-        let aliased = resolve(&StateDir(link), |_| Ok(None)).unwrap();
+        let first = resolve(&dir, |_| None).unwrap();
+        let aliased = resolve(&StateDir(link), |_| None).unwrap();
 
         assert!(Arc::ptr_eq(&first, &aliased));
         uninstall(&dir);
@@ -159,7 +158,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = StateDir::from_path(tmp.path().to_path_buf());
 
-        let lazy = resolve(&dir, |_| Ok(None)).unwrap();
+        let lazy = resolve(&dir, |_| None).unwrap();
         let first = local(&dir).unwrap();
         let again = local(&dir).unwrap();
 

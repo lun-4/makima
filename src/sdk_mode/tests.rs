@@ -22,6 +22,7 @@ use makima_agent::{
     AgentError, AgentId, AgentRef, ModeDef, ModeRegistry, SubagentInfo, ToolStartEvent,
     TurnCompleteEvent,
 };
+use makima_agent::{AgentInput, SubmitWhen, TurnAdmissionOptions, TurnOrigin, TurnProvenance};
 use makima_commands::{CommandError, CommandFuture, TargetCapabilities, TargetCapability};
 use makima_config::{ProjectConfig, SessionDefaults, ToolKey};
 use makima_domain::ModelPolicy;
@@ -64,6 +65,8 @@ const SDK_NESTED_RESPONSE_USAGE: TokenUsage = TokenUsage {
     cache_creation: 3,
     cache_read: 5,
 };
+const CONTINUE_ALL_AGENTS_ENV: &str = "MAKIMA_CONTINUE_ALL_AGENTS";
+const CONTINUATION_OFF: &str = "0";
 const SDK_ROOT_PROMPT: &str = "sdk root request";
 const SDK_CHILD_PROMPT: &str = "sdk child request";
 const SDK_COMMAND_DONE: &str = "sdk command done";
@@ -1691,6 +1694,88 @@ fn protocol_reports_auth_failure_without_an_answer() {
     assert_eq!(result["is_error"], true);
     assert_eq!(result["subtype"], SDK_ERROR_RESULT_SUBTYPE);
     assert_eq!(result["result"], AUTH_FAILED_MESSAGE);
+}
+
+/// With continuation off, prompts queued behind a running root turn stay
+/// held for the user on reopen: nothing continues, so there is no notice
+/// and an explicit permission mode applies.
+#[test]
+fn sdk_continuation_off_holds_queued_root_prompts() {
+    const QUEUED: [&str; 2] = ["first queued root prompt", "second queued root prompt"];
+    // SAFETY: nextest runs each test in its own process, and nothing else
+    // reads the environment before this line.
+    unsafe { std::env::set_var(CONTINUE_ALL_AGENTS_ENV, CONTINUATION_OFF) };
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path();
+    let (entered, requests) = flume::unbounded();
+    let (_release, released) = flume::unbounded();
+    let launch = |cli: Cli| {
+        let (out_tx, out_rx) = flume::unbounded();
+        let mut params = reset_sdk_params(cwd.to_path_buf());
+        params.cli = cli;
+        params.providers = Arc::new(ProviderRegistry::new(
+            vec![RegisteredProvider {
+                id: RESET_PROVIDER.into(),
+                display_name: RESET_PROVIDER.into(),
+                models: vec![ModelInfo::id_only(params.model.id.id.to_string())],
+                backend: Arc::new(GatedSdkBackend(Arc::new(GatedProvider {
+                    entered: entered.clone(),
+                    release: released.clone(),
+                }))),
+                auth: Default::default(),
+                docs: None,
+            }],
+            ModelTiers::default(),
+        ));
+        let session = SdkSession::new(params, StateDir::from_path(cwd.to_path_buf()), out_tx);
+        (session, out_rx)
+    };
+    let (session, _output) = launch(Cli::parse_from(["makima"]));
+    let session = session.unwrap();
+    let runtime = session.current();
+    let id = runtime.handle.session_id.id().to_string();
+    let (user_tx, dispatcher) = session.spawn_dispatcher();
+    user_tx.send((SDK_ROOT_PROMPT.into(), Vec::new())).unwrap();
+    requests.recv_timeout(HANG_GUARD).unwrap();
+    let actor = runtime.root.target.actor().unwrap();
+    for prompt in QUEUED {
+        actor
+            .submit(
+                AgentInput::new(prompt.into(), Vec::new()),
+                None,
+                prompt.into(),
+                TurnAdmissionOptions {
+                    when: SubmitWhen::Queue,
+                    provenance: TurnProvenance {
+                        origin: TurnOrigin::User,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    drop(user_tx);
+    smol::block_on(dispatcher).unwrap();
+    smol::block_on(runtime.close()).unwrap();
+    drop((actor, runtime, session));
+
+    let (resumed, _output) = launch(Cli::parse_from([
+        "makima",
+        "-c",
+        &id,
+        "--permission-mode",
+        PermissionMode::BypassPermissions.as_str(),
+    ]));
+    let resumed = resumed.unwrap();
+    let runtime = resumed.current();
+    assert!(runtime.handle.continuing_root().is_empty());
+    assert!(runtime.handle.continuation_notice().is_none());
+    assert!(runtime.handle.permissions.is_yolo());
+    let actor = runtime.root.target.actor().unwrap();
+    assert!(actor.input_held());
+    assert_eq!(actor.snapshot().queued, QUEUED.len());
+    smol::block_on(runtime.close()).unwrap();
 }
 
 #[test_case(None, false, false; "implicit_default_without_saved_override")]

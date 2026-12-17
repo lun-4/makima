@@ -87,8 +87,6 @@ pub(super) enum InternalEvent {
         result: Result<PreparedProvider, String>,
         fallback_waiter: Option<Arc<PendingProvider>>,
     },
-    /// A session's model finished preparing off the loop; see
-    /// [`EventLoop::bring_up`].
     /// A reset's saved defaults were read off the loop; see
     /// [`EventLoop::request_replacement`].
     ResetDefaultsRead {
@@ -96,13 +94,13 @@ pub(super) enum InternalEvent {
         request: Box<SessionReplacementRequest>,
         defaults: SavedDefaults,
     },
+    /// A session's model finished preparing off the loop; see
+    /// [`EventLoop::bring_up`].
     RuntimePrepared {
         target: RuntimeTarget,
         session: Box<AppSession>,
         result: Result<PreparedProvider, (ModelId, ConfigChangeError)>,
     },
-    /// A blank tab's provider finished preparing off the loop; see
-    /// [`EventLoop::prepare_new_tab`].
     /// A blank tab's saved default model was read off the loop; see
     /// [`EventLoop::open_new_tab`].
     NewTabDefaultsRead {
@@ -115,6 +113,8 @@ pub(super) enum InternalEvent {
         opening: Opening,
         result: Result<Box<SessionRuntime>, String>,
     },
+    /// A blank tab's provider finished preparing off the loop; see
+    /// [`EventLoop::prepare_new_tab`].
     NewTabPrepared {
         session: Box<AppSession>,
         tab: NewTab,

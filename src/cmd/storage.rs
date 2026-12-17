@@ -79,7 +79,7 @@ pub fn prepare_serve(
         bail!("{UNSPECIFIED_LISTEN_ERR} (--listen {listen})");
     }
     fs::create_dir_all(dir.path()).with_context(|| format!("create {}", dir.path().display()))?;
-    if let Some(fstype) = shared_mount(dir.path())? {
+    if let Some(fstype) = shared_mount(dir.path()) {
         return Err(StoreError::NetworkFilesystem {
             path: dir.path().display().to_string(),
             fstype,
