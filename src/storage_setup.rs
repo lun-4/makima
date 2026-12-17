@@ -46,6 +46,7 @@ pub const NO_TOKEN_ERR: &str = "no token for the storage server: set MAKIMA_STOR
 pub const UNREADABLE_DISCOVERY_ERR: &str = "cannot read the storage server file";
 pub const UNREACHABLE_HINT: &str =
     "start `makima storage serve` on the host again, or choose a store with --storage-server";
+pub const STALE_DISCOVERY_HINT: &str = "if no host serves this state dir anymore, delete";
 const DISCONNECTED_LOG: &str = "storage disconnected";
 const RECONNECTED_LOG: &str = "storage reconnected";
 
@@ -346,7 +347,10 @@ fn open_remote(
     rediscover: Rediscover,
 ) -> Result<StoreSetup> {
     let remote = RemoteStore::connect_with(url, token, rediscover).map_err(|error| match from {
-        Some(path) => eyre!("{error} (named by {}); {UNREACHABLE_HINT}", path.display()),
+        Some(path) => eyre!(
+            "{error} (named by {path}); {UNREACHABLE_HINT}; {STALE_DISCOVERY_HINT} {path}",
+            path = path.display()
+        ),
         None => eyre!(error),
     })?;
     let remote: Arc<dyn Store> = Arc::new(remote);
@@ -922,7 +926,14 @@ pub(crate) mod tests {
             error.contains(&discovery::path(&dir).display().to_string()),
             "{error}"
         );
-        assert!(error.ends_with(UNREACHABLE_HINT), "{error}");
+        assert!(error.contains(UNREACHABLE_HINT), "{error}");
+        assert!(
+            error.ends_with(&format!(
+                "{STALE_DISCOVERY_HINT} {}",
+                discovery::path(&dir).display()
+            )),
+            "{error}"
+        );
         assert!(!tmp.path().join(DB_FILE).exists());
     }
 }
