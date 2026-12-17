@@ -308,7 +308,7 @@ src/
      - `release` forgets the lease before sending, so a release that fails while disconnected is not re-claimed;
      - after re-handshake it re-claims every lease it held with `claim(session_id, pid, Some(previous_token))`, which keeps the same token so the writer's queued appends stay valid; `None` (a fresh foreign row) → those sessions get `LeaseLost`, surfaced exactly like a local lost lease;
      - then status flips to `Connected`.
-5. **Selection** (`src/storage_setup.rs`, Phase 2 step 8): precedence `--storage-server` flag (global flag on `Cli`) > `MAKIMA_STORAGE_SERVER` > `auto`. Store selection runs before config loading and project trust (`src/cmd/mod.rs:66-82`, `makima-config/src/project.rs:360-370`), so it cannot depend on `init.lua`.
+5. **Selection** (`src/storage_setup.rs`, Phase 2 step 8): precedence `--storage-server` flag (global flag on `Cli`) > `MAKIMA_STORAGE_SERVER` > `auto`. Store selection runs before config loading and project trust (`src/cmd/mod.rs:66-82`, `makima-config/src/project.rs:360-370`), so it cannot depend on `init.lua`. It is resolved only by the commands that open the store, so an invalid `MAKIMA_STORAGE_SERVER` cannot break `update`, `rollback`, `prompt`, `index` or `models`.
    - Discovery file classification (`discovery.rs`, pure `fn classify(file: &DiscoveryFile, ours: &HostId, lock_free: bool) -> Discovery`):
      - different `hostname` → `Foreign`: another machine (a VM) wrote it, or we are the VM and the host wrote it. Connect; failure is a hard error naming the file and URL.
      - same `hostname`, different `boot_id` → `Stale` (previous boot of this host).

@@ -23,7 +23,7 @@ use crate::cli::{
     AuthAction, Cli, Command, McpAction, StorageAction, TrustAction, tool_name_forms,
 };
 use crate::project_trust;
-use crate::storage_setup::{StorageServer, open_store_or_warn};
+use crate::storage_setup::open_store_or_warn;
 use crate::{logging, update};
 
 const CWD_ERR: &str = "cannot read the current directory (was it deleted?)";
@@ -156,12 +156,13 @@ fn check_disallowed_tools(cli: &Cli, registry: &ToolRegistry) -> Result<()> {
 pub fn dispatch(mut cli: Cli) -> Result<()> {
     // `--trust` and `--no-project` hold for this process, so every entry
     // point under them reads the same shared project config the TUI would.
+    // The selection is resolved only by commands that open the store, so a
+    // bad MAKIMA_STORAGE_SERVER cannot break `makima update`.
     let trust_mode = cli.trust_mode();
-    let selection = cli.storage_selection()?;
     match cli.command.take() {
         Some(Command::Auth { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
-            open_store_or_warn(&selection, &storage)?;
+            open_store_or_warn(&cli.storage_selection()?, &storage)?;
             let (_host, providers, config) = subcmd::provider_host(
                 &startup_cwd()?,
                 cli.no_plugins,
@@ -200,12 +201,12 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
         )?,
         Some(Command::Sessions { json }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
-            open_store_or_warn(&selection, &storage)?;
+            open_store_or_warn(&cli.storage_selection()?, &storage)?;
             subcmd::sessions(&storage, json)?;
         }
         Some(Command::Mcp { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
-            open_store_or_warn(&selection, &storage)?;
+            open_store_or_warn(&cli.storage_selection()?, &storage)?;
             match action {
                 McpAction::Auth { server } => {
                     subcmd::mcp_auth(&startup_cwd()?, &server, &storage, trust_mode)?
@@ -230,11 +231,11 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
         }
         Some(Command::Storage { action }) => {
             let storage = StateDir::resolve().context("resolve state directory")?;
-            storage_command(action, &selection, &storage)?;
+            storage_command(action, &cli, &storage)?;
         }
         Some(Command::Trust { action }) => {
             let storage = StateDir::resolve().context("resolve state directory")?;
-            open_store_or_warn(&selection, &storage)?;
+            open_store_or_warn(&cli.storage_selection()?, &storage)?;
             match action {
                 TrustAction::Add { path, yes } => {
                     project_trust::add(&storage, path.as_deref(), yes)?
@@ -271,19 +272,15 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
     Ok(())
 }
 
-fn storage_command(
-    action: StorageAction,
-    selection: &StorageServer,
-    storage: &StateDir,
-) -> Result<()> {
+fn storage_command(action: StorageAction, cli: &Cli, storage: &StateDir) -> Result<()> {
     match action {
         StorageAction::Serve { listen, advertise } => storage::serve(storage, listen, advertise),
         StorageAction::Export { session_id } => {
-            open_store_or_warn(selection, storage)?;
+            open_store_or_warn(&cli.storage_selection()?, storage)?;
             storage::export(storage, &session_id, &mut io::stdout().lock())
         }
         StorageAction::PruneArchive { yes } => {
-            if open_store_or_warn(selection, storage)?.remote {
+            if open_store_or_warn(&cli.storage_selection()?, storage)?.remote {
                 bail!(storage::REMOTE_PRUNE_ERR);
             }
             storage::prune_archive(
@@ -300,7 +297,9 @@ fn storage_command(
 mod tests {
     use super::*;
     use crate::BUNDLE;
+    use crate::storage_setup::{INVALID_SELECTION_ERR, STORAGE_SERVER_ENV};
     use std::collections::HashMap;
+    use std::env;
     use std::sync::Arc;
 
     use clap::Parser;
@@ -321,6 +320,7 @@ mod tests {
     const LOADED_PLUGINS: [&str; 4] = ["bash", "edit", "plan_submit_tool", "task"];
     const MAX_TURNS: &str = "3";
     const MAX_TURNS_VALUE: u32 = 3;
+    const INVALID_STORAGE_SERVER: &str = "http://not-a-ws-url";
 
     /// One entry per run path, as `(global flags, subcommand)`: ACP is the only
     /// mode behind a subcommand, so its global flags must come before it.
@@ -561,5 +561,21 @@ mod tests {
         assert_eq!(config.agent.allowed_tools, [ALLOWED_NORMALIZED]);
         assert_eq!(config.agent.max_turns, Some(MAX_TURNS_VALUE));
         plugin_host.begin_shutdown();
+    }
+
+    #[test]
+    fn invalid_storage_server_env_spares_commands_without_a_store() {
+        makima_storage::paths::init_shared_for_test();
+        // SAFETY: nextest runs every test in its own process, so no other
+        // thread reads the environment meanwhile.
+        unsafe { env::set_var(STORAGE_SERVER_ENV, INVALID_STORAGE_SERVER) };
+
+        let error = dispatch(Cli::parse_from(["makima", "rollback"])).unwrap_err();
+        unsafe { env::remove_var(STORAGE_SERVER_ENV) };
+
+        assert!(
+            !error.to_string().contains(INVALID_SELECTION_ERR),
+            "{error}"
+        );
     }
 }
