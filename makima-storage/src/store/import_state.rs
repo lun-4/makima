@@ -51,6 +51,13 @@ pub enum StateImportOutcome {
     },
 }
 
+/// Whether `dir` still holds a legacy state file to import.
+pub(crate) fn pending_state_files(dir: &StateDir) -> bool {
+    IMPORTERS
+        .iter()
+        .any(|(file, _)| dir.path().join(file).exists())
+}
+
 /// One outcome per state file found in `dir`. The lock files the state
 /// files needed are deleted once no older makima holds them.
 pub fn import_state_files(store: &SqliteStore, dir: &StateDir) -> Vec<StateImportOutcome> {

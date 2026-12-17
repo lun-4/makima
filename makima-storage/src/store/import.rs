@@ -23,7 +23,7 @@ use crate::lock::{Lock, LockError};
 use crate::plugin_session::PLUGIN_STATE_DIR;
 use crate::sessions::{ARCHIVE_DIR, LOG_FORMAT_VERSION, SESSIONS_DIR};
 use crate::store::clock::is_fresh;
-use crate::store::import_state::{StateImportOutcome, import_state_files};
+use crate::store::import_state::{StateImportOutcome, import_state_files, pending_state_files};
 use crate::store::sqlite::{IMPORT_LOCK_FILE, PluginEntry, WRITE_CHUNK_BYTES};
 use crate::store::summary::SummaryFold;
 use crate::store::{CwdKey, LOAD_PAGE_BYTES, NewSession, RecordIn, SqliteStore, Store, StoreError};
@@ -286,15 +286,21 @@ fn remove_orphan_legacy_locks(sessions: &Path, now: SystemTime) -> io::Result<()
     Ok(())
 }
 
+/// The import lock, or `None` when another makima holds it and nothing is
+/// left to import: then there is nothing to wait for, and nothing to say.
 fn acquire_import_lock(
     path: &Path,
+    pending: impl Fn() -> io::Result<bool>,
     report: &mut dyn FnMut(ImportEvent),
-) -> Result<Lock, StoreError> {
+) -> Result<Option<Lock>, StoreError> {
     let mut wait = Duration::ZERO;
     loop {
         match Lock::acquire_within(path, wait, IMPORT_LOCK_POLL) {
-            Ok(lock) => return Ok(lock),
+            Ok(lock) => return Ok(Some(lock)),
             Err(LockError::Held { .. }) if wait.is_zero() => {
+                if !pending()? {
+                    return Ok(None);
+                }
                 report(ImportEvent::Waiting);
                 wait = IMPORT_LOCK_POLL;
             }
@@ -550,11 +556,22 @@ fn sync_best_effort(dir: &Path) {
 /// durable in the store before its log moves, and a move a crash undoes only
 /// leaves the log for the next start, which finds it stored and archives it.
 fn sync_archive_moves(sessions: &Path, archives: &[PathBuf]) {
-    for archive in archives {
-        sync_best_effort(archive);
+    archive_sync_dirs(sessions, archives)
+        .iter()
+        .for_each(|dir| sync_best_effort(dir));
+}
+
+/// The dirs an import's archive moves changed: none when nothing moved, so
+/// a state dir that never had `sessions/` is left alone.
+fn archive_sync_dirs(sessions: &Path, archives: &[PathBuf]) -> Vec<PathBuf> {
+    if archives.is_empty() {
+        return Vec::new();
     }
-    sync_best_effort(&sessions.join(ARCHIVE_DIR));
-    sync_best_effort(sessions);
+    archives
+        .iter()
+        .cloned()
+        .chain([sessions.join(ARCHIVE_DIR), sessions.to_path_buf()])
+        .collect()
 }
 
 /// Copies the log into the store without making it durable yet, keeping the
@@ -721,8 +738,12 @@ pub fn import_legacy(
     dir: &StateDir,
     report: &mut dyn FnMut(ImportEvent),
 ) -> Result<ImportSummary, StoreError> {
-    let _import = acquire_import_lock(&dir.path().join(IMPORT_LOCK_FILE), report)?;
     let sessions = dir.path().join(SESSIONS_DIR);
+    let pending = || Ok(!legacy_logs(&sessions)?.is_empty() || pending_state_files(dir));
+    let Some(_import) = acquire_import_lock(&dir.path().join(IMPORT_LOCK_FILE), pending, report)?
+    else {
+        return Ok(ImportSummary::default());
+    };
     let logs = legacy_logs(&sessions)?;
     let _bulk = (!logs.is_empty())
         .then(|| store.bulk_import())

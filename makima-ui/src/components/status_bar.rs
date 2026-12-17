@@ -35,9 +35,6 @@ const YOLO_LABEL: &str = " [yolo]";
 const YOLO_DIM_FACTOR: f32 = 0.15;
 const SUBAGENT_LABEL_PREFIX: &str = "\u{21b3} ";
 pub(crate) const STORAGE_DISCONNECTED_LABEL: &str = "storage disconnected";
-/// The refusal reason takes at most this share of the bar, so the model and
-/// context chips keep their room; the full reason is in the log.
-const REFUSAL_BAR_SHARE: u16 = 4;
 const SECS_PER_MINUTE: u64 = 60;
 const SECS_PER_HOUR: u64 = 3600;
 
@@ -282,15 +279,17 @@ impl StatusBar {
             ));
         }
 
-        if let StoreStatus::Disconnected { since_ms } = ctx.storage {
-            let mut label = disconnected_label(since_ms, now_ms());
-            if let Some(refusal) = ctx.storage_refusal {
-                let room = usize::from(area.width / REFUSAL_BAR_SHARE);
-                let refusal = truncate::ellipsize_end(refusal, room, TRUNCATE_PREFIX);
-                label = format!("{label}: {refusal}");
+        // Notices take what the chips leave, so they come last, below.
+        let storage_notice = match ctx.storage {
+            StoreStatus::Disconnected { since_ms } => {
+                let label = disconnected_label(since_ms, now_ms());
+                Some(match ctx.storage_refusal {
+                    Some(refusal) => format!(" {label}: {refusal}"),
+                    None => format!(" {label}"),
+                })
             }
-            left_spans.push(Span::styled(format!(" {label}"), theme::current().error));
-        }
+            StoreStatus::Connected => None,
+        };
 
         let mut right_spans = Vec::new();
         let mut model_idx = None;
@@ -420,15 +419,23 @@ impl StatusBar {
             }
         }
 
-        if let Some(msg) = self
+        let flash_notice = self
             .writer_warning
             .as_deref()
             .or_else(|| self.flash.as_ref().map(|(msg, _)| msg.as_str()))
-        {
-            left_spans.push(Span::styled(
-                format!(" {msg}"),
-                theme::current().status_notice,
-            ));
+            .map(|msg| format!(" {msg}"));
+        let taken: usize = left_spans.iter().chain(&right_spans).map(Span::width).sum();
+        let mut room = usize::from(area.width).saturating_sub(taken);
+        for (notice, style) in [
+            (storage_notice, theme::current().error),
+            (flash_notice, theme::current().status_notice),
+        ] {
+            let Some(notice) = notice.filter(|_| room > 0) else {
+                continue;
+            };
+            let notice = truncate::ellipsize_end(&notice, room, TRUNCATE_PREFIX).into_owned();
+            room -= notice.width();
+            left_spans.push(Span::styled(notice, style));
         }
 
         let [left_area, right_area] = Layout::horizontal([
@@ -1143,20 +1150,36 @@ mod tests {
         text.contains(STORAGE_DISCONNECTED_LABEL) && text.contains(&format!(": {REFUSAL}"))
     }
 
-    /// A long refusal is cut short, so the model chip keeps its room.
-    #[test]
-    fn long_storage_refusal_leaves_the_model_chip() {
-        const REFUSAL_WORD: &str = "refused ";
-        const REFUSAL_REPEATS: usize = 100;
-        let refusal = REFUSAL_WORD.repeat(REFUSAL_REPEATS);
-        let ctx = StatusBarContext {
-            storage: StoreStatus::Disconnected { since_ms: 0 },
-            storage_refusal: Some(&refusal),
-            ..context(&Status::Idle)
+    /// The model and context chips keep priority: a long refusal or
+    /// not-saved warning shrinks to the width they leave, even on a narrow bar.
+    #[test_case(true; "storage_refusal")]
+    #[test_case(false; "writer_warning")]
+    fn long_notice_leaves_the_model_chip_whole(refusal: bool) {
+        const NARROW: u16 = 80;
+        const LONG_MODEL: &str = "synthetic/hf:zai-org/GLM-4.6";
+        const NOTICE_WORD: &str = "unsaved ";
+        const NOTICE_REPEATS: usize = 40;
+        let notice = NOTICE_WORD.repeat(NOTICE_REPEATS);
+        let mut bar = StatusBar::new(FLASH_TTL, test_cwd());
+        let ctx = if refusal {
+            StatusBarContext {
+                storage: StoreStatus::Disconnected { since_ms: 0 },
+                storage_refusal: Some(&notice),
+                model_id: LONG_MODEL,
+                ..context(&Status::Idle)
+            }
+        } else {
+            let _ = bar.set_writer_warning(Some(notice.clone()));
+            StatusBarContext {
+                model_id: LONG_MODEL,
+                ..context(&Status::Idle)
+            }
         };
-        let (text, _, _) = draw(&StatusBar::new(FLASH_TTL, test_cwd()), &ctx, BAR_WIDTH);
-        assert!(text.contains(REFUSAL_WORD));
-        assert!(text.contains(MODEL_ID));
+
+        let (text, _, _) = draw(&bar, &ctx, NARROW);
+
+        assert!(text.contains(LONG_MODEL), "{text}");
+        assert!(text.contains(TRUNCATE_PREFIX), "{text}");
     }
 
     #[test_case(1_000, 6_500 => "storage disconnected 5s" ; "seconds")]

@@ -9,7 +9,9 @@ use test_case::test_case;
 use super::*;
 use crate::components::status_bar::STORAGE_DISCONNECTED_LABEL;
 
-const WIDTH: u16 = 120;
+/// Wide enough for the chips and a short refusal; a narrower bar shrinks
+/// the refusal first.
+const WIDTH: u16 = 200;
 const HEIGHT: u16 = 12;
 const OUTAGE_SINCE_MS: u64 = 1;
 

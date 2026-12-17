@@ -13,6 +13,7 @@ use crate::store::sqlite::DB_FILE;
 use crate::store::{LeaseToken, ListFilter, LockBeat};
 
 const CWD: &str = "/work/project";
+const HANG_GUARD: Duration = Duration::from_secs(30);
 const PID: u32 = 7;
 const TITLE: &str = "Imported title";
 const UPDATED_AT: u64 = 5;
@@ -586,6 +587,8 @@ fn import_two_processes_race() {
 #[test]
 fn import_waits_for_running_import() {
     let fx = Fixture::new();
+    let id = new_id();
+    fx.write_log(&id, &log_lines(&id, LOG_FORMAT_VERSION), "");
     let held = Lock::acquire(&fx.dir.path().join(IMPORT_LOCK_FILE)).unwrap();
     let (events_tx, events_rx) = mpsc::channel();
     let state = fx.state();
@@ -602,7 +605,40 @@ fn import_waits_for_running_import() {
         waiting.join().unwrap()
     });
 
+    assert_eq!(summary.imported, 1);
+}
+
+/// With nothing left to import, a makima that finds the import lock held
+/// neither waits nor says it is waiting: scripts read stderr.
+#[test]
+fn held_import_lock_with_nothing_to_import_is_not_waited_for() {
+    const WAITED: &str = "the import waited for a lock with nothing to import";
+    let fx = Fixture::new();
+    let held = Lock::acquire(&fx.dir.path().join(IMPORT_LOCK_FILE)).unwrap();
+    let state = fx.state();
+    let (done_tx, done) = mpsc::channel();
+
+    let (summary, events) = thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut events = Vec::new();
+            let summary = import_legacy(&fx.store, &state, &mut |event| events.push(event));
+            done_tx.send((summary.unwrap(), events)).unwrap();
+        });
+        let finished = done.recv_timeout(HANG_GUARD);
+        drop(held);
+        finished.expect(WAITED)
+    });
+
     assert_eq!(summary, ImportSummary::default());
+    assert!(events.is_empty());
+}
+
+/// An import that moved nothing syncs no directory, so a state dir without
+/// `sessions/` logs no failed sync.
+#[test]
+fn nothing_moved_syncs_no_directory() {
+    let missing = Path::new("/nonexistent").join(SESSIONS_DIR);
+    assert!(archive_sync_dirs(&missing, &[]).is_empty());
 }
 
 #[test]
