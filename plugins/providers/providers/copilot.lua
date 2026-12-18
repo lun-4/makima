@@ -63,7 +63,6 @@ M.def = {
   defaults = {
     context_window = 200000,
     max_output_tokens = 100000,
-    supports_thinking = false,
     supports_vision = true,
     supports_tool_examples = false,
   },

@@ -89,7 +89,7 @@ use actions::WakeOperation;
 use approval::{ApprovalStep, PendingPlanApproval};
 use commands::{CommandReply, completed};
 use config::{
-    ConfigTarget, SessionOpKind, dispatch_mode_commit, dispatch_option_change,
+    ConfigTarget, DefaultsSave, SessionOpKind, dispatch_mode_commit, dispatch_option_change,
     prepare_config_change, reserve_config_change, runtime_config_mutations,
 };
 use deletion::{delete_session, discard_session};
@@ -104,7 +104,6 @@ use lock::{
 use models::discover_models;
 use notify::{RunNotificationState, SessionStatus, is_current_top_level};
 use orchestration::OrchestrationRevision;
-pub use runtime::OpenedSessions;
 use runtime::close_coordinator;
 use runtime::{
     PreparedSessionRuntime, RuntimeTarget, SessionRuntime, bounded_session_op,
@@ -248,7 +247,6 @@ pub struct EventLoopParams {
     pub session_defaults: SessionDefaults,
     pub project_config: ProjectConfig,
     pub trust_question: Option<TrustQuestion>,
-    pub opened_sessions: OpenedSessions,
     pub startup_notice: Option<String>,
     pub system_prompt_override: Option<String>,
     pub append_system_prompt: Option<String>,
@@ -337,7 +335,6 @@ impl<'t> EventLoop<'t> {
             startup_notice,
             system_prompt_override,
             append_system_prompt,
-            opened_sessions,
         } = params;
 
         lua_event_handle.set_clock_format(crate::clock::resolved(ui_config.clock_format));
@@ -412,7 +409,6 @@ impl<'t> EventLoop<'t> {
             command_runtime,
             model_capabilities,
             trust_question,
-            opened_sessions,
         };
 
         match ctx.storage.store() {

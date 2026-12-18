@@ -88,6 +88,21 @@ fn send_live_buf(lua: &mlua::Lua, buf: &mlua::AnyUserData) -> mlua::Result<()> {
     Ok(())
 }
 
+fn send_agent_link(lua: &mlua::Lua, agent: String) {
+    let Some(live) = lock_cell(&active_task(lua)).live.clone() else {
+        return;
+    };
+    crate::runtime::send_render_event(
+        &live.event_tx,
+        &live.tool_use_id,
+        "agent_link",
+        AgentEvent::ToolAgentLink {
+            id: live.tool_use_id.clone(),
+            agent,
+        },
+    );
+}
+
 /// Captured snapshot of the parent `ToolContext`. Per-call state that must
 /// not leak across sibling calls (instructions, output lines, local tools) is
 /// reset so child calls start clean. The deadline is preserved: a nested
@@ -690,6 +705,15 @@ impl UserData for LuaCtx {
             }
             try_pair!(this.validate_origin(lua));
             send_live_buf(lua, &buf)?;
+            Ok((Some(true), None))
+        });
+
+        methods.add_method("agent_link", |lua, this, agent: String| {
+            if matches!(this.caps, Caps::Restore { .. }) {
+                return Ok(this.cap_err_pair("agent_link"));
+            }
+            try_pair!(this.validate_origin(lua));
+            send_agent_link(lua, agent);
             Ok((Some(true), None))
         });
 

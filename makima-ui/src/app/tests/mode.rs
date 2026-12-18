@@ -213,7 +213,7 @@ fn model_footer_enter_does_not_answer_active_permission_confirmation() {
     render_app(&mut app, TEST_AREA.width, TEST_AREA.height);
     assert!(matches!(
         actions.as_slice(),
-        [Action::SelectModel(_) | Action::SelectPinnedModel { .. }]
+        [Action::SelectModel { .. } | Action::SelectPinnedModel { .. }]
     ));
     assert!(!app.model_picker.is_open());
     assert!(app.permission_active());
@@ -421,6 +421,7 @@ fn focused_plan_state_is_isolated() {
     assert!(matches!(actions.as_slice(), [Action::ApprovePlan {
         clear_context: false,
         selection,
+        model_picked: false,
         parallel: _,
         path,
     }] if selection.is_empty() && path == Path::new("child-plan.md")));

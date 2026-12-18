@@ -94,10 +94,6 @@ const REQUEST_ASSEMBLY_UNSUPPORTED: &str = "this agent cannot assemble a request
 const REQUEST_ASSEMBLY_NO_POLICY: &str =
     "this agent has no committed configuration to assemble under";
 
-/// Sees each committed config in commit order, under the actor lock, so it
-/// must not take that lock. Returning false stops it.
-pub(crate) type ConfigFollower = Box<dyn FnMut(&EffectiveAgentConfig) -> bool + Send>;
-
 pub type AdmissionPolicyConstraint =
     Arc<dyn Fn(&EffectiveAgentConfig) -> Result<(), String> + Send + Sync>;
 
@@ -2058,30 +2054,6 @@ impl AgentActorHandle {
             })
     }
 
-    /// Builds a follower from the current config (`None` before the first)
-    /// and runs it on every later commit until the actor closes. Both happen
-    /// under the actor lock, so no commit falls between them.
-    pub(crate) fn follow_config(
-        &self,
-        start: impl FnOnce(Option<&EffectiveAgentConfig>) -> ConfigFollower,
-    ) {
-        let mut state = self.inner.state.lock_unpoisoned();
-        let follower = start(state.policy.as_deref());
-        if !state.close_emitted() {
-            state.config_followers.push(follower);
-        }
-    }
-
-    /// Runs `read` on the committed config (`None` before the first, or once
-    /// the actor closed) under the actor lock, ordered with every commit.
-    pub(crate) fn with_committed_config<R>(
-        &self,
-        read: impl FnOnce(Option<&EffectiveAgentConfig>) -> R,
-    ) -> R {
-        let state = self.inner.state.lock_unpoisoned();
-        read(state.policy.as_deref().filter(|_| !state.close_emitted()))
-    }
-
     pub fn subscribe_config_commits(&self) -> flume::Receiver<ConfigCommit> {
         let (sender, receiver) = flume::unbounded();
         let mut state = self.inner.state.lock_unpoisoned();
@@ -2503,7 +2475,6 @@ impl AgentActorHandle {
             state.stop_tools("plan mode");
         }
         state.policy = Some(Arc::clone(&config));
-        state.config_followers.retain_mut(|follow| follow(&config));
         let generation = state.policy_generation;
         state.emit(ActorEvent::Config(ConfigCommit {
             identity: self.inner.identity.clone(),

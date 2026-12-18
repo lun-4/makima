@@ -949,9 +949,6 @@ impl PreparedOperation {
             state
                 .config_observers
                 .retain(|observer| observer.send(commit.clone()).is_ok());
-            state
-                .config_followers
-                .retain_mut(|follow| follow(&commit.config));
             state.emit(super::ActorEvent::Config(commit.clone()));
         }
         drive_operations(inner, state);

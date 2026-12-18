@@ -560,7 +560,8 @@ impl App {
             Some(config) if !model_switch_queued => config.model.id.to_string(),
             _ => model.to_string(),
         };
-        let opts = self.displayed_config(render_chat).options();
+        let displayed = self.displayed_config(render_chat);
+        let opts = displayed.options();
         let status = if self.focused_streaming() {
             Status::Streaming
         } else if render_chat == 0 && matches!(self.status, Status::Error { .. }) {
@@ -592,7 +593,7 @@ impl App {
             retry_info: chat.retry_info.as_ref(),
             thinking_label: opts.thinking.status_label(),
             fast: opts.fast,
-            workflow: self.displayed_config(render_chat).workflow(),
+            workflow: displayed.workflow(),
             yolo: self.permissions.is_yolo(),
             restricted: self.trust_question.is_some(),
             restoring: self.restoring.load(Ordering::Relaxed),
@@ -600,10 +601,7 @@ impl App {
             displayed_agent: chat.agent_id,
             suppress_status_content: self.suppress_status_content.load(Ordering::Acquire),
             hover: self.hover,
-            thinking_supported: config.as_ref().map_or_else(
-                || self.root_config().model.supports_thinking() == Some(true),
-                |config| config.model.supports_thinking() == Some(true),
-            ),
+            thinking_supported: displayed.thinking_supported(),
             storage: self.storage_status,
             storage_refusal: self.storage_refusal.as_deref(),
         };

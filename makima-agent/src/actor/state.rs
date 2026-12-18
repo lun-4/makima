@@ -10,9 +10,8 @@ use super::tickets::{CompactionHandle, TurnOrigin, TurnTicket};
 use super::tool_lifecycle::ToolMailbox;
 use super::types::{ActorLifecycle, ActorStatus, EffectiveAgentConfig};
 use super::{
-    ActorEvent, ActorInner, ActorWork, AdmissionPolicyConstraint, ConfigFollower,
-    ExtractedCompaction, ProcessingWork, SubmissionPresentation, correlation_run_id, delivery,
-    inbox, prepared,
+    ActorEvent, ActorInner, ActorWork, AdmissionPolicyConstraint, ExtractedCompaction,
+    ProcessingWork, SubmissionPresentation, correlation_run_id, delivery, inbox, prepared,
 };
 use crate::AgentInput;
 use crate::agent::compaction::{CompactionOutcome, CompactionReport};
@@ -91,7 +90,6 @@ pub(crate) struct ActorState {
     pub(super) prepared_publication: Option<prepared::PreparedPublicationState>,
     pub(super) config_publication: Option<Arc<()>>,
     pub(super) config_observers: Vec<flume::Sender<ConfigCommit>>,
-    pub(super) config_followers: Vec<ConfigFollower>,
     pub(super) event_observers: Vec<flume::Sender<ActorEvent>>,
     pub(super) graph_observers: Vec<(AgentId, flume::Sender<(AgentId, ActorEvent)>)>,
     pub(super) next_operation_id: u64,
@@ -380,7 +378,6 @@ impl ActorState {
             self.event_observers.clear();
             self.graph_observers.clear();
             self.config_observers.clear();
-            self.config_followers.clear();
         }
     }
 
@@ -518,7 +515,6 @@ impl ActorState {
             prepared_publication: None,
             config_publication: None,
             config_observers: Vec::new(),
-            config_followers: Vec::new(),
             event_observers: Vec::new(),
             graph_observers: Vec::new(),
             next_operation_id: 0,

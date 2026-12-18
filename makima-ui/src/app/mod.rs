@@ -963,14 +963,28 @@ impl App {
     }
 
     pub(crate) fn stage_plan_selection(&mut self, selection: ModelSelectionPatch) {
+        self.stage_plan(selection, false);
+    }
+
+    /// Stages {selection} for the implementation; {model_picked} marks that
+    /// the user picked its model, also when it names none.
+    fn stage_plan(&mut self, selection: ModelSelectionPatch, model_picked: bool) {
         if let (Some(target), Some(path)) = (self.focused_plan_agent(), self.focused_plan_path())
-            && let Err(error) =
-                makima_agent::plan_state::set_staged_model(&target, &path, selection.clone())
+            && let Err(error) = makima_agent::plan_state::set_staged_model(
+                &target,
+                &path,
+                selection.clone(),
+                model_picked,
+            )
         {
             self.flash(error.to_string());
             return;
         }
-        self.plan_form.set_implementation_selection(selection);
+        if model_picked {
+            self.plan_form.pick_implementation_selection(selection);
+        } else {
+            self.plan_form.set_implementation_selection(selection);
+        }
     }
 
     fn sync_plan_form_target(&mut self) {
@@ -1021,8 +1035,14 @@ impl App {
                 })
             {
                 let staged = entry.staged_model.clone().unwrap_or_default();
-                if self.plan_form.implementation_selection() != &staged {
-                    self.plan_form.set_implementation_selection(staged);
+                if self.plan_form.implementation_selection() != &staged
+                    || self.plan_form.model_picked() != entry.model_picked
+                {
+                    if entry.model_picked {
+                        self.plan_form.pick_implementation_selection(staged);
+                    } else {
+                        self.plan_form.set_implementation_selection(staged);
+                    }
                 }
                 self.plan_form.restore_ready(entry.written);
             }
@@ -1719,13 +1739,16 @@ impl App {
             }
             MenuAction::Mode(key) => vec![Action::ChangeMode(key)],
             MenuAction::Thinking(thinking) => {
-                vec![Action::SelectModel(ModelSelectionPatch {
-                    settings: ModelSettingsPatch {
-                        thinking: Some(thinking),
-                        fast: None,
+                vec![Action::SelectModel {
+                    selection: ModelSelectionPatch {
+                        settings: ModelSettingsPatch {
+                            thinking: Some(thinking),
+                            fast: None,
+                        },
+                        ..ModelSelectionPatch::default()
                     },
-                    ..ModelSelectionPatch::default()
-                })]
+                    model_picked: false,
+                }]
             }
         }
     }
@@ -2190,7 +2213,7 @@ impl App {
             let selection = self.plan_form.implementation_selection().clone();
             if selection != before {
                 self.plan_form.set_implementation_selection(before);
-                self.stage_plan_selection(selection);
+                self.stage_plan(selection, true);
             }
             let action = self.plan_form.handle_key(key);
             if action != PlanFormAction::Passthrough {
@@ -2336,7 +2359,7 @@ impl App {
                 let target = self.model_picker_target.clone();
                 self.close_model_picker();
                 if purpose == ModelPickerPurpose::PlanImplementation {
-                    self.stage_plan_selection(selection);
+                    self.stage_plan(selection, true);
                     vec![]
                 } else if let Some(target) = target {
                     vec![Action::SelectPinnedModel {
@@ -2344,7 +2367,10 @@ impl App {
                         selection,
                     }]
                 } else {
-                    vec![Action::SelectModel(selection)]
+                    vec![Action::SelectModel {
+                        selection,
+                        model_picked: true,
+                    }]
                 }
             }
             ModelPickerAction::AssignTier(model, tier) => vec![Action::AssignTier(model, tier)],
@@ -3109,7 +3135,8 @@ impl App {
             // A snapshot dropped here degrades the tool body to llm_output.
             if let AgentEvent::ToolSnapshot { id, .. }
             | AgentEvent::ToolHeaderSnapshot { id, .. }
-            | AgentEvent::LiveToolBuf { id, .. } = &envelope.event
+            | AgentEvent::LiveToolBuf { id, .. }
+            | AgentEvent::ToolAgentLink { id, .. } = &envelope.event
             {
                 tracing::debug!(
                     tool_id = %id,
@@ -3718,7 +3745,10 @@ impl App {
                 vec![Action::RefreshModels]
             }
             BuiltinOperation::SetModel { model } => vec![Action::ChangeModel(model)],
-            BuiltinOperation::SelectModel(selection) => vec![Action::SelectModel(selection)],
+            BuiltinOperation::SelectModel(selection) => vec![Action::SelectModel {
+                selection,
+                model_picked: false,
+            }],
             BuiltinOperation::OpenThemePicker => {
                 self.theme_picker.open();
                 self.command_runtime
@@ -4416,6 +4446,7 @@ impl App {
         vec![Action::ApprovePlan {
             clear_context,
             selection: self.plan_form.implementation_selection().clone(),
+            model_picked: self.plan_form.model_picked(),
             parallel: self.plan_form.parallel(),
             path,
         }]

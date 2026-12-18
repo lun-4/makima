@@ -19,6 +19,15 @@ function M.nonempty(value)
   return type(value) == "string" and value ~= "" and value or nil
 end
 
+-- {value} when it is a boolean, else nil. An `and value or nil` would turn
+-- false into nil, which reads as "unknown" instead of "no".
+function M.flag(value)
+  if type(value) == "boolean" then
+    return value
+  end
+  return nil
+end
+
 -- Environment variable {name}; unset and empty both read as nil.
 function M.env(name)
   return M.nonempty(makima.uv.os_getenv(name))

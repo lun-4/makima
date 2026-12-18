@@ -343,11 +343,12 @@ impl DefaultsStore {
         self.persist()
     }
 
-    /// Saves `level` and answers whether it is what the store holds once the
-    /// write is done, so a newer choice that landed first is reported, not
-    /// hidden behind a success.
-    pub fn save_thinking(&self, level: StoredThinking) -> Result<(), ConfirmError> {
-        self.record(None, Some(level));
+    /// Saves `level` as the thinking choice made at `sequence` and answers
+    /// whether it is what the store holds once the write is done, so a newer
+    /// choice, recorded first or landed from another process, is reported,
+    /// not hidden behind a success.
+    pub fn save_thinking(&self, sequence: u64, level: StoredThinking) -> Result<(), ConfirmError> {
+        self.record_ordered(sequence, || true, None, Some(level));
         self.confirm_thinking(level)
     }
 
@@ -850,6 +851,18 @@ mod tests {
             first.confirm_thinking(HIGH),
             Err(ConfirmError::Superseded)
         ));
+    }
+
+    #[test]
+    fn a_thinking_save_ordered_before_a_newer_choice_is_dropped() {
+        let (_directory, store) = store();
+        let earlier = store.next_sequence();
+        assert!(store.record_ordered(store.next_sequence(), || true, None, Some(HIGH)));
+        assert!(matches!(
+            store.save_thinking(earlier, LOW),
+            Err(ConfirmError::Superseded)
+        ));
+        assert_eq!(store.current().thinking, Some(HIGH));
     }
 
     #[test]

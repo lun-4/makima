@@ -34,7 +34,7 @@ use crate::command_runtime::CommandRuntime;
 use crate::model_capabilities::ModelCapabilityCache;
 
 use super::{
-    LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR, NOT_LIVE_ERR, OpenedSessions,
+    LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR, NOT_LIVE_ERR,
     PreparedSessionRuntime, SessionLockState, SessionRuntime,
 };
 
@@ -69,7 +69,6 @@ pub(super) struct SpawnCtx {
     pub(super) command_runtime: Arc<CommandRuntime>,
     pub(super) model_capabilities: Arc<ModelCapabilityCache>,
     pub(super) trust_question: Option<TrustQuestion>,
-    pub(super) opened_sessions: OpenedSessions,
 }
 
 pub(super) struct UiSessionServices;
@@ -227,8 +226,6 @@ impl SpawnCtx {
         }));
         options.file_write_locks = Some(Arc::clone(&self.file_write_locks));
         let initial_wd = PathBuf::from(&session.cwd);
-        let session_id = session.id;
-        options.reopened = self.opened_sessions.contains(session_id);
         // A new tab can be seeded from its focused tab rather than the startup model.
         let model = if !session.checkpoint_required() {
             supplied_model.inspect(|model| session.model = model.id.clone())
@@ -346,7 +343,6 @@ impl SpawnCtx {
             mcp_handle: self.mcp_handle.clone(),
             provider,
             resumed,
-            opened: self.opened_sessions.clone(),
             #[cfg(test)]
             before_publish: None,
         })

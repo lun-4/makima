@@ -34,6 +34,7 @@ const NORMAL_LABEL: &str = " [normal]";
 const YOLO_LABEL: &str = " [yolo]";
 const YOLO_DIM_FACTOR: f32 = 0.15;
 const SUBAGENT_LABEL_PREFIX: &str = "\u{21b3} ";
+const THINKING_PENDING_MARKER: &str = "?";
 pub(crate) const STORAGE_DISCONNECTED_LABEL: &str = "storage disconnected";
 const SECS_PER_MINUTE: u64 = 60;
 const SECS_PER_HOUR: u64 = 3600;
@@ -79,7 +80,9 @@ pub struct StatusBarContext<'a> {
     pub displayed_agent: Option<AgentId>,
     pub suppress_status_content: bool,
     pub hover: Option<ClickTarget>,
-    pub thinking_supported: bool,
+    /// `None` until discovery says whether the model thinks. The chosen level
+    /// is kept meanwhile but not sent, so its chip carries a pending marker.
+    pub thinking_supported: Option<bool>,
     pub storage: StoreStatus,
     pub storage_refusal: Option<&'a str>,
 }
@@ -312,8 +315,13 @@ impl StatusBar {
 
                 if let Some(ref label) = ctx.thinking_label {
                     thinking_idx = Some(rest_spans.len());
+                    let pending = if ctx.thinking_supported.is_none() {
+                        THINKING_PENDING_MARKER
+                    } else {
+                        ""
+                    };
                     rest_spans.push(Span::styled(
-                        format!(" [{label}]"),
+                        format!(" [{label}{pending}]"),
                         if hovered(ClickTarget::ThinkingChip) {
                             theme::current()
                                 .status_dim
@@ -322,7 +330,7 @@ impl StatusBar {
                             theme::current().status_dim
                         },
                     ));
-                } else if ctx.thinking_supported {
+                } else if ctx.thinking_supported == Some(true) {
                     thinking_idx = Some(rest_spans.len());
                     rest_spans.push(Span::styled(
                         " [thinking: off]",
@@ -660,6 +668,7 @@ mod tests {
 
     use super::*;
     use crate::repaint::expect::QUIET;
+    use makima_providers::{Effort, ThinkingConfig, ThinkingConfigExt};
     use ratatui::buffer::Buffer;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -726,7 +735,7 @@ mod tests {
             displayed_agent: None,
             suppress_status_content: false,
             hover: None,
-            thinking_supported: false,
+            thinking_supported: Some(false),
             storage: StoreStatus::Connected,
             storage_refusal: None,
         }
@@ -1119,6 +1128,25 @@ mod tests {
         assert_eq!(bar.set_writer_warning(Some(WARNING.into())), Dirty::NO);
         assert_eq!(bar.set_writer_warning(None), Dirty::YES);
         assert!(bar.writer_warning.is_none());
+    }
+
+    /// Until discovery answers, the chosen level is kept but requests go out
+    /// with thinking off, so the chip must not claim the level is in use.
+    #[test_case(Some(true), " [thinking: high]"  ; "known_thinking_model_shows_the_level")]
+    #[test_case(None,       " [thinking: high?]" ; "unknown_model_marks_the_level_pending")]
+    fn thinking_chip_marks_an_unconfirmed_level(supported: Option<bool>, expected: &str) {
+        let ctx = StatusBarContext {
+            thinking_label: ThinkingConfig::Effort(Effort::High).status_label(),
+            thinking_supported: supported,
+            ..context(&Status::Idle)
+        };
+        let (text, _, hits) = draw(&StatusBar::new(FLASH_TTL, test_cwd()), &ctx, BAR_WIDTH);
+        assert!(text.contains(expected), "{text}");
+        assert!(
+            hits.iter()
+                .any(|hit| hit.target == ClickTarget::ThinkingChip),
+            "a pending level must stay clickable"
+        );
     }
 
     #[test_case(StoreStatus::Disconnected { since_ms: 0 } => true ; "disconnected_shows_the_outage")]

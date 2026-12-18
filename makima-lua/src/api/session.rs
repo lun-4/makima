@@ -345,10 +345,14 @@ async fn set_title(
     roundtrip(lua, tx, req).await
 }
 
-/// Persists the default thinking setting for new sessions without changing
-/// any live session. Every frontend starts a blank session on it, ahead of
-/// `always_thinking`. `settings.thinking` is a thinking setting as
-/// `Agent:set_model` accepts it. It returns once the value is on disk, with the write error
+/// Writes the default thinking setting for new sessions directly, without
+/// changing any live session or the saved model. Every frontend starts a
+/// blank session on it, ahead of `always_thinking`. It is ordered as a choice
+/// made when it is called, so a later choice replaces it. To save a level the
+/// user just picked for the main agent, pass `{ save_default = true }` to
+/// `Agent:set_model` instead, which orders the choice where it commits and
+/// saves the model with it while none is saved. `settings.thinking` is a
+/// thinking setting as `Agent:set_model` accepts it. It returns once the value is on disk, with the write error
 /// when it is not, or an error when a newer choice replaced it. Print saves nothing, so there it returns an error and
 /// leaves the saved default alone.
 ///
@@ -368,33 +372,19 @@ async fn set_default_thinking(lua: Lua, settings: Value) -> LuaResult<Pair<Value
     let thinking = try_pair!(thinking_setting(settings));
     let state_dir = try_pair!(host_state_dir(&lua));
     let store = DefaultsStore::shared(&state_dir);
-    try_pair!(smol::unblock(move || store.save_thinking(thinking.into())).await);
+    let sequence = store.next_sequence();
+    try_pair!(smol::unblock(move || store.save_thinking(sequence, thinking.into())).await);
     Ok((Some(settings_value(&lua, thinking)?), None))
 }
 
-fn thinking_setting(settings: Value) -> Result<ThinkingConfig, String> {
-    from_lua::<ModelSettingsPatch>(settings)
-        .map_err(|error| error_text(&error))?
-        .thinking
-        .ok_or_else(|| MISSING_THINKING.to_owned())
-}
-
-fn settings_value(lua: &Lua, thinking: ThinkingConfig) -> LuaResult<Value> {
-    let settings = ModelSettingsPatch {
-        thinking: Some(thinking),
-        fast: None,
-    };
-    to_lua(lua, &settings)
-}
-
 /// Waits for the default thinking recorded so far to be written and answers
-/// whether the files hold `settings.thinking`. Setting the main agent's thinking with
-/// `Agent:set_model` records it as the default; this reports that save's
-/// outcome without recording again, so it cannot overwrite a newer choice
-/// another agent or process made since. It errors when that choice replaced
-/// that setting, or when the write failed. Print saves nothing, so there it returns an error.
+/// whether the files hold `settings.thinking`. `Agent:set_model` with
+/// `{ save_default = true }` records the main agent's level as the default;
+/// this reports that save's outcome without recording again, so it cannot
+/// overwrite a newer choice another agent or process made since. It errors
+/// when that choice replaced that setting, or when the write failed. Print saves nothing, so there it returns an error.
 ///
-/// @param settings table Model settings `{thinking}` that were just applied; `Agent:config(ctx).model` passes as is.
+/// @param settings table Model settings `{thinking}` that were just applied; the selection `Agent:set_model` returns passes as is.
 /// @return (table|nil, string|nil) `{thinking}` with the normalized setting, or nil and an error.
 /// @example
 /// local _, err = makima.session.confirm_default_thinking({ thinking = "medium" })
@@ -412,6 +402,21 @@ async fn confirm_default_thinking(lua: Lua, settings: Value) -> LuaResult<Pair<V
     let store = DefaultsStore::shared(&state_dir);
     try_pair!(smol::unblock(move || store.confirm_thinking(thinking.into())).await);
     Ok((Some(settings_value(&lua, thinking)?), None))
+}
+
+fn thinking_setting(settings: Value) -> Result<ThinkingConfig, String> {
+    from_lua::<ModelSettingsPatch>(settings)
+        .map_err(|error| error_text(&error))?
+        .thinking
+        .ok_or_else(|| MISSING_THINKING.to_owned())
+}
+
+fn settings_value(lua: &Lua, thinking: ThinkingConfig) -> LuaResult<Value> {
+    let settings = ModelSettingsPatch {
+        thinking: Some(thinking),
+        fast: None,
+    };
+    to_lua(lua, &settings)
 }
 
 /// Whether this frontend saves preferences. Print does not, so a caller can
@@ -529,6 +534,27 @@ mod tests {
         assert_eq!(error.is_some(), blocked);
         let on_disk = read_prefs(&StateDir::from_path(directory.path().to_path_buf()));
         assert_eq!(on_disk.default_thinking.is_some(), !blocked);
+    }
+
+    #[test]
+    fn set_default_thinking_outranks_a_choice_ordered_before_it() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let store = DefaultsStore::shared(&StateDir::from_path(directory.path().to_path_buf()));
+        let lua = lua_with_session(None);
+        lua.set_app_data(StateDirOverride(directory.path().to_path_buf()));
+        let earlier = store.next_sequence();
+        let (_, error): (Option<Table>, Option<String>) = smol::block_on(
+            lua.load("return session.set_default_thinking({ thinking = 'high' })")
+                .eval_async(),
+        )
+        .unwrap();
+        assert_eq!(error, None);
+        let low = parse_thinking("low").unwrap().into();
+        assert!(!store.record_ordered(earlier, || true, None, Some(low)));
+        assert_eq!(
+            store.current().thinking,
+            Some(parse_thinking("high").unwrap().into())
+        );
     }
 
     #[test]

@@ -1,8 +1,8 @@
 -- /thinking selector: pick an effort level by navigating left/right and
 -- confirm with Enter. Any argument passes straight through to the target
--- agent's set_model. On the main agent the level is also saved as the default
--- for new sessions, even when it was already set. The flash says the default
--- is saving, then claims it only once the save succeeded, or says it is
+-- agent's set_model, which on the main agent also saves the committed level
+-- as the default for new sessions, even when it was already set. The flash
+-- says the default is saving, then claims it only once the save succeeded, or says it is
 -- pending when another process holds the save; a subagent's level is never saved. Without an
 -- interactive UI the selector has nowhere to open, so only the argument form
 -- works there. A level that cannot be set fails the command; the M-t keymap
@@ -72,7 +72,7 @@ local function is_root(ctx, agent)
 end
 
 local function set_thinking(ctx, agent, mode)
-  local committed, err = agent:set_model(ctx, { thinking = mode })
+  local committed, err = agent:set_model(ctx, { thinking = mode }, { save_default = true })
   if not committed then
     fail(err)
   end

@@ -1,9 +1,7 @@
-use makima_domain::LockExt;
-use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use color_eyre::Result;
@@ -93,22 +91,6 @@ pub(super) fn rollback_startup_runtimes(mut runtimes: Vec<SessionRuntime>) {
 
 static NEXT_RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-/// Sessions this process has published as a tab. Bringing one back, after a
-/// plugin reload or once its tab closed, is then a tab switch and not a
-/// resume. The caller keeps one across every event loop it runs.
-#[derive(Clone, Default)]
-pub struct OpenedSessions(Arc<Mutex<HashSet<MakimaId>>>);
-
-impl OpenedSessions {
-    pub(super) fn contains(&self, id: MakimaId) -> bool {
-        self.0.lock_unpoisoned().contains(&id)
-    }
-
-    fn insert(&self, id: MakimaId) {
-        self.0.lock_unpoisoned().insert(id);
-    }
-}
-
 /// Closes {coordinator}, waiting at most `SESSION_OP_TIMEOUT` for its loop to
 /// finish. One already closed or retired has nothing left to wait for.
 pub(super) async fn close_coordinator(coordinator: &SessionCoordinatorHandle) {
@@ -190,7 +172,6 @@ pub(super) struct PreparedSessionRuntime {
     pub(super) mcp_handle: Option<McpHandle>,
     pub(super) provider: Option<PreparedProvider>,
     pub(super) resumed: bool,
-    pub(super) opened: OpenedSessions,
     #[cfg(test)]
     pub(super) before_publish: Option<Box<dyn FnOnce() -> Result<(), String> + Send>>,
 }
@@ -250,7 +231,6 @@ impl PreparedSessionRuntime {
                 return Err((error, session_lock));
             }
         };
-        self.opened.insert(session.session_id.id());
         if let Some(provider) = self.provider {
             startup_model_slot.install(provider.model, provider.provider);
         }

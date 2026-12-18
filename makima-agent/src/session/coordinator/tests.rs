@@ -6,13 +6,13 @@ use crate::agent::{PromptSlotSource, TurnSetup};
 use crate::context::root_context;
 use crate::manager::{AgentLimits, AgentManagerHandle, ResidentInitialization};
 use crate::modes::{ModeDef, ModeId};
-use crate::session::defaults::{follow_root, saved_prefs};
+use crate::session::defaults::saved_prefs;
 use crate::session::options::OptionsCheckpoint;
 use crate::test_util::HANG_GUARD;
 use crate::test_util::MockBackend;
 use crate::tools::{LocalTools, NullProvider, ToolRegistry};
 use crate::{AgentInput, AgentMode, ModeRegistry, RunSettings, TurnContext};
-use makima_domain::{ModelSelectionPatch, ModelSettingsPatch, StoredThinking};
+use makima_domain::{ModelSelectionPatch, ModelSettingsPatch};
 use makima_providers::Effort;
 use makima_providers::PreparedProvider;
 use makima_providers::model::FastSupport;
@@ -35,6 +35,8 @@ const FAILED: &str = "failed";
 const CAPABLE_MODEL: &str = "anthropic/claude-opus-4-8";
 const FAST_TIER_TARGET: &str = "openai/gpt-5";
 const NO_THINKING_TARGET: &str = "ollama/llama3";
+const HIGH: ThinkingConfig = ThinkingConfig::Effort(Effort::High);
+const LOW: ThinkingConfig = ThinkingConfig::Effort(Effort::Low);
 const RELOAD_INSTRUCTIONS: &str = "Use the reloaded root instructions.";
 
 /// {spec} with the capabilities the tests give it: the capable model
@@ -3277,9 +3279,12 @@ fn model_discovery_checkpoint_failure_preserves_definition() {
     });
 }
 
-/// A published root on `storage` whose defaults follower is live while
-/// its coordinator is.
-fn followed_root(storage: &StateDir, save_opening: bool) -> (SessionCoordinatorHandle, AgentRef) {
+/// A root on `CAPABLE_MODEL` at `thinking`, whose session is published with
+/// `storage` for the defaults of new sessions.
+fn published_root(
+    storage: &StateDir,
+    thinking: ThinkingConfig,
+) -> (SessionCoordinatorHandle, AgentRef) {
     let mut params = params(MakimaId::generate(), writer(false));
     params.definitions = builtin_option_definitions(
         &ModelId::parse(CAPABLE_MODEL).unwrap(),
@@ -3287,38 +3292,64 @@ fn followed_root(storage: &StateDir, save_opening: bool) -> (SessionCoordinatorH
         false,
         false,
         false,
-        ThinkingConfig::Off,
+        thinking,
     );
     let coordinator = SessionCoordinatorHandle::register(params).unwrap();
     let mut config = (*projection_config(false)).clone();
     config.settings.model = test_model(CAPABLE_MODEL);
+    config.settings.thinking = thinking;
     let agent = bind_config(&coordinator, config, Arc::default());
-    let published = coordinator.clone();
-    follow_root(
-        storage,
-        &agent.actor().unwrap(),
-        move || published.is_published(),
-        save_opening,
-    );
+    coordinator.save_defaults_in(storage);
     (coordinator, agent)
 }
 
-async fn commit_root(agent: &AgentRef, spec: &str, thinking: Option<ThinkingConfig>) {
+fn committed(agent: &AgentRef) -> Arc<EffectiveAgentConfig> {
+    agent.actor().unwrap().effective_config().unwrap()
+}
+
+async fn commit_root(agent: &AgentRef, change: ConfigChange) {
     agent
         .actor()
         .unwrap()
         .reserve_prepared_operation(None)
         .unwrap()
-        .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
-            model: Some(PreparedProvider {
-                provider: Arc::new(NullProvider),
-                model: test_model(spec),
-            }),
-            thinking,
-            ..Default::default()
-        })))
+        .commit_when_ready(Some(change))
         .await
         .unwrap();
+}
+
+fn prepared(spec: &str) -> PreparedProvider {
+    PreparedProvider {
+        provider: Arc::new(NullProvider),
+        model: test_model(spec),
+    }
+}
+
+fn refresh_to_no_thinking(config: &EffectiveAgentConfig) -> ConfigChange {
+    let mut model = config.model.clone();
+    model.thinking_support = Some(ThinkingSupport::No);
+    ConfigChange::Refresh {
+        expected: PreparedProvider {
+            provider: Arc::clone(&config.provider),
+            model: config.model.clone(),
+        },
+        replacement: PreparedProvider {
+            provider: Arc::clone(&config.provider),
+            model,
+        },
+    }
+}
+
+fn empty_patch(_: &EffectiveAgentConfig) -> ConfigChange {
+    ConfigChange::Patch(ConfigPatch::default())
+}
+
+fn model_and_thinking_patch(_: &EffectiveAgentConfig) -> ConfigChange {
+    ConfigChange::Patch(ConfigPatch {
+        model: Some(prepared(FAST_TIER_TARGET)),
+        thinking: Some(LOW),
+        ..Default::default()
+    })
 }
 
 fn on_disk(storage: &StateDir) -> SavedDefaults {
@@ -3328,34 +3359,25 @@ fn on_disk(storage: &StateDir) -> SavedDefaults {
     }
 }
 
-#[test_case(true; "resumed_session")]
-#[test_case(false; "new_session")]
-fn root_config_changes_save_the_new_session_defaults(resumed: bool) {
+#[test]
+fn explicit_root_choices_save_the_new_session_defaults() {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(directory.path().to_path_buf());
         let store = DefaultsStore::shared(&storage);
-        let (coordinator, _root) = followed_root(&storage, resumed);
-        let opening = SavedDefaults {
-            model: Some(ModelId::parse(CAPABLE_MODEL).unwrap()),
-            thinking: Some(StoredThinking::Off),
-        };
-        assert_eq!(
-            store.current(),
-            if resumed {
-                opening
-            } else {
-                SavedDefaults::default()
-            }
-        );
+        let (coordinator, _root) = published_root(&storage, ThinkingConfig::Off);
+        assert_eq!(store.current(), SavedDefaults::default());
         coordinator
             .set_option(THINKING_OPTION_ID, "high")
             .await
             .unwrap();
-        let high = Some(StoredThinking::Effort {
-            level: Effort::High,
-        });
-        assert_eq!(saved_prefs(&storage).default_thinking, high);
+        assert_eq!(
+            store.current(),
+            SavedDefaults {
+                model: Some(ModelId::parse(CAPABLE_MODEL).unwrap()),
+                thinking: Some(HIGH.into()),
+            }
+        );
         coordinator
             .set_model(ModelSelectionPatch::from(
                 ModelId::parse(FAST_TIER_TARGET).unwrap(),
@@ -3377,30 +3399,81 @@ fn root_config_changes_save_the_new_session_defaults(resumed: bool) {
     });
 }
 
-#[test]
-fn provider_swap_with_the_same_values_saves_nothing() {
+#[test_case(refresh_to_no_thinking; "metadata_refresh")]
+#[test_case(empty_patch; "an_empty_patch")]
+#[test_case(model_and_thinking_patch; "a_model_and_thinking_patch")]
+fn automatic_root_commits_save_nothing(change: fn(&EffectiveAgentConfig) -> ConfigChange) {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(directory.path().to_path_buf());
         let store = DefaultsStore::shared(&storage);
-        let (coordinator, root) = followed_root(&storage, false);
-        let before = root.actor().unwrap().config_snapshot().unwrap().generation;
-        commit_root(&root, CAPABLE_MODEL, None).await;
-        let after = root.actor().unwrap().config_snapshot().unwrap().generation;
-        assert_ne!(after, before);
+        let (coordinator, root) = published_root(&storage, HIGH);
+        commit_root(&root, change(&committed(&root))).await;
         assert_eq!(store.current(), SavedDefaults::default());
         store.persist().unwrap();
         assert_eq!(on_disk(&storage), SavedDefaults::default());
-        let high = ThinkingConfig::Effort(Effort::High);
-        commit_root(&root, CAPABLE_MODEL, Some(high)).await;
+        coordinator.close().await.unwrap();
+    });
+}
+
+#[test_case(FAST_TIER_TARGET; "unknown_thinking_support")]
+#[test_case(NO_THINKING_TARGET; "no_thinking_support")]
+fn a_model_only_choice_leaves_the_saved_thinking(target: &str) {
+    smol::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let store = DefaultsStore::shared(&storage);
+        let (coordinator, _root) = published_root(&storage, ThinkingConfig::Off);
+        coordinator
+            .set_option(THINKING_OPTION_ID, "high")
+            .await
+            .unwrap();
+        coordinator
+            .set_model(ModelSelectionPatch::from(ModelId::parse(target).unwrap()))
+            .await
+            .unwrap();
         assert_eq!(
             store.current(),
             SavedDefaults {
-                model: Some(ModelId::parse(CAPABLE_MODEL).unwrap()),
-                thinking: Some(high.into()),
+                model: Some(ModelId::parse(target).unwrap()),
+                thinking: Some(HIGH.into()),
             }
         );
         coordinator.close().await.unwrap();
+    });
+}
+
+#[test]
+fn reselecting_the_current_thinking_saves_it() {
+    smol::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let store = DefaultsStore::shared(&storage);
+        let (coordinator, root) = published_root(&storage, HIGH);
+        coordinator
+            .set_option(THINKING_OPTION_ID, "high")
+            .await
+            .unwrap();
+        assert_eq!(committed(&root).thinking, HIGH);
+        assert_eq!(store.current().thinking, Some(HIGH.into()));
+        coordinator.close().await.unwrap();
+    });
+}
+
+#[test]
+fn a_choice_ordered_before_another_roots_newer_choice_is_dropped() {
+    smol::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let store = DefaultsStore::shared(&storage);
+        let (first, first_root) = published_root(&storage, HIGH);
+        let (second, _second_root) = published_root(&storage, ThinkingConfig::Off);
+        let late = first.order_default_choice().unwrap();
+        second.set_option(THINKING_OPTION_ID, "low").await.unwrap();
+        late.save(&committed(&first_root), false, true);
+        assert_eq!(store.current().thinking, Some(LOW.into()));
+        first.close().await.unwrap();
+        second.close().await.unwrap();
     });
 }
 
@@ -3410,20 +3483,26 @@ fn a_retired_root_cannot_overwrite_the_next_roots_defaults() {
         let directory = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(directory.path().to_path_buf());
         let store = DefaultsStore::shared(&storage);
-        let (older, older_root) = followed_root(&storage, false);
-        let high = ThinkingConfig::Effort(Effort::High);
-        commit_root(&older_root, CAPABLE_MODEL, Some(high)).await;
-        assert_eq!(saved_prefs(&storage).default_thinking, Some(high.into()));
-        let (newer, _newer_root) = followed_root(&storage, true);
+        let (older, older_root) = published_root(&storage, ThinkingConfig::Off);
+        older.set_option(THINKING_OPTION_ID, "high").await.unwrap();
+        assert_eq!(saved_prefs(&storage).default_thinking, Some(HIGH.into()));
+        let late = older.order_default_choice().unwrap();
+        let (newer, _newer_root) = published_root(&storage, ThinkingConfig::Off);
         older.retire();
-        commit_root(&older_root, FAST_TIER_TARGET, None).await;
-        let opening = SavedDefaults {
+        assert!(older.order_default_choice().is_none());
+        commit_root(
+            &older_root,
+            model_and_thinking_patch(&committed(&older_root)),
+        )
+        .await;
+        late.save(&committed(&older_root), true, true);
+        let saved = SavedDefaults {
             model: Some(ModelId::parse(CAPABLE_MODEL).unwrap()),
-            thinking: Some(StoredThinking::Off),
+            thinking: Some(HIGH.into()),
         };
-        assert_eq!(store.current(), opening);
+        assert_eq!(store.current(), saved);
         store.persist().unwrap();
-        assert_eq!(on_disk(&storage), opening);
+        assert_eq!(on_disk(&storage), saved);
         newer.close().await.unwrap();
     });
 }

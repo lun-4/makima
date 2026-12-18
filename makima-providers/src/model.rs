@@ -345,13 +345,13 @@ impl Model {
         self.fast_support == Some(FastSupport::Pending)
     }
 
-    /// Reconciles settings with what the model supports. Called once before
-    /// every request so UI state, restored sessions, and subagent flags all go
-    /// through the same gate. Thinking clamps both ways: down to `Off` when
-    /// unsupported, up to minimal effort when required.
-    pub fn clamp(&self, settings: ModelSettings) -> ModelSettings {
+    /// Reconciles settings an agent keeps with what the model is known to
+    /// support. Thinking turns off only on a model known not to think, so a
+    /// choice survives until discovery answers, and rises to minimal effort
+    /// when required.
+    pub fn reconcile(&self, settings: ModelSettings) -> ModelSettings {
         ModelSettings {
-            thinking: if self.supports_thinking() != Some(true) {
+            thinking: if self.supports_thinking() == Some(false) {
                 ThinkingConfig::Off
             } else if self.requires_thinking() && !settings.thinking.enabled() {
                 ThinkingConfig::Effort(Effort::Minimal)
@@ -362,14 +362,32 @@ impl Model {
         }
     }
 
+    /// The settings a request sends: [`Self::reconcile`], with thinking off
+    /// until the model is known to think. Called once before every request so
+    /// UI state, restored sessions, and subagent flags all go through the same
+    /// gate.
+    pub fn clamp(&self, settings: ModelSettings) -> ModelSettings {
+        let settings = self.reconcile(settings);
+        ModelSettings {
+            thinking: if self.supports_thinking() == Some(true) {
+                settings.thinking
+            } else {
+                ThinkingConfig::Off
+            },
+            ..settings
+        }
+    }
+
     /// The complete selection a request to this model makes under {settings}.
     pub fn select(&self, settings: ModelSettings) -> ModelSelection {
         ModelSelection::new(self.id.clone(), self.clamp(settings))
     }
 
-    /// The same selection, carrying the whole model.
+    /// The selection an agent keeps on this model, carrying the whole model:
+    /// settings as [`Self::reconcile`] leaves them, so a level chosen before
+    /// discovery answers reads as chosen, not as the request sends it.
     pub fn resolve(self, settings: ModelSettings) -> ModelResolved {
-        let settings = self.clamp(settings);
+        let settings = self.reconcile(settings);
         ModelSelection::new(self, settings)
     }
 
