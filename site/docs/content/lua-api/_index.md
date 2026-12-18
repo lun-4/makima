@@ -4628,6 +4628,11 @@ Bind a key to a Lua function, just like `vim.keymap.set`. Only
 normal mode (`"n"`) is supported right now. If {lhs} is already
 mapped, the old binding is replaced and a warning is logged.
 
+Without control, shift is part of the character it types: `"<S-a>"` is
+`"A"`, and `"<S-Space>"` is `"<Space>"`. `"<S-1>"` is `"1"`, so bind
+`"!"` for Shift+1 on a US layout. With alt, only letters work this way:
+terminals send Alt+Shift+1 as either `"<M-S-1>"` or `"<M-!>"`.
+
 **Parameters:**
 
 - `{mode}` (`string`) Mode letter. Currently only `"n"` is accepted.

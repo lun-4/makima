@@ -1084,6 +1084,24 @@ fn override_shadows_builtin_ctrl_when_no_overlay_open() {
     );
 }
 
+#[test_case('A' ; "letter")]
+#[test_case('!' ; "symbol")]
+#[test_case(' ' ; "space")]
+fn override_fires_when_terminal_reports_shift_with_the_typed_char(typed: char) {
+    let mut app = test_app();
+    let _probe = install_override(&mut app, KeyCode::Char(typed), KeyModifiers::NONE);
+
+    let actions = app.update(Msg::Key(KeyEvent::new(
+        KeyCode::Char(typed),
+        KeyModifiers::SHIFT,
+    )));
+
+    assert!(
+        matches!(actions[..], [Action::RunKeybind(OVERRIDE_ID)]),
+        "{OVERRIDE_DISPATCHED}"
+    );
+}
+
 #[test]
 fn override_shadows_quit_builtin() {
     let mut app = test_app();

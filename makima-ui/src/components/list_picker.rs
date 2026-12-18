@@ -1,6 +1,7 @@
 use std::mem;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use makima_lua::normalize_key;
 use makima_match::{
     CompletionMatch, CompletionMatchOptions, CompletionRanking, compare_completion_matches,
     completion_match,
@@ -947,7 +948,7 @@ impl<T: PickerItem> Overlay for ListPicker<T> {
 }
 
 fn key_matches(key: KeyEvent, other: &KeyEvent) -> bool {
-    key.code == other.code && key.modifiers == other.modifiers
+    normalize_key(key.code, key.modifiers) == normalize_key(other.code, other.modifiers)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2531,6 +2532,19 @@ mod tests {
         let action = p.handle_key(ctrl_key(KeyCode::Char('s')));
         assert!(matches!(action, PickerAction::Select(ref e) if e.label == "B"));
         assert!(!p.is_open());
+    }
+
+    #[test_case(KeyCode::Char('a'), KeyCode::Char('A') ; "letter")]
+    #[test_case(KeyCode::Tab, KeyCode::BackTab ; "tab")]
+    fn shifted_submit_key_matches_what_terminals_send(bound: KeyCode, sent: KeyCode) {
+        let shifted = |code| KeyEvent::new(code, KeyModifiers::SHIFT);
+        let mut p = ListPicker::new().with_submit_keys(vec![shifted(bound)]);
+        p.open(entries(&["A"]), " Test ");
+
+        assert!(matches!(
+            p.handle_key(shifted(sent)),
+            PickerAction::Select(_)
+        ));
     }
 
     #[test]

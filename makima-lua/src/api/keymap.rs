@@ -274,7 +274,36 @@ fn parse_bracketed(inner: &str) -> Result<(KeyCode, KeyModifiers), String> {
     }
 
     let key = parse_key_name(rest)?;
-    Ok((key, modifiers))
+    Ok(normalize_key(key, modifiers))
+}
+
+/// Folds shift into the char it types, so `<S-a>`, and the `A` plus shift that
+/// terminals send, both compare equal to `A`. Control keeps the bit, and so
+/// does alt on a char with no single uppercase form, because Alt+Shift+1 can
+/// arrive as `1`. `BackTab` becomes Tab plus shift.
+pub fn normalize_key(code: KeyCode, mut modifiers: KeyModifiers) -> (KeyCode, KeyModifiers) {
+    let code = match code {
+        KeyCode::BackTab => {
+            modifiers |= KeyModifiers::SHIFT;
+            KeyCode::Tab
+        }
+        KeyCode::Char(c)
+            if modifiers.contains(KeyModifiers::SHIFT)
+                && !modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            let mut upper = c.to_uppercase();
+            let typed = match (upper.next(), upper.next()) {
+                (Some(single), None) => single,
+                _ => c,
+            };
+            if typed.is_uppercase() || !modifiers.contains(KeyModifiers::ALT) {
+                modifiers.remove(KeyModifiers::SHIFT);
+            }
+            KeyCode::Char(typed)
+        }
+        _ => code,
+    };
+    (code, modifiers)
 }
 
 fn parse_key_name(name: &str) -> Result<KeyCode, String> {
@@ -368,6 +397,11 @@ fn loading(lua: &Lua, plugin: &str) -> bool {
 /// Bind a key to a Lua function, just like `vim.keymap.set`. Only
 /// normal mode (`"n"`) is supported right now. If {lhs} is already
 /// mapped, the old binding is replaced and a warning is logged.
+///
+/// Without control, shift is part of the character it types: `"<S-a>"` is
+/// `"A"`, and `"<S-Space>"` is `"<Space>"`. `"<S-1>"` is `"1"`, so bind
+/// `"!"` for Shift+1 on a US layout. With alt, only letters work this way:
+/// terminals send Alt+Shift+1 as either `"<M-S-1>"` or `"<M-!>"`.
 ///
 /// @param mode string Mode letter. Currently only `"n"` is accepted.
 /// @param lhs string Key in Vim notation, e.g. `"<C-t>"`, `"<Space>"`, `"a"`.
@@ -522,10 +556,52 @@ mod tests {
     #[test_case("<Shift-Tab>", KeyCode::Tab, KeyModifiers::SHIFT ; "shift_long_tab")]
     #[test_case("<Return>", KeyCode::Enter, KeyModifiers::NONE ; "return_key")]
     #[test_case("<Escape>", KeyCode::Esc, KeyModifiers::NONE ; "escape_full")]
+    #[test_case("<S-a>", KeyCode::Char('A'), KeyModifiers::NONE ; "shift_letter")]
+    #[test_case("<S-!>", KeyCode::Char('!'), KeyModifiers::NONE ; "shift_symbol")]
+    #[test_case("<S-Space>", KeyCode::Char(' '), KeyModifiers::NONE ; "shift_space")]
+    #[test_case("<M-S-a>", KeyCode::Char('A'), KeyModifiers::ALT ; "alt_shift_letter")]
+    #[test_case("<M-S-1>", KeyCode::Char('1'), KeyModifiers::ALT.union(KeyModifiers::SHIFT) ; "alt_shift_digit")]
     fn parse_key_notation_cases(input: &str, code: KeyCode, mods: KeyModifiers) {
         let (key, modifiers) = parse_key_notation(input).unwrap();
         assert_eq!(key, code);
         assert_eq!(modifiers, mods);
+    }
+
+    #[test_case('a', 'A' ; "lowercase_letter")]
+    #[test_case('A', 'A' ; "uppercase_letter")]
+    #[test_case('é', 'É' ; "non_ascii_letter")]
+    fn shift_folds_into_a_letters_case(reported: char, typed: char) {
+        let shifted =
+            |modifiers| normalize_key(KeyCode::Char(reported), modifiers | KeyModifiers::SHIFT);
+        assert_eq!(
+            shifted(KeyModifiers::NONE),
+            (KeyCode::Char(typed), KeyModifiers::NONE)
+        );
+        assert_eq!(
+            shifted(KeyModifiers::ALT),
+            (KeyCode::Char(typed), KeyModifiers::ALT)
+        );
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        assert_eq!(
+            shifted(KeyModifiers::CONTROL),
+            (KeyCode::Char(reported), ctrl_shift)
+        );
+    }
+
+    #[test_case('!' ; "symbol")]
+    #[test_case(' ' ; "space")]
+    #[test_case('1' ; "digit")]
+    #[test_case('ß' ; "letter_without_a_single_char_uppercase")]
+    fn shift_drops_from_a_caseless_char_without_ctrl_or_alt(c: char) {
+        let code = KeyCode::Char(c);
+        assert_eq!(
+            normalize_key(code, KeyModifiers::SHIFT),
+            (code, KeyModifiers::NONE)
+        );
+        for held in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            let modifiers = held | KeyModifiers::SHIFT;
+            assert_eq!(normalize_key(code, modifiers), (code, modifiers));
+        }
     }
 
     #[test]

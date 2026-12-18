@@ -6,6 +6,7 @@ use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span};
 
+use makima_lua::normalize_key;
 use makima_providers::{
     ModelCapabilities, ModelId, ModelOption, ModelSelection, ModelSelectionPatch,
     ModelSettingsPatch, ModelTier, ProviderRegistry,
@@ -50,11 +51,11 @@ fn tier_for_shortcut(key: KeyEvent) -> Option<ModelTier> {
     let digit = match (key.code, key.modifiers.contains(KeyModifiers::SHIFT)) {
         // Kitty protocol: Shift+digit reported with base key + SHIFT modifier
         (KeyCode::Char(c @ '1'..='4'), true) => c,
-        // Legacy terminals: Shift+digit reported as the resulting character
-        (KeyCode::Char('!' | '¡'), false) => '1', // US, ES
-        (KeyCode::Char('@' | '"' | '™'), false) => '2', // US, UK/DE
-        (KeyCode::Char('#' | '§' | '£'), false) => '3', // US, DE, UK
-        (KeyCode::Char('$' | '€' | '¤'), false) => '4', // US, EU, Nordic
+        // Other terminals: Shift+digit reported as the resulting character, with or without SHIFT
+        (KeyCode::Char('!' | '¡'), _) => '1',       // US, ES
+        (KeyCode::Char('@' | '"' | '™'), _) => '2', // US, UK/DE
+        (KeyCode::Char('#' | '§' | '£'), _) => '3', // US, DE, UK
+        (KeyCode::Char('$' | '€' | '¤'), _) => '4', // US, EU, Nordic
         _ => return None,
     };
     match digit {
@@ -523,7 +524,8 @@ impl ModelPicker {
                 KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right
             )
         };
-        if cycles && event.modifiers.is_empty() {
+        let (_, modifiers) = normalize_key(event.code, event.modifiers);
+        if cycles && modifiers.is_empty() {
             self.cycle_option(option, matches!(event.code, KeyCode::Up | KeyCode::Left));
         } else if option.accepts_free_input()
             && let Some(draft) = self.draft.as_mut()
@@ -1110,6 +1112,16 @@ mod tests {
     }
 
     #[test]
+    fn space_reported_with_shift_cycles_option() {
+        let mut picker = picker(test_models());
+        open(&mut picker, CURRENT);
+        picker.handle_key(key(KeyCode::Tab));
+        picker.handle_key(key(KeyCode::Tab));
+        picker.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT));
+        assert_eq!(editor(&picker, ModelOption::Fast), "true");
+    }
+
+    #[test]
     fn hidden_options_keep_drafts_but_are_not_submitted() {
         let mut picker = picker(test_models());
         open(&mut picker, CURRENT);
@@ -1217,6 +1229,8 @@ mod tests {
     #[test_case(key(KeyCode::Char('!')), ModelTier::Strong; "legacy_strong")]
     #[test_case(key(KeyCode::Char('$')), ModelTier::Compaction; "legacy_compaction")]
     #[test_case(key(KeyCode::Char('€')), ModelTier::Compaction; "euro_compaction")]
+    #[test_case(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::SHIFT), ModelTier::Strong; "symbol_with_shift_strong")]
+    #[test_case(KeyEvent::new(KeyCode::Char('$'), KeyModifiers::SHIFT), ModelTier::Compaction; "symbol_with_shift_compaction")]
     #[test_case(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::SHIFT), ModelTier::Strong; "kitty_strong")]
     #[test_case(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::SHIFT), ModelTier::Compaction; "kitty_compaction")]
     fn tier_shortcut_assigns_and_keeps_picker_open(event: KeyEvent, expected: ModelTier) {
