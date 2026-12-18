@@ -56,6 +56,13 @@ impl ConfigSource {
             Self::Chat(_) => false,
         }
     }
+
+    pub(crate) fn thinking_supported(&self) -> Option<bool> {
+        match self {
+            Self::Actor(config) => config.model.supports_thinking(),
+            Self::Chat(_) => None,
+        }
+    }
 }
 
 pub(crate) struct SessionState {
@@ -271,6 +278,7 @@ mod tests {
                                 written: false,
                                 approved: None,
                                 staged_model: None,
+                                model_picked: false,
                             },
                         )]))
                         .unwrap(),
@@ -460,6 +468,7 @@ mod tests {
             written: true,
             approved: None,
             staged_model: None,
+            model_picked: false,
         };
         session.push_state(StoredStateRecord {
             seq,

@@ -31,6 +31,10 @@ pub struct StoredStateRecord {
 pub enum StateChange {
     InputHold {
         held: bool,
+        /// The hold keeps every origin waiting, not only the user's: a
+        /// child's unstarted turns held by a restart with continuation off.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        every_origin: bool,
     },
     Preamble {
         id: MakimaId,
@@ -102,6 +106,12 @@ pub enum StateChange {
     },
     CompactSettled {
         id: MakimaId,
+    },
+    /// A tool call the agent moved to the background.
+    BackgroundCall {
+        id: MakimaId,
+        #[serde(flatten)]
+        op: StoredCallOp,
     },
 }
 
@@ -245,6 +255,15 @@ pub enum StoredTurnOrigin {
     Plugin,
 }
 
+impl StoredTurnOrigin {
+    /// Whether a restart with continuation off holds an unstarted turn from
+    /// this origin. A child gets every turn from outside, so all of them
+    /// wait; the root's wait only when the user sent them.
+    pub fn waits_on_input_hold(&self, child: bool) -> bool {
+        child || *self == Self::User
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredTurnProvenance {
     pub origin: StoredTurnOrigin,
@@ -275,6 +294,8 @@ pub struct StoredTurnResult {
     pub output: StoredPayload<Vec<Value>>,
     pub provenance: StoredTurnProvenance,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_calls: Vec<StoredCall>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -423,6 +444,69 @@ pub enum StoredDeliveryOp {
     Dropped,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum StoredCallOp {
+    Moved {
+        call: StoredCall,
+    },
+    Finished {
+        result: StoredCallResult,
+    },
+    /// The main agent learned that the agent holds the result, which nothing
+    /// would wake it for after a restart.
+    Noted,
+    Delivered,
+    Dropped,
+}
+
+impl StoredCallOp {
+    /// The end of a call that Makima stopped.
+    pub fn interrupted() -> Self {
+        Self::Finished {
+            result: StoredCallResult {
+                status: StoredCallStatus::Interrupted,
+                text: String::new(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredCall {
+    /// The provider's id, which can repeat between calls.
+    pub tool_use_id: String,
+    pub tool: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredCallResult {
+    pub status: StoredCallStatus,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoredCallStatus {
+    Finished,
+    Failed,
+    /// The call panicked before it could report a result.
+    Lost,
+    /// Makima stopped while the call ran.
+    Interrupted,
+}
+
+/// A background call whose agent has not received the result yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBackgroundCall {
+    pub call: StoredCall,
+    /// The result and its sequence, once the call ended.
+    pub result: Option<(u64, StoredCallResult)>,
+    pub noted: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredContext {
     pub hash: String,
@@ -445,6 +529,8 @@ pub struct StoredJoinedInput {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StoredScopeState {
     pub input_held: bool,
+    /// The hold keeps every origin waiting, see `StateChange::InputHold`.
+    pub hold_every_origin: bool,
     pub preambles: Vec<(MakimaId, String)>,
     /// The policy generation of `config`. Other records carry the generation
     /// they ran under, which can be older, so only configs set it.
@@ -460,6 +546,7 @@ pub struct StoredScopeState {
     pub results: VecDeque<(TurnId, StoredTurnResult)>,
     pub deliveries: BTreeMap<(AgentId, TurnId), StoredDeliveryOp>,
     pub compacts: BTreeMap<MakimaId, Option<String>>,
+    pub background_calls: BTreeMap<MakimaId, StoredBackgroundCall>,
     /// The agent's last measured context size. Unlike `results` it is never
     /// evicted, so a long-lived agent keeps it.
     pub last_measurement: Option<ContextMeasurement>,
@@ -467,7 +554,7 @@ pub struct StoredScopeState {
 
 impl StoredScopeState {
     pub fn holds_input(&self, origin: &StoredTurnOrigin) -> bool {
-        self.input_held && *origin == StoredTurnOrigin::User
+        self.input_held && (self.hold_every_origin || *origin == StoredTurnOrigin::User)
     }
 
     /// Whether a restored agent has any queued work, including input held
@@ -505,6 +592,7 @@ pub struct SessionStateReducer {
 #[derive(Debug, Clone, Default)]
 struct ReducedScope {
     input_held: bool,
+    hold_every_origin: bool,
     preambles: Arc<Vec<(MakimaId, String)>>,
     generation: u64,
     config: Option<Arc<StoredAgentConfig>>,
@@ -519,6 +607,7 @@ struct ReducedScope {
     deliveries: OrdMap<(AgentId, TurnId), Arc<StoredDeliveryOp>>,
     delivery_sequences: OrdMap<(AgentId, TurnId), u64>,
     compacts: OrdMap<MakimaId, Arc<Option<String>>>,
+    background_calls: OrdMap<MakimaId, Arc<StoredBackgroundCall>>,
     last_measurement: Option<ContextMeasurement>,
 }
 
@@ -535,6 +624,7 @@ impl ReducedScope {
     fn materialize(&self) -> StoredScopeState {
         StoredScopeState {
             input_held: self.input_held,
+            hold_every_origin: self.hold_every_origin,
             preambles: self.preambles.as_ref().clone(),
             generation: self.generation,
             config: self.config.as_deref().cloned(),
@@ -583,6 +673,11 @@ impl ReducedScope {
                 .compacts
                 .iter()
                 .map(|(id, instructions)| (*id, instructions.as_ref().clone()))
+                .collect(),
+            background_calls: self
+                .background_calls
+                .iter()
+                .map(|(id, call)| (*id, call.as_ref().clone()))
                 .collect(),
             last_measurement: self.last_measurement,
         }
@@ -673,6 +768,17 @@ impl SessionStateReducer {
             .map(Arc::as_ref)
     }
 
+    pub fn background_calls(
+        &self,
+        agent: AgentId,
+    ) -> impl Iterator<Item = (MakimaId, &StoredBackgroundCall)> {
+        self.scopes
+            .get(&Some(agent))
+            .into_iter()
+            .flat_map(|scope| &scope.background_calls)
+            .map(|(id, call)| (*id, call.as_ref()))
+    }
+
     pub fn result(&self, agent: AgentId, turn: TurnId) -> Option<&StoredTurnResult> {
         self.scopes
             .get(&Some(agent))?
@@ -715,7 +821,10 @@ impl SessionStateReducer {
         let seq = record.seq;
         let mut scope = self.scopes.get(&record.agent).cloned().unwrap_or_default();
         match &record.change {
-            StateChange::InputHold { held } => scope.input_held = *held,
+            StateChange::InputHold { held, every_origin } => {
+                scope.input_held = *held;
+                scope.hold_every_origin = *held && *every_origin;
+            }
             StateChange::Preamble { id, message } => {
                 Arc::make_mut(&mut scope.preambles).push((*id, message.clone()));
             }
@@ -734,6 +843,7 @@ impl SessionStateReducer {
                 if !preambles.is_empty() {
                     Arc::make_mut(&mut scope.preambles).retain(|(id, _)| !preambles.contains(id));
                     scope.input_held = false;
+                    scope.hold_every_origin = false;
                 }
                 if let Some(id) = promoted {
                     scope.remove_joined_input(turn, id);
@@ -834,6 +944,33 @@ impl SessionStateReducer {
             StateChange::CompactSettled { id } => {
                 scope.compacts.remove(id);
             }
+            StateChange::BackgroundCall { id, op } => match op {
+                StoredCallOp::Moved { call } => {
+                    scope.background_calls.insert(
+                        *id,
+                        Arc::new(StoredBackgroundCall {
+                            call: call.clone(),
+                            result: None,
+                            noted: false,
+                        }),
+                    );
+                }
+                StoredCallOp::Finished { result } => {
+                    if let Some(call) = scope.background_calls.get_mut(id) {
+                        Arc::make_mut(call)
+                            .result
+                            .get_or_insert_with(|| (seq, result.clone()));
+                    }
+                }
+                StoredCallOp::Noted => {
+                    if let Some(call) = scope.background_calls.get_mut(id) {
+                        Arc::make_mut(call).noted = true;
+                    }
+                }
+                StoredCallOp::Delivered | StoredCallOp::Dropped => {
+                    scope.background_calls.remove(id);
+                }
+            },
         }
         self.scopes.insert(record.agent, scope);
         Ok(())
@@ -856,6 +993,8 @@ pub enum StateFoldError {
     MissingPreambleAgent { seq: u64 },
     #[error("compaction at sequence {seq} requires an agent")]
     MissingCompactionAgent { seq: u64 },
+    #[error("background call at sequence {seq} requires an agent")]
+    MissingCallAgent { seq: u64 },
     #[error("turn result at sequence {seq} does not match its agent and turn identity")]
     TurnIdentityMismatch { seq: u64 },
     #[error("delivery at sequence {seq} does not match its result identity")]
@@ -867,11 +1006,28 @@ pub enum StateFoldError {
 }
 
 impl SessionStateView {
+    pub fn is_child(&self, agent: AgentId) -> bool {
+        self.agents
+            .get(&agent)
+            .is_some_and(|record| record.parent.is_some())
+    }
+
     pub fn fold(
         state: &[StoredStateRecord],
         revisions: &[(u64, StoredAgentRecord)],
     ) -> Result<Self, StateFoldError> {
         Ok(SessionStateReducer::from_ordered(state, revisions)?.materialize())
+    }
+
+    /// The background calls that Makima interrupted and whose agents were not
+    /// told yet.
+    pub fn interrupted_calls(&self) -> usize {
+        self.scopes
+            .values()
+            .flat_map(|scope| scope.background_calls.values())
+            .filter_map(|call| call.result.as_ref())
+            .filter(|(_, result)| result.status == StoredCallStatus::Interrupted)
+            .count()
     }
 }
 
@@ -905,6 +1061,9 @@ pub fn validate_record(record: &StoredStateRecord) -> Result<(), StateFoldError>
             if record.agent.is_none() =>
         {
             Err(StateFoldError::MissingCompactionAgent { seq })
+        }
+        StateChange::BackgroundCall { .. } if record.agent.is_none() => {
+            Err(StateFoldError::MissingCallAgent { seq })
         }
         _ => Ok(()),
     }
@@ -955,11 +1114,12 @@ mod tests {
     use super::{
         ContextMeasurement, HistoryTip, MAX_PLUGIN_VALUE_BYTES, MAX_PLUGIN_VALUE_DEPTH,
         MAX_STORED_TURN_RESULTS, MeasuredTip, SessionStateView, StateChange, StateFoldError,
-        StoredAgentConfig, StoredAgentRecord, StoredDelivery, StoredDeliveryOp, StoredStateRecord,
-        StoredTurnResult,
+        StoredAgentConfig, StoredAgentRecord, StoredBackgroundCall, StoredCallResult,
+        StoredCallStatus, StoredDelivery, StoredDeliveryOp, StoredStateRecord, StoredTurnResult,
     };
     use makima_domain::id::{AgentId, MakimaId, TurnId};
     use serde_json::{Value, json};
+    use std::collections::BTreeMap;
 
     use test_case::test_case;
 
@@ -1104,6 +1264,60 @@ mod tests {
             SessionStateView::fold(&[record], &[]),
             Err(StateFoldError::MissingCompactionAgent { seq: 1 })
         );
+    }
+
+    #[test_case("delivered")]
+    #[test_case("dropped")]
+    fn background_call_keeps_its_first_result_until_its_end(end: &str) {
+        let agent = AgentId::generate();
+        let [id, unknown] = [(); 2].map(|()| MakimaId::generate());
+        let call = |seq, id: MakimaId, op: Value| {
+            let mut change = json!({"kind":"background_call", "id":id});
+            change
+                .as_object_mut()
+                .unwrap()
+                .extend(op.as_object().unwrap().clone());
+            state(seq, Some(agent), change)
+        };
+        let moved = json!({"tool_use_id":"call_1", "tool":"bash", "summary":"cargo test"});
+        let mut records = vec![
+            call(
+                1,
+                unknown,
+                json!({"op":"finished", "result":{"status":"finished", "text":"early"}}),
+            ),
+            call(2, id, json!({"op":"moved", "call":moved})),
+        ];
+        let calls = |records: &[_]| fold(records).scopes[&Some(agent)].background_calls.clone();
+        assert_eq!(calls(&records)[&id].result, None);
+
+        records.push(call(
+            3,
+            id,
+            json!({"op":"finished", "result":{"status":"failed", "text":"first"}}),
+        ));
+        records.push(call(
+            4,
+            id,
+            json!({"op":"finished", "result":{"status":"interrupted"}}),
+        ));
+        let first = StoredCallResult {
+            status: StoredCallStatus::Failed,
+            text: "first".into(),
+        };
+        let mut expected = StoredBackgroundCall {
+            call: serde_json::from_value(moved).unwrap(),
+            result: Some((3, first)),
+            noted: false,
+        };
+        assert_eq!(calls(&records), BTreeMap::from([(id, expected.clone())]));
+
+        records.push(call(5, id, json!({"op":"noted"})));
+        expected.noted = true;
+        assert_eq!(calls(&records), BTreeMap::from([(id, expected)]));
+
+        records.push(call(6, id, json!({"op":end})));
+        assert!(calls(&records).is_empty());
     }
 
     #[test_case(false ; "released")]
@@ -1311,6 +1525,11 @@ mod tests {
                 None,
                 json!({"kind":"compaction","epoch":2}),
                 StateFoldError::MissingCompactionAgent { seq: 1 },
+            ),
+            (
+                None,
+                json!({"kind":"background_call","id":MakimaId::generate(),"op":"delivered"}),
+                StateFoldError::MissingCallAgent { seq: 1 },
             ),
             (
                 Some(root),

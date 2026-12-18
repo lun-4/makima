@@ -69,6 +69,14 @@ fn error_kind(kind: TurnFailureKind) -> &'static str {
     }
 }
 
+/// A background call that still ran when its turn ended.
+#[derive(Serialize)]
+struct BackgroundCallView {
+    id: String,
+    tool: String,
+    summary: String,
+}
+
 #[derive(Serialize)]
 struct TurnErrorView {
     kind: &'static str,
@@ -101,6 +109,8 @@ pub(in crate::api::agent) struct TurnResultView {
     cancellation_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     captured: Option<LuaJson>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    background_calls: Vec<BackgroundCallView>,
 }
 
 into_lua_serde!(TurnResultView);
@@ -126,6 +136,15 @@ impl From<&TurnResult> for TurnResultView {
             retryable: None,
             cancellation_reason: None,
             captured: result.output.last().cloned().map(LuaJson),
+            background_calls: result
+                .background_calls
+                .iter()
+                .map(|call| BackgroundCallView {
+                    id: call.tool_use_id.clone(),
+                    tool: call.tool.clone(),
+                    summary: call.summary.clone(),
+                })
+                .collect(),
         };
         match outcome {
             TurnOutcome::Completed { reason, .. } => view.reason = Some(reason.to_string()),

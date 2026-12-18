@@ -17,9 +17,10 @@ pub(crate) mod tests;
 pub(crate) mod view;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::iter;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::AppSession;
@@ -62,7 +63,7 @@ use crate::components::{
 use crate::image;
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
-use crate::text_buffer::is_newline_key;
+use crate::text_buffer::{EditKind, is_newline_key};
 use arc_swap::ArcSwapOption;
 #[cfg(test)]
 pub(crate) use crossterm::event::KeyEventKind;
@@ -105,7 +106,9 @@ use makima_providers::{
 };
 use makima_storage::StateDir;
 use makima_storage::input_history::InputHistory;
+use makima_storage::ordered_saves::OrderedSaves;
 use makima_storage::session_state::StoredAgentLifecycle;
+use makima_storage::store::StoreStatus;
 
 use crate::theme::ThemesProvider;
 #[cfg(test)]
@@ -115,6 +118,8 @@ use makima_agent::session::writer::SessionWriter;
 use ratatui::layout::Position;
 
 const SUBAGENT_STREAMING_STATUS: Status = Status::Streaming;
+/// Every tab records into the one recent-models list, so they share the order.
+static RECENT_MODEL_SAVES: LazyLock<OrderedSaves> = LazyLock::new(OrderedSaves::default);
 const SUBAGENT_IDLE_STATUS: Status = Status::Idle;
 #[cfg(test)]
 use crate::chat::{COMPLETION_PREVIEW_CHARS, COMPLETION_TRUNCATED};
@@ -126,7 +131,9 @@ pub(crate) use mode::{Mode, PlanState, PlanTrigger};
 #[cfg(test)]
 use mouse::EDGE_SCROLL_LINES;
 use mouse::{MIDDLE_SCROLL_INTERVAL, MiddleScroll};
-pub(crate) use queue::{EMPTY_PROMPT_ERR, MessageQueue, RESTORE_IN_PROGRESS, SubmitOutcome};
+pub(crate) use queue::{
+    EMPTY_PROMPT_ERR, MessageQueue, REPLACEMENT_IN_PROGRESS, RESTORE_IN_PROGRESS, SubmitOutcome,
+};
 pub(crate) use session::session_has_content;
 use session_state::{ConfigSource, SessionState};
 
@@ -417,6 +424,8 @@ pub struct App {
     plan_form_target: Option<AgentId>,
     plan_forms: HashMap<Option<AgentId>, (PlanForm, bool)>,
     pub(super) status_bar: StatusBar,
+    pub(crate) storage_status: StoreStatus,
+    pub(crate) storage_refusal: Option<String>,
     pub(super) menu: Menu,
     pub status: Status,
     pub(crate) state: session_state::SessionState,
@@ -464,15 +473,23 @@ pub struct App {
     model_picker_models: Arc<ArcSwapOption<Vec<ModelId>>>,
     pub(crate) shared_history: Option<SharedMessages>,
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
+    /// The stored recent models while they load off the UI thread.
+    stored_recents: Option<flume::Receiver<Vec<ModelId>>>,
+    /// A `/trust` grant while it is stored off the UI thread.
+    trust_grant: Option<flume::Receiver<Result<TrustQuestion, String>>>,
     #[cfg(test)]
     fixture_journal: Option<Arc<SessionJournal>>,
     pub(crate) message_labels: MessageLabels,
     pub(crate) restore_in_progress: bool,
+    /// The tab is opening another session in its place; prompts wait in the
+    /// input box and move to the new session.
+    pub(crate) replacement_pending: bool,
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
     pub(crate) permissions: Arc<PermissionManager>,
     pub(crate) coordinator: Option<makima_agent::session::coordinator::SessionCoordinatorHandle>,
     pub(crate) model_policy: Arc<ModelPolicy>,
+    providers: Arc<ProviderRegistry>,
     pub(crate) lua_event_handle: EventHandle,
     tool_filter: ToolFilter,
     pub(super) keymap_reader: KeymapReader,
@@ -571,10 +588,16 @@ impl App {
         state.adopt(&config);
         let typewriter = ui_config.typewriter_ms_per_char;
         let flash = ui_config.flash_duration();
-        let input_box = InputBox::new(
-            InputHistory::load(&storage, input_history_size),
-            ui_config.max_input_lines,
-        );
+        let mut input_box = InputBox::new(InputHistory::default(), ui_config.max_input_lines);
+        let (history_tx, stored_history) = flume::bounded(1);
+        let (recents_tx, stored_recents) = flume::bounded(1);
+        let loading = storage.clone();
+        smol::unblock(move || {
+            let _ = history_tx.send(InputHistory::load(&loading, input_history_size));
+            let _ = recents_tx.send(makima_storage::model::read_recents(&loading));
+        })
+        .detach();
+        input_box.load_history(stored_history);
         let model_picker_models = Arc::new(ArcSwapOption::from(Some(Arc::new(Vec::new()))));
         let prepared_command_target = command_runtime.prepare_target();
         let command_target = prepared_command_target.handle().clone();
@@ -583,7 +606,7 @@ impl App {
             storage.clone(),
             Arc::clone(&model_policy),
         );
-        let mut app = Self {
+        let app = Self {
             chats: vec![Chat::new(
                 "Main".into(),
                 ui_config.clone(),
@@ -614,7 +637,7 @@ impl App {
             theme_picker: ThemePicker::new(Arc::clone(&theme_provider)),
             model_picker: ModelPicker::new(
                 Arc::clone(&model_picker_models),
-                providers,
+                Arc::clone(&providers),
                 model_capabilities,
             ),
             model_picker_purpose: ModelPickerPurpose::Session,
@@ -633,6 +656,8 @@ impl App {
             plan_form_target: None,
             plan_forms: HashMap::new(),
             status_bar: StatusBar::new(flash, config.context.cwd().to_path_buf()),
+            storage_status: StoreStatus::Connected,
+            storage_refusal: None,
             menu: Menu::default(),
             status: Status::Idle,
             state,
@@ -668,15 +693,19 @@ impl App {
             model_picker_models,
             shared_history: None,
             image_paste_rx: vec![],
+            stored_recents: Some(stored_recents),
+            trust_grant: None,
             #[cfg(test)]
             fixture_journal: None,
             message_labels: MessageLabels::new(lua_event_handle.clone()),
             restore_in_progress: false,
+            replacement_pending: false,
             shell: shell::ShellState::default(),
             ui_config,
             permissions,
             coordinator: None,
             model_policy: Arc::clone(&model_policy),
+            providers,
             lua_event_handle,
             hints: Watch::seeded(hint_reader.load_full()),
             status_content: Watch::seeded(status_content_reader.load_full()),
@@ -690,12 +719,6 @@ impl App {
             stamped_subagent_outcomes: HashSet::new(),
             pending_dirty: Dirty::NO,
         };
-        app.model_picker.set_recents(
-            makima_storage::model::read_recents(&app.storage)
-                .into_iter()
-                .filter(|model| model_policy.allows(model))
-                .collect(),
-        );
         Ok(PreparedApp {
             app,
             command_target: prepared_command_target,
@@ -748,6 +771,9 @@ impl App {
         if let Some(writer) = session_writer {
             journal.bind_writer(writer).unwrap();
         }
+        // Preparing runs on the UI thread, where a guarded test store refuses
+        // every call.
+        let ui = makima_agent::test_util::ForbidStoreCalls::on_this_thread();
         let mut app = Self::prepare(
             config,
             &AgentConfig::default(),
@@ -771,6 +797,8 @@ impl App {
         )
         .unwrap()
         .activate();
+        drop(ui);
+        app.wait_for_stored_state();
         app.fixture_journal = Some(journal);
         app.refresh_session_projection();
         app
@@ -816,6 +844,19 @@ impl App {
                     .clone()
                     .unwrap_or_else(|| self.root_config().model.id.clone())
             })
+    }
+
+    /// A dormant subagent has no live config, so the registry describes
+    /// the model it wakes with.
+    pub(super) fn focused_supports_vision(&self) -> bool {
+        match self.focused_config() {
+            Some(config) => config.model.supports_vision(),
+            None if self.is_main_chat() => self.root_config().model.supports_vision(),
+            None => self
+                .providers
+                .model(&self.focused_model())
+                .is_ok_and(|model| model.supports_vision()),
+        }
     }
 
     pub(super) fn focused_mode(&self) -> Mode {
@@ -922,14 +963,28 @@ impl App {
     }
 
     pub(crate) fn stage_plan_selection(&mut self, selection: ModelSelectionPatch) {
+        self.stage_plan(selection, false);
+    }
+
+    /// Stages {selection} for the implementation; {model_picked} marks that
+    /// the user picked its model, also when it names none.
+    fn stage_plan(&mut self, selection: ModelSelectionPatch, model_picked: bool) {
         if let (Some(target), Some(path)) = (self.focused_plan_agent(), self.focused_plan_path())
-            && let Err(error) =
-                makima_agent::plan_state::set_staged_model(&target, &path, selection.clone())
+            && let Err(error) = makima_agent::plan_state::set_staged_model(
+                &target,
+                &path,
+                selection.clone(),
+                model_picked,
+            )
         {
             self.flash(error.to_string());
             return;
         }
-        self.plan_form.set_implementation_selection(selection);
+        if model_picked {
+            self.plan_form.pick_implementation_selection(selection);
+        } else {
+            self.plan_form.set_implementation_selection(selection);
+        }
     }
 
     fn sync_plan_form_target(&mut self) {
@@ -980,8 +1035,14 @@ impl App {
                 })
             {
                 let staged = entry.staged_model.clone().unwrap_or_default();
-                if self.plan_form.implementation_selection() != &staged {
-                    self.plan_form.set_implementation_selection(staged);
+                if self.plan_form.implementation_selection() != &staged
+                    || self.plan_form.model_picked() != entry.model_picked
+                {
+                    if entry.model_picked {
+                        self.plan_form.pick_implementation_selection(staged);
+                    } else {
+                        self.plan_form.set_implementation_selection(staged);
+                    }
                 }
                 self.plan_form.restore_ready(entry.written);
             }
@@ -1049,12 +1110,65 @@ impl App {
         self.focused_plan_path().is_some() && self.plan_form.is_visible()
     }
 
+    /// Puts `model` first in the picker now and stores it off the UI thread.
     pub(crate) fn record_recent_model(&mut self, model: &ModelId) {
-        let recents = makima_storage::model::push_recent(&self.storage, model)
+        let recents = iter::once(model.clone())
+            .chain(self.model_picker.recents().iter().cloned())
+            .collect();
+        self.set_recents(recents);
+        let (storage, model) = (self.storage.clone(), model.clone());
+        RECENT_MODEL_SAVES.queue(move || {
+            if let Err(error) = makima_storage::model::push_recent(&storage, &model) {
+                tracing::warn!(%error, %model, "recent model not saved");
+            }
+        });
+    }
+
+    /// Shows `recents`, newest first, without repeats or models the policy
+    /// forbids.
+    fn set_recents(&mut self, recents: Vec<ModelId>) {
+        let mut seen = HashSet::new();
+        let recents = recents
             .into_iter()
-            .filter(|model| self.model_policy.allows(model))
+            .filter(|model| self.model_policy.allows(model) && seen.insert(model.clone()))
+            .take(makima_storage::model::MAX_RECENTS)
             .collect();
         self.model_picker.set_recents(recents);
+    }
+
+    /// Applies the input history and recent models once they load off the
+    /// UI thread. Models recorded meanwhile stay first. Neither is on screen
+    /// until the user opens it, and an open model picker repaints itself.
+    fn poll_stored_state(&mut self) {
+        self.input_box.poll_history();
+        if let Some(stored) = self
+            .stored_recents
+            .as_ref()
+            .and_then(|stored| stored.try_recv().ok())
+        {
+            self.adopt_recents(stored);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_stored_state(&mut self) {
+        self.input_box.wait_for_history();
+        if let Some(stored) = &self.stored_recents {
+            let recents = stored.recv().expect("stored recent models");
+            self.adopt_recents(recents);
+        }
+    }
+
+    fn adopt_recents(&mut self, stored: Vec<ModelId>) {
+        self.stored_recents = None;
+        let recents = self
+            .model_picker
+            .recents()
+            .iter()
+            .cloned()
+            .chain(stored)
+            .collect();
+        self.set_recents(recents);
     }
 
     pub(crate) fn flash(&mut self, msg: String) {
@@ -1625,13 +1739,16 @@ impl App {
             }
             MenuAction::Mode(key) => vec![Action::ChangeMode(key)],
             MenuAction::Thinking(thinking) => {
-                vec![Action::SelectModel(ModelSelectionPatch {
-                    settings: ModelSettingsPatch {
-                        thinking: Some(thinking),
-                        fast: None,
+                vec![Action::SelectModel {
+                    selection: ModelSelectionPatch {
+                        settings: ModelSettingsPatch {
+                            thinking: Some(thinking),
+                            fast: None,
+                        },
+                        ..ModelSelectionPatch::default()
                     },
-                    ..ModelSelectionPatch::default()
-                })]
+                    model_picked: false,
+                }]
             }
         }
     }
@@ -1983,7 +2100,8 @@ impl App {
                 }
                 self.quit()
             } else {
-                self.input_box.discard();
+                self.input_box.clear();
+                self.file_completion.close();
                 vec![]
             });
         }
@@ -2095,7 +2213,7 @@ impl App {
             let selection = self.plan_form.implementation_selection().clone();
             if selection != before {
                 self.plan_form.set_implementation_selection(before);
-                self.stage_plan_selection(selection);
+                self.stage_plan(selection, true);
             }
             let action = self.plan_form.handle_key(key);
             if action != PlanFormAction::Passthrough {
@@ -2241,7 +2359,7 @@ impl App {
                 let target = self.model_picker_target.clone();
                 self.close_model_picker();
                 if purpose == ModelPickerPurpose::PlanImplementation {
-                    self.stage_plan_selection(selection);
+                    self.stage_plan(selection, true);
                     vec![]
                 } else if let Some(target) = target {
                     vec![Action::SelectPinnedModel {
@@ -2249,7 +2367,10 @@ impl App {
                         selection,
                     }]
                 } else {
-                    vec![Action::SelectModel(selection)]
+                    vec![Action::SelectModel {
+                        selection,
+                        model_picked: true,
+                    }]
                 }
             }
             ModelPickerAction::AssignTier(model, tier) => vec![Action::AssignTier(model, tier)],
@@ -2470,7 +2591,11 @@ impl App {
                         data: image.data,
                     })
                     .collect();
-                self.input_box.discard();
+                self.input_box.record_and_discard(format!(
+                    "{} {}",
+                    cmd.command.invoked_name(),
+                    cmd.args
+                ));
                 self.file_completion.close();
                 return self
                     .dispatch_confirmed_command(
@@ -2489,16 +2614,14 @@ impl App {
             CommandAction::AcceptArgument { text, cursor } => {
                 self.pending_dirty |= self.command_palette.sync(&text);
                 self.refresh_at_ref_labels(&text);
-                self.input_box.set_input(text.clone());
-                self.input_box.buffer.set_cursor_byte_offset(cursor);
+                self.input_box.edit_input(&text, cursor);
                 self.sync_file_completion();
                 return vec![];
             }
             CommandAction::Complete { text, cursor } => {
                 self.pending_dirty |= self.command_palette.sync(&text);
                 self.refresh_at_ref_labels(&text);
-                self.input_box.set_input(text.clone());
-                self.input_box.buffer.set_cursor_byte_offset(cursor);
+                self.input_box.edit_input(&text, cursor);
                 self.sync_command_arguments(&text, cursor);
                 self.sync_file_completion();
                 return vec![];
@@ -2531,6 +2654,15 @@ impl App {
             InputAction::Submit(sub) => {
                 self.file_completion.close();
                 self.handle_submit(sub)
+            }
+            // An open palette would take the next arrow key from the history,
+            // and Enter could swap the recalled argument for a completion.
+            InputAction::PaletteSync(_) | InputAction::CursorMoved
+                if self.input_box.holds_recalled_command() =>
+            {
+                self.close_command_palette();
+                self.file_completion.close();
+                vec![]
             }
             InputAction::PaletteSync(val) => {
                 self.pending_dirty |= self.command_palette.sync(&val);
@@ -2692,9 +2824,9 @@ impl App {
         if close {
             self.file_completion.close();
         }
-        self.input_box
-            .buffer
-            .replace_range_on_current_line(start, end, &replacement);
+        self.input_box.buffer.edit(EditKind::Single, |buf| {
+            buf.replace_range_on_current_line(start, end, &replacement)
+        });
         let value = self.input_box.buffer.value();
         self.pending_dirty |= self.command_palette.sync(&value);
         self.sync_command_arguments(&value, self.input_box.buffer.cursor_byte_offset());
@@ -2711,17 +2843,39 @@ impl App {
             self.flash(NOTHING_TO_TRUST_MSG.into());
             return Vec::new();
         };
-        if let Err(error) = project::grant(&self.storage, &question) {
-            self.flash(error);
-            return Vec::new();
-        }
+        let (granted, grant) = flume::bounded(1);
+        let storage = self.storage.clone();
+        smol::unblock(move || {
+            let _ = granted.send(project::grant(&storage, &question).map(|()| question));
+        })
+        .detach();
+        self.trust_grant = Some(grant);
+        Vec::new()
+    }
+
+    /// Reloads once a `/trust` grant is stored, so the trusted files load.
+    pub fn poll_trust_grant(&mut self) -> (Dirty, Vec<Action>) {
+        let Some(granted) = self
+            .trust_grant
+            .as_ref()
+            .and_then(|grant| grant.try_recv().ok())
+        else {
+            return (Dirty::NO, Vec::new());
+        };
+        self.trust_grant = None;
+        let question = match granted {
+            Ok(question) => question,
+            Err(error) => {
+                self.flash(error);
+                return (Dirty::YES, Vec::new());
+            }
+        };
         let covered: Vec<String> = question.present.iter().map(GatedFile::to_string).collect();
         self.flash(format!("{TRUSTED_PREFIX}{}", covered.join(", ")));
-        self.quit_with(ExitRequest::Reload)
+        (Dirty::YES, self.quit_with(ExitRequest::Reload))
     }
 
     fn quit_with(&mut self, req: ExitRequest) -> Vec<Action> {
-        self.save_input_history();
         self.exit_request = req;
         vec![Action::ManualExit]
     }
@@ -2759,6 +2913,10 @@ impl App {
         }
         if self.restore_in_progress {
             self.flash(RESTORE_IN_PROGRESS.into());
+            return vec![];
+        }
+        if self.replacement_pending {
+            self.flash(REPLACEMENT_IN_PROGRESS.into());
             return vec![];
         }
         if sub.text.trim() == "exit" {
@@ -2977,7 +3135,8 @@ impl App {
             // A snapshot dropped here degrades the tool body to llm_output.
             if let AgentEvent::ToolSnapshot { id, .. }
             | AgentEvent::ToolHeaderSnapshot { id, .. }
-            | AgentEvent::LiveToolBuf { id, .. } = &envelope.event
+            | AgentEvent::LiveToolBuf { id, .. }
+            | AgentEvent::ToolAgentLink { id, .. } = &envelope.event
             {
                 tracing::debug!(
                     tool_id = %id,
@@ -3586,7 +3745,10 @@ impl App {
                 vec![Action::RefreshModels]
             }
             BuiltinOperation::SetModel { model } => vec![Action::ChangeModel(model)],
-            BuiltinOperation::SelectModel(selection) => vec![Action::SelectModel(selection)],
+            BuiltinOperation::SelectModel(selection) => vec![Action::SelectModel {
+                selection,
+                model_picked: false,
+            }],
             BuiltinOperation::OpenThemePicker => {
                 self.theme_picker.open();
                 self.command_runtime
@@ -3735,8 +3897,10 @@ impl App {
             SESSION_CWD_CHANGED_EVENT,
             serde_json::json!({ "cwd": path.to_string_lossy() }),
         );
-        let input = self.input_box.buffer.value();
-        self.sync_command_arguments(&input, self.input_box.buffer.cursor_byte_offset());
+        if !self.input_box.holds_recalled_command() {
+            let input = self.input_box.buffer.value();
+            self.sync_command_arguments(&input, self.input_box.buffer.cursor_byte_offset());
+        }
         if self.file_completion.is_active() {
             self.sync_file_completion();
         }
@@ -4055,6 +4219,7 @@ impl App {
     }
 
     pub(crate) fn tick_at(&mut self, now: Instant) -> Dirty {
+        self.poll_stored_state();
         // `|` never short-circuits: every poller must run on every tick.
         let mut dirty = std::mem::take(&mut self.pending_dirty)
             | self.float_mgr.tick()
@@ -4142,6 +4307,7 @@ impl App {
                 self.status_for_chat(self.active_chat),
                 self.restoring.load(Ordering::Relaxed),
                 self.focused_retry().is_some(),
+                self.storage_status,
             ),
             self.selection_state
                 .as_ref()
@@ -4280,6 +4446,7 @@ impl App {
         vec![Action::ApprovePlan {
             clear_context,
             selection: self.plan_form.implementation_selection().clone(),
+            model_picked: self.plan_form.model_picked(),
             parallel: self.plan_form.parallel(),
             path,
         }]

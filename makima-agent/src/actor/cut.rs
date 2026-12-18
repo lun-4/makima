@@ -1,13 +1,13 @@
 use tracing::info;
 
 use super::actor_error::ActorError;
+use super::calls::change;
 use super::delivery::{ChildDelivery, DeliveryEvent, DeliveryStatus};
 use super::finalize::{cancelled_outcome, finalize_turn, terminalize_work};
 use super::history_edit::HistoryEditWork;
 use super::state::{ActorOperation, ActorState};
 #[cfg(debug_assertions)]
 use super::test_support::ActorCheckpoint;
-use super::tickets::TurnOrigin;
 use super::types::{ActorLifecycle, ActorStatus, TurnAdmission};
 use super::{
     ActorEvent, ActorWork, AgentActorHandle, delivery, drive_operations, lifecycle_error,
@@ -17,6 +17,7 @@ use crate::CancelTrigger;
 use crate::cancel::{CancelToken, PublicationGuard, ReasonedCancelToken, ReasonedCancelTrigger};
 use crate::types::{TurnCancellationReason, TurnId};
 use makima_domain::LockExt;
+use makima_storage::session_state::StoredCallOp;
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -243,7 +244,7 @@ impl AgentActorHandle {
             && !state
                 .instructions
                 .values()
-                .any(|inbox| inbox.ticket.provenance().origin == TurnOrigin::User)
+                .any(|inbox| self.inner.queue.holds(&inbox.ticket.provenance().origin))
         {
             state.set_input_hold(&self.inner, false);
         }
@@ -524,11 +525,6 @@ impl AgentActorHandle {
             state.cancel_prepared_where(|_| true);
             state.cut_inboxes(|_| true);
             let deliveries = delivery::take_pending(&self.inner, &mut state, shutdown);
-            if !shutdown {
-                for delivery in &deliveries {
-                    delivery::record_drop(&self.inner, delivery);
-                }
-            }
             state.lifecycle = lifecycle;
             state.tool_attachments.clear();
             state.tool_mailboxes.clear();
@@ -559,6 +555,26 @@ impl AgentActorHandle {
                     active.fire(active_reason);
                 }
             }
+            // After the turn's own cancel: a call that moved before it is still
+            // here, and one that tries to move after it is refused.
+            let end = if shutdown {
+                StoredCallOp::interrupted()
+            } else {
+                StoredCallOp::Dropped
+            };
+            let ended = state
+                .calls
+                .iter()
+                .filter(|call| call.receipted)
+                .map(|call| change(self.inner.agent_id, call.scope.key(), end.clone()))
+                .collect();
+            self.inner.record_changes(ended);
+            for call in &state.calls {
+                call.scope.end();
+            }
+            // A suspended turn can still save a receipt, together with the
+            // result of a call that ended before it.
+            state.calls.retain(|call| shutdown && !call.receipted);
             let deferred = state.operations.drain(..).collect::<Vec<_>>();
             self.inner.settle_drained_compacts(
                 &mut state,

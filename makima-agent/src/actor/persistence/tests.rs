@@ -11,9 +11,10 @@ use std::{
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_providers::TokenUsage;
 use makima_storage::{
-    session_state::MAX_INLINE_TURN_RESULT_BYTES, session_state::StoredOffloadRef,
-    session_state::StoredPayload, session_state::StoredTurnFailure,
-    session_state::StoredTurnOutcome, session_state::StoredTurnStatus,
+    session_state::MAX_INLINE_TURN_RESULT_BYTES, session_state::StoredCall,
+    session_state::StoredOffloadRef, session_state::StoredPayload,
+    session_state::StoredTurnFailure, session_state::StoredTurnOutcome,
+    session_state::StoredTurnStatus,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -124,6 +125,11 @@ fn result(outcome: TurnOutcome) -> TurnResult {
             source_turn: Some(TurnId::generate()),
         },
         duration_ms: 1234,
+        background_calls: vec![StoredCall {
+            tool_use_id: PLUGIN.into(),
+            tool: PLUGIN.into(),
+            summary: USER_MESSAGE.into(),
+        }],
     }
 }
 

@@ -95,6 +95,17 @@ function M.describe(row, context_window)
   }
 end
 
+-- A descriptor for {info} when it reaches prepare undescribed, else nil.
+-- Discovery lists only each family's newest model, so an older id the user
+-- picked falls out of the cache and would stay unknown, and every request
+-- would drop its thinking. Every Claude model thinks and sees.
+function M.undescribed(info)
+  if info.supports_thinking ~= nil then
+    return nil
+  end
+  return M.describe({ value = info.id }, info.context_window)
+end
+
 -- The login's plan usage from {plan} (`claude_agent_convert.plan_usage`), or
 -- nil where plan limits do not apply. Claude Code reports the windows of
 -- claude.ai's usage endpoint, which the anthropic provider already reads,
@@ -278,7 +289,7 @@ function M.provider(cache)
     return #models > 0 and models or M.cached_models(cache)
   end
 
-  function spec.prepare(_, _, config)
+  function spec.prepare(_, info, config)
     local entry = shared(config)
     -- Claude's session takes the conversation over as soon as the step
     -- reaches Claude Code, so delivery is marked just before.
@@ -300,7 +311,7 @@ function M.provider(cache)
       entry.conversations:finish(conversation_id, reason)
     end
 
-    return instance
+    return instance, M.undescribed(info)
   end
 
   return spec

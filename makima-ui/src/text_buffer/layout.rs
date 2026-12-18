@@ -298,6 +298,7 @@ impl RowSums {
 
 #[cfg(test)]
 mod tests {
+    use super::super::EditKind;
     use super::*;
     use test_case::test_case;
 
@@ -389,6 +390,7 @@ mod tests {
     const RANDOM_SEED: u64 = 0x5eed_1a70;
     const RANDOM_SYNCS: usize = 3000;
     const MAX_EDITS_PER_SYNC: u64 = 5;
+    const UNDO_ODDS: u64 = 5;
     const PIECES: [&str; 6] = ["a", "wrapping words", "一二三", "\n", "x\ny\n", ""];
 
     /// A fixed xorshift stream, so a failure replays the same edits.
@@ -440,7 +442,11 @@ mod tests {
 
         for step in 0..RANDOM_SYNCS {
             for _ in 0..=rng.below(MAX_EDITS_PER_SYNC) {
-                random_edit(&mut buffer, &mut rng);
+                if rng.below(UNDO_ODDS) == 0 {
+                    buffer.undo();
+                } else {
+                    buffer.edit(EditKind::Single, |buffer| random_edit(buffer, &mut rng));
+                }
             }
             match rng.below(20) {
                 0 => width = WIDTH + rng.index(WIDTH),

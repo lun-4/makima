@@ -19,6 +19,7 @@ use makima_providers::{
     AgentError, ContentBlock, Invocation, Message, Model, ModelSettings, ProviderEvent,
     RequestDelivery, Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
 };
+use makima_storage::session_state::StoredCall;
 use mlua::UserDataRef;
 use serde_json::{Value, json};
 
@@ -1297,6 +1298,7 @@ fn failed_turn_keeps_session_open_for_later_turn() {
 fn prompt_result_preserves_partial_text_and_captured_output_with_error() {
     const FAILURE: &str = "provider failed";
     const PARTIAL: &str = "partial output";
+    const CALL: [&str; 3] = ["call_1", "bash", "cargo test"];
     let lua = Lua::new();
     let view = handles::projection::TurnResultView::from(&TurnResult {
         outcome: TurnOutcome::failed(
@@ -1315,6 +1317,11 @@ fn prompt_result_preserves_partial_text_and_captured_output_with_error() {
         output: vec![json!({ "answer": 42 })],
         provenance: Default::default(),
         duration_ms: 0,
+        background_calls: vec![StoredCall {
+            tool_use_id: CALL[0].into(),
+            tool: CALL[1].into(),
+            summary: CALL[2].into(),
+        }],
     });
     let LuaValue::Table(result) = crate::api::util::lua_serde::to_lua(&lua, &view).unwrap() else {
         panic!("turn result is not a table");
@@ -1332,6 +1339,13 @@ fn prompt_result_preserves_partial_text_and_captured_output_with_error() {
     let error = result.get::<Table>("error").unwrap();
     assert_eq!(error.get::<String>("kind").unwrap(), "provider");
     assert_eq!(error.get::<String>("message").unwrap(), FAILURE);
+    let calls = result.get::<Table>("background_calls").unwrap();
+    assert_eq!(calls.raw_len(), 1);
+    let call = calls.get::<Table>(1).unwrap();
+    assert_eq!(
+        ["id", "tool", "summary"].map(|field| call.get::<String>(field).unwrap()),
+        CALL
+    );
 }
 
 struct FailOnceProvider {

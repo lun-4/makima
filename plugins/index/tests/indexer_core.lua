@@ -1,6 +1,8 @@
 local th = require("makima.test_helpers")
 local helpers = require("tests.support.helpers")
+local indexer = require("indexer")
 local case = th.case
+local eq = th.eq
 local idx_with_meta = helpers.idx_with_meta
 
 local function meta_count(meta)
@@ -22,6 +24,26 @@ case("core_empty_and_trivial_source_returns_empty_meta", function()
     assert(text == "", "expected empty text for " .. c[2] .. ", got: '" .. text .. "'")
     assert(meta_count(meta) == 0, "expected empty meta for " .. c[2])
   end
+end)
+
+case("core_blank_source_is_not_a_parse_error_in_any_language", function()
+  for _, langs in ipairs({ indexer.EXT_TO_LANG, indexer.FILENAME_TO_LANG }) do
+    for _, lang in pairs(langs) do
+      eq(helpers.idx("", lang), "")
+      eq(helpers.idx(" \n\n", lang), "")
+    end
+  end
+end)
+
+case("core_unparsable_source_without_entries_is_an_error", function()
+  local skeleton, err = indexer.index_source("}}} not code {{{\n", "rust")
+  eq(skeleton, nil)
+  eq(err, indexer.PARSE_ERROR)
+end)
+
+case("core_valid_source_the_grammar_recovers_from_is_not_a_parse_error", function()
+  eq(helpers.idx("<!DOCTYPE html>\n<p>no closing tag", "html"), "")
+  eq(helpers.idx("INSERT OR REPLACE INTO a VALUES (1);\n", "sql"), "")
 end)
 
 case("core_meta_every_section_has_tag", function()

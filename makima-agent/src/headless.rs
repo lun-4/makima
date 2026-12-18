@@ -15,7 +15,7 @@ use makima_providers::model::Model;
 use makima_providers::provider::BoxFuture;
 use makima_providers::{Message, estimate_message_tokens};
 use makima_providers::{ModelSettings, ProviderRegistry};
-use makima_storage::session_state::StateChange;
+use makima_storage::session_state::{StateChange, StoredCall};
 use serde_json::Value;
 use tracing::warn;
 
@@ -562,6 +562,28 @@ async fn persist_startup_config(
         .await
         .map_err(|error| error.to_string())?;
     Ok(commit.config)
+}
+
+/// Names {calls} for a line on standard error.
+pub fn call_names(calls: &[StoredCall]) -> String {
+    calls
+        .iter()
+        .map(|call| {
+            let summary = call.summary.lines().next().unwrap_or_default();
+            format!("{}: {summary} ({})", call.tool, call.tool_use_id)
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The line a headless run writes once no agent ran a turn for {limit} and
+/// it interrupted the background {calls} left.
+pub fn wait_limit_notice(limit: Duration, calls: &[StoredCall]) -> String {
+    format!(
+        "interrupted background calls after {}s without a turn: {}",
+        limit.as_secs(),
+        call_names(calls)
+    )
 }
 
 pub fn default_preparation(providers: Arc<ProviderRegistry>) -> ProviderPreparation {

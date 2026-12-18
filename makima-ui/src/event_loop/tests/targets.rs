@@ -1058,7 +1058,9 @@ fn model_picker_keeps_admitted_child_through_confirmation(
                 .update(crate::app::Msg::Key(crate::components::key(KeyCode::Enter)));
             assert!(!actions.iter().any(|action| matches!(
                 action,
-                Action::ChangeModel(_) | Action::SelectPinnedModel { .. } | Action::SelectModel(_)
+                Action::ChangeModel(_)
+                    | Action::SelectPinnedModel { .. }
+                    | Action::SelectModel { .. }
             )));
             assert_eq!(
                 manager

@@ -1,6 +1,7 @@
 local th = require("makima.test_helpers")
 local helpers = require("tests.support.helpers")
 local case = th.case
+local eq = th.eq
 local idx = helpers.idx
 local idx_with_meta = helpers.idx_with_meta
 local has = helpers.has
@@ -66,4 +67,35 @@ class Account(val id: Int) {
 ]==]
   local text, meta = idx_with_meta(src, "kotlin")
   helpers.assert_ranged_meta(text, meta, { "deposit", "withdraw" })
+end)
+
+case("kotlin_companion_object_members", function()
+  local src = [==[
+class Session : ViewModel() {
+    fun start() {}
+    companion object {
+        private const val TAG = "Session"
+        fun reset(id: Int) {
+            println(id)
+        }
+    }
+}
+]==]
+  local text, meta = idx_with_meta(src, "kotlin")
+  eq(
+    text,
+    "classes:\n  class Session : ViewModel() [1-9]\n    fun start() [2]\n    companion.private const val TAG [4]\n    companion.fun reset(id: Int) [5-7]\n"
+  )
+  helpers.assert_ranged_meta(text, meta, { "companion.private const val TAG", "companion.fun reset" })
+end)
+
+case("kotlin_companion_object_truncated_properties", function()
+  local src = "class Codes {\n    companion object {\n"
+  for i = 1, 10 do
+    src = src .. "        const val CODE_" .. i .. " = " .. i .. "\n"
+  end
+  src = src .. "    }\n}\n"
+  local text, meta = idx_with_meta(src, "kotlin")
+  has(text, { "companion.const val CODE_8 [10]\n    [2 more truncated]" })
+  helpers.assert_truncated_dim(text, meta)
 end)

@@ -118,30 +118,32 @@ function M.merge(body, fragment)
   end
 end
 
--- Local servers declare per-model `thinking_fields`: a body fragment for
--- `off`, `adaptive` and each effort level they accept. Merges the matching
--- fragment into {body}. Without one, `thinking_budget_tokens` carries the
--- setting (0 off, -1 adaptive), so a request never says nothing.
-function M.apply_local(body, thinking, fields, max)
-  local fragment, keep_budget
-  if fields then
-    if thinking.kind == "off" or thinking.kind == "adaptive" then
-      fragment = fields[thinking.kind]
-    else
-      local declared = {}
-      for _, level in ipairs(M.LEVELS) do
-        if fields[level] then
-          declared[#declared + 1] = level
-        end
-      end
-      if #declared == 0 and thinking.kind == "budget" then
-        fragment, keep_budget = fields.adaptive, true
-      else
-        local level = thinking.level or M.budget_level(thinking.tokens, max or M.FALLBACK_MAX_BUDGET)
-        fragment = fields[M.snap(level, declared)] or fields.adaptive
-      end
+-- The body fragment a model's `thinking_fields` declare for {thinking}, or
+-- nil. {fields} hold one for `off`, `adaptive` and each effort level the
+-- model accepts. Effort and budgets snap to the declared levels, or take
+-- `adaptive` when there are none; the second result says a budget did.
+function M.fragment(thinking, fields, max)
+  if thinking.kind == "off" or thinking.kind == "adaptive" then
+    return fields[thinking.kind]
+  end
+  local declared = {}
+  for _, level in ipairs(M.LEVELS) do
+    if fields[level] then
+      declared[#declared + 1] = level
     end
   end
+  if #declared == 0 then
+    return fields.adaptive, thinking.kind == "budget"
+  end
+  local level = thinking.level or M.budget_level(thinking.tokens, max or M.FALLBACK_MAX_BUDGET)
+  return fields[M.snap(level, declared)]
+end
+
+-- Merges a local model's fragment for {thinking} into {body}. Without one,
+-- `thinking_budget_tokens` carries the setting (0 off, -1 adaptive), so a
+-- request never says nothing.
+function M.apply_local(body, thinking, fields, max)
+  local fragment, keep_budget = M.fragment(thinking, fields or {}, max)
   local budget = M.budget(thinking, max)
   if fragment then
     M.merge(body, fragment)

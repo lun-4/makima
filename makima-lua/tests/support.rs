@@ -9,7 +9,7 @@ use makima_agent::SubmitWhen;
 use makima_lua::test_support::PluginHostTestExt;
 use makima_providers::PreparedProvider;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use makima_agent::actor::{AgentContextSnapshot, EffectiveAgentConfig};
@@ -31,8 +31,8 @@ use makima_agent::tools::test_support::stub_ctx;
 use makima_agent::tools::{DescriptionContext, RequestTools, ToolContext, ToolRegistry};
 use makima_agent::{
     ActorBackend, AgentEvent, AgentInput, AgentLimits, AgentManagerHandle, AgentMode, AgentRef,
-    BackendResult, Envelope, EventSender, McpSession, SessionMailbox, SharedMessages, ToolOutput,
-    TurnCancellationReason, TurnOutcome, modes,
+    BackendResult, DoneReason, Envelope, EventSender, McpSession, SessionMailbox, SharedMessages,
+    ToolOutput, TurnCancellationReason, TurnOutcome, modes,
 };
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::orchestration::{AgentOrchestration, TrustedTarget, child_persistence};
@@ -50,12 +50,15 @@ use makima_providers::{
 use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::session_state::{StateChange, StoredOptions, StoredStateRecord};
-use makima_storage::sessions::{SESSIONS_DIR, Session};
+use makima_storage::sessions::{SESSIONS_DIR, Session, journal_records, load_jsonl};
+use makima_storage::store::{CwdKey, NewSession};
 use serde_json::Value;
 
 pub static BUNDLE: Bundle = Bundle::new(&makima_plugins::PLUGINS);
 
 const PARKED_ROOT_PROMPT: &str = "parked root turn";
+const CRASH_PREFIX: &str = "crash prefix";
+const PARKED_SESSIONS_DIR: &str = "sessions.parked";
 
 /// A provider that hands back canned single-turn responses so a run completes
 /// deterministically without any network or credentials. It records the
@@ -312,6 +315,56 @@ pub fn idle_root() -> MockBackend {
         .with_turn(|_, _, _, _| Box::pin(std::future::pending()))
 }
 
+/// Runs one root turn on the root's history, which ends with its input.
+pub type RootTurn = Arc<dyn Fn(Vec<Message>) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// A root that takes each turn's input into its history, as the agent does
+/// before it asks the provider, then runs `turn` until it ends or the turn
+/// is cancelled.
+fn scripted_root(turn: RootTurn) -> MockBackend {
+    MockBackend::STRICT
+        .with_noop_compact()
+        .with_turn(move |mut history, context, input, _| {
+            let turn = Arc::clone(&turn);
+            Box::pin(async move {
+                let (agent, turn_id) = (context.agent_id, context.turn_id.unwrap());
+                if !input.message.is_empty() {
+                    history
+                        .input_batch()
+                        .await
+                        .append_turn_input(turn_id, vec![Message::user(input.message)]);
+                }
+                let outcome = match context
+                    .cancel
+                    .race(turn(history.snapshot().messages.to_vec()))
+                    .await
+                {
+                    Ok(()) => TurnOutcome::completed(
+                        agent,
+                        turn_id,
+                        TokenUsage::default(),
+                        0,
+                        DoneReason::EndTurn,
+                    ),
+                    Err(_) => TurnOutcome::cancelled(
+                        agent,
+                        turn_id,
+                        TokenUsage::default(),
+                        0,
+                        TurnCancellationReason::Interrupted,
+                    ),
+                };
+                BackendResult::EnteredRun(outcome)
+            })
+        })
+}
+
+#[derive(Default)]
+struct RestartOptions {
+    mcp: Option<McpSession>,
+    root_turn: Option<RootTurn>,
+}
+
 pub type TestSession = Session<Message, TokenUsage, ToolOutput>;
 
 pub struct RestartHost {
@@ -325,6 +378,7 @@ pub struct RestartHost {
     plugins: Vec<String>,
     provider: Option<Arc<dyn Provider>>,
     providers: Option<Arc<ProviderRegistry>>,
+    root_turn: Option<RootTurn>,
     _cancel: CancelTrigger,
     shutdown: RestartShutdown,
 }
@@ -413,6 +467,7 @@ impl RestartHost {
             plugins,
             provider: None,
             providers: None,
+            root_turn: None,
             _cancel: cancel,
             shutdown: RestartShutdown {
                 manager: root_manager,
@@ -459,6 +514,49 @@ impl RestartHost {
         provider: Arc<dyn Provider>,
         providers: Arc<ProviderRegistry>,
         mcp: Option<McpSession>,
+    ) -> Self {
+        let options = RestartOptions {
+            mcp,
+            ..Default::default()
+        };
+        Self::open_with_options(
+            state_dir, session_id, fs, plugins, provider, providers, options,
+        )
+    }
+
+    /// Opens with a root whose turns run `root_turn`, here and after every
+    /// restart.
+    pub fn open_with_root_turn(
+        state_dir: &Path,
+        session_id: MakimaId,
+        fs: Arc<InMemoryFs>,
+        plugins: Vec<String>,
+        provider: Arc<dyn Provider>,
+        root_turn: RootTurn,
+    ) -> Self {
+        let options = RestartOptions {
+            root_turn: Some(root_turn),
+            ..Default::default()
+        };
+        Self::open_with_options(
+            state_dir,
+            session_id,
+            fs,
+            plugins,
+            provider,
+            test_providers(),
+            options,
+        )
+    }
+
+    fn open_with_options(
+        state_dir: &Path,
+        session_id: MakimaId,
+        fs: Arc<InMemoryFs>,
+        plugins: Vec<String>,
+        provider: Arc<dyn Provider>,
+        providers: Arc<ProviderRegistry>,
+        RestartOptions { mcp, root_turn }: RestartOptions,
     ) -> Self {
         let state = StateDir::from_path(state_dir.into());
         let mut session = TestSession::load(session_id, &state).unwrap();
@@ -550,10 +648,7 @@ impl RestartHost {
             snapshot.histories,
         )
         .unwrap();
-        let checkpoint = Arc::new(
-            SessionWriter::open_session(&state.ensure_subdir(SESSIONS_DIR).unwrap(), &session)
-                .unwrap(),
-        );
+        let checkpoint = Arc::new(SessionWriter::open_session(&state, &session).unwrap());
         context
             .permissions
             .bind_journal(Arc::clone(&journal), None)
@@ -562,6 +657,7 @@ impl RestartHost {
         let history: SharedMessages = Arc::default();
         let shared = Arc::clone(&history);
         let root_provider = Arc::clone(&provider);
+        let root_backend = root_turn.clone().map_or_else(idle_root, scripted_root);
         let modes = Arc::clone(&context.modes);
         let event_tx = context.event_tx.clone();
         let setup = TurnSetup {
@@ -593,7 +689,7 @@ impl RestartHost {
                     config = config.with_mode_authority(spec.mode_ceiling.into());
                 }
                 Ok(ResidentAgent {
-                    backend: Box::new(idle_root().with_setup(setup)),
+                    backend: Box::new(root_backend.with_setup(setup)),
                     config,
                     shared_messages: Some(shared),
                     start: None,
@@ -700,12 +796,23 @@ impl RestartHost {
             plugins,
             provider: Some(provider),
             providers: Some(providers),
+            root_turn,
             _cancel: cancel,
             shutdown: RestartShutdown {
                 manager,
                 coordinator: Some(coordinator),
             },
         }
+    }
+
+    /// Lets the root's explicit choices save the defaults for new sessions
+    /// in `state_dir`, as publishing a session does.
+    pub fn save_defaults_in(&self, state_dir: &Path) {
+        self.shutdown
+            .coordinator
+            .as_ref()
+            .unwrap()
+            .save_defaults_in(&StateDir::from_path(state_dir.into()));
     }
 
     pub fn restart_host_with_provider_registry(
@@ -722,43 +829,46 @@ impl RestartHost {
         self.restart_from(state_dir, published)
     }
 
-    fn journal_path(&self, state_dir: &Path) -> PathBuf {
-        state_dir
-            .join(SESSIONS_DIR)
-            .join(format!("{}.jsonl", self.session.id))
-    }
-
     pub fn capture_journal(&self, state_dir: &Path) -> Vec<u8> {
         smol::block_on(bounded_at(
             "crash restart capture durable prefix",
             self.manager.journal().flush(),
         ))
         .unwrap();
-        std::fs::read(self.journal_path(state_dir)).unwrap()
+        StateDir::from_path(state_dir.into())
+            .store()
+            .unwrap()
+            .load_all(&self.session.id.to_string())
+            .unwrap()
+            .into_iter()
+            .flat_map(|record| [record.payload.into_bytes(), vec![b'\n']])
+            .flatten()
+            .collect()
     }
 
-    /// Suspends this host and restarts from `published`, the journal bytes a
-    /// crash would have left on disk.
+    /// Suspends this host and restarts from `published`, the journal records
+    /// a crash would have left in the store.
     pub fn restart_from(self, state_dir: &Path, published: Vec<u8>) -> Self {
-        let path = self.journal_path(state_dir);
         let files = self.fs.files();
         let plugins = self.plugins.clone();
         let session_id = self.session.id;
         let provider = self.provider.clone().expect("crash fixture provider");
         let providers = self.providers.clone().unwrap();
+        let options = RestartOptions {
+            root_turn: self.root_turn.clone(),
+            ..Default::default()
+        };
         let report = smol::block_on(bounded_at(
             "crash restart manager suspend",
             self.manager.suspend(HANG_GUARD),
         ));
         assert!(report.timed_out.is_empty(), "{report:?}");
         drop(self);
-        forget(&state_dir.join(SESSIONS_DIR), session_id).unwrap();
-        std::fs::write(&path, published).unwrap();
         let state = StateDir::from_path(state_dir.into());
-        let seed = TestSession::load(session_id, &state).unwrap();
-        let checkpoint =
-            SessionWriter::open_session(&state.ensure_subdir(SESSIONS_DIR).unwrap(), &seed)
-                .unwrap();
+        forget(&state, session_id).unwrap();
+        let seed: TestSession = load_jsonl(&published, CRASH_PREFIX).unwrap();
+        republish(&state, &seed, &published);
+        let checkpoint = SessionWriter::open_session(&state, &seed).unwrap();
         smol::block_on(bounded_at(
             "crash restart publish recovery",
             checkpoint.recover(
@@ -776,7 +886,9 @@ impl RestartHost {
         for (path, bytes) in files {
             fs.seed(&path, bytes);
         }
-        Self::open_with_provider_registry(state_dir, session_id, fs, plugins, provider, providers)
+        Self::open_with_options(
+            state_dir, session_id, fs, plugins, provider, providers, options,
+        )
     }
 
     pub fn restart_host_with_mcp(mut self, state_dir: &Path, mcp: Option<McpSession>) -> Self {
@@ -796,25 +908,57 @@ impl RestartHost {
         let session_id = self.session.id;
         let provider = self.provider.clone();
         let providers = self.providers.clone();
-        let mcp = self.root.template.mcp.clone();
+        let options = RestartOptions {
+            mcp: self.root.template.mcp.clone(),
+            root_turn: self.root_turn.clone(),
+        };
         drop(self);
         let fs = Arc::new(InMemoryFs::new());
         for (path, bytes) in files {
             fs.seed(&path, bytes);
         }
         match provider {
-            Some(provider) => Self::open_with_provider_registry_and_mcp(
+            Some(provider) => Self::open_with_options(
                 state_dir,
                 session_id,
                 fs,
                 plugins,
                 provider,
                 providers.unwrap(),
-                mcp,
+                options,
             ),
             None => Self::open(state_dir, session_id, fs, plugins),
         }
     }
+}
+
+/// Replaces the stored journal of `seed` with the `published` records. The
+/// sessions dir is moved aside meanwhile, so the delete keeps the offloaded
+/// tool output a crash would have left.
+fn republish(state: &StateDir, seed: &TestSession, published: &[u8]) {
+    let store = state.store().unwrap();
+    let id = seed.id.to_string();
+    let log_version = store.journal_head(&id).unwrap().unwrap().log_version;
+    let sessions = state.path().join(SESSIONS_DIR);
+    let parked = state.path().join(PARKED_SESSIONS_DIR);
+    let moved = std::fs::rename(&sessions, &parked).is_ok();
+    store.delete_session(&id, None).unwrap();
+    if moved {
+        std::fs::rename(&parked, &sessions).unwrap();
+    }
+    let lease = store.claim(&id, std::process::id(), None).unwrap().unwrap();
+    let head = NewSession {
+        id,
+        cwd: CwdKey::new(&seed.cwd),
+        parent_id: seed.parent().map(|parent| parent.session.to_string()),
+        model: serde_json::to_string(&seed.model).unwrap(),
+        log_version,
+        created_at: seed.created_at,
+    };
+    store
+        .publish_session(&lease, head, journal_records(published).unwrap())
+        .unwrap();
+    store.release(&lease).unwrap();
 }
 
 /// Installs a root on {host} running {config}, parked inside one managed

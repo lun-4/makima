@@ -68,6 +68,9 @@ fn tier_for_shortcut(key: KeyEvent) -> Option<ModelTier> {
 
 pub enum ModelPickerAction {
     Consumed,
+    /// The user picked the highlighted model. The selection names it only
+    /// when it is not the current one, so committing it does not prepare the
+    /// running model again.
     Select(ModelSelectionPatch),
     AssignTier(ModelId, ModelTier),
     UnassignTier(ModelId, ModelTier),
@@ -161,6 +164,10 @@ impl ModelPicker {
             needs_rebuild: false,
             anchor: None,
         }
+    }
+
+    pub fn recents(&self) -> &[ModelId] {
+        &self.recents
     }
 
     pub fn set_recents(&mut self, recents: Vec<ModelId>) {

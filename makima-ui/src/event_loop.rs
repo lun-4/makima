@@ -7,6 +7,8 @@
 //! waits on every event source at once and wakes the moment a plugin action,
 //! agent event, or keypress arrives instead of sleeping in `event::poll`.
 
+use std::collections::HashMap;
+use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,6 +21,7 @@ use makima_agent::command::CustomCommand;
 use makima_agent::headless::default_model_preparer;
 use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::permissions::PermissionManager;
+use makima_agent::session::SessionPersistence;
 use makima_agent::session::coordinator::ModelPreparer;
 use makima_agent::tools::FileWriteLocks;
 use makima_agent::{AgentConfig, AgentEvent, mcp};
@@ -37,14 +40,15 @@ use makima_providers::provider::Provider;
 use makima_providers::{Model, ProviderRegistry};
 use makima_storage::StateDir;
 use makima_storage::defaults::DefaultsStore;
-use makima_storage::session_lock;
-use makima_storage::sessions::SESSIONS_DIR;
+use makima_storage::ordered_saves::OrderedSaves;
+use makima_storage::session_lock::{self, LockHeartbeat};
+use makima_storage::store::{Store, StoreStatus};
 use tracing::{info, warn};
 
 use crate::AppSession;
 use crate::agent::pending::PendingProvider;
 use crate::agent::{AGENT_SHUTDOWN_TIMEOUT, ProviderChanged, ProviderSlot, SystemPromptOverride};
-use crate::app::{App, Msg};
+use crate::app::{self, App, Msg};
 use crate::color_compat;
 use crate::command_runtime::{CommandEvent, CommandRuntime};
 use crate::components::arg_completion::{ModelArgSource, ThemeArgSource};
@@ -85,21 +89,21 @@ use actions::WakeOperation;
 use approval::{ApprovalStep, PendingPlanApproval};
 use commands::{CommandReply, completed};
 use config::{
-    ConfigTarget, SessionOpKind, dispatch_mode_commit, dispatch_option_change,
+    ConfigTarget, DefaultsSave, SessionOpKind, dispatch_mode_commit, dispatch_option_change,
     prepare_config_change, reserve_config_change, runtime_config_mutations,
 };
 use deletion::{delete_session, discard_session};
 use input::{assign_session_focus, prepare_terminal_handoff};
-use lifecycle::NewTab;
+use lifecycle::{NewTab, Opening};
 use lock::{
     LOCK_LOST_MSG, LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR, LockSettlement,
     SessionLockState, claim_lock, complete_runtime_heartbeat, release_lock_state,
-    settle_lock_state, start_runtime_heartbeat, stop_runtime_after_recovery_failure,
+    release_when_saved, settle_lock_state, start_runtime_heartbeat,
+    stop_runtime_after_recovery_failure,
 };
 use models::discover_models;
 use notify::{RunNotificationState, SessionStatus, is_current_top_level};
 use orchestration::OrchestrationRevision;
-pub use runtime::OpenedSessions;
 use runtime::close_coordinator;
 use runtime::{
     PreparedSessionRuntime, RuntimeTarget, SessionRuntime, bounded_session_op,
@@ -110,12 +114,103 @@ use spawn::SpawnCtx;
 use wake::{InternalEvent, Wake};
 
 const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(30);
+/// A retiring runtime suspends its agents and drains its writer, each within
+/// `AGENT_SHUTDOWN_TIMEOUT`, then releases its lease.
+const RETIREMENT_TIMEOUT: Duration = AGENT_SHUTDOWN_TIMEOUT.saturating_mul(3);
 const NOT_LIVE_ERR: &str = "session not live";
+
+fn has_unsaved(writer: &SessionPersistence) -> bool {
+    writer.status().unsaved_records > 0
+}
+
+/// What shutdown tells the user, once the terminal is theirs again, about a
+/// writer that still holds records it could not save.
+fn unsaved_notice(writer: &SessionPersistence) -> Option<String> {
+    let status = writer.status();
+    if status.unsaved_records == 0 {
+        return None;
+    }
+    let reason = status
+        .error
+        .map(|error| format!(" ({})", error.message))
+        .unwrap_or_default();
+    let notice = format!(
+        "{} records of session {} were not saved{reason}",
+        status.unsaved_records,
+        writer.session_id()
+    );
+    warn!(notice, "exiting with unsaved session records");
+    Some(notice)
+}
+
+/// Waits for every writer at once, each at most `AGENT_SHUTDOWN_TIMEOUT`, so
+/// one stalled writer takes no time from the others.
+fn drain_writers(writers: &[SessionPersistence]) {
+    let drains: Vec<_> = writers
+        .iter()
+        .cloned()
+        .map(|writer| {
+            smol::spawn(async move {
+                bounded_session_op(
+                    async { writer.drain().await.map_err(|error| error.to_string()) },
+                    AGENT_SHUTDOWN_TIMEOUT,
+                )
+                .await
+            })
+        })
+        .collect();
+    smol::block_on(async {
+        for drain in drains {
+            let _ = drain.await;
+        }
+    });
+}
+
+/// Posts every change of the store's status until the loop is gone. Local
+/// stores never change; a remote one does when its connection drops.
+fn watch_storage_status(store: Arc<dyn Store>, events: flume::Sender<InternalEvent>) {
+    smol::spawn(async move {
+        let mut last = (StoreStatus::Connected, None);
+        loop {
+            let changed = store.subscribe_status();
+            let current = (store.status(), store.refusal());
+            if current != last {
+                let (status, refusal) = current.clone();
+                if events
+                    .send(InternalEvent::StorageStatus { status, refusal })
+                    .is_err()
+                {
+                    return;
+                }
+                last = current;
+            }
+            changed.await;
+        }
+    })
+    .detach();
+}
 
 pub(crate) struct ShutdownReport {
     pub exit: ExitRequest,
     pub tabs: Vec<Arc<SessionJournalSnapshot>>,
     pub focused: usize,
+    /// One line per session whose records were not saved, printed after
+    /// the terminal is restored.
+    pub unsaved: Vec<String>,
+    /// Sessions deleted in another makima while open here.
+    pub deleted: Vec<MakimaId>,
+}
+
+impl ShutdownReport {
+    /// The focused session to offer resuming on exit: one with content that
+    /// still exists.
+    pub fn resumable(&self) -> Option<(MakimaId, String)> {
+        self.tabs
+            .get(self.focused)
+            .filter(|session| app::session_has_content(session))
+            .filter(|session| !self.deleted.contains(&session.id))
+            .map(|session| (session.id, session.title().to_owned()))
+    }
 }
 
 pub enum StartupSessions {
@@ -152,7 +247,6 @@ pub struct EventLoopParams {
     pub session_defaults: SessionDefaults,
     pub project_config: ProjectConfig,
     pub trust_question: Option<TrustQuestion>,
-    pub opened_sessions: OpenedSessions,
     pub startup_notice: Option<String>,
     pub system_prompt_override: Option<String>,
     pub append_system_prompt: Option<String>,
@@ -170,7 +264,6 @@ pub(crate) struct EventLoop<'t> {
     orchestration: Arc<AgentOrchestration>,
     orchestration_revisions: Vec<OrchestrationRevision>,
     orchestration_focus: Option<usize>,
-    sessions_dir: PathBuf,
     last_heartbeat: Instant,
     input: InputReader,
     next_wake_source: usize,
@@ -186,6 +279,17 @@ pub(crate) struct EventLoop<'t> {
     internal_rx: flume::Receiver<InternalEvent>,
     model_discovery: Discovery,
     startup_prepares: Vec<smol::Task<()>>,
+    /// Runtimes stopping off the loop, each holding its session lease until
+    /// it is released, and the writer whose records it leaves; shutdown
+    /// waits for them and reports those records.
+    retiring: Vec<(smol::Task<()>, Option<SessionPersistence>)>,
+    /// Runtimes opening off the loop; shutdown parks what they open.
+    openings: Vec<smol::Task<()>>,
+    /// The store's last status and refusal, which a new tab starts with.
+    storage: (StoreStatus, Option<String>),
+    /// Sessions opening off the loop, each with the targets that asked for
+    /// it again meanwhile; they are answered when it lands.
+    opening_sessions: HashMap<MakimaId, Vec<RuntimeTarget>>,
 }
 
 impl<'t> EventLoop<'t> {
@@ -231,7 +335,6 @@ impl<'t> EventLoop<'t> {
             startup_notice,
             system_prompt_override,
             append_system_prompt,
-            opened_sessions,
         } = params;
 
         lua_event_handle.set_clock_format(crate::clock::resolved(ui_config.clock_format));
@@ -252,7 +355,6 @@ impl<'t> EventLoop<'t> {
             move |message| warn_tx.try_send(message.to_owned()).is_ok()
         });
         let catalog = ModelCatalog::offline(Arc::clone(&providers), &model_policy);
-        let sessions_dir = storage.ensure_subdir(SESSIONS_DIR)?;
 
         let notifier = terminal::TerminalNotifier::new(ui_config.notifications);
         let model_capabilities = ModelCapabilityCache::provider_adjusted(Arc::clone(&providers), {
@@ -284,7 +386,6 @@ impl<'t> EventLoop<'t> {
             prepare_provider,
             providers,
             storage,
-            sessions_dir: sessions_dir.clone(),
             config,
             ui_config,
             input_history_size,
@@ -308,9 +409,12 @@ impl<'t> EventLoop<'t> {
             command_runtime,
             model_capabilities,
             trust_question,
-            opened_sessions,
         };
 
+        match ctx.storage.store() {
+            Ok(store) => watch_storage_status(store, internal_tx.clone()),
+            Err(error) => warn!(%error, "storage status is not watched"),
+        }
         let (mut runtimes, prepares) =
             startup::open_runtimes(&ctx, sessions, &model, startup_pending)?;
         ctx.initial_model_override = false;
@@ -352,7 +456,6 @@ impl<'t> EventLoop<'t> {
             orchestration,
             orchestration_revisions: Vec::new(),
             orchestration_focus: None,
-            sessions_dir,
             last_heartbeat: Instant::now(),
             input: input(),
             warn_rx,
@@ -368,6 +471,10 @@ impl<'t> EventLoop<'t> {
             next_wake_source: 0,
             model_discovery,
             startup_prepares,
+            retiring: Vec::new(),
+            openings: Vec::new(),
+            storage: (StoreStatus::Connected, None),
+            opening_sessions: HashMap::new(),
         };
         event_loop.sync_orchestration();
         for runtime in &mut event_loop.sessions {
@@ -497,6 +604,13 @@ impl<'t> EventLoop<'t> {
 
     fn handle_internal(&mut self, event: InternalEvent) {
         match event {
+            InternalEvent::StorageStatus { status, refusal } => {
+                for runtime in &mut self.sessions {
+                    runtime.app.storage_status = status;
+                    runtime.app.storage_refusal.clone_from(&refusal);
+                }
+                self.storage = (status, refusal);
+            }
             InternalEvent::AgentWoken {
                 runtime,
                 agent,
@@ -542,11 +656,18 @@ impl<'t> EventLoop<'t> {
                 result,
                 fallback_waiter,
             } => self.complete_startup_prepare(model, root, targets, result, fallback_waiter),
+            InternalEvent::ResetDefaultsRead {
+                runtime,
+                request,
+                defaults,
+            } => self.complete_reset_defaults(&runtime, *request, defaults),
             InternalEvent::RuntimePrepared {
                 target,
                 session,
                 result,
             } => self.complete_bring_up(target, *session, result),
+            InternalEvent::NewTabDefaultsRead { tab, saved } => self.open_new_tab_on(tab, saved),
+            InternalEvent::RuntimeOpened { opening, result } => self.complete_open(opening, result),
             InternalEvent::NewTabPrepared {
                 session,
                 tab,
@@ -585,6 +706,15 @@ impl<'t> EventLoop<'t> {
                 };
                 complete_runtime_heartbeat(&mut self.sessions[idx]);
             }
+            InternalEvent::PlanningLoaded {
+                runtime,
+                id,
+                result,
+            } => self.complete_back_to_planning(&runtime, id, result),
+            InternalEvent::FocusLoaded { id, reply, result } => {
+                self.complete_focus(id, reply, result)
+            }
+            InternalEvent::StorageFlash(message) => self.focused_app().flash(message),
         }
     }
 
@@ -771,6 +901,73 @@ impl<'t> EventLoop<'t> {
             .map_or(&self.ctx.model_slot, |rt| &rt.model_slot)
     }
 
+    /// Runs {work}, which stops a runtime and releases its lease, off the
+    /// loop; shutdown waits for it instead of exiting with the lease held.
+    /// A retired {writer} that still holds unsaved records keeps retrying
+    /// them, and shutdown reports them.
+    fn retire_in_background(
+        &mut self,
+        writer: Option<SessionPersistence>,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) {
+        self.retiring.retain(|(task, writer)| {
+            !task.is_finished() || writer.as_ref().is_some_and(has_unsaved)
+        });
+        self.retiring.push((smol::spawn(work), writer));
+    }
+
+    /// Waits for the runtimes still opening and parks what they opened, so
+    /// shutdown releases their leases with the rest.
+    fn settle_openings(&mut self, deadline: Instant) {
+        let openings = mem::take(&mut self.openings);
+        let joined = smol::block_on(bounded_session_op(
+            async {
+                for opening in openings {
+                    opening.await;
+                }
+                Ok(())
+            },
+            deadline.saturating_duration_since(Instant::now()),
+        ));
+        if let Err(error) = joined {
+            warn!(%error, "opening sessions did not finish before shutdown");
+        }
+        let opened: Vec<_> = self.internal_rx.try_iter().collect();
+        for event in opened {
+            if let InternalEvent::RuntimeOpened {
+                result: Ok(runtime),
+                ..
+            } = event
+            {
+                self.retire_opened(*runtime);
+            }
+        }
+    }
+
+    /// Waits for the runtimes still retiring, then cancels the rest, which
+    /// drops and so releases the leases they hold, and tells which records
+    /// their writers could not save.
+    fn join_retiring(&mut self, deadline: Instant) -> Vec<String> {
+        let (tasks, writers): (Vec<_>, Vec<_>) = mem::take(&mut self.retiring).into_iter().unzip();
+        let joined = smol::block_on(bounded_session_op(
+            async {
+                for task in tasks {
+                    task.await;
+                }
+                Ok(())
+            },
+            deadline.saturating_duration_since(Instant::now()),
+        ));
+        if let Err(error) = joined {
+            warn!(%error, "retiring sessions did not stop before shutdown");
+        }
+        writers
+            .iter()
+            .flatten()
+            .filter_map(unsaved_notice)
+            .collect()
+    }
+
     fn shutdown(mut self) -> ShutdownReport {
         self.startup_prepares.clear();
         self.model_discovery = Discovery::idle();
@@ -795,8 +992,9 @@ impl<'t> EventLoop<'t> {
         let mut tabs = Vec::with_capacity(self.sessions.len());
         let mut agent_tasks = Vec::with_capacity(self.sessions.len());
         let mut coordinators = Vec::with_capacity(self.sessions.len());
-        let mut session_leases = Vec::with_capacity(self.sessions.len());
+        let mut heartbeats = Vec::with_capacity(self.sessions.len());
         let mut writers = Vec::with_capacity(self.sessions.len());
+        let mut deleted_sessions = Vec::new();
         for rt in self.sessions.drain(..) {
             let SessionRuntime {
                 mut app,
@@ -804,9 +1002,14 @@ impl<'t> EventLoop<'t> {
                 coordinator,
                 session_lock,
                 lock_lost,
+                deleted,
                 checkpoint,
                 ..
             } = rt;
+            if deleted {
+                deleted_sessions.push(app.state.projection.id);
+            }
+            app.input_box.settle_history(heartbeat_deadline);
             let heartbeat_timeout = heartbeat_deadline.saturating_duration_since(Instant::now());
             let settled_lock = settle_lock_state(session_lock, heartbeat_timeout);
             match settled_lock {
@@ -814,7 +1017,7 @@ impl<'t> EventLoop<'t> {
                     if !lock_lost {
                         app.persist_input();
                     }
-                    session_leases.push((app.state.projection.id, lease));
+                    heartbeats.push(LockHeartbeat::spawn(lease, || {}));
                 }
                 LockSettlement::TimedOut => {
                     warn!(id = %app.state.projection.id, "session lock heartbeat timed out during shutdown");
@@ -830,6 +1033,9 @@ impl<'t> EventLoop<'t> {
         }
         let save_sessions_ms = lap();
         crate::agent::join_all(agent_tasks, AGENT_SHUTDOWN_TIMEOUT);
+        let retirement_deadline = Instant::now() + RETIREMENT_TIMEOUT;
+        self.settle_openings(retirement_deadline);
+        let mut unsaved = self.join_retiring(retirement_deadline);
         // Dropping the handles is the teardown: the coordinator's loop ends
         // when its channel closes and unregisters on the way out, and `Close`
         // persists nothing. Awaiting it would buy nothing and could hang exit
@@ -840,29 +1046,13 @@ impl<'t> EventLoop<'t> {
             smol::block_on(h.shutdown());
         }
         let mcp_shutdown_ms = lap();
-        for writer in writers {
-            let _ = smol::block_on(bounded_session_op(
-                async { writer.drain().await.map_err(|error| error.to_string()) },
-                AGENT_SHUTDOWN_TIMEOUT,
-            ));
-            let status = writer.status();
-            if status.unsaved_records > 0 {
-                eprintln!(
-                    "Warning: exiting with {} unsaved session records{}",
-                    status.unsaved_records,
-                    status
-                        .error
-                        .map(|error| format!(": {error}"))
-                        .unwrap_or_default()
-                );
-            }
+        drain_writers(&writers);
+        unsaved.extend(writers.iter().filter_map(unsaved_notice));
+        if !OrderedSaves::flush_all(AGENT_SHUTDOWN_TIMEOUT) {
+            warn!("settings and input history saves did not finish before shutdown");
         }
         let storage_drain_ms = lap();
-        for (id, lease) in session_leases {
-            if let Err(error) = lease.release() {
-                warn!(%id, %error, "session lock release failed");
-            }
-        }
+        drop(heartbeats);
         let release_locks_ms = lap();
         info!(
             kill_mcp_ms,
@@ -878,6 +1068,8 @@ impl<'t> EventLoop<'t> {
             exit,
             tabs: tabs.iter().map(|journal| journal.projection()).collect(),
             focused: self.focused,
+            unsaved,
+            deleted: deleted_sessions,
         }
     }
 }

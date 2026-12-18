@@ -133,7 +133,7 @@ impl<'a> ActorHistory<'a> {
 }
 
 impl HistoryBatch<'_> {
-    pub(crate) fn append_turn_input(&mut self, turn: TurnId, messages: Vec<Message>) {
+    pub fn append_turn_input(&mut self, turn: TurnId, messages: Vec<Message>) {
         self.history.append_turn_input(turn, messages);
     }
 

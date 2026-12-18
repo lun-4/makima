@@ -8,7 +8,7 @@ use ratatui::layout::{Position, Rect};
 
 use crate::repaint::Dirty;
 
-use super::{Action, App, FLASH_NO_AGENT_CHAT};
+use super::{Action, App, FLASH_NO_AGENT_CHAT, InputAction};
 
 pub(super) const EDGE_SCROLL_LINES: i32 = 1;
 pub(super) const EDGE_SCROLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -242,9 +242,7 @@ impl App {
             self.input_box
                 .handle_click(zone.area, pos.y, pos.x, focused);
             if focused {
-                let input = self.input_box.buffer.value();
-                self.sync_command_arguments(&input, self.input_box.buffer.cursor_byte_offset());
-                self.sync_file_completion();
+                self.handle_input_action(InputAction::CursorMoved);
             }
         }
         let scroll = self.scroll_offset(zone.zone);

@@ -4,6 +4,12 @@ use test_case::test_case;
 
 const SHADOWED_TOOL: &str = "skill";
 
+const OFF_TOOL: &str = "insert_lines";
+
+const BATCH_TOOL: &str = "batch";
+
+const CODE_EXECUTION_TOOL: &str = "code_execution";
+
 const REPLACEMENT_PLUGIN: &str = "my_skill";
 
 const REPLACEMENT_DESC: &str = "took the builtin name over";
@@ -356,6 +362,16 @@ fn builtin_opts_flow_from_setup_plugins() {
     assert!(!limit.desc.is_empty(), "declared desc surfaces");
 }
 
+fn edit_plugin_config(opts: Value) -> PluginsConfig {
+    PluginsConfig {
+        enabled: true,
+        names: [BATCH_TOOL, CODE_EXECUTION_TOOL, "edit"]
+            .map(str::to_owned)
+            .to_vec(),
+        opts: HashMap::from([("edit".to_owned(), json_obj(opts))]),
+    }
+}
+
 #[test_case(
     serde_json::json!({}),
     &["edit", "multiedit", "edit_lines"], &["insert_lines"]
@@ -367,20 +383,69 @@ fn builtin_opts_flow_from_setup_plugins() {
     ; "toggles_flip_sub_tools"
 )]
 fn edit_sub_tools_follow_edit_opts(opts: serde_json::Value, on: &[&str], off: &[&str]) {
+    let (reg, _host) = builtins_host_with(&edit_plugin_config(opts));
+    let ctx = support::with_request_tools(&reg, &stub_ctx_with(&AgentMode::Build, None, None));
+    let offered = support::tool_names(ctx.request_tools.unwrap().definitions());
+    let sandbox = tool_description(&reg, &ctx.config, CODE_EXECUTION_TOOL);
+    for (tools, is_on) in [(on, true), (off, false)] {
+        for tool in tools {
+            assert!(reg.has(tool), "{tool} should be registered");
+            assert_eq!(offered.iter().any(|name| name == tool), is_on, "{tool}");
+            assert_eq!(sandbox.contains(&format!("- {tool}(")), is_on, "{tool}");
+        }
+    }
+}
+
+#[test_case(OFF_TOOL ; "direct")]
+#[test_case(BATCH_TOOL ; "through_batch")]
+#[test_case(CODE_EXECUTION_TOOL ; "through_code_execution")]
+fn insert_lines_runs_only_while_its_option_is_on(called: &str) {
+    const BEFORE: &str = "old\n";
+    const AFTER: &str = "new\nold\n";
+    for (is_on, expected) in [(false, BEFORE), (true, AFTER)] {
+        let (reg, _host) = builtins_host_with(&edit_plugin_config(json!({ OFF_TOOL: is_on })));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.txt");
+        std::fs::write(&path, BEFORE).unwrap();
+        let insert = json!({ "path": path, "line": 0, "new_string": "new" });
+        let input = match called {
+            BATCH_TOOL => json!({ "tool_calls": [{ "tool": OFF_TOOL, "parameters": insert }] }),
+            CODE_EXECUTION_TOOL => json!({
+                "code": format!("await {OFF_TOOL}(path={path:?}, line=0, new_string='new')"),
+            }),
+            _ => insert,
+        };
+        let mut ctx = stub_ctx_with(&AgentMode::Build, None, None);
+        ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+        ctx.registry = reg;
+        let done = block_on(tool_dispatch::run(
+            "insert".to_owned(),
+            called,
+            &input,
+            &ctx,
+            CallOrigin::Model,
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            expected,
+            "{}",
+            done.output.as_text()
+        );
+    }
+}
+
+/// User plugins load before the bundled ones.
+#[test]
+fn user_plugin_keeps_the_name_of_an_edit_tool_that_is_off() {
     let reg = fresh_registry();
     let mut host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
-    let config = PluginsConfig {
-        enabled: true,
-        names: vec!["edit".to_owned()],
-        opts: HashMap::from([("edit".to_owned(), json_obj(opts))]),
-    };
-    host.load_builtins(&config).unwrap();
-    for tool in on {
-        assert!(reg.get(tool).is_some(), "{tool} should be registered");
-    }
-    for tool in off {
-        assert!(reg.get(tool).is_none(), "{tool} should not be registered");
-    }
+    host.load_source(REPLACEMENT_PLUGIN, &shadow_src(OFF_TOOL))
+        .unwrap();
+    host.load_builtins(&edit_plugin_config(json!({}))).unwrap();
+    assert_eq!(
+        tool_description(&reg, &Default::default(), OFF_TOOL),
+        REPLACEMENT_DESC
+    );
 }
 
 #[test]
@@ -462,10 +527,10 @@ fn websearch_unknown_provider_fails_the_load() {
     assert!(err.to_string().contains("unknown provider"), "got: {err}");
 }
 
-fn shadow_src() -> String {
+fn shadow_src(tool: &str) -> String {
     format!(
         r#"makima.api.register_tool({{
-            name = "{SHADOWED_TOOL}",
+            name = "{tool}",
             description = "{REPLACEMENT_DESC}",
             schema = {MINIMAL_SCHEMA},
             handler = function() return "replaced" end
@@ -492,7 +557,7 @@ fn disabled_builtin_hands_its_tool_name_to_a_user_plugin() {
         .expect("setup returns a config");
     let config = raw.into_config().unwrap();
     host.load_builtins(&config.plugins).unwrap();
-    host.load_source(REPLACEMENT_PLUGIN, &shadow_src())
+    host.load_source(REPLACEMENT_PLUGIN, &shadow_src(SHADOWED_TOOL))
         .expect("a disabled builtin leaves its tool name free");
 
     let shadowed = tool_description(&reg, &config.agent, SHADOWED_TOOL);
@@ -503,7 +568,7 @@ fn disabled_builtin_hands_its_tool_name_to_a_user_plugin() {
 fn enabled_builtin_still_rejects_a_shadowing_plugin() {
     let (_reg, host) = builtins_host();
     let err = host
-        .load_source(REPLACEMENT_PLUGIN, &shadow_src())
+        .load_source(REPLACEMENT_PLUGIN, &shadow_src(SHADOWED_TOOL))
         .expect_err("an enabled builtin owns its tool name");
     assert!(
         matches!(err, PluginError::NameConflict { .. }),

@@ -77,4 +77,10 @@ t.case("truncated_frame_fails", function()
   t.eq(err, "Bedrock EventStream: truncated frame")
 end)
 
+t.case("chunk_with_invalid_base64_fails", function()
+  local wire = frame({ [":event-type"] = "chunk" }, assert(makima.json.encode({ bytes = "!!!" })))
+  local _, err = eventstream.stream(t.response({ wire }), t.recorder())
+  t.eq(err, "Bedrock EventStream: invalid chunk payload")
+end)
+
 t.report()

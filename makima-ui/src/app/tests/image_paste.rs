@@ -1,4 +1,6 @@
 use super::*;
+use makima_providers::ModelInfo;
+use makima_providers::test_util::offline_registry;
 use test_case::test_case;
 
 #[test_case(Status::Idle      ; "idle")]
@@ -45,6 +47,91 @@ fn paste_file_path_triggers_image_load() {
     app.update(Msg::Paste(IMAGE_PATH_PASTE.into()));
     assert!(!app.image_paste_rx.is_empty());
     assert_eq!(app.input_box.buffer.value(), "");
+}
+
+/// The main chat and a subagent chat, where only one of the two models
+/// accepts images.
+fn app_with_split_vision(child_vision: bool) -> (App, [(AgentRef, bool); 2]) {
+    let mut app = test_app();
+    let root = app
+        .command_runtime
+        .target_agent(&app.command_target)
+        .unwrap();
+    let (child, _) = spawn_input_child_under(
+        &mut app,
+        TASK_ID,
+        SUBAGENT_NAME,
+        AgentMode::Build,
+        Some(root.clone()),
+    );
+    let agents = [(root, !child_vision), (child, child_vision)];
+    for (agent, vision) in &agents {
+        commit_model(
+            &agent.actor().unwrap(),
+            Model {
+                vision: Some(*vision),
+                ..test_model()
+            },
+        );
+    }
+    (app, agents)
+}
+
+#[test_case(true  ; "only_child_accepts_images")]
+#[test_case(false ; "only_root_accepts_images")]
+fn image_paste_starts_when_the_focused_model_accepts_images(child_vision: bool) {
+    let (mut app, agents) = app_with_split_vision(child_vision);
+    for (chat, (agent, vision)) in agents.iter().enumerate() {
+        focus_chat(&mut app, chat, agent);
+        app.update(Msg::Paste(IMAGE_PATH_PASTE.into()));
+        assert_eq!(app.image_paste_rx.drain(..).count(), usize::from(*vision));
+    }
+}
+
+#[test_case(true  ; "only_child_accepts_images")]
+#[test_case(false ; "only_root_accepts_images")]
+fn finished_image_read_checks_the_chat_focused_on_completion(child_vision: bool) {
+    let (mut app, agents) = app_with_split_vision(child_vision);
+    for (started, finished) in [(0, 1), (1, 0)] {
+        let (tx, rx) = flume::bounded(1);
+        focus_chat(&mut app, started, &agents[started].0);
+        app.image_paste_rx.push(rx);
+        let (agent, vision) = &agents[finished];
+        focus_chat(&mut app, finished, agent);
+        tx.send(Ok(ImageSource::new(
+            ImageMediaType::Png,
+            Arc::from(TEST_IMAGE_DATA),
+        )))
+        .unwrap();
+        assert_eq!(app.poll_image_paste(), Dirty::YES, "{OWED}");
+        assert_eq!(
+            app.input_box.take_pending_images().len(),
+            usize::from(*vision)
+        );
+    }
+}
+
+#[test_case(true  ; "accepts_images")]
+#[test_case(false ; "refuses_images")]
+fn image_paste_in_a_dormant_chat_checks_the_model_it_wakes_with(child_vision: bool) {
+    let (mut app, [(root, _), (child, _)]) = app_with_split_vision(child_vision);
+    let model = model_id(MODEL_SPEC_GPT9);
+    app.providers = Arc::new(offline_registry(vec![(
+        model.provider.as_ref(),
+        vec![ModelInfo {
+            supports_vision: Some(child_vision),
+            ..ModelInfo::id_only(model.id.to_string())
+        }],
+    )]));
+    app.chats[1].model_id = Some(model);
+    focus_chat(&mut app, 1, &child);
+    root.manager()
+        .detach_incarnation(&child.incarnation().unwrap())
+        .unwrap();
+    assert!(app.focused_config().is_none());
+
+    app.update(Msg::Paste(IMAGE_PATH_PASTE.into()));
+    assert_eq!(app.image_paste_rx.len(), usize::from(child_vision));
 }
 
 #[test_case(false; "deferred_input_drawn_on_consumption")]

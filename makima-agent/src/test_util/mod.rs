@@ -1,23 +1,26 @@
 mod checkpoints;
-mod gate_io;
+mod gate_store;
 
 pub use checkpoints::Checkpoints;
-pub use gate_io::{GateIo, GatedCall};
+pub use gate_store::{ForbidStoreCalls, GateCall, GateStore, STORE_CALL_ON_FORBIDDEN_THREAD};
 
 use crate::CompactionOutcome;
 use crate::{
     ActorBackend, AgentInput, BackendResult, TurnContext, WorkKind,
     actor::{ActorHistory, AdmissionPreparation, PreparedReadiness},
     agent::TurnSetup,
-    session::writer::{OpenedSessionIo, SessionIo, SessionWriter},
+    session::writer::{SessionWriter, StoredSession},
 };
-use makima_domain::id::MakimaId;
 use makima_providers::provider::BoxFuture;
+use makima_storage::store::{SqliteStore, Store, StoreError};
+use serde_json::Value;
 #[cfg(any(unix, all(test, windows)))]
+use std::io;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 #[cfg(unix)]
 use std::{ffi::CString, os::unix::ffi::OsStrExt};
-use std::{io, time::Duration};
 
 /// Bounds a wait only a stuck test exceeds; generous so a loaded runner cannot
 /// trip it.
@@ -26,15 +29,28 @@ const UNEXPECTED_OPERATION: &str = "unexpected work in MockBackend";
 #[cfg(unix)]
 const FIFO_MODE: libc::mode_t = 0o600;
 
-impl SessionWriter {
-    pub fn with_io(session_id: MakimaId, io: impl SessionIo, next_seq: u64) -> Self {
-        let mut opened: Option<OpenedSessionIo> = Some((Box::new(io), next_seq));
-        Self::with_factory(session_id, move || {
-            opened
-                .take()
-                .ok_or_else(|| io::Error::other("test I/O already opened"))
-        })
-    }
+/// A writer for `session` on a fresh store under `root`, whose journal calls
+/// all pass through `gate` first.
+pub fn gated_writer(
+    root: &Path,
+    session: &StoredSession,
+    gate: impl FnMut(GateCall<'_>) -> Result<(), StoreError> + Send + 'static,
+) -> (SessionWriter, Arc<GateStore>) {
+    let inner: Arc<dyn Store> = Arc::new(SqliteStore::open(root).expect("open test store"));
+    let store = Arc::new(GateStore::new(inner, gate));
+    let writer = SessionWriter::with_store(Arc::clone(&store) as Arc<dyn Store>, session);
+    (writer, store)
+}
+
+/// The records `store` holds for `session` past its first `skip`, decoded.
+pub fn stored_records(store: &dyn Store, session: &StoredSession, skip: usize) -> Vec<Value> {
+    store
+        .load_all(&session.id.to_string())
+        .expect("load stored records")
+        .iter()
+        .skip(skip)
+        .map(|record| serde_json::from_str(&record.payload).expect("stored record is JSON"))
+        .collect()
 }
 
 /// Create a FIFO at {path}. rustix has no `mkfifoat` on Apple targets.
@@ -99,6 +115,7 @@ pub struct MockBackend {
     turn: Option<Box<MockTurn>>,
     setup: Option<TurnSetup>,
     noop_compact: bool,
+    hold_input: bool,
 }
 
 impl MockBackend {
@@ -106,6 +123,7 @@ impl MockBackend {
         turn: None,
         setup: None,
         noop_compact: false,
+        hold_input: false,
     };
 
     pub fn with_turn(
@@ -132,9 +150,19 @@ impl MockBackend {
         self.noop_compact = true;
         self
     }
+
+    /// Holds queued input after a failed turn, as the TUI does.
+    pub fn with_input_hold(mut self) -> Self {
+        self.hold_input = true;
+        self
+    }
 }
 
 impl ActorBackend for MockBackend {
+    fn hold_input_after_failure(&self) -> bool {
+        self.hold_input
+    }
+
     fn admission_preparation(&self) -> Option<AdmissionPreparation> {
         self.setup.clone().map(TurnSetup::preparation)
     }

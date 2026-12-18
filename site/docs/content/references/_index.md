@@ -38,6 +38,10 @@ File references are the odd one out. They are never expanded or stripped. Makima
 
 File completion and reference expansion use the viewed agent's working directory and pinned invocation target. Changing tabs while submission is in progress does not retarget it. Project-relative file completion uses the project index for that directory. A file value that starts with `~`, `/`, or `.` instead reads one directory at a time. For example, `@~/`, `@/var/`, `@./`, and `@../` list the immediate children of those directories. Selecting a directory keeps the popup open at the next level. Selecting a file completes the reference and closes the popup. Missing or unreadable directories produce no candidates and remain editable.
 
+The project index includes hidden files but never `.git`. It leaves out anything ignored by a `.ignore` file, and inside a repository also anything ignored by `.gitignore`, `.git/info/exclude`, or your global gitignore. Ignore files in parent directories apply too, except a `.gitignore` above the repository root.
+
+Listing one directory applies none of these rules, so it reaches files the index leaves out. If `target/` is ignored, `@target` does not find it, `@./target` offers the directory, and `@./target/` lists its contents. The file picker searches only the project index.
+
 Project-index completion and the file picker use Nucleo for coarse retrieval and the shared matcher for final admission, highlighting, and ranking. Each surface materializes at most 640 coarse results for final matching. Additional coarse results are not ranked and are not guaranteed to appear.
 
 ## Subagents

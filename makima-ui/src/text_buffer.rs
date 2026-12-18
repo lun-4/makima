@@ -3,6 +3,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use makima_providers::ImageSource;
 
 use crate::highlight::TAB_SPACES;
 
@@ -10,6 +11,9 @@ pub mod layout;
 
 /// How many line changes a reader can catch up from before it must rebuild.
 const CHANGE_LOG: usize = 64;
+
+/// How many steps [`TextBuffer::undo`] can take back.
+const MAX_UNDO: usize = 64;
 
 /// Hands every buffer a version base no earlier one used, so a reader tells a
 /// replaced buffer from the one it was tracking.
@@ -25,11 +29,44 @@ pub fn is_newline_key(key: &KeyEvent) -> bool {
         || (key.code == KeyCode::Char('j') && key.modifiers == KeyModifiers::CONTROL)
 }
 
+fn split_lines(text: &str) -> Vec<String> {
+    text.split('\n').map(str::to_string).collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditResult {
     Ignored,
     Moved,
     Changed,
+}
+
+/// Decides whether an edit extends the last undo step. {space} tells whether
+/// the char typed or deleted is whitespace, so a step holds one word and the
+/// spaces next to it.
+#[derive(Clone, Copy)]
+pub enum EditKind {
+    Typing {
+        space: bool,
+    },
+    Deleting {
+        space: bool,
+    },
+    /// Always a step of its own.
+    Single,
+}
+
+/// What the chat input holds besides its text. Undoing a clear hands it back.
+pub struct ClearedInput {
+    pub images: Vec<ImageSource>,
+    pub history_index: Option<usize>,
+    pub draft: String,
+}
+
+/// The text and cursor from before an edit.
+struct UndoStep {
+    lines: Vec<String>,
+    cursor: (usize, usize),
+    cleared: Option<ClearedInput>,
 }
 
 pub struct TextBuffer {
@@ -42,6 +79,9 @@ pub struct TextBuffer {
     /// The end of the selection the cursor is not on, in (line, char) form.
     /// `None` when nothing is selected.
     anchor: Option<(usize, usize)>,
+    undo: VecDeque<UndoStep>,
+    /// The last edit, until the cursor moves away from it.
+    last_edit: Option<EditKind>,
 }
 
 /// Lines `first` through the last line that changed hold new text, and `below`
@@ -56,15 +96,16 @@ pub struct LineChange {
 
 impl TextBuffer {
     pub fn new(input: String) -> Self {
-        let lines: Vec<String> = input.split('\n').map(str::to_string).collect();
         Self {
-            lines,
+            lines: split_lines(&input),
             raw_x: 0,
             cursor_y: 0,
             version: 0,
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             changes: VecDeque::new(),
             anchor: None,
+            undo: VecDeque::new(),
+            last_edit: None,
         }
     }
 
@@ -109,6 +150,94 @@ impl TextBuffer {
 
     fn touch_line(&mut self, line: usize) {
         self.touch_span(line, line);
+    }
+
+    fn replace_lines(&mut self, lines: Vec<String>) {
+        self.lines = lines;
+        self.touch_span(0, self.lines.len() - 1);
+    }
+
+    /// Swaps the whole text and places the cursor at byte `cursor` of it.
+    pub fn replace_text(&mut self, text: &str, cursor: usize) {
+        self.replace_lines(split_lines(text));
+        self.set_cursor_byte_offset(cursor);
+    }
+
+    /// Runs `apply` as one undo step, or as part of the last step when it goes
+    /// on typing or deleting the same word. An edit that changes nothing adds
+    /// no step.
+    pub fn edit(&mut self, kind: EditKind, apply: impl FnOnce(&mut Self)) {
+        let before = (!self.extends_last_step(kind)).then(|| self.undo_step(None));
+        apply(self);
+        if let Some(step) = before {
+            if step.lines == self.lines {
+                return;
+            }
+            self.push_undo(step);
+        }
+        self.last_edit = Some(kind);
+    }
+
+    /// Empties the text as one undo step, which keeps `cleared` for
+    /// [`Self::undo`].
+    pub fn clear_undoable(&mut self, cleared: ClearedInput) {
+        self.push_undo(self.undo_step(Some(cleared)));
+        self.replace_text("", 0);
+    }
+
+    fn undo_step(&self, cleared: Option<ClearedInput>) -> UndoStep {
+        UndoStep {
+            lines: self.lines.clone(),
+            cursor: self.position(),
+            cleared,
+        }
+    }
+
+    fn push_undo(&mut self, step: UndoStep) {
+        if self.undo.len() == MAX_UNDO {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(step);
+    }
+
+    fn extends_last_step(&self, kind: EditKind) -> bool {
+        match (self.last_edit, kind) {
+            (Some(EditKind::Typing { space: last }), EditKind::Typing { space }) => space || !last,
+            (Some(EditKind::Deleting { space: last }), EditKind::Deleting { space }) => {
+                last || !space
+            }
+            _ => false,
+        }
+    }
+
+    /// The kind of deleting char `x` of the cursor's line, where `None` and
+    /// past the end stand for a line break.
+    fn deleting(&self, x: Option<usize>) -> EditKind {
+        if self.has_selection() {
+            return EditKind::Single;
+        }
+        let deleted = x.and_then(|x| self.current_line().chars().nth(x));
+        EditKind::Deleting {
+            space: deleted.is_none_or(char::is_whitespace),
+        }
+    }
+
+    /// Takes back the last step, `None` when there is none. The inner value is
+    /// what [`Self::clear_undoable`] kept in that step.
+    pub fn undo(&mut self) -> Option<Option<ClearedInput>> {
+        let UndoStep {
+            lines,
+            cursor: (y, x),
+            cleared,
+        } = self.undo.pop_back()?;
+        self.replace_lines(lines);
+        self.set_cursor(y, x);
+        Some(cleared)
+    }
+
+    pub fn forget_undo(&mut self) {
+        self.undo.clear();
+        self.last_edit = None;
     }
 
     pub fn value(&self) -> String {
@@ -487,12 +616,9 @@ impl TextBuffer {
         self.raw_x = self.current_line_len();
     }
 
+    /// Starts over with no text and no undo history.
     pub fn clear(&mut self) {
-        self.lines = vec![String::new()];
-        self.raw_x = 0;
-        self.cursor_y = 0;
-        self.anchor = None;
-        self.touch_line(0);
+        *self = Self::new(String::new());
     }
 
     pub fn set_cursor(&mut self, y: usize, x: usize) {
@@ -507,6 +633,7 @@ impl TextBuffer {
     }
 
     fn move_cursor(&mut self, y: usize, x: usize) {
+        self.last_edit = None;
         self.cursor_y = y.min(self.lines.len().saturating_sub(1));
         self.raw_x = x.min(self.current_line_len());
     }
@@ -548,6 +675,7 @@ impl TextBuffer {
         let before = self.position();
         let result = self.apply_key(key);
         if result == EditResult::Moved {
+            self.last_edit = None;
             if extend {
                 self.anchor.get_or_insert(before);
             } else {
@@ -574,15 +702,15 @@ impl TextBuffer {
                     EditResult::Moved
                 }
                 KeyCode::Backspace | KeyCode::Char('w') => {
-                    self.remove_word_before_cursor();
+                    self.edit(EditKind::Single, Self::remove_word_before_cursor);
                     EditResult::Changed
                 }
                 KeyCode::Delete => {
-                    self.delete_word_after_cursor();
+                    self.edit(EditKind::Single, Self::delete_word_after_cursor);
                     EditResult::Changed
                 }
                 KeyCode::Char('k') => {
-                    self.kill_to_end_of_line();
+                    self.edit(EditKind::Single, Self::kill_to_end_of_line);
                     EditResult::Changed
                 }
                 KeyCode::Char('a') => {
@@ -608,11 +736,11 @@ impl TextBuffer {
                     EditResult::Moved
                 }
                 KeyCode::Backspace => {
-                    self.remove_word_before_cursor();
+                    self.edit(EditKind::Single, Self::remove_word_before_cursor);
                     EditResult::Changed
                 }
                 KeyCode::Delete | KeyCode::Char('d') => {
-                    self.delete_word_after_cursor();
+                    self.edit(EditKind::Single, Self::delete_word_after_cursor);
                     EditResult::Changed
                 }
                 _ => EditResult::Ignored,
@@ -630,7 +758,7 @@ impl TextBuffer {
                     EditResult::Moved
                 }
                 KeyCode::Backspace => {
-                    self.kill_to_start_of_line();
+                    self.edit(EditKind::Single, Self::kill_to_start_of_line);
                     EditResult::Changed
                 }
                 _ => EditResult::Ignored,
@@ -639,15 +767,16 @@ impl TextBuffer {
 
         match key.code {
             KeyCode::Char(c) => {
-                self.push_char(c);
+                let space = c.is_whitespace();
+                self.edit(EditKind::Typing { space }, |buf| buf.push_char(c));
                 EditResult::Changed
             }
             KeyCode::Backspace => {
-                self.remove_char();
+                self.edit(self.deleting(self.x().checked_sub(1)), Self::remove_char);
                 EditResult::Changed
             }
             KeyCode::Delete => {
-                self.delete_char();
+                self.edit(self.deleting(Some(self.x())), Self::delete_char);
                 EditResult::Changed
             }
             KeyCode::Left => {
@@ -681,8 +810,9 @@ impl TextBuffer {
 
 #[cfg(test)]
 mod tests {
-    use super::{EditResult, TextBuffer};
+    use super::{EditKind, EditResult, MAX_UNDO, TextBuffer};
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+    use std::iter;
     use test_case::test_case;
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
@@ -1087,6 +1217,130 @@ mod tests {
         assert!(buf.has_selection());
         assert!(buf.deselect());
         assert!(!buf.has_selection());
+    }
+
+    fn press(buf: &mut TextBuffer, code: KeyCode, times: usize) {
+        for _ in 0..times {
+            buf.handle_key(plain(code));
+        }
+    }
+
+    fn type_keys(buf: &mut TextBuffer, text: &str) {
+        for c in text.chars() {
+            press(buf, KeyCode::Char(c), 1);
+        }
+    }
+
+    /// The text after each undo, until there is nothing left to undo.
+    fn undo_all(buf: &mut TextBuffer) -> Vec<String> {
+        iter::from_fn(|| buf.undo().map(|_| buf.value())).collect()
+    }
+
+    #[test_case("hello", &[""] ; "one_word")]
+    #[test_case("hello big world", &["hello big ", "hello ", ""] ; "words")]
+    #[test_case("  a   b", &["  a   ", "  ", ""] ; "runs_of_spaces")]
+    fn typing_undoes_word_by_word(text: &str, expected: &[&str]) {
+        let mut buf = TextBuffer::new(String::new());
+        type_keys(&mut buf, text);
+        assert_eq!(undo_all(&mut buf), expected);
+    }
+
+    #[test_case("one  two", KeyCode::Backspace, &["one  ", "one  two"] ; "backspace")]
+    #[test_case("ab\ncd", KeyCode::Backspace, &["ab\n", "ab\ncd"] ; "backspace_over_a_line_break")]
+    #[test_case("one  two", KeyCode::Delete, &["  two", "one  two"] ; "delete")]
+    #[test_case("ab\ncd", KeyCode::Delete, &["\ncd", "ab\ncd"] ; "delete_over_a_line_break")]
+    fn deleting_undoes_word_by_word(text: &str, code: KeyCode, expected: &[&str]) {
+        let mut buf = TextBuffer::new(text.into());
+        if code == KeyCode::Backspace {
+            buf.move_to_end();
+        }
+        press(&mut buf, code, text.len() + 1);
+        assert!(buf.is_empty());
+        assert_eq!(undo_all(&mut buf), expected);
+    }
+
+    #[test_case(ctrl(KeyCode::Char('w')) ; "ctrl_w")]
+    #[test_case(ctrl(KeyCode::Delete) ; "ctrl_delete")]
+    #[test_case(ctrl(KeyCode::Char('k')) ; "ctrl_k")]
+    #[test_case(alt(KeyCode::Backspace) ; "alt_backspace")]
+    #[test_case(alt(KeyCode::Char('d')) ; "alt_d")]
+    #[test_case(super_key(KeyCode::Backspace) ; "super_backspace")]
+    fn deleting_a_word_or_line_undoes_in_one_step(key: KeyEvent) {
+        const TEXT: &str = "one two\nthree four five";
+        const CURSOR: (usize, usize) = (1, 8);
+        let mut buf = TextBuffer::new(TEXT.into());
+        buf.set_cursor(CURSOR.0, CURSOR.1);
+        buf.handle_key(key);
+        assert_ne!(buf.value(), TEXT);
+
+        assert!(buf.undo().is_some());
+        assert_eq!(buf.value(), TEXT);
+        assert_eq!((buf.y(), buf.x()), CURSOR);
+        assert!(buf.undo().is_none());
+    }
+
+    #[test_case(|b| press(b, KeyCode::Left, 1) ; "elsewhere")]
+    #[test_case(|b| { press(b, KeyCode::Home, 1); press(b, KeyCode::End, 1); } ; "there_and_back")]
+    #[test_case(|b| b.set_cursor(0, 2) ; "click")]
+    fn moving_the_cursor_starts_a_new_undo_step(motion: fn(&mut TextBuffer)) {
+        let mut buf = TextBuffer::new(String::new());
+        type_keys(&mut buf, "ab");
+        motion(&mut buf);
+        type_keys(&mut buf, "x");
+        assert_eq!(undo_all(&mut buf), ["ab", ""]);
+    }
+
+    #[test]
+    fn replacing_a_selection_starts_a_new_undo_step() {
+        let mut buf = TextBuffer::new(String::new());
+        type_keys(&mut buf, "hello");
+        buf.set_cursor(0, 3);
+        buf.set_cursor_extending(0, 5);
+        type_keys(&mut buf, "XY");
+        assert_eq!(buf.value(), "helXY");
+        assert_eq!(undo_all(&mut buf), ["hello", ""]);
+    }
+
+    #[test]
+    fn deleting_a_selection_undoes_apart_from_the_backspaces_around_it() {
+        let mut buf = TextBuffer::new("hello!".into());
+        buf.move_to_end();
+        press(&mut buf, KeyCode::Backspace, 1);
+        buf.set_cursor(0, 3);
+        buf.set_cursor_extending(0, 5);
+        press(&mut buf, KeyCode::Backspace, 2);
+        assert_eq!(buf.value(), "he");
+        assert_eq!(undo_all(&mut buf), ["hel", "hello", "hello!"]);
+    }
+
+    #[test]
+    fn undo_drops_the_selection() {
+        let mut buf = TextBuffer::new(String::new());
+        type_keys(&mut buf, "one two");
+        buf.handle_key(shift(KeyCode::Home));
+        assert!(buf.undo().is_some());
+        assert!(!buf.has_selection());
+        assert_eq!((buf.y(), buf.x()), (0, 4));
+    }
+
+    #[test]
+    fn an_edit_that_changes_nothing_leaves_no_undo_step() {
+        let mut buf = TextBuffer::new("word".into());
+        buf.handle_key(ctrl(KeyCode::Char('w')));
+        press(&mut buf, KeyCode::Backspace, 1);
+        assert!(buf.undo().is_none());
+    }
+
+    #[test]
+    fn undo_history_drops_its_oldest_steps() {
+        const EXTRA: usize = 3;
+        let mut buf = TextBuffer::new(String::new());
+        for _ in 0..MAX_UNDO + EXTRA {
+            buf.edit(EditKind::Single, |buf| buf.insert_text("a"));
+        }
+        let undone = undo_all(&mut buf);
+        assert_eq!(undone.len(), MAX_UNDO);
+        assert_eq!(buf.value(), "a".repeat(EXTRA));
     }
 
     /// Windows without kitty key mode reports Ctrl+Backspace as Ctrl+H, which

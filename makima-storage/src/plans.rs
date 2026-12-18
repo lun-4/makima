@@ -19,6 +19,10 @@ pub struct PlanEntry {
     pub approved: Option<ApprovedPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_model: Option<ModelSelectionPatch>,
+    /// The user picked the staged model, also when `staged_model` names none
+    /// because it is the current one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub model_picked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +73,7 @@ fn generate_slug() -> String {
 mod tests {
     use super::*;
     use crate::StateDir;
+    use test_case::test_case;
 
     #[test]
     fn slug_format_invariants() {
@@ -91,5 +96,20 @@ mod tests {
         let path = new_plan_path(&dir).unwrap();
         assert!(path.starts_with(dir.path().join("plans")));
         assert_eq!(path.extension().and_then(|e| e.to_str()), Some("md"));
+    }
+
+    #[test_case(false; "unpicked_omits_field_and_reads_back_without_it")]
+    #[test_case(true; "picked_round_trips")]
+    fn plan_entry_model_picked_serde(model_picked: bool) {
+        let entry = PlanEntry {
+            path: "plan.md".into(),
+            written: true,
+            approved: None,
+            staged_model: None,
+            model_picked,
+        };
+        let value = serde_json::to_value(&entry).unwrap();
+        assert_eq!(value.get("model_picked").is_some(), model_picked);
+        assert_eq!(serde_json::from_value::<PlanEntry>(value).unwrap(), entry);
     }
 }

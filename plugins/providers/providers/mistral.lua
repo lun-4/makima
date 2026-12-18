@@ -1,5 +1,6 @@
 local compat = require("providers.openai_compat")
 local thinking = require("providers.thinking")
+local util = require("providers.util")
 
 local M = {}
 
@@ -35,7 +36,7 @@ function M.parse_model(row)
   return {
     id = row.id,
     context_window = compat.limit(row.max_context_length),
-    supports_thinking = type(capabilities.reasoning) == "boolean" and capabilities.reasoning or nil,
+    supports_thinking = util.flag(capabilities.reasoning),
     supports_vision = capabilities.vision == true,
   }
 end

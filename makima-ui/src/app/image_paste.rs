@@ -12,19 +12,11 @@ const IMAGE_NOT_SUPPORTED_MSG: &str = "Model does not support image input";
 
 impl App {
     pub(super) fn start_file_image_paste(&mut self, path: PathBuf, media_type: ImageMediaType) {
-        if !self.root_config().model.supports_vision() {
-            self.status_bar.flash(IMAGE_NOT_SUPPORTED_MSG.into());
-            return;
-        }
         let msg = format!("Reading {}...", path.display());
         self.spawn_image_load(msg, move || image::load_file_image(&path, media_type));
     }
 
     pub(super) fn start_image_paste(&mut self) {
-        if !self.root_config().model.supports_vision() {
-            self.status_bar.flash(IMAGE_NOT_SUPPORTED_MSG.into());
-            return;
-        }
         self.spawn_image_load("Reading clipboard...".into(), image::load_clipboard_image);
     }
 
@@ -33,6 +25,10 @@ impl App {
         flash: String,
         f: impl FnOnce() -> Result<ImageSource, String> + Send + 'static,
     ) {
+        if !self.focused_supports_vision() {
+            self.status_bar.flash(IMAGE_NOT_SUPPORTED_MSG.into());
+            return;
+        }
         let (tx, rx) = flume::bounded(1);
         thread::spawn(move || {
             let _ = tx.send(f());
@@ -53,7 +49,7 @@ impl App {
             dirty = Dirty::YES;
             match result {
                 Ok(source) => {
-                    if !self.root_config().model.supports_vision() {
+                    if !self.focused_supports_vision() {
                         self.status_bar.flash(IMAGE_NOT_SUPPORTED_MSG.into());
                     } else {
                         self.input_box.attach_image(source);

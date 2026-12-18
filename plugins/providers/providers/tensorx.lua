@@ -1,6 +1,7 @@
 local compat = require("providers.openai_compat")
 local deepseek = require("providers.deepseek")
 local thinking = require("providers.thinking")
+local util = require("providers.util")
 
 local M = {}
 
@@ -41,7 +42,7 @@ function M.parse_model(entry)
       cache_read = cost(info.cache_read_input_token_cost) or 0,
     } or nil,
     supports_vision = info.supports_vision == true,
-    supports_thinking = type(info.supports_reasoning) == "boolean" and info.supports_reasoning or nil,
+    supports_thinking = util.flag(info.supports_reasoning),
     provider_data = type(params) == "table"
         and { thinking = has(params, "thinking"), reasoning_effort = has(params, "reasoning_effort") }
       or nil,

@@ -1,18 +1,19 @@
 //! The default model and the recent-model list. Both were plain
-//! `provider/model-id` text before models became structured; that text still
-//! reads, and every write uses the structured form.
+//! `provider/model-id` text before models became structured; the state-file
+//! import still reads that text, and the store only holds the structured form.
 
-use std::fs;
+use std::collections::BTreeMap;
 
 use makima_domain::ModelId;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tracing::warn;
 
-use crate::{StateDir, StorageError, atomic_write, read_trimmed};
+use crate::store::{Store, settings};
+use crate::{StateDir, StorageError};
 
-pub const MODEL_FILE: &str = "model";
-const RECENT_FILE: &str = "recent-models";
-const MAX_RECENTS: usize = 4;
+pub(crate) const MODEL_FILE: &str = "model";
+pub(crate) const RECENT_FILE: &str = "recent-models";
+pub const MAX_RECENTS: usize = 4;
 
 /// A stored model: the structured form, or the text earlier versions wrote.
 #[derive(Deserialize)]
@@ -31,58 +32,81 @@ impl StoredModel {
     }
 }
 
+/// The legacy `model` file: JSON, or the bare text earlier versions wrote.
+pub(crate) fn parse_model(raw: &str) -> Option<ModelId> {
+    let raw = raw.trim();
+    serde_json::from_str::<StoredModel>(raw)
+        .unwrap_or_else(|_| StoredModel::Legacy(raw.to_owned()))
+        .into_id()
+}
+
+/// The legacy `recent-models` file, newest first, unparseable entries dropped.
+pub(crate) fn parse_recents(raw: &str) -> Result<Vec<ModelId>, serde_json::Error> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(serde_json::from_str::<Vec<StoredModel>>(raw)?
+        .into_iter()
+        .filter_map(StoredModel::into_id)
+        .collect())
+}
+
+/// The legacy `model-tiers` file, keyed by tier name; an entry that does not
+/// name a model is dropped.
+pub(crate) fn parse_tier_overrides(
+    raw: &str,
+) -> Result<BTreeMap<String, ModelId>, serde_json::Error> {
+    Ok(serde_json::from_str::<BTreeMap<String, StoredModel>>(raw)?
+        .into_iter()
+        .filter_map(|(tier, model)| Some((tier, model.into_id()?)))
+        .collect())
+}
+
 pub fn persist_model(dir: &StateDir, model: &ModelId) -> Result<(), StorageError> {
-    atomic_write(&dir.path().join(MODEL_FILE), &serde_json::to_vec(model)?)
+    Ok(settings::write_json(
+        dir.store()?.as_ref(),
+        settings::MODEL,
+        model,
+    )?)
 }
 
 pub fn read_model(dir: &StateDir) -> Option<ModelId> {
-    let path = dir.path().join(MODEL_FILE);
-    let raw = read_trimmed(&path)?;
-    let model = serde_json::from_str::<StoredModel>(&raw)
-        .unwrap_or(StoredModel::Legacy(raw))
-        .into_id();
-    if model.is_none() {
-        warn!(path = %path.display(), "default model unreadable, ignoring it");
-    }
-    model
-}
-
-#[derive(Serialize)]
-struct RecentList<'a>(&'a [ModelId]);
-
-pub fn push_recent(dir: &StateDir, model: &ModelId) -> Vec<ModelId> {
-    let mut recents = read_recents(dir);
-    recents.retain(|recent| recent != model);
-    recents.insert(0, model.clone());
-    recents.truncate(MAX_RECENTS);
-    write_recents(dir, &recents);
-    recents
-}
-
-pub fn read_recents(dir: &StateDir) -> Vec<ModelId> {
-    let path = dir.path().join(RECENT_FILE);
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    serde_json::from_str::<Vec<StoredModel>>(trimmed)
-        .map(|list| list.into_iter().filter_map(StoredModel::into_id).collect())
+    dir.store()
+        .and_then(|store| settings::read_json(store.as_ref(), settings::MODEL))
         .unwrap_or_else(|error| {
-            warn!(path = %path.display(), %error, "recent models unreadable, starting over");
-            Vec::new()
+            warn!(%error, "default model unreadable, ignoring it");
+            None
         })
 }
 
-fn write_recents(dir: &StateDir, recents: &[ModelId]) {
-    let path = dir.path().join(RECENT_FILE);
-    let written = serde_json::to_vec_pretty(&RecentList(recents))
-        .map_err(StorageError::from)
-        .and_then(|json| atomic_write(&path, &json));
-    if let Err(error) = written {
-        warn!(path = %path.display(), %error, "recent models not saved");
+/// The recent-model rows the store keeps, decoded; a row that no longer
+/// decodes is skipped.
+fn decode_recents(rows: Vec<String>) -> Vec<ModelId> {
+    rows.iter()
+        .filter_map(|row| serde_json::from_str(row).ok())
+        .collect()
+}
+
+/// Blocking: stores `model` as the most recent one.
+pub fn push_recent(dir: &StateDir, model: &ModelId) -> Result<(), StorageError> {
+    push_recent_row(dir.store()?.as_ref(), model).map(drop)
+}
+
+fn push_recent_row(store: &dyn Store, model: &ModelId) -> Result<Vec<String>, StorageError> {
+    Ok(store.push_recent_model(&serde_json::to_string(model)?, MAX_RECENTS)?)
+}
+
+pub fn read_recents(dir: &StateDir) -> Vec<ModelId> {
+    match dir
+        .store()
+        .and_then(|store| store.recent_models(MAX_RECENTS))
+    {
+        Ok(rows) => decode_recents(rows),
+        Err(error) => {
+            warn!(%error, "recent models unreadable, starting over");
+            Vec::new()
+        }
     }
 }
 
@@ -127,36 +151,27 @@ mod tests {
     #[test_case("  \n" ; "whitespace")]
     #[test_case("" ; "empty")]
     #[test_case("no-slash" ; "unparseable_text")]
-    fn unusable_default_reads_as_none(content: &str) {
-        let tmp = TempDir::new().unwrap();
-        let dir = state_dir(&tmp);
-        fs::write(dir.path().join(MODEL_FILE), content).unwrap();
-        assert!(read_model(&dir).is_none());
+    fn unusable_legacy_default_parses_as_none(content: &str) {
+        assert!(parse_model(content).is_none());
+    }
+
+    #[test_case(&format!("{LEGACY_TEXT}\n") ; "bare_text")]
+    #[test_case(&format!("\"{LEGACY_TEXT}\"") ; "json_text")]
+    #[test_case(&serde_json::to_string(&legacy()).unwrap() ; "structured")]
+    fn legacy_default_parses(content: &str) {
+        assert_eq!(parse_model(content), Some(legacy()));
     }
 
     #[test]
-    fn previous_version_text_default_still_reads() {
-        let tmp = TempDir::new().unwrap();
-        let dir = state_dir(&tmp);
-        fs::write(dir.path().join(MODEL_FILE), format!("{LEGACY_TEXT}\n")).unwrap();
-        assert_eq!(read_model(&dir), Some(legacy()));
+    fn previous_version_text_recents_parse() {
+        let raw = serde_json::to_string(&[LEGACY_TEXT, "anthropic/claude-sonnet-4"]).unwrap();
+        assert_eq!(parse_recents(&raw).unwrap(), [legacy(), sonnet()]);
     }
 
-    #[test]
-    fn previous_version_text_recents_read_and_rewrite_structured() {
-        let tmp = TempDir::new().unwrap();
-        let dir = state_dir(&tmp);
-        fs::write(
-            dir.path().join(RECENT_FILE),
-            serde_json::to_string(&[LEGACY_TEXT, "anthropic/claude-sonnet-4"]).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(read_recents(&dir), [legacy(), sonnet()]);
-
-        push_recent(&dir, &nano());
-        let written = fs::read_to_string(dir.path().join(RECENT_FILE)).unwrap();
-        assert!(!written.contains(LEGACY_TEXT));
-        assert_eq!(read_recents(&dir), [nano(), legacy(), sonnet()]);
+    #[test_case("  \n" ; "blank")]
+    #[test_case("" ; "empty")]
+    fn blank_recents_parse_empty(content: &str) {
+        assert!(parse_recents(content).unwrap().is_empty());
     }
 
     #[test]
@@ -164,11 +179,11 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = state_dir(&tmp);
 
-        push_recent(&dir, &sonnet());
-        push_recent(&dir, &nano());
+        push_recent(&dir, &sonnet()).unwrap();
+        push_recent(&dir, &nano()).unwrap();
         assert_eq!(read_recents(&dir), [nano(), sonnet()]);
 
-        push_recent(&dir, &sonnet());
+        push_recent(&dir, &sonnet()).unwrap();
         assert_eq!(read_recents(&dir), [sonnet(), nano()]);
     }
 
@@ -178,7 +193,7 @@ mod tests {
         let dir = state_dir(&tmp);
 
         for i in 0..(MAX_RECENTS + 3) {
-            push_recent(&dir, &ModelId::new("p", format!("model-{i}")));
+            push_recent(&dir, &ModelId::new("p", format!("model-{i}"))).unwrap();
         }
         let recents = read_recents(&dir);
         assert_eq!(recents.len(), MAX_RECENTS);
@@ -189,26 +204,8 @@ mod tests {
     }
 
     #[test]
-    fn push_recent_returns_final_list() {
+    fn read_recents_starts_empty() {
         let tmp = TempDir::new().unwrap();
-        let dir = state_dir(&tmp);
-
-        let recents = push_recent(&dir, &sonnet());
-        assert_eq!(recents, vec![sonnet()]);
-        assert_eq!(recents, read_recents(&dir));
-    }
-
-    #[test]
-    fn read_recents_handles_missing_or_invalid() {
-        let tmp = TempDir::new().unwrap();
-        let dir = state_dir(&tmp);
-
-        assert!(read_recents(&dir).is_empty());
-
-        fs::write(dir.path().join(RECENT_FILE), "not json").unwrap();
-        assert!(read_recents(&dir).is_empty());
-
-        fs::write(dir.path().join(RECENT_FILE), "  \n").unwrap();
-        assert!(read_recents(&dir).is_empty());
+        assert!(read_recents(&state_dir(&tmp)).is_empty());
     }
 }

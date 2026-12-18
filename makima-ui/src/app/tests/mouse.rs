@@ -74,6 +74,39 @@ fn scrolled_argument_completion_accepts_offscreen_candidate() {
     );
 }
 
+#[test]
+fn click_on_scrolled_palette_runs_command_under_pointer() {
+    let dir = StateDir::from_path(env::temp_dir());
+    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (registry, _producer) = lua_registry_with_commands(
+        (0..40)
+            .map(|number| TestLuaCommand {
+                handle: handle.clone(),
+                name: format!("/cmd-{number:02}").into(),
+                plugin: Arc::from("numbered"),
+                max_args: Some(0),
+                completion: false,
+            })
+            .collect(),
+    );
+    let mut app = build_app_with_full(dir, None, registry, handle, UiConfig::default());
+    app.update(Msg::Paste("/cmd-".into()));
+    settle_command_palette(&mut app);
+    app.update(Msg::Key(key(KeyCode::Up)));
+
+    let row = rendered_rows(&mut app, 80, 24)
+        .iter()
+        .position(|row| row.contains("/cmd-37"))
+        .expect("window follows the selection to the last command") as u16;
+    app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 1, row));
+    app.update(mouse_event(MouseEventKind::Up(MouseButton::Left), 1, row));
+
+    assert_eq!(
+        probe.recv_command(SETTLE_TIMEOUT),
+        Some(("/cmd-37".into(), String::new(), 0))
+    );
+}
+
 #[test_case(ScrollbarFixture::Model; "model")]
 #[test_case(ScrollbarFixture::Task; "task_list_picker")]
 #[test_case(ScrollbarFixture::Input; "input")]
@@ -754,7 +787,7 @@ fn model_structured_selection_emits_one_atomic_action(args: String, expected: Mo
         0,
     );
     assert!(
-        matches!(actions.as_slice(), [Action::SelectModel(selection)] if selection == &expected)
+        matches!(actions.as_slice(), [Action::SelectModel { selection, .. }] if selection == &expected)
     );
     assert!(!app.model_picker.is_open());
 }
@@ -776,7 +809,7 @@ fn model_invalid_selection_emits_no_model_change(args: &str) {
     assert!(
         !actions
             .iter()
-            .any(|action| matches!(action, Action::SelectModel(_) | Action::ChangeModel(_)))
+            .any(|action| matches!(action, Action::SelectModel { .. } | Action::ChangeModel(_)))
     );
 }
 
