@@ -4415,6 +4415,7 @@ fn queued_result(text: &str) -> Arc<ChildDelivery> {
             output: Vec::new(),
             provenance: TurnProvenance::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         },
     })
 }
@@ -6501,14 +6502,13 @@ fn moved_call_retires_only_its_suspension(stop: bool) {
             "task_wait".into(),
             String::new(),
             None,
-            None,
             &CancelToken::none(),
             None,
         );
         let mut wait = Box::pin(observe().wait_for_call(&call));
         rx.recv_async().await.unwrap(); // The child holds the only permit.
         assert!(futures_lite::future::poll_once(&mut wait).await.is_none());
-        let trigger = call.move_home(crate::MovedBy::User).unwrap();
+        call.move_home(crate::MovedBy::User).unwrap();
         assert!(futures_lite::future::poll_once(&mut wait).await.is_none());
         assert_eq!(current.lease.inner.state.lock().unwrap().suspensions, 1);
         current.lease.inner.cancel_waiters();
@@ -6517,7 +6517,7 @@ fn moved_call_retires_only_its_suspension(stop: bool) {
             Err(super::PromptWaitError::Cancelled)
         );
         if stop {
-            trigger.cancel();
+            call.end();
             assert_eq!(
                 futures_lite::future::poll_once(&mut wait).await,
                 Some(Err(super::PromptWaitError::Cancelled))
@@ -7171,6 +7171,7 @@ fn rewind_admission_preserves_running_children_and_delivery_consumption() {
                 output: Vec::new(),
                 provenance: TurnProvenance::default(),
                 duration_ms: 0,
+                background_calls: Vec::new(),
             },
         });
         let report_id = (child.id(), envelope.result.outcome.turn_id());

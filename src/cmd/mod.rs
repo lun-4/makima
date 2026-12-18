@@ -62,6 +62,9 @@ fn apply_cli_overrides(cli: &Cli, config: &mut Config) -> Result<()> {
     if cli.print {
         config.agent.max_turns = cli.max_turns;
     }
+    if let Some(secs) = cli.background_timeout {
+        config.agent.background_wait_timeout_secs = secs;
+    }
     config.validate()?;
     Ok(())
 }
@@ -334,6 +337,8 @@ mod tests {
     const LOADED_PLUGINS: [&str; 4] = ["bash", "edit", "plan_submit_tool", "task"];
     const MAX_TURNS: &str = "3";
     const MAX_TURNS_VALUE: u32 = 3;
+    const BACKGROUND_TIMEOUT: &str = "0";
+    const BACKGROUND_TIMEOUT_VALUE: u64 = 0;
     const INVALID_STORAGE_SERVER: &str = "http://not-a-ws-url";
 
     /// One entry per run path, as `(global flags, subcommand)`: ACP is the only
@@ -407,6 +412,22 @@ mod tests {
             config.agent.disabled_tools,
             [EXISTING_DISALLOWED, DISALLOWED, DISALLOWED_NORMALIZED]
         );
+    }
+
+    #[test]
+    fn background_timeout_applies_in_every_mode() {
+        for (global, subcommand) in MODES {
+            let config = overridden(
+                global,
+                subcommand,
+                &["--background-timeout", BACKGROUND_TIMEOUT],
+            );
+            assert_eq!(
+                config.agent.background_wait_timeout_secs, BACKGROUND_TIMEOUT_VALUE,
+                "{global:?}"
+            );
+            assert_eq!(config.agent.background_wait_limit(), None, "{global:?}");
+        }
     }
 
     #[test_case(&[], &[], None ; "tui")]

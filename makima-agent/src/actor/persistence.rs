@@ -89,6 +89,7 @@ impl TurnResult {
             output,
             provenance: self.provenance.clone().into(),
             duration_ms: self.duration_ms,
+            background_calls: self.background_calls.clone(),
         })
     }
 
@@ -114,6 +115,7 @@ impl TurnResult {
             output,
             provenance: stored.provenance.into(),
             duration_ms: stored.duration_ms,
+            background_calls: stored.background_calls,
         })
     }
 }

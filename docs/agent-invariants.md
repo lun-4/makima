@@ -49,13 +49,14 @@ These invariants cover the actor, manager and agent frontends as they are curren
 32. Child closure never closes ancestors or siblings. Dropping ordinary handles never cancels work.
 33. A descendant's runtime cancellation is independent of the parent turn. A background child may outlive the turn that spawned it.
 34. Interactive child cancellation is reusable. `task_despawn`, `Agent:close`, and subtree close durably close the subtree. `/task-retire` and `Agent:retire` retire eligible accessible quiescent leaf identities and release retained capacity. Outer-session teardown and shutdown stop execution without recording durable closure.
+    - A tool call moved to the background belongs to the agent that made it. Its result enters the delivery queue of that agent only, and no limit refuses it. Cancelling the turn does not stop the call. Closing the owner cancels the call and discards its result. Suspending the session or detaching the owner records the call as interrupted and then cancels it.
 
 ## Manager graph and factories
 
 35. Each outer session (TUI, print, SDK or ACP) owns exactly one manager and exactly one root. Every managed descendant, including grandchildren, is created through that manager.
 36. The manager owns topology, runner tasks, wait watchers, limits, and global turn permits. It must not duplicate actor queue, history, lifecycle scheduling, tickets, or outcome storage.
 37. Root depth is zero. Parent, root, and depth relationships are immutable after reservation.
-38. Work admission reserves active-agent and direct-child capacity atomically. Queued, executing, delivery, and cleanup work retain capacity until settlement. Idle resident and dormant actors consume neither active-work limit; non-retired identities consume retained capacity except imported legacy records.
+38. Work admission reserves active-agent and direct-child capacity atomically. Queued, executing, background-call, delivery, and cleanup work retain capacity until settlement. Idle resident and dormant actors consume neither active-work limit; non-retired identities consume retained capacity except imported legacy records.
 39. Actor/backend factories run outside the graph lock. Returned errors, panics, concurrent closure, and failed commit all roll reservations back exactly once.
 40. The graph lock may enclose synchronous actor state operations such as cut capture. Drop it before applying a cut, awaiting, invoking a factory or backend, joining a task, or re-entering tool dispatch.
 41. Durable agent records retain topology, spawn specification, lifecycle, usage, and identity across restart. Runtime residency and incarnation reservations are separate. Reactivation installs at most one resident actor and must reject a stale reservation or closed, retired, or unrestorable record.
@@ -97,7 +98,7 @@ These invariants cover the actor, manager and agent frontends as they are curren
 ## Current scope boundary
 
 67. Actor config covers model, prompt, tools, permissions, modes, and request options. Do not add a second writable copy of those values in a frontend or coordinator; read them from the actor.
-68. Active invocations, live resources, and pending permission prompts do not survive restart. Recovery continues unfinished root and child turns by default. It retries only in-flight tools marked resumable; other calls get the restart interruption result. `MAKIMA_CONTINUE_ALL_AGENTS=0` records unfinished turns as `Interrupted`.
+68. Active invocations, live resources, and pending permission prompts do not survive restart. Recovery continues unfinished root and child turns by default. It retries only in-flight tools marked resumable; other calls get the restart interruption result. A background call without a saved result gets an interruption notice. Neither that notice nor an undelivered background result starts a turn. `MAKIMA_CONTINUE_ALL_AGENTS=0` records unfinished turns as `Interrupted`.
 69. Do not weaken these current invariants to imitate a future design. Land the future ownership model first, migrate all affected callers, and update these docs with the new verified contract.
 
 ## Journal and recovery
@@ -105,7 +106,7 @@ These invariants cover the actor, manager and agent frontends as they are curren
 70. Agent revisions and state changes share one session journal sequence. Config, rules, context, plugin state, admissions, outcomes, and deliveries must not acquire independent competing orders.
 71. Teardown never records Closed or Retired for an open durable agent. Detachment revokes the old incarnation and retains ownership through tool completion and cleanup before making resources reusable.
 72. TUI, SDK, ACP, and print use the [shared session pipeline](agent-system.md#opening-and-continuing-a-session) and backend. For saved sessions, the lease protects loading and publication. The pipeline installs the recovered journal before activating the runtime.
-73. Delivery deduplication keys by `(AgentId, TurnId)` and records consumed, withdrawn, or dropped disposition durably. Restart and compaction must not redeliver a terminally disposed result from retained state.
+73. Delivery deduplication keys by `(AgentId, TurnId)` for child reports and by the call's own key for background results, and records consumed, withdrawn, or dropped disposition durably. Restart and compaction must not redeliver a terminally disposed result from retained state.
 74. Plugin state uses registered, versioned JSON slots in explicit agent or session scope. Mutations validate authority and expected revision. Migration changes publish with the same journal transaction before observers run.
 75. Session saves write v3; v2 import has no downgrade path. The first v3 release writes an empty header feature set. Unknown versions, unsupported feature names, and complete unsupported record schemas fail closed.
 76. History epochs are opaque ordered identities within one namespace. Import remints distinct saved epochs while preserving order, equality, and all retained references. Independent imported namespaces must never be merged by equal raw epoch numbers.

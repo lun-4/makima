@@ -477,6 +477,7 @@ fn dormant_transcript_caps_latest_without_inventing_turn_coverage() {
         output: Vec::new(),
         provenance: crate::actor::TurnProvenance::default(),
         duration_ms: 0,
+        background_calls: Vec::new(),
     }
     .to_stored(journal.snapshot().epoch, None)
     .unwrap();
@@ -849,6 +850,7 @@ fn queued_child_report(records: &[StoredAgentRecord]) -> (Arc<SessionJournal>, A
             output: Vec::new(),
             provenance: TurnProvenance::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         },
     });
     let turn = delivery.result.outcome.turn_id();
@@ -3043,6 +3045,7 @@ fn restored_exact_and_latest_waits_pin_the_admission_before_activation(fail: boo
             output: Vec::new(),
             provenance: TurnProvenance::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         }
         .to_stored(journal.snapshot().epoch, None)
         .unwrap();

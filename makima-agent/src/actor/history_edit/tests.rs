@@ -1347,13 +1347,14 @@ fn history_replacement_serializes_concurrent_child_report() {
                 output: Vec::new(),
                 provenance: Default::default(),
                 duration_ms: 0,
+                background_calls: Vec::new(),
             },
         };
         super::super::delivery::admit_delivery(&actor.inner, Arc::new(report)).unwrap();
         {
             let mut state = actor.inner.state.lock().unwrap();
             super::super::delivery::schedule(&actor.inner, &mut state);
-            assert!(state.deliveries.contains_key(&turn_id));
+            assert!(state.deliveries.contains_key(&turn_id.makima_id()));
             assert!(state.pop_work(&actor.inner.queue).is_none());
         }
         assert_eq!(actor.inner.history.load().messages.len(), 1);

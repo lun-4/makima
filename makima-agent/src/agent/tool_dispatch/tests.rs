@@ -14,8 +14,7 @@ use futures_lite::future::poll_once;
 use makima_config::{
     DefaultEffect, Effect, Permission, PermissionRule, PermissionsConfig, ProjectConfig, ToolKey,
 };
-use makima_domain::id::{AgentId, MakimaId};
-use makima_storage::checkpoint::{CheckpointWriter, accept_all};
+use makima_domain::id::AgentId;
 use test_case::test_case;
 
 use super::*;
@@ -27,10 +26,6 @@ use crate::journal::SessionJournal;
 use crate::mcp::test_support::{stub_session, stub_session_with_result};
 use crate::mcp::tool_names;
 use crate::permissions::{PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager};
-use crate::session::coordinator::{
-    SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
-    builtin_option_definitions,
-};
 use crate::session::writer::{Record, SessionWriter, StoredSession};
 use crate::session::{AnswerKey, AnswerRouter};
 use crate::template::Vars;
@@ -2805,7 +2800,6 @@ fn withdrawn_prompt_resumes_the_deadline() {
             Arc::from(DEADLINE_PROBE_NAME),
             "prompt".into(),
             None,
-            None,
             &run,
             None,
         ));
@@ -2815,7 +2809,7 @@ fn withdrawn_prompt_resumes_the_deadline() {
 
         open_prompt(&mut call, &events).await;
         assert!(ctx.deadline.is_paused());
-        let _trigger = scope
+        scope
             .move_to(CallHome {
                 id: TEST_ID.into(),
                 tool: Arc::from(DEADLINE_PROBE_NAME),
@@ -3915,49 +3909,20 @@ fn same_path_reentry_returns_error() {
         );
     });
 }
-fn live_background_session() -> (SessionMailbox, SessionCoordinatorHandle) {
-    let id = MakimaId::generate();
-    let mailbox = SessionMailbox::new(id);
-    let checkpoint: Arc<dyn CheckpointWriter<SessionCheckpoint>> = accept_all();
-    let coordinator = SessionCoordinatorHandle::register(SessionCoordinatorParams {
-        session_id: id,
-        catalog: Default::default(),
-        definitions: builtin_option_definitions(
-            &ModelId::new("test", "model"),
-            [ModelId::new("test", "model")],
-            false,
-            false,
-            false,
-            makima_providers::ThinkingConfig::Off,
-        ),
-        persisted_options: Default::default(),
-        model_policy: Arc::default(),
-        checkpoint,
-        mailbox: mailbox.clone(),
-    })
-    .unwrap();
-    (mailbox, coordinator)
-}
-
 fn slow_tool_ctx(
     event_tx: &crate::EventSender,
-    session: MakimaId,
-    started: flume::Sender<()>,
+    started: flume::Sender<Arc<CallScope>>,
     release: flume::Receiver<()>,
 ) -> ToolContext {
-    let mut ctx = crate::tools::test_support::stub_ctx_with_session(
-        &AgentMode::Build,
-        Some(event_tx),
-        None,
-        session,
-    );
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    ctx.event_tx = event_tx.clone();
     ctx.local_tools = Arc::new(HashMap::from([(
         SLOW_TOOL.to_owned(),
-        local_tool(ToolAudience::all(), move |_, _| {
+        local_tool(ToolAudience::all(), move |_, call_ctx| {
             let started = started.clone();
             let release = release.clone();
             Box::pin(async move {
-                let _ = started.send(());
+                let _ = started.send(call_ctx.call.unwrap());
                 let _ = release.recv_async().await;
                 Ok(SLOW_OUTPUT.to_owned())
             })
@@ -3983,8 +3948,7 @@ fn one_call(id: &str) -> makima_providers::StreamResponse {
     }
 }
 
-/// Waits for `BackgroundDone`, which the dispatcher emits only after it settles
-/// the call in the mailbox. Also reports whether `ToolMoved` came first.
+/// Waits for `BackgroundDone`, and reports whether `ToolMoved` came first.
 async fn background_done(events: &flume::Receiver<Envelope>) -> (bool, Box<ToolDoneEvent>) {
     let delivered = async {
         let mut moved = false;
@@ -4001,12 +3965,6 @@ async fn background_done(events: &flume::Receiver<Envelope>) -> (bool, Box<ToolD
         panic!("{BACKGROUND_NEVER_DONE}");
     })
     .await
-}
-
-fn only_message(mailbox: &SessionMailbox) -> String {
-    let messages = mailbox.drain();
-    assert_eq!(messages.len(), 1);
-    messages[0].user_text().unwrap_or_default().to_owned()
 }
 
 const BACKGROUND_NEVER_DONE: &str = "background result never landed";
@@ -4035,11 +3993,10 @@ fn a_call_moved_before_its_permission_check_asks_nobody() {
             Arc::from(HOOK_TOOL_NAME),
             "prompt".into(),
             None,
-            None,
             &run,
             None,
         ));
-        let _trigger = scope
+        scope
             .move_to(CallHome {
                 id: TEST_ID.into(),
                 tool: Arc::from(HOOK_TOOL_NAME),
@@ -4079,7 +4036,6 @@ fn a_move_withdraws_the_permission_prompt() {
             Arc::from(HOOK_TOOL_NAME),
             "prompt".into(),
             None,
-            None,
             &run,
             None,
         ));
@@ -4104,7 +4060,7 @@ fn a_move_withdraws_the_permission_prompt() {
         .await
         .expect("the call must reach the prompt before the move");
 
-        let _trigger = scope
+        scope
             .move_to(CallHome {
                 id: TEST_ID.into(),
                 tool: Arc::from(HOOK_TOOL_NAME),
@@ -4128,14 +4084,13 @@ fn a_move_withdraws_the_permission_prompt() {
 }
 
 #[test]
-fn a_moved_call_returns_a_receipt_and_its_result_lands_as_a_message() {
+fn a_moved_call_returns_a_receipt_and_saves_its_output() {
     smol::block_on(async {
-        let (mailbox, _coordinator) = live_background_session();
         let (event_tx, events) = flume::unbounded();
         let event_tx = crate::EventSender::new(event_tx);
         let (started_tx, started_rx) = flume::bounded(1);
         let (release_tx, release_rx) = flume::bounded(1);
-        let ctx = slow_tool_ctx(&event_tx, mailbox.session_id(), started_tx, release_rx);
+        let ctx = slow_tool_ctx(&event_tx, started_tx, release_rx);
         let dir = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(dir.path().to_path_buf());
         let mut session = StoredSession::new(ModelId::new("test", "test"), "/test");
@@ -4145,13 +4100,10 @@ fn a_moved_call_returns_a_receipt_and_its_result_lands_as_a_message() {
         let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
         journal.bind_writer(writer).unwrap();
         let mut history = History::new(Vec::new()).with_journal(root, Arc::clone(&journal));
-        let mover = {
-            let mailbox = mailbox.clone();
-            smol::spawn(async move {
-                started_rx.recv_async().await.unwrap();
-                mailbox.move_latest().unwrap();
-            })
-        };
+        let mover = smol::spawn(async move {
+            let call = started_rx.recv_async().await.unwrap();
+            call.move_home(MovedBy::User).unwrap();
+        });
 
         process_tool_calls(
             one_call(SLOW_ID),
@@ -4179,16 +4131,13 @@ fn a_moved_call_returns_a_receipt_and_its_result_lands_as_a_message() {
             })
             .unwrap();
         assert_eq!(receipt, USER_BACKGROUND_RECEIPT);
-        assert_eq!(mailbox.outstanding(), 1);
 
         release_tx.send(()).unwrap();
         let (moved, done) = background_done(&events).await;
         assert!(moved);
         assert_eq!(done.id, SLOW_ID);
         let output = done.output;
-        let message = only_message(&mailbox);
-        assert!(message.contains(SLOW_OUTPUT), "{message}");
-        assert_eq!(mailbox.outstanding(), 0);
+        assert_eq!(output.as_text(), SLOW_OUTPUT);
         journal.flush().await.unwrap();
         let saved: Vec<_> = stored_records(&*storage.store().unwrap(), &session, 0)
             .into_iter()
@@ -4204,133 +4153,5 @@ fn a_moved_call_returns_a_receipt_and_its_result_lands_as_a_message() {
             serde_json::to_value(&saved[0]).unwrap(),
             serde_json::to_value(&output).unwrap()
         );
-    });
-}
-
-fn tool_result_text(history: &History) -> String {
-    history
-        .as_slice()
-        .last()
-        .unwrap()
-        .content
-        .iter()
-        .find_map(|block| match block {
-            makima_providers::ContentBlock::ToolResult { content, .. } => Some(content.clone()),
-            _ => None,
-        })
-        .unwrap()
-}
-
-#[test]
-fn a_call_that_moves_and_finishes_at_once_never_loses_its_result() {
-    smol::block_on(async {
-        let (mailbox, _coordinator) = live_background_session();
-        let (event_tx, events) = flume::unbounded();
-        let event_tx = crate::EventSender::new(event_tx);
-        let (started_tx, _started_rx) = flume::bounded(1);
-        let (_release_tx, release_rx) = flume::bounded(1);
-        let mut ctx = slow_tool_ctx(&event_tx, mailbox.session_id(), started_tx, release_rx);
-        let session = mailbox.session_id();
-        ctx.local_tools = Arc::new(HashMap::from([(
-            SLOW_TOOL.to_owned(),
-            local_tool(ToolAudience::all(), move |_, call_ctx| {
-                let id = call_ctx.tool_use_id.clone().unwrap();
-                let mailbox = SessionMailbox::open(session).unwrap();
-                mailbox.move_call(&id, MovedBy::Tool).unwrap();
-                Box::pin(async { Ok(SLOW_OUTPUT.to_owned()) })
-            }),
-        )]));
-        pin(&mut ctx);
-        let mut history = History::new(Vec::new());
-
-        process_tool_calls(
-            one_call(SLOW_ID),
-            &mut RecentCalls::new(),
-            ActorHistory::new(&mut history),
-            &event_tx,
-            &ctx,
-            None,
-        )
-        .await
-        .unwrap();
-
-        let text = tool_result_text(&history);
-        if text == BACKGROUND_RECEIPT {
-            background_done(&events).await;
-            let message = only_message(&mailbox);
-            assert!(message.contains(SLOW_OUTPUT), "{message}");
-        } else {
-            assert!(text.contains(SLOW_OUTPUT), "{text}");
-            assert_eq!(mailbox.outstanding(), 0);
-        }
-    });
-}
-
-#[test]
-fn a_moved_call_that_panics_reports_the_task_lost() {
-    const PANIC_MESSAGE: &str = "tool blew up";
-    const LOST_RESULT: &str = "lost";
-    smol::block_on(async {
-        let (mailbox, _coordinator) = live_background_session();
-        let (event_tx, events) = flume::unbounded();
-        let event_tx = crate::EventSender::new(event_tx);
-        let (started_tx, started_rx) = flume::bounded(1);
-        let (_release_tx, release_rx) = flume::bounded(1);
-        let mut ctx = slow_tool_ctx(
-            &event_tx,
-            mailbox.session_id(),
-            started_tx.clone(),
-            release_rx,
-        );
-        let (panic_tx, panic_rx) = flume::bounded(1);
-        let started = started_tx.clone();
-        ctx.local_tools = Arc::new(HashMap::from([(
-            SLOW_TOOL.to_owned(),
-            local_tool(ToolAudience::all(), move |_, _| {
-                let started = started.clone();
-                let panic = panic_rx.clone();
-                Box::pin(async move {
-                    let _ = started.send(());
-                    let _ = panic.recv_async().await;
-                    // A hook-free unwind: the task must catch the same
-                    // payload a real panic produces without waiting on
-                    // stderr capture under load.
-                    std::panic::resume_unwind(Box::new(PANIC_MESSAGE));
-                })
-            }),
-        )]));
-        pin(&mut ctx);
-        let mut history = History::new(Vec::new());
-        let mover = {
-            let mailbox = mailbox.clone();
-            smol::spawn(async move {
-                started_rx.recv_async().await.unwrap();
-                mailbox.move_latest().unwrap();
-            })
-        };
-        let run = smol::spawn(async move {
-            process_tool_calls(
-                one_call(SLOW_ID),
-                &mut RecentCalls::new(),
-                ActorHistory::new(&mut history),
-                &event_tx,
-                &ctx,
-                None,
-            )
-            .await
-            .unwrap();
-        });
-        mover.await;
-        run.await;
-        panic_tx.send(()).unwrap();
-
-        let (_, done) = background_done(&events).await;
-        assert!(done.is_error);
-        assert!(done.output.as_text().contains(PANIC_MESSAGE));
-        assert_eq!(mailbox.outstanding(), 0);
-        assert!(mailbox.background_calls().is_empty());
-        let messages = mailbox.drain();
-        assert_eq!(messages.len(), 1);
-        assert!(messages[0].user_text().unwrap().contains(LOST_RESULT));
     });
 }

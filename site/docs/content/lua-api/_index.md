@@ -2708,7 +2708,9 @@ duration_ms (immutable elapsed milliseconds for this turn), usage,
 input_tokens, output_tokens (per-turn counters), output (captured array),
 origin. usage contains input_tokens, output_tokens, cache_creation_input_tokens
 and cache_read_input_tokens; top-level input_tokens includes cached tokens.
-captured is the last output when present. Completed results include reason
+captured is the last output when present. background_calls lists the calls this
+agent moved to the background that still ran when the turn ended, each with id,
+tool and summary. It is absent when there were none. Completed results include reason
 ("end_turn", "max_tokens" when the last reply stopped at the token limit,
 "max_turns" or "compact"). Failed results include error
 ({ kind, message }), user_message and retryable; cancelled results include

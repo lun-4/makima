@@ -13,7 +13,6 @@ use makima_agent::actor::{
 };
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::manager::AgentResidency;
-use makima_agent::session::coordinator::{SessionCoordinatorHandle, SessionCoordinatorParams};
 use makima_agent::template::Vars;
 use makima_agent::tools::{
     DescriptionContext, RequestTools, ToolAudience, ToolContext, ToolRegistry, TurnToolBindings,
@@ -21,10 +20,10 @@ use makima_agent::tools::{
 use makima_agent::{
     ActorBackend, ActorEvent, ActorLifecycle, AgentEvent, AgentId, AgentInput, AgentLimits,
     AgentManagerHandle, AgentMetadata, AgentMode, AgentRef, BackendResult, DoneReason, Envelope,
-    GraphLifecycle, ManagerError, RunSettings, SessionMailbox, ToolOutput, TurnCancellationReason,
-    TurnContext, TurnId, TurnOutcome, TurnResult, TurnTicket, WorkKind,
+    GraphLifecycle, ManagerError, RunSettings, ToolOutput, TurnCancellationReason, TurnContext,
+    TurnId, TurnOutcome, TurnResult, TurnTicket, WorkKind,
 };
-use makima_domain::id::{MakimaId, SessionRef};
+use makima_domain::id::SessionRef;
 use makima_lua::agent_errors::AgentApiError;
 use makima_lua::test_support::InMemoryFs;
 use makima_lua::test_support::bounded;
@@ -35,7 +34,6 @@ use makima_providers::{
     AgentError, ContentBlock, Invocation, Message, Model, ModelId, ModelSettings,
     ObservationSource, ProviderEvent, RequestDelivery, Role, StreamResponse,
 };
-use makima_storage::checkpoint::accept_all;
 use makima_storage::session_state::StoredAgentLifecycle;
 use serde_json::{Value, json};
 
@@ -71,6 +69,7 @@ const NESTED_WAIT_TOOL: &str = "nested_wait";
 const QUEUED_PROMPT: &str = "What is two plus two?";
 const USER_MOVED_RECEIPT: &str = "The user moved this call to the background.";
 const AUTO_DELIVERY_INTERIM_REPLY: &str = "parent interim reply";
+const LATE_RESULTS_NOTE: &str = "work you started finished after your last answer";
 const COORDINATION_UPDATES: [&str; 3] = ["update: scope", "update: owner", "update: deadline"];
 const LATE_UPDATE: &str = "update: after the fact";
 const GATED_CHILD_PROMPTS: [&str; 2] = [AUTO_DELIVERY_CHILD_PROMPT, LATE_UPDATE];
@@ -1630,22 +1629,21 @@ struct AutoDeliveryRun {
     driver_ticket: TurnTicket,
     completed: flume::Receiver<Result<String, String>>,
     driver_release: flume::Sender<()>,
+    events: flume::Receiver<Envelope>,
 }
 
 impl AutoDeliveryRun {
     async fn start<P: Provider + 'static>(provider: Arc<P>, limits: AgentLimits) -> Self {
-        Self::start_with_session(provider, limits, None, "").await
+        Self::start_with_prelude(provider, limits, "").await
     }
 
-    async fn start_with_session<P: Provider + 'static>(
+    async fn start_with_prelude<P: Provider + 'static>(
         provider: Arc<P>,
         limits: AgentLimits,
-        session: Option<SessionRef>,
         extra_prelude: &str,
     ) -> Self {
         let (registry, host) = load_auto_delivery_host(extra_prelude);
-        let (mut context, _events, _cancel) = support::ctx_with_provider(provider);
-        context.session_id = session;
+        let (mut context, events, _cancel) = support::ctx_with_provider(provider);
         context.registry = Arc::clone(&registry);
         context.turn_bindings = Arc::new(TurnToolBindings::capture(
             &registry,
@@ -1675,6 +1673,7 @@ impl AutoDeliveryRun {
             driver_ticket,
             completed,
             driver_release,
+            events,
         }
     }
 
@@ -1691,50 +1690,22 @@ impl AutoDeliveryRun {
     }
 }
 
-struct MailboxSession(SessionCoordinatorHandle);
-
-impl MailboxSession {
-    fn new() -> Self {
-        let id = MakimaId::generate();
-        Self(
-            SessionCoordinatorHandle::register(SessionCoordinatorParams {
-                session_id: id,
-                catalog: Default::default(),
-                definitions: Vec::new(),
-                persisted_options: Default::default(),
-                model_policy: Arc::default(),
-                checkpoint: accept_all(),
-                mailbox: SessionMailbox::new(id),
-            })
-            .unwrap(),
-        )
-    }
-}
-
-impl Drop for MailboxSession {
-    fn drop(&mut self) {
-        self.0.retire();
-    }
-}
-
 #[test_case::test_case(TASK_WAIT_TOOL ; "direct")]
 #[test_case::test_case(NESTED_WAIT_TOOL ; "via_call_tool")]
 fn backgrounding_task_wait_resumes_parent_with_queued_prompt(wait_tool: &'static str) {
     smol::block_on(bounded(async {
-        let session = MailboxSession::new();
-        let mailbox = session.0.mailbox().unwrap();
         let (provider, handles) = scripted_provider(
             vec![
                 ParentStep::Spawn,
                 ParentStep::Wait(wait_tool),
+                ParentStep::Reply(AUTO_DELIVERY_INTERIM_REPLY),
                 ParentStep::Reply(AUTO_DELIVERY_PARENT_REPLY),
             ],
             Some(2),
         );
-        let run = AutoDeliveryRun::start_with_session(
+        let run = AutoDeliveryRun::start_with_prelude(
             Arc::new(provider),
             AgentLimits::default(),
-            Some(session.0.session_id().into()),
             BACKGROUND_WAIT_PRELUDE,
         )
         .await;
@@ -1774,7 +1745,7 @@ fn backgrounding_task_wait_resumes_parent_with_queued_prompt(wait_tool: &'static
             )
             .unwrap();
         assert_eq!(queued.turn_id(), active.turn_id());
-        let moved = mailbox.move_latest_for(Some(parent_id)).unwrap();
+        let moved = run.manager.move_latest_call(Some(parent_id)).unwrap();
 
         let resumed = next_request().await.unwrap();
         let added = &resumed[before_wait.len()..];
@@ -1789,12 +1760,16 @@ fn backgrounding_task_wait_resumes_parent_with_queued_prompt(wait_tool: &'static
 
         // Keep the parent's turn open until the detached wait reports its result.
         handles.child_release.send(()).unwrap();
-        let background = loop {
-            if let Some(message) = mailbox.claim_wake().pop() {
-                break message;
-            }
-            smol::future::yield_now().await;
+        while !matches!(
+            run.events.recv_async().await.unwrap().event,
+            AgentEvent::BackgroundDone(_)
+        ) {}
+        handles.parent_release.send(()).unwrap();
+        let late = next_request().await.unwrap();
+        let [note, background] = &late[late.len() - 2..] else {
+            unreachable!()
         };
+        assert!(has_text(note, LATE_RESULTS_NOTE), "{note:?}");
         assert!(background.is_observation());
         let (header, output) = background.user_text().unwrap().split_once('\n').unwrap();
         assert!(
@@ -1805,7 +1780,6 @@ fn backgrounding_task_wait_resumes_parent_with_queued_prompt(wait_tool: &'static
         assert_eq!(waited["status"], "done");
         assert_eq!(waited["result"]["turn_id"], child_turn);
         assert_eq!(waited["result"]["text"], AUTO_DELIVERY_CHILD_REPLY);
-        handles.parent_release.send(()).unwrap();
         run.finish(AUTO_DELIVERY_PARENT_REPLY).await;
     }));
 }

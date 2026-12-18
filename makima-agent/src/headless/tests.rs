@@ -444,7 +444,7 @@ fn scripted_registry() -> Arc<ToolRegistry> {
     registry
 }
 
-fn interactive_params(session_id: MakimaId, history: Vec<Message>) -> InteractiveParams {
+pub(crate) fn interactive_params(session_id: MakimaId, history: Vec<Message>) -> InteractiveParams {
     InteractiveParams {
         model: Model::from_id(ModelId::parse(TEST_MODEL).unwrap()),
         providers: Arc::default(),
@@ -3881,6 +3881,7 @@ fn headless_offload_cleanup_covers_task_exit(exit: ProviderExit, persistent: boo
         output: Vec::new(),
         provenance: TurnProvenance::default(),
         duration_ms: 0,
+        background_calls: Vec::new(),
     };
     let stored = result.to_stored(session_id, Some(&store)).unwrap();
     assert!(matches!(&stored.text, StoredPayload::Offloaded(_)));

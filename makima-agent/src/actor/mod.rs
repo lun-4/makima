@@ -12,6 +12,7 @@
 //! edits have no turn identity. Removed queued turns receive a terminal outcome.
 
 mod actor_error;
+pub(crate) mod calls;
 mod config;
 pub use config::{ConfigChange, ConfigCommit, ConfigPatch, ModeCeiling, rediscovered_model};
 pub(crate) mod delivery;
@@ -2348,7 +2349,7 @@ impl AgentActorHandle {
         }
         if let SubmitWhen::After { turn, tool_fence } = &options.when {
             if let Some(fence) = tool_fence
-                && ((!state.delivery_suspended && !state.deliveries.is_empty())
+                && (state.delivery_wakes()
                     || !state.matches_tool_idle_fence(fence, self.inner.history.load().epoch))
             {
                 return Err(ActorError::StaleTurn);
@@ -2580,7 +2581,7 @@ impl AgentActorHandle {
                 || !(state.runner_busy
                     || state.preparing.is_some()
                     || state.has_pending_unheld_work(&self.inner.queue)
-                    || (!state.input_held && !state.deliveries.is_empty())
+                    || (!state.input_held && state.delivery_wakes())
                     || !state.delivery_runs.is_empty()))
     }
 

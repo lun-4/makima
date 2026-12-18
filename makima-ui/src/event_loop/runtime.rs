@@ -514,8 +514,16 @@ impl SessionRuntime {
         if std::mem::take(&mut self.restore_pending) {
             self.app.restore_resumed_session();
             let (manager, root) = self.handles.manager_and_root();
-            if let Ok(count) = manager.pending_continuation_count()
-                && let Some(message) = makima_agent::session::recovery::continuation_notice(count)
+            let turns = manager
+                .pending_continuation_count()
+                .inspect_err(|error| warn!(%error, "continuing turns could not be counted"))
+                .unwrap_or_default();
+            let calls = manager
+                .interrupted_call_count()
+                .inspect_err(|error| warn!(%error, "interrupted calls could not be counted"))
+                .unwrap_or_default();
+            if let Some(message) =
+                makima_agent::session::recovery::continuation_notice(turns, calls)
             {
                 self.app.flash(message);
             }

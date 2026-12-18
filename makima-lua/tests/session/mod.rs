@@ -1,3 +1,4 @@
+mod background;
 mod defaults;
 mod events_slots;
 mod managed;

@@ -21,6 +21,7 @@ use makima_storage::{
     checkpoint::CheckpointPublication, session_lock, session_lock::ClaimedSessionLock,
     session_lock::LockHeartbeat, session_lock::OPEN_ELSEWHERE_MSG, session_lock::ResumeBlock,
     session_lock::SessionPublicationGuard, session_state::ParentLink, session_state::StateChange,
+    session_state::StoredAgentLifecycle, session_state::StoredCallOp,
     session_state::StoredCancellationReason, session_state::StoredDelivery,
     session_state::StoredDeliveryOp, session_state::StoredPayload,
     session_state::StoredStateRecord, session_state::StoredTurnFailure,
@@ -269,12 +270,18 @@ impl SessionOpening {
     }
 }
 
-pub fn continuation_notice(count: usize) -> Option<String> {
-    (count != 0).then(|| {
+/// What reopening a session does with the work it interrupted, in one line.
+pub fn continuation_notice(turns: usize, calls: usize) -> Option<String> {
+    let turns = (turns != 0).then(|| {
         format!(
-            "continuing {count} interrupted turns (set {CONTINUE_ALL_AGENTS_ENV}=0 to stop this)"
+            "continuing {turns} interrupted turns (set {CONTINUE_ALL_AGENTS_ENV}=0 to stop this)"
         )
-    })
+    });
+    let calls = (calls != 0).then(|| {
+        format!("background calls interrupted: {calls} (their agents are told in their next turn)")
+    });
+    let parts: Vec<_> = turns.into_iter().chain(calls).collect();
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 pub(crate) fn continue_all_agents() -> bool {
@@ -653,6 +660,7 @@ impl RecoveryCandidate {
                         source_turn: None,
                     },
                     duration_ms: 0,
+                    background_calls: Vec::new(),
                 };
                 let mut commit = Vec::new();
                 if let Some(child) = child
@@ -728,10 +736,25 @@ impl RecoveryCandidate {
                 session.push_state(record.clone());
                 records.push(SessionRecord::State { d: record });
             }
-            if continue_turns {
-                continue;
-            }
-            for &id in scope.compacts.keys() {
+            let has_future = view.agents.get(&agent).is_none_or(|record| {
+                record.lifecycle == StoredAgentLifecycle::Open && record.restorable.is_ok()
+            });
+            let calls = scope.background_calls.iter().filter_map(|(&id, call)| {
+                let op = if !has_future {
+                    StoredCallOp::Dropped
+                } else if call.result.is_none() {
+                    StoredCallOp::interrupted()
+                } else {
+                    return None;
+                };
+                Some(StateChange::BackgroundCall { id, op })
+            });
+            let settled = scope
+                .compacts
+                .keys()
+                .filter(|_| !continue_turns)
+                .map(|&id| StateChange::CompactSettled { id });
+            for change in calls.chain(settled) {
                 seq = seq
                     .checked_add(1)
                     .ok_or_else(|| failure(SEQUENCE_EXHAUSTED.into()))?;
@@ -739,7 +762,7 @@ impl RecoveryCandidate {
                     seq,
                     agent: Some(agent),
                     generation: scope.generation,
-                    change: StateChange::CompactSettled { id },
+                    change,
                 };
                 session.push_state(record.clone());
                 records.push(SessionRecord::State { d: record });

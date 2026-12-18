@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use event_listener::Event;
+use makima_storage::session_state::StoredCall;
 use serde::{Deserialize, Serialize};
 
 use super::ActorIdentity;
@@ -25,6 +26,9 @@ pub struct TurnResult {
     pub output: Vec<serde_json::Value>,
     pub provenance: TurnProvenance,
     pub duration_ms: u64,
+    /// The background calls that still ran when the turn ended.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_calls: Vec<StoredCall>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,7 +193,7 @@ impl TurnTicket {
     }
 
     /// Freezes the result for [`Self::peek_result`] without waking waiters.
-    pub(crate) fn seal(&self, outcome: &TurnOutcome) {
+    pub(crate) fn seal(&self, outcome: &TurnOutcome, background_calls: Vec<StoredCall>) {
         let mut state = self.output.0.lock_unpoisoned();
         if state.result.is_none() {
             state.result = Some(TurnResult {
@@ -200,6 +204,7 @@ impl TurnTicket {
                 duration_ms: state.started.map_or(0, |start| {
                     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
                 }),
+                background_calls,
             });
         }
     }
@@ -214,7 +219,7 @@ impl TurnTicket {
     pub(crate) fn resolve(&self, outcome: TurnOutcome) {
         let mut outcome_slot = self.shared.outcome.lock_unpoisoned();
         if outcome_slot.is_none() {
-            self.seal(&outcome);
+            self.seal(&outcome, Vec::new());
             *outcome_slot = Some(outcome);
             self.shared.event.notify(usize::MAX);
         }
@@ -382,6 +387,7 @@ mod tests {
                 source_turn: Some(TurnId::generate()),
             },
             duration_ms: 42,
+            background_calls: Vec::new(),
         };
         let encoded = serde_json::to_vec(&result).unwrap();
         assert_eq!(

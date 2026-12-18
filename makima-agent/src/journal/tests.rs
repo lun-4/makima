@@ -362,6 +362,7 @@ fn terminal_guard_drop_unblocks_preparation(unwind: bool) {
                     output: Vec::new(),
                     provenance: TurnProvenance::default(),
                     duration_ms: 0,
+                    background_calls: Vec::new(),
                 },
                 None,
             )
@@ -864,6 +865,7 @@ fn pending_delivery_view_includes_unconverted_runtime_envelopes_and_respects_tom
             output: Vec::new(),
             provenance: TurnProvenance::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         },
     });
     let _terminal = journal
@@ -875,8 +877,8 @@ fn pending_delivery_view_includes_unconverted_runtime_envelopes_and_respects_tom
     assert!(journal.snapshot().state.iter().next().is_none());
     let pending = journal.pending_deliveries(parent).unwrap();
     assert_eq!(pending.len(), 1);
-    assert_eq!((pending[0].0, pending[0].1), (child, turn));
-    assert!(Arc::ptr_eq(pending[0].2.as_ref().unwrap(), &delivery));
+    assert_eq!((pending[0].1, pending[0].2), (child, turn));
+    assert!(Arc::ptr_eq(pending[0].3.as_ref().unwrap(), &delivery));
     journal
         .commit(JournalCommit {
             changes: vec![JournalChange {
@@ -914,6 +916,7 @@ fn delivery_queue_rejects_stale_binding_before_reserving_state(recipient: bool) 
             output: Vec::new(),
             provenance: TurnProvenance::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         },
     });
     let agent = if recipient { parent } else { child };
@@ -1009,6 +1012,7 @@ fn offload_failure_retries_then_releases_ordered_prefix(permanent: bool) {
             output: Vec::new(),
             provenance: TurnProvenance::default(),
             duration_ms: 1,
+            background_calls: Vec::new(),
         };
         let prefix = journal
             .commit(JournalCommit {
@@ -1119,6 +1123,7 @@ fn detached_conversion_cannot_poison_or_complete_replacement_result() {
         output: Vec::new(),
         provenance: TurnProvenance::default(),
         duration_ms: 0,
+        background_calls: Vec::new(),
     };
     journal.set_incarnation(agent, 1);
     let stale_terminal = journal
@@ -1453,6 +1458,7 @@ fn restored_offloaded_deliveries_keep_exact_preview_capacity(offload_text: bool)
             output,
             provenance: TurnProvenance::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         },
     };
     let envelope = delivery(

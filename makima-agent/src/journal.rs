@@ -22,8 +22,8 @@ use makima_storage::now_epoch;
 use makima_storage::session_state::StoredOptions;
 use makima_storage::session_state::{
     ParentLink, SessionStateReducer, SessionStateView, StateChange, StateFoldError,
-    StoredAgentConfig, StoredAgentRecord, StoredDelivery, StoredDeliveryOp, StoredPayload,
-    StoredPluginValue, StoredStateRecord, StoredTurnFailure, StoredTurnFailureKind,
+    StoredAgentConfig, StoredAgentRecord, StoredBackgroundCall, StoredDelivery, StoredDeliveryOp,
+    StoredPayload, StoredPluginValue, StoredStateRecord, StoredTurnFailure, StoredTurnFailureKind,
     StoredTurnOutcome, StoredTurnResult, StoredTurnStatus,
 };
 use makima_storage::sessions::{
@@ -134,6 +134,7 @@ pub(crate) fn restored_preview_bytes(delivery: &StoredDelivery) -> usize {
             output,
             provenance: delivery.result.provenance.clone().into(),
             duration_ms: delivery.result.duration_ms,
+            background_calls: delivery.result.background_calls.clone(),
         },
     };
     let preview = if offloaded_output {
@@ -148,7 +149,7 @@ pub(crate) fn restored_preview_bytes(delivery: &StoredDelivery) -> usize {
 
 pub(crate) type StoredSession = Session<Message, TokenUsage, ToolOutput>;
 type JournalSessionRecord = SessionRecord<Message, TokenUsage, ToolOutput>;
-type PendingDeliveryEnvelope = (AgentId, TurnId, Option<Arc<ChildDelivery>>);
+type PendingDeliveryEnvelope = (u64, AgentId, TurnId, Option<Arc<ChildDelivery>>);
 
 #[derive(Debug, Error)]
 pub enum JournalError {
@@ -1651,9 +1652,22 @@ impl SessionJournal {
             }
         }
         deliveries.sort_by_key(|(sequence, _, _, _)| *sequence);
-        Ok(deliveries
-            .into_iter()
-            .map(|(_, child, turn, delivery)| (child, turn, delivery))
+        Ok(deliveries)
+    }
+
+    /// The background calls of {agent} whose results it has not received.
+    pub(crate) fn background_calls(
+        &self,
+        agent: AgentId,
+    ) -> Result<Vec<(MakimaId, StoredBackgroundCall)>, String> {
+        let state = self.lock();
+        let reduced = state
+            .snapshot
+            .reduced()
+            .map_err(|error| error.to_string())?;
+        Ok(reduced
+            .background_calls(agent)
+            .map(|(id, call)| (id, call.clone()))
             .collect())
     }
 
@@ -1831,12 +1845,13 @@ impl SessionJournal {
         expected: &Arc<Mutex<RuntimeResult>>,
         error: String,
     ) {
-        let (mut outcome, provenance, duration_ms) = {
+        let (mut outcome, provenance, duration_ms, background_calls) = {
             let runtime = expected.lock_unpoisoned();
             (
                 StoredTurnOutcome::from(runtime.result.outcome.clone()),
                 runtime.result.provenance.clone().into(),
                 runtime.result.duration_ms,
+                runtime.result.background_calls.clone(),
             )
         };
         let diagnostic = format!("{CONVERSION_FAILED}{error}");
@@ -1855,6 +1870,7 @@ impl SessionJournal {
             output: StoredPayload::Inline(Vec::new()),
             provenance,
             duration_ms,
+            background_calls,
         };
         let mut state = self.lock();
         if state

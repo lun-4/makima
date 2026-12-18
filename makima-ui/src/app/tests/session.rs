@@ -303,6 +303,7 @@ fn post_and_completion_keep_same_navigation_after_reload(missing: bool) {
             output: Vec::new(),
             provenance: Default::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         },
     });
     app.handle_actor_event(ActorEvent::Delivery(DeliveryEvent {

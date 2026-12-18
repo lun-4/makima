@@ -230,6 +230,7 @@ mod tests {
             output: Vec::new(),
             provenance: TurnProvenance::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         })
     }
 

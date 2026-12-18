@@ -742,6 +742,7 @@ fn restored_actor_hydrates_exact_history_and_tickets_before_start() {
             output: Vec::new(),
             provenance: Default::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         };
         let pending_turn = TurnId::generate();
         let seen_turn = TurnId::generate();
@@ -803,9 +804,9 @@ fn restored_actor_hydrates_exact_history_and_tickets_before_start() {
             assert!(state.turn_work.is_empty());
             assert_eq!(
                 state.delivery_order.iter().copied().collect::<Vec<_>>(),
-                vec![pending_turn]
+                vec![pending_turn.makima_id()]
             );
-            assert!(state.deliveries.contains_key(&pending_turn));
+            assert!(state.deliveries.contains_key(&pending_turn.makima_id()));
             assert!(state.delivery_seen.contains(&seen_turn));
             assert!(state.delivery_seen.contains(&pending_turn));
         }
@@ -834,6 +835,7 @@ fn restored_actor_shuts_down_when_start_gate_drops_unfired() {
                 output: Vec::new(),
                 provenance: Default::default(),
                 duration_ms: 0,
+                background_calls: Vec::new(),
             },
         });
         let (start, ready) = flume::bounded(1);
@@ -2243,6 +2245,7 @@ fn busy_parent_consumes_delivery_without_reordering_config_fifo() {
                 output: Vec::new(),
                 provenance: super::TurnProvenance::default(),
                 duration_ms: 0,
+                background_calls: Vec::new(),
             },
         });
         super::delivery::admit_delivery(&parent.inner, envelope).unwrap();
@@ -3827,6 +3830,7 @@ fn managed_child_result_continuation_journals_one_internal_admission() {
                             ..Default::default()
                         },
                         duration_ms: 0,
+                        background_calls: Vec::new(),
                     },
                 }),
             )
@@ -6959,7 +6963,7 @@ fn wait_and_automatic_delivery_claim_race(first: Claim) {
             let mut state = parent.inner.state.lock().unwrap();
             super::delivery::schedule(&parent.inner, &mut state);
             let (&continuation, batch) = state.delivery_runs.iter().next().unwrap();
-            assert_eq!(batch, &vec![child_turn]);
+            assert_eq!(batch, &vec![child_turn.makima_id()]);
             continuation
         };
         let continuation_ticket = parent.latest_ticket().unwrap();
@@ -7080,12 +7084,13 @@ fn delivery_arrival_during_finalization() {
                 output: Vec::new(),
                 provenance: super::TurnProvenance::default(),
                 duration_ms: 0,
+                background_calls: Vec::new(),
             },
         });
         super::delivery::admit_delivery(&parent.inner, envelope).unwrap();
         {
             let state = parent.inner.state.lock().unwrap();
-            assert!(state.deliveries.contains_key(&child_turn));
+            assert!(state.deliveries.contains_key(&child_turn.makima_id()));
             assert!(state.delivery_runs.is_empty());
         }
 
@@ -7100,8 +7105,8 @@ fn delivery_arrival_during_finalization() {
             let state = parent.inner.state.lock().unwrap();
             assert_eq!(state.delivery_runs.len(), 1);
             let (&continuation, batch) = state.delivery_runs.iter().next().unwrap();
-            assert_eq!(batch, &vec![child_turn]);
-            assert!(state.deliveries.contains_key(&child_turn));
+            assert_eq!(batch, &vec![child_turn.makima_id()]);
+            assert!(state.deliveries.contains_key(&child_turn.makima_id()));
             continuation
         };
         assert_ne!(continuation, finished.turn_id());
