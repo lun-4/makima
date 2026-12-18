@@ -374,7 +374,7 @@ fn sweep_keeps_leases_beaten_while_it_works() {
         assert_eq!(beating.heartbeat(&lease).unwrap(), LockBeat::Held);
     }));
 
-    store.sweep().unwrap();
+    store.sweep();
     drop(store.chunk_hook.lock_unpoisoned().take());
 
     assert_eq!(plugin_rows(&store, &unpublished), 1);
@@ -401,6 +401,37 @@ fn sweep_deleting_row(age: Duration, rows_left: u64) {
     let reopened = open(dir.path(), &clock);
 
     assert_eq!(session_rows(&reopened, &id), rows_left);
+}
+
+/// A session whose cleanup fails on every try, as on a failing disk, is
+/// logged and left; the store still opens and lists the rest.
+#[test_case(REWRITING; "rewrite")]
+#[test_case(IMPORTING; "import")]
+fn failing_sweep_row_does_not_fail_open(phase: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let (other, _) = published(&store, vec![msg(0, "a")]);
+    let (stuck, _) = published(&store, vec![msg(0, "b")]);
+    set_phase(&store, &stuck, phase, clock.clock()());
+    drop(store);
+    Connection::open(dir.path().join(DB_FILE))
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER stuck BEFORE UPDATE ON sessions WHEN OLD.id = '{stuck}'
+             BEGIN SELECT RAISE(ABORT, 'stuck'); END"
+        ))
+        .unwrap();
+
+    let reopened = SqliteStore::open_with_clock(dir.path(), clock.clock()).unwrap();
+
+    let listed: Vec<String> = reopened
+        .list(&ListFilter::default())
+        .unwrap()
+        .into_iter()
+        .map(|summary| summary.id.to_string())
+        .collect();
+    assert_eq!(listed, [other]);
 }
 
 #[test]

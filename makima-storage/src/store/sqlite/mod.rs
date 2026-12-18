@@ -97,20 +97,45 @@ fn beat(
     Ok(beat)
 }
 
-/// Deletes the rows of `table` matching `filter` (on alias `t`) whose session
-/// has no fresh lease.
-fn drop_unleased(
-    tx: &Transaction,
-    table: &str,
-    filter: &str,
-    now: SystemTime,
-) -> Result<(), StoreError> {
+/// Per-session rows that outlive their session unless a fresh lease still
+/// writes them.
+#[derive(Clone, Copy)]
+enum SessionRows {
+    PluginState,
+    /// Staged rewrites, kept only while their session is being rewritten.
+    LegacyRewrites,
+    Leases,
+}
+
+impl SessionRows {
+    fn table(self) -> &'static str {
+        match self {
+            Self::PluginState => "plugin_state",
+            Self::LegacyRewrites => "legacy_rewrites",
+            Self::Leases => "session_leases",
+        }
+    }
+
+    /// The phase their session must be in to keep them; `None` is any.
+    fn kept_in(self) -> Option<&'static str> {
+        match self {
+            Self::LegacyRewrites => Some(REWRITING),
+            Self::PluginState | Self::Leases => None,
+        }
+    }
+}
+
+/// Deletes the `rows` whose session is gone (or not in the phase that keeps
+/// them) and has no fresh lease.
+fn drop_unleased(tx: &Transaction, rows: SessionRows, now: SystemTime) -> Result<(), StoreError> {
+    let table = rows.table();
     let mut statement = tx.prepare(&format!(
         "SELECT DISTINCT t.session_id, l.heartbeat_at_ms FROM {table} t
-         LEFT JOIN session_leases l ON l.session_id = t.session_id {filter}"
+         LEFT JOIN session_leases l ON l.session_id = t.session_id
+         WHERE t.session_id NOT IN (SELECT id FROM sessions WHERE ?1 IS NULL OR phase = ?1)"
     ))?;
     let candidates: Vec<(String, Option<u64>)> = statement
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map([rows.kept_in()], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
     let mut delete = tx.prepare(&format!("DELETE FROM {table} WHERE session_id = ?1"))?;
     for (session_id, beat) in candidates {
@@ -172,7 +197,7 @@ impl SqliteStore {
             #[cfg(test)]
             durable_commits: Mutex::new(Vec::new()),
         };
-        store.sweep()?;
+        store.sweep();
         Ok(store)
     }
 
@@ -428,14 +453,7 @@ impl SqliteStore {
                 .any(|at| !is_fresh(from_epoch_ms(at), now)))
         })?;
         if stale {
-            self.write(|tx| {
-                drop_unleased(
-                    tx,
-                    "session_leases",
-                    "WHERE t.session_id NOT IN (SELECT id FROM sessions)",
-                    self.now(),
-                )
-            })?;
+            self.write(|tx| drop_unleased(tx, SessionRows::Leases, self.now()))?;
         }
         Ok(())
     }
@@ -482,16 +500,40 @@ impl SqliteStore {
     /// are in those phases while it works. Each drop reads the clock inside
     /// its own transaction: the work before it can outlast `STALE_AFTER`, and
     /// a beat stamped meanwhile would look stale against an earlier `now`.
-    fn sweep(&self) -> Result<(), StoreError> {
+    /// Cleanup that fails is logged and left for the next open, so one row
+    /// that keeps failing never keeps the store from opening.
+    fn sweep(&self) {
         let Ok(_import) = Lock::acquire(&self.root.join(IMPORT_LOCK_FILE)) else {
-            return Ok(());
+            return;
         };
+        let unfinished = self.unfinished().unwrap_or_else(|error| {
+            warn!(%error, "listing unfinished sessions to sweep failed");
+            Vec::new()
+        });
+        for (session_id, phase) in &unfinished {
+            if let Err(error) = self.finish_unfinished(session_id, phase) {
+                warn!(%error, session_id, phase, "sweeping an unfinished session failed");
+            }
+        }
+        if let Err(error) = self.drop_leftovers() {
+            warn!(%error, "dropping orphaned plugin state and staged rewrites failed");
+        }
+        if let Err(error) = self.drop_orphan_leases() {
+            warn!(%error, "dropping stale leases of unpublished sessions failed");
+        }
+        if !unfinished.is_empty() {
+            self.vacuum();
+        }
+    }
+
+    /// Sessions an import, delete or rewrite left behind.
+    fn unfinished(&self) -> Result<Vec<(String, String)>, StoreError> {
         let abandoned_before = epoch_ms(
             self.now()
                 .checked_sub(ABANDONED_AFTER)
                 .unwrap_or(UNIX_EPOCH),
         );
-        let unfinished: Vec<(String, String)> = self.snapshot(|tx| {
+        self.snapshot(|tx| {
             let mut statement = tx.prepare(
                 "SELECT id, phase FROM sessions
                  WHERE phase IN (?1, ?4) OR (phase = ?2 AND phase_at_ms < ?3)",
@@ -503,17 +545,21 @@ impl SqliteStore {
                 )?
                 .collect::<Result<_, _>>()?;
             Ok(rows)
-        })?;
-        for (session_id, phase) in &unfinished {
-            if phase == REWRITING {
-                self.finish_rewrite(session_id)?;
-                continue;
-            }
-            self.delete_chunks(session_id)?;
-            if phase == DELETING {
-                self.remove_session_files(session_id);
-            }
+        })
+    }
+
+    fn finish_unfinished(&self, session_id: &str, phase: &str) -> Result<(), StoreError> {
+        if phase == REWRITING {
+            return self.finish_rewrite(session_id).map(drop);
         }
+        self.delete_chunks(session_id)?;
+        if phase == DELETING {
+            self.remove_session_files(session_id);
+        }
+        Ok(())
+    }
+
+    fn drop_leftovers(&self) -> Result<(), StoreError> {
         let leftovers: bool = self.snapshot(|tx| {
             Ok(tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM plugin_state WHERE session_id NOT IN (SELECT id FROM sessions))
@@ -525,25 +571,9 @@ impl SqliteStore {
         if leftovers {
             self.write(|tx| {
                 let now = self.now();
-                drop_unleased(
-                    tx,
-                    "plugin_state",
-                    "WHERE t.session_id NOT IN (SELECT id FROM sessions)",
-                    now,
-                )?;
-                drop_unleased(
-                    tx,
-                    "legacy_rewrites",
-                    &format!(
-                        "WHERE t.session_id NOT IN (SELECT id FROM sessions WHERE phase = '{REWRITING}')"
-                    ),
-                    now,
-                )
+                drop_unleased(tx, SessionRows::PluginState, now)?;
+                drop_unleased(tx, SessionRows::LegacyRewrites, now)
             })?;
-        }
-        self.drop_orphan_leases()?;
-        if !unfinished.is_empty() {
-            self.vacuum();
         }
         Ok(())
     }
