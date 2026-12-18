@@ -3109,7 +3109,8 @@ impl App {
             // A snapshot dropped here degrades the tool body to llm_output.
             if let AgentEvent::ToolSnapshot { id, .. }
             | AgentEvent::ToolHeaderSnapshot { id, .. }
-            | AgentEvent::LiveToolBuf { id, .. } = &envelope.event
+            | AgentEvent::LiveToolBuf { id, .. }
+            | AgentEvent::ToolAgentLink { id, .. } = &envelope.event
             {
                 tracing::debug!(
                     tool_id = %id,

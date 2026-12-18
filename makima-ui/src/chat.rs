@@ -322,6 +322,11 @@ impl Chat {
             AgentEvent::LiveToolBuf { id, body } => {
                 self.messages_panel.register_live_buf(id, body);
             }
+            AgentEvent::ToolAgentLink { id, agent } => {
+                if let Some(link) = parse_agent_link(Some(&agent)) {
+                    self.messages_panel.tool_agent_link(&id, link);
+                }
+            }
             AgentEvent::PromptProgress {
                 processed,
                 total,

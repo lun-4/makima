@@ -183,6 +183,22 @@ impl Request {
             _ => None,
         }
     }
+
+    /// The bulk bytes a call carries. Its frame holds every one of them, so
+    /// past the message limit the call is too large without encoding it.
+    pub fn payload_bytes(&self) -> usize {
+        match self {
+            Self::PublishSession { records, .. }
+            | Self::PublishStage { records, .. }
+            | Self::Append { records, .. }
+            | Self::RewriteLegacyStage { records, .. } => records
+                .iter()
+                .map(|record| record.kind.len() + record.payload.len())
+                .sum(),
+            Self::PluginStatePut { value, .. } => value.len(),
+            _ => 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -840,13 +840,16 @@ fn oversized_request_is_too_large_without_a_round_trip() {
 
     let result = client.append(&lease, SESSION, 1, vec![huge]);
 
-    assert!(matches!(
-        result,
-        Err(StoreError::TooLarge {
-            limit: MAX_MESSAGE_BYTES,
-            ..
-        })
-    ));
+    assert!(
+        matches!(
+            result,
+            Err(StoreError::TooLarge {
+                limit: MAX_MESSAGE_BYTES,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
     assert!(matches!(client.status(), StoreStatus::Connected));
     drop(client);
     running.stop();
