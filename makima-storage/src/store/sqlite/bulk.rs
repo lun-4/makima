@@ -155,7 +155,11 @@ impl SqliteStore {
     }
 
     /// A row already stored wins: a session resumed before its plugin state
-    /// moved to the archive keeps what it wrote since.
+    /// moved to the archive keeps what it wrote since. The trade is
+    /// deliberate: when the move failed and an older makima then wrote the
+    /// file again, the retry keeps the stored rows and that newer value
+    /// survives only in the archived copy. Unlike state files, plugin state
+    /// carries no fingerprint to tell the two apart.
     pub(crate) fn import_plugin_state(
         &self,
         session_id: &str,
