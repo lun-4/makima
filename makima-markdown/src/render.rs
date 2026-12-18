@@ -1494,6 +1494,7 @@ mod tests {
     #[test_case("Vec<T>\n<b>c</b>", &["Vec<T>", "<b>c</b>"]; "html")]
     #[test_case("<a>\n- *b*\n\n</a>", &["<a>", "• b", "", "</a>"]; "markdown_below_a_tag")]
     #[test_case("<a x=\"*b*\">", &["<a x=\"*b*\">"]; "markup_in_a_tag")]
+    #[test_case("<!-- a -->\n<details>\n\n*b*\n</details>", &["<!-- a -->", "<details>", "", "b", "</details>"]; "comments_and_details")]
     #[test_case("a<br>b <BR /> c<br>\nd", &["a", "b ", "c", "d"]; "br")]
     #[test_case("a\n<br>\nb \\<br>", &["a", "", "b <br>"]; "br_alone_and_escaped")]
     #[test_case("![`a`](b)\n[c][d]", &["![a](b)", "[c][d]"]; "images_and_missing_references")]
@@ -1530,6 +1531,8 @@ mod tests {
     #[test_case("1. a\n1. b\n5) c", &["1. a", "2. b", "5) c"]; "numbers_count_up")]
     #[test_case("- a\n\n  - b\n\n\n- c", &["• a", "", "  • b", "", "• c"]; "blank_lines_as_in_the_source")]
     #[test_case("1. a\n    - b\n      c", &["1. a", "    • b", "      c"]; "nested_four_spaces")]
+    #[test_case("1. a\n   - b\n2. c", &["1. a", "   • b", "2. c"]; "nested_three_spaces")]
+    #[test_case("1. a\n  - b\n2. c", &["1. a", "  • b", "2. c"]; "two_spaces_below_a_number")]
     #[test_case("  - a\n  - b", &["  • a", "  • b"]; "indented_list")]
     #[test_case("- a\n\t- b", &["• a", "  • b"]; "tab")]
     #[test_case("-   a\nb\n      c", &["• a", "  b", "    c"]; "lazy_and_deeper_lines")]
@@ -1541,6 +1544,7 @@ mod tests {
     #[test_case("- a\n  > b\n  c", &["• a", "  │ b", "  │ c"]; "quote")]
     #[test_case("> - a\n>   ```\n>   bcdefghijk\n>   ```", &["│ • a", "│ ", "│   │ bcdefg", "│   │hijk"]; "wrapped_code_in_quote")]
     #[test_case("-\n- b", &["• ", "• b"]; "empty_item")]
+    #[test_case("- a\n-\n- b", &["• a", "• ", "• b"]; "empty_item_between")]
     fn list_layout(text: &str, expected: &[&str]) {
         assert_eq!(lines_text(&render(text, 12)), expected);
     }

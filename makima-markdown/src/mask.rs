@@ -37,6 +37,7 @@ pub(crate) fn mask(text: &str) -> String {
         mask_inline(line, &mut replace);
         offset += line.len();
     }
+    debug_assert_eq!(masked.len(), text.len());
     masked
 }
 
@@ -111,6 +112,8 @@ fn mask_inline(line: &str, mut replace: impl FnMut(Range<usize>, &str)) {
     let bytes = line.as_bytes();
     let mut in_italics = false;
     let mut open_stars = 0;
+    // A run without a closing run of its length has none further on either.
+    let mut unclosed_backticks = Vec::new();
     let mut at = 0;
     let is_markup = |byte: &u8| matches!(byte, b'\\' | b'`' | b'~' | b'_' | b'*');
     while let Some(found) = bytes[at..].iter().position(is_markup) {
@@ -122,12 +125,15 @@ fn mask_inline(line: &str, mut replace: impl FnMut(Range<usize>, &str)) {
         match (bytes[start], len) {
             (b'\\', _) if len % 2 == 1 && after.is_some_and(u8::is_ascii) => at += 1,
             // A `|` in code does not end a table cell.
-            (b'`', _) => {
-                if let Some(close) = closing_backticks(line, at, len) {
-                    for (pipe, _) in line[at..close].match_indices('|') {
-                        replace(at + pipe..at + pipe + 1, INERT);
+            (b'`', _) if !unclosed_backticks.contains(&len) => {
+                match closing_backticks(line, at, len) {
+                    Some(close) => {
+                        for (pipe, _) in line[at..close].match_indices('|') {
+                            replace(at + pipe..at + pipe + 1, INERT);
+                        }
+                        at = close + len;
                     }
-                    at = close + len;
+                    None => unclosed_backticks.push(len),
                 }
             }
             (b'~', 1) => replace(start..at, INERT),
