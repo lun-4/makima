@@ -750,7 +750,7 @@ local activity_autocmd = makima.api.create_autocmd(ACTIVITY_EVENTS, {
 -- each, and returns the function that stops watching.
 local function activity_feed(agent_id, buf)
   local recent = {}
-  local max_bytes = math.max(makima.ui.terminal_size().cols - BODY_INDENT_COLS, MIN_MD_WIDTH)
+  local max_bytes = math.max(makima.ui.terminal_size().cols - BODY_CHROME_COLS, MIN_MD_WIDTH)
   local function render()
     local lines = { { { WAITING_TEXT, "dim" } } }
     for _, call in ipairs(recent) do
