@@ -38,7 +38,7 @@ use makima_storage::session_state::{StoredCallResult, StoredCallStatus};
 const MOVED_PERMISSION_ERR: &str = "tool moved to the background before permission was answered";
 const BACKGROUND_RECEIPT: &str =
     "Running in the background. Its result will arrive as a message when it finishes.";
-const USER_BACKGROUND_RECEIPT: &str = "The user moved this call to the background. Its result will arrive as a message when it finishes.";
+pub(crate) const USER_BACKGROUND_RECEIPT: &str = "The user moved this call to the background. Its result will arrive as a message when it finishes.";
 const DOOM_LOOP_THRESHOLD: usize = 3;
 const UNKNOWN_TOOL_PREFIX: &str = "unknown tool";
 const UNAVAILABLE_TOOL_PREFIX: &str = "tool not available for this agent";

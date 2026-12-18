@@ -24,6 +24,7 @@ use test_case::test_case;
 use super::{AgentCall, RegisteredCall, change};
 use crate::agent::RESTART_TOOL_INTERRUPTION;
 use crate::agent::test_support::{Captured, MockProvider};
+use crate::agent::tool_dispatch::USER_BACKGROUND_RECEIPT;
 use crate::calls::{CallScope, MovedBy};
 use crate::headless::tests::interactive_params;
 use crate::headless::{InteractiveHandle, spawn_interactive_with_binding};
@@ -385,6 +386,34 @@ fn the_end_of_a_call_wakes_an_idle_root_once(end: End, header: &str, output: &st
         assert!(root.requests.is_empty());
         assert!(root.handle.mailbox.drain().is_empty());
         assert_eq!(manager.active_agent_count(), 0);
+        root.finish().await;
+    });
+}
+
+/// What `Ctrl+B` does: the call that started last moves, and its turn tells
+/// the model that the user moved it.
+#[test]
+fn the_user_moves_the_call_that_started_last() {
+    smol::block_on(async {
+        let root = Root::new(vec![calls([stays(0), stays(1)])], 2).await;
+        let turn = root.submit().await;
+        root.wait_started(2).await;
+        assert_eq!(root.handle.manager.move_latest_call(None).unwrap(), "1");
+        root.ends[&0].send(End::Success).unwrap();
+        bounded(turn.wait()).await;
+        let request = root.requests.drain().last().unwrap().messages;
+        let receipt = request
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|block| {
+                matches!(block, ContentBlock::ToolResult { tool_use_id, content, .. }
+                if tool_use_id == "1" && content == USER_BACKGROUND_RECEIPT)
+            });
+        assert!(receipt, "{request:?}");
+
+        root.ends[&1].send(End::Success).unwrap();
+        let request = root.next_request().await;
+        assert_eq!(results(&request), [finished(1)]);
         root.finish().await;
     });
 }
