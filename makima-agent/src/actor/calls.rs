@@ -95,8 +95,10 @@ impl RegisteredCall {
         let finished = StoredCallOp::Finished {
             result: result.clone(),
         };
-        self.inner
-            .record_changes(vec![change(self.inner.agent_id, self.key, finished)]);
+        self.inner.record_call_changes(
+            vec![change(self.inner.agent_id, self.key, finished)],
+            [&*call.scope],
+        );
         delivery::queue_call_result(&self.inner, &mut state, &call.scope, &result, call.work);
     }
 }
@@ -112,6 +114,27 @@ impl Drop for RegisteredCall {
 }
 
 impl ActorInner {
+    /// Saves {changes} to the {calls}. A refusal leaves their agent what this
+    /// process queued for it, which a restart cannot tell it about.
+    fn record_call_changes<'a>(
+        &self,
+        changes: Vec<JournalChange>,
+        calls: impl IntoIterator<Item = &'a CallScope>,
+    ) {
+        if let Err(error) = self.commit_changes(changes) {
+            let calls: Vec<_> = calls
+                .into_iter()
+                .map(|call| format!("{} ({})", call.tool(), call.id()))
+                .collect();
+            tracing::warn!(
+                %error,
+                agent_id = %self.agent_id,
+                calls = %calls.join(", "),
+                "background calls could not be saved; only this process knows how they end"
+            );
+        }
+    }
+
     pub(super) fn background_calls(&self) -> Vec<StoredCall> {
         self.state
             .lock_unpoisoned()
@@ -170,7 +193,8 @@ impl AgentActorHandle {
             }
         }
         let (pushed, unsaved) = with_history_changes(changes, || (push(), take_history_changes()));
-        self.inner.record_changes(unsaved);
+        self.inner
+            .record_call_changes(unsaved, moved.iter().map(|scope| &**scope));
         for (call, result) in ended {
             delivery::queue_call_result(&self.inner, &mut state, &call.scope, &result, call.work);
         }
@@ -197,10 +221,10 @@ impl AgentActorHandle {
             .into_iter()
             .partition(|call| call.scope.is_moved());
         state.calls = running;
-        self.inner.record_changes(
-            moved
+        let receipted: Vec<_> = moved.iter().filter(|call| call.receipted).collect();
+        self.inner.record_call_changes(
+            receipted
                 .iter()
-                .filter(|call| call.receipted)
                 .map(|call| {
                     change(
                         self.inner.agent_id,
@@ -209,6 +233,7 @@ impl AgentActorHandle {
                     )
                 })
                 .collect(),
+            receipted.iter().map(|call| &*call.scope),
         );
         moved
             .into_iter()

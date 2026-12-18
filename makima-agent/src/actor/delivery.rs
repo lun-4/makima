@@ -20,7 +20,8 @@ use super::{
 };
 use crate::calls::CallScope;
 use crate::journal::{
-    DeliveryInboxUsage, JournalChange, JournalCommit, JournalIncarnation, with_history_changes,
+    DeliveryInboxUsage, JournalChange, JournalCommit, JournalError, JournalIncarnation,
+    with_history_changes,
 };
 use crate::tools::offload::OffloadStore;
 use crate::types::{ActorWorkIdentity, ActorWorkKind};
@@ -613,22 +614,27 @@ pub(crate) fn change(
 }
 
 impl ActorInner {
+    /// Saves {changes} in one commit.
+    pub(super) fn commit_changes(&self, changes: Vec<JournalChange>) -> Result<(), JournalError> {
+        let Some(journal) = self.journal.as_ref().filter(|_| !changes.is_empty()) else {
+            return Ok(());
+        };
+        journal
+            .commit(JournalCommit {
+                incarnations: self.journal_incarnation.clone().into_iter().collect(),
+                changes,
+                ..Default::default()
+            })
+            .map(drop)
+    }
+
     /// Saves {changes} in one commit. A refusal is logged and returns `false`.
     pub(super) fn record_changes(&self, changes: Vec<JournalChange>) -> bool {
-        let Some(journal) = self.journal.as_ref().filter(|_| !changes.is_empty()) else {
-            return true;
-        };
-        match journal.commit(JournalCommit {
-            incarnations: self.journal_incarnation.clone().into_iter().collect(),
-            changes,
-            ..Default::default()
-        }) {
-            Ok(_) => true,
-            Err(error) => {
+        self.commit_changes(changes)
+            .inspect_err(|error| {
                 tracing::warn!(%error, agent_id = %self.agent_id, "delivery transition could not be journaled");
-                false
-            }
-        }
+            })
+            .is_ok()
     }
 }
 
