@@ -60,21 +60,21 @@ pub fn install(dir: &StateDir, store: Arc<dyn Store>) {
 
 /// The one local store of `dir` in this process, opened on first use and
 /// shared with [`StateDir::store`]. Fails while a store of another kind is
-/// installed for `dir`.
+/// installed for `dir`, and for a state dir on a shared mount.
 pub fn local(dir: &StateDir) -> Result<Arc<SqliteStore>, StoreError> {
-    let mut stores = STORES.lock_unpoisoned();
-    match cached(&stores, dir) {
-        Some(Entry::Local(store)) => Ok(store),
-        Some(Entry::Installed(_)) => Err(StoreError::Io(format!(
+    open_local(dir, shared_mount)
+}
+
+fn open_local(
+    dir: &StateDir,
+    detect: impl FnOnce(&Path) -> Option<String>,
+) -> Result<Arc<SqliteStore>, StoreError> {
+    match entry(dir, detect)? {
+        Entry::Local(store) => Ok(store),
+        Entry::Installed(_) => Err(StoreError::Io(format!(
             "{}: {OTHER_STORE_INSTALLED}",
             key(dir).display()
         ))),
-        None => {
-            fs::create_dir_all(dir.path())?;
-            let store = Arc::new(SqliteStore::open(&key(dir))?);
-            remember(&mut stores, dir, Entry::Local(Arc::clone(&store)));
-            Ok(store)
-        }
     }
 }
 
@@ -98,9 +98,19 @@ fn resolve(
     dir: &StateDir,
     detect: impl FnOnce(&Path) -> Option<String>,
 ) -> Result<Arc<dyn Store>, StoreError> {
-    let mut stores = STORES.lock_unpoisoned();
-    if let Some(entry) = cached(&stores, dir) {
-        return Ok(entry.store());
+    Ok(entry(dir, detect)?.store())
+}
+
+/// The cached entry, or a local store opened on first use. The open runs
+/// migrations and the sweep, so it runs outside the lock: lookups of other
+/// roots never wait for it. Of two threads opening one root at once, the
+/// first to finish wins and the other's store is dropped.
+fn entry(
+    dir: &StateDir,
+    detect: impl FnOnce(&Path) -> Option<String>,
+) -> Result<Entry, StoreError> {
+    if let Some(entry) = cached(&STORES.lock_unpoisoned(), dir) {
+        return Ok(entry);
     }
     fs::create_dir_all(dir.path())?;
     let key = key(dir);
@@ -110,30 +120,82 @@ fn resolve(
             fstype,
         });
     }
-    let store = Arc::new(SqliteStore::open(&key)?);
-    remember(&mut stores, dir, Entry::Local(Arc::clone(&store)));
-    Ok(store)
+    let opened = Entry::Local(Arc::new(SqliteStore::open(&key)?));
+    let mut stores = STORES.lock_unpoisoned();
+    if let Some(winner) = cached(&stores, dir) {
+        return Ok(winner);
+    }
+    remember(&mut stores, dir, opened.clone());
+    Ok(opened)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    use test_case::test_case;
+
     use super::*;
     use crate::store::sqlite::DB_FILE;
 
     const SHARED_FSTYPE: &str = "virtiofs";
+    const HANG_GUARD: Duration = Duration::from_secs(30);
 
-    #[test]
-    fn lazy_store_refuses_shared_mount() {
+    #[test_case(true; "lazy")]
+    #[test_case(false; "local")]
+    fn store_refuses_shared_mount(lazy: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let shared = |_: &Path| Some(SHARED_FSTYPE.to_owned());
 
-        let error = resolve(&dir, |_| Some(SHARED_FSTYPE.to_owned())).err();
+        let error = if lazy {
+            resolve(&dir, shared).err()
+        } else {
+            open_local(&dir, shared).err()
+        };
 
         assert!(matches!(
             error,
             Some(StoreError::NetworkFilesystem { fstype, .. }) if fstype == SHARED_FSTYPE
         ));
         assert!(!dir.path().join(DB_FILE).exists());
+    }
+
+    /// While one thread is still opening a root, another opens it too
+    /// without waiting; the first open to finish is the one both get.
+    #[test]
+    fn concurrent_open_waits_for_no_lock_and_keeps_one_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let (entered, opening) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let slow = thread::spawn({
+            let dir = dir.clone();
+            move || {
+                resolve(&dir, move |_| {
+                    entered.send(()).unwrap();
+                    released.recv().unwrap();
+                    None
+                })
+                .unwrap()
+            }
+        });
+        opening.recv_timeout(HANG_GUARD).unwrap();
+        let (done, finished) = mpsc::channel();
+        thread::spawn({
+            let dir = dir.clone();
+            move || done.send(resolve(&dir, |_| None).unwrap()).unwrap()
+        });
+
+        let first = finished.recv_timeout(HANG_GUARD).unwrap();
+        release.send(()).unwrap();
+        let second = slow.join().unwrap();
+
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first, &dir.store().unwrap()));
+        uninstall(&dir);
     }
 
     #[test]
