@@ -195,6 +195,7 @@ impl RemoteStore {
         if matches!(self.status(), StoreStatus::Disconnected { .. }) {
             return Err(StoreError::Disconnected);
         }
+        within_message_limit(request.payload_bytes())?;
         let (reply, outcome) = mpsc::sync_channel(1);
         self.calls
             .try_send(Call { request, reply })
@@ -546,13 +547,18 @@ async fn send(ws: &mut Ws, message: Message) -> bool {
 fn encode(id: u64, request: Request) -> Result<String, StoreError> {
     let frame = serde_json::to_string(&RpcRequest::new(id, request))
         .map_err(|error| StoreError::Protocol(error.to_string()))?;
-    if frame.len() > MAX_MESSAGE_BYTES {
+    within_message_limit(frame.len())?;
+    Ok(frame)
+}
+
+fn within_message_limit(bytes: usize) -> Result<(), StoreError> {
+    if bytes > MAX_MESSAGE_BYTES {
         return Err(StoreError::TooLarge {
-            bytes: frame.len(),
+            bytes,
             limit: MAX_MESSAGE_BYTES,
         });
     }
-    Ok(frame)
+    Ok(())
 }
 
 impl Store for RemoteStore {
