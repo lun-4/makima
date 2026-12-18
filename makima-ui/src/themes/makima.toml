@@ -121,6 +121,7 @@ tool_dim           = { fg = "comment" }
 error              = { fg = "red" }
 status_dim         = { fg = "comment" }
 strikethrough      = { fg = "comment", modifiers = ["crossed_out"] }
+link               = { fg = "peach" }
 plan_rule          = { fg = "red", modifiers = ["bold"] }
 code_block         = { fg = "foreground" }
 horizontal_rule    = { fg = "comment" }

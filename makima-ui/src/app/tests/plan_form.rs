@@ -2205,6 +2205,21 @@ fn draft_mutations_reach_disk(delete: bool) {
 }
 
 #[test]
+fn saved_draft_follows_ctrl_c_and_its_undo() {
+    let mut app = test_app();
+    for (msg, expected) in [
+        (Msg::Paste(TYPED_DRAFT.into()), Some(TYPED_DRAFT)),
+        (Msg::Key(kb::QUIT.to_key_event()), None),
+        (Msg::Key(kb::UNDO.to_key_event()), Some(TYPED_DRAFT)),
+    ] {
+        app.update(msg);
+        app.persist_input();
+        app.refresh_session_projection();
+        assert_eq!(app.session_projection().draft(), expected);
+    }
+}
+
+#[test]
 fn unchanged_input_does_not_replace_projection() {
     let mut app = test_app();
     app.input_box.set_input(TYPED_DRAFT.into());

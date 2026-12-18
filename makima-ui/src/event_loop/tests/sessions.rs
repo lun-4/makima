@@ -3,8 +3,12 @@ use makima_agent::session::recovery::continuation_notice;
 use makima_domain::{ModelSelectionPatch, ModelSettingsPatch};
 use makima_providers::PreparedProvider;
 use makima_storage::session_state::{StoredCall, StoredCallOp};
+use makima_storage::store::fault::FaultStore;
+use makima_storage::store::install;
 use test_case::test_case;
 
+use super::super::lifecycle::{LOAD_FOCUS_ACTION, LOAD_PLANNING_ACTION};
+use super::super::runtime::disconnected_flash;
 use crate::model_id;
 
 #[test_case(false; "session_picker")]
@@ -20,6 +24,9 @@ fn in_tui_switch_rejects_a_session_from_another_workspace(planning: bool) {
 
         if planning {
             event_loop.back_to_planning(0, session.id);
+            pump_until(event_loop, |event_loop| {
+                event_loop.sessions[0].app.flash_text().is_some()
+            });
             assert_eq!(
                 event_loop.sessions[0].app.flash_text(),
                 Some(expected.as_str())
@@ -32,10 +39,57 @@ fn in_tui_switch_rejects_a_session_from_another_workspace(planning: bool) {
                 },
                 reply,
             );
+            pump_until(event_loop, |_| !result.is_empty());
             assert_eq!(result.try_recv().unwrap().unwrap_err(), expected);
         }
         assert_eq!(event_loop.sessions.len(), 1);
         assert_eq!(event_loop.sessions[event_loop.focused].id(), current);
+    });
+}
+
+#[test_case(true; "back_to_planning")]
+#[test_case(false; "focus")]
+fn disconnected_store_flashes_when_a_stored_session_cannot_load(planning: bool) {
+    with_event_loop(|event_loop| {
+        let current = event_loop.sessions[0].id();
+        let storage = event_loop.ctx.storage.clone();
+        let model = event_loop.ctx.model_slot.load().model.id.clone();
+        let mut session = AppSession::new(model, &event_loop.ctx.workspace_cwd);
+        session.save(&storage).unwrap();
+        let inner = storage.store().unwrap();
+        let fault = Arc::new(FaultStore::new(Arc::clone(&inner)));
+        fault.fail_reads(Some(StoreError::Disconnected));
+        install(&storage, fault);
+        let (reply, result) = flume::bounded(1);
+        if planning {
+            event_loop.back_to_planning(0, session.id);
+        } else {
+            event_loop.handle_session_request(
+                SessionRequest::Focus {
+                    id: session.id.to_string(),
+                },
+                reply,
+            );
+        }
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[0].app.flash_text().is_some()
+        });
+        install(&storage, inner);
+
+        let expected = disconnected_flash(if planning {
+            LOAD_PLANNING_ACTION
+        } else {
+            LOAD_FOCUS_ACTION
+        });
+        assert_eq!(
+            event_loop.sessions[0].app.flash_text(),
+            Some(expected.as_str())
+        );
+        if !planning {
+            assert_eq!(result.try_recv().unwrap(), Err(expected));
+        }
+        assert_eq!(event_loop.sessions.len(), 1);
+        assert_eq!(event_loop.sessions[0].id(), current);
     });
 }
 
@@ -49,7 +103,8 @@ fn offload_uses_supplied_storage_root_and_session_deletion() {
     let runtime = harness.runtime(session);
     smol::block_on(runtime.handles.manager_and_root().0.journal().flush()).unwrap();
     let store = Arc::clone(runtime.handles.offload.as_ref().unwrap());
-    let expected = makima_storage::sessions::offload_dir(&harness.ctx().sessions_dir, id);
+    let expected =
+        makima_storage::sessions::offload_dir(&harness.ctx().storage.path().join(SESSIONS_DIR), id);
     assert_eq!(store.dir(), expected);
     let saved = store.put(BODY).unwrap();
     let artifact = store.path_of(&saved);
@@ -141,14 +196,16 @@ fn background_deletion_drains_in_flight_offload_persistence(lose_ownership: bool
     const BODY: &str = "pending background session output";
     const EXISTING_BODY: &str = "referenced output retained if deletion is rejected";
     const ARTIFACT_NAME: &str = "existing-output.txt";
-    const REPLACEMENT_PID: &str = "4294967295";
     with_event_loop(|event_loop| {
         let mut session = AppSession::new(
             event_loop.ctx.model_slot.load().model.id.clone(),
             &event_loop.ctx.workspace_cwd,
         );
         let id = session.id;
-        let dir = makima_storage::sessions::offload_dir(&event_loop.ctx.sessions_dir, id);
+        let dir = makima_storage::sessions::offload_dir(
+            &event_loop.ctx.storage.path().join(SESSIONS_DIR),
+            id,
+        );
         let artifact = dir.join(ARTIFACT_NAME);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&artifact, EXISTING_BODY).unwrap();
@@ -187,21 +244,14 @@ fn background_deletion_drains_in_flight_offload_persistence(lose_ownership: bool
         assert!(reply_rx.is_empty());
         assert!(AppSession::load(id, &event_loop.ctx.storage).is_ok());
         assert!(
-            session_lock::claim(&event_loop.ctx.sessions_dir, &id)
+            session_lock::claim(&event_loop.ctx.storage, &id)
                 .unwrap()
                 .is_none()
         );
         assert_eq!(std::fs::read_to_string(&artifact).unwrap(), EXISTING_BODY);
         if lose_ownership {
-            let path = session_lock::lock_path(&event_loop.ctx.sessions_dir, &id);
-            std::fs::remove_file(&path).unwrap();
-            let replacement = path.with_extension("replacement");
-            std::fs::write(&replacement, REPLACEMENT_PID).unwrap();
-            std::fs::rename(replacement, path).unwrap();
-            assert!(session_lock::open_elsewhere(
-                &event_loop.ctx.sessions_dir,
-                &id
-            ));
+            hand_lease_to_another_process(&event_loop.ctx.storage, &id);
+            assert!(session_lock::open_elsewhere(&event_loop.ctx.storage, &id).unwrap());
         }
         release_tx.send(()).unwrap();
         let saved = worker.join().unwrap().unwrap();
@@ -247,10 +297,8 @@ fn deleting_the_focused_session_leaves_a_live_session(next: bool) {
 
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.handle_session_request(SessionRequest::Delete { id: id.to_string() }, reply_tx);
-        assert_eq!(
-            reply_rx.recv_timeout(PUMP_TIMEOUT).unwrap(),
-            Ok(json!(true))
-        );
+        pump_until(event_loop, |_| !reply_rx.is_empty());
+        assert_eq!(reply_rx.try_recv().unwrap(), Ok(json!(true)));
 
         assert_eq!(event_loop.sessions.len(), 1);
         let live_id = event_loop.sessions[event_loop.focused].id();
@@ -271,7 +319,7 @@ fn deleting_the_focused_session_leaves_a_live_session(next: bool) {
             AppSession::load(id, &event_loop.ctx.storage),
             Err(SessionError::Storage(StorageError::NotFound(_)))
         ));
-        let lease = session_lock::claim(&event_loop.ctx.sessions_dir, &id)
+        let lease = session_lock::claim(&event_loop.ctx.storage, &id)
             .unwrap()
             .expect("deleted session lock released");
         lease.release().unwrap();
@@ -362,6 +410,7 @@ fn background_deletion_lease_failure_cancels_and_drains_active_turn() {
                 .send(HeartbeatCompletion {
                     result: Ok(session_lock::LockBeat::Lost),
                     lease: Some(lease),
+                    deleted: false,
                 })
                 .is_ok()
         );
@@ -791,7 +840,7 @@ fn bringing_back_a_session_this_process_opened_saves_nothing() {
         store
             .save(elsewhere.model.as_ref(), elsewhere.thinking)
             .unwrap();
-        let (session, provider) = event_loop.blank_seed();
+        let (session, provider) = event_loop.blank_seed(store.current().model);
         let spare = event_loop
             .ctx
             .spawn_runtime_with_provider(session, provider)
@@ -843,6 +892,7 @@ fn a_tab_opened_meanwhile_spares_the_deleted_last_tab_a_replacement() {
             },
             reply_tx,
         );
+        pump_until(event_loop, |_| !started.is_empty());
         started.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
         let startup = event_loop.ctx.model_slot.load().model.id.clone();
         let other = event_loop
@@ -962,10 +1012,13 @@ fn new_command_starts_on_the_saved_defaults(explicit_model: bool) {
             kind: SessionReplacementKind::Reset { ended_id },
             provider: None,
         };
+        guard_store(&event_loop.ctx.storage);
+        let ui = ForbidStoreCalls::on_this_thread();
         event_loop.request_replacement(0, request);
         pump_until(event_loop, |event_loop| {
             event_loop.sessions[0].id() != ended_id
         });
+        drop(ui);
         let config = event_loop.sessions[0].app.root_config();
         assert_eq!(config.model.id, model_id(PREPARED_MODEL));
         assert_eq!(StoredThinking::from(config.thinking), high);
@@ -993,6 +1046,7 @@ fn new_tab_starts_on_the_saved_defaults_not_the_focused_model() {
                 },
                 reply_tx,
             );
+            pump_until(event_loop, |_| !reply_rx.is_empty());
             reply_rx.try_recv().unwrap().unwrap();
             event_loop.sessions.len() - 1
         }
@@ -1040,6 +1094,7 @@ fn deferred_blank_tab_replacement_keeps_a_tab_that_gained_a_draft() {
             runtime: event_loop.sessions[0].handles.identity(),
             kind: None,
             reply: Some(reply_tx),
+            saved_thinking: None,
         };
         event_loop.sessions[0].app.input_box.set_input(DRAFT.into());
         let provider = PreparedProvider {
@@ -1048,6 +1103,7 @@ fn deferred_blank_tab_replacement_keeps_a_tab_that_gained_a_draft() {
         };
 
         event_loop.complete_bring_up(target, session, Ok(provider));
+        pump_until(event_loop, |_| !reply_rx.is_empty());
 
         assert!(reply_rx.try_recv().unwrap().is_ok());
         assert_eq!(event_loop.sessions.len(), 2);

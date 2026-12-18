@@ -64,7 +64,7 @@ use makima_providers::provider::BoxFuture;
 use makima_providers::{ImageSource, Message, ModelId, TokenUsage};
 use makima_storage::StateDir;
 use makima_storage::session_lock;
-use makima_storage::sessions::{SESSIONS_DIR, Session};
+use makima_storage::sessions::Session;
 use serde_json::Value;
 use tracing::warn;
 
@@ -460,12 +460,19 @@ impl SdkRuntime {
         let fresh = reset.is_some();
         let source = match reset {
             Some(seed) => seed.into_source(),
-            None => sdk_session_source(
-                cli,
-                &params.cwd.to_string_lossy(),
-                storage,
-                params.model.id.clone(),
-            )?,
+            None => {
+                let session = Arc::clone(session);
+                smol::unblock(move || {
+                    let params = &session.params;
+                    sdk_session_source(
+                        &params.cli,
+                        &params.cwd.to_string_lossy(),
+                        &session.storage,
+                        params.model.id.clone(),
+                    )
+                })
+                .await?
+            }
         };
         let yolo = cli.yolo || params.permissions_config.yolo;
         let permission_mode = PermissionMode::resolve(cli.permission_mode.as_deref(), yolo);
@@ -1342,11 +1349,10 @@ fn sdk_session_source(
                 .map_err(|error| eyre!("load session {id}: {error}"))?;
             seed_fork(&mut seed, &source, cwd)?;
         } else if let Some(source) = latest {
-            let sessions_dir = storage.ensure_subdir(SESSIONS_DIR)?;
             if let Some(block) = session_lock::resume_block(
                 &source.cwd,
                 cwd,
-                session_lock::open_elsewhere(&sessions_dir, &source.id),
+                session_lock::open_elsewhere(storage, &source.id)?,
             ) {
                 return Err(eyre!("session {}: {block}", source.id));
             }

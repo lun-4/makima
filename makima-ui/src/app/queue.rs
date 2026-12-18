@@ -25,6 +25,8 @@ mod test_support;
 pub(crate) use crate::agent::shared_queue::QueuedMessage;
 
 pub(crate) const RESTORE_IN_PROGRESS: &str = "Session restore is in progress";
+pub(crate) const REPLACEMENT_IN_PROGRESS: &str =
+    "This tab is opening another session; your prompt is kept";
 pub(crate) const EMPTY_PROMPT_ERR: &str = "prompt is empty";
 pub(crate) const NO_SUBAGENT_ERR: &str = "subagent is no longer accepting messages";
 
@@ -221,6 +223,9 @@ impl App {
         if self.restore_in_progress {
             return SubmitOutcome::Rejected(RESTORE_IN_PROGRESS.into());
         }
+        if self.replacement_pending {
+            return SubmitOutcome::Rejected(REPLACEMENT_IN_PROGRESS.into());
+        }
         if msg.text.trim().is_empty() && msg.images.is_empty() {
             return SubmitOutcome::Rejected(EMPTY_PROMPT_ERR.into());
         }
@@ -296,6 +301,9 @@ impl App {
     ) -> Result<bool, String> {
         if self.restore_in_progress {
             return Err(RESTORE_IN_PROGRESS.into());
+        }
+        if self.replacement_pending {
+            return Err(REPLACEMENT_IN_PROGRESS.into());
         }
         let root = self.chats[0].agent_id == Some(target.id());
         // A prompt behind a pending `/compact` waits for it like any queued

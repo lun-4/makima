@@ -8,7 +8,7 @@ use makima_agent::agent::{CANCEL_MARKER, RESTART_TOOL_INTERRUPTION};
 use makima_agent::journal::{JournalChange, JournalCommit};
 use makima_agent::{
     ActorLifecycle, AgentEvent, AgentId, AgentInput, TurnAdmissionOptions, TurnCancellationReason,
-    TurnId, TurnOutcome, actor::ActorStatus,
+    TurnId, TurnOrigin, TurnOutcome, TurnProvenance, actor::ActorStatus,
 };
 use makima_domain::id::SessionRef;
 use makima_lua::test_support::{InMemoryFs, run_command};
@@ -237,15 +237,16 @@ impl Provider for GatedProvider {
             let _ = events.send(ProviderEvent::TextDelta {
                 text: PARTIAL.into(),
             });
-            let (reply, response) = flume::bounded(1);
-            self.requests
-                .send(Request {
-                    messages: messages.to_vec(),
-                    reply,
-                })
-                .unwrap();
-            Ok(response.recv_async().await.unwrap())
+            Ok(self.request(messages.to_vec()).await)
         })
+    }
+}
+
+impl GatedProvider {
+    async fn request(&self, messages: Vec<Message>) -> StreamResponse {
+        let (reply, response) = flume::bounded(1);
+        self.requests.send(Request { messages, reply }).unwrap();
+        response.recv_async().await.unwrap()
     }
 }
 
@@ -699,7 +700,10 @@ fn child_with_only_held_input_wakes_and_cancels_after_crash() {
                     turn,
                     origin: StoredTurnOrigin::User,
                 },
-                StateChange::InputHold { held: true },
+                StateChange::InputHold {
+                    held: true,
+                    every_origin: false,
+                },
             ]
             .into_iter()
             .map(|change| JournalChange {
@@ -1403,4 +1407,148 @@ fn crash_before_settlement_compacts_before_first_request() {
         &host.capture_journal(tmp.path()),
         ticket.turn_id()
     ));
+}
+
+/// AC.27: a session killed with two prompts queued on the busy root and a
+/// parent's send queued on a busy child delivers each exactly once, in
+/// order, after it reopens.
+#[test]
+fn queued_root_prompts_and_parent_send_run_once_in_order_after_crash() {
+    const ROOT_RUNNING: &str = "crash running root prompt";
+    const ROOT_QUEUED: [&str; 2] = ["crash first queued prompt", "crash second queued prompt"];
+    let tmp = tempfile::tempdir().unwrap();
+    let state = StateDir::from_path(tmp.path().into());
+    let mut session = TestSession::new(support::default_model().id, tmp.path().to_str().unwrap());
+    session.save(&state).unwrap();
+    let session_id = session.id;
+    let fs = Arc::new(InMemoryFs::new());
+    fs.seed(
+        &tmp.path().join("plugins").join(format!("{PLUGIN}.lua")),
+        SOURCE
+            .replace("__IDS_PATH__", &json!(tmp.path().join(IDS)).to_string())
+            .into_bytes(),
+    );
+    let (send, requests) = flume::unbounded();
+    let provider = Arc::new(GatedProvider {
+        requests: send,
+        calls: AtomicUsize::new(0),
+        first_stream_drop: None,
+    });
+    let root_provider = Arc::clone(&provider);
+    let host = RestartHost::open_with_root_turn(
+        tmp.path(),
+        session_id,
+        fs,
+        vec![PLUGIN.into()],
+        provider.clone(),
+        Arc::new(move |messages| {
+            let provider = Arc::clone(&root_provider);
+            Box::pin(async move {
+                provider.calls.fetch_add(1, Ordering::SeqCst);
+                provider.request(messages).await;
+            })
+        }),
+    );
+    command(&host, "running");
+    let child_running = request(&requests, "child running before crash");
+    assert!(contains(&child_running, RUNNING));
+    let root = host.root.target.id();
+    let actor = host.manager.actor(root).unwrap();
+    let submit = |text: &str| {
+        actor
+            .submit(
+                AgentInput::new(text.into(), Vec::new()),
+                None,
+                text.into(),
+                TurnAdmissionOptions {
+                    when: SubmitWhen::Queue,
+                    provenance: TurnProvenance {
+                        origin: TurnOrigin::User,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .turn_id()
+    };
+    let root_turns: Vec<TurnId> = [ROOT_RUNNING]
+        .into_iter()
+        .chain(ROOT_QUEUED)
+        .map(submit)
+        .collect();
+    let root_running = request(&requests, "root prompt running before crash");
+    assert!(contains(&root_running, ROOT_RUNNING));
+    assert_eq!(actor.snapshot().queued, ROOT_QUEUED.len());
+    drop(actor);
+    let calls = provider.calls.load(Ordering::SeqCst);
+    let host = host.crash_restart_host(tmp.path());
+    drop((child_running, root_running));
+    let mut prompts: BTreeMap<bool, Vec<&str>> = BTreeMap::new();
+    for stage in 0..ROOT_QUEUED.len() + 3 {
+        let next = restored_request(&host, &requests, &format!("restored request {stage}"));
+        let last_user = serde_json::to_string(
+            next.messages
+                .iter()
+                .rfind(|message| message.role == Role::User)
+                .unwrap(),
+        )
+        .unwrap();
+        let prompt = [RUNNING, QUEUED, ROOT_RUNNING]
+            .into_iter()
+            .chain(ROOT_QUEUED)
+            .find(|prompt| last_user.contains(prompt))
+            .unwrap();
+        prompts
+            .entry(contains(&next, RUNNING))
+            .or_default()
+            .push(prompt);
+        next.reply.send(support::canned_reply(REPLY)).unwrap();
+    }
+    assert_eq!(prompts[&true], [RUNNING, QUEUED]);
+    assert_eq!(
+        prompts[&false],
+        [ROOT_RUNNING]
+            .into_iter()
+            .chain(ROOT_QUEUED)
+            .collect::<Vec<_>>()
+    );
+    command(&host, "wait_all");
+    let actor = host.manager.actor(root).unwrap();
+    for turn in root_turns {
+        let ticket = actor.turn_ticket(turn).unwrap();
+        assert!(matches!(
+            smol::block_on(bounded(ticket.wait())),
+            TurnOutcome::Completed { .. }
+        ));
+    }
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        calls + ROOT_QUEUED.len() + 3
+    );
+    assert!(requests.is_empty());
+    smol::block_on(bounded(host.manager.journal().flush())).unwrap();
+    let recovered = TestSession::load(session_id, &state).unwrap();
+    let transcripts = child_transcripts(&recovered);
+    let user_texts = |messages: &[Message], text: &str| {
+        messages
+            .iter()
+            .filter(|message| {
+                message.role == Role::User
+                    && message.content.iter().any(
+                        |block| matches!(block, ContentBlock::Text { text: found } if found.contains(text)),
+                    )
+            })
+            .count()
+    };
+    for text in [RUNNING, QUEUED] {
+        let count: usize = transcripts
+            .values()
+            .map(|messages| user_texts(messages, text))
+            .sum();
+        assert_eq!(count, 1);
+    }
+    for text in [ROOT_RUNNING].into_iter().chain(ROOT_QUEUED) {
+        assert_eq!(user_texts(recovered.messages(), text), 1);
+    }
 }

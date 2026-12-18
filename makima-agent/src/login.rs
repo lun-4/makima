@@ -12,9 +12,9 @@ use makima_providers::login::{
 };
 use makima_providers::registry::{Entry, ProviderRegistry};
 use makima_providers::{AgentError, ModelId, ModelTier};
+use makima_storage::StateDir;
 use makima_storage::auth::{delete_credentials, load_credentials, save_credentials};
-use makima_storage::defaults::DefaultsStore;
-use makima_storage::{StateDir, StorageError};
+use makima_storage::defaults::{DefaultsStore, is_transient};
 use serde_json::Value;
 use tracing::warn;
 
@@ -126,8 +126,10 @@ pub async fn drive_login(
     }
     .filter(|model| policy.allows(model));
     if let Some(model) = &model {
-        match DefaultsStore::shared(storage).save(Some(model), None) {
-            Ok(()) | Err(StorageError::LockBusy(_)) => {}
+        let (saving, saved) = (storage.clone(), model.clone());
+        match smol::unblock(move || DefaultsStore::shared(&saving).save(Some(&saved), None)).await {
+            Ok(()) => {}
+            Err(error) if is_transient(&error) => {}
             Err(error) => {
                 warn!(provider = %id, %model, error = %error, "login default model not saved")
             }
@@ -350,6 +352,7 @@ mod tests {
     use makima_config::locations::PROVIDERS_FILE;
     use makima_config::providers::ProviderDef;
     use makima_storage::model::read_model;
+    use makima_storage::store::install;
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -361,6 +364,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::test_util::{ForbidStoreCalls, GateStore};
 
     const PROVIDER: &str = "fake-login";
     const FAILING: &str = "a-failing";
@@ -651,8 +655,12 @@ mod tests {
             &[KEY_METHOD],
         );
         let ui = ScriptedInteraction::new(&[ANSWERED_URL, KEY]);
+        let store = GateStore::new(fixture.storage.store().unwrap(), |_| Ok(()));
+        install(&fixture.storage, Arc::new(store));
 
+        let executor = ForbidStoreCalls::on_this_thread();
         let outcome = fixture.login(&registry, Arc::clone(&ui), Some(PROVIDER));
+        drop(executor);
 
         assert_eq!(outcome.unwrap(), logged_in(STRONG_MODEL));
         assert_eq!(ui.asked(), vec![url_prompt(DEFAULT_URL), key_prompt()]);

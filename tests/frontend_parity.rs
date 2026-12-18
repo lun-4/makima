@@ -11,6 +11,8 @@
 //! on, and fold a message sent mid-turn into the running turn; a resumed SDK
 //! session comes back in the mode it was saved in, and one resumed with
 //! continuation opted out settles its interrupted turns once, without a request.
+//! Each frontend, and the subcommands that load plugins, log what the plugins
+//! log while they load.
 //!
 //! The TUI cannot join without a pty. Its in-process tests in makima-ui check
 //! the same scenarios at the provider:
@@ -31,7 +33,7 @@ use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
@@ -39,6 +41,8 @@ use std::time::Duration;
 use makima_agent::permissions::PERMISSION_DENIED_PREFIX;
 use makima_agent::tools::{BASH_TOOL_NAME, TASK_SPAWN_TOOL_NAME};
 use makima_agent::{AgentInput, AgentMode, ModeDef, ModeId, ToolOutput};
+use makima_config::PROJECT_DIR;
+use makima_config::project::GatedFile;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_domain::{Effort, StoredThinking};
 use makima_lua::ui_sink::NO_UI_ERR;
@@ -51,7 +55,8 @@ use makima_storage::plans::{
 use makima_storage::session_state::{
     StateChange, StoredCancellationReason, StoredStateRecord, StoredTurnOrigin, StoredTurnStatus,
 };
-use makima_storage::sessions::{HistorySnapshot, Prefs, SESSIONS_DIR, Session, read_prefs};
+use makima_storage::sessions::{HistorySnapshot, Prefs, Session, read_prefs, write_prefs};
+use makima_storage::store::StoredRecord;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
@@ -100,8 +105,13 @@ const HIGH: &str = "high";
 const LOW: &str = "low";
 const OFF_EFFORT: &str = "none";
 const APP_DIR: &str = makima_storage::paths::APP_NAME;
-const PREFS_FILE: &str = "prefs.json";
 const CATALOG_CACHE_FILE: &str = "models-dev-catalog.json";
+const LOGS_DIR: &str = ".local/logs";
+const LOG_FILE: &str = "makima.log";
+const UNREGISTRABLE_PROVIDER: &str = "misspelled";
+const LEFT_OUT: &str = "left out";
+const MODELS_COMMAND: &str = "models";
+const PROMPT_COMMAND: &str = "prompt";
 /// Any request that leaves loopback dies here instead of reaching the network.
 const DEAD_PROXY: &str = "http://127.0.0.1:1";
 const LOOPBACK: &str = "127.0.0.1,localhost";
@@ -227,6 +237,64 @@ fn unknown_disallowed_tool_stops_startup(frontend: Frontend) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     assert!(stderr.contains(UNKNOWN_TOOL), "{stderr}");
+}
+
+/// The providers plugin leaves out a `providers.toml` section it cannot
+/// register and logs why while it loads, so the warning must reach the log
+/// file once per load. A project the trust policy grants at startup loads the
+/// plugins twice.
+#[test_case(frontend_args(Frontend::Print), false, 1 ; "print")]
+#[test_case(frontend_args(Frontend::Print), true, 2 ; "print_in_a_project_trusted_at_startup")]
+#[test_case(frontend_args(Frontend::Sdk), false, 1 ; "sdk")]
+#[test_case(frontend_args(Frontend::Acp), false, 1 ; "acp")]
+#[test_case(vec![MODELS_COMMAND.to_owned()], false, 1 ; "models_subcommand")]
+#[test_case(vec![PROMPT_COMMAND.to_owned()], false, 1 ; "prompt_subcommand")]
+fn unregistrable_provider_reaches_the_log(
+    args: Vec<String>,
+    trusted_at_startup: bool,
+    loads: usize,
+) {
+    let (base_url, _bodies) = mock_server();
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &base_url, BLANK);
+    let config = home.path().join(".config").join(APP_DIR);
+    let mut providers = OpenOptions::new()
+        .append(true)
+        .open(config.join("providers.toml"))
+        .unwrap();
+    write!(
+        providers,
+        "\n[{UNREGISTRABLE_PROVIDER}]\nprotocol = \"opnai\"\n"
+    )
+    .unwrap();
+    let work = home.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    if trusted_at_startup {
+        let project = work.join(PROJECT_DIR);
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join(GatedFile::InitLua.file_name()), "").unwrap();
+        let folder = std::fs::canonicalize(&work).unwrap();
+        std::fs::write(
+            config.join("init.lua"),
+            format!(
+                "makima.setup({{ trust = {{ paths = {{ \"{}\" }} }} }})",
+                folder.display()
+            ),
+        )
+        .unwrap();
+    }
+
+    let output = makima_command(home.path(), &work, args).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let log_path = home.path().join(LOGS_DIR).join(APP_DIR).join(LOG_FILE);
+    let log = std::fs::read_to_string(log_path).unwrap_or_default();
+    let warning = format!("provider {UNREGISTRABLE_PROVIDER} {LEFT_OUT}");
+    assert_eq!(
+        log.matches(&warning).count(),
+        loads,
+        "stderr:\n{stderr}\nlog:\n{log}"
+    );
 }
 
 /// Runs one turn through {frontend} with an isolated home and {flags}, and
@@ -456,8 +524,9 @@ fn scenario_reaches_the_provider_alike(frontend: Frontend, scenario: Scenario) {
     let state = state_dir(home.path());
     if let Some(output) = print_output {
         assert_eq!(output.join().unwrap(), REPLY, "{log}");
-        assert!(
-            !prefs_path(home.path()).exists(),
+        assert_eq!(
+            read_prefs(&state).default_thinking,
+            None,
             "print saves no preferences"
         );
         assert_eq!(read_model(&state), None, "print saves no preferences");
@@ -511,15 +580,11 @@ fn bad_thinking_level_fails_the_command(frontend: Frontend) {
     }
     drop(stdin);
     assert!(wait_exit(child).success(), "{}", stderr.join().unwrap());
-    assert!(!prefs_path(home.path()).exists());
+    assert_eq!(read_prefs(&state_dir(home.path())).default_thinking, None);
 }
 
 fn state_dir(home: &Path) -> StateDir {
     StateDir::from_path(home.join(".local/state").join(APP_DIR))
-}
-
-fn prefs_path(home: &Path) -> PathBuf {
-    state_dir(home).path().join(PREFS_FILE)
 }
 
 /// `echo prompt | makima`: input ends right after the prompt, yet the turn
@@ -1146,7 +1211,10 @@ fn eof_preserves_held_input(frontend: Frontend) {
             preambles: Vec::new(),
             after_message: None,
         },
-        StateChange::InputHold { held: true },
+        StateChange::InputHold {
+            held: true,
+            every_origin: false,
+        },
     ] {
         session.push_state(StoredStateRecord {
             seq: session.next_state_seq(),
@@ -1216,13 +1284,9 @@ fn opted_out_recovery_settles_turns_once(frontend: Frontend) {
     }
     session.meta.input_draft = Some(DRAFT.into());
     session.save(&storage).unwrap();
-    let path = storage
-        .path()
-        .join(SESSIONS_DIR)
-        .join(format!("{}.jsonl", session.id));
     let opt_out = [(CONTINUE_ALL_AGENTS_ENV, "0")];
 
-    let mut first: Option<(Vec<u8>, Vec<StoredStateRecord>)> = None;
+    let mut first: Option<(Vec<StoredRecord>, Vec<StoredStateRecord>)> = None;
     for _ in 0..2 {
         resume_until_eof(frontend, home.path(), &work, session.id, None, &opt_out);
         let saved = Session::<Message, TokenUsage, ToolOutput>::load(session.id, &storage).unwrap();
@@ -1260,13 +1324,17 @@ fn opted_out_recovery_settles_turns_once(frontend: Frontend) {
                 status => panic!("unexpected recovered status {status:?}"),
             }
         }
-        let bytes = std::fs::read(&path).unwrap();
+        let records = storage
+            .store()
+            .unwrap()
+            .load_all(&session.id.to_string())
+            .unwrap();
         match &first {
-            Some((first_bytes, first_settled)) => {
-                assert!(bytes.starts_with(first_bytes));
+            Some((first_records, first_settled)) => {
+                assert!(records.starts_with(first_records));
                 assert_eq!(&settled, first_settled);
             }
-            None => first = Some((bytes, settled)),
+            None => first = Some((records, settled)),
         }
     }
     assert!(bodies.try_recv().is_err());
@@ -1548,7 +1616,7 @@ fn write_config(home: &Path, base_url: &str, setup: Setup) {
         let prefs = Prefs {
             default_thinking: Some(StoredThinking::Effort { level }),
         };
-        std::fs::write(state.join(PREFS_FILE), serde_json::to_vec(&prefs).unwrap()).unwrap();
+        write_prefs(&StateDir::from_path(state), &prefs).unwrap();
     }
 }
 

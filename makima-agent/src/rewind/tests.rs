@@ -1,6 +1,6 @@
 use super::{REWIND_NOTE, RewindError, RewindOutcome, RewindTargetId, context_entries};
 use crate::SubmitWhen;
-use crate::test_util::{GateIo, GatedCall, HANG_GUARD};
+use crate::test_util::{GateCall, HANG_GUARD, gated_writer};
 use crate::{
     AgentInput, AgentLimits, AgentManagerHandle, AgentMetadata, AgentMode, AgentRef, BackendResult,
     DoneReason, HistorySnapshot, RunSettings, TurnCancellationReason, TurnOutcome, TurnProvenance,
@@ -16,15 +16,12 @@ use makima_domain::ModelId;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_providers::{ContentBlock, Message, Model, Role, TokenUsage};
 use makima_storage::{
-    session_state::ParentLink, session_state::StateChange, session_state::StoredDeliveryOp,
-    sessions::ContextEntry, sessions::RetainedMessage, sessions::initialize_session_log,
+    StateDir, session_state::ParentLink, session_state::StateChange,
+    session_state::StoredDeliveryOp, sessions::ContextEntry, sessions::RetainedMessage,
     sessions::next_epoch,
 };
-use std::{
-    fs::{OpenOptions, read_to_string},
-    io::Write,
-    sync::Arc,
-};
+use serde_json::Value;
+use std::sync::Arc;
 use test_case::test_case;
 
 const FIRST: &str = "first user turn";
@@ -35,7 +32,6 @@ const REPLACEMENT: &str = "replacement user turn";
 const OLD_DRAFT: &str = "old draft";
 const OLD_QUEUE: &str = "old queued prompt";
 const FORK: &str = "fork";
-const TORN_DRAFT: &[u8] = br#"{"t":"draft","text":"incomplete"#;
 const LATE_PROMPT_CANCELLED: &str = "prompt submitted during fork write did not run";
 const CHILD: &str = "child";
 const SIBLING: &str = "sibling";
@@ -55,21 +51,21 @@ const CHECKPOINT: &str = "the checkpoint";
 fn batchable_prompt_submitted_during_fork_write_survives_rewind(block_conversion: bool) {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
         let session = StoredSession::new(ModelId::new("test", "test"), "/");
-        initialize_session_log(directory.path(), &session).unwrap();
-        let path = directory.path().join(format!("{}.jsonl", session.id));
         let (entered, writing) = flume::bounded(1);
         let (release, blocked) = flume::bounded(1);
-        let writer = SessionWriter::with_io(
-            session.id,
-            GateIo::new(
-                Some(OpenOptions::new().append(true).open(path).unwrap()),
-                GatedCall::Position,
-                entered,
-                blocked,
-            ),
-            session.next_state_seq(),
-        );
+        let (writer, _) = gated_writer(directory.path(), &session, move |call| {
+            if let GateCall::Append(records) = call
+                && records.iter().any(|record| {
+                    serde_json::from_str::<Value>(&record.payload).unwrap()["t"] == FORK
+                })
+            {
+                entered.send(()).unwrap();
+                blocked.recv().unwrap();
+            }
+            Ok(())
+        });
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let journal = manager.journal();
         let (started, running) = flume::bounded(1);
@@ -166,7 +162,7 @@ fn batchable_prompt_submitted_during_fork_write_survives_rewind(block_conversion
         assert_eq!(active, (late.turn_id(), REPLACEMENT.into()));
 
         writer.append(Vec::new()).await.unwrap();
-        let reopened = StoredSession::load_from(session.id, directory.path()).unwrap();
+        let reopened = StoredSession::load(session.id, &state).unwrap();
         let fork = reopened
             .context_events()
             .iter()
@@ -189,15 +185,14 @@ fn batchable_prompt_submitted_during_fork_write_survives_rewind(block_conversion
     });
 }
 
-#[test_case(false, false; "log_ends_at_fork")]
-#[test_case(false, true; "two_rewinds")]
-#[test_case(true, false; "torn_line_after_fork")]
-fn durable_fork_restores_history_and_input(torn_tail: bool, redo: bool) {
+#[test_case(false; "log_ends_at_fork")]
+#[test_case(true; "two_rewinds")]
+fn durable_fork_restores_history_and_input(redo: bool) {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
         let session = StoredSession::new(ModelId::new("test", "test"), "/");
-        let path = directory.path().join(format!("{}.jsonl", session.id));
-        let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        let writer = SessionWriter::open_session(&state, &session).unwrap();
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let journal = manager.journal();
         journal.bind_writer(writer.clone()).unwrap();
@@ -274,10 +269,14 @@ fn durable_fork_restores_history_and_input(torn_tail: bool, redo: bool) {
             history = second;
         }
         assert_eq!(actor.committed_history_snapshot().ids, history.ids);
-        let log = read_to_string(&path).unwrap();
-        let last: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        let stored = state
+            .store()
+            .unwrap()
+            .load_all(&session.id.to_string())
+            .unwrap();
+        let last: Value = serde_json::from_str(&stored.last().unwrap().payload).unwrap();
         assert_eq!(last["t"], FORK);
-        let reopened = StoredSession::load_from(session.id, directory.path()).unwrap();
+        let reopened = StoredSession::load(session.id, &state).unwrap();
         assert_eq!(
             reopened.meta.input_draft.as_deref(),
             Some(if redo { REPLACEMENT } else { SECOND })
@@ -293,12 +292,7 @@ fn durable_fork_restores_history_and_input(torn_tail: bool, redo: bool) {
         assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
         writer.append(Vec::new()).await.unwrap();
         writer.close().await.unwrap();
-        if torn_tail {
-            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
-            file.write_all(TORN_DRAFT).unwrap();
-            file.sync_all().unwrap();
-        }
-        let reopened = StoredSession::load_from(session.id, directory.path()).unwrap();
+        let reopened = StoredSession::load(session.id, &state).unwrap();
         let restored = reopened.history_snapshot();
         assert_eq!(restored.messages, history.messages);
         assert_eq!(restored.ids, history.ids);
@@ -322,8 +316,9 @@ fn durable_fork_restores_history_and_input(torn_tail: bool, redo: bool) {
 fn fork_note_lists_only_graph_descendants(rewind_child: bool) {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
         let session = StoredSession::new(ModelId::parse(TEST_MODEL).unwrap(), ".");
-        let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
+        let writer = SessionWriter::open_session(&state, &session).unwrap();
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let journal = manager.journal();
         journal.bind_writer(writer.clone()).unwrap();
@@ -414,7 +409,7 @@ fn fork_note_lists_only_graph_descendants(rewind_child: bool) {
             actual.sort_unstable();
             expected.sort_unstable();
             assert_eq!(actual, expected);
-            let reopened = StoredSession::load_from(session.id, directory.path()).unwrap();
+            let reopened = StoredSession::load(session.id, &state).unwrap();
             assert!(matches!(
                 context_entries(reopened.context_events(), agent.id()).unwrap().as_slice(),
                 [ContextEntry::Note { note: stored, .. }] if stored == note

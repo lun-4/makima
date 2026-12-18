@@ -22,6 +22,7 @@ use futures_lite::future::or;
 use makima_domain::{ModelId, id::MakimaId};
 use makima_providers::{Message, Model, ObservationSource, TokenUsage, provider::unconfigured};
 use makima_storage::{
+    StateDir,
     checkpoint::CheckpointPublication,
     session_state::{
         StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredAgentSpec,
@@ -33,7 +34,6 @@ use makima_storage::{
 };
 use std::{
     future::Future,
-    path::Path,
     pin::Pin,
     sync::{
         Arc,
@@ -286,13 +286,13 @@ fn resident_agent(
 async fn publish(
     journal: &SessionJournal,
     session: &mut StoredSession,
-    directory: &Path,
+    state: &StateDir,
 ) -> StoredSession {
     let checkpoint = journal.capture_checkpoint().await.unwrap();
     checkpoint.snapshot().apply_to(session).unwrap();
-    session.save_to(directory).unwrap();
+    session.save(state).unwrap();
     journal.acknowledge(checkpoint.snapshot()).unwrap();
-    StoredSession::load_from(session.id, directory).unwrap()
+    StoredSession::load(session.id, state).unwrap()
 }
 async fn crash(manager: AgentManagerHandle, events: &flume::Receiver<Progress>, resident: bool) {
     let tasks: Vec<_> = manager
@@ -332,6 +332,7 @@ fn report_restart_preserves_published_prefix_and_terminal_dedup(resident: bool, 
 }
 async fn scenario(resident: bool, withdraw: bool) {
     let directory = TempDir::new().unwrap();
+    let state = StateDir::from_path(directory.path().to_path_buf());
     let (mut session, journal, delivery) = seed();
     let parent = session.root_agent_id().unwrap();
     let identity = (
@@ -352,7 +353,7 @@ async fn scenario(resident: bool, withdraw: bool) {
         None
     };
     manager.deliver(parent, Arc::clone(&delivery)).unwrap();
-    let saved = publish(&journal, &mut session, directory.path()).await;
+    let saved = publish(&journal, &mut session, &state).await;
     let queued = saved.latest_state().unwrap();
     assert!(matches!(
         &queued.scopes[&Some(parent)].deliveries[&identity],
@@ -379,7 +380,7 @@ async fn scenario(resident: bool, withdraw: bool) {
     drop(journal);
     drop(session);
     drop(saved);
-    let mut session = StoredSession::load_from(session_id, directory.path()).unwrap();
+    let mut session = StoredSession::load(session_id, &state).unwrap();
     assert_eq!(session.id, session_id);
     assert_eq!(session.root_agent_id(), Some(parent));
     assert!(
@@ -411,7 +412,7 @@ async fn scenario(resident: bool, withdraw: bool) {
         StoredDeliveryOp::Consumed
     };
     let expected = usize::from(!withdraw);
-    let saved = publish(&journal, &mut session, directory.path()).await;
+    let saved = publish(&journal, &mut session, &state).await;
     assert_eq!(
         saved.latest_state().unwrap().scopes[&Some(parent)].deliveries[&identity],
         terminal
@@ -424,7 +425,7 @@ async fn scenario(resident: bool, withdraw: bool) {
     drop(session);
     drop(saved);
     for compact in [true, false] {
-        let mut session = StoredSession::load_from(session_id, directory.path()).unwrap();
+        let mut session = StoredSession::load(session_id, &state).unwrap();
         assert_eq!(
             session.latest_state().unwrap().scopes[&Some(parent)].deliveries[&identity],
             terminal
@@ -449,7 +450,7 @@ async fn scenario(resident: bool, withdraw: bool) {
             assert_eq!(events.recv_async().await.unwrap(), Progress::Compacted);
             manager.wait_settled().await;
             assert_ne!(journal.snapshot().histories[&parent].epoch, epoch);
-            let saved = publish(&journal, &mut session, directory.path()).await;
+            let saved = publish(&journal, &mut session, &state).await;
             assert!(saved.history_snapshot().compacted);
             assert_eq!(saved.messages()[0].first_text_content(), Some(SUMMARY));
             assert_eq!(report_count(&saved, identity.0, identity.1), 0);
@@ -478,19 +479,17 @@ fn restored_child_failure_reaches_parent_exactly_once(resident: bool) {
 #[test_case(Some(CONTINUATION_DISABLED); "disabled_continuation")]
 fn child_report_survives_every_durable_prefix(failure: Option<&'static str>) {
     let directory = TempDir::new().unwrap();
-    let (session, child, turn) = smol::block_on(or(
-        write_consumed_report(directory.path(), failure),
-        async {
+    let state = StateDir::from_path(directory.path().to_path_buf());
+    let (session, child, turn) =
+        smol::block_on(or(write_consumed_report(&state, failure), async {
             smol::Timer::after(HANG_GUARD).await;
             panic!("{FAILURE_REPORT_TIMEOUT}");
-        },
-    ));
+        }));
     let parent = session.root_agent_id().unwrap();
-    let path = directory.path().join(format!("{}.jsonl", session.id));
     let mut saw_admitted = false;
     let mut saw_queued = false;
     let mut saw_consumed = false;
-    for_each_durable_prefix(&path, true, |candidate| {
+    for_each_durable_prefix(&state, session.id, true, |candidate| {
         let view = candidate.session.latest_state().unwrap();
         let delivery = view
             .scopes
@@ -694,17 +693,17 @@ fn a_report_starts_the_turn_that_a_waiting_call_result_joins(result_first: bool)
 }
 
 async fn write_consumed_report(
-    directory: &Path,
+    state: &StateDir,
     failure: Option<&'static str>,
 ) -> (StoredSession, AgentId, TurnId) {
-    let (session, child, turn) = seed_recovery_failure(directory).await;
+    let (session, child, turn) = seed_recovery_failure(state).await;
     let parent = session.root_agent_id().unwrap();
     let journal = if failure.is_some() {
-        recover(directory, session.clone(), false).await.journal()
+        recover(state, session.clone(), false).await.journal()
     } else {
         let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
         journal
-            .bind_writer(SessionWriter::open_session(directory, &session).unwrap())
+            .bind_writer(SessionWriter::open_session(state, &session).unwrap())
             .unwrap();
         journal
     };
@@ -722,7 +721,7 @@ async fn write_consumed_report(
     journal.flush().await.unwrap();
     drop(actor);
     crash(manager, &events, true).await;
-    forget(directory, session.id).unwrap();
+    forget(state, session.id).unwrap();
     (session, child, turn)
 }
 
@@ -760,7 +759,7 @@ async fn complete_child(manager: &AgentManagerHandle, child: AgentId, turn: Turn
     assert!(matches!(ticket.wait().await, TurnOutcome::Completed { .. }));
 }
 
-async fn seed_recovery_failure(directory: &Path) -> (StoredSession, AgentId, TurnId) {
+async fn seed_recovery_failure(state: &StateDir) -> (StoredSession, AgentId, TurnId) {
     let (mut session, journal, delivery) = seed();
     let child = delivery.result.outcome.agent_id();
     let turn = TurnId::generate();
@@ -799,16 +798,16 @@ async fn seed_recovery_failure(directory: &Path) -> (StoredSession, AgentId, Tur
             ..Default::default()
         })
         .unwrap();
-    let session = publish(&journal, &mut session, directory).await;
+    let session = publish(&journal, &mut session, state).await;
     (session, child, turn)
 }
 
 async fn recover(
-    directory: &Path,
+    state: &StateDir,
     session: StoredSession,
     continue_turns: bool,
 ) -> RecoveredSession {
-    let writer = SessionWriter::open_session(directory, &session).unwrap();
+    let writer = SessionWriter::open_session(state, &session).unwrap();
     RecoveryCandidate::prepare_with_continuation(session, continue_turns)
         .unwrap()
         .publish(
@@ -841,8 +840,8 @@ async fn wait_for_report(
 
 async fn restored_child_failure_scenario(resident: bool) {
     let directory = TempDir::new().unwrap();
-    let directory = directory.path();
-    let (mut session, child, turn) = seed_recovery_failure(directory).await;
+    let state = &StateDir::from_path(directory.path().to_path_buf());
+    let (mut session, child, turn) = seed_recovery_failure(state).await;
     let parent = session.root_agent_id().unwrap();
     let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
     let manager = restore(&journal);
@@ -914,7 +913,7 @@ async fn restored_child_failure_scenario(resident: bool) {
     manager.wait_settled().await;
     assert_eq!(manager.active_child_count(parent), 0);
     assert_eq!(executions.load(Ordering::SeqCst), 1);
-    let saved = publish(&journal, &mut session, directory).await;
+    let saved = publish(&journal, &mut session, state).await;
     let view = saved.latest_state().unwrap();
     assert!(view.scopes[&Some(child)].admitted.is_empty());
     assert_eq!(
@@ -951,8 +950,8 @@ fn inbox_delivery(child: AgentId, text: String) -> ChildDelivery {
 fn disabled_continuation_does_not_overflow_parent_inbox(byte_limit: bool) {
     smol::block_on(async {
         let directory = TempDir::new().unwrap();
-        let directory = directory.path();
-        let (mut session, child, turn) = seed_recovery_failure(directory).await;
+        let state = &StateDir::from_path(directory.path().to_path_buf());
+        let (mut session, child, turn) = seed_recovery_failure(state).await;
         let id = session.id;
         let parent = session.root_agent_id().unwrap();
         let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
@@ -976,7 +975,7 @@ fn disabled_continuation_does_not_overflow_parent_inbox(byte_limit: bool) {
             };
             manager.deliver(parent, Arc::new(delivery)).unwrap();
         }
-        let session = publish(&journal, &mut session, directory).await;
+        let session = publish(&journal, &mut session, state).await;
         let view = session.latest_state().unwrap();
         let original_inbox = &view.scopes[&Some(parent)].deliveries;
         assert_eq!(original_inbox.len(), count);
@@ -994,8 +993,8 @@ fn disabled_continuation_does_not_overflow_parent_inbox(byte_limit: bool) {
         }
         drop(manager);
         drop(journal);
-        let recovered = recover(directory, session, false).await;
-        let saved = StoredSession::load_from(id, directory).unwrap();
+        let recovered = recover(state, session, false).await;
+        let saved = StoredSession::load(id, state).unwrap();
         let view = saved.latest_state().unwrap();
         assert_eq!(&view.scopes[&Some(parent)].deliveries, original_inbox);
         let scope = &view.scopes[&Some(child)];
@@ -1006,7 +1005,7 @@ fn disabled_continuation_does_not_overflow_parent_inbox(byte_limit: bool) {
                 if failure.diagnostic == CONTINUATION_DISABLED)
         }));
         drop(recovered);
-        forget(directory, id).unwrap();
+        forget(state, id).unwrap();
     });
 }
 
@@ -1015,7 +1014,8 @@ fn disabled_continuation_does_not_overflow_parent_inbox(byte_limit: bool) {
 fn restored_child_failure_does_not_overflow_parent_inbox(resident: bool) {
     smol::block_on(async {
         let directory = TempDir::new().unwrap();
-        let (session, child, turn) = seed_recovery_failure(directory.path()).await;
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        let (session, child, turn) = seed_recovery_failure(&state).await;
         let parent = session.root_agent_id().unwrap();
         let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
         let manager = restore(&journal);

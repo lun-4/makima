@@ -31,6 +31,10 @@ pub struct StoredStateRecord {
 pub enum StateChange {
     InputHold {
         held: bool,
+        /// The hold keeps every origin waiting, not only the user's: a
+        /// child's unstarted turns held by a restart with continuation off.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        every_origin: bool,
     },
     Preamble {
         id: MakimaId,
@@ -249,6 +253,15 @@ pub enum StoredTurnOrigin {
     Internal,
     User,
     Plugin,
+}
+
+impl StoredTurnOrigin {
+    /// Whether a restart with continuation off holds an unstarted turn from
+    /// this origin. A child gets every turn from outside, so all of them
+    /// wait; the root's wait only when the user sent them.
+    pub fn waits_on_input_hold(&self, child: bool) -> bool {
+        child || *self == Self::User
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -508,6 +521,8 @@ pub struct StoredJoinedInput {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StoredScopeState {
     pub input_held: bool,
+    /// The hold keeps every origin waiting, see `StateChange::InputHold`.
+    pub hold_every_origin: bool,
     pub preambles: Vec<(MakimaId, String)>,
     /// The policy generation of `config`. Other records carry the generation
     /// they ran under, which can be older, so only configs set it.
@@ -531,7 +546,7 @@ pub struct StoredScopeState {
 
 impl StoredScopeState {
     pub fn holds_input(&self, origin: &StoredTurnOrigin) -> bool {
-        self.input_held && *origin == StoredTurnOrigin::User
+        self.input_held && (self.hold_every_origin || *origin == StoredTurnOrigin::User)
     }
 
     /// Whether a restored agent has any queued work, including input held
@@ -569,6 +584,7 @@ pub struct SessionStateReducer {
 #[derive(Debug, Clone, Default)]
 struct ReducedScope {
     input_held: bool,
+    hold_every_origin: bool,
     preambles: Arc<Vec<(MakimaId, String)>>,
     generation: u64,
     config: Option<Arc<StoredAgentConfig>>,
@@ -600,6 +616,7 @@ impl ReducedScope {
     fn materialize(&self) -> StoredScopeState {
         StoredScopeState {
             input_held: self.input_held,
+            hold_every_origin: self.hold_every_origin,
             preambles: self.preambles.as_ref().clone(),
             generation: self.generation,
             config: self.config.as_deref().cloned(),
@@ -796,7 +813,10 @@ impl SessionStateReducer {
         let seq = record.seq;
         let mut scope = self.scopes.get(&record.agent).cloned().unwrap_or_default();
         match &record.change {
-            StateChange::InputHold { held } => scope.input_held = *held,
+            StateChange::InputHold { held, every_origin } => {
+                scope.input_held = *held;
+                scope.hold_every_origin = *held && *every_origin;
+            }
             StateChange::Preamble { id, message } => {
                 Arc::make_mut(&mut scope.preambles).push((*id, message.clone()));
             }
@@ -815,6 +835,7 @@ impl SessionStateReducer {
                 if !preambles.is_empty() {
                     Arc::make_mut(&mut scope.preambles).retain(|(id, _)| !preambles.contains(id));
                     scope.input_held = false;
+                    scope.hold_every_origin = false;
                 }
                 if let Some(id) = promoted {
                     scope.remove_joined_input(turn, id);
@@ -971,6 +992,12 @@ pub enum StateFoldError {
 }
 
 impl SessionStateView {
+    pub fn is_child(&self, agent: AgentId) -> bool {
+        self.agents
+            .get(&agent)
+            .is_some_and(|record| record.parent.is_some())
+    }
+
     pub fn fold(
         state: &[StoredStateRecord],
         revisions: &[(u64, StoredAgentRecord)],

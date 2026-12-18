@@ -350,6 +350,82 @@ fn editing_recalled_command_reopens_palette() {
 }
 
 #[test]
+fn undoing_back_to_a_recalled_command_closes_the_palette() {
+    const OLDER: &str = "older prompt";
+    const COMMAND: &str = "/help";
+    let mut app = test_app();
+    for entry in [OLDER, COMMAND] {
+        app.input_box.record_and_discard(entry.into());
+    }
+    app.update(Msg::Key(key(KeyCode::Up)));
+    app.update(Msg::Key(key(KeyCode::Backspace)));
+    settle_command_palette(&mut app);
+    assert!(app.command_palette.is_active());
+
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+
+    assert_eq!(app.input_box.buffer.value(), COMMAND);
+    assert!(!app.command_palette.is_active());
+    app.update(Msg::Key(key(KeyCode::Up)));
+    assert_eq!(app.input_box.buffer.value(), OLDER);
+}
+
+#[test]
+fn undoing_ctrl_c_returns_to_the_recalled_command() {
+    const OLDER: &str = "older prompt";
+    const COMMAND: &str = "/help";
+    const DRAFT: &str = "draft";
+    let mut app = test_app();
+    for entry in [OLDER, COMMAND] {
+        app.input_box.record_and_discard(entry.into());
+    }
+    app.update(Msg::Paste(DRAFT.into()));
+    app.update(Msg::Key(key(KeyCode::Up)));
+    app.update(Msg::Key(kb::QUIT.to_key_event()));
+    assert!(app.input_box.is_empty());
+
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+
+    assert!(!app.command_palette.is_active());
+    for (code, expected) in [
+        (KeyCode::Up, OLDER),
+        (KeyCode::Down, COMMAND),
+        (KeyCode::Down, DRAFT),
+    ] {
+        app.update(Msg::Key(key(code)));
+        assert_eq!(app.input_box.buffer.value(), expected);
+    }
+}
+
+#[test]
+fn undoing_ctrl_c_on_a_typed_command_reopens_the_palette() {
+    let mut app = test_app();
+    type_slash(&mut app);
+    app.update(Msg::Key(kb::QUIT.to_key_event()));
+    assert!(!app.command_palette.is_active());
+
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+    settle_command_palette(&mut app);
+
+    assert_eq!(app.input_box.buffer.value(), "/");
+    assert!(app.command_palette.is_active());
+}
+
+#[test_case(KeyCode::Enter ; "enter")]
+#[test_case(KeyCode::Tab ; "tab")]
+fn undo_takes_back_an_accepted_argument(accept: KeyCode) {
+    let (mut app, _probe, _producer) = lifecycle_app();
+    let typed = app.input_box.buffer.value();
+    app.update(Msg::Key(key(accept)));
+    assert_eq!(app.input_box.buffer.value(), "/deploy alpha");
+
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+
+    assert_eq!(app.input_box.buffer.value(), typed);
+    assert!(!app.command_palette.has_accepted_argument());
+}
+
+#[test]
 fn argument_completion_retains_old_rows_while_request_pending() {
     let dir = StateDir::from_path(env::temp_dir());
     let (handle, probe) = makima_lua::test_support::probed_event_handle();
@@ -914,9 +990,11 @@ fn theme_arg_exact_applies_and_persists() {
     assert!(!app.theme_picker.is_open());
     assert!(app.theme_provider.generation() > gen_before);
     assert_eq!(app.theme_provider.current_theme_name(), "zenburn");
-    assert_eq!(
-        makima_storage::theme::read_theme_name(&dir).as_deref(),
-        Some("zenburn")
+    assert!(
+        smol::block_on(poll_until(SETTLE_TIMEOUT, || {
+            makima_storage::theme::read_theme_name(&dir).filter(|name| name == "zenburn")
+        }))
+        .is_some()
     );
     assert_eq!(
         app.status_bar.flash_text().unwrap(),

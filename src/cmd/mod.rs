@@ -1,8 +1,10 @@
 mod acp;
+mod storage;
 mod subcmd;
 mod tui;
 
 use std::env;
+use std::io;
 use std::path::PathBuf;
 
 use color_eyre::Result;
@@ -13,13 +15,16 @@ use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
 use makima_config::project::ProjectConfig;
 use makima_config::{Config, PermissionsConfig, is_valid_server_name, load_permissions};
-use makima_lua::PluginHost;
+use makima_lua::{PluginError, PluginHost};
 use makima_storage::StateDir;
 use tracing::warn;
 
-use crate::cli::{AuthAction, Cli, Command, McpAction, TrustAction, tool_name_forms};
+use crate::cli::{
+    AuthAction, Cli, Command, McpAction, StorageAction, TrustAction, tool_name_forms,
+};
 use crate::project_trust;
-use crate::update;
+use crate::storage_setup::open_store_or_warn;
+use crate::{logging, update};
 
 const CWD_ERR: &str = "cannot read the current directory (was it deleted?)";
 const UNMATCHED_RULE_WARNING: &str = "permission rule matches no tool in this project";
@@ -79,6 +84,16 @@ pub fn load_config(
     config.permissions = load_permissions(project_config)?;
     apply_cli_overrides(cli, &mut config)?;
     Ok(config)
+}
+
+/// Starts logging first, so what the bundled plugins log while they load
+/// reaches the log file.
+fn start_logging_and_load_builtins(
+    plugin_host: &mut PluginHost,
+    config: &Config,
+) -> Result<(), PluginError> {
+    logging::init(&config.storage);
+    plugin_host.load_configured_builtins(config)
 }
 
 /// Logs each permission rule whose tool nothing registered, and returns it as
@@ -141,10 +156,12 @@ fn check_disallowed_tools(cli: &Cli, registry: &ToolRegistry) -> Result<()> {
 pub fn dispatch(mut cli: Cli) -> Result<()> {
     // `--trust` and `--no-project` hold for this process, so every entry
     // point under them reads the same shared project config the TUI would.
+    // The selection is resolved only by commands that open the store, so a
+    // bad MAKIMA_STORAGE_SERVER cannot break `makima update`.
     let trust_mode = cli.trust_mode();
     match cli.command.take() {
         Some(Command::Auth { action }) => {
-            let storage = StateDir::resolve().context("resolve data directory")?;
+            let storage = select_store(&cli)?;
             let (_host, providers, config) = subcmd::provider_host(
                 &startup_cwd()?,
                 cli.no_plugins,
@@ -166,6 +183,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             }
         }
         Some(Command::Index { path }) => {
+            select_store(&cli)?;
             subcmd::index(
                 &startup_cwd()?,
                 &path,
@@ -174,19 +192,22 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
                 trust_mode,
             )?;
         }
-        Some(Command::Models { refresh }) => subcmd::models(
-            &startup_cwd()?,
-            cli.no_plugins,
-            cli.no_jit,
-            refresh,
-            trust_mode,
-        )?,
+        Some(Command::Models { refresh }) => {
+            select_store(&cli)?;
+            subcmd::models(
+                &startup_cwd()?,
+                cli.no_plugins,
+                cli.no_jit,
+                refresh,
+                trust_mode,
+            )?
+        }
         Some(Command::Sessions { json }) => {
-            let storage = StateDir::resolve().context("resolve data directory")?;
+            let storage = select_store(&cli)?;
             subcmd::sessions(&storage, json)?;
         }
         Some(Command::Mcp { action }) => {
-            let storage = StateDir::resolve().context("resolve data directory")?;
+            let storage = select_store(&cli)?;
             match action {
                 McpAction::Auth { server } => {
                     subcmd::mcp_auth(&startup_cwd()?, &server, &storage, trust_mode)?
@@ -209,8 +230,12 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             cli.automode |= automode;
             acp::run(&cli, startup_cwd()?, model, trust_mode)?;
         }
-        Some(Command::Trust { action }) => {
+        Some(Command::Storage { action }) => {
             let storage = StateDir::resolve().context("resolve state directory")?;
+            storage_command(action, &cli, &storage)?;
+        }
+        Some(Command::Trust { action }) => {
+            let storage = select_store(&cli)?;
             match action {
                 TrustAction::Add { path, yes } => {
                     project_trust::add(&storage, path.as_deref(), yes)?
@@ -229,6 +254,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             tools,
             names,
         }) => {
+            select_store(&cli)?;
             subcmd::prompt(
                 &startup_cwd()?,
                 &variant,
@@ -247,11 +273,47 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
     Ok(())
 }
 
+/// Opens the store the flag, the environment or a server file selects, so
+/// every command that reads stored state, even only through the shared
+/// state dir (trusted folders, saved models), reads the same one.
+fn select_store(cli: &Cli) -> Result<StateDir> {
+    let storage = StateDir::resolve().context("resolve data directory")?;
+    open_store_or_warn(&cli.storage_selection()?, &storage)?;
+    Ok(storage)
+}
+
+fn storage_command(action: StorageAction, cli: &Cli, storage: &StateDir) -> Result<()> {
+    match action {
+        StorageAction::Serve { listen, advertise } => {
+            let config = subcmd::global_config(&startup_cwd()?, cli.no_plugins, cli.no_jit)?;
+            logging::init(&config.storage);
+            storage::serve(storage, listen, advertise)
+        }
+        StorageAction::Export { session_id } => {
+            open_store_or_warn(&cli.storage_selection()?, storage)?;
+            storage::export(storage, &session_id, &mut io::stdout().lock())
+        }
+        StorageAction::PruneArchive { yes } => {
+            if open_store_or_warn(&cli.storage_selection()?, storage)?.remote {
+                bail!(storage::REMOTE_PRUNE_ERR);
+            }
+            storage::prune_archive(
+                storage,
+                yes,
+                &mut io::stdin().lock(),
+                &mut io::stdout().lock(),
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::BUNDLE;
+    use crate::storage_setup::{INVALID_SELECTION_ERR, STORAGE_SERVER_ENV};
     use std::collections::HashMap;
+    use std::env;
     use std::sync::Arc;
 
     use clap::Parser;
@@ -272,6 +334,7 @@ mod tests {
     const LOADED_PLUGINS: [&str; 4] = ["bash", "edit", "plan_submit_tool", "task"];
     const MAX_TURNS: &str = "3";
     const MAX_TURNS_VALUE: u32 = 3;
+    const INVALID_STORAGE_SERVER: &str = "http://not-a-ws-url";
 
     /// One entry per run path, as `(global flags, subcommand)`: ACP is the only
     /// mode behind a subcommand, so its global flags must come before it.
@@ -512,5 +575,37 @@ mod tests {
         assert_eq!(config.agent.allowed_tools, [ALLOWED_NORMALIZED]);
         assert_eq!(config.agent.max_turns, Some(MAX_TURNS_VALUE));
         plugin_host.begin_shutdown();
+    }
+
+    #[test_case(&["index", "src/main.rs"]; "index")]
+    #[test_case(&["models"]; "models")]
+    #[test_case(&["prompt"]; "prompt")]
+    fn commands_reading_state_honor_the_storage_server_env(command: &[&str]) {
+        makima_storage::paths::init_shared_for_test();
+        // SAFETY: nextest runs every test in its own process, so no other
+        // thread reads the environment meanwhile.
+        unsafe { env::set_var(STORAGE_SERVER_ENV, INVALID_STORAGE_SERVER) };
+
+        let result = dispatch(Cli::parse_from(cli_args(&[], command, &[])));
+        unsafe { env::remove_var(STORAGE_SERVER_ENV) };
+
+        let error = result.expect_err("an invalid storage server fails the command");
+        assert!(error.to_string().contains(INVALID_SELECTION_ERR), "{error}");
+    }
+
+    #[test]
+    fn invalid_storage_server_env_spares_commands_without_a_store() {
+        makima_storage::paths::init_shared_for_test();
+        // SAFETY: nextest runs every test in its own process, so no other
+        // thread reads the environment meanwhile.
+        unsafe { env::set_var(STORAGE_SERVER_ENV, INVALID_STORAGE_SERVER) };
+
+        let error = dispatch(Cli::parse_from(["makima", "rollback"])).unwrap_err();
+        unsafe { env::remove_var(STORAGE_SERVER_ENV) };
+
+        assert!(
+            !error.to_string().contains(INVALID_SELECTION_ERR),
+            "{error}"
+        );
     }
 }

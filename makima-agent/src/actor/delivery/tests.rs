@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use makima_providers::TokenUsage;
+use makima_storage::StateDir;
 use makima_storage::session_state::{
     SessionStateView, StoredCall, StoredCallResult, StoredCallStatus, StoredDeliveryOp,
 };
@@ -446,12 +447,13 @@ fn consumed_delivery_and_observation_share_journal_commit() {
         >::new(ModelId::new("test", "model"), ".");
         snapshot.apply_to(&mut session).unwrap();
         let directory = tempfile::tempdir().unwrap();
-        session.save_to(directory.path()).unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        session.save(&state).unwrap();
         let loaded = makima_storage::sessions::Session::<
             makima_providers::Message,
             TokenUsage,
             crate::ToolOutput,
-        >::load_from(session.id, directory.path())
+        >::load(session.id, &state)
         .unwrap();
         assert_eq!(loaded.messages().len(), 1);
         assert_eq!(

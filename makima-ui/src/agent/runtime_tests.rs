@@ -34,6 +34,7 @@ use makima_lua::test_support::run_command;
 use makima_providers::{
     AgentError, ContentBlock, Invocation, Message, Model, RequestDelivery, Role, TokenUsage,
 };
+use makima_storage::StateDir;
 use makima_storage::sessions::Session;
 use test_case::test_case;
 
@@ -2073,7 +2074,9 @@ fn managed_tui_turns_keep_recorded_instructions_and_notice_once(remove: bool, re
                         .unwrap()
                         .apply_to(&mut session)
                         .unwrap();
-                    session.save_to(directory.path()).unwrap();
+                    session
+                        .save(&StateDir::from_path(directory.path().to_path_buf()))
+                        .unwrap();
                     actor.close();
                     assert!(
                         manager
@@ -2082,7 +2085,11 @@ fn managed_tui_turns_keep_recorded_instructions_and_notice_once(remove: bool, re
                             .timed_out
                             .is_empty()
                     );
-                    let session = Session::load_from(session.id, directory.path()).unwrap();
+                    let session = Session::load(
+                        session.id,
+                        &StateDir::from_path(directory.path().to_path_buf()),
+                    )
+                    .unwrap();
                     let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
                     let snapshot = journal.checkpoint_snapshot().unwrap();
                     manager = AgentManagerHandle::restore_graph(

@@ -1,7 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
-use std::fs;
 use std::future::Future;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures_lite::future;
@@ -11,11 +9,13 @@ use makima_providers::provider::BoxFuture;
 use makima_providers::{
     ContentBlock, Message, PreparedProvider, Role, StopReason, StreamResponse, TokenUsage,
 };
+use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointClaim;
 use makima_storage::session_state::{
     SessionStateView, StateChange, StoredAgentLifecycle, StoredAgentRecord, StoredCall,
     StoredCallOp, StoredCallResult, StoredCallStatus, StoredTurnOrigin,
 };
+use makima_storage::sessions::load_jsonl;
 use makima_storage::test_util::test_record;
 use serde_json::{Value, json};
 use test_case::test_case;
@@ -63,7 +63,8 @@ enum End {
 
 /// A root agent whose tool runs until the test ends the call it started.
 struct Root {
-    directory: tempfile::TempDir,
+    _directory: tempfile::TempDir,
+    state: StateDir,
     session: MakimaId,
     journal: Arc<SessionJournal>,
     handle: InteractiveHandle,
@@ -73,8 +74,17 @@ struct Root {
     ends: HashMap<u64, flume::Sender<End>>,
 }
 
-fn log_path(directory: &tempfile::TempDir, session: MakimaId) -> PathBuf {
-    directory.path().join(format!("{session}.jsonl"))
+/// The session's records as the log of one line each.
+fn log(state: &StateDir, session: MakimaId) -> Vec<u8> {
+    state
+        .store()
+        .unwrap()
+        .load_all(&session.to_string())
+        .unwrap()
+        .into_iter()
+        .flat_map(|record| [record.payload.into_bytes(), b"\n".to_vec()])
+        .flatten()
+        .collect()
 }
 
 fn accept_all_claims() -> CheckpointClaim {
@@ -135,9 +145,9 @@ impl Root {
         let mut session = StoredSession::new(stub_ctx(&AgentMode::Build).model.id.clone(), ".");
         session.bind_root_id(AgentId::generate()).unwrap();
         let directory = tempfile::tempdir().unwrap();
-        session.save_to(directory.path()).unwrap();
-        let log = fs::read(log_path(&directory, session.id)).unwrap();
-        Self::open(session.id, &log, replies, calls).await
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        session.save(&state).unwrap();
+        Self::open(session.id, &log(&state, session.id), replies, calls).await
     }
 
     /// Opens the session from its {log}, as a new process does.
@@ -174,9 +184,11 @@ impl Root {
         let provider = MockProvider::replying_then(replies, reply);
         let requests = provider.requests.clone();
         let directory = tempfile::tempdir().unwrap();
-        fs::write(log_path(&directory, session), log).unwrap();
-        let stored = StoredSession::load_from(session, directory.path()).unwrap();
-        let writer = SessionWriter::open_session(directory.path(), &stored).unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        let mut prefix: StoredSession = load_jsonl(log, &session.to_string()).unwrap();
+        prefix.save(&state).unwrap();
+        let stored = StoredSession::load(session, &state).unwrap();
+        let writer = SessionWriter::open_session(&state, &stored).unwrap();
         let recovered = RecoveryCandidate::prepare_with_continuation(stored, true)
             .unwrap()
             .publish(&writer, Default::default(), accept_all_claims())
@@ -201,7 +213,8 @@ impl Root {
             .actor()
             .unwrap();
         Self {
-            directory,
+            _directory: directory,
+            state,
             session,
             journal,
             handle,
@@ -214,7 +227,7 @@ impl Root {
 
     async fn log(&self) -> Vec<u8> {
         bounded(self.journal.flush()).await.unwrap();
-        fs::read(log_path(&self.directory, self.session)).unwrap()
+        log(&self.state, self.session)
     }
 
     /// Kills the process and opens the session again.

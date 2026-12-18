@@ -2,17 +2,16 @@ use crate::SubmitWhen;
 use crate::test_util::HANG_GUARD;
 use makima_domain::ModelId;
 use makima_providers::PreparedProvider;
-use std::fs::File;
 use std::future::Future;
-use std::io::{self, Seek, SeekFrom, Write};
+use std::path::Path;
 use std::pin::Pin;
-use std::slice::from_ref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::Duration;
 
+use tempfile::TempDir;
 use test_case::test_case;
 
 use super::ManagerCheckpoint;
@@ -20,13 +19,13 @@ use crate::actor::ActorCheckpoint;
 use crate::journal::{JournalChange, JournalCommit, JournalError, SessionJournal};
 use crate::rewind::{RewindError, RewindOutcome, RewindTargetId};
 use crate::session::recovery::tests::for_each_durable_prefix;
-use crate::session::writer::{Record, SessionIo, SessionWriter, StoredSession, open_log};
+use crate::session::writer::{Record, SessionWriter, StoredSession};
 use crate::subagents::{NO_SUBAGENTS, format_subagents};
-use crate::test_util::poll_until;
+use crate::test_util::{GateCall, gated_writer, poll_until};
 use event_listener::Event;
 use flume::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use futures_lite::future::{or, poll_once, zip};
-use makima_domain::id::{MakimaId, SessionRef};
+use makima_domain::id::SessionRef;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
     Invocation, Message, Model, ModelSettings, ProviderEvent, RequestDelivery, StreamResponse,
@@ -41,6 +40,7 @@ use makima_storage::session_state::{
     StoredModeCeiling, StoredTurnOrigin,
 };
 use makima_storage::sessions::Session;
+use makima_storage::store::{RecordIn, StoreError};
 use serde_json::Value;
 
 use super::{
@@ -76,100 +76,69 @@ const SUSPEND_PUBLICATION_VERSION: u32 = 1;
 const RECEIPT_TEST_TIMED_OUT: &str = "receipt test did not finish";
 const RECEIPT_GATE_TIMED_OUT: &str = "receipt gate was not released";
 const EXPECTED_PERSISTENCE_ERROR: &str = "expected persistence error";
-const RECEIPT_SYNC_FAILED: &str = "injected fsync failure";
+const RECEIPT_STORE_FAILED: &str = "injected store failure";
 const SPAWN_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
 const PRIVATE_TOOLS_REASON: &str = "private tools cannot be restored";
 const GATED_SPAWN_LABEL: &str = "gated spawn";
 
-struct ReceiptGateIo {
+struct ReceiptGate {
     entered: Sender<()>,
     release: Option<Receiver<bool>>,
-    file: File,
     matches: fn(&Record) -> bool,
-    matched: bool,
 }
 
-impl ReceiptGateIo {
-    fn writer(matches: fn(&Record) -> bool) -> (SessionWriter, Receiver<()>, Sender<bool>) {
-        Self::file_writer(
-            MakimaId::generate(),
-            tempfile::tempfile().unwrap(),
-            0,
-            matches,
-        )
+impl ReceiptGate {
+    /// A writer whose first append holding a record `matches` accepts pauses
+    /// until released, and fails when released with `true`.
+    fn writer(
+        matches: fn(&Record) -> bool,
+    ) -> (SessionWriter, Receiver<()>, Sender<bool>, TempDir) {
+        let directory = TempDir::new().unwrap();
+        let session = StoredSession::new(ModelId::parse(SPAWN_MODEL).unwrap(), ".");
+        let (writer, syncing, release) = Self::store_writer(directory.path(), &session, matches);
+        (writer, syncing, release, directory)
     }
 
-    fn file_writer(
-        id: MakimaId,
-        file: File,
-        next_seq: u64,
+    fn store_writer(
+        root: &Path,
+        session: &StoredSession,
         matches: fn(&Record) -> bool,
     ) -> (SessionWriter, Receiver<()>, Sender<bool>) {
         let (entered, syncing) = flume::bounded(1);
         let (release, gate) = flume::bounded(1);
-        let writer = SessionWriter::with_io(
-            id,
-            Self {
-                entered,
-                release: Some(gate),
-                file,
-                matches,
-                matched: false,
-            },
-            next_seq,
-        );
+        let mut gate = Self {
+            entered,
+            release: Some(gate),
+            matches,
+        };
+        let (writer, _) = gated_writer(root, session, move |call| gate.pass(call));
         (writer, syncing, release)
     }
-}
 
-impl SessionIo for ReceiptGateIo {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.release.is_some() && !self.matched {
-            for line in bytes
-                .split(|byte| *byte == b'\n')
-                .filter(|line| !line.is_empty())
-            {
-                let record = serde_json::from_slice(line)?;
-                let records = match &record {
-                    Record::Group { records } => records.as_slice(),
-                    _ => from_ref(&record),
-                };
-                if records.iter().any(self.matches) {
-                    self.matched = true;
-                    break;
-                }
-            }
+    fn pass(&mut self, call: GateCall<'_>) -> Result<(), StoreError> {
+        let GateCall::Append(records) = call else {
+            return Ok(());
+        };
+        if !records.iter().any(|record| self.holds_match(record)) {
+            return Ok(());
         }
-        self.file.write(bytes)
-    }
-
-    fn position(&mut self) -> io::Result<u64> {
-        self.file.seek(SeekFrom::End(0))
-    }
-
-    fn truncate(&mut self, len: u64) -> io::Result<()> {
-        self.file.set_len(len)?;
-        self.file.seek(SeekFrom::Start(len))?;
-        Ok(())
-    }
-
-    fn sync(&mut self) -> io::Result<()> {
-        if self.matched
-            && let Some(release) = self.release.take()
-        {
-            let _ = self.entered.try_send(());
-            match release.recv_timeout(HANG_GUARD) {
-                Ok(true) => return Err(io::Error::other(RECEIPT_SYNC_FAILED)),
-                Err(RecvTimeoutError::Timeout) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        RECEIPT_GATE_TIMED_OUT,
-                    ));
-                }
-                Ok(false) | Err(RecvTimeoutError::Disconnected) => (),
-            }
+        let Some(release) = self.release.take() else {
+            return Ok(());
+        };
+        let _ = self.entered.try_send(());
+        match release.recv_timeout(HANG_GUARD) {
+            Ok(true) => Err(StoreError::Io(RECEIPT_STORE_FAILED.into())),
+            Err(RecvTimeoutError::Timeout) => Err(StoreError::Io(RECEIPT_GATE_TIMED_OUT.into())),
+            Ok(false) | Err(RecvTimeoutError::Disconnected) => Ok(()),
         }
-        self.file.sync_all()
+    }
+
+    fn holds_match(&self, record: &RecordIn) -> bool {
+        let record: Record = serde_json::from_str(&record.payload).unwrap();
+        match &record {
+            Record::Group { records } => records.iter().any(self.matches),
+            _ => (self.matches)(&record),
+        }
     }
 }
 
@@ -184,8 +153,8 @@ fn receipt_test(test: impl Future<Output = ()>) {
 fn root_spawn_waits_for_writer_receipt_before_opening_admission() {
     receipt_test(async {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-        let (writer, syncing, release) =
-            ReceiptGateIo::writer(|record| matches!(record, Record::Agent { .. }));
+        let (writer, syncing, release, _directory) =
+            ReceiptGate::writer(|record| matches!(record, Record::Agent { .. }));
         manager.journal().bind_writer(writer).unwrap();
         let spawning = manager.clone();
         let (done, spawned) = flume::bounded(1);
@@ -300,7 +269,7 @@ enum Settlement {
 fn compaction_result_waits_for_its_settlement_on_disk(settlement: Settlement) {
     receipt_test(async {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-        let (writer, syncing, release) = ReceiptGateIo::writer(
+        let (writer, syncing, release, _directory) = ReceiptGate::writer(
             |record| matches!(record, Record::State { d } if matches!(d.change, StateChange::CompactSettled { .. })),
         );
         manager.journal().bind_writer(writer).unwrap();
@@ -395,7 +364,7 @@ fn compaction_result_waits_for_its_settlement_on_disk(settlement: Settlement) {
 fn cancelled_compaction_report_holds_idle_and_close() {
     receipt_test(async {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-        let (writer, syncing, release) = ReceiptGateIo::writer(
+        let (writer, syncing, release, _directory) = ReceiptGate::writer(
             |record| matches!(record, Record::State { d } if matches!(d.change, StateChange::CompactSettled { .. })),
         );
         manager.journal().bind_writer(writer).unwrap();
@@ -587,7 +556,7 @@ fn spawn_waits_for_staged_journal_change(cancelled: bool) {
     receipt_test(async {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let journal = manager.journal();
-        let (writer, _, _) = ReceiptGateIo::writer(|_| false);
+        let (writer, _, _, _directory) = ReceiptGate::writer(|_| false);
         journal.bind_writer(writer.clone()).unwrap();
         let barrier = journal.stage(JournalCommit::default(), 1).unwrap();
         let root_id = AgentId::generate();
@@ -667,7 +636,7 @@ fn child_spawn_spec_and_config_exist_in_first_durable_revision(private_tools: bo
             Ok(())
         };
         let expected_restorable = restorable.clone();
-        let (writer, syncing, release) = ReceiptGateIo::writer(
+        let (writer, syncing, release, _directory) = ReceiptGate::writer(
             |record| matches!(record, Record::Agent { d, .. } if d.parent.is_some()),
         );
         manager.journal().bind_writer(writer).unwrap();
@@ -751,11 +720,11 @@ fn lifecycle_revision_waits_for_earlier_receipt(
 ) {
     receipt_test(async {
         let directory = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
         let session = StoredSession::new(ModelId::parse(SPAWN_MODEL).unwrap(), ".");
-        let path = directory.path().join(format!("{}.jsonl", session.id));
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let journal = manager.journal();
-        let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
+        let writer = SessionWriter::open_session(&state, &session).unwrap();
         journal.bind_writer(writer.clone()).unwrap();
         let root = plain_root(&manager).await.unwrap();
         let spawn = async |entered: &Sender<AgentId>| {
@@ -786,11 +755,9 @@ fn lifecycle_revision_waits_for_earlier_receipt(
             None
         };
         writer.close().await.unwrap();
-        let (file, seq) = open_log(&path).unwrap();
-        let (writer, syncing, release) = ReceiptGateIo::file_writer(
-            session.id,
-            file,
-            seq,
+        let (writer, syncing, release) = ReceiptGate::store_writer(
+            directory.path(),
+            &session,
             |record| matches!(record, Record::Agent { d, .. } if d.parent.is_some()),
         );
         writer.attach_journal(&journal);
@@ -838,13 +805,13 @@ fn lifecycle_revision_waits_for_earlier_receipt(
             let Err(ManagerError::Persistence(message)) = first_result else {
                 panic!("{EXPECTED_PERSISTENCE_ERROR}");
             };
-            assert!(message.contains(RECEIPT_SYNC_FAILED));
+            assert!(message.contains(RECEIPT_STORE_FAILED));
         } else {
             first_result.unwrap();
         }
         second_result.unwrap();
         assert!(journal.persistence_error().is_none());
-        let reopened = StoredSession::load_from(session.id, directory.path()).unwrap();
+        let reopened = StoredSession::load(session.id, &state).unwrap();
         let expected_first = match (first_retires, fail_first) {
             (true, true) | (false, false) => Some(StoredAgentLifecycle::Open),
             (true, false) => Some(StoredAgentLifecycle::Retired),
@@ -885,7 +852,7 @@ fn lifecycle_revision_waiter_observes_shutdown_before_earlier_receipt(retires: b
     receipt_test(async {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let journal = manager.journal();
-        let (writer, syncing, release) = ReceiptGateIo::writer(
+        let (writer, syncing, release, _directory) = ReceiptGate::writer(
             |record| matches!(record, Record::Agent { d, .. } if d.label.as_deref() == Some(GATED_SPAWN_LABEL)),
         );
         journal.bind_writer(writer.clone()).unwrap();
@@ -940,12 +907,12 @@ fn durable_admission_prefix_preserves_user_input() {
 
     receipt_test(async {
         let directory = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
         let session = StoredSession::new(ModelId::parse(SPAWN_MODEL).unwrap(), ".");
-        let path = directory.path().join(format!("{}.jsonl", session.id));
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let journal = manager.journal();
         journal
-            .bind_writer(SessionWriter::open_session(directory.path(), &session).unwrap())
+            .bind_writer(SessionWriter::open_session(&state, &session).unwrap())
             .unwrap();
         let (start, gate) = flume::bounded(1);
         let root = manager
@@ -979,7 +946,7 @@ fn durable_admission_prefix_preserves_user_input() {
         journal.flush().await.unwrap();
 
         let mut saw_admission = false;
-        for_each_durable_prefix(&path, true, |candidate| {
+        for_each_durable_prefix(&state, session.id, true, |candidate| {
             let view = candidate.journal.snapshot().fold().unwrap();
             let Some(scope) = view.scopes.get(&Some(root)) else {
                 return;
@@ -1008,7 +975,7 @@ fn generic_terminal_waits_for_writer_receipt_before_end() {
         let root = plain_root(&manager).await.unwrap();
         let actor = root.actor().unwrap();
         let events = actor.subscribe_events();
-        let (writer, syncing, release) = ReceiptGateIo::writer(
+        let (writer, syncing, release, _directory) = ReceiptGate::writer(
             |record| matches!(record, Record::State { d } if matches!(d.change, StateChange::Turn { .. })),
         );
         manager.journal().bind_writer(writer).unwrap();
@@ -1058,7 +1025,7 @@ fn closed_resident_transcript_uses_journal_before_writer_receipt() {
             child.transcript(request.clone()).unwrap().through_turn,
             Some(ticket.turn_id())
         );
-        let (writer, syncing, release) = ReceiptGateIo::writer(|_| true);
+        let (writer, syncing, release, _directory) = ReceiptGate::writer(|_| true);
         manager.journal().bind_writer(writer.clone()).unwrap();
         syncing.recv_async().await.unwrap();
         let (finish_cleanup, cleanup) = flume::bounded::<()>(1);
@@ -4428,13 +4395,12 @@ fn journaled_root_history_clear_survives_checkpoint_reload() {
     assert!(session.messages().is_empty());
     assert_eq!(session.history_snapshot().epoch, cleared_epoch);
     let directory = tempfile::tempdir().unwrap();
-    session.save_to(directory.path()).unwrap();
-    let mut loaded =
-        Session::<makima_providers::Message, TokenUsage, crate::ToolOutput>::load_from(
-            session.id,
-            directory.path(),
-        )
-        .unwrap();
+    let state = StateDir::from_path(directory.path().to_path_buf());
+    session.save(&state).unwrap();
+    let mut loaded = Session::<makima_providers::Message, TokenUsage, crate::ToolOutput>::load(
+        session.id, &state,
+    )
+    .unwrap();
     assert!(loaded.messages().is_empty());
     let restored = Arc::new(SessionJournal::from_session(&loaded).unwrap());
     assert!(restored.snapshot().histories[&id].messages.is_empty());
@@ -4572,13 +4538,12 @@ fn disk_restored_delivery_queue_preserves_exact_capacity(byte_bound: bool) {
             .unwrap();
         journal.snapshot().apply_to(&mut session).unwrap();
         let directory = tempfile::tempdir().unwrap();
-        session.save_to(directory.path()).unwrap();
-        let loaded =
-            Session::<makima_providers::Message, TokenUsage, crate::ToolOutput>::load_from(
-                session.id,
-                directory.path(),
-            )
-            .unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        session.save(&state).unwrap();
+        let loaded = Session::<makima_providers::Message, TokenUsage, crate::ToolOutput>::load(
+            session.id, &state,
+        )
+        .unwrap();
         let restored = Arc::new(SessionJournal::from_session(&loaded).unwrap());
         for _ in restored_count..capacity {
             assert!(
@@ -4594,13 +4559,11 @@ fn disk_restored_delivery_queue_preserves_exact_capacity(byte_bound: bool) {
         yield_until(|| restored.pending_revision().is_none()).await;
         let mut saved = loaded;
         restored.snapshot().apply_to(&mut saved).unwrap();
-        saved.save_to(directory.path()).unwrap();
-        let reloaded =
-            Session::<makima_providers::Message, TokenUsage, crate::ToolOutput>::load_from(
-                saved.id,
-                directory.path(),
-            )
-            .unwrap();
+        saved.save(&state).unwrap();
+        let reloaded = Session::<makima_providers::Message, TokenUsage, crate::ToolOutput>::load(
+            saved.id, &state,
+        )
+        .unwrap();
         let view = reloaded.latest_state().unwrap();
         assert_eq!(view.scopes[&Some(parent)].deliveries.len(), capacity);
         assert!(
@@ -4652,13 +4615,12 @@ fn disk_restored_terminal_delivery_deduplicates_before_bounds(op: StoredDelivery
             .unwrap();
         journal.snapshot().apply_to(&mut session).unwrap();
         let directory = tempfile::tempdir().unwrap();
-        session.save_to(directory.path()).unwrap();
-        let loaded =
-            Session::<makima_providers::Message, TokenUsage, crate::ToolOutput>::load_from(
-                session.id,
-                directory.path(),
-            )
-            .unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        session.save(&state).unwrap();
+        let loaded = Session::<makima_providers::Message, TokenUsage, crate::ToolOutput>::load(
+            session.id, &state,
+        )
+        .unwrap();
         let restored = Arc::new(SessionJournal::from_session(&loaded).unwrap());
         let before = restored.snapshot();
         assert!(
@@ -4671,13 +4633,11 @@ fn disk_restored_terminal_delivery_deduplicates_before_bounds(op: StoredDelivery
         assert!(restored.pending_revision().is_none());
         let mut saved = loaded;
         restored.snapshot().apply_to(&mut saved).unwrap();
-        saved.save_to(directory.path()).unwrap();
-        let reloaded =
-            Session::<makima_providers::Message, TokenUsage, crate::ToolOutput>::load_from(
-                saved.id,
-                directory.path(),
-            )
-            .unwrap();
+        saved.save(&state).unwrap();
+        let reloaded = Session::<makima_providers::Message, TokenUsage, crate::ToolOutput>::load(
+            saved.id, &state,
+        )
+        .unwrap();
         assert_eq!(
             reloaded.latest_state().unwrap().scopes[&Some(parent)].deliveries[&key],
             op
@@ -4854,13 +4814,12 @@ fn child_graph_metadata_is_persisted_and_explicit_close_is_durable() {
     let mut session = Session::new(ModelId::new("test", "model"), ".");
     snapshot.apply_to(&mut session).unwrap();
     let directory = tempfile::tempdir().unwrap();
-    session.save_to(directory.path()).unwrap();
-    let mut loaded =
-        Session::<makima_providers::Message, TokenUsage, crate::ToolOutput>::load_from(
-            session.id,
-            directory.path(),
-        )
-        .unwrap();
+    let state = StateDir::from_path(directory.path().to_path_buf());
+    session.save(&state).unwrap();
+    let mut loaded = Session::<makima_providers::Message, TokenUsage, crate::ToolOutput>::load(
+        session.id, &state,
+    )
+    .unwrap();
     let saved = &loaded.agents()[&child.id()];
     assert_eq!(saved.parent, Some(root.id()));
     assert_eq!(saved.depth, 1);
@@ -7199,8 +7158,9 @@ fn rewind_admission_preserves_running_children_and_delivery_consumption() {
     smol::block_on(async {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let directory = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
         let session = StoredSession::new(ModelId::parse(SPAWN_MODEL).unwrap(), ".");
-        let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
+        let writer = SessionWriter::open_session(&state, &session).unwrap();
         manager.journal().bind_writer(writer).unwrap();
         let root_gate = Gate::new();
         let (root_tx, root_rx) = flume::unbounded();
@@ -7384,8 +7344,9 @@ fn rewinding_a_child_preserves_root_history_and_reopens() {
     const GRANDCHILD_LABEL: &str = "child's own subagent";
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
         let session = StoredSession::new(ModelId::parse(SPAWN_MODEL).unwrap(), ".");
-        let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
+        let writer = SessionWriter::open_session(&state, &session).unwrap();
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let journal = manager.journal();
         journal.bind_writer(writer.clone()).unwrap();
@@ -7438,7 +7399,7 @@ fn rewinding_a_child_preserves_root_history_and_reopens() {
         assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
         writer.close().await.unwrap();
 
-        let reopened = StoredSession::load_from(session.id, directory.path()).unwrap();
+        let reopened = StoredSession::load(session.id, &state).unwrap();
         let recovered = SessionJournal::from_session(&reopened).unwrap().snapshot();
         assert_eq!(
             recovered.histories[&root.id()].messages,

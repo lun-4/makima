@@ -47,10 +47,8 @@ fn goal_fixture_with(
         .unwrap();
     }
     let dir = tempfile::tempdir().unwrap();
-    let sessions = dir.path().join("sessions");
-    std::fs::create_dir(&sessions).unwrap();
     let id = MakimaId::generate();
-    let lease = makima_storage::session_lock::claim(&sessions, &id)
+    let lease = makima_storage::session_lock::claim(&StateDir::from_path(dir.path().into()), &id)
         .unwrap()
         .unwrap();
     let sidecar =
@@ -120,9 +118,10 @@ fn goal_reopen_pauses_committed_activation_without_replaying_announcement() {
         shutdown_manager(&manager).await;
         lease.release().unwrap();
 
-        let lease = makima_storage::session_lock::claim(&dir.path().join("sessions"), &id)
-            .unwrap()
-            .unwrap();
+        let lease =
+            makima_storage::session_lock::claim(&StateDir::from_path(dir.path().into()), &id)
+                .unwrap()
+                .unwrap();
         let sidecar =
             makima_storage::plugin_session::PluginSession::new(id, lease.publication_guard())
                 .unwrap();

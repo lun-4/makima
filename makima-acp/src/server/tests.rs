@@ -1,6 +1,5 @@
 use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use std::collections::BTreeMap;
-use std::fs::{OpenOptions, read};
 use std::slice::from_ref;
 
 use flume::Receiver;
@@ -41,7 +40,7 @@ use makima_providers::{
 use makima_storage::checkpoint::{ClaimingWriter, accept_all};
 use makima_storage::plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot};
 use makima_storage::session_state::{StateChange, StoredStateRecord, StoredTurnOrigin};
-use makima_storage::sessions::{SESSIONS_DIR, Session};
+use makima_storage::sessions::Session;
 use smol::future::poll_once;
 use tempfile::TempDir;
 use test_case::test_case;
@@ -51,9 +50,10 @@ use super::mcp_servers::injected_servers;
 use super::*;
 use makima_agent::mcp::config::RawTransport;
 use makima_agent::session::SessionEventPump;
-use makima_agent::test_util::HANG_GUARD;
+use makima_agent::test_util::{GateCall, HANG_GUARD, gated_writer};
 use makima_agent::types::AgentEvent;
 use makima_agent::{AgentInput, CompactionStatus, ImageSource, TurnFailureKind};
+use makima_storage::store::{CwdKey, NewSession, RecordIn, StoreError};
 
 /// What a test substitutes for the parts of a session it does not open.
 #[derive(Default)]
@@ -68,6 +68,7 @@ static BUNDLE: Bundle = Bundle::new(&makima_plugins::PLUGINS);
 const QUESTION_TOOL: &str = "acp_ask_probe";
 const SEEDED_QUESTION: &str = "question before compaction";
 const COMPACTED: u32 = 120;
+const LEGACY_LOG_VERSION: u32 = 2;
 const LAST_USED: u32 = 500;
 const SEEDED_ANSWER: &str = "answer before compaction";
 const LATE_ANSWER: &str = "expired ask's answer";
@@ -298,31 +299,20 @@ impl makima_providers::provider::Provider for RecordingAcpProvider {
     }
 }
 
-struct TerminalSyncGate {
-    bytes: Vec<u8>,
+/// Blocks each newly journaled root turn result until the test releases it.
+fn terminal_sync_gate(
     root: AgentId,
-    turns: Vec<String>,
-    gate: (Sender<()>, Receiver<()>),
-}
-
-impl makima_agent::session::writer::SessionIo for TerminalSyncGate {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn position(&mut self) -> std::io::Result<u64> {
-        Ok(self.bytes.len() as u64)
-    }
-
-    fn sync(&mut self) -> std::io::Result<()> {
-        let root = self.root.to_string();
-        for line in self
-            .bytes
-            .split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
-        {
-            let record: Value = serde_json::from_slice(line).map_err(std::io::Error::other)?;
+    (reached, release): (Sender<()>, Receiver<()>),
+) -> impl FnMut(GateCall<'_>) -> Result<(), StoreError> + Send + 'static {
+    let root = root.to_string();
+    let mut turns: Vec<String> = Vec::new();
+    move |call| {
+        let (GateCall::Publish(records) | GateCall::Append(records)) = call else {
+            return Ok(());
+        };
+        for line in records {
+            let record: Value = serde_json::from_str(&line.payload)
+                .map_err(|error| StoreError::Io(error.to_string()))?;
             let records = record["records"]
                 .as_array()
                 .map_or_else(|| from_ref(&record), Vec::as_slice);
@@ -335,11 +325,15 @@ impl makima_agent::session::writer::SessionIo for TerminalSyncGate {
                         Some("root result" | "done")
                     )
                     && let Some(turn) = record["d"]["change"]["turn"].as_str()
-                    && !self.turns.iter().any(|seen| seen == turn)
+                    && !turns.iter().any(|seen| seen == turn)
                 {
-                    self.turns.push(turn.to_owned());
-                    self.gate.0.send(()).map_err(std::io::Error::other)?;
-                    self.gate.1.recv().map_err(std::io::Error::other)?;
+                    turns.push(turn.to_owned());
+                    reached
+                        .send(())
+                        .map_err(|error| StoreError::Io(error.to_string()))?;
+                    release
+                        .recv()
+                        .map_err(|error| StoreError::Io(error.to_string()))?;
                 }
             }
         }
@@ -495,17 +489,16 @@ async fn managed_test_session(
     let mut child_seed = StoredSession::new(model_id(FAST_SPEC), "/tmp");
     child_seed.id = id.id();
     let child_checkpoint = Arc::new(match sync_gate {
-        Some(gate) => SessionWriter::with_io(
-            id.id(),
-            TerminalSyncGate {
-                bytes: Vec::new(),
-                root: root.target.id(),
-                turns: Vec::new(),
-                gate,
-            },
-            1,
-        ),
-        None => SessionWriter::open_session(&state.path().join(SESSIONS_DIR), &child_seed).unwrap(),
+        Some(gate) => {
+            gated_writer(
+                state.path(),
+                &child_seed,
+                terminal_sync_gate(root.target.id(), gate),
+            )
+            .0
+        }
+        None => SessionWriter::open_session(&StateDir::from_path(state.path().into()), &child_seed)
+            .unwrap(),
     });
     child_checkpoint
         .bind_journal(handle.manager.journal())
@@ -1861,16 +1854,15 @@ fn failed_startup_checkpoint_retires_routing_on_close() {
     smol::block_on(async {
         let tmp = TempDir::new().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
-        let sessions_dir = storage.ensure_subdir(SESSIONS_DIR).unwrap();
         let state = srv.session.as_mut().unwrap();
         let id = state.handle.session_id.id();
         let input = state.input_tx().clone();
-        let lock = session_lock::claim(&sessions_dir, &id).unwrap().unwrap();
+        let lock = session_lock::claim(&storage, &id).unwrap().unwrap();
         let (result, ()) = smol::future::zip(
             headless::checkpoint_startup_config(state.handle.root(), state.coordinator()),
             async {
                 entering.recv_async().await.unwrap();
-                assert!(session_lock::claim(&sessions_dir, &id).unwrap().is_none());
+                assert!(session_lock::claim(&storage, &id).unwrap().is_none());
                 release.send_async(()).await.unwrap();
             },
         )
@@ -1886,7 +1878,7 @@ fn failed_startup_checkpoint_retires_routing_on_close() {
                 .is_err()
         );
         drop(lock);
-        assert!(session_lock::claim(&sessions_dir, &id).unwrap().is_some());
+        assert!(session_lock::claim(&storage, &id).unwrap().is_some());
         turns.assert_untouched();
     });
 }
@@ -1895,6 +1887,7 @@ fn failed_startup_checkpoint_retires_routing_on_close() {
 fn switching_back_to_session_preserves_intervening_append() {
     const OTHER_TITLE: &str = "title written by another owner";
     const NEW_DRAFT: &str = "draft after loading again";
+    const TITLE_KIND: &str = "title";
     smol::block_on(async {
         let cwd = TempDir::new().unwrap();
         let mut params = test_params(
@@ -1908,35 +1901,25 @@ fn switching_back_to_session_preserves_intervening_append() {
         let id = srv.session.as_ref().unwrap().handle.session_id.id();
         new_session(&mut srv, &request, &params).await.unwrap();
 
-        let dir = params.storage.ensure_subdir(SESSIONS_DIR).unwrap();
-        let lease = session_lock::claim(&dir, &id).unwrap().unwrap();
-        let path = dir.join(format!("{id}.jsonl"));
-        lease
-            .publication_guard()
-            .publish(|| {
-                let next_seq = read(&path)
-                    .unwrap()
-                    .split(|&byte| byte == b'\n')
-                    .filter(|line| !line.is_empty())
-                    .filter_map(|line| {
-                        serde_json::from_slice::<Value>(line).unwrap()["seq"].as_u64()
-                    })
-                    .max()
-                    .unwrap()
-                    + 1;
-                let mut record = serde_json::to_vec(
-                    &serde_json::json!({"t": "title", "seq": next_seq, "title": OTHER_TITLE}),
-                )
-                .unwrap();
-                record.push(b'\n');
-                let mut file = OpenOptions::new().append(true).open(&path).unwrap();
-                file.write_all(&record).unwrap();
-                file.sync_all().unwrap();
-            })
-            .unwrap()
+        let store = params.storage.store().unwrap();
+        let session_id = id.to_string();
+        let lease = session_lock::claim(&params.storage, &id).unwrap().unwrap();
+        let head = store.journal_head(&session_id).unwrap().unwrap();
+        let title =
+            serde_json::json!({"t": TITLE_KIND, "seq": head.next_seq, "title": OTHER_TITLE});
+        store
+            .append(
+                lease.lease(),
+                &session_id,
+                head.next_ord,
+                vec![RecordIn {
+                    kind: TITLE_KIND.into(),
+                    payload: title.to_string(),
+                }],
+            )
             .unwrap();
         lease.release().unwrap();
-        let prefix = read(&path).unwrap();
+        let prefix = store.load_all(&session_id).unwrap();
 
         let load = serde_json::json!({ "params": {
             "sessionId": id.to_string(), "cwd": cwd.path(), "mcpServers": []
@@ -1948,7 +1931,7 @@ fn switching_back_to_session_preserves_intervening_append() {
         handle.drain().await.unwrap();
         close_session(&mut srv).await;
 
-        assert!(read(&path).unwrap().starts_with(&prefix));
+        assert!(store.load_all(&session_id).unwrap().starts_with(&prefix));
         let loaded = StoredSession::load(id, &params.storage).unwrap();
         assert_eq!(loaded.title, OTHER_TITLE);
         assert_eq!(loaded.meta.input_draft.as_deref(), Some(NEW_DRAFT));
@@ -1968,8 +1951,9 @@ fn busy_session_load_keeps_active_session_and_same_id_can_retry() {
         let active = srv.session.as_ref().unwrap().handle.session_id.id();
         let mut seed = StoredSession::new(model_id(OFFLINE_SPEC), &cwd.path().to_string_lossy());
         seed.save(&params.storage).unwrap();
-        let dir = params.storage.ensure_subdir(SESSIONS_DIR).unwrap();
-        let lock = session_lock::claim(&dir, &seed.id).unwrap().unwrap();
+        let lock = session_lock::claim(&params.storage, &seed.id)
+            .unwrap()
+            .unwrap();
         let request = serde_json::json!({ "params": {
             "sessionId": seed.id.to_string(), "cwd": cwd.path(), "mcpServers": []
         }});
@@ -1986,10 +1970,18 @@ fn busy_session_load_keeps_active_session_and_same_id_can_retry() {
             srv.session.as_ref().unwrap().handle.session_id.id(),
             seed.id
         );
-        assert!(session_lock::claim(&dir, &seed.id).unwrap().is_none());
+        assert!(
+            session_lock::claim(&params.storage, &seed.id)
+                .unwrap()
+                .is_none()
+        );
         turns.assert_untouched();
         close_session(&mut srv).await;
-        assert!(session_lock::claim(&dir, &seed.id).unwrap().is_some());
+        assert!(
+            session_lock::claim(&params.storage, &seed.id)
+                .unwrap()
+                .is_some()
+        );
     });
 }
 
@@ -6335,17 +6327,16 @@ fn load_restores_saved_mode_and_thinking_over_config(legacy: bool) {
         let storage = StateDir::from_path(tmp.path().to_path_buf());
         session.save(&storage).unwrap();
         if legacy {
-            let path = storage
-                .path()
-                .join(SESSIONS_DIR)
-                .join(format!("{}.jsonl", session.id));
-            let records = std::fs::read_to_string(&path).unwrap();
-            let mut records: Vec<Value> = records
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
+            let store = storage.store().unwrap();
+            let session_id = session.id.to_string();
+            let mut records: Vec<Value> = store
+                .load_all(&session_id)
+                .unwrap()
+                .iter()
+                .map(|record| serde_json::from_str(&record.payload).unwrap())
                 .collect();
             records.retain(|record| !matches!(record["t"].as_str(), Some("agent" | "state")));
-            records[0]["v"] = Value::from(2);
+            records[0]["v"] = Value::from(LEGACY_LOG_VERSION);
             let meta = records
                 .iter_mut()
                 .find(|record| record["t"] == "meta")
@@ -6354,14 +6345,28 @@ fn load_restores_saved_mode_and_thinking_over_config(legacy: bool) {
             meta["plan_path"] = Value::String(plan.to_string_lossy().into_owned());
             meta["plan_written"] = Value::Bool(true);
             meta["thinking"] = serde_json::to_value(StoredThinking::Off).unwrap();
-            std::fs::write(
-                path,
-                records
-                    .iter()
-                    .map(|record| format!("{record}\n"))
-                    .collect::<String>(),
-            )
-            .unwrap();
+            store.delete_session(&session_id, None).unwrap();
+            let lease = store
+                .claim(&session_id, std::process::id(), None)
+                .unwrap()
+                .unwrap();
+            let head = NewSession {
+                id: session_id,
+                cwd: CwdKey::new(&session.cwd),
+                parent_id: None,
+                model: serde_json::to_string(&session.model).unwrap(),
+                log_version: LEGACY_LOG_VERSION,
+                created_at: session.created_at,
+            };
+            let records = records
+                .iter()
+                .map(|record| RecordIn {
+                    kind: record["t"].as_str().unwrap().to_owned(),
+                    payload: record.to_string(),
+                })
+                .collect();
+            store.publish_session(&lease, head, records).unwrap();
+            store.release(&lease).unwrap();
         }
         let model = providers.model(&thinking_model).unwrap();
         assert_eq!(model.supports_thinking(), Some(true));
@@ -6505,9 +6510,8 @@ fn failed_load_keeps_active_session_without_replaying_transcript() {
         )
         .await
         .unwrap();
-        let sessions_dir = params.storage.ensure_subdir(SESSIONS_DIR).unwrap();
         assert!(
-            session_lock::claim(&sessions_dir, &candidate.id)
+            session_lock::claim(&params.storage, &candidate.id)
                 .unwrap()
                 .is_some()
         );
@@ -6755,9 +6759,11 @@ fn load_rejects_session_open_elsewhere() {
     session.save(&dir).unwrap();
     let id = session.id;
 
-    let sessions_dir = dir.ensure_subdir(SESSIONS_DIR).unwrap();
-    let lock = session_lock::lock_path(&sessions_dir, &id);
-    std::fs::write(&lock, FAKE_PID.to_string()).unwrap();
+    let store = dir.store().unwrap();
+    let lease = store
+        .claim(&id.to_string(), FAKE_PID, None)
+        .unwrap()
+        .unwrap();
     let err = open_stored_session_for_test(&dir, id).err().unwrap();
     assert_eq!(err.code, AcpError::internal_error().code);
     assert_eq!(
@@ -6765,7 +6771,7 @@ fn load_rejects_session_open_elsewhere() {
         Some(Value::String(session_lock::OPEN_ELSEWHERE_MSG.to_owned()))
     );
 
-    std::fs::remove_file(&lock).unwrap();
+    store.release(&lease).unwrap();
     assert!(open_stored_session_for_test(&dir, id).is_ok());
 }
 

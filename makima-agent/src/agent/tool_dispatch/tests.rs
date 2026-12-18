@@ -1,6 +1,7 @@
 use crate::SubmitWhen;
+use crate::test_util::stored_records;
 use makima_domain::ModelId;
-use std::fs::read_to_string;
+use makima_storage::StateDir;
 use std::future::ready;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -4091,10 +4092,11 @@ fn a_moved_call_returns_a_receipt_and_saves_its_output() {
         let (release_tx, release_rx) = flume::bounded(1);
         let ctx = slow_tool_ctx(&event_tx, started_tx, release_rx);
         let dir = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(dir.path().to_path_buf());
         let mut session = StoredSession::new(ModelId::new("test", "test"), "/test");
         let root = AgentId::generate();
         session.bind_root_id(root).unwrap();
-        let writer = SessionWriter::open_session(dir.path(), &session).unwrap();
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
         let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
         journal.bind_writer(writer).unwrap();
         let mut history = History::new(Vec::new()).with_journal(root, Arc::clone(&journal));
@@ -4137,13 +4139,14 @@ fn a_moved_call_returns_a_receipt_and_saves_its_output() {
         let output = done.output;
         assert_eq!(output.as_text(), SLOW_OUTPUT);
         journal.flush().await.unwrap();
-        let log = read_to_string(dir.path().join(format!("{}.jsonl", session.id))).unwrap();
-        let saved: Vec<_> = log
-            .lines()
-            .filter_map(|line| match serde_json::from_str::<Record>(line).unwrap() {
-                Record::Out { id, d } if id == SLOW_ID => Some(d),
-                _ => None,
-            })
+        let saved: Vec<_> = stored_records(&*storage.store().unwrap(), &session, 0)
+            .into_iter()
+            .filter_map(
+                |record| match serde_json::from_value::<Record>(record).unwrap() {
+                    Record::Out { id, d } if id == SLOW_ID => Some(d),
+                    _ => None,
+                },
+            )
             .collect();
         assert_eq!(saved.len(), 1);
         assert_eq!(

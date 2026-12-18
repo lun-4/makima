@@ -112,7 +112,8 @@ local function chunk_event(payload)
   end
   local value = envelope
   if type(envelope.bytes) == "string" then
-    value = makima.json.decode(makima.base64.decode(envelope.bytes))
+    local bytes = makima.base64.decode(envelope.bytes)
+    value = bytes and makima.json.decode(bytes)
   end
   if type(value) ~= "table" then
     return nil, INVALID .. "invalid chunk payload"

@@ -23,8 +23,6 @@ use super::{
     dispatch_option_change, prepare_terminal_handoff,
 };
 
-pub(super) const REWIND_UNCERTAIN: &str = "Rewind applied, but durability is uncertain";
-
 const MOVED_BACKGROUND_PREFIX: &str = "Moved to the background: ";
 
 pub(super) enum WakeOperation {
@@ -79,20 +77,13 @@ impl EventLoop<'_> {
         rt.app.rewind_pending = false;
         let (manager, root) = rt.handles.manager_and_root();
         match result {
-            Ok(RewindOutcome::Fork {
-                history,
-                draft,
-                warning,
-            }) => {
+            Ok(RewindOutcome::Fork { history, draft }) => {
                 rt.app.refresh_session_projection();
                 if agent == root {
                     rt.app.finish_root_rewind(draft);
                 } else {
                     rt.app
                         .finish_child_rewind(manager.reference(agent), history, draft);
-                }
-                if let Some(warning) = warning {
-                    rt.app.flash(format!("{REWIND_UNCERTAIN}: {warning}"));
                 }
             }
             Ok(RewindOutcome::PlanningSession(parent)) if agent == root => {
@@ -347,7 +338,7 @@ impl EventLoop<'_> {
                 }) {
                     Ok(edited) => {
                         self.sessions[idx].app.refresh_at_ref_labels(&edited);
-                        self.sessions[idx].app.input_box.set_input(edited);
+                        self.sessions[idx].app.input_box.edit_input(&edited, 0);
                     }
                     Err(e) => self.sessions[idx].app.flash(e),
                 }

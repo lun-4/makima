@@ -2108,6 +2108,8 @@ impl SessionJournal {
         }
     }
 
+    /// Records the config with `admission`, the changes that admit the turn
+    /// it was prepared for, in one commit, so neither lands without the other.
     pub(crate) fn record_config_with_context_for(
         &self,
         incarnation: JournalIncarnation,
@@ -2115,6 +2117,7 @@ impl SessionJournal {
         config: StoredAgentConfig,
         options: Option<StoredOptions>,
         context_updates: Vec<ContextUpdate>,
+        admission: Vec<JournalChange>,
     ) -> Result<u64, JournalError> {
         self.record_config_bound(
             Some(incarnation.clone()),
@@ -2123,9 +2126,11 @@ impl SessionJournal {
             config,
             options,
             context_updates,
+            admission,
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn record_config_bound(
         &self,
         incarnation: Option<JournalIncarnation>,
@@ -2134,6 +2139,7 @@ impl SessionJournal {
         mut config: StoredAgentConfig,
         options: Option<StoredOptions>,
         context_updates: Vec<ContextUpdate>,
+        admission: Vec<JournalChange>,
     ) -> Result<u64, JournalError> {
         self.commit_with(|snapshot| {
             let latest = snapshot
@@ -2149,21 +2155,15 @@ impl SessionJournal {
                     .map(|config| config.options.clone())
                     .unwrap_or(config.options.clone())
             });
-            if latest == Some(&config) {
-                return JournalCommit {
-                    incarnations: incarnation.into_iter().collect(),
-                    context_updates,
-                    ..Default::default()
-                };
-            }
+            let config = (latest != Some(&config)).then_some(JournalChange {
+                agent: Some(agent),
+                generation,
+                change: StateChange::Config(config),
+            });
             JournalCommit {
                 incarnations: incarnation.into_iter().collect(),
                 context_updates,
-                changes: vec![JournalChange {
-                    agent: Some(agent),
-                    generation,
-                    change: StateChange::Config(config),
-                }],
+                changes: config.into_iter().chain(admission).collect(),
                 ..Default::default()
             }
         })
@@ -2309,10 +2309,7 @@ impl SessionJournal {
         for address in Self::state_addresses(&commit) {
             state.plugin_state.reservations.remove(&address);
         }
-        if let Ok(ack) = &ack {
-            if let Some(error) = &ack.warning {
-                tracing::warn!(%error, "agent revision is visible but durability is uncertain");
-            }
+        if ack.is_ok() {
             let histories = commit.histories.keys().copied().collect();
             let history_epochs = Self::changed_history_epochs(&entry.snapshot, &commit);
             let merge = |snapshot: &mut SessionJournalSnapshot| {

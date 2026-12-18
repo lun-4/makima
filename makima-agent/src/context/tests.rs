@@ -14,6 +14,7 @@ use crate::{
 };
 use makima_domain::ModelId;
 use makima_domain::PostLevel;
+use makima_storage::StateDir;
 use makima_storage::session_state::{StateChange, StoredAgentLifecycle, StoredAgentRecord};
 use makima_storage::test_util::test_record;
 use serde_json::{Value, json};
@@ -499,10 +500,11 @@ fn reload_context_recovers_complete_context_at_each_durable_prefix() {
     const MODEL: &str = "test/model";
     const CWD: &str = "/tmp";
     let directory = tempfile::tempdir().unwrap();
+    let state = StateDir::from_path(directory.path().to_path_buf());
     let mut session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
     let root = AgentId::generate();
     session.bind_root_id(root).unwrap();
-    let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
+    let writer = SessionWriter::open_session(&state, &session).unwrap();
     let fixture = Fixture {
         journal: Arc::new(SessionJournal::from_session(&session).unwrap()),
         root,
@@ -530,9 +532,8 @@ fn reload_context_recovers_complete_context_at_each_durable_prefix() {
     smol::block_on(writer.append(Vec::new())).unwrap();
     smol::block_on(writer.close()).unwrap();
 
-    let path = directory.path().join(format!("{}.jsonl", session.id));
     let (mut saw_baseline, mut saw_reload) = (false, false);
-    for_each_durable_prefix(&path, false, |candidate| {
+    for_each_durable_prefix(&state, session.id, false, |candidate| {
         let session = candidate.session();
         if session.root_agent_id() != Some(root) {
             return;
