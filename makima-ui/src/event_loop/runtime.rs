@@ -231,6 +231,7 @@ impl PreparedSessionRuntime {
             .writer()
             .expect("persistent session");
         let prepared = self.prepared;
+        let created = !prepared.session().was_existing();
         let probe = guard.clone();
         let published = smol::block_on(async move {
             validate_publication_guard(probe).await?;
@@ -238,7 +239,14 @@ impl PreparedSessionRuntime {
         });
         let session = match published {
             Ok(session) => session,
-            Err(error) => return Err((error, session_lock)),
+            Err(error) => {
+                // A session created here that failed to publish, as during
+                // a store outage, must not land empty once the store is back.
+                if created {
+                    checkpoint.abandon();
+                }
+                return Err((error, session_lock));
+            }
         };
         self.opened.insert(session.session_id.id());
         if let Some(provider) = self.provider {

@@ -5,7 +5,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use color_eyre::Result;
+use color_eyre::{Report, Result};
 
 use makima_agent::actor::ActorIdentity;
 use makima_agent::config_change::ConfigChangeError;
@@ -21,7 +21,7 @@ use makima_storage::StateDir;
 use makima_storage::defaults::{DefaultsStore, SavedDefaults};
 use makima_storage::session_lock::{self};
 use makima_storage::sessions::SessionError;
-use makima_storage::store::StoreError;
+use makima_storage::store::{StoreError, StoreStatus};
 use serde_json::json;
 use tracing::warn;
 
@@ -45,6 +45,9 @@ pub(super) const DRAFT_CARRIED: &str = "Kept your unsent prompt in the new sessi
 const FOCUS_CHECK_FAILED: &str = "could not check whether the session is open elsewhere";
 pub(super) const LOAD_PLANNING_ACTION: &str = "load the planning session";
 pub(super) const LOAD_FOCUS_ACTION: &str = "load the session";
+pub(super) const NEW_SESSION_ACTION: &str = "start a new session";
+const NEW_TAB_ACTION: &str = "open a new tab";
+const OPEN_SESSION_ACTION: &str = "open the session";
 
 /// What a runtime opened off the loop is for.
 pub(super) enum Opening {
@@ -488,7 +491,9 @@ impl EventLoop<'_> {
             // A panic still answers, or the session would stay opening and
             // its tab held for good.
             let result = match panic::catch_unwind(AssertUnwindSafe(|| open(&ctx))) {
-                Ok(opened) => opened.map(Box::new).map_err(|error| error.to_string()),
+                Ok(opened) => opened
+                    .map(Box::new)
+                    .map_err(|error| open_failure(&ctx.storage, &opening, &error)),
                 Err(_) => Err(OPEN_PANICKED.into()),
             };
             let _ = internal_tx.send(InternalEvent::RuntimeOpened { opening, result });
@@ -1028,6 +1033,31 @@ impl EventLoop<'_> {
         };
         self.bring_up(target, *session);
     }
+}
+
+/// What an open that failed tells the user: while the store is out of reach,
+/// which step the outage stopped rather than the bare store error, which
+/// reads like the status bar's own notice. Blocking.
+fn open_failure(storage: &StateDir, opening: &Opening, error: &Report) -> String {
+    let disconnected = storage
+        .store()
+        .is_ok_and(|store| matches!(store.status(), StoreStatus::Disconnected { .. }));
+    if !disconnected {
+        return error.to_string();
+    }
+    let action = match opening {
+        Opening::NewTab { .. } => NEW_TAB_ACTION,
+        Opening::Placed {
+            target:
+                RuntimeTarget::Replace {
+                    kind: Some(SessionReplacementKind::Reset { .. }),
+                    ..
+                },
+            ..
+        } => NEW_SESSION_ACTION,
+        Opening::Placed { .. } => OPEN_SESSION_ACTION,
+    };
+    disconnected_flash(action)
 }
 
 /// Blocking: the stored session and whether a live process elsewhere holds it.

@@ -332,6 +332,12 @@ impl SessionPersistence {
         Ok(())
     }
 
+    /// Closes the writer without waiting, dropping what it holds: for a
+    /// session that was never published and must not be.
+    pub fn abandon(&self) {
+        drop(self.0.close());
+    }
+
     /// See [`SessionWriter::settle`].
     pub async fn settle(&self) -> Result<(), OpenSessionError> {
         Ok(self.0.settle().await?)
@@ -679,7 +685,14 @@ pub async fn prepare(
                     .as_mut()
                     .ok_or_else(|| OpenSessionError::Compose(REUSE_UNAVAILABLE.into()))?;
                 let writer = Arc::new(SessionWriter::open_leased(storage, &stored, lease)?);
-                writer.append(Vec::new()).await?;
+                if let Err(error) = writer.append(Vec::new()).await {
+                    // A new session that could not publish, as during a
+                    // store outage, must not land empty once it is back.
+                    if !was_existing {
+                        drop(writer.close());
+                    }
+                    return Err(error.into());
+                }
                 writer
             }
         };

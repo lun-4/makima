@@ -6,6 +6,8 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use test_case::test_case;
 
+use super::super::lifecycle::NEW_SESSION_ACTION;
+use super::super::runtime::disconnected_flash;
 use super::*;
 use crate::components::status_bar::STORAGE_DISCONNECTED_LABEL;
 
@@ -115,4 +117,83 @@ fn storage_status_transition_marks_dirty() {
 
         assert!(!shows_outage(event_loop));
     });
+}
+
+/// `/new` while the store is unreachable says which step failed, and leaves
+/// the tab on its session with no other session stored.
+#[test]
+fn new_session_during_an_outage_says_why_and_leaves_the_tab() {
+    with_event_loop(|event_loop| {
+        let storage = event_loop.ctx.storage.clone();
+        let fault = Arc::new(FaultStore::new(storage.store().unwrap()));
+        store::install(&storage, fault.clone());
+        let old = event_loop.sessions[0].id();
+        disconnect(&fault);
+        let request = SessionReplacementRequest {
+            session: AppSession::new(
+                event_loop.ctx.model_slot.load().model.id.clone(),
+                &event_loop.ctx.workspace_cwd,
+            ),
+            kind: SessionReplacementKind::Reset { ended_id: old },
+            provider: None,
+        };
+
+        event_loop.request_replacement(0, request);
+        pump_until(event_loop, |event_loop| {
+            !event_loop.sessions[0].app.replacement_pending
+        });
+
+        let expected = disconnected_flash(NEW_SESSION_ACTION);
+        let app = &event_loop.sessions[0].app;
+        assert_eq!(app.status_bar.flash_text(), Some(expected.as_str()));
+        assert_eq!(event_loop.sessions[0].id(), old);
+        reconnect(&fault);
+        let stored: Vec<_> = AppSession::list_all(&storage)
+            .unwrap()
+            .into_iter()
+            .map(|summary| summary.id)
+            .collect();
+        assert_eq!(stored, [old]);
+    });
+}
+
+/// A new session whose activation met an outage stops its writer, so what
+/// it could not publish never lands once the store is back.
+#[test]
+fn new_session_that_failed_to_publish_stops_its_writer() {
+    const NEVER_STOPPED: &str = "the writer of an unpublished session kept retrying";
+    with_event_loop(|event_loop| {
+        let storage = event_loop.ctx.storage.clone();
+        let fault = Arc::new(FaultStore::new(storage.store().unwrap()));
+        store::install(&storage, fault.clone());
+        let prepared = event_loop
+            .ctx
+            .prepare_runtime(event_loop.blank_seed(None).0)
+            .unwrap();
+        let writer = prepared.prepared.session().writer().unwrap();
+        disconnect(&fault);
+
+        assert!(prepared.activate(&event_loop.ctx.model_slot, None).is_err());
+
+        let stopped = smol::block_on(or(async { writer.settle().await.is_err() }, async {
+            smol::Timer::after(HANG_GUARD).await;
+            false
+        }));
+        assert!(stopped, "{NEVER_STOPPED}");
+        reconnect(&fault);
+    });
+}
+
+fn disconnect(fault: &FaultStore) {
+    fault.set_status(Some(StoreStatus::Disconnected {
+        since_ms: OUTAGE_SINCE_MS,
+    }));
+    fault.fail_writes(Some(StoreError::Disconnected));
+    fault.fail_reads(Some(StoreError::Disconnected));
+}
+
+fn reconnect(fault: &FaultStore) {
+    fault.fail_writes(None);
+    fault.fail_reads(None);
+    fault.set_status(None);
 }
