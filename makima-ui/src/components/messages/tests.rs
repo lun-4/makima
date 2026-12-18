@@ -3144,7 +3144,10 @@ fn plugin_labels_render_and_select_by_display_width() {
     let mut labels = MessageLabels::new(host.event_handle());
     labels.observe(&Arc::new(journal.snapshot()));
     let mut panel = MessagesPanel::new(
-        UiConfig::default(),
+        UiConfig {
+            copy_markdown: false,
+            ..UiConfig::default()
+        },
         host.event_handle(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );

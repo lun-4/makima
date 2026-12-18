@@ -7759,7 +7759,7 @@ makima.ui.markdown({text}, {width})
 
 Renders Markdown into styled lines ready to display in a buffer.
 Each span's style is either a named string ("bold", "heading",
-"inline_code", etc.) or a `{fg, bold?, italic?, underline?}` table
+"inline_code", "link", etc.) or a `{fg, bold?, italic?, underline?}` table
 for syntax-highlighted code blocks.
 
 **Parameters:**

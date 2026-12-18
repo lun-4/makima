@@ -109,7 +109,9 @@ Every scrollable surface has a draggable scrollbar. Chips, menu rows, pickers, d
 | Click a status or top bar chip | Open its menu, picker, or action |
 | Click a picker or menu row | Select and confirm that row |
 | Click outside a modal | Close it, like `Esc` |
-| Click and drag over text | Select text as before |
+| Click and drag over text | Select text, and copy it on release |
+
+Messages are copied as Markdown. The selection decides how much markup comes along: a word inside a heading is just that word, a heading with the paragraph below it keeps its `#`. Start on a bullet, number, or quote bar to take the marker too. To copy text the way it is drawn, turn off [`ui.copy_markdown`](/docs/configuration/#ui).
 
 ## Plugins
 

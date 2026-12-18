@@ -352,12 +352,13 @@ impl LineBreaks {
         let mut line_starts = Vec::new();
         let mut word_wraps = Vec::new();
         let mut row: u16 = 0;
+        let quote_bar = theme::current().quote_bar();
         for line in lines {
             // Continuation rows belong to the line above, so they do not start
             // one. They are still walked at their real height: a stale segment
             // holds rows wrapped for a wider terminal, and counting one row
             // each slides every later bit off its row.
-            if !is_bar_continuation(line) {
+            if !is_bar_continuation(line, quote_bar) {
                 set_bit(&mut line_starts, row);
             }
             wrap::breaks(line, width, |kind| {
@@ -389,9 +390,11 @@ impl LineBreaks {
     }
 }
 
-fn is_bar_continuation(line: &Line<'_>) -> bool {
+/// In a list, the indentation comes before the bar and is styled as part of it.
+fn is_bar_continuation(line: &Line<'_>, quote_bar: Style) -> bool {
     line.spans
-        .first()
+        .iter()
+        .find(|s| s.style != quote_bar || !s.content.trim().is_empty())
         .is_some_and(|s| s.content.as_ref() == CODE_BAR_WRAP)
 }
 
