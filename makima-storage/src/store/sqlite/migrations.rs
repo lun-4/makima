@@ -11,6 +11,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     rewriting_phase,
     imported_logs,
     deleted_sessions,
+    deleted_by,
 ];
 
 const INITIAL_SCHEMA: &str = "
@@ -129,14 +130,23 @@ CREATE TABLE IF NOT EXISTS imported_logs (
 ) STRICT;
 ";
 
-/// Sessions deleted and not published again since. `revoked_token` is the
-/// lease of another owner the delete dropped, so that owner's late beat
-/// cannot claim the id back as if it were a session not yet published.
+/// Sessions deleted and not published again since, so a late beat of an
+/// earlier owner cannot claim the id back as if it were a session not yet
+/// published. Migration 5 renames `revoked_token`.
 const DELETED_SESSIONS: &str = "
 CREATE TABLE deleted_sessions (
   session_id TEXT PRIMARY KEY,
   revoked_token TEXT
 ) STRICT;
+";
+
+/// `deleted_by` is the lease the delete ran under, the only one that may
+/// claim the id again (to publish it anew); a stalled owner's lease is not,
+/// even when the deleter took it over first. Tokens the old column revoked
+/// mean nothing now.
+const DELETED_BY: &str = "
+ALTER TABLE deleted_sessions RENAME COLUMN revoked_token TO deleted_by;
+UPDATE deleted_sessions SET deleted_by = NULL;
 ";
 
 fn initial_schema(tx: &Transaction) -> rusqlite::Result<()> {
@@ -153,6 +163,10 @@ fn imported_logs(tx: &Transaction) -> rusqlite::Result<()> {
 
 fn deleted_sessions(tx: &Transaction) -> rusqlite::Result<()> {
     tx.execute_batch(DELETED_SESSIONS)
+}
+
+fn deleted_by(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(DELETED_BY)
 }
 
 fn user_version(conn: &Connection) -> rusqlite::Result<u32> {

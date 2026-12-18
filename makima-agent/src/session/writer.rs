@@ -57,6 +57,7 @@ const CLOSED: &str = "session writer closed";
 const ABANDONED: &str = "restart makima to retry";
 const STALLED: &str = "the store has not confirmed a write";
 const SEQUENCE_EXHAUSTED: &str = "session sequence exhausted";
+const DELETED: &str = "the session was deleted";
 const FORK_NEEDS_APPEND_FORK: &str = "fork records require append_fork";
 const APPEND_FORK_NEEDS_FORK: &str = "append_fork requires a fork record";
 
@@ -355,6 +356,8 @@ enum Failure {
     Transient,
     /// Another owner took the session, or the journal moved underneath.
     Terminal,
+    /// The session no longer exists: what it still holds can never land.
+    Deleted,
 }
 
 fn failure(error: &SessionError) -> Failure {
@@ -367,6 +370,8 @@ fn failure(error: &SessionError) -> Failure {
             | StoreError::AppendConflict { .. }
             | StoreError::TooLarge { .. },
         ) => Failure::Terminal,
+        SessionError::Store(StoreError::NotFound(_))
+        | SessionError::Storage(StorageError::NotFound(_)) => Failure::Deleted,
         _ => Failure::Transient,
     }
 }
@@ -605,9 +610,11 @@ impl Actor {
             if kind != Failure::Unreachable {
                 attempts += 1;
             }
-            if kind == Failure::Terminal || attempts == MAX_INITIALIZE_ATTEMPTS {
+            if matches!(kind, Failure::Terminal | Failure::Deleted)
+                || attempts == MAX_INITIALIZE_ATTEMPTS
+            {
                 let error = self.abandon(format!("{error}; gave up after {attempts} attempts"));
-                self.refuse(error).await;
+                self.refuse(error, false).await;
                 return false;
             }
             let error = writer_error(self.session_id, error);
@@ -806,6 +813,11 @@ impl Actor {
                     }
                 }
             }
+            if kind == Failure::Deleted {
+                let replies = mem::take(&mut batch.replies);
+                self.discard_deleted(batch.count, replies).await;
+                return Written::Ended(false);
+            }
             if kind == Failure::Terminal {
                 let error = self.abandon(&error);
                 if batch.atomic {
@@ -814,7 +826,7 @@ impl Actor {
                 for reply in mem::take(&mut batch.replies) {
                     let _ = reply.send(Err(error.clone()));
                 }
-                self.refuse(error).await;
+                self.refuse(error, false).await;
                 return Written::Ended(false);
             }
             let error = writer_error(self.session_id, error);
@@ -870,7 +882,10 @@ impl Actor {
                     self.head_unknown = false;
                     return true;
                 }
-                Ok(None) => StoreError::NotFound(self.session_id.to_string()),
+                Ok(None) => {
+                    self.discard_deleted(0, Vec::new()).await;
+                    return false;
+                }
                 Err(error) => error,
             };
             let unreachable = failure(&SessionError::Store(error.clone())) == Failure::Unreachable;
@@ -957,9 +972,30 @@ impl Actor {
         error
     }
 
+    /// The session was deleted: the `count` records being written, and every
+    /// one queued or still to come, are dropped and no longer unsaved.
+    async fn discard_deleted(&mut self, count: usize, replies: Vec<Reply>) {
+        let dropped = {
+            let mut status = self.status.lock_unpoisoned();
+            let dropped = status.unsaved_records;
+            status.unsaved_records -= count;
+            dropped
+        };
+        let error = writer_error(
+            self.session_id,
+            format!("{DELETED}; dropped {dropped} unsaved records"),
+        );
+        warn!(session_id = %self.session_id, dropped, "session deleted while it had unsaved records");
+        self.report(Some(error.clone()));
+        for reply in replies {
+            let _ = reply.send(Err(error.clone()));
+        }
+        self.refuse(error, true).await;
+    }
+
     /// Fails every request from now on, until a close. Plain records stay
-    /// counted as unsaved: they never reached the store.
-    async fn refuse(&mut self, error: WriterError) {
+    /// counted as unsaved, as they never reached the store, unless `drops`.
+    async fn refuse(&mut self, error: WriterError, drops: bool) {
         loop {
             let request = match self.pending.pop_front() {
                 Some(request) => request,
@@ -973,7 +1009,7 @@ impl Actor {
                 self.close_if_requested();
                 return;
             }
-            if request.payload.is_atomic() {
+            if drops || request.payload.is_atomic() {
                 self.status.lock_unpoisoned().unsaved_records -= request.payload.count();
             }
             let _ = request.reply.send(Err(error.clone()));

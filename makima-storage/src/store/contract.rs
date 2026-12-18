@@ -499,6 +499,21 @@ pub fn heartbeat_states(make: &MakeStore) {
         !store.open_elsewhere(&deleted, None).unwrap(),
         "a lost beat leaves no lease behind"
     );
+
+    let (deleted, stalled) = published(store);
+    clock.advance(PAST_STALE);
+    let deleter = claim(store, &deleted);
+    store.delete_session(&deleted, Some(&deleter)).unwrap();
+    store.release(&deleter).unwrap();
+    assert_eq!(
+        store.heartbeat(&stalled).unwrap(),
+        LockBeat::Lost,
+        "session deleted under a lease taken from its stalled owner"
+    );
+    assert!(
+        !store.open_elsewhere(&deleted, None).unwrap(),
+        "a lost beat leaves no lease behind"
+    );
 }
 
 pub fn claim_with_previous_keeps_token(make: &MakeStore) {

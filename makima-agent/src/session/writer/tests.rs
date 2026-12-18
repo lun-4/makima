@@ -1,6 +1,6 @@
 use super::{
-    ABANDONED, CLOSED, INITIAL_BACKOFF, MAX_INITIALIZE_ATTEMPTS, OUTCOME_UNKNOWN, Record, STALLED,
-    SessionWriter, StoredSession, Target, WriterStatus, forget,
+    ABANDONED, CLOSED, DELETED, INITIAL_BACKOFF, MAX_INITIALIZE_ATTEMPTS, OUTCOME_UNKNOWN, Record,
+    STALLED, SessionWriter, StoredSession, Target, WriterStatus, forget,
 };
 use crate::journal::{JournalChange, JournalCommit, SessionJournal};
 use crate::test_util::{GateCall, GateStore, HANG_GUARD, gated_writer, poll_until, stored_records};
@@ -10,18 +10,19 @@ use makima_domain::id::{AgentId, MakimaId};
 use makima_domain::{ModelId, Post, PostLevel, StoredTokenUsage};
 use makima_providers::{Message, TokenUsage};
 use makima_storage::StateDir;
-use makima_storage::session_lock;
+use makima_storage::session_lock::{self, LockBeat, STALE_AFTER};
 use makima_storage::session_state::StateChange;
 use makima_storage::sessions::{LegacyPlan, SESSIONS_DIR, SessionMeta, StoredPost, load_jsonl};
 use makima_storage::store::{
     CwdKey, LeaseToken, NewSession, RecordIn, SqliteStore, Store, StoreError, StoreStatus,
-    WRITE_BATCH_BYTES, fault::FaultStore,
+    WRITE_BATCH_BYTES, contract::ManualClock, fault::FaultStore, install,
 };
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
     fs, mem,
     path::Path,
+    process,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -866,6 +867,43 @@ fn atomic_outcome_is_read_from_the_records_it_wrote(committed: bool) {
         };
         assert_eq!(stored, expected);
         assert_eq!(writer.status().unsaved_records, 0);
+    });
+}
+
+/// Another makima deletes a session while its owner stalls past staleness,
+/// taking the stale lease over first. The owner's next beat is lost, and
+/// its writer drops what it could not save instead of retrying forever.
+#[test]
+fn session_deleted_while_its_owner_stalled_is_lost_and_dropped() {
+    smol::block_on(async {
+        const UNSAVED: &str = "written after the delete";
+        let (tmp, dir) = state();
+        let clock = ManualClock::default();
+        let sqlite = Arc::new(SqliteStore::open_with_clock(tmp.path(), clock.clock()).unwrap());
+        let (gate, appends) = failing_appends(0, injected());
+        let store: Arc<dyn Store> = Arc::new(GateStore::new(Arc::clone(&sqlite) as _, gate));
+        install(&dir, Arc::clone(&store));
+        let session = session();
+        let id = session.id.to_string();
+        let mut owner = session_lock::claim(&dir, &session.id).unwrap().unwrap();
+        let writer = SessionWriter::open_leased(&dir, &session, &mut owner).unwrap();
+        writer.append(Vec::new()).await.unwrap();
+
+        clock.advance(STALE_AFTER * 2);
+        let deleter = store.claim(&id, process::id(), None).unwrap().unwrap();
+        store.delete_session(&id, Some(&deleter)).unwrap();
+        store.release(&deleter).unwrap();
+
+        assert_eq!(owner.heartbeat().unwrap(), LockBeat::Lost);
+        let error = writer.append(vec![output(UNSAVED)]).await.unwrap_err();
+        assert!(error.message.contains(DELETED), "{error:?}");
+        assert!(writer.settle().await.is_err());
+        let status = writer.status();
+        assert_eq!(status.unsaved_records, 0);
+        assert!(status.error.unwrap().message.contains(DELETED));
+        assert_eq!(appends.load(Ordering::SeqCst), 1);
+        assert!(!store.open_elsewhere(&id, None).unwrap());
+        assert!(store.journal_head(&id).unwrap().is_none());
     });
 }
 

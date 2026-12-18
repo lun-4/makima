@@ -632,41 +632,39 @@ fn new_token() -> Result<String, StoreError> {
 }
 
 /// `None` while the session was not deleted since it was last published;
-/// otherwise the lease token the delete took from another owner, if any.
+/// otherwise the token of the lease the delete ran under, if any.
 pub(super) fn deleted(
     conn: &Connection,
     session_id: &str,
 ) -> Result<Option<Option<String>>, StoreError> {
     Ok(conn
         .query_row(
-            "SELECT revoked_token FROM deleted_sessions WHERE session_id = ?1",
+            "SELECT deleted_by FROM deleted_sessions WHERE session_id = ?1",
             [session_id],
             |row| row.get(0),
         )
         .optional()?)
 }
 
-/// Records a delete and the lease it takes from an owner other than `own`.
+/// Records a delete run under `own`.
 pub(super) fn mark_deleted(
     conn: &Connection,
     session_id: &str,
     own: Option<&LeaseToken>,
 ) -> Result<(), StoreError> {
-    let revoked = lease_row(conn, session_id)?
-        .map(|(token, _)| token)
-        .filter(|token| own.is_none_or(|own| own.token != *token));
     conn.execute(
-        "INSERT OR REPLACE INTO deleted_sessions (session_id, revoked_token) VALUES (?1, ?2)",
-        params![session_id, revoked],
+        "INSERT OR REPLACE INTO deleted_sessions (session_id, deleted_by) VALUES (?1, ?2)",
+        params![session_id, own.map(|own| &own.token)],
     )?;
     Ok(())
 }
 
 /// Takes the lease when it is absent, stale, or already `previous`'s, which
 /// then keeps its token. Sessions being imported or deleted cannot be
-/// claimed, nor can a deleted one with the lease its delete revoked: the
-/// stalled owner's beat would otherwise take it back as if it were a session
-/// not yet published.
+/// claimed, nor can a deleted one with any earlier lease but the one its
+/// delete ran under: a stalled owner's beat would otherwise take it back as
+/// if it were a session not yet published, even when the deleter took the
+/// stale lease over first.
 pub(super) fn claim(
     conn: &Connection,
     session_id: &str,
@@ -679,7 +677,8 @@ pub(super) fn claim(
         return Ok(None);
     }
     if let Some(previous) = previous
-        && deleted(conn, session_id)?.flatten() == Some(previous.token.clone())
+        && let Some(deleted_by) = deleted(conn, session_id)?
+        && deleted_by.as_ref() != Some(&previous.token)
     {
         return Ok(None);
     }
