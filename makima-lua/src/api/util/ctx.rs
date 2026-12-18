@@ -33,6 +33,8 @@ const DEADLINE_ALREADY_SET_MSG: &str = "ctx:set_deadline() already called";
 const NOT_A_MODEL_CALL_MSG: &str =
     "background: only the handler of a model's tool call can move to the background";
 const NO_SESSION_MSG: &str = "background: this call has no live session";
+const NO_AGENT_TURN_MSG: &str =
+    "stop_background: only a call in an agent's turn can stop background calls";
 
 /// `ctx:tool_claim()`: the turn and activation that attributed this call.
 #[derive(Serialize)]
@@ -780,7 +782,7 @@ impl UserData for LuaCtx {
             };
             try_pair!(this.validate_origin(lua));
             let Some(turn) = &agent.managed_turn else {
-                return Ok(err_pair(NO_SESSION_MSG));
+                return Ok(err_pair(NO_AGENT_TURN_MSG));
             };
             match turn.manager().stop_call(turn.agent_id(), &id) {
                 Ok(()) => Ok((Some(true), None)),
