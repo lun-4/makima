@@ -239,6 +239,15 @@ impl DiskThemesProvider {
         }
     }
 
+    /// Reads the saved name on the blocking pool, so the first theme lookup
+    /// on the UI thread finds it cached instead of calling the store.
+    pub(crate) fn preload_persisted(self: &Arc<Self>) {
+        let provider = Arc::clone(self);
+        smol::block_on(smol::unblock(move || {
+            provider.persisted_name();
+        }));
+    }
+
     /// Explicit dirs; tests build one on a tempdir and never call `default`.
     #[cfg(test)]
     pub(crate) fn new(storage: Option<StateDir>, themes_root: PathBuf) -> Self {
@@ -1740,6 +1749,24 @@ background = \"#000000\"
             makima_storage::theme::read_theme_name(&dir).filter(|name| name == DEFAULT_THEME)
         }));
         assert!(stored.is_some());
+    }
+
+    #[test]
+    fn preloaded_persisted_name_needs_no_store_call() {
+        const SAVED: &str = "gruvbox";
+        let (_tmp, p) = disk_provider_fixture();
+        let dir = p.storage.clone().unwrap();
+        makima_storage::theme::persist_theme_name(&dir, SAVED);
+        install(
+            &dir,
+            Arc::new(GateStore::new(dir.store().unwrap(), |_| Ok(()))),
+        );
+        let p = Arc::new(p);
+        let _ui = ForbidStoreCalls::on_this_thread();
+
+        p.preload_persisted();
+
+        assert_eq!(p.persisted_name().as_deref(), Some(SAVED));
     }
 
     #[test]

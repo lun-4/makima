@@ -26,6 +26,10 @@ static PROCESS_WARMUP: Once = Once::new();
 /// Applies the config theme, seeds the highlight palette and starts the
 /// once-per-process warmup, in that order.
 pub(super) fn apply_config_theme(theme: Option<&str>, warnings: &mut Vec<String>) {
+    // Installing a theme reads the saved name first; on this, the UI thread,
+    // it must come from the cache.
+    #[cfg(not(test))]
+    crate::theme::default_provider().preload_persisted();
     // Before the warmup thread spawns, or warmup could bake the syntax palette
     // from the old theme. Only the in-memory name is set, so the user's saved
     // pick survives.
