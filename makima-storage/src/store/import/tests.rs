@@ -752,6 +752,77 @@ fn failed_durable_commit_moves_no_log_until_next_import() {
     }
 }
 
+/// The copy is verified and shown in one durable commit: until then no other
+/// makima can claim it, append, and have an aborted import drop its records.
+#[test]
+fn imported_session_cannot_be_claimed_before_the_durable_commit() {
+    let fx = Fixture::new();
+    let id = new_id();
+    fx.write_log(&id, &log_lines(&id, LOG_FORMAT_VERSION), "");
+    let other = fx.reopen();
+    let (claims_tx, claims_rx) = mpsc::channel();
+    let hook_id = id.clone();
+    fx.store.set_durable_hook(Some(Box::new(move || {
+        claims_tx
+            .send(other.claim(&hook_id, PID, None).unwrap())
+            .unwrap();
+    })));
+
+    let summary = fx.import();
+    fx.store.set_durable_hook(None);
+
+    assert_eq!(summary, imported(1));
+    assert_eq!(claims_rx.iter().collect::<Vec<_>>(), [None]);
+    assert!(fx.store.claim(&id, PID, None).unwrap().is_some());
+}
+
+/// Deleting a session the batch stored in an earlier run fails neither the
+/// batch nor brings the deleted session back on the next start.
+#[test]
+fn deleting_a_staged_session_mid_import_keeps_the_batch() {
+    let fx = Fixture::new();
+    let mut ids = [new_id(), new_id()];
+    ids.sort();
+    let [fresh, deleted] = ids;
+    let (_, lease) = resume_unarchived(&fx, &deleted, LOG_FORMAT_VERSION);
+    fx.write_log(&fresh, &log_lines(&fresh, LOG_FORMAT_VERSION), "");
+    let mut deleter = Some((fx.reopen(), deleted.clone(), lease));
+    fx.store.set_durable_hook(Some(Box::new(move || {
+        if let Some((store, id, lease)) = deleter.take() {
+            store.delete_session(&id, Some(&lease)).unwrap();
+        }
+    })));
+
+    let summary = fx.import();
+    fx.store.set_durable_hook(None);
+
+    assert_eq!(summary, imported(2));
+    assert!(!fx.log(&fresh).exists());
+    assert!(!fx.log(&deleted).exists());
+    assert_eq!(fx.payloads(&fresh), log_lines(&fresh, LOG_FORMAT_VERSION));
+    assert_eq!(fx.import(), imported(0));
+    assert_eq!(fx.store.journal_head(&deleted).unwrap(), None);
+}
+
+#[test]
+fn log_of_a_deleted_session_is_archived_not_imported() {
+    let fx = Fixture::new();
+    let id = new_id();
+    let source = fx.write_log(&id, &log_lines(&id, LOG_FORMAT_VERSION), "");
+    assert_eq!(fx.import(), imported(1));
+    fx.store.delete_session(&id, None).unwrap();
+    fs::write(fx.log(&id), &source).unwrap();
+
+    fx.import();
+
+    assert_eq!(fx.store.journal_head(&id).unwrap(), None);
+    assert!(!fx.log(&id).exists());
+    assert_eq!(
+        fs::read(fx.archived_log(&id, LOG_FORMAT_VERSION)).unwrap(),
+        source
+    );
+}
+
 #[test]
 fn import_spanning_several_batches_archives_every_log() {
     let fx = Fixture::new();

@@ -253,15 +253,87 @@ pub(super) fn publish(
         None => {}
     }
     fence(conn, lease, &session.id)?;
+    conn.execute(
+        "DELETE FROM deleted_sessions WHERE session_id = ?1",
+        [&session.id],
+    )?;
     insert_session(conn, session, LIVE, now)?;
     let mut fold = SummaryFold::default();
-    insert_records(conn, &session.id, 0, records, &mut fold)?;
+    let staged = move_staged(conn, &session.id, &mut fold)?;
+    insert_records(conn, &session.id, staged, records, &mut fold)?;
     write_summary(
         conn,
         &session.id,
         &fold,
-        batch_end(&session.id, 0, records)?,
+        batch_end(&session.id, staged, records)?,
     )
+}
+
+/// Staging shares `legacy_rewrites` with the legacy rewrite: only a
+/// published session is rewritten, so a session never has both.
+pub(super) fn publish_stage(
+    conn: &Connection,
+    lease: &LeaseToken,
+    session_id: &str,
+    base_ord: u64,
+    records: &[RecordIn],
+) -> Result<(), StoreError> {
+    if head(conn, session_id)?.is_some() {
+        return Err(conflict(session_id, base_ord));
+    }
+    fence(conn, lease, session_id)?;
+    batch_end(session_id, base_ord, records)?;
+    stage(conn, session_id, base_ord, records)
+}
+
+fn stage(
+    conn: &Connection,
+    session_id: &str,
+    base_ord: u64,
+    records: &[RecordIn],
+) -> Result<(), StoreError> {
+    conn.execute(
+        "DELETE FROM legacy_rewrites WHERE session_id = ?1 AND ord >= ?2",
+        params![session_id, base_ord],
+    )?;
+    let mut statement = conn.prepare_cached(
+        "INSERT INTO legacy_rewrites (session_id, ord, kind, payload) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (ord, record) in (base_ord..).zip(records) {
+        statement.execute(params![session_id, ord, record.kind, record.payload])?;
+    }
+    Ok(())
+}
+
+/// Moves what [`publish_stage`] staged into the journal; the count moved.
+fn move_staged(
+    conn: &Connection,
+    session_id: &str,
+    fold: &mut SummaryFold,
+) -> Result<u64, StoreError> {
+    let mut staged = conn.prepare(
+        "SELECT ord, kind, payload FROM legacy_rewrites WHERE session_id = ?1 ORDER BY ord",
+    )?;
+    let mut rows = staged.query([session_id])?;
+    let mut insert = conn.prepare_cached(
+        "INSERT INTO records (session_id, ord, kind, payload) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    let mut next_ord = 0;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, u64>(0)? != next_ord {
+            return Err(conflict(session_id, next_ord));
+        }
+        let (kind, payload): (String, String) = (row.get(1)?, row.get(2)?);
+        insert.execute(params![session_id, next_ord, kind, payload])?;
+        fold.push(payload.as_bytes());
+        next_ord += 1;
+    }
+    drop(rows);
+    conn.execute(
+        "DELETE FROM legacy_rewrites WHERE session_id = ?1",
+        [session_id],
+    )?;
+    Ok(next_ord)
 }
 
 /// An empty journal: the summary columns start at the defaults the first
@@ -312,17 +384,7 @@ pub(super) fn rewrite_stage(
     if head.log_version >= LOG_FORMAT_VERSION {
         return Err(conflict(session_id, base_ord));
     }
-    conn.execute(
-        "DELETE FROM legacy_rewrites WHERE session_id = ?1 AND ord >= ?2",
-        params![session_id, base_ord],
-    )?;
-    let mut statement = conn.prepare_cached(
-        "INSERT INTO legacy_rewrites (session_id, ord, kind, payload) VALUES (?1, ?2, ?3, ?4)",
-    )?;
-    for (ord, record) in (base_ord..).zip(records) {
-        statement.execute(params![session_id, ord, record.kind, record.payload])?;
-    }
-    Ok(())
+    stage(conn, session_id, base_ord, records)
 }
 
 /// Checks the staged rewrite and hides the session while it is swapped in,
@@ -467,13 +529,18 @@ pub(super) fn journal_head(
         }))
 }
 
+/// A page of a session in `phase`; any other phase is `NotFound`.
 pub(super) fn records(
     conn: &Connection,
     session_id: &str,
+    phase: &str,
     after_ord: Option<u64>,
     limit_bytes: usize,
 ) -> Result<RecordPage, StoreError> {
-    live_head(conn, session_id)?;
+    let log_version = match head(conn, session_id)? {
+        Some(head) if head.phase == phase => head.log_version,
+        _ => return Err(StoreError::NotFound(session_id.to_owned())),
+    };
     let mut statement = conn.prepare(
         "SELECT ord, payload FROM records WHERE session_id = ?1 AND (?2 IS NULL OR ord > ?2)
          ORDER BY ord",
@@ -488,6 +555,7 @@ pub(super) fn records(
             return Ok(RecordPage {
                 records,
                 next_after,
+                log_version,
             });
         }
         bytes += payload.len();
@@ -499,6 +567,7 @@ pub(super) fn records(
     Ok(RecordPage {
         records,
         next_after: None,
+        log_version,
     })
 }
 
@@ -562,8 +631,42 @@ fn new_token() -> Result<String, StoreError> {
     Ok(token.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+/// `None` while the session was not deleted since it was last published;
+/// otherwise the lease token the delete took from another owner, if any.
+pub(super) fn deleted(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<Option<String>>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT revoked_token FROM deleted_sessions WHERE session_id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Records a delete and the lease it takes from an owner other than `own`.
+pub(super) fn mark_deleted(
+    conn: &Connection,
+    session_id: &str,
+    own: Option<&LeaseToken>,
+) -> Result<(), StoreError> {
+    let revoked = lease_row(conn, session_id)?
+        .map(|(token, _)| token)
+        .filter(|token| own.is_none_or(|own| own.token != *token));
+    conn.execute(
+        "INSERT OR REPLACE INTO deleted_sessions (session_id, revoked_token) VALUES (?1, ?2)",
+        params![session_id, revoked],
+    )?;
+    Ok(())
+}
+
 /// Takes the lease when it is absent, stale, or already `previous`'s, which
-/// then keeps its token. Sessions being imported or deleted cannot be claimed.
+/// then keeps its token. Sessions being imported or deleted cannot be
+/// claimed, nor can a deleted one with the lease its delete revoked: the
+/// stalled owner's beat would otherwise take it back as if it were a session
+/// not yet published.
 pub(super) fn claim(
     conn: &Connection,
     session_id: &str,
@@ -573,6 +676,11 @@ pub(super) fn claim(
     now: SystemTime,
 ) -> Result<Option<LeaseToken>, StoreError> {
     if head(conn, session_id)?.is_some_and(|head| head.phase != LIVE) {
+        return Ok(None);
+    }
+    if let Some(previous) = previous
+        && deleted(conn, session_id)?.flatten() == Some(previous.token.clone())
+    {
         return Ok(None);
     }
     let kept = previous
@@ -602,15 +710,18 @@ pub(super) fn claim(
     }))
 }
 
-/// `true` when the beat refreshed a lease still ours.
+/// `true` when the beat refreshed a lease still ours. The lease moves to
+/// `holder`, so a holder that reconnected owns what it beats.
 pub(super) fn refresh(
     conn: &Connection,
     lease: &LeaseToken,
+    holder: &str,
     now: SystemTime,
 ) -> Result<bool, StoreError> {
     Ok(conn.execute(
-        "UPDATE session_leases SET heartbeat_at_ms = ?3 WHERE session_id = ?1 AND owner_token = ?2",
-        params![lease.session_id, lease.token, epoch_ms(now)],
+        "UPDATE session_leases SET heartbeat_at_ms = ?3, holder = ?4
+         WHERE session_id = ?1 AND owner_token = ?2",
+        params![lease.session_id, lease.token, epoch_ms(now), holder],
     )? == 1)
 }
 

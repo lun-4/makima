@@ -7,7 +7,8 @@
 use std::error::Error;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -17,6 +18,7 @@ use tracing::{info, warn};
 use super::sqlite::StateTx;
 use super::{SqliteStore, settings};
 use crate::input_history::{HISTORY_FILE, MAX_ENTRIES};
+use crate::lock::Lock;
 use crate::model::{
     MAX_RECENTS, MODEL_FILE, RECENT_FILE, parse_model, parse_recents, parse_tier_overrides,
 };
@@ -30,18 +32,22 @@ pub const TIERS_FILE: &str = "model-tiers";
 const DEFAULTS_LOCK_FILE: &str = "defaults.lock";
 const UNREADABLE_MODEL: &str = "not a model id";
 const RETIRED_LOCKS: [&str; 2] = [DEFAULTS_LOCK_FILE, TRUST_LOCK_FILE];
+/// An older makima holds its lock for one read-modify-write of the file.
+const LEGACY_LOCK_WAIT: Duration = Duration::from_secs(1);
+const LEGACY_LOCK_POLL: Duration = Duration::from_millis(20);
 
 type ImportResult = Result<(), Box<dyn Error + Send + Sync>>;
 type Importer = fn(&StateTx, &str) -> ImportResult;
 
-const IMPORTERS: [(&str, Importer); 7] = [
-    (MODEL_FILE, import_model),
-    (PREFS_FILE, import_prefs),
-    (THEME_FILE, import_theme),
-    (TIERS_FILE, import_tiers),
-    (RECENT_FILE, import_recents),
-    (HISTORY_FILE, import_history),
-    (DOCUMENT_FILE, import_trusted_folders),
+/// Each file with the lock older makimas write it under, if any.
+const IMPORTERS: [(&str, Option<&str>, Importer); 7] = [
+    (MODEL_FILE, Some(DEFAULTS_LOCK_FILE), import_model),
+    (PREFS_FILE, Some(DEFAULTS_LOCK_FILE), import_prefs),
+    (THEME_FILE, None, import_theme),
+    (TIERS_FILE, None, import_tiers),
+    (RECENT_FILE, None, import_recents),
+    (HISTORY_FILE, None, import_history),
+    (DOCUMENT_FILE, Some(TRUST_LOCK_FILE), import_trusted_folders),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +71,7 @@ pub enum StateImportOutcome {
 pub(crate) fn pending_state_files(dir: &StateDir) -> bool {
     IMPORTERS
         .iter()
-        .any(|(file, _)| dir.path().join(file).exists())
+        .any(|(file, _, _)| dir.path().join(file).exists())
 }
 
 /// One outcome per state file found in `dir`. The lock files the state
@@ -73,7 +79,7 @@ pub(crate) fn pending_state_files(dir: &StateDir) -> bool {
 pub fn import_state_files(store: &SqliteStore, dir: &StateDir) -> Vec<StateImportOutcome> {
     let outcomes = IMPORTERS
         .into_iter()
-        .filter_map(|(file, import)| import_file(store, dir, file, import))
+        .filter_map(|(file, lock, import)| import_file(store, dir, file, lock, import))
         .collect();
     for lock in RETIRED_LOCKS {
         let path = dir.path().join(lock);
@@ -108,30 +114,51 @@ fn remove_if_unlocked(path: &Path) -> io::Result<bool> {
 }
 
 /// The import commits durably before the file moves: the archive must never
-/// hold the only copy of a setting.
+/// hold the only copy of a setting. The lock older makimas write the file
+/// under is held from the read through the move, so none of their writes
+/// lands in between; for a file they write without one, what was moved is
+/// compared with what was imported, and imported again when it changed.
 fn import_file(
     store: &SqliteStore,
     dir: &StateDir,
     file: &'static str,
+    lock: Option<&str>,
     import: Importer,
 ) -> Option<StateImportOutcome> {
-    let imported = match fs::read_to_string(dir.path().join(file)) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return None,
-        Err(error) => Err(error.into()),
-        Ok(raw) => store.write_state(|state| import_once(state, file, &raw, import)),
-    };
-    Some(match imported.map(|()| archive_state_file(dir, file)) {
-        Ok(Ok(())) => {
-            info!(file, "state file imported");
-            StateImportOutcome::Imported { file }
-        }
-        Ok(Err(error)) => {
-            warn!(file, %error, "state file imported but not archived, left in place");
-            StateImportOutcome::NotArchived {
-                file,
-                error: error.to_string(),
+    let path = dir.path().join(file);
+    if !path.exists() {
+        return None;
+    }
+    let imported = legacy_lock(dir, lock).and_then(|lock| {
+        let raw = fs::read_to_string(&path)?;
+        store.write_state(|state| import_once(state, file, &raw, import))?;
+        Ok((lock, raw))
+    });
+    Some(match imported {
+        Ok((_lock, raw)) => match archive_state_file(dir, file) {
+            Ok(archived) => match import_if_moved_changed(store, file, &raw, &archived, import) {
+                Ok(()) => {
+                    info!(file, "state file imported");
+                    StateImportOutcome::Imported { file }
+                }
+                Err(error) => {
+                    let error = format!("{error}; the newer copy is {}", archived.display());
+                    warn!(
+                        file,
+                        error, "state file changed while it moved and was not imported"
+                    );
+                    StateImportOutcome::Failed { file, error }
+                }
+            },
+            Err(error) => {
+                warn!(file, %error, "state file imported but not archived, left in place");
+                StateImportOutcome::NotArchived {
+                    file,
+                    error: error.to_string(),
+                }
             }
-        }
+        },
+        Err(error) if is_not_found(&*error) => return None,
         Err(error) => {
             warn!(file, %error, "state file not imported, left in place");
             StateImportOutcome::Failed {
@@ -140,6 +167,42 @@ fn import_file(
             }
         }
     })
+}
+
+fn is_not_found(error: &(dyn Error + Send + Sync + 'static)) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == ErrorKind::NotFound)
+}
+
+fn legacy_lock(
+    dir: &StateDir,
+    lock: Option<&str>,
+) -> Result<Option<Lock>, Box<dyn Error + Send + Sync>> {
+    let Some(lock) = lock else {
+        return Ok(None);
+    };
+    Ok(Some(Lock::acquire_within(
+        &dir.path().join(lock),
+        LEGACY_LOCK_WAIT,
+        LEGACY_LOCK_POLL,
+    )?))
+}
+
+/// An older makima that rewrote the file between the read and the move left
+/// its write in the archive; that write is imported too.
+fn import_if_moved_changed(
+    store: &SqliteStore,
+    file: &str,
+    raw: &str,
+    archived: &Path,
+    import: Importer,
+) -> ImportResult {
+    let moved = fs::read_to_string(archived)?;
+    if moved == raw {
+        return Ok(());
+    }
+    store.write_state(|state| import_once(state, file, &moved, import))
 }
 
 /// Skips a file this store already imported as it is now.
@@ -155,8 +218,9 @@ fn import_once(state: &StateTx, file: &str, raw: &str, import: Importer) -> Impo
     Ok(state.put_setting(&key, Some(fingerprint))?)
 }
 
-/// Moves `dir/file` into the state archive, next to any earlier copy.
-pub(crate) fn archive_state_file(dir: &StateDir, file: &str) -> io::Result<()> {
+/// Moves `dir/file` into the state archive, next to any earlier copy, and
+/// says where it went.
+pub(crate) fn archive_state_file(dir: &StateDir, file: &str) -> io::Result<PathBuf> {
     let archive = dir
         .path()
         .join(SESSIONS_DIR)
@@ -169,7 +233,8 @@ pub(crate) fn archive_state_file(dir: &StateDir, file: &str) -> io::Result<()> {
         copy += 1;
         destination = archive.join(format!("{file}.{copy}"));
     }
-    retry_rename(&dir.path().join(file), &destination)
+    retry_rename(&dir.path().join(file), &destination)?;
+    Ok(destination)
 }
 
 fn put_json<T: Serialize + ?Sized>(state: &StateTx, key: &str, value: &T) -> ImportResult {
@@ -203,8 +268,10 @@ fn import_recents(state: &StateTx, raw: &str) -> ImportResult {
 }
 
 /// An older makima next to this one rewrites the whole file, so only the
-/// entries past the longest overlap with the last import are new, and of
-/// those only the ones past what the store already ends with.
+/// entries past the longest overlap with the last import are new. With no
+/// import before, only the ones past what the store already ends with are:
+/// an interrupted first import stored some. After an import, a run the
+/// store ends with is a prompt sequence the user repeated.
 fn import_history(state: &StateTx, raw: &str) -> ImportResult {
     let entries: Vec<String> = serde_json::from_str(raw)?;
     let previous: Vec<String> = state
@@ -212,8 +279,10 @@ fn import_history(state: &StateTx, raw: &str) -> ImportResult {
         .map(|imported| serde_json::from_str(&imported))
         .transpose()?
         .unwrap_or_default();
-    let new = &entries[overlap(&previous, &entries)..];
-    let new = &new[overlap(&state.input_history(new.len())?, new)..];
+    let mut new = &entries[overlap(&previous, &entries)..];
+    if previous.is_empty() {
+        new = &new[overlap(&state.input_history(new.len())?, new)..];
+    }
     let cap = entries.len().max(MAX_ENTRIES);
     for entry in new {
         state.push_input_history(entry, cap)?;
@@ -271,6 +340,7 @@ mod tests {
     const NOT_JSON: &str = "not json";
     const UNSUPPORTED_TRUST: &str = r#"{"version":3,"folders":[],"rejected":[]}"#;
     const NO_SLASH: &str = "no-slash";
+    const NEWER_THEME: &str = "nord\n";
 
     struct Fixture {
         _tmp: TempDir,
@@ -521,6 +591,44 @@ mod tests {
         );
     }
 
+    #[test_case(MODEL_FILE, LEGACY_MODEL, DEFAULTS_LOCK_FILE ; "model")]
+    #[test_case(DOCUMENT_FILE, TRUSTED, TRUST_LOCK_FILE ; "trusted_folders")]
+    fn a_state_file_an_older_makima_is_writing_waits_for_its_lock(
+        file: &'static str,
+        contents: &str,
+        lock: &str,
+    ) {
+        let fixture = Fixture::new();
+        fixture.plant(file, contents);
+        let held = Lock::acquire(&fixture.dir.path().join(lock)).unwrap();
+
+        let outcomes = fixture.import();
+
+        assert!(
+            matches!(outcomes.as_slice(), [StateImportOutcome::Failed { file: failed, .. }] if *failed == file),
+            "{outcomes:?}"
+        );
+        assert!(!fixture.archived(file).exists());
+        drop(held);
+        assert_eq!(fixture.import(), [StateImportOutcome::Imported { file }]);
+    }
+
+    #[test]
+    fn a_file_rewritten_while_it_moved_is_imported_from_the_archive() {
+        let fixture = Fixture::new();
+        fixture.plant(THEME_FILE, THEME);
+        let archived = archive_state_file(&fixture.dir, THEME_FILE).unwrap();
+        fs::write(&archived, NEWER_THEME).unwrap();
+
+        import_if_moved_changed(&fixture.store, THEME_FILE, THEME, &archived, import_theme)
+            .unwrap();
+
+        assert_eq!(
+            read_theme_name(&fixture.dir).as_deref(),
+            Some(NEWER_THEME.trim())
+        );
+    }
+
     fn history(entries: &[&str]) -> String {
         serde_json::to_string(entries).unwrap()
     }
@@ -529,6 +637,7 @@ mod tests {
     #[test_case(&["a", "b"], &["b", "c"], &["a", "b", "c"]; "front_trimmed_by_the_old_makima")]
     #[test_case(&["a", "b"], &["a", "b"], &["a", "b"]; "unchanged_file")]
     #[test_case(&["a", "b"], &["x"], &["a", "b", "x"]; "unrelated_file")]
+    #[test_case(&["a", "b"], &["a", "b", "a", "b"], &["a", "b", "a", "b"]; "repeated_prompts")]
     fn input_history_rewritten_by_an_older_makima_adds_only_new_entries(
         first: &[&str],
         second: &[&str],

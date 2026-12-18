@@ -108,6 +108,12 @@ macro_rules! requests {
 requests! {
     "hello" => Hello { token: String, protocol_version: u32, makima_version: String },
     "session.publish" => PublishSession { lease: LeaseToken, head: NewSession, records: Vec<RecordIn> },
+    "session.publish_stage" => PublishStage {
+        lease: LeaseToken,
+        session_id: String,
+        base_ord: u64,
+        records: Vec<RecordIn>,
+    },
     "session.append" => Append { lease: LeaseToken, session_id: String, base_ord: u64, records: Vec<RecordIn> },
     "session.rewrite_legacy_stage" => RewriteLegacyStage {
         lease: LeaseToken,
@@ -166,6 +172,7 @@ impl Request {
             | Self::PluginStatePut { lease, .. }
             | Self::PluginStateDelete { lease, .. } => Some(&lease.session_id),
             Self::Append { session_id, .. }
+            | Self::PublishStage { session_id, .. }
             | Self::RewriteLegacyStage { session_id, .. }
             | Self::RewriteLegacyCommit { session_id, .. }
             | Self::JournalHead { session_id }

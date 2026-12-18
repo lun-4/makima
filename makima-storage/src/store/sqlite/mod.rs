@@ -21,7 +21,7 @@ use makima_domain::LockExt;
 use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior, params};
 use tracing::warn;
 
-pub(crate) use self::bulk::{PluginEntry, WRITE_CHUNK_BYTES};
+pub(crate) use self::bulk::{ImportedLog, PluginEntry, WRITE_CHUNK_BYTES};
 use self::checkpointer::{Checkpointer, checkpoint};
 pub use self::connection::DB_FILE;
 use self::connection::{Role, incremental_vacuum_step};
@@ -81,7 +81,7 @@ fn beat(
 ) -> Result<LockBeat, StoreError> {
     let tx = Transaction::new(conn, TransactionBehavior::Immediate)?;
     let now = clock();
-    let beat = if journal::refresh(&tx, lease, now)? {
+    let beat = if journal::refresh(&tx, lease, holder, now)? {
         LockBeat::Held
     } else {
         journal::reclaimed(journal::claim(
@@ -403,8 +403,9 @@ impl SqliteStore {
 
     /// Leases of sessions that were claimed but never published, once stale:
     /// a fresh one may still belong to a session about to publish.
-    fn drop_orphan_leases(&self, now: SystemTime) -> Result<(), StoreError> {
+    fn drop_orphan_leases(&self) -> Result<(), StoreError> {
         let stale = self.snapshot(|tx| {
+            let now = self.now();
             let mut statement = tx.prepare(
                 "SELECT heartbeat_at_ms FROM session_leases
                  WHERE session_id NOT IN (SELECT id FROM sessions)",
@@ -422,7 +423,7 @@ impl SqliteStore {
                     tx,
                     "session_leases",
                     "WHERE t.session_id NOT IN (SELECT id FROM sessions)",
-                    now,
+                    self.now(),
                 )
             })?;
         }
@@ -468,13 +469,18 @@ impl SqliteStore {
     /// plus plugin state of sessions that were claimed but never published
     /// and staged rewrites no fresh lease is still writing.
     /// Runs only while no import holds the import lock, since an import's rows
-    /// are in those phases while it works.
+    /// are in those phases while it works. Each drop reads the clock inside
+    /// its own transaction: the work before it can outlast `STALE_AFTER`, and
+    /// a beat stamped meanwhile would look stale against an earlier `now`.
     fn sweep(&self) -> Result<(), StoreError> {
         let Ok(_import) = Lock::acquire(&self.root.join(IMPORT_LOCK_FILE)) else {
             return Ok(());
         };
-        let now = self.now();
-        let abandoned_before = epoch_ms(now.checked_sub(ABANDONED_AFTER).unwrap_or(UNIX_EPOCH));
+        let abandoned_before = epoch_ms(
+            self.now()
+                .checked_sub(ABANDONED_AFTER)
+                .unwrap_or(UNIX_EPOCH),
+        );
         let unfinished: Vec<(String, String)> = self.snapshot(|tx| {
             let mut statement = tx.prepare(
                 "SELECT id, phase FROM sessions
@@ -508,6 +514,7 @@ impl SqliteStore {
         })?;
         if leftovers {
             self.write(|tx| {
+                let now = self.now();
                 drop_unleased(
                     tx,
                     "plugin_state",
@@ -524,7 +531,7 @@ impl SqliteStore {
                 )
             })?;
         }
-        self.drop_orphan_leases(now)?;
+        self.drop_orphan_leases()?;
         if !unfinished.is_empty() {
             self.vacuum();
         }
@@ -562,6 +569,16 @@ impl Store for SqliteStore {
         records: Vec<RecordIn>,
     ) -> Result<AppendAck, StoreError> {
         self.write(|tx| journal::append(tx, lease, session_id, base_ord, &records))
+    }
+
+    fn publish_stage(
+        &self,
+        lease: &LeaseToken,
+        session_id: &str,
+        base_ord: u64,
+        records: Vec<RecordIn>,
+    ) -> Result<(), StoreError> {
+        self.write(|tx| journal::publish_stage(tx, lease, session_id, base_ord, &records))
     }
 
     fn rewrite_legacy_stage(
@@ -614,22 +631,25 @@ impl Store for SqliteStore {
         after_ord: Option<u64>,
         limit_bytes: usize,
     ) -> Result<RecordPage, StoreError> {
-        self.snapshot(|tx| journal::records(tx, session_id, after_ord, limit_bytes))
+        self.finish_if_rewriting(session_id)?;
+        self.snapshot(|tx| journal::records(tx, session_id, LIVE, after_ord, limit_bytes))
     }
 
     fn list(&self, filter: &ListFilter) -> Result<Vec<SessionSummary>, StoreError> {
         self.finish_stale_rewrites()?;
-        if let Err(error) = self.drop_orphan_leases(self.now()) {
+        if let Err(error) = self.drop_orphan_leases() {
             warn!(%error, "dropping stale leases of unpublished sessions failed");
         }
         journal::list(&self.read()?, filter, self.now())
     }
 
     fn latest(&self, cwd: &CwdKey) -> Result<Option<String>, StoreError> {
+        self.finish_stale_rewrites()?;
         journal::latest(&self.read()?, cwd)
     }
 
     fn delete_session(&self, session_id: &str, own: Option<&LeaseToken>) -> Result<(), StoreError> {
+        self.finish_if_rewriting(session_id)?;
         self.write(|tx| {
             let now = self.now();
             match journal::head(tx, session_id)? {
@@ -643,6 +663,7 @@ impl Store for SqliteStore {
                 "UPDATE sessions SET phase = ?2, phase_at_ms = ?3 WHERE id = ?1",
                 params![session_id, DELETING, epoch_ms(now)],
             )?;
+            journal::mark_deleted(tx, session_id, own)?;
             tx.execute(
                 "DELETE FROM session_leases WHERE session_id = ?1",
                 [session_id],

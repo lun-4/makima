@@ -97,6 +97,17 @@ impl Store for Unblocked {
         self.run(move |store| store.append(&lease, &session_id, base_ord, records))
     }
 
+    fn publish_stage(
+        &self,
+        lease: &LeaseToken,
+        session_id: &str,
+        base_ord: u64,
+        records: Vec<RecordIn>,
+    ) -> Result<(), StoreError> {
+        let (lease, session_id) = (lease.clone(), session_id.to_owned());
+        self.run(move |store| store.publish_stage(&lease, &session_id, base_ord, records))
+    }
+
     fn rewrite_legacy_stage(
         &self,
         lease: &LeaseToken,

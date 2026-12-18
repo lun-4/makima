@@ -35,6 +35,9 @@ pub use registry::{install, local};
 pub use sqlite::SqliteStore;
 
 pub const LOAD_PAGE_BYTES: usize = 4 << 20;
+/// A journal is rewritten at most once (to v4), so a second restart of a
+/// load means something keeps changing it.
+const LOAD_ATTEMPTS: usize = 3;
 /// Payload bytes one journal write call carries at most, so a remote request
 /// stays far below its message cap even when JSON escaping doubles it.
 pub const WRITE_BATCH_BYTES: usize = 8 << 20;
@@ -82,10 +85,13 @@ pub struct StoredRecord {
 }
 
 /// `next_after` is the cursor for the next page, `None` once the journal ends.
+/// `log_version` is the journal's when the page was read: a page of another
+/// version than the one before means the journal was rewritten in between.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordPage {
     pub records: Vec<StoredRecord>,
     pub next_after: Option<u64>,
+    pub log_version: u32,
 }
 
 /// The journal head after a write.
@@ -193,14 +199,25 @@ impl From<std::io::Error> for StoreError {
 }
 
 pub trait Store: Send + Sync {
-    /// Creates the session and appends its first records at ord 0. Publishing
-    /// an existing session with identical records is a no-op.
+    /// Creates the session from the records [`Self::publish_stage`] staged
+    /// for it, followed by `records`, in one step. Publishing an existing
+    /// session with identical records is a no-op.
     fn publish_session(
         &self,
         lease: &LeaseToken,
         head: NewSession,
         records: Vec<RecordIn>,
     ) -> Result<AppendAck, StoreError>;
+    /// Stages `records` of a session not yet published at `base_ord`,
+    /// dropping whatever was staged from there on, so a session too large
+    /// for one call is published whole or not at all.
+    fn publish_stage(
+        &self,
+        lease: &LeaseToken,
+        session_id: &str,
+        base_ord: u64,
+        records: Vec<RecordIn>,
+    ) -> Result<(), StoreError>;
     /// Appends `records` at `base_ord`. A retry of a batch that already
     /// committed acks without writing, even after the lease moved on.
     fn append(
@@ -314,23 +331,95 @@ pub trait Store: Send + Sync {
     }
 
     fn load_all(&self, session_id: &str) -> Result<Vec<StoredRecord>, StoreError> {
-        let mut records = Vec::new();
-        let mut after = None;
-        loop {
-            let page = self.records(session_id, after, LOAD_PAGE_BYTES)?;
-            records.extend(page.records);
-            match page.next_after {
-                Some(next) => after = Some(next),
-                None => return Ok(records),
-            }
-        }
+        load_pages(|after| self.records(session_id, after, LOAD_PAGE_BYTES))
     }
+}
+
+/// Every page from the start, restarting when the journal was rewritten
+/// between two pages, so records of two versions are never mixed.
+fn load_pages(
+    mut page: impl FnMut(Option<u64>) -> Result<RecordPage, StoreError>,
+) -> Result<Vec<StoredRecord>, StoreError> {
+    'attempt: for _ in 0..LOAD_ATTEMPTS {
+        let first = page(None)?;
+        let log_version = first.log_version;
+        let mut records = first.records;
+        let mut after = first.next_after;
+        while let Some(next) = after {
+            let page = page(Some(next))?;
+            if page.log_version != log_version {
+                continue 'attempt;
+            }
+            records.extend(page.records);
+            after = page.next_after;
+        }
+        return Ok(records);
+    }
+    Err(StoreError::Busy)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use super::*;
     use crate::sessions::SessionError;
+
+    const LEGACY_VERSION: u32 = 3;
+    const CURRENT_VERSION: u32 = 4;
+
+    fn page(ords: &[u64], next_after: Option<u64>, log_version: u32) -> RecordPage {
+        RecordPage {
+            records: ords
+                .iter()
+                .map(|ord| StoredRecord {
+                    ord: *ord,
+                    payload: format!("v{log_version}:{ord}"),
+                })
+                .collect(),
+            next_after,
+            log_version,
+        }
+    }
+
+    fn scripted(
+        pages: Vec<RecordPage>,
+    ) -> impl FnMut(Option<u64>) -> Result<RecordPage, StoreError> {
+        let mut pages = VecDeque::from(pages);
+        move |_| {
+            Ok(pages
+                .pop_front()
+                .expect("load asked for an unscripted page"))
+        }
+    }
+
+    #[test]
+    fn load_restarts_when_the_journal_is_rewritten_between_pages() {
+        let pages = vec![
+            page(&[0], Some(0), LEGACY_VERSION),
+            page(&[1], None, CURRENT_VERSION),
+            page(&[0], Some(0), CURRENT_VERSION),
+            page(&[1], None, CURRENT_VERSION),
+        ];
+
+        let records = load_pages(scripted(pages)).unwrap();
+
+        assert_eq!(records, page(&[0, 1], None, CURRENT_VERSION).records);
+    }
+
+    #[test]
+    fn load_gives_up_on_a_journal_that_keeps_changing() {
+        let pages = (0..LOAD_ATTEMPTS)
+            .flat_map(|_| {
+                [
+                    page(&[0], Some(0), LEGACY_VERSION),
+                    page(&[1], None, CURRENT_VERSION),
+                ]
+            })
+            .collect();
+
+        assert_eq!(load_pages(scripted(pages)), Err(StoreError::Busy));
+    }
 
     #[test]
     fn session_error_wraps_store_error() {

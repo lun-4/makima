@@ -90,6 +90,17 @@ impl Store for FaultStore {
         self.write()?.append(lease, session_id, base_ord, records)
     }
 
+    fn publish_stage(
+        &self,
+        lease: &LeaseToken,
+        session_id: &str,
+        base_ord: u64,
+        records: Vec<RecordIn>,
+    ) -> Result<(), StoreError> {
+        self.write()?
+            .publish_stage(lease, session_id, base_ord, records)
+    }
+
     fn rewrite_legacy_stage(
         &self,
         lease: &LeaseToken,

@@ -172,15 +172,47 @@ fn rewriting_session_is_hidden_until_its_head_is_read() {
     assert!(store.list(&ListFilter::default()).unwrap().is_empty());
     assert_eq!(store.latest(&CwdKey::new(CWD)).unwrap(), None);
     assert_eq!(
-        store.records(&id, None, usize::MAX),
-        Err(StoreError::NotFound(id.clone()))
-    );
-    assert_eq!(
         store.append(&lease, &id, 1, vec![msg(1, "b")]),
         Err(StoreError::NotFound(id.clone()))
     );
     assert!(store.journal_head(&id).unwrap().is_some());
     assert_eq!(store.list(&ListFilter::default()).unwrap().len(), 1);
+}
+
+enum AbandonedRewriteOp {
+    Latest,
+    Records,
+    Delete,
+}
+
+/// A writer that died mid-rewrite leaves the session `rewriting`; a
+/// long-lived store must not hide it from these until someone lists.
+#[test_case(AbandonedRewriteOp::Latest; "latest_finds_it")]
+#[test_case(AbandonedRewriteOp::Records; "records_reads_it")]
+#[test_case(AbandonedRewriteOp::Delete; "delete_removes_it")]
+fn abandoned_rewrite_is_finished_by(op: AbandonedRewriteOp) {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let (id, lease) = published(&store, vec![msg(0, "a")]);
+    set_phase(&store, &id, REWRITING, clock.clock()());
+    clock.advance(ABANDONED_AFTER + BEAT_STEP);
+
+    match op {
+        AbandonedRewriteOp::Latest => {
+            assert_eq!(store.latest(&CwdKey::new(CWD)).unwrap(), Some(id));
+        }
+        AbandonedRewriteOp::Records => {
+            assert_eq!(
+                store.records(&id, None, usize::MAX).unwrap().records.len(),
+                1
+            );
+        }
+        AbandonedRewriteOp::Delete => {
+            store.delete_session(&id, Some(&lease)).unwrap();
+            assert_eq!(session_rows(&store, &id), 0);
+        }
+    }
 }
 
 fn open(root: &Path, clock: &ManualClock) -> SqliteStore {
@@ -324,6 +356,36 @@ fn open_sweeps_orphans_and_unfinished_phases() {
     assert_eq!(plugin_rows(&reopened, &claimed), 1);
 }
 
+#[test]
+fn sweep_keeps_leases_beaten_while_it_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let beating = open(dir.path(), &clock);
+    let (importing, _) = published(&store, vec![msg(0, "a")]);
+    set_phase(&store, &importing, IMPORTING, clock.clock()());
+    let unpublished = MakimaId::generate().to_string();
+    let lease = plugin_state_for(&beating, &unpublished);
+    let hook_clock = clock.clone();
+    *store.chunk_hook.lock_unpoisoned() = Some(Box::new(move || {
+        hook_clock.advance(PAST_STALE);
+        assert_eq!(beating.heartbeat(&lease).unwrap(), LockBeat::Held);
+    }));
+
+    store.sweep().unwrap();
+    drop(store.chunk_hook.lock_unpoisoned().take());
+
+    assert_eq!(plugin_rows(&store, &unpublished), 1);
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM session_leases WHERE session_id = ?1",
+            &unpublished
+        ),
+        1
+    );
+}
+
 #[test_case(Duration::ZERO, 1; "sweep_leaves_recent_delete_alone")]
 #[test_case(ABANDONED_AFTER + BEAT_STEP, 0; "sweep_finishes_abandoned_deleting_row")]
 fn sweep_deleting_row(age: Duration, rows_left: u64) {
@@ -442,16 +504,24 @@ fn list_with_a_fresh_orphan_lease_takes_no_write_lock() {
     assert!(!WAITED_FOR_WRITE.load(Ordering::SeqCst));
 }
 
-#[test]
-fn release_as_spares_lease_another_holder_reclaimed() {
+#[test_case(false; "reclaimed")]
+#[test_case(true; "beaten")]
+fn release_as_spares_lease_another_holder_took(beat: bool) {
     let dir = tempfile::tempdir().unwrap();
     let store = open(dir.path(), &ManualClock::default());
     let id = MakimaId::generate().to_string();
     let lease = store.claim_as(&id, PID, None, OLD_HOLDER).unwrap().unwrap();
-    store
-        .claim_as(&id, PID, Some(&lease), NEW_HOLDER)
-        .unwrap()
-        .unwrap();
+    if beat {
+        assert_eq!(
+            store.heartbeat_as(&lease, NEW_HOLDER).unwrap(),
+            LockBeat::Held
+        );
+    } else {
+        store
+            .claim_as(&id, PID, Some(&lease), NEW_HOLDER)
+            .unwrap()
+            .unwrap();
+    }
 
     store.release_as(&lease, OLD_HOLDER).unwrap();
     assert!(store.open_elsewhere(&id, None).unwrap());
@@ -581,12 +651,12 @@ fn write_state_rolls_back_everything_when_it_fails() {
 
 #[derive(Clone, Copy)]
 enum DurableOp {
-    ImportDurable,
+    ImportCommit,
     Delete,
     WriteState,
 }
 
-#[test_case(DurableOp::ImportDurable; "import_durable")]
+#[test_case(DurableOp::ImportCommit; "import_commit")]
 #[test_case(DurableOp::Delete; "delete")]
 #[test_case(DurableOp::WriteState; "write_state")]
 fn durable_ops_commit_once_with_full_sync(op: DurableOp) {
@@ -595,7 +665,12 @@ fn durable_ops_commit_once_with_full_sync(op: DurableOp) {
     let (id, lease) = published(&store, vec![msg(0, "durable")]);
 
     match op {
-        DurableOp::ImportDurable => store.import_durable(&id).unwrap(),
+        DurableOp::ImportCommit => store
+            .import_commit(&[ImportedLog {
+                session_id: &id,
+                fingerprint: None,
+            }])
+            .unwrap(),
         DurableOp::Delete => store.delete_session(&id, Some(&lease)).unwrap(),
         DurableOp::WriteState => store
             .write_state(|state| state.put_setting(SETTING_KEY, Some(SETTING_VALUE.to_owned())))
@@ -650,7 +725,9 @@ fn heartbeat_commits_between_rewrite_chunks() {
         hook_clock.advance(BEAT_STEP);
         let beat = beating.heartbeat(&other).unwrap();
         let landed = beat_at(&beating, &other.session_id) == epoch_ms(hook_clock.clock()());
-        let hidden = beating.records(&hidden_id, None, usize::MAX).is_err();
+        let hidden = beating
+            .snapshot(|tx| journal::records(tx, &hidden_id, LIVE, None, usize::MAX))
+            .is_err();
         beats_tx.send((beat, landed, hidden)).unwrap();
     }));
 

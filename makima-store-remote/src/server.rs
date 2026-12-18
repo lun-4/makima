@@ -24,6 +24,7 @@ use makima_storage::store::{LeaseToken, LockBeat, SqliteStore, Store, StoreError
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use smol::channel::{self, Receiver, Sender, TrySendError};
+use smol::lock::{Semaphore, SemaphoreGuardArc};
 use smol::net::{TcpListener, TcpStream};
 use smol::{LocalExecutor, Task, Timer};
 use tracing::{debug, info, warn};
@@ -38,6 +39,12 @@ use crate::protocol::{
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 /// A peer that has not finished the WebSocket upgrade by then is dropped.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A peer that has not said hello by then is dropped, however many frames
+/// it sends meanwhile.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Calls one connection may run at once; past that its frames wait in the
+/// socket, so one client cannot fill the blocking pool.
+const MAX_CALLS: usize = 16;
 /// Replies waiting for a peer to read them; one that lets more pile up is
 /// not reading and is dropped.
 const OUTBOUND_QUEUE: usize = 256;
@@ -48,23 +55,29 @@ const REPEATED_HELLO_MSG: &str = "hello was already accepted";
 
 /// Every lease a connection holds, by session, with the generation of the
 /// connection that holds it. A client that reconnects before the server
-/// notices its old socket died takes its leases over on the newer
-/// connection, and nothing the old socket still runs moves them back.
+/// notices its old socket died takes its leases over, same token, on the
+/// newer connection, and nothing the old socket still runs moves them back.
+/// A lease with a new token was claimed after the old one lapsed, so it
+/// moves to whichever connection claimed it, older or not.
 type Leases = Arc<Mutex<HashMap<String, (u64, LeaseToken)>>>;
 
 /// What one connection may cost the server.
 pub(crate) struct Limits {
     pub handshake_timeout: Duration,
+    pub hello_timeout: Duration,
     pub outbound_queue: usize,
     pub max_reply_bytes: usize,
+    pub max_calls: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
             handshake_timeout: HANDSHAKE_TIMEOUT,
+            hello_timeout: HELLO_TIMEOUT,
             outbound_queue: OUTBOUND_QUEUE,
             max_reply_bytes: MAX_MESSAGE_BYTES,
+            max_calls: MAX_CALLS,
         }
     }
 }
@@ -244,40 +257,52 @@ impl Server {
         stop: Receiver<()>,
     ) -> &'static str {
         enum Step {
-            Frame(Option<Result<Message, WsError>>),
+            Frame(Option<Result<Message, WsError>>, SemaphoreGuardArc),
             Ping,
+            NoHello,
             Stop,
             Overflow,
         }
         let holder: Arc<str> = holder(peer, generation).into();
         let mut ping = Timer::interval(PING_INTERVAL);
+        let mut hello_deadline = Timer::after(self.limits.hello_timeout);
+        let permits = Arc::new(Semaphore::new(self.limits.max_calls));
         let mut missed_pongs = 0;
         let mut ready = false;
         let mut calls: Vec<Task<()>> = Vec::new();
         let reason = loop {
-            let step = async { Step::Frame(receiver.next().await) }
-                .or(async {
-                    ping.next().await;
-                    Step::Ping
-                })
-                .or(async {
-                    stop.recv().await.ok();
-                    Step::Stop
-                })
-                .or(async {
-                    overflowed.recv().await.ok();
-                    Step::Overflow
-                })
-                .await;
-            let text = match step {
-                Step::Frame(Some(Ok(Message::Text(text)))) => text,
-                Step::Frame(Some(Ok(Message::Pong(_)))) => {
+            // Left first: a peer that keeps frames coming must not starve
+            // a stop, an overflow, the hello deadline or a ping.
+            let step = async {
+                stop.recv().await.ok();
+                Step::Stop
+            }
+            .or(async {
+                overflowed.recv().await.ok();
+                Step::Overflow
+            })
+            .or(async {
+                (&mut hello_deadline).await;
+                Step::NoHello
+            })
+            .or(async {
+                ping.next().await;
+                Step::Ping
+            })
+            .or(async {
+                let permit = permits.acquire_arc().await;
+                Step::Frame(receiver.next().await, permit)
+            })
+            .await;
+            let (text, permit) = match step {
+                Step::Frame(Some(Ok(Message::Text(text))), permit) => (text, permit),
+                Step::Frame(Some(Ok(Message::Pong(_))), _) => {
                     missed_pongs = 0;
                     continue;
                 }
-                Step::Frame(Some(Ok(Message::Close(_)) | Err(_)) | None) => break "closed",
-                Step::Frame(Some(Ok(_))) => continue,
-                Step::Ping if !ready => break "no hello",
+                Step::Frame(Some(Ok(Message::Close(_)) | Err(_)) | None, _) => break "closed",
+                Step::Frame(Some(Ok(_)), _) => continue,
+                Step::NoHello => break "no hello",
                 Step::Ping if missed_pongs >= MAX_MISSED_PONGS => break "missed pongs",
                 Step::Ping => {
                     missed_pongs += 1;
@@ -303,6 +328,7 @@ impl Server {
                     Ok(welcome) => {
                         out.respond(Some(id), Ok(welcome));
                         ready = true;
+                        hello_deadline = Timer::never();
                         continue;
                     }
                     Err(error) => {
@@ -317,7 +343,14 @@ impl Server {
                 leases: Arc::clone(&self.leases),
                 generation,
             };
-            calls.push(self.call(request, peer, Arc::clone(&holder), held, out.clone()));
+            calls.push(self.call(
+                request,
+                peer,
+                Arc::clone(&holder),
+                held,
+                out.clone(),
+                permit,
+            ));
         };
         for call in calls {
             call.await;
@@ -356,9 +389,11 @@ impl Server {
         holder: Arc<str>,
         held: HeldLeases,
         out: Outbox,
+        permit: SemaphoreGuardArc,
     ) -> Task<()> {
         let store = Arc::clone(&self.store);
         smol::unblock(move || {
+            let _permit = permit;
             let started = Instant::now();
             let RpcRequest { id, request, .. } = request;
             let method = request.method();
@@ -445,25 +480,34 @@ struct HeldLeases {
 }
 
 impl HeldLeases {
-    /// Takes the entry unless a newer connection holds it: a call the old
-    /// socket still runs after a reconnect never moves a lease back.
+    /// Whether a newer connection took this very lease over: a call the old
+    /// socket still runs after a reconnect must not move it back.
+    fn superseded(&self, lease: &LeaseToken) -> bool {
+        self.leases
+            .lock_unpoisoned()
+            .get(&lease.session_id)
+            .is_some_and(|(holder, held)| held.token == lease.token && *holder > self.generation)
+    }
+
     fn hold(&self, lease: LeaseToken) {
         let mut leases = self.leases.lock_unpoisoned();
         if leases
             .get(&lease.session_id)
-            .is_none_or(|(holder, _)| *holder <= self.generation)
+            .is_none_or(|(holder, held)| held.token != lease.token || *holder <= self.generation)
         {
             leases.insert(lease.session_id.clone(), (self.generation, lease));
         }
     }
 
-    fn drop_ours(&self, session_id: &str) {
+    /// Only `lease` itself, held by this connection: a late answer about an
+    /// older lease of the session leaves the newer one tracked.
+    fn drop_ours(&self, lease: &LeaseToken) {
         let mut leases = self.leases.lock_unpoisoned();
         if leases
-            .get(session_id)
-            .is_some_and(|(holder, _)| *holder == self.generation)
+            .get(&lease.session_id)
+            .is_some_and(|(holder, held)| *holder == self.generation && held.token == lease.token)
         {
-            leases.remove(session_id);
+            leases.remove(&lease.session_id);
         }
     }
 
@@ -491,6 +535,12 @@ fn dispatch(
             base_ord,
             records,
         } => reply(store.append(&lease, &session_id, base_ord, records)?),
+        Request::PublishStage {
+            lease,
+            session_id,
+            base_ord,
+            records,
+        } => reply(store.publish_stage(&lease, &session_id, base_ord, records)?),
         Request::RewriteLegacyStage {
             lease,
             session_id,
@@ -534,17 +584,18 @@ fn dispatch(
             }
             reply(won)
         }
+        Request::Heartbeat { lease } if leases.superseded(&lease) => reply(LockBeat::Held),
         Request::Heartbeat { lease } => {
             let beat = store.heartbeat_as(&lease, holder)?;
             match beat {
-                LockBeat::Lost => leases.drop_ours(&lease.session_id),
+                LockBeat::Lost => leases.drop_ours(&lease),
                 LockBeat::Held | LockBeat::Claimed => leases.hold(lease),
             }
             reply(beat)
         }
         Request::Release { lease } => {
             store.release_as(&lease, holder)?;
-            leases.drop_ours(&lease.session_id);
+            leases.drop_ours(&lease);
             reply(())
         }
         Request::OpenElsewhere { session_id, own } => {

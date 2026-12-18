@@ -13,7 +13,7 @@ use super::connection;
 use super::journal::{self, IMPORTING, LIVE};
 use crate::store::clock::epoch_ms;
 use crate::store::summary::SummaryFold;
-use crate::store::{NewSession, RecordIn, StoreError};
+use crate::store::{NewSession, RecordIn, RecordPage, StoreError};
 
 /// Payload bytes per import transaction, so a heartbeat never waits for a
 /// whole session.
@@ -31,6 +31,14 @@ impl Drop for BulkImport<'_> {
         }
         self.0.checkpointer.set_paused(false);
     }
+}
+
+/// A log staged for the next durable import commit. `fingerprint` is set
+/// when this run copied it: the commit then shows the session and records
+/// what it was imported from.
+pub(crate) struct ImportedLog<'a> {
+    pub session_id: &'a str,
+    pub fingerprint: Option<&'a str>,
 }
 
 /// One `plugin-state/<id>/<plugin>/<key>.json` sidecar.
@@ -84,29 +92,38 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Applies the folded summary and makes the session visible, durable
-    /// only after the next [`Self::import_durable`].
+    /// Applies the folded summary. The session stays hidden until
+    /// [`Self::import_commit`], so nobody can claim it while it is verified.
     pub(crate) fn import_finish(
         &self,
         session_id: &str,
         fold: &SummaryFold,
         next_ord: u64,
-        fingerprint: &str,
     ) -> Result<(), StoreError> {
         let now = epoch_ms(self.now());
         self.write(|tx| {
             journal::write_summary(tx, session_id, fold, next_ord)?;
             tx.execute(
-                "UPDATE sessions SET phase = ?2, phase_at_ms = ?3 WHERE id = ?1",
-                params![session_id, LIVE, now],
-            )?;
-            tx.execute(
-                "INSERT INTO imported_logs (session_id, sha256) VALUES (?1, ?2)
-                 ON CONFLICT (session_id) DO UPDATE SET sha256 = excluded.sha256",
-                params![session_id, fingerprint],
+                "UPDATE sessions SET phase_at_ms = ?2 WHERE id = ?1",
+                params![session_id, now],
             )?;
             Ok(())
         })
+    }
+
+    /// Whether a user deleted the session: its log is archived, not imported.
+    pub(crate) fn deleted(&self, session_id: &str) -> Result<bool, StoreError> {
+        Ok(journal::deleted(&self.read()?, session_id)?.is_some())
+    }
+
+    /// A page of a session still being imported, for its verification.
+    pub(crate) fn import_records(
+        &self,
+        session_id: &str,
+        after_ord: Option<u64>,
+        limit_bytes: usize,
+    ) -> Result<RecordPage, StoreError> {
+        self.snapshot(|tx| journal::records(tx, session_id, IMPORTING, after_ord, limit_bytes))
     }
 
     /// The fingerprint of the log `session_id` was imported from.
@@ -124,19 +141,17 @@ impl SqliteStore {
             .optional()?)
     }
 
-    /// Hides the session again and drops its rows chunk by chunk. Unlike a
-    /// delete it leaves every file alone: the source log and any archive
-    /// under the id stay where they are.
+    /// Drops the rows of a session this import has not shown yet, chunk by
+    /// chunk. A live session is never touched: another makima may own it.
+    /// Unlike a delete it leaves every file alone: the source log and any
+    /// archive under the id stay where they are.
     pub(crate) fn import_abort(&self, session_id: &str) -> Result<(), StoreError> {
-        let now = epoch_ms(self.now());
-        self.write(|tx| {
-            tx.execute(
-                "UPDATE sessions SET phase = ?2, phase_at_ms = ?3 WHERE id = ?1",
-                params![session_id, IMPORTING, now],
-            )?;
-            Ok(())
-        })?;
-        self.delete_chunks(session_id)
+        let importing =
+            journal::head(&self.read()?, session_id)?.is_some_and(|head| head.phase == IMPORTING);
+        if importing {
+            self.delete_chunks(session_id)?;
+        }
+        Ok(())
     }
 
     /// A row already stored wins: a session resumed before its plugin state
@@ -158,23 +173,42 @@ impl SqliteStore {
         })
     }
 
-    /// A durable commit, which syncs every import commit before it:
-    /// once it returns, the logs staged so far may move to the archive. A
-    /// commit that changes nothing syncs nothing, so a vanished row fails.
-    pub(crate) fn import_durable(&self, session_id: &str) -> Result<(), StoreError> {
+    /// One durable commit that shows every log this run copied and syncs
+    /// every import commit before it: once it returns, the staged logs may
+    /// move to the archive. A copied session that vanished fails it all.
+    /// One stored before may have been deleted since; that delete was a
+    /// durable commit of its own, and the rest still lands. A commit that
+    /// changes nothing syncs nothing, which then only means that every
+    /// staged session is gone.
+    pub(crate) fn import_commit(&self, logs: &[ImportedLog<'_>]) -> Result<(), StoreError> {
         #[cfg(test)]
         if let Some(hook) = self.durable_hook.lock_unpoisoned().as_mut() {
             hook();
         }
         let now = epoch_ms(self.now());
         self.write_durable(|tx| {
-            match tx.execute(
-                "UPDATE sessions SET phase_at_ms = ?2 WHERE id = ?1",
-                params![session_id, now],
-            )? {
-                0 => Err(StoreError::NotFound(session_id.to_owned())),
-                _ => Ok(()),
+            for log in logs {
+                let Some(fingerprint) = log.fingerprint else {
+                    tx.execute(
+                        "UPDATE sessions SET phase_at_ms = ?2 WHERE id = ?1",
+                        params![log.session_id, now],
+                    )?;
+                    continue;
+                };
+                let shown = tx.execute(
+                    "UPDATE sessions SET phase = ?2, phase_at_ms = ?3 WHERE id = ?1 AND phase = ?4",
+                    params![log.session_id, LIVE, now, IMPORTING],
+                )?;
+                if shown == 0 {
+                    return Err(StoreError::NotFound(log.session_id.to_owned()));
+                }
+                tx.execute(
+                    "INSERT INTO imported_logs (session_id, sha256) VALUES (?1, ?2)
+                     ON CONFLICT (session_id) DO UPDATE SET sha256 = excluded.sha256",
+                    params![log.session_id, fingerprint],
+                )?;
             }
+            Ok(())
         })
     }
 
