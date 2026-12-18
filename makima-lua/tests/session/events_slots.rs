@@ -203,6 +203,57 @@ makima.api.exec_autocmds("Gate", {{ data = "paused at load" }})
     assert_eq!(exec_tool(&reg, "ev_paused_probe"), "resumed");
 }
 
+/// `set_autocmd_paused` on another plugin's id does nothing, so the owner's
+/// listener keeps the state it was created with.
+#[test_case(true, "" ; "foreign_resume_leaves_it_paused")]
+#[test_case(false, "fired" ; "foreign_pause_leaves_it_running")]
+fn set_autocmd_paused_ignores_another_plugins_autocmd(created_paused: bool, expected: &str) {
+    const SHARE_TOOL: &str = "ev_owner_share";
+    const PROBE: &str = "ev_owner_probe";
+    let (reg, host) = host();
+    load(
+        &host,
+        "ev_intruder",
+        &format!(
+            r#"
+makima.api.create_autocmd("Share", {{ callback = function(ev)
+    makima.api.set_autocmd_paused(ev.data, {requested})
+    makima.api.exec_autocmds("Gate")
+    makima.api.exec_autocmds("Report")
+end }})
+"#,
+            requested = !created_paused
+        ),
+    );
+    load(
+        &host,
+        "ev_owner",
+        &format!(
+            r#"
+result = "unset"
+local fired = {{}}
+local gate = makima.api.create_autocmd("Gate", {{ paused = {created_paused}, callback = function()
+    fired[#fired + 1] = "fired"
+end }})
+makima.api.create_autocmd("Report", {{ callback = function()
+    result = table.concat(fired, ",")
+end }})
+{}
+{}
+"#,
+            probe_tool(
+                SHARE_TOOL,
+                r#"makima.api.exec_autocmds("Share", { data = gate }) return "ok""#
+            ),
+            probe_tool(PROBE, "return tostring(result)")
+        ),
+    );
+    host.drain_tasks_for_test();
+    exec_tool(&reg, SHARE_TOOL);
+    host.drain_tasks_for_test();
+    assert_eq!(exec_tool(&reg, PROBE), expected);
+}
+
 #[test]
 fn autocmd_error_isolation() {
     let result = settled(

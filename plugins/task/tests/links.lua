@@ -17,6 +17,7 @@ local FEED_EVENTS = {
 }
 local WAIT_RAISES = "raise"
 local WAIT_CANCELLED = "cancel"
+local WAIT_OVERLAPS = "overlap"
 local WAIT_RAISED_ERR = "bad argument #2: timeout"
 local CANCEL_REASON = "user interrupt"
 local CANCELLED_LINE = { "Wait failed: " .. CANCEL_REASON, "error" }
@@ -25,6 +26,11 @@ local EXPECTED_FEED = {
   { WAITING_TEXT, "dim" },
   { "· cat > notes.txt <<EOF", ERROR_STYLE },
   { "· grep" },
+}
+local EXPECTED_OUTER_FEED = {
+  { WAITING_TEXT, "dim" },
+  { "· grep" },
+  { "· read" },
 }
 
 local originals = {
@@ -46,7 +52,8 @@ local function eq(actual, expected, label)
 end
 
 local tools, stored = {}, nil
-local linked, live, feed, feed_lines, wait_mode, cancel_hook, cancelled_lines, feed_paused
+local linked, live, feed, feed_lines, wait_mode, cancel_hook, cancelled_lines, feed_paused, outer_lines
+local assert_lines, nested_wait
 local ticket = {
   id = function()
     return TURN_ID
@@ -54,6 +61,10 @@ local ticket = {
   wait = function()
     eq(linked, AGENT_ID, "link set before the wait ends")
     eq(feed_paused, false, "listener runs while waiting")
+    if wait_mode == WAIT_OVERLAPS then
+      nested_wait()
+      return { status = "completed", text = REPORT, turn_id = TURN_ID }
+    end
     for _, ev in ipairs(FEED_EVENTS) do
       feed(ev)
     end
@@ -122,13 +133,25 @@ local function restore(name, input, reply)
   return tools[name].restore(input, reply.llm_output, reply.is_error == true, restore_ctx)
 end
 
-local function assert_lines(lines, label)
-  eq(#lines, #EXPECTED_FEED, label .. " line count")
-  for i, expected in ipairs(EXPECTED_FEED) do
+function assert_lines(lines, label, expected_feed)
+  expected_feed = expected_feed or EXPECTED_FEED
+  eq(#lines, #expected_feed, label .. " line count")
+  for i, expected in ipairs(expected_feed) do
     local span = lines[i][1]
     eq(span[1], expected[1], label .. " line " .. i)
     eq(span[2], expected[2], label .. " style " .. i)
   end
+end
+
+-- A second wait on the same subagent starts and ends inside the first one.
+function nested_wait()
+  wait_mode = nil
+  local outer = live
+  tools.task_wait.handler({ task_id = AGENT_ID, turn_id = TURN_ID }, context)
+  assert_lines(feed_lines, "inner feed")
+  eq(feed_paused, false, "listener stays resumed while another wait watches")
+  feed(LATE_EVENT)
+  outer_lines = outer:get_lines()
 end
 
 local function assert_feed()
@@ -213,6 +236,11 @@ local ok, err = pcall(function()
   eq(cancelled_lines[1][1][1], CANCELLED_LINE[1], "cancelled feed line")
   eq(cancelled_lines[1][1][2], CANCELLED_LINE[2], "cancelled feed style")
   eq(feed_paused, true, "listener paused after a cancelled wait")
+
+  wait_mode = WAIT_OVERLAPS
+  tools.task_wait.handler({ task_id = AGENT_ID, turn_id = TURN_ID }, context)
+  assert_lines(outer_lines, "outer feed after the inner wait ends", EXPECTED_OUTER_FEED)
+  eq(feed_paused, true, "listener paused once the last wait ends")
 end)
 
 makima.api.register_command = originals.command
