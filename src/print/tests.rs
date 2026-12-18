@@ -36,6 +36,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use test_case::test_case;
 
 const PRINT_MODEL: &str = "anthropic/claude-opus-4-8";
@@ -739,7 +740,12 @@ struct BackgroundRun {
 
 /// Runs {replies} as a print session does. The first call of the background
 /// tool ends once the run says that it waits, and the second never does.
-fn run_background(from_prompt: bool, replies: Vec<Reply>, gates: Vec<Sender<()>>) -> BackgroundRun {
+fn run_background(
+    from_prompt: bool,
+    replies: Vec<Reply>,
+    gates: Vec<Sender<()>>,
+    wait_limit: Option<Duration>,
+) -> BackgroundRun {
     let (end, ended) = flume::bounded(1);
     let tool = local_tool(ToolAudience::all(), move |input, ctx| {
         let ended = ended.clone();
@@ -783,7 +789,7 @@ fn run_background(from_prompt: bool, replies: Vec<Reply>, gates: Vec<Sender<()>>
                 let root = session.root.target.actor().unwrap();
                 smol::block_on(root.latest_ticket().unwrap().wait());
             }
-            collect_turns(session, from_prompt, &mut None, &mut stderr)
+            collect_turns(session, from_prompt, wait_limit, &mut None, &mut stderr)
         });
         finished.send((reply.unwrap().0, stderr.text)).unwrap();
     });
@@ -810,7 +816,7 @@ fn received(messages: &[Message], output: &str) -> usize {
 #[test_case(false; "turn_of_a_command")]
 fn a_run_waits_for_its_background_call_and_replies_to_the_result(from_prompt: bool) {
     let replies = vec![Reply::Calls(&[FIRST_CALL]), Reply::Text(FIRST_REPLY)];
-    let run = run_background(from_prompt, replies, Vec::new());
+    let run = run_background(from_prompt, replies, Vec::new(), None);
     assert_eq!(
         run.stderr,
         format!(
@@ -831,7 +837,7 @@ fn a_run_ends_once_its_agent_stops_the_last_background_call() {
         Reply::Text(FIRST_REPLY),
         Reply::Stop(SECOND_CALL, gate),
     ];
-    let run = run_background(true, replies, vec![proceed]);
+    let run = run_background(true, replies, vec![proceed], None);
     let [both, remaining] = run.stderr.lines().collect::<Vec<_>>()[..] else {
         panic!("{}", run.stderr);
     };
@@ -854,11 +860,31 @@ fn a_failed_turn_ends_the_run_at_once(succeeds_first: bool, notices: usize) {
     }
     // The first call can end before its turn failed, so a second notice can follow.
     let (spare, _spare) = flume::bounded(1);
-    let run = run_background(true, replies, vec![spare]);
+    let run = run_background(true, replies, vec![spare], None);
     assert!(run.reply.is_error);
     assert!(run.reply.result_text.contains(OUTPUT_ERROR));
     assert!(run.stderr.lines().count() >= notices);
     assert_eq!(run.stderr.is_empty(), notices == 0);
+}
+
+/// The second call never ends, so the limit interrupts it, without a turn
+/// that would replace the reply.
+#[test]
+fn a_run_interrupts_the_calls_left_at_its_wait_limit() {
+    let replies = vec![Reply::Calls(&[SECOND_CALL]), Reply::Text(FIRST_REPLY)];
+    let (spare, _spare) = flume::bounded(1);
+    let run = run_background(true, replies, vec![spare], Some(Duration::ZERO));
+    let names = format!("{BACKGROUND_TOOL}: {BACKGROUND_TOOL} ({SECOND_CALL})");
+    assert_eq!(
+        run.stderr,
+        format!(
+            "waiting for background calls: {names}\n\
+             interrupted background calls after 0s without a turn: {names}\n"
+        )
+    );
+    assert!(!run.reply.is_error);
+    assert_eq!(run.reply.result_text, FIRST_REPLY);
+    assert_eq!(received(&run.last_request, BACKGROUND_STOPPED), 0);
 }
 
 /// The run's own provider is discovered before the session is handed

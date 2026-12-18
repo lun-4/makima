@@ -11,8 +11,9 @@ use std::io::{self, Read, Write};
 use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::ValueEnum;
 use color_eyre::Result;
@@ -22,6 +23,7 @@ use makima_agent::cancel::CancelToken;
 use makima_agent::command::{StandardCommands, StandardCompletions, session_capabilities};
 use makima_agent::headless::{
     self, FrontendProfile, InteractiveParams, ProviderPreparation, SESSION_SHUTDOWN_TIMEOUT,
+    call_names, wait_limit_notice,
 };
 use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::session::defaults as session_defaults;
@@ -413,25 +415,24 @@ fn operation_result(outcome: Result<String, String>, session_id: &SessionRef) ->
     }
 }
 
-/// Names the {calls} that keep a run from ending.
-fn waiting_notice(calls: &[StoredCall]) -> String {
-    let names: Vec<_> = calls
-        .iter()
-        .map(|call| {
-            let summary = call.summary.lines().next().unwrap_or_default();
-            format!("{}: {summary} ({})", call.tool, call.tool_use_id)
-        })
-        .collect();
-    format!("waiting for background calls: {}", names.join("; "))
+/// A run that waits for its background calls.
+struct Waiting<F> {
+    /// The calls last named on stderr.
+    named: Vec<StoredCall>,
+    /// Made once, so that the limit's clock outlives the events that arrive,
+    /// and gone once it ended.
+    calls: Option<Pin<Box<F>>>,
 }
 
 /// Reads the events of a run up to its last root turn, which is the reply. The
 /// first turns are that of the prompt, or those that a command already ran.
 /// When they succeed but leave background calls, the run goes on until the
-/// calls and the turns that their results start ended.
+/// calls and the turns that their results start ended, or until no turn ran
+/// for {wait_limit}.
 fn collect_turns(
     session: &PrintSession,
     from_prompt: bool,
+    wait_limit: Option<Duration>,
     verbose_out: &mut Option<VerboseOutput>,
     stderr: &mut impl Write,
 ) -> Result<(PrintTurnState, Option<f64>)> {
@@ -448,27 +449,43 @@ fn collect_turns(
                     .latest_ticket()
                     .is_some_and(|latest| latest.turn_id() != *turn))
     };
-    // The calls last named on {stderr}, once the run waits for them.
-    let mut waiting: Option<Vec<StoredCall>> = None;
+    let start_waiting = || Waiting {
+        named: Vec::new(),
+        calls: Some(Box::pin(manager.wait_finished(wait_limit))),
+    };
+    let mut waiting = None;
     let mut state = PrintTurnState::default();
     let mut finished = None;
     // Summed as the turns land: rates move mid-run, and only a turn knows the
     // rate it paid.
     let mut cost = None;
     loop {
-        let event = if let Some(named) = &mut waiting {
+        let event = if let Some(Waiting { named, calls: wait }) = &mut waiting {
             let calls = manager.background_calls();
+            // A closed stderr does not end the run.
             if !calls.is_empty() && calls != *named {
-                // A closed stderr does not end the run.
-                let _ = writeln!(stderr, "{}", waiting_notice(&calls));
+                let _ = writeln!(
+                    stderr,
+                    "waiting for background calls: {}",
+                    call_names(&calls)
+                );
                 *named = calls;
             }
-            smol::block_on(futures_lite::future::or(events.next(), async {
-                manager.wait_finished().await;
-                None
-            }))
+            let mut ended: Option<Vec<StoredCall>> = None;
+            let event = wait.as_mut().and_then(|running| {
+                smol::block_on(futures_lite::future::or(events.next(), async {
+                    ended = Some(running.await);
+                    None
+                }))
+            });
+            if let Some(interrupted) = ended {
+                *wait = None;
+                if let Some(limit) = wait_limit.filter(|_| !interrupted.is_empty()) {
+                    let _ = writeln!(stderr, "{}", wait_limit_notice(limit, &interrupted));
+                }
+            }
             // Work that ended has queued all its events.
-            .or_else(|| events.try_next())
+            event.or_else(|| events.try_next())
         } else if from_prompt {
             smol::block_on(events.next())
         } else {
@@ -478,7 +495,7 @@ fn collect_turns(
             if from_prompt || waiting.is_some() || !finished.as_ref().is_some_and(goes_on) {
                 break;
             }
-            waiting = Some(Vec::new());
+            waiting = Some(start_waiting());
             continue;
         };
         if matches!(envelope.event, AgentEvent::StreamClosed) {
@@ -556,7 +573,7 @@ fn collect_turns(
                         break;
                     }
                     if from_prompt {
-                        waiting.get_or_insert_default();
+                        waiting.get_or_insert_with(start_waiting);
                     }
                 }
             }
@@ -594,6 +611,7 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
         lua_handle,
         ..
     } = params;
+    let wait_limit = config.background_wait_limit();
     let Cli {
         images: image_paths,
         output_format: format,
@@ -704,8 +722,13 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
                             })?;
                         }
 
-                        let (state, cost) =
-                            collect_turns(session, wait, &mut verbose_out, &mut io::stderr())?;
+                        let (state, cost) = collect_turns(
+                            session,
+                            wait,
+                            wait_limit,
+                            &mut verbose_out,
+                            &mut io::stderr(),
+                        )?;
                         Ok((
                             PrintResult {
                                 result_type: "result",

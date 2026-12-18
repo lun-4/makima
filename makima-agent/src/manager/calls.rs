@@ -50,6 +50,18 @@ impl AgentManagerHandle {
         calls.iter().map(|(_, call)| call.stored()).collect()
     }
 
+    /// Ends every background call, in the order they started, and saves them
+    /// as interrupted.
+    pub(super) fn interrupt_background_calls(&self) -> Vec<StoredCall> {
+        let mut calls: Vec<_> = self
+            .actors()
+            .iter()
+            .flat_map(AgentActorHandle::interrupt_calls)
+            .collect();
+        calls.sort_by_key(|call| call.key());
+        calls.iter().map(|call| call.stored()).collect()
+    }
+
     /// Whether a background call runs, or its result did not reach its agent.
     pub fn awaits_background_calls(&self) -> bool {
         self.actors()

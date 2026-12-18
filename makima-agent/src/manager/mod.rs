@@ -56,7 +56,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use async_lock::{RwLock, Semaphore};
-use event_listener::Event;
+use event_listener::{Event, EventListener};
 use makima_providers::{Message, ModelId, TokenUsage, provider::BoxFuture};
 use tracing::warn;
 
@@ -72,7 +72,9 @@ use crate::{
     TurnTicket,
 };
 use makima_storage::plugin_session::PluginSession;
-use makima_storage::session_state::{SessionStateView, StoredAgentLifecycle, StoredOffloadRef};
+use makima_storage::session_state::{
+    SessionStateView, StoredAgentLifecycle, StoredCall, StoredOffloadRef,
+};
 
 const OPAQUE_BACKEND: &str = "agent backend has no stored restoration specification";
 const TOOL_RECONCILE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1173,14 +1175,63 @@ impl AgentManagerHandle {
         self.wait_until(actors, AgentActorHandle::is_settled).await;
     }
 
-    /// Also waits for background calls, however long they run, and for the
-    /// turns their results start, those of temporary agents included.
-    pub async fn wait_finished(&self) {
-        self.wait_until(
-            || self.actors(),
-            |actor| !actor.has_moved_calls() && actor.is_settled(),
+    /// Also waits for background calls and the turns their results start,
+    /// those of temporary agents included. Once no agent has run a turn for
+    /// {limit}, it interrupts the calls left and returns them.
+    pub async fn wait_finished(&self, limit: Option<Duration>) -> Vec<StoredCall> {
+        let finished = || {
+            self.wait_until(
+                || self.actors(),
+                |actor| !actor.has_moved_calls() && actor.is_settled(),
+            )
+        };
+        let idle = async {
+            match limit {
+                Some(limit) => self.idle_for(limit).await,
+                None => std::future::pending().await,
+            }
+        };
+        let timed_out = futures_lite::future::or(
+            async {
+                finished().await;
+                false
+            },
+            async {
+                idle.await;
+                true
+            },
         )
         .await;
+        if !timed_out {
+            return Vec::new();
+        }
+        let calls = self.interrupt_background_calls();
+        finished().await;
+        calls
+    }
+
+    /// Returns once no agent has run a turn for {limit}, background calls
+    /// aside. Each turn that ends starts the clock again.
+    async fn idle_for(&self, limit: Duration) {
+        loop {
+            self.wait_until(|| self.actors(), AgentActorHandle::is_settled)
+                .await;
+            let mut drained = listen_drained(&self.actors());
+            let elapsed = futures_lite::future::or(
+                async {
+                    smol::Timer::after(limit).await;
+                    true
+                },
+                async {
+                    any_drained(&mut drained).await;
+                    false
+                },
+            )
+            .await;
+            if elapsed && self.actors().iter().all(AgentActorHandle::is_settled) {
+                return;
+            }
+        }
     }
 
     async fn wait_until(
@@ -1190,10 +1241,7 @@ impl AgentManagerHandle {
     ) {
         loop {
             let actors = actors();
-            let mut drained: Vec<_> = actors
-                .iter()
-                .map(|actor| actor.inner.drained.listen())
-                .collect();
+            let mut drained = listen_drained(&actors);
             if actors.iter().all(&settled) {
                 let mut changed = false;
                 for listener in &mut drained {
@@ -1204,17 +1252,7 @@ impl AgentManagerHandle {
                 }
                 continue;
             }
-            std::future::poll_fn(|context| {
-                if drained
-                    .iter_mut()
-                    .any(|listener| Pin::new(listener).poll(context).is_ready())
-                {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            })
-            .await;
+            any_drained(&mut drained).await;
         }
     }
 
@@ -1360,4 +1398,25 @@ impl AgentManagerHandle {
     fn lock_graph(&self) -> MutexGuard<'_, GraphState> {
         self.0.graph.lock_unpoisoned()
     }
+}
+
+fn listen_drained(actors: &[AgentActorHandle]) -> Vec<EventListener> {
+    actors
+        .iter()
+        .map(|actor| actor.inner.drained.listen())
+        .collect()
+}
+
+async fn any_drained(drained: &mut [EventListener]) {
+    std::future::poll_fn(|context| {
+        if drained
+            .iter_mut()
+            .any(|listener| Pin::new(listener).poll(context).is_ready())
+        {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
 }

@@ -4,6 +4,7 @@ use std::iter;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use agent_client_protocol_schema::{
     AgentNotification, AgentResponse, AvailableCommand, AvailableCommandInput,
@@ -20,7 +21,7 @@ use flume::Sender;
 use makima_agent::cancel::SessionCancellation;
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::headless::{
-    self, FrontendProfile, InteractiveInputSender, InteractiveParams, WorkCancel,
+    self, FrontendProfile, InteractiveInputSender, InteractiveParams, WorkCancel, call_names,
 };
 use makima_agent::permissions::PermissionAnswer;
 use makima_agent::session::coordinator::{SessionCoordinatorError, SessionCoordinatorHandle};
@@ -409,7 +410,7 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
         respond_dispatch(&mut server, dispatched).await;
     }
     if let Some(session) = &server.session {
-        finish_in_flight(session).await;
+        finish_in_flight(session, params.config.background_wait_limit()).await;
     }
     close_session(&mut server).await;
     drop(server);
@@ -832,7 +833,7 @@ fn refuse_asks(session: &SessionState) {
 /// flight runs to its end and reports, background subagents and calls and the
 /// turns their results start included, while the asks it can no longer get
 /// answered are refused.
-async fn finish_in_flight(session: &SessionState) {
+async fn finish_in_flight(session: &SessionState, wait_limit: Option<Duration>) {
     refuse_asks(session);
     loop {
         let settled = {
@@ -844,7 +845,14 @@ async fn finish_in_flight(session: &SessionState) {
         };
         settled.await;
     }
-    session.manager().wait_finished().await;
+    let interrupted = session.manager().wait_finished(wait_limit).await;
+    if let Some(limit) = wait_limit.filter(|_| !interrupted.is_empty()) {
+        warn!(
+            limit_secs = limit.as_secs(),
+            calls = %call_names(&interrupted),
+            "interrupted background calls after the wait limit"
+        );
+    }
 }
 
 async fn close_session(srv: &mut Server) {

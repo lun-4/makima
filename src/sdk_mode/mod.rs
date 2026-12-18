@@ -11,7 +11,7 @@ use std::io::{self, BufRead, Write};
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use event_listener::Event;
 
@@ -26,7 +26,7 @@ use makima_agent::command::{StandardCommands, StandardCompletions, session_capab
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::headless::{
     self, FrontendProfile, InteractiveControlSender, InteractiveInputSender, InteractiveParams,
-    RootSubmission, WorkCancel,
+    RootSubmission, WorkCancel, wait_limit_notice,
 };
 use makima_agent::permissions::{PermissionAnswer, PermissionManager};
 use makima_agent::session::coordinator::{SessionCoordinatorHandle, SessionReadHandle};
@@ -915,11 +915,13 @@ pub fn run(params: HeadlessParams) -> Result<()> {
     drop(user_tx);
     session.input_closed.store(true, Ordering::Release);
     let ending = session.current();
+    let wait_limit = session.params.config.background_wait_limit();
     let dispatched = smol::block_on(finish_in_flight(
         &ending.shared,
         &ending.handle.manager,
         &ending.handle.answers,
         dispatcher,
+        wait_limit,
     ));
     drop(ending);
     let runtime = session.current();
@@ -928,6 +930,7 @@ pub fn run(params: HeadlessParams) -> Result<()> {
         &runtime.handle.manager,
         &runtime.handle.answers,
         async { Ok(()) },
+        wait_limit,
     ));
     session.params.lua_handle.clear_orchestration_services();
     smol::block_on(runtime.close())?;
@@ -1539,12 +1542,14 @@ fn close_output(shared: &Mutex<Shared>) {
 /// reports, background subagents and calls in {graph} and the turns their
 /// results start included, while permission asks nobody can answer any more are denied.
 /// Once stdout is gone too, nothing is left to wait for, a dispatch still
-/// waiting on a command's handler included: it is dropped.
+/// waiting on a command's handler included: it is dropped. Background calls
+/// are interrupted once no turn ran for {wait_limit}.
 async fn finish_in_flight(
     shared: &Mutex<Shared>,
     graph: &AgentManagerHandle,
     answers: &AnswerRouter,
     dispatched: impl Future<Output = Result<()>>,
+    wait_limit: Option<Duration>,
 ) -> Result<()> {
     let unanswered = {
         let mut shared = shared.lock_unpoisoned();
@@ -1570,7 +1575,13 @@ async fn finish_in_flight(
     })
     .await;
     until(Shared::idle).await;
-    smol::future::or(graph.wait_finished(), until(|shared| shared.output_closed)).await;
+    let finished = async {
+        let interrupted = graph.wait_finished(wait_limit).await;
+        if let Some(limit) = wait_limit.filter(|_| !interrupted.is_empty()) {
+            eprintln!("{}", wait_limit_notice(limit, &interrupted));
+        }
+    };
+    smol::future::or(finished, until(|shared| shared.output_closed)).await;
     dispatched
 }
 

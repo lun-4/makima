@@ -133,6 +133,12 @@ pub struct Cli {
     #[arg(long)]
     pub max_turns: Option<u32>,
 
+    /// Seconds a headless run waits for background calls while no agent runs
+    /// a turn, before it interrupts them and exits; 0 waits without a limit.
+    /// Overrides `agent.background_wait_timeout_secs`
+    #[arg(long, value_name = "SECS")]
+    pub background_timeout: Option<u64>,
+
     /// System prompt override
     #[arg(long)]
     pub system_prompt: Option<String>,

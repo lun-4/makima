@@ -1458,6 +1458,7 @@ impl PendingSdkSession {
             &self.handle.manager,
             &self.handle.answers,
             async { Ok(()) },
+            None,
         ));
         assert!(
             smol::block_on(futures_lite::future::poll_once(&mut finishing)).is_none(),
@@ -1622,12 +1623,18 @@ fn input_end_exits_once_the_output_is_gone(stuck: bool) {
     smol::block_on(futures_lite::future::or(
         async {
             pump.await;
-            finish_in_flight(&shared, &manager, &answers, async {
-                if stuck {
-                    std::future::pending::<()>().await;
-                }
-                Ok(())
-            })
+            finish_in_flight(
+                &shared,
+                &manager,
+                &answers,
+                async {
+                    if stuck {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(())
+                },
+                None,
+            )
             .await
             .unwrap();
             drop(input_tx);

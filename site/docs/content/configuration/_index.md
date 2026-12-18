@@ -165,6 +165,7 @@ Ring the terminal bell (`\x07`) on these events. All values are `bool`, defaulti
 | `stale_read_check` | bool | `true` | - | Require re-reading a file that changed on disk before editing it |
 | `rtk` | bool | `true` | - | Rewrite bash commands with [rtk](https://github.com/rtk-ai/rtk) when it is installed |
 | `shell` | string | `auto` | - | Windows shell for the bash tool: auto (Git Bash from GIT_INSTALL_ROOT, else cmd), cmd, or powershell; Unix ignores it |
+| `background_wait_timeout_secs` | u64 | `600` | - | Seconds a headless run (`--print`, SDK mode, ACP) waits for background calls while no agent runs a turn, before it interrupts them and exits; 0 waits without a limit |
 
 ### `provider`
 

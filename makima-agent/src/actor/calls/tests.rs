@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_lite::future;
 use makima_domain::LockExt;
@@ -872,6 +873,42 @@ fn suspending_interrupts_running_calls_and_keeps_earlier_results() {
     });
 }
 
+/// The limit counts only while no turn runs, however long a turn takes. The
+/// agent hears of the interrupted call in its next turn, not in a new one.
+#[test]
+fn the_wait_limit_interrupts_the_calls_left_once_no_turn_runs() {
+    smol::block_on(async {
+        let root = Root::new(vec![calls([moves(0), stays(1)])], 2).await;
+        let turn = root.submit().await;
+        root.wait_started(2).await;
+        let mut finished = Box::pin(root.handle.manager.wait_finished(Some(Duration::ZERO)));
+        assert!(future::poll_once(&mut finished).await.is_none());
+
+        root.ends[&1].send(End::Success).unwrap();
+        bounded(turn.wait()).await;
+        let interrupted = bounded(finished).await;
+        let ids: Vec<_> = interrupted
+            .iter()
+            .map(|call| call.tool_use_id.as_str())
+            .collect();
+        assert_eq!(ids, ["0"]);
+        root.settled().await;
+        assert_eq!(root.requests.drain().count(), 2);
+        assert_eq!(root.view().interrupted_calls(), 1);
+
+        let root = root.reopen().await;
+        root.run_turn(0).await;
+        let request = root.requests.drain().last().unwrap().messages;
+        let [result] = results(&request)[..] else {
+            panic!("{request:?}");
+        };
+        assert!(
+            result.starts_with(&format!("{PREFIX} {TOOL} was interrupted (call 0,")),
+            "{result}"
+        );
+        root.finish().await;
+    });
+}
 /// What SDK mode and ACP wait for once their input ends, unlike `/new` in
 /// SDK mode, which must not wait for a call that never ends.
 #[test_case(false; "durable")]
@@ -900,7 +937,7 @@ fn waiting_for_the_end_covers_the_background_calls_of_subagents(temporary: bool)
         };
         let (call, _registered) = background_call(&child);
         child.actor().unwrap().save_receipts(&[call], || ());
-        let mut finished = Box::pin(manager.wait_finished());
+        let mut finished = Box::pin(manager.wait_finished(None));
         assert!(future::poll_once(&mut finished).await.is_none());
         assert!(future::poll_once(manager.wait_settled()).await.is_some());
         assert!(manager.awaits_background_calls());

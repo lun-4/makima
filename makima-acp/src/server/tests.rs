@@ -3399,7 +3399,7 @@ fn input_end_waits_for_the_prompt_in_flight() {
         .unwrap();
         turns.next().await;
         let session = srv.session.as_ref().unwrap();
-        let mut finishing = Box::pin(finish_in_flight(session));
+        let mut finishing = Box::pin(finish_in_flight(session, None));
         assert!(smol::future::poll_once(&mut finishing).await.is_none());
         assert_eq!(
             answer_rx.try_recv().unwrap(),
@@ -3674,7 +3674,7 @@ fn close_dismisses_outstanding_elicitation() {
         let session = srv.session.as_ref().unwrap();
 
         within(
-            smol::future::zip(finish_in_flight(session), async {
+            smol::future::zip(finish_in_flight(session, None), async {
                 assert_eq!(answer.recv().await.unwrap(), elicitation::DISMISSED);
                 turns.release();
             }),

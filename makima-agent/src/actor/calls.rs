@@ -177,6 +177,36 @@ impl AgentActorHandle {
         pushed
     }
 
+    /// Ends the calls in the background and saves them as interrupted, so
+    /// that their agent hears of them in its next turn rather than now.
+    pub(crate) fn interrupt_calls(&self) -> Vec<Arc<CallScope>> {
+        let mut state = self.inner.state.lock_unpoisoned();
+        let (moved, running): (Vec<_>, Vec<_>) = std::mem::take(&mut state.calls)
+            .into_iter()
+            .partition(|call| call.scope.is_moved());
+        state.calls = running;
+        self.inner.record_changes(
+            moved
+                .iter()
+                .filter(|call| call.receipted)
+                .map(|call| {
+                    change(
+                        self.inner.agent_id,
+                        call.scope.key(),
+                        StoredCallOp::interrupted(),
+                    )
+                })
+                .collect(),
+        );
+        moved
+            .into_iter()
+            .map(|call| {
+                call.scope.end();
+                call.scope
+            })
+            .collect()
+    }
+
     pub(crate) fn has_moved_calls(&self) -> bool {
         let state = self.inner.state.lock_unpoisoned();
         state.lifecycle == ActorLifecycle::Open
