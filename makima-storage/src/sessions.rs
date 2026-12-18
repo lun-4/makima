@@ -34,7 +34,8 @@ use makima_domain::{ModelId, Post, StoredThinking, StoredTokenUsage};
 use crate::{StateDir, StorageError, now_epoch, session_lock};
 
 pub(crate) const LOG_FORMAT_VERSION: u32 = 4;
-const LEGACY_LOG_FORMAT_VERSION: u32 = 2;
+/// The oldest log format this build reads.
+pub(crate) const LEGACY_LOG_FORMAT_VERSION: u32 = 2;
 /// Names models by `provider/model-id` text; see [`legacy_models`].
 const SPEC_LOG_FORMAT_VERSION: u32 = 3;
 const READABLE_LOG_FORMAT_VERSIONS: [u32; 3] = [

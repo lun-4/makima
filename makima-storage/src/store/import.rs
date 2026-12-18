@@ -21,7 +21,7 @@ use tracing::{info, warn};
 
 use crate::lock::{Lock, LockError};
 use crate::plugin_session::PLUGIN_STATE_DIR;
-use crate::sessions::{ARCHIVE_DIR, LOG_FORMAT_VERSION, SESSIONS_DIR};
+use crate::sessions::{ARCHIVE_DIR, LEGACY_LOG_FORMAT_VERSION, LOG_FORMAT_VERSION, SESSIONS_DIR};
 use crate::store::clock::is_fresh;
 use crate::store::import_state::{StateImportOutcome, import_state_files, pending_state_files};
 use crate::store::sqlite::{IMPORT_LOCK_FILE, ImportedLog, PluginEntry, WRITE_CHUNK_BYTES};
@@ -40,7 +40,6 @@ const PLUGIN_RECORD_EXTENSION: &str = "json";
 const LOCK_SUFFIX: &str = ".lock";
 const OWNER_SUFFIX: &str = ".lock.owner";
 const HEADER_TAG: &str = "header";
-const OLDEST_LOG_FORMAT_VERSION: u32 = 2;
 const IMPORT_LOCK_POLL: Duration = Duration::from_millis(200);
 const COMPARE_BLOCK_BYTES: u64 = 1 << 20;
 const READ_BUFFER_BYTES: usize = 1 << 20;
@@ -216,33 +215,53 @@ impl Iterator for LogLines {
 
 /// The legacy `<id>.lock`, held through the import of one log so an older
 /// makima can neither claim the session nor publish to its log meanwhile.
-/// Dropping it releases the lock.
+/// Dropping it releases the lock, and removes the file when the import
+/// created it, so an import that fails leaves no lock file behind.
 struct LegacyLock {
-    _file: File,
+    file: Option<File>,
+    created: Option<PathBuf>,
+}
+
+impl Drop for LegacyLock {
+    fn drop(&mut self) {
+        // Closed first: Windows refuses to delete a file still open.
+        drop(self.file.take());
+        if let Some(path) = &self.created
+            && let Err(error) = fs::remove_file(path)
+            && error.kind() != ErrorKind::NotFound
+        {
+            warn!(path = %path.display(), %error, "legacy session lock file remains");
+        }
+    }
 }
 
 /// `None` while another makima holds the lock or keeps its lease fresh: a
 /// pid record with a recent mtime, exactly what older binaries honor.
 fn claim_legacy_lock(path: &Path, now: SystemTime) -> io::Result<Option<LegacyLock>> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    let (file, created) = match options.clone().create_new(true).open(path) {
+        Ok(file) => (file, Some(path.to_path_buf())),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => (options.open(path)?, None),
+        Err(error) => return Err(error),
+    };
     match file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => return Ok(None),
         Err(TryLockError::Error(error)) => return Err(error),
     }
     let mut record = String::new();
-    file.read_to_string(&mut record)?;
+    (&file).read_to_string(&mut record)?;
     let held = record.trim().parse::<u32>().is_ok()
         && file
             .metadata()?
             .modified()
             .is_ok_and(|mtime| is_fresh(mtime, now));
-    Ok((!held).then_some(LegacyLock { _file: file }))
+    let lock = LegacyLock {
+        file: Some(file),
+        created,
+    };
+    Ok((!held).then_some(lock))
 }
 
 /// Only after the lock is released: Windows refuses to delete a file this
@@ -341,7 +360,7 @@ fn read_header(log: &Path, session_id: &str) -> Result<NewSession, ImportError> 
     if header.t != HEADER_TAG {
         return Err(ImportError::NotHeader);
     }
-    if !(OLDEST_LOG_FORMAT_VERSION..=LOG_FORMAT_VERSION).contains(&header.v) {
+    if !(LEGACY_LOG_FORMAT_VERSION..=LOG_FORMAT_VERSION).contains(&header.v) {
         return Err(ImportError::Version(header.v));
     }
     if !header.features.is_empty() {

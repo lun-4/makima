@@ -229,6 +229,24 @@ fn import_leaves_corrupt_and_feature_logs(first_line: &str, expected: ImportErro
     assert!(!fx.archive(&bad).exists());
 }
 
+/// A failed import removes the lock file it created, and keeps one it found.
+#[test_case(false; "created")]
+#[test_case(true; "found")]
+fn failed_import_removes_only_a_lock_file_it_created(found: bool) {
+    let fx = Fixture::new();
+    let id = new_id();
+    fx.write_log(&id, &[NOT_JSON.to_owned()], "");
+    let lock = fx.lock(&id, LOCK_SUFFIX);
+    if found {
+        fs::write(&lock, RELEASED).unwrap();
+    }
+
+    let summary = fx.import();
+
+    assert_eq!(summary.failed.len(), 1);
+    assert_eq!(lock.exists(), found);
+}
+
 #[test_case(LEGACY_PID, PAST_STALE; "stale_lease")]
 #[test_case(RELEASED, Duration::ZERO; "released_lease")]
 fn import_removes_legacy_lock_files(record: &str, age: Duration) {
