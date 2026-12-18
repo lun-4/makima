@@ -40,6 +40,9 @@ const HISTORY_CAP: usize = 3;
 const INIT_LUA: &str = "init.lua";
 const MCP_TOML: &str = "mcp.toml";
 const ENV_FILE: &str = ".env";
+/// Ids that would name a whole tree under `sessions/`, or a path below it.
+const INVALID_SESSION_IDS: [&str; 3] = [".", "", "a/b"];
+const KEPT_FILE: &str = "file";
 
 /// A store under test, the state root its files live in, and whatever must
 /// outlive it (a temp dir, a server).
@@ -98,6 +101,7 @@ macro_rules! store_contract_tests {
             latest_breaks_ties_deterministically,
             delete_cascades_rows_and_files,
             delete_refuses_open_elsewhere,
+            invalid_session_ids_are_refused,
             rewrite_legacy_upgrades_once,
             rewrite_legacy_stages_in_chunks,
             rewrite_legacy_rejects_stale_expectation,
@@ -712,6 +716,44 @@ pub fn delete_refuses_open_elsewhere(make: &MakeStore) {
         store.delete_session(&id, None),
         Err(StoreError::OpenElsewhere)
     );
+    assert_eq!(payloads(store, &id).len(), 1);
+}
+
+/// A forged id reaches neither the rows nor the session trees, which keep
+/// every other session's files.
+pub fn invalid_session_ids_are_refused(make: &MakeStore) {
+    let h = make(ManualClock::default().clock());
+    let store = &*h.store;
+    let (id, lease) = published(store);
+    let sessions = h.root.join(SESSIONS_DIR);
+    let kept = [OFFLOAD_DIR, ARCHIVE_DIR, PLUGIN_STATE_DIR]
+        .map(|dir| sessions.join(dir).join(&id).join(KEPT_FILE));
+    for file in &kept {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "data").unwrap();
+    }
+
+    for invalid in INVALID_SESSION_IDS {
+        let refused = StoreError::InvalidSessionId(invalid.to_owned());
+        let forged = LeaseToken {
+            session_id: invalid.to_owned(),
+            ..lease.clone()
+        };
+        assert_eq!(store.claim(invalid, PID, None), Err(refused.clone()));
+        assert_eq!(store.delete_session(invalid, None), Err(refused.clone()));
+        assert_eq!(
+            store.publish_stage(&forged, invalid, 0, vec![msg(0, "a")]),
+            Err(refused.clone())
+        );
+        assert_eq!(
+            store.plugin_state_put(&forged, PLUGIN, PLUGIN_KEY, PLUGIN_VALUE),
+            Err(refused)
+        );
+    }
+
+    for file in &kept {
+        assert!(file.exists(), "{} was removed", file.display());
+    }
     assert_eq!(payloads(store, &id).len(), 1);
 }
 

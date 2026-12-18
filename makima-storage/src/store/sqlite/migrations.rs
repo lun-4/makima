@@ -241,10 +241,10 @@ mod tests {
         "trusted_folders",
     ];
     const AUTO_VACUUM_INCREMENTAL: i64 = 2;
-    const STORED_SESSION: &str = "s";
+    const STORED_SESSION: &str = "CNK1hV6GWoysH3KQMm5wu";
     const SESSION_WITH_RECORD: &str = "
-        INSERT INTO sessions VALUES ('s', '/w', '/w', NULL, '{}', 4, 't', 1, 1, 1, 'live', 1, 1, 1);
-        INSERT INTO records VALUES ('s', 0, 'msg', '{}');
+        INSERT INTO sessions VALUES ('CNK1hV6GWoysH3KQMm5wu', '/w', '/w', NULL, '{}', 4, 't', 1, 1, 1, 'live', 1, 1, 1);
+        INSERT INTO records VALUES ('CNK1hV6GWoysH3KQMm5wu', 0, 'msg', '{}');
     ";
 
     fn table_names(conn: &Connection) -> Vec<String> {

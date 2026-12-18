@@ -177,6 +177,8 @@ pub enum StoreError {
     AppendConflict { session_id: String, ord: u64 },
     #[error("session {0} not found")]
     NotFound(String),
+    #[error("{0:?} is not a makima session id")]
+    InvalidSessionId(String),
     #[error("storage disconnected")]
     Disconnected,
     #[error("storage call timed out; its outcome is unknown")]

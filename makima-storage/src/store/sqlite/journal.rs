@@ -103,6 +103,15 @@ fn lease_row(conn: &Connection, session_id: &str) -> Result<Option<(String, u64)
         .optional()?)
 }
 
+/// A session id names directories under `sessions/`, so only a real one may
+/// create rows or reach the files: `.` or `` would name the whole tree.
+pub(super) fn check_session_id(session_id: &str) -> Result<(), StoreError> {
+    match session_id.parse::<MakimaId>() {
+        Ok(_) => Ok(()),
+        Err(_) => Err(StoreError::InvalidSessionId(session_id.to_owned())),
+    }
+}
+
 /// Ownership, not freshness: a lease whose beats lapsed still writes until
 /// another owner actually takes the session.
 pub(super) fn fence(
@@ -110,6 +119,7 @@ pub(super) fn fence(
     lease: &LeaseToken,
     session_id: &str,
 ) -> Result<(), StoreError> {
+    check_session_id(session_id)?;
     let owned = lease.session_id == session_id
         && lease_row(conn, session_id)?.is_some_and(|(token, _)| token == lease.token);
     if owned {
@@ -673,6 +683,7 @@ pub(super) fn claim(
     holder: &str,
     now: SystemTime,
 ) -> Result<Option<LeaseToken>, StoreError> {
+    check_session_id(session_id)?;
     if head(conn, session_id)?.is_some_and(|head| head.phase != LIVE) {
         return Ok(None);
     }

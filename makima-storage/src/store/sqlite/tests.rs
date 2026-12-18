@@ -34,6 +34,8 @@ const CHECKPOINT_WAIT: Duration = Duration::from_secs(10);
 const SYNCHRONOUS_NORMAL: i64 = 1;
 const SYNCHRONOUS_FULL: i64 = 2;
 const PAST_STALE: Duration = Duration::from_secs(STALE_AFTER.as_secs() + 1);
+const NESTED_DIR: &str = "a/b";
+const KEPT_FILE: &str = "file";
 const ONE_ROW: ChunkLimits = ChunkLimits {
     bytes: usize::MAX,
     rows: 1,
@@ -1016,4 +1018,27 @@ fn old_owner_beat_after_handover(take_over: bool) -> LockBeat {
         store.release(&lease).unwrap();
     }
     store.heartbeat(&lease).unwrap()
+}
+
+/// Below the id checks of every write: a path that is no single plain
+/// component never reaches the session trees.
+#[test_case("."; "current_dir")]
+#[test_case(""; "empty")]
+#[test_case("a/b"; "nested")]
+fn session_files_survive_a_non_id(session_id: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path(), &ManualClock::default());
+    let sessions = dir.path().join(SESSIONS_DIR);
+    let kept = [OFFLOAD_DIR, ARCHIVE_DIR, PLUGIN_STATE_DIR]
+        .map(|tree| sessions.join(tree).join(NESTED_DIR).join(KEPT_FILE));
+    for file in &kept {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "data").unwrap();
+    }
+
+    store.remove_session_files(session_id);
+
+    for file in &kept {
+        assert!(file.exists(), "{} was removed", file.display());
+    }
 }

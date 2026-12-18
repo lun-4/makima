@@ -33,7 +33,7 @@ use crate::server::{Limits, Server};
 const LOOPBACK: &str = "127.0.0.1:0";
 const PID: u32 = 11;
 const THIEF_PID: u32 = 12;
-const SESSION: &str = "session-1";
+const SESSION: &str = "CNK1hV6GWoysH3KQMm5wu";
 const CWD: &str = "/work/project";
 const OTHER_VERSION: &str = "0.0.1-other";
 const WRONG_TOKEN: &str = "not-the-token";

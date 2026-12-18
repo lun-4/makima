@@ -12,7 +12,7 @@ mod state;
 
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -335,8 +335,18 @@ impl SqliteStore {
     }
 
     /// Backups and offloaded output go with the session; failing to sweep
-    /// them must not fail a delete whose journal is already gone.
+    /// them must not fail a delete whose journal is already gone. Only an id
+    /// that is one plain path component names a session's own directory.
     fn remove_session_files(&self, session_id: &str) {
+        let mut parts = Path::new(session_id).components();
+        let single = matches!(
+            (parts.next(), parts.next()),
+            (Some(Component::Normal(part)), None) if part == session_id
+        );
+        if !single {
+            warn!(session_id, "session files not removed: not a session id");
+            return;
+        }
         let sessions =
             match Root::open(&self.root).and_then(|root| root.directory(Path::new(SESSIONS_DIR))) {
                 Ok(sessions) => sessions,
@@ -649,6 +659,7 @@ impl Store for SqliteStore {
     }
 
     fn delete_session(&self, session_id: &str, own: Option<&LeaseToken>) -> Result<(), StoreError> {
+        journal::check_session_id(session_id)?;
         self.finish_if_rewriting(session_id)?;
         self.write(|tx| {
             let now = self.now();
