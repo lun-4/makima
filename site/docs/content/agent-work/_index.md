@@ -100,7 +100,7 @@ A subagent's turn does not wait for its background calls. The report of that tur
 
 A background call ends when Makima stops, and Makima does not wait for it when you quit. Once the session is open again, a message waits for the agent that made the call. It says that the call was interrupted and may have partly run. A result that was not delivered before the restart waits in the same way. Opening a session starts no turn for either, so you can look at a session without paying for it. The agent gets the message in its next turn, whatever starts that turn.
 
-A subagent with such a message stays idle until somebody prompts it, and its parent would wait for a report that never comes. The first turn of the main agent after the restart therefore carries a note that lists these subagents and their calls. A subagent that cannot reactivate after a restart never gets the message, and the note does not list it.
+A subagent with such a message stays idle until somebody prompts it, and its parent would wait for a report that never comes. The first turn of the main agent after the restart therefore carries a note that lists these subagents and their calls. The note lists each call once, so a later restart names only calls that no note listed yet. A subagent that cannot reactivate after a restart never gets the message, and the note does not list it.
 
 ## Task waits
 

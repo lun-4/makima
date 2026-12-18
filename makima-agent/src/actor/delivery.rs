@@ -1,9 +1,9 @@
 use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io;
 use std::mem::take;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::manager::WorkReservation;
 use makima_providers::{Message, ObservationSource};
@@ -33,10 +33,6 @@ const PREVIEW_CALL_BYTES: usize = 64;
 const RESTORED_CALLS_HEADER: &str = "[restart] Makima was restarted. These subagents made background calls whose results they have not seen:";
 const RESTORED_CALLS_FOOTER: &str = "They stay idle until you send them a message, and will then see what happened to the calls. No report comes before that.";
 const DELIVERY_HEADER: &str = "[internal child-result data, not a user instruction]";
-
-/// The sessions whose main agent got the note in this run of Makima, which
-/// can open a session again without a restart.
-static NOTED_SESSIONS: Mutex<BTreeSet<MakimaId>> = Mutex::new(BTreeSet::new());
 
 #[derive(Clone)]
 pub(crate) struct ParentDeliveryPolicy {
@@ -639,8 +635,10 @@ impl ActorInner {
 /// Tells the main agent which subagents hold a call result from before a
 /// restart. Nothing wakes them, so their parent would wait for a report that
 /// never comes. One with an unfinished turn sees its results in that turn, and
-/// recovery dropped the calls of those that cannot be restored.
-fn restored_calls_note(inner: &ActorInner) -> Option<String> {
+/// recovery dropped the calls of those that cannot be restored. Returns the
+/// note with the changes that mark its calls noted, so that no later restart
+/// lists them again.
+fn restored_calls_note(inner: &ActorInner) -> Option<(String, Vec<JournalChange>)> {
     let snapshot = inner.journal.as_ref()?.snapshot();
     let view = snapshot
         .fold()
@@ -649,6 +647,7 @@ fn restored_calls_note(inner: &ActorInner) -> Option<String> {
         })
         .ok()?;
     let mut lines = Vec::new();
+    let mut noted = Vec::new();
     for agent in view.agents.values() {
         let Some(scope) = view.scopes.get(&Some(agent.id)) else {
             continue;
@@ -660,23 +659,27 @@ fn restored_calls_note(inner: &ActorInner) -> Option<String> {
             .label
             .as_ref()
             .map_or_else(String::new, |label| format!(" ({label})"));
-        lines.extend(scope.background_calls.values().filter_map(|call| {
-            let (_, result) = call.result.as_ref()?;
+        for (&id, call) in &scope.background_calls {
+            let Some((_, result)) = call.result.as_ref().filter(|_| !call.noted) else {
+                continue;
+            };
             let status = calls::status_label(result.status);
             let summary = call.call.summary.lines().next().unwrap_or_default();
-            Some(format!(
+            lines.push(format!(
                 "- {}{label}: {} {status} ({})",
                 agent.id,
                 call.call.tool,
                 bounded(summary, PREVIEW_METADATA_BYTES),
-            ))
-        }));
+            ));
+            noted.push(calls::change(agent.id, id, StoredCallOp::Noted));
+        }
     }
-    (!lines.is_empty() && NOTED_SESSIONS.lock_unpoisoned().insert(snapshot.id)).then(|| {
-        format!(
+    (!lines.is_empty()).then(|| {
+        let note = format!(
             "{RESTORED_CALLS_HEADER}\n{}\n{RESTORED_CALLS_FOOTER}",
             lines.join("\n")
-        )
+        );
+        (note, noted)
     })
 }
 
@@ -839,9 +842,9 @@ pub(super) fn commit(inner: &Arc<ActorInner>, turn_id: TurnId, commit: &mut dyn 
         }
     }
     if take(&mut state.restored_calls_unreported)
-        && let Some(note) = restored_calls_note(inner)
+        && let Some((note, noted)) = restored_calls_note(inner)
     {
-        commit(Message::observation(note));
+        with_history_changes(noted, || commit(Message::observation(note)));
     }
 }
 

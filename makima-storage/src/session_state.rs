@@ -447,8 +447,15 @@ pub enum StoredDeliveryOp {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum StoredCallOp {
-    Moved { call: StoredCall },
-    Finished { result: StoredCallResult },
+    Moved {
+        call: StoredCall,
+    },
+    Finished {
+        result: StoredCallResult,
+    },
+    /// The main agent learned that the agent holds the result, which nothing
+    /// would wake it for after a restart.
+    Noted,
     Delivered,
     Dropped,
 }
@@ -497,6 +504,7 @@ pub struct StoredBackgroundCall {
     pub call: StoredCall,
     /// The result and its sequence, once the call ended.
     pub result: Option<(u64, StoredCallResult)>,
+    pub noted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -943,6 +951,7 @@ impl SessionStateReducer {
                         Arc::new(StoredBackgroundCall {
                             call: call.clone(),
                             result: None,
+                            noted: false,
                         }),
                     );
                 }
@@ -951,6 +960,11 @@ impl SessionStateReducer {
                         Arc::make_mut(call)
                             .result
                             .get_or_insert_with(|| (seq, result.clone()));
+                    }
+                }
+                StoredCallOp::Noted => {
+                    if let Some(call) = scope.background_calls.get_mut(id) {
+                        Arc::make_mut(call).noted = true;
                     }
                 }
                 StoredCallOp::Delivered | StoredCallOp::Dropped => {
@@ -1291,13 +1305,18 @@ mod tests {
             status: StoredCallStatus::Failed,
             text: "first".into(),
         };
-        let expected = StoredBackgroundCall {
+        let mut expected = StoredBackgroundCall {
             call: serde_json::from_value(moved).unwrap(),
             result: Some((3, first)),
+            noted: false,
         };
+        assert_eq!(calls(&records), BTreeMap::from([(id, expected.clone())]));
+
+        records.push(call(5, id, json!({"op":"noted"})));
+        expected.noted = true;
         assert_eq!(calls(&records), BTreeMap::from([(id, expected)]));
 
-        records.push(call(5, id, json!({"op":end})));
+        records.push(call(6, id, json!({"op":end})));
         assert!(calls(&records).is_empty());
     }
 

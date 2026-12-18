@@ -637,6 +637,7 @@ fn the_main_agent_is_told_once_which_subagents_hold_a_result() {
                 origin: StoredTurnOrigin::Internal,
             },
         };
+        let listed = BTreeSet::from([child.record.id, grandchild.record.id]);
         let mut lines = [
             (child.record.id, "child", "was interrupted"),
             (grandchild.record.id, "grandchild", "failed"),
@@ -650,6 +651,14 @@ fn the_main_agent_is_told_once_which_subagents_hold_a_result() {
         root.settled().await;
         assert!(root.requests.is_empty());
         root.run_turn(0).await;
+        let noted: BTreeSet<_> = root
+            .view()
+            .scopes
+            .into_iter()
+            .filter(|(_, scope)| scope.background_calls.values().all(|call| call.noted))
+            .filter_map(|(agent, scope)| agent.filter(|_| !scope.background_calls.is_empty()))
+            .collect();
+        assert_eq!(noted, listed, "the listed calls are saved as noted");
         let root = root.reopen().await;
         root.run_turn(0).await;
         let request = root.requests.drain().last().unwrap().messages;
