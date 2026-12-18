@@ -44,15 +44,28 @@ pub enum Discovery {
     Local,
 }
 
-/// `lock_free` is whether [`SERVER_LOCK_FILE`] could be taken; only trust it
-/// on a local filesystem.
-pub fn classify(file: &DiscoveryFile, ours: &HostId, lock_free: bool) -> Discovery {
+/// What probing [`SERVER_LOCK_FILE`] said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerLock {
+    /// A server of this host holds it: it is running.
+    Held,
+    Free,
+    /// Not probed (a shared mount, where locks do not hold) or the probe
+    /// failed.
+    Unknown,
+}
+
+/// A held lock is authoritative: the boot id only decides when the lock
+/// cannot, since a boot id derived from uptime may drift across sleep.
+pub fn classify(file: &DiscoveryFile, ours: &HostId, lock: ServerLock) -> Discovery {
     if file.host_id.hostname != ours.hostname {
-        Discovery::Foreign
-    } else if file.host_id.boot_id != ours.boot_id || lock_free {
-        Discovery::Stale
-    } else {
-        Discovery::Local
+        return Discovery::Foreign;
+    }
+    match lock {
+        ServerLock::Held => Discovery::Local,
+        ServerLock::Free => Discovery::Stale,
+        ServerLock::Unknown if file.host_id.boot_id == ours.boot_id => Discovery::Local,
+        ServerLock::Unknown => Discovery::Stale,
     }
 }
 
@@ -207,6 +220,7 @@ mod tests {
 
     const HOST: &str = "host";
     const BOOT: &str = "boot-1";
+    const OTHER_BOOT: &str = "boot-0";
 
     fn host(hostname: &str, boot_id: &str) -> HostId {
         HostId {
@@ -242,16 +256,15 @@ mod tests {
         assert_ne!(server_token(&dir).unwrap(), replaced);
     }
 
-    #[test_case(host("vm", BOOT), false, Discovery::Foreign; "other_hostname_is_foreign")]
-    #[test_case(host("vm", BOOT), true, Discovery::Foreign; "other_hostname_ignores_lock")]
-    #[test_case(host(HOST, "boot-0"), false, Discovery::Stale; "same_host_other_boot_is_stale")]
-    #[test_case(host(HOST, BOOT), true, Discovery::Stale; "same_boot_lock_free_is_stale")]
-    #[test_case(host(HOST, BOOT), false, Discovery::Local; "same_boot_lock_held_is_local")]
-    fn classify_discovery(writer: HostId, lock_free: bool, expected: Discovery) {
-        assert_eq!(
-            classify(&file(writer), &host(HOST, BOOT), lock_free),
-            expected
-        );
+    #[test_case(host("vm", BOOT), ServerLock::Free, Discovery::Foreign; "other_hostname_is_foreign")]
+    #[test_case(host("vm", BOOT), ServerLock::Held, Discovery::Foreign; "other_hostname_ignores_lock")]
+    #[test_case(host(HOST, OTHER_BOOT), ServerLock::Held, Discovery::Local; "held_lock_wins_over_other_boot")]
+    #[test_case(host(HOST, BOOT), ServerLock::Held, Discovery::Local; "same_boot_lock_held_is_local")]
+    #[test_case(host(HOST, BOOT), ServerLock::Free, Discovery::Stale; "same_boot_lock_free_is_stale")]
+    #[test_case(host(HOST, OTHER_BOOT), ServerLock::Unknown, Discovery::Stale; "unprobed_other_boot_is_stale")]
+    #[test_case(host(HOST, BOOT), ServerLock::Unknown, Discovery::Local; "unprobed_same_boot_is_local")]
+    fn classify_discovery(writer: HostId, lock: ServerLock, expected: Discovery) {
+        assert_eq!(classify(&file(writer), &host(HOST, BOOT), lock), expected);
     }
 
     #[test]

@@ -16,14 +16,14 @@ use std::sync::Arc;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
 use makima_storage::StateDir;
-use makima_storage::lock::Lock;
+use makima_storage::lock::{Lock, LockError};
 use makima_storage::sessions::SESSIONS_DIR;
 use makima_storage::store::import::{ImportSummary, import_legacy, import_report_lines};
 use makima_storage::store::import_state::StateImportOutcome;
 use makima_storage::store::netfs::{UNKNOWN_MOUNT_WARNING, probe};
 use makima_storage::store::{self, SqliteStore, Store, StoreError, StoreStatus};
 use makima_store_remote::discovery::{
-    self, Discovery, DiscoveryFile, HostId, SERVER_LOCK_FILE, classify,
+    self, Discovery, DiscoveryFile, HostId, SERVER_LOCK_FILE, ServerLock, classify,
 };
 use makima_store_remote::protocol::STORE_PATH;
 use makima_store_remote::{Endpoint, Rediscover, RemoteStore};
@@ -269,11 +269,16 @@ fn discover(dir: &StateDir, host: &Host) -> Option<Found> {
         Err(error) => return Some(Found::Unreadable(error)),
     };
     if host.shared.is_some() {
-        let kind = classify(&file, &host.id, false);
+        let kind = classify(&file, &host.id, ServerLock::Unknown);
         return Some(Found::File(file, kind));
     }
     let probe = Lock::acquire(&dir.path().join(SERVER_LOCK_FILE));
-    let kind = classify(&file, &host.id, probe.is_ok());
+    let lock = match &probe {
+        Ok(_) => ServerLock::Free,
+        Err(LockError::Held { .. }) => ServerLock::Held,
+        Err(_) => ServerLock::Unknown,
+    };
+    let kind = classify(&file, &host.id, lock);
     if kind == Discovery::Stale && probe.is_ok() {
         match discovery::remove(dir) {
             Ok(()) => info!(
@@ -968,11 +973,14 @@ pub(crate) mod tests {
         assert!(warning.ends_with(UNREADABLE_DISCOVERY_LOCAL), "{warning}");
     }
 
-    #[test]
-    fn live_discovery_file_keeps_host_local() {
+    /// A held server lock means the server runs, even when the boot id it
+    /// wrote no longer matches, as one derived from uptime can after sleep.
+    #[test_case(BOOT; "same_boot")]
+    #[test_case(OTHER_BOOT; "boot_id_drifted")]
+    fn live_discovery_file_keeps_host_local(boot_id: &str) {
         let tmp = tempfile::tempdir().unwrap();
         let dir = state_dir(&tmp);
-        let file = discovery_file(URL, "token", HOSTNAME, BOOT);
+        let file = discovery_file(URL, "token", HOSTNAME, boot_id);
         discovery::write(&dir, &file).unwrap();
         let _server_lock = Lock::acquire(&tmp.path().join(SERVER_LOCK_FILE)).unwrap();
 
