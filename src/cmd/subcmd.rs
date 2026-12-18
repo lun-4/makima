@@ -1,5 +1,6 @@
 use crate::BUNDLE;
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::fmt::Display;
+use std::io::{self, BufRead, ErrorKind, IsTerminal, Write};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -322,17 +323,34 @@ pub fn models(
     let (_host, providers, config) =
         provider_host(cwd, no_plugins, no_jit, trust_mode, ModelTiers::default())?;
 
+    let mut reading = Ok(true);
     smol::block_on(
         providers.fetch_all(&config.provider.model_policy, refresh, |batch| {
-            for model in batch.models {
-                println!("{model}");
+            if matches!(reading, Ok(true)) {
+                reading = print_lines(&mut io::stdout(), batch.models);
             }
             for warning in batch.warnings {
                 eprintln!("warning: {warning}");
             }
         }),
     );
-    Ok(())
+    reading.map(drop).context("print models")
+}
+
+/// Writes each of `lines` to `out`. False once the reader went away, as
+/// `makima models | head` does: the rest is not wanted, so that is no error.
+fn print_lines(
+    out: &mut impl Write,
+    lines: impl IntoIterator<Item = impl Display>,
+) -> io::Result<bool> {
+    for line in lines {
+        match writeln!(out, "{line}") {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::BrokenPipe => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
 }
 
 /// The user's global config alone. `storage serve` runs for the host, not
@@ -573,6 +591,41 @@ mod tests {
     const SESSION_ID_A: &str = "BWBeN28Vb7cMEx7Ym8AUzs";
     const GLOBAL_INIT: &str = "init.lua";
     const SERVE_LOG_FILES: u32 = 3;
+
+    /// Takes one line, then fails every write with `kind`.
+    struct ClosesAfterOneLine {
+        written: Vec<u8>,
+        kind: ErrorKind,
+    }
+
+    impl Write for ClosesAfterOneLine {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.written.contains(&b'\n') {
+                return Err(io::Error::from(self.kind));
+            }
+            self.written.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A reader that goes away, as `head` does, ends the listing quietly;
+    /// any other write failure is still an error.
+    #[test_case(ErrorKind::BrokenPipe => matches Ok(false) ; "reader_gone")]
+    #[test_case(ErrorKind::Other => matches Err(_) ; "write_failed")]
+    fn print_lines_stops_when_the_reader_goes_away(kind: ErrorKind) -> io::Result<bool> {
+        const LINES: [&str; 3] = ["a/one", "a/two", "a/three"];
+        let mut out = ClosesAfterOneLine {
+            written: Vec::new(),
+            kind,
+        };
+        let printed = print_lines(&mut out, LINES);
+        assert_eq!(out.written, b"a/one\n");
+        printed
+    }
 
     /// `storage serve` logs by the user's storage settings from the global
     /// init.lua, not the defaults.
