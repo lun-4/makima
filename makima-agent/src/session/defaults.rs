@@ -3,13 +3,13 @@ use std::sync::Arc;
 use makima_config::SessionDefaults;
 use makima_domain::ModelPolicy;
 use makima_domain::{ModelId, StoredThinking};
-use makima_providers::{Model, ProviderRegistry, ThinkingConfig};
+use makima_providers::{Model, ProviderRegistry};
 use makima_storage::StateDir;
 use makima_storage::defaults::{DefaultsStore, SavedDefaults};
 use makima_storage::sessions::{Prefs, SessionMeta};
 use tracing::warn;
 
-use crate::actor::{AgentActorHandle, EffectiveAgentConfig};
+use crate::actor::EffectiveAgentConfig;
 use crate::session::coordinator::SessionCoordinatorHandle;
 
 /// The toggles a session starts on, for every frontend. A session that has
@@ -55,7 +55,21 @@ pub fn saved_model(
     providers: &ProviderRegistry,
     policy: &ModelPolicy,
 ) -> Option<Model> {
-    let saved = DefaultsStore::shared(storage).current().model?;
+    usable_model(
+        DefaultsStore::shared(storage).current().model,
+        providers,
+        policy,
+    )
+}
+
+/// The `saved` default model, when the policy allows it and a provider knows
+/// it.
+pub fn usable_model(
+    saved: Option<ModelId>,
+    providers: &ProviderRegistry,
+    policy: &ModelPolicy,
+) -> Option<Model> {
+    let saved = saved?;
     let model = policy
         .allows(&saved)
         .then(|| providers.model(&saved).ok())
@@ -66,128 +80,55 @@ pub fn saved_model(
     model
 }
 
-fn saved_values(config: &EffectiveAgentConfig) -> SavedDefaults {
-    SavedDefaults {
-        model: Some(config.model.id.clone()),
-        thinking: Some(StoredThinking::from(config.thinking)),
-    }
-}
-
-/// Saves the root agent's model and thinking (off included) as the defaults
-/// for new sessions whenever a commit changes either, until the actor closes
-/// or `published` turns false (its session was replaced or retired). Another
-/// commit, like swapping the startup provider for the prepared one, saves
-/// nothing. With `save_opening` (a resumed session, or one that carries its
-/// root config in) the config it opened with is saved too. A brand-new
-/// session opens with the defaults themselves, so saving them back would only
-/// pin what config derived, like `always_thinking`. Every frontend publishes
-/// its session through here; print, which saves nothing, has no state dir.
-///
-/// Values are recorded in commit order under the actor lock and written off
-/// the executor by the store's single writer.
-pub(crate) fn follow_root(
-    storage: &StateDir,
-    root: &AgentActorHandle,
-    published: impl Fn() -> bool + Send + 'static,
-    save_opening: bool,
-) {
-    let store = DefaultsStore::shared(storage);
-    root.follow_config(move |opening| {
-        let mut last = opening.map(saved_values);
-        if save_opening && let Some(values) = &last {
-            save(
-                &store,
-                &published,
-                values.model.as_ref(),
-                values.thinking,
-                None,
-            );
-        }
-        Box::new(move |config: &EffectiveAgentConfig| {
-            if !published() {
-                return false;
-            }
-            let observed = saved_values(config);
-            match &last {
-                Some(last) => {
-                    let model = (last.model != observed.model)
-                        .then_some(observed.model.as_ref())
-                        .flatten();
-                    let thinking = (last.thinking != observed.thinking)
-                        .then_some(observed.thinking)
-                        .flatten();
-                    save(&store, &published, model, thinking, Some(&observed));
-                }
-                None if save_opening => {
-                    save(
-                        &store,
-                        &published,
-                        observed.model.as_ref(),
-                        observed.thinking,
-                        None,
-                    );
-                }
-                None => {}
-            }
-            last = Some(observed);
-            true
-        })
-    });
-}
-
-/// Saves `level` as the default thinking for a root that was just given the
-/// level it already had, which commits nothing for [`follow_root`] to see.
-/// `sequence` is [`DefaultsStore::next_sequence`] taken when the reselection
-/// happened. It records under the actor lock, ordered with the root's
-/// commits, and only while the root still has `level` and its session is
-/// published, and the store drops it when another root recorded a newer
-/// choice meanwhile, so a late call never overwrites one.
-pub fn reselect_thinking(
-    storage: &StateDir,
-    root: &AgentActorHandle,
-    coordinator: &SessionCoordinatorHandle,
-    level: ThinkingConfig,
+/// An explicit choice of the root's model or thinking, ordered where it was
+/// committed, so a save that runs later still loses to a newer choice.
+pub struct DefaultsChoice {
+    store: Arc<DefaultsStore>,
+    coordinator: SessionCoordinatorHandle,
     sequence: u64,
-) {
-    let store = DefaultsStore::shared(storage);
-    let recorded = root.with_committed_config(|config| {
-        config.is_some_and(|config| config.thinking == level)
-            && store.record_ordered(
-                sequence,
-                || coordinator.is_published(),
-                None,
-                Some(StoredThinking::from(level)),
-            )
-    });
-    if recorded {
-        smol::unblock(move || store.persist()).detach();
-    }
 }
 
-/// Records only while `published` holds, checked under the store's own lock,
-/// so a replaced root cannot record after its replacement did, and only the
-/// fields given, so a change of one never orders the other. The fields it did
-/// not change are left as `running` has them where nothing is saved yet.
-fn save(
-    store: &Arc<DefaultsStore>,
-    published: &impl Fn() -> bool,
-    model: Option<&ModelId>,
-    thinking: Option<StoredThinking>,
-    running: Option<&SavedDefaults>,
-) {
-    let sequence = store.next_sequence();
-    let changed = model.is_some() || thinking.is_some();
-    let seeded = changed && running.is_some_and(|running| store.seed(published, running));
-    if store.record_ordered(sequence, published, model, thinking) || seeded {
-        let store = Arc::clone(store);
-        smol::unblock(move || store.persist()).detach();
+impl DefaultsChoice {
+    pub(crate) fn new(store: Arc<DefaultsStore>, coordinator: SessionCoordinatorHandle) -> Self {
+        let sequence = store.next_sequence();
+        Self {
+            store,
+            coordinator,
+            sequence,
+        }
+    }
+
+    /// Saves the committed values of the fields the user chose, while the
+    /// session is published, unless another root recorded a newer choice of
+    /// that field. Where nothing is saved yet, the other field is left as
+    /// `config` has it. Written off the executor by the store's writer.
+    pub fn save(self, config: &EffectiveAgentConfig, model: bool, thinking: bool) {
+        if !model && !thinking {
+            return;
+        }
+        let published = || self.coordinator.is_published();
+        let running = SavedDefaults {
+            model: Some(config.model.id.clone()),
+            thinking: Some(StoredThinking::from(config.thinking)),
+        };
+        let seeded = self.store.seed(published, &running);
+        let recorded = self.store.record_ordered(
+            self.sequence,
+            published,
+            running.model.as_ref().filter(|_| model),
+            running.thinking.filter(|_| thinking),
+        );
+        if seeded || recorded {
+            let store = self.store;
+            smol::unblock(move || store.persist()).detach();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use makima_domain::Effort;
+    use makima_domain::{Effort, ModelId};
     use makima_providers::model::{FastSupport, ThinkingSupport};
     use test_case::test_case;
 

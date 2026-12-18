@@ -180,17 +180,27 @@ impl AgentManagerHandle {
             .sum())
     }
 
-    pub fn suppress_root_continuations(&self) -> Result<usize, ManagerError> {
-        self.fail_pending_continuations(self.root_id()?, TurnCancellationReason::Interrupted)
+    pub fn interrupted_call_count(&self) -> Result<usize, ManagerError> {
+        self.0
+            .journal
+            .snapshot()
+            .fold()
+            .map(|view| view.interrupted_calls())
+            .map_err(|error| ManagerError::InvalidGraph(error.to_string()))
     }
 
-    pub fn fail_pending_continuations(
-        &self,
-        agent_id: AgentId,
-        reason: TurnCancellationReason,
-    ) -> Result<usize, ManagerError> {
-        self.settle_pending_continuations(agent_id, |turn| {
-            TurnOutcome::cancelled(agent_id, turn, TokenUsage::default(), 0, reason)
+    /// Settles the root's started turns as interrupted and holds the input
+    /// of those that never started, so it waits for the user.
+    pub fn suppress_root_continuations(&self) -> Result<usize, ManagerError> {
+        let root = self.root_id()?;
+        self.settle_pending_continuations(root, true, |turn| {
+            TurnOutcome::cancelled(
+                root,
+                turn,
+                TokenUsage::default(),
+                0,
+                TurnCancellationReason::Interrupted,
+            )
         })
     }
 
@@ -199,7 +209,7 @@ impl AgentManagerHandle {
         agent_id: AgentId,
         diagnostic: String,
     ) -> Result<usize, ManagerError> {
-        self.settle_pending_continuations(agent_id, |turn| {
+        self.settle_pending_continuations(agent_id, false, |turn| {
             TurnOutcome::failed(
                 agent_id,
                 turn,
@@ -218,6 +228,7 @@ impl AgentManagerHandle {
     pub(super) fn settle_pending_continuations(
         &self,
         agent_id: AgentId,
+        hold_unstarted: bool,
         outcome: impl Fn(TurnId) -> TurnOutcome,
     ) -> Result<usize, ManagerError> {
         let graph = self.lock_graph();
@@ -244,9 +255,18 @@ impl AgentManagerHandle {
             (view.agents.get(&parent)?.lifecycle == StoredAgentLifecycle::Open)
                 .then_some((parent, record.label.as_ref()))
         });
+        let child = view.is_child(agent_id);
+        let mut held = false;
         let mut count = 0;
         for (&turn, origin) in &scope.admitted {
             if scope.holds_input(origin) {
+                continue;
+            }
+            if hold_unstarted
+                && scope.turn_inputs.contains_key(&turn)
+                && origin.waits_on_input_hold(child)
+            {
+                held = true;
                 continue;
             }
             let result = TurnResult {
@@ -258,6 +278,7 @@ impl AgentManagerHandle {
                     ..Default::default()
                 },
                 duration_ms: 0,
+                background_calls: Vec::new(),
             };
             let report = parent
                 .map(|(parent, label)| {
@@ -297,17 +318,22 @@ impl AgentManagerHandle {
             drop(terminal);
             count += 1;
         }
-        if !scope.compacts.is_empty() {
+        if !scope.compacts.is_empty() || held {
             self.0
                 .journal
                 .commit(JournalCommit {
                     changes: scope
                         .compacts
                         .keys()
-                        .map(|&id| JournalChange {
+                        .map(|&id| StateChange::CompactSettled { id })
+                        .chain(held.then_some(StateChange::InputHold {
+                            held: true,
+                            every_origin: child,
+                        }))
+                        .map(|change| JournalChange {
                             agent: Some(agent_id),
                             generation: scope.generation,
-                            change: StateChange::CompactSettled { id },
+                            change,
                         })
                         .collect(),
                     ..Default::default()

@@ -1,8 +1,7 @@
-use std::path::{Path, PathBuf};
-
 use color_eyre::eyre::eyre;
 use makima_domain::id::MakimaId;
 use makima_lua::UiReply;
+use makima_storage::StateDir;
 use makima_storage::session_lock::{ClaimedSessionLock, LockHeartbeat, SessionPublicationGuard};
 use serde_json::json;
 use tracing::warn;
@@ -14,15 +13,15 @@ use super::{
 };
 
 /// Deletes session {id}, stopping {runtime} first when it is open here. The
-/// session's lock is held, and kept fresh, until its files are gone.
+/// session's lock is held, and kept fresh, until it is gone from the store.
 pub(super) async fn delete_session(
     mut runtime: Option<SessionRuntime>,
-    sessions_dir: PathBuf,
+    storage: StateDir,
     id: MakimaId,
 ) -> UiReply {
     let session_lock = runtime.as_mut().and_then(|rt| rt.session_lock.take());
     let store = runtime.as_ref().and_then(|rt| rt.handles.offload.clone());
-    let lock_dir = sessions_dir.clone();
+    let lock_dir = storage.clone();
     let lease = smol::unblock(move || {
         match settle_lock_state(session_lock, AGENT_SHUTDOWN_TIMEOUT) {
             LockSettlement::Held(lease) => Ok(lease),
@@ -64,7 +63,7 @@ pub(super) async fn delete_session(
         if let Some(store) = &store {
             store.close_and_drain();
         }
-        delete_stored_session(&sessions_dir, id, &guard).map(|()| json!(true))
+        delete_stored_session(&storage, id, &guard).map(|()| json!(true))
     })
     .await;
     smol::unblock(move || drop(lease)).await;
@@ -75,7 +74,7 @@ pub(super) async fn delete_session(
 /// the session it created.
 pub(super) async fn discard_session(
     runtime: SessionRuntime,
-    sessions_dir: PathBuf,
+    storage: StateDir,
 ) -> Result<(), String> {
     let id = runtime.id();
     let SessionRuntime {
@@ -92,7 +91,7 @@ pub(super) async fn discard_session(
         LockSettlement::Held(lease) => {
             smol::unblock(move || {
                 let lease = renew_during_deletion(lease);
-                delete_stored_session(&sessions_dir, id, &lease.publication_guard())
+                delete_stored_session(&storage, id, &lease.publication_guard())
             })
             .await
         }
@@ -109,17 +108,15 @@ fn renew_during_deletion(mut lease: ClaimedSessionLock) -> LockHeartbeat {
     LockHeartbeat::spawn(lease, || {})
 }
 
-/// Forgets session {id} and deletes its files, as long as {guard}'s lease
-/// still owns the lock.
+/// Forgets session {id} and deletes it from the store, as long as {guard}'s
+/// lease still owns the session. Blocks on the store.
 fn delete_stored_session(
-    sessions_dir: &Path,
+    storage: &StateDir,
     id: MakimaId,
     guard: &SessionPublicationGuard,
 ) -> Result<(), String> {
-    makima_agent::session::writer::forget(sessions_dir, id).map_err(|error| error.to_string())?;
-    guard
-        .publish(|| makima_agent::session::writer::delete(sessions_dir, id))
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| LOCK_LOST_REPLACEMENT_ERR.to_owned())?
-        .map_err(|error| error.to_string())
+    if !guard.owned().map_err(|error| error.to_string())? {
+        return Err(LOCK_LOST_REPLACEMENT_ERR.to_owned());
+    }
+    makima_agent::session::writer::delete(storage, id).map_err(|error| error.to_string())
 }

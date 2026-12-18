@@ -19,13 +19,10 @@ use crate::terminal;
 use ratatui::DefaultTerminal;
 
 use super::{
-    ConfigTarget, EventLoop, InternalEvent, NOT_LIVE_ERR, SessionStatus, dispatch_mode_commit,
-    dispatch_option_change, prepare_terminal_handoff,
+    ConfigTarget, DefaultsSave, EventLoop, InternalEvent, NOT_LIVE_ERR, SessionStatus,
+    dispatch_mode_commit, dispatch_option_change, prepare_terminal_handoff,
 };
 
-pub(super) const REWIND_UNCERTAIN: &str = "Rewind applied, but durability is uncertain";
-
-const NO_MAILBOX_ERR: &str = "no live session to move a tool call in";
 const MOVED_BACKGROUND_PREFIX: &str = "Moved to the background: ";
 
 pub(super) enum WakeOperation {
@@ -80,20 +77,13 @@ impl EventLoop<'_> {
         rt.app.rewind_pending = false;
         let (manager, root) = rt.handles.manager_and_root();
         match result {
-            Ok(RewindOutcome::Fork {
-                history,
-                draft,
-                warning,
-            }) => {
+            Ok(RewindOutcome::Fork { history, draft }) => {
                 rt.app.refresh_session_projection();
                 if agent == root {
                     rt.app.finish_root_rewind(draft);
                 } else {
                     rt.app
                         .finish_child_rewind(manager.reference(agent), history, draft);
-                }
-                if let Some(warning) = warning {
-                    rt.app.flash(format!("{REWIND_UNCERTAIN}: {warning}"));
                 }
             }
             Ok(RewindOutcome::PlanningSession(parent)) if agent == root => {
@@ -184,14 +174,10 @@ impl EventLoop<'_> {
                 self.sessions[idx].notifications.reset();
             }
             Action::MoveToBackground { agent } => {
-                let moved = self.sessions[idx]
-                    .handles
-                    .mailbox()
-                    .map(|mailbox| mailbox.move_latest_for(agent));
-                let message = match moved {
-                    Some(Ok(id)) => format!("{MOVED_BACKGROUND_PREFIX}{id}"),
-                    Some(Err(error)) => error.to_string(),
-                    None => NO_MAILBOX_ERR.into(),
+                let (manager, _) = self.sessions[idx].handles.manager_and_root();
+                let message = match manager.move_latest_call(agent) {
+                    Ok(id) => format!("{MOVED_BACKGROUND_PREFIX}{id}"),
+                    Err(error) => error.to_string(),
                 };
                 self.sessions[idx].app.flash(message);
             }
@@ -258,15 +244,30 @@ impl EventLoop<'_> {
                 self.selected_pinned_target(idx),
                 model.into(),
                 None,
+                DefaultsSave::Named,
             ),
             Action::SelectPinnedModel { target, selection } => {
-                self.dispatch_model_selection(idx, Some(*target), selection, None);
+                self.dispatch_model_selection(
+                    idx,
+                    Some(*target),
+                    selection,
+                    None,
+                    DefaultsSave::WithModel,
+                );
             }
             Action::RunKeybind(id) => self.run_keybind(idx, id),
-            Action::SelectModel(selection) => {
+            Action::SelectModel {
+                selection,
+                model_picked,
+            } => {
                 self.note_if_deferred(idx, "model");
                 let target = self.selected_pinned_target(idx);
-                self.dispatch_model_selection(idx, target, selection, None);
+                let saves = if model_picked {
+                    DefaultsSave::WithModel
+                } else {
+                    DefaultsSave::Named
+                };
+                self.dispatch_model_selection(idx, target, selection, None, saves);
             }
             Action::ChangeMode(mode) => dispatch_mode_commit(
                 &self.sessions[idx],
@@ -282,10 +283,18 @@ impl EventLoop<'_> {
             Action::ApprovePlan {
                 clear_context,
                 selection,
+                model_picked,
                 parallel,
                 path,
             } => {
-                self.prepare_plan_approval(idx, clear_context, selection, parallel, path);
+                self.prepare_plan_approval(
+                    idx,
+                    clear_context,
+                    selection,
+                    model_picked,
+                    parallel,
+                    path,
+                );
             }
             Action::CancelPlanApproval => self.sessions[idx].end_plan_approval(),
             Action::RefreshProvider { slug } => self.refresh_provider(idx, slug),
@@ -352,7 +361,7 @@ impl EventLoop<'_> {
                 }) {
                     Ok(edited) => {
                         self.sessions[idx].app.refresh_at_ref_labels(&edited);
-                        self.sessions[idx].app.input_box.set_input(edited);
+                        self.sessions[idx].app.input_box.edit_input(&edited, 0);
                     }
                     Err(e) => self.sessions[idx].app.flash(e),
                 }

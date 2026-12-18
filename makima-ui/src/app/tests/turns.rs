@@ -75,6 +75,28 @@ fn ctrl_c_copies_then_clears_then_quits_or_cancels(
 }
 
 #[test]
+fn undo_goes_back_through_new_words_to_a_text_cleared_by_ctrl_c() {
+    let mut app = test_app();
+    app.update(Msg::Paste("long prompt\nin two lines".into()));
+    app.update(Msg::Key(key(KeyCode::Home)));
+    with_image(&mut app);
+    app.update(Msg::Key(kb::QUIT.to_key_event()));
+    for c in "new words".chars() {
+        app.update(Msg::Key(key(KeyCode::Char(c))));
+    }
+
+    for expected in ["new ", "", "long prompt\nin two lines"] {
+        app.update(Msg::Key(kb::UNDO.to_key_event()));
+        assert_eq!(app.input_box.buffer.value(), expected);
+    }
+    assert_eq!((app.input_box.buffer.y(), app.input_box.buffer.x()), (1, 0));
+    assert_eq!(app.input_box.take_pending_images().len(), 1);
+
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+    assert!(app.input_box.is_empty(), "the paste before the clear");
+}
+
+#[test]
 fn ctrl_c_quits_when_input_empty() {
     let mut app = test_app();
     app.status = Status::Idle;

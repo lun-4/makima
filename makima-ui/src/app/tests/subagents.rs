@@ -4,6 +4,8 @@ use makima_agent::SnapshotLine;
 use makima_agent::tools::TASK_SPAWN_TOOL_NAME;
 use test_case::test_case;
 
+const THINKING_PENDING_CHIP: &str = "[thinking?]";
+
 #[test]
 fn main_chat_post_ignores_the_stale_run_filter() {
     let mut app = test_app();
@@ -174,6 +176,24 @@ fn subagent_post_lands_in_the_child_chat() {
     assert_ne!(chat_idx, 0);
     assert_last_is_post(&app.chats[chat_idx]);
     assert!(app.session_projection().posts.as_slice().is_empty());
+}
+
+/// A child chat without a live actor shows its own thinking setting, whose
+/// support no model has answered yet, not the root model's.
+#[test]
+fn unbound_subagent_chat_marks_thinking_pending() {
+    let (_tmp, mut app, _root) = model_options_app(false, false);
+    assert_eq!(app.root_config().model.supports_thinking(), Some(true));
+    app.update(post_msg(Some(subagent_info(TASK_ID, SUBAGENT_NAME))));
+    let chat_idx = app.chat_index[TASK_ID];
+    app.chats[chat_idx].opts = Some(ModelSettings {
+        thinking: ThinkingConfig::Adaptive,
+        fast: false,
+    });
+    app.active_chat = chat_idx;
+    app.sync_focused_queue();
+    assert!(app.focused_config().is_none());
+    assert!(rendered(&mut app).contains(THINKING_PENDING_CHIP));
 }
 
 /// A visible child's compaction shows the row in the child's chat, as the

@@ -55,15 +55,13 @@ use makima_providers::{
     StopReason, StreamResponse, ThinkingConfig, TokenUsage, provider::BoxFuture,
     provider::Provider,
 };
-use makima_storage::StateDir;
 use makima_storage::checkpoint::{
     CheckpointAck, CheckpointClaim, CheckpointError, CheckpointFuture, CheckpointPublication,
     CheckpointRequest, CheckpointWriter,
 };
-use makima_storage::defaults::DefaultsStore;
 use makima_storage::plans::PLANS_DIR;
 use makima_storage::session_state::{StateChange, StoredAgentLifecycle, StoredToolRoute};
-use makima_storage::sessions::{HistorySnapshot, read_prefs};
+use makima_storage::sessions::HistorySnapshot;
 use serde_json::{Value, json};
 use std::{
     future::Future,

@@ -15,7 +15,7 @@ use crate::orchestration::TrustedTarget;
 use event_listener::Event;
 use makima_agent::cancel::{CancelToken, CancelTrigger, PublicationRegistration};
 use makima_agent::tools::{Deadline, ToolLive};
-use makima_agent::{AgentRef, CurrentManagedTurn, MovedBy, SharedBuf};
+use makima_agent::{AgentRef, CurrentManagedTurn, MoveError, MovedBy, SharedBuf};
 use makima_commands::CommandInvocation;
 use makima_domain::LockExt;
 use makima_domain::id::{MakimaId, SessionRef};
@@ -169,8 +169,8 @@ impl TaskCell {
         self.deadline.borrow().instant()
     }
 
-    /// Hands the call to the mailbox instead of timing it out. The mailbox
-    /// owns the trigger from here, so `task_stop` can still end it.
+    /// Moves the call to the background instead of timing it out. `task_stop`
+    /// can still end it.
     pub(super) fn expire_to_background(&self) -> bool {
         if !self.expire_background || self.effective_deadline().is_none() {
             return false;
@@ -178,12 +178,11 @@ impl TaskCell {
         let Some(call) = &self.call else {
             return false;
         };
-        let Some(session) = call.session() else {
-            return false;
-        };
-        let moved = makima_agent::SessionMailbox::open(session)
-            .ok()
-            .is_some_and(|mailbox| mailbox.move_call(call.id(), MovedBy::Deadline).is_ok());
+        let moved = call.agent().is_some()
+            && matches!(
+                call.move_home(MovedBy::Deadline),
+                Ok(()) | Err(MoveError::AlreadyMoved)
+            );
         if moved {
             self.deadline.take();
         }

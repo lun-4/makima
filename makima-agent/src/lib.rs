@@ -32,8 +32,8 @@ pub use agent::{
     find_subdirectory_instructions, is_instruction_file, remove_orphaned_tool_results,
 };
 pub use calls::{
-    BackgroundCallInfo, BackgroundMoveError, CallGuard, CallHome, CallScope, ChildGuard,
-    MailboxError, MoveError, MovedBy, PreparedSessionMailbox, SessionMailbox,
+    CallGuard, CallHome, CallScope, ChildGuard, MailboxError, MoveError, MovedBy,
+    PreparedSessionMailbox, SessionMailbox,
 };
 pub use cancel::{
     CancelMap, CancelScope, CancelToken, CancelTrigger, ReasonedCancelToken, ReasonedCancelTrigger,

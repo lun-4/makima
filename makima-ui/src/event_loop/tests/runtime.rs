@@ -1,5 +1,6 @@
 use super::*;
 use crate::BUNDLE;
+use crate::components::keybindings::key;
 use crate::model_id;
 use makima_agent::SubmitWhen;
 use makima_lua::test_support::PluginHostTestExt;
@@ -407,9 +408,8 @@ fn failed_runtime_claim_cannot_rewrite_session_or_approved_plan(replace: bool) {
     fs::write(&plan, OWNER_CONTENT).unwrap();
     owner.push_message(Message::user(OWNER_CONTENT.into()));
     owner.save(&harness.ctx().storage).unwrap();
-    let log = harness.ctx().sessions_dir.join(format!("{id}.jsonl"));
-    let log_before = fs::read(&log).unwrap();
-    let lock = session_lock::claim(&harness.ctx().sessions_dir, &id)
+    let stored_before = stored_payloads(&harness.ctx().storage, &id);
+    let lock = session_lock::claim(&harness.ctx().storage, &id)
         .unwrap()
         .unwrap();
     let mut loser = owner.clone();
@@ -443,6 +443,7 @@ fn failed_runtime_claim_cannot_rewrite_session_or_approved_plan(replace: bool) {
                 sha256: makima_agent::plan_state::content_sha256(LOSER_CONTENT),
             }),
             staged_model: None,
+            model_picked: false,
         },
     );
     loser.push_state(makima_storage::session_state::StoredStateRecord {
@@ -468,7 +469,7 @@ fn failed_runtime_claim_cannot_rewrite_session_or_approved_plan(replace: bool) {
         assert!(harness.ctx().spawn_active_runtime(loser).is_err());
     }
     assert_eq!(fs::read_to_string(&plan).unwrap(), OWNER_CONTENT);
-    assert_eq!(fs::read(&log).unwrap(), log_before);
+    assert_eq!(stored_payloads(&harness.ctx().storage, &id), stored_before);
     let storage = harness.shutdown_writer();
     lock.release().unwrap();
     assert_eq!(
@@ -525,6 +526,7 @@ fn restored_plan_prepares_saved_path_before_actor_admission(blocked: bool) {
                 sha256: content_sha256(CONTENT),
             }),
             staged_model: None,
+            model_picked: false,
         },
     )]);
     session.push_state(StoredStateRecord {
@@ -800,7 +802,7 @@ fn owned_existing_runtime_reloads_checkpoint_before_identity_history_and_config(
     current.replace_messages(vec![Message::user(STALE_TEXT.into())]);
     current.save(&harness.ctx().storage).unwrap();
     let stale = AppSession::load(current.id, &harness.ctx().storage).unwrap();
-    let lease = claim_lock(&harness.ctx().sessions_dir, &current.id).unwrap();
+    let lease = claim_lock(&harness.ctx().storage, &current.id).unwrap();
     let root = current.root_agent_id().unwrap();
     let mut config = current.latest_state().unwrap().scopes[&Some(root)]
         .config
@@ -904,10 +906,10 @@ fn owned_existing_runtime_discards_provider_prepared_from_stale_checkpoint(expli
     );
     drop(prepared);
     let (requested, requests) = flume::unbounded();
-    let sessions = harness.ctx().sessions_dir.clone();
+    let storage = harness.ctx().storage.clone();
     let id = current.id;
     harness.ctx.as_mut().unwrap().prepare_provider = sync_preparer(move |model| {
-        assert!(session_lock::claim(&sessions, &id).unwrap().is_none());
+        assert!(session_lock::claim(&storage, &id).unwrap().is_none());
         requested.send(model.id.clone()).unwrap();
         Ok(PreparedProvider {
             model,
@@ -962,15 +964,14 @@ fn owned_existing_runtime_rejects_deleted_empty_preloaded_checkpoint(reload: boo
     assert!(stale.messages().is_empty());
     assert!(stale.agents().is_empty());
     assert!(stale.checkpoint_required());
-    let path = harness
-        .ctx()
-        .sessions_dir
-        .join(format!("{}.jsonl", session.id));
-    fs::remove_file(&path).unwrap();
+    AppSession::delete(session.id, &harness.ctx().storage).unwrap();
     assert!(harness.ctx().prepare_runtime(stale).is_err());
-    assert!(!path.exists());
+    assert!(matches!(
+        AppSession::load(session.id, &harness.ctx().storage),
+        Err(SessionError::Storage(StorageError::NotFound(_)))
+    ));
     assert!(
-        session_lock::claim(&harness.ctx().sessions_dir, &session.id)
+        session_lock::claim(&harness.ctx().storage, &session.id)
             .unwrap()
             .is_some()
     );
@@ -982,19 +983,25 @@ fn owned_existing_runtime_does_not_replace_a_corrupt_checkpoint_with_preloaded_s
     let mut session = harness.session();
     session.save(&harness.ctx().storage).unwrap();
     let stale = AppSession::load(session.id, &harness.ctx().storage).unwrap();
-    let path = harness
-        .ctx()
-        .sessions_dir
-        .join(format!("{}.jsonl", session.id));
-    const CORRUPT: &[u8] = b"not a session checkpoint\n";
-    fs::write(&path, CORRUPT).unwrap();
+    const CORRUPT: &str = "not a session checkpoint";
+    const CORRUPT_KIND: &str = "corrupt";
+    let storage = &harness.ctx().storage;
+    let store = storage.store().unwrap();
+    let id = session.id.to_string();
+    let lease = session_lock::claim(storage, &session.id).unwrap().unwrap();
+    let base_ord = store.journal_head(&id).unwrap().unwrap().next_ord;
+    let corrupt = || RecordIn {
+        kind: CORRUPT_KIND.into(),
+        payload: CORRUPT.into(),
+    };
+    store
+        .append(lease.lease(), &id, base_ord, vec![corrupt(), corrupt()])
+        .unwrap();
+    lease.release().unwrap();
+    let corrupted = stored_payloads(storage, &session.id);
     assert!(harness.ctx().prepare_runtime(stale).is_err());
-    assert_eq!(fs::read(path).unwrap(), CORRUPT);
-    assert!(
-        session_lock::claim(&harness.ctx().sessions_dir, &session.id)
-            .unwrap()
-            .is_some()
-    );
+    assert_eq!(stored_payloads(storage, &session.id), corrupted);
+    assert!(session_lock::claim(storage, &session.id).unwrap().is_some());
 }
 
 #[test]
@@ -1108,13 +1115,7 @@ fn recovery_publication_failure_does_not_expose_runtime(replace: bool) {
         let session_id = session.id;
         let prepared = harness.ctx().prepare_runtime(session).unwrap();
         let target_count = harness.target_count();
-        let bootstrap = fs::read(
-            harness
-                .ctx()
-                .sessions_dir
-                .join(format!("{session_id}.jsonl")),
-        )
-        .unwrap();
+        let bootstrap = stored_payloads(&harness.ctx().storage, &session_id);
         smol::block_on(bounded_session_op(
             async {
                 prepared
@@ -1142,16 +1143,10 @@ fn recovery_publication_failure_does_not_expose_runtime(replace: bool) {
         assert_eq!(harness.target_count(), target_count);
         assert!(SessionMailbox::notify(session_id, NOT_EXPOSED.into(), false).is_err());
         assert_eq!(
-            fs::read(
-                harness
-                    .ctx()
-                    .sessions_dir
-                    .join(format!("{session_id}.jsonl"))
-            )
-            .unwrap(),
+            stored_payloads(&harness.ctx().storage, &session_id),
             bootstrap
         );
-        let lock = claim_lock(&harness.ctx().sessions_dir, &session_id).unwrap();
+        let lock = claim_lock(&harness.ctx().storage, &session_id).unwrap();
         lock.release().unwrap();
         if let Some(current) = current {
             release_runtime(current);
@@ -1217,10 +1212,10 @@ fn guard_loss_after_successful_replacement_initialization_fails_closed() {
         released.recv().unwrap();
         Ok(())
     }));
-    let lock_path = session_lock::lock_path(&harness.ctx().sessions_dir, &session_id);
+    let storage = harness.ctx().storage.clone();
     let observer = std::thread::spawn(move || {
         entering.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
-        fs::write(lock_path, format!("{} replacement", std::process::id())).unwrap();
+        hand_lease_to_another_process(&storage, &session_id);
         release.send(()).unwrap();
     });
     let result = replace_and_activate(&mut runtime, prepared, &harness.ctx().model_slot);
@@ -1441,9 +1436,13 @@ fn replacement_preserves_unsaved_input_history(reset: bool) {
     release_runtime(runtime);
 }
 
-#[test_case(false; "lua_send")]
-#[test_case(true; "typed_input")]
-fn reactivation_persists_plan_fallback_before_first_provider_call(typed: bool) {
+#[test_case(false, false; "lua_send")]
+#[test_case(true, false; "typed_input")]
+#[test_case(true, true; "typed_input_cleared_while_waking")]
+fn reactivation_persists_plan_fallback_before_first_provider_call(
+    typed: bool,
+    cleared_while_waking: bool,
+) {
     use makima_agent::manager::{AgentResidency, GraphLifecycle};
     use makima_agent::tools::ToolAudience;
     use makima_storage::session_state::{
@@ -1631,6 +1630,10 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(typed: bool) {
                     KeyModifiers::NONE,
                 )));
                 assert_eq!(event_loop.sessions[0].app.input_box.buffer.value(), INPUT);
+                if cleared_while_waking {
+                    event_loop.handle_input(Event::Key(key::QUIT.to_key_event()));
+                    assert!(event_loop.sessions[0].app.input_box.is_empty());
+                }
                 loop {
                     let completion = event_loop.internal_rx.recv_timeout(PUMP_TIMEOUT).unwrap();
                     let woke = if let InternalEvent::AgentWoken { agent, result, .. } = &completion
@@ -1646,6 +1649,7 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(typed: bool) {
                         break;
                     }
                 }
+                event_loop.handle_input(Event::Key(key::UNDO.to_key_event()));
                 let app = &event_loop.sessions[0].app;
                 assert!(app.input_box.is_empty(), "{:?}", app.flash_text());
             } else {

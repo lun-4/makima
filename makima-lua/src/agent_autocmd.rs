@@ -98,9 +98,10 @@ impl IdleFilter {
 
 fn envelope_autocmd(event: &AgentEvent) -> Option<(&'static str, Value)> {
     match event {
-        AgentEvent::ToolStart(e) => {
-            Some((TOOL_START_EVENT, json!({ "tool_id": e.id, "tool": e.tool })))
-        }
+        AgentEvent::ToolStart(e) => Some((
+            TOOL_START_EVENT,
+            json!({ "tool_id": e.id, "tool": e.tool, "summary": e.summary }),
+        )),
         AgentEvent::ToolDone(e) => {
             let mut data = json!({
                 "tool_id": e.id,
@@ -208,8 +209,8 @@ fn turn_end_reason(reason: DoneReason) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use makima_agent::{
-        AgentId, CompactionStatus, ToolDoneEvent, ToolOutput, ToolRun, TurnCancellationReason,
-        TurnFailure, TurnFailureKind, TurnId, TurnProvenance, TurnResult,
+        AgentId, CompactionStatus, ToolDoneEvent, ToolOutput, ToolRun, ToolStartEvent,
+        TurnCancellationReason, TurnFailure, TurnFailureKind, TurnId, TurnProvenance, TurnResult,
     };
     use std::sync::Arc;
     use std::time::Duration;
@@ -229,6 +230,7 @@ mod tests {
             output: Vec::new(),
             provenance: TurnProvenance::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         })
     }
 
@@ -354,6 +356,26 @@ mod tests {
     const TOOL_OUTPUT: &str = "ok";
     const SUMMARY: &str = "the summary";
     const PROMPT: &str = "fix the build";
+
+    #[test]
+    fn tool_start_carries_the_header_summary() {
+        let (event, data) = envelope_autocmd(&AgentEvent::ToolStart(Box::new(ToolStartEvent {
+            id: TOOL_ID.into(),
+            tool: TOOL_NAME.into(),
+            summary: TOOL_COMMAND.into(),
+            render_header: None,
+            annotation: None,
+            input: None,
+            raw_input: None,
+            output: None,
+        })))
+        .unwrap();
+        assert_eq!(event, TOOL_START_EVENT);
+        assert_eq!(
+            data,
+            json!({ "tool_id": TOOL_ID, "tool": TOOL_NAME, "summary": TOOL_COMMAND })
+        );
+    }
 
     /// A budget plugin charges what ran, so a call that never started has no
     /// input or duration to charge.

@@ -70,6 +70,6 @@ makima --no-jit acp
 
 `makima acp` only takes `-m` / `--model`, `--yolo` and `--automode` as subcommand flags. Global flags like `--no-jit` must come before the subcommand (`makima --no-jit acp`, not `makima acp --no-jit`). The tool flags apply to every ACP session: `makima --allowed-tools read,grep acp`.
 
-When the client closes stdin, the prompt still running finishes and gets its response, and subagents still working in the background finish too, along with the turns their results start, then the server exits. Permission requests and questions that come after that are refused, since the client can no longer answer them. Send `session/cancel` first to stop the prompt instead.
+When the client closes stdin, the prompt still running finishes and gets its response, and subagents and [background calls](/docs/agent-work/#background-calls) still working finish too, along with the turns their results start, then the server exits. The server stops waiting for background calls once no agent has run a turn for a while, as [Headless](/docs/headless/#waiting-for-background-calls) describes. It also stops waiting once the client no longer reads its output, which it notices the next time it writes. Permission requests and questions that come after that are refused, since the client can no longer answer them. Send `session/cancel` first to stop the prompt instead.
 
 A session open in another terminal is locked by it: loading fails until that instance exits, which releases the lock automatically (or a few seconds after it crashes).

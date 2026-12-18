@@ -209,8 +209,8 @@ impl RequestInputs {
 
     /// Frozen inputs rebuilt from saved schemas: each descriptor is resolved
     /// against the current {bindings}, and a schema that no longer resolves
-    /// is dropped. Attachments never resolve outside the live agent that
-    /// owned them.
+    /// is dropped, as is the schema of a tool that is now off. Attachments never
+    /// resolve outside the live agent that owned them.
     #[expect(clippy::too_many_arguments)]
     pub fn restored(
         system: String,
@@ -228,8 +228,10 @@ impl RequestInputs {
                 let route = bindings.get(&tool.descriptor.name);
                 match (tool.descriptor.route, route) {
                     (StoredToolRoute::Local, Some(TurnToolRoute::Local(_)))
-                    | (StoredToolRoute::Native, Some(TurnToolRoute::Native(_)))
                     | (StoredToolRoute::ToolSearch, Some(TurnToolRoute::ToolSearch)) => true,
+                    (StoredToolRoute::Native, Some(TurnToolRoute::Native(entry))) => {
+                        entry.tool.enabled_by_default()
+                    }
                     (StoredToolRoute::Mcp, Some(TurnToolRoute::Mcp(binding))) => {
                         tool.descriptor.mcp_server.as_deref() == Some(binding.server())
                     }

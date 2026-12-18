@@ -12,12 +12,12 @@ use crate::animation::{animation_elapsed_ms, spinner_str};
 use crate::click::{ClickTarget, HitTarget, PickerId, ScrollOwner};
 use crate::components::Overlay;
 use crate::components::coherent_completion::Published;
-use crate::components::is_ctrl;
 use crate::components::keybindings::key;
 use crate::components::list_view::{SearchLine, highlighted_spans, no_matches_line};
 use crate::components::modal::{CHROME_LINES, Modal, ModalSize};
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
 use crate::components::truncate::{self, ELLIPSIS};
+use crate::components::{is_alt, is_ctrl};
 use crate::repaint::Cadence;
 use crate::text_buffer::TextBuffer;
 use crate::theme;
@@ -707,7 +707,7 @@ impl<T: PickerItem> ListPicker<T> {
                 self.state = None;
                 PickerAction::Close
             }
-            KeyCode::Char(c) => {
+            KeyCode::Char(c) if !is_alt(&key) => {
                 s.search.push_char(c);
                 s.update_search_and_clamp();
                 PickerAction::Consumed
@@ -1671,6 +1671,15 @@ mod tests {
         assert_eq!(ready_state(&p).search.value(), "al");
         assert!(!p.select_item_by(|entry| entry.label == "Beta"));
         assert_eq!(p.selected_item().unwrap().label, "Alpine");
+    }
+
+    #[test]
+    fn alt_letter_is_not_typed_into_the_filter() {
+        let mut p = ListPicker::new();
+        p.open(entries(&["Alpha"]), " Test ");
+        p.handle_key(key(KeyCode::Char('a')));
+        p.handle_key(kb::UNDO.to_key_event());
+        assert_eq!(ready_state(&p).search.value(), "a");
     }
 
     #[test]

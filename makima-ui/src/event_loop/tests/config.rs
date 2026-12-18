@@ -1744,3 +1744,48 @@ fn session_model_picker_commits_provider_and_options_together(thinking: &str, fa
         );
     });
 }
+
+#[test]
+fn confirming_the_running_model_in_the_picker_saves_it_over_another_default() {
+    use std::sync::atomic::AtomicUsize;
+
+    const SAVED_MODEL: &str = "openai/saved-default-model";
+
+    with_event_loop(|event_loop| {
+        let preparations = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&preparations);
+        event_loop.ctx.prepare_provider = sync_preparer(move |model| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(PreparedProvider {
+                model,
+                provider: Arc::new(StubProvider),
+            })
+        });
+        let storage = event_loop.ctx.storage.clone();
+        DefaultsStore::shared(&storage).record(Some(&model_id(SAVED_MODEL)), None);
+        let running = event_loop.sessions[0].app.root_config().model.id.clone();
+        assert_ne!(running, model_id(SAVED_MODEL));
+        event_loop
+            .ctx
+            .catalog
+            .models()
+            .store(Some(Arc::new(vec![running.clone(), model_id(SAVED_MODEL)])));
+        event_loop.sync_orchestration();
+        event_loop.sync_model_discovery();
+        let app = &mut event_loop.sessions[0].app;
+        app.run_builtin(BuiltinAction::ModelPicker);
+        app.update(Msg::Paste(running.id.to_string()));
+        assert_eq!(app.model_picker.highlighted_model(), Some(&running));
+        let actions = app.update(Msg::Key(crate::components::key(KeyCode::Enter)));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::SelectPinnedModel { selection, .. }] if selection.model_id().is_none()
+        ));
+        let prepared = preparations.load(Ordering::SeqCst);
+        event_loop.dispatch(0, actions);
+        pump_until(event_loop, |_| {
+            DefaultsStore::shared(&storage).current().model.as_ref() == Some(&running)
+        });
+        assert_eq!(preparations.load(Ordering::SeqCst), prepared);
+    });
+}

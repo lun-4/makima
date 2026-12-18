@@ -11,7 +11,7 @@ use std::io::{self, BufRead, Write};
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use event_listener::Event;
 
@@ -26,7 +26,7 @@ use makima_agent::command::{StandardCommands, StandardCompletions, session_capab
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::headless::{
     self, FrontendProfile, InteractiveControlSender, InteractiveInputSender, InteractiveParams,
-    RootSubmission, WorkCancel,
+    RootSubmission, WorkCancel, wait_limit_notice,
 };
 use makima_agent::permissions::{PermissionAnswer, PermissionManager};
 use makima_agent::session::coordinator::{SessionCoordinatorHandle, SessionReadHandle};
@@ -64,7 +64,7 @@ use makima_providers::provider::BoxFuture;
 use makima_providers::{ImageSource, Message, ModelId, TokenUsage};
 use makima_storage::StateDir;
 use makima_storage::session_lock;
-use makima_storage::sessions::{SESSIONS_DIR, Session};
+use makima_storage::sessions::Session;
 use serde_json::Value;
 use tracing::warn;
 
@@ -460,12 +460,19 @@ impl SdkRuntime {
         let fresh = reset.is_some();
         let source = match reset {
             Some(seed) => seed.into_source(),
-            None => sdk_session_source(
-                cli,
-                &params.cwd.to_string_lossy(),
-                storage,
-                params.model.id.clone(),
-            )?,
+            None => {
+                let session = Arc::clone(session);
+                smol::unblock(move || {
+                    let params = &session.params;
+                    sdk_session_source(
+                        &params.cli,
+                        &params.cwd.to_string_lossy(),
+                        &session.storage,
+                        params.model.id.clone(),
+                    )
+                })
+                .await?
+            }
         };
         let yolo = cli.yolo || params.permissions_config.yolo;
         let permission_mode = PermissionMode::resolve(cli.permission_mode.as_deref(), yolo);
@@ -908,11 +915,13 @@ pub fn run(params: HeadlessParams) -> Result<()> {
     drop(user_tx);
     session.input_closed.store(true, Ordering::Release);
     let ending = session.current();
+    let wait_limit = session.params.config.background_wait_limit();
     let dispatched = smol::block_on(finish_in_flight(
         &ending.shared,
         &ending.handle.manager,
         &ending.handle.answers,
         dispatcher,
+        wait_limit,
     ));
     drop(ending);
     let runtime = session.current();
@@ -921,6 +930,7 @@ pub fn run(params: HeadlessParams) -> Result<()> {
         &runtime.handle.manager,
         &runtime.handle.answers,
         async { Ok(()) },
+        wait_limit,
     ));
     session.params.lua_handle.clear_orchestration_services();
     smol::block_on(runtime.close())?;
@@ -1342,11 +1352,10 @@ fn sdk_session_source(
                 .map_err(|error| eyre!("load session {id}: {error}"))?;
             seed_fork(&mut seed, &source, cwd)?;
         } else if let Some(source) = latest {
-            let sessions_dir = storage.ensure_subdir(SESSIONS_DIR)?;
             if let Some(block) = session_lock::resume_block(
                 &source.cwd,
                 cwd,
-                session_lock::open_elsewhere(&sessions_dir, &source.id),
+                session_lock::open_elsewhere(storage, &source.id)?,
             ) {
                 return Err(eyre!("session {}: {block}", source.id));
             }
@@ -1530,15 +1539,17 @@ fn close_output(shared: &Mutex<Shared>) {
 
 /// Stdin ended but stdout is still read: the user messages already read are
 /// dispatched ({dispatched}), and the work in flight runs to its end and
-/// reports, background subagents in {graph} and the turns their results start
-/// included, while permission asks nobody can answer any more are denied.
+/// reports, background subagents and calls in {graph} and the turns their
+/// results start included, while permission asks nobody can answer any more are denied.
 /// Once stdout is gone too, nothing is left to wait for, a dispatch still
-/// waiting on a command's handler included: it is dropped.
+/// waiting on a command's handler included: it is dropped. Background calls
+/// are interrupted once no turn ran for {wait_limit}.
 async fn finish_in_flight(
     shared: &Mutex<Shared>,
     graph: &AgentManagerHandle,
     answers: &AnswerRouter,
     dispatched: impl Future<Output = Result<()>>,
+    wait_limit: Option<Duration>,
 ) -> Result<()> {
     let unanswered = {
         let mut shared = shared.lock_unpoisoned();
@@ -1564,7 +1575,13 @@ async fn finish_in_flight(
     })
     .await;
     until(Shared::idle).await;
-    smol::future::or(graph.wait_settled(), until(|shared| shared.output_closed)).await;
+    let finished = async {
+        let interrupted = graph.wait_finished(wait_limit).await;
+        if let Some(limit) = wait_limit.filter(|_| !interrupted.is_empty()) {
+            eprintln!("{}", wait_limit_notice(limit, &interrupted));
+        }
+    };
+    smol::future::or(finished, until(|shared| shared.output_closed)).await;
     dispatched
 }
 
@@ -1854,6 +1871,8 @@ impl EventPump {
             .subagent
             .as_ref()
             .map(|s| s.parent_tool_use_id.clone());
+        // A `stream_event` cannot name its agent, so only the root's are sent.
+        let stream_partial = self.include_partial_messages && envelope.subagent.is_none();
         // A running prompt keeps its spend for its own result, even when a
         // command settles meanwhile.
         let in_turn = envelope
@@ -1870,21 +1889,21 @@ impl EventPump {
 
         match &envelope.event {
             AgentEvent::TextDelta { text } => {
-                if self.include_partial_messages {
+                if stream_partial {
                     let model = self.model_id();
                     let events = self.synth.text_delta(&model, text);
                     self.emit_stream(events)?;
                 }
             }
             AgentEvent::ThinkingDelta { text } => {
-                if self.include_partial_messages {
+                if stream_partial {
                     let model = self.model_id();
                     let events = self.synth.thinking_delta(&model, text);
                     self.emit_stream(events)?;
                 }
             }
             AgentEvent::ThinkingBlockEnd => {
-                if self.include_partial_messages {
+                if stream_partial {
                     let events = self.synth.thinking_block_end();
                     self.emit_stream(events)?;
                 }
@@ -1893,7 +1912,7 @@ impl EventPump {
                 let name = ts.tool.to_string();
                 let input = ts.raw_input.clone().unwrap_or(Value::Null);
 
-                if self.include_partial_messages {
+                if stream_partial {
                     let model = self.model_id();
                     let events = self.synth.tool_use(
                         &model,
@@ -1920,7 +1939,7 @@ impl EventPump {
                 )?;
             }
             AgentEvent::TurnComplete(tc) => {
-                if self.include_partial_messages {
+                if stream_partial {
                     let events = self.synth.finish_message(&tc.usage);
                     self.emit_stream(events)?;
                 }

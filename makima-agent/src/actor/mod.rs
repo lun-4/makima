@@ -12,6 +12,7 @@
 //! edits have no turn identity. Removed queued turns receive a terminal outcome.
 
 mod actor_error;
+pub(crate) mod calls;
 mod config;
 pub use config::{ConfigChange, ConfigCommit, ConfigPatch, ModeCeiling, rediscovered_model};
 pub(crate) mod delivery;
@@ -92,10 +93,6 @@ const ADMISSION_PREPARATION_PANICKED: &str = "admission preparation panicked";
 const REQUEST_ASSEMBLY_UNSUPPORTED: &str = "this agent cannot assemble a request outside a turn";
 const REQUEST_ASSEMBLY_NO_POLICY: &str =
     "this agent has no committed configuration to assemble under";
-
-/// Sees each committed config in commit order, under the actor lock, so it
-/// must not take that lock. Returning false stops it.
-pub(crate) type ConfigFollower = Box<dyn FnMut(&EffectiveAgentConfig) -> bool + Send>;
 
 pub type AdmissionPolicyConstraint =
     Arc<dyn Fn(&EffectiveAgentConfig) -> Result<(), String> + Send + Sync>;
@@ -442,7 +439,7 @@ impl ActorInner {
             .map_err(ActorError::WorkAdmission)
     }
 
-    fn register_ticket(&self, turn_id: TurnId, ticket: TurnTicket) {
+    pub(super) fn register_ticket(&self, turn_id: TurnId, ticket: TurnTicket) {
         self.tickets.lock_unpoisoned().insert(turn_id, ticket);
         *self.latest_admitted.lock_unpoisoned() = Some(turn_id);
     }
@@ -456,43 +453,51 @@ impl ActorInner {
         release_input: bool,
         generation: u64,
     ) -> Result<(), String> {
-        let input = input
-            .map(serde_json::to_value)
-            .transpose()
+        let changes = self
+            .admission_changes(turn_id, ticket, input, release_input, generation)
             .map_err(|error| error.to_string())?;
         journal
             .commit(JournalCommit {
                 incarnations: self.journal_incarnation.clone().into_iter().collect(),
-                changes: vec![JournalChange {
-                    agent: Some(self.agent_id),
-                    generation,
-                    change: StateChange::Admitted {
-                        turn: turn_id,
-                        origin: ticket.provenance().origin.clone().into(),
-                    },
-                }]
-                .into_iter()
-                .chain(input.map(|input| JournalChange {
-                    agent: Some(self.agent_id),
-                    generation,
-                    change: StateChange::TurnInput {
-                        turn: turn_id,
-                        input: Some(input),
-                        promoted: None,
-                        preambles: Vec::new(),
-                        after_message: None,
-                    },
-                }))
-                .chain(release_input.then_some(JournalChange {
-                    agent: Some(self.agent_id),
-                    generation,
-                    change: StateChange::InputHold { held: false },
-                }))
-                .collect(),
+                changes,
                 ..Default::default()
             })
             .map(|_| ())
             .map_err(|error| error.to_string())
+    }
+
+    pub(super) fn admission_changes(
+        &self,
+        turn_id: TurnId,
+        ticket: &TurnTicket,
+        input: Option<&AgentInput>,
+        release_input: bool,
+        generation: u64,
+    ) -> Result<Vec<JournalChange>, serde_json::Error> {
+        let input = input.map(serde_json::to_value).transpose()?;
+        let change = |change| JournalChange {
+            agent: Some(self.agent_id),
+            generation,
+            change,
+        };
+        Ok([StateChange::Admitted {
+            turn: turn_id,
+            origin: ticket.provenance().origin.clone().into(),
+        }]
+        .into_iter()
+        .chain(input.map(|input| StateChange::TurnInput {
+            turn: turn_id,
+            input: Some(input),
+            promoted: None,
+            preambles: Vec::new(),
+            after_message: None,
+        }))
+        .chain(release_input.then_some(StateChange::InputHold {
+            held: false,
+            every_origin: false,
+        }))
+        .map(change)
+        .collect())
     }
 
     fn admit_input(
@@ -504,7 +509,7 @@ impl ActorInner {
     ) -> Result<usize, ActorError> {
         let turn = ticket.turn_id();
         let user = eligible && ticket.provenance().origin == TurnOrigin::User;
-        let release = user && state.input_held;
+        let release = eligible && state.input_held && self.queue.holds(&ticket.provenance().origin);
         let pending = user && !state.preambles.is_empty();
         if pending {
             input.preamble.splice(
@@ -1207,7 +1212,9 @@ pub(crate) fn correlation_run_id(correlation: &str) -> Option<u64> {
 
 pub struct RestoredTurnAdmission {
     pub turn_id: TurnId,
-    pub input: AgentInput,
+    /// The input of a turn that never started; a started turn's input is
+    /// already in its history.
+    pub input: Option<AgentInput>,
     pub provenance: TurnProvenance,
     pub(crate) work: Vec<WorkReservation>,
     pub(crate) joined: Vec<(MakimaId, AgentInput, Option<usize>)>,
@@ -1218,6 +1225,7 @@ pub struct ActorRestoration {
     /// Queued compacts by journal id, in queue order.
     pub compacts: Vec<(MakimaId, Option<String>)>,
     pub input_held: bool,
+    pub hold_every_origin: bool,
     pub preambles: Vec<(MakimaId, String)>,
     pub history: HistorySnapshot,
     pub results: Vec<TurnResult>,
@@ -1398,7 +1406,7 @@ impl AgentActorHandle {
             policy_changed: Event::new(),
             drained: Event::new(),
             config_waiters: Mutex::default(),
-            queue: Arc::new(ActorQueue::new()),
+            queue: Arc::default(),
             outcomes: Mutex::new(HashMap::new()),
             tickets: Mutex::new(HashMap::new()),
             retained_tickets: Mutex::new(HashMap::new()),
@@ -1436,6 +1444,9 @@ impl AgentActorHandle {
             let mut state = inner.state.lock_unpoisoned();
             state.usage = restoration.usage;
             state.input_held = restoration.input_held;
+            inner
+                .queue
+                .set_holds_every_turn(restoration.hold_every_origin);
             state.preambles = restoration.preambles;
             state.policy_generation = restoration.generation;
             state.delivery_seen = restoration.delivery_seen.into();
@@ -1460,13 +1471,14 @@ impl AgentActorHandle {
                 let presentation = state.reserve_presentation(0);
                 let mut inbox = inbox::InstructionInbox::new(ticket.clone(), presentation);
                 inbox.operation = operation_id;
-                inbox.batchable = crate::batchable(&admission.input);
-                if state.input_held {
-                    inbox.initial = Some(state.pending_submission(
-                        turn_id,
-                        &admission.input,
-                        Default::default(),
-                    ));
+                let queued = admission.input.is_some();
+                let input = admission
+                    .input
+                    .unwrap_or_else(|| AgentInput::new(String::new(), Vec::new()));
+                inbox.batchable = crate::batchable(&input);
+                if queued || state.input_held {
+                    inbox.initial =
+                        Some(state.pending_submission(turn_id, &input, Default::default()));
                 }
                 for (id, input, notice) in admission.joined {
                     let presentation = state.pending_submission(
@@ -1494,7 +1506,7 @@ impl AgentActorHandle {
                     .insert(turn_id, ticket.clone());
                 state.operations.push_back(ActorOperation::Turn {
                     id: operation_id,
-                    input: Box::new(admission.input),
+                    input: Box::new(input),
                     event_sender: None,
                     correlation: turn_id.to_string(),
                     ticket: Box::new(ticket),
@@ -2042,30 +2054,6 @@ impl AgentActorHandle {
             })
     }
 
-    /// Builds a follower from the current config (`None` before the first)
-    /// and runs it on every later commit until the actor closes. Both happen
-    /// under the actor lock, so no commit falls between them.
-    pub(crate) fn follow_config(
-        &self,
-        start: impl FnOnce(Option<&EffectiveAgentConfig>) -> ConfigFollower,
-    ) {
-        let mut state = self.inner.state.lock_unpoisoned();
-        let follower = start(state.policy.as_deref());
-        if !state.close_emitted() {
-            state.config_followers.push(follower);
-        }
-    }
-
-    /// Runs `read` on the committed config (`None` before the first, or once
-    /// the actor closed) under the actor lock, ordered with every commit.
-    pub(crate) fn with_committed_config<R>(
-        &self,
-        read: impl FnOnce(Option<&EffectiveAgentConfig>) -> R,
-    ) -> R {
-        let state = self.inner.state.lock_unpoisoned();
-        read(state.policy.as_deref().filter(|_| !state.close_emitted()))
-    }
-
     pub fn subscribe_config_commits(&self) -> flume::Receiver<ConfigCommit> {
         let (sender, receiver) = flume::unbounded();
         let mut state = self.inner.state.lock_unpoisoned();
@@ -2361,7 +2349,7 @@ impl AgentActorHandle {
         }
         if let SubmitWhen::After { turn, tool_fence } = &options.when {
             if let Some(fence) = tool_fence
-                && ((!state.delivery_suspended && !state.deliveries.is_empty())
+                && (state.delivery_wakes()
                     || !state.matches_tool_idle_fence(fence, self.inner.history.load().epoch))
             {
                 return Err(ActorError::StaleTurn);
@@ -2487,7 +2475,6 @@ impl AgentActorHandle {
             state.stop_tools("plan mode");
         }
         state.policy = Some(Arc::clone(&config));
-        state.config_followers.retain_mut(|follow| follow(&config));
         let generation = state.policy_generation;
         state.emit(ActorEvent::Config(ConfigCommit {
             identity: self.inner.identity.clone(),
@@ -2594,7 +2581,7 @@ impl AgentActorHandle {
                 || !(state.runner_busy
                     || state.preparing.is_some()
                     || state.has_pending_unheld_work(&self.inner.queue)
-                    || (!state.input_held && !state.deliveries.is_empty())
+                    || (!state.input_held && state.delivery_wakes())
                     || !state.delivery_runs.is_empty()))
     }
 

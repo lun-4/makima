@@ -4,19 +4,29 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(crate) const ELLIPSIS: &str = "…";
 
-/// Longest prefix of `s` that fits in `max_width` display columns.
+/// Longest prefix of `s` that fits in `max_width` display columns. Char
+/// widths can add up to less than the string's width (an emoji with a
+/// presentation selector), so the cut is measured as a string too.
 pub(crate) fn head(s: &str, max_width: usize) -> &str {
     let mut width = 0;
+    let mut head = s;
     for (index, ch) in s.char_indices() {
         width += ch.width().unwrap_or(0);
         if width > max_width {
-            return &s[..index];
+            head = &s[..index];
+            break;
         }
     }
-    s
+    while head.width() > max_width
+        && let Some((last, _)) = head.char_indices().next_back()
+    {
+        head = &head[..last];
+    }
+    head
 }
 
-/// Longest suffix of `s` that fits in `max_width` display columns.
+/// Longest suffix of `s` that fits in `max_width` display columns, measured
+/// like [`head`].
 pub(crate) fn tail(s: &str, max_width: usize) -> &str {
     let mut width = 0;
     let mut start = s.len();
@@ -27,7 +37,13 @@ pub(crate) fn tail(s: &str, max_width: usize) -> &str {
         }
         start = index;
     }
-    &s[start..]
+    let mut tail = &s[start..];
+    while tail.width() > max_width
+        && let Some(ch) = tail.chars().next()
+    {
+        tail = &tail[ch.len_utf8()..];
+    }
+    tail
 }
 
 /// `s` cut at the end to `max_width` columns, `ellipsis` marking the cut.
@@ -79,6 +95,7 @@ mod tests {
     #[test_case("hello world", 6, "hello…" ; "cut")]
     #[test_case("日本語テキスト", 7, "日本語…" ; "wide_chars")]
     #[test_case("hello", 0, "" ; "no_room_for_ellipsis")]
+    #[test_case("❤\u{fe0f}❤\u{fe0f}❤\u{fe0f} love", 4, "❤\u{fe0f}❤…" ; "emoji_presentation")]
     fn ellipsize_end_cases(s: &str, max: usize, expected: &str) {
         let cut = ellipsize_end(s, max, ELLIPSIS);
         assert_eq!(cut, expected);

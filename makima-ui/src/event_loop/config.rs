@@ -224,21 +224,48 @@ pub(super) fn reserve_config_change(
     }
 }
 
+/// What a model selection on the root saves as the defaults for new sessions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DefaultsSave {
+    /// Nothing: the user did not make this change.
+    Nothing,
+    /// The fields the selection names.
+    Named,
+    /// Those and the model, which the user picked even when the selection
+    /// names none because it is the current one.
+    WithModel,
+}
+
+/// Commits {selection}, and saves what it chose as the defaults for new
+/// sessions when {defaults} names the root's session; {model_picked} saves
+/// the committed model even when {selection} names none.
 pub(super) async fn commit_model_selection(
     ticket: ConfigChangeTicket<'_>,
     selection: &ModelSelectionPatch,
     policy: &ModelPolicy,
     prepare: &ModelPreparer,
+    defaults: Option<&SessionCoordinatorHandle>,
+    model_picked: bool,
 ) -> Result<ConfigCommit, ConfigChangeError> {
+    let mut choice = None;
     let change = async {
+        choice = defaults.and_then(SessionCoordinatorHandle::order_default_choice);
         Ok(ConfigChange::Patch(
             prepare_selection(selection, policy, prepare).await?,
         ))
     };
-    prepare_config_change(ticket, change, async {
+    let commit = prepare_config_change(ticket, change, async {
         smol::Timer::after(SESSION_OP_TIMEOUT).await
     })
-    .await
+    .await?;
+    if let Some(choice) = choice {
+        choice.save(
+            &commit.config,
+            model_picked || selection.model_id().is_some(),
+            selection.settings.thinking.is_some(),
+        );
+    }
+    Ok(commit)
 }
 
 /// Commits the change `prepare` yields once the predecessor settles, unless
@@ -550,18 +577,24 @@ impl EventLoop<'_> {
         }))
     }
 
+    /// Commits {selection} on {target}; on the root, what {saves} names is
+    /// also saved as the defaults for new sessions.
     pub(super) fn dispatch_model_selection(
         &mut self,
         idx: usize,
         target: Option<PinnedCommandTarget>,
         selection: ModelSelectionPatch,
         reply: Option<CommandReply>,
+        saves: DefaultsSave,
     ) {
         let (_, root) = self.sessions[idx].handles.manager_and_root();
-        let root_model = target
+        let on_root = target
             .as_ref()
-            .filter(|target| target.target.id() == root)
-            .and_then(|_| selection.model_id());
+            .is_some_and(|target| target.target.id() == root);
+        let root_model = selection.model_id().filter(|_| on_root);
+        let defaults = (on_root && saves != DefaultsSave::Nothing)
+            .then(|| self.sessions[idx].coordinator.clone());
+        let model_picked = saves == DefaultsSave::WithModel;
         let target_policy = target
             .as_ref()
             .map(|target| Arc::clone(&target.template.model_policy));
@@ -585,9 +618,16 @@ impl EventLoop<'_> {
         let runtime = self.sessions[idx].handles.identity();
         smol::spawn(async move {
             let result = match reservation {
-                Ok(ticket) => commit_model_selection(ticket, &selection, &policy, &prepare)
-                    .await
-                    .map(|_| ()),
+                Ok(ticket) => commit_model_selection(
+                    ticket,
+                    &selection,
+                    &policy,
+                    &prepare,
+                    defaults.as_ref(),
+                    model_picked,
+                )
+                .await
+                .map(|_| ()),
                 Err(error) => Err(error),
             }
             .map_err(|error| error.to_string());

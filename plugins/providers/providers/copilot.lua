@@ -63,7 +63,6 @@ M.def = {
   defaults = {
     context_window = 200000,
     max_output_tokens = 100000,
-    supports_thinking = false,
     supports_vision = true,
     supports_tool_examples = false,
   },
@@ -152,8 +151,8 @@ function M.decode_go_keyring(raw)
   if raw:sub(1, #GO_KEYRING_PREFIX) ~= GO_KEYRING_PREFIX then
     return raw
   end
-  local ok, decoded = pcall(makima.base64.decode, raw:sub(#GO_KEYRING_PREFIX + 1))
-  return ok and utf8.len(decoded) and decoded or raw
+  local decoded = makima.base64.decode(raw:sub(#GO_KEYRING_PREFIX + 1))
+  return decoded and utf8.len(decoded) and decoded or raw
 end
 
 -- The Copilot client's `hosts.json` and `apps.json`, then the gh CLI's

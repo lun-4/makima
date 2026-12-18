@@ -211,7 +211,7 @@ pub(super) fn retire_and_publish(
         let terminal = ticket
             .as_ref()
             .and_then(|ticket| {
-                ticket.seal(&outcome);
+                ticket.seal(&outcome, inner.background_calls());
                 ticket.peek_result()
             })
             .map(|result| record_terminal(inner, result));

@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 use makima_domain::id::MakimaId;
 use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
+use makima_providers::model::ThinkingSupport;
 use makima_providers::provider::{self, BoxFuture};
 use makima_providers::{
     AgentError, Effort, Model, ModelInfo, ModelTiers, PreparedProvider, ProviderBackend,
@@ -26,7 +27,6 @@ use crate::session::coordinator::{
     SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
     builtin_option_definitions,
 };
-use crate::session::defaults::{follow_root, reselect_thinking};
 use crate::types::TurnCancellationReason;
 use crate::{AgentMode, CancelToken, EventSender, Instructions, SessionMailbox, TurnOutcome};
 
@@ -275,6 +275,33 @@ fn child_mode_ceiling_rejects_widening(tools: bool, combined: bool, inherit: boo
         actor.close();
         task.await;
     });
+}
+
+#[test_case(true, None, ThinkingConfig::Effort(Effort::High) ; "refresh_keeps_choice_while_support_is_unknown")]
+#[test_case(false, None, ThinkingConfig::Effort(Effort::High) ; "empty_patch_keeps_choice_while_support_is_unknown")]
+#[test_case(true, Some(ThinkingSupport::No), ThinkingConfig::Off ; "refresh_turns_off_on_a_model_known_not_to_think")]
+fn commit_reconciles_thinking_with_known_support(
+    refresh: bool,
+    support: Option<ThinkingSupport>,
+    expected: ThinkingConfig,
+) {
+    let mut settings = policy(false);
+    settings.model.thinking_support = support;
+    settings.thinking = ThinkingConfig::Effort(Effort::High);
+    let current = EffectiveAgentConfig::new(settings, AgentMode::Build);
+    let prepared = PreparedProvider {
+        provider: Arc::clone(&current.settings.provider),
+        model: current.settings.model.clone(),
+    };
+    let change = if refresh {
+        ConfigChange::Refresh {
+            expected: prepared.clone(),
+            replacement: prepared,
+        }
+    } else {
+        ConfigChange::Patch(ConfigPatch::default())
+    };
+    assert_eq!(change.apply(&current).unwrap().settings.thinking, expected);
 }
 
 #[test]
@@ -1742,51 +1769,53 @@ fn rediscovered_refreshes_only_changed_models(model_id: &str, expected: Option<u
     assert_eq!(window, expected);
 }
 
-#[test_case(ThinkingConfig::Effort(Effort::High), false, true ; "published_root_holding_the_level")]
-#[test_case(ThinkingConfig::Effort(Effort::Low), false, false ; "root_a_newer_commit_moved_on")]
-#[test_case(ThinkingConfig::Effort(Effort::High), true, false ; "root_whose_session_was_replaced")]
-fn a_reselection_saves_only_what_the_published_root_still_holds(
-    committed: ThinkingConfig,
-    replaced: bool,
-    saved: bool,
-) {
+/// A session coordinator whose root's explicit choices save the defaults
+/// of new sessions in `dir`.
+fn saving_coordinator(dir: &StateDir) -> SessionCoordinatorHandle {
+    let session_id = MakimaId::generate();
+    let checkpoint: Arc<dyn CheckpointWriter<SessionCheckpoint>> = accept_all();
+    let coordinator = SessionCoordinatorHandle::register(SessionCoordinatorParams {
+        session_id,
+        catalog: Default::default(),
+        definitions: builtin_option_definitions(
+            &ModelId::new("test", "model"),
+            [ModelId::new("test", "model")],
+            false,
+            false,
+            false,
+            ThinkingConfig::Off,
+        ),
+        persisted_options: Default::default(),
+        model_policy: Arc::default(),
+        checkpoint,
+        mailbox: SessionMailbox::new(session_id),
+    })
+    .unwrap();
+    coordinator.save_defaults_in(dir);
+    coordinator
+}
+
+fn thinking_config(thinking: ThinkingConfig) -> EffectiveAgentConfig {
+    let mut settings = policy(false);
+    settings.thinking = thinking;
+    EffectiveAgentConfig::new(settings, AgentMode::Build)
+}
+
+#[test_case(false, true ; "published_session")]
+#[test_case(true, false ; "session_replaced_before_the_save")]
+fn a_choice_saves_only_while_its_session_is_published(replaced: bool, saved: bool) {
     smol::block_on(async {
-        let (actor, task) = spawn(ScriptedBackend::new());
-        let mut settings = policy(false);
-        settings.thinking = committed;
-        actor
-            .initialize_config(EffectiveAgentConfig::new(settings, AgentMode::Build))
-            .unwrap();
-        let session_id = MakimaId::generate();
-        let checkpoint: Arc<dyn CheckpointWriter<SessionCheckpoint>> = accept_all();
-        let coordinator = SessionCoordinatorHandle::register(SessionCoordinatorParams {
-            session_id,
-            catalog: Default::default(),
-            definitions: builtin_option_definitions(
-                &ModelId::new("test", "model"),
-                [ModelId::new("test", "model")],
-                false,
-                false,
-                false,
-                ThinkingConfig::Off,
-            ),
-            persisted_options: Default::default(),
-            model_policy: Arc::default(),
-            checkpoint,
-            mailbox: SessionMailbox::new(session_id),
-        })
-        .unwrap();
+        let directory = tempfile::TempDir::new().unwrap();
+        let dir = StateDir::from_path(directory.path().to_path_buf());
+        let coordinator = saving_coordinator(&dir);
+        let choice = coordinator.order_default_choice().unwrap();
         if replaced {
             coordinator.close().await.unwrap();
         }
-        let directory = tempfile::TempDir::new().unwrap();
-        let dir = StateDir::from_path(directory.path().to_path_buf());
-        reselect_thinking(
-            &dir,
-            &actor,
-            &coordinator,
-            ThinkingConfig::Effort(Effort::High),
-            DefaultsStore::shared(&dir).next_sequence(),
+        choice.save(
+            &thinking_config(ThinkingConfig::Effort(Effort::High)),
+            false,
+            true,
         );
         assert_eq!(
             DefaultsStore::shared(&dir).current().thinking.is_some(),
@@ -1795,96 +1824,44 @@ fn a_reselection_saves_only_what_the_published_root_still_holds(
         if !replaced {
             coordinator.close().await.unwrap();
         }
-        actor.close();
-        task.await;
     });
 }
 
 #[test]
-fn a_late_reselection_never_overwrites_another_roots_newer_choice() {
+fn a_late_choice_never_overwrites_another_roots_newer_choice() {
     smol::block_on(async {
         let high = ThinkingConfig::Effort(Effort::High);
-        let (actor, task) = spawn(ScriptedBackend::new());
-        let mut settings = policy(false);
-        settings.thinking = ThinkingConfig::Effort(Effort::Low);
-        actor
-            .initialize_config(EffectiveAgentConfig::new(settings, AgentMode::Build))
-            .unwrap();
-        let session_id = MakimaId::generate();
-        let checkpoint: Arc<dyn CheckpointWriter<SessionCheckpoint>> = accept_all();
-        let coordinator = SessionCoordinatorHandle::register(SessionCoordinatorParams {
-            session_id,
-            catalog: Default::default(),
-            definitions: builtin_option_definitions(
-                &ModelId::new("test", "model"),
-                [ModelId::new("test", "model")],
-                false,
-                false,
-                false,
-                ThinkingConfig::Off,
-            ),
-            persisted_options: Default::default(),
-            model_policy: Arc::default(),
-            checkpoint,
-            mailbox: SessionMailbox::new(session_id),
-        })
-        .unwrap();
         let directory = tempfile::TempDir::new().unwrap();
         let dir = StateDir::from_path(directory.path().to_path_buf());
+        let coordinator = saving_coordinator(&dir);
         let store = DefaultsStore::shared(&dir);
-        let reselected = store.next_sequence();
+        let late = coordinator.order_default_choice().unwrap();
         assert!(store.record_ordered(store.next_sequence(), || true, None, Some(high.into())));
-        reselect_thinking(
-            &dir,
-            &actor,
-            &coordinator,
-            ThinkingConfig::Effort(Effort::Low),
-            reselected,
+        late.save(
+            &thinking_config(ThinkingConfig::Effort(Effort::Low)),
+            false,
+            true,
         );
         assert_eq!(store.current().thinking, Some(high.into()));
         coordinator.close().await.unwrap();
-        actor.close();
-        task.await;
     });
 }
 
 #[test]
-fn two_roots_changing_a_model_and_a_thinking_level_both_reach_the_files() {
+fn two_roots_choosing_a_model_and_a_thinking_level_both_reach_the_files() {
     smol::block_on(async {
         let directory = tempfile::TempDir::new().unwrap();
         let dir = StateDir::from_path(directory.path().to_path_buf());
         let high = ThinkingConfig::Effort(Effort::High);
-        let (model_root, model_task) = spawn(ScriptedBackend::new());
-        let (thinking_root, thinking_task) = spawn(ScriptedBackend::new());
-        let mut opening = Vec::new();
-        for root in [&model_root, &thinking_root] {
-            let config = EffectiveAgentConfig::new(policy(false), AgentMode::Build);
-            opening.push(Arc::clone(&config.provider));
-            root.initialize_config(config).unwrap();
-            follow_root(&dir, root, || true, false);
-        }
+        let model_root = saving_coordinator(&dir);
+        let thinking_root = saving_coordinator(&dir);
+        let model_choice = model_root.order_default_choice().unwrap();
+        let thinking_choice = thinking_root.order_default_choice().unwrap();
         let changed_model = Model::from_id(ModelId::new("openai", "gpt-5"));
-        model_root
-            .reserve_prepared_operation(None)
-            .unwrap()
-            .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
-                model: Some(PreparedProvider {
-                    provider: Arc::clone(&opening[0]),
-                    model: changed_model.clone(),
-                }),
-                ..Default::default()
-            })))
-            .await
-            .unwrap();
-        thinking_root
-            .reserve_prepared_operation(None)
-            .unwrap()
-            .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
-                thinking: Some(high),
-                ..Default::default()
-            })))
-            .await
-            .unwrap();
+        let mut model_config = thinking_config(ThinkingConfig::Off);
+        model_config.settings.model = changed_model.clone();
+        thinking_choice.save(&thinking_config(high), false, true);
+        model_choice.save(&model_config, true, false);
         let store = DefaultsStore::shared(&dir);
         store.persist().unwrap();
         assert_eq!(
@@ -1895,9 +1872,7 @@ fn two_roots_changing_a_model_and_a_thinking_level_both_reach_the_files() {
             makima_storage::sessions::read_prefs(&dir).default_thinking,
             Some(high.into())
         );
-        model_root.close();
-        thinking_root.close();
-        model_task.await;
-        thinking_task.await;
+        model_root.close().await.unwrap();
+        thinking_root.close().await.unwrap();
     });
 }

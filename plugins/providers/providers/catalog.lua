@@ -249,7 +249,7 @@ function M.descriptor(id, row)
       cache_write = number(cost.cache_write),
       cache_read = number(cost.cache_read),
     },
-    supports_thinking = type(row.reasoning) == "boolean" and row.reasoning or nil,
+    supports_thinking = util.flag(row.reasoning),
     supports_vision = vision,
   }
 end

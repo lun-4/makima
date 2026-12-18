@@ -1,4 +1,5 @@
 use super::actor_error::ActorError;
+use super::calls::AgentCall;
 use super::config::ConfigCommit;
 use super::cut::ActiveCancel;
 use super::idle::IdleReservation;
@@ -9,9 +10,8 @@ use super::tickets::{CompactionHandle, TurnOrigin, TurnTicket};
 use super::tool_lifecycle::ToolMailbox;
 use super::types::{ActorLifecycle, ActorStatus, EffectiveAgentConfig};
 use super::{
-    ActorEvent, ActorInner, ActorWork, AdmissionPolicyConstraint, ConfigFollower,
-    ExtractedCompaction, ProcessingWork, SubmissionPresentation, correlation_run_id, delivery,
-    inbox, prepared,
+    ActorEvent, ActorInner, ActorWork, AdmissionPolicyConstraint, ExtractedCompaction,
+    ProcessingWork, SubmissionPresentation, correlation_run_id, delivery, inbox, prepared,
 };
 use crate::AgentInput;
 use crate::agent::compaction::{CompactionOutcome, CompactionReport};
@@ -41,11 +41,16 @@ use tracing::info;
 pub(crate) struct ActorState {
     pub(super) instructions: HashMap<TurnId, inbox::InstructionInbox>,
     pub(crate) turn_work: HashMap<TurnId, Vec<WorkReservation>>,
-    pub(crate) deliveries: HashMap<TurnId, delivery::PendingDelivery>,
-    pub(crate) delivery_order: VecDeque<TurnId>,
+    pub(super) calls: Vec<AgentCall>,
+    /// Keyed by the child's turn for a report, by the call's key for a result.
+    pub(crate) deliveries: HashMap<MakimaId, delivery::PendingDelivery>,
+    pub(crate) delivery_order: VecDeque<MakimaId>,
     pub(crate) delivery_seen: VecDeque<TurnId>,
-    pub(crate) delivery_runs: HashMap<TurnId, Vec<TurnId>>,
+    pub(crate) delivery_runs: HashMap<TurnId, Vec<MakimaId>>,
     pub(crate) delivery_suspended: bool,
+    /// The main agent was not told yet which subagents hold the result of a
+    /// call from before the restart.
+    pub(super) restored_calls_unreported: bool,
     pub(super) input_held: bool,
     pub(super) preambles: Vec<(MakimaId, String)>,
     pub(crate) delivery_held: bool,
@@ -85,7 +90,6 @@ pub(crate) struct ActorState {
     pub(super) prepared_publication: Option<prepared::PreparedPublicationState>,
     pub(super) config_publication: Option<Arc<()>>,
     pub(super) config_observers: Vec<flume::Sender<ConfigCommit>>,
-    pub(super) config_followers: Vec<ConfigFollower>,
     pub(super) event_observers: Vec<flume::Sender<ActorEvent>>,
     pub(super) graph_observers: Vec<(AgentId, flume::Sender<(AgentId, ActorEvent)>)>,
     pub(super) next_operation_id: u64,
@@ -152,12 +156,17 @@ impl ActorState {
         if self.input_held == held {
             return;
         }
-        if let Err(error) =
-            inner.record_input_change(self.policy_generation, StateChange::InputHold { held })
-        {
+        if let Err(error) = inner.record_input_change(
+            self.policy_generation,
+            StateChange::InputHold {
+                held,
+                every_origin: false,
+            },
+        ) {
             tracing::warn!(%error, agent_id = %inner.agent_id, held, "input hold could not be journaled");
         }
         self.input_held = held;
+        inner.queue.set_holds_every_turn(false);
         inner.queue.notify();
     }
 
@@ -369,7 +378,6 @@ impl ActorState {
             self.event_observers.clear();
             self.graph_observers.clear();
             self.config_observers.clear();
-            self.config_followers.clear();
         }
     }
 
@@ -466,11 +474,13 @@ impl ActorState {
         Self {
             instructions: HashMap::new(),
             turn_work: HashMap::new(),
+            calls: Vec::new(),
             deliveries: HashMap::new(),
             delivery_order: VecDeque::new(),
             delivery_seen: VecDeque::new(),
             delivery_runs: HashMap::new(),
             delivery_suspended: false,
+            restored_calls_unreported: false,
             input_held: false,
             preambles: Vec::new(),
             delivery_held: false,
@@ -505,7 +515,6 @@ impl ActorState {
             prepared_publication: None,
             config_publication: None,
             config_observers: Vec::new(),
-            config_followers: Vec::new(),
             event_observers: Vec::new(),
             graph_observers: Vec::new(),
             next_operation_id: 0,

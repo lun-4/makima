@@ -6,11 +6,13 @@ use crate::actor::{
     ChildDelivery, DeliveryRejection, MAX_PENDING_DELIVERIES, TurnProvenance, TurnResult,
 };
 use crate::session::writer::{Record, SessionWriter, StoredSession};
+use crate::test_util::stored_records;
 use crate::tools::offload::OffloadStore;
 use crate::{HistorySnapshot, Post, ToolOutput, TurnCancellationReason, TurnOutcome};
 use makima_domain::ModelId;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_providers::{Message, TokenUsage};
+use makima_storage::StateDir;
 use makima_storage::session_state::{
     MAX_INLINE_TURN_RESULT_BYTES, ParentLink, StateChange, StoredAgentConfig, StoredDelivery,
     StoredDeliveryOp, StoredModeSnapshot, StoredOptions, StoredPayload, StoredTurnOrigin,
@@ -18,7 +20,6 @@ use makima_storage::session_state::{
 use makima_storage::sessions::{DEFAULT_TITLE, Session, context_entries};
 use makima_storage::test_util::test_record;
 use serde_json::json;
-use std::fs::read_to_string;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -40,6 +41,7 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
     const OUTPUT: &str = "tool_result";
     smol::block_on(async {
         let dir = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(dir.path().to_path_buf());
         let root = AgentId::generate();
         let mut stored = StoredSession::new(ModelId::new("test", "seed"), "/seed");
         stored.bind_root_id(root).unwrap();
@@ -47,7 +49,7 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
             session: MakimaId::generate(),
             message: None,
         }));
-        let writer = SessionWriter::open_session(dir.path(), &stored).unwrap();
+        let writer = SessionWriter::open_session(&storage, &stored).unwrap();
         let journal = SessionJournal::from_session(&stored).unwrap();
         journal.bind_writer(writer).unwrap();
         let before = journal.projection();
@@ -80,7 +82,10 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
                         },
                         options: StoredOptions::default(),
                     }),
-                    StateChange::InputHold { held: true },
+                    StateChange::InputHold {
+                        held: true,
+                        every_origin: false,
+                    },
                     StateChange::Preamble {
                         id: preamble,
                         message: OUTPUT.into(),
@@ -120,7 +125,7 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
         let live = journal.projection();
         assert_eq!(live.draft(), if clear_draft { None } else { Some(FIRST) });
         journal.flush().await.unwrap();
-        let loaded = StoredSession::load_from(stored.id, dir.path()).unwrap();
+        let loaded = StoredSession::load(stored.id, &storage).unwrap();
         let replayed = SessionJournal::from_session(&loaded).unwrap().projection();
         assert_eq!(live.id, replayed.id);
         assert_eq!(live.parent(), replayed.parent());
@@ -163,11 +168,12 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
 fn child_post_uses_its_last_committed_message() {
     smol::block_on(async {
         let dir = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(dir.path().to_path_buf());
         let mut session = StoredSession::new(ModelId::new("test", "test"), "/test");
         let root = AgentId::generate();
         let child = AgentId::generate();
         session.bind_root_id(root).unwrap();
-        let writer = SessionWriter::open_session(dir.path(), &session).unwrap();
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
         let journal = SessionJournal::from_session(&session).unwrap();
         journal.bind_writer(writer).unwrap();
         let history = HistorySnapshot::new(vec![Message::user(CHILD_POST.into())]);
@@ -188,7 +194,7 @@ fn child_post_uses_its_last_committed_message() {
             },
         );
         journal.flush().await.unwrap();
-        let reloaded = StoredSession::load_from(session.id, dir.path()).unwrap();
+        let reloaded = StoredSession::load(session.id, &storage).unwrap();
         journal.snapshot().apply_to(&mut session).unwrap();
         assert_eq!(session.posts(), reloaded.posts());
         let post = &reloaded.posts()[0];
@@ -205,11 +211,12 @@ fn title_is_written_once(explicit: Option<&str>) {
     const LATER_TEXT: &str = "later root request";
     smol::block_on(async {
         let dir = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(dir.path().to_path_buf());
         let mut session = StoredSession::new(ModelId::new("test", "test"), "/test");
         let root = AgentId::generate();
         let child = AgentId::generate();
         session.bind_root_id(root).unwrap();
-        let writer = SessionWriter::open_session(dir.path(), &session).unwrap();
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
         let journal = SessionJournal::from_session(&session).unwrap();
         journal.bind_writer(writer.clone()).unwrap();
         journal
@@ -227,7 +234,7 @@ fn title_is_written_once(explicit: Option<&str>) {
         let journal = if let Some(title) = explicit {
             journal.set_title(title.into());
             journal.flush().await.unwrap();
-            let session = StoredSession::load_from(session.id, dir.path()).unwrap();
+            let session = StoredSession::load(session.id, &storage).unwrap();
             let journal = SessionJournal::from_session(&session).unwrap();
             journal.bind_writer(writer).unwrap();
             journal
@@ -244,10 +251,9 @@ fn title_is_written_once(explicit: Option<&str>) {
                 .unwrap();
         }
         journal.flush().await.unwrap();
-        let log = read_to_string(dir.path().join(format!("{}.jsonl", session.id))).unwrap();
-        let titles: Vec<_> = log
-            .lines()
-            .map(|line| serde_json::from_str::<Record>(line).unwrap())
+        let titles: Vec<_> = stored_records(&*storage.store().unwrap(), &session, 0)
+            .into_iter()
+            .map(|record| serde_json::from_value::<Record>(record).unwrap())
             .flat_map(|record| match record {
                 Record::Group { records } => records,
                 _ => vec![record],
@@ -260,9 +266,7 @@ fn title_is_written_once(explicit: Option<&str>) {
         let expected = explicit.unwrap_or(ROOT_TEXT);
         assert_eq!(titles, [expected]);
         assert_eq!(
-            StoredSession::load_from(session.id, dir.path())
-                .unwrap()
-                .title,
+            StoredSession::load(session.id, &storage).unwrap().title,
             expected
         );
     });
@@ -312,7 +316,15 @@ impl SessionJournal {
         config: StoredAgentConfig,
         options: Option<StoredOptions>,
     ) -> Result<u64, JournalError> {
-        self.record_config_bound(None, agent, generation, config, options, Vec::new())
+        self.record_config_bound(
+            None,
+            agent,
+            generation,
+            config,
+            options,
+            Vec::new(),
+            Vec::new(),
+        )
     }
 }
 
@@ -350,6 +362,7 @@ fn terminal_guard_drop_unblocks_preparation(unwind: bool) {
                     output: Vec::new(),
                     provenance: TurnProvenance::default(),
                     duration_ms: 0,
+                    background_calls: Vec::new(),
                 },
                 None,
             )
@@ -376,6 +389,7 @@ fn terminal_guard_drop_unblocks_preparation(unwind: bool) {
 fn writer_binding_flushes_backlog_once_and_waits_for_pending_conversion() {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
         let session = Session::new(ModelId::new(FIRST, FIRST), "/");
         let journal = SessionJournal::from_session(&session).unwrap();
         let agent = AgentId::generate();
@@ -386,8 +400,7 @@ fn writer_binding_flushes_backlog_once_and_waits_for_pending_conversion() {
             })
             .unwrap();
         let writer =
-            crate::session::writer::SessionWriter::open_session(directory.path(), &session)
-                .unwrap();
+            crate::session::writer::SessionWriter::open_session(&storage, &session).unwrap();
         journal.bind_writer(writer.clone()).unwrap();
         journal.bind_writer(writer).unwrap();
         let pending = journal.stage(JournalCommit::default(), 1).unwrap();
@@ -396,12 +409,7 @@ fn writer_binding_flushes_backlog_once_and_waits_for_pending_conversion() {
         assert!(futures_lite::future::poll_once(&mut flush).await.is_none());
         journal.complete(pending, vec![admitted(agent)]).unwrap();
         flush.await.unwrap();
-        let path = directory.path().join(format!("{}.jsonl", session.id));
-        let log = std::fs::read_to_string(path).unwrap();
-        let records: Vec<serde_json::Value> = log
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let records = stored_records(&*storage.store().unwrap(), &session, 0);
         assert_eq!(
             records
                 .iter()
@@ -857,6 +865,7 @@ fn pending_delivery_view_includes_unconverted_runtime_envelopes_and_respects_tom
             output: Vec::new(),
             provenance: TurnProvenance::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         },
     });
     let _terminal = journal
@@ -868,8 +877,8 @@ fn pending_delivery_view_includes_unconverted_runtime_envelopes_and_respects_tom
     assert!(journal.snapshot().state.iter().next().is_none());
     let pending = journal.pending_deliveries(parent).unwrap();
     assert_eq!(pending.len(), 1);
-    assert_eq!((pending[0].0, pending[0].1), (child, turn));
-    assert!(Arc::ptr_eq(pending[0].2.as_ref().unwrap(), &delivery));
+    assert_eq!((pending[0].1, pending[0].2), (child, turn));
+    assert!(Arc::ptr_eq(pending[0].3.as_ref().unwrap(), &delivery));
     journal
         .commit(JournalCommit {
             changes: vec![JournalChange {
@@ -907,6 +916,7 @@ fn delivery_queue_rejects_stale_binding_before_reserving_state(recipient: bool) 
             output: Vec::new(),
             provenance: TurnProvenance::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         },
     });
     let agent = if recipient { parent } else { child };
@@ -967,13 +977,13 @@ const OFFLOAD_FAULT: &str = "injected result offload failure";
 fn offload_failure_retries_then_releases_ordered_prefix(permanent: bool) {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
         let mut session = Session::new(ModelId::new(FIRST, FIRST), "/");
         let agent = AgentId::generate();
         session.bind_root_id(agent).unwrap();
         let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
         let writer =
-            crate::session::writer::SessionWriter::open_session(directory.path(), &session)
-                .unwrap();
+            crate::session::writer::SessionWriter::open_session(&storage, &session).unwrap();
         journal.bind_writer(writer).unwrap();
         let backend = Arc::new(FailingOffload {
             failures: if permanent { usize::MAX } else { 1 },
@@ -1002,6 +1012,7 @@ fn offload_failure_retries_then_releases_ordered_prefix(permanent: bool) {
             output: Vec::new(),
             provenance: TurnProvenance::default(),
             duration_ms: 1,
+            background_calls: Vec::new(),
         };
         let prefix = journal
             .commit(JournalCommit {
@@ -1071,8 +1082,7 @@ fn offload_failure_retries_then_releases_ordered_prefix(permanent: bool) {
         }
         journal.flush().await.unwrap();
         let reloaded =
-            Session::<Message, TokenUsage, ToolOutput>::load_from(session.id, directory.path())
-                .unwrap();
+            Session::<Message, TokenUsage, ToolOutput>::load(session.id, &storage).unwrap();
         let view = reloaded.latest_state().unwrap();
         let scope = &view.scopes[&Some(agent)];
         assert!(scope.admitted.is_empty());
@@ -1113,6 +1123,7 @@ fn detached_conversion_cannot_poison_or_complete_replacement_result() {
         output: Vec::new(),
         provenance: TurnProvenance::default(),
         duration_ms: 0,
+        background_calls: Vec::new(),
     };
     journal.set_incarnation(agent, 1);
     let stale_terminal = journal
@@ -1447,6 +1458,7 @@ fn restored_offloaded_deliveries_keep_exact_preview_capacity(offload_text: bool)
             output,
             provenance: TurnProvenance::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         },
     };
     let envelope = delivery(
@@ -1498,10 +1510,9 @@ fn restored_offloaded_deliveries_keep_exact_preview_capacity(offload_text: bool)
         })
         .unwrap();
     journal.snapshot().apply_to(&mut session).unwrap();
-    session.save_to(directory.path()).unwrap();
-    let loaded =
-        Session::<Message, TokenUsage, ToolOutput>::load_from(session.id, directory.path())
-            .unwrap();
+    let storage = StateDir::from_path(directory.path().to_path_buf());
+    session.save(&storage).unwrap();
+    let loaded = Session::<Message, TokenUsage, ToolOutput>::load(session.id, &storage).unwrap();
     let restored = Arc::new(SessionJournal::from_session(&loaded).unwrap());
     for _ in RELOADED_COUNT..MAX_PENDING_DELIVERIES {
         let next = Arc::new(delivery(FIRST.into(), Vec::new()));

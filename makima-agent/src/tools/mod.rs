@@ -849,12 +849,22 @@ pub mod test_support {
         Arc::new(MockTool {
             name: name.to_owned(),
             audience,
+            enabled_by_default: true,
+        })
+    }
+
+    pub fn mock_off_tool(name: &str, audience: ToolAudience) -> Arc<dyn registry::Tool> {
+        Arc::new(MockTool {
+            name: name.to_owned(),
+            audience,
+            enabled_by_default: false,
         })
     }
 
     struct MockTool {
         name: String,
         audience: ToolAudience,
+        enabled_by_default: bool,
     }
 
     struct MockInvocation;
@@ -877,6 +887,9 @@ pub mod test_support {
         }
         fn schema(&self) -> Value {
             serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false})
+        }
+        fn enabled_by_default(&self) -> bool {
+            self.enabled_by_default
         }
         fn audience(&self) -> ToolAudience {
             self.audience

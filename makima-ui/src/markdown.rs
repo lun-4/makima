@@ -67,6 +67,11 @@ fn style_for_token(
             let style = apply_emphasis(base, emphasis, preserve_base_color, t);
             overlay_style(style, t.inline_code)
         }
+        StyleToken::Link => {
+            let style = apply_emphasis(base, emphasis, preserve_base_color, t);
+            overlay_style(style, t.link)
+        }
+        StyleToken::LinkTarget => t.tool_dim,
         StyleToken::Heading => apply_emphasis(t.heading, emphasis, true, t),
         StyleToken::Highlight {
             fg,
@@ -87,6 +92,7 @@ fn style_for_token(
             s
         }
         StyleToken::CodeBar => t.code_gutter,
+        StyleToken::QuoteBar => t.quote_bar(),
         StyleToken::ListMarker => t.list_marker,
         StyleToken::TableBorder => t.table_border,
         StyleToken::HorizontalRule => t.horizontal_rule,
@@ -109,6 +115,7 @@ fn paint_line(line: &RLine, text_style: Style, t: &Theme) -> Line<'static> {
                  text,
                  style,
                  emphasis,
+                 ..
              }| {
                 Span::styled(
                     text.clone(),
@@ -156,12 +163,16 @@ fn prefix_line(prefix: &str, style: Style) -> Line<'static> {
 }
 
 /// Inline block kinds (paragraph, heading, list) share line 1 with their
-/// prefix. Standalone kinds (code, table, hr) need a separate leader line.
-fn shares_line_with_prefix(kind: &LineKind) -> bool {
+/// prefix. Standalone kinds (code, table, hr) and quotes need a separate leader
+/// line.
+pub(crate) fn shares_line_with_prefix(line: &RLine) -> bool {
     matches!(
-        kind,
+        line.kind,
         LineKind::Paragraph | LineKind::Heading | LineKind::ListItem | LineKind::Blank
-    )
+    ) && line
+        .spans
+        .first()
+        .is_none_or(|s| s.style != StyleToken::QuoteBar)
 }
 
 pub fn plain_lines(
@@ -212,7 +223,7 @@ pub(crate) fn paint_semantic(
         return lines;
     }
 
-    if shares_line_with_prefix(&semantic[0].kind) {
+    if shares_line_with_prefix(&semantic[0]) {
         if !prefix.is_empty() {
             lines[0].spans.insert(0, prefix_span(prefix, prefix_style));
         }
@@ -231,16 +242,23 @@ pub fn text_to_lines(
     width: u16,
     max_line_bytes: Option<usize>,
 ) -> Vec<Line<'static>> {
-    let truncated;
-    let text = match max_line_bytes {
-        Some(limit) => {
-            truncated = render::truncate_long_lines_at(text, limit);
-            truncated.as_ref()
-        }
-        None => text,
-    };
-    let semantic = render::Renderer::unwrapped().render(text, width);
+    let (_, semantic) = render_message(text, width, max_line_bytes);
     paint_semantic(&semantic, prefix, text_style, prefix_style)
+}
+
+/// The lines of a message before they are painted, and the text they are drawn from,
+/// in which long lines can be cut.
+pub(crate) fn render_message(
+    text: &str,
+    width: u16,
+    max_line_bytes: Option<usize>,
+) -> (Cow<'_, str>, Vec<RLine>) {
+    let text = match max_line_bytes {
+        Some(limit) => render::truncate_long_lines_at(text, limit),
+        None => Cow::Borrowed(text),
+    };
+    let lines = render::Renderer::unwrapped().render(&text, width);
+    (text, lines)
 }
 
 pub struct TruncatedOutput<'a> {
@@ -329,6 +347,9 @@ mod tests {
     #[test_case("~~struck~~", "struck", |t| t.strikethrough.fg, Modifier::CROSSED_OUT ; "strikethrough")]
     #[test_case("## ***hi***", "hi", |t| t.heading.fg, Modifier::BOLD | Modifier::ITALIC ; "heading_emphasis_keeps_heading_color")]
     #[test_case("## foo `bar`", "bar", |t| t.inline_code.fg, Modifier::empty() ; "heading_inline_code_uses_code_color")]
+    #[test_case("[docs](https://x.y)", "docs", |t| t.link.fg, Modifier::empty() ; "link")]
+    #[test_case("[docs](https://x.y)", "(https://x.y)", |t| t.tool_dim.fg, Modifier::empty() ; "link_target")]
+    #[test_case("see **https://x.y**", "https://x.y", |t| t.link.fg, Modifier::BOLD ; "bold_bare_url")]
     #[test_case("**a `code` b**", "code", |t| t.inline_code.fg, Modifier::BOLD ; "inline_code_inside_bold_keeps_bold")]
     fn inline_span_uses_theme_style(
         input: &str,
@@ -395,6 +416,13 @@ mod tests {
         let input = "| a | b |\n| --- | --- |\n| 1 | 2 |";
         let lines = text_to_lines(input, "p> ", style, style, TEST_WIDTH);
         assert_eq!(lines[0].spans[0].content, "p> ");
+    }
+
+    #[test]
+    fn prefix_emits_standalone_line_for_quote() {
+        let style = Style::default();
+        let lines = text_to_lines("> quoted", "p> ", style, style, TEST_WIDTH);
+        assert_eq!(lines_text(&lines), ["p> ", "│ quoted"]);
     }
 
     #[test]

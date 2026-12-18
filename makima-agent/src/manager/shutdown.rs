@@ -8,6 +8,7 @@ use super::{
     SHUTDOWN_POLL_INTERVAL,
 };
 use crate::actor::ActorCloseCut;
+use crate::actor::calls::change;
 use crate::journal::{JournalChange, JournalCommit, SessionJournal};
 use crate::{
     ActorError, ActorLifecycle, AgentActorHandle, AgentId, TurnCancellationReason, TurnId,
@@ -15,7 +16,9 @@ use crate::{
 };
 use async_lock::RwLockWriteGuardArc;
 use makima_domain::LockExt;
-use makima_storage::session_state::{StateChange, StoredAgentLifecycle, StoredDeliveryOp};
+use makima_storage::session_state::{
+    StateChange, StoredAgentLifecycle, StoredCallOp, StoredDeliveryOp,
+};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -743,7 +746,7 @@ impl AgentManagerHandle {
     }
 
     /// Closes the durable agents of a subtree in the journal and drops the
-    /// deliveries queued for the dormant ones.
+    /// deliveries and background calls of the dormant ones.
     pub(super) fn journal_subtree_close(
         journal: &SessionJournal,
         graph: &GraphState,
@@ -766,14 +769,14 @@ impl AgentManagerHandle {
         let view = snapshot
             .fold()
             .map_err(|error| ManagerError::InvalidGraph(error.to_string()))?;
-        let changes = ids
-            .iter()
-            .filter(|id| {
-                graph
-                    .nodes
-                    .get(id)
-                    .is_some_and(|node| node.residency != AgentResidency::Resident)
-            })
+        let dormant = ids.iter().filter(|id| {
+            graph
+                .nodes
+                .get(id)
+                .is_some_and(|node| node.residency != AgentResidency::Resident)
+        });
+        let mut changes: Vec<_> = dormant
+            .clone()
             .flat_map(|id| {
                 view.scopes
                     .get(&Some(*id))
@@ -794,6 +797,16 @@ impl AgentManagerHandle {
                     })
             })
             .collect();
+        for id in dormant {
+            let calls = journal
+                .background_calls(*id)
+                .map_err(ManagerError::InvalidGraph)?;
+            changes.extend(
+                calls
+                    .into_iter()
+                    .map(|(call, _)| change(*id, call, StoredCallOp::Dropped)),
+            );
+        }
         journal
             .commit(JournalCommit {
                 agents,

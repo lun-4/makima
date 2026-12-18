@@ -37,6 +37,10 @@ local MODEL_FIELDS = {
   "supports_vision",
 }
 local PRICING_FIELDS = { "input", "output", "cache_write", "cache_read" }
+local THINKING_MODES = { "off", "adaptive", table.unpack(thinking.LEVELS) }
+local BAD_THINKING_FIELDS = "%s/%s: thinking_fields must be a table, with a table under each key and only these keys: "
+  .. table.concat(THINKING_MODES, ", ")
+M.THINKING_FIELDS_IGNORED = "%s/%s: thinking_fields only applies to the openai protocol, ignoring"
 local NOTES = [==[
 Run `makima auth login custom` to add a provider of your own, or write its section in `providers.toml` (`~/.config/makima/providers.toml` on Linux and macOS, `%APPDATA%\makima\providers.toml` on Windows). A section with a `protocol` is a provider named after the section, used as the `provider/` part of its model specs:
 
@@ -68,7 +72,22 @@ pricing_output = 1.5
 | `discover_models` | Also list the server's models (default false) |
 | `models` | Declared models, which win over discovered metadata field by field |
 
-Model fields: `id` (required), `tier` (`weak`, `medium`, `strong` or `compaction`, default `medium`), `context_window`, `max_output_tokens`, `supports_tool_examples`, `supports_thinking`, `requires_thinking` (for APIs that refuse thinking off; raises it to minimal effort, compaction included), `supports_vision` (false turns off image input and `view_image`), and `pricing_input`, `pricing_output`, `pricing_cache_write`, `pricing_cache_read`, `pricing_fast_input`, `pricing_fast_output` in USD per 1M tokens.
+Model fields: `id` (required), `tier` (`weak`, `medium`, `strong` or `compaction`, default `medium`), `context_window`, `max_output_tokens`, `supports_tool_examples`, `supports_thinking`, `requires_thinking` (for APIs that refuse thinking off; raises it to minimal effort, compaction included), `thinking_fields` (how the model spells each thinking mode, see below), `supports_vision` (false turns off image input and `view_image`), and `pricing_input`, `pricing_output`, `pricing_cache_write`, `pricing_cache_read`, `pricing_fast_input`, `pricing_fast_output` in USD per 1M tokens.
+
+An `openai` model is sent `reasoning_effort`, plus `thinking = { type = "disabled" }` when thinking is off. When an endpoint wants something else, `thinking_fields` replaces both. Each key is a thinking mode, and its table is merged into the request body:
+
+```toml
+[[my-proxy.models]]
+id = "qwen-3.8"
+
+[my-proxy.models.thinking_fields]
+off = { chat_template_kwargs = { enable_thinking = false } }
+adaptive = { chat_template_kwargs = { enable_thinking = true } }
+low = { reasoning_effort = "low" }
+high = { reasoning_effort = "xhigh" }
+```
+
+`off` is used when thinking is off and `adaptive` when it is on without a chosen level. The other keys are effort levels: `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. A level you did not declare becomes the closest declared one below it, or the lowest one, and a token budget picks the level it corresponds to. Without any levels, effort and budgets use `adaptive`. A mode with no table to use sends no thinking fields at all, so declare `off` if the model thinks by default. An unknown key, or a value that is not a table, is an error when the model is used. The other protocols ignore `thinking_fields` and log a warning.
 
 A section never takes over a built-in provider's id. A section that fails to register is logged and left out, and a file that does not parse stops Makima at startup with exit code 2.]==]
 
@@ -78,14 +97,21 @@ local CHOICES = {
   { id = "google", label = "Google Gemini API" },
 }
 
-local function chat_stream(client, _, ctx, request, emit)
+local function thinking_fields(model)
+  return model.provider_data and model.provider_data.thinking_fields
+end
+
+local function chat_stream(client, model, ctx, request, emit)
   local body = chat.build_request(request, { max_tokens_field = "max_tokens", include_stream_usage = true })
-  if request.thinking.kind == "off" then
+  local max = thinking.max_budget(request.model)
+  local fields = thinking_fields(model)
+  if fields then
+    thinking.merge(body, thinking.fragment(request.thinking, fields, max) or {})
+  elseif request.thinking.kind == "off" then
     body.thinking = { type = "disabled" }
     body.reasoning_effort = thinking.OFF
   else
-    body.reasoning_effort =
-      thinking.effort(request.thinking, thinking.dialects.standard, thinking.max_budget(request.model))
+    body.reasoning_effort = thinking.effort(request.thinking, thinking.dialects.standard, max)
   end
   return http.post_stream(ctx, client.base .. CHAT_PATH, client.headers(), body, chat.stream, emit)
 end
@@ -146,6 +172,9 @@ function M.declared(entry)
   local model = { id = entry.id, tier = entry.tier or DEFAULT_TIER }
   for _, key in ipairs(MODEL_FIELDS) do
     model[key] = entry[key]
+  end
+  if entry.thinking_fields then
+    model.provider_data = { thinking_fields = entry.thinking_fields }
   end
   local priced = false
   for _, key in ipairs(PRICING_FIELDS) do
@@ -222,6 +251,18 @@ local function client(ctx, id, protocol, section)
   return compat.client(ctx, { id = id, env = M.key_env(id), base_url = protocol.base_url }, section)
 end
 
+local function valid_thinking_fields(fields)
+  if type(fields) ~= "table" then
+    return false
+  end
+  for mode, fragment in pairs(fields) do
+    if type(fragment) ~= "table" or not table.find(THINKING_MODES, mode) then
+      return false
+    end
+  end
+  return true
+end
+
 function M.provider(id, section)
   local protocol = assert(M.PROTOCOLS[section.protocol], "unknown protocol")
   local display_name = section.display_name or id
@@ -253,6 +294,12 @@ function M.provider(id, section)
       return nil, err
     end
     local model = M.describe(protocol, config, info)
+    local fields = thinking_fields(model)
+    if fields and protocol ~= M.PROTOCOLS.openai then
+      makima.log.warn(M.THINKING_FIELDS_IGNORED:format(id, model.id))
+    elseif fields and not valid_thinking_fields(fields) then
+      return nil, http.config_error(BAD_THINKING_FIELDS:format(id, model.id))
+    end
     return {
       stream = function(call_ctx, request, emit)
         return protocol.stream(api, model, call_ctx, request, emit)

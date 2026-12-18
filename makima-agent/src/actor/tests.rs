@@ -146,6 +146,8 @@ fn rewritten(outcome: CompactionOutcome) -> CompactionReport {
 pub(super) struct ScriptedBackend {
     state: Arc<ScriptedState>,
     gate: Option<Arc<Gate>>,
+    /// Holds a turn before it does anything, journal writes included.
+    entry_gate: Option<Arc<Gate>>,
     compact_entry_gate: Option<Arc<Gate>>,
     compact_gate: Option<Arc<Gate>>,
     outcomes: Mutex<Vec<BackendResult>>,
@@ -196,6 +198,7 @@ impl ScriptedBackend {
         Self {
             state: Arc::new(ScriptedState::default()),
             gate: None,
+            entry_gate: None,
             compact_entry_gate: None,
             compact_gate: None,
             outcomes: Mutex::new(Vec::new()),
@@ -673,6 +676,51 @@ fn prepared_work_reservation_is_released_on_abort_before_publication() {
     });
 }
 
+/// A prepared turn, such as an approved plan's implementation, runs on an
+/// actor whose input hold keeps every origin waiting, as a restored child's
+/// does, and ends that hold, as a user submit does.
+#[test]
+fn prepared_turn_runs_and_releases_a_hold_on_every_origin() {
+    smol::block_on(async {
+        const PREPARED: &str = "prepared under a hold";
+        const NEVER_RAN: &str = "the prepared turn stayed held";
+        let backend = ScriptedBackend::new();
+        let runs = Arc::clone(&backend.state);
+        let (manager, actor) = managed_actor(backend, None).await;
+        actor.inner.state.lock().unwrap().input_held = true;
+        actor.inner.queue.set_holds_every_turn(true);
+        let ticket = actor
+            .reserve_prepared_operation(Some(super::PreparedTurn {
+                input: input(PREPARED),
+                event_sender: None,
+                correlation: PREPARED.into(),
+            }))
+            .unwrap()
+            .commit_when_ready(None)
+            .await
+            .unwrap()
+            .ticket
+            .unwrap();
+
+        let result = futures_lite::future::or(ticket.wait_result(), async {
+            smol::Timer::after(HANG_GUARD).await;
+            panic!("{NEVER_RAN}");
+        })
+        .await;
+        assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
+        assert!(!actor.input_held());
+        let ran: Vec<String> = runs
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, text)| text.clone())
+            .collect();
+        assert_eq!(ran, [PREPARED]);
+        manager.shutdown(HANG_GUARD).await;
+    });
+}
+
 #[test]
 fn restored_actor_hydrates_exact_history_and_tickets_before_start() {
     smol::block_on(async {
@@ -694,6 +742,7 @@ fn restored_actor_hydrates_exact_history_and_tickets_before_start() {
             output: Vec::new(),
             provenance: Default::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         };
         let pending_turn = TurnId::generate();
         let seen_turn = TurnId::generate();
@@ -719,6 +768,7 @@ fn restored_actor_hydrates_exact_history_and_tickets_before_start() {
             agent,
             super::ActorRestoration {
                 input_held: false,
+                hold_every_origin: false,
                 preambles: Vec::new(),
                 admitted: Vec::new(),
                 compacts: Vec::new(),
@@ -754,9 +804,9 @@ fn restored_actor_hydrates_exact_history_and_tickets_before_start() {
             assert!(state.turn_work.is_empty());
             assert_eq!(
                 state.delivery_order.iter().copied().collect::<Vec<_>>(),
-                vec![pending_turn]
+                vec![pending_turn.makima_id()]
             );
-            assert!(state.deliveries.contains_key(&pending_turn));
+            assert!(state.deliveries.contains_key(&pending_turn.makima_id()));
             assert!(state.delivery_seen.contains(&seen_turn));
             assert!(state.delivery_seen.contains(&pending_turn));
         }
@@ -785,6 +835,7 @@ fn restored_actor_shuts_down_when_start_gate_drops_unfired() {
                 output: Vec::new(),
                 provenance: Default::default(),
                 duration_ms: 0,
+                background_calls: Vec::new(),
             },
         });
         let (start, ready) = flume::bounded(1);
@@ -794,6 +845,7 @@ fn restored_actor_shuts_down_when_start_gate_drops_unfired() {
             agent,
             super::ActorRestoration {
                 input_held: false,
+                hold_every_origin: false,
                 preambles: Vec::new(),
                 admitted: Vec::new(),
                 compacts: Vec::new(),
@@ -930,6 +982,9 @@ impl ActorBackend for ScriptedBackend {
         work: WorkKind,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
         Box::pin(async move {
+            if let Some(gate) = &self.entry_gate {
+                gate.wait().await;
+            }
             self.state
                 .runs
                 .lock()
@@ -2190,6 +2245,7 @@ fn busy_parent_consumes_delivery_without_reordering_config_fifo() {
                 output: Vec::new(),
                 provenance: super::TurnProvenance::default(),
                 duration_ms: 0,
+                background_calls: Vec::new(),
             },
         });
         super::delivery::admit_delivery(&parent.inner, envelope).unwrap();
@@ -3774,6 +3830,7 @@ fn managed_child_result_continuation_journals_one_internal_admission() {
                             ..Default::default()
                         },
                         duration_ms: 0,
+                        background_calls: Vec::new(),
                     },
                 }),
             )
@@ -6906,7 +6963,7 @@ fn wait_and_automatic_delivery_claim_race(first: Claim) {
             let mut state = parent.inner.state.lock().unwrap();
             super::delivery::schedule(&parent.inner, &mut state);
             let (&continuation, batch) = state.delivery_runs.iter().next().unwrap();
-            assert_eq!(batch, &vec![child_turn]);
+            assert_eq!(batch, &vec![child_turn.makima_id()]);
             continuation
         };
         let continuation_ticket = parent.latest_ticket().unwrap();
@@ -7027,12 +7084,13 @@ fn delivery_arrival_during_finalization() {
                 output: Vec::new(),
                 provenance: super::TurnProvenance::default(),
                 duration_ms: 0,
+                background_calls: Vec::new(),
             },
         });
         super::delivery::admit_delivery(&parent.inner, envelope).unwrap();
         {
             let state = parent.inner.state.lock().unwrap();
-            assert!(state.deliveries.contains_key(&child_turn));
+            assert!(state.deliveries.contains_key(&child_turn.makima_id()));
             assert!(state.delivery_runs.is_empty());
         }
 
@@ -7047,8 +7105,8 @@ fn delivery_arrival_during_finalization() {
             let state = parent.inner.state.lock().unwrap();
             assert_eq!(state.delivery_runs.len(), 1);
             let (&continuation, batch) = state.delivery_runs.iter().next().unwrap();
-            assert_eq!(batch, &vec![child_turn]);
-            assert!(state.deliveries.contains_key(&child_turn));
+            assert_eq!(batch, &vec![child_turn.makima_id()]);
+            assert!(state.deliveries.contains_key(&child_turn.makima_id()));
             continuation
         };
         assert_ne!(continuation, finished.turn_id());
@@ -7122,6 +7180,79 @@ fn unjournaled_admission_is_refused() {
             if error == JournalError::StaleIncarnation(agent.id()).to_string()));
         assert!(actor.latest_ticket().is_none());
         assert_eq!(journal.snapshot().state, before);
+        actor.shutdown();
+    });
+}
+
+#[test_case(false; "journaled_with_config")]
+#[test_case(true; "refused_when_unjournaled")]
+fn prepared_turn_admission_commits_with_its_config(stale: bool) {
+    const PROMPT: &str = "implement the approved plan";
+    smol::block_on(async {
+        let manager = AgentManagerHandle::new(Default::default()).unwrap();
+        let started = Gate::new();
+        let backend = ScriptedBackend {
+            entry_gate: Some(Arc::clone(&started)),
+            ..ScriptedBackend::new()
+        };
+        let agent = manager
+            .create_root(Vec::new(), None, Box::new(backend))
+            .await
+            .unwrap();
+        let actor = agent.actor().unwrap();
+        actor
+            .initialize_config(super::EffectiveAgentConfig::new(
+                policy(false),
+                AgentMode::Build,
+            ))
+            .unwrap();
+        let reservation = actor
+            .reserve_prepared_operation(Some(super::PreparedTurn {
+                input: input(PROMPT),
+                event_sender: None,
+                correlation: PROMPT.into(),
+            }))
+            .unwrap();
+        reservation
+            .resolve(Some(super::ConfigChange::ToggleWorkflow))
+            .unwrap();
+        reservation.wait_ready().await.unwrap();
+        let journal = manager.journal();
+        if stale {
+            let incarnation = journal.incarnation(agent.id());
+            journal.set_incarnation(agent.id(), incarnation.reservation.wrapping_add(1));
+        }
+        let before = journal.snapshot();
+        let committed = reservation.commit();
+        let after = journal.snapshot();
+        if stale {
+            assert!(
+                matches!(committed, Err(ActorError::HistoryCheckpoint(error))
+                if error == JournalError::StaleIncarnation(agent.id()).to_string())
+            );
+            assert!(actor.latest_ticket().is_none());
+            assert_eq!(actor.snapshot().queued, 0);
+            assert_eq!(after.state, before.state);
+        } else {
+            let ticket = committed.unwrap().ticket.unwrap();
+            assert_eq!(after.revision, before.revision + 1);
+            let changes: Vec<_> = after
+                .state
+                .iter()
+                .skip(before.state.iter().len())
+                .map(|record| &record.change)
+                .collect();
+            assert!(matches!(
+                changes.as_slice(),
+                [
+                    StateChange::Config(_),
+                    StateChange::Admitted { turn, .. },
+                    StateChange::TurnInput { input: Some(_), .. },
+                ] if *turn == ticket.turn_id()
+            ));
+            started.open();
+            ticket.wait().await;
+        }
         actor.shutdown();
     });
 }

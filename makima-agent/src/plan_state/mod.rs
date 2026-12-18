@@ -78,6 +78,7 @@ pub(crate) fn allocation_edit_with_access(
             written: false,
             approved: None,
             staged_model: None,
+            model_picked: false,
         },
     );
     slot.edit(access, Some(plans), Some(current.revision))
@@ -99,6 +100,7 @@ pub fn approval_edit(
         written: true,
         approved: None,
         staged_model: None,
+        model_picked: false,
     });
     if !same_plan_path(&access, &entry.path, path) {
         return Err(StateError::Conflict);
@@ -136,9 +138,11 @@ pub fn set_staged_model(
     target: &AgentRef,
     path: &Path,
     selection: ModelSelectionPatch,
+    model_picked: bool,
 ) -> Result<StateRevision, StateError> {
     update_entry(&target.state_access(), path, |entry| {
-        entry.staged_model = (!selection.is_empty()).then_some(selection)
+        entry.staged_model = (!selection.is_empty()).then_some(selection);
+        entry.model_picked = model_picked;
     })
 }
 
@@ -155,6 +159,7 @@ fn update_entry(
         written: false,
         approved: None,
         staged_model: None,
+        model_picked: false,
     });
     if !same_plan_path(access, &entry.path, path) {
         return Err(StateError::Conflict);
