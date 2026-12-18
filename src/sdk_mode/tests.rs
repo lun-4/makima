@@ -1582,7 +1582,6 @@ fn input_end_waits_for_a_background_call() {
         calls: AtomicUsize::new(0),
     });
     let session = sdk_session(params, provider, entering, release);
-    session.admit();
     let root = smol::block_on(session.handle.initialized_root()).unwrap();
     let first_turn = root.actor().unwrap().latest_ticket().unwrap();
     smol::block_on(first_turn.wait());
