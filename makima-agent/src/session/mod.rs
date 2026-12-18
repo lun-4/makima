@@ -1,6 +1,8 @@
 use makima_providers::PreparedProvider;
 use std::{path::Path, sync::Arc};
 
+use makima_storage::StateDir;
+
 use makima_domain::id::MakimaId;
 use makima_domain::title::normalize_title;
 use makima_domain::{ModelId, StoredThinking};
@@ -8,7 +10,7 @@ use makima_storage::{session_lock, sessions::SessionRecord};
 
 use crate::permissions::{PermissionManager, PermissionSnapshot};
 use crate::session::writer::{SessionWriter, StoredSession};
-use crate::{AgentRef, EffectiveAgentConfig, ManagerError};
+use crate::{AgentId, AgentRef, EffectiveAgentConfig, ManagerError};
 
 mod answers;
 pub mod checkpoint;
@@ -91,31 +93,49 @@ impl ResetSeed {
 }
 
 pub async fn set_title(
-    directory: &Path,
+    storage: &StateDir,
     id: MakimaId,
     title: String,
 ) -> Result<(), OpenSessionError> {
-    let mut lease = session_lock::claim(directory, &id)?.ok_or(OpenSessionError::Busy(id))?;
-    let session = StoredSession::load_from(id, directory)?;
-    let writer = SessionWriter::open_leased(directory, &session, &mut lease)?;
-    writer
-        .append(vec![SessionRecord::Title {
-            title: normalize_title(&title),
-        }])
-        .await?;
-    Ok(())
+    let claiming = storage.clone();
+    let (mut lease, mut session) = smol::unblock(move || {
+        let lease = session_lock::claim(&claiming, &id)?.ok_or(OpenSessionError::Busy(id))?;
+        let session = StoredSession::load(id, &claiming)?;
+        Ok::<_, OpenSessionError>((lease, session))
+    })
+    .await?;
+    let titled = async {
+        let root = session.root_agent_id().unwrap_or_else(AgentId::generate);
+        session.bind_root_id(root)?;
+        recovery::adopt_legacy_queue(&mut session, root)?;
+        let writer = SessionWriter::open_leased(storage, &session, &mut lease)?;
+        writer
+            .append(vec![SessionRecord::Title {
+                title: normalize_title(&title),
+            }])
+            .await?;
+        Ok::<_, OpenSessionError>(())
+    }
+    .await;
+    let released = smol::unblock(move || lease.release()).await;
+    titled?;
+    Ok(released?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::{ForbidStoreCalls, GateCall, GateStore};
     use crate::{AgentMode, RunSettings};
     use makima_providers::Model;
     use makima_providers::model::FastSupport;
     use makima_providers::provider::unconfigured;
+    use makima_storage::store::{StoreError, install};
     use test_case::test_case;
 
     const SPEC: &str = "anthropic/claude-opus-5";
+    const TITLE: &str = "never stored";
+    const INJECTED: &str = "injected append failure";
 
     fn model(fast: FastSupport) -> Model {
         let mut model = Model::from_id(ModelId::parse(SPEC).unwrap());
@@ -151,5 +171,29 @@ mod tests {
         };
         let seed = fast_seed().with_defaults(Some(prepared), None);
         assert_eq!(seed.config.unwrap().0.fast, expected);
+    }
+
+    /// The lease of a failed retitle is released off the executor thread.
+    #[test]
+    fn failed_set_title_releases_the_lease_off_the_calling_thread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let mut session = StoredSession::new(ModelId::parse(SPEC).unwrap(), ".");
+        session.save(&storage).unwrap();
+        let gate = GateStore::new(storage.store().unwrap(), |call| match call {
+            GateCall::Append(_) => Err(StoreError::Io(INJECTED.into())),
+            _ => Ok(()),
+        });
+        install(&storage, Arc::new(gate));
+        {
+            let _executor = ForbidStoreCalls::on_this_thread();
+            let titled = smol::block_on(set_title(&storage, session.id, TITLE.into()));
+            assert!(titled.unwrap_err().to_string().contains(INJECTED));
+        }
+        assert!(
+            session_lock::claim(&storage, &session.id)
+                .unwrap()
+                .is_some()
+        );
     }
 }

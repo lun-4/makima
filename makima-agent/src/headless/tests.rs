@@ -1453,9 +1453,7 @@ fn rejected_recovery_publication_never_activates_root_or_prepares_provider() {
         session.bind_root_id(root_id).unwrap();
         let mut params = interactive_params(session.id, Vec::new());
         params.root_id = Some(root_id);
-        let writer =
-            SessionWriter::open_session(&storage.ensure_subdir(SESSIONS_DIR).unwrap(), &session)
-                .unwrap();
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
         let claim = Arc::new(|_: &CheckpointPublication| Err(Arc::from(SAVE_ERROR)));
         let (prepared, preparations) = flume::unbounded();
         let startup = smol::spawn(async move {
@@ -1505,9 +1503,7 @@ fn unsaved_extracted_compaction_fails_its_turn() {
         session.push_message(response(SECOND).message);
         let session_id = session.id;
         session.save(&storage).unwrap();
-        let writer =
-            SessionWriter::open_session(&storage.ensure_subdir(SESSIONS_DIR).unwrap(), &session)
-                .unwrap();
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
         let claim: makima_storage::checkpoint::CheckpointClaim = Arc::new(|publication| {
             assert!(publication.try_publish());
             Ok(())
@@ -1590,9 +1586,7 @@ fn recovered_startup_preserves_identity_and_resumes_work(continue_turns: bool) {
         });
         let session_id = session.id;
         session.save(&storage).unwrap();
-        let writer =
-            SessionWriter::open_session(&storage.ensure_subdir(SESSIONS_DIR).unwrap(), &session)
-                .unwrap();
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
         let claim: makima_storage::checkpoint::CheckpointClaim = Arc::new(|publication| {
             assert!(publication.try_publish());
             Ok(())
@@ -1918,10 +1912,7 @@ fn startup_checkpoint_publishes_coherent_config_and_rules_once(yolo: Option<bool
             .permissions
             .restore(PermissionSnapshot::from_stored(&rules, yolo).unwrap());
         let journal = handle.manager.journal();
-        let writer = Arc::new(
-            SessionWriter::open_session(&storage.ensure_subdir(SESSIONS_DIR).unwrap(), &session)
-                .unwrap(),
-        );
+        let writer = Arc::new(SessionWriter::open_session(&storage, &session).unwrap());
         writer.bind_journal(Arc::clone(&journal)).await.unwrap();
         let coordinator = coordinator(handle.session_id.id(), writer);
         coordinator
@@ -2057,10 +2048,7 @@ fn startup_checkpoint_adopts_the_actor_history_identity(restored: bool) {
             assert_eq!(source.history.conversation, initial.conversation);
             assert_eq!(source.history.compacted, initial.compacted);
         }
-        let writer = Arc::new(
-            SessionWriter::open_session(&storage.ensure_subdir(SESSIONS_DIR).unwrap(), &session)
-                .unwrap(),
-        );
+        let writer = Arc::new(SessionWriter::open_session(&storage, &session).unwrap());
         writer.bind_journal(Arc::clone(&journal)).await.unwrap();
         let coordinator = coordinator(handle.session_id.id(), writer.clone());
         coordinator
@@ -2871,9 +2859,7 @@ fn extracted_compaction_replays_only_when_suspension_stopped_it(suspended: bool)
         session.push_message(response(SECOND).message);
         let session_id = session.id;
         session.save(&storage).unwrap();
-        let writer =
-            SessionWriter::open_session(&storage.ensure_subdir(SESSIONS_DIR).unwrap(), &session)
-                .unwrap();
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
         let claim: makima_storage::checkpoint::CheckpointClaim = Arc::new(|publication| {
             assert!(publication.try_publish());
             Ok(())
@@ -3017,9 +3003,7 @@ async fn reopen(
 ) -> (InteractiveHandle, Arc<SessionJournal>, Receiver<Captured>) {
     let session_id = session.id;
     let root_id = session.root_agent_id().unwrap();
-    let writer =
-        SessionWriter::open_session(&storage.ensure_subdir(SESSIONS_DIR).unwrap(), &session)
-            .unwrap();
+    let writer = SessionWriter::open_session(storage, &session).unwrap();
     let claim: makima_storage::checkpoint::CheckpointClaim = Arc::new(|publication| {
         assert!(publication.try_publish());
         Ok(())
@@ -3861,6 +3845,7 @@ fn binding_precedes_first_admission(restored: bool) {
 #[test_case(ProviderExit::Pending, true ; "persistent_cancelled_task")]
 fn headless_offload_cleanup_covers_task_exit(exit: ProviderExit, persistent: bool) {
     let state = tempfile::tempdir().unwrap();
+    let storage = StateDir::from_path(state.path().to_path_buf());
     let session_id = MakimaId::generate();
     let mut params = interactive_params(session_id, Vec::new());
     params.state_dir = Some(state.path().to_path_buf());
@@ -3921,7 +3906,7 @@ fn headless_offload_cleanup_covers_task_exit(exit: ProviderExit, persistent: boo
             })
             .unwrap();
         manager.journal().snapshot().apply_to(&mut session).unwrap();
-        session.save_to(&state.path().join(SESSIONS_DIR)).unwrap();
+        session.save(&storage).unwrap();
     }
     let dir = store.dir();
     let cleanup = offload_cleanup.unwrap();
@@ -3947,11 +3932,8 @@ fn headless_offload_cleanup_covers_task_exit(exit: ProviderExit, persistent: boo
     }
     smol::block_on(manager.shutdown(HANG_GUARD));
     if persistent {
-        let loaded = Session::<Message, TokenUsage, ToolOutput>::load_from(
-            session_id,
-            &state.path().join(SESSIONS_DIR),
-        )
-        .unwrap();
+        let loaded =
+            Session::<Message, TokenUsage, ToolOutput>::load(session_id, &storage).unwrap();
         let stored = loaded
             .state()
             .iter()
@@ -3967,11 +3949,7 @@ fn headless_offload_cleanup_covers_task_exit(exit: ProviderExit, persistent: boo
             .unwrap(),
             result
         );
-        Session::<Message, TokenUsage, ToolOutput>::delete_from(
-            session_id,
-            &state.path().join(SESSIONS_DIR),
-        )
-        .unwrap();
+        Session::<Message, TokenUsage, ToolOutput>::delete(session_id, &storage).unwrap();
     } else {
         smol::block_on(cleanup.wait()).unwrap();
     }

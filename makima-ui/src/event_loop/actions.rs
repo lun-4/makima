@@ -23,8 +23,6 @@ use super::{
     dispatch_option_change, prepare_terminal_handoff,
 };
 
-pub(super) const REWIND_UNCERTAIN: &str = "Rewind applied, but durability is uncertain";
-
 const NO_MAILBOX_ERR: &str = "no live session to move a tool call in";
 const MOVED_BACKGROUND_PREFIX: &str = "Moved to the background: ";
 
@@ -80,20 +78,13 @@ impl EventLoop<'_> {
         rt.app.rewind_pending = false;
         let (manager, root) = rt.handles.manager_and_root();
         match result {
-            Ok(RewindOutcome::Fork {
-                history,
-                draft,
-                warning,
-            }) => {
+            Ok(RewindOutcome::Fork { history, draft }) => {
                 rt.app.refresh_session_projection();
                 if agent == root {
                     rt.app.finish_root_rewind(draft);
                 } else {
                     rt.app
                         .finish_child_rewind(manager.reference(agent), history, draft);
-                }
-                if let Some(warning) = warning {
-                    rt.app.flash(format!("{REWIND_UNCERTAIN}: {warning}"));
                 }
             }
             Ok(RewindOutcome::PlanningSession(parent)) if agent == root => {

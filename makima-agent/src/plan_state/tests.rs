@@ -11,6 +11,7 @@ use crate::{journal::SessionJournalSnapshot, test_util::test_symlink};
 use makima_domain::id::AgentId;
 use makima_domain::{ModelId, ModelSelectionPatch, ModelSettingsPatch, ThinkingConfig};
 use makima_providers::{Message, TokenUsage};
+use makima_storage::StateDir;
 use makima_storage::session_state::StoredAgentConfig;
 use makima_storage::session_state::{MAX_PLUGIN_VALUE_BYTES, StoredAgentRecord};
 use makima_storage::sessions::Session;
@@ -386,9 +387,9 @@ fn disk_resume_resolves_agent_cwd_and_never_admits_missing_written_plan(
             value: Some(serde_json::to_value(PlanSlot::from([(agent, entry.clone())])).unwrap()),
         },
     });
-    session.save_to(base.as_path()).unwrap();
-    let resumed =
-        Session::<Message, TokenUsage, ToolOutput>::load_from(session.id, base.as_path()).unwrap();
+    let state = StateDir::from_path(base.as_path().to_path_buf());
+    session.save(&state).unwrap();
+    let resumed = Session::<Message, TokenUsage, ToolOutput>::load(session.id, &state).unwrap();
     let view = resumed.latest_state().unwrap();
     let restored = super::prepare_restore_for_agent(&view, agent, &stored.mode, &registry).unwrap();
     let absolute = cwd.join(relative);

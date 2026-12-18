@@ -1,4 +1,5 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::LazyLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use unicode_width::UnicodeWidthChar;
 
@@ -12,6 +13,7 @@ use crate::theme;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use makima_commands::{SlashClass, classify_input};
 use makima_storage::input_history::InputHistory;
+use makima_storage::ordered_saves::OrderedSaves;
 use std::cell::{RefCell, RefMut};
 use std::collections::HashSet;
 use std::mem;
@@ -33,6 +35,8 @@ use crate::selection::LineBreaks;
 
 const CHEVRON: &str = super::CHEVRON;
 const NEWLINE_PAD: &str = "  ";
+/// Input history saves of every tab, in submission order.
+static HISTORY_SAVES: LazyLock<OrderedSaves> = LazyLock::new(OrderedSaves::default);
 const PREFIX_WIDTH: u16 = 2;
 const PLACEHOLDER_SUGGESTIONS: &[&str] = &[
     "research how something works",
@@ -94,6 +98,8 @@ pub struct InputBox {
     /// the input text.
     pub(crate) at_ref_labels: Vec<String>,
     history: InputHistory,
+    /// The stored history while it loads off the UI thread.
+    stored_history: Option<flume::Receiver<InputHistory>>,
     history_index: Option<usize>,
     draft: String,
     scroll_y: u16,
@@ -235,6 +241,7 @@ impl InputBox {
             layout: RefCell::default(),
             at_ref_labels: Vec::new(),
             history,
+            stored_history: None,
             history_index: None,
             draft: String::new(),
             scroll_y: 0,
@@ -344,7 +351,9 @@ impl InputBox {
     }
 
     pub(crate) fn record_and_discard(&mut self, entry: String) {
-        self.history.push(entry);
+        if let Some(save) = self.history.push(entry) {
+            HISTORY_SAVES.queue(move || save.save());
+        }
         self.discard();
     }
 
@@ -670,12 +679,60 @@ impl InputBox {
         self.last_total_lines
     }
 
-    pub fn history(&self) -> &InputHistory {
-        &self.history
-    }
-
     pub(crate) fn replace_history_from(&mut self, other: &mut Self) {
         self.history = mem::take(&mut other.history);
+        self.stored_history = other.stored_history.take();
+    }
+
+    /// Adopts the history `stored` delivers once it loads; until then
+    /// entries stay in memory.
+    pub(crate) fn load_history(&mut self, stored: flume::Receiver<InputHistory>) {
+        self.stored_history = Some(stored);
+    }
+
+    /// Takes the stored history once it has loaded.
+    pub(crate) fn poll_history(&mut self) {
+        if let Some(loaded) = self
+            .stored_history
+            .as_ref()
+            .and_then(|stored| stored.try_recv().ok())
+        {
+            self.adopt_history(loaded);
+        }
+    }
+
+    /// Waits, until {deadline}, for a history still loading, so entries
+    /// submitted before it loaded are queued for the store before exit.
+    pub(crate) fn settle_history(&mut self, deadline: Instant) {
+        if let Some(loaded) = self
+            .stored_history
+            .as_ref()
+            .and_then(|stored| stored.recv_deadline(deadline).ok())
+        {
+            self.adopt_history(loaded);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_history(&mut self) {
+        if let Some(stored) = &self.stored_history {
+            let loaded = stored.recv().expect("stored input history");
+            self.adopt_history(loaded);
+        }
+    }
+
+    /// Entries submitted while the stored history loaded go after it and
+    /// are stored now.
+    fn adopt_history(&mut self, loaded: InputHistory) {
+        self.stored_history = None;
+        let early = mem::replace(&mut self.history, loaded);
+        for entry in (0..early.len()).filter_map(|index| early.get(index)) {
+            if let Some(save) = self.history.push(entry.to_owned()) {
+                HISTORY_SAVES.queue(move || save.save());
+            }
+        }
+        let shift = self.history.len().saturating_sub(early.len());
+        self.history_index = self.history_index.map(|index| index + shift);
     }
 
     pub fn scroll(&mut self, delta: i32) {
@@ -1076,7 +1133,32 @@ mod tests {
     use crate::components::scrollbar::SCROLLBAR_THUMB;
     use ratatui::layout::Rect;
     use ratatui::style::Color;
+    use std::time::Duration;
     use test_case::test_case;
+
+    /// A prompt submitted before the stored history loaded is stored once
+    /// shutdown settles the history and flushes the saves.
+    #[test]
+    fn entry_submitted_before_the_history_loaded_is_stored_at_shutdown() {
+        const EARLY: &str = "submitted while the history loaded";
+        const HISTORY_SIZE: usize = 100;
+        const HANG_GUARD: Duration = Duration::from_secs(30);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = makima_storage::StateDir::from_path(tmp.path().to_path_buf());
+        let (stored_tx, stored) = flume::bounded(1);
+        let mut input = InputBox::new(InputHistory::default(), 5);
+        input.load_history(stored);
+        input.record_and_discard(EARLY.into());
+        stored_tx
+            .send(InputHistory::load(&dir, HISTORY_SIZE))
+            .unwrap();
+
+        input.settle_history(Instant::now() + HANG_GUARD);
+        assert!(OrderedSaves::flush_all(HANG_GUARD));
+
+        let reloaded = InputHistory::load(&dir, HISTORY_SIZE);
+        assert_eq!(reloaded.get(0), Some(EARLY));
+    }
 
     #[test_case(false; "text_only")]
     #[test_case(true; "with_image")]

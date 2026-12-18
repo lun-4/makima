@@ -32,9 +32,10 @@ use crate::permissions::PermissionManager;
 use crate::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
 use crate::session::AnswerRouter;
 use crate::session::writer::{Record, SessionWriter, StoredSession};
+use crate::test_util::stored_records;
 use crate::{ActorWorkIdentity, ActorWorkKind, Envelope};
 use makima_providers::ThinkingConfig;
-use std::fs::read_to_string;
+use makima_storage::StateDir;
 
 const TEST_CWD: &str = "/tmp";
 const TEST_PLAN_PATH: &str = "/tmp/plan.md";
@@ -1698,12 +1699,13 @@ fn root_and_child_completions_write_cumulative_usage_once() {
     const TOTALS: [u32; 3] = [11, 33, 66];
     smol::block_on(async {
         let dir = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(dir.path().to_path_buf());
         let model = default_model();
         let mut session = StoredSession::new(model.id.clone(), TEST_CWD);
         let root = AgentId::generate();
         let child = AgentId::generate();
         session.bind_root_id(root).unwrap();
-        let writer = SessionWriter::open_session(dir.path(), &session).unwrap();
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
         let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
         journal.bind_writer(writer).unwrap();
         journal
@@ -1735,14 +1737,13 @@ fn root_and_child_completions_write_cumulative_usage_once() {
             ));
         }
         journal.flush().await.unwrap();
-        let log = read_to_string(dir.path().join(format!("{}.jsonl", session.id))).unwrap();
-        let totals: Vec<_> = log
-            .lines()
-            .filter_map(|line| {
+        let totals: Vec<_> = stored_records(&*storage.store().unwrap(), &session, 0)
+            .into_iter()
+            .filter_map(|record| {
                 let Record::Usage {
                     token_usage,
                     usage_by_model,
-                } = serde_json::from_str(line).unwrap()
+                } = serde_json::from_value(record).unwrap()
                 else {
                     return None;
                 };
@@ -1752,7 +1753,7 @@ fn root_and_child_completions_write_cumulative_usage_once() {
             })
             .collect();
         assert_eq!(totals, TOTALS);
-        let saved = StoredSession::load_from(session.id, dir.path()).unwrap();
+        let saved = StoredSession::load(session.id, &storage).unwrap();
         assert_eq!(
             SessionJournal::from_session(&saved).unwrap().usage(),
             journal.usage()

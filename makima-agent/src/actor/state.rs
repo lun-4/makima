@@ -152,12 +152,17 @@ impl ActorState {
         if self.input_held == held {
             return;
         }
-        if let Err(error) =
-            inner.record_input_change(self.policy_generation, StateChange::InputHold { held })
-        {
+        if let Err(error) = inner.record_input_change(
+            self.policy_generation,
+            StateChange::InputHold {
+                held,
+                every_origin: false,
+            },
+        ) {
             tracing::warn!(%error, agent_id = %inner.agent_id, held, "input hold could not be journaled");
         }
         self.input_held = held;
+        inner.queue.set_holds_every_turn(false);
         inner.queue.notify();
     }
 

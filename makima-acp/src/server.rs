@@ -512,24 +512,29 @@ fn load_permissions(project_config: &ProjectConfig) -> Result<PermissionsConfig,
         .map_err(|error| AcpError::new(INTERNAL_ERROR_CODE, error.to_string()))
 }
 
-fn trusted_project_config(
+/// Reads the trust store on the blocking pool, never on the executor.
+async fn trusted_project_config(
     cwd: &Path,
     storage: &StateDir,
     mode: TrustMode,
     policy: &TrustConfig,
 ) -> ProjectConfig {
-    // ACP has no card, so policy is the only yes a cwd with no stored
-    // decision can get.
-    let (decision, pattern) =
-        project::apply_policy(storage, project::resolve(storage, cwd, mode), policy);
-    if let Some(pattern) = pattern {
-        info!(%pattern, cwd = %cwd.display(), "ACP folder trusted by trust.paths policy");
-    }
-    // ACP never asks, so the restriction notice is part of what it reports.
-    for warning in decision.notices() {
-        warn!(%warning, "ACP project configuration trust warning");
-    }
-    decision.project_config
+    let (cwd, storage, policy) = (cwd.to_path_buf(), storage.clone(), policy.clone());
+    smol::unblock(move || {
+        // ACP has no card, so policy is the only yes a cwd with no stored
+        // decision can get.
+        let (decision, pattern) =
+            project::apply_policy(&storage, project::resolve(&storage, &cwd, mode), &policy);
+        if let Some(pattern) = pattern {
+            info!(%pattern, cwd = %cwd.display(), "ACP folder trusted by trust.paths policy");
+        }
+        // ACP never asks, so the restriction notice is part of what it reports.
+        for warning in decision.notices() {
+            warn!(%warning, "ACP project configuration trust warning");
+        }
+        decision.project_config
+    })
+    .await
 }
 
 fn session_open_error(id: MakimaId, error: OpenSessionError) -> AcpError {
@@ -555,13 +560,19 @@ async fn new_session(
         &params.storage,
         params.trust_mode,
         &params.trust_policy,
-    );
+    )
+    .await;
     let permissions = load_permissions(&project_config)?;
     close_session(srv).await;
     let model = if params.model_explicit {
         None
     } else {
-        session_defaults::saved_model(&params.storage, &params.providers, &params.model_policy)
+        let (storage, providers, policy) = (
+            params.storage.clone(),
+            Arc::clone(&params.providers),
+            Arc::clone(&params.model_policy),
+        );
+        smol::unblock(move || session_defaults::saved_model(&storage, &providers, &policy)).await
     };
     let model = model.as_ref().unwrap_or(&params.model);
     let seed = StoredSession::new(model.id.clone(), &req.cwd.to_string_lossy());
@@ -606,7 +617,9 @@ async fn load_session(
     {
         // This process already owns the lock. Re-read after draining the old
         // writer so recovery includes changes published during shutdown.
-        let seed = StoredSession::load(id, &params.storage)
+        let storage = params.storage.clone();
+        let seed = smol::unblock(move || StoredSession::load(id, &storage))
+            .await
             .map_err(|error| session_open_error(id, OpenSessionError::Load(error)))?;
         let state = seed
             .latest_state()
@@ -615,12 +628,15 @@ async fn load_session(
             .scopes
             .get(&seed.root_agent_id())
             .and_then(|scope| scope.config.as_ref());
-        load_permissions(&trusted_project_config(
-            &effective_session_cwd(config, &seed.cwd, &req.cwd),
-            &params.storage,
-            params.trust_mode,
-            &params.trust_policy,
-        ))?;
+        load_permissions(
+            &trusted_project_config(
+                &effective_session_cwd(config, &seed.cwd, &req.cwd),
+                &params.storage,
+                params.trust_mode,
+                &params.trust_policy,
+            )
+            .await,
+        )?;
         close_session(srv).await;
     }
     let (snapshot, mode) = open_acp_session(
@@ -668,7 +684,8 @@ impl FrontendServices for AcpServices<'_> {
                         &self.params.storage,
                         self.params.trust_mode,
                         &self.params.trust_policy,
-                    );
+                    )
+                    .await;
                     let permissions = load_permissions(&project).map_err(|error| {
                         let message = error.to_string();
                         self.permission_error = Some(error);
