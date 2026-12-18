@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use makima_config::SessionDefaults;
 use makima_domain::LockExt;
 use makima_domain::ModelId;
-use makima_domain::id::SessionRef;
+use makima_domain::id::{MakimaId, SessionRef};
 use makima_providers::provider::BoxFuture;
 use makima_providers::{Message, ProviderRegistry};
 use makima_storage::StateDir;
@@ -330,6 +330,10 @@ impl SessionPersistence {
     pub async fn close(&self) -> Result<(), OpenSessionError> {
         self.0.close().await?;
         Ok(())
+    }
+
+    pub fn session_id(&self) -> MakimaId {
+        self.0.session_id()
     }
 
     /// Closes the writer without waiting, dropping what it holds: for a

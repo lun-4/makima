@@ -124,18 +124,24 @@ fn has_unsaved(writer: &SessionPersistence) -> bool {
     writer.status().unsaved_records > 0
 }
 
-fn report_unsaved(writer: &SessionPersistence) {
+/// What shutdown tells the user, once the terminal is theirs again, about a
+/// writer that still holds records it could not save.
+fn unsaved_notice(writer: &SessionPersistence) -> Option<String> {
     let status = writer.status();
-    if status.unsaved_records > 0 {
-        eprintln!(
-            "Warning: exiting with {} unsaved session records{}",
-            status.unsaved_records,
-            status
-                .error
-                .map(|error| format!(": {error}"))
-                .unwrap_or_default()
-        );
+    if status.unsaved_records == 0 {
+        return None;
     }
+    let reason = status
+        .error
+        .map(|error| format!(": {}", error.message))
+        .unwrap_or_default();
+    let notice = format!(
+        "{} records of session {} were not saved{reason}",
+        status.unsaved_records,
+        writer.session_id()
+    );
+    warn!(notice, "exiting with unsaved session records");
+    Some(notice)
 }
 
 /// Waits for every writer at once, each at most `AGENT_SHUTDOWN_TIMEOUT`, so
@@ -189,6 +195,9 @@ pub(crate) struct ShutdownReport {
     pub exit: ExitRequest,
     pub tabs: Vec<Arc<SessionJournalSnapshot>>,
     pub focused: usize,
+    /// One line per session whose records were not saved, printed after
+    /// the terminal is restored.
+    pub unsaved: Vec<String>,
 }
 
 pub enum StartupSessions {
@@ -926,9 +935,9 @@ impl<'t> EventLoop<'t> {
     }
 
     /// Waits for the runtimes still retiring, then cancels the rest, which
-    /// drops and so releases the leases they hold, and reports the records
+    /// drops and so releases the leases they hold, and tells which records
     /// their writers could not save.
-    fn join_retiring(&mut self, deadline: Instant) {
+    fn join_retiring(&mut self, deadline: Instant) -> Vec<String> {
         let (tasks, writers): (Vec<_>, Vec<_>) = mem::take(&mut self.retiring).into_iter().unzip();
         let joined = smol::block_on(bounded_session_op(
             async {
@@ -942,7 +951,11 @@ impl<'t> EventLoop<'t> {
         if let Err(error) = joined {
             warn!(%error, "retiring sessions did not stop before shutdown");
         }
-        writers.iter().flatten().for_each(report_unsaved);
+        writers
+            .iter()
+            .flatten()
+            .filter_map(unsaved_notice)
+            .collect()
     }
 
     fn shutdown(mut self) -> ShutdownReport {
@@ -1007,7 +1020,7 @@ impl<'t> EventLoop<'t> {
         crate::agent::join_all(agent_tasks, AGENT_SHUTDOWN_TIMEOUT);
         let retirement_deadline = Instant::now() + RETIREMENT_TIMEOUT;
         self.settle_openings(retirement_deadline);
-        self.join_retiring(retirement_deadline);
+        let mut unsaved = self.join_retiring(retirement_deadline);
         // Dropping the handles is the teardown: the coordinator's loop ends
         // when its channel closes and unregisters on the way out, and `Close`
         // persists nothing. Awaiting it would buy nothing and could hang exit
@@ -1019,7 +1032,7 @@ impl<'t> EventLoop<'t> {
         }
         let mcp_shutdown_ms = lap();
         drain_writers(&writers);
-        writers.iter().for_each(report_unsaved);
+        unsaved.extend(writers.iter().filter_map(unsaved_notice));
         if !OrderedSaves::flush_all(AGENT_SHUTDOWN_TIMEOUT) {
             warn!("settings and input history saves did not finish before shutdown");
         }
@@ -1040,6 +1053,7 @@ impl<'t> EventLoop<'t> {
             exit,
             tabs: tabs.iter().map(|journal| journal.projection()).collect(),
             focused: self.focused,
+            unsaved,
         }
     }
 }

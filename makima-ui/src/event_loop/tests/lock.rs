@@ -393,6 +393,28 @@ fn shutdown_beats_leases_through_the_storage_drain() {
     assert!(saved.load(Ordering::SeqCst));
 }
 
+/// Shutdown hands back a line for each session whose records were not
+/// saved, open or still retiring, to print once the terminal is restored.
+#[test_case(false; "open_tab")]
+#[test_case(true; "retiring_tab")]
+fn shutdown_reports_unsaved_records_for_after_the_tui(retiring: bool) {
+    let (_unstick, stuck) = flume::bounded::<()>(0);
+    let mut harness = RuntimeHarness::new();
+    let runtime = runtime_with_stuck_drain(&harness, stuck);
+    let notice = format!("of session {} were not saved", runtime.id());
+    let prepared = retiring.then(|| harness.prepare());
+    let mut terminal = test_tty();
+    let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
+    if let Some(prepared) = prepared {
+        event_loop.replace_prepared_runtime(0, prepared).unwrap();
+    }
+
+    let report = event_loop.shutdown();
+
+    assert_eq!(report.unsaved.len(), 1, "{:?}", report.unsaved);
+    assert!(report.unsaved[0].contains(&notice), "{:?}", report.unsaved);
+}
+
 #[test]
 fn shutdown_retains_held_lock_through_storage_drain() {
     const FINAL_MESSAGE: &str = "final checkpoint";

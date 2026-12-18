@@ -85,6 +85,9 @@ pub fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Result<Ru
         let el = event_loop::EventLoop::new(&mut terminal, params)?;
         el.run(initial_prompt)?
     };
+    for notice in &report.unsaved {
+        eprintln!("Warning: {notice}");
+    }
     Ok(match report.exit {
         components::ExitRequest::Reload => RunOutcome::Reload {
             tabs: report.tabs.iter().map(|session| session.id).collect(),
