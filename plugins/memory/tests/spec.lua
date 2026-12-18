@@ -623,6 +623,32 @@ case("validate_input", function()
   end
 end)
 
+case("validate_input_bounds_the_echoed_command", function()
+  local long = string.rep("é", h.MAX_FILE_BYTES)
+  local err = validate_input({ command = long })
+  assert(not err:find(long, 1, true), "a long command must be cut")
+  assert(utf8.len(err), "the cut must not split a codepoint")
+end)
+
+case("handler_reports_an_unknown_command_without_a_directory", function()
+  local memory
+  local register_tool = makima.api.register_tool
+  makima.api.register_tool = function(spec)
+    memory = spec
+  end
+  load_plugin()
+  makima.api.register_tool = register_tool
+
+  local cwd_err = "no working directory"
+  local ctx = {
+    resolve_path = function()
+      return nil, cwd_err
+    end,
+  }
+  eq(memory.handler({ command = "edit" }, ctx).llm_output, "error: " .. validate_input({ command = "edit" }))
+  eq(memory.handler({ command = "list" }, ctx).llm_output, "error: " .. cwd_err)
+end)
+
 if #failures > 0 then
   error(#failures .. " case(s) failed:\n\n" .. table.concat(failures, "\n\n"))
 end
