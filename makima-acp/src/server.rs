@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::iter;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -17,7 +17,7 @@ use agent_client_protocol_schema::{
     ToolCallStatus, UnstructuredCommandInput,
 };
 use event_listener::Event;
-use flume::Sender;
+use flume::{Receiver, Sender};
 use makima_agent::cancel::SessionCancellation;
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::headless::{
@@ -350,16 +350,12 @@ impl Server {
 
 pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
     let (out_tx, out_rx) = flume::unbounded::<Value>();
+    // Disconnects once the client stops reading, as the writer ends then.
+    let (output_open, output_closed) = flume::bounded::<()>(0);
 
     let writer_task = smol::spawn(async move {
-        let stdout = std::io::stdout();
-        while let Ok(msg) = out_rx.recv_async().await {
-            let mut handle = stdout.lock();
-            if serde_json::to_writer(&mut handle, &msg).is_ok() {
-                let _ = handle.write_all(b"\n");
-                let _ = handle.flush();
-            }
-        }
+        let _output_open = output_open;
+        write_messages(out_rx, std::io::stdout()).await;
     });
 
     let mut server = Server {
@@ -410,13 +406,36 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
         respond_dispatch(&mut server, dispatched).await;
     }
     if let Some(session) = &server.session {
-        finish_in_flight(session, params.config.background_wait_limit()).await;
+        // Nobody would read what the work in flight reports.
+        smol::future::or(
+            finish_in_flight(session, params.config.background_wait_limit()),
+            async {
+                let _ = output_closed.recv_async().await;
+            },
+        )
+        .await;
     }
     close_session(&mut server).await;
     drop(server);
     writer_task.await;
 
     Ok(())
+}
+
+/// Writes each message as a line until {output} fails, as it does once the
+/// client stops reading.
+async fn write_messages(out_rx: Receiver<Value>, output: impl Write) {
+    let mut output = BufWriter::new(output);
+    while let Ok(msg) = out_rx.recv_async().await {
+        let written = serde_json::to_writer(&mut output, &msg)
+            .map_err(std::io::Error::from)
+            .and_then(|()| output.write_all(b"\n"))
+            .and_then(|()| output.flush());
+        if let Err(error) = written {
+            warn!(%error, "acp output closed");
+            return;
+        }
+    }
 }
 
 async fn read_stdin(tx: Sender<String>) -> std::io::Result<()> {

@@ -70,6 +70,7 @@ const SEEDED_QUESTION: &str = "question before compaction";
 const COMPACTED: u32 = 120;
 const LEGACY_LOG_VERSION: u32 = 2;
 const LAST_USED: u32 = 500;
+const WRITER_OUTLIVED_OUTPUT: &str = "the writer kept running after its output closed";
 const SEEDED_ANSWER: &str = "answer before compaction";
 const LATE_ANSWER: &str = "expired ask's answer";
 const CURRENT_ANSWER: &str = "current ask's answer";
@@ -7007,4 +7008,29 @@ fn permission_request_carries_file_context_and_diff() {
         let call = &request["params"]["toolCall"];
         assert_eq!(call["rawInput"]["content"], "new text");
     });
+}
+
+/// Refuses every write, as a pipe does once the client stopped reading.
+struct ClosedOutput;
+
+impl Write for ClosedOutput {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+/// The writer ends while messages can still come, which is what stops the
+/// server from waiting for work that nobody would read.
+#[test]
+fn the_writer_ends_once_the_client_stops_reading() {
+    let (out_tx, out_rx) = flume::unbounded();
+    out_tx.send(Value::Null).unwrap();
+    smol::block_on(within(
+        write_messages(out_rx, ClosedOutput),
+        WRITER_OUTLIVED_OUTPUT,
+    ));
 }
