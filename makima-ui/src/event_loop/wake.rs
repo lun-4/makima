@@ -13,20 +13,34 @@ use makima_agent::config_change::ConfigChangeError;
 use makima_agent::rewind::RewindOutcome;
 use makima_agent::session::SessionEvent;
 use makima_domain::id::MakimaId;
-use makima_lua::UiAction;
+use makima_lua::{UiAction, UiReply};
 use makima_providers::provider::BoxFuture;
 use makima_providers::{Model, ModelId, PreparedProvider};
+use makima_storage::defaults::SavedDefaults;
+use makima_storage::sessions::SessionError;
+use makima_storage::store::StoreStatus;
 
 use crate::AppSession;
 use crate::agent::ProviderChanged;
 use crate::agent::pending::PendingProvider;
 use crate::app::shell::ShellEvent;
 use crate::command_runtime::CommandEvent;
+use crate::components::SessionReplacementRequest;
 use crate::provider_usage::{ProviderIdentity, ProviderUsageFetchId, ProviderUsageFetchResult};
 
-use super::{ApprovalStep, EventLoop, NewTab, RuntimeTarget, SessionOpKind, WakeOperation};
+use super::runtime::StoreFailure;
+use super::{
+    ApprovalStep, EventLoop, NewTab, Opening, RuntimeTarget, SessionOpKind, SessionRuntime,
+    WakeOperation,
+};
 
 pub(super) enum InternalEvent {
+    /// The store went away or came back; `refusal` is why the server turns
+    /// this makima away, when it does.
+    StorageStatus {
+        status: StoreStatus,
+        refusal: Option<String>,
+    },
     AgentWoken {
         runtime: ActorIdentity,
         agent: AgentId,
@@ -73,12 +87,31 @@ pub(super) enum InternalEvent {
         result: Result<PreparedProvider, String>,
         fallback_waiter: Option<Arc<PendingProvider>>,
     },
+    /// A reset's saved defaults were read off the loop; see
+    /// [`EventLoop::request_replacement`].
+    ResetDefaultsRead {
+        runtime: ActorIdentity,
+        request: Box<SessionReplacementRequest>,
+        defaults: SavedDefaults,
+    },
     /// A session's model finished preparing off the loop; see
     /// [`EventLoop::bring_up`].
     RuntimePrepared {
         target: RuntimeTarget,
         session: Box<AppSession>,
         result: Result<PreparedProvider, (ModelId, ConfigChangeError)>,
+    },
+    /// A blank tab's saved default model was read off the loop; see
+    /// [`EventLoop::open_new_tab`].
+    NewTabDefaultsRead {
+        tab: NewTab,
+        saved: Option<ModelId>,
+    },
+    /// A runtime was opened and published off the loop; see
+    /// [`EventLoop::open_off_loop`].
+    RuntimeOpened {
+        opening: Opening,
+        result: Result<Box<SessionRuntime>, String>,
     },
     /// A blank tab's provider finished preparing off the loop; see
     /// [`EventLoop::prepare_new_tab`].
@@ -88,6 +121,22 @@ pub(super) enum InternalEvent {
         result: Result<PreparedProvider, ConfigChangeError>,
     },
     SessionHeartbeat(u64),
+    /// A stored planning session loaded off the loop; see
+    /// [`EventLoop::back_to_planning`].
+    PlanningLoaded {
+        runtime: ActorIdentity,
+        id: MakimaId,
+        result: Result<Box<AppSession>, SessionError>,
+    },
+    /// A stored session to focus loaded off the loop, with whether a live
+    /// process elsewhere holds it; see [`EventLoop::request_focus`].
+    FocusLoaded {
+        id: MakimaId,
+        reply: flume::Sender<UiReply>,
+        result: Result<(Box<AppSession>, bool), StoreFailure>,
+    },
+    /// A store failure from work off the loop the user must see.
+    StorageFlash(String),
 }
 
 /// One item from any of the event loop's sources; `None` from `next_wake`

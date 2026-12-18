@@ -166,6 +166,10 @@ impl ModelPicker {
         }
     }
 
+    pub fn recents(&self) -> &[ModelId] {
+        &self.recents
+    }
+
     pub fn set_recents(&mut self, recents: Vec<ModelId>) {
         self.recents = recents;
         self.needs_rebuild = true;

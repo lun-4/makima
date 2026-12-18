@@ -5,6 +5,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use arc_swap::{ArcSwap, Guard};
 use makima_storage::StateDir;
+use makima_storage::ordered_saves::OrderedSaves;
 use ratatui::style::{Color, Modifier, Style};
 use serde::Deserialize;
 use syntect::highlighting::{
@@ -217,6 +218,10 @@ pub(crate) struct DiskThemesProvider {
     storage: Option<StateDir>,
     themes_root: PathBuf,
     current: Mutex<Option<String>>,
+    /// The saved name, read from the store once (at startup, by the first
+    /// theme) and kept current by `persist`, so the UI loop never reads it.
+    persisted: Mutex<Option<Option<String>>>,
+    saves: OrderedSaves,
 }
 
 impl DiskThemesProvider {
@@ -229,7 +234,18 @@ impl DiskThemesProvider {
                 .map(|d| d.join("themes"))
                 .unwrap_or_default(),
             current: Mutex::new(None),
+            persisted: Mutex::new(None),
+            saves: OrderedSaves::default(),
         }
+    }
+
+    /// Reads the saved name on the blocking pool, so the first theme lookup
+    /// on the UI thread finds it cached instead of calling the store.
+    pub(crate) fn preload_persisted(self: &Arc<Self>) {
+        let provider = Arc::clone(self);
+        smol::block_on(smol::unblock(move || {
+            provider.persisted_name();
+        }));
     }
 
     /// Explicit dirs; tests build one on a tempdir and never call `default`.
@@ -239,6 +255,8 @@ impl DiskThemesProvider {
             storage,
             themes_root,
             current: Mutex::new(None),
+            persisted: Mutex::new(None),
+            saves: OrderedSaves::default(),
         }
     }
 }
@@ -272,9 +290,15 @@ impl ThemesProvider for DiskThemesProvider {
     }
 
     fn persisted_name(&self) -> Option<String> {
-        self.storage
-            .as_ref()
-            .and_then(makima_storage::theme::read_theme_name)
+        self.persisted
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| {
+                self.storage
+                    .as_ref()
+                    .and_then(makima_storage::theme::read_theme_name)
+            })
+            .clone()
     }
 
     fn select(&self, name: &str) {
@@ -283,8 +307,11 @@ impl ThemesProvider for DiskThemesProvider {
 
     fn persist(&self, name: &str) {
         self.select(name);
-        if let Some(dir) = self.storage.as_ref() {
-            makima_storage::theme::persist_theme_name(dir, name);
+        *self.persisted.lock().unwrap() = Some(Some(name.to_owned()));
+        if let Some(dir) = self.storage.clone() {
+            let name = name.to_owned();
+            self.saves
+                .queue(move || makima_storage::theme::persist_theme_name(&dir, &name));
         }
     }
 
@@ -1045,6 +1072,8 @@ fn brighten_toward(style: Style, from: Color, to: Color, t: f32) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use makima_agent::test_util::{ForbidStoreCalls, GateStore, HANG_GUARD, poll_until};
+    use makima_storage::store::install;
     use test_case::test_case;
 
     const MAKIMA_BG: Color = Color::Rgb(0x12, 0x0c, 0x0c);
@@ -1704,19 +1733,61 @@ background = \"#000000\"
         assert_eq!(names.len(), bundled + 1, "one new user theme, one override");
     }
 
+    /// Quick picks reach the store in order, so the last one stays.
+    #[test]
+    fn rapid_theme_picks_are_saved_in_order() {
+        const PICKS: [&str; 6] = [
+            "gruvbox", "zenburn", "gruvbox", "zenburn", "gruvbox", "zenburn",
+        ];
+        let (_tmp, p) = disk_provider_fixture();
+        let dir = p.storage.clone().unwrap();
+        for name in PICKS {
+            p.persist(name);
+        }
+        p.persist(DEFAULT_THEME);
+        let stored = smol::block_on(poll_until(HANG_GUARD, || {
+            makima_storage::theme::read_theme_name(&dir).filter(|name| name == DEFAULT_THEME)
+        }));
+        assert!(stored.is_some());
+    }
+
+    #[test]
+    fn preloaded_persisted_name_needs_no_store_call() {
+        const SAVED: &str = "gruvbox";
+        let (_tmp, p) = disk_provider_fixture();
+        let dir = p.storage.clone().unwrap();
+        makima_storage::theme::persist_theme_name(&dir, SAVED);
+        install(
+            &dir,
+            Arc::new(GateStore::new(dir.store().unwrap(), |_| Ok(()))),
+        );
+        let p = Arc::new(p);
+        let _ui = ForbidStoreCalls::on_this_thread();
+
+        p.preload_persisted();
+
+        assert_eq!(p.persisted_name().as_deref(), Some(SAVED));
+    }
+
     #[test]
     fn disk_provider_persist_round_trip() {
         let (_tmp, p) = disk_provider_fixture();
+        let dir = p.storage.clone().unwrap();
+        install(
+            &dir,
+            Arc::new(GateStore::new(dir.store().unwrap(), |_| Ok(()))),
+        );
         assert_eq!(p.persisted_name(), None);
+        let ui = ForbidStoreCalls::on_this_thread();
         p.persist("gruvbox");
         assert_eq!(p.persisted_name().as_deref(), Some("gruvbox"));
         assert_eq!(p.current_name().as_deref(), Some("gruvbox"));
         assert_eq!(p.current_theme_name(), "gruvbox");
-        let dir = p.storage.clone().unwrap();
-        assert_eq!(
-            makima_storage::theme::read_theme_name(&dir).as_deref(),
-            Some("gruvbox")
-        );
+        drop(ui);
+        let stored = smol::block_on(poll_until(HANG_GUARD, || {
+            makima_storage::theme::read_theme_name(&dir).filter(|name| name == "gruvbox")
+        }));
+        assert!(stored.is_some());
     }
 
     #[test]

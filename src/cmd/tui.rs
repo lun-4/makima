@@ -28,6 +28,7 @@ use super::load_config;
 use crate::cli::Cli;
 use crate::headless::HeadlessParams;
 use crate::setup;
+use crate::storage_setup::open_store;
 
 const CONFIG_FALLBACK_WARNING: &str = "config reload failed, using previous config";
 const MODEL_FALLBACK_WARNING: &str = "model resolution failed, keeping previous model";
@@ -325,6 +326,8 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     let explicit_model = cli.model.is_some();
     let mut apply_explicit_model = explicit_model;
     let storage = StateDir::resolve().context("resolve data directory")?;
+    let store_warnings =
+        open_store(&cli.storage_selection()?, &storage, &mut io::stderr())?.warnings;
     let (cwd, resumed) = initial_workspace(&cli, launch_cwd.clone(), &storage)?;
     if cwd != launch_cwd {
         env::set_current_dir(&cwd)
@@ -339,6 +342,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
         build_startup_stack(&cli, &cwd, &storage, &tiers, |question| {
             can_ask.then(|| makima_ui::ask_trust(question))
         })?;
+    startup_warnings.extend(store_warnings);
     startup_warnings.extend(super::unmatched_permission_rules(&stack.config.permissions));
 
     if cli.is_sdk_mode() || cli.print {

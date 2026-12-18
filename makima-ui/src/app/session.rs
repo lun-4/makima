@@ -127,12 +127,6 @@ impl App {
         }
     }
 
-    pub(super) fn save_input_history(&self) {
-        if let Err(e) = self.input_box.history().save(&self.storage) {
-            tracing::warn!(error = %e, "input history save failed");
-        }
-    }
-
     fn fork_notes(&self, agent: Option<AgentId>) -> HashMap<MakimaId, String> {
         agent
             .and_then(|agent| context_entries(self.state.projection.context_events(), agent).ok())

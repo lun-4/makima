@@ -1,7 +1,6 @@
 use crate::BUNDLE;
 use makima_agent::rewind::RewindOutcome;
 
-use super::actions::REWIND_UNCERTAIN;
 use super::commands::{command_target_index, live_session_row};
 use super::config::CONFIG_EXPIRED_ERR;
 use super::config::{ConfigTarget, reserve_config_change};
@@ -32,6 +31,7 @@ use makima_agent::session::options::{
     DISABLED_VALUE, ENABLED_VALUE, FAST_OPTION_ID, WORKFLOW_OPTION_ID,
 };
 use makima_agent::session::{SessionEvent, SessionPersistence};
+use makima_agent::test_util::{ForbidStoreCalls, GateCall, GateStore, poll_until};
 use makima_commands::{BuiltinOperation, CommandError, HostResponse};
 use makima_lua::orchestration::{PinnedCommandTarget, TrustedTarget};
 use makima_lua::session_snapshot::{STATUS_IDLE, STATUS_WORKING};
@@ -39,6 +39,7 @@ use makima_lua::{SessionRequest, UiReply};
 use makima_providers::{Message, ModelId, PreparedProvider};
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::session_lock::SessionPublicationGuard;
+use makima_storage::store::{LeaseToken, RecordIn, SqliteStore, Store, StoreError};
 use serde_json::json;
 use std::sync::Mutex;
 
@@ -51,7 +52,7 @@ use makima_agent::session::writer::SessionWriter;
 use makima_agent::tools::offload::OffloadStore;
 use makima_domain::id::SessionRef;
 use makima_storage::StorageError;
-use makima_storage::sessions::{SessionError, SessionRecord};
+use makima_storage::sessions::{SESSIONS_DIR, SessionError, SessionRecord};
 
 mod config;
 mod discovery;
@@ -62,6 +63,7 @@ mod models;
 mod notify;
 mod runtime;
 mod sessions;
+mod storage;
 mod targets;
 mod turns;
 use futures_lite::future::poll_once;
@@ -192,8 +194,6 @@ use makima_agent::session::options::{
     SessionOptionsSnapshot, YOLO_OPTION_ID,
 };
 
-use makima_agent::session::writer::SessionIo;
-
 use makima_agent::tools::ToolRegistry;
 
 use makima_agent::tools::offload::{MAX_OFFLOAD_SESSION_BYTES, OffloadBackend, OffloadError};
@@ -217,13 +217,7 @@ use makima_providers::{Effort, ModelCapabilities, TokenUsage};
 
 use ratatui::{Terminal, backend::TestBackend};
 
-use std::{
-    fs,
-    io::{Seek, SeekFrom, Write},
-    mem,
-    pin::Pin,
-    sync::atomic::AtomicBool,
-};
+use std::{fs, mem, pin::Pin, sync::atomic::AtomicBool};
 
 use tempfile::TempDir;
 
@@ -367,13 +361,23 @@ const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const PUMP_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Runs the loop's internal, agent and tick work until {done} holds.
+/// Makes `storage` resolve to a `GateStore`, so a store call on a thread
+/// marked with `ForbidStoreCalls` panics.
+pub(super) fn guard_store(storage: &StateDir) {
+    let store = Arc::new(GateStore::new(storage.store().unwrap(), |_| Ok(())));
+    makima_storage::store::install(storage, store);
+}
+
+/// Runs the loop's internal, agent and tick work until {done} holds. The
+/// loop's work runs under `ForbidStoreCalls`, as on the real loop thread;
+/// {done} is test code and may read the store.
 pub(super) fn pump_until(
     event_loop: &mut EventLoop<'_>,
     mut done: impl FnMut(&EventLoop<'_>) -> bool,
 ) {
     let deadline = Instant::now() + PUMP_TIMEOUT;
     loop {
+        let ui = ForbidStoreCalls::on_this_thread();
         while let Ok(event) = event_loop.internal_rx.try_recv() {
             event_loop.handle_internal(event);
         }
@@ -387,6 +391,7 @@ pub(super) fn pump_until(
             }
         }
         let _ = event_loop.tick();
+        drop(ui);
         if done(event_loop) {
             return;
         }
@@ -396,6 +401,11 @@ pub(super) fn pump_until(
 }
 
 const TEST_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// A pid no live process on this machine has.
+const FAKE_PID: u32 = u32::MAX - 1;
+/// SQLite rebuilds the WAL index from the copied WAL, so a crash snapshot
+/// never carries the live process's shared memory.
+const WAL_INDEX_SUFFIX: &str = "-shm";
 
 pub(super) type DiscoveredModels = Arc<std::sync::Mutex<Vec<makima_providers::ModelInfo>>>;
 
@@ -461,21 +471,41 @@ fn run_event_loop(
     runtime: impl FnOnce(&mut RuntimeHarness) -> SessionRuntime,
     test: impl FnOnce(&mut EventLoop<'_>),
 ) {
+    guard_store(&harness.ctx().storage);
     let runtime = runtime(&mut harness);
+    let mut terminal = test_tty();
+    let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
+    test(&mut event_loop);
+    smol::block_on(
+        event_loop
+            .model_discovery
+            .wait_active(TEST_DISCOVERY_TIMEOUT),
+    );
+    drop(event_loop.model_discovery);
+    for runtime in event_loop.sessions.drain(..) {
+        release_runtime(runtime);
+    }
+    harness.ctx = Some(event_loop.ctx);
+}
+
+/// An event loop on {runtime} that takes over the harness context.
+fn event_loop_on<'t>(
+    harness: &mut RuntimeHarness,
+    runtime: SessionRuntime,
+    terminal: &'t mut DefaultTerminal,
+) -> EventLoop<'t> {
     let ctx = harness.ctx.take().unwrap();
     let initial_provider = ctx.model_slot.load().provider.identity();
-    let mut terminal = test_tty();
     let (internal_tx, internal_rx) = flume::unbounded();
     let (warn_tx, warn_rx) = flume::unbounded();
-    let mut event_loop = EventLoop {
-        terminal: &mut terminal,
+    EventLoop {
+        terminal,
         sessions: vec![runtime],
         focused: 0,
         session_picker: false,
         last_focused: None,
         terminal_focused: true,
         notifier: None,
-        sessions_dir: ctx.sessions_dir.clone(),
         orchestration: {
             let orchestration = Arc::new(AgentOrchestration::new(ctx.catalog.models()));
             ctx.catalog.attach(&orchestration);
@@ -499,18 +529,11 @@ fn run_event_loop(
         internal_rx,
         model_discovery: Discovery::idle(),
         startup_prepares: Vec::new(),
-    };
-    test(&mut event_loop);
-    smol::block_on(
-        event_loop
-            .model_discovery
-            .wait_active(TEST_DISCOVERY_TIMEOUT),
-    );
-    drop(event_loop.model_discovery);
-    for runtime in event_loop.sessions.drain(..) {
-        release_runtime(runtime);
+        retiring: Vec::new(),
+        openings: Vec::new(),
+        storage: (StoreStatus::Connected, None),
+        opening_sessions: HashMap::new(),
     }
-    harness.ctx = Some(event_loop.ctx);
 }
 
 pub(super) fn select_child_chat(event_loop: &mut EventLoop<'_>, child: AgentId, name: &str) {
@@ -591,7 +614,6 @@ impl RuntimeHarness {
         catalog: ModelCatalog,
     ) -> Self {
         let storage = StateDir::from_path(temp_dir.path().to_path_buf());
-        let sessions_dir = storage.ensure_subdir(SESSIONS_DIR).unwrap();
         let command_registry = makima_commands::CommandRegistry::new();
         let command_runtime = Arc::new(CommandRuntime::new_for_test(
             &[],
@@ -627,7 +649,6 @@ impl RuntimeHarness {
             prepare_provider: default_model_preparer(Arc::clone(&providers)),
             providers,
             storage,
-            sessions_dir,
             config: AgentConfig::default(),
             ui_config: UiConfig::default(),
             input_history_size: 100,
@@ -711,7 +732,7 @@ impl RuntimeHarness {
             )
             .collect();
         records.sort_by_key(|(seq, _)| *seq);
-        let writer = SessionWriter::open_session(&self.ctx().sessions_dir, session).unwrap();
+        let writer = SessionWriter::open_session(&self.ctx().storage, session).unwrap();
         smol::block_on(writer.append_owned(
             records.into_iter().map(|(_, record)| record).collect(),
             guard,
@@ -739,7 +760,12 @@ impl RuntimeHarness {
 
     fn snapshot_crash(self, runtime: SessionRuntime) -> Self {
         let recovery = tempfile::tempdir().unwrap();
+        let lease = session_lock::held(&self.ctx().storage, &runtime.id()).unwrap();
         copy_crash_snapshot(self._temp_dir.path(), recovery.path());
+        SqliteStore::open(recovery.path())
+            .unwrap()
+            .release(&lease)
+            .unwrap();
         release_runtime(runtime);
         drop(self);
         Self::in_dir(recovery, PermissionsConfig::default())
@@ -759,7 +785,7 @@ fn copy_crash_snapshot(source: &Path, destination: &Path) {
         let entry = entry.unwrap();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.ends_with(".lock") || name_str.ends_with(".lock.owner") {
+        if name_str.ends_with(WAL_INDEX_SUFFIX) {
             continue;
         }
         let target = destination.join(&name);
@@ -771,6 +797,36 @@ fn copy_crash_snapshot(source: &Path, destination: &Path) {
             fs::copy(entry.path(), target).unwrap();
         }
     }
+}
+
+/// Moves the lease this process holds on `id` to a live foreign owner in
+/// one step: a release first would let this process's heartbeat reclaim it.
+fn hand_lease_to_another_process(storage: &StateDir, id: &MakimaId) {
+    assert!(session_lock::held(storage, id).is_some());
+    SqliteStore::open(storage.path())
+        .unwrap()
+        .take_over_lease(&id.to_string(), FAKE_PID)
+        .unwrap();
+}
+
+fn claim_as_another_process(storage: &StateDir, id: &MakimaId) -> LeaseToken {
+    storage
+        .store()
+        .unwrap()
+        .claim(&id.to_string(), FAKE_PID, None)
+        .unwrap()
+        .expect("foreign claim succeeds")
+}
+
+fn stored_payloads(storage: &StateDir, id: &MakimaId) -> Vec<String> {
+    storage
+        .store()
+        .unwrap()
+        .load_all(&id.to_string())
+        .unwrap()
+        .into_iter()
+        .map(|record| record.payload)
+        .collect()
 }
 
 pub(super) fn shutdown_manager(manager: &makima_agent::AgentManagerHandle) {

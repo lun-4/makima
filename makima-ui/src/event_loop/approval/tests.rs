@@ -16,6 +16,7 @@ use makima_agent::config_change::ConfigChangeError;
 use makima_agent::journal::{JournalChange, JournalCommit};
 use makima_agent::session::SessionEvent;
 use makima_agent::session::options::SessionOptionError;
+use makima_agent::test_util::poll_until;
 use makima_agent::tools::ToolRegistry;
 use makima_agent::{AgentInput, AgentMode, ModeId};
 use makima_domain::id::{AgentId, SessionRef};
@@ -60,6 +61,9 @@ mod pending_fast;
 const SOURCE_MODEL: &str = "anthropic/claude-opus-4-6";
 const TARGET_MODEL: &str = "openai/gpt-5";
 const HISTORY: &str = "existing planning conversation";
+/// Only guards against hangs: recent models are stored off the UI thread.
+const RECENT_MODEL_TIMEOUT: Duration = Duration::from_secs(30);
+const RECENT_MODEL_NEVER_STORED: &str = "the implementation model never became the most recent one";
 const PLAN: &str = "# Implementation\n\nImplement the regression tests.\n";
 const RESPONSE: &str = "implementation finished";
 const PROVIDER_FAILURE: &str = "approval provider preparation failed";
@@ -1003,7 +1007,7 @@ fn managed_child_approval(
                 .as_mut()
                 .unwrap()
                 .committing = true;
-            mark_runtime_lock_lost(&mut event_loop.sessions[index]);
+            mark_runtime_lock_lost(&mut event_loop.sessions[index], false);
             assert!(publication.is_cancelled());
             let result = smol::block_on(prepared.idle.commit_prepared_transaction_held(
                 prepared.operation,
@@ -1035,7 +1039,7 @@ fn managed_child_approval(
             checkpoint_entry.recv_timeout(WAIT).unwrap();
             if escape || lose_lock {
                 if lose_lock {
-                    mark_runtime_lock_lost(&mut event_loop.sessions[index]);
+                    mark_runtime_lock_lost(&mut event_loop.sessions[index], false);
                 } else {
                     event_loop.sessions[index].end_plan_approval();
                 }
@@ -1583,10 +1587,11 @@ fn dispatch_uses_selected_provider_and_persists_completion(fresh: bool, prior_co
             event_loop.sessions[index].app.run_id,
             manager.actor(root).unwrap().presentation_id()
         );
-        assert_eq!(
-            read_recents(&event_loop.ctx.storage).first(),
-            Some(&model_id(TARGET_MODEL))
-        );
+        let storage = event_loop.ctx.storage.clone();
+        smol::block_on(poll_until(RECENT_MODEL_TIMEOUT, || {
+            (read_recents(&storage).first() == Some(&model_id(TARGET_MODEL))).then_some(())
+        }))
+        .expect(RECENT_MODEL_NEVER_STORED);
         let saved = saved_defaults(event_loop);
         assert_eq!(saved.model, Some(model_id(TARGET_MODEL)));
         assert_eq!(
@@ -2372,6 +2377,7 @@ fn without_override_uses_actor_predecessor(fresh: bool) {
         );
         event_loop.ctx.prepare_provider =
             sync_preparer(|_| panic!("no-override approval must reuse actor provider"));
+        let planning = event_loop.sessions[index].id();
         approve(event_loop, index, fresh);
         let ready = next_ready(event_loop);
         if let InternalEvent::PlanApprovalReady {
@@ -2383,7 +2389,9 @@ fn without_override_uses_actor_predecessor(fresh: bool) {
         event_loop.handle_internal(ready);
         pump_until(event_loop, |event_loop| {
             let app = &event_loop.sessions[index].app;
-            if !app.plan_approval_pending {
+            // A fresh context opens its session off the loop.
+            let placed = !fresh || event_loop.sessions[index].id() != planning;
+            if !app.plan_approval_pending && placed {
                 assert_eq!(
                     app.root_mode(),
                     Mode::Build,
@@ -2395,6 +2403,7 @@ fn without_override_uses_actor_predecessor(fresh: bool) {
             let (current_manager, current_root) = runtime.handles.manager_and_root();
             let current_actor = current_manager.actor(current_root).unwrap();
             !app.plan_approval_pending
+                && placed
                 && app.status == Status::Idle
                 && current_actor.snapshot().status == ActorStatus::Idle
                 && matches!(

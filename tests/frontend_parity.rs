@@ -33,7 +33,7 @@ use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
@@ -55,7 +55,8 @@ use makima_storage::plans::{
 use makima_storage::session_state::{
     StateChange, StoredCancellationReason, StoredStateRecord, StoredTurnOrigin, StoredTurnStatus,
 };
-use makima_storage::sessions::{HistorySnapshot, Prefs, SESSIONS_DIR, Session, read_prefs};
+use makima_storage::sessions::{HistorySnapshot, Prefs, Session, read_prefs, write_prefs};
+use makima_storage::store::StoredRecord;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
@@ -105,7 +106,6 @@ const HIGH: &str = "high";
 const LOW: &str = "low";
 const OFF_EFFORT: &str = "none";
 const APP_DIR: &str = makima_storage::paths::APP_NAME;
-const PREFS_FILE: &str = "prefs.json";
 const CATALOG_CACHE_FILE: &str = "models-dev-catalog.json";
 const LOGS_DIR: &str = ".local/logs";
 const LOG_FILE: &str = "makima.log";
@@ -529,8 +529,9 @@ fn scenario_reaches_the_provider_alike(frontend: Frontend, scenario: Scenario) {
     let state = state_dir(home.path());
     if let Some(output) = print_output {
         assert_eq!(output.join().unwrap(), REPLY, "{log}");
-        assert!(
-            !prefs_path(home.path()).exists(),
+        assert_eq!(
+            read_prefs(&state).default_thinking,
+            None,
             "print saves no preferences"
         );
         assert_eq!(read_model(&state), None, "print saves no preferences");
@@ -584,15 +585,11 @@ fn bad_thinking_level_fails_the_command(frontend: Frontend) {
     }
     drop(stdin);
     assert!(wait_exit(child).success(), "{}", stderr.join().unwrap());
-    assert!(!prefs_path(home.path()).exists());
+    assert_eq!(read_prefs(&state_dir(home.path())).default_thinking, None);
 }
 
 fn state_dir(home: &Path) -> StateDir {
     StateDir::from_path(home.join(".local/state").join(APP_DIR))
-}
-
-fn prefs_path(home: &Path) -> PathBuf {
-    state_dir(home).path().join(PREFS_FILE)
 }
 
 /// `echo prompt | makima`: input ends right after the prompt, yet the turn
@@ -1220,7 +1217,10 @@ fn eof_preserves_held_input(frontend: Frontend) {
             preambles: Vec::new(),
             after_message: None,
         },
-        StateChange::InputHold { held: true },
+        StateChange::InputHold {
+            held: true,
+            every_origin: false,
+        },
     ] {
         session.push_state(StoredStateRecord {
             seq: session.next_state_seq(),
@@ -1290,13 +1290,9 @@ fn opted_out_recovery_settles_turns_once(frontend: Frontend) {
     }
     session.meta.input_draft = Some(DRAFT.into());
     session.save(&storage).unwrap();
-    let path = storage
-        .path()
-        .join(SESSIONS_DIR)
-        .join(format!("{}.jsonl", session.id));
     let opt_out = [(CONTINUE_ALL_AGENTS_ENV, "0")];
 
-    let mut first: Option<(Vec<u8>, Vec<StoredStateRecord>)> = None;
+    let mut first: Option<(Vec<StoredRecord>, Vec<StoredStateRecord>)> = None;
     for _ in 0..2 {
         resume_until_eof(frontend, home.path(), &work, session.id, None, &opt_out);
         let saved = Session::<Message, TokenUsage, ToolOutput>::load(session.id, &storage).unwrap();
@@ -1334,13 +1330,17 @@ fn opted_out_recovery_settles_turns_once(frontend: Frontend) {
                 status => panic!("unexpected recovered status {status:?}"),
             }
         }
-        let bytes = std::fs::read(&path).unwrap();
+        let records = storage
+            .store()
+            .unwrap()
+            .load_all(&session.id.to_string())
+            .unwrap();
         match &first {
-            Some((first_bytes, first_settled)) => {
-                assert!(bytes.starts_with(first_bytes));
+            Some((first_records, first_settled)) => {
+                assert!(records.starts_with(first_records));
                 assert_eq!(&settled, first_settled);
             }
-            None => first = Some((bytes, settled)),
+            None => first = Some((records, settled)),
         }
     }
     assert!(bodies.try_recv().is_err());
@@ -1622,7 +1622,7 @@ fn write_config(home: &Path, base_url: &str, setup: Setup) {
         let prefs = Prefs {
             default_thinking: Some(StoredThinking::Effort { level }),
         };
-        std::fs::write(state.join(PREFS_FILE), serde_json::to_vec(&prefs).unwrap()).unwrap();
+        write_prefs(&StateDir::from_path(state), &prefs).unwrap();
     }
 }
 

@@ -1,10 +1,10 @@
 use super::{
-    ARCHIVE_DIR, CWD_INDEX_FILE, DEFAULT_TITLE, SESSIONS_DIR, TAIL_BUF, jsonl_path, load_cwd_index,
-    migrate_before_append, offload_dir, root_record, update_cwd_index, write_full_session,
+    ARCHIVE_DIR, DEFAULT_TITLE, LOG_FORMAT_VERSION, SESSIONS_DIR, byte_chunks, initialize_session,
+    journal_records, load_jsonl, offload_dir, root_record, write_full_session,
 };
 use super::{
-    HistorySnapshot, SCAN_CACHE_FILE, Session, SessionError, SessionMeta, SessionRecord,
-    StorageError, context_entries, encode_records,
+    HistorySnapshot, Session, SessionError, SessionMeta, SessionRecord, StorageError,
+    context_entries, encode_records,
 };
 use super::{LEGACY_CHILD_UNRESTORABLE, LEGACY_PLAN_SLOT, StoredMode};
 use super::{Post, StoredPost};
@@ -16,6 +16,7 @@ use crate::session_state::{
     StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredModeSnapshot, StoredOptions,
     StoredStateRecord,
 };
+use crate::store::{self, CwdKey, LeaseToken, NewSession, RecordIn, Store, StoreError};
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId};
 use makima_domain::{
@@ -23,28 +24,22 @@ use makima_domain::{
 };
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::symlink as symlink_dir;
 #[cfg(windows)]
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt, symlink_dir};
+use std::os::windows::fs::symlink_dir;
 use std::path::{Path, PathBuf};
+use std::process;
 use std::slice;
 use std::sync::Arc;
 
 use tempfile::TempDir;
 use test_case::test_case;
-#[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_TEMPORARY, FILE_SHARE_READ, FILE_SHARE_WRITE,
-};
 
 type TestSession = Session<Value, Value, Value>;
 
-#[cfg(any(unix, windows))]
 const OFFLOAD_SENTINEL: &str = "external offload sentinel";
-#[cfg(any(unix, windows))]
 const OFFLOAD_SENTINEL_FILE: &str = "sentinel.txt";
 const FIXTURE_ID: &str = "CNK1hV6GWoysH3KQMm5wu";
 const UNSUPPORTED_FEATURE: &str = "future-state-format";
@@ -63,6 +58,14 @@ const LIVE_CHILD: &str = "live-child";
 const ORPHAN_CHILD: &str = "orphan-child";
 /// A pid no live process on this machine has.
 const FAKE_LOCK_PID: u32 = u32::MAX - 1;
+/// Files the JSONL layout kept in the sessions directory.
+const SCAN_CACHE_FILE: &str = "scan_cache.json";
+const CWD_INDEX_FILE: &str = "cwd_latest.json";
+const LEGACY_SCAN_CACHE_VERSION: u32 = 5;
+#[cfg(unix)]
+const REAL_CWD: &str = "real-project";
+#[cfg(unix)]
+const LINKED_CWD: &str = "linked-project";
 
 fn model_id(id: &str) -> ModelId {
     ModelId::new(TEST_PROVIDER, id)
@@ -73,7 +76,7 @@ fn model_id(id: &str) -> ModelId {
 fn fork_restores_historical_context_and_redo_after_reload(compact: bool) {
     const NOTE: &str = "rewound; files may differ";
     const REDO_NOTE: &str = "redo selected branch";
-    let directory = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     let first = user_message("first");
     let second = user_message("second");
@@ -91,7 +94,7 @@ fn fork_restores_historical_context_and_redo_after_reload(compact: bool) {
         session.meta.compacted = true;
         session.meta.conversation = Some(ConversationState::fresh(None));
     }
-    session.save_to(directory.path()).unwrap();
+    session.save(&dir).unwrap();
     let historical_events = session.context_events().to_vec();
     let previous = session.meta.conversation.clone();
     session.fork(Some(first_id), NOTE.into()).unwrap();
@@ -101,9 +104,9 @@ fn fork_restores_historical_context_and_redo_after_reload(compact: bool) {
     assert_eq!(session.messages()[1]["content"][0]["text"], NOTE);
     assert_eq!(session.messages()[1]["kind"], "observation");
     session.push_message(user_message("new branch"));
-    session.save_to(directory.path()).unwrap();
+    session.save(&dir).unwrap();
     assert!(session.context_events().starts_with(&historical_events));
-    let mut loaded = TestSession::load_from(session.id, directory.path()).unwrap();
+    let mut loaded = TestSession::load(session.id, &dir).unwrap();
     assert!(loaded.context_events().starts_with(&historical_events));
     assert_eq!(loaded.messages(), session.messages());
     assert_eq!(
@@ -116,8 +119,8 @@ fn fork_restores_historical_context_and_redo_after_reload(compact: bool) {
     assert_eq!(&loaded.messages()[..2], &[first, second]);
     assert!(loaded.chat_message_ids(None).contains(&second_id));
     assert_eq!(loaded.messages()[2]["content"][0]["text"], REDO_NOTE);
-    loaded.save_to(directory.path()).unwrap();
-    let reloaded = TestSession::load_from(session.id, directory.path()).unwrap();
+    loaded.save(&dir).unwrap();
+    let reloaded = TestSession::load(session.id, &dir).unwrap();
     assert_eq!(reloaded.messages(), loaded.messages());
     assert_eq!(reloaded.posts(), [post]);
     assert_eq!(
@@ -138,13 +141,13 @@ fn fork_restores_historical_context_and_redo_after_reload(compact: bool) {
 #[test_case(true; "later_root_history_supersedes_fork")]
 fn replay_fork_metadata_and_note_id(later_history: bool) {
     const NOTE: &str = "rewound to session start";
-    let directory = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     let root = AgentId::generate();
     session.bind_root_id(root).unwrap();
     session.meta.compacted = true;
     session.meta.conversation = Some(ConversationState::fresh(None));
-    session.save_to(directory.path()).unwrap();
+    session.save(&dir).unwrap();
 
     let note_id = MakimaId::generate();
     let conversation = ConversationState::fresh(None);
@@ -175,14 +178,9 @@ fn replay_fork_metadata_and_note_id(later_history: bool) {
     } else {
         conversation
     };
-    OpenOptions::new()
-        .append(true)
-        .open(jsonl_path(directory.path(), session.id))
-        .unwrap()
-        .write_all(&encode_records(&records).unwrap())
-        .unwrap();
+    append_jsonl(&dir, session.id, &encode_records(&records).unwrap());
 
-    let loaded = TestSession::load_from(session.id, directory.path()).unwrap();
+    let loaded = TestSession::load(session.id, &dir).unwrap();
     let history = loaded.history_snapshot();
     assert_eq!(history.compacted, later_history);
     assert_eq!(history.conversation, Some(expected));
@@ -204,7 +202,7 @@ fn replay_fork_metadata_and_note_id(later_history: bool) {
 fn fork_retains_prior_notes_and_does_not_rewind_children() {
     const FIRST_NOTE: &str = "first rewind";
     const SECOND_NOTE: &str = "second rewind";
-    let directory = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     session.push_message(user_message("first"));
     let first_id = session.last_message_id().unwrap();
@@ -233,8 +231,8 @@ fn fork_retains_prior_notes_and_does_not_rewind_children() {
     assert_eq!(session.messages()[4]["content"][0]["text"], SECOND_NOTE);
     assert_eq!(session.subagent_messages()["child"], child_messages);
     assert_eq!(session.chat_message_ids(Some("child")), child_ids);
-    session.save_to(directory.path()).unwrap();
-    let loaded = TestSession::load_from(session.id, directory.path()).unwrap();
+    session.save(&dir).unwrap();
+    let loaded = TestSession::load(session.id, &dir).unwrap();
     assert_eq!(loaded.messages(), session.messages());
     assert_eq!(loaded.subagent_messages()["child"], child_messages);
     assert_eq!(loaded.chat_message_ids(Some("child")), child_ids);
@@ -246,14 +244,14 @@ fn replay_child_fork(target_root: bool) {
     const CHILD: &str = "child";
     const NOTE: &str = "child rewound";
     const CHILD_DRAFT: &str = "discarded";
-    let directory = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     session.push_message(user_message("root prompt"));
     session.meta.input_draft = Some(PENDING_DRAFT.into());
     let first = user_message("first child prompt");
     register_child(&mut session, CHILD);
     session.set_subagent_messages(CHILD.into(), vec![first.clone(), user_message(CHILD_DRAFT)]);
-    session.save_to(directory.path()).unwrap();
+    session.save(&dir).unwrap();
     let child = session
         .agents()
         .values()
@@ -277,14 +275,9 @@ fn replay_child_fork(target_root: bool) {
         input_draft: Some(CHILD_DRAFT.into()),
         cleared_turns: Vec::new(),
     };
-    OpenOptions::new()
-        .append(true)
-        .open(jsonl_path(directory.path(), session.id))
-        .unwrap()
-        .write_all(&encode_records(&[record]).unwrap())
-        .unwrap();
+    append_jsonl(&dir, session.id, &encode_records(&[record]).unwrap());
 
-    let loaded = TestSession::load_from(session.id, directory.path());
+    let loaded = TestSession::load(session.id, &dir);
     if target_root {
         assert!(
             matches!(loaded, Err(SessionError::InvalidForkTarget { target: found }) if found == target)
@@ -306,7 +299,7 @@ fn replay_child_fork(target_root: bool) {
 #[test]
 fn fork_before_first_message_preserves_redo_after_reload() {
     const NOTE: &str = "rewound to session start";
-    let directory = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     let first = user_message("first");
     session.push_message(first.clone());
@@ -314,8 +307,8 @@ fn fork_before_first_message_preserves_redo_after_reload() {
     session.fork(None, NOTE.into()).unwrap();
     assert_eq!(session.messages().len(), 1);
     assert_eq!(session.messages()[0]["content"][0]["text"], NOTE);
-    session.save_to(directory.path()).unwrap();
-    let mut loaded = TestSession::load_from(session.id, directory.path()).unwrap();
+    session.save(&dir).unwrap();
+    let mut loaded = TestSession::load(session.id, &dir).unwrap();
     assert_eq!(loaded.messages(), session.messages());
     assert_eq!(
         loaded.chat_message_ids(None),
@@ -340,7 +333,7 @@ fn invalid_fork_target_leaves_context_and_log_unchanged() {
 
 #[test]
 fn state_compaction_epoch_survives_repeated_load_and_save() {
-    let directory = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     let root = AgentId::generate();
     session.bind_root_id(root).unwrap();
@@ -353,15 +346,13 @@ fn state_compaction_epoch_survives_repeated_load_and_save() {
             reason: None,
         },
     });
-    session.save_to(directory.path()).unwrap();
-    let mut loaded = TestSession::load_from(session.id, directory.path()).unwrap();
+    session.save(&dir).unwrap();
+    let mut loaded = TestSession::load(session.id, &dir).unwrap();
     assert_eq!(loaded.state(), session.state());
-    loaded.save_to(directory.path()).unwrap();
-    let reloaded = TestSession::load_from(session.id, directory.path()).unwrap();
+    loaded.save(&dir).unwrap();
+    let reloaded = TestSession::load(session.id, &dir).unwrap();
     assert_eq!(reloaded.state(), session.state());
-    let after = fs::read(jsonl_path(directory.path(), session.id)).unwrap();
-    assert!(!after.is_empty());
-    let records = records(directory.path(), session.id);
+    let records = stored_records(&dir, session.id);
     assert_eq!(
         records
             .iter()
@@ -373,27 +364,23 @@ fn state_compaction_epoch_survives_repeated_load_and_save() {
 
 #[test]
 fn parent_link_changes_are_latest_values_without_replacing_the_header() {
-    let directory = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
-    session.save_to(directory.path()).unwrap();
-    let path = jsonl_path(directory.path(), session.id);
+    session.save(&dir).unwrap();
     let parent = crate::session_state::ParentLink {
         session: MakimaId::generate(),
         message: None,
     };
     session.set_parent(Some(parent.clone()));
-    session.save_to(directory.path()).unwrap();
-    assert!(!fs::read(&path).unwrap().is_empty());
+    session.save(&dir).unwrap();
     assert_eq!(
-        TestSession::load_from(session.id, directory.path())
-            .unwrap()
-            .parent(),
+        TestSession::load(session.id, &dir).unwrap().parent(),
         Some(&parent)
     );
     session.set_parent(None);
-    session.save_to(directory.path()).unwrap();
+    session.save(&dir).unwrap();
     assert!(
-        TestSession::load_from(session.id, directory.path())
+        TestSession::load(session.id, &dir)
             .unwrap()
             .parent()
             .is_none()
@@ -402,26 +389,20 @@ fn parent_link_changes_are_latest_values_without_replacing_the_header() {
 
 #[test]
 fn v2_header_with_unified_messages_restores_the_root_context() {
-    let directory = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     session.bind_root_id(AgentId::generate()).unwrap();
     session.push_message(user_message(PENDING_DRAFT));
-    session.save_to(directory.path()).unwrap();
-    let mut fixture = records(directory.path(), session.id);
+    session.save(&dir).unwrap();
+    let mut fixture = stored_records(&dir, session.id);
     fixture.retain(|record| !matches!(record["t"].as_str(), Some("agent" | "state")));
     fixture[0]["v"] = serde_json::json!(2);
-    fs::write(
-        jsonl_path(directory.path(), session.id),
-        super::encode_records(&fixture).unwrap(),
-    )
-    .unwrap();
-    let mut loaded = TestSession::load_from(session.id, directory.path()).unwrap();
+    publish_jsonl(&dir, &encode_records(&fixture).unwrap());
+    let mut loaded = TestSession::load(session.id, &dir).unwrap();
     assert_eq!(loaded.messages(), session.messages());
-    loaded.save_to(directory.path()).unwrap();
+    loaded.save(&dir).unwrap();
     assert_eq!(
-        TestSession::load_from(session.id, directory.path())
-            .unwrap()
-            .messages(),
+        TestSession::load(session.id, &dir).unwrap().messages(),
         session.messages()
     );
 }
@@ -438,29 +419,28 @@ impl serde::Serialize for UnserializableMessage {
 #[test_case(false; "append_message")]
 #[test_case(true; "replace_history")]
 fn failed_history_serialization_refuses_publication(replace: bool) {
-    let directory = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let mut session: Session<UnserializableMessage, Value, Value> =
         Session::new(ModelId::new("p", "model"), "/project");
-    session.save_to(directory.path()).unwrap();
-    let path = jsonl_path(directory.path(), session.id);
-    let before = fs::read(&path).unwrap();
+    session.save(&dir).unwrap();
+    let before = stored_payloads(&dir, session.id);
     if replace {
         session.replace_messages(vec![UnserializableMessage]);
     } else {
         session.push_message(UnserializableMessage);
     }
-    let error = session.save_to(directory.path()).unwrap_err();
+    let error = session.save(&dir).unwrap_err();
     assert!(error.to_string().contains(POST_TEXT));
-    assert_eq!(fs::read(path).unwrap(), before);
+    assert_eq!(stored_payloads(&dir, session.id), before);
 }
 
 #[test]
 fn agent_record_populates_an_empty_child_transcript() {
-    let directory = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     let child = register_child(&mut session, POST_AGENT);
-    session.save_to(directory.path()).unwrap();
-    let loaded = TestSession::load_from(session.id, directory.path()).unwrap();
+    session.save(&dir).unwrap();
+    let loaded = TestSession::load(session.id, &dir).unwrap();
     assert!(
         loaded
             .subagent_messages()
@@ -510,18 +490,18 @@ fn register_child(session: &mut TestSession, key: &str) -> AgentId {
     id
 }
 
-fn saved_fixture() -> (TempDir, TestSession) {
-    let dir = TempDir::new().unwrap();
+fn saved_fixture() -> (TempDir, StateDir, TestSession) {
+    let (tmp, dir) = state_dir();
     let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     session.resolve_legacy_mode(resolved_mode()).unwrap();
     session.push_message(user_message(POST_TEXT));
-    session.save_to(dir.path()).unwrap();
-    (dir, session)
+    session.save(&dir).unwrap();
+    (tmp, dir, session)
 }
 
 #[test]
 fn authoritative_replacement_removes_discarded_collections_and_fences_identical_content() {
-    let (dir, mut current) = saved_fixture();
+    let (_tmp, dir, mut current) = saved_fixture();
     let replacement = current.clone();
     let child = register_child(&mut current, POST_AGENT);
     current.push_state(plugin_record(
@@ -547,14 +527,14 @@ fn authoritative_replacement_removes_discarded_collections_and_fences_identical_
         Err(SessionError::IdMismatch { .. })
     ));
     assert_eq!(current.revision(), revision);
-    current.save_to(dir.path()).unwrap();
+    current.save(&dir).unwrap();
     let revision = current.revision();
     let history = current.history_identity();
     current.replace_authoritative(current.clone()).unwrap();
     assert!(current.revision() > revision);
     assert_eq!(current.history_identity(), history);
-    current.save_to(dir.path()).unwrap();
-    let loaded = TestSession::load_from(current.id, dir.path()).unwrap();
+    current.save(&dir).unwrap();
+    let loaded = TestSession::load(current.id, &dir).unwrap();
     assert_eq!(loaded.sequence_high_water(), high_water);
     assert!(loaded.next_state_seq() > high_water.unwrap());
     assert_same_session(&loaded, &current);
@@ -562,7 +542,7 @@ fn authoritative_replacement_removes_discarded_collections_and_fences_identical_
 
 #[test]
 fn journal_history_replacement_removes_absent_children_and_fences_identical_history() {
-    let (dir, mut session) = saved_fixture();
+    let (_tmp, dir, mut session) = saved_fixture();
     let root = session.root_agent_id().unwrap();
     let child = register_child(&mut session, POST_AGENT);
     let orphan = register_child(&mut session, ORPHAN_CHILD);
@@ -576,7 +556,7 @@ fn journal_history_replacement_removes_absent_children_and_fences_identical_hist
         (child, HistorySnapshot::new(vec![user_message(POST_TEXT)])),
     ]
     .into();
-    session.save_to(dir.path()).unwrap();
+    session.save(&dir).unwrap();
     session.replace_agent_revisions(
         session
             .agent_revisions()
@@ -598,7 +578,7 @@ fn journal_history_replacement_removes_absent_children_and_fences_identical_hist
         &[user_message(POST_TEXT)]
     );
     assert!(!session.adopt_subagent_history(ORPHAN_CHILD.into(), &stale));
-    session.save_to(dir.path()).unwrap();
+    session.save(&dir).unwrap();
     let revision = session.revision();
     session.replace_journal_histories(&histories);
     assert!(session.revision() > revision);
@@ -608,16 +588,13 @@ fn journal_history_replacement_removes_absent_children_and_fences_identical_hist
     Arc::make_mut(&mut pending.ids).push(MakimaId::generate());
     assert!(session.adopt_subagent_history(key, &pending));
     session.replace_journal_histories(&histories);
-    session.save_to(dir.path()).unwrap();
-    assert_same_session(
-        &TestSession::load_from(session.id, dir.path()).unwrap(),
-        &session,
-    );
+    session.save(&dir).unwrap();
+    assert_same_session(&TestSession::load(session.id, &dir).unwrap(), &session);
 }
 
 #[test]
 fn authoritative_replacement_keeps_removed_child_epoch_tombstones() {
-    let (dir, mut session) = saved_fixture();
+    let (_tmp, dir, mut session) = saved_fixture();
     let replacement = session.clone();
     register_child(&mut session, POST_AGENT);
     let stale = HistorySnapshot::new(vec![user_message(POST_TEXT)]);
@@ -628,9 +605,9 @@ fn authoritative_replacement_keeps_removed_child_epoch_tombstones() {
     session.replace_authoritative(session.clone()).unwrap();
     assert!(!session.adopt_subagent_history(POST_AGENT.into(), &stale));
     assert!(session.subagent_messages().is_empty());
-    session.save_to(dir.path()).unwrap();
+    session.save(&dir).unwrap();
     assert!(
-        TestSession::load_from(session.id, dir.path())
+        TestSession::load(session.id, &dir)
             .unwrap()
             .subagent_messages()
             .is_empty()
@@ -646,23 +623,31 @@ fn authoritative_replacement_keeps_removed_child_epoch_tombstones() {
 
 #[test]
 fn individual_prefix_replacements_preserve_sequence_high_water_after_restart() {
-    let (dir, mut session) = saved_fixture();
+    let (_tmp, dir, mut session) = saved_fixture();
     let high_water = session.next_state_seq() + POST_APPEND_COUNT as u64;
     session.push_state(plugin_record(high_water, Some(Value::Bool(true))));
     session.replace_state(Vec::new());
     session.replace_agent_revisions(Vec::new());
-    session.save_to(dir.path()).unwrap();
-    let session = TestSession::load_from(session.id, dir.path()).unwrap();
+    session.save(&dir).unwrap();
+    let session = TestSession::load(session.id, &dir).unwrap();
     assert_eq!(session.sequence_high_water(), Some(high_water));
     assert_eq!(session.next_state_seq(), high_water + 1);
 }
 
-fn records(dir: &Path, id: MakimaId) -> Vec<Value> {
-    fs::read(jsonl_path(dir, id))
+fn stored_payloads(dir: &StateDir, id: MakimaId) -> Vec<String> {
+    dir.store()
         .unwrap()
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-        .map(|line| serde_json::from_slice(line).unwrap())
+        .load_all(&id.to_string())
+        .unwrap()
+        .into_iter()
+        .map(|record| record.payload)
+        .collect()
+}
+
+fn stored_records(dir: &StateDir, id: MakimaId) -> Vec<Value> {
+    stored_payloads(dir, id)
+        .iter()
+        .map(|payload| serde_json::from_str(payload).unwrap())
         .collect()
 }
 
@@ -694,7 +679,7 @@ fn assert_retired_meta_absent(records: &[Value]) {
 
 #[test]
 fn unresolved_v2_config_survives_save_and_resolution() {
-    let tmp = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let id: MakimaId = FIXTURE_ID.parse().unwrap();
     let header = serde_json::json!({"t":"header", "v":2, "id":id, "model":"p/legacy-model", "cwd":"/legacy", "created_at":1});
     let meta = serde_json::json!({
@@ -704,36 +689,36 @@ fn unresolved_v2_config_survives_save_and_resolution() {
         "session_rules":[{"tool":"bash", "effect":"deny"}], "yolo":false,
         "plan_path":"plan.md", "plan_written":true
     });
-    fs::write(jsonl_path(tmp.path(), id), format!("{header}\n{meta}\n")).unwrap();
-    let mut session = TestSession::load_from(id, tmp.path()).unwrap();
+    publish_jsonl(&dir, format!("{header}\n{meta}\n").as_bytes());
+    let mut session = TestSession::load(id, &dir).unwrap();
     let legacy = session.meta.clone();
     session.meta.input_draft = Some(PENDING_DRAFT.into());
-    session.save_to(tmp.path()).unwrap();
-    let mut loaded = TestSession::load_from(id, tmp.path()).unwrap();
+    session.save(&dir).unwrap();
+    let mut loaded = TestSession::load(id, &dir).unwrap();
     assert_eq!(loaded.meta.mode, legacy.mode);
     assert_eq!(loaded.meta.thinking, legacy.thinking);
     assert_eq!(loaded.meta.session_options, legacy.session_options);
     assert!(loaded.meta.fast && loaded.meta.workflow);
-    assert_retired_meta_absent(&records(tmp.path(), id));
+    assert_retired_meta_absent(&stored_records(&dir, id));
     assert!(
-        records(tmp.path(), id)
+        stored_records(&dir, id)
             .last()
             .unwrap()
             .get("legacy_config")
             .is_some()
     );
-    loaded.save_to(tmp.path()).unwrap();
+    loaded.save(&dir).unwrap();
     loaded.push_message(user_message("before resolution"));
-    loaded.save_to(tmp.path()).unwrap();
-    let mut loaded = TestSession::load_from(id, tmp.path()).unwrap();
+    loaded.save(&dir).unwrap();
+    let mut loaded = TestSession::load(id, &dir).unwrap();
     loaded.resolve_legacy_mode(resolved_mode()).unwrap();
     let count = loaded.state().len();
     loaded.resolve_legacy_mode(resolved_mode()).unwrap();
     assert_eq!(loaded.state().len(), count);
-    loaded.save_to(tmp.path()).unwrap();
+    loaded.save(&dir).unwrap();
     loaded.push_message(user_message("after resolution"));
-    loaded.save_to(tmp.path()).unwrap();
-    let appended_records = records(tmp.path(), id);
+    loaded.save(&dir).unwrap();
+    let appended_records = stored_records(&dir, id);
     assert_retired_meta_absent(&appended_records);
     assert!(
         appended_records
@@ -742,8 +727,8 @@ fn unresolved_v2_config_survives_save_and_resolution() {
             .get("legacy_config")
             .is_none()
     );
-    loaded.save_to(tmp.path()).unwrap();
-    let loaded = TestSession::load_from(id, tmp.path()).unwrap();
+    loaded.save(&dir).unwrap();
+    let loaded = TestSession::load(id, &dir).unwrap();
     let view = loaded.latest_state().unwrap();
     let config = view.scopes[&loaded.root_agent_id()]
         .config
@@ -767,18 +752,18 @@ fn unresolved_v2_config_survives_save_and_resolution() {
     assert!(plan.written);
     assert!(plan.approved.is_none());
     assert_eq!(loaded.meta.input_draft.as_deref(), Some(PENDING_DRAFT));
-    let records = records(tmp.path(), id);
+    let records = stored_records(&dir, id);
     assert_retired_meta_absent(&records);
     assert!(records.last().unwrap().get("legacy_config").is_none());
 }
 
 #[test]
 fn config_and_rules_append_ignore_stale_legacy_payload_and_seed_only_once() {
-    let tmp = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     session.resolve_legacy_mode(resolved_mode()).unwrap();
     let root = session.root_agent_id().unwrap();
-    session.save_to(tmp.path()).unwrap();
+    session.save(&dir).unwrap();
     let mut config = session.root_config().unwrap().unwrap();
     config.fast = true;
     config
@@ -800,7 +785,7 @@ fn config_and_rules_append_ignore_stale_legacy_payload_and_seed_only_once() {
             yolo: Some(false),
         },
     });
-    session.save_to(tmp.path()).unwrap();
+    session.save(&dir).unwrap();
     let count = session.state().len();
     let stale_meta = serde_json::json!({
         "t":"meta", "title":"stale", "token_usage":null, "updated_at":3,
@@ -809,30 +794,23 @@ fn config_and_rules_append_ignore_stale_legacy_payload_and_seed_only_once() {
             "session_options":{"persistent":"stale"}, "session_rules":[], "yolo":true
         }
     });
-    writeln!(
-        OpenOptions::new()
-            .append(true)
-            .open(jsonl_path(tmp.path(), session.id))
-            .unwrap(),
-        "{stale_meta}"
-    )
-    .unwrap();
-    let mut loaded = TestSession::load_from(session.id, tmp.path()).unwrap();
+    append_jsonl(&dir, session.id, format!("{stale_meta}\n").as_bytes());
+    let mut loaded = TestSession::load(session.id, &dir).unwrap();
     assert!(loaded.legacy_config.is_none());
     loaded.resolve_legacy_mode(resolved_mode()).unwrap();
     assert_eq!(loaded.state().len(), count);
     let view = loaded.latest_state().unwrap();
     assert_eq!(view.scopes[&Some(root)].config.as_ref(), Some(&config));
     assert_eq!(view.scopes[&None].yolo, Some(false));
-    loaded.save_to(tmp.path()).unwrap();
-    let records = records(tmp.path(), session.id);
+    loaded.save(&dir).unwrap();
+    let records = stored_records(&dir, session.id);
     assert_retired_meta_absent(&records);
     assert!(records.last().unwrap().get("legacy_config").is_none());
 }
 
 #[test]
 fn fresh_root_binding_is_idempotent_and_not_legacy() {
-    let tmp = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     let root = AgentId::generate();
     session.bind_root_id(root).unwrap();
@@ -844,39 +822,36 @@ fn fresh_root_binding_is_idempotent_and_not_legacy() {
     assert!(agent.parent.is_none());
     assert!(!agent.legacy && !agent.ancestry_unknown);
     assert!(session.state().is_empty());
-    session.save_to(tmp.path()).unwrap();
-    assert_same_session(
-        &TestSession::load_from(session.id, tmp.path()).unwrap(),
-        &session,
-    );
+    session.save(&dir).unwrap();
+    assert_same_session(&TestSession::load(session.id, &dir).unwrap(), &session);
 }
 
 #[test_case(false; "fresh_root")]
 #[test_case(true; "published_root")]
 fn established_root_rebind_refuses_without_mutation_or_disk_changes(reload: bool) {
-    let tmp = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     let original = AgentId::generate();
     session.bind_root_id(original).unwrap();
     session.resolve_legacy_mode(resolved_mode()).unwrap();
-    session.save_to(tmp.path()).unwrap();
+    session.save(&dir).unwrap();
     if reload {
-        session = TestSession::load_from(session.id, tmp.path()).unwrap();
+        session = TestSession::load(session.id, &dir).unwrap();
     }
     let before = session.clone();
-    let bytes = fs::read(jsonl_path(tmp.path(), session.id)).unwrap();
+    let payloads = stored_payloads(&dir, session.id);
     let replacement = AgentId::generate();
     assert!(matches!(session.bind_root_id(replacement),
         Err(SessionError::RootIdMismatch { stored_id, given_id })
             if stored_id == original && given_id == replacement));
     assert_eq!(session.revision(), before.revision());
     assert_same_session(&session, &before);
-    assert_eq!(fs::read(jsonl_path(tmp.path(), session.id)).unwrap(), bytes);
+    assert_eq!(stored_payloads(&dir, session.id), payloads);
 }
 
 #[test]
 fn legacy_config_resolution_seeds_host_config_once_and_preserves_metadata() {
-    let tmp = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let mut session = TestSession::new(ModelId::new("p", "legacy-model"), "/legacy");
     let legacy_meta = session.meta.clone();
     let config = StoredAgentConfig {
@@ -901,8 +876,8 @@ fn legacy_config_resolution_seeds_host_config_once_and_preserves_metadata() {
     session.resolve_legacy_mode(resolved_mode()).unwrap();
     assert_eq!(session.revision(), revision);
     assert_eq!(session.meta, legacy_meta);
-    session.save_to(tmp.path()).unwrap();
-    let loaded = TestSession::load_from(session.id, tmp.path()).unwrap();
+    session.save(&dir).unwrap();
+    let loaded = TestSession::load(session.id, &dir).unwrap();
     assert_same_session(&loaded, &session);
     assert_eq!(
         loaded.latest_state().unwrap().scopes[&Some(root)]
@@ -916,7 +891,7 @@ fn legacy_config_resolution_seeds_host_config_once_and_preserves_metadata() {
 #[test_case(true, false; "canonical_value_wins")]
 #[test_case(true, true; "canonical_tombstone_wins")]
 fn legacy_plan_migration_respects_canonical_presence(canonical: bool, tombstone: bool) {
-    let tmp = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let mut session = TestSession::new(ModelId::new("p", "model"), "/tmp");
     let root = AgentId::generate();
     session.bind_root_id(root).unwrap();
@@ -938,8 +913,8 @@ fn legacy_plan_migration_respects_canonical_presence(canonical: bool, tombstone:
         }
         session.push_state(record);
     }
-    session.save_to(tmp.path()).unwrap();
-    let loaded = TestSession::load_from(session.id, tmp.path()).unwrap();
+    session.save(&dir).unwrap();
+    let loaded = TestSession::load(session.id, &dir).unwrap();
     let view = loaded.latest_state().unwrap();
     let value = &view.scopes[&None].plugins[PLAN_STATE_KEY].value;
     if canonical {
@@ -951,20 +926,20 @@ fn legacy_plan_migration_respects_canonical_presence(canonical: bool, tombstone:
         assert!(plans[&root].approved.is_none());
     }
     let mut loaded = loaded;
-    loaded.save_to(tmp.path()).unwrap();
-    let reloaded = TestSession::load_from(session.id, tmp.path()).unwrap();
+    loaded.save(&dir).unwrap();
+    let reloaded = TestSession::load(session.id, &dir).unwrap();
     assert_eq!(loaded.state(), reloaded.state());
 }
 
 #[test_case(2; "v2")]
 #[test_case(3; "v3")]
 fn plan_metadata_is_load_only_and_root_rekey_preserves_plan_map(version: u32) {
-    let tmp = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let id: MakimaId = FIXTURE_ID.parse().unwrap();
     let header = serde_json::json!({"t":"header", "v":version, "id":id, "model":"p/model", "cwd":"/tmp", "created_at":1});
     let meta = serde_json::json!({"t":"meta", "title":"plan", "token_usage":null, "updated_at":2, "plan_path":"legacy.md", "plan_written":true});
-    fs::write(jsonl_path(tmp.path(), id), format!("{header}\n{meta}\n")).unwrap();
-    let mut session = TestSession::load_from(id, tmp.path()).unwrap();
+    publish_jsonl(&dir, format!("{header}\n{meta}\n").as_bytes());
+    let mut session = TestSession::load(id, &dir).unwrap();
     let previous = session.root_agent_id().unwrap();
     let root = AgentId::generate();
     session.bind_root_id(root).unwrap();
@@ -981,18 +956,25 @@ fn plan_metadata_is_load_only_and_root_rekey_preserves_plan_map(version: u32) {
     assert_eq!(plans[&root].path, Path::new("legacy.md"));
     assert!(plans[&root].written);
     assert!(plans[&root].approved.is_none());
-    session.save_to(tmp.path()).unwrap();
-    assert_retired_meta_absent(&records(tmp.path(), id));
-    let loaded = TestSession::load_from(id, tmp.path()).unwrap();
+    session.save(&dir).unwrap();
+    assert_retired_meta_absent(&stored_records(&dir, id));
+    let loaded = TestSession::load(id, &dir).unwrap();
     assert_eq!(loaded.state(), session.state());
 }
 
-#[test_case(None, false, false; "metadata_only")]
-#[test_case(Some(&["replacement prompt", "second prompt"]), false, false; "replace_queue")]
-#[test_case(Some(&[]), false, false; "clear_queue")]
-#[test_case(Some(&["superseded prompt"]), true, false; "reset_from_meta")]
-#[test_case(None, false, true; "clear_on_root_fork")]
-fn v2_queue_folds_into_draft_on_load_and_migration(
+#[test_case(2, None, false, false; "v2_metadata_only")]
+#[test_case(2, Some(&["replacement prompt", "second prompt"]), false, false; "v2_replace_queue")]
+#[test_case(2, Some(&[]), false, false; "v2_clear_queue")]
+#[test_case(2, Some(&["superseded prompt"]), true, false; "v2_reset_from_meta")]
+#[test_case(2, None, false, true; "v2_clear_on_root_fork")]
+#[test_case(3, None, false, false; "v3_metadata_only")]
+#[test_case(3, Some(&["replacement prompt", "second prompt"]), false, false; "v3_replace_queue")]
+#[test_case(3, Some(&[]), false, false; "v3_clear_queue")]
+#[test_case(3, Some(&["superseded prompt"]), true, false; "v3_reset_from_meta")]
+#[test_case(3, None, false, true; "v3_clear_on_root_fork")]
+#[test_case(3, Some(&["", "  ", "kept prompt"]), false, false; "v3_blank_prompts_dropped")]
+fn legacy_queue_is_exposed_on_load_and_dropped_by_migration(
+    version: u32,
     queued_record: Option<&[&str]>,
     reset_meta: bool,
     root_fork: bool,
@@ -1000,11 +982,10 @@ fn v2_queue_folds_into_draft_on_load_and_migration(
     const QUEUED: &str = "legacy queued prompt";
     const NEW_DRAFT: &str = "new draft";
     const FORK_NOTE: &str = "rewound";
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+    let (_tmp, dir) = state_dir();
     let id: MakimaId = FIXTURE_ID.parse().unwrap();
     let mut legacy = vec![
-        serde_json::json!({"t":"header", "v":2, "id":id, "model":"p/model", "cwd":"/tmp", "created_at":1}),
+        serde_json::json!({"t":"header", "v":version, "id":id, "model":"p/model", "cwd":"/tmp", "created_at":1}),
         serde_json::json!({"t":"meta", "title":"legacy", "token_usage":null, "updated_at":2, "input_draft":PENDING_DRAFT, "queued_messages":[QUEUED]}),
     ];
     if let Some(messages) = queued_record {
@@ -1026,45 +1007,102 @@ fn v2_queue_folds_into_draft_on_load_and_migration(
         };
         legacy.push(serde_json::to_value(fork).unwrap());
     }
-    let expected_draft = if reset_meta {
-        PENDING_DRAFT.to_owned()
+    let (expected_draft, expected_queue) = if reset_meta {
+        (PENDING_DRAFT, Vec::new())
     } else if root_fork {
-        NEW_DRAFT.to_owned()
+        (NEW_DRAFT, Vec::new())
     } else if let Some(messages) = queued_record {
-        [NEW_DRAFT]
-            .into_iter()
-            .chain(messages.iter().copied())
-            .collect::<Vec<_>>()
-            .join("\n\n")
+        (
+            NEW_DRAFT,
+            messages
+                .iter()
+                .copied()
+                .filter(|message| !message.trim().is_empty())
+                .collect(),
+        )
     } else {
-        format!("{PENDING_DRAFT}\n\n{QUEUED}")
+        (PENDING_DRAFT, vec![QUEUED])
     };
     let legacy = encode_records(&legacy).unwrap();
-    let path = jsonl_path(dir, id);
-    fs::write(&path, &legacy).unwrap();
+    publish_jsonl(&dir, &legacy);
 
-    let session = TestSession::load_from(id, dir).unwrap();
-    assert_eq!(
-        session.meta.input_draft.as_deref(),
-        Some(expected_draft.as_str())
-    );
+    let mut session = TestSession::load(id, &dir).unwrap();
+    assert_eq!(session.meta.input_draft.as_deref(), Some(expected_draft));
     assert_eq!(session.messages().len(), usize::from(root_fork));
-    assert_eq!(fs::read(&path).unwrap(), legacy);
+    assert_eq!(stored_payloads(&dir, id), jsonl_payloads(&legacy));
+    assert_eq!(session.take_legacy_queue(), expected_queue);
 
-    migrate_before_append(dir, &session).unwrap();
-    let archive = archive_dir_for(dir, id).join("v2.jsonl");
-    assert_eq!(fs::read(archive).unwrap(), legacy);
+    initialize(&dir, &session);
     assert!(
-        records(dir, id)
+        stored_records(&dir, id)
             .iter()
             .all(|record| { record["t"] != "queued" && record.get("queued_messages").is_none() })
     );
-    let migrated = TestSession::load_from(id, dir).unwrap();
-    assert_eq!(
-        migrated.meta.input_draft.as_deref(),
-        Some(expected_draft.as_str())
-    );
+    let mut migrated = TestSession::load(id, &dir).unwrap();
+    assert_eq!(migrated.meta.input_draft.as_deref(), Some(expected_draft));
     assert_eq!(migrated.messages(), session.messages());
+    assert!(migrated.take_legacy_queue().is_empty());
+}
+
+#[test_case(false; "retry_finishes_it")]
+#[test_case(true; "owner_reclaim_finishes_it")]
+fn retried_rewrite_finishes_an_interrupted_swap(reclaim_first: bool) {
+    let (_tmp, dir) = state_dir();
+    let id: MakimaId = FIXTURE_ID.parse().unwrap();
+    let legacy = encode_records(&[
+        serde_json::json!({"t":"header", "v":3, "id":id, "model":"p/model", "cwd":"/tmp", "created_at":1}),
+        serde_json::json!({"t":"meta", "title":"legacy", "token_usage":null, "updated_at":2}),
+    ])
+    .unwrap();
+    publish_jsonl(&dir, &legacy);
+    let session = TestSession::load(id, &dir).unwrap();
+    let local = store::local(&dir).unwrap();
+
+    with_lease(&dir, &id.to_string(), |store, lease| {
+        local.fail_rewrite_steps(Some(StoreError::Busy));
+        assert!(matches!(
+            initialize_session(store, lease, &session),
+            Err(SessionError::Store(StoreError::Busy))
+        ));
+        local.fail_rewrite_steps(None);
+        if reclaim_first {
+            assert_eq!(
+                store
+                    .claim(&id.to_string(), lease.pid, Some(lease))
+                    .unwrap(),
+                Some(lease.clone())
+            );
+        }
+
+        let ack = initialize_session(store, lease, &session).unwrap();
+
+        let head = store.journal_head(&id.to_string()).unwrap().unwrap();
+        assert_eq!(
+            (head.log_version, head.next_ord),
+            (LOG_FORMAT_VERSION, ack.next_ord)
+        );
+    });
+}
+
+#[test]
+fn rewrite_refuses_a_legacy_queue_nobody_adopted() {
+    let (_tmp, dir) = state_dir();
+    let id: MakimaId = FIXTURE_ID.parse().unwrap();
+    let legacy = encode_records(&[
+        serde_json::json!({"t":"header", "v":3, "id":id, "model":"p/model", "cwd":"/tmp", "created_at":1}),
+        serde_json::json!({"t":"queued", "messages":["queued prompt"]}),
+    ])
+    .unwrap();
+    publish_jsonl(&dir, &legacy);
+    let session = TestSession::load(id, &dir).unwrap();
+
+    with_lease(&dir, &id.to_string(), |store, lease| {
+        let error = initialize_session(store, lease, &session).unwrap_err();
+        assert!(
+            matches!(error, SessionError::LegacyQueueNotAdopted { session_id } if session_id == id)
+        );
+    });
+    assert_eq!(stored_payloads(&dir, id), jsonl_payloads(&legacy));
 }
 
 #[test_case("unique", true; "unique_child")]
@@ -1075,7 +1113,7 @@ fn v2_queue_folds_into_draft_on_load_and_migration(
 #[test_case("missing", false; "missing_transcript")]
 fn v2_post_links_migrate_to_durable_ids_and_survive_rewrite(case: &str, available: bool) {
     const KEY: &str = "legacy-post-child";
-    let tmp = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let id: MakimaId = FIXTURE_ID.parse().unwrap();
     let header = serde_json::json!({"t":"header", "v":2, "id":id, "model":"p/m", "cwd":"/tmp", "created_at":1});
     let child = serde_json::json!({
@@ -1101,12 +1139,11 @@ fn v2_post_links_migrate_to_durable_ids_and_survive_rewrite(case: &str, availabl
     } else {
         serde_json::json!({"t":"sub_msg", "sub":KEY, "d":user_message(POST_TEXT)}).to_string()
     };
-    fs::write(
-        jsonl_path(tmp.path(), id),
-        format!("{header}\n{root_message}\n{meta}\n{post}\n{child_post}\n{history}\n"),
-    )
-    .unwrap();
-    let loaded = TestSession::load_from(id, tmp.path()).unwrap();
+    publish_jsonl(
+        &dir,
+        format!("{header}\n{root_message}\n{meta}\n{post}\n{child_post}\n{history}\n").as_bytes(),
+    );
+    let loaded = TestSession::load(id, &dir).unwrap();
     let target = loaded.posts()[0].post.agent.clone();
     assert_eq!(loaded.posts()[0].agent, None);
     assert_eq!(loaded.posts()[0].after_message, loaded.message_id(0));
@@ -1133,37 +1170,34 @@ fn v2_post_links_migrate_to_durable_ids_and_survive_rewrite(case: &str, availabl
         assert!(child.after_message.is_some());
         assert_eq!(child.post.agent, target);
     }
-    migrate_before_append(tmp.path(), &loaded).unwrap();
-    let rewritten = TestSession::load_from(id, tmp.path()).unwrap();
+    initialize(&dir, &loaded);
+    let rewritten = TestSession::load(id, &dir).unwrap();
     assert_eq!(rewritten.posts(), loaded.posts());
 }
 
 #[test_case(serde_json::json!({"chat": null, "text": POST_TEXT}); "flattened_post")]
 #[test_case(serde_json::json!({"after_message": 1, "post": {"text": POST_TEXT}}); "positional_anchor")]
 fn v3_rejects_legacy_post_shapes(post: Value) {
-    let tmp = TempDir::new().unwrap();
     let id: MakimaId = FIXTURE_ID.parse().unwrap();
     let header = serde_json::json!({"t":"header", "v":3, "id":id, "model":"p/m", "cwd":"/tmp", "created_at":1});
     let post = serde_json::json!({"t":"post", "d":post});
-    fs::write(jsonl_path(tmp.path(), id), format!("{header}\n{post}\n")).unwrap();
     assert!(matches!(
-        TestSession::load_from(id, tmp.path()),
+        load_jsonl::<Value, Value, Value>(format!("{header}\n{post}\n").as_bytes(), FIXTURE_ID),
         Err(SessionError::UnreadableRecord { line: 2, .. })
     ));
 }
 
 /// A v3 log names every model by `provider/model-id` text: the header, the
 /// root config and its pending fast option, a child's spawn selection, and the
-/// usage keyed by bare id. It loads structured, and the first append archives
-/// it and rewrites it as the current version.
+/// usage keyed by bare id. It loads structured, and the first append rewrites
+/// it as the current version; a later one leaves the rewrite alone.
 #[test]
-fn v3_models_load_structured_and_migrate_before_append() {
+fn v3_models_load_structured_and_upgrade_once_before_append() {
     const V3_PROVIDER: &str = "openrouter";
     const V3_MODEL: &str = "openai/gpt-oss-120b";
     const V3_SPEC: &str = "openrouter/openai/gpt-oss-120b";
     const CHILD_SPEC: &str = "anthropic/claude-haiku-4";
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+    let (_tmp, dir) = state_dir();
     let id: MakimaId = FIXTURE_ID.parse().unwrap();
     let root = AgentId::generate();
     let child = AgentId::generate();
@@ -1189,11 +1223,10 @@ fn v3_models_load_structured_and_migrate_before_append() {
         serde_json::json!({"t":"usage", "token_usage":null, "usage_by_model":{V3_MODEL:{"input":7}}}),
     ];
     let legacy = encode_records(&records).unwrap();
-    let path = jsonl_path(dir, id);
-    fs::write(&path, &legacy).unwrap();
+    publish_jsonl(&dir, &legacy);
 
     let model = ModelId::new(V3_PROVIDER, V3_MODEL);
-    let loaded = TestSession::load_from(id, dir).unwrap();
+    let loaded = TestSession::load(id, &dir).unwrap();
     assert_eq!(loaded.model, model);
     let state = loaded.latest_state().unwrap();
     let config = state.scopes[&Some(root)].config.as_ref().unwrap();
@@ -1211,16 +1244,21 @@ fn v3_models_load_structured_and_migrate_before_append() {
     assert!(spawned.model.settings.thinking.is_some());
     assert_eq!(loaded.usage_by_model()[&model].input, 7);
 
-    migrate_before_append(dir, &loaded).unwrap();
-    assert_eq!(
-        fs::read(archive_dir_for(dir, id).join("v3.jsonl")).unwrap(),
-        legacy
-    );
-    let rewritten = fs::read_to_string(&path).unwrap();
-    assert!(!rewritten.contains(V3_SPEC));
-    let header: Value = serde_json::from_str(rewritten.lines().next().unwrap()).unwrap();
-    assert_eq!(header["v"], super::LOG_FORMAT_VERSION);
-    let reloaded = TestSession::load_from(id, dir).unwrap();
+    initialize(&dir, &loaded);
+    let rewritten = stored_payloads(&dir, id);
+    assert!(rewritten.iter().all(|payload| !payload.contains(V3_SPEC)));
+    let header: Value = serde_json::from_str(&rewritten[0]).unwrap();
+    assert_eq!(header["v"], LOG_FORMAT_VERSION);
+    let head = dir
+        .store()
+        .unwrap()
+        .journal_head(&id.to_string())
+        .unwrap()
+        .unwrap();
+    assert_eq!(head.log_version, LOG_FORMAT_VERSION);
+    initialize(&dir, &loaded);
+    assert_eq!(stored_payloads(&dir, id), rewritten);
+    let reloaded = TestSession::load(id, &dir).unwrap();
     assert_same_session(&reloaded, &loaded);
     assert_eq!(reloaded.usage_by_model(), loaded.usage_by_model());
 }
@@ -1231,7 +1269,7 @@ fn v3_models_load_structured_and_migrate_before_append() {
 fn v3_usage_follows_the_provider_each_model_was_configured_under() {
     const FIRST: &str = "anthropic/claude-haiku-4";
     const SECOND: &str = "openrouter/openai/gpt-oss-120b";
-    let tmp = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let id: MakimaId = FIXTURE_ID.parse().unwrap();
     let root = AgentId::generate();
     let config = |seq: u64, model: &str| {
@@ -1247,13 +1285,9 @@ fn v3_usage_follows_the_provider_each_model_was_configured_under() {
         serde_json::json!({"t":"usage", "token_usage":null, "usage_by_model":{
             "claude-haiku-4":{"input":3}, "openai/gpt-oss-120b":{"input":5}}}),
     ];
-    fs::write(
-        jsonl_path(tmp.path(), id),
-        encode_records(&records).unwrap(),
-    )
-    .unwrap();
+    publish_jsonl(&dir, &encode_records(&records).unwrap());
 
-    let loaded = TestSession::load_from(id, tmp.path()).unwrap();
+    let loaded = TestSession::load(id, &dir).unwrap();
     let usage = loaded.usage_by_model();
     assert_eq!(usage.len(), 2);
     assert_eq!(usage[&ModelId::new("anthropic", "claude-haiku-4")].input, 3);
@@ -1265,16 +1299,15 @@ fn v3_usage_follows_the_provider_each_model_was_configured_under() {
 
 #[test]
 fn v3_unparseable_model_text_is_unreadable() {
-    let tmp = TempDir::new().unwrap();
-    let id: MakimaId = FIXTURE_ID.parse().unwrap();
-    let header = serde_json::json!({"t":"header", "v":3, "id":id, "model":"no-provider", "cwd":"/tmp", "created_at":1});
-    fs::write(jsonl_path(tmp.path(), id), format!("{header}\n")).unwrap();
-    assert!(TestSession::load_from(id, tmp.path()).is_err());
+    let header = serde_json::json!({"t":"header", "v":3, "id":FIXTURE_ID, "model":"no-provider", "cwd":"/tmp", "created_at":1});
+    assert!(
+        load_jsonl::<Value, Value, Value>(format!("{header}\n").as_bytes(), FIXTURE_ID).is_err()
+    );
 }
 
 #[test]
 fn v2_migration_preserves_legacy_metadata_and_resolves_mode_only_on_request() {
-    let tmp = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let id: MakimaId = FIXTURE_ID.parse().unwrap();
     let header = serde_json::json!({"t":"header", "v":2, "id":id, "model":"p/legacy-model", "cwd":"/legacy", "created_at":1});
     let child = serde_json::json!({
@@ -1291,9 +1324,8 @@ fn v2_migration_preserves_legacy_metadata_and_resolves_mode_only_on_request() {
     });
     let orphan =
         serde_json::json!({"t":"sub_msg", "sub":"orphan", "d":user_message("orphan history")});
-    let path = jsonl_path(tmp.path(), id);
-    fs::write(&path, format!("{header}\n{meta}\n{orphan}\n")).unwrap();
-    let mut session = TestSession::load_from(id, tmp.path()).unwrap();
+    publish_jsonl(&dir, format!("{header}\n{meta}\n{orphan}\n").as_bytes());
+    let mut session = TestSession::load(id, &dir).unwrap();
     let root = session.root_agent_id().unwrap();
     assert_eq!(
         session.meta.mode,
@@ -1351,15 +1383,15 @@ fn v2_migration_preserves_legacy_metadata_and_resolves_mode_only_on_request() {
         "original-conversation"
     );
     let legacy_meta = session.meta.clone();
-    session.save_to(tmp.path()).unwrap();
-    let mut session = TestSession::load_from(id, tmp.path()).unwrap();
+    session.save(&dir).unwrap();
+    let mut session = TestSession::load(id, &dir).unwrap();
     assert_eq!(session.meta, legacy_meta);
     assert_eq!(session.root_agent_id(), Some(root));
     let rewritten = session.subagent_history_snapshot("orphan").unwrap();
     assert_eq!(rewritten.messages, orphan.messages);
     assert_eq!(rewritten.ids, orphan.ids);
     assert_eq!(rewritten.conversation, orphan.conversation);
-    assert!(records(tmp.path(), id).iter().all(|record| {
+    assert!(stored_records(&dir, id).iter().all(|record| {
         record["t"] != "sub_msg"
             && record.get("subagents").is_none()
             && record.get("subagent_conversations").is_none()
@@ -1376,8 +1408,8 @@ fn v2_migration_preserves_legacy_metadata_and_resolves_mode_only_on_request() {
     let revision = session.revision();
     session.resolve_legacy_mode(resolved_mode()).unwrap();
     assert_eq!(session.revision(), revision);
-    session.save_to(tmp.path()).unwrap();
-    let reloaded = TestSession::load_from(id, tmp.path()).unwrap();
+    session.save(&dir).unwrap();
+    let reloaded = TestSession::load(id, &dir).unwrap();
     assert_same_session(&reloaded, &session);
     let config = reloaded.latest_state().unwrap().scopes[&Some(root)]
         .config
@@ -1398,22 +1430,16 @@ fn v2_migration_preserves_legacy_metadata_and_resolves_mode_only_on_request() {
 #[test_case(b"{\"t\":\"state\",\"d\":{}}\n"; "malformed_state")]
 #[test_case(b"{\"t\":\"agent\",\"seq\":1,\"d\":{}}\n"; "malformed_agent")]
 fn malformed_v3_records_refuse_load_without_modifying_disk(record: &[u8]) {
-    let tmp = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
-    session.save_to(tmp.path()).unwrap();
-    let path = jsonl_path(tmp.path(), session.id);
-    OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .unwrap()
-        .write_all(record)
-        .unwrap();
-    let bytes = fs::read(&path).unwrap();
+    session.save(&dir).unwrap();
+    append_jsonl(&dir, session.id, record);
+    let payloads = stored_payloads(&dir, session.id);
     assert!(matches!(
-        TestSession::load_from(session.id, tmp.path()),
+        TestSession::load(session.id, &dir),
         Err(SessionError::UnreadableRecord { .. })
     ));
-    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(stored_payloads(&dir, session.id), payloads);
 }
 
 fn user_message(text: &str) -> Value {
@@ -1431,18 +1457,98 @@ fn text_message(role: &str, text: &str) -> Value {
     })
 }
 
-fn write_jsonl(path: &Path, session: &TestSession) {
-    let mut file = std::fs::File::create(path).unwrap();
-    write_full_session(&mut file, session).unwrap();
+fn state_dir() -> (TempDir, StateDir) {
+    let tmp = TempDir::new().unwrap();
+    let dir = StateDir::from_path(tmp.path().to_path_buf());
+    (tmp, dir)
 }
 
-fn append_raw_msg(path: &Path, message: Value) {
-    // Tag first, matching the `SessionRecord` layout the real appends write:
-    // the scan classifies lines by that prefix.
-    let record = format!(r#"{{"t":"msg","d":{message}}}"#);
-    let mut file = OpenOptions::new().append(true).open(path).unwrap();
-    file.write_all(record.as_bytes()).unwrap();
-    file.write_all(b"\n").unwrap();
+fn sessions_dir(dir: &StateDir) -> PathBuf {
+    dir.path().join(SESSIONS_DIR)
+}
+
+fn session_jsonl(session: &TestSession) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    write_full_session(&mut bytes, session).unwrap();
+    bytes
+}
+
+/// Tag first, matching the `SessionRecord` layout the real appends write:
+/// the summary fold classifies records by that prefix.
+fn raw_msg(message: Value) -> String {
+    format!("{{\"t\":\"msg\",\"d\":{message}}}\n")
+}
+
+fn jsonl_payloads(bytes: &[u8]) -> Vec<String> {
+    journal_records(bytes)
+        .unwrap()
+        .into_iter()
+        .map(|record| record.payload)
+        .collect()
+}
+
+fn with_lease<R>(dir: &StateDir, id: &str, write: impl FnOnce(&dyn Store, &LeaseToken) -> R) -> R {
+    let store = dir.store().unwrap();
+    let lease = store.claim(id, process::id(), None).unwrap().unwrap();
+    let result = write(store.as_ref(), &lease);
+    store.release(&lease).unwrap();
+    result
+}
+
+/// Puts raw JSONL into the store as the importer would, replacing any
+/// journal the session already has.
+fn publish_jsonl(dir: &StateDir, bytes: &[u8]) {
+    let header_line = bytes.split(|byte| *byte == b'\n').next().unwrap();
+    let header: Value = serde_json::from_slice(header_line).unwrap();
+    let id = header["id"].as_str().unwrap().to_owned();
+    let store = dir.store().unwrap();
+    if store.journal_head(&id).unwrap().is_some() {
+        store.delete_session(&id, None).unwrap();
+    }
+    let session = NewSession {
+        id: id.clone(),
+        cwd: CwdKey::new(header["cwd"].as_str().unwrap()),
+        parent_id: header["parent"]["session"].as_str().map(str::to_owned),
+        model: header["model"].to_string(),
+        log_version: u32::try_from(header["v"].as_u64().unwrap()).unwrap(),
+        created_at: header["created_at"].as_u64().unwrap_or_default(),
+    };
+    with_lease(dir, &id, |store, lease| {
+        store
+            .publish_session(lease, session, journal_records(bytes).unwrap())
+            .unwrap();
+    });
+}
+
+fn append_jsonl(dir: &StateDir, id: MakimaId, bytes: &[u8]) {
+    let id = id.to_string();
+    with_lease(dir, &id, |store, lease| {
+        let head = store.journal_head(&id).unwrap().unwrap();
+        store
+            .append(lease, &id, head.next_ord, journal_records(bytes).unwrap())
+            .unwrap();
+    });
+}
+
+fn claim_foreign(dir: &StateDir, id: MakimaId) {
+    let store = dir.store().unwrap();
+    let lease = store.claim(&id.to_string(), FAKE_LOCK_PID, None).unwrap();
+    assert!(lease.is_some());
+}
+
+fn next_ord(dir: &StateDir, id: MakimaId) -> u64 {
+    dir.store()
+        .unwrap()
+        .journal_head(&id.to_string())
+        .unwrap()
+        .unwrap()
+        .next_ord
+}
+
+fn initialize(dir: &StateDir, session: &TestSession) {
+    with_lease(dir, &session.id.to_string(), |store, lease| {
+        initialize_session(store, lease, session).unwrap();
+    });
 }
 
 #[test]
@@ -1475,8 +1581,7 @@ fn prune_orphans_drops_unreachable_tool_state() {
 
 #[test]
 fn roundtrip_save_load() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+    let (_tmp, dir) = state_dir();
     let mut session: TestSession = Session::new(
         ModelId::new("anthropic", "claude-sonnet-4"),
         "/home/test/project",
@@ -1487,9 +1592,9 @@ fn roundtrip_save_load() {
         "tool-1".into(),
         vec![user_message("sub-prompt"), assistant_message("sub-reply")],
     );
-    session.save_to(dir).unwrap();
+    session.save(&dir).unwrap();
 
-    let loaded = TestSession::load_from(session.id, dir).unwrap();
+    let loaded = TestSession::load(session.id, &dir).unwrap();
     assert_eq!(loaded.id, session.id);
     assert_eq!(loaded.model, ModelId::new("anthropic", "claude-sonnet-4"));
     assert_eq!(loaded.cwd, "/home/test/project");
@@ -1497,59 +1602,9 @@ fn roundtrip_save_load() {
     assert_eq!(loaded.subagent_messages["tool-1"].len(), 2);
 }
 
-#[cfg(windows)]
-#[test_case(false; "unblocked")]
-#[test_case(true; "sharing_violation")]
-fn v2_migration_publishes_durable_files(blocked: bool) {
-    let dir = TempDir::new().unwrap();
-    let dir = dir.path();
-    let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
-    session.save_to(dir).unwrap();
-    let path = jsonl_path(dir, session.id);
-    let original = fs::read(&path).unwrap();
-    let mut records: Vec<Value> = original
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-        .map(|line| serde_json::from_slice(line).unwrap())
-        .collect();
-    records[0]["v"] = Value::from(super::LEGACY_LOG_FORMAT_VERSION);
-    let legacy = encode_records(&records).unwrap();
-    fs::write(&path, &legacy).unwrap();
-    let lease = session_lock::claim(dir, &session.id).unwrap().unwrap();
-    let guard = lease.publication_guard();
-    let entry_count = fs::read_dir(dir).unwrap().count();
-    let archive = archive_dir_for(dir, session.id).join("v2.jsonl");
-    let migrate = || guard.publish(|| super::initialize_session_log(dir, &session));
-    if blocked {
-        let _blocker = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .open(&path)
-            .unwrap();
-        assert!(matches!(
-            migrate().unwrap().unwrap(),
-            Err(SessionError::Storage(StorageError::Io(_)))
-        ));
-        assert_eq!(fs::read(&path).unwrap(), legacy);
-        assert_eq!(fs::read_dir(dir).unwrap().count(), entry_count + 1);
-        assert_eq!(fs::read(&archive).unwrap(), legacy);
-    }
-
-    migrate().unwrap().unwrap().unwrap();
-    assert_eq!(fs::read_dir(dir).unwrap().count(), entry_count + 1);
-    assert_eq!(fs::read_dir(archive.parent().unwrap()).unwrap().count(), 1);
-    assert_eq!(fs::read(&path).unwrap(), original);
-    assert_eq!(fs::read(&archive).unwrap(), legacy);
-    for path in [&path, &archive] {
-        let attributes = fs::metadata(path).unwrap().file_attributes();
-        assert_eq!(attributes & FILE_ATTRIBUTE_TEMPORARY, 0);
-    }
-}
-
 #[test]
 fn roundtrip_usage_by_model() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+    let (_tmp, dir) = state_dir();
     let mut session: TestSession =
         Session::new(ModelId::new("anthropic", "claude-sonnet-4"), "/project");
     session.add_model_usage(
@@ -1571,9 +1626,9 @@ fn roundtrip_usage_by_model() {
             ..Default::default()
         },
     );
-    session.save_to(dir).unwrap();
+    session.save(&dir).unwrap();
 
-    let loaded = TestSession::load_from(session.id, dir).unwrap();
+    let loaded = TestSession::load(session.id, &dir).unwrap();
     let sonnet = &loaded.usage_by_model()[&model_id("claude-sonnet-4")];
     assert_eq!(sonnet.input, 100);
     assert_eq!(sonnet.output, 20);
@@ -1599,11 +1654,9 @@ fn usage(input: u32, cost: Option<f64>) -> StoredTokenUsage {
 }
 
 /// The usage entry the last saved meta record holds for {model}.
-fn saved_usage(dir: &Path, id: MakimaId, model: &ModelId) -> Value {
-    let text = fs::read_to_string(jsonl_path(dir, id)).unwrap();
-    let meta = text
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+fn saved_usage(dir: &StateDir, id: MakimaId, model: &ModelId) -> Value {
+    let meta = stored_records(dir, id)
+        .into_iter()
         .rfind(|record| record["t"] == "meta")
         .expect("saved session has a meta record");
     meta["usage_by_model"]
@@ -1624,21 +1677,15 @@ fn unpriced_usage_entry_stays_unpriced_on_disk() {
         r#"{{"t":"header","v":2,"id":"{FIXTURE_ID}","model":"p/m","cwd":"/","created_at":0}}
 {{"t":"meta","title":"t","token_usage":null,"updated_at":0,"usage_by_model":{{"m":{{"input":7,"output":3}}}}}}"#
     );
-    let tmp = TempDir::new().unwrap();
-    fs::write(
-        tmp.path().join(format!("{FIXTURE_ID}.jsonl")),
-        format!("{json}\n"),
-    )
-    .unwrap();
+    let (_tmp, dir) = state_dir();
+    publish_jsonl(&dir, format!("{json}\n").as_bytes());
 
-    let mut loaded = TestSession::load_from(id, tmp.path()).unwrap();
+    let mut loaded = TestSession::load(id, &dir).unwrap();
     let entry = loaded.usage_by_model()[&model_id("m")];
     assert_eq!(entry.cost, None, "no key means unpriced, not free");
     assert_eq!((entry.input, entry.output), (7, 3));
 
-    let dir = tmp.path().join("rewritten");
-    fs::create_dir(&dir).unwrap();
-    loaded.save_to(&dir).unwrap();
+    loaded.save(&dir).unwrap();
     assert!(
         saved_usage(&dir, id, &model_id("m")).get("cost").is_none(),
         "an unpriced entry writes no cost key"
@@ -1650,18 +1697,17 @@ fn unpriced_usage_entry_stays_unpriced_on_disk() {
 /// the earlier ones paid.
 #[test]
 fn recorded_costs_survive_a_reload_and_keep_adding_up() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+    let (_tmp, dir) = state_dir();
     let mut session: TestSession =
         Session::new(ModelId::new("anthropic", "claude-sonnet-4"), "/project");
     session.add_model_usage(&model_id("claude-sonnet-4"), usage(100, Some(SONNET_COST)));
     session.add_model_usage(&model_id("claude-haiku-4"), usage(30, None));
-    session.save_to(dir).unwrap();
+    session.save(&dir).unwrap();
 
-    let on_disk = saved_usage(dir, session.id, &model_id("claude-sonnet-4"));
+    let on_disk = saved_usage(&dir, session.id, &model_id("claude-sonnet-4"));
     assert_eq!(on_disk["cost"], Value::from(SONNET_COST));
 
-    let mut loaded = TestSession::load_from(session.id, dir).unwrap();
+    let mut loaded = TestSession::load(session.id, &dir).unwrap();
     loaded.add_model_usage(&model_id("claude-sonnet-4"), usage(50, None));
     loaded.add_model_usage(&model_id("claude-haiku-4"), usage(10, Some(HAIKU_COST)));
 
@@ -1673,26 +1719,21 @@ fn recorded_costs_survive_a_reload_and_keep_adding_up() {
 
 #[test]
 fn usage_by_model_absent_when_meta_omits_it() {
-    let id: MakimaId = FIXTURE_ID.parse().unwrap();
     let json = format!(
         r#"{{"t":"header","v":2,"id":"{FIXTURE_ID}","model":"p/m","cwd":"/","created_at":0}}
 {{"t":"meta","title":"t","token_usage":null,"updated_at":0}}"#
     );
-    let tmp = TempDir::new().unwrap();
-    let path = tmp.path().join(format!("{FIXTURE_ID}.jsonl"));
-    fs::write(&path, json).unwrap();
-    let loaded = TestSession::load_from(id, tmp.path()).unwrap();
+    let loaded: TestSession = load_jsonl(format!("{json}\n").as_bytes(), FIXTURE_ID).unwrap();
     assert!(loaded.usage_by_model().is_empty());
 }
 
 #[test]
 fn roundtrip_jsonl_incremental() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+    let (_tmp, dir) = state_dir();
     let mut session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     session.push_message(user_message("first"));
 
-    session.save_to(dir).unwrap();
+    session.save(&dir).unwrap();
 
     session.push_message(assistant_message("reply"));
     session.push_message(user_message("second"));
@@ -1702,7 +1743,7 @@ fn roundtrip_jsonl_incremental() {
     );
     register_child(&mut session, "sub-1");
     session.set_subagent_messages("sub-1".into(), vec![user_message("sub-prompt")]);
-    session.save_to(tmp.path()).unwrap();
+    session.save(&dir).unwrap();
 
     session.set_subagent_messages(
         "sub-1".into(),
@@ -1710,9 +1751,9 @@ fn roundtrip_jsonl_incremental() {
     );
     register_child(&mut session, "sub-2");
     session.set_subagent_messages("sub-2".into(), vec![user_message("sub-2-prompt")]);
-    session.save_to(tmp.path()).unwrap();
+    session.save(&dir).unwrap();
 
-    let loaded = TestSession::load_from(session.id, dir).unwrap();
+    let loaded = TestSession::load(session.id, &dir).unwrap();
     assert_eq!(loaded.messages().len(), 3);
     assert_eq!(loaded.tool_outputs().len(), 1);
     assert!(loaded.tool_outputs().contains_key("tool-1"));
@@ -1759,10 +1800,10 @@ fn durable_post_references_retain_transcript_keys(reload: bool) {
     session.push_post(kept.clone());
     session.push_post(nested.clone());
     session.push_post(stored_post(Some(ids[2]), Some(ids[2])));
-    let tmp = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     if reload {
-        session.save_to(tmp.path()).unwrap();
-        session = TestSession::load_from(session.id, tmp.path()).unwrap();
+        session.save(&dir).unwrap();
+        session = TestSession::load(session.id, &dir).unwrap();
     }
     assert_eq!(session.subagent_messages().len(), ids.len());
     session.prune_orphans(|_| Vec::new());
@@ -1821,7 +1862,7 @@ fn prune_orphans_retains_live_children_and_recursive_message_and_post_references
 
 #[test]
 fn bootstrap_history_uses_current_root_metadata_over_retained_events() {
-    let directory = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     let mut snapshot = HistorySnapshot::new(vec![user_message(PENDING_DRAFT)]);
     snapshot.conversation = Some(super::ConversationState::new("old-conversation".into()));
@@ -1829,57 +1870,46 @@ fn bootstrap_history_uses_current_root_metadata_over_retained_events() {
     session.meta.compacted = true;
     let current = super::ConversationState::new("current-conversation".into());
     session.meta.conversation = Some(current.clone());
-    session.save_to(directory.path()).unwrap();
-    let loaded = TestSession::load_from(session.id, directory.path()).unwrap();
+    session.save(&dir).unwrap();
+    let loaded = TestSession::load(session.id, &dir).unwrap();
     assert!(loaded.history_snapshot().compacted);
     assert_eq!(loaded.history_snapshot().conversation, Some(current));
 }
 
 #[test]
 fn compacted_history_metadata_round_trips_and_survives_draft_update() {
-    let tmp = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let mut session = TestSession::new(ModelId::new("p", "m"), "/project");
     let mut snapshot = HistorySnapshot::new(vec![user_message("summary")]);
     snapshot.compacted = true;
     session.adopt_history(&snapshot);
     assert!(session.history_snapshot().compacted);
-    session.save_to(tmp.path()).unwrap();
+    session.save(&dir).unwrap();
 
     let draft = SessionRecord::<Value, Value, Value>::Draft {
         text: Some(PENDING_DRAFT.into()),
     };
-    OpenOptions::new()
-        .append(true)
-        .open(jsonl_path(tmp.path(), session.id))
-        .unwrap()
-        .write_all(&encode_records(&[draft]).unwrap())
-        .unwrap();
+    append_jsonl(&dir, session.id, &encode_records(&[draft]).unwrap());
 
-    let loaded = TestSession::load_from(session.id, tmp.path()).unwrap();
+    let loaded = TestSession::load(session.id, &dir).unwrap();
     assert!(loaded.history_snapshot().compacted);
     assert_eq!(loaded.meta.input_draft.as_deref(), Some(PENDING_DRAFT));
 }
 
 #[test]
 fn crash_recovery_truncated_line() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
     let mut session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     session.push_message(user_message("survives"));
-    session.save_to(dir).unwrap();
+    let mut bytes = session_jsonl(&session);
+    bytes.extend_from_slice(b"{\"t\":\"msg\",\"d\":{\"trun");
 
-    let path = jsonl_path(dir, session.id);
-    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
-    file.write_all(b"{\"t\":\"msg\",\"d\":{\"trun").unwrap();
-
-    let loaded = TestSession::load_from(session.id, dir).unwrap();
+    let loaded: TestSession = load_jsonl(&bytes, FIXTURE_ID).unwrap();
     assert_eq!(loaded.messages().len(), 1);
 }
 
 #[test]
 fn rewind_compact() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+    let (_tmp, dir) = state_dir();
     let mut session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     for i in 0..10 {
         session.push_message(user_message(&format!("msg-{i}")));
@@ -1889,132 +1919,59 @@ fn rewind_compact() {
         "sub-1".into(),
         vec![user_message("sub-prompt"), assistant_message("sub-reply")],
     );
-    session.save_to(dir).unwrap();
+    session.save(&dir).unwrap();
 
     session.truncate_messages(5);
     session.tool_outputs.clear();
     session.subagent_messages.remove("sub-1");
-    session.save_to(dir).unwrap();
+    session.save(&dir).unwrap();
 
     session.push_message(user_message("after-compact-1"));
     session.push_message(user_message("after-compact-2"));
     session.push_message(user_message("after-compact-3"));
-    session.save_to(tmp.path()).unwrap();
+    session.save(&dir).unwrap();
 
-    let loaded = TestSession::load_from(session.id, dir).unwrap();
+    let loaded = TestSession::load(session.id, &dir).unwrap();
     assert_eq!(loaded.messages().len(), 8);
     assert_eq!(loaded.subagent_messages()["sub-1"].len(), 2);
 }
 
-fn archive_dir_for(dir: &Path, id: MakimaId) -> PathBuf {
-    dir.join(ARCHIVE_DIR).join(id.to_string())
-}
-
 #[test]
-fn rewrite_without_shrink_does_not_archive() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+fn delete_removes_offload_and_archive_dirs() {
+    let (_tmp, dir) = state_dir();
     let mut session: TestSession = Session::new(ModelId::new("p", "model"), "/p");
     session.push_message(user_message("one"));
-    session.save_to(dir).unwrap();
+    session.save(&dir).unwrap();
+    let offload = offload_dir(&sessions_dir(&dir), session.id);
+    let archive = sessions_dir(&dir)
+        .join(ARCHIVE_DIR)
+        .join(session.id.to_string());
+    for path in [&offload, &archive] {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join(OFFLOAD_SENTINEL_FILE), OFFLOAD_SENTINEL).unwrap();
+    }
 
-    session.push_message(user_message("two"));
-    session.save_to(dir).unwrap();
-
-    assert!(!archive_dir_for(dir, session.id).exists());
-}
-
-#[test]
-fn delete_removes_offload_dir() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
-    let mut session: TestSession = Session::new(ModelId::new("p", "model"), "/p");
-    session.push_message(user_message("one"));
-    session.save_to(dir).unwrap();
-    let offload = offload_dir(dir, session.id);
-    fs::create_dir_all(&offload).unwrap();
-    fs::write(offload.join("0123456789abcdef.txt"), "output").unwrap();
-
-    TestSession::delete_from(session.id, dir).unwrap();
+    TestSession::delete(session.id, &dir).unwrap();
     assert!(!offload.exists());
-}
-
-#[cfg(any(unix, windows))]
-fn prepare_delete_targets(dir: &Path) -> (TestSession, PathBuf, PathBuf) {
-    let mut session: TestSession = Session::new(ModelId::new("p", "model"), "/p");
-    session.push_message(user_message("one"));
-    session.push_message(user_message("two"));
-    session.save_to(dir).unwrap();
-    session.replace_messages(vec![user_message("summary")]);
-    session.save_to(dir).unwrap();
-
-    let archive = archive_dir_for(dir, session.id);
-    let offload = offload_dir(dir, session.id);
-    fs::create_dir_all(&offload).unwrap();
-    fs::write(offload.join(OFFLOAD_SENTINEL_FILE), OFFLOAD_SENTINEL).unwrap();
-    (session, archive, offload)
-}
-
-#[cfg(any(unix, windows))]
-#[test]
-fn delete_supports_trusted_root_aliases() {
-    let tmp = TempDir::new().unwrap();
-    let actual_root = tmp.path().join("trusted-root");
-    let actual_sessions = actual_root.join(SESSIONS_DIR);
-    fs::create_dir_all(&actual_sessions).unwrap();
-    let (session, archive, offload) = prepare_delete_targets(&actual_sessions);
-    let alias = tmp.path().join("trusted-alias");
-    symlink_dir(&actual_root, &alias).unwrap();
-
-    TestSession::delete(session.id, &StateDir::from_path(alias)).unwrap();
-
-    assert!(!jsonl_path(&actual_sessions, session.id).exists());
     assert!(!archive.exists());
-    assert!(!offload.exists());
-}
-
-#[cfg(any(unix, windows))]
-#[test]
-fn delete_does_not_follow_replaced_sessions_directory() {
-    let tmp = TempDir::new().unwrap();
-    let external = TempDir::new().unwrap();
-    let state_root = tmp.path().join("trusted-root");
-    let sessions_dir = state_root.join(SESSIONS_DIR);
-    fs::create_dir_all(&state_root).unwrap();
-    let external_sessions = external.path().join(SESSIONS_DIR);
-    fs::create_dir_all(&external_sessions).unwrap();
-    let mut session: TestSession = Session::new(ModelId::new("p", "model"), "/p");
-    session.push_message(user_message("one"));
-    session.save_to(&external_sessions).unwrap();
-    let external_jsonl = jsonl_path(&external_sessions, session.id);
-    let sentinel = external_sessions.join(OFFLOAD_SENTINEL_FILE);
-    fs::write(&sentinel, OFFLOAD_SENTINEL).unwrap();
-    symlink_dir(&external_sessions, &sessions_dir).unwrap();
-
-    let result = TestSession::delete(session.id, &StateDir::from_path(state_root));
-
-    assert!(external_jsonl.exists());
-    assert_eq!(fs::read_to_string(sentinel).unwrap(), OFFLOAD_SENTINEL);
-    assert!(result.is_err());
 }
 
 #[cfg(any(unix, windows))]
 #[test]
 fn delete_removes_nested_offload_links_without_following_them() {
-    let tmp = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let external = TempDir::new().unwrap();
-    let dir = tmp.path();
     let mut session: TestSession = Session::new(ModelId::new("p", "model"), "/p");
     session.push_message(user_message("one"));
-    session.save_to(dir).unwrap();
-    let offload = offload_dir(dir, session.id);
+    session.save(&dir).unwrap();
+    let offload = offload_dir(&sessions_dir(&dir), session.id);
     fs::create_dir_all(offload.join("nested")).unwrap();
     fs::write(offload.join("nested/output.txt"), "local output").unwrap();
     let sentinel = external.path().join(OFFLOAD_SENTINEL_FILE);
     fs::write(&sentinel, OFFLOAD_SENTINEL).unwrap();
     symlink_dir(external.path(), offload.join("nested/link")).unwrap();
 
-    TestSession::delete_from(session.id, dir).unwrap();
+    TestSession::delete(session.id, &dir).unwrap();
     assert!(!offload.exists());
     assert_eq!(fs::read_to_string(sentinel).unwrap(), OFFLOAD_SENTINEL);
     assert_eq!(fs::read_dir(external.path()).unwrap().count(), 1);
@@ -2022,9 +1979,9 @@ fn delete_removes_nested_offload_links_without_following_them() {
 
 #[test]
 fn load_nonexistent_returns_not_found() {
-    let tmp = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let id = MakimaId::generate();
-    let err = TestSession::load_from(id, tmp.path()).unwrap_err();
+    let err = TestSession::load(id, &dir).unwrap_err();
     assert!(matches!(
         err,
         SessionError::Storage(StorageError::NotFound(_))
@@ -2033,16 +1990,15 @@ fn load_nonexistent_returns_not_found() {
 
 #[test]
 fn list_filters_by_cwd() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+    let (_tmp, dir) = state_dir();
     let mut s1: TestSession = Session::new(ModelId::new("p", "m"), "/project-a");
     let mut s2: TestSession = Session::new(ModelId::new("p", "m"), "/project-b");
     let mut s3: TestSession = Session::new(ModelId::new("p", "m"), "/project-a");
-    s1.save_to(dir).unwrap();
-    s2.save_to(dir).unwrap();
-    s3.save_to(dir).unwrap();
+    s1.save(&dir).unwrap();
+    s2.save(&dir).unwrap();
+    s3.save(&dir).unwrap();
 
-    let list = TestSession::list_in("/project-a", dir).unwrap();
+    let list = TestSession::list("/project-a", &dir).unwrap();
     assert_eq!(list.len(), 2);
     assert!(list.iter().all(|s| s.id != s2.id));
     assert!(list.iter().all(|s| s.cwd == "/project-a"));
@@ -2051,16 +2007,15 @@ fn list_filters_by_cwd() {
 
 #[test]
 fn list_all_in_returns_every_cwd_with_directory() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+    let (_tmp, dir) = state_dir();
     let mut s1: TestSession = Session::new(ModelId::new("p", "m"), "/a");
     s1.updated_at = 100;
-    s1.save_to(dir).unwrap();
+    s1.save(&dir).unwrap();
     let mut s2: TestSession = Session::new(ModelId::new("p", "m"), "/b");
     s2.updated_at = 200;
-    s2.save_to(dir).unwrap();
+    s2.save(&dir).unwrap();
 
-    let list = TestSession::list_all_in(dir).unwrap();
+    let list = TestSession::list_all(&dir).unwrap();
     assert_eq!(list.len(), 2);
     assert_eq!(list[0].id, s2.id);
     assert_eq!(list[0].cwd, "/b");
@@ -2070,196 +2025,238 @@ fn list_all_in_returns_every_cwd_with_directory() {
 
 #[test]
 fn list_in_flags_open_elsewhere() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+    let (_tmp, dir) = state_dir();
     let mut s: TestSession = Session::new(ModelId::new("p", "m"), "/project");
-    s.save_to(dir).unwrap();
+    s.save(&dir).unwrap();
 
-    let list = TestSession::list_in("/project", dir).unwrap();
+    let list = TestSession::list("/project", &dir).unwrap();
     assert_eq!(list.len(), 1);
-    assert!(!list[0].open_elsewhere, "no lock yet");
+    assert!(!list[0].open_elsewhere, "no lease yet");
 
-    fs::write(
-        session_lock::lock_path(dir, &s.id),
-        FAKE_LOCK_PID.to_string(),
-    )
-    .unwrap();
-    let list = TestSession::list_in("/project", dir).unwrap();
-    assert!(list[0].open_elsewhere, "fresh foreign lock");
-    let list = TestSession::list_all_in(dir).unwrap();
+    let own = session_lock::claim(&dir, &s.id).unwrap().unwrap();
+    assert!(!TestSession::list("/project", &dir).unwrap()[0].open_elsewhere);
+    assert!(!session_lock::open_elsewhere(&dir, &s.id).unwrap());
+    own.release().unwrap();
+
+    claim_foreign(&dir, s.id);
+    let list = TestSession::list("/project", &dir).unwrap();
+    assert!(list[0].open_elsewhere, "fresh foreign lease");
+    let list = TestSession::list_all(&dir).unwrap();
     assert!(list[0].open_elsewhere);
+    assert!(session_lock::open_elsewhere(&dir, &s.id).unwrap());
 }
 
 #[test]
-fn delete_from_is_not_blocked_by_own_session_lock() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+fn delete_is_not_blocked_by_own_session_lock() {
+    let (_tmp, dir) = state_dir();
     let mut s: TestSession = Session::new(ModelId::new("p", "m"), "/project");
-    s.save_to(dir).unwrap();
-    let lease = session_lock::claim(dir, &s.id).unwrap().unwrap();
+    s.save(&dir).unwrap();
+    let lease = session_lock::claim(&dir, &s.id).unwrap().unwrap();
 
-    TestSession::delete_from(s.id, dir).unwrap();
+    TestSession::delete(s.id, &dir).unwrap();
     lease.release().unwrap();
-}
-
-/// Rewrites the scan-cache title of `id` without touching the session
-/// file, so a later list showing [`TAMPERED_TITLE`] proves it was served
-/// from the cache instead of re-reading the file.
-fn tamper_cached_title(dir: &Path, id: MakimaId) {
-    let cache_path = dir.join(SCAN_CACHE_FILE);
-    let mut cache: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
-    let entry = cache
-        .get_mut("entries")
-        .and_then(Value::as_object_mut)
-        .unwrap()
-        .get_mut(&format!("{id}.jsonl"))
-        .expect("session missing from scan cache");
-    entry["header"]["title"] = TAMPERED_TITLE.into();
-    fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
-}
-
-/// One scan must cache headers of every cwd, so reopening the picker
-/// here or in another project never re-reads unchanged files.
-#[test]
-fn list_serves_all_cwds_from_cache_after_one_scan() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
-    let mut a: TestSession = Session::new(ModelId::new("p", "m"), "/project-a");
-    a.save_to(dir).unwrap();
-    let mut b: TestSession = Session::new(ModelId::new("p", "m"), "/project-b");
-    b.save_to(dir).unwrap();
-    TestSession::list_in("/project-a", dir).unwrap();
-
-    tamper_cached_title(dir, a.id);
-    tamper_cached_title(dir, b.id);
-    let list_a = TestSession::list_in("/project-a", dir).unwrap();
-    assert_eq!(list_a[0].title, TAMPERED_TITLE);
-    let list_b = TestSession::list_in("/project-b", dir).unwrap();
-    assert_eq!(list_b[0].title, TAMPERED_TITLE);
+    assert!(matches!(
+        TestSession::load(s.id, &dir),
+        Err(SessionError::Storage(StorageError::NotFound(_)))
+    ));
 }
 
 #[test]
-fn list_rescans_changed_file_and_prunes_deleted() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+fn delete_refuses_session_open_elsewhere() {
+    let (_tmp, dir) = state_dir();
+    let mut s: TestSession = Session::new(ModelId::new("p", "m"), "/project");
+    s.push_message(user_message("kept"));
+    s.save(&dir).unwrap();
+    claim_foreign(&dir, s.id);
+
+    assert!(matches!(
+        TestSession::delete(s.id, &dir),
+        Err(SessionError::OpenElsewhere)
+    ));
+    assert_eq!(
+        TestSession::load(s.id, &dir).unwrap().messages(),
+        s.messages()
+    );
+}
+
+#[test]
+fn list_reflects_resave_and_delete() {
+    const RENAMED: &str = "renamed";
+    let (_tmp, dir) = state_dir();
     let mut s1: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     s1.push_message(user_message("hi"));
-    s1.save_to(dir).unwrap();
+    s1.save(&dir).unwrap();
     let mut s2: TestSession = Session::new(ModelId::new("p", "m"), "/project");
-    s2.save_to(dir).unwrap();
-    TestSession::list_in("/project", dir).unwrap();
+    s2.save(&dir).unwrap();
+    TestSession::list("/project", &dir).unwrap();
 
-    s1.title = "renamed".into();
-    s1.save_to(dir).unwrap();
-    TestSession::delete_from(s2.id, dir).unwrap();
+    s1.title = RENAMED.into();
+    s1.save(&dir).unwrap();
+    TestSession::delete(s2.id, &dir).unwrap();
 
-    let list = TestSession::list_in("/project", dir).unwrap();
+    let list = TestSession::list("/project", &dir).unwrap();
     assert_eq!(list.len(), 1);
-    assert_eq!(list[0].title, "renamed");
-    let cache: Value =
-        serde_json::from_slice(&fs::read(dir.join(SCAN_CACHE_FILE)).unwrap()).unwrap();
-    assert_eq!(cache["version"], super::SCAN_CACHE_VERSION);
-    assert_eq!(
-        cache["entries"].as_object().unwrap().len(),
-        1,
-        "deleted entry pruned"
-    );
+    assert_eq!(list[0].title, RENAMED);
+    assert_eq!(list[0].message_count, 1);
 }
 
 #[test]
 fn dirty_persisted_title_normalized_on_list_and_load() {
     const NORMALIZED: &str = "line one line two";
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+    let (_tmp, dir) = state_dir();
     let mut s: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     s.push_message(user_message("hi"));
-    s.save_to(dir).unwrap();
+    s.save(&dir).unwrap();
     s.title = "line one\n\n\tline two".into();
-    s.save_to(tmp.path()).unwrap();
+    s.save(&dir).unwrap();
 
-    let list = TestSession::list_in("/project", dir).unwrap();
+    let list = TestSession::list("/project", &dir).unwrap();
     assert_eq!(list[0].title, NORMALIZED);
     assert_eq!(list[0].message_count, 1);
-    assert_eq!(TestSession::load_from(s.id, dir).unwrap().title, NORMALIZED);
+    assert_eq!(TestSession::load(s.id, &dir).unwrap().title, NORMALIZED);
 }
 
-#[test_case(Some(b"{ not json".as_slice()) ; "corrupt_cache")]
-#[test_case(None ; "missing_cache")]
-fn list_survives_bad_scan_cache(content: Option<&[u8]>) {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
-    let mut s: TestSession = Session::new(ModelId::new("p", "m"), "/project");
-    s.save_to(dir).unwrap();
-    if let Some(content) = content {
-        fs::write(dir.join(SCAN_CACHE_FILE), content).unwrap();
+#[cfg(unix)]
+#[test]
+fn list_matches_symlinked_cwd() {
+    let (tmp, dir) = state_dir();
+    let real = tmp.path().join(REAL_CWD);
+    let link = tmp.path().join(LINKED_CWD);
+    fs::create_dir(&real).unwrap();
+    symlink_dir(&real, &link).unwrap();
+    let real = real.to_str().unwrap();
+    let link = link.to_str().unwrap();
+    let mut via_link: TestSession = Session::new(ModelId::new("p", "m"), link);
+    via_link.save(&dir).unwrap();
+    let mut via_real: TestSession = Session::new(ModelId::new("p", "m"), real);
+    via_real.save(&dir).unwrap();
+
+    for cwd in [real, link] {
+        let ids: BTreeSet<_> = TestSession::list(cwd, &dir)
+            .unwrap()
+            .into_iter()
+            .map(|summary| summary.id)
+            .collect();
+        assert_eq!(ids, BTreeSet::from([via_link.id, via_real.id]), "{cwd}");
     }
-
-    let list = TestSession::list_in("/project", dir).unwrap();
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0].id, s.id);
 }
 
-fn save_with_time(session: &mut TestSession, dir: &Path, time: u64) {
+fn save_with_time(session: &mut TestSession, dir: &StateDir, time: u64) {
     session.updated_at = time;
-    session.save_to(dir).unwrap();
-    update_cwd_index(dir, &session.cwd, session.id).unwrap();
+    session.save(dir).unwrap();
 }
 
 #[test]
 fn latest_returns_most_recent_for_cwd() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+    let (_tmp, dir) = state_dir();
     let mut s1: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     s1.title = "first".into();
-    save_with_time(&mut s1, dir, 1000);
+    save_with_time(&mut s1, &dir, 1000);
 
     let mut s2: TestSession = Session::new(ModelId::new("p", "m"), "/other");
-    save_with_time(&mut s2, dir, 2000);
+    save_with_time(&mut s2, &dir, 2000);
 
     let mut s3: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     s3.title = "latest".into();
-    save_with_time(&mut s3, dir, 3000);
+    save_with_time(&mut s3, &dir, 3000);
 
-    let latest = TestSession::latest_in("/project", dir).unwrap().unwrap();
+    let latest = TestSession::latest("/project", &dir).unwrap().unwrap();
     assert_eq!(latest.title, "latest");
 }
 
 #[test]
-fn latest_falls_back_when_index_stale() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
-    let mut session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
-    session.save_to(dir).unwrap();
+fn latest_in_without_cwd_index() {
+    let (_tmp, dir) = state_dir();
+    let mut older: TestSession = Session::new(ModelId::new("p", "m"), "/project");
+    save_with_time(&mut older, &dir, 1000);
+    let mut newer: TestSession = Session::new(ModelId::new("p", "m"), "/project");
+    save_with_time(&mut newer, &dir, 2000);
 
-    let index_path = dir.join(CWD_INDEX_FILE);
-    let stale: HashMap<String, String> = [("/project".into(), "deleted-id".into())].into();
-    fs::write(&index_path, serde_json::to_vec(&stale).unwrap()).unwrap();
+    assert!(!sessions_dir(&dir).join(CWD_INDEX_FILE).exists());
+    let latest = TestSession::latest("/project", &dir).unwrap().unwrap();
+    assert_eq!(latest.id, newer.id);
+    assert!(TestSession::latest("/other", &dir).unwrap().is_none());
+}
 
-    let latest = TestSession::latest_in("/project", dir).unwrap().unwrap();
-    assert_eq!(latest.id, session.id);
+/// Files the JSONL layout kept beside the logs are not read anymore: a
+/// poisoned scan cache, a cwd index naming a stray log, and the stray log
+/// itself change nothing, and nothing rewrites them.
+#[test]
+fn listing_ignores_stray_jsonl_and_scan_cache() {
+    let (_tmp, dir) = state_dir();
+    let mut stored: TestSession = Session::new(ModelId::new("p", "m"), "/project");
+    save_with_time(&mut stored, &dir, 1000);
+    let mut stray: TestSession = Session::new(ModelId::new("p", "m"), "/project");
+    stray.updated_at = 2000;
+    let sessions = sessions_dir(&dir);
+    fs::create_dir_all(&sessions).unwrap();
+    let stray_file = format!("{}.jsonl", stray.id);
+    let planted = [
+        (stray_file.clone(), session_jsonl(&stray)),
+        (
+            SCAN_CACHE_FILE.to_owned(),
+            serde_json::to_vec(
+                &serde_json::json!({"version": LEGACY_SCAN_CACHE_VERSION, "entries": {
+                stray_file: {"size": 0, "mtime_ms": 0, "header": {
+                    "id": stray.id, "parent": null, "cwd": "/project",
+                    "title": TAMPERED_TITLE, "updated_at": 3000, "message_count": 9}}}}),
+            )
+            .unwrap(),
+        ),
+        (
+            CWD_INDEX_FILE.to_owned(),
+            serde_json::to_vec(&HashMap::from([("/project", stray.id)])).unwrap(),
+        ),
+    ];
+    for (name, bytes) in &planted {
+        fs::write(sessions.join(name), bytes).unwrap();
+    }
+
+    for list in [
+        TestSession::list("/project", &dir).unwrap(),
+        TestSession::list_all(&dir).unwrap(),
+    ] {
+        assert_eq!(
+            list.iter().map(|summary| summary.id).collect::<Vec<_>>(),
+            [stored.id]
+        );
+        assert_ne!(list[0].title, TAMPERED_TITLE);
+    }
+    assert_eq!(
+        TestSession::latest("/project", &dir).unwrap().unwrap().id,
+        stored.id
+    );
+    for (name, bytes) in &planted {
+        assert_eq!(&fs::read(sessions.join(name)).unwrap(), bytes, "{name}");
+    }
 }
 
 #[test]
-fn delete_removes_file_and_cwd_index() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+fn delete_removes_session_from_listing_and_latest() {
+    let (_tmp, dir) = state_dir();
     let mut s1: TestSession = Session::new(ModelId::new("p", "m"), "/project");
-    s1.save_to(dir).unwrap();
+    s1.save(&dir).unwrap();
     let mut s2: TestSession = Session::new(ModelId::new("p", "m"), "/other");
-    s2.save_to(dir).unwrap();
+    s2.save(&dir).unwrap();
 
-    TestSession::delete_from(s1.id, dir).unwrap();
-    assert!(!jsonl_path(dir, s1.id).exists());
-    let index = load_cwd_index(dir);
-    assert!(!index.values().any(|v| *v == s1.id.to_string()));
-    assert_eq!(index.get("/other"), Some(&s2.id.to_string()));
+    TestSession::delete(s1.id, &dir).unwrap();
+    assert!(matches!(
+        TestSession::load(s1.id, &dir),
+        Err(SessionError::Storage(StorageError::NotFound(_)))
+    ));
+    assert!(TestSession::latest("/project", &dir).unwrap().is_none());
+    let list = TestSession::list_all(&dir).unwrap();
+    assert_eq!(
+        list.iter().map(|summary| summary.id).collect::<Vec<_>>(),
+        [s2.id]
+    );
 }
 
 #[test]
 fn delete_nonexistent_returns_not_found() {
-    let tmp = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let id = MakimaId::generate();
-    let err = TestSession::delete_from(id, tmp.path()).unwrap_err();
+    let err = TestSession::delete(id, &dir).unwrap_err();
     assert!(matches!(
         err,
         SessionError::Storage(StorageError::NotFound(_))
@@ -2286,102 +2283,64 @@ fn delete_missing_sessions_directory_returns_not_found(state_root_exists: bool) 
 
 #[test]
 fn load_with_corrupt_header_id_reports_missing_header() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
-    let id = MakimaId::generate();
-    let mut session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
-    session.id = id;
+    let session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
+    let corrupted = String::from_utf8(session_jsonl(&session))
+        .unwrap()
+        .replacen(&session.id.to_string(), "not-a-valid-id", 1);
 
-    let path = jsonl_path(dir, id);
-    write_jsonl(&path, &session);
-
-    let corrupted =
-        fs::read_to_string(&path)
-            .unwrap()
-            .replacen(&id.to_string(), "not-a-valid-id", 1);
-    fs::write(&path, corrupted).unwrap();
-
-    let err = TestSession::load_from(id, dir).unwrap_err();
+    let err = load_jsonl::<Value, Value, Value>(corrupted.as_bytes(), FIXTURE_ID).unwrap_err();
     assert!(matches!(err, SessionError::MissingHeader { .. }));
 }
 
 #[test]
-fn scan_counts_msg_records_and_ignores_other_tags() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+fn list_counts_msg_records_and_ignores_other_tags() {
+    let (_tmp, dir) = state_dir();
     let mut s: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     s.push_message(user_message("one"));
     s.push_message(user_message("two"));
     register_child(&mut s, "sub");
     s.set_subagent_messages("sub".into(), vec![user_message("hidden")]);
     s.insert_tool_output("t1".into(), Value::String("output".into()));
-    write_jsonl(&jsonl_path(dir, s.id), &s);
+    s.save(&dir).unwrap();
 
-    let list = TestSession::list_in("/project", dir).unwrap();
+    let list = TestSession::list("/project", &dir).unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].message_count, 2);
 }
 
 #[test]
-fn scan_counts_appended_messages_after_cache_invalidation() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+fn list_counts_appended_messages() {
+    let (_tmp, dir) = state_dir();
     let mut s: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     s.push_message(user_message("one"));
-    let path = jsonl_path(dir, s.id);
-    write_jsonl(&path, &s);
+    s.save(&dir).unwrap();
     assert_eq!(
-        TestSession::list_in("/project", dir).unwrap()[0].message_count,
+        TestSession::list("/project", &dir).unwrap()[0].message_count,
         1
     );
 
-    append_raw_msg(&path, user_message("two"));
-    let list = TestSession::list_in("/project", dir).unwrap();
-    assert_eq!(list[0].message_count, 2, "changed file rescans its count");
+    append_jsonl(&dir, s.id, raw_msg(user_message("two")).as_bytes());
+    let list = TestSession::list("/project", &dir).unwrap();
+    assert_eq!(list[0].message_count, 2, "an append updates the count");
 }
 
 #[test]
-fn scan_ignores_msg_shaped_lines_that_are_not_msg_records() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+fn list_ignores_msg_shaped_records_that_are_not_msg_records() {
+    let (_tmp, dir) = state_dir();
     let mut s: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     s.push_message(user_message("one"));
-    let path = jsonl_path(dir, s.id);
-    write_jsonl(&path, &s);
-    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
-    for noise in [
+    s.save(&dir).unwrap();
+    let noise = [
         r#"{"t":"msgx","d":{}}"#,
         r#"{"t":"sub_msg","d":{}}"#,
         r#"{"t":"msg2","d":{}}"#,
         "not json at all",
-    ] {
-        writeln!(file, "{noise}").unwrap();
-    }
-    drop(file);
+    ];
+    append_jsonl(&dir, s.id, format!("{}\n", noise.join("\n")).as_bytes());
 
-    let list = TestSession::list_in("/project", dir).unwrap();
+    let list = TestSession::list("/project", &dir).unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].message_count, 1);
-}
-
-#[test]
-fn scan_ignores_torn_msg_tail_like_the_loader() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
-    let mut s: TestSession = Session::new(ModelId::new("p", "m"), "/project");
-    s.push_message(user_message("one"));
-    let path = jsonl_path(dir, s.id);
-    write_jsonl(&path, &s);
-    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
-    file.write_all(br#"{"t":"msg","d":{"trun"#).unwrap();
-    drop(file);
-
-    let list = TestSession::list_in("/project", dir).unwrap();
-    assert_eq!(list[0].message_count, 1, "a torn tail does not count");
-    assert_eq!(
-        TestSession::load_from(s.id, dir).unwrap().messages().len(),
-        1
-    );
 }
 
 #[test]
@@ -2392,14 +2351,13 @@ fn session_meta_default_yolo_is_none() {
 
 #[test]
 fn legacy_yolo_seeds_rules_without_metadata_authoring() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+    let (_tmp, dir) = state_dir();
     let mut session: TestSession = Session::new(ModelId::new("test", "model"), "/tmp");
     session.meta.yolo = Some(true);
     session.resolve_legacy_mode(resolved_mode()).unwrap();
-    session.save_to(dir).unwrap();
+    session.save(&dir).unwrap();
 
-    let loaded = TestSession::load_from(session.id, dir).unwrap();
+    let loaded = TestSession::load(session.id, &dir).unwrap();
     assert_eq!(
         loaded.latest_state().unwrap().scopes[&None].yolo,
         Some(true)
@@ -2409,8 +2367,6 @@ fn legacy_yolo_seeds_rules_without_metadata_authoring() {
 
 #[test]
 fn load_wrong_version_jsonl_returns_error() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
     let bad_header = serde_json::json!({
         "t": "header",
         "v": 999,
@@ -2419,11 +2375,8 @@ fn load_wrong_version_jsonl_returns_error() {
         "cwd": "/tmp",
         "created_at": 0
     });
-    let id: MakimaId = FIXTURE_ID.parse().unwrap();
-    let path = jsonl_path(dir, id);
-    fs::write(&path, format!("{}\n", bad_header)).unwrap();
-
-    let err = TestSession::load_from(id, dir).unwrap_err();
+    let err = load_jsonl::<Value, Value, Value>(format!("{bad_header}\n").as_bytes(), FIXTURE_ID)
+        .unwrap_err();
     assert!(matches!(
         err,
         SessionError::VersionMismatch { found: 999, .. }
@@ -2519,16 +2472,15 @@ fn session_meta_defaults_absent_fields() {
 
 #[test]
 fn legacy_config_seeds_state_without_metadata_authoring() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+    let (_tmp, dir) = state_dir();
     let mut session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     session.meta.thinking = Some(StoredThinking::Budget { tokens: 8192 });
     session.meta.fast = true;
     session.meta.workflow = true;
     session.resolve_legacy_mode(resolved_mode()).unwrap();
-    session.save_to(dir).unwrap();
+    session.save(&dir).unwrap();
 
-    let loaded = TestSession::load_from(session.id, dir).unwrap();
+    let loaded = TestSession::load(session.id, &dir).unwrap();
     let view = loaded.latest_state().unwrap();
     let config = view.scopes[&loaded.root_agent_id()]
         .config
@@ -2545,46 +2497,32 @@ fn legacy_config_seeds_state_without_metadata_authoring() {
 
 #[test]
 fn corrupt_header_line_only_reports_missing_header() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
-    let id: MakimaId = FIXTURE_ID.parse().unwrap();
-    let path = jsonl_path(dir, id);
-    fs::write(&path, "NOT_A_HEADER\n").unwrap();
-
-    let err = TestSession::load_from(id, dir).unwrap_err();
+    let err = load_jsonl::<Value, Value, Value>(b"NOT_A_HEADER\n", FIXTURE_ID).unwrap_err();
     assert!(matches!(err, SessionError::MissingHeader { .. }));
 }
 
 #[test]
 fn empty_lines_in_jsonl_are_skipped() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
     let mut session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     session.push_message(user_message("msg"));
-    session.save_to(dir).unwrap();
+    let mut bytes = session_jsonl(&session);
+    bytes.extend_from_slice(b"\n\n\n");
+    bytes.extend_from_slice(raw_msg(user_message("after")).as_bytes());
 
-    let path = jsonl_path(dir, session.id);
-    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
-    file.write_all(b"\n\n\n").unwrap();
-    drop(file);
-    append_raw_msg(&path, user_message("after"));
-
-    let loaded = TestSession::load_from(session.id, dir).unwrap();
+    let loaded: TestSession = load_jsonl(&bytes, FIXTURE_ID).unwrap();
     assert_eq!(loaded.messages().len(), 2);
 }
 
 #[test]
-fn replay_and_scan_expand_group_in_order() {
-    let tmp = TempDir::new().unwrap();
+fn replay_and_listing_expand_group_in_order() {
+    let (_tmp, dir) = state_dir();
     let mut session = TestSession::new(ModelId::new("p", "m"), "/project");
-    session.save_to(tmp.path()).unwrap();
+    session.save(&dir).unwrap();
     let agent = session.message_agent();
     let first = MakimaId::generate();
     let second = MakimaId::generate();
     let revision_seq = 7;
     let physical_seq = 42;
-    let path = jsonl_path(tmp.path(), session.id);
-    let mut file = OpenOptions::new().append(true).open(path).unwrap();
     let group = serde_json::json!({
         "t": "group", "seq": physical_seq, "records": [
             {"t": "agent", "journal_seq": revision_seq, "d": root_record(agent, revision_seq)},
@@ -2594,11 +2532,9 @@ fn replay_and_scan_expand_group_in_order() {
             {"t": "title", "title": "Grouped"},
         ],
     });
-    writeln!(file, "{group}").unwrap();
-    write!(file, "{group}").unwrap();
-    drop(file);
+    append_jsonl(&dir, session.id, format!("{group}\n").as_bytes());
 
-    let loaded = TestSession::load_from(session.id, tmp.path()).unwrap();
+    let loaded = TestSession::load(session.id, &dir).unwrap();
     assert_eq!(loaded.chat_message_ids(None), vec![first, second]);
     assert_eq!(
         super::context_message_ids(loaded.context_events(), agent),
@@ -2608,7 +2544,7 @@ fn replay_and_scan_expand_group_in_order() {
     assert_eq!(loaded.sequence_high_water(), Some(physical_seq));
     assert_eq!(loaded.title, "Grouped");
 
-    let summaries = TestSession::list_all_in(tmp.path()).unwrap();
+    let summaries = TestSession::list_all(&dir).unwrap();
     assert_eq!(summaries[0].message_count, 2);
     assert_eq!(summaries[0].title, loaded.title);
 }
@@ -2620,54 +2556,47 @@ fn replay_and_scan_expand_group_in_order() {
 #[test_case(b"{\"t\":\"future_type\",\"d\":{}}\n" ; "unknown_record_type")]
 #[test_case(b"{\"t\":\"sub_msg\",\"sub\":\"child\",\"d\":null}\n" ; "v2_child_record_in_v3_log")]
 #[test_case(b"{\"t\":\"meta\",\"title\":7}\n" ; "record_with_a_field_of_the_wrong_shape")]
-#[test_case(b"{\"t\":\"queued\",\"messages\":[]}\n" ; "retired_queued_record_in_v3_log")]
-fn record_another_version_wrote_refuses_the_load_and_stays_on_disk(record: &[u8]) {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+#[test_case(b"{\"t\":\"queued\",\"messages\":[]}\n" ; "retired_queued_record_in_v4_log")]
+fn record_another_version_wrote_refuses_the_load_and_stays_stored(record: &[u8]) {
+    let (_tmp, dir) = state_dir();
     let mut session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     session.push_message(user_message("first"));
-    session.save_to(dir).unwrap();
+    session.save(&dir).unwrap();
 
-    let path = jsonl_path(dir, session.id);
-    let bad_record_line = fs::read(&path)
-        .unwrap()
-        .iter()
-        .filter(|byte| **byte == b'\n')
-        .count()
-        + 1;
-    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
-    file.write_all(record).unwrap();
-    drop(file);
-    append_raw_msg(&path, user_message("second"));
-    let before = fs::read(&path).unwrap();
+    let bad_record_line = usize::try_from(next_ord(&dir, session.id)).unwrap() + 1;
+    append_jsonl(&dir, session.id, record);
+    append_jsonl(&dir, session.id, raw_msg(user_message("second")).as_bytes());
+    let before = stored_payloads(&dir, session.id);
 
-    let error = TestSession::load_from(session.id, dir).unwrap_err();
+    let error = TestSession::load(session.id, &dir).unwrap_err();
     assert!(
         matches!(error, SessionError::UnreadableRecord { line, .. } if line == bad_record_line),
         "{error}"
     );
-    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(stored_payloads(&dir, session.id), before);
 }
 
 #[test_case(true; "unsupported_feature")]
 #[test_case(false; "unsupported_version")]
-fn incompatible_header_refuses_load_and_scan_without_touching_session(feature: bool) {
-    let tmp = TempDir::new().unwrap();
+fn incompatible_header_refuses_load_without_touching_session(feature: bool) {
+    let (_tmp, dir) = state_dir();
     let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     session.push_message(user_message("preserved"));
-    session.save_to(tmp.path()).unwrap();
-    let path = jsonl_path(tmp.path(), session.id);
-    let bytes = fs::read_to_string(&path).unwrap();
-    let mut lines = bytes.lines();
+    session.save(&dir).unwrap();
+    let payloads = stored_payloads(&dir, session.id);
+    let mut lines = payloads.iter();
     let mut header: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     if feature {
         header["features"] = serde_json::json!([UNSUPPORTED_FEATURE]);
     } else {
         header["v"] = FUTURE_FORMAT_VERSION.into();
     }
-    let changed = format!("{header}\n{}\n", lines.collect::<Vec<_>>().join("\n"));
-    fs::write(&path, changed.as_bytes()).unwrap();
-    let error = TestSession::load_from(session.id, tmp.path()).unwrap_err();
+    let changed = format!(
+        "{header}\n{}\n",
+        lines.map(String::as_str).collect::<Vec<_>>().join("\n")
+    );
+    publish_jsonl(&dir, changed.as_bytes());
+    let error = TestSession::load(session.id, &dir).unwrap_err();
     if feature {
         assert!(
             matches!(error, SessionError::UnsupportedFeatures { features }
@@ -2682,8 +2611,10 @@ fn incompatible_header_refuses_load_and_scan_without_touching_session(feature: b
             }
         ));
     }
-    assert!(TestSession::list_all_in(tmp.path()).unwrap().is_empty());
-    assert_eq!(fs::read(&path).unwrap(), changed.as_bytes());
+    assert_eq!(
+        stored_payloads(&dir, session.id),
+        jsonl_payloads(changed.as_bytes())
+    );
 }
 
 #[test_case(false; "populated")]
@@ -2694,12 +2625,12 @@ fn ui_records_restore_independent_fields_and_refresh_session_listing(clear: bool
     const DRAFT: &str = "unfinished input";
     const TITLE: &str = "renamed session";
     const CONTEXT_SIZE: u32 = 42;
-    let tmp = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let mut session: TestSession = Session::new(ModelId::new("p", "model"), CWD);
     session.push_message(user_message(PROMPT));
     session.meta.context_size = CONTEXT_SIZE;
-    session.save_to(tmp.path()).unwrap();
-    let before = TestSession::list_in(CWD, tmp.path()).unwrap();
+    session.save(&dir).unwrap();
+    let before = TestSession::list(CWD, &dir).unwrap();
     let mut updates: Vec<SessionRecord<Value, Value, Value>> = vec![
         SessionRecord::Draft {
             text: Some(DRAFT.into()),
@@ -2711,11 +2642,8 @@ fn ui_records_restore_independent_fields_and_refresh_session_listing(clear: bool
     if clear {
         updates.push(SessionRecord::Draft { text: None });
     }
-    let path = jsonl_path(tmp.path(), session.id);
-    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
-    file.write_all(&encode_records(&updates).unwrap()).unwrap();
-    file.sync_all().unwrap();
-    let restored = TestSession::load_from(session.id, tmp.path()).unwrap();
+    append_jsonl(&dir, session.id, &encode_records(&updates).unwrap());
+    let restored = TestSession::load(session.id, &dir).unwrap();
     assert_eq!(
         restored.meta.input_draft.as_deref(),
         (!clear).then_some(DRAFT)
@@ -2724,32 +2652,18 @@ fn ui_records_restore_independent_fields_and_refresh_session_listing(clear: bool
     assert_eq!(restored.messages(), session.messages());
     assert_eq!(restored.state(), session.state());
     assert_eq!(restored.meta.context_size, session.meta.context_size);
-    let after = TestSession::list_in(CWD, tmp.path()).unwrap();
+    let after = TestSession::list(CWD, &dir).unwrap();
     assert_eq!(after[0].title, TITLE);
     assert_eq!(after[0].message_count, before[0].message_count);
     assert_eq!(after[0].updated_at, before[0].updated_at);
-    file.write_all(br#"{"t":"title","title":"torn"}"#).unwrap();
-    file.sync_all().unwrap();
-    assert_eq!(
-        TestSession::load_from(session.id, tmp.path())
-            .unwrap()
-            .title,
-        TITLE
-    );
-    assert_eq!(
-        TestSession::list_in(CWD, tmp.path()).unwrap()[0].title,
-        TITLE
-    );
 }
 
 #[test]
 fn usage_records_restore_latest_aggregate_totals() {
     const MODEL: &str = "usage-model";
-    let tmp = TempDir::new().unwrap();
+    let (_tmp, dir) = state_dir();
     let mut session = TestSession::new(model_id(MODEL), "/project");
-    session.save_to(tmp.path()).unwrap();
-    let path = jsonl_path(tmp.path(), session.id);
-    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    session.save(&dir).unwrap();
     for input in [10, 20] {
         let totals = StoredTokenUsage {
             input,
@@ -2761,9 +2675,8 @@ fn usage_records_restore_latest_aggregate_totals() {
             token_usage: usage.clone(),
             usage_by_model: HashMap::from([(model_id(MODEL), totals)]),
         };
-        file.write_all(&encode_records(&[record]).unwrap()).unwrap();
-        file.sync_all().unwrap();
-        let loaded = TestSession::load_from(session.id, tmp.path()).unwrap();
+        append_jsonl(&dir, session.id, &encode_records(&[record]).unwrap());
+        let loaded = TestSession::load(session.id, &dir).unwrap();
         assert_eq!(loaded.token_usage, usage);
         assert_eq!(
             loaded.usage_by_model(),
@@ -2773,56 +2686,35 @@ fn usage_records_restore_latest_aggregate_totals() {
 }
 
 #[test]
-fn scan_returns_latest_title_after_multiple_appends() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+fn list_returns_latest_title_after_multiple_saves() {
+    let (_tmp, dir) = state_dir();
     let mut session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     session.push_message(user_message("first"));
-    session.save_to(dir).unwrap();
+    session.save(&dir).unwrap();
 
     session.title = "v1".into();
     session.push_message(assistant_message("reply"));
-    session.save_to(tmp.path()).unwrap();
+    session.save(&dir).unwrap();
 
     session.title = "v2".into();
     session.push_message(user_message("second"));
-    session.save_to(tmp.path()).unwrap();
+    session.save(&dir).unwrap();
 
-    let list = TestSession::list_in("/project", dir).unwrap();
+    let list = TestSession::list("/project", &dir).unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].title, "v2");
 }
 
 #[test]
-fn scan_returns_default_title_for_header_only_file() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
+fn list_returns_default_title_for_header_only_session() {
+    let (_tmp, dir) = state_dir();
     let session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
-    let path = jsonl_path(dir, session.id);
     let header = serde_json::json!({"t":"header","v":2,"id":session.id,"model":"p/m","cwd":"/project","created_at":0});
-    fs::write(&path, format!("{}\n", header)).unwrap();
+    publish_jsonl(&dir, format!("{header}\n").as_bytes());
 
-    let list = TestSession::list_in("/project", dir).unwrap();
+    let list = TestSession::list("/project", &dir).unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].title, DEFAULT_TITLE);
-}
-
-#[test]
-fn scan_handles_large_meta_record() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path();
-    let mut session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
-    session.push_message(user_message("msg"));
-    session.save_to(dir).unwrap();
-
-    session.title = "big-meta".into();
-    session.meta.input_draft = Some("x".repeat(TAIL_BUF as usize * 2));
-    session.push_message(assistant_message("reply"));
-    session.save_to(tmp.path()).unwrap();
-
-    let list = TestSession::list_in("/project", dir).unwrap();
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0].title, "big-meta");
 }
 
 fn normalized_epoch_state(session: &TestSession) -> Vec<StoredStateRecord> {
@@ -2924,4 +2816,23 @@ fn prefs_overlay_round_trips_and_defaults_on_missing_file() {
         read_prefs(&state).default_thinking,
         Some(StoredThinking::Off)
     );
+}
+
+#[test_case(&[1, 2, 3], 3, &[2, 1]; "fills_up_to_the_budget")]
+#[test_case(&[5, 1], 3, &[1, 1]; "oversized_record_runs_alone")]
+#[test_case(&[], 3, &[]; "nothing_to_split")]
+fn byte_chunks_respect_budget(sizes: &[usize], budget: usize, chunk_lens: &[usize]) {
+    let records: Vec<RecordIn> = sizes
+        .iter()
+        .map(|size| RecordIn {
+            kind: String::new(),
+            payload: "x".repeat(*size),
+        })
+        .collect();
+
+    let chunks = byte_chunks(records.clone(), budget);
+
+    let lens: Vec<usize> = chunks.iter().map(Vec::len).collect();
+    assert_eq!(lens, chunk_lens);
+    assert_eq!(chunks.concat(), records);
 }

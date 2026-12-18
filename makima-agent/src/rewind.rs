@@ -2,7 +2,6 @@ use crate::{
     AgentRef, History, HistorySnapshot, ToolOutput,
     actor::{ActorError, ActorIdleGuard},
     journal::{JournalCommit, JournalError, SessionJournal, SessionJournalSnapshot},
-    session::writer::WriterError,
     subagents::format_subagents,
 };
 use makima_domain::{
@@ -54,7 +53,6 @@ pub enum RewindOutcome {
     Fork {
         history: HistorySnapshot,
         draft: String,
-        warning: Option<WriterError>,
     },
     PlanningSession(ParentLink),
 }
@@ -264,19 +262,16 @@ impl RewindGuard {
                 ..Default::default()
             })
             .await?;
-        let warning = if let Some(writer) = self.journal.writer() {
+        if let Some(writer) = self.journal.writer() {
             writer
                 .append_fork(record)
                 .await
-                .map_err(|error| RewindError::Persistence(error.to_string()))?
-                .warning
+                .map_err(|error| RewindError::Persistence(error.to_string()))?;
         } else if prepared.is_persistent() {
             return Err(RewindError::Persistence(
                 "session journal has no writer".into(),
             ));
-        } else {
-            None
-        };
+        }
         prepared.install_fork(agent, event)?;
         self.idle.install_rewind(history.clone());
         for turn in cleared_turns {
@@ -284,11 +279,7 @@ impl RewindGuard {
                 warn!(%turn, %error, "rewind could not remove a cleared turn");
             }
         }
-        Ok(RewindOutcome::Fork {
-            history,
-            draft,
-            warning,
-        })
+        Ok(RewindOutcome::Fork { history, draft })
     }
 }
 

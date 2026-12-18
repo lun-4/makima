@@ -988,9 +988,11 @@ fn theme_arg_exact_applies_and_persists() {
     assert!(!app.theme_picker.is_open());
     assert!(app.theme_provider.generation() > gen_before);
     assert_eq!(app.theme_provider.current_theme_name(), "zenburn");
-    assert_eq!(
-        makima_storage::theme::read_theme_name(&dir).as_deref(),
-        Some("zenburn")
+    assert!(
+        smol::block_on(poll_until(SETTLE_TIMEOUT, || {
+            makima_storage::theme::read_theme_name(&dir).filter(|name| name == "zenburn")
+        }))
+        .is_some()
     );
     assert_eq!(
         app.status_bar.flash_text().unwrap(),

@@ -12,6 +12,7 @@ pub mod lock;
 pub mod log;
 pub mod model;
 mod offload_cleanup;
+pub mod ordered_saves;
 pub mod paths;
 pub mod plans;
 pub mod plugin_session;
@@ -19,6 +20,7 @@ mod resources;
 pub mod session_lock;
 pub mod session_state;
 pub mod sessions;
+pub mod store;
 #[cfg(debug_assertions)]
 pub mod test_util;
 pub mod theme;
@@ -90,8 +92,8 @@ pub enum StorageError {
     NotFound(String),
     #[error("slug collision after max attempts")]
     SlugCollision,
-    #[error("{} is held by another process", .0.display())]
-    LockBusy(PathBuf),
+    #[error(transparent)]
+    Store(#[from] store::StoreError),
 }
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), StorageError> {
@@ -120,7 +122,7 @@ fn atomic_write_at(path: &Path, data: &[u8]) -> Result<(), StorageError> {
     persist(tmp, path)
 }
 
-pub(crate) fn atomic_write_owner_only(path: &Path, data: &[u8]) -> Result<(), StorageError> {
+pub fn atomic_write_owner_only(path: &Path, data: &[u8]) -> Result<(), StorageError> {
     let path = atomic_destination(path)?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut tmp = NamedTempFile::new_in(parent)?;
@@ -129,13 +131,6 @@ pub(crate) fn atomic_write_owner_only(path: &Path, data: &[u8]) -> Result<(), St
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(OWNER_ONLY_MODE))?;
     tmp.as_file().sync_all()?;
     persist(tmp, &path)
-}
-
-/// The trimmed content of a one-value file, `None` when missing or blank.
-pub(crate) fn read_trimmed(path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
-    let value = raw.trim();
-    (!value.is_empty()).then(|| value.to_owned())
 }
 
 /// `into_parts` drops the auto-cleanup-on-drop guarantee, but we need the
@@ -175,7 +170,7 @@ pub fn sync_directory(_path: &Path) -> io::Result<()> {
 /// permissions problem (different user, immutable flag, etc.) that
 /// retrying will not fix, so we just call rename once.
 #[cfg(windows)]
-fn retry_rename(src: &Path, dest: &Path) -> std::io::Result<()> {
+pub(crate) fn retry_rename(src: &Path, dest: &Path) -> std::io::Result<()> {
     let mut a: u64 = 0;
     let mut b: u64 = 1;
     for _ in 0..RENAME_ATTEMPTS {
@@ -194,7 +189,7 @@ fn retry_rename(src: &Path, dest: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn retry_rename(src: &Path, dest: &Path) -> std::io::Result<()> {
+pub(crate) fn retry_rename(src: &Path, dest: &Path) -> std::io::Result<()> {
     fs::rename(src, dest)
 }
 

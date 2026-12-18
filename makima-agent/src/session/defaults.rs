@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use makima_config::SessionDefaults;
 use makima_domain::ModelPolicy;
-use makima_domain::StoredThinking;
+use makima_domain::{ModelId, StoredThinking};
 use makima_providers::{Model, ProviderRegistry};
 use makima_storage::StateDir;
 use makima_storage::defaults::{DefaultsStore, SavedDefaults};
@@ -55,7 +55,21 @@ pub fn saved_model(
     providers: &ProviderRegistry,
     policy: &ModelPolicy,
 ) -> Option<Model> {
-    let saved = DefaultsStore::shared(storage).current().model?;
+    usable_model(
+        DefaultsStore::shared(storage).current().model,
+        providers,
+        policy,
+    )
+}
+
+/// The `saved` default model, when the policy allows it and a provider knows
+/// it.
+pub fn usable_model(
+    saved: Option<ModelId>,
+    providers: &ProviderRegistry,
+    policy: &ModelPolicy,
+) -> Option<Model> {
+    let saved = saved?;
     let model = policy
         .allows(&saved)
         .then(|| providers.model(&saved).ok())

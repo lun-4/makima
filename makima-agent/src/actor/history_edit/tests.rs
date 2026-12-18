@@ -14,6 +14,7 @@ use makima_providers::{
     AgentError, ConversationEnd, Invocation, Message, Model, ModelSettings, ProviderEvent,
     RequestDelivery, Role, StreamResponse, TokenUsage,
 };
+use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::sessions::HistorySnapshot;
 use serde_json::Value;
@@ -150,8 +151,9 @@ fn approval_receipt_round_trips_recovery() {
             &directory.path().to_string_lossy(),
         );
         journal.snapshot().apply_to(&mut session).unwrap();
-        session.save_to(directory.path()).unwrap();
-        let session = Session::load_from(session.id, directory.path()).unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        session.save(&state).unwrap();
+        let session = Session::load(session.id, &state).unwrap();
         let recovered = RecoveryCandidate::prepare(session)
             .unwrap()
             .finalize_after_publication();

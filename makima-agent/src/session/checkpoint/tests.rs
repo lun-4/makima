@@ -1,5 +1,6 @@
 use super::{CheckpointFailure, SessionCheckpoint, SessionWriter};
 use crate::session::coordinator::SessionCheckpointKind;
+use crate::test_util::{GateCall, gated_writer, stored_records};
 use crate::{
     cancel::CancelToken,
     journal::{JournalChange, JournalCommit, SessionJournal},
@@ -8,21 +9,19 @@ use crate::{
 };
 use makima_domain::ModelId;
 use makima_domain::id::{AgentId, MakimaId};
+use makima_storage::{StateDir, store::StoreError};
 use makima_storage::{
     checkpoint::CheckpointAck, checkpoint::CheckpointClaim, checkpoint::CheckpointPublication,
     checkpoint::CheckpointRequest, checkpoint::CheckpointVersion, checkpoint::CheckpointWriter,
     session_state::StateChange, session_state::StoredStateRecord,
 };
 use serde_json::Value;
-use std::{
-    fs::read,
-    io,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 const MODEL: &str = "checkpoint/test";
 const CWD: &str = "/checkpoint-test";
 const SLOT: &str = "test:checkpoint";
+const STORE_FULL: &str = "injected store failure";
 
 fn request(session_id: MakimaId) -> CheckpointRequest<SessionCheckpoint> {
     CheckpointRequest {
@@ -49,8 +48,9 @@ fn request(session_id: MakimaId) -> CheckpointRequest<SessionCheckpoint> {
 fn guarded_receipt_persists_only_installed_journal_changes(publish: bool) {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
         let session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
-        let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
+        let writer = SessionWriter::open_session(&state, &session).unwrap();
         let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
         writer.bind_journal(Arc::clone(&journal)).await.unwrap();
         let prepared = journal
@@ -94,11 +94,8 @@ fn guarded_receipt_persists_only_installed_journal_changes(publish: bool) {
                 CheckpointAck::for_request(&request(session.id))
             );
         }
-        let bytes = read(directory.path().join(format!("{}.jsonl", session.id))).unwrap();
-        let states: Vec<StoredStateRecord> = bytes
-            .split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
-            .map(|line| serde_json::from_slice::<Value>(line).unwrap())
+        let states: Vec<StoredStateRecord> = stored_records(&*state.store().unwrap(), &session, 0)
+            .into_iter()
             .filter(|record| record["t"] == "state")
             .map(|record| serde_json::from_value(record["d"].clone()).unwrap())
             .collect();
@@ -113,8 +110,9 @@ fn guarded_receipt_persists_only_installed_journal_changes(publish: bool) {
 fn checkpoint_ignores_retired_journal_pending_changes() {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
         let session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
-        let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
+        let writer = SessionWriter::open_session(&state, &session).unwrap();
         let retired = Arc::new(SessionJournal::from_session(&session).unwrap());
         writer.bind_journal(Arc::clone(&retired)).await.unwrap();
         let pending = retired.stage(JournalCommit::default(), 1).unwrap();
@@ -147,8 +145,9 @@ fn checkpoint_ignores_retired_journal_pending_changes() {
 fn checkpoint_waits_for_pending_journal_records_before_acknowledgment(guarded: bool) {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
         let session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
-        let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
+        let writer = SessionWriter::open_session(&state, &session).unwrap();
         let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
         writer.bind_journal(Arc::clone(&journal)).await.unwrap();
         let pending = journal.stage(JournalCommit::default(), 1).unwrap();
@@ -188,12 +187,7 @@ fn checkpoint_waits_for_pending_journal_records_before_acknowledgment(guarded: b
             )
             .unwrap();
         checkpoint.await.unwrap();
-        let bytes = read(directory.path().join(format!("{}.jsonl", session.id))).unwrap();
-        let records: Vec<Value> = bytes
-            .split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
-            .map(|line| serde_json::from_slice(line).unwrap())
-            .collect();
+        let records: Vec<Value> = stored_records(&*state.store().unwrap(), &session, 0);
         assert!(
             records
                 .iter()
@@ -202,39 +196,23 @@ fn checkpoint_waits_for_pending_journal_records_before_acknowledgment(guarded: b
     });
 }
 
-struct GatedSync {
-    entered: flume::Sender<()>,
-    release: Option<flume::Receiver<()>>,
-}
-
-impl crate::session::writer::SessionIo for GatedSync {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        Ok(bytes.len())
-    }
-
-    fn sync(&mut self) -> io::Result<()> {
-        if let Some(release) = self.release.take() {
-            self.entered.send(()).map_err(io::Error::other)?;
-            release.recv().map_err(io::Error::other)?;
-        }
-        Ok(())
-    }
-}
-
 #[test]
-fn prepared_publication_waits_for_fsync_before_success() {
+fn prepared_publication_waits_for_store_before_success() {
     smol::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
         let session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
         let (entered, syncing) = flume::bounded(1);
         let (release, gate) = flume::bounded(1);
-        let writer = SessionWriter::with_io(
-            session.id,
-            GatedSync {
-                entered,
-                release: Some(gate),
-            },
-            0,
-        );
+        let mut release_gate = Some(gate);
+        let (writer, _) = gated_writer(directory.path(), &session, move |call| {
+            if let GateCall::Append(_) = call
+                && let Some(gate) = release_gate.take()
+            {
+                entered.send(()).unwrap();
+                gate.recv().unwrap();
+            }
+            Ok(())
+        });
         let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
         journal.bind_writer(writer.clone()).unwrap();
         let agent = AgentId::generate();
@@ -270,23 +248,15 @@ fn prepared_publication_waits_for_fsync_before_success() {
     });
 }
 
-struct FailingIo;
-
-impl crate::session::writer::SessionIo for FailingIo {
-    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-        Err(io::Error::from(io::ErrorKind::StorageFull))
-    }
-
-    fn sync(&mut self) -> io::Result<()> {
-        Err(io::Error::from(io::ErrorKind::StorageFull))
-    }
-}
-
 #[test]
 fn checkpoint_receipt_reports_writer_failure() {
     smol::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
         let session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
-        let writer = SessionWriter::with_io(session.id, FailingIo, 0);
+        let (writer, _) = gated_writer(directory.path(), &session, |call| match call {
+            GateCall::Append(_) => Err(StoreError::Io(STORE_FULL.into())),
+            _ => Ok(()),
+        });
         let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
         journal.bind_writer(writer.clone()).unwrap();
         journal

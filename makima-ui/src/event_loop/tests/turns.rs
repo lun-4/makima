@@ -447,71 +447,28 @@ const REWIND_IO_ERROR: &str = "injected fork I/O failure";
 
 const REWIND_NOTE: &str = "This conversation was rewound.";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ForkFailure {
-    Write,
-    Sync,
-    Rollback,
-}
+const FORK_TAG: &str = r#""t":"fork""#;
 
-struct FailingForkIo {
-    log: fs::File,
-    failure: ForkFailure,
-    writing_fork: bool,
-}
-
-impl SessionIo for FailingForkIo {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.writing_fork && self.failure == ForkFailure::Write {
-            return Err(io::Error::other(REWIND_IO_ERROR));
-        }
-        self.log.write(bytes)
-    }
-
-    fn sync(&mut self) -> io::Result<()> {
-        if self.writing_fork && self.failure != ForkFailure::Write {
-            return Err(io::Error::other(REWIND_IO_ERROR));
-        }
-        self.log.sync_all()
-    }
-
-    fn position(&mut self) -> io::Result<u64> {
-        self.writing_fork = true;
-        self.log.seek(SeekFrom::End(0))
-    }
-
-    fn truncate(&mut self, len: u64) -> io::Result<()> {
-        if self.failure == ForkFailure::Rollback {
-            return Err(io::Error::other(REWIND_IO_ERROR));
-        }
-        self.writing_fork = false;
-        self.log.set_len(len)
-    }
-}
-
-fn rewind_runtime(harness: &mut RuntimeHarness, failure: Option<ForkFailure>) -> SessionRuntime {
+/// Fails every journal append carrying a fork record.
+fn rewind_runtime(harness: &mut RuntimeHarness, fail_fork: bool) -> SessionRuntime {
     let mut session = harness.session();
     session.push_message(Message::user(REWIND_TARGET.into()));
     let ctx = harness.ctx();
     let prepared = ctx.prepare_runtime(session).unwrap();
     let mut runtime = prepared.activate(&ctx.model_slot, None).unwrap();
-    if let Some(failure) = failure {
-        let id = runtime.id();
-        let log = fs::OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(ctx.sessions_dir.join(format!("{id}.jsonl")))
-            .unwrap();
-        let next_seq = AppSession::load(id, &ctx.storage).unwrap().next_state_seq();
-        let writer = SessionWriter::with_io(
-            id,
-            FailingForkIo {
-                log,
-                failure,
-                writing_fork: false,
-            },
-            next_seq,
-        );
+    if fail_fork {
+        let stored = AppSession::load(runtime.id(), &ctx.storage).unwrap();
+        let store = GateStore::new(ctx.storage.store().unwrap(), |call| match call {
+            GateCall::Append(records)
+                if records
+                    .iter()
+                    .any(|record| record.payload.contains(FORK_TAG)) =>
+            {
+                Err(StoreError::Io(REWIND_IO_ERROR.into()))
+            }
+            _ => Ok(()),
+        });
+        let writer = SessionWriter::with_store(Arc::new(store), &stored);
         let guard = runtime.session_lock.as_ref().unwrap().publication_guard();
         writer.bind_publication_guard(guard);
         runtime.checkpoint = SessionPersistence::from_writer(Arc::new(writer.clone()));
@@ -550,7 +507,7 @@ fn rewind_picker_targets_viewed_child_after_navigation(navigate: bool) {
     const EDITED_PROMPT: &str = "edited child draft";
 
     with_event_loop_runtime(
-        |harness| rewind_runtime(harness, None),
+        |harness| rewind_runtime(harness, false),
         |event_loop| {
             let (manager, root_id) = event_loop.sessions[0].handles.manager_and_root();
             let root = manager.lookup(root_id).unwrap();
@@ -627,18 +584,17 @@ fn rewind_picker_targets_viewed_child_after_navigation(navigate: bool) {
             app.active_chat = 0;
             assert_eq!(app.input_box.buffer.value(), EDITED_PROMPT);
             smol::block_on(rt.checkpoint.drain()).unwrap();
-            let reopened = AppSession::load_from(rt.id(), &event_loop.sessions_dir).unwrap();
+            let reopened = AppSession::load(rt.id(), &event_loop.ctx.storage).unwrap();
             assert_eq!(reopened.meta.input_draft.as_deref(), Some(EDITED_PROMPT));
             drop(root_idle);
         },
     );
 }
 
-#[test_case(ForkFailure::Write; "write")]
-#[test_case(ForkFailure::Sync; "fsync")]
-fn rewind_persistence_failure_preserves_chat_draft_and_queue(failure: ForkFailure) {
+#[test]
+fn rewind_persistence_failure_preserves_chat_draft_and_queue() {
     with_event_loop_runtime(
-        |harness| rewind_runtime(harness, Some(failure)),
+        |harness| rewind_runtime(harness, true),
         |event_loop| {
             event_loop.dispatch(0, vec![Action::BeginRewind]);
             let rt = &mut event_loop.sessions[0];
@@ -690,7 +646,7 @@ fn rewind_persistence_failure_preserves_chat_draft_and_queue(failure: ForkFailur
             assert_eq!(journal.context_events(), events);
             assert!(!rt.app.has_modal_overlay());
             smol::block_on(rt.checkpoint.close()).unwrap();
-            let reopened = AppSession::load_from(rt.id(), &event_loop.sessions_dir).unwrap();
+            let reopened = AppSession::load(rt.id(), &event_loop.ctx.storage).unwrap();
             assert_eq!(reopened.history_snapshot().messages, history.messages);
             assert_eq!(reopened.history_snapshot().ids, history.ids);
             assert_eq!(reopened.meta.input_draft.as_deref(), Some(REWIND_DRAFT));
@@ -704,11 +660,10 @@ fn rewind_persistence_failure_preserves_chat_draft_and_queue(failure: ForkFailur
     );
 }
 
-#[test_case(None; "durable")]
-#[test_case(Some(ForkFailure::Rollback); "sync_and_rollback_fail")]
-fn applied_rewind_matches_reopened_session(failure: Option<ForkFailure>) {
+#[test]
+fn applied_rewind_matches_reopened_session() {
     with_event_loop_runtime(
-        |harness| rewind_runtime(harness, failure),
+        |harness| rewind_runtime(harness, false),
         |event_loop| {
             event_loop.dispatch(0, vec![Action::BeginRewind]);
             let rt = &mut event_loop.sessions[0];
@@ -727,8 +682,10 @@ fn applied_rewind_matches_reopened_session(failure: Option<ForkFailure>) {
             let completion = select_rewind(event_loop);
             assert!(matches!(
                 &completion,
-                InternalEvent::RewindCommitted { result: Ok(RewindOutcome::Fork { warning, .. }), .. }
-                    if warning.is_some() == failure.is_some()
+                InternalEvent::RewindCommitted {
+                    result: Ok(RewindOutcome::Fork { .. }),
+                    ..
+                }
             ));
             assert_eq!(actor.snapshot().queued, 0);
             assert!(ticket.peek_result().is_some());
@@ -737,13 +694,8 @@ fn applied_rewind_matches_reopened_session(failure: Option<ForkFailure>) {
             assert_eq!(app.input_box.buffer.value(), REWIND_TARGET);
             assert!(app.main_chat().last_message_text().contains(REWIND_NOTE));
             assert!(app.queue.is_empty());
-            if failure.is_some() {
-                assert!(app.flash_text().is_some_and(
-                    |text| text.starts_with(REWIND_UNCERTAIN) && text.contains(REWIND_IO_ERROR)
-                ));
-            }
             let rt = &event_loop.sessions[0];
-            let reopened = AppSession::load_from(rt.id(), &event_loop.sessions_dir).unwrap();
+            let reopened = AppSession::load(rt.id(), &event_loop.ctx.storage).unwrap();
             assert_eq!(reopened.meta.input_draft.as_deref(), Some(REWIND_TARGET));
             let reopened_view = reopened.latest_state().unwrap();
             assert!(

@@ -602,6 +602,8 @@ impl App {
             suppress_status_content: self.suppress_status_content.load(Ordering::Acquire),
             hover: self.hover,
             thinking_supported: displayed.thinking_supported(),
+            storage: self.storage_status,
+            storage_refusal: self.storage_refusal.as_deref(),
         };
         let hits = self.status_bar.view(frame, status_area, &ctx);
         self.absorb_hits(hits);

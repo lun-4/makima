@@ -3,7 +3,7 @@ use std::sync::Arc;
 use color_eyre::Result;
 
 use makima_agent::session::options::{FAST_OPTION_ID, WORKFLOW_OPTION_ID};
-use makima_agent::session::set_title;
+use makima_agent::session::{OpenSessionError, set_title};
 use makima_commands::{
     BuiltinOperation, CommandError, CommandOutcome, HostContextRequest, HostContextResponse,
     HostRequest, HostResponse,
@@ -13,7 +13,8 @@ use makima_lua::orchestration::PinnedCommandTarget;
 use makima_lua::session_snapshot::{SessionSnapshot, messages_json, session_usage};
 use makima_lua::{SessionRequest, UiReply};
 use makima_providers::ModelSelectionPatch;
-use makima_storage::StateDir;
+use makima_storage::store::StoreError;
+use makima_storage::{StateDir, StorageError};
 use serde_json::json;
 
 use crate::AppSession;
@@ -22,9 +23,13 @@ use crate::command_runtime::CommandEvent;
 use crate::components::Action;
 
 use super::config::{ConfigTarget, DefaultsSave};
+use super::runtime::{disconnected_flash, session_store_disconnected};
 use super::{
-    EventLoop, LOCK_LOST_REPLACEMENT_ERR, NOT_LIVE_ERR, NewTab, SessionStatus, delete_session,
+    EventLoop, InternalEvent, LOCK_LOST_REPLACEMENT_ERR, NOT_LIVE_ERR, NewTab, SessionStatus,
+    delete_session,
 };
+
+pub(super) const SET_TITLE_ACTION: &str = "rename the session";
 
 pub(super) fn live_session_row(app: &App, focused: bool) -> serde_json::Value {
     let projection = app.session_projection();
@@ -297,12 +302,11 @@ impl EventLoop<'_> {
                 if let Some(store) = runtime.as_ref().and_then(|rt| rt.handles.offload.as_ref()) {
                     store.request_close();
                 }
-                let sessions_dir = self.ctx.sessions_dir.clone();
+                let storage = self.ctx.storage.clone();
                 let reply_tx = reply_tx.clone();
-                smol::spawn(async move {
-                    let _ = reply_tx.send(delete_session(runtime, sessions_dir, id).await);
-                })
-                .detach();
+                self.retire_in_background(None, async move {
+                    let _ = reply_tx.send(delete_session(runtime, storage, id).await);
+                });
                 None
             }
             SessionRequest::Live => {
@@ -336,25 +340,51 @@ impl EventLoop<'_> {
                 });
                 None
             }
-            SessionRequest::Focus { id } => parse_session_id(&id)
-                .and_then(|id| self.request_focus(id, reply_tx.clone()))
-                .err()
-                .map(Err),
-            SessionRequest::SetTitle { id, title } => Some((|| {
-                let id = parse_session_id(&id)?;
-                if let Some(i) = self.position(id) {
-                    let runtime = &mut self.sessions[i];
-                    if runtime.lock_lost {
-                        return Err(LOCK_LOST_REPLACEMENT_ERR.into());
-                    }
-                    runtime.app.set_title(title);
-                } else {
-                    smol::block_on(set_title(&self.ctx.sessions_dir, id, title))
-                        .map_err(|error| error.to_string())?;
+            SessionRequest::Focus { id } => match parse_session_id(&id) {
+                Ok(id) => {
+                    self.request_focus(id, reply_tx.clone());
+                    None
                 }
-                Ok(json!(true))
-            })()),
+                Err(error) => Some(Err(error)),
+            },
+            SessionRequest::SetTitle { id, title } => {
+                let id = match parse_session_id(&id) {
+                    Ok(id) => id,
+                    Err(error) => return Some(Err(error)),
+                };
+                let Some(i) = self.position(id) else {
+                    self.set_stored_title(id, title, reply_tx);
+                    return None;
+                };
+                let runtime = &mut self.sessions[i];
+                if runtime.lock_lost {
+                    return Some(Err(LOCK_LOST_REPLACEMENT_ERR.into()));
+                }
+                runtime.app.set_title(title);
+                Some(Ok(json!(true)))
+            }
         }
+    }
+
+    /// Retitles a session no tab holds, on the blocking pool since it claims
+    /// the session and writes to the store.
+    fn set_stored_title(&self, id: MakimaId, title: String, reply_tx: &flume::Sender<UiReply>) {
+        let storage = self.ctx.storage.clone();
+        let reply_tx = reply_tx.clone();
+        let internal_tx = self.internal_tx.clone();
+        smol::unblock(move || {
+            let reply = match smol::block_on(set_title(&storage, id, title)) {
+                Ok(()) => Ok(json!(true)),
+                Err(error) if open_store_disconnected(&error) => {
+                    let message = disconnected_flash(SET_TITLE_ACTION);
+                    let _ = internal_tx.send(InternalEvent::StorageFlash(message.clone()));
+                    Err(message)
+                }
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = reply_tx.send(reply);
+        })
+        .detach();
     }
 
     fn list_sessions<T: serde::Serialize, E: ToString>(
@@ -421,4 +451,13 @@ impl EventLoop<'_> {
 
 fn parse_session_id(id: &str) -> Result<MakimaId, String> {
     id.parse().map_err(|e: MakimaIdParseError| e.to_string())
+}
+
+fn open_store_disconnected(error: &OpenSessionError) -> bool {
+    match error {
+        OpenSessionError::Store(StoreError::Disconnected)
+        | OpenSessionError::Storage(StorageError::Store(StoreError::Disconnected)) => true,
+        OpenSessionError::Load(error) => session_store_disconnected(error),
+        _ => false,
+    }
 }
