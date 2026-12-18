@@ -1,8 +1,12 @@
 use std::borrow::Cow;
+use std::mem;
 use std::ops::Range;
 
 use super::segment::{Segment, SegmentCache};
-use super::{DisplayMessage, message_prefix, message_style, visible_message_text};
+use super::{
+    DisplayMessage, IMAGE_PLACEHOLDER, is_image_only, message_prefix, message_style,
+    visible_message_text,
+};
 use crate::markdown::{render_message, shares_line_with_prefix};
 use crate::selection::{self, LineBreaks, ScreenSelection, Selection};
 use crate::wrap::total_rows;
@@ -105,13 +109,16 @@ pub(super) fn extract_markdown(
     sel: &Selection,
     msg_area: Rect,
 ) -> String {
-    let parts: Vec<Part<'_>> = selected_segments(cache, viewport_width, sel, msg_area)
+    let mut parts: Vec<Part<'_>> = selected_segments(cache, viewport_width, sel, msg_area)
         .map(|selected| selected.part(messages, viewport_width))
         .filter(|part| !part.is_empty())
         .collect();
-    match parts.as_slice() {
-        [Part::Message(message)] => message.copy(),
-        parts if parts.iter().any(|part| matches!(part, Part::Message(_))) => {
+    let has_message = parts
+        .iter()
+        .any(|part| matches!(part, Part::Message { .. }));
+    match parts.as_mut_slice() {
+        [Part::Message { copy, .. }] => mem::take(copy),
+        parts if has_message => {
             let parts: Vec<String> = parts.iter().map(Part::copy_with_prefix).collect();
             parts.join(PART_SEPARATOR)
         }
@@ -120,21 +127,25 @@ pub(super) fn extract_markdown(
 }
 
 enum Part<'a> {
-    Message(SelectedMessage<'a>),
+    Message {
+        message: SelectedMessage<'a>,
+        /// The copy when the message is the only part.
+        copy: String,
+    },
     Drawn(String),
 }
 
 impl Part<'_> {
     fn is_empty(&self) -> bool {
         match self {
-            Self::Message(message) => message.copy().is_empty(),
+            Self::Message { copy, .. } => copy.is_empty(),
             Self::Drawn(text) => text.trim().is_empty(),
         }
     }
 
     fn copy_with_prefix(&self) -> String {
         match self {
-            Self::Message(message) => message.copy_with_prefix(),
+            Self::Message { message, .. } => message.copy_with_prefix(),
             Self::Drawn(text) => text.trim_matches('\n').to_owned(),
         }
     }
@@ -149,7 +160,24 @@ struct SelectedMessage<'a> {
     below: String,
 }
 
-impl SelectedMessage<'_> {
+impl<'a> SelectedMessage<'a> {
+    /// All of `text`, however much of the message was selected.
+    fn whole(prefix: &str, text: &'a str, width: u16) -> Self {
+        let (text, lines) = render_message(text, width, None);
+        let start = Position { line: 0, offset: 0 };
+        let end = Position {
+            line: lines.len().saturating_sub(1),
+            offset: usize::MAX,
+        };
+        Self {
+            prefix: prefix.to_owned(),
+            selection: MarkdownSelection::new(&lines, &start, &end),
+            text,
+            above: String::new(),
+            below: String::new(),
+        }
+    }
+
     fn copy(&self) -> String {
         let markdown = self.selection.as_ref().map(|s| s.copy(&self.text));
         self.between_drawn_lines(markdown)
@@ -177,10 +205,13 @@ impl SelectedMessage<'_> {
 
 impl Selected<'_> {
     fn part<'a>(&self, messages: &'a [DisplayMessage], width: u16) -> Part<'a> {
-        self.message(messages, width).map_or_else(
-            || Part::Drawn(self.drawn(self.rows.clone(), width)),
-            Part::Message,
-        )
+        match self.message(messages, width) {
+            Some(message) => Part::Message {
+                copy: message.copy(),
+                message,
+            },
+            None => Part::Drawn(self.drawn(self.rows.clone(), width)),
+        }
     }
 
     /// `None` if the segment shows something other than the Markdown of a message, such
@@ -200,6 +231,10 @@ impl Selected<'_> {
             return None;
         }
         let prefix = message_prefix(message, &style);
+        if is_image_only(message) {
+            let image = SelectedMessage::whole(prefix, IMAGE_PLACEHOLDER, segment.layout_width);
+            return Some(image);
+        }
         let text = visible_message_text(message);
         let (text, lines) = render_message(text, segment.layout_width, style.max_line_bytes);
 
@@ -307,13 +342,14 @@ mod tests {
     use super::super::segment::Segment;
     use super::super::{DisplayMessage, MessagesPanel, build_message_lines};
     use super::{COPY_CHUNK_ROWS, SegmentCache, extract_markdown, extract_selection_text};
-    use crate::components::DisplayRole;
+    use crate::components::{DisplayRole, IMAGE_PLACEHOLDER};
     use crate::markdown::text_to_lines;
     use crate::selection::{Selection, SelectionZone};
     use crate::theme::{self, InMemoryThemesProvider};
     use makima_config::UiConfig;
     use makima_lua::EventHandle;
     use makima_lua::test_support::EventHandleTestExt;
+    use makima_providers::{ImageMediaType, ImageSource};
     use ratatui::layout::Rect;
     use ratatui::style::Style;
     use ratatui::text::Line;
@@ -415,6 +451,7 @@ mod tests {
     }
 
     const TOOL: &str = "tool output";
+    const IMAGE_DATA: &str = "dGVzdA==";
 
     /// A transcript laid out for one width, and then shown at another one.
     struct Transcript {
@@ -544,6 +581,21 @@ mod tests {
     }
 
     #[test]
+    fn images_are_copied_as_their_placeholder() {
+        let _guard = theme::theme_test_guard();
+        let mut image = message(DisplayRole::User, "you> ", IMAGE_PLACEHOLDER);
+        let source = ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA));
+        image.images.push(source);
+        let alone = Transcript::new(vec![image.clone()], 40, 40);
+        assert_eq!(alone.copy_all(), IMAGE_PLACEHOLDER);
+        let messages = vec![image, message(DisplayRole::Assistant, "bot> ", "a")];
+        assert_eq!(
+            Transcript::new(messages, 40, 40).copy_all(),
+            format!("you> {IMAGE_PLACEHOLDER}\n\nbot> a")
+        );
+    }
+
+    #[test]
     fn lines_without_a_source_are_copied_as_drawn() {
         let _guard = theme::theme_test_guard();
         let mut annotated = message(DisplayRole::User, "you> ", "**a**");
@@ -580,15 +632,34 @@ mod tests {
     }
 
     const DOCUMENT: &str = "Ab **cde fgh** `ij kl`\n\n- m\n  - n *op*\n\n> q\n> r\n\n```\ns  t uvwxyz\n\tB\n```\n\n1. C\n   > D E";
+    const SECOND_DOCUMENT: &str = "## αβ\n\nγ **δ** `ε`\n\n- ζ";
 
-    /// Every letter of the document occurs once, so the letters show what was copied.
-    #[test_case(12, 12; "narrow")]
-    #[test_case(30, 30; "wide")]
-    #[test_case(30, 9; "narrower_now")]
-    #[test_case(12, 30; "wider_now")]
-    fn any_drag_copies_the_letters_it_covers(layout_width: u16, width: u16) {
+    fn one_message() -> Vec<DisplayMessage> {
+        vec![message(DisplayRole::Assistant, "", DOCUMENT)]
+    }
+
+    /// The prefixes hold no letters. The first shares a line with its text, the second
+    /// has one of its own.
+    fn two_messages() -> Vec<DisplayMessage> {
+        vec![
+            message(DisplayRole::Assistant, "1> ", DOCUMENT),
+            message(DisplayRole::Assistant, "2> ", SECOND_DOCUMENT),
+        ]
+    }
+
+    /// Every letter of the documents occurs once, so the letters show what was copied.
+    #[test_case(one_message(), 12, 12; "narrow")]
+    #[test_case(one_message(), 30, 30; "wide")]
+    #[test_case(one_message(), 30, 9; "narrower_now")]
+    #[test_case(one_message(), 12, 30; "wider_now")]
+    #[test_case(two_messages(), 12, 12; "two_narrow_messages")]
+    #[test_case(two_messages(), 30, 9; "two_messages_narrower_now")]
+    fn any_drag_copies_the_letters_it_covers(
+        messages: Vec<DisplayMessage>,
+        layout_width: u16,
+        width: u16,
+    ) {
         let _guard = theme::theme_test_guard();
-        let messages = vec![message(DisplayRole::Assistant, "", DOCUMENT)];
         let transcript = Transcript::new(messages, layout_width, width);
         let height = transcript.cache.total_height(width) as u16;
         let letters =

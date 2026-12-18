@@ -2094,8 +2094,12 @@ fn message_search_text(msg: &DisplayMessage) -> String {
     format!("{}{}", message_prefix(msg, &style), msg.text)
 }
 
+fn is_image_only(msg: &DisplayMessage) -> bool {
+    !msg.images.is_empty() && msg.text == IMAGE_PLACEHOLDER
+}
+
 fn visible_message_text(msg: &DisplayMessage) -> &str {
-    if !msg.images.is_empty() && msg.text == IMAGE_PLACEHOLDER {
+    if is_image_only(msg) {
         ""
     } else if !msg.result_expanded {
         msg.result_preview.as_deref().unwrap_or(&msg.text)
