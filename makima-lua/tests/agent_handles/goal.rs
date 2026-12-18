@@ -1,5 +1,6 @@
 use super::*;
 use crate::support::BUNDLE;
+use makima_storage::StateDir;
 
 fn goal_fixture() -> (
     PluginHost,

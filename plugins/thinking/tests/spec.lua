@@ -10,7 +10,8 @@ local UNVERIFIED = "default saved, could not verify: another process is using it
 local CLICK_HIGH = { { type = "click", row = 1, col = 12 } }
 
 -- Runs the selector against an agent: the root unless `target.child`, whose
--- default save answers `target.save_err`.
+-- default save answers `target.save_err` and whose set_model commits
+-- `target.commits` when given.
 local function selector(events, target)
   target = target or {}
   local originals = {
@@ -21,11 +22,10 @@ local function selector(events, target)
     register_command = makima.api.register_command,
     keymap = makima.keymap.set,
     levels = makima.model.thinking_levels,
-    default = makima.session.set_default_thinking,
-    confirm = makima.session.confirm_default_thinking,
+    default = makima.session.confirm_default_thinking,
     saves = makima.session.saves_defaults,
   }
-  local command, committed, saved, flashed, closed, replayed
+  local command, committed, saved, flashed, closed, save_default
   local log = {}
   makima.api.register_command = function(spec)
     command = spec.handler
@@ -36,10 +36,6 @@ local function selector(events, target)
   end
   makima.session.saves_defaults = function()
     return target.save_err ~= PRINT_SAVES_NOTHING
-  end
-  makima.session.set_default_thinking = function()
-    replayed = true
-    return { thinking = "replayed" }
   end
   makima.session.confirm_default_thinking = function(settings)
     if target.save_err then
@@ -84,9 +80,10 @@ local function selector(events, target)
     config = function()
       return { model = { provider = "fixture", id = "model", thinking = "low", thinking_support = "yes" } }
     end,
-    set_model = function(_, _, patch)
+    set_model = function(_, _, patch, opts)
       committed = patch.thinking
-      return patch
+      save_default = opts and opts.save_default
+      return { thinking = target.commits or patch.thinking }
     end,
   }
   local ok, err = pcall(function()
@@ -100,24 +97,24 @@ local function selector(events, target)
   makima.ui.buf, makima.ui.open_win, makima.ui.flash = originals.buf, originals.open_win, originals.flash
   makima.api.register_command, makima.keymap.set = originals.register_command, originals.keymap
   makima.model.thinking_levels = originals.levels
-  makima.session.set_default_thinking = originals.default
-  makima.session.confirm_default_thinking = originals.confirm
+  makima.session.confirm_default_thinking = originals.default
   makima.session.saves_defaults = originals.saves
   makima.agent.root = originals.root
   assert(ok, tostring(err))
-  return committed, saved, closed, flashed, replayed, log
+  return committed, saved, closed, flashed, log, save_default
 end
 
 case("click_on_the_root_saves_the_rendered_level_as_the_default", function()
-  local committed, saved, closed, flashed = selector(CLICK_HIGH)
+  local committed, saved, closed, flashed, _, save_default = selector(CLICK_HIGH)
   eq(committed, "high")
+  eq(save_default, true)
   eq(saved, "high")
   eq(closed, true)
   eq(flashed, "Thinking: high (default for new sessions)")
 end)
 
 case("the_flash_says_saving_until_the_save_settles", function()
-  local _, _, _, _, _, log = selector(CLICK_HIGH)
+  local _, _, _, _, log = selector(CLICK_HIGH)
   eq(table.concat(log, "|"), "Thinking: high (saving default…)|Thinking: high (default for new sessions)")
 end)
 
@@ -133,7 +130,7 @@ case("a_save_that_landed_but_could_not_be_verified_does_not_promise_a_retry", fu
 end)
 
 case("a_child_level_is_applied_but_never_saved", function()
-  local committed, saved, _, flashed, _, log = selector(CLICK_HIGH, { child = true })
+  local committed, saved, _, flashed, log = selector(CLICK_HIGH, { child = true })
   eq(committed, "high")
   eq(saved, nil)
   eq(flashed, "Thinking: high")
@@ -147,7 +144,7 @@ case("a_failed_save_is_reported_not_claimed", function()
 end)
 
 case("print_reports_only_the_applied_level", function()
-  local _, saved, _, flashed, _, log = selector(CLICK_HIGH, { save_err = PRINT_SAVES_NOTHING })
+  local _, saved, _, flashed, log = selector(CLICK_HIGH, { save_err = PRINT_SAVES_NOTHING })
   eq(saved, nil)
   eq(table.concat(log, "|"), "Thinking: high")
 end)
@@ -169,9 +166,10 @@ case("keyboard_and_footer_submit_keep_current_selection", function()
   eq(committed, "high")
 end)
 
-case("the_save_is_awaited_from_the_commit_never_replayed", function()
-  local _, _, _, _, replayed = selector(CLICK_HIGH)
-  eq(replayed, nil)
+case("the_default_saved_is_the_level_the_agent_committed", function()
+  local _, saved, _, flashed = selector(CLICK_HIGH, { commits = "low" })
+  eq(saved, "low")
+  eq(flashed, "Thinking: low (default for new sessions)")
 end)
 
 th.report()

@@ -230,7 +230,6 @@ fn startup_draws_and_quits_while_saved_model_is_preparing() {
                 session_defaults: ctx.session_defaults,
                 project_config: ctx.project_config,
                 trust_question: None,
-                opened_sessions: OpenedSessions::default(),
                 startup_notice: None,
                 system_prompt_override: None,
                 append_system_prompt: None,

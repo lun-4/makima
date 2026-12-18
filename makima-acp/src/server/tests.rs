@@ -6302,6 +6302,7 @@ fn load_restores_saved_mode_and_thinking_over_config(legacy: bool) {
                     written: true,
                     approved: None,
                     staged_model: None,
+                    model_picked: false,
                 },
             );
             let seq = session

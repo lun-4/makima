@@ -2354,15 +2354,23 @@ Only new requests change. Removing a tool that is already detached succeeds.
 ### `Agent:set_model()` {#Agent-set_model}
 
 ```lua
-Agent:set_model({ctx}, {patch})
+Agent:set_model({ctx}, {patch}, {opts?})
 ```
 
-Switch model through a reserved actor configuration operation.
+Switch model through a reserved actor configuration operation. It saves
+no default for new sessions unless `opts.save_default` says the user chose
+this: then, on a session's main agent where the frontend saves defaults,
+the patched fields (model, thinking) are saved as committed, ordered where
+the change commits so a newer choice still wins. While nothing is saved
+yet, the other field is saved as committed too. The write runs in the
+background; `makima.session.confirm_default_thinking` reports its outcome.
+On a subagent, or in print, the option saves nothing.
 
 **Parameters:**
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
 - `{patch}` (`table|string`) Partial selection `{provider?, id?, thinking?, fast?}` (provider and id together; any model or reported selection passes, its other keys ignored), or `"provider/model-id"` text.
+- `{opts?}` (`table?`) `save_default` (boolean, default false): save the choice as the default for new sessions.
 
 **Returns:** (`table?`, `string?`) The committed selection, reported as `Agent:config` reports `model`; it is accepted as a subsequent patch, subject to destination policy.
 
@@ -5672,10 +5680,14 @@ local _, err = makima.session.set_title({ id = id, title = "refactor" })
 makima.session.set_default_thinking({settings})
 ```
 
-Persists the default thinking setting for new sessions without changing
-any live session. Every frontend starts a blank session on it, ahead of
-`always_thinking`. `settings.thinking` is a thinking setting as
-`Agent:set_model` accepts it. It returns once the value is on disk, with the write error
+Writes the default thinking setting for new sessions directly, without
+changing any live session or the saved model. Every frontend starts a
+blank session on it, ahead of `always_thinking`. It is ordered as a choice
+made when it is called, so a later choice replaces it. To save a level the
+user just picked for the main agent, pass `{ save_default = true }` to
+`Agent:set_model` instead, which orders the choice where it commits and
+saves the model with it while none is saved. `settings.thinking` is a
+thinking setting as `Agent:set_model` accepts it. It returns once the value is on disk, with the write error
 when it is not, or an error when a newer choice replaced it. Print saves nothing, so there it returns an error and
 leaves the saved default alone.
 
@@ -5700,15 +5712,15 @@ makima.session.confirm_default_thinking({settings})
 ```
 
 Waits for the default thinking recorded so far to be written and answers
-whether the files hold `settings.thinking`. Setting the main agent's thinking with
-`Agent:set_model` records it as the default; this reports that save's
-outcome without recording again, so it cannot overwrite a newer choice
-another agent or process made since. It errors when that choice replaced
-that setting, or when the write failed. Print saves nothing, so there it returns an error.
+whether the files hold `settings.thinking`. `Agent:set_model` with
+`{ save_default = true }` records the main agent's level as the default;
+this reports that save's outcome without recording again, so it cannot
+overwrite a newer choice another agent or process made since. It errors
+when that choice replaced that setting, or when the write failed. Print saves nothing, so there it returns an error.
 
 **Parameters:**
 
-- `{settings}` (`table`) Model settings `{thinking}` that were just applied; `Agent:config(ctx).model` passes as is.
+- `{settings}` (`table`) Model settings `{thinking}` that were just applied; the selection `Agent:set_model` returns passes as is.
 
 **Returns:** (`table|nil`, `string|nil`) `{thinking}` with the normalized setting, or nil and an error.
 

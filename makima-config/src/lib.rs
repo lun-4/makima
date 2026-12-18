@@ -272,7 +272,7 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         ty: "bool | string",
         default: ConfigValue::Bool(false),
         min: None,
-        description: "Start every session with extended thinking (true/\"adaptive\", \"off\", an effort level (\"minimal\" to \"max\"), or a token budget). The thinking setting the main agent last used, saved as the default for new sessions, wins over it",
+        description: "Start every session with extended thinking (true/\"adaptive\", \"off\", an effort level (\"minimal\" to \"max\"), or a token budget). The thinking setting last chosen for the main agent, saved as the default for new sessions, wins over it",
     },
 ];
 
