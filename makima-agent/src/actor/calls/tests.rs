@@ -685,7 +685,11 @@ fn closing_a_dormant_subagent_drops_its_result_for_good() {
         root.add_subagents(&[child], None);
         let root = root.reopen().await;
         assert_eq!(root.view().scopes[&Some(id)].background_calls.len(), 1);
-        assert!(root.handle.manager.retire_inner(id, None).await.is_err());
+        let manager = &root.handle.manager;
+        assert_eq!(
+            manager.retire_trusted(&manager.lookup(id).unwrap()).await,
+            Err(ManagerError::HoldsCalls(id))
+        );
 
         root.handle.manager.close_subtree(id).unwrap();
         let root = root.reopen().await;

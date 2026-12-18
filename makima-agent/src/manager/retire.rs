@@ -27,7 +27,7 @@ impl AgentManagerHandle {
         self.retire_inner(agent.agent_id, None).await
     }
 
-    pub(crate) async fn retire_inner(
+    pub(super) async fn retire_inner(
         &self,
         agent_id: AgentId,
         current: Option<&CurrentManagedTurn>,
@@ -169,14 +169,18 @@ impl AgentManagerHandle {
                 (*source == agent_id || *target == Some(agent_id))
                     && matches!(delivery, StoredDeliveryOp::Queued(_))
             })
-        }) || !self
+        }) {
+            return Err(ManagerError::BusySubtree(agent_id));
+        }
+        // After a restart, nothing wakes an idle agent for these.
+        if !self
             .0
             .journal
             .background_calls(agent_id)
             .map_err(ManagerError::InvalidGraph)?
             .is_empty()
         {
-            return Err(ManagerError::BusySubtree(agent_id));
+            return Err(ManagerError::HoldsCalls(agent_id));
         }
         Ok(Some((
             JournalCommit {
