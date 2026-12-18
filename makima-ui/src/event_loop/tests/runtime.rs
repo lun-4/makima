@@ -444,6 +444,7 @@ fn failed_runtime_claim_cannot_rewrite_session_or_approved_plan(replace: bool) {
                 sha256: makima_agent::plan_state::content_sha256(LOSER_CONTENT),
             }),
             staged_model: None,
+            model_picked: false,
         },
     );
     loser.push_state(makima_storage::session_state::StoredStateRecord {
@@ -526,6 +527,7 @@ fn restored_plan_prepares_saved_path_before_actor_admission(blocked: bool) {
                 sha256: content_sha256(CONTENT),
             }),
             staged_model: None,
+            model_picked: false,
         },
     )]);
     session.push_state(StoredStateRecord {

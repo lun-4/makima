@@ -944,8 +944,12 @@ impl App {
     /// the user picked its model, also when it names none.
     fn stage_plan(&mut self, selection: ModelSelectionPatch, model_picked: bool) {
         if let (Some(target), Some(path)) = (self.focused_plan_agent(), self.focused_plan_path())
-            && let Err(error) =
-                makima_agent::plan_state::set_staged_model(&target, &path, selection.clone())
+            && let Err(error) = makima_agent::plan_state::set_staged_model(
+                &target,
+                &path,
+                selection.clone(),
+                model_picked,
+            )
         {
             self.flash(error.to_string());
             return;
@@ -1005,8 +1009,14 @@ impl App {
                 })
             {
                 let staged = entry.staged_model.clone().unwrap_or_default();
-                if self.plan_form.implementation_selection() != &staged {
-                    self.plan_form.set_implementation_selection(staged);
+                if self.plan_form.implementation_selection() != &staged
+                    || self.plan_form.model_picked() != entry.model_picked
+                {
+                    if entry.model_picked {
+                        self.plan_form.pick_implementation_selection(staged);
+                    } else {
+                        self.plan_form.set_implementation_selection(staged);
+                    }
                 }
                 self.plan_form.restore_ready(entry.written);
             }

@@ -1264,6 +1264,7 @@ fn setup_with_registry(
                         written: true,
                         approved: None,
                         staged_model: Some(implementation_selection()),
+                        model_picked: false,
                     },
                 )]))
                 .unwrap(),

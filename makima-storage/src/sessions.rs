@@ -2160,6 +2160,7 @@ impl<M, U, T> Session<M, U, T> {
                         .unwrap_or(false),
                     approved: None,
                     staged_model: None,
+                    model_picked: false,
                 })
             }),
             None => legacy.plan_path.map(|path| PlanEntry {
@@ -2167,6 +2168,7 @@ impl<M, U, T> Session<M, U, T> {
                 written: legacy.plan_written,
                 approved: None,
                 staged_model: None,
+                model_picked: false,
             }),
         };
         let Some(entry) = entry else {

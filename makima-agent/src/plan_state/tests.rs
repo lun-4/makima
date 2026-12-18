@@ -54,6 +54,7 @@ fn approved_plan_snapshot(path: &Path) -> (SessionJournalSnapshot, AgentId) {
             sha256: content_sha256(APPROVED_CONTENT),
         }),
         staged_model: None,
+        model_picked: false,
     };
     let mut session =
         Session::<Message, TokenUsage, ToolOutput>::new(config.model.clone(), &config.cwd);
@@ -230,6 +231,7 @@ fn restores_exact_approved_bytes(missing: bool) {
             sha256: content_sha256(APPROVED_CONTENT),
         }),
         staged_model: None,
+        model_picked: false,
     };
     restore_plan_file(&entry).unwrap();
     assert_eq!(fs::read_to_string(path).unwrap(), APPROVED_CONTENT);
@@ -249,6 +251,7 @@ fn invalid_hash_does_not_replace_disk_content() {
             sha256: content_sha256(MUTATED_CONTENT),
         }),
         staged_model: None,
+        model_picked: false,
     };
     assert!(restore_plan_file(&entry).is_err());
     assert_eq!(fs::read_to_string(path).unwrap(), MUTATED_CONTENT);
@@ -287,6 +290,7 @@ fn restore_failure_falls_back_to_read_only_without_replacing_slot(build: bool, r
             sha256: content_sha256(MUTATED_CONTENT),
         }),
         staged_model: None,
+        model_picked: false,
     };
     let view = SessionStateView {
         scopes: BTreeMap::from([(
@@ -356,6 +360,7 @@ fn disk_resume_resolves_agent_cwd_and_never_admits_missing_written_plan(
             sha256: content_sha256(APPROVED_CONTENT),
         }),
         staged_model: None,
+        model_picked: false,
     };
     let mut session =
         Session::<Message, TokenUsage, ToolOutput>::new(ModelId::new("test", "model"), &stored.cwd);
@@ -447,6 +452,7 @@ fn symlink_substitution_returns_read_only_without_overwriting_unrelated_file(anc
                                         sha256: content_sha256(APPROVED_CONTENT),
                                     }),
                                     staged_model: None,
+                                    model_picked: false,
                                 },
                             )]))
                             .unwrap(),
@@ -489,6 +495,7 @@ fn oversized_full_plan_slot_is_rejected_without_mutation() {
                 content,
             }),
             staged_model: None,
+            model_picked: false,
         },
     )]);
     let before = journal.snapshot().revision;
@@ -518,6 +525,7 @@ fn root_and_child_stages_roundtrip_independently() {
                         fast: Some(false),
                     },
                 }),
+                model_picked: true,
             },
         ),
         (
@@ -533,6 +541,7 @@ fn root_and_child_stages_roundtrip_independently() {
                     },
                     ..Default::default()
                 }),
+                model_picked: false,
             },
         ),
     ]);

@@ -989,6 +989,7 @@ fn sdk_resume_restores_the_saved_mode(
                 sha256: makima_agent::plan_state::content_sha256(PLAN_CONTENT),
             }),
             staged_model: None,
+            model_picked: false,
         },
     )]
     .into();

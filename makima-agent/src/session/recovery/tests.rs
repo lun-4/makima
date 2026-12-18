@@ -327,6 +327,7 @@ fn legacy_plan_config_uses_the_migrated_slot_path() {
             written: true,
             approved: None,
             staged_model: None,
+            model_picked: false,
         },
     )]
     .into();

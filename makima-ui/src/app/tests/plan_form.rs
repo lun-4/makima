@@ -804,17 +804,32 @@ fn model_picker_without_target_initializes_from_root(plan: bool) {
     ));
 }
 
-#[test]
-fn picking_the_current_model_for_the_plan_approves_it_as_picked() {
+#[test_case(false, false, true ; "live_form")]
+#[test_case(true, false, true ; "restored_form")]
+#[test_case(true, true, false ; "discarded_then_restored")]
+fn picking_the_current_model_for_the_plan_approves_it_as_picked(
+    restore: bool,
+    discard: bool,
+    expect_picked: bool,
+) {
     let mut app = plan_app();
     let models = install_model_slot(&mut app);
     models.store(Some(Arc::new(vec![app.root_config().model.id.clone()])));
     app.open_model_picker(ModelPickerPurpose::PlanImplementation);
     assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
     assert!(app.plan_form.implementation_selection().is_empty());
+    if discard {
+        app.stage_plan_selection(ModelSelectionPatch::default());
+    }
+    if restore {
+        app.plan_forms.clear();
+        app.plan_form.reset();
+        app.sync_focused_queue();
+    }
     assert!(matches!(
         app.implement_plan(false).as_slice(),
-        [Action::ApprovePlan { selection, model_picked: true, .. }] if selection.is_empty()
+        [Action::ApprovePlan { selection, model_picked, .. }]
+            if selection.is_empty() && *model_picked == expect_picked
     ));
 }
 
