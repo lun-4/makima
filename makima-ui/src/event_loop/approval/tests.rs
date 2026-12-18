@@ -1004,7 +1004,7 @@ fn managed_child_approval(
                 .as_mut()
                 .unwrap()
                 .committing = true;
-            mark_runtime_lock_lost(&mut event_loop.sessions[index]);
+            mark_runtime_lock_lost(&mut event_loop.sessions[index], false);
             assert!(publication.is_cancelled());
             let result = smol::block_on(prepared.idle.commit_prepared_transaction_held(
                 prepared.operation,
@@ -1036,7 +1036,7 @@ fn managed_child_approval(
             checkpoint_entry.recv_timeout(WAIT).unwrap();
             if escape || lose_lock {
                 if lose_lock {
-                    mark_runtime_lock_lost(&mut event_loop.sessions[index]);
+                    mark_runtime_lock_lost(&mut event_loop.sessions[index], false);
                 } else {
                     event_loop.sessions[index].end_plan_approval();
                 }

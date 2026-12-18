@@ -17,6 +17,8 @@ use super::{AGENT_SHUTDOWN_TIMEOUT, InternalEvent, SessionRuntime, has_unsaved};
 
 pub(super) const LOCK_LOST_MSG: &str =
     "Session lock lost to another process; stopping without saving";
+pub(super) const SESSION_DELETED_MSG: &str =
+    "Session was deleted in another makima; stopping without saving";
 pub(super) const LOCK_LOST_REPLACEMENT_ERR: &str = "session lock was lost; replacement is disabled";
 pub(super) const LOCK_UNAVAILABLE_REPLACEMENT_ERR: &str =
     "session lock ownership is unavailable; replacement is disabled";
@@ -30,6 +32,8 @@ pub(super) enum SessionLockState {
 pub(super) struct HeartbeatCompletion {
     pub(super) result: Result<session_lock::LockBeat, StoreError>,
     pub(super) lease: Option<ClaimedSessionLock>,
+    /// A lost lease whose session is gone: another makima deleted it.
+    pub(super) deleted: bool,
 }
 
 impl SessionLockState {
@@ -56,16 +60,24 @@ impl Drop for HeartbeatCompletion {
     }
 }
 
-pub(super) fn mark_runtime_lock_lost(runtime: &mut SessionRuntime) {
+/// Stops {runtime} without saving once another process took its session,
+/// or {deleted} it.
+pub(super) fn mark_runtime_lock_lost(runtime: &mut SessionRuntime, deleted: bool) {
     runtime.handles.manager_and_root().0.retire_plugin_session();
     runtime.cancel_background_work();
     runtime.session_lock = None;
     runtime.lock_lost = true;
+    runtime.deleted = deleted;
     runtime.end_plan_approval();
-    runtime.app.flash(LOCK_LOST_MSG.into());
+    let notice = if deleted {
+        SESSION_DELETED_MSG
+    } else {
+        LOCK_LOST_MSG
+    };
+    runtime.app.flash(notice.into());
     runtime.app.exit_request = ExitRequest::Error;
     runtime.handles.cancel_root();
-    warn!(id = %runtime.id(), "session lock lost to another process; stopping without saving");
+    warn!(id = %runtime.id(), deleted, "session lock lost; stopping without saving");
 }
 
 pub(super) fn stop_runtime_after_recovery_failure(runtime: &mut SessionRuntime, error: &str) {
@@ -90,7 +102,7 @@ pub(super) fn apply_heartbeat_completion(
             let lease = completion.lease.take().expect("heartbeat completion lease");
             runtime.session_lock = Some(SessionLockState::Held(lease));
         }
-        Ok(session_lock::LockBeat::Lost) => mark_runtime_lock_lost(runtime),
+        Ok(session_lock::LockBeat::Lost) => mark_runtime_lock_lost(runtime, completion.deleted),
         Err(ref error) => {
             let lease = completion.lease.take().expect("heartbeat completion lease");
             runtime.session_lock = Some(SessionLockState::Held(lease));
@@ -148,10 +160,17 @@ pub(super) fn start_runtime_heartbeat_with<F>(
     let internal_tx = internal_tx.clone();
     let (completion_tx, completion_rx) = flume::bounded(1);
     smol::spawn(async move {
-        let (lease, result) = smol::unblock(move || heartbeat(lease)).await;
+        let (lease, result, deleted) = smol::unblock(move || {
+            let (lease, result) = heartbeat(lease);
+            let deleted = matches!(result, Ok(session_lock::LockBeat::Lost))
+                && session_deleted(&lease.publication_guard());
+            (lease, result, deleted)
+        })
+        .await;
         let completion = HeartbeatCompletion {
             result,
             lease: Some(lease),
+            deleted,
         };
         if completion_tx.send(completion).is_ok() {
             let _ = internal_tx.send(InternalEvent::SessionHeartbeat(runtime_generation));
@@ -159,6 +178,11 @@ pub(super) fn start_runtime_heartbeat_with<F>(
     })
     .detach();
     runtime.session_lock = Some(SessionLockState::InFlight(completion_rx));
+}
+
+/// Whether the session {guard} leases is gone from the store. Blocks on it.
+fn session_deleted(guard: &SessionPublicationGuard) -> bool {
+    matches!(guard.store().journal_head(guard.session_id()), Ok(None))
 }
 
 pub(super) fn collect_heartbeat(

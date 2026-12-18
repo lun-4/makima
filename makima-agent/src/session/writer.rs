@@ -830,13 +830,8 @@ impl Actor {
                 return Written::Ended(false);
             }
             let error = writer_error(self.session_id, error);
-            let retained = batch.count;
-            let degraded = writer_error(
-                self.session_id,
-                format!("{}; retrying {retained} records", error.message),
-            );
-            self.report(Some(degraded));
-            warn!(session_id = %self.session_id, %error, retained, "session has unsaved records; retrying");
+            self.report(Some(error.clone()));
+            warn!(session_id = %self.session_id, %error, retained = batch.count, "session has unsaved records; retrying");
             let unreachable = kind == Failure::Unreachable;
             if !batch.atomic {
                 for reply in mem::take(&mut batch.replies) {

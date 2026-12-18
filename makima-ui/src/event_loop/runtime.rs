@@ -155,6 +155,8 @@ pub(super) struct SessionRuntime {
     pub(super) notifications: RunNotificationState,
     pub(super) session_lock: Option<SessionLockState>,
     pub(super) lock_lost: bool,
+    /// The session was deleted in another makima while open here.
+    pub(super) deleted: bool,
     pub(super) restore_pending: bool,
     pub(super) pending_approval: Option<PendingPlanApproval>,
     #[cfg(test)]
@@ -287,6 +289,7 @@ impl PreparedSessionRuntime {
             notifications: RunNotificationState::default(),
             session_lock,
             lock_lost: false,
+            deleted: false,
             restore_pending: self.resumed,
             pending_approval: None,
             #[cfg(test)]

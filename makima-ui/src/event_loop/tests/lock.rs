@@ -1,7 +1,8 @@
 use super::*;
 use crate::app::{Msg, REPLACEMENT_IN_PROGRESS};
 use crate::event_loop::lifecycle::{DRAFT_CARRIED, OPEN_PANICKED, Opening, RUNTIME_GONE_ERR};
-use crate::event_loop::lock::mark_runtime_lock_lost;
+use crate::event_loop::lock::{SESSION_DELETED_MSG, mark_runtime_lock_lost};
+use crate::event_loop::unsaved_notice;
 use crate::model_id;
 use makima_storage::plugin_session::PluginSession;
 use makima_storage::store::fault::FaultStore;
@@ -102,6 +103,7 @@ fn lost_session_lock_stops_without_saving() {
         HeartbeatCompletion {
             result: Ok(session_lock::LockBeat::Lost),
             lease: Some(lease),
+            deleted: false,
         },
     );
 
@@ -769,6 +771,7 @@ fn abandoned_heartbeat_releases_its_lease_off_the_calling_thread() {
         drop(HeartbeatCompletion {
             result: Ok(session_lock::LockBeat::Held),
             lease: Some(lease),
+            deleted: false,
         });
     }
     smol::block_on(poll_until(HANG_GUARD, || {
@@ -890,6 +893,75 @@ fn parked_tab_keeps_unsaved_records_through_an_outage(reconnects: bool) {
         assert_eq!(persistence.status().unsaved_records, 0);
         assert!(session_lock::claim(&storage, &id).unwrap().is_some());
     });
+}
+
+/// A lease lost because another makima deleted the session says so, and
+/// the exit offers no resume of it; one another process took over keeps the
+/// lock-lost notice and the resume hint.
+#[test_case(true; "deleted")]
+#[test_case(false; "taken_over")]
+fn lost_session_says_why_and_is_resumable_only_if_it_exists(deleted: bool) {
+    let mut harness = RuntimeHarness::new();
+    let storage = harness.ctx().storage.clone();
+    let mut session = harness.session();
+    session.push_message(Message::user("kept".into()));
+    session.save(&storage).unwrap();
+    let mut runtime = harness.runtime(session);
+    let id = runtime.id();
+    let other = SqliteStore::open(storage.path()).unwrap();
+    let deleter = other.take_over_lease(&id.to_string(), FAKE_PID).unwrap();
+    if deleted {
+        other
+            .delete_session(&id.to_string(), Some(&deleter))
+            .unwrap();
+    }
+    let (internal_tx, internal_rx) = flume::unbounded();
+
+    start_runtime_heartbeat(&mut runtime, &internal_tx);
+    internal_rx.recv_timeout(HANG_GUARD).unwrap();
+    complete_runtime_heartbeat(&mut runtime);
+
+    let notice = if deleted {
+        SESSION_DELETED_MSG
+    } else {
+        LOCK_LOST_MSG
+    };
+    assert_eq!(runtime.app.status_bar.flash_text(), Some(notice));
+    let mut terminal = test_tty();
+    let report = event_loop_on(&mut harness, runtime, &mut terminal).shutdown();
+    let resumable = report.resumable().map(|(session, _)| session);
+    assert_eq!(resumable, (!deleted).then_some(id));
+}
+
+/// The exit line counts every record a writer could not save, once, and
+/// gives the reason without the writer's own retry bookkeeping.
+#[test]
+fn unsaved_notice_counts_every_unsaved_record_once() {
+    const UNSAVED: usize = 2;
+    let harness = RuntimeHarness::new();
+    let session = harness.session();
+    let store = GateStore::new(harness.ctx().storage.store().unwrap(), |call| match call {
+        GateCall::Append(_) => Err(StoreError::Disconnected),
+        _ => Ok(()),
+    });
+    let writer = SessionWriter::with_store(Arc::new(store), &session);
+    let title = || {
+        vec![SessionRecord::Title {
+            title: "never saved".into(),
+        }]
+    };
+    assert!(smol::block_on(writer.append(title())).is_err());
+    drop(writer.append(title()));
+    let writer = SessionPersistence::from_writer(Arc::new(writer));
+
+    assert_eq!(
+        unsaved_notice(&writer),
+        Some(format!(
+            "{UNSAVED} records of session {} were not saved ({})",
+            session.id,
+            StoreError::Disconnected
+        ))
+    );
 }
 
 /// Holds the first lease claim made after it is installed, so a session
@@ -1378,7 +1450,7 @@ fn opening_session_with_a_prompt_is_parked_not_deleted(interruption: Interruptio
         match interruption {
             Interruption::Quit => {}
             Interruption::TabClosed => release_runtime(event_loop.remove_runtime(idx)),
-            Interruption::LeaseLost => mark_runtime_lock_lost(&mut event_loop.sessions[idx]),
+            Interruption::LeaseLost => mark_runtime_lock_lost(&mut event_loop.sessions[idx], false),
         }
         release.send(()).unwrap();
 

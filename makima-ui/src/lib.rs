@@ -94,11 +94,7 @@ pub fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Result<Ru
             focused: report.focused,
         },
         exit => {
-            let session = report
-                .tabs
-                .get(report.focused)
-                .filter(|s| app::session_has_content(s))
-                .map(|s| (s.id, s.title().to_owned()));
+            let session = report.resumable();
             let started = Instant::now();
             drop(report);
             tracing::info!(

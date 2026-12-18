@@ -48,7 +48,7 @@ use tracing::{info, warn};
 use crate::AppSession;
 use crate::agent::pending::PendingProvider;
 use crate::agent::{AGENT_SHUTDOWN_TIMEOUT, ProviderChanged, ProviderSlot, SystemPromptOverride};
-use crate::app::{App, Msg};
+use crate::app::{self, App, Msg};
 use crate::color_compat;
 use crate::command_runtime::{CommandEvent, CommandRuntime};
 use crate::components::arg_completion::{ModelArgSource, ThemeArgSource};
@@ -133,7 +133,7 @@ fn unsaved_notice(writer: &SessionPersistence) -> Option<String> {
     }
     let reason = status
         .error
-        .map(|error| format!(": {}", error.message))
+        .map(|error| format!(" ({})", error.message))
         .unwrap_or_default();
     let notice = format!(
         "{} records of session {} were not saved{reason}",
@@ -198,6 +198,20 @@ pub(crate) struct ShutdownReport {
     /// One line per session whose records were not saved, printed after
     /// the terminal is restored.
     pub unsaved: Vec<String>,
+    /// Sessions deleted in another makima while open here.
+    pub deleted: Vec<MakimaId>,
+}
+
+impl ShutdownReport {
+    /// The focused session to offer resuming on exit: one with content that
+    /// still exists.
+    pub fn resumable(&self) -> Option<(MakimaId, String)> {
+        self.tabs
+            .get(self.focused)
+            .filter(|session| app::session_has_content(session))
+            .filter(|session| !self.deleted.contains(&session.id))
+            .map(|session| (session.id, session.title().to_owned()))
+    }
 }
 
 pub enum StartupSessions {
@@ -984,6 +998,7 @@ impl<'t> EventLoop<'t> {
         let mut coordinators = Vec::with_capacity(self.sessions.len());
         let mut heartbeats = Vec::with_capacity(self.sessions.len());
         let mut writers = Vec::with_capacity(self.sessions.len());
+        let mut deleted_sessions = Vec::new();
         for rt in self.sessions.drain(..) {
             let SessionRuntime {
                 mut app,
@@ -991,9 +1006,13 @@ impl<'t> EventLoop<'t> {
                 coordinator,
                 session_lock,
                 lock_lost,
+                deleted,
                 checkpoint,
                 ..
             } = rt;
+            if deleted {
+                deleted_sessions.push(app.state.projection.id);
+            }
             app.input_box.settle_history(heartbeat_deadline);
             let heartbeat_timeout = heartbeat_deadline.saturating_duration_since(Instant::now());
             let settled_lock = settle_lock_state(session_lock, heartbeat_timeout);
@@ -1054,6 +1073,7 @@ impl<'t> EventLoop<'t> {
             tabs: tabs.iter().map(|journal| journal.projection()).collect(),
             focused: self.focused,
             unsaved,
+            deleted: deleted_sessions,
         }
     }
 }

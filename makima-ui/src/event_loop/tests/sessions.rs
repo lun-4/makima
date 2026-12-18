@@ -408,6 +408,7 @@ fn background_deletion_lease_failure_cancels_and_drains_active_turn() {
                 .send(HeartbeatCompletion {
                     result: Ok(session_lock::LockBeat::Lost),
                     lease: Some(lease),
+                    deleted: false,
                 })
                 .is_ok()
         );
