@@ -48,6 +48,11 @@ t.case("model_info_listing", function()
   t.eq(glm.pricing.cache_write, 0)
 end)
 
+t.case("declared_no_reasoning_stays_false", function()
+  local model = tensorx.parse_model({ model_name = "plain", model_info = { supports_reasoning = false } })
+  t.eq(model.supports_thinking, false)
+end)
+
 t.case("discovery_reads_the_model_info_endpoint", function()
   local ctx = t.provider_ctx({ t.response({ '{"data":[]}' }) })
   local models = compat.provider(tensorx.def).discover(ctx, { api_key = "k" })

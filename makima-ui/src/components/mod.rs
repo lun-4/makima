@@ -95,6 +95,10 @@ pub fn is_ctrl(key: &KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT)
 }
 
+pub fn is_alt(key: &KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::ALT) && !key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
 /// True when the cursor key should move word-wise in the prompt buffer
 /// instead of navigating an open menu (ctrl, alt, and super all have
 /// buffer-level bindings for Left/Right).
@@ -143,15 +147,24 @@ pub enum Action {
     CommitRewind(usize),
     ReplaceSession(Box<SessionReplacementRequest>),
     ChangeModel(ModelId),
+    /// The model picker's choice for a pinned target: its model was picked
+    /// even when `selection` names none because it is the current one.
     SelectPinnedModel {
         target: Box<PinnedCommandTarget>,
         selection: ModelSelectionPatch,
     },
-    SelectModel(ModelSelectionPatch),
+    /// `model_picked`: the user picked the model, also when `selection`
+    /// names none because it is the current one.
+    SelectModel {
+        selection: ModelSelectionPatch,
+        model_picked: bool,
+    },
     ChangeMode(String),
+    /// `model_picked` as for `SelectModel`.
     ApprovePlan {
         clear_context: bool,
         selection: ModelSelectionPatch,
+        model_picked: bool,
         parallel: bool,
         path: PathBuf,
     },

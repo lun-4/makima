@@ -41,7 +41,7 @@ end
 case("handler_returns_a_small_png_as_is", function()
   in_tmpdir(function(dir)
     local path = makima.fs.joinpath(dir, "tiny.png")
-    makima.fs.write(path, makima.base64.decode(TINY_PNG_B64))
+    makima.fs.write(path, assert(makima.base64.decode(TINY_PNG_B64)))
     local result = view(path)
     eq(result.is_error, nil)
     eq(result.llm_output, "[image: " .. shorten_path(path) .. " 1KB 1x1]")
@@ -53,7 +53,7 @@ end)
 case("handler_rejects_a_png_with_corrupt_pixel_data", function()
   in_tmpdir(function(dir)
     local path = makima.fs.joinpath(dir, "corrupt.png")
-    local bytes = makima.base64.decode(TINY_PNG_B64)
+    local bytes = assert(makima.base64.decode(TINY_PNG_B64))
     makima.fs.write(
       path,
       bytes:sub(1, IDAT_DATA_START - 1) .. string.rep("\0", IDAT_DATA_LEN) .. bytes:sub(IDAT_DATA_START + IDAT_DATA_LEN)

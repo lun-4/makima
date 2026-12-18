@@ -11,21 +11,25 @@ getrandom = { workspace = true }
 isahc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-fs2 = { workspace = true }
+rusqlite = { workspace = true }
+smol = { workspace = true }
 etcetera = { workspace = true }
+
+[features]
+test-support = []
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs", "std"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+windows-sys = { workspace = true, features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_WindowsProgramming"] }
 
 [dev-dependencies]
 flume = { workspace = true }
-smol = { workspace = true }
 test-case = { workspace = true }
 tempfile = { workspace = true }
 isahc = { workspace = true }

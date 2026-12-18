@@ -14,7 +14,8 @@ use makima_providers::ModelId;
 use makima_storage::StateDir;
 
 use crate::cli::Cli;
-use crate::{logging, setup};
+use crate::setup;
+use crate::storage_setup::open_store_or_warn;
 
 pub fn run(
     cli: &Cli,
@@ -23,6 +24,7 @@ pub fn run(
     trust_mode: TrustMode,
 ) -> Result<()> {
     let storage = StateDir::resolve().context("resolve data directory")?;
+    open_store_or_warn(&cli.storage_selection()?, &storage)?;
 
     let trust = project::resolve(&storage, &cwd, trust_mode);
     load_env_files(&trust.project_config);
@@ -49,8 +51,7 @@ pub fn run(
         eprintln!("warning: {warning}");
     }
 
-    plugin_host
-        .load_configured_builtins(&config)
+    super::start_logging_and_load_builtins(&mut plugin_host, &config)
         .context("load builtin plugins")?;
 
     let timeouts = makima_domain::Timeouts::from(&config.provider);
@@ -61,10 +62,10 @@ pub fn run(
     let model_arg = model_arg.as_ref().or(cli.model.as_ref());
     let model = setup::resolve_model(&providers, model_arg, &config.provider, &storage)?;
 
-    logging::init(&config.storage);
     for warning in super::unmatched_permission_rules(&config.permissions) {
         eprintln!("warning: {warning}");
     }
+    super::check_disallowed_tools(cli, ToolRegistry::global())?;
 
     let lua_event_handle = plugin_host.event_handle();
     let yolo = config.permissions.yolo;

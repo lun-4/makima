@@ -70,6 +70,12 @@ const NON_PROVIDER_HOST_VALUES: &[&str] = &[
 ];
 const URL_SCHEMES: &[&str] = &["https://", "http://"];
 const PLUGIN_BUNDLE_CRATE: &str = "makima-plugins";
+const STORAGE_CRATE: &str = "makima-storage";
+const STORAGE_SOURCE: &str = "makima-storage/src";
+const STORE_REMOTE_CRATE: &str = "makima-store-remote";
+const SQLITE_CRATE: &str = "rusqlite";
+const WEBSOCKET_CRATES: &[&str] = &["async-tungstenite", "tungstenite"];
+const STORE_DB_FILE: &str = "makima.db";
 const TABLE_SCAN_ROOTS: &[&str] = &["makima-lua/src", "makima-lua-macro/src"];
 const TABLE_TYPES: &[&str] = &["Table", "LuaTable"];
 const MLUA_CRATE: &str = "mlua";
@@ -506,35 +512,110 @@ fn makima_commands_dependency_direction_is_neutral() {
 #[test]
 fn makima_lua_does_not_embed_plugins() {
     let manifest = fs::read_to_string("makima-lua/Cargo.toml").unwrap();
+    assert!(
+        !production_dependencies(&manifest).contains(&PLUGIN_BUNDLE_CRATE.to_owned()),
+        "makima-lua must not depend on {PLUGIN_BUNDLE_CRATE} outside [dev-dependencies]; \
+         pass the bundle in from the binary instead"
+    );
+}
+
+/// The crates a manifest depends on outside its dev-dependencies.
+/// `[workspace.dependencies]` only pins versions, so it does not count.
+fn production_dependencies(manifest: &str) -> Vec<String> {
     let mut section = "";
-    let mut found = Vec::new();
+    let mut names = Vec::new();
     for line in manifest.lines().map(str::trim) {
         if let Some(header) = line
             .strip_prefix('[')
             .and_then(|rest| rest.strip_suffix(']'))
         {
             section = header;
-            if header.ends_with(&format!("dependencies.{PLUGIN_BUNDLE_CRATE}"))
-                && !header.contains("dev-dependencies")
+            if let Some((table, name)) = header.rsplit_once('.')
+                && is_production_dependencies(table)
             {
-                found.push(line);
+                names.push(name.to_owned());
             }
             continue;
         }
-        let in_dependencies =
-            section.ends_with("dependencies") && !section.ends_with("dev-dependencies");
-        if in_dependencies
-            && line
-                .split_once('=')
-                .is_some_and(|(name, _)| name.trim() == PLUGIN_BUNDLE_CRATE)
+        if is_production_dependencies(section)
+            && let Some((name, _)) = line.split_once('=')
         {
-            found.push(line);
+            names.push(name.trim().to_owned());
+        }
+    }
+    names
+}
+
+fn is_production_dependencies(section: &str) -> bool {
+    section.ends_with("dependencies")
+        && !section.ends_with("dev-dependencies")
+        && section != "workspace.dependencies"
+}
+
+/// Every workspace manifest, keyed by its crate directory (`.` for the root).
+fn workspace_manifests() -> Vec<(String, String)> {
+    let mut manifests = vec![(".".to_owned(), fs::read_to_string("Cargo.toml").unwrap())];
+    for entry in fs::read_dir(".").unwrap() {
+        let path = entry.unwrap().path();
+        let manifest = path.join("Cargo.toml");
+        if manifest.is_file() {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            manifests.push((name, fs::read_to_string(manifest).unwrap()));
+        }
+    }
+    manifests
+}
+
+fn assert_only_owner_depends_on(owner: &str, dependencies: &[&str]) {
+    let offenders: Vec<String> = workspace_manifests()
+        .into_iter()
+        .filter(|(name, manifest)| {
+            name != owner
+                && production_dependencies(manifest)
+                    .iter()
+                    .any(|dependency| dependencies.contains(&dependency.as_str()))
+        })
+        .map(|(name, _)| name)
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "only {owner} may depend on {dependencies:?}; also found in {offenders:?}"
+    );
+}
+
+#[test]
+fn only_makima_storage_depends_on_rusqlite() {
+    assert_only_owner_depends_on(STORAGE_CRATE, &[SQLITE_CRATE]);
+}
+
+#[test]
+fn only_makima_store_remote_depends_on_websocket() {
+    assert_only_owner_depends_on(STORE_REMOTE_CRATE, WEBSOCKET_CRATES);
+}
+
+/// SQLite locking does not hold across a shared mount, so `makima.db` is
+/// reached through the `Store` trait, never opened by another crate.
+#[test]
+fn makima_db_opened_only_by_storage() {
+    let roots = workspace_source_roots();
+    let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
+    let mut found = Vec::new();
+    for source in production_sources(&roots).expect(SOURCE_SCAN_ERROR) {
+        let path = source.path.strip_prefix(".").unwrap_or(&source.path);
+        if path.starts_with(STORAGE_SOURCE) {
+            continue;
+        }
+        if source.strings.iter().any(|value| value == STORE_DB_FILE) {
+            found.push(format!("{}: names {STORE_DB_FILE:?}", path.display()));
+        }
+        if source.identifiers.iter().any(|name| name == SQLITE_CRATE) {
+            found.push(format!("{}: uses {SQLITE_CRATE}", path.display()));
         }
     }
     assert!(
         found.is_empty(),
-        "makima-lua must not depend on {PLUGIN_BUNDLE_CRATE} outside [dev-dependencies]; \
-         pass the bundle in from the binary instead: {found:?}"
+        "only {STORAGE_SOURCE} may open {STORE_DB_FILE}:\n{}",
+        found.join("\n")
     );
 }
 

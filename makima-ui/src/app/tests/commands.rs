@@ -1,4 +1,5 @@
 use super::*;
+use std::iter;
 use test_case::test_case;
 
 #[test_case(COMPLETION_PREVIEW_CHARS - 1, false, false; "short")]
@@ -37,6 +38,7 @@ fn typed_completion_notices_render_once_and_skip_withdrawn(
             },
             provenance: Default::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         },
     });
     app.handle_actor_event(ActorEvent::Delivery(DeliveryEvent {
@@ -119,6 +121,7 @@ fn completion_notice_navigates_to_child(
                     },
                     provenance: Default::default(),
                     duration_ms: 0,
+                    background_calls: Vec::new(),
                 },
             }),
             status: DeliveryStatus::Executed {
@@ -260,6 +263,166 @@ fn leading_whitespace_palette_command_preserves_arguments() {
         actions.as_slice(),
         [Action::Btw(question, images)] if question == "describe this" && images.is_empty()
     ));
+}
+
+#[test_case("/model test/some-model", "/model test/some-model" ; "name_with_argument")]
+#[test_case("/he", "/help" ; "partial_name")]
+#[test_case("  /btw \"two  words\" 'x'", "/btw \"two  words\" 'x'" ; "quoted_arguments")]
+fn up_arrow_recalls_palette_command(typed: &str, recalled: &str) {
+    let mut app = test_app();
+
+    type_and_submit(&mut app, typed);
+    assert!(app.input_box.is_empty());
+    app.close_all_overlays();
+    app.update(Msg::Key(key(KeyCode::Up)));
+
+    assert_eq!(app.input_box.buffer.value(), recalled);
+}
+
+#[test_case("prod" ; "single_line")]
+#[test_case("'prod\neast and west'" ; "multi_line")]
+fn recalled_command_keeps_history_navigation_and_runs_unchanged(args: &str) {
+    const OLDER: &str = "older prompt";
+    const NEWER: &str = "newer prompt";
+    let (mut app, probe, _producer) = lifecycle_app();
+    app.command_palette.close();
+    let command = format!("/deploy {args}");
+    let command = command.as_str();
+    for entry in [OLDER, command, NEWER] {
+        app.input_box.record_and_discard(entry.into());
+    }
+
+    let lines = command.lines().count();
+    let steps = iter::once((KeyCode::Up, NEWER))
+        .chain(iter::repeat_n((KeyCode::Up, command), lines))
+        .chain([(KeyCode::Up, OLDER)])
+        .chain(iter::repeat_n((KeyCode::Down, command), lines))
+        .chain([(KeyCode::Down, NEWER), (KeyCode::Up, command)]);
+    for (code, expected) in steps {
+        app.update(Msg::Key(key(code)));
+        settle_command_matcher(&mut app);
+        assert_eq!(app.input_box.buffer.value(), expected);
+    }
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert_eq!(
+        probe.recv_command(SETTLE_TIMEOUT),
+        Some(("/deploy".into(), args.into(), 0))
+    );
+}
+
+#[test_case(click_end_of_input ; "mouse_click")]
+#[test_case(|app| set_completion_cwd(app, Path::new("/")) ; "directory_change")]
+fn recalled_command_keeps_palette_closed(event: fn(&mut App)) {
+    const COMMAND: &str = "/cd src";
+    let (_tmp, mut app, _backend) = completion_app();
+    app.input_box.record_and_discard(COMMAND.into());
+    app.update(Msg::Key(key(KeyCode::Up)));
+
+    event(&mut app);
+
+    assert_eq!(app.input_box.buffer.value(), COMMAND);
+    assert!(!app.command_palette.is_active());
+}
+
+fn click_end_of_input(app: &mut App) {
+    render_app(app, 80, 24);
+    let area = app.zones.find(SelectionZone::Input).unwrap().area;
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.update(mouse_event(kind, area.right() - 1, area.y));
+    }
+}
+
+#[test]
+fn editing_recalled_command_reopens_palette() {
+    let mut app = test_app();
+    app.input_box.record_and_discard("/help".into());
+    app.update(Msg::Key(key(KeyCode::Up)));
+    assert!(!app.command_palette.is_active());
+
+    app.update(Msg::Key(key(KeyCode::Backspace)));
+    settle_command_palette(&mut app);
+
+    assert!(app.command_palette.is_active());
+}
+
+#[test]
+fn undoing_back_to_a_recalled_command_closes_the_palette() {
+    const OLDER: &str = "older prompt";
+    const COMMAND: &str = "/help";
+    let mut app = test_app();
+    for entry in [OLDER, COMMAND] {
+        app.input_box.record_and_discard(entry.into());
+    }
+    app.update(Msg::Key(key(KeyCode::Up)));
+    app.update(Msg::Key(key(KeyCode::Backspace)));
+    settle_command_palette(&mut app);
+    assert!(app.command_palette.is_active());
+
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+
+    assert_eq!(app.input_box.buffer.value(), COMMAND);
+    assert!(!app.command_palette.is_active());
+    app.update(Msg::Key(key(KeyCode::Up)));
+    assert_eq!(app.input_box.buffer.value(), OLDER);
+}
+
+#[test]
+fn undoing_ctrl_c_returns_to_the_recalled_command() {
+    const OLDER: &str = "older prompt";
+    const COMMAND: &str = "/help";
+    const DRAFT: &str = "draft";
+    let mut app = test_app();
+    for entry in [OLDER, COMMAND] {
+        app.input_box.record_and_discard(entry.into());
+    }
+    app.update(Msg::Paste(DRAFT.into()));
+    app.update(Msg::Key(key(KeyCode::Up)));
+    app.update(Msg::Key(kb::QUIT.to_key_event()));
+    assert!(app.input_box.is_empty());
+
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+
+    assert!(!app.command_palette.is_active());
+    for (code, expected) in [
+        (KeyCode::Up, OLDER),
+        (KeyCode::Down, COMMAND),
+        (KeyCode::Down, DRAFT),
+    ] {
+        app.update(Msg::Key(key(code)));
+        assert_eq!(app.input_box.buffer.value(), expected);
+    }
+}
+
+#[test]
+fn undoing_ctrl_c_on_a_typed_command_reopens_the_palette() {
+    let mut app = test_app();
+    type_slash(&mut app);
+    app.update(Msg::Key(kb::QUIT.to_key_event()));
+    assert!(!app.command_palette.is_active());
+
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+    settle_command_palette(&mut app);
+
+    assert_eq!(app.input_box.buffer.value(), "/");
+    assert!(app.command_palette.is_active());
+}
+
+#[test_case(KeyCode::Enter ; "enter")]
+#[test_case(KeyCode::Tab ; "tab")]
+fn undo_takes_back_an_accepted_argument(accept: KeyCode) {
+    let (mut app, _probe, _producer) = lifecycle_app();
+    let typed = app.input_box.buffer.value();
+    app.update(Msg::Key(key(accept)));
+    assert_eq!(app.input_box.buffer.value(), "/deploy alpha");
+
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+
+    assert_eq!(app.input_box.buffer.value(), typed);
+    assert!(!app.command_palette.has_accepted_argument());
 }
 
 #[test]
@@ -827,9 +990,11 @@ fn theme_arg_exact_applies_and_persists() {
     assert!(!app.theme_picker.is_open());
     assert!(app.theme_provider.generation() > gen_before);
     assert_eq!(app.theme_provider.current_theme_name(), "zenburn");
-    assert_eq!(
-        makima_storage::theme::read_theme_name(&dir).as_deref(),
-        Some("zenburn")
+    assert!(
+        smol::block_on(poll_until(SETTLE_TIMEOUT, || {
+            makima_storage::theme::read_theme_name(&dir).filter(|name| name == "zenburn")
+        }))
+        .is_some()
     );
     assert_eq!(
         app.status_bar.flash_text().unwrap(),

@@ -90,6 +90,9 @@ pub struct PlanForm {
     selected: usize,
     parallel: bool,
     implementation_selection: ModelSelectionPatch,
+    /// The user picked the implementation model, also when the selection
+    /// names none because it is the current one.
+    model_picked: bool,
     plan_path: Option<PathBuf>,
 }
 
@@ -100,6 +103,7 @@ impl PlanForm {
             selected: 0,
             parallel: false,
             implementation_selection: ModelSelectionPatch::default(),
+            model_picked: false,
             plan_path: None,
         }
     }
@@ -150,6 +154,7 @@ impl PlanForm {
         self.visibility = Visibility::Hidden;
         self.selected = 0;
         self.implementation_selection = ModelSelectionPatch::default();
+        self.model_picked = false;
         self.plan_path = None;
     }
 
@@ -169,8 +174,19 @@ impl PlanForm {
         &self.implementation_selection
     }
 
+    pub fn model_picked(&self) -> bool {
+        self.model_picked
+    }
+
+    /// Stages {selection} whose model the user picked in the model picker.
+    pub fn pick_implementation_selection(&mut self, selection: ModelSelectionPatch) {
+        self.set_implementation_selection(selection);
+        self.model_picked = true;
+    }
+
     pub fn set_implementation_selection(&mut self, selection: ModelSelectionPatch) {
         self.implementation_selection = selection;
+        self.model_picked = false;
         self.selected = self
             .selected
             .min(Self::menu_len(!self.implementation_selection.is_empty()) - 1);

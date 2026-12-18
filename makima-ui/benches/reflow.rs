@@ -54,8 +54,8 @@ Wrapping is no longer the lever it was.
 ";
 
 /// The fence has to sit at column zero. Indented four spaces or more, the
-/// parser reads it as prose and the corpus stops exercising the highlighter,
-/// which is the one thing these benchmarks are here to measure.
+/// parser reads it as code without a language and the corpus stops exercising
+/// the highlighter, which is the one thing these benchmarks are here to measure.
 fn with_code() -> String {
     format!(
         "Here is the hot path, cleaned up a little:\n\n```rust\n{CODE_BLOCK}```\n\nThe width only reaches the code block, everything above it is width free.\n"

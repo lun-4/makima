@@ -18,7 +18,7 @@ use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::provider_usage::ProviderIdentity;
 
 use super::{
-    ConfigTarget, EventLoop, InternalEvent, SESSION_OP_TIMEOUT, SessionOpKind,
+    ConfigTarget, DefaultsSave, EventLoop, InternalEvent, SESSION_OP_TIMEOUT, SessionOpKind,
     prepare_config_change, reserve_config_change,
 };
 
@@ -329,6 +329,12 @@ impl EventLoop<'_> {
         else {
             return;
         };
-        self.dispatch_model_selection(idx, self.selected_pinned_target(idx), model.into(), None);
+        self.dispatch_model_selection(
+            idx,
+            self.selected_pinned_target(idx),
+            model.into(),
+            None,
+            DefaultsSave::Nothing,
+        );
     }
 }

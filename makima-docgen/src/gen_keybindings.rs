@@ -30,7 +30,10 @@ const MOUSE_BINDS: &[(&str, &str)] = &[
     ),
     ("Click a picker or menu row", "Select and confirm that row"),
     ("Click outside a modal", "Close it, like `Esc`"),
-    ("Click and drag over text", "Select text as before"),
+    (
+        "Click and drag over text",
+        "Select text, and copy it on release",
+    ),
 ];
 
 const MAIN_CONTEXTS: &[KeybindContext] = &[
@@ -123,6 +126,7 @@ fn write_mouse_binds(out: &mut String) {
     for (action, result) in MOUSE_BINDS {
         out.push_str(&format!("| {action} | {result} |\n"));
     }
+    out.push_str("\nMessages are copied as Markdown. The selection decides how much markup comes along: a word inside a heading is just that word, a heading with the paragraph below it keeps its `#`. Start on a bullet, number, or quote bar to take the marker too. To copy text the way it is drawn, turn off [`ui.copy_markdown`](/docs/configuration/#ui).\n");
 }
 
 fn write_plugin_binds(out: &mut String) {

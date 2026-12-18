@@ -11,6 +11,8 @@
 //! on, and fold a message sent mid-turn into the running turn; a resumed SDK
 //! session comes back in the mode it was saved in, and one resumed with
 //! continuation opted out settles its interrupted turns once, without a request.
+//! Each frontend, and the subcommands that load plugins, log what the plugins
+//! log while they load.
 //!
 //! The TUI cannot join without a pty. Its in-process tests in makima-ui check
 //! the same scenarios at the provider:
@@ -31,13 +33,16 @@ use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use makima_agent::permissions::PERMISSION_DENIED_PREFIX;
+use makima_agent::tools::{BASH_TOOL_NAME, TASK_SPAWN_TOOL_NAME};
 use makima_agent::{AgentInput, AgentMode, ModeDef, ModeId, ToolOutput};
+use makima_config::PROJECT_DIR;
+use makima_config::project::GatedFile;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_domain::{Effort, StoredThinking};
 use makima_lua::ui_sink::NO_UI_ERR;
@@ -50,7 +55,8 @@ use makima_storage::plans::{
 use makima_storage::session_state::{
     StateChange, StoredCancellationReason, StoredStateRecord, StoredTurnOrigin, StoredTurnStatus,
 };
-use makima_storage::sessions::{HistorySnapshot, Prefs, SESSIONS_DIR, Session, read_prefs};
+use makima_storage::sessions::{HistorySnapshot, Prefs, Session, read_prefs, write_prefs};
+use makima_storage::store::StoredRecord;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
@@ -67,6 +73,7 @@ const UI_COMMAND: &str = "/parity_ui";
 const THINKING_COMMAND: &str = "/thinking high";
 const BAD_THINKING_COMMAND: &str = "/thinking bogus";
 const PARITY_THINKING_COMMAND: &str = "/parity_thinking";
+const PLUGIN_THINKING_COMMAND: &str = "/parity_plugin_thinking";
 const UI_ANSWER: &str = "ui answered: ";
 const ASK_COMMAND: &str = "/parity_ask";
 const ASK_POST: &str = "Permission flow completed.";
@@ -99,8 +106,13 @@ const HIGH: &str = "high";
 const LOW: &str = "low";
 const OFF_EFFORT: &str = "none";
 const APP_DIR: &str = makima_storage::paths::APP_NAME;
-const PREFS_FILE: &str = "prefs.json";
 const CATALOG_CACHE_FILE: &str = "models-dev-catalog.json";
+const LOGS_DIR: &str = ".local/logs";
+const LOG_FILE: &str = "makima.log";
+const UNREGISTRABLE_PROVIDER: &str = "misspelled";
+const LEFT_OUT: &str = "left out";
+const MODELS_COMMAND: &str = "models";
+const PROMPT_COMMAND: &str = "prompt";
 /// Any request that leaves loopback dies here instead of reaching the network.
 const DEAD_PROXY: &str = "http://127.0.0.1:1";
 const LOOPBACK: &str = "127.0.0.1,localhost";
@@ -119,6 +131,8 @@ const PROMPT_ID: u64 = 3;
 const NO_INIT: &str = "the SDK never emitted its init event";
 const RESUME_TOOL: &str = "parity_resume_command";
 const RESUME_COMMAND: &str = "/parity_resumed";
+const DISALLOWED_TOOLS_FLAG: &str = "--disallowed-tools";
+const UNKNOWN_TOOL: &str = "not_a_tool";
 const RESUME_OUTPUT: &str = "resumed command ran";
 const HELD_PROMPT: &str = "held prompt";
 const PLAN_CONTENT: &str = "Implement the saved plan.";
@@ -183,7 +197,7 @@ const SAVED_LOW_OVER_ALWAYS_HIGH: Setup = Setup {
 #[test_case(Frontend::Acp, BLANK => OFF_EFFORT ; "acp_without_always_thinking_stays_off")]
 #[test_case(Frontend::Acp, SAVED_LOW_OVER_ALWAYS_HIGH => LOW ; "acp_sends_saved_thinking")]
 fn first_request_carries_session_thinking(frontend: Frontend, setup: Setup) -> String {
-    let body = first_request(frontend, setup);
+    let body = first_request(frontend, setup, &[]);
     let effort = body["reasoning_effort"]
         .as_str()
         .unwrap_or_default()
@@ -198,16 +212,102 @@ fn first_request_carries_session_thinking(frontend: Frontend, setup: Setup) -> S
     effort
 }
 
-/// Runs one turn through {frontend} with an isolated home and returns the
-/// first chat-completions body it sent.
-fn first_request(frontend: Frontend, setup: Setup) -> Value {
+#[test_case(Frontend::Print ; "print")]
+#[test_case(Frontend::Sdk ; "sdk")]
+#[test_case(Frontend::Acp ; "acp")]
+fn disallowed_tools_are_not_offered(frontend: Frontend) {
+    let blocked = format!("{TASK_SPAWN_TOOL_NAME},{RESUME_TOOL}");
+    let body = first_request(frontend, BLANK, &[DISALLOWED_TOOLS_FLAG, &blocked]);
+    let names = tool_names(&body);
+    assert!(names.contains(&BASH_TOOL_NAME), "{names:?}");
+    for tool in [TASK_SPAWN_TOOL_NAME, RESUME_TOOL] {
+        assert!(!names.contains(&tool), "{tool} is offered: {names:?}");
+    }
+}
+
+#[test_case(Frontend::Print ; "print")]
+#[test_case(Frontend::Sdk ; "sdk")]
+#[test_case(Frontend::Acp ; "acp")]
+fn unknown_disallowed_tool_stops_startup(frontend: Frontend) {
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), DEAD_PROXY, BLANK);
+    let args = with_flags(&[DISALLOWED_TOOLS_FLAG, UNKNOWN_TOOL], frontend);
+    let output = makima_command(home.path(), home.path(), args)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains(UNKNOWN_TOOL), "{stderr}");
+}
+
+/// The providers plugin leaves out a `providers.toml` section it cannot
+/// register and logs why while it loads, so the warning must reach the log
+/// file once per load. A project the trust policy grants at startup loads the
+/// plugins twice.
+#[test_case(frontend_args(Frontend::Print), false, 1 ; "print")]
+#[test_case(frontend_args(Frontend::Print), true, 2 ; "print_in_a_project_trusted_at_startup")]
+#[test_case(frontend_args(Frontend::Sdk), false, 1 ; "sdk")]
+#[test_case(frontend_args(Frontend::Acp), false, 1 ; "acp")]
+#[test_case(vec![MODELS_COMMAND.to_owned()], false, 1 ; "models_subcommand")]
+#[test_case(vec![PROMPT_COMMAND.to_owned()], false, 1 ; "prompt_subcommand")]
+fn unregistrable_provider_reaches_the_log(
+    args: Vec<String>,
+    trusted_at_startup: bool,
+    loads: usize,
+) {
+    let (base_url, _bodies) = mock_server();
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &base_url, BLANK);
+    let config = home.path().join(".config").join(APP_DIR);
+    let mut providers = OpenOptions::new()
+        .append(true)
+        .open(config.join("providers.toml"))
+        .unwrap();
+    write!(
+        providers,
+        "\n[{UNREGISTRABLE_PROVIDER}]\nprotocol = \"opnai\"\n"
+    )
+    .unwrap();
+    let work = home.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    if trusted_at_startup {
+        let project = work.join(PROJECT_DIR);
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join(GatedFile::InitLua.file_name()), "").unwrap();
+        let folder = std::fs::canonicalize(&work).unwrap();
+        std::fs::write(
+            config.join("init.lua"),
+            format!(
+                "makima.setup({{ trust = {{ paths = {{ \"{}\" }} }} }})",
+                folder.display()
+            ),
+        )
+        .unwrap();
+    }
+
+    let output = makima_command(home.path(), &work, args).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let log_path = home.path().join(LOGS_DIR).join(APP_DIR).join(LOG_FILE);
+    let log = std::fs::read_to_string(log_path).unwrap_or_default();
+    let warning = format!("provider {UNREGISTRABLE_PROVIDER} {LEFT_OUT}");
+    assert_eq!(
+        log.matches(&warning).count(),
+        loads,
+        "stderr:\n{stderr}\nlog:\n{log}"
+    );
+}
+
+/// Runs one turn through {frontend} with an isolated home and {flags}, and
+/// returns the first chat-completions body it sent.
+fn first_request(frontend: Frontend, setup: Setup, flags: &[&str]) -> Value {
     let (base_url, bodies) = mock_server();
     let home = TempDir::new().unwrap();
     write_config(home.path(), &base_url, setup);
     let work = home.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
 
-    let mut child = spawn_makima(home.path(), &work, frontend_args(frontend));
+    let mut child = spawn_makima(home.path(), &work, with_flags(flags, frontend));
     let mut stdin = child.stdin.take().unwrap();
     match frontend {
         Frontend::Print => drop(stdin),
@@ -231,6 +331,7 @@ enum Scenario {
     LuaMode,
     LuaUiRoundTrip,
     ThinkingCommand,
+    PluginThinking,
 }
 
 enum Step {
@@ -251,31 +352,31 @@ impl Scenario {
             (Self::LuaUiRoundTrip, _) => vec![prompt(UI_COMMAND)],
             (Self::ThinkingCommand, Frontend::Print) => vec![prompt(PARITY_THINKING_COMMAND)],
             (Self::ThinkingCommand, _) => vec![prompt(THINKING_COMMAND), prompt(PROMPT)],
+            (Self::PluginThinking, _) => vec![prompt(PLUGIN_THINKING_COMMAND)],
         }
     }
 
-    /// Every interface but print saves the root agent's model and thinking
-    /// as the defaults for new sessions once a change touches either; a mode
-    /// change saves nothing.
+    /// Every interface but print saves what the user chose for the root
+    /// agent as the defaults for new sessions; while nothing is saved, a
+    /// model switch also records the thinking it ran with, and `/thinking`
+    /// the model. A mode change, or a plugin setting the model on its own,
+    /// saves nothing.
     fn check_saved_defaults(self, state: &StateDir) {
-        let saved = match self {
-            Self::ModelSwitch => Some((OTHER_MODEL, StoredThinking::Off)),
-            Self::ThinkingCommand => Some((
-                MODEL,
-                StoredThinking::Effort {
+        let (model, thinking) = match self {
+            Self::ModelSwitch => (Some(OTHER_MODEL), Some(StoredThinking::Off)),
+            Self::ThinkingCommand => (
+                Some(MODEL),
+                Some(StoredThinking::Effort {
                     level: Effort::High,
-                },
-            )),
-            Self::LuaMode | Self::LuaUiRoundTrip => None,
+                }),
+            ),
+            Self::LuaMode | Self::LuaUiRoundTrip | Self::PluginThinking => (None, None),
         };
         assert_eq!(
             read_model(state),
-            saved.map(|(model, _)| ModelId::new(PROVIDER, model))
+            model.map(|model| ModelId::new(PROVIDER, model))
         );
-        assert_eq!(
-            read_prefs(state).default_thinking,
-            saved.map(|(_, thinking)| thinking)
-        );
+        assert_eq!(read_prefs(state).default_thinking, thinking);
     }
 
     fn check(self, bodies: &[Value], home: &Path) {
@@ -321,7 +422,7 @@ impl Scenario {
                 };
                 assert_eq!(last_user_text(body), format!("{UI_ANSWER}{NO_UI_ERR}"));
             }
-            Self::ThinkingCommand => {
+            Self::ThinkingCommand | Self::PluginThinking => {
                 let [body] = bodies else {
                     panic!("expected one request: {bodies:?}")
                 };
@@ -344,6 +445,9 @@ impl Scenario {
 #[test_case(Frontend::Print, Scenario::ThinkingCommand ; "print_thinking_command_sets_the_level")]
 #[test_case(Frontend::Sdk, Scenario::ThinkingCommand ; "sdk_thinking_command_sets_the_level")]
 #[test_case(Frontend::Acp, Scenario::ThinkingCommand ; "acp_thinking_command_sets_the_level")]
+#[test_case(Frontend::Print, Scenario::PluginThinking ; "print_plugin_sets_the_level")]
+#[test_case(Frontend::Sdk, Scenario::PluginThinking ; "sdk_plugin_sets_the_level")]
+#[test_case(Frontend::Acp, Scenario::PluginThinking ; "acp_plugin_sets_the_level")]
 fn scenario_reaches_the_provider_alike(frontend: Frontend, scenario: Scenario) {
     let (base_url, bodies) = mock_server();
     let home = TempDir::new().unwrap();
@@ -425,8 +529,9 @@ fn scenario_reaches_the_provider_alike(frontend: Frontend, scenario: Scenario) {
     let state = state_dir(home.path());
     if let Some(output) = print_output {
         assert_eq!(output.join().unwrap(), REPLY, "{log}");
-        assert!(
-            !prefs_path(home.path()).exists(),
+        assert_eq!(
+            read_prefs(&state).default_thinking,
+            None,
             "print saves no preferences"
         );
         assert_eq!(read_model(&state), None, "print saves no preferences");
@@ -480,15 +585,11 @@ fn bad_thinking_level_fails_the_command(frontend: Frontend) {
     }
     drop(stdin);
     assert!(wait_exit(child).success(), "{}", stderr.join().unwrap());
-    assert!(!prefs_path(home.path()).exists());
+    assert_eq!(read_prefs(&state_dir(home.path())).default_thinking, None);
 }
 
 fn state_dir(home: &Path) -> StateDir {
     StateDir::from_path(home.join(".local/state").join(APP_DIR))
-}
-
-fn prefs_path(home: &Path) -> PathBuf {
-    state_dir(home).path().join(PREFS_FILE)
 }
 
 /// `echo prompt | makima`: input ends right after the prompt, yet the turn
@@ -885,6 +986,7 @@ fn sdk_resume_restores_the_saved_mode(
                 sha256: makima_agent::plan_state::content_sha256(PLAN_CONTENT),
             }),
             staged_model: None,
+            model_picked: false,
         },
     )]
     .into();
@@ -1115,7 +1217,10 @@ fn eof_preserves_held_input(frontend: Frontend) {
             preambles: Vec::new(),
             after_message: None,
         },
-        StateChange::InputHold { held: true },
+        StateChange::InputHold {
+            held: true,
+            every_origin: false,
+        },
     ] {
         session.push_state(StoredStateRecord {
             seq: session.next_state_seq(),
@@ -1185,13 +1290,9 @@ fn opted_out_recovery_settles_turns_once(frontend: Frontend) {
     }
     session.meta.input_draft = Some(DRAFT.into());
     session.save(&storage).unwrap();
-    let path = storage
-        .path()
-        .join(SESSIONS_DIR)
-        .join(format!("{}.jsonl", session.id));
     let opt_out = [(CONTINUE_ALL_AGENTS_ENV, "0")];
 
-    let mut first: Option<(Vec<u8>, Vec<StoredStateRecord>)> = None;
+    let mut first: Option<(Vec<StoredRecord>, Vec<StoredStateRecord>)> = None;
     for _ in 0..2 {
         resume_until_eof(frontend, home.path(), &work, session.id, None, &opt_out);
         let saved = Session::<Message, TokenUsage, ToolOutput>::load(session.id, &storage).unwrap();
@@ -1229,13 +1330,17 @@ fn opted_out_recovery_settles_turns_once(frontend: Frontend) {
                 status => panic!("unexpected recovered status {status:?}"),
             }
         }
-        let bytes = std::fs::read(&path).unwrap();
+        let records = storage
+            .store()
+            .unwrap()
+            .load_all(&session.id.to_string())
+            .unwrap();
         match &first {
-            Some((first_bytes, first_settled)) => {
-                assert!(bytes.starts_with(first_bytes));
+            Some((first_records, first_settled)) => {
+                assert!(records.starts_with(first_records));
                 assert_eq!(&settled, first_settled);
             }
-            None => first = Some((bytes, settled)),
+            None => first = Some((records, settled)),
         }
     }
     assert!(bodies.try_recv().is_err());
@@ -1421,6 +1526,12 @@ fn frontend_args(frontend: Frontend) -> Vec<String> {
     args.iter().map(|arg| arg.to_string()).collect()
 }
 
+/// {flags} come first, because ACP takes the global ones before its subcommand.
+fn with_flags(flags: &[&str], frontend: Frontend) -> Vec<String> {
+    let flags = flags.iter().map(|flag| flag.to_string());
+    flags.chain(frontend_args(frontend)).collect()
+}
+
 /// `initialize`, `session/new`, then `session/prompt` on the new session id.
 /// Returns the rest of the server's output and the session id.
 fn acp_prompt(child: &mut Child, stdin: &mut ChildStdin, cwd: &Path) -> (Receiver<Value>, Value) {
@@ -1511,12 +1622,12 @@ fn write_config(home: &Path, base_url: &str, setup: Setup) {
         let prefs = Prefs {
             default_thinking: Some(StoredThinking::Effort { level }),
         };
-        std::fs::write(state.join(PREFS_FILE), serde_json::to_vec(&prefs).unwrap()).unwrap();
+        write_prefs(&StateDir::from_path(state), &prefs).unwrap();
     }
 }
 
 /// The Lua commands the scenarios run: switch the model between two turns,
-/// set plan mode (then prompt with any argument), prompt for a tool that
+/// set plan mode (then prompt with any argument), set thinking from a plugin, prompt for a tool that
 /// asks permission (on the root, or on a child), and prompt with what a UI
 /// round-trip answered.
 fn parity_commands() -> String {
@@ -1568,6 +1679,13 @@ makima.api.register_command({{
   name = "{PARITY_THINKING_COMMAND}", tui_only = false,
   handler = function(_, ctx)
     assert(makima.api.run_command(ctx, "{THINKING_COMMAND}"))
+    prompt(ctx, "{PROMPT}")
+  end,
+}})
+makima.api.register_command({{
+  name = "{PLUGIN_THINKING_COMMAND}", tui_only = false,
+  handler = function(_, ctx)
+    assert(assert(ctx:agent()):set_model(ctx, {{ thinking = "high" }}))
     prompt(ctx, "{PROMPT}")
   end,
 }})

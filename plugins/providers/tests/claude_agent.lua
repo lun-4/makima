@@ -1211,4 +1211,15 @@ t.case("plan_usage_without_plan_limits_is_unsupported", function()
   t.eq(claude_agent.parse_usage(convert.plan_usage({ subscription_type = "pro", rate_limits_available = false })), nil)
 end)
 
+t.case("an_id_discovery_no_longer_lists_is_described_at_prepare", function()
+  t.eq(claude_agent.undescribed({ id = "claude-opus-5-5", supports_thinking = true }), nil)
+  t.same(claude_agent.undescribed({ id = "claude-opus-5-5" }), {
+    id = "claude-opus-5-5",
+    context_window = anthropic.CONTEXT_WINDOW,
+    supports_thinking = true,
+    supports_vision = true,
+  })
+  t.eq(claude_agent.undescribed({ id = "claude-opus-5-5[1m]" }).context_window, anthropic.LONG_CONTEXT_WINDOW)
+end)
+
 t.report()

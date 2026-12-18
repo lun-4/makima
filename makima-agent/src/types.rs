@@ -1001,6 +1001,12 @@ pub enum AgentEvent {
         id: String,
         body: Arc<SharedBuf>,
     },
+    /// A running tool's header links to this durable agent's chat before
+    /// its reply arrives.
+    ToolAgentLink {
+        id: String,
+        agent: String,
+    },
     PromptProgress {
         processed: u32,
         total: u32,

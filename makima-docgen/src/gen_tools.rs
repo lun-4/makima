@@ -3,7 +3,7 @@ use makima_agent::tools::schema::sanitize_tool_input_schema;
 use makima_agent::tools::{
     DescriptionContext, RegisteredTool, ToolAudience, ToolFilter, ToolRegistry, ToolSource,
 };
-use makima_config::{PluginFileConfig, PluginsConfig};
+use makima_config::PluginsConfig;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -218,6 +218,7 @@ fn collect_tool_info(
     entry: &RegisteredTool,
     vars: &Vars,
     ctx: &DescriptionContext,
+    opt_in: &HashSet<String>,
 ) -> Option<ToolInfo> {
     let description = entry.tool.description(ctx);
     let description = vars.apply(&description);
@@ -228,24 +229,17 @@ fn collect_tool_info(
         description: redact_env_and_dates(&description),
         schema: sanitize_tool_input_schema(entry.tool.schema()),
         source: entry.source.clone(),
-        conditional: !entry.tool.enabled_by_default(),
+        conditional: !entry.tool.enabled_by_default() && !opt_in.contains(entry.name()),
     })
 }
 
-/// Loads every builtin with all sub-tools on, so the reference documents
-/// opt-in tools too. "Opt-in" means the plugin declares the tool as a boolean
+/// Loads every builtin. "Opt-in" means the plugin declares the tool as a boolean
 /// option defaulting to false, so the badge cannot drift from the defaults.
 fn load_registry_with_builtins() -> (Arc<ToolRegistry>, HashSet<String>) {
     let registry = Arc::new(ToolRegistry::new());
     let mut host = PluginHost::new(BUNDLE, Arc::clone(&registry)).expect("plugin host");
 
-    let mut plugins = HashMap::new();
-    let mut edit = PluginFileConfig::default();
-    for &sub in makima_config::EDIT_SUB_TOOLS {
-        edit.opts.insert(sub.to_owned(), Value::Bool(true));
-    }
-    plugins.insert("edit".to_owned(), edit);
-    host.load_builtins(&PluginsConfig::from_plugins(plugins))
+    host.load_builtins(&PluginsConfig::from_plugins(HashMap::new()))
         .expect("loading builtin plugins");
 
     let opt_in = host
@@ -276,7 +270,9 @@ pub fn generate() -> String {
     let snapshot = registry.iter();
     let tools: HashMap<&str, ToolInfo> = snapshot
         .iter()
-        .filter_map(|entry| collect_tool_info(entry, &vars, &ctx).map(|info| (entry.name(), info)))
+        .filter_map(|entry| {
+            collect_tool_info(entry, &vars, &ctx, &opt_in).map(|info| (entry.name(), info))
+        })
         .collect();
 
     let total = tools.len();
@@ -285,10 +281,7 @@ pub fn generate() -> String {
     doc_line!(out);
     doc_line!(out, "# Tools");
     doc_line!(out);
-    let opt_in_n = tools
-        .iter()
-        .filter(|(name, info)| !info.conditional && opt_in.contains(**name))
-        .count();
+    let opt_in_n = tools.keys().filter(|name| opt_in.contains(**name)).count();
     let conditional_n = tools.values().filter(|info| info.conditional).count();
     let default_n = total - opt_in_n - conditional_n;
     doc_line!(

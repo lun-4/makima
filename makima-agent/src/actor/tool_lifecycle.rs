@@ -155,7 +155,7 @@ impl ActorState {
         self.idle.is_none()
             && !self.runner_busy
             && !self.has_pending_work(queue)
-            && (self.delivery_suspended || self.deliveries.is_empty())
+            && !self.delivery_wakes()
     }
 
     pub(crate) fn matches_tool_idle_fence(&self, fence: &ToolIdleFence, epoch: u64) -> bool {

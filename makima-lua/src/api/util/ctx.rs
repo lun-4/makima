@@ -13,7 +13,7 @@ use makima_agent::tools::{
     Deadline, FileReadTracker, QuestionMode, ToolAudience, ToolClaim, ToolContext, ToolLive,
     ToolOutputMode,
 };
-use makima_agent::{AgentEvent, AgentRef, MovedBy, SessionMailbox};
+use makima_agent::{AgentEvent, AgentRef, MoveError, MovedBy};
 use makima_config::{AgentConfig, ToolOutputLines};
 use makima_domain::id::SessionRef;
 use makima_providers::{Model, ModelReport};
@@ -33,6 +33,8 @@ const DEADLINE_ALREADY_SET_MSG: &str = "ctx:set_deadline() already called";
 const NOT_A_MODEL_CALL_MSG: &str =
     "background: only the handler of a model's tool call can move to the background";
 const NO_SESSION_MSG: &str = "background: this call has no live session";
+const NO_AGENT_TURN_MSG: &str =
+    "stop_background: only a call in an agent's turn can stop background calls";
 
 /// `ctx:tool_claim()`: the turn and activation that attributed this call.
 #[derive(Serialize)]
@@ -84,6 +86,21 @@ fn send_live_buf(lua: &mlua::Lua, buf: &mlua::AnyUserData) -> mlua::Result<()> {
         let _ = sink.send(ToolLive::Buf(shared));
     }
     Ok(())
+}
+
+fn send_agent_link(lua: &mlua::Lua, agent: String) {
+    let Some(live) = lock_cell(&active_task(lua)).live.clone() else {
+        return;
+    };
+    crate::runtime::send_render_event(
+        &live.event_tx,
+        &live.tool_use_id,
+        "agent_link",
+        AgentEvent::ToolAgentLink {
+            id: live.tool_use_id.clone(),
+            agent,
+        },
+    );
 }
 
 /// Captured snapshot of the parent `ToolContext`. Per-call state that must
@@ -691,6 +708,15 @@ impl UserData for LuaCtx {
             Ok((Some(true), None))
         });
 
+        methods.add_method("agent_link", |lua, this, agent: String| {
+            if matches!(this.caps, Caps::Restore { .. }) {
+                return Ok(this.cap_err_pair("agent_link"));
+            }
+            try_pair!(this.validate_origin(lua));
+            send_agent_link(lua, agent);
+            Ok((Some(true), None))
+        });
+
         methods.add_method("config", |lua, this, args: MultiValue| {
             let Some(config) = this.config() else {
                 return Ok(this.cap_err_pair("config"));
@@ -758,17 +784,11 @@ impl UserData for LuaCtx {
             let Some(call) = &agent.call else {
                 return Ok(err_pair(NOT_A_MODEL_CALL_MSG));
             };
-            if call.is_moved() {
-                return Ok((Some(true), None));
+            if call.agent().is_none() {
+                return Ok(err_pair(NO_SESSION_MSG));
             }
-            let Some(session) = call.session() else {
-                return Ok(err_pair(NO_SESSION_MSG));
-            };
-            let Ok(mailbox) = SessionMailbox::open(session) else {
-                return Ok(err_pair(NO_SESSION_MSG));
-            };
-            match mailbox.move_call(call.id(), MovedBy::Tool) {
-                Ok(()) => Ok((Some(true), None)),
+            match call.move_home(MovedBy::Tool) {
+                Ok(()) | Err(MoveError::AlreadyMoved) => Ok((Some(true), None)),
                 Err(error) => Ok(err_pair(error.to_string())),
             }
         });
@@ -785,13 +805,10 @@ impl UserData for LuaCtx {
                 return Ok(this.cap_err_pair("stop_background"));
             };
             try_pair!(this.validate_origin(lua));
-            let Some(session) = agent.session_id.as_ref().map(SessionRef::id) else {
-                return Ok(err_pair(NO_SESSION_MSG));
+            let Some(turn) = &agent.managed_turn else {
+                return Ok(err_pair(NO_AGENT_TURN_MSG));
             };
-            let Ok(mailbox) = SessionMailbox::open(session) else {
-                return Ok(err_pair(NO_SESSION_MSG));
-            };
-            match mailbox.stop_call(&id) {
+            match turn.manager().stop_call(turn.agent_id(), &id) {
                 Ok(()) => Ok((Some(true), None)),
                 Err(error) => Ok(err_pair(error)),
             }

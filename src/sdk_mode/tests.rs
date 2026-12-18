@@ -5,6 +5,7 @@ use makima_lua::orchestration::AgentOrchestration;
 use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 
 use super::*;
+use makima_agent::MovedBy;
 use makima_agent::TurnOutcome;
 use makima_agent::actor::{ActorLifecycle, ActorStatus};
 use makima_agent::actor::{ConfigChange, ConfigPatch};
@@ -15,12 +16,16 @@ use makima_agent::session::options::{
     SessionOptionValue,
 };
 use makima_agent::state::{StateError, StateRevision, StateScope, StateSlotSpec};
-use makima_agent::test_util::HANG_GUARD;
-use makima_agent::tools::ToolRegistry;
+use makima_agent::test_util::{GateCall, GateStore, HANG_GUARD};
+use makima_agent::tools::{ToolAudience, ToolRegistry, local_tool};
 use makima_agent::{AgentConfig, PermissionsConfig};
-use makima_agent::{AgentError, AgentId, AgentRef, ModeDef, ModeRegistry};
+use makima_agent::{
+    AgentError, AgentId, AgentRef, ModeDef, ModeRegistry, SubagentInfo, ToolStartEvent,
+    TurnCompleteEvent,
+};
+use makima_agent::{AgentInput, SubmitWhen, TurnAdmissionOptions, TurnOrigin, TurnProvenance};
 use makima_commands::{CommandError, CommandFuture, TargetCapabilities, TargetCapability};
-use makima_config::{ProjectConfig, SessionDefaults};
+use makima_config::{ProjectConfig, SessionDefaults, ToolKey};
 use makima_domain::ModelPolicy;
 use makima_domain::StoredThinking;
 use makima_domain::conversation::{ConversationRelation, ConversationState};
@@ -37,13 +42,15 @@ use makima_providers::{Model, StopReason};
 use makima_storage::checkpoint::{CheckpointWriter, ClaimingWriter};
 use makima_storage::session_state::ParentLink;
 use makima_storage::session_state::{
-    StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredOptions,
-    StoredStateRecord, StoredTurnOrigin,
+    StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredCall,
+    StoredCallOp, StoredOptions, StoredStateRecord, StoredTurnOrigin,
 };
 use makima_storage::sessions::{HistorySnapshot, Prefs, SessionMeta, StoredEffect, StoredRule};
+use makima_storage::store::{CwdKey, NewSession, RecordIn, StoreError, StoredRecord};
 use std::collections::BTreeMap;
 use std::iter::from_fn;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 use test_case::test_case;
 
@@ -53,12 +60,15 @@ const SDK_UNAUTHORIZED_STATUS: u16 = 401;
 const SDK_AUTH_RESULT_TIMEOUT: &str = "SDK did not report a result after HTTP 401";
 const SDK_ERROR_RESULT_SUBTYPE: &str = "error_during_execution";
 const SDK_NESTED_TOOL: &str = "sdk_nested_task";
+const SDK_PARENT_TOOL_USE: &str = "sdk_parent_tool_use";
 const SDK_NESTED_RESPONSE_USAGE: TokenUsage = TokenUsage {
     input: 11,
     output: 7,
     cache_creation: 3,
     cache_read: 5,
 };
+const CONTINUE_ALL_AGENTS_ENV: &str = "MAKIMA_CONTINUE_ALL_AGENTS";
+const CONTINUATION_OFF: &str = "0";
 const SDK_ROOT_PROMPT: &str = "sdk root request";
 const SDK_CHILD_PROMPT: &str = "sdk child request";
 const SDK_COMMAND_DONE: &str = "sdk command done";
@@ -71,6 +81,8 @@ const SDK_SETTLEMENT_TIMEOUT: &str = "SDK managed turn did not settle";
 const RESET_INITIALIZATION_TIMEOUT: &str = "SDK reset session initialization did not settle";
 const RESET_DISPATCH_TIMEOUT: &str = "SDK reset or queued command dispatch did not settle";
 const SDK_GATED_REPLY: &str = "released reply";
+const BACKGROUND_TOOL: &str = "sdk_background";
+const BACKGROUND_OUTPUT: &str = "output of the background call";
 const CHECKPOINT_FAILED: &str = "checkpoint failed";
 
 const REJECTED_ATTACHMENT: &str = "command rejected attachment";
@@ -92,34 +104,65 @@ const LEGACY_PLAN_CONTENT: &str = "preserved legacy SDK plan";
 const UNSUPPORTED_SUBTYPE_ERROR: &str = "unsupported: future";
 const INVALID_PERMISSION_MODE_ERROR: &str = "invalid permission mode: bogus";
 const INVALID_MODEL_ERROR: &str = "invalid model";
+const LEGACY_LOG_VERSION: u32 = 2;
 
-struct TerminalSyncGate {
-    file: std::fs::File,
+/// Holds the first journal write carrying `response` until the test releases it.
+fn terminal_sync_gate(
     response: &'static str,
-    buffered: Vec<u8>,
-    gate: Option<(Sender<()>, Receiver<()>)>,
+    gate: (Sender<()>, Receiver<()>),
+) -> impl FnMut(GateCall<'_>) -> Result<(), StoreError> + Send + 'static {
+    let mut gate = Some(gate);
+    move |call| {
+        if let GateCall::Append(records) = call
+            && records
+                .iter()
+                .any(|record| record.payload.contains(response))
+            && let Some((entered, release)) = gate.take()
+        {
+            entered
+                .send(())
+                .map_err(|error| StoreError::Io(error.to_string()))?;
+            release
+                .recv()
+                .map_err(|error| StoreError::Io(error.to_string()))?;
+        }
+        Ok(())
+    }
 }
 
-impl makima_agent::session::writer::SessionIo for TerminalSyncGate {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let written = Write::write(&mut self.file, bytes)?;
-        self.buffered.extend_from_slice(&bytes[..written]);
-        Ok(written)
-    }
+fn stored_journal(storage: &StateDir, id: MakimaId) -> Result<Vec<StoredRecord>, StoreError> {
+    storage.store()?.load_all(&id.to_string())
+}
 
-    fn position(&mut self) -> std::io::Result<u64> {
-        self.file.metadata().map(|metadata| metadata.len())
-    }
-
-    fn sync(&mut self) -> std::io::Result<()> {
-        if String::from_utf8_lossy(&self.buffered).contains(self.response)
-            && let Some((entered, release)) = self.gate.take()
-        {
-            entered.send(()).map_err(std::io::Error::other)?;
-            release.recv().map_err(std::io::Error::other)?;
-        }
-        self.file.sync_all()
-    }
+/// Replaces the stored journal of `session` with `records`, as a journal
+/// written at `log_version`.
+fn replace_stored_journal(
+    storage: &StateDir,
+    session: &StoredSession,
+    log_version: u32,
+    records: &[Value],
+) {
+    let store = storage.store().unwrap();
+    let id = session.id.to_string();
+    store.delete_session(&id, None).unwrap();
+    let lease = store.claim(&id, std::process::id(), None).unwrap().unwrap();
+    let head = NewSession {
+        id,
+        cwd: CwdKey::new(&session.cwd),
+        parent_id: session.parent().map(|parent| parent.session.to_string()),
+        model: serde_json::to_string(&session.model).unwrap(),
+        log_version,
+        created_at: session.created_at,
+    };
+    let records = records
+        .iter()
+        .map(|record| RecordIn {
+            kind: record["t"].as_str().unwrap().to_owned(),
+            payload: record.to_string(),
+        })
+        .collect();
+    store.publish_session(&lease, head, records).unwrap();
+    store.release(&lease).unwrap();
 }
 
 fn reset_sdk_params(cwd: PathBuf) -> HeadlessParams {
@@ -367,6 +410,49 @@ fn protocol_reset_replaces_runtime_without_destroying_previous_state(
     });
 }
 
+/// A legacy log's queued prompts restore as held root input that waits for
+/// the user: they are not continuing turns, so an explicit permission mode
+/// still applies.
+#[test]
+fn sdk_held_legacy_queue_is_not_continuing() {
+    const QUEUED: [&str; 2] = ["first queued prompt", "second queued prompt"];
+    let directory = tempfile::tempdir().unwrap();
+    let storage = StateDir::from_path(directory.path().to_path_buf());
+    let mut saved = StoredSession::new(
+        model_id(RESET_RESTORED_MODEL),
+        &directory.path().to_string_lossy(),
+    );
+    saved.save(&storage).unwrap();
+    let mut records: Vec<Value> = stored_journal(&storage, saved.id)
+        .unwrap()
+        .iter()
+        .map(|record| serde_json::from_str(&record.payload).unwrap())
+        .collect();
+    records.retain(|record| !matches!(record["t"].as_str(), Some("agent" | "state")));
+    records[0]["v"] = Value::from(LEGACY_LOG_VERSION);
+    records[0]["model"] = Value::from(RESET_RESTORED_MODEL);
+    records.push(serde_json::json!({"t": "queued", "messages": QUEUED}));
+    replace_stored_journal(&storage, &saved, LEGACY_LOG_VERSION, &records);
+    let mut params = reset_sdk_params(directory.path().to_path_buf());
+    params.cli = Cli::parse_from([
+        "makima",
+        "-c",
+        &saved.id.to_string(),
+        "--permission-mode",
+        PermissionMode::BypassPermissions.as_str(),
+    ]);
+    let (out_tx, _out_rx) = flume::unbounded();
+    let session = SdkSession::new(params, storage, out_tx).unwrap();
+    let resumed = session.current();
+    assert!(resumed.handle.continuing_root().is_empty());
+    assert!(resumed.handle.continuation_notice().is_none());
+    assert!(resumed.handle.permissions.is_yolo());
+    let actor = resumed.root.target.actor().unwrap();
+    assert!(actor.input_held());
+    assert_eq!(actor.snapshot().queued, QUEUED.len());
+    smol::block_on(resumed.close()).unwrap();
+}
+
 #[test]
 fn sdk_legacy_v2_plan_resume_preserves_saved_path_and_written_state_before_idle_reset() {
     use clap::Parser;
@@ -380,17 +466,13 @@ fn sdk_legacy_v2_plan_resume_preserves_saved_path_and_written_state_before_idle_
     );
     saved.replace_messages(vec![Message::user(SDK_ROOT_PROMPT.into())]);
     saved.save(&storage).unwrap();
-    let path = storage
-        .path()
-        .join(SESSIONS_DIR)
-        .join(format!("{}.jsonl", saved.id));
-    let records = std::fs::read_to_string(&path).unwrap();
-    let mut records: Vec<Value> = records
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
+    let mut records: Vec<Value> = stored_journal(&storage, saved.id)
+        .unwrap()
+        .iter()
+        .map(|record| serde_json::from_str(&record.payload).unwrap())
         .collect();
     records.retain(|record| !matches!(record["t"].as_str(), Some("agent" | "state")));
-    records[0]["v"] = Value::from(2);
+    records[0]["v"] = Value::from(LEGACY_LOG_VERSION);
     records[0]["model"] = Value::from(RESET_RESTORED_MODEL);
     let meta = records
         .iter_mut()
@@ -399,14 +481,7 @@ fn sdk_legacy_v2_plan_resume_preserves_saved_path_and_written_state_before_idle_
     meta["mode"] = Value::String(ModeId::Plan.key().into());
     meta["plan_path"] = serde_json::to_value(&plan).unwrap();
     meta["plan_written"] = Value::Bool(true);
-    std::fs::write(
-        &path,
-        records
-            .iter()
-            .map(|record| format!("{record}\n"))
-            .collect::<String>(),
-    )
-    .unwrap();
+    replace_stored_journal(&storage, &saved, LEGACY_LOG_VERSION, &records);
     let mut params = reset_sdk_params(directory.path().to_path_buf());
     params.cli = Cli::parse_from(["makima", "-c", &saved.id.to_string()]);
     let (out_tx, _out_rx) = flume::unbounded();
@@ -504,10 +579,7 @@ fn sdk_open_loads_checkpoint_published_after_source_selection(flag: &str, existi
         }
         let cli = Cli::parse_from(args);
         let source = sdk_session_source(&cli, &cwd, &storage, model_id(STARTUP_MODEL)).unwrap();
-        let sessions_dir = storage.ensure_subdir(SESSIONS_DIR).unwrap();
-        let competing_lease = session_lock::claim(&sessions_dir, &saved.id)
-            .unwrap()
-            .unwrap();
+        let competing_lease = session_lock::claim(&storage, &saved.id).unwrap().unwrap();
         let root = AgentId::generate();
         saved.bind_root_id(root).unwrap();
         saved.set_model(model_id(RESTORED_MODEL));
@@ -534,8 +606,7 @@ fn sdk_open_loads_checkpoint_published_after_source_selection(flag: &str, existi
             change: StateChange::Config(config.clone()),
         });
         saved.save(&storage).unwrap();
-        let path = sessions_dir.join(format!("{}.jsonl", saved.id));
-        let before_recovery = std::fs::read(&path).unwrap();
+        let before_recovery = stored_journal(&storage, saved.id).unwrap();
         competing_lease.release().unwrap();
 
         let params = idle_params();
@@ -555,7 +626,11 @@ fn sdk_open_loads_checkpoint_published_after_source_selection(flag: &str, existi
         assert_eq!(opening.model.id.to_string(), RESTORED_MODEL);
         let (checkpoint, lease, recovered) = opening.recover(&storage, &modes).await.unwrap();
         checkpoint.drain().await.unwrap();
-        assert!(std::fs::read(&path).unwrap().starts_with(&before_recovery));
+        assert!(
+            stored_journal(&storage, saved.id)
+                .unwrap()
+                .starts_with(&before_recovery)
+        );
         let durable = StoredSession::load(saved.id, &storage).unwrap();
         for session in [recovered.session(), &durable] {
             assert_eq!(session.model, model_id(RESTORED_MODEL));
@@ -661,11 +736,7 @@ fn sdk_fork_preserves_v3_root_config_and_rules(
         &HistorySnapshot::new(vec![Message::user(SDK_CHILD_PROMPT.into())]),
     ));
     source.save(&storage).unwrap();
-    let source_path = storage
-        .path()
-        .join(SESSIONS_DIR)
-        .join(format!("{}.jsonl", source.id));
-    let source_bytes = std::fs::read(&source_path).unwrap();
+    let source_bytes = stored_journal(&storage, source.id).unwrap();
     let mut params = reset_sdk_params(if latest {
         directory.path().to_path_buf()
     } else {
@@ -794,7 +865,7 @@ fn sdk_fork_preserves_v3_root_config_and_rules(
             "default"
         })
     );
-    assert_eq!(std::fs::read(source_path).unwrap(), source_bytes);
+    assert_eq!(stored_journal(&storage, source.id).unwrap(), source_bytes);
     smol::block_on(runtime.close()).unwrap();
 }
 
@@ -811,12 +882,8 @@ fn sdk_recovery_does_not_recreate_previously_resolved_missing_session() {
         saved.save(&storage).unwrap();
         let cli = Cli::parse_from(["makima", "-c", &saved.id.to_string()]);
         let source = sdk_session_source(&cli, &cwd, &storage, model_id(STARTUP_MODEL)).unwrap();
-        let sessions_dir = storage.ensure_subdir(SESSIONS_DIR).unwrap();
-        let competing_lease = session_lock::claim(&sessions_dir, &saved.id)
-            .unwrap()
-            .unwrap();
-        let path = sessions_dir.join(format!("{}.jsonl", saved.id));
-        std::fs::remove_file(&path).unwrap();
+        let competing_lease = session_lock::claim(&storage, &saved.id).unwrap().unwrap();
+        StoredSession::delete(saved.id, &storage).unwrap();
         competing_lease.release().unwrap();
 
         let params = idle_params();
@@ -839,12 +906,15 @@ fn sdk_recovery_does_not_recreate_previously_resolved_missing_session() {
                 )
             ))
         ));
-        assert!(!path.exists());
         assert!(
-            session_lock::claim(&sessions_dir, &saved.id)
+            storage
+                .store()
                 .unwrap()
-                .is_some()
+                .journal_head(&saved.id.to_string())
+                .unwrap()
+                .is_none()
         );
+        assert!(session_lock::claim(&storage, &saved.id).unwrap().is_some());
     });
 }
 
@@ -1304,12 +1374,23 @@ struct PendingSdkSession {
 fn pending_sdk_session() -> PendingSdkSession {
     let (entered, entering) = flume::bounded(1);
     let (release, released) = flume::unbounded();
-    let provider: Arc<dyn Provider> = Arc::new(GatedProvider {
+    let provider = Arc::new(GatedProvider {
         entered,
         release: released,
     });
+    sdk_session(idle_params(), provider, entering, release)
+}
+
+/// An SDK session on {provider}, with one turn admitted once {entering} says
+/// that its first request arrived. {release} lets the test end the input.
+fn sdk_session(
+    params: InteractiveParams,
+    provider: Arc<dyn Provider>,
+    entering: Receiver<()>,
+    release: Sender<()>,
+) -> PendingSdkSession {
     let handle = headless::spawn_interactive_with_binding(
-        idle_params(),
+        params,
         Box::new(move |model| Box::pin(async move { Ok(PreparedProvider { model, provider }) })),
         None,
         None,
@@ -1377,6 +1458,7 @@ impl PendingSdkSession {
             &self.handle.manager,
             &self.handle.answers,
             async { Ok(()) },
+            None,
         ));
         assert!(
             smol::block_on(futures_lite::future::poll_once(&mut finishing)).is_none(),
@@ -1435,6 +1517,84 @@ fn input_end_finishes_in_flight_turn_then_exits() {
     assert_eq!(pending.try_recv().unwrap(), PermissionAnswer::Deny.encode());
 }
 
+/// Answers with a call of [`BACKGROUND_TOOL`], then with its text.
+struct BackgroundCallProvider {
+    entered: Sender<()>,
+    calls: AtomicUsize,
+}
+
+impl Provider for BackgroundCallProvider {
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        events: &'a Sender<ProviderEvent>,
+        _: ModelSettings,
+        _: Option<&'a SessionRef>,
+        _: &'a Invocation,
+        _: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        Box::pin(async move {
+            let _ = self.entered.try_send(());
+            let (content, stop_reason) = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                let call = ContentBlock::tool_use(BACKGROUND_TOOL, BACKGROUND_TOOL, Value::Null);
+                (call, StopReason::ToolUse)
+            } else {
+                let text = SDK_GATED_REPLY.to_owned();
+                events
+                    .send(ProviderEvent::TextDelta { text: text.clone() })
+                    .unwrap();
+                (ContentBlock::Text { text }, StopReason::EndTurn)
+            };
+            Ok(StreamResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![content],
+                    ..Default::default()
+                },
+                usage: TokenUsage::default(),
+                stop_reason: Some(stop_reason),
+            })
+        })
+    }
+}
+
+/// The input ends while a call runs in the background: its result still
+/// arrives and starts a turn, which reports before the session ends.
+#[test]
+fn input_end_waits_for_a_background_call() {
+    let (entered, entering) = flume::bounded(1);
+    let (release, released) = flume::bounded(1);
+    let tool = local_tool(ToolAudience::all(), move |_, ctx| {
+        let released = released.clone();
+        Box::pin(async move {
+            ctx.call.unwrap().move_home(MovedBy::Tool).unwrap();
+            released.recv_async().await.unwrap();
+            Ok(BACKGROUND_OUTPUT.into())
+        })
+    });
+    let mut params = idle_params();
+    params.local_tools = Arc::new(HashMap::from([(BACKGROUND_TOOL.to_owned(), tool)]));
+    let provider = Arc::new(BackgroundCallProvider {
+        entered,
+        calls: AtomicUsize::new(0),
+    });
+    let session = sdk_session(params, provider, entering, release);
+    let root = smol::block_on(session.handle.initialized_root()).unwrap();
+    let first_turn = root.actor().unwrap().latest_ticket().unwrap();
+    smol::block_on(first_turn.wait());
+    let results = session.end_input();
+    let [first, woken] = &results[..] else {
+        panic!("{results:?}");
+    };
+    for result in [first, woken] {
+        assert_eq!(result["is_error"], false);
+        assert_eq!(result["result"], SDK_GATED_REPLY);
+    }
+}
+
 /// The parent died mid-turn: stdout broke and the pump stopped before the
 /// turn's outcome, yet input end must not wait on work nobody reports,
 /// nor on a dispatch stuck behind a command's handler.
@@ -1462,12 +1622,18 @@ fn input_end_exits_once_the_output_is_gone(stuck: bool) {
     smol::block_on(futures_lite::future::or(
         async {
             pump.await;
-            finish_in_flight(&shared, &manager, &answers, async {
-                if stuck {
-                    std::future::pending::<()>().await;
-                }
-                Ok(())
-            })
+            finish_in_flight(
+                &shared,
+                &manager,
+                &answers,
+                async {
+                    if stuck {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(())
+                },
+                None,
+            )
             .await
             .unwrap();
             drop(input_tx);
@@ -1630,6 +1796,90 @@ fn protocol_reports_auth_failure_without_an_answer() {
     assert_eq!(result["result"], AUTH_FAILED_MESSAGE);
 }
 
+/// With continuation off, prompts queued behind a running root turn stay
+/// held for the user on reopen: nothing continues, so there is no notice
+/// and an explicit permission mode applies.
+#[test]
+fn sdk_continuation_off_holds_queued_root_prompts() {
+    const QUEUED: [&str; 2] = ["first queued root prompt", "second queued root prompt"];
+    // SAFETY: `just test` runs nextest, which gives every test its own
+    // process, so no other test thread exists to read the environment, and
+    // this line runs before this test starts any thread. Under a shared
+    // `cargo test` process the variable would leak into other tests.
+    unsafe { std::env::set_var(CONTINUE_ALL_AGENTS_ENV, CONTINUATION_OFF) };
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path();
+    let (entered, requests) = flume::unbounded();
+    let (_release, released) = flume::unbounded();
+    let launch = |cli: Cli| {
+        let (out_tx, out_rx) = flume::unbounded();
+        let mut params = reset_sdk_params(cwd.to_path_buf());
+        params.cli = cli;
+        params.providers = Arc::new(ProviderRegistry::new(
+            vec![RegisteredProvider {
+                id: RESET_PROVIDER.into(),
+                display_name: RESET_PROVIDER.into(),
+                models: vec![ModelInfo::id_only(params.model.id.id.to_string())],
+                backend: Arc::new(GatedSdkBackend(Arc::new(GatedProvider {
+                    entered: entered.clone(),
+                    release: released.clone(),
+                }))),
+                auth: Default::default(),
+                docs: None,
+            }],
+            ModelTiers::default(),
+        ));
+        let session = SdkSession::new(params, StateDir::from_path(cwd.to_path_buf()), out_tx);
+        (session, out_rx)
+    };
+    let (session, _output) = launch(Cli::parse_from(["makima"]));
+    let session = session.unwrap();
+    let runtime = session.current();
+    let id = runtime.handle.session_id.id().to_string();
+    let (user_tx, dispatcher) = session.spawn_dispatcher();
+    user_tx.send((SDK_ROOT_PROMPT.into(), Vec::new())).unwrap();
+    requests.recv_timeout(HANG_GUARD).unwrap();
+    let actor = runtime.root.target.actor().unwrap();
+    for prompt in QUEUED {
+        actor
+            .submit(
+                AgentInput::new(prompt.into(), Vec::new()),
+                None,
+                prompt.into(),
+                TurnAdmissionOptions {
+                    when: SubmitWhen::Queue,
+                    provenance: TurnProvenance {
+                        origin: TurnOrigin::User,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    drop(user_tx);
+    smol::block_on(dispatcher).unwrap();
+    smol::block_on(runtime.close()).unwrap();
+    drop((actor, runtime, session));
+
+    let (resumed, _output) = launch(Cli::parse_from([
+        "makima",
+        "-c",
+        &id,
+        "--permission-mode",
+        PermissionMode::BypassPermissions.as_str(),
+    ]));
+    let resumed = resumed.unwrap();
+    let runtime = resumed.current();
+    assert!(runtime.handle.continuing_root().is_empty());
+    assert!(runtime.handle.continuation_notice().is_none());
+    assert!(runtime.handle.permissions.is_yolo());
+    let actor = runtime.root.target.actor().unwrap();
+    assert!(actor.input_held());
+    assert_eq!(actor.snapshot().queued, QUEUED.len());
+    smol::block_on(runtime.close()).unwrap();
+}
+
 #[test_case(None, false, false; "implicit_default_without_saved_override")]
 #[test_case(Some(PermissionMode::Default), false, false; "explicit_default_without_saved_override")]
 #[test_case(Some(PermissionMode::BypassPermissions), false, false; "bypass_without_saved_override")]
@@ -1766,6 +2016,21 @@ fn protocol_interrupt_cancels_continuing_root_before_any_prompt() {
             origin: StoredTurnOrigin::User,
         },
     });
+    saved.push_state(StoredStateRecord {
+        seq: 3,
+        agent: Some(root_id),
+        generation: 0,
+        change: StateChange::BackgroundCall {
+            id: MakimaId::generate(),
+            op: StoredCallOp::Moved {
+                call: StoredCall {
+                    tool_use_id: SDK_ROOT_PROMPT.into(),
+                    tool: SDK_ROOT_PROMPT.into(),
+                    summary: SDK_ROOT_PROMPT.into(),
+                },
+            },
+        },
+    });
     saved.save(&storage).unwrap();
 
     let (entered, requests) = flume::unbounded();
@@ -1803,7 +2068,7 @@ fn protocol_interrupt_cancels_continuing_root_before_any_prompt() {
     assert_eq!(notice["subtype"], "warning");
     assert_eq!(
         notice["message"],
-        makima_agent::session::recovery::continuation_notice(1).unwrap()
+        makima_agent::session::recovery::continuation_notice(1, 1).unwrap()
     );
     requests.recv_timeout(HANG_GUARD).unwrap();
     let ticket = runtime.root.target.turn_ticket(turn).unwrap();
@@ -2087,16 +2352,8 @@ fn sdk_resolve_session_rejects_conflicting_destination(latest: bool, existing: b
     if existing {
         destination.save(&storage).unwrap();
     }
-    let source_path = storage
-        .path()
-        .join(SESSIONS_DIR)
-        .join(format!("{}.jsonl", source.id));
-    let destination_path = storage
-        .path()
-        .join(SESSIONS_DIR)
-        .join(format!("{}.jsonl", destination.id));
-    let source_bytes = std::fs::read(&source_path).unwrap();
-    let destination_bytes = std::fs::read(&destination_path).ok();
+    let source_bytes = stored_journal(&storage, source.id).unwrap();
+    let destination_bytes = stored_journal(&storage, destination.id).ok();
     let mut args = vec!["makima".to_owned()];
     if latest {
         args.push("-l".to_owned());
@@ -2109,8 +2366,11 @@ fn sdk_resolve_session_rejects_conflicting_destination(latest: bool, existing: b
         .map(|_| ())
         .unwrap_err();
     assert_eq!(error.to_string(), SESSION_ID_CONFLICT);
-    assert_eq!(std::fs::read(source_path).unwrap(), source_bytes);
-    assert_eq!(std::fs::read(destination_path).ok(), destination_bytes);
+    assert_eq!(stored_journal(&storage, source.id).unwrap(), source_bytes);
+    assert_eq!(
+        stored_journal(&storage, destination.id).ok(),
+        destination_bytes
+    );
 }
 
 #[test]
@@ -2123,11 +2383,7 @@ fn sdk_fork_rejects_existing_destination() {
     source.save(&storage).unwrap();
     let mut destination = StoredSession::new(model_id(RESTORED_MODEL), THIS_CWD);
     destination.save(&storage).unwrap();
-    let destination_path = storage
-        .path()
-        .join(SESSIONS_DIR)
-        .join(format!("{}.jsonl", destination.id));
-    let before = std::fs::read(&destination_path).unwrap();
+    let before = stored_journal(&storage, destination.id).unwrap();
     let cli = Cli::parse_from([
         "makima",
         "-c",
@@ -2140,7 +2396,7 @@ fn sdk_fork_rejects_existing_destination() {
         .map(|_| ())
         .unwrap_err();
     assert_eq!(error.to_string(), FORK_DESTINATION_EXISTS);
-    assert_eq!(std::fs::read(destination_path).unwrap(), before);
+    assert_eq!(stored_journal(&storage, destination.id).unwrap(), before);
 }
 
 #[test_case("-c"; "valued_continue")]
@@ -2148,14 +2404,12 @@ fn sdk_fork_rejects_existing_destination() {
 #[test_case("-l"; "last")]
 fn sdk_open_rejects_session_open_elsewhere(flag: &str) {
     use clap::Parser;
-    use std::fs;
     use tempfile::tempdir;
 
     let tmp = tempdir().unwrap();
     let storage = StateDir::from_path(tmp.path().to_path_buf());
     let mut session = StoredSession::new(model_id(STARTUP_MODEL), THIS_CWD);
     session.save(&storage).unwrap();
-    let sessions_dir = storage.ensure_subdir(SESSIONS_DIR).unwrap();
 
     let mut args = vec!["makima".to_string()];
     args.push(flag.to_string());
@@ -2169,11 +2423,12 @@ fn sdk_open_rejects_session_open_elsewhere(flag: &str) {
     assert_eq!(resolved.session.id, session.id);
     drop(resolved);
 
-    fs::write(
-        session_lock::lock_path(&sessions_dir, &session.id),
-        FAKE_PID.to_string(),
-    )
-    .unwrap();
+    storage
+        .store()
+        .unwrap()
+        .claim(&session.id.to_string(), FAKE_PID, None)
+        .unwrap()
+        .unwrap();
     let err = open_test_session(&cli, THIS_CWD, &storage)
         .map(|_| ())
         .expect_err("a session locked by another instance must be rejected");
@@ -2231,13 +2486,9 @@ fn sdk_restoration_preserves_compacted_history(fork: bool, legacy: bool, latest:
     });
     session.adopt_history(&compacted);
     session.save(&storage).unwrap();
-    let source_path = storage
-        .path()
-        .join(SESSIONS_DIR)
-        .join(format!("{}.jsonl", session.id));
     if legacy {
         let header = serde_json::json!({
-            "t": "header", "v": 2, "id": session.id,
+            "t": "header", "v": LEGACY_LOG_VERSION, "id": session.id,
             "model": STARTUP_MODEL, "cwd": cwd, "created_at": 1,
         });
         let mut records = vec![header];
@@ -2260,16 +2511,9 @@ fn sdk_restoration_preserves_compacted_history(fork: bool, legacy: bool, latest:
             }]),
         );
         records.push(Value::Object(meta.clone()));
-        std::fs::write(
-            &source_path,
-            records
-                .iter()
-                .map(|record| format!("{record}\n"))
-                .collect::<String>(),
-        )
-        .unwrap();
+        replace_stored_journal(&storage, &session, LEGACY_LOG_VERSION, &records);
     }
-    let source_bytes = std::fs::read(&source_path).unwrap();
+    let source_bytes = stored_journal(&storage, session.id).unwrap();
     let source_anchor = StoredSession::load(session.id, &storage)
         .unwrap()
         .last_message_id();
@@ -2413,7 +2657,7 @@ fn sdk_restoration_preserves_compacted_history(fork: bool, legacy: bool, latest:
             assert!(child_ids.iter().all(|id| saved.agents().contains_key(id)));
         }
         if fork {
-            assert_eq!(std::fs::read(source_path).unwrap(), source_bytes);
+            assert_eq!(stored_journal(&storage, session.id).unwrap(), source_bytes);
         }
         assert!(entering.is_empty());
         handle.task.cancel().await;
@@ -2825,27 +3069,15 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
     let mut child_seed = StoredSession::new(model_id(STARTUP_MODEL), &cwd.to_string_lossy());
     child_seed.id = id;
     child_seed.save(&child_storage).unwrap();
-    let child_path = child_storage
-        .path()
-        .join(SESSIONS_DIR)
-        .join(format!("{id}.jsonl"));
-    let next_seq = StoredSession::load(id, &child_storage)
-        .unwrap()
-        .sequence_high_water()
-        .unwrap_or_default()
-        + 1;
-    let child_checkpoint = Arc::new(SessionWriter::with_io(
-        id,
-        TerminalSyncGate {
-            file: std::fs::OpenOptions::new()
-                .append(true)
-                .open(child_path)
-                .unwrap(),
-            response: SDK_ROOT_RESPONSE,
-            buffered: Vec::new(),
-            gate: Some((terminal_started.clone(), terminal_resume.clone())),
-        },
-        next_seq,
+    let child_checkpoint = Arc::new(SessionWriter::with_store(
+        Arc::new(GateStore::new(
+            child_storage.store().unwrap(),
+            terminal_sync_gate(
+                SDK_ROOT_RESPONSE,
+                (terminal_started.clone(), terminal_resume.clone()),
+            ),
+        )),
+        &child_seed,
     ));
     smol::block_on(child_checkpoint.bind_journal(handle.manager.journal())).unwrap();
     let catalog = ModelCatalog::default();
@@ -3856,6 +4088,128 @@ fn content_images_extracts_base64_blocks() {
     assert!(content_images(&bad).is_empty());
 }
 
+fn subagent_info() -> SubagentInfo {
+    SubagentInfo {
+        agent_id: AgentId::generate(),
+        parent_agent_id: None,
+        parent_tool_use_id: SDK_PARENT_TOOL_USE.into(),
+        name: "research".into(),
+        prompt: None,
+        model: None,
+        opts: None,
+        cancel: None,
+    }
+}
+
+/// A subagent runs a whole response while the root agent's is open: the
+/// partial messages show one unbroken root response, and the subagent's
+/// complete message and permission request still go out.
+#[test]
+fn partial_messages_stream_only_the_root_agent() {
+    const TOOL_USE: &str = "child_tool";
+    let (out_tx, out_rx) = flume::unbounded();
+    let answers = AnswerRouter::default();
+    let ask = answers.register(AgentId::generate());
+    let mut pump = EventPump {
+        writer: SdkWriter {
+            session_id: SessionRef::generate(),
+            out_tx,
+        },
+        shared: Arc::new(Mutex::new(Shared::new())),
+        read: unbound_coordinator(MakimaId::generate()).read(),
+        permissions: Arc::new(test_permissions()),
+        answers,
+        include_partial_messages: true,
+        synth: StreamSynth::new(),
+        tool_inputs: HashMap::new(),
+        result_text: String::new(),
+        cost: None,
+        outside_turns_cost: None,
+        terminal_run_id: None,
+    };
+    let mut handle = |subagent: Option<&SubagentInfo>, event| {
+        pump.handle(Envelope {
+            event,
+            subagent: subagent.cloned(),
+            identity: None,
+        })
+        .unwrap();
+    };
+    let thinking = |text: &str| AgentEvent::ThinkingDelta { text: text.into() };
+    let turn_complete = || {
+        AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+            message: Message::default(),
+            usage: TokenUsage::default(),
+            model: model_id(STARTUP_MODEL),
+            cost: None,
+            context_size: None,
+            context_window: 0,
+        }))
+    };
+    let tool_input = serde_json::json!({ "command": "true" });
+    let subagent = subagent_info();
+
+    handle(None, thinking(SDK_ROOT_RESPONSE));
+    for event in [
+        thinking(SDK_CHILD_RESPONSE),
+        AgentEvent::ThinkingBlockEnd,
+        AgentEvent::TextDelta {
+            text: SDK_CHILD_RESPONSE.into(),
+        },
+        AgentEvent::ToolStart(Box::new(ToolStartEvent {
+            id: TOOL_USE.into(),
+            tool: SDK_NESTED_TOOL.into(),
+            summary: String::new(),
+            render_header: None,
+            annotation: None,
+            input: None,
+            raw_input: Some(tool_input.clone()),
+            output: None,
+        })),
+        AgentEvent::PermissionRequest {
+            id: TOOL_USE.into(),
+            ask: ask.key(),
+            tool: ToolKey::native(SDK_NESTED_TOOL),
+            scopes: Vec::new(),
+        },
+        turn_complete(),
+    ] {
+        handle(Some(&subagent), event);
+    }
+    handle(None, thinking(SDK_ROOT_RESPONSE));
+    handle(None, turn_complete());
+
+    let (partial, complete): (Vec<Value>, Vec<Value>) = out_rx
+        .try_iter()
+        .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+        .partition(|record| record["type"] == "stream_event");
+    let partial: Vec<_> = partial
+        .iter()
+        .map(|record| record["event"].clone())
+        .collect();
+    assert_eq!(
+        types(&partial),
+        [
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "message_stop"
+        ]
+    );
+    assert_eq!(partial[2]["delta"]["thinking"], SDK_ROOT_RESPONSE);
+    assert_eq!(partial[3]["delta"]["thinking"], SDK_ROOT_RESPONSE);
+    assert_eq!(
+        types(&complete),
+        ["control_request", "assistant", "assistant"]
+    );
+    assert_eq!(complete[0]["request"]["input"], tool_input);
+    assert_eq!(complete[1]["parent_tool_use_id"], SDK_PARENT_TOOL_USE);
+    assert!(complete[2]["parent_tool_use_id"].is_null());
+}
+
 #[test]
 fn subagent_outcome_does_not_retire_sdk_turn() {
     let (out_tx, out_rx) = flume::unbounded();
@@ -3890,16 +4244,7 @@ fn subagent_outcome_does_not_retire_sdk_turn() {
     };
     pump.handle(Envelope {
         event: AgentEvent::TurnOutcome(outcome()),
-        subagent: Some(makima_agent::SubagentInfo {
-            agent_id: makima_agent::AgentId::generate(),
-            parent_agent_id: None,
-            parent_tool_use_id: "task".into(),
-            name: "research".into(),
-            prompt: None,
-            model: None,
-            opts: None,
-            cancel: None,
-        }),
+        subagent: Some(subagent_info()),
         identity: None,
     })
     .unwrap();

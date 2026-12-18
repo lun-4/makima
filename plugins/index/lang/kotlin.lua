@@ -145,9 +145,11 @@ return function(U)
       elseif ck == "companion_object" then
         local sub_body = find_child(child, "class_body")
         if sub_body then
-          local sub = class_members(sub_body, source)
-          for _, m in ipairs(sub) do
-            members[#members + 1] = "companion." .. m
+          for _, member in ipairs(class_members(sub_body, source)) do
+            if type(member) == "table" then
+              member.body = "companion." .. member.body
+            end
+            members[#members + 1] = member
           end
         end
       elseif ck == "enum_entry" then

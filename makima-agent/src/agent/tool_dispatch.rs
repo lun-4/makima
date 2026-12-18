@@ -22,21 +22,23 @@ use crate::tools::hook::{
 use crate::tools::offload::{OutputLimitOptions, OutputLimits, PreviewShape};
 use crate::tools::registry::{InstalledHook, RegisteredTool, ToolExecResult, ToolInvocation};
 use crate::tools::{
-    CallOrigin, DEADLINE_EXCEEDED, Deadline, LocalTool, LocalToolFn, ToolAudience, ToolContext,
-    ToolOutputMode, TurnToolRoute, canonical_tool_name, is_file_write_tool, truncate_scope,
+    BATCH_TOOL_NAME, CallOrigin, DEADLINE_EXCEEDED, Deadline, LocalTool, LocalToolFn, ToolAudience,
+    ToolContext, ToolOutputMode, TurnToolRoute, canonical_tool_name, is_file_write_tool,
+    truncate_scope,
 };
 use crate::{
-    AgentError, AgentEvent, EventSender, ReasonedCancelToken, SessionMailbox, ToolDoneEvent,
-    ToolOutput, ToolRun, ToolStartEvent,
+    AgentError, AgentEvent, EventSender, ReasonedCancelToken, ToolDoneEvent, ToolOutput, ToolRun,
+    ToolStartEvent,
 };
 use makima_config::ToolKey;
 use makima_domain::id::SessionRef;
 use makima_providers::StreamResponse;
+use makima_storage::session_state::{StoredCallResult, StoredCallStatus};
 
 const MOVED_PERMISSION_ERR: &str = "tool moved to the background before permission was answered";
 const BACKGROUND_RECEIPT: &str =
     "Running in the background. Its result will arrive as a message when it finishes.";
-const USER_BACKGROUND_RECEIPT: &str = "The user moved this call to the background. Its result will arrive as a message when it finishes.";
+pub(crate) const USER_BACKGROUND_RECEIPT: &str = "The user moved this call to the background. Its result will arrive as a message when it finishes.";
 const DOOM_LOOP_THRESHOLD: usize = 3;
 const UNKNOWN_TOOL_PREFIX: &str = "unknown tool";
 const UNAVAILABLE_TOOL_PREFIX: &str = "tool not available for this agent";
@@ -57,7 +59,7 @@ const HOOK_CHAIN_MAX: Duration = Duration::from_secs(60);
 
 fn doom_loop_message() -> String {
     format!(
-        "You have called this tool with identical input {DOOM_LOOP_THRESHOLD} times in a row. You are stuck in a loop. Break out and try a different approach."
+        "You have called this tool with the same (or nearly identical) input {DOOM_LOOP_THRESHOLD} times in a row. You are stuck in a loop. Break out and try a different approach."
     )
 }
 
@@ -68,14 +70,23 @@ impl RecentCalls {
         Self(VecDeque::new())
     }
 
-    fn hash_input(input: &Value) -> u64 {
+    /// Key order never matters, as `Value` hashes objects by sorted key.
+    /// Whitespace around a string does not either, except to a tool that writes
+    /// files, or a batch that may hold one: there a call may differ only in the
+    /// indentation it corrects.
+    fn hash_input(name: &str, input: &Value) -> u64 {
+        let name = canonical_tool_name(name);
+        let mut input = Cow::Borrowed(input);
+        if !is_file_write_tool(name) && name != BATCH_TOOL_NAME {
+            trim_strings(input.to_mut());
+        }
         let mut h = DefaultHasher::new();
-        input.to_string().hash(&mut h);
+        input.hash(&mut h);
         h.finish()
     }
 
     fn is_doom_loop(&self, name: &str, input: &Value) -> bool {
-        let hash = Self::hash_input(input);
+        let hash = Self::hash_input(name, input);
         self.0.len() >= DOOM_LOOP_THRESHOLD - 1
             && self
                 .0
@@ -86,10 +97,20 @@ impl RecentCalls {
     }
 
     fn record(&mut self, name: String, input: &Value) {
-        self.0.push_back((name, Self::hash_input(input)));
+        let hash = Self::hash_input(&name, input);
+        self.0.push_back((name, hash));
         if self.0.len() > DOOM_LOOP_THRESHOLD {
             self.0.pop_front();
         }
+    }
+}
+
+fn trim_strings(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = text.trim().to_owned(),
+        Value::Array(items) => items.iter_mut().for_each(trim_strings),
+        Value::Object(fields) => fields.values_mut().for_each(trim_strings),
+        _ => {}
     }
 }
 
@@ -1421,10 +1442,13 @@ async fn execute_tool_calls(
         event_tx.try_send(AgentEvent::ToolDone(Box::new(err.clone())));
     }
 
-    let mailbox = ctx.session_id.as_ref().and_then(|session| {
-        SessionMailbox::open(session.id())
-            .inspect_err(|error| warn!(%error, "no mailbox for background tool results"))
-            .ok()
+    let owner = ctx.managed_turn.as_ref().and_then(|turn| {
+        let actor = turn
+            .manager()
+            .actor(turn.agent_id())
+            .inspect_err(|error| warn!(%error, "tool calls cannot move to the background"))
+            .ok()?;
+        Some((actor, turn.turn_id()))
     });
     let (move_tx, move_rx) = flume::unbounded::<String>();
     let (result_tx, result_rx) = flume::unbounded::<ToolDoneEvent>();
@@ -1437,14 +1461,13 @@ async fn execute_tool_calls(
             id.clone(),
             Arc::clone(&tool_name),
             call_summary(&ctx.registry, &name, &input),
-            ctx.session_id.as_ref().map(SessionRef::id),
-            ctx.execution_agent_id,
+            owner.as_ref().map(|(actor, _)| actor.agent_id()),
             &ctx.cancel,
             Some(move_tx.clone()),
         ));
-        if let Some(mailbox) = &mailbox {
-            mailbox.register_call(Arc::clone(&scope));
-        }
+        let registered = owner
+            .as_ref()
+            .map(|(actor, turn)| actor.register_call(*turn, Arc::clone(&scope)));
         let mut tool_ctx = ToolContext {
             tool_use_id: Some(id.clone()),
             call: Some(Arc::clone(&scope)),
@@ -1457,7 +1480,6 @@ async fn execute_tool_calls(
         let guard = CallGuard::new(Arc::clone(&scope));
         let event_tx_clone = ctx.event_tx.clone();
         let result_tx_clone = result_tx.clone();
-        let mailbox_clone = mailbox.clone();
         let task_scope = Arc::clone(&scope);
         let cancel_reason = cancel_reason.cloned();
         let journal = journal.clone();
@@ -1493,9 +1515,7 @@ async fn execute_tool_calls(
                 journal.record_tool_output(&done.id, &done.output);
             }
             if task_scope.claim_foreground() {
-                if let Some(mailbox) = &mailbox_clone {
-                    mailbox.finish_call(task_scope.id());
-                }
+                drop(registered);
                 let publish = || {
                     let _ = result_tx_clone.send(done.clone());
                 };
@@ -1507,15 +1527,17 @@ async fn execute_tool_calls(
                 event_tx_clone.try_send(AgentEvent::ToolDone(Box::new(done)));
             } else {
                 // A move took the call, or the dispatcher already claimed the
-                // receipt. Either way the result belongs to the mailbox.
+                // receipt. Either way the result arrives as a message.
                 let _ = task_scope.claim_receipt();
-                if let Some(mailbox) = &mailbox_clone {
-                    let text = background_text(&task_scope, &done, lost);
-                    if lost {
-                        mailbox.lose_call(task_scope.id(), text, true);
-                    } else {
-                        mailbox.settle_call(task_scope.id(), text, true);
-                    }
+                if let Some(registered) = registered {
+                    registered.settle(StoredCallResult {
+                        status: match (lost, done.is_error) {
+                            (true, _) => StoredCallStatus::Lost,
+                            (false, true) => StoredCallStatus::Failed,
+                            (false, false) => StoredCallStatus::Finished,
+                        },
+                        text: done.output.as_text().to_string(),
+                    });
                 }
                 event_tx_clone.try_send(AgentEvent::BackgroundDone(Box::new(done)));
             }
@@ -1532,6 +1554,7 @@ async fn execute_tool_calls(
     }
 
     let mut results = immediate_errors;
+    let mut moved = Vec::new();
     while !pending.is_empty() {
         let next = futures_lite::future::or(
             async {
@@ -1564,6 +1587,11 @@ async fn execute_tool_calls(
         match next {
             Next::Cancelled => {
                 if !cancel_reason.is_some_and(ReasonedCancelToken::is_suspended) {
+                    // No result reaches the history, receipts included, and
+                    // the calls stay pending for the next resume to run again.
+                    if let Some((actor, _)) = &owner {
+                        actor.end_calls(&scopes.into_values().collect::<Vec<_>>());
+                    }
                     return Err(AgentError::Cancelled);
                 }
                 results.extend(result_rx.try_iter());
@@ -1582,9 +1610,6 @@ async fn execute_tool_calls(
                     continue;
                 }
                 if !scope.claim_receipt() && !scope.receipt() {
-                    if let Some(mailbox) = &mailbox {
-                        mailbox.forget_receipt(&id);
-                    }
                     continue;
                 }
                 if let Some(task) = pending.remove(&id) {
@@ -1595,6 +1620,7 @@ async fn execute_tool_calls(
                     tool: Arc::from(scope.tool()),
                     summary: scope.summary().to_owned(),
                 });
+                moved.push(Arc::clone(scope));
                 results.push(ToolDoneEvent {
                     id,
                     tool: Arc::from(scope.tool()),
@@ -1617,11 +1643,14 @@ async fn execute_tool_calls(
     let suspended = cancel_reason.is_some_and(ReasonedCancelToken::is_suspended);
     if !results.is_empty() {
         let tool_msg = crate::types::tool_results(results);
-        history
-            .push_observation(tool_msg.clone())
-            .map_err(|error| AgentError::Config {
-                message: error.to_string(),
-            })?;
+        let mut push = || history.push_observation(tool_msg.clone());
+        match &owner {
+            Some((actor, _)) if !moved.is_empty() => actor.save_receipts(&moved, push),
+            _ => push(),
+        }
+        .map_err(|error| AgentError::Config {
+            message: error.to_string(),
+        })?;
         if !suspended {
             event_tx.send(AgentEvent::ToolResultsSubmitted {
                 message: Box::new(tool_msg),
@@ -1652,26 +1681,6 @@ fn moved_receipt(scope: &CallScope) -> &'static str {
         Some(MovedBy::User) => USER_BACKGROUND_RECEIPT,
         _ => BACKGROUND_RECEIPT,
     }
-}
-
-fn background_text(scope: &CallScope, done: &ToolDoneEvent, lost: bool) -> String {
-    if lost {
-        return format!(
-            "[background] {} (call {}, {}) was lost before it could report a result:\n{}",
-            scope.tool(),
-            scope.id(),
-            scope.summary(),
-            done.output.as_text()
-        );
-    }
-    let status = if done.is_error { "failed" } else { "finished" };
-    format!(
-        "[background] {} {status} (call {}, {}):\n{}",
-        scope.tool(),
-        scope.id(),
-        scope.summary(),
-        done.output.as_text()
-    )
 }
 
 fn panic_to_string(payload: Box<dyn std::any::Any + Send>) -> String {

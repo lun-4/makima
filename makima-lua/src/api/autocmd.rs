@@ -1,6 +1,6 @@
 use makima_domain::LockExt;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use makima_agent::cancel::{CancelToken, CancelTrigger};
@@ -77,6 +77,8 @@ pub(crate) struct AutocmdEntry {
     pub once: bool,
     pub patterns: Option<Vec<String>>,
     pub agent: Option<AgentFilter>,
+    /// Shared by the clones registered under each of the entry's events.
+    paused: Arc<AtomicBool>,
     cancel: CancelToken,
     revocation: Revocation,
 }
@@ -108,9 +110,18 @@ impl AutocmdEntry {
             once,
             patterns,
             agent,
+            paused: Arc::default(),
             cancel,
             revocation: Arc::new(Mutex::new(Some(trigger))),
         }
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
     }
 }
 
@@ -135,6 +146,17 @@ impl AutocmdStore {
 
     pub fn remove(&mut self, id: u64) {
         self.revoke(|e| e.id == id);
+    }
+
+    fn set_paused(&self, plugin: &str, id: u64, paused: bool) {
+        if let Some(entry) = self
+            .listeners
+            .values()
+            .flatten()
+            .find(|e| e.id == id && e.plugin.as_ref() == plugin)
+        {
+            entry.set_paused(paused);
+        }
     }
 
     /// Unload or replacement: also cancels the plugin's running callbacks,
@@ -266,7 +288,8 @@ fn snapshot(
     // Drop `once` entries now, at snapshot time: if a callback refires
     // the same event they are already gone, so they stay exactly-once.
     entries.retain(|e| {
-        let fires = pattern_matches(e.patterns.as_deref(), pattern)
+        let fires = !e.is_paused()
+            && pattern_matches(e.patterns.as_deref(), pattern)
             && e.agent.is_none_or(|filter| Some(filter) == fired_agent);
         if fires {
             snapshot.push(e.clone());
@@ -433,6 +456,8 @@ fn event_names(value: Value) -> LuaResult<Vec<String>> {
 struct AutocmdFields {
     #[serde(default)]
     once: bool,
+    #[serde(default)]
+    paused: bool,
     pattern: Option<OneOrMany<String>>,
 }
 
@@ -441,6 +466,7 @@ struct AutocmdOpts {
     callback: Function,
     agent: Option<UserDataRef<LuaAgent>>,
     once: bool,
+    paused: bool,
     patterns: Option<Vec<String>>,
 }
 
@@ -456,6 +482,7 @@ impl FromLua for AutocmdOpts {
             callback,
             agent,
             once: fields.once,
+            paused: fields.paused,
             patterns: fields.pattern.map(|OneOrMany(patterns)| patterns),
         })
     }
@@ -506,6 +533,8 @@ impl FromLua for ExecOpts {
 /// `"ConfigChanged"` adds `generation`, `selection` and `mode` (a `selection`
 /// is the model as `Agent:config` reports it);
 /// `"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`;
+/// `"ToolStart"` adds `summary`, the tool's header summary, which may span
+/// several lines (a one-line header takes the first);
 /// `"ToolDone"` adds `is_error` and `bytes`, the size of the text the model
 /// reads. A call that ran also has `input` (the input the tool received) and
 /// `duration_ms` (the execution alone, without the wait for a permission or a
@@ -543,6 +572,7 @@ impl FromLua for ExecOpts {
 ///   `agent` (Agent) only fire for this agent's events.
 ///   `once` (boolean) remove the handler after it fires once (default false).
 ///   `pattern` (string|string[]) only fire when the pattern matches. `"*"` matches everything. Omit to match all.
+///   `paused` (boolean) start paused, see `set_autocmd_paused` (default false).
 /// @return (integer|nil, string|nil) Autocmd id. Returns nil and an error when called from a delegated tool handler.
 /// @example
 /// makima.api.create_autocmd("TurnEnd", {
@@ -574,6 +604,7 @@ fn create_autocmd(
         opts.patterns,
         opts.agent.map(|agent| agent.listen(lua)),
     );
+    entry.set_paused(opts.paused);
     let id = entry.id;
     let register = |store: &mut AutocmdStore| {
         for event in events {
@@ -610,6 +641,35 @@ fn del_autocmd(
         pending.lock_unpoisoned().remove(id);
     } else if let Some(mut store) = lua.app_data_mut::<AutocmdStore>() {
         store.remove(id);
+    }
+    Ok(())
+}
+
+/// Pause or resume one of the plugin's autocmds. A paused autocmd stays
+/// registered but never fires, so the host builds no `ev` and starts no
+/// callback for it. Tool handlers cannot create autocmds, but they can
+/// pause and resume the ones their plugin made, so a listener needed only
+/// while a tool runs can be made paused at load and resumed by the tool.
+/// Does nothing if the {id} does not exist or belongs to another plugin.
+///
+/// @param id integer Id returned by `create_autocmd`.
+/// @param paused boolean True to pause, false to resume.
+/// @return
+/// @example
+/// local id = makima.api.create_autocmd("ToolDone", { paused = true, callback = on_done })
+/// makima.api.set_autocmd_paused(id, false)
+#[lua_fn]
+fn set_autocmd_paused(
+    lua: &Lua,
+    #[ctx] pending: PendingAutocmdStore,
+    #[ctx] plugin: Arc<str>,
+    id: u64,
+    paused: bool,
+) -> LuaResult<()> {
+    if crate::runtime::loading_plugin_is(lua, &plugin) {
+        pending.lock_unpoisoned().set_paused(&plugin, id, paused);
+    } else if let Some(store) = lua.app_data_ref::<AutocmdStore>() {
+        store.set_paused(&plugin, id, paused);
     }
     Ok(())
 }
@@ -666,7 +726,8 @@ fn exec_autocmds(
 
 lua_table! {
     extend "makima.api" => pub(crate) fn add_autocmd_methods(pending: PendingAutocmdStore, plugin: Arc<str>), DOCS [
-        create_autocmd(pending, plugin), del_autocmd(pending, plugin), exec_autocmds(pending, plugin),
+        create_autocmd(pending, plugin), del_autocmd(pending, plugin),
+        set_autocmd_paused(pending, plugin), exec_autocmds(pending, plugin),
     ]
 }
 

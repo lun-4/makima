@@ -86,11 +86,13 @@ your orchestrator                     makima --print --input-format stream-json
         │  one JSON object per line       (stdout)    │
 ```
 
-Inbound messages (`user`, `control_request`, `control_response`, `control_cancel_request`) drive the agent; outbound messages match the Claude Code SDK shape. The initialization and control projections list the active slash commands. A `system/commands_update` event reports registry changes after plugin reloads or MCP updates. Under the hood it shares the ACP server's driver and the TUI's turn setup, command host and session rules, so sessions, tools, and permissions all work the same way. When stdin closes, the work still running finishes and reports its `result`, subagents left working in the background and the turns their results start included, then the process exits, as it does in ACP. So `echo '{"type":"user",...}' | makima --print --input-format stream-json --output-format stream-json` works. Permission asks that come after stdin closed are denied, since no answer can arrive. To stop a turn early, send an `interrupt` control request before closing stdin. If stdout breaks instead (the reading process died), the work in flight is cancelled, since its result can no longer reach anyone.
+Inbound messages (`user`, `control_request`, `control_response`, `control_cancel_request`) drive the agent; outbound messages match the Claude Code SDK shape. The initialization and control projections list the active slash commands. A `system/commands_update` event reports registry changes after plugin reloads or MCP updates. Under the hood it shares the ACP server's driver and the TUI's turn setup, command host and session rules, so sessions, tools, and permissions all work the same way. When stdin closes, the work still running finishes and reports its `result`, then the process exits, as it does in ACP. This includes subagents left working in the background, [background calls](/docs/agent-work/#background-calls), and the turns that their results start. How long it waits for background calls is described in [Waiting for background calls](#waiting-for-background-calls). So `echo '{"type":"user",...}' | makima --print --input-format stream-json --output-format stream-json` works. Permission asks that come after stdin closed are denied, since no answer can arrive. To stop a turn early, send an `interrupt` control request before closing stdin. If stdout breaks instead (the reading process died), the work in flight is cancelled, since its result can no longer reach anyone.
 
 A `user` message sent while a turn runs can [join that turn](/docs/agent-work/#messages-and-turns). One `result` covers all joined messages. A message that cannot join gets its own turn and `result`. The SDK rejects new messages during `/compact`, but `/btw` can run alongside an active turn. A plugin command that runs turns returns the reply of its last turn.
 
 SDK-only flags (`--session-id`, `--fork-session`, `--permission-mode`, `--include-partial-messages`, ...) are listed in the [CLI flag matrix](/docs/cli/#flags-by-run-path). `--system-prompt` / `--append-system-prompt` apply in every run path.
+
+One-shot `--print` waits for the background calls that its turns leave running, and writes their names to standard error while it waits. Each result starts another turn, and the last turn gives the reply. A failed or cancelled turn ends the run at once. The wait has a limit, described in [Waiting for background calls](#waiting-for-background-calls).
 
 One-shot `--print` always starts a new session in build mode and does not save it. Model, mode and directory changes made during the run apply to it, but session resume needs the SDK path (or the TUI). It saves no preferences either: a model or thinking change applies to the run, not to the defaults for new sessions. Before the first turn it waits a few seconds at most for its own provider's model list, so the run uses the discovered context window; other providers are listed in the background.
 
@@ -99,6 +101,20 @@ SDK sessions follow the shared [persistence and resume rules](/docs/agent-work/#
 Rewind is not available in SDK mode. See [Rewind](/docs/agent-work/#rewind).
 
 SDK `set_permission_mode` commits plan mode for `plan` and build mode for any other value, as durable session config, the same way `/mode` does in the TUI.
+
+### Waiting for background calls
+
+`--print`, SDK mode and [ACP](/docs/acp/) wait for [background calls](/docs/agent-work/#background-calls) before they exit, but not forever. A call can be a development server that never ends, and a script would hang on it. So the wait stops once no agent has run a turn for `agent.background_wait_timeout_secs` seconds, 600 by default. Every turn starts the clock again, so a slow turn never counts against it.
+
+When the time is up, Makima interrupts the calls that are left and names them on standard error (ACP writes them to its log):
+
+```
+interrupted background calls after 600s without a turn: bash: npm run dev (toolu_01…)
+```
+
+No turn starts for them, so the run ends with the reply it already has. A saved session keeps them as interrupted, and the agent hears of them in its next turn, as after a [restart](/docs/agent-work/#background-calls).
+
+`--background-timeout <SECS>` sets the limit for one run, and `0` waits as long as the calls run. Without a limit, a call that never ends keeps Makima running until something ends the process. In one-shot `--print`, an idle agent gets no further turn in which it could stop the call itself.
 
 ### Quick example
 

@@ -22,8 +22,8 @@ use makima_storage::now_epoch;
 use makima_storage::session_state::StoredOptions;
 use makima_storage::session_state::{
     ParentLink, SessionStateReducer, SessionStateView, StateChange, StateFoldError,
-    StoredAgentConfig, StoredAgentRecord, StoredDelivery, StoredDeliveryOp, StoredPayload,
-    StoredPluginValue, StoredStateRecord, StoredTurnFailure, StoredTurnFailureKind,
+    StoredAgentConfig, StoredAgentRecord, StoredBackgroundCall, StoredDelivery, StoredDeliveryOp,
+    StoredPayload, StoredPluginValue, StoredStateRecord, StoredTurnFailure, StoredTurnFailureKind,
     StoredTurnOutcome, StoredTurnResult, StoredTurnStatus,
 };
 use makima_storage::sessions::{
@@ -134,6 +134,7 @@ pub(crate) fn restored_preview_bytes(delivery: &StoredDelivery) -> usize {
             output,
             provenance: delivery.result.provenance.clone().into(),
             duration_ms: delivery.result.duration_ms,
+            background_calls: delivery.result.background_calls.clone(),
         },
     };
     let preview = if offloaded_output {
@@ -148,7 +149,7 @@ pub(crate) fn restored_preview_bytes(delivery: &StoredDelivery) -> usize {
 
 pub(crate) type StoredSession = Session<Message, TokenUsage, ToolOutput>;
 type JournalSessionRecord = SessionRecord<Message, TokenUsage, ToolOutput>;
-type PendingDeliveryEnvelope = (AgentId, TurnId, Option<Arc<ChildDelivery>>);
+type PendingDeliveryEnvelope = (u64, AgentId, TurnId, Option<Arc<ChildDelivery>>);
 
 #[derive(Debug, Error)]
 pub enum JournalError {
@@ -1651,9 +1652,22 @@ impl SessionJournal {
             }
         }
         deliveries.sort_by_key(|(sequence, _, _, _)| *sequence);
-        Ok(deliveries
-            .into_iter()
-            .map(|(_, child, turn, delivery)| (child, turn, delivery))
+        Ok(deliveries)
+    }
+
+    /// The background calls of {agent} whose results it has not received.
+    pub(crate) fn background_calls(
+        &self,
+        agent: AgentId,
+    ) -> Result<Vec<(MakimaId, StoredBackgroundCall)>, String> {
+        let state = self.lock();
+        let reduced = state
+            .snapshot
+            .reduced()
+            .map_err(|error| error.to_string())?;
+        Ok(reduced
+            .background_calls(agent)
+            .map(|(id, call)| (id, call.clone()))
             .collect())
     }
 
@@ -1831,12 +1845,13 @@ impl SessionJournal {
         expected: &Arc<Mutex<RuntimeResult>>,
         error: String,
     ) {
-        let (mut outcome, provenance, duration_ms) = {
+        let (mut outcome, provenance, duration_ms, background_calls) = {
             let runtime = expected.lock_unpoisoned();
             (
                 StoredTurnOutcome::from(runtime.result.outcome.clone()),
                 runtime.result.provenance.clone().into(),
                 runtime.result.duration_ms,
+                runtime.result.background_calls.clone(),
             )
         };
         let diagnostic = format!("{CONVERSION_FAILED}{error}");
@@ -1855,6 +1870,7 @@ impl SessionJournal {
             output: StoredPayload::Inline(Vec::new()),
             provenance,
             duration_ms,
+            background_calls,
         };
         let mut state = self.lock();
         if state
@@ -2092,6 +2108,8 @@ impl SessionJournal {
         }
     }
 
+    /// Records the config with `admission`, the changes that admit the turn
+    /// it was prepared for, in one commit, so neither lands without the other.
     pub(crate) fn record_config_with_context_for(
         &self,
         incarnation: JournalIncarnation,
@@ -2099,6 +2117,7 @@ impl SessionJournal {
         config: StoredAgentConfig,
         options: Option<StoredOptions>,
         context_updates: Vec<ContextUpdate>,
+        admission: Vec<JournalChange>,
     ) -> Result<u64, JournalError> {
         self.record_config_bound(
             Some(incarnation.clone()),
@@ -2107,9 +2126,11 @@ impl SessionJournal {
             config,
             options,
             context_updates,
+            admission,
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn record_config_bound(
         &self,
         incarnation: Option<JournalIncarnation>,
@@ -2118,6 +2139,7 @@ impl SessionJournal {
         mut config: StoredAgentConfig,
         options: Option<StoredOptions>,
         context_updates: Vec<ContextUpdate>,
+        admission: Vec<JournalChange>,
     ) -> Result<u64, JournalError> {
         self.commit_with(|snapshot| {
             let latest = snapshot
@@ -2133,21 +2155,15 @@ impl SessionJournal {
                     .map(|config| config.options.clone())
                     .unwrap_or(config.options.clone())
             });
-            if latest == Some(&config) {
-                return JournalCommit {
-                    incarnations: incarnation.into_iter().collect(),
-                    context_updates,
-                    ..Default::default()
-                };
-            }
+            let config = (latest != Some(&config)).then_some(JournalChange {
+                agent: Some(agent),
+                generation,
+                change: StateChange::Config(config),
+            });
             JournalCommit {
                 incarnations: incarnation.into_iter().collect(),
                 context_updates,
-                changes: vec![JournalChange {
-                    agent: Some(agent),
-                    generation,
-                    change: StateChange::Config(config),
-                }],
+                changes: config.into_iter().chain(admission).collect(),
                 ..Default::default()
             }
         })
@@ -2293,10 +2309,7 @@ impl SessionJournal {
         for address in Self::state_addresses(&commit) {
             state.plugin_state.reservations.remove(&address);
         }
-        if let Ok(ack) = &ack {
-            if let Some(error) = &ack.warning {
-                tracing::warn!(%error, "agent revision is visible but durability is uncertain");
-            }
+        if ack.is_ok() {
             let histories = commit.histories.keys().copied().collect();
             let history_epochs = Self::changed_history_epochs(&entry.snapshot, &commit);
             let merge = |snapshot: &mut SessionJournalSnapshot| {

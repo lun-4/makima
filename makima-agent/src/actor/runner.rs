@@ -113,6 +113,9 @@ impl Runner {
                 Step::Waiting => {}
                 Step::Exit => {
                     info!(agent_id = %self.inner.agent_id, "actor runner exited");
+                    // A close can end an idle actor without a drain, and its
+                    // calls with it.
+                    self.inner.drained.notify(usize::MAX);
                     return;
                 }
             }

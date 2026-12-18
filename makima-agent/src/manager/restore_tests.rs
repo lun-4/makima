@@ -24,6 +24,7 @@ use futures_lite::future::{or, poll_once, yield_now};
 use makima_domain::id::MakimaId;
 use makima_providers::{Message, Model, ObservationSource, provider::unconfigured};
 use makima_providers::{TokenUsage, provider::BoxFuture};
+use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::session_state::{
     StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredAgentSpec,
@@ -282,8 +283,9 @@ fn detach_after_publication_waits_for_install_and_runtime_finalization() {
         session.bind_root_id(id).unwrap();
         let mut token = journal.prepare(publication_commit(&binding)).await.unwrap();
         token.snapshot().apply_to(&mut session).unwrap();
-        session.save_to(directory.path()).unwrap();
-        let published = StoredSession::load_from(session.id, directory.path()).unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        session.save(&state).unwrap();
+        let published = StoredSession::load(session.id, &state).unwrap();
         let published_view = published.latest_state().unwrap();
         let candidate = &published_view.scopes[&Some(id)].plugins[PUBLICATION_PLUGIN];
         assert_eq!(candidate.version, PUBLICATION_VERSION);
@@ -335,8 +337,8 @@ fn detach_after_publication_waits_for_install_and_runtime_finalization() {
             .unwrap()
             .apply_to(&mut session)
             .unwrap();
-        session.save_to(directory.path()).unwrap();
-        let saved = StoredSession::load_from(session.id, directory.path()).unwrap();
+        session.save(&state).unwrap();
+        let saved = StoredSession::load(session.id, &state).unwrap();
         assert_eq!(
             &saved.latest_state().unwrap().scopes[&Some(id)].plugins[PUBLICATION_PLUGIN],
             candidate
@@ -475,6 +477,7 @@ fn dormant_transcript_caps_latest_without_inventing_turn_coverage() {
         output: Vec::new(),
         provenance: crate::actor::TurnProvenance::default(),
         duration_ms: 0,
+        background_calls: Vec::new(),
     }
     .to_stored(journal.snapshot().epoch, None)
     .unwrap();
@@ -847,6 +850,7 @@ fn queued_child_report(records: &[StoredAgentRecord]) -> (Arc<SessionJournal>, A
             output: Vec::new(),
             provenance: TurnProvenance::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         },
     });
     let turn = delivery.result.outcome.turn_id();
@@ -2368,6 +2372,22 @@ fn continuation_backend() -> MockBackend {
         })
 }
 
+fn completing_backend() -> MockBackend {
+    MockBackend::STRICT
+        .with_noop_compact()
+        .with_turn(|_, context, _, _| {
+            Box::pin(async move {
+                BackendResult::EnteredRun(crate::TurnOutcome::completed(
+                    context.agent_id,
+                    context.turn_id.unwrap(),
+                    TokenUsage::default(),
+                    0,
+                    crate::DoneReason::EndTurn,
+                ))
+            })
+        })
+}
+
 fn queued_compacts(journal: &SessionJournal, agent: AgentId) -> usize {
     journal
         .snapshot()
@@ -2502,11 +2522,12 @@ fn suppressed_root_continuations_settle_queued_compacts() {
     assert!(manager.pending_continuation_agents().unwrap().is_empty());
 }
 
-#[test]
-fn restored_held_input_waits_for_user_submit() {
+#[test_case(false, TurnOrigin::User; "root_user_input")]
+#[test_case(true, TurnOrigin::Plugin; "child_parent_send")]
+fn restored_held_input_waits_for_the_next_submit(child: bool, origin: TurnOrigin) {
     smol::block_on(async {
         let records = records();
-        let id = records[0].id;
+        let id = records[usize::from(child)].id;
         let journal = journal(&records);
         let turn = TurnId::generate();
         journal
@@ -2514,9 +2535,12 @@ fn restored_held_input_waits_for_user_submit() {
                 changes: [
                     StateChange::Admitted {
                         turn,
-                        origin: StoredTurnOrigin::User,
+                        origin: origin.clone().into(),
                     },
-                    StateChange::InputHold { held: true },
+                    StateChange::InputHold {
+                        held: true,
+                        every_origin: child,
+                    },
                 ]
                 .into_iter()
                 .map(|change| JournalChange {
@@ -2533,7 +2557,16 @@ fn restored_held_input_waits_for_user_submit() {
         manager
             .ensure_resident_with(id, |_| async {
                 Ok(ResidentAgent {
-                    backend: Box::new(continuation_backend()),
+                    backend: Box::new(completing_backend()),
+                    initialize: Some(Box::new(|initialization| {
+                        Box::pin(async move {
+                            initialization
+                                .configure_parent_delivery(false)
+                                .map_err(|error| {
+                                    ReactivationError::Initialization(error.to_string())
+                                })
+                        })
+                    })),
                     ..resident()
                 })
             })
@@ -2552,7 +2585,7 @@ fn restored_held_input_waits_for_user_submit() {
                 TurnAdmissionOptions {
                     when: SubmitWhen::Queue,
                     provenance: TurnProvenance {
-                        origin: TurnOrigin::User,
+                        origin,
                         ..Default::default()
                     },
                     ..Default::default()
@@ -2572,6 +2605,98 @@ fn restored_held_input_waits_for_user_submit() {
     });
 }
 
+/// Live, a child's failed turn holds only the user's queued input, as on
+/// the root: a parent's queued send still runs.
+#[test_case(false; "parent_send_only")]
+#[test_case(true; "parent_send_and_user_input")]
+fn failed_child_turn_holds_only_user_input(user_queued: bool) {
+    smol::block_on(async {
+        const PARENT_SEND_HELD: &str = "the parent's send waited behind the input hold";
+        let records = records();
+        let id = records[1].id;
+        let journal = journal(&records);
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        let (release, released) = flume::bounded::<()>(1);
+        let mut turns = 0;
+        let backend = MockBackend::STRICT
+            .with_input_hold()
+            .with_turn(move |_, context, _, _| {
+                turns += 1;
+                let gate = (turns == 1).then(|| released.clone());
+                Box::pin(async move {
+                    if let Some(gate) = gate {
+                        gate.recv_async().await.unwrap();
+                        return BackendResult::SetupFailed(None);
+                    }
+                    BackendResult::EnteredRun(crate::TurnOutcome::completed(
+                        context.agent_id,
+                        context.turn_id.unwrap(),
+                        TokenUsage::default(),
+                        0,
+                        crate::DoneReason::EndTurn,
+                    ))
+                })
+            });
+        manager
+            .ensure_resident_with(id, |_| async {
+                Ok(ResidentAgent {
+                    backend: Box::new(backend),
+                    initialize: Some(Box::new(|initialization| {
+                        Box::pin(async move {
+                            initialization
+                                .configure_parent_delivery(false)
+                                .map_err(|error| {
+                                    ReactivationError::Initialization(error.to_string())
+                                })
+                        })
+                    })),
+                    ..resident()
+                })
+            })
+            .await
+            .unwrap();
+        let actor = manager.actor(id).unwrap();
+        let submit = |origin| {
+            actor
+                .submit(
+                    AgentInput::new(String::new(), Vec::new()),
+                    None,
+                    String::new(),
+                    TurnAdmissionOptions {
+                        when: SubmitWhen::Queue,
+                        provenance: TurnProvenance {
+                            origin,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        let failing = submit(TurnOrigin::Plugin);
+        let user = user_queued.then(|| submit(TurnOrigin::User));
+        let parent_send = submit(TurnOrigin::Plugin);
+        release.send(()).unwrap();
+        assert!(matches!(
+            failing.wait().await,
+            crate::TurnOutcome::Failed { .. }
+        ));
+        let completed = or(parent_send.wait(), async {
+            smol::Timer::after(HANG_GUARD).await;
+            panic!("{PARENT_SEND_HELD}");
+        })
+        .await;
+        assert!(matches!(completed, crate::TurnOutcome::Completed { .. }));
+        assert!(actor.runtime_barrier().await.unwrap().is_quiescent());
+        assert_eq!(actor.input_held(), user_queued);
+        if let Some(user) = user {
+            assert!(actor.outcome(user.turn_id()).is_none());
+            assert_eq!(actor.snapshot().queued, 1);
+        }
+        manager.shutdown(HANG_GUARD).await;
+    });
+}
+
 #[cfg(unix)]
 #[test_case(false, SubmitWhen::Join; "root")]
 #[test_case(true, SubmitWhen::Queue; "child")]
@@ -2583,6 +2708,7 @@ fn shell_preamble_survives_reopen_and_is_consumed_once(child: bool, when: Submit
 
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
         write(directory.path().join("shell-fixture"), OUTPUT).unwrap();
         let records = records();
         let target = records[usize::from(child)].id;
@@ -2598,7 +2724,7 @@ fn shell_preamble_survives_reopen_and_is_consumed_once(child: bool, when: Submit
         let reopen = || {
             let journal = Arc::new(SessionJournal::from_session(&stored).unwrap());
             journal
-                .bind_writer(SessionWriter::open_session(directory.path(), &stored).unwrap())
+                .bind_writer(SessionWriter::open_session(&state, &stored).unwrap())
                 .unwrap();
             let manager = restore(&journal, AgentLimits::default()).unwrap();
             (journal, manager)
@@ -2636,7 +2762,10 @@ fn shell_preamble_survives_reopen_and_is_consumed_once(child: bool, when: Submit
                         turn: held,
                         origin: StoredTurnOrigin::User,
                     },
-                    StateChange::InputHold { held: true },
+                    StateChange::InputHold {
+                        held: true,
+                        every_origin: false,
+                    },
                 ]
                 .into_iter()
                 .map(|change| JournalChange {
@@ -2654,7 +2783,7 @@ fn shell_preamble_survives_reopen_and_is_consumed_once(child: bool, when: Submit
         drop(manager);
         drop(journal);
 
-        let stored = StoredSession::load_from(stored.id, directory.path()).unwrap();
+        let stored = StoredSession::load(stored.id, &state).unwrap();
         let journal = Arc::new(SessionJournal::from_session(&stored).unwrap());
         let manager = restore(&journal, AgentLimits::default()).unwrap();
         let (tx, rx) = flume::unbounded();
@@ -2801,6 +2930,100 @@ fn restored_admission_continues_original_turn_without_duplicate_input(child: boo
     });
 }
 
+#[test_case(false; "root")]
+#[test_case(true; "child")]
+fn restored_queued_input_is_listed_before_it_runs(child: bool) {
+    const QUEUED: [&str; 2] = ["first queued", "second queued"];
+    smol::block_on(async {
+        let records = records();
+        let id = records[usize::from(child)].id;
+        let journal = journal(&records);
+        let started = TurnId::generate();
+        let queued = QUEUED.map(|text| (TurnId::generate(), text));
+        let changes = [StateChange::Admitted {
+            turn: started,
+            origin: StoredTurnOrigin::User,
+        }]
+        .into_iter()
+        .chain(queued.iter().flat_map(|&(turn, text)| {
+            [
+                StateChange::Admitted {
+                    turn,
+                    origin: StoredTurnOrigin::User,
+                },
+                StateChange::TurnInput {
+                    turn,
+                    input: Some(
+                        serde_json::to_value(AgentInput::new(text.into(), Vec::new())).unwrap(),
+                    ),
+                    promoted: None,
+                    preambles: Vec::new(),
+                    after_message: None,
+                },
+            ]
+        }));
+        journal
+            .commit(JournalCommit {
+                changes: changes
+                    .map(|change| JournalChange {
+                        agent: Some(id),
+                        generation: 0,
+                        change,
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .unwrap();
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        let (release, ready) = flume::bounded(1);
+        manager
+            .ensure_resident_with(id, |_| async {
+                Ok(ResidentAgent {
+                    start: Some(ready),
+                    backend: Box::new(completing_backend()),
+                    initialize: Some(Box::new(|initialization| {
+                        Box::pin(async move {
+                            initialization
+                                .configure_parent_delivery(false)
+                                .map_err(|error| {
+                                    ReactivationError::Initialization(error.to_string())
+                                })
+                        })
+                    })),
+                    ..resident()
+                })
+            })
+            .await
+            .unwrap();
+        let actor = manager.actor(id).unwrap();
+        let listed: Vec<_> = actor
+            .pending_queue()
+            .into_iter()
+            .map(|entry| match entry {
+                crate::PendingQueueEntry::Message(message) => (message.turn_id, message.text),
+                crate::PendingQueueEntry::Compact { .. } => panic!("no compact was queued"),
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            queued.map(|(turn, text)| (turn, text.to_owned())).to_vec()
+        );
+        let tickets: Vec<_> = [started]
+            .into_iter()
+            .chain(queued.map(|(turn, _)| turn))
+            .map(|turn| actor.turn_ticket(turn).unwrap())
+            .collect();
+        release.send(()).unwrap();
+        for ticket in tickets {
+            assert!(matches!(
+                ticket.wait().await,
+                crate::TurnOutcome::Completed { .. }
+            ));
+        }
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
 #[test_case(false; "activated")]
 #[test_case(true; "activation_failed")]
 fn restored_exact_and_latest_waits_pin_the_admission_before_activation(fail: bool) {
@@ -2822,6 +3045,7 @@ fn restored_exact_and_latest_waits_pin_the_admission_before_activation(fail: boo
             output: Vec::new(),
             provenance: TurnProvenance::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         }
         .to_stored(journal.snapshot().epoch, None)
         .unwrap();
@@ -2946,5 +3170,53 @@ fn root_continuation_suppression_preserves_children_and_survives_restart() {
         journal.snapshot().fold().unwrap().scopes[&Some(root)]
             .admitted
             .is_empty()
+    );
+}
+
+#[test]
+fn root_continuation_suppression_holds_unstarted_input() {
+    let records = records();
+    let journal = journal(&records);
+    let root = records[0].id;
+    let [started, unstarted] = [TurnId::generate(), TurnId::generate()];
+    journal
+        .commit(JournalCommit {
+            changes: [
+                StateChange::Admitted {
+                    turn: started,
+                    origin: StoredTurnOrigin::User,
+                },
+                StateChange::Admitted {
+                    turn: unstarted,
+                    origin: StoredTurnOrigin::User,
+                },
+                StateChange::TurnInput {
+                    turn: unstarted,
+                    input: Some(
+                        serde_json::to_value(AgentInput::new(String::new(), Vec::new())).unwrap(),
+                    ),
+                    promoted: None,
+                    preambles: Vec::new(),
+                    after_message: None,
+                },
+            ]
+            .into_iter()
+            .map(|change| JournalChange {
+                agent: Some(root),
+                generation: 0,
+                change,
+            })
+            .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+    let manager = restore(&journal, AgentLimits::default()).unwrap();
+    assert_eq!(manager.suppress_root_continuations().unwrap(), 1);
+    assert_eq!(manager.suppress_root_continuations().unwrap(), 0);
+    let scope = &journal.snapshot().fold().unwrap().scopes[&Some(root)];
+    assert!(scope.input_held);
+    assert_eq!(
+        scope.admitted.keys().copied().collect::<Vec<_>>(),
+        [unstarted]
     );
 }

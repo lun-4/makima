@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 use std::mem;
+use std::ops::Range;
 
 use ratatui::buffer::CellWidth;
 use ratatui::style::Style;
@@ -83,8 +84,14 @@ pub(crate) fn breaks(line: &Line<'_>, width: u16, mut on_break: impl FnMut(Break
 }
 
 pub(crate) fn index_at(line: &Line<'_>, width: u16, row: u16, col: u16) -> usize {
+    grapheme_at(line, width, row, col).start
+}
+
+/// The bytes of `line` that are drawn in one cell. Past the end of a row, an empty range
+/// after its last grapheme.
+pub(crate) fn grapheme_at(line: &Line<'_>, width: u16, row: u16, col: u16) -> Range<usize> {
     if width == 0 {
-        return 0;
+        return 0..0;
     }
     let max = u32::from(width);
     let mut pending_line: Vec<IndexedGrapheme> = Vec::new();
@@ -124,7 +131,7 @@ pub(crate) fn index_at(line: &Line<'_>, width: u16, row: u16, col: u16) -> usize
                 || (symbol_width > 0 && line_width + whitespace_width + word_width >= max)
             {
                 if current_row == row {
-                    return row_index(&pending_line, col, last_end);
+                    return row_grapheme(&pending_line, col, last_end);
                 }
                 if let Some(last) = pending_line.last() {
                     last_end = last.end;
@@ -159,9 +166,10 @@ pub(crate) fn index_at(line: &Line<'_>, width: u16, row: u16, col: u16) -> usize
     pending_line.extend(whitespace);
     pending_line.extend(word);
     if current_row == row {
-        row_index(&pending_line, col, last_end)
+        row_grapheme(&pending_line, col, last_end)
     } else {
-        pending_line.last().map_or(last_end, |last| last.end)
+        let end = pending_line.last().map_or(last_end, |last| last.end);
+        end..end
     }
 }
 
@@ -171,15 +179,16 @@ struct IndexedGrapheme {
     width: u32,
 }
 
-fn row_index(graphemes: &[IndexedGrapheme], col: u16, fallback: usize) -> usize {
+fn row_grapheme(graphemes: &[IndexedGrapheme], col: u16, fallback: usize) -> Range<usize> {
     let mut x = 0;
     for grapheme in graphemes {
         x += grapheme.width;
         if u32::from(col) < x {
-            return grapheme.index;
+            return grapheme.index..grapheme.end;
         }
     }
-    graphemes.last().map_or(fallback, |last| last.end)
+    let end = graphemes.last().map_or(fallback, |last| last.end);
+    end..end
 }
 
 /// The whitespace widths ratatui parks in a `VecDeque`, plus the scalars its
