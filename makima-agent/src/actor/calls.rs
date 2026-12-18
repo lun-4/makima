@@ -177,6 +177,18 @@ impl AgentActorHandle {
         pushed
     }
 
+    /// Ends {scopes} and forgets them, along with what they returned, for a
+    /// turn whose results never reach its history.
+    pub(crate) fn end_calls(&self, scopes: &[Arc<CallScope>]) {
+        let mut state = self.inner.state.lock_unpoisoned();
+        state
+            .calls
+            .retain(|call| !scopes.iter().any(|scope| scope.key() == call.scope.key()));
+        for scope in scopes {
+            scope.end();
+        }
+    }
+
     /// Ends the calls in the background and saves them as interrupted, so
     /// that their agent hears of them in its next turn rather than now.
     pub(crate) fn interrupt_calls(&self) -> Vec<Arc<CallScope>> {

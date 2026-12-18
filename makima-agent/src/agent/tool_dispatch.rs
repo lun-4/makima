@@ -1587,9 +1587,10 @@ async fn execute_tool_calls(
         match next {
             Next::Cancelled => {
                 if !cancel_reason.is_some_and(ReasonedCancelToken::is_suspended) {
-                    moved = scopes.into_values().filter(|call| call.receipt()).collect();
+                    // No result reaches the history, receipts included, and
+                    // the calls stay pending for the next resume to run again.
                     if let Some((actor, _)) = &owner {
-                        actor.save_receipts(&moved, || ());
+                        actor.end_calls(&scopes.into_values().collect::<Vec<_>>());
                     }
                     return Err(AgentError::Cancelled);
                 }

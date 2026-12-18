@@ -813,6 +813,39 @@ async fn family() -> (AgentManagerHandle, AgentRef, AgentRef) {
     (manager, root, child)
 }
 
+/// A call can move and end before its receipt is saved, and a cancelled
+/// replay after a restart saves none, so nothing would answer it.
+#[test]
+fn ending_the_calls_of_a_discarded_turn_forgets_their_results() {
+    smol::block_on(async {
+        let (manager, root, _) = family().await;
+        let actor = root.actor().unwrap();
+        let (ended, ended_registered) = background_call(&root);
+        ended_registered.settle(StoredCallResult {
+            status: StoredCallStatus::Finished,
+            text: OUTPUT.into(),
+        });
+        let (running, running_registered) = background_call(&root);
+        assert!(actor.has_moved_calls());
+
+        actor.end_calls(&[ended, Arc::clone(&running)]);
+        assert!(running.cancel().is_cancelled());
+        running_registered.settle(StoredCallResult {
+            status: StoredCallStatus::Failed,
+            text: FAILURE.into(),
+        });
+        assert!(!actor.has_moved_calls());
+        assert!(!manager.awaits_background_calls());
+        assert!(
+            manager
+                .journal()
+                .background_calls(root.id())
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
+
 fn waiting(agent: &AgentRef) -> usize {
     let actor = agent.actor().unwrap();
     actor.inner.state.lock_unpoisoned().deliveries.len()
