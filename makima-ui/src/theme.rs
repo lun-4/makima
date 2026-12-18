@@ -436,6 +436,8 @@ pub fn style_by_name(name: &str) -> Style {
         "strikethrough" => t.strikethrough,
         "heading" => t.heading,
         "list_marker" => t.list_marker,
+        "link" => t.link,
+        "link_target" => t.tool_dim,
         "horizontal_rule" => t.horizontal_rule,
         "code_gutter" => t.code_gutter,
         "quote_bar" => t.quote_bar(),
@@ -519,6 +521,7 @@ pub struct Theme {
     pub strikethrough: Style,
     pub heading: Style,
     pub list_marker: Style,
+    pub link: Style,
     pub horizontal_rule: Style,
     pub plan_rule: Style,
     pub table_border: Style,
@@ -918,6 +921,11 @@ impl Theme {
             list_marker: derived_style(
                 "list_marker",
                 &["keyword.storage.type", "keyword"],
+                Modifier::empty(),
+            ),
+            link: derived_style(
+                "link",
+                &["markup.link.text", "markup.link.url"],
                 Modifier::empty(),
             ),
             horizontal_rule: style("horizontal_rule"),
@@ -1585,6 +1593,8 @@ mode_build = "#112233"
         assert_eq!(style_by_name("italic"), t.italic);
         assert_eq!(style_by_name("bold_italic"), t.bold_italic);
         assert_eq!(style_by_name("quote_bar"), t.quote_bar());
+        assert_eq!(style_by_name("link"), t.link);
+        assert_eq!(style_by_name("link_target"), t.tool_dim);
         assert_eq!(style_by_name("diff_old"), t.diff_old);
         assert_eq!(style_by_name("diff_new"), t.diff_new);
         assert_eq!(style_by_name("item_selected"), t.item_selected);
