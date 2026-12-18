@@ -20,7 +20,9 @@ use async_tungstenite::{WebSocketReceiver, WebSocketSender, accept_hdr_async_wit
 use futures_lite::future::zip;
 use futures_lite::{FutureExt, StreamExt};
 use makima_domain::LockExt;
-use makima_storage::store::{LeaseToken, LockBeat, SqliteStore, Store, StoreError};
+use makima_storage::store::{
+    LOAD_PAGE_BYTES, LeaseToken, LockBeat, SqliteStore, Store, StoreError,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use smol::channel::{self, Receiver, Sender, TrySendError};
@@ -45,6 +47,11 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Calls one connection may run at once; past that its frames wait in the
 /// socket, so one client cannot fill the blocking pool.
 const MAX_CALLS: usize = 16;
+/// Connections still in the upgrade or waiting for hello; past that a new
+/// one is closed at once. Their frames may be as large as an accepted
+/// client's (the frame limit cannot change mid-stream), so this bounds
+/// what peers without the token can make the server buffer.
+const MAX_UNWELCOMED: usize = 16;
 /// Replies waiting for a peer to read them; one that lets more pile up is
 /// not reading and is dropped.
 const OUTBOUND_QUEUE: usize = 256;
@@ -68,6 +75,10 @@ pub(crate) struct Limits {
     pub outbound_queue: usize,
     pub max_reply_bytes: usize,
     pub max_calls: usize,
+    pub max_unwelcomed: usize,
+    /// The largest records page a client may ask for: the store builds a
+    /// page whole before the reply cap can refuse it.
+    pub max_page_bytes: usize,
 }
 
 impl Default for Limits {
@@ -78,6 +89,8 @@ impl Default for Limits {
             outbound_queue: OUTBOUND_QUEUE,
             max_reply_bytes: MAX_MESSAGE_BYTES,
             max_calls: MAX_CALLS,
+            max_unwelcomed: MAX_UNWELCOMED,
+            max_page_bytes: LOAD_PAGE_BYTES,
         }
     }
 }
@@ -167,15 +180,21 @@ impl Server {
         let executor = LocalExecutor::new();
         let (stop_tx, stop_rx) = channel::bounded::<()>(1);
         let mut connections: Vec<Task<()>> = Vec::new();
+        let unwelcomed = Arc::new(Semaphore::new(self.limits.max_unwelcomed));
         let accept = async {
             loop {
                 match listener.accept().await {
                     Ok((stream, peer)) => {
+                        let Some(slot) = unwelcomed.try_acquire_arc() else {
+                            debug!(%peer, "storage connection dropped: too many await hello");
+                            continue;
+                        };
                         connections.retain(|task| !task.is_finished());
                         connections.push(executor.spawn(self.connection(
                             stream,
                             peer,
                             stop_rx.clone(),
+                            slot,
                         )));
                     }
                     Err(error) => {
@@ -197,7 +216,15 @@ impl Server {
         Ok(())
     }
 
-    async fn connection(&self, stream: TcpStream, peer: SocketAddr, stop: Receiver<()>) {
+    /// `slot` counts the connection as unwelcomed until its hello is
+    /// accepted.
+    async fn connection(
+        &self,
+        stream: TcpStream,
+        peer: SocketAddr,
+        stop: Receiver<()>,
+        slot: SemaphoreGuardArc,
+    ) {
         let handshake = accept_hdr_async_with_config(stream, check_path, Some(ws_config()));
         let (reason, generation) = match handshake
             .or(async {
@@ -224,7 +251,7 @@ impl Server {
                 let generation = self.generations.fetch_add(1, Ordering::Relaxed);
                 let reader = async {
                     let reason = self
-                        .read_loop(receiver, peer, generation, outbox, overflowed, stop)
+                        .read_loop(receiver, peer, generation, outbox, overflowed, stop, slot)
                         .await;
                     drop(ended);
                     reason
@@ -247,6 +274,7 @@ impl Server {
         self.closed.notify(usize::MAX);
     }
 
+    #[expect(clippy::too_many_arguments)]
     async fn read_loop(
         &self,
         mut receiver: WebSocketReceiver<TcpStream>,
@@ -255,6 +283,7 @@ impl Server {
         out: Outbox,
         overflowed: Receiver<()>,
         stop: Receiver<()>,
+        slot: SemaphoreGuardArc,
     ) -> &'static str {
         enum Step {
             Frame(Option<Result<Message, WsError>>, SemaphoreGuardArc),
@@ -268,7 +297,7 @@ impl Server {
         let mut hello_deadline = Timer::after(self.limits.hello_timeout);
         let permits = Arc::new(Semaphore::new(self.limits.max_calls));
         let mut missed_pongs = 0;
-        let mut ready = false;
+        let mut unwelcomed = Some(slot);
         let mut calls: Vec<Task<()>> = Vec::new();
         let reason = loop {
             // Left first: a peer that keeps frames coming must not starve
@@ -322,12 +351,12 @@ impl Server {
                     continue;
                 }
             };
-            if !ready {
+            if unwelcomed.is_some() {
                 let id = request.id;
                 match self.hello(request.request) {
                     Ok(welcome) => {
+                        unwelcomed = None;
                         out.respond(Some(id), Ok(welcome));
-                        ready = true;
                         hello_deadline = Timer::never();
                         continue;
                     }
@@ -392,10 +421,16 @@ impl Server {
         permit: SemaphoreGuardArc,
     ) -> Task<()> {
         let store = Arc::clone(&self.store);
+        let max_page_bytes = self.limits.max_page_bytes;
         smol::unblock(move || {
             let _permit = permit;
             let started = Instant::now();
-            let RpcRequest { id, request, .. } = request;
+            let RpcRequest {
+                id, mut request, ..
+            } = request;
+            if let Request::Records { limit_bytes, .. } = &mut request {
+                *limit_bytes = (*limit_bytes).min(max_page_bytes);
+            }
             let method = request.method();
             let session_id = request.session_id().map(str::to_owned);
             let outcome = dispatch(&store, &holder, &held, request);

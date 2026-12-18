@@ -43,7 +43,11 @@ const LEGACY_LOG_VERSION: u32 = 3;
 const CURRENT_LOG_VERSION: u32 = 4;
 const PAST_STALE: Duration = Duration::from_secs(STALE_AFTER.as_secs() + 1);
 const SHORT_HANDSHAKE: Duration = Duration::from_millis(50);
+/// Outlasts `TEST_WAIT`, so only a refusal closes a stalled upgrade in time.
+const LONG_HANDSHAKE: Duration = Duration::from_secs(60);
 const SMALL_REPLY_BYTES: usize = 4096;
+/// Below any one record, so every page the server builds holds just one.
+const ONE_RECORD_PAGE_BYTES: usize = 1;
 const BIG_RECORD_BYTES: usize = 4 << 20;
 const UNREAD_REQUESTS: u64 = 32;
 /// Records of `BIG_RECORD_BYTES` in one append: more than loopback socket
@@ -961,6 +965,27 @@ fn stalled_upgrade_is_dropped() {
     running.stop();
 }
 
+/// Peers that never say hello hold at most `max_unwelcomed` connections:
+/// the next one is closed at once, and a welcomed client frees its slot.
+#[test]
+fn connections_awaiting_hello_are_capped() {
+    let harness = Harness::with_limits(Limits {
+        handshake_timeout: LONG_HANDSHAKE,
+        max_unwelcomed: 1,
+        ..Limits::default()
+    });
+    let running = harness.start();
+    let client = harness.client();
+    let silent = smol::block_on(TcpStream::connect(harness.addr)).unwrap();
+    let refused = smol::block_on(TcpStream::connect(harness.addr)).unwrap();
+
+    assert!(closed_by_peer(refused));
+    assert!(client.list(&ListFilter::default()).unwrap().is_empty());
+    drop(silent);
+    drop(client);
+    running.stop();
+}
+
 /// The hello deadline holds even while the peer keeps frames coming.
 #[test]
 fn hello_deadline_holds_while_frames_keep_coming() {
@@ -1084,6 +1109,27 @@ fn oversized_reply_is_an_error_reply() {
         })
     ));
     assert!(client.journal_head(SESSION).unwrap().is_some());
+    drop(client);
+    running.stop();
+}
+
+#[test]
+fn records_page_is_capped_by_the_server() {
+    let harness = Harness::with_limits(Limits {
+        max_page_bytes: ONE_RECORD_PAGE_BYTES,
+        ..Limits::default()
+    });
+    let running = harness.start();
+    let client = harness.client();
+    let lease = publish(&client);
+    client
+        .append(&lease, SESSION, 1, vec![msg(0), msg(1)])
+        .unwrap();
+
+    let page = client.records(SESSION, None, usize::MAX).unwrap();
+
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.next_after, Some(0));
     drop(client);
     running.stop();
 }
