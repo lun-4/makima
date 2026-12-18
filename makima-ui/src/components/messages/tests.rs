@@ -1,15 +1,21 @@
 use super::segment;
 use super::*;
+use crate::BUNDLE;
 use crate::components::scrollbar::SCROLLBAR_THUMB;
 use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{Selection, SelectionZone};
 use crate::theme::InMemoryThemesProvider;
-use makima_agent::tools::{BASH_TOOL_NAME, GREP_TOOL_NAME, TASK_SPAWN_TOOL_NAME};
+use makima_agent::tools::{
+    BASH_TOOL_NAME, BATCH_TOOL_NAME, GREP_TOOL_NAME, TASK_SPAWN_TOOL_NAME, ToolRegistry,
+};
 use makima_agent::{
-    GrepFileEntry, GrepMatchGroup, SnapshotLine, SnapshotSpan, SpanStyle, ToolInput, ToolOutput,
+    AgentEvent, GrepFileEntry, GrepMatchGroup, SnapshotLine, SnapshotSpan, SpanStyle, ToolInput,
+    ToolOutput,
 };
 use makima_lua::test_support::EventHandleTestExt;
+use makima_lua::{PluginHost, RestoreItem};
 use ratatui::backend::TestBackend;
+use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::Duration;
 use test_case::test_case;
@@ -369,6 +375,73 @@ fn tool_agent_link_only_on_header_row(linked: bool) {
         assert_eq!(panel.agent_link_at(body_row, area), None);
         assert!(!underlined(body_row));
     }
+}
+
+/// A table laid out wider than its body wraps its right border onto the next
+/// row. Draws the same call standalone and as a batch child, whose body is
+/// narrower.
+#[test_case("task_wait" ; "report")]
+#[test_case("task_send" ; "quoted_message")]
+fn task_markdown_table_fits_the_transcript(tool: &str) {
+    const TOOL_ID: &str = "t1";
+    const WIDTH: u16 = 60;
+    const HEIGHT: u16 = 24;
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    for plugin in [BATCH_TOOL_NAME, "task"] {
+        let source = BUNDLE.file(plugin, "init.lua").unwrap();
+        host.load_source(
+            plugin,
+            &format!(
+                "makima.ui.terminal_size = function() return {{ cols = {WIDTH}, rows = {HEIGHT} }} end\n{source}"
+            ),
+        )
+        .unwrap();
+    }
+    let top_border = |tool: &str, input: Value, output: &str, state: Option<Value>| {
+        let (tx, rx) = flume::unbounded();
+        let handle = host.event_handle();
+        handle.request_restore(
+            RestoreItem {
+                tool: tool.into(),
+                tool_use_id: TOOL_ID.into(),
+                output: output.into(),
+                input,
+                is_error: false,
+                tool_output_lines: ToolOutputLines::DEFAULT,
+                theme_gen: None,
+                clicks: Vec::new(),
+                state,
+                state_target: None,
+            },
+            EventSender::new(tx),
+        );
+        handle.wait_restore_complete_for_test();
+        let body = rx
+            .drain()
+            .find_map(|envelope| match envelope.event {
+                AgentEvent::ToolSnapshot { snapshot, .. } => Some(snapshot),
+                _ => None,
+            })
+            .expect("restore draws a body");
+        let mut panel = panel_with_tools(&[(TOOL_ID, BATCH_TOOL_NAME)]);
+        panel.tool_snapshot(TOOL_ID, body, None);
+        let text = buffer_text(&render(&mut panel, WIDTH, HEIGHT));
+        let row = text.lines().find(|row| row.contains('╭')).expect(&text);
+        row.trim().to_owned()
+    };
+
+    let table = format!("| a | b |\n|---|---|\n| {} | c |", "word ".repeat(40));
+    let input = json!({ "task_id": "task", "message": table });
+    let output = json!({ "status": "done", "result": { "text": table } }).to_string();
+    let standalone = top_border(tool, input.clone(), &output, None);
+    let batch_child = top_border(
+        BATCH_TOOL_NAME,
+        json!({ "tool_calls": [{ "tool": tool, "parameters": input }] }),
+        "",
+        Some(json!({ "children": [{ "tool": tool, "status": "success", "output": output }] })),
+    );
+    assert!(standalone.ends_with('╮'), "{standalone}");
+    assert_eq!(batch_child, standalone);
 }
 
 #[test]
