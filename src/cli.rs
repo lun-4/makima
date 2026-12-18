@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -10,6 +11,9 @@ use makima_config::project::TrustMode;
 use makima_providers::ModelId;
 
 use crate::print::OutputFormat;
+use crate::storage_setup::{StorageServer, parse_storage_server, select_from_env};
+
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:7744";
 
 #[derive(Clone, ValueEnum, Default)]
 pub enum PromptVariant {
@@ -145,6 +149,10 @@ pub struct Cli {
     #[arg(long)]
     pub include_partial_messages: bool,
 
+    /// Where sessions and state are stored: auto (the local makima.db, or the host's `makima storage serve` when the state dir is shared with it), off (always the local makima.db), or a ws:// url of a storage server. Overrides MAKIMA_STORAGE_SERVER
+    #[arg(long, global = true, value_name = "auto|off|ws://...", value_parser = parse_storage_server)]
+    pub storage_server: Option<StorageServer>,
+
     /// Permission prompt tool (accepted for compat, used in SDK mode)
     #[arg(long, hide = true)]
     pub permission_prompt_tool: Option<String>,
@@ -238,6 +246,11 @@ impl Cli {
         Ok(())
     }
 
+    /// `--storage-server`, else `MAKIMA_STORAGE_SERVER`, else auto.
+    pub fn storage_selection(&self) -> Result<StorageServer> {
+        select_from_env(self.storage_server.clone())
+    }
+
     pub fn is_sdk_mode(&self) -> bool {
         self.print && matches!(self.input_format, InputFormat::StreamJson)
     }
@@ -311,6 +324,44 @@ pub enum Command {
         #[command(subcommand)]
         action: TrustAction,
     },
+    /// Manage the session store (makima.db)
+    Storage {
+        #[command(subcommand)]
+        action: StorageAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum StorageAction {
+    /// Serve this machine's makima.db to makimas in VMs that share the state dir
+    Serve {
+        /// Address to listen on
+        #[arg(long, default_value = DEFAULT_LISTEN)]
+        listen: SocketAddr,
+        /// The ws:// url clients connect to, when it differs from the listen address (required to listen on 0.0.0.0 or ::)
+        #[arg(long, value_name = "WS_URL", value_parser = parse_advertise)]
+        advertise: Option<String>,
+    },
+    /// Print a session's journal as JSONL
+    Export {
+        /// Session ID
+        session_id: String,
+    },
+    /// Delete the logs and state files the import archived under sessions/archive/
+    PruneArchive {
+        /// Skip the confirmation prompt
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+fn parse_advertise(value: &str) -> Result<String, String> {
+    match parse_storage_server(value)? {
+        StorageServer::Url(url) => Ok(url),
+        StorageServer::Auto | StorageServer::Off => {
+            Err(format!("expected a ws:// url, got '{value}'"))
+        }
+    }
 }
 
 #[derive(Subcommand)]

@@ -17,7 +17,7 @@ Type to filter the list and use Up and Down to move. Tab moves to the options th
 
 Options the highlighted model does not support are hidden. If you set one and then move to a model without it, it is left out, and it comes back when you move to a model that has it.
 
-Press `!`, `@`, `#`, or `$` on any row of the model list to assign it to strong, medium, weak, or compaction. Press the same key again to remove the assignment. Your overrides are saved to `~/.local/state/makima/model-tiers` and apply across sessions.
+Press `!`, `@`, `#`, or `$` on any row of the model list to assign it to strong, medium, weak, or compaction. Press the same key again to remove the assignment. Your overrides are saved in `makima.db` in the state directory (see [Storage](/docs/storage/)) and apply across sessions.
 
 ## Auth Reloading
 

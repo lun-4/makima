@@ -604,6 +604,8 @@ impl App {
                 || self.root_config().model.supports_thinking() == Some(true),
                 |config| config.model.supports_thinking() == Some(true),
             ),
+            storage: self.storage_status,
+            storage_refusal: self.storage_refusal.as_deref(),
         };
         let hits = self.status_bar.view(frame, status_area, &ctx);
         self.absorb_hits(hits);

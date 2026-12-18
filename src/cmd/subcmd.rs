@@ -1,5 +1,6 @@
 use crate::BUNDLE;
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::fmt::Display;
+use std::io::{self, BufRead, ErrorKind, IsTerminal, Write};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -322,17 +323,50 @@ pub fn models(
     let (_host, providers, config) =
         provider_host(cwd, no_plugins, no_jit, trust_mode, ModelTiers::default())?;
 
+    let mut reading = Ok(true);
     smol::block_on(
         providers.fetch_all(&config.provider.model_policy, refresh, |batch| {
-            for model in batch.models {
-                println!("{model}");
+            if matches!(reading, Ok(true)) {
+                reading = print_lines(&mut io::stdout(), batch.models);
             }
             for warning in batch.warnings {
                 eprintln!("warning: {warning}");
             }
         }),
     );
-    Ok(())
+    reading.map(drop).context("print models")
+}
+
+/// Writes each of `lines` to `out`. False once the reader went away, as
+/// `makima models | head` does: the rest is not wanted, so that is no error.
+pub(super) fn print_lines(
+    out: &mut impl Write,
+    lines: impl IntoIterator<Item = impl Display>,
+) -> io::Result<bool> {
+    for line in lines {
+        match writeln!(out, "{line}") {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::BrokenPipe => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
+}
+
+/// The user's global config alone. `storage serve` runs for the host, not
+/// a project, and reading project trust would open the store before it does.
+pub fn global_config(cwd: &Path, no_plugins: bool, no_jit: bool) -> Result<Config> {
+    let trust = project::resolve_noninteractive(cwd, TrustMode::Ignore);
+    let mut host = PluginHost::with_jit(
+        BUNDLE,
+        Arc::clone(ToolRegistry::global()),
+        !no_jit,
+        headless(),
+    )
+    .context("initialize lua plugin host")?;
+    let config = load_effective_config(&host, no_plugins, &trust.project_config, &mut Vec::new());
+    host.begin_shutdown();
+    config
 }
 
 fn load_effective_config(
@@ -555,6 +589,61 @@ mod tests {
     use test_case::test_case;
 
     const SESSION_ID_A: &str = "BWBeN28Vb7cMEx7Ym8AUzs";
+    const GLOBAL_INIT: &str = "init.lua";
+    const SERVE_LOG_FILES: u32 = 3;
+
+    /// Takes one line, then fails every write with `kind`.
+    struct ClosesAfterOneLine {
+        written: Vec<u8>,
+        kind: ErrorKind,
+    }
+
+    impl Write for ClosesAfterOneLine {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.written.contains(&b'\n') {
+                return Err(io::Error::from(self.kind));
+            }
+            self.written.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A reader that goes away, as `head` does, ends the listing quietly;
+    /// any other write failure is still an error.
+    #[test_case(ErrorKind::BrokenPipe => matches Ok(false) ; "reader_gone")]
+    #[test_case(ErrorKind::Other => matches Err(_) ; "write_failed")]
+    fn print_lines_stops_when_the_reader_goes_away(kind: ErrorKind) -> io::Result<bool> {
+        const LINES: [&str; 3] = ["a/one", "a/two", "a/three"];
+        let mut out = ClosesAfterOneLine {
+            written: Vec::new(),
+            kind,
+        };
+        let printed = print_lines(&mut out, LINES);
+        assert_eq!(out.written, b"a/one\n");
+        printed
+    }
+
+    /// `storage serve` logs by the user's storage settings from the global
+    /// init.lua, not the defaults.
+    #[test]
+    fn global_config_reads_the_user_storage_settings() {
+        makima_storage::paths::init_shared_for_test();
+        let config_dir = makima_storage::paths::config_dir().unwrap();
+        std::fs::write(
+            config_dir.join(GLOBAL_INIT),
+            format!("makima.setup({{ storage = {{ max_log_files = {SERVE_LOG_FILES} }} }})"),
+        )
+        .unwrap();
+        let cwd = TempDir::new().unwrap();
+
+        let config = global_config(cwd.path(), false, true).unwrap();
+
+        assert_eq!(config.storage.max_log_files, SERVE_LOG_FILES);
+    }
     const SESSION_ID_B: &str = "BWBeN28Vb7cMEx7Ym8AUzt";
     const PROVIDER: &str = "fake";
     const DISPLAY_NAME: &str = "Fake";

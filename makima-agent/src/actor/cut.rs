@@ -7,7 +7,6 @@ use super::history_edit::HistoryEditWork;
 use super::state::{ActorOperation, ActorState};
 #[cfg(debug_assertions)]
 use super::test_support::ActorCheckpoint;
-use super::tickets::TurnOrigin;
 use super::types::{ActorLifecycle, ActorStatus, TurnAdmission};
 use super::{
     ActorEvent, ActorWork, AgentActorHandle, delivery, drive_operations, lifecycle_error,
@@ -243,7 +242,7 @@ impl AgentActorHandle {
             && !state
                 .instructions
                 .values()
-                .any(|inbox| inbox.ticket.provenance().origin == TurnOrigin::User)
+                .any(|inbox| self.inner.queue.holds(&inbox.ticket.provenance().origin))
         {
             state.set_input_hold(&self.inner, false);
         }

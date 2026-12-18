@@ -1,4 +1,5 @@
 use super::*;
+use makima_storage::sessions::load_jsonl;
 use test_case::test_case;
 
 #[test]
@@ -218,7 +219,9 @@ fn resumed_compacted_session_shows_only_the_checkpoint() {
 fn legacy_post_link_opens_migrated_chat_after_disk_restore(ambiguous: bool) {
     const TRANSCRIPT: &str = "legacy-linked-transcript";
     const LEGACY_MODEL: &str = "provider/m";
+    const LEGACY_LOG_NAME: &str = "legacy.jsonl";
     let tmp = TempDir::new().unwrap();
+    let dir = StateDir::from_path(tmp.path().to_path_buf());
     let mut app = app_without_splash();
     let id = app.session_projection().id;
     let header = serde_json::json!({"t":"header", "v":2, "id":id, "model":LEGACY_MODEL, "cwd":"/tmp", "created_at":1});
@@ -227,16 +230,12 @@ fn legacy_post_link_opens_migrated_chat_after_disk_restore(ambiguous: bool) {
     let history =
         serde_json::json!({"t":"sub_msg", "sub":TRANSCRIPT, "d":Message::user(POST_TEXT.into())});
     let post = serde_json::json!({"t":"post", "d":{"chat":null, "after_message":null, "text":POST_TEXT, "agent":TRANSCRIPT}});
-    std::fs::write(
-        tmp.path().join(format!("{id}.jsonl")),
-        format!("{header}\n{meta}\n{history}\n{post}\n"),
-    )
-    .unwrap();
+    let log = format!("{header}\n{meta}\n{history}\n{post}\n");
     for rewritten in [false, true] {
-        let mut loaded = AppSession::load_from(id, tmp.path()).unwrap();
+        let mut loaded: AppSession = load_jsonl(log.as_bytes(), LEGACY_LOG_NAME).unwrap();
         if rewritten {
-            loaded.save_to(tmp.path()).unwrap();
-            loaded = AppSession::load_from(id, tmp.path()).unwrap();
+            loaded.save(&dir).unwrap();
+            loaded = AppSession::load(id, &dir).unwrap();
         }
         let target = loaded.posts()[0]
             .post
@@ -337,10 +336,11 @@ fn post_and_completion_keep_same_navigation_after_reload(missing: bool) {
     assert_eq!(before[0].result_agent, Some(target));
     assert_eq!(before[1].agent_link, Some(target));
     let tmp = TempDir::new().unwrap();
+    let dir = StateDir::from_path(tmp.path().to_path_buf());
     for restored in [false, true] {
         if restored {
-            app.session_fixture().save_to(tmp.path()).unwrap();
-            let loaded = AppSession::load_from(app.session_projection().id, tmp.path()).unwrap();
+            app.session_fixture().save(&dir).unwrap();
+            let loaded = AppSession::load(app.session_projection().id, &dir).unwrap();
             app.set_session_fixture(&loaded);
             app.reset_ui_chrome();
             app.restore_display();

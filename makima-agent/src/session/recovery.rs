@@ -1,7 +1,7 @@
 #[cfg(test)]
 use crate::journal::SessionJournalSnapshot;
 use crate::{
-    AgentId, AgentMode, ModeId, ModeRegistry, ToolOutput,
+    AgentId, AgentInput, AgentMode, ModeId, ModeRegistry, ToolOutput,
     agent::UNAVAILABLE_RESULT,
     journal::{DeliveryInboxUsage, SessionJournal, restored_preview_bytes},
     modes, plan_state,
@@ -11,7 +11,7 @@ use crate::{
 use makima_domain::ModelPolicy;
 use makima_domain::{
     conversation::{ConversationRelation, ConversationState},
-    id::MakimaId,
+    id::{MakimaId, TurnId},
 };
 use makima_providers::{
     ContentBlock, Message, Model, ProviderRegistry, Role, TokenUsage, settle_session,
@@ -24,15 +24,15 @@ use makima_storage::{
     session_state::StoredCancellationReason, session_state::StoredDelivery,
     session_state::StoredDeliveryOp, session_state::StoredPayload,
     session_state::StoredStateRecord, session_state::StoredTurnFailure,
-    session_state::StoredTurnFailureKind, session_state::StoredTurnOutcome,
-    session_state::StoredTurnProvenance, session_state::StoredTurnResult,
-    session_state::StoredTurnStatus, sessions::HistorySnapshot, sessions::SESSIONS_DIR,
+    session_state::StoredTurnFailureKind, session_state::StoredTurnOrigin,
+    session_state::StoredTurnOutcome, session_state::StoredTurnProvenance,
+    session_state::StoredTurnResult, session_state::StoredTurnStatus, sessions::HistorySnapshot,
     sessions::Session, sessions::SessionError, sessions::SessionRecord, sessions::next_epoch,
+    store::StoreError,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, io,
-    path::PathBuf,
+    env,
     sync::Arc,
 };
 
@@ -77,7 +77,7 @@ pub enum OpenSessionError {
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error(transparent)]
-    Lock(#[from] io::Error),
+    Store(#[from] StoreError),
     #[error(transparent)]
     Writer(#[from] WriterError),
     #[error(transparent)]
@@ -90,26 +90,37 @@ pub struct SessionOpening {
     pub resumed: bool,
     pub warning: Option<String>,
     lease: ClaimedSessionLock,
-    directory: PathBuf,
 }
 
+/// A session claimed and loaded (or seeded), before its model is chosen.
+pub struct ClaimedSource {
+    session: StoredSession,
+    resumed: bool,
+    lease: ClaimedSessionLock,
+}
+
+/// Blocks on the store; see [`claim_source`] for async callers.
 pub fn open_session(
     storage: &StateDir,
     source: SessionSource,
     model: OpenModel<'_>,
     resume_cwd: Option<&str>,
 ) -> Result<SessionOpening, OpenSessionError> {
+    claim_source(storage, source, resume_cwd)?.into_opening(model)
+}
+
+/// Claims the session's lease and loads it. Blocks on the store.
+pub fn claim_source(
+    storage: &StateDir,
+    source: SessionSource,
+    resume_cwd: Option<&str>,
+) -> Result<ClaimedSource, OpenSessionError> {
     let id = match &source {
         SessionSource::Existing(id) => *id,
         SessionSource::New(seed) | SessionSource::ExistingOrNew(seed) => seed.id,
     };
-    let directory = storage.ensure_subdir(SESSIONS_DIR)?;
-    let lease = session_lock::claim(&directory, &id)?.ok_or(OpenSessionError::Busy(id))?;
-    let loaded = lease
-        .publication_guard()
-        .publish(|| StoredSession::load_from(id, &directory))?
-        .ok_or(OpenSessionError::LockLost(id))?;
-    let (mut session, resumed) = match (source, loaded) {
+    let lease = session_lock::claim(storage, &id)?.ok_or(OpenSessionError::Busy(id))?;
+    let (session, resumed) = match (source, StoredSession::load(id, storage)) {
         (SessionSource::New(_), Ok(_)) => return Err(OpenSessionError::Exists(id)),
         (_, Ok(session)) => {
             if let Some(cwd) = resume_cwd
@@ -125,33 +136,48 @@ pub fn open_session(
         ) => (seed, false),
         (_, Err(error)) => return Err(error.into()),
     };
-    let (selected, warning) = model.select(&session)?;
-    if resumed
-        && (session.token_usage != TokenUsage::default() || !session.usage_by_model().is_empty())
-    {
-        let view = session.latest_state()?;
-        let fast = view
-            .scopes
-            .get(&session.root_agent_id())
-            .and_then(|scope| scope.config.as_ref())
-            .map_or(session.meta.fast, |config| config.fast);
-        let tokens = session.token_usage;
-        settle_session(
-            &tokens,
-            session.usage_by_model_mut(),
-            &selected,
-            fast,
-            model.providers,
-        );
-    }
-    Ok(SessionOpening {
+    Ok(ClaimedSource {
         session,
-        model: selected,
         resumed,
-        warning,
         lease,
-        directory,
     })
+}
+
+impl ClaimedSource {
+    pub fn into_opening(self, model: OpenModel<'_>) -> Result<SessionOpening, OpenSessionError> {
+        let Self {
+            mut session,
+            resumed,
+            lease,
+        } = self;
+        let (selected, warning) = model.select(&session)?;
+        if resumed
+            && (session.token_usage != TokenUsage::default()
+                || !session.usage_by_model().is_empty())
+        {
+            let view = session.latest_state()?;
+            let fast = view
+                .scopes
+                .get(&session.root_agent_id())
+                .and_then(|scope| scope.config.as_ref())
+                .map_or(session.meta.fast, |config| config.fast);
+            let tokens = session.token_usage;
+            settle_session(
+                &tokens,
+                session.usage_by_model_mut(),
+                &selected,
+                fast,
+                model.providers,
+            );
+        }
+        Ok(SessionOpening {
+            session,
+            model: selected,
+            resumed,
+            warning,
+            lease,
+        })
+    }
 }
 
 impl OpenModel<'_> {
@@ -209,13 +235,14 @@ impl SessionOpening {
             .root_agent_id()
             .unwrap_or_else(AgentId::generate);
         self.session.bind_root_id(root)?;
+        adopt_legacy_queue(&mut self.session, root)?;
         if self.resumed
             && let Some(warning) = resolve_legacy_mode(&mut self.session, modes, storage)?
         {
             tracing::warn!(%warning, "legacy mode restoration fell back to read-only");
         }
         let writer = Arc::new(SessionWriter::open_leased(
-            &self.directory,
+            storage,
             &self.session,
             &mut self.lease,
         )?);
@@ -284,6 +311,63 @@ pub fn seed_fork(
         seed.push_state(StoredStateRecord {
             seq: seed.next_state_seq(),
             agent,
+            generation,
+            change,
+        });
+    }
+    record_held_root_input(seed, root, source.legacy_queue().to_vec())
+}
+
+/// Records the prompts a v2 or v3 log queued for the root as held root input,
+/// so they reopen in its queue. Run before the writer opens: the v4 rewrite
+/// then carries them, and the next open finds no legacy queue.
+pub(crate) fn adopt_legacy_queue(
+    session: &mut StoredSession,
+    root: AgentId,
+) -> Result<(), SessionError> {
+    let queue = session.take_legacy_queue();
+    record_held_root_input(session, root, queue)
+}
+
+/// `queue` as held root turns, oldest first.
+fn record_held_root_input(
+    session: &mut StoredSession,
+    root: AgentId,
+    queue: Vec<String>,
+) -> Result<(), SessionError> {
+    if queue.is_empty() {
+        return Ok(());
+    }
+    let generation = session
+        .latest_state()?
+        .scopes
+        .get(&Some(root))
+        .map_or(0, |scope| scope.generation);
+    let mut changes = Vec::with_capacity(queue.len() * 2 + 1);
+    for message in queue {
+        let turn = TurnId::generate();
+        let input = serde_json::to_value(AgentInput::new(message, Vec::new()))
+            .map_err(StorageError::from)?;
+        changes.push(StateChange::Admitted {
+            turn,
+            origin: StoredTurnOrigin::User,
+        });
+        changes.push(StateChange::TurnInput {
+            turn,
+            input: Some(input),
+            promoted: None,
+            preambles: Vec::new(),
+            after_message: None,
+        });
+    }
+    changes.push(StateChange::InputHold {
+        held: true,
+        every_origin: false,
+    });
+    for change in changes {
+        session.push_state(StoredStateRecord {
+            seq: session.next_state_seq(),
+            agent: Some(root),
             generation,
             change,
         });
@@ -517,14 +601,21 @@ impl RecoveryCandidate {
         let mut inbox_usage = BTreeMap::new();
         for (&agent, scope) in &view.scopes {
             let Some(agent) = agent else { continue };
+            let child = view
+                .agents
+                .get(&agent)
+                .filter(|record| record.parent.is_some());
+            let mut hold = false;
             for (&turn, origin) in &scope.admitted {
                 if continue_turns || scope.holds_input(origin) {
                     continue;
                 }
-                let child = view
-                    .agents
-                    .get(&agent)
-                    .filter(|record| record.parent.is_some());
+                if scope.turn_inputs.contains_key(&turn)
+                    && origin.waits_on_input_hold(child.is_some())
+                {
+                    hold = true;
+                    continue;
+                }
                 let status = if child.is_some() {
                     StoredTurnStatus::Failed {
                         failure: StoredTurnFailure {
@@ -620,6 +711,22 @@ impl RecoveryCandidate {
                 session.push_state(record.clone());
                 commit.push(SessionRecord::State { d: record });
                 records.extend(SessionRecord::group(commit));
+            }
+            if hold {
+                seq = seq
+                    .checked_add(1)
+                    .ok_or_else(|| failure(SEQUENCE_EXHAUSTED.into()))?;
+                let record = StoredStateRecord {
+                    seq,
+                    agent: Some(agent),
+                    generation: scope.generation,
+                    change: StateChange::InputHold {
+                        held: true,
+                        every_origin: child.is_some(),
+                    },
+                };
+                session.push_state(record.clone());
+                records.push(SessionRecord::State { d: record });
             }
             if continue_turns {
                 continue;

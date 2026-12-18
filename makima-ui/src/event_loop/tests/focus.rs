@@ -471,10 +471,8 @@ fn rejected_new_prompt_never_publishes_a_runtime(prompt: &str) {
             },
             reply,
         );
-        let error = response
-            .recv_timeout(SESSION_OP_TIMEOUT)
-            .unwrap()
-            .unwrap_err();
+        pump_until(event_loop, |_| !response.is_empty());
+        let error = response.try_recv().unwrap().unwrap_err();
         assert_eq!(error, expected);
         assert_eq!(event_loop.sessions.len(), 1);
         assert_eq!(event_loop.sessions[event_loop.focused].id(), original);

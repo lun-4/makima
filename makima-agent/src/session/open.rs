@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use makima_config::SessionDefaults;
 use makima_domain::LockExt;
 use makima_domain::ModelId;
-use makima_domain::id::SessionRef;
+use makima_domain::id::{MakimaId, SessionRef};
 use makima_providers::provider::BoxFuture;
 use makima_providers::{Message, ProviderRegistry};
 use makima_storage::StateDir;
@@ -15,8 +15,8 @@ use makima_storage::checkpoint::{
 };
 use makima_storage::session_lock::{ClaimedSessionLock, LockHeartbeat, SessionPublicationGuard};
 use makima_storage::session_state::StateChange;
-use makima_storage::session_state::StoredOptions;
-use makima_storage::sessions::SESSIONS_DIR;
+use makima_storage::session_state::{StoredOptions, StoredScopeState};
+use makima_storage::sessions::Prefs;
 use smol::Task;
 use tracing::warn;
 
@@ -40,8 +40,8 @@ use crate::session::coordinator::{
 };
 use crate::session::options::MODEL_OPTION_ID;
 use crate::session::recovery::{
-    OpenModel, OpenSessionError, RecoveryCandidate, SessionSource, continuation_notice,
-    open_session, resolve_legacy_mode,
+    OpenModel, OpenSessionError, RecoveryCandidate, SessionSource, adopt_legacy_queue,
+    claim_source, continuation_notice, resolve_legacy_mode,
 };
 use crate::session::writer::{SessionWriter, StoredSession, WriterStatus};
 use crate::tools::offload::{OffloadCleanup, OffloadStore};
@@ -274,8 +274,9 @@ impl SessionHandle {
         if let Some(mcp) = &self.mcp {
             mcp.shutdown().await;
         }
+        // Dropping the heartbeat joins its thread and releases the lease.
         let lock = self.lock.lock_unpoisoned().take();
-        drop(lock);
+        smol::unblock(move || drop(lock)).await;
         closed?;
         drained
     }
@@ -329,6 +330,21 @@ impl SessionPersistence {
     pub async fn close(&self) -> Result<(), OpenSessionError> {
         self.0.close().await?;
         Ok(())
+    }
+
+    pub fn session_id(&self) -> MakimaId {
+        self.0.session_id()
+    }
+
+    /// Closes the writer without waiting, dropping what it holds: for a
+    /// session that was never published and must not be.
+    pub fn abandon(&self) {
+        drop(self.0.close());
+    }
+
+    /// See [`SessionWriter::settle`].
+    pub async fn settle(&self) -> Result<(), OpenSessionError> {
+        Ok(self.0.settle().await?)
     }
 
     pub fn status(&self) -> WriterStatus {
@@ -414,9 +430,10 @@ impl PreparedSession {
                 .as_ref()
                 .ok_or_else(|| OpenSessionError::Compose(REUSE_UNAVAILABLE.into()))?;
             let id = session.session_id.id();
-            guard
-                .publish(|| ())?
-                .ok_or(OpenSessionError::LockLost(id))?;
+            let probe = guard.clone();
+            if !smol::unblock(move || probe.owned()).await? {
+                return Err(OpenSessionError::LockLost(id));
+            }
             recovery.publish_staged(writer, guard.clone()).await?;
             if let Some(lease) = lease {
                 let coordinator = session.coordinator.clone();
@@ -524,17 +541,18 @@ pub async fn prepare(
                 Some(reuse.coordinator),
             )
         } else {
-            let opening = open_session(
-                storage,
-                source,
-                OpenModel {
-                    startup: &params.model,
-                    explicit: explicit_model,
-                    providers: &params.providers,
-                    policy: &params.model_policy,
-                },
-                expected_cwd,
-            )?;
+            let claiming = (storage.clone(), expected_cwd.map(str::to_owned));
+            let opening = smol::unblock(move || {
+                let (storage, expected_cwd) = claiming;
+                claim_source(&storage, source, expected_cwd.as_deref())
+            })
+            .await?
+            .into_opening(OpenModel {
+                startup: &params.model,
+                explicit: explicit_model,
+                providers: &params.providers,
+                policy: &params.model_policy,
+            })?;
             was_existing = opening.resumed;
             warnings.extend(opening.warning.clone());
             params.model = opening.model.clone();
@@ -544,6 +562,7 @@ pub async fn prepare(
         };
         let root = stored.root_agent_id().unwrap_or_else(AgentId::generate);
         stored.bind_root_id(root)?;
+        adopt_legacy_queue(&mut stored, root)?;
         let carries_config = stored
             .latest_state()?
             .scopes
@@ -552,7 +571,7 @@ pub async fn prepare(
         if permission_base.is_some() && !carries_config {
             let defaults = defaults::resolve(
                 params.defaults,
-                &defaults::saved_prefs(storage),
+                &saved_prefs(storage).await,
                 &stored.meta,
                 stored.messages().is_empty(),
                 &params.model,
@@ -593,7 +612,7 @@ pub async fn prepare(
         } else {
             defaults::resolve(
                 params.defaults,
-                &defaults::saved_prefs(storage),
+                &saved_prefs(storage).await,
                 &stored.meta,
                 snapshot.messages.is_empty(),
                 &params.model,
@@ -636,10 +655,10 @@ pub async fn prepare(
         continuation_count = state
             .scopes
             .values()
-            .map(|scope| scope.admitted.len())
+            .map(|scope| continuing_turns(scope).count())
             .sum();
         if let Some(scope) = state.scopes.get(&Some(root)) {
-            continuing_root.extend(scope.admitted.keys().copied());
+            continuing_root.extend(continuing_turns(scope));
         }
         if let Some(config) = config {
             let restored = crate::plan_state::prepare_restore_for_agent(
@@ -666,12 +685,18 @@ pub async fn prepare(
         let writer = match writer {
             Some(writer) => writer,
             None => {
-                let directory = storage.ensure_subdir(SESSIONS_DIR)?;
                 let lease = lease
                     .as_mut()
                     .ok_or_else(|| OpenSessionError::Compose(REUSE_UNAVAILABLE.into()))?;
-                let writer = Arc::new(SessionWriter::open_leased(&directory, &stored, lease)?);
-                writer.append(Vec::new()).await?;
+                let writer = Arc::new(SessionWriter::open_leased(storage, &stored, lease)?);
+                if let Err(error) = writer.append(Vec::new()).await {
+                    // A new session that could not publish, as during a
+                    // store outage, must not land empty once it is back.
+                    if !was_existing {
+                        drop(writer.close());
+                    }
+                    return Err(error.into());
+                }
                 writer
             }
         };
@@ -894,6 +919,22 @@ pub async fn prepare(
         publication,
         warnings,
     })
+}
+
+/// The saved prefs, read on the blocking pool: opening runs on an executor
+/// or behind the UI loop.
+async fn saved_prefs(storage: &StateDir) -> Prefs {
+    let storage = storage.clone();
+    smol::unblock(move || defaults::saved_prefs(&storage)).await
+}
+
+/// The admitted turns a reopen runs again: every one not held for input.
+fn continuing_turns(scope: &StoredScopeState) -> impl Iterator<Item = TurnId> + '_ {
+    scope
+        .admitted
+        .iter()
+        .filter(|(_, origin)| !scope.holds_input(origin))
+        .map(|(turn, _)| *turn)
 }
 
 fn compose(error: impl ToString) -> OpenSessionError {

@@ -14,30 +14,70 @@ use makima_agent::actor::{ActorEvent, ActorIdentity, ConfigCommit, ToolLifecycle
 use makima_agent::session::coordinator::{SessionCoordinatorError, SessionCoordinatorHandle};
 use makima_agent::session::{PreparedSession, SessionPersistence};
 use makima_agent::{AgentRef, CancelToken, CancelTrigger, McpHandle};
+use makima_domain::StoredThinking;
 use makima_domain::id::MakimaId;
 use makima_lua::UiReply;
 use makima_providers::PreparedProvider;
+use makima_storage::StorageError;
 use makima_storage::plugin_session::PluginSession;
 use makima_storage::session_lock::{ClaimedSessionLock, SessionPublicationGuard};
+use makima_storage::sessions::SessionError;
+use makima_storage::store::StoreError;
 use tracing::warn;
 
 use crate::agent::{
     ProviderSlot, RuntimeChannels,
     shared_queue::{QueueItem, QueueSender},
 };
-use crate::app::EMPTY_PROMPT_ERR;
 use crate::app::shell::ShellEvent;
 use crate::app::{App, Msg, PreparedApp, SubmitOutcome};
+use crate::app::{EMPTY_PROMPT_ERR, REPLACEMENT_IN_PROGRESS};
 use crate::components::{Action, SessionReplacementKind};
 use crate::repaint::Dirty;
 
 use super::{
     AGENT_SHUTDOWN_TIMEOUT, LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR,
     NOT_LIVE_ERR, PendingPlanApproval, RunNotificationState, SESSION_OP_TIMEOUT, SessionLockState,
-    SessionStatus, release_lock_state, stop_runtime_after_recovery_failure,
+    SessionStatus, release_lock_state, release_when_saved, stop_runtime_after_recovery_failure,
 };
 
 pub(super) const SESSION_OP_TIMEOUT_ERR: &str = "session operation timed out";
+pub(super) const STORAGE_DISCONNECTED_FLASH: &str = "storage disconnected";
+pub(super) const CONFIRM_OWNERSHIP_ACTION: &str = "confirm this process still owns the session";
+
+/// A store failure an operation run off the loop hands back to it.
+#[derive(Debug)]
+pub(super) struct StoreFailure {
+    pub(super) message: String,
+    pub(super) disconnected: bool,
+}
+
+impl StoreFailure {
+    /// A disconnected store reads the same whatever failed, naming {action}.
+    pub(super) fn new(disconnected: bool, action: &str, message: impl FnOnce() -> String) -> Self {
+        let message = if disconnected {
+            disconnected_flash(action)
+        } else {
+            message()
+        };
+        Self {
+            message,
+            disconnected,
+        }
+    }
+}
+
+pub(super) fn disconnected_flash(action: &str) -> String {
+    format!("{STORAGE_DISCONNECTED_FLASH}: could not {action}")
+}
+
+pub(super) fn session_store_disconnected(error: &SessionError) -> bool {
+    matches!(
+        error,
+        SessionError::Store(StoreError::Disconnected)
+            | SessionError::Storage(StorageError::Store(StoreError::Disconnected))
+    )
+}
 
 pub(super) fn rollback_startup_runtimes(mut runtimes: Vec<SessionRuntime>) {
     for runtime in &mut runtimes {
@@ -115,6 +155,8 @@ pub(super) struct SessionRuntime {
     pub(super) notifications: RunNotificationState,
     pub(super) session_lock: Option<SessionLockState>,
     pub(super) lock_lost: bool,
+    /// The session was deleted in another makima while open here.
+    pub(super) deleted: bool,
     pub(super) restore_pending: bool,
     pub(super) pending_approval: Option<PendingPlanApproval>,
     #[cfg(test)]
@@ -122,6 +164,7 @@ pub(super) struct SessionRuntime {
 }
 
 /// Where a session goes once the model it needs is prepared.
+#[derive(Clone)]
 pub(super) enum RuntimeTarget {
     /// A new focused tab, answering the `makima.session.focus` that asked.
     Open { reply: flume::Sender<UiReply> },
@@ -130,6 +173,8 @@ pub(super) enum RuntimeTarget {
         runtime: ActorIdentity,
         kind: Option<SessionReplacementKind>,
         reply: Option<flume::Sender<UiReply>>,
+        /// A reset's saved default thinking, read off the loop.
+        saved_thinking: Option<StoredThinking>,
     },
 }
 
@@ -182,17 +227,28 @@ impl PreparedSessionRuntime {
         {
             return Err((error, session_lock));
         }
-        if let Err(error) = validate_publication_guard(&guard) {
-            return Err((error, session_lock));
-        }
         let checkpoint = self
             .prepared
             .session()
             .writer()
             .expect("persistent session");
-        let session = match smol::block_on(self.prepared.publish()) {
+        let prepared = self.prepared;
+        let created = !prepared.session().was_existing();
+        let probe = guard.clone();
+        let published = smol::block_on(async move {
+            validate_publication_guard(probe).await?;
+            prepared.publish().await.map_err(|error| error.to_string())
+        });
+        let session = match published {
             Ok(session) => session,
-            Err(error) => return Err((error.to_string(), session_lock)),
+            Err(error) => {
+                // A session created here that failed to publish, as during
+                // a store outage, must not land empty once the store is back.
+                if created {
+                    checkpoint.abandon();
+                }
+                return Err((error, session_lock));
+            }
         };
         self.opened.insert(session.session_id.id());
         if let Some(provider) = self.provider {
@@ -233,6 +289,7 @@ impl PreparedSessionRuntime {
             notifications: RunNotificationState::default(),
             session_lock,
             lock_lost: false,
+            deleted: false,
             restore_pending: self.resumed,
             pending_approval: None,
             #[cfg(test)]
@@ -241,11 +298,16 @@ impl PreparedSessionRuntime {
     }
 }
 
-pub(super) fn validate_publication_guard(guard: &SessionPublicationGuard) -> Result<(), String> {
-    guard
-        .publish(|| ())
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| LOCK_LOST_REPLACEMENT_ERR.into())
+/// Probes the store on the blocking pool, never on the awaiting thread.
+pub(super) async fn validate_publication_guard(
+    guard: SessionPublicationGuard,
+) -> Result<(), String> {
+    match smol::unblock(move || guard.owned()).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(LOCK_LOST_REPLACEMENT_ERR.into()),
+        Err(StoreError::Disconnected) => Err(disconnected_flash(CONFIRM_OWNERSHIP_ACTION)),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 pub(super) fn ensure_replacement_lock_available(
@@ -270,8 +332,22 @@ pub(super) fn swap_session_runtime(
     target_lock: Option<SessionLockState>,
     model_slot: &ProviderSlot,
 ) -> std::result::Result<SessionRuntime, (String, Option<SessionLockState>)> {
-    let mut runtime = prepared.publish(model_slot, target_lock)?;
+    let runtime = prepared.publish(model_slot, target_lock)?;
+    Ok(install_runtime(current, runtime))
+}
+
+/// Puts the published {runtime} in place of {current}, carrying over what
+/// belongs to the tab, and hands back the outgoing runtime.
+pub(super) fn install_runtime(
+    current: &mut SessionRuntime,
+    mut runtime: SessionRuntime,
+) -> SessionRuntime {
     runtime.app.exit_on_done = current.app.exit_on_done;
+    runtime.app.storage_status = current.app.storage_status;
+    runtime
+        .app
+        .storage_refusal
+        .clone_from(&current.app.storage_refusal);
     runtime
         .app
         .input_box
@@ -281,7 +357,7 @@ pub(super) fn swap_session_runtime(
     old.app
         .command_runtime
         .finish_theme_preview(old.app.command_target.id(), false);
-    Ok(old)
+    old
 }
 
 pub(super) fn replace_session_runtime(
@@ -318,7 +394,7 @@ pub(super) fn replace_session_runtime(
                     .session_lock
                     .as_ref()
                     .and_then(SessionLockState::publication_guard)
-                    && validate_publication_guard(&guard).is_err()
+                    && smol::block_on(validate_publication_guard(guard)).is_err()
                 {
                     stop_runtime_after_recovery_failure(current, LOCK_LOST_REPLACEMENT_ERR);
                     return Err(LOCK_LOST_REPLACEMENT_ERR.into());
@@ -346,11 +422,21 @@ impl SessionRuntime {
         async move {
             let session_lock = self.session_lock.take();
             self.handles.suspend().await;
-            if let Err(error) = self.checkpoint.drain().await {
+            if let Err(error) = bounded_session_op(
+                async {
+                    self.checkpoint
+                        .drain()
+                        .await
+                        .map_err(|error| error.to_string())
+                },
+                AGENT_SHUTDOWN_TIMEOUT,
+            )
+            .await
+            {
                 warn!(%error, "planning switch writer drain failed");
             }
             close_coordinator(&self.coordinator).await;
-            if let Err(error) = release_lock_state(session_lock) {
+            if let Err(error) = release_when_saved(&self.checkpoint, session_lock).await {
                 warn!(%error, "planning switch lock release failed");
             }
         }
@@ -415,6 +501,9 @@ impl SessionRuntime {
         }
         if self.lock_lost {
             return Err(LOCK_LOST_REPLACEMENT_ERR.into());
+        }
+        if self.app.replacement_pending {
+            return Err(REPLACEMENT_IN_PROGRESS.into());
         }
         if text.trim().is_empty() {
             return Err(EMPTY_PROMPT_ERR.to_owned());
@@ -508,7 +597,10 @@ pub(super) fn drain_session_tool_lifecycles<'a>(
 }
 
 pub(super) fn tick_session(app: &mut App, focused: bool, now: Instant) -> (Dirty, Vec<Action>) {
-    let (mut dirty, actions) = app.poll_login_picker();
+    let (mut dirty, mut actions) = app.poll_login_picker();
+    let (trusted, reload) = app.poll_trust_grant();
+    dirty |= trusted;
+    actions.extend(reload);
     if focused {
         dirty |= app.tick_at(now);
     } else {

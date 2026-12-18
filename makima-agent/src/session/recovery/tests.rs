@@ -8,10 +8,10 @@ use makima_domain::id::{AgentId, TurnId};
 use makima_storage::{
     StateDir, checkpoint::CheckpointClaim, checkpoint::CheckpointPublication,
     plans::PLAN_STATE_KEY, plans::PLAN_STATE_VERSION, plans::PlanEntry, plans::PlanSlot,
-    session_state::StoredAgentConfig, session_state::StoredTurnOrigin, sessions::SESSIONS_DIR,
+    session_state::StoredAgentConfig, session_state::StoredTurnOrigin, sessions::encode_records,
+    sessions::journal_records, sessions::load_jsonl, store::CwdKey, store::NewSession,
 };
 use serde_json::json;
-use std::{fs, path::Path};
 use tempfile::TempDir;
 use test_case::test_case;
 
@@ -46,18 +46,29 @@ fn stored_config(model: &str) -> StoredAgentConfig {
     .unwrap()
 }
 
+fn stored_payloads(storage: &StateDir, id: MakimaId) -> Vec<String> {
+    storage
+        .store()
+        .unwrap()
+        .load_all(&id.to_string())
+        .unwrap()
+        .into_iter()
+        .map(|record| record.payload)
+        .collect()
+}
+
 pub(crate) fn for_each_durable_prefix(
-    path: &Path,
+    storage: &StateDir,
+    id: MakimaId,
     continue_turns: bool,
     mut check: impl FnMut(RecoveryCandidate),
 ) {
-    let bytes = fs::read(path).unwrap();
-    let id = path.file_stem().unwrap().to_str().unwrap().parse().unwrap();
-    let directory = TempDir::new().unwrap();
-    let copy = directory.path().join(path.file_name().unwrap());
-    for (index, _) in bytes.iter().enumerate().filter(|(_, byte)| **byte == b'\n') {
-        fs::write(&copy, &bytes[..=index]).unwrap();
-        let session = StoredSession::load_from(id, directory.path()).unwrap();
+    let display = id.to_string();
+    let mut bytes = Vec::new();
+    for payload in stored_payloads(storage, id) {
+        bytes.extend_from_slice(payload.as_bytes());
+        bytes.push(b'\n');
+        let session = load_jsonl(&bytes, &display).unwrap();
         check(RecoveryCandidate::prepare_with_continuation(session, continue_turns).unwrap());
     }
 }
@@ -555,37 +566,72 @@ fn recovery_preserves_held_user_admission(continue_turns: bool) {
             seq: session.next_state_seq(),
             agent: Some(agent),
             generation: 0,
-            change: StateChange::InputHold { held: true },
+            change: StateChange::InputHold {
+                held: true,
+                every_origin: agent == child,
+            },
         });
     }
     let candidate = RecoveryCandidate::prepare_with_continuation(session, continue_turns).unwrap();
     let view = candidate.session().latest_state().unwrap();
-    let root_scope = &view.scopes[&Some(root)];
-    assert!(root_scope.holds_input(&StoredTurnOrigin::User));
-    assert_eq!(
-        root_scope.admitted.get(&root_turn),
-        Some(&StoredTurnOrigin::User)
-    );
-    assert!(
-        !root_scope
-            .results
-            .iter()
-            .any(|(turn, _)| *turn == root_turn)
-    );
+    for (agent, turn) in [(root, root_turn), (child, child_turn)] {
+        let scope = &view.scopes[&Some(agent)];
+        let origin = &scope.admitted[&turn];
+        assert!(scope.holds_input(origin));
+        assert!(!scope.results.iter().any(|(id, _)| *id == turn));
+    }
     assert_eq!(candidate.session().meta.input_draft.as_deref(), Some(DRAFT));
+}
 
-    let child_scope = &view.scopes[&Some(child)];
-    assert_eq!(
-        child_scope.admitted.contains_key(&child_turn),
-        continue_turns
-    );
-    assert_eq!(
-        child_scope
-            .results
-            .iter()
-            .any(|(turn, _)| *turn == child_turn),
-        !continue_turns
-    );
+#[test_case(false; "continuation_disabled")]
+#[test_case(true; "continuation_enabled")]
+fn disabled_continuation_holds_unstarted_input_on_its_agent(continue_turns: bool) {
+    const QUEUED: &str = "queued prompt";
+    let (mut session, root, child, root_started, child_started) = fixture();
+    let unstarted = [
+        (root, StoredTurnOrigin::User),
+        (child, StoredTurnOrigin::Plugin),
+    ]
+    .map(|(agent, origin)| {
+        let turn = TurnId::generate();
+        for change in [
+            StateChange::Admitted { turn, origin },
+            StateChange::TurnInput {
+                turn,
+                input: Some(
+                    serde_json::to_value(AgentInput::new(QUEUED.into(), Vec::new())).unwrap(),
+                ),
+                promoted: None,
+                preambles: Vec::new(),
+                after_message: None,
+            },
+        ] {
+            session.push_state(StoredStateRecord {
+                seq: session.next_state_seq(),
+                agent: Some(agent),
+                generation: 0,
+                change,
+            });
+        }
+        (agent, turn)
+    });
+    let candidate = RecoveryCandidate::prepare_with_continuation(session, continue_turns).unwrap();
+    let view = candidate.session().latest_state().unwrap();
+    for (agent, turn) in unstarted {
+        let scope = &view.scopes[&Some(agent)];
+        assert_eq!(scope.input_held, !continue_turns);
+        assert_eq!(scope.holds_input(&scope.admitted[&turn]), !continue_turns);
+        assert!(scope.turn_inputs.contains_key(&turn));
+        assert!(!scope.results.iter().any(|(id, _)| *id == turn));
+    }
+    for (agent, turn) in [(root, root_started), (child, child_started)] {
+        let scope = &view.scopes[&Some(agent)];
+        assert_eq!(scope.admitted.contains_key(&turn), continue_turns);
+        assert_eq!(
+            scope.results.iter().any(|(id, _)| *id == turn),
+            !continue_turns
+        );
+    }
 }
 
 #[test]
@@ -597,17 +643,15 @@ fn recovery_terminalization_is_durable_and_idempotent() {
         let id = session.id;
         session.save(&storage).unwrap();
         let original_state = session.state().to_vec();
-        let sessions = storage.ensure_subdir(SESSIONS_DIR).unwrap();
-        let path = sessions.join(format!("{id}.jsonl"));
-        let original = std::fs::read(&path).unwrap();
+        let original = stored_payloads(&storage, id);
         let loaded = StoredSession::load(id, &storage).unwrap();
-        let writer = SessionWriter::open_session(&sessions, &loaded).unwrap();
+        let writer = SessionWriter::open_session(&storage, &loaded).unwrap();
         let recovered = RecoveryCandidate::prepare_with_continuation(loaded, false)
             .unwrap()
             .publish(&writer, CheckpointPublication::default(), claim())
             .await
             .unwrap();
-        assert!(std::fs::read(&path).unwrap().starts_with(&original));
+        assert!(stored_payloads(&storage, id).starts_with(&original));
         assert_eq!(
             &recovered.session().state()[..original_state.len()],
             &original_state
@@ -659,18 +703,18 @@ fn recovery_terminalization_is_durable_and_idempotent() {
                     })
             );
         }
-        let durable_bytes = std::fs::read(&path).unwrap();
+        let durable_records = stored_payloads(&storage, id);
         let durable_scopes = recovered.session().latest_state().unwrap().scopes;
         let durable_state = recovered.session().state().to_vec();
         drop(writer);
         let loaded = StoredSession::load(id, &storage).unwrap();
-        let writer = SessionWriter::open_session(&sessions, &loaded).unwrap();
+        let writer = SessionWriter::open_session(&storage, &loaded).unwrap();
         let again = RecoveryCandidate::prepare_with_continuation(loaded, false)
             .unwrap()
             .publish(&writer, CheckpointPublication::default(), claim())
             .await
             .unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), durable_bytes);
+        assert_eq!(stored_payloads(&storage, id), durable_records);
         let after = again.session().latest_state().unwrap();
         assert_eq!(durable_state.len(), again.session().state().len());
         assert_eq!(durable_scopes, after.scopes);
@@ -703,10 +747,9 @@ fn disabled_continuation_durably_discards_queued_compacts(continue_turns: bool) 
         }
         let id = session.id;
         session.save(&storage).unwrap();
-        let sessions = storage.ensure_subdir(SESSIONS_DIR).unwrap();
         for reopen_continues in [continue_turns, true] {
             let loaded = StoredSession::load(id, &storage).unwrap();
-            let writer = SessionWriter::open_session(&sessions, &loaded).unwrap();
+            let writer = SessionWriter::open_session(&storage, &loaded).unwrap();
             let recovered = RecoveryCandidate::prepare_with_continuation(loaded, reopen_continues)
                 .unwrap()
                 .publish(&writer, CheckpointPublication::default(), claim())
@@ -727,8 +770,9 @@ fn disabled_continuation_durably_discards_queued_compacts(continue_turns: bool) 
 fn recovery_rejects_a_writer_for_another_session() {
     smol::block_on(async {
         let directory = TempDir::new().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
         let writer_session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
-        let writer = SessionWriter::open_session(directory.path(), &writer_session).unwrap();
+        let writer = SessionWriter::open_session(&storage, &writer_session).unwrap();
         let (session, _, _, _, _) = fixture();
         let result = writer
             .recover(
@@ -749,13 +793,12 @@ fn staged_recovery_acknowledges_and_attaches_only_on_success(owned: bool) {
     smol::block_on(async {
         const KEY: &str = "staged-recovery-test";
         let directory = TempDir::new().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
         let session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
-        let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
         let previous = Arc::new(SessionJournal::from_session(&session).unwrap());
         writer.attach_journal(&previous);
-        let lease = session_lock::claim(directory.path(), &session.id)
-            .unwrap()
-            .unwrap();
+        let lease = session_lock::claim(&storage, &session.id).unwrap().unwrap();
         let guard = lease.publication_guard();
         let candidate = RecoveryCandidate::prepare_with_continuation(session, false).unwrap();
         let journal = candidate.journal();
@@ -802,10 +845,8 @@ fn rejected_recovery_does_not_publish_or_expose_results() {
         let (mut session, root, _, _, _) = fixture();
         let id = session.id;
         session.save(&storage).unwrap();
-        let sessions = storage.ensure_subdir(SESSIONS_DIR).unwrap();
-        let path = sessions.join(format!("{id}.jsonl"));
-        let original = std::fs::read(&path).unwrap();
-        let writer = SessionWriter::open_session(&sessions, &session).unwrap();
+        let original = stored_payloads(&storage, id);
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
         let claim: CheckpointClaim = Arc::new(|_| Err(Arc::from(CLAIM_REJECTED)));
         assert!(
             writer
@@ -813,7 +854,7 @@ fn rejected_recovery_does_not_publish_or_expose_results() {
                 .await
                 .is_err()
         );
-        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(stored_payloads(&storage, id), original);
         let stored = StoredSession::load(id, &storage).unwrap();
         assert!(
             stored.latest_state().unwrap().scopes[&Some(root)]
@@ -821,4 +862,102 @@ fn rejected_recovery_does_not_publish_or_expose_results() {
                 .is_empty()
         );
     });
+}
+
+const LEGACY_QUEUED: [&str; 2] = ["first queued prompt", "second queued prompt"];
+
+/// A v2 or v3 session whose log queued [`LEGACY_QUEUED`] for the root.
+fn publish_legacy_queue(storage: &StateDir, version: u32, in_meta: bool) -> MakimaId {
+    let id = MakimaId::generate();
+    let mut meta = json!({"t":"meta", "title":"legacy", "token_usage":TokenUsage::default(), "updated_at":2, "input_draft":DRAFT});
+    let mut records =
+        vec![json!({"t":"header", "v":version, "id":id, "model":MODEL, "cwd":CWD, "created_at":1})];
+    if in_meta {
+        meta["queued_messages"] = json!(LEGACY_QUEUED);
+        records.push(meta);
+    } else {
+        records.push(meta);
+        records.push(json!({"t":"queued", "messages":LEGACY_QUEUED}));
+    }
+    let store = storage.store().unwrap();
+    let lease = store.claim(&id.to_string(), 0, None).unwrap().unwrap();
+    store
+        .publish_session(
+            &lease,
+            NewSession {
+                id: id.to_string(),
+                cwd: CwdKey::new(CWD),
+                parent_id: None,
+                model: json!(MODEL).to_string(),
+                log_version: version,
+                created_at: 1,
+            },
+            journal_records(&encode_records(&records).unwrap()).unwrap(),
+        )
+        .unwrap();
+    store.release(&lease).unwrap();
+    id
+}
+
+/// The root's held queue, oldest first.
+fn held_root_queue(session: &StoredSession) -> Vec<String> {
+    let root = session.root_agent_id().unwrap();
+    let view = session.latest_state().unwrap();
+    let scope = &view.scopes[&Some(root)];
+    assert!(scope.input_held);
+    scope
+        .admitted
+        .iter()
+        .map(|(turn, origin)| {
+            assert!(scope.holds_input(origin));
+            serde_json::from_value::<AgentInput>(scope.turn_inputs[turn].clone())
+                .unwrap()
+                .message
+        })
+        .collect()
+}
+
+#[test_case(2, true; "v2_meta")]
+#[test_case(2, false; "v2_record")]
+#[test_case(3, false; "v3_record")]
+fn legacy_queued_records_restore_as_held_root_input(version: u32, in_meta: bool) {
+    let tmp = TempDir::new().unwrap();
+    let storage = StateDir::from_path(tmp.path().to_path_buf());
+    let id = publish_legacy_queue(&storage, version, in_meta);
+    let startup = Model::from_id(ModelId::parse(MODEL).unwrap());
+    let providers = makima_providers::test_util::offline_ids(&["test"]);
+    let policy = ModelPolicy::new(&[], &[]).unwrap();
+    for _reopen in 0..2 {
+        let opening = open_session(
+            &storage,
+            SessionSource::Existing(id),
+            OpenModel {
+                startup: &startup,
+                explicit: false,
+                providers: &providers,
+                policy: &policy,
+            },
+            Some(CWD),
+        )
+        .unwrap();
+        let (writer, lease, recovered) =
+            smol::block_on(opening.recover(&storage, &ModeRegistry::builtin())).unwrap();
+        let session = recovered.session();
+        assert_eq!(session.meta.input_draft.as_deref(), Some(DRAFT));
+        assert_eq!(held_root_queue(session), LEGACY_QUEUED);
+        drop((writer, lease));
+    }
+}
+
+#[test]
+fn fork_of_a_legacy_session_keeps_its_queued_prompts() {
+    let tmp = TempDir::new().unwrap();
+    let storage = StateDir::from_path(tmp.path().to_path_buf());
+    let source = StoredSession::load(publish_legacy_queue(&storage, 3, false), &storage).unwrap();
+    let mut seed = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
+
+    seed_fork(&mut seed, &source, CWD).unwrap();
+
+    assert_eq!(held_root_queue(&seed), LEGACY_QUEUED);
+    assert_eq!(source.legacy_queue(), LEGACY_QUEUED);
 }
