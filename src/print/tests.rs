@@ -735,6 +735,7 @@ impl Write for Stderr {
 struct BackgroundRun {
     reply: PrintTurnState,
     stderr: String,
+    requests: usize,
     last_request: Vec<Message>,
 }
 
@@ -796,10 +797,12 @@ fn run_background(
     let (reply, stderr) = result
         .recv_timeout(HANG_GUARD)
         .expect(PRINT_SETTLEMENT_TIMEOUT);
+    let mut requests: Vec<_> = received.drain().collect();
     BackgroundRun {
         reply,
         stderr: String::from_utf8(stderr).unwrap(),
-        last_request: received.drain().last().unwrap(),
+        requests: requests.len(),
+        last_request: requests.pop().unwrap(),
     }
 }
 
@@ -826,6 +829,10 @@ fn a_run_waits_for_its_background_call_and_replies_to_the_result(from_prompt: bo
     assert!(!run.reply.is_error);
     assert_eq!(run.reply.result_text, LAST_REPLY);
     assert_eq!(received(&run.last_request, BACKGROUND_OUTPUT), 1);
+    assert_eq!(
+        run.reply.num_turns as usize, run.requests,
+        "every turn counts"
+    );
 }
 
 /// The first result starts a turn that stops the call that never ends.

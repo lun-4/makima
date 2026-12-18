@@ -459,6 +459,8 @@ fn collect_turns(
     // Summed as the turns land: rates move mid-run, and only a turn knows the
     // rate it paid.
     let mut cost = None;
+    let mut num_turns = 0;
+    let mut usage = TokenUsage::default();
     loop {
         let event = if let Some(Waiting { named, calls: wait }) = &mut waiting {
             let calls = manager.background_calls();
@@ -564,6 +566,8 @@ fn collect_turns(
             AgentEvent::TurnOutcome(outcome) => {
                 if state.accept_outcome(&envelope) {
                     let turn = finished.insert((outcome.turn_id(), mem::take(&mut state)));
+                    num_turns += turn.1.num_turns;
+                    usage += turn.1.usage;
                     let reads_on = if waiting.is_some() {
                         !turn.1.is_error
                     } else {
@@ -587,7 +591,12 @@ fn collect_turns(
             _ => {}
         }
     }
-    let state = finished.map_or(state, |(_, state)| state);
+    // The last turn gives the reply, and the run's totals count every turn.
+    let state = finished.map_or(state, |(_, last)| PrintTurnState {
+        num_turns,
+        usage,
+        ..last
+    });
     Ok((state, cost))
 }
 
