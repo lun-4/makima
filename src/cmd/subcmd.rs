@@ -339,7 +339,7 @@ pub fn models(
 
 /// Writes each of `lines` to `out`. False once the reader went away, as
 /// `makima models | head` does: the rest is not wanted, so that is no error.
-fn print_lines(
+pub(super) fn print_lines(
     out: &mut impl Write,
     lines: impl IntoIterator<Item = impl Display>,
 ) -> io::Result<bool> {

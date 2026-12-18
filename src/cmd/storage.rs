@@ -23,6 +23,7 @@ use makima_store_remote::protocol::{PROTOCOL_VERSION, STORE_PATH};
 use makima_store_remote::serve_blocking;
 use tracing::warn;
 
+use super::subcmd::print_lines;
 use crate::storage_setup::{import, write_warnings};
 
 pub const UNSPECIFIED_LISTEN_ERR: &str =
@@ -169,17 +170,19 @@ pub fn export(dir: &StateDir, session_id: &str, out: &mut dyn Write) -> Result<(
     let mut after = None;
     loop {
         let page = store.records(session_id, after, LOAD_PAGE_BYTES)?;
-        for record in &page.records {
-            out.write_all(record.payload.as_bytes())?;
-            out.write_all(b"\n")?;
+        let payloads = page.records.iter().map(|record| &record.payload);
+        if !print_lines(&mut out, payloads)? {
+            return Ok(());
         }
         match page.next_after {
             Some(next) => after = Some(next),
             None => break,
         }
     }
-    out.flush()?;
-    Ok(())
+    match out.flush() {
+        Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(()),
+        result => Ok(result?),
+    }
 }
 
 /// Deletes `sessions/archive/`, the import's originals, after asking on
@@ -446,6 +449,30 @@ mod tests {
             serde_json::to_value(exported.messages()).unwrap(),
             serde_json::to_value(loaded.messages()).unwrap()
         );
+    }
+
+    struct GoneReader;
+
+    impl Write for GoneReader {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(ErrorKind::BrokenPipe))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::from(ErrorKind::BrokenPipe))
+        }
+    }
+
+    /// A reader that goes away, as `head` does, ends the export quietly.
+    #[test]
+    fn export_stops_quietly_when_the_reader_goes_away() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = state_dir(&tmp);
+        let mut session = AppSession::new(ModelId::parse(MODEL).unwrap(), CWD);
+        session.push_message(Message::user(PROMPT.to_owned()));
+        session.save(&dir).unwrap();
+
+        export(&dir, &session.id.to_string(), &mut GoneReader).unwrap();
     }
 
     #[test]
