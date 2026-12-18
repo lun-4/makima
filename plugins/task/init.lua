@@ -29,6 +29,7 @@ local ACTIVITY_EVENTS = { "ToolStart", "ToolDone" }
 local TOOL_START_EVENT = "ToolStart"
 local ACTIVITY_LINES = 2
 local ACTIVITY_BULLET = "· "
+local FIRST_LINE_PATTERN = "^[^\n]*"
 
 local description = [[Launch an autonomous subagent to perform tasks independently. Best combined with batch.
 
@@ -728,11 +729,13 @@ local function restore_stop(input, output, is_error, ctx)
   return stop_view(input, output, is_error, ctx:state())
 end
 
--- Tool handlers cannot register autocmds, so one listener made at load
--- routes each agent's tool events to the waits watching that agent.
+-- Tool handlers cannot create autocmds, so one listener made paused at load
+-- routes each agent's tool events to the waits watching that agent. It runs
+-- only while a wait watches; the rest of the time tool calls start no callback.
 local activity_feeds = {}
 
-makima.api.create_autocmd(ACTIVITY_EVENTS, {
+local activity_autocmd = makima.api.create_autocmd(ACTIVITY_EVENTS, {
+  paused = true,
   callback = function(ev)
     for feed in pairs(activity_feeds[ev.data.agent_id] or {}) do
       feed(ev)
@@ -756,7 +759,10 @@ local function activity_feed(agent_id, buf)
   local function on_event(ev)
     local data = ev.data
     if ev.event == TOOL_START_EVENT then
-      local summary = (data.summary and data.summary ~= "") and data.summary or data.tool
+      local summary = (data.summary or ""):match(FIRST_LINE_PATTERN)
+      if summary == "" then
+        summary = data.tool
+      end
       table.insert(recent, { tool_id = data.tool_id, summary = summary })
       if #recent > ACTIVITY_LINES then
         table.remove(recent, 1)
@@ -771,6 +777,9 @@ local function activity_feed(agent_id, buf)
     render()
   end
   render()
+  if next(activity_feeds) == nil then
+    makima.api.set_autocmd_paused(activity_autocmd, false)
+  end
   local feeds = activity_feeds[agent_id] or {}
   activity_feeds[agent_id] = feeds
   feeds[on_event] = true
@@ -778,6 +787,9 @@ local function activity_feed(agent_id, buf)
     feeds[on_event] = nil
     if next(feeds) == nil and activity_feeds[agent_id] == feeds then
       activity_feeds[agent_id] = nil
+    end
+    if next(activity_feeds) == nil then
+      makima.api.set_autocmd_paused(activity_autocmd, true)
     end
   end
 end

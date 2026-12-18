@@ -356,8 +356,6 @@ mod tests {
     const SUMMARY: &str = "the summary";
     const PROMPT: &str = "fix the build";
 
-    /// A budget plugin charges what ran, so a call that never started has no
-    /// input or duration to charge.
     #[test]
     fn tool_start_carries_the_header_summary() {
         let (event, data) = envelope_autocmd(&AgentEvent::ToolStart(Box::new(ToolStartEvent {
@@ -378,6 +376,8 @@ mod tests {
         );
     }
 
+    /// A budget plugin charges what ran, so a call that never started has no
+    /// input or duration to charge.
     #[test_case(true ; "ran")]
     #[test_case(false ; "never_started")]
     fn tool_done_carries_the_call_only_when_it_ran(ran: bool) {

@@ -160,6 +160,49 @@ result = tostring(ran)
     assert_eq!(result, "false");
 }
 
+/// The task plugin's activity feed relies on this: a tool handler cannot
+/// create autocmds, but it can resume and pause the one its plugin made.
+#[test]
+fn paused_autocmd_fires_only_while_a_tool_resumed_it() {
+    const RESUME_TOOL: &str = "ev_paused_resume";
+    let (reg, host) = host();
+    let resume = probe_tool(
+        RESUME_TOOL,
+        r#"
+        makima.api.set_autocmd_paused(gate, false)
+        makima.api.exec_autocmds("Gate", { data = "resumed" })
+        makima.api.set_autocmd_paused(gate, true)
+        makima.api.exec_autocmds("Gate", { data = "paused again" })
+        makima.api.exec_autocmds("Report")
+        return "ok"
+        "#,
+    );
+    load(
+        &host,
+        "ev_paused",
+        &format!(
+            r#"
+result = "unset"
+local fired = {{}}
+gate = makima.api.create_autocmd("Gate", {{ paused = true, callback = function(ev)
+    fired[#fired + 1] = ev.data
+end }})
+makima.api.create_autocmd("Report", {{ callback = function()
+    result = table.concat(fired, ",")
+end }})
+makima.api.exec_autocmds("Gate", {{ data = "paused at load" }})
+{resume}
+{}
+"#,
+            probe_tool("ev_paused_probe", "return tostring(result)")
+        ),
+    );
+    host.drain_tasks_for_test();
+    exec_tool(&reg, RESUME_TOOL);
+    host.drain_tasks_for_test();
+    assert_eq!(exec_tool(&reg, "ev_paused_probe"), "resumed");
+}
+
 #[test]
 fn autocmd_error_isolation() {
     let result = settled(

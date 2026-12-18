@@ -7,9 +7,10 @@ local REPORT = "All good"
 local WAITING_TEXT = "Waiting for the subagent…"
 local OTHER_AGENT_ID = "agent-unwatched"
 local ERROR_STYLE = "error"
+local HEREDOC_COMMAND = "cat > notes.txt <<EOF\nfirst\nEOF"
 local FEED_EVENTS = {
   { event = "ToolStart", data = { agent_id = AGENT_ID, tool_id = "t1", tool = "read", summary = "a.rs" } },
-  { event = "ToolStart", data = { agent_id = AGENT_ID, tool_id = "t2", tool = "bash", summary = "cargo test" } },
+  { event = "ToolStart", data = { agent_id = AGENT_ID, tool_id = "t2", tool = "bash", summary = HEREDOC_COMMAND } },
   { event = "ToolDone", data = { agent_id = AGENT_ID, tool_id = "t2", tool = "bash", is_error = true } },
   { event = "ToolStart", data = { agent_id = OTHER_AGENT_ID, tool_id = "o1", tool = "bash", summary = "ls" } },
   { event = "ToolStart", data = { agent_id = AGENT_ID, tool_id = "t3", tool = "grep", summary = "" } },
@@ -22,7 +23,7 @@ local CANCELLED_LINE = { "Wait failed: " .. CANCEL_REASON, "error" }
 local LATE_EVENT = { event = "ToolStart", data = { agent_id = AGENT_ID, tool_id = "t4", tool = "read" } }
 local EXPECTED_FEED = {
   { WAITING_TEXT, "dim" },
-  { "· cargo test", ERROR_STYLE },
+  { "· cat > notes.txt <<EOF", ERROR_STYLE },
   { "· grep" },
 }
 
@@ -34,6 +35,7 @@ local originals = {
   register = makima.state.register,
   model = makima.agent.resolve_model,
   create_autocmd = makima.api.create_autocmd,
+  set_autocmd_paused = makima.api.set_autocmd_paused,
   prompt = makima.agent.system_prompt,
   tools = makima.agent.tools,
   on_cancel = makima.async.on_cancel,
@@ -44,13 +46,14 @@ local function eq(actual, expected, label)
 end
 
 local tools, stored = {}, nil
-local linked, live, feed, feed_lines, wait_mode, cancel_hook, cancelled_lines
+local linked, live, feed, feed_lines, wait_mode, cancel_hook, cancelled_lines, feed_paused
 local ticket = {
   id = function()
     return TURN_ID
   end,
   wait = function()
     eq(linked, AGENT_ID, "link set before the wait ends")
+    eq(feed_paused, false, "listener runs while waiting")
     for _, ev in ipairs(FEED_EVENTS) do
       feed(ev)
     end
@@ -130,6 +133,7 @@ end
 
 local function assert_feed()
   assert_lines(feed_lines, "feed")
+  eq(feed_paused, true, "listener paused once the wait ends")
   feed(LATE_EVENT)
   assert_lines(live:get_lines(), "feed after reply")
 end
@@ -176,10 +180,14 @@ local ok, err = pcall(function()
     cancel_hook = hook
   end
   makima.api.create_autocmd = function(_, opts)
-    feed = opts.callback
+    feed, feed_paused = opts.callback, opts.paused
     return 1
   end
+  makima.api.set_autocmd_paused = function(_, paused)
+    feed_paused = paused
+  end
   load_plugin()
+  eq(feed_paused, true, "listener paused at load")
 
   assert_link("task_spawn", { description = DESCRIPTION, prompt = "check it" }, AGENT_ID)
   eq(tools.task_wait.header({ task_id = AGENT_ID }), DESCRIPTION, "task_wait start header")
@@ -204,6 +212,7 @@ local ok, err = pcall(function()
   eq(#cancelled_lines, 1, "cancelled feed line count")
   eq(cancelled_lines[1][1][1], CANCELLED_LINE[1], "cancelled feed line")
   eq(cancelled_lines[1][1][2], CANCELLED_LINE[2], "cancelled feed style")
+  eq(feed_paused, true, "listener paused after a cancelled wait")
 end)
 
 makima.api.register_command = originals.command
@@ -213,6 +222,7 @@ makima.agent.get = originals.get
 makima.state.register = originals.register
 makima.agent.resolve_model = originals.model
 makima.api.create_autocmd = originals.create_autocmd
+makima.api.set_autocmd_paused = originals.set_autocmd_paused
 makima.agent.system_prompt = originals.prompt
 makima.agent.tools = originals.tools
 makima.async.on_cancel = originals.on_cancel

@@ -1027,6 +1027,7 @@ unless it is made in a `"PluginsLoaded"` callback, as with the bundled
   - `agent` (`Agent`) only fire for this agent's events.
   - `once` (`boolean`) remove the handler after it fires once (default false).
   - `pattern` (`string|string[]`) only fire when the pattern matches. `"*"` matches everything. Omit to match all.
+  - `paused` (`boolean`) start paused, see `set_autocmd_paused` (default false).
 
 **Returns:** (`integer|nil`, `string|nil`) Autocmd id. Returns nil and an error when called from a delegated tool handler.
 
@@ -1062,6 +1063,33 @@ Does nothing if the {id} does not exist.
 
 ```lua
 makima.api.del_autocmd(id)
+```
+
+---
+
+### `makima.api.set_autocmd_paused()` {#makima-api-set_autocmd_paused}
+
+```lua
+makima.api.set_autocmd_paused({id}, {paused})
+```
+
+Pause or resume one of the plugin's autocmds. A paused autocmd stays
+registered but never fires, so the host builds no `ev` and starts no
+callback for it. Tool handlers cannot create autocmds, but they can
+pause and resume the ones their plugin made, so a listener needed only
+while a tool runs can be made paused at load and resumed by the tool.
+Does nothing if the {id} does not exist or belongs to another plugin.
+
+**Parameters:**
+
+- `{id}` (`integer`) Id returned by `create_autocmd`.
+- `{paused}` (`boolean`) True to pause, false to resume.
+
+**Example:**
+
+```lua
+local id = makima.api.create_autocmd("ToolDone", { paused = true, callback = on_done })
+makima.api.set_autocmd_paused(id, false)
 ```
 
 ---
