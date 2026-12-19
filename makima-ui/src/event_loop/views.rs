@@ -7,8 +7,9 @@ use std::sync::atomic::Ordering;
 
 use makima_agent::{AgentManagerHandle, AgentRef};
 use makima_domain::id::MakimaId;
-use makima_lua::{AgentView, AgentViewEntry, EventHandle, SessionView, ViewSnapshot};
+use makima_lua::{AgentView, AgentViewEntry, SessionView, ViewSnapshot};
 use serde::Serialize;
+use serde_json::Value;
 use tracing::warn;
 
 use super::EventLoop;
@@ -23,6 +24,15 @@ pub(crate) const SESSION_VIEW_CHANGED: &str = "SessionViewChanged";
 pub(super) struct PublishedViews {
     sessions: Vec<PublishedSession>,
     focused: Option<MakimaId>,
+    /// The events of the views an update changed, held back until the
+    /// snapshot they describe is published.
+    events: Vec<ViewEvent>,
+}
+
+struct ViewEvent {
+    event: &'static str,
+    agent: Option<AgentRef>,
+    data: Value,
 }
 
 /// A published view next to the one each build fills, so comparing them
@@ -69,8 +79,8 @@ impl SessionRuntime {
 
 impl EventLoop<'_> {
     /// Rebuilds the views of the runtimes an update, tick or drawn frame left
-    /// dirty, fires an event for each view that changed, and publishes only
-    /// if one did.
+    /// dirty, and publishes only if one changed. The event of each view that
+    /// changed fires after the publish, so a handler reads the new views.
     pub(super) fn publish_views(&mut self) {
         let focused = self.sessions[self.focused].id();
         if self.views.focused.replace(focused) != Some(focused) {
@@ -80,15 +90,17 @@ impl EventLoop<'_> {
         let sessions = &mut self.sessions;
         let views = &mut self.views;
         let mut changed = false;
+        let mut closed = Vec::new();
         for gone in views.sessions.extract_if(.., |published| {
             sessions.iter().all(|rt| rt.id() != published.id)
         }) {
-            fire_session_closed(handle, gone);
+            closed.push(gone.id);
+            views.events.extend(session_closed_events(gone));
             changed = true;
         }
         for (index, runtime) in sessions.iter_mut().enumerate() {
             if mem::take(&mut runtime.view_dirty) {
-                changed |= views.update(handle, runtime, index == self.focused);
+                changed |= views.update(runtime, index == self.focused);
             }
         }
         if changed {
@@ -96,6 +108,15 @@ impl EventLoop<'_> {
                 .sessions
                 .sort_by_key(|published| sessions.iter().position(|rt| rt.id() == published.id));
             handle.publish_views(views.snapshot());
+        }
+        for ViewEvent { event, agent, data } in views.events.drain(..) {
+            match agent {
+                Some(agent) => handle.fire_agent_autocmd(event, agent, data),
+                None => handle.fire_autocmd(event, data),
+            }
+        }
+        for session in closed {
+            handle.session_closed(session.to_string());
         }
     }
 
@@ -110,12 +131,7 @@ impl PublishedViews {
     /// Compares {runtime}'s views with the published ones and keeps those
     /// that changed. True when anything did. A view seen for the first time
     /// starts from an empty one, so it always counts as changed.
-    fn update(
-        &mut self,
-        handle: &EventHandle,
-        runtime: &mut SessionRuntime,
-        focused: bool,
-    ) -> bool {
+    fn update(&mut self, runtime: &mut SessionRuntime, focused: bool) -> bool {
         let moved = runtime.app.follow_cwd();
         runtime.app.pending_dirty |= moved;
         let app = &runtime.app;
@@ -141,7 +157,8 @@ impl PublishedViews {
         let mut changed = *published.view != published.scratch;
         if changed {
             published.view = Arc::new(published.scratch.clone());
-            fire(handle, SESSION_VIEW_CHANGED, None, &*published.view);
+            self.events
+                .extend(view_event(SESSION_VIEW_CHANGED, None, &*published.view));
         }
         let (manager, _) = runtime.handles.manager_and_root();
         let stale_refs =
@@ -172,14 +189,14 @@ impl PublishedViews {
             };
             let slot = &mut published.agents[slot];
             app.fill_agent_view(&published.view.session_id, index, &mut slot.scratch);
-            changed |= refresh_agent(handle, &manager, slot, stale_refs);
+            changed |= refresh_agent(&mut self.events, &manager, slot, stale_refs);
         }
         for gone in published.agents.extract_if(.., |published| {
             app.chats
                 .iter()
                 .all(|chat| chat.agent_id != Some(published.entry.agent.id()))
         }) {
-            fire_agent_closed(handle, gone.entry);
+            self.events.extend(agent_closed_event(gone.entry));
             changed = true;
         }
         changed
@@ -202,10 +219,11 @@ impl PublishedViews {
     }
 }
 
-/// Publishes {slot}'s freshly filled view when it differs. A runtime that
-/// took over the session ({stale_refs}) answers for the reference.
+/// Keeps {slot}'s freshly filled view when it differs, queueing its event.
+/// A runtime that took over the session ({stale_refs}) answers for the
+/// reference.
 fn refresh_agent(
-    handle: &EventHandle,
+    events: &mut Vec<ViewEvent>,
     manager: &AgentManagerHandle,
     slot: &mut PublishedAgent,
     stale_refs: bool,
@@ -217,12 +235,11 @@ fn refresh_agent(
     }
     if *slot.entry.view != slot.scratch {
         slot.entry.view = Arc::new(slot.scratch.clone());
-        fire(
-            handle,
+        events.extend(view_event(
             AGENT_VIEW_CHANGED,
             Some(slot.entry.agent.clone()),
             &*slot.entry.view,
-        );
+        ));
         changed = true;
     }
     changed
@@ -230,37 +247,39 @@ fn refresh_agent(
 
 /// The last event of a chat that went away, after which its reference is
 /// dropped.
-fn fire_agent_closed(handle: &EventHandle, entry: AgentViewEntry) {
+fn agent_closed_event(entry: AgentViewEntry) -> Option<ViewEvent> {
     let AgentViewEntry { view, agent } = entry;
     let view = AgentView {
         closed: true,
         ..Arc::unwrap_or_clone(view)
     };
-    fire(handle, AGENT_VIEW_CHANGED, Some(agent), &view);
+    view_event(AGENT_VIEW_CHANGED, Some(agent), &view)
 }
 
 /// A session that went away closes its chats, then itself.
-fn fire_session_closed(handle: &EventHandle, session: PublishedSession) {
-    for agent in session.agents {
-        fire_agent_closed(handle, agent.entry);
-    }
+fn session_closed_events(session: PublishedSession) -> impl Iterator<Item = ViewEvent> {
     let view = SessionView {
         closed: true,
         ..Arc::unwrap_or_clone(session.view)
     };
-    fire(handle, SESSION_VIEW_CHANGED, None, &view);
+    let closed = view_event(SESSION_VIEW_CHANGED, None, &view);
+    session
+        .agents
+        .into_iter()
+        .filter_map(|agent| agent_closed_event(agent.entry))
+        .chain(closed)
 }
 
-fn fire(handle: &EventHandle, event: &str, agent: Option<AgentRef>, view: &impl Serialize) {
-    let data = match serde_json::to_value(view) {
-        Ok(data) => data,
+fn view_event(
+    event: &'static str,
+    agent: Option<AgentRef>,
+    view: &impl Serialize,
+) -> Option<ViewEvent> {
+    match serde_json::to_value(view) {
+        Ok(data) => Some(ViewEvent { event, agent, data }),
         Err(error) => {
             warn!(event, %error, "view does not serialize");
-            return;
+            None
         }
-    };
-    match agent {
-        Some(agent) => handle.fire_agent_autocmd(event, agent, data),
-        None => handle.fire_autocmd(event, data),
     }
 }

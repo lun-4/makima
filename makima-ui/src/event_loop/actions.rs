@@ -10,8 +10,8 @@ use makima_agent::{AgentRef, CancelToken, GraphLifecycle, McpCommand};
 use makima_lua::orchestration::{OrchestrationServices, PinnedCommandTarget, TrustedTarget};
 
 use crate::agent::shared_queue::QueueItem;
-use crate::app::Notice;
 use crate::app::shell::ShellEvent;
+use crate::app::{Notice, RESTORE_IN_PROGRESS};
 use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::components::Action;
 use crate::components::input::Submission;
@@ -157,7 +157,7 @@ impl EventLoop<'_> {
         {
             self.sessions[idx]
                 .app
-                .notify(Notice::warn(crate::app::RESTORE_IN_PROGRESS));
+                .notify(Notice::warn(RESTORE_IN_PROGRESS));
             return;
         }
         self.sync_orchestration();

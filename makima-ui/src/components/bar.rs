@@ -1,7 +1,6 @@
 //! The bar widget: plugins describe bar items as data, and this filters them
 //! for the chat on screen, fits them to the width, and draws them.
 
-use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::fmt::{self, Write};
 use std::str;
@@ -9,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use makima_agent::SpanStyle;
-use makima_domain::id::{AgentId, MakimaId};
+use makima_domain::id::AgentId;
 use makima_lua::{BarEntry, BarRow, BarScope, BarSide, BarSpanKind, BarTruncate};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -30,10 +29,11 @@ const SECS_PER_HOUR: u64 = 3600;
 /// Room for the longest dynamic label: `u64::MAX` hours and their minutes.
 const SHORT_CAPACITY: usize = 32;
 
-/// Who is looking: the focused session and the agent whose chat is on
-/// screen, and whether provider-scoped items wait for plugins to catch up.
-pub(crate) struct Viewer {
-    pub(crate) session: MakimaId,
+/// Who is looking: the focused session (its id as plugins write it) and the
+/// agent whose chat is on screen, and whether provider-scoped items wait for
+/// plugins to catch up.
+pub(crate) struct Viewer<'a> {
+    pub(crate) session: &'a str,
     pub(crate) agent: Option<AgentId>,
     pub(crate) suppress_provider: bool,
 }
@@ -45,12 +45,11 @@ pub(crate) fn visible<'a>(
 ) -> impl Iterator<Item = &'a BarEntry> {
     let (session, agent, suppress_provider) =
         (viewer.session, viewer.agent, viewer.suppress_provider);
-    let session_key = OnceCell::new();
     items.iter().map(Arc::as_ref).filter(move |entry| {
         !(suppress_provider && entry.item.provider_scoped)
             && match &entry.item.scope {
                 BarScope::Global => true,
-                BarScope::Session(id) => *id == *session_key.get_or_init(|| session.to_string()),
+                BarScope::Session(id) => id == session,
                 BarScope::Agent(id) => agent == Some(*id),
             }
     })
@@ -440,6 +439,8 @@ impl Write for Short {
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
+
     use makima_lua::{BarItem, BarSpan};
     use ratatui::style::Color;
     use test_case::test_case;
@@ -454,6 +455,7 @@ mod tests {
     const TIGHT_ROOM: u16 = MIN_CHAT_ROWS;
     const ROOMY: u16 = 24;
     const SESSION: &str = "other-session";
+    const VIEWER_SESSION: &str = "viewer-session";
     const STYLE: &str = "#112233";
     const STYLE_FG: Color = Color::Rgb(0x11, 0x22, 0x33);
     const CUT_STYLE: &str = "#445566";
@@ -736,7 +738,7 @@ mod tests {
             with(right("usage", 1), |entry| entry.item.provider_scoped = true),
         ]);
         let viewer = Viewer {
-            session: MakimaId::generate(),
+            session: VIEWER_SESSION,
             agent: Some(AgentId::generate()),
             suppress_provider: true,
         };
@@ -769,10 +771,7 @@ mod tests {
                 style: SpanStyle::Default,
             }];
         });
-        assert_eq!(
-            line(std::slice::from_ref(&entry), label.width() as u16),
-            label
-        );
+        assert_eq!(line(slice::from_ref(&entry), label.width() as u16), label);
         assert_eq!(
             cadence([&entry], NOW_MS).paint(),
             paint_ms.map(Duration::from_millis)

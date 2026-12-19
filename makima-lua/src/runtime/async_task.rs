@@ -9,7 +9,7 @@ use super::{CANCELLED_MSG, HANDLER_TIMEOUT_MSG, LiveCtx, committed_plugin_genera
 use crate::agent_errors::AgentApiError;
 use crate::api::registry::release_keys;
 use crate::api::util::ctx::LuaCtx;
-use crate::orchestration::{PluginAuthority, TrustedTarget};
+use crate::orchestration::{PluginAuthority, TrustedTarget, plugin_authority};
 use makima_agent::cancel::CancelToken;
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::{CurrentManagedTurn, SharedBuf};
@@ -161,7 +161,7 @@ pub(super) fn spawn_deferred_callback(
     gate: &Rc<InflightGate>,
     cb: DeferredCallback,
 ) {
-    let owner = crate::orchestration::plugin_authority(lua, cb.plugin.clone());
+    let owner = plugin_authority(lua, cb.plugin.clone());
     let lua = lua.clone();
     let gate = Rc::clone(gate);
     ex.spawn(async move {
@@ -388,7 +388,7 @@ pub(super) fn spawn_async_task(
 /// {plugin}'s authority, if its copy at load {generation} is the live one.
 /// An unload revokes the authority, and a reload commits a later generation.
 fn live_copy(lua: &Lua, plugin: &Arc<str>, generation: u64) -> Option<Arc<PluginAuthority>> {
-    let owner = crate::orchestration::plugin_authority(lua, Arc::clone(plugin));
+    let owner = plugin_authority(lua, Arc::clone(plugin));
     (owner.is_alive() && committed_plugin_generation(lua, plugin) == Some(generation))
         .then_some(owner)
 }

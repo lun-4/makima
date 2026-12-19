@@ -517,6 +517,7 @@ impl<'t> EventLoop<'t> {
         // The first frame always paints. After that only a poller, an event or
         // an animation tick owes another.
         let mut dirty = Dirty::YES;
+        let mut motion = Dirty::NO;
         let mut paint_due: Option<Instant> = None;
         let result = loop {
             self.sync_orchestration();
@@ -536,12 +537,8 @@ impl<'t> EventLoop<'t> {
                 runtime.view_dirty |= changed;
                 dirty |= Dirty::from(changed && index == self.focused);
             }
-            // A drawn frame re-reads what the bars show, so the views of the
-            // session it draws are compared again too.
-            let draw = dirty.take();
-            self.sessions[self.focused].view_dirty |= draw;
-            self.publish_views();
-            if draw {
+            let changed = dirty.take();
+            if self.settle_frame(changed, motion.take()) {
                 paint_due = None;
                 let app = &mut self.sessions[self.focused].app;
                 if let Err(e) = self.terminal.draw(|f| {
@@ -592,13 +589,23 @@ impl<'t> EventLoop<'t> {
                 // us. A deadline set before the sleep survives the cadence
                 // going idle, so motion that just stopped still gets a last
                 // paint to clear itself off the screen.
-                None => dirty |= Dirty::from(paint_due.is_some_and(|due| Instant::now() >= due)),
+                None => motion |= Dirty::from(paint_due.is_some_and(|due| Instant::now() >= due)),
             }
         };
         // Fatal errors still save every session, kill MCP process groups,
         // and drain the storage writer before the process exits.
         let report = self.shutdown();
         result.map(|()| report)
+    }
+
+    /// Publishes the views and answers whether the focused session owes a
+    /// paint. A frame owed to a change compares that session's views again,
+    /// since the bars it draws re-read them; one owed to motion alone (a
+    /// spinner, a countdown) redraws what the views already describe.
+    fn settle_frame(&mut self, changed: bool, motion: bool) -> bool {
+        self.sessions[self.focused].view_dirty |= changed;
+        self.publish_views();
+        changed || motion
     }
 
     /// Runs the timers of the toasts the focused session drew, so a toast

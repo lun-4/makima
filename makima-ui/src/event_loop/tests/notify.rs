@@ -4,6 +4,7 @@ use makima_lua::test_support::{PluginHostTestExt, probed_event_handle};
 use makima_lua::{NoticeLevel, ToastReader, ToastScope};
 use makima_providers::PreparedProvider;
 use std::collections::HashMap;
+use std::iter;
 use std::sync::Mutex;
 use test_case::test_case;
 
@@ -143,7 +144,7 @@ fn tui_notice_without_handler_logs_and_does_not_repost(level: NoticeLevel, logge
             "{logged}"
         );
         assert!(event_loop.focused_app().notices().is_empty());
-        let requests: Vec<_> = std::iter::from_fn(|| probe.try_recv())
+        let requests: Vec<_> = iter::from_fn(|| probe.try_recv())
             .map(|(kind, _)| kind)
             .collect();
         assert!(!requests.contains(&NOTIFY_REQUEST), "{requests:?}");

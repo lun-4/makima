@@ -340,6 +340,15 @@ impl RequestProbe {
         None
     }
 
+    /// The session of the next closed-session report, skipping other
+    /// requests.
+    pub fn try_recv_session_closed(&self) -> Option<String> {
+        self.0.try_iter().find_map(|request| match request {
+            Request::SessionClosed { session_id } => Some(session_id),
+            _ => None,
+        })
+    }
+
     /// Next toast event as `(id, event)`, skipping other requests.
     pub fn try_recv_toast_event(&self) -> Option<(u32, ToastEvent)> {
         while let Ok(req) = self.0.try_recv() {
@@ -710,6 +719,13 @@ pub trait PluginHostTestExt: Sized {
         source: &str,
     ) -> Result<flume::Receiver<Result<(), PluginError>>, PluginError>;
 
+    /// Queues {plugin}'s unload on the normal lane, behind what is already
+    /// queued there; the receiver yields its result.
+    fn queue_unload_for_test(
+        &self,
+        plugin: &str,
+    ) -> Result<flume::Receiver<Result<(), PluginError>>, PluginError>;
+
     /// Runs two full Lua garbage collections.
     fn collect_garbage_for_test(&self) -> Result<(), PluginError>;
 
@@ -784,6 +800,22 @@ impl PluginHostTestExt for PluginHost {
                 plugin_dir: None,
                 permissions: PluginPermissions::trusted(),
                 opts: PluginOpts::default(),
+                reply,
+            })
+            .map_err(|_| PluginError::HostDead)?;
+        Ok(reply_rx)
+    }
+
+    fn queue_unload_for_test(
+        &self,
+        plugin: &str,
+    ) -> Result<flume::Receiver<Result<(), PluginError>>, PluginError> {
+        let (reply, reply_rx) = flume::bounded(1);
+        self.inner
+            .lanes
+            .tx
+            .send(Request::ClearPlugin {
+                plugin: Arc::from(plugin),
                 reply,
             })
             .map_err(|_| PluginError::HostDead)?;

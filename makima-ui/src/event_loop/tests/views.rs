@@ -8,6 +8,7 @@ use makima_lua::test_support::{PluginHostTestExt, RequestProbe, probed_event_han
 use makima_storage::trusted_folders::CanonicalFolder;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::iter;
 
 const CHILD_NAME: &str = "reviewer";
 const CHILD_KEY: &str = "views-child";
@@ -71,6 +72,72 @@ makima.api.create_autocmd("AgentViewChanged", { callback = function(ev) agent(ev
 makima.api.create_autocmd("SessionViewChanged", { callback = function(ev) session(ev.data) end })
 "#;
 
+const VIEW_CHECKER: &str = "view_checker";
+/// How `VIEW_CHECK` marks a view the handler read back unchanged.
+const MATCHED: &str = "true:";
+const YOLO_ON: bool = true;
+/// Shows, for each view event, whether the view the handler reads back is
+/// the one the event carries, next to the chat's cost or the session's yolo.
+const VIEW_CHECK: &str = r#"
+local function same(a, b)
+  if type(a) ~= "table" or type(b) ~= "table" then
+    return a == b
+  end
+  for key, value in pairs(a) do
+    if not same(value, b[key]) then
+      return false
+    end
+  end
+  for key in pairs(b) do
+    if a[key] == nil then
+      return false
+    end
+  end
+  return true
+end
+
+local function record(id, matched, detail)
+  local content = tostring(matched) .. ":" .. tostring(detail)
+  assert(makima.ui.bar.set(id, { bar = "top", side = "left", order = 0, content = content }))
+end
+
+makima.api.create_autocmd("AgentViewChanged", {
+  callback = function(ev)
+    local entry = makima.ui.agent_view(assert(ev.agent:ref()))
+    -- Agent events carry the agent's id on top of the view.
+    ev.data.agent_id = nil
+    record("agent", entry ~= nil and same(ev.data, entry.view), ev.data.cost)
+  end,
+})
+makima.api.create_autocmd("SessionViewChanged", {
+  callback = function(ev)
+    record("session", same(ev.data, makima.ui.session_view(ev.data.session_id)), ev.data.yolo)
+  end,
+})
+"#;
+
+/// The text of each bar item {plugin} shows, by id.
+fn bar_texts(host: &PluginHost, plugin: &str) -> BTreeMap<String, String> {
+    host.bar_reader()
+        .load_full()
+        .items
+        .iter()
+        .filter(|entry| &*entry.plugin == plugin)
+        .map(|entry| {
+            let text = entry
+                .item
+                .content
+                .iter()
+                .filter_map(|span| match &span.kind {
+                    BarSpanKind::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            (entry.id.clone(), text)
+        })
+        .collect()
+}
+
 /// Spawns an idle child of the root and opens its chat, which becomes the
 /// active one.
 fn spawn_child_chat(event_loop: &mut EventLoop<'_>) -> AgentId {
@@ -104,7 +171,7 @@ fn probe_events(event_loop: &mut EventLoop<'_>) -> RequestProbe {
 }
 
 fn view_events(probe: &RequestProbe) -> Vec<(String, Value)> {
-    std::iter::from_fn(|| probe.try_recv_autocmd())
+    iter::from_fn(|| probe.try_recv_autocmd())
         .filter(|(event, _)| event == AGENT_VIEW_CHANGED || event == SESSION_VIEW_CHANGED)
         .collect()
 }
@@ -154,28 +221,45 @@ fn late_plugin_seeds_from_view_lists() {
             host.drain_tasks_for_test();
             host.load_source(LATE_PLUGIN, VIEW_MIRROR).unwrap();
 
-            let bar = host.bar_reader().load_full();
-            let items = |plugin: &str| -> BTreeMap<String, String> {
-                bar.items
-                    .iter()
-                    .filter(|entry| &*entry.plugin == plugin)
-                    .map(|entry| {
-                        let text = entry
-                            .item
-                            .content
-                            .iter()
-                            .filter_map(|span| match &span.kind {
-                                BarSpanKind::Text(text) => Some(text.as_str()),
-                                _ => None,
-                            })
-                            .collect();
-                        (entry.id.clone(), text)
-                    })
-                    .collect()
-            };
-            let early = items(EARLY_PLUGIN);
+            let early = bar_texts(host, EARLY_PLUGIN);
             assert_eq!(early.len(), 3, "one session and two chats: {early:?}");
-            assert_eq!(items(LATE_PLUGIN), early);
+            assert_eq!(bar_texts(host, LATE_PLUGIN), early);
+        },
+    );
+}
+
+#[test]
+fn view_event_handler_reads_matching_snapshot() {
+    let harness = RuntimeHarness::new();
+    harness._host.load_source(VIEW_CHECKER, VIEW_CHECK).unwrap();
+    run_event_loop_with_host(
+        harness,
+        |harness| harness.runtime(harness.session()),
+        |event_loop, host| {
+            event_loop.mark_views_dirty();
+            event_loop.publish_views();
+            host.drain_tasks_for_test();
+            let first = bar_texts(host, VIEW_CHECKER);
+            assert_eq!(first.len(), 2, "{first:?}");
+            assert!(
+                first.values().all(|text| text.starts_with(MATCHED)),
+                "{first:?}"
+            );
+
+            let app = &mut event_loop.sessions[0].app;
+            app.chats[0].cost = Some(CHAT_COST);
+            app.permissions.set_yolo(YOLO_ON);
+            event_loop.mark_views_dirty();
+            event_loop.publish_views();
+            host.drain_tasks_for_test();
+            let changed = bar_texts(host, VIEW_CHECKER);
+            assert_eq!(
+                changed.into_values().collect::<Vec<_>>(),
+                [
+                    format!("{MATCHED}{CHAT_COST}"),
+                    format!("{MATCHED}{YOLO_ON}")
+                ]
+            );
         },
     );
 }
@@ -330,6 +414,25 @@ fn view_events_fire_once_per_change() {
 }
 
 #[test]
+fn cadence_frames_do_not_rebuild_views() {
+    with_event_loop(|event_loop| {
+        let probe = probe_events(event_loop);
+        publish(event_loop, &probe);
+        event_loop.sessions[0].app.chats[0].cost = Some(CHAT_COST);
+
+        assert!(event_loop.settle_frame(false, true), "motion owes a paint");
+        assert!(
+            view_events(&probe).is_empty(),
+            "a frame owed to motion alone compares no views"
+        );
+        assert!(!event_loop.settle_frame(false, false));
+
+        assert!(event_loop.settle_frame(true, false));
+        assert_eq!(kinds(&view_events(&probe)), [AGENT_VIEW_CHANGED]);
+    });
+}
+
+#[test]
 fn retry_countdown_fires_no_view_events() {
     with_event_loop(|event_loop| {
         let probe = probe_events(event_loop);
@@ -418,5 +521,24 @@ fn closed_session_fires_closed_view() {
             publish(event_loop, &probe).is_empty(),
             "a closed session fires once and is dropped"
         );
+    });
+}
+
+#[test]
+fn closed_session_reports_session_closed() {
+    with_event_loop(|event_loop| {
+        let probe = probe_events(event_loop);
+        event_loop
+            .sessions
+            .push(test_runtime(model_named(OTHER_MODEL)));
+        publish(event_loop, &probe);
+        let other = event_loop.sessions.remove(1);
+        let session = other.id().to_string();
+
+        event_loop.publish_views();
+        release_runtime(other);
+
+        assert_eq!(probe.try_recv_session_closed(), Some(session));
+        assert_eq!(probe.try_recv_session_closed(), None);
     });
 }

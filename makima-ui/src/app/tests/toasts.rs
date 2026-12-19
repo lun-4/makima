@@ -4,8 +4,12 @@ use crate::components::toasts::{
 };
 use crate::theme;
 use makima_agent::SnapshotLine;
-use makima_lua::test_support::{ToastWriterHandle, probed_event_handle, toast_writer_pair};
+use makima_lua::test_support::{
+    RequestProbe, ToastWriterHandle, probed_event_handle, toast_writer_pair,
+};
 use makima_lua::{NoticeLevel, ToastEntry, ToastEvent, ToastScope, ToastSpec};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::style::{Modifier, Style};
 use ratatui::symbols::border::ROUNDED;
@@ -63,7 +67,7 @@ fn show_toasts(app: &mut App, entries: Vec<ToastEntry>) -> ToastWriterHandle {
     writer
 }
 
-fn probed_app() -> (App, makima_lua::test_support::RequestProbe) {
+fn probed_app() -> (App, RequestProbe) {
     let (handle, probe) = probed_event_handle();
     let mut app = build_app_with_handle(StateDir::from_path(env::temp_dir()), None, handle);
     bind_root(&mut app, parked_root());
@@ -71,8 +75,7 @@ fn probed_app() -> (App, makima_lua::test_support::RequestProbe) {
 }
 
 fn render_buffer(app: &mut App, width: u16) -> Buffer {
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, FRAME_HEIGHT)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(width, FRAME_HEIGHT)).unwrap();
     terminal.draw(|frame| app.view(frame)).unwrap();
     terminal.backend().buffer().clone()
 }

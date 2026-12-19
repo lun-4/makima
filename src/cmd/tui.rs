@@ -123,19 +123,25 @@ fn build_stack(
 ) -> Result<(Stack, Vec<String>)> {
     let mut warnings: Vec<String> = trust.warning.clone().into_iter().collect();
 
+    let headless = cli.print || cli.is_sdk_mode();
     let command_registry = makima_commands::CommandRegistry::new();
     let mut plugin_host = PluginHost::with_command_registry(
         BUNDLE,
         Arc::clone(ToolRegistry::global()),
         command_registry,
         !cli.no_jit,
-        if cli.print || cli.is_sdk_mode() {
+        if headless {
             HostUi::Sink(Box::new(HeadlessUi))
         } else {
             HostUi::Frontend
         },
     )
     .context("initialize lua plugin host")?;
+    // A notice raised while plugins load becomes a toast only once a
+    // renderer is attached; the frontend reads the toasts opened by then.
+    if !headless {
+        plugin_host.attach_toast_renderer();
+    }
 
     let (fallback_config, fallback_model) = fallback.unzip();
     let reloading = fallback_model.is_some();
@@ -746,6 +752,66 @@ mod tests {
     }
 
     const THIS_CWD: &str = "/here";
+    const LOAD_NOTICE: &str = "loaded";
+    /// Notifies once every built-in plugin, the toasts plugin included, has
+    /// loaded, while the stack is still being built.
+    const NOTIFY_ON_LOAD: &str = r#"
+        makima.api.create_autocmd("PluginsLoaded", {
+          callback = function()
+            makima.notify("loaded")
+          end,
+        })
+    "#;
+
+    #[test]
+    fn notice_during_plugin_load_becomes_toast() {
+        use clap::Parser;
+        use makima_config::project::{GatedFile, TrustMode};
+        use makima_lua::test_support::PluginHostTestExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(tmp.path().join("state"));
+        let project = tmp.path().join("project");
+        let config_dir = project.join(PROJECT_DIR);
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::write(
+            config_dir.join(GatedFile::InitLua.file_name()),
+            NOTIFY_ON_LOAD,
+        )
+        .unwrap();
+        let trust = project::apply_answer(
+            &storage,
+            project::resolve(&storage, &project, TrustMode::Consult),
+            TrustAnswer::Trust,
+        );
+
+        let (stack, _) = build_stack(
+            &Cli::parse_from(["makima"]),
+            &project,
+            &storage,
+            &ModelTiers::default(),
+            &trust,
+            None,
+        )
+        .unwrap();
+        stack.plugin_host.drain_tasks_for_test();
+
+        let toasts = stack.plugin_host.attach_toast_renderer().load_full();
+        let bodies: Vec<String> = toasts
+            .entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .spec
+                    .body
+                    .spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(bodies, [LOAD_NOTICE]);
+    }
 
     #[test_case(Some(TrustAnswer::Trust); "saved_trusted")]
     #[test_case(Some(TrustAnswer::Never); "saved_untrusted")]

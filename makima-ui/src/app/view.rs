@@ -61,6 +61,7 @@ struct ViewLayout {
 impl App {
     pub fn view(&mut self, frame: &mut Frame) {
         self.hits.clear();
+        self.bar_rects.clear();
         self.float_mgr.begin_frame();
         self.sync_focused_queue();
         // This frame draws the cwd it moves to, so no other frame is owed.
@@ -111,7 +112,7 @@ impl App {
         let toast_snapshot = self.toasts.shared();
         let stack = toast_snapshot.as_deref().map_or_else(Vec::new, |snapshot| {
             toasts::layout(
-                toasts::visible(snapshot, self.state.projection.id),
+                toasts::visible(snapshot, &self.session_key),
                 layout.toast_area,
             )
         });
@@ -263,9 +264,9 @@ impl App {
     }
 
     /// Who the bars are drawn for: the focused session and the chat on screen.
-    pub(super) fn bar_viewer(&self, render_chat: usize) -> bar::Viewer {
+    pub(super) fn bar_viewer(&self, render_chat: usize) -> bar::Viewer<'_> {
         bar::Viewer {
-            session: self.state.projection.id,
+            session: &self.session_key,
             agent: self.chats[render_chat].agent_id,
             suppress_provider: self.suppress_provider_items.load(Ordering::Acquire),
         }
@@ -275,28 +276,46 @@ impl App {
         let Some(snapshot) = self.bar.shared() else {
             return;
         };
-        let viewer = self.bar_viewer(render_chat);
         let clock = bar::Clock::now();
+        let top_row = layout.bar_top_area.height > 0;
+        let viewer = self.bar_viewer(render_chat);
+        let bars = [
+            (BarRow::Top, layout.bar_top_area),
+            (BarRow::Bottom, layout.bar_bottom_area),
+        ]
+        .map(|(row, area)| {
+            let placed = if area.height == 0 {
+                Vec::new()
+            } else {
+                let items = bar::visible(&snapshot.items, &viewer);
+                bar::layout_bar(items, row, top_row, area.width, &clock)
+            };
+            (area, placed)
+        });
         let hovered = match self.hover {
             Some(ClickTarget::BarItem(handle)) => Some(handle),
             _ => None,
         };
-        let top_row = layout.bar_top_area.height > 0;
-        for (row, area) in [
-            (BarRow::Top, layout.bar_top_area),
-            (BarRow::Bottom, layout.bar_bottom_area),
-        ] {
-            if area.height == 0 {
-                continue;
-            }
-            let items = bar::visible(&snapshot.items, &viewer);
-            let placed = bar::layout_bar(items, row, top_row, area.width, &clock);
-            bar::render(frame.buffer_mut(), area, &placed, &clock, hovered);
-            for item in placed.iter().filter(|item| item.entry.clickable) {
-                self.hits
-                    .push(item.rect(area), ClickTarget::BarItem(item.entry.handle));
+        for (area, placed) in &bars {
+            bar::render(frame.buffer_mut(), *area, placed, &clock, hovered);
+            for item in placed {
+                let rect = item.rect(*area);
+                self.bar_rects.push((item.entry.handle, rect));
+                if item.entry.clickable {
+                    self.hits
+                        .push(rect, ClickTarget::BarItem(item.entry.handle));
+                }
             }
         }
+    }
+
+    /// Where the bar item with {handle} sits in the last frame, clickable or
+    /// not.
+    pub(super) fn bar_item_rect(&self, handle: u32) -> Option<Rect> {
+        self.bar_rects
+            .iter()
+            .find(|(placed, _)| *placed == handle)
+            .map(|(_, rect)| *rect)
     }
 
     pub(super) fn resolve_render_chat(&self) -> usize {

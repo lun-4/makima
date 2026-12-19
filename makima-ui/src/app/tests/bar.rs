@@ -5,6 +5,8 @@ use makima_lua::test_support::{
     BarWriterHandle, RequestProbe, bar_writer_pair, probed_event_handle,
 };
 use makima_lua::{BarEntry, BarItem, BarRow, BarScope, BarSide, BarSpan, BarSpanKind};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::style::Modifier;
 use test_case::test_case;
@@ -107,11 +109,7 @@ fn bottom_row(app: &mut App) -> String {
 }
 
 fn render_buffer(app: &mut App) -> Buffer {
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
-        FRAME_WIDTH,
-        FRAME_HEIGHT,
-    ))
-    .unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(FRAME_WIDTH, FRAME_HEIGHT)).unwrap();
     terminal.draw(|frame| app.view(frame)).unwrap();
     terminal.backend().buffer().clone()
 }
@@ -276,6 +274,24 @@ fn missing_anchor_falls_back(anchor: Option<u32>) {
         (0, FRAME_HEIGHT - 1),
         "bottom left, above the bottom bar row"
     );
+}
+
+#[test]
+fn anchor_on_non_clickable_item_opens_at_item() {
+    let mut anchor = entry(PLAIN, GLOBAL_TEXT, BarScope::Global);
+    anchor.item.bar = BarRow::Top;
+    let (mut app, _probe) = probed_bar_app(vec![anchor]);
+    render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
+    assert_eq!(
+        app.hits.rect_of(ClickTarget::BarItem(PLAIN)),
+        None,
+        "the item takes no clicks"
+    );
+    let item = app.bar_item_rect(PLAIN).expect("the item is placed");
+
+    app.run_anchored_builtin(BuiltinAction::ModeMenu, Some(PLAIN));
+    let area = menu_area(&mut app);
+    assert_eq!((area.x, area.y), (item.x, item.bottom()), "below the item");
 }
 
 #[test]

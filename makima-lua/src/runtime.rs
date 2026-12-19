@@ -28,8 +28,8 @@ mod watchdog;
 mod worker;
 pub(crate) use self::async_task::{DeferQueue, DeferredCallback, PendingAsyncTask, TaskCall};
 pub(crate) use self::plugins::{
-    LoadingPlugin, committed_plugin_generation, loading_plugin_generation, loading_plugin_is,
-    require_plugin_load,
+    LoadingPlugin, committed_plugin_generation, loading_plugin, loading_plugin_generation,
+    loading_plugin_is, require_plugin_load,
 };
 pub(crate) use self::request::{Lane, Request, RequestLanes, RequestTx, SplashFrameRequest};
 pub(crate) use self::task::{

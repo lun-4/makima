@@ -87,6 +87,8 @@ use makima_agent::{
     McpPromptRef, McpSnapshotReader, Post, SharedBuf, SharedMessages, SubagentInfo, ToolDoneEvent,
     ToolOutput,
 };
+#[cfg(test)]
+use makima_commands::CommandOutcome;
 use makima_commands::{
     AgentTurn, BuiltinOperation, CommandAttachment, CommandContent, CommandError,
     HostContextRequest, HostContextResponse, HostRequest, HostResponse, SlashClass, TargetHandle,
@@ -438,6 +440,9 @@ pub struct App {
     pub(super) menu: Menu,
     pub status: Status,
     pub(crate) state: session_state::SessionState,
+    /// The session's id as plugins write it in a scope, kept so matching a
+    /// scope never formats the id.
+    session_key: String,
     /// The config the root was seeded with, shown until the root answers.
     seed_config: Arc<makima_agent::EffectiveAgentConfig>,
     pub exit_request: ExitRequest,
@@ -455,6 +460,9 @@ pub struct App {
     pub(crate) run_context_window: Option<u32>,
     pub(super) zones: ZoneRegistry,
     pub(super) hits: HitRegistry,
+    /// Every bar item the last frame placed, so an action can anchor to one
+    /// that takes no clicks.
+    bar_rects: Vec<(u32, Rect)>,
     pub(super) pending_click: Option<(ClickTarget, Position)>,
     scroll_drag: Option<mouse::ScrollDrag>,
     pub(super) hover: Option<ClickTarget>,
@@ -681,6 +689,7 @@ impl App {
             storage_refusal: None,
             menu: Menu::default(),
             status: Status::Idle,
+            session_key: state.projection.id.to_string(),
             state,
             tool_filter: ToolFilter::from_config(agent_config, &config.model, &[]),
             seed_config: Arc::new(config),
@@ -695,6 +704,7 @@ impl App {
             run_context_window: None,
             zones: ZoneRegistry::new(),
             hits: HitRegistry::default(),
+            bar_rects: Vec::new(),
             pending_click: None,
             scroll_drag: None,
             hover: None,
@@ -2488,7 +2498,7 @@ impl App {
         action: BuiltinAction,
         anchor: Option<u32>,
     ) -> Vec<Action> {
-        let anchor = anchor.and_then(|handle| self.hits.rect_of(ClickTarget::BarItem(handle)));
+        let anchor = anchor.and_then(|handle| self.bar_item_rect(handle));
         match action {
             BuiltinAction::FilePicker => {
                 self.file_picker.open(&self.focused_cwd().to_string_lossy());
@@ -3702,20 +3712,17 @@ impl App {
                 crate::command_runtime::CommandEvent::Outcome {
                     outcome, admission, ..
                 } => match outcome {
-                    makima_commands::CommandOutcome::AgentTurn(turn) => {
+                    CommandOutcome::AgentTurn(turn) => {
                         actions.extend(self.submit_command_turn(turn, admission.as_deref()))
                     }
-                    makima_commands::CommandOutcome::IsolatedTurn(turn) => {
+                    CommandOutcome::IsolatedTurn(turn) => {
                         actions.extend(self.submit_isolated_turn(turn, admission.as_deref()))
                     }
-                    makima_commands::CommandOutcome::FrontendFeedback(feedback) => {
+                    CommandOutcome::FrontendFeedback(feedback) => {
                         self.present_frontend_feedback(feedback)
                     }
-                    makima_commands::CommandOutcome::Failed(error) => {
-                        self.notify(Notice::error(error.to_string()))
-                    }
-                    makima_commands::CommandOutcome::ManualCompaction(_)
-                    | makima_commands::CommandOutcome::Completed => break,
+                    CommandOutcome::Failed(error) => self.notify(Notice::error(error.to_string())),
+                    CommandOutcome::ManualCompaction(_) | CommandOutcome::Completed => break,
                 },
             }
         }

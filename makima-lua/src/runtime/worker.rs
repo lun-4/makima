@@ -25,9 +25,10 @@ use crate::api::options::collect_plugin_options;
 use crate::api::registry::release_keys;
 use crate::api::session_option::validate_option_value;
 use crate::api::tool::ToolCallReply;
-use crate::api::ui::bar::{BarReader, BarWriter};
+use crate::api::top::deliver_host_notice;
+use crate::api::ui::bar::{self, BarReader, BarWriter};
 use crate::api::ui::label::{LabelPolicies, run_policy};
-use crate::api::ui::toast::{ToastReader, ToastWriter};
+use crate::api::ui::toast::{self, ToastReader, ToastWriter};
 use crate::api::ui::view::FrontendViewStore;
 use crate::api::util::command::{CommandEntry, CommandGenerationMap, HintWriter, UiAction};
 use crate::api::util::ctx::LuaCtx;
@@ -786,7 +787,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             .detach();
                         }
                         Request::ClickRegion { id } => {
-                            if let Some(func) = crate::api::ui::bar::click_callback(&rt.lua, id) {
+                            if let Some(func) = bar::click_callback(&rt.lua, id) {
                                 let handle = TaskCell::new(CancelToken::none(), None, None)
                                     .into_handle();
                                 let lua = rt.lua.clone();
@@ -809,10 +810,14 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             }
                         }
                         Request::ToastEvent { id, event } => {
-                            crate::api::ui::toast::deliver_event(&rt.lua, id, event);
+                            toast::deliver_event(&rt.lua, id, event);
                         }
                         Request::Notify { session_id, notice } => {
-                            crate::api::top::deliver_host_notice(&rt.lua, session_id, notice);
+                            deliver_host_notice(&rt.lua, session_id, notice);
+                        }
+                        Request::SessionClosed { session_id } => {
+                            toast::drop_session(&rt.lua, &session_id);
+                            bar::drop_session(&rt.lua, &session_id);
                         }
                         Request::ObserveAgents(manager) => {
                             crate::agent_autocmd::observe(&rt.lua, &manager);
@@ -827,7 +832,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                 if let Some(mut hooks) = rt.lua.app_data_mut::<crate::hook::AgentHooks>() {
                                     hooks.set(&rt.lua, agent.id(), None);
                                 }
-                                crate::api::ui::bar::drop_agent(&rt.lua, agent.id());
+                                bar::drop_agent(&rt.lua, agent.id());
                             }
                             dispatch_host_autocmd(&rt.lua, &event, &data, agent.as_ref());
                             let root = agent.as_ref().is_none_or(|agent| {
@@ -876,7 +881,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                 let _ = tx.try_send(UiAction::ProviderUsageAck(
                                     crate::ProviderUsageAck {
                                         invalidation,
-                                        bar_generation: crate::api::ui::bar::generation(&rt.lua),
+                                        bar_generation: bar::generation(&rt.lua),
                                     },
                                 ));
                             }

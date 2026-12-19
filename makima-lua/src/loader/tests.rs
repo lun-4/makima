@@ -1,4 +1,5 @@
 use super::*;
+use crate::BarSpanKind;
 use crate::api::agent::create_agent_table;
 use crate::api::util::ctx::LuaCtx;
 use crate::bundle::BUNDLE;
@@ -1448,7 +1449,7 @@ fn usage_figures_survive_only_a_refresh_of_their_provider(provider_id: &str, exp
         .iter()
         .flat_map(|entry| &entry.item.content)
         .filter_map(|span| match &span.kind {
-            crate::BarSpanKind::Text(text) => Some(text.as_str()),
+            BarSpanKind::Text(text) => Some(text.as_str()),
             _ => None,
         })
         .collect();

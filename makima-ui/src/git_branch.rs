@@ -1,8 +1,11 @@
 //! The git branch of a session's working directory, watched so a checkout
 //! made elsewhere shows up without reading the disk every frame.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
+use flume::Receiver;
+use makima_storage::paths;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::repaint::Dirty;
@@ -22,7 +25,7 @@ struct BranchWatcher {
     /// Nothing reads this field. It is here so it dies with its owner, and
     /// dropping it stops notify's event thread and closes the inotify fd.
     _watcher: RecommendedWatcher,
-    rx: flume::Receiver<()>,
+    rx: Receiver<()>,
 }
 
 impl GitBranch {
@@ -78,7 +81,7 @@ impl GitBranch {
 }
 
 fn collapse_home(path: &str) -> String {
-    let Some(home) = makima_storage::paths::home() else {
+    let Some(home) = paths::home() else {
         return path.to_string();
     };
     collapse_home_with(path, &home.to_string_lossy())
@@ -91,7 +94,7 @@ fn collapse_home_with(path: &str, home: &str) -> String {
 }
 
 fn detect_branch(cwd: &Path) -> Option<String> {
-    let head = std::fs::read_to_string(find_git_dir(cwd)?.join(HEAD_FILE)).ok()?;
+    let head = fs::read_to_string(find_git_dir(cwd)?.join(HEAD_FILE)).ok()?;
     let head = head.trim();
     head.strip_prefix(HEAD_REF_PREFIX)
         .map(str::to_string)
@@ -107,7 +110,7 @@ fn find_git_dir(cwd: &Path) -> Option<PathBuf> {
         }
         if git.is_file() {
             // Linked worktrees store a pointer here instead of a Git directory.
-            let contents = std::fs::read_to_string(git).ok()?;
+            let contents = fs::read_to_string(git).ok()?;
             let path = contents.trim().strip_prefix(GITDIR_PREFIX)?;
             let path = Path::new(path);
             return Some(if path.is_absolute() {
@@ -138,8 +141,9 @@ fn watch_branch(cwd: &Path) -> Option<BranchWatcher> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::time::{Duration, Instant};
+
+    use flume::RecvTimeoutError;
 
     use super::*;
     use tempfile::TempDir;
@@ -241,13 +245,13 @@ mod tests {
     /// Dropping a watcher only asks notify's event thread to stop, and the
     /// sender dies on that thread, so wait for the channel to close instead of
     /// asserting on the spot.
-    fn assert_watcher_dropped(rx: &flume::Receiver<()>) {
+    fn assert_watcher_dropped(rx: &Receiver<()>) {
         let deadline = Instant::now() + WATCHER_SHUTDOWN_TIMEOUT;
         loop {
             match rx.recv_deadline(deadline) {
-                Err(flume::RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => return,
                 Ok(()) => {}
-                Err(flume::RecvTimeoutError::Timeout) => {
+                Err(RecvTimeoutError::Timeout) => {
                     panic!("the replaced watcher kept its event thread alive")
                 }
             }

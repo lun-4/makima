@@ -225,6 +225,11 @@ pub(crate) enum Request {
         session_id: String,
         notice: HostNotice,
     },
+    /// The frontend closed session {session_id}, so what is scoped to it can
+    /// never show again.
+    SessionClosed {
+        session_id: String,
+    },
     RunKeybindCallback {
         id: u64,
         target: Option<Box<crate::orchestration::TrustedTarget>>,

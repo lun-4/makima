@@ -24,6 +24,7 @@ use crate::api::util::lua_serde::{
     error_text, from_lua, from_lua_data, reject_unknown_callbacks, table_expected,
 };
 use crate::api::util::pair::{Pair, err_pair, try_pair};
+use crate::runtime::committed_plugin_generation;
 
 pub(crate) const ON_CLICK_TYPE_ERR: &str = "on_click: expected a function";
 pub(crate) const AGENT_SCOPE_ERR: &str =
@@ -181,13 +182,41 @@ struct StoredItem {
 /// remove it.
 type Change<T> = (String, Option<(BarItem, Option<T>)>);
 
+/// An item's owner and id.
+type ItemKey = (Arc<str>, String);
+
 /// Every live item by owner and id. Each mutation that changes something
 /// publishes once before it returns, and hands back the click callbacks
 /// nobody needs any more.
+///
+/// While a copy of a plugin loads, the items of the live copy it replaces or
+/// removes wait in `displaced`: a failed load puts them back, a committed
+/// one releases them.
 pub(crate) struct BarStore {
     next_handle: u32,
-    items: BTreeMap<(Arc<str>, String), StoredItem>,
+    items: BTreeMap<ItemKey, StoredItem>,
+    /// The load generation of each plugin copy that is loading.
+    loading: BTreeMap<Arc<str>, u64>,
+    displaced: BTreeMap<ItemKey, StoredItem>,
     writer: BarWriter,
+}
+
+/// The click key of {stored}, which leaves the store, unless a loading copy
+/// at {loading} replaces an item of another copy: then {stored} waits in
+/// {displaced} for the load to settle.
+fn retire(
+    displaced: &mut BTreeMap<ItemKey, StoredItem>,
+    key: &ItemKey,
+    stored: StoredItem,
+    loading: Option<u64>,
+) -> Option<RegistryKey> {
+    if loading.is_some_and(|generation| stored.generation != Some(generation))
+        && !displaced.contains_key(key)
+    {
+        displaced.insert(key.clone(), stored);
+        return None;
+    }
+    stored.on_click
 }
 
 impl BarStore {
@@ -195,6 +224,8 @@ impl BarStore {
         Self {
             next_handle: 0,
             items: BTreeMap::new(),
+            loading: BTreeMap::new(),
+            displaced: BTreeMap::new(),
             writer,
         }
     }
@@ -214,13 +245,21 @@ impl BarStore {
         generation: Option<u64>,
         changes: Vec<Change<RegistryKey>>,
     ) -> Vec<RegistryKey> {
+        let loading = generation.filter(|generation| self.loading.get(plugin) == Some(generation));
         let mut released = Vec::new();
         let mut changed = false;
         for (id, change) in changes {
             let key = (Arc::clone(plugin), id);
+            if loading.is_none() {
+                released.extend(
+                    self.displaced
+                        .remove(&key)
+                        .and_then(|stored| stored.on_click),
+                );
+            }
             let Some((item, on_click)) = change else {
-                if let Some(stored) = self.items.remove(&key) {
-                    released.extend(stored.on_click);
+                if let Some((key, stored)) = self.items.remove_entry(&key) {
+                    released.extend(retire(&mut self.displaced, &key, stored, loading));
                     changed = true;
                 }
                 continue;
@@ -236,13 +275,21 @@ impl BarStore {
             match self.items.entry(key) {
                 Entry::Occupied(mut slot) => {
                     let entry = entry(slot.get().entry.handle, &slot.key().1);
-                    let stored = slot.get_mut();
-                    stored.generation = generation;
-                    released.extend(mem::replace(&mut stored.on_click, on_click));
-                    if *stored.entry != entry {
-                        stored.entry = Arc::new(entry);
+                    let entry = if *slot.get().entry == entry {
+                        Arc::clone(&slot.get().entry)
+                    } else {
                         changed = true;
-                    }
+                        Arc::new(entry)
+                    };
+                    let replaced = mem::replace(
+                        slot.get_mut(),
+                        StoredItem {
+                            generation,
+                            on_click,
+                            entry,
+                        },
+                    );
+                    released.extend(retire(&mut self.displaced, slot.key(), replaced, loading));
                 }
                 Entry::Vacant(slot) => {
                     self.next_handle += 1;
@@ -262,6 +309,8 @@ impl BarStore {
         released
     }
 
+    /// Removes the items {doomed} picks, displaced ones included, and
+    /// publishes if a live one went.
     fn remove_where(&mut self, doomed: impl Fn(&StoredItem) -> bool) -> Vec<RegistryKey> {
         let removed: Vec<StoredItem> = self
             .items
@@ -273,8 +322,70 @@ impl BarStore {
         }
         removed
             .into_iter()
+            .chain(
+                self.displaced
+                    .extract_if(.., |_, stored| doomed(stored))
+                    .map(|(_, stored)| stored),
+            )
             .filter_map(|stored| stored.on_click)
             .collect()
+    }
+
+    /// The ids {plugin} holds, displaced ones included.
+    fn ids_of(&self, plugin: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .items
+            .keys()
+            .chain(self.displaced.keys())
+            .filter(|(owner, _)| owner.as_ref() == plugin)
+            .map(|(_, id)| id.clone())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// Drops what the copy of {plugin} at load {generation} set and puts back
+    /// the live copy's items it replaced or removed.
+    fn abort_load(&mut self, plugin: &str, generation: u64) -> Vec<RegistryKey> {
+        self.loading.remove(plugin);
+        let failed: Vec<StoredItem> = self
+            .items
+            .extract_if(.., |(owner, _), stored| {
+                owner.as_ref() == plugin && stored.generation == Some(generation)
+            })
+            .map(|(_, stored)| stored)
+            .collect();
+        let mut changed = !failed.is_empty();
+        let mut released: Vec<RegistryKey> = failed
+            .into_iter()
+            .filter_map(|stored| stored.on_click)
+            .collect();
+        let restored: Vec<(ItemKey, StoredItem)> = self
+            .displaced
+            .extract_if(.., |(owner, _), _| owner.as_ref() == plugin)
+            .collect();
+        for (key, stored) in restored {
+            match self.items.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(stored);
+                    changed = true;
+                }
+                Entry::Occupied(_) => released.extend(stored.on_click),
+            }
+        }
+        if changed {
+            self.publish();
+        }
+        released
+    }
+
+    /// Keeps only what the copy of {plugin} committing at {generation} set.
+    fn commit_load(&mut self, plugin: &str, generation: u64) -> Vec<RegistryKey> {
+        self.loading.remove(plugin);
+        self.remove_where(|stored| {
+            stored.entry.plugin.as_ref() == plugin && stored.generation != Some(generation)
+        })
     }
 }
 
@@ -282,6 +393,7 @@ impl PluginRegistry for BarStore {
     type Released = Vec<RegistryKey>;
 
     fn clear_plugin(&mut self, plugin: &str) -> Vec<RegistryKey> {
+        self.loading.remove(plugin);
         self.remove_where(|stored| stored.entry.plugin.as_ref() == plugin)
     }
 
@@ -304,29 +416,49 @@ pub(crate) fn generation(lua: &Lua) -> u64 {
         .unwrap_or_default()
 }
 
-/// Drops the items scoped to {agent}, which can never show again.
-pub(crate) fn drop_agent(lua: &Lua, agent: AgentId) {
+/// Runs {f} on the store and releases the click keys it takes out.
+fn release_taken(lua: &Lua, f: impl FnOnce(&mut BarStore) -> Vec<RegistryKey>) {
     let keys = lua
         .app_data_mut::<BarStore>()
-        .map(|mut store| {
-            store.remove_where(|stored| stored.entry.item.scope == BarScope::Agent(agent))
-        })
+        .map(|mut store| f(&mut store))
         .unwrap_or_default();
     release_keys(lua, keys);
+}
+
+/// Drops the items scoped to {agent}, which can never show again.
+pub(crate) fn drop_agent(lua: &Lua, agent: AgentId) {
+    release_taken(lua, |store| {
+        store.remove_where(|stored| stored.entry.item.scope == BarScope::Agent(agent))
+    });
+}
+
+/// Drops the items scoped to {session}, which closed.
+pub(crate) fn drop_session(lua: &Lua, session: &str) {
+    release_taken(lua, |store| {
+        store.remove_where(
+            |stored| matches!(&stored.entry.item.scope, BarScope::Session(id) if id == session),
+        )
+    });
+}
+
+/// Starts tracking what the copy of {plugin} at load {generation} changes,
+/// so a failed load can be undone.
+pub(crate) fn begin_load(lua: &Lua, plugin: &Arc<str>, generation: u64) {
+    if let Some(mut store) = lua.app_data_mut::<BarStore>() {
+        store.loading.insert(Arc::clone(plugin), generation);
+    }
+}
+
+/// Undoes what the failed copy of {plugin} at load {generation} did to the
+/// bar: its items go, with their click keys, and the live copy's come back.
+pub(crate) fn abort_load(lua: &Lua, plugin: &str, generation: u64) {
+    release_taken(lua, |store| store.abort_load(plugin, generation));
 }
 
 /// Drops the items of {plugin} that a copy older than the one committing at
 /// {generation} set, so a reload keeps only what the new copy shows.
 pub(crate) fn retire_older_copies(lua: &Lua, plugin: &str, generation: u64) {
-    let keys = lua
-        .app_data_mut::<BarStore>()
-        .map(|mut store| {
-            store.remove_where(|stored| {
-                stored.entry.plugin.as_ref() == plugin && stored.generation != Some(generation)
-            })
-        })
-        .unwrap_or_default();
-    release_keys(lua, keys);
+    release_taken(lua, |store| store.commit_load(plugin, generation));
 }
 
 /// The handle of {plugin}'s item {id}, while it shows.
@@ -341,16 +473,18 @@ pub(crate) fn handle_of(lua: &Lua, plugin: &Arc<str>, id: &str) -> Option<u32> {
     )
 }
 
-/// The `on_click` of the item with {handle}.
+/// The `on_click` of the item with {handle}, while the copy of its plugin
+/// that set it is the committed one.
 pub(crate) fn click_callback(lua: &Lua, handle: u32) -> Option<Function> {
     let store = lua.app_data_ref::<BarStore>()?;
-    let key = store
+    let stored = store
         .items
         .values()
-        .find(|stored| stored.entry.handle == handle)?
-        .on_click
-        .as_ref()?;
-    lua.registry_value(key).ok()
+        .find(|stored| stored.entry.handle == handle)?;
+    if stored.generation != committed_plugin_generation(lua, &stored.entry.plugin) {
+        return None;
+    }
+    lua.registry_value(stored.on_click.as_ref()?).ok()
 }
 
 /// `content`: a plain string, or a list of spans.
@@ -620,10 +754,12 @@ fn apply(lua: &Lua, plugin: &Arc<str>, changes: Vec<Change<Function>>) -> LuaRes
 /// shrinks or hides it when the bar is too narrow, animates its spinner
 /// and timers, and runs `on_click` when the user clicks it. Items belong to
 /// your plugin: another plugin can use the same id, unloading your plugin
-/// removes yours, and a reload keeps only the ones the new copy sets.
+/// removes yours, and a reload keeps only the ones the new copy sets. A
+/// load that fails leaves the bar as it was before the load.
 ///
 /// Delegated tool handlers cannot show items. An item scoped to an agent
-/// goes away when that agent closes.
+/// goes away when that agent closes, and one scoped to a session when that
+/// session closes.
 ///
 /// @param id string Your name for the item.
 /// @param item table Item fields:
@@ -692,9 +828,17 @@ fn update(lua: &Lua, #[ctx] plugin: Arc<str>, batch: BarBatch) -> LuaResult<Pair
 #[lua_fn]
 fn clear(lua: &Lua, #[ctx] plugin: Arc<str>, id: Option<String>) -> LuaResult<Pair<bool>> {
     try_pair!(require_trusted_bar_authority(lua));
-    let released = with_store(lua, |store| match id {
-        Some(id) => store.apply(&plugin, None, vec![(id, None)]),
-        None => store.clear_plugin(&plugin),
+    let generation = registering_copy(lua, &plugin);
+    let released = with_store(lua, |store| {
+        let ids = match id {
+            Some(id) => vec![id],
+            None => store.ids_of(&plugin),
+        };
+        store.apply(
+            &plugin,
+            generation,
+            ids.into_iter().map(|id| (id, None)).collect(),
+        )
     })?;
     release_keys(lua, released);
     Ok((Some(true), None))

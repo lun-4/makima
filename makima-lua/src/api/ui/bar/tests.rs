@@ -9,6 +9,7 @@ use test_case::test_case;
 
 use super::*;
 use crate::PluginHost;
+use crate::agent_autocmd::AGENT_CLOSED_EVENT;
 use crate::agent_errors::AgentApiError;
 use crate::api::ui::{UNKNOWN_ANCHOR_ERR, create_ui_table};
 use crate::api::util::command::{
@@ -25,7 +26,7 @@ const ITEM_ID: &str = "item";
 const MISSING_ID: &str = "missing";
 const PROBE_EVENT: &str = "BarProbe";
 const SET_OK: &str = "true|nil";
-const TRUSTED_AUTHORITY_REQUIRED: &str = AgentApiError::TrustedAuthorityRequired.message();
+const BAR_AUTHORITY_REQUIRED: &str = AgentApiError::BarAuthorityRequired.message();
 const MISSING_BAR_ERR: &str = "missing field `bar`";
 const BAD_BAR_ERR: &str = "bar: unknown variant `middle`";
 const BAD_TRUNCATE_ERR: &str = "truncate: unknown variant `middle`";
@@ -87,6 +88,26 @@ assert(makima.ui.bar.update({
 const NEW_COPY_SOURCE: &str = r#"
 assert(makima.ui.bar.set("a", { bar = "bottom", side = "left", order = 1, content = "a" }))
 "#;
+
+/// A copy that clears `a`, replaces `b`, adds `d`, then fails. Its
+/// `on_click`s alone hold its window.
+const FAILED_COPY_SOURCE: &str = r#"
+local win
+win = makima.ui.open_win(makima.ui.buf(), {})
+assert(makima.ui.bar.update({
+  a = false,
+  b = {
+    bar = "top", side = "right", order = 9, content = "failed b",
+    on_click = function() win:set_cursor(2) end,
+  },
+  d = {
+    bar = "top", side = "right", order = 9, content = "d",
+    on_click = function() win:set_cursor(2) end,
+  },
+}))
+error("the load fails")
+"#;
+const LIVE_CLICKABLE_ID: &str = "b";
 
 const USAGE_ITEM_SOURCE: &str = r#"
 makima.usage.on_change(function(snapshot)
@@ -371,7 +392,7 @@ fn bar_set_refuses_delegated_and_id_string_agent() {
         let (ok, err) = call(&lua, &source);
         assert_eq!(
             (ok, err.as_deref()),
-            (None, Some(TRUSTED_AUTHORITY_REQUIRED)),
+            (None, Some(BAR_AUTHORITY_REQUIRED)),
             "{source}"
         );
     }
@@ -430,11 +451,7 @@ fn agent_closed_drops_agent_items_and_keys() {
     host.collect_garbage_for_test().unwrap();
     assert!(window.is_empty(), "the item's on_click holds the window");
 
-    events.fire_agent_autocmd(
-        crate::agent_autocmd::AGENT_CLOSED_EVENT,
-        root.clone(),
-        serde_json::json!({}),
-    );
+    events.fire_agent_autocmd(AGENT_CLOSED_EVENT, root.clone(), serde_json::json!({}));
     host.wait_for_worker_barrier_for_test();
     assert_eq!(ids(&reader), owned(&[(OWNER, "global")]));
     host.collect_garbage_for_test().unwrap();
@@ -525,6 +542,42 @@ fn reload_drops_old_copy_items() {
         matches!(window.try_recv(), Ok(WinCommand::Close)),
         "b's on_click was released and collected"
     );
+}
+
+#[test_case(false ; "first_load")]
+#[test_case(true ; "reload")]
+fn failed_load_restores_bar_items_and_releases_keys(reload: bool) {
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let reader = host.bar_reader();
+    let actions = host.ui_action_rx();
+    let live = reload.then(|| {
+        host.load_source(OWNER, OLD_COPY_SOURCE).unwrap();
+        opened_window(&actions)
+    });
+    let before = reader.load_full();
+
+    assert!(host.load_source(OWNER, FAILED_COPY_SOURCE).is_err());
+    let failed = opened_window(&actions);
+    assert_eq!(reader.load_full().items, before.items);
+    host.collect_garbage_for_test().unwrap();
+    assert!(
+        matches!(failed.try_recv(), Ok(WinCommand::Close)),
+        "the failed copy's on_click keys were released and collected"
+    );
+
+    if let Some(live) = live {
+        assert!(live.is_empty(), "the live copy's on_click holds its window");
+        let clickable = before
+            .items
+            .iter()
+            .find(|entry| entry.id == LIVE_CLICKABLE_ID)
+            .unwrap();
+        host.event_handle().click_region(clickable.handle);
+        assert!(
+            matches!(live.recv_timeout(HANG_GUARD), Ok(WinCommand::SetCursor(_))),
+            "the restored item runs the live copy's on_click"
+        );
+    }
 }
 
 #[test]

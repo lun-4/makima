@@ -12,15 +12,17 @@ use crate::terminal;
 
 use super::EventLoop;
 
+const UNHANDLED_NOTICE: &str = "unhandled notice";
+
 impl UiSink for EventLoop<'_> {
     /// The TUI shows notices only through a `makima.notify` handler, so one
     /// that reaches here had none or was declined. It is logged, never posted
     /// back to Lua, where it would come straight back.
     fn notify(&mut self, text: String, level: NoticeLevel) {
         match level {
-            NoticeLevel::Info => tracing::info!(notice = %text, "unhandled notice"),
-            NoticeLevel::Warn => tracing::warn!(notice = %text, "unhandled notice"),
-            NoticeLevel::Error => tracing::error!(notice = %text, "unhandled notice"),
+            NoticeLevel::Info => tracing::info!(notice = %text, "{UNHANDLED_NOTICE}"),
+            NoticeLevel::Warn => tracing::warn!(notice = %text, "{UNHANDLED_NOTICE}"),
+            NoticeLevel::Error => tracing::error!(notice = %text, "{UNHANDLED_NOTICE}"),
         }
     }
 

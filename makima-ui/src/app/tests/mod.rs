@@ -48,7 +48,10 @@ use makima_config::{PermissionsConfig, ProjectConfig, UiConfig};
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::test_support::EventHandleTestExt;
 use makima_lua::test_support::{HintWriterHandle, hint_writer_pair};
-use makima_lua::{BuiltinAction, CommandArgumentItem, HintReader, KeymapReader, NoticeLevel};
+use makima_lua::{
+    BarReader, BuiltinAction, CommandArgumentItem, HintReader, KeymapReader, NoticeLevel,
+    ToastReader,
+};
 use makima_providers::PreparedProvider;
 use makima_providers::model::FastSupport;
 use makima_providers::provider::{BoxFuture, Provider};
@@ -426,8 +429,8 @@ fn build_app_in(
         McpConfigErrors::new(PathBuf::new()),
         KeymapReader::empty(),
         HintReader::empty(),
-        makima_lua::BarReader::empty(),
-        makima_lua::ToastReader::empty(),
+        BarReader::empty(),
+        ToastReader::empty(),
         writer,
         ui,
         100,
@@ -471,8 +474,8 @@ fn app_with_custom_commands(commands: &[CustomCommand]) -> App {
         McpConfigErrors::new(PathBuf::new()),
         KeymapReader::empty(),
         HintReader::empty(),
-        makima_lua::BarReader::empty(),
-        makima_lua::ToastReader::empty(),
+        BarReader::empty(),
+        ToastReader::empty(),
         None,
         UiConfig::default(),
         100,

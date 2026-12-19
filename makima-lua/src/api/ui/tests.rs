@@ -1,6 +1,6 @@
 use super::toast::{
-    BODY_REQUIRED, ON_CLOSE_TYPE_ERR, TOAST_CLOSED, ToastEntry, ToastEvent, ToastReader,
-    ToastScope, ToastSpec,
+    BODY_REQUIRED, ON_CLOSE_TYPE_ERR, TOAST_CLOSED, TOAST_NOT_OWNED, ToastEntry, ToastEvent,
+    ToastReader, ToastScope, ToastSpec, ToastStore, ToastWriter,
 };
 use super::*;
 use crate::PluginHost;
@@ -8,6 +8,7 @@ use crate::api::top::NoticeLevel;
 use crate::api::util::command::NO_UI_ERR;
 use crate::api::util::lua_serde::from_lua;
 use crate::bundle::BUNDLE;
+use crate::runtime::{TaskScope, lock_cell};
 use crate::test_support::{HANG_GUARD, PluginHostTestExt, run_command};
 use makima_agent::SubmitWhen;
 use makima_agent::tools::ToolRegistry;
@@ -810,6 +811,59 @@ end
 "#;
 
 const RELOADED_SOURCE: &str = "-- the reloaded copy opens no toast";
+const FAILING_TAIL: &str = r#"error("the load fails")"#;
+
+/// A toast and a bar item scoped to session `s1`, whose `on_click` alone
+/// holds a window, next to a global toast and item.
+const SESSION_SCOPED_SOURCE: &str = r#"
+local win
+win = makima.ui.open_win(makima.ui.buf(), {})
+assert(makima.ui.toast({
+  body = "session",
+  scope = { session = "s1" },
+  on_close = function(reason)
+    makima.notify("on_close " .. reason)
+  end,
+}))
+assert(makima.ui.toast({ body = "global" }))
+assert(makima.ui.bar.update({
+  session = {
+    bar = "bottom", side = "left", order = 1, content = "session",
+    scope = { session = "s1" },
+    on_click = function() win:set_cursor(2) end,
+  },
+  global = { bar = "bottom", side = "left", order = 2, content = "global" },
+}))
+"#;
+const GLOBAL_ID: &str = "global";
+const CLOSE_EVENT: &str = "CloseThenUnload";
+const CLOSE_QUEUED: &str = "close queued";
+
+/// Closes its toast from an event callback, which queues `on_close`; only
+/// that `on_close` holds the window.
+const CLOSE_ON_EVENT_SOURCE: &str = r#"
+local win
+win = makima.ui.open_win(makima.ui.buf(), {})
+local toast = assert(makima.ui.toast({
+  body = "closing",
+  on_close = function()
+    win:set_cursor(2)
+  end,
+}))
+makima.api.create_autocmd("CloseThenUnload", {
+  callback = function()
+    assert(toast:close())
+    makima.notify("close queued")
+  end,
+})
+"#;
+const FOREIGN_PLUGIN: &str = "foreign";
+const FOREIGN_GENERATION: u64 = 1;
+const FOREIGN_POKE: &str = r#"
+local _, update_err = toast:update({ body = "taken" })
+local _, close_err = toast:close()
+return update_err .. "|" .. close_err
+"#;
 
 const NO_RENDERER_SOURCE: &str = r#"
 local toast, err = makima.ui.toast({ body = "x" })
@@ -1047,8 +1101,41 @@ fn on_close_skipped_after_owner_reload() {
     );
 }
 
+/// The event and the unload wait in one lane while the worker is paused, so
+/// the callback closes the toast while the unload drains, before it
+/// revokes the owner, and the queued `on_close` is only spawned after.
 #[test]
-fn on_close_skipped_when_toast_survives_reload() {
+fn on_close_skipped_after_owner_unload() {
+    let fixture = ToastFixture::new();
+    fixture
+        .host
+        .load_source(TOAST_OWNER, CLOSE_ON_EVENT_SOURCE)
+        .unwrap();
+    let window = fixture.opened_window();
+
+    let resume = fixture.host.pause_worker_for_test();
+    fixture
+        .host
+        .event_handle()
+        .fire_autocmd(CLOSE_EVENT, serde_json::json!({}));
+    let unloaded = fixture.host.queue_unload_for_test(TOAST_OWNER).unwrap();
+    drop(resume);
+    unloaded
+        .recv_timeout(HANG_GUARD)
+        .expect("unload finished")
+        .unwrap();
+
+    assert_eq!(fixture.settled_notices(), [CLOSE_QUEUED]);
+    assert!(fixture.toast_ids().is_empty());
+    fixture.host.collect_garbage_for_test().unwrap();
+    assert!(
+        matches!(window.try_recv(), Ok(WinCommand::Close)),
+        "on_close was released and collected without running"
+    );
+}
+
+#[test]
+fn reload_closes_old_copy_toasts() {
     let fixture = ToastFixture::new();
     fixture
         .host
@@ -1060,7 +1147,7 @@ fn on_close_skipped_when_toast_survives_reload() {
         .unwrap();
     let window = fixture.opened_window();
     let open = fixture.toast_ids();
-    let [witness, survivor] = open[..] else {
+    let [witness, _old_copy] = open[..] else {
         panic!("expected the witness and the owner's toast: {open:?}");
     };
 
@@ -1068,20 +1155,94 @@ fn on_close_skipped_when_toast_survives_reload() {
         .host
         .load_source(TOAST_OWNER, RELOADED_SOURCE)
         .unwrap();
-    assert_eq!(fixture.toast_ids(), open);
-
-    // The witness's callback is queued after the survivor's, so its notice
-    // proves the survivor's was already handled.
-    fixture.toast_event(survivor, ToastEvent::Dismissed);
-    fixture.toast_event(witness, ToastEvent::Dismissed);
-    assert_eq!(
-        fixture.notices_until(WITNESS_DISMISSED),
-        [WITNESS_DISMISSED]
-    );
+    assert_eq!(fixture.toast_ids(), [witness]);
+    assert!(fixture.settled_notices().is_empty(), "no on_close ran");
     fixture.host.collect_garbage_for_test().unwrap();
     assert!(
         matches!(window.try_recv(), Ok(WinCommand::Close)),
         "the old copy's on_close was released and collected without running"
+    );
+}
+
+#[test]
+fn failed_load_closes_its_toasts() {
+    let fixture = ToastFixture::new();
+    fixture
+        .host
+        .load_source(TOAST_OWNER, WITNESS_SOURCE)
+        .unwrap();
+    let live = fixture.toast_ids();
+
+    let failing = format!("{HELD_WINDOW_SOURCE}{FAILING_TAIL}");
+    assert!(fixture.host.load_source(TOAST_OWNER, &failing).is_err());
+    let window = fixture.opened_window();
+    assert_eq!(fixture.toast_ids(), live, "the live copy's toast stays");
+    assert!(fixture.settled_notices().is_empty(), "no on_close ran");
+    fixture.host.collect_garbage_for_test().unwrap();
+    assert!(
+        matches!(window.try_recv(), Ok(WinCommand::Close)),
+        "the failed copy's on_close was released and collected without running"
+    );
+}
+
+#[test]
+fn foreign_plugin_cannot_update_or_close_toast() {
+    let lua = Lua::new();
+    let (writer, reader) = ToastWriter::new();
+    reader.attach();
+    lua.set_app_data(ToastStore::new(writer));
+    let ui = create_ui_table(&lua, None, Arc::from(TOAST_OWNER), None).unwrap();
+    let toast: LuaValue = ui
+        .get::<Function>("toast")
+        .unwrap()
+        .call(lua.load(r#"{ body = "mine" }"#).eval::<Table>().unwrap())
+        .unwrap();
+    lua.globals().set("toast", toast).unwrap();
+    let opened = reader.load_full();
+
+    let scope = TaskScope::detached(&lua);
+    lock_cell(scope.handle())
+        .set_plugin_origin(Some((Arc::from(FOREIGN_PLUGIN), FOREIGN_GENERATION)));
+    let errors: String = lua.load(FOREIGN_POKE).eval().unwrap();
+    drop(scope);
+
+    assert_eq!(errors, format!("{TOAST_NOT_OWNED}|{TOAST_NOT_OWNED}"));
+    assert!(
+        Arc::ptr_eq(&opened, &reader.load_full()),
+        "the toast is unchanged"
+    );
+}
+
+#[test]
+fn closed_session_drops_scoped_toasts_and_items() {
+    let fixture = ToastFixture::new();
+    let bar = fixture.host.bar_reader();
+    fixture
+        .host
+        .load_source(TOAST_OWNER, SESSION_SCOPED_SOURCE)
+        .unwrap();
+    let window = fixture.opened_window();
+    let global = fixture.toast_ids()[1];
+
+    fixture
+        .host
+        .event_handle()
+        .session_closed(TOAST_SESSION.into());
+    fixture.host.wait_for_worker_barrier_for_test();
+
+    assert_eq!(fixture.toast_ids(), [global]);
+    let items: Vec<String> = bar
+        .load_full()
+        .items
+        .iter()
+        .map(|entry| entry.id.clone())
+        .collect();
+    assert_eq!(items, [GLOBAL_ID]);
+    assert_eq!(fixture.notices_until(CLOSED_BY_CLOSE), [CLOSED_BY_CLOSE]);
+    fixture.host.collect_garbage_for_test().unwrap();
+    assert!(
+        matches!(window.try_recv(), Ok(WinCommand::Close)),
+        "the session item's on_click was released and collected"
     );
 }
 

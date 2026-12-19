@@ -1,3 +1,4 @@
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -46,6 +47,7 @@ impl App {
     pub(crate) fn set_session_fixture(&mut self, session: &AppSession) {
         let journal = Arc::new(SessionJournal::from_session(session).unwrap());
         self.state.projection = journal.projection();
+        self.session_key = self.state.projection.id.to_string();
         self.fixture_journal = Some(journal);
     }
 
@@ -101,7 +103,8 @@ impl App {
         self.permissions.restore(snapshot);
         self.fixture_journal = Some(Arc::new(SessionJournal::from_session(&session).unwrap()));
         self.state = SessionState::from_session(&session).unwrap();
-        for warning in std::mem::take(&mut self.state.warnings) {
+        self.session_key = self.state.projection.id.to_string();
+        for warning in mem::take(&mut self.state.warnings) {
             self.notify(Notice::warn(warning));
         }
         self.reset_ui_chrome();

@@ -20,11 +20,12 @@ use crate::api::util::lua_serde::{from_lua_data, reject_unknown_callbacks, table
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::orchestration::plugin_authority;
 use crate::runtime::{
-    committed_plugin_generation, current_plugin, enqueue_close_callback, loading_plugin_generation,
-    validate_plugin_effect,
+    committed_plugin_generation, current_plugin, enqueue_close_callback, loading_plugin,
+    loading_plugin_generation, validate_plugin_effect,
 };
 
 pub(crate) const TOAST_CLOSED: &str = "toast closed";
+pub(crate) const TOAST_NOT_OWNED: &str = "toast belongs to another plugin";
 pub(super) const BODY_REQUIRED: &str = "'body' is required";
 pub(super) const ON_CLOSE_TYPE_ERR: &str = "'on_close' must be a function";
 const STORE_MISSING: &str = "toast store unavailable";
@@ -138,8 +139,11 @@ struct OnClose {
     generation: u64,
 }
 
+/// `generation` is the load generation of the owner's copy that opened the
+/// toast, so a failed load or a reload can close what that copy left open.
 struct StoredToast {
     owner: Arc<str>,
+    generation: Option<u64>,
     on_close: Option<OnClose>,
     entry: Arc<ToastEntry>,
 }
@@ -174,7 +178,13 @@ impl ToastStore {
         );
     }
 
-    fn open(&mut self, owner: Arc<str>, spec: ToastSpec, on_close: Option<OnClose>) -> u32 {
+    fn open(
+        &mut self,
+        owner: Arc<str>,
+        generation: Option<u64>,
+        spec: ToastSpec,
+        on_close: Option<OnClose>,
+    ) -> u32 {
         self.next_id += 1;
         let id = self.next_id;
         let entry = Arc::new(ToastEntry { id, epoch: 0, spec });
@@ -182,6 +192,7 @@ impl ToastStore {
             id,
             StoredToast {
                 owner,
+                generation,
                 on_close,
                 entry,
             },
@@ -237,6 +248,27 @@ impl ToastStore {
             .map(|on_close| on_close.key)
             .collect()
     }
+
+    /// Removes the toasts {doomed} picks, publishing if any went.
+    fn remove_where(&mut self, doomed: impl Fn(&StoredToast) -> bool) -> Vec<StoredToast> {
+        let removed: Vec<StoredToast> = self
+            .toasts
+            .extract_if(.., |_, toast| doomed(toast))
+            .map(|(_, toast)| toast)
+            .collect();
+        if !removed.is_empty() {
+            self.publish();
+        }
+        removed
+    }
+
+    /// Closes the toasts {doomed} picks without running their `on_close`.
+    fn close_silently(&mut self, doomed: impl Fn(&StoredToast) -> bool) -> Vec<RegistryKey> {
+        self.remove_where(doomed)
+            .into_iter()
+            .filter_map(|toast| toast.on_close.map(|on_close| on_close.key))
+            .collect()
+    }
 }
 
 /// Unload drops the plugin's toasts without their `on_close`: the callbacks
@@ -245,18 +277,7 @@ impl PluginRegistry for ToastStore {
     type Released = Vec<RegistryKey>;
 
     fn clear_plugin(&mut self, plugin: &str) -> Vec<RegistryKey> {
-        let removed: Vec<StoredToast> = self
-            .toasts
-            .extract_if(.., |_, toast| toast.owner.as_ref() == plugin)
-            .map(|(_, toast)| toast)
-            .collect();
-        if !removed.is_empty() {
-            self.publish();
-        }
-        removed
-            .into_iter()
-            .filter_map(|toast| toast.on_close.map(|on_close| on_close.key))
-            .collect()
+        self.close_silently(|toast| toast.owner.as_ref() == plugin)
     }
 
     fn settle(lua: &Lua, keys: Vec<RegistryKey>) {
@@ -343,14 +364,53 @@ impl FromLua for ToastInput {
     }
 }
 
-/// A failed load's copy never goes live, and the next attempt reuses its
-/// generation, so its callbacks must go now.
-pub(crate) fn abort_load(lua: &Lua, plugin: &str, generation: u64) {
+/// Runs {f} on the store and releases the callbacks it takes out.
+fn release_taken(lua: &Lua, f: impl FnOnce(&mut ToastStore) -> Vec<RegistryKey>) {
     let keys = lua
         .app_data_mut::<ToastStore>()
-        .map(|mut store| store.take_callbacks(plugin, generation))
+        .map(|mut store| f(&mut store))
         .unwrap_or_default();
     release_keys(lua, keys);
+}
+
+/// A failed load's copy never goes live, and the next attempt reuses its
+/// generation, so the toasts it opened close now, and its callbacks go
+/// without running.
+pub(crate) fn abort_load(lua: &Lua, plugin: &str, generation: u64) {
+    release_taken(lua, |store| {
+        let mut keys = store.close_silently(|toast| {
+            toast.owner.as_ref() == plugin && toast.generation == Some(generation)
+        });
+        keys.extend(store.take_callbacks(plugin, generation));
+        keys
+    });
+}
+
+/// Closes the toasts of {plugin} that a copy older than the one committing
+/// at {generation} opened, without their `on_close`, so a reload keeps only
+/// what the new copy shows.
+pub(crate) fn retire_older_copies(lua: &Lua, plugin: &str, generation: u64) {
+    release_taken(lua, |store| {
+        store.close_silently(|toast| {
+            toast.owner.as_ref() == plugin && toast.generation != Some(generation)
+        })
+    });
+}
+
+/// Closes the toasts scoped to {session}, which closed, and queues their
+/// `on_close` with "closed".
+pub(crate) fn drop_session(lua: &Lua, session: &str) {
+    let closed = lua
+        .app_data_mut::<ToastStore>()
+        .map(|mut store| {
+            store.remove_where(
+                |toast| matches!(&toast.entry.spec.scope, ToastScope::Session(id) if id == session),
+            )
+        })
+        .unwrap_or_default();
+    for toast in closed {
+        queue_on_close(lua, toast, REASON_CLOSED);
+    }
 }
 
 /// The load generation of the copy of {owner} whose code runs now: the one
@@ -385,6 +445,12 @@ fn register_on_close(
     }))
 }
 
+fn queue_on_close(lua: &Lua, toast: StoredToast, reason: &'static str) {
+    if let Some(OnClose { key, generation }) = toast.on_close {
+        enqueue_close_callback(lua, key, toast.owner, generation, reason);
+    }
+}
+
 /// Removes toast {id} and queues its `on_close` with {reason}. False when
 /// the toast is already gone.
 fn close_toast(lua: &Lua, id: u32, reason: &'static str) -> bool {
@@ -394,10 +460,28 @@ fn close_toast(lua: &Lua, id: u32, reason: &'static str) -> bool {
     else {
         return false;
     };
-    if let Some(OnClose { key, generation }) = toast.on_close {
-        enqueue_close_callback(lua, key, toast.owner, generation, reason);
-    }
+    queue_on_close(lua, toast, reason);
     true
+}
+
+/// The plugin whose code runs now: the one the task is bound to, else the
+/// one loading. `None` when neither says.
+fn calling_plugin(lua: &Lua) -> Option<Arc<str>> {
+    current_plugin(lua)
+        .map(|(plugin, _)| plugin)
+        .or_else(|| loading_plugin(lua))
+}
+
+/// Answers why the caller may not change toast {id}: it is gone, or a
+/// known plugin other than its owner calls.
+fn require_owner(lua: &Lua, id: u32) -> LuaResult<Result<Arc<str>, &'static str>> {
+    let Some(owner) = with_store(lua, |store| store.owner(id))? else {
+        return Ok(Err(TOAST_CLOSED));
+    };
+    if calling_plugin(lua).is_some_and(|caller| caller != owner) {
+        return Ok(Err(TOAST_NOT_OWNED));
+    }
+    Ok(Ok(owner))
 }
 
 /// Applies what the frontend reports about toast {id}. An event for a gone
@@ -427,10 +511,11 @@ pub(crate) fn deliver_event(lua: &Lua, id: u32, event: ToastEvent) {
 ///
 /// The handle you get back works until the toast closes. Dropping it leaves
 /// the toast open. `on_close` runs once, as its own task after the toast is
-/// gone, with the reason: "closed" (from `toast:close()`), "dismissed" (the
-/// user closed it) or "timeout". It belongs to the copy of your plugin that
-/// gave it: once that copy is unloaded or reloaded, it never runs, even for
-/// a toast that is still open.
+/// gone, with the reason: "closed" (from `toast:close()`, or because the
+/// toast's session closed), "dismissed" (the user closed it) or "timeout".
+/// A toast and its `on_close` belong to the copy of your plugin that opened
+/// it: unloading or reloading that copy, or a load of it that fails, closes
+/// the toast without running `on_close`.
 ///
 /// @param spec table Toast fields:
 ///   - body (string|table): required. Plain text, or a list of `{text, style?}` spans. A style is a theme name or a `#rrggbb` color.
@@ -464,7 +549,8 @@ fn toast(lua: &Lua, #[ctx] plugin: Arc<str>, spec: ToastInput) -> LuaResult<Pair
     }
     try_pair!(validate_plugin_effect(lua));
     let on_close = register_on_close(lua, &plugin, on_close)?;
-    let id = with_store(lua, |store| store.open(plugin, spec, on_close))?;
+    let generation = registering_copy(lua, &plugin);
+    let id = with_store(lua, |store| store.open(plugin, generation, spec, on_close))?;
     Ok((Some(ToastHandle { id }), None))
 }
 
@@ -475,18 +561,18 @@ pub(crate) struct ToastHandle {
 
 /// Change the toast in place. Only the fields you pass change, and
 /// `on_close` replaces the callback when you give one. Every update counts
-/// as new content, so the frontend restarts the toast's timer.
+/// as new content, so the frontend restarts the toast's timer. Only the
+/// plugin that opened the toast can change it.
 ///
 /// @param fields table Any of the fields `makima.ui.toast` takes.
-/// @return (boolean|nil, string|nil) true, or nil and "toast closed".
+/// @return (boolean|nil, string|nil) true, or nil and "toast closed" or "toast belongs to another plugin".
 /// @example
 /// toast:update({ body = "indexed 120 files", timeout_ms = 3000 })
 #[lua_fn]
 fn update(lua: &Lua, this: &ToastHandle, fields: ToastInput) -> LuaResult<Pair<bool>> {
     let ToastInput { fields, on_close } = fields;
-    let Some(owner) = with_store(lua, |store| store.owner(this.id))? else {
-        return Ok(err_pair(TOAST_CLOSED));
-    };
+    try_pair!(validate_plugin_effect(lua));
+    let owner = try_pair!(require_owner(lua, this.id)?);
     let on_close = register_on_close(lua, &owner, on_close)?;
     let (result, unused) = match with_store(lua, |store| store.update(this.id, fields, on_close))? {
         Ok(replaced) => ((Some(true), None), replaced),
@@ -496,13 +582,16 @@ fn update(lua: &Lua, this: &ToastHandle, fields: ToastInput) -> LuaResult<Pair<b
     Ok(result)
 }
 
-/// Close the toast. Its `on_close` runs afterwards with "closed".
+/// Close the toast. Its `on_close` runs afterwards with "closed". Only the
+/// plugin that opened the toast can close it.
 ///
-/// @return (boolean|nil, string|nil) true, or nil and "toast closed".
+/// @return (boolean|nil, string|nil) true, or nil and "toast closed" or "toast belongs to another plugin".
 /// @example
 /// toast:close()
 #[lua_fn]
 fn close(lua: &Lua, this: &ToastHandle) -> LuaResult<Pair<bool>> {
+    try_pair!(validate_plugin_effect(lua));
+    try_pair!(require_owner(lua, this.id)?);
     if !close_toast(lua, this.id, REASON_CLOSED) {
         return Ok(err_pair(TOAST_CLOSED));
     }

@@ -854,6 +854,12 @@ impl EventHandle {
         self.post(Request::Notify { session_id, notice });
     }
 
+    /// Reports that session {session_id} closed: its toasts close and its bar
+    /// items go.
+    pub fn session_closed(&self, session_id: String) {
+        self.post(Request::SessionClosed { session_id });
+    }
+
     /// `row` is the 1-based line in the tool's live buffer, 0 for clicks
     /// outside it (header line etc.).
     pub fn request_click(&self, tool_use_id: String, row: usize) {

@@ -31,8 +31,8 @@ use crate::api::tool::{
     LocalCallbacks, LuaTool, MutablePathSpec, PermissionScopeSpec, resolve_rules,
 };
 use crate::api::ui::HintStore;
-use crate::api::ui::bar::{BarStore, BarWriter};
-use crate::api::ui::toast::{ToastStore, ToastWriter};
+use crate::api::ui::bar::{self, BarStore, BarWriter};
+use crate::api::ui::toast::{self, ToastStore, ToastWriter};
 use crate::api::util::command::{
     CommandEntry, CommandGenerationMap, CommandHandlerMap, HintWriter, PendingCommandMap,
     RetiredCommandHandlerMap, UiAction,
@@ -119,6 +119,12 @@ pub(crate) struct LoadingPlugin(pub(crate) Arc<str>, pub(crate) u64);
 pub(crate) fn loading_plugin_is(lua: &Lua, plugin: &str) -> bool {
     lua.app_data_ref::<LoadingPlugin>()
         .is_some_and(|loading| loading.0.as_ref() == plugin)
+}
+
+/// The plugin whose load is running its main chunk.
+pub(crate) fn loading_plugin(lua: &Lua) -> Option<Arc<str>> {
+    lua.app_data_ref::<LoadingPlugin>()
+        .map(|loading| Arc::clone(&loading.0))
 }
 
 pub(crate) fn loading_plugin_generation(lua: &Lua, plugin: &str) -> Option<u64> {
@@ -713,6 +719,7 @@ impl LuaRuntime {
             .map_or(1, |store| store.next_generation(&name));
         let registrations =
             PluginRegistrations::begin(&self.lua, &name, generation).map_err(map_err)?;
+        bar::begin_load(&self.lua, &name, generation);
         let published = async {
             let require_root = plugin_dir.as_ref().map(|d| d.join("lua"));
             // Global and project config share one root, so a plugin sees the
@@ -763,7 +770,8 @@ impl LuaRuntime {
         .await;
         if let Err(error) = published {
             self.abort_candidate_jobs(&name, generation);
-            crate::api::ui::toast::abort_load(&self.lua, &name, generation);
+            bar::abort_load(&self.lua, &name, generation);
+            toast::abort_load(&self.lua, &name, generation);
             registrations.discard(&self.lua);
             return Err(error);
         }
@@ -779,7 +787,8 @@ impl LuaRuntime {
         if let Some(mut store) = self.lua.app_data_mut::<SessionOptionStore>() {
             store.commit(Arc::clone(&name), generation);
         }
-        crate::api::ui::bar::retire_older_copies(&self.lua, &name, generation);
+        bar::retire_older_copies(&self.lua, &name, generation);
+        toast::retire_older_copies(&self.lua, &name, generation);
         self.commit_commands(&name, &registrations.commands);
         registrations.commit(&self.lua, &name);
         with_jobs(&self.lua, |store| {

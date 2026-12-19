@@ -219,7 +219,7 @@ pub(crate) fn require_trusted_authority(lua: &Lua) -> Result<(), String> {
 /// [`require_trusted_authority`] for bar items, which the host keeps showing
 /// after the call returns.
 pub(crate) fn require_trusted_bar_authority(lua: &Lua) -> Result<(), String> {
-    require_trusted(lua, AgentApiError::TrustedAuthorityRequired)
+    require_trusted(lua, AgentApiError::BarAuthorityRequired)
 }
 
 fn require_trusted(lua: &Lua, refusal: AgentApiError) -> Result<(), String> {

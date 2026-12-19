@@ -1,11 +1,9 @@
 //! The toast stack: plugins describe toasts as data, and this lays them out
 //! top-right, newest first, and draws them over everything else.
 
-use std::cell::OnceCell;
 use std::sync::Arc;
 
 use makima_agent::SnapshotLine;
-use makima_domain::id::MakimaId;
 use makima_lua::{NoticeLevel, ToastEntry, ToastScope, ToastSnapshot};
 use ratatui::Frame;
 use ratatui::layout::{Margin, Rect};
@@ -27,6 +25,9 @@ pub(crate) const BORDERS: u16 = 2;
 pub(crate) const CUT_MARK: &str = "..";
 pub(crate) const CLOSE_MARK: &str = "\u{d7}";
 const TITLE_PAD: &str = " ";
+const INFO_STYLE: &str = "status_dim";
+const WARN_STYLE: &str = "warning";
+const ERROR_STYLE: &str = "error";
 const WORD_GAP: char = ' ';
 const HARD_BREAK: char = '\n';
 
@@ -55,19 +56,19 @@ impl PlacedToast<'_> {
     }
 }
 
-/// The toasts {session} shows: global ones and its own, in opening order.
-pub(crate) fn visible(
-    snapshot: &ToastSnapshot,
-    session: MakimaId,
-) -> impl DoubleEndedIterator<Item = &ToastEntry> {
-    let session_key = OnceCell::new();
+/// The toasts {session} (its id as plugins write it) shows: global ones and
+/// its own, in opening order.
+pub(crate) fn visible<'a>(
+    snapshot: &'a ToastSnapshot,
+    session: &str,
+) -> impl DoubleEndedIterator<Item = &'a ToastEntry> {
     snapshot
         .entries
         .iter()
         .map(Arc::as_ref)
         .filter(move |entry| match &entry.spec.scope {
             ToastScope::Global => true,
-            ToastScope::Session(id) => *id == *session_key.get_or_init(|| session.to_string()),
+            ToastScope::Session(id) => id == session,
         })
 }
 
@@ -156,9 +157,9 @@ pub(crate) fn render(frame: &mut Frame, toasts: &[PlacedToast]) {
 
 fn level_style(level: NoticeLevel) -> Style {
     theme::style_by_name(match level {
-        NoticeLevel::Info => "status_dim",
-        NoticeLevel::Warn => "warning",
-        NoticeLevel::Error => "error",
+        NoticeLevel::Info => INFO_STYLE,
+        NoticeLevel::Warn => WARN_STYLE,
+        NoticeLevel::Error => ERROR_STYLE,
     })
 }
 

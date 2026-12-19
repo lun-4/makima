@@ -342,10 +342,14 @@ and so do the TUI's own, with `session_id` naming their session.
 That is how a UI plugin turns notices into stacked toasts without
 any of the callers knowing about it.
 
+The level also takes Neovim's `vim.log.levels` numbers, so a
+`vim.notify` call works as is: 0 (TRACE), 1 (DEBUG) and 2 (INFO) show as
+info, 3 as warn and 4 as error. 5 (OFF) drops the notice.
+
 **Parameters:**
 
 - `{msg}` (`string`) Notice text.
-- `{level?}` (`string?`) Optional. "info" (the default), "warn" or "error". Any other name raises an error.
+- `{level?}` (`string|integer?`) Optional. "info" (the default), "warn" or "error"; "trace" and "debug" show as info. Or a `vim.log.levels` number from 0 to 5. Any other value raises an error.
 - `{opts?}` (`table?`) Optional. `title` (string) labels the notice. `key` (string), `timeout_ms` (integer), `session_id` (string) and `agent_id` (string) are hints for the handler. Other keys reach the handler untouched.
 
 **Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error when the calling invocation has expired.
@@ -7992,10 +7996,11 @@ back to something else.
 
 The handle you get back works until the toast closes. Dropping it leaves
 the toast open. `on_close` runs once, as its own task after the toast is
-gone, with the reason: "closed" (from `toast:close()`), "dismissed" (the
-user closed it) or "timeout". It belongs to the copy of your plugin that
-gave it: once that copy is unloaded or reloaded, it never runs, even for
-a toast that is still open.
+gone, with the reason: "closed" (from `toast:close()`, or because the
+toast's session closed), "dismissed" (the user closed it) or "timeout".
+A toast and its `on_close` belong to the copy of your plugin that opened
+it: unloading or reloading that copy, or a load of it that fails, closes
+the toast without running `on_close`.
 
 **Parameters:**
 
@@ -8847,13 +8852,14 @@ Toast:update({fields})
 
 Change the toast in place. Only the fields you pass change, and
 `on_close` replaces the callback when you give one. Every update counts
-as new content, so the frontend restarts the toast's timer.
+as new content, so the frontend restarts the toast's timer. Only the
+plugin that opened the toast can change it.
 
 **Parameters:**
 
 - `{fields}` (`table`) Any of the fields `makima.ui.toast` takes.
 
-**Returns:** (`boolean|nil`, `string|nil`) true, or nil and "toast closed".
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and "toast closed" or "toast belongs to another plugin".
 
 **Example:**
 
@@ -8869,9 +8875,10 @@ toast:update({ body = "indexed 120 files", timeout_ms = 3000 })
 Toast:close()
 ```
 
-Close the toast. Its `on_close` runs afterwards with "closed".
+Close the toast. Its `on_close` runs afterwards with "closed". Only the
+plugin that opened the toast can close it.
 
-**Returns:** (`boolean|nil`, `string|nil`) true, or nil and "toast closed".
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and "toast closed" or "toast belongs to another plugin".
 
 **Example:**
 
@@ -8921,10 +8928,12 @@ shows under {id}. You describe it as data. The frontend places it,
 shrinks or hides it when the bar is too narrow, animates its spinner
 and timers, and runs `on_click` when the user clicks it. Items belong to
 your plugin: another plugin can use the same id, unloading your plugin
-removes yours, and a reload keeps only the ones the new copy sets.
+removes yours, and a reload keeps only the ones the new copy sets. A
+load that fails leaves the bar as it was before the load.
 
 Delegated tool handlers cannot show items. An item scoped to an agent
-goes away when that agent closes.
+goes away when that agent closes, and one scoped to a session when that
+session closes.
 
 **Parameters:**
 

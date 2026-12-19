@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -367,7 +368,7 @@ impl App {
 
     pub(crate) fn restore_resumed_session(&mut self) {
         self.restore_display();
-        for warning in std::mem::take(&mut self.state.warnings) {
+        for warning in mem::take(&mut self.state.warnings) {
             self.notify(Notice::warn(warning));
         }
     }
