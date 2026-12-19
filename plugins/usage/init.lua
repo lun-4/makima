@@ -8,13 +8,15 @@ local MODAL_HEIGHT = "70%"
 local active = false
 local modal = nil
 local generation = 0
+local shown = { spans = {} }
 
 local function quota_state()
   return makima.usage.get()
 end
 
 local function repaint_status(state)
-  makima.ui.set_status_content(helpers.status_content(state or quota_state()))
+  shown = helpers.next_status(shown, state)
+  makima.ui.set_status_content(shown.spans)
 end
 
 local function fetch(force)
@@ -35,7 +37,10 @@ local function activate()
       modal.dirty = true
     end
   end)
-  repaint_status()
+  local state = quota_state()
+  if state then
+    repaint_status(state)
+  end
   makima.async.run(function()
     fetch(false)
   end)
@@ -174,7 +179,6 @@ makima.api.create_autocmd("SessionFocusChanged", {
 
 makima.api.create_autocmd("ProviderChanged", {
   callback = function()
-    makima.ui.set_status_content(nil)
     if active then
       makima.async.run(function()
         fetch(false)

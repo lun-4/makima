@@ -27,6 +27,8 @@ use unicode_width::UnicodeWidthStr;
 use crate::repaint::{Cadence, Dirty};
 
 const TRUNCATE_PREFIX: &str = "..";
+const IDLE_SPINNER: &str = "  ";
+const PLUGIN_SEPARATOR: &str = " ";
 const FAST_LABEL: &str = " [fast]";
 const WORKFLOW_LABEL: &str = " [workflow]";
 const RESTRICTED_LABEL: &str = " [restricted]";
@@ -233,19 +235,6 @@ impl StatusBar {
         );
         let mut left_spans = Vec::new();
 
-        if *ctx.status == Status::Streaming {
-            let ch = spinner_frame(self.started_at.elapsed().as_millis());
-            left_spans.push(Span::styled(format!(" {ch}"), theme::current().spinner));
-        }
-
-        if ctx.restoring {
-            let ch = spinner_frame(self.started_at.elapsed().as_millis());
-            left_spans.push(Span::styled(
-                format!(" {ch}"),
-                theme::current().status_notice,
-            ));
-        }
-
         let mode_idx = left_spans.len();
         let mode_style = if hovered(ClickTarget::ModeChip) {
             ctx.mode_style.add_modifier(Modifier::UNDERLINED)
@@ -253,6 +242,21 @@ impl StatusBar {
             ctx.mode_style
         };
         left_spans.push(Span::styled(format!(" {}", ctx.mode_label), mode_style));
+
+        // A turn and a restore share one slot, blank when idle, so nothing
+        // after it moves when either starts or stops.
+        let spinner_style = if *ctx.status == Status::Streaming {
+            Some(theme::current().spinner)
+        } else {
+            ctx.restoring.then(|| theme::current().status_notice)
+        };
+        left_spans.push(match spinner_style {
+            Some(style) => {
+                let ch = spinner_frame(self.started_at.elapsed().as_millis());
+                Span::styled(format!(" {ch}"), style)
+            }
+            None => Span::raw(IDLE_SPINNER),
+        });
 
         let mut autoscroll_idx = None;
         if !ctx.auto_scroll {
@@ -354,45 +358,40 @@ impl StatusBar {
                     rest_spans.push(Span::styled(RESTRICTED_LABEL, theme::current().status_dim));
                 }
 
-                let context_text = format!(
-                    "  {}/{} ({}%)",
+                let mut figures = format!(
+                    " {}/{} ({}%) ",
                     format_tokens(ctx.stats.context_size),
                     format_tokens(ctx.stats.context_window),
                     pct,
                 );
-                let rest_text = match ctx.stats.cost {
-                    Some(cost) => format!("{context_text} ${cost:.3} "),
-                    None => format!("{context_text} "),
-                };
-                rest_spans.push(Span::styled(
-                    rest_text,
-                    Style::new().fg(theme::current().foreground),
-                ));
-
+                if let Some(cost) = ctx.stats.cost {
+                    figures += &format!("${cost:.3} ");
+                }
                 if let Some(global) = ctx.stats.global_cost.filter(|_| ctx.stats.show_global) {
-                    let global_text = format!(" \u{03a3}${global:.3} ");
-                    rest_spans.push(Span::styled(
-                        global_text,
-                        Style::new().fg(theme::current().foreground),
-                    ));
+                    figures += &format!(" \u{03a3}${global:.3} ");
                 }
 
                 let left_width: usize = left_spans.iter().map(Span::width).sum();
                 let rest_width: usize = rest_spans.iter().map(Span::width).sum();
-                let available = (area.width as usize).saturating_sub(left_width + rest_width);
+                // The figures give way before the settings to their right.
+                let figures =
+                    truncate::head(&figures, (area.width as usize).saturating_sub(rest_width));
+                let available =
+                    (area.width as usize).saturating_sub(left_width + figures.width() + rest_width);
                 let model_text = if ctx.model_switch_queued {
                     Cow::Owned(format!("{} {MODEL_SWITCH_QUEUED}", ctx.model_id))
                 } else {
                     Cow::Borrowed(ctx.model_id)
                 };
                 let model_min_width = 8.min(model_text.width());
-                let (plugin_spans, clicks) = if !ctx.suppress_status_content {
+                let (mut plugin_spans, clicks) = if !ctx.suppress_status_content {
                     ctx.status_content
                         .map(|snapshot| {
                             status_content_spans(
                                 snapshot,
                                 ctx.displayed_agent,
-                                available.saturating_sub(model_min_width),
+                                available
+                                    .saturating_sub(model_min_width + PLUGIN_SEPARATOR.width()),
                             )
                         })
                         .unwrap_or_default()
@@ -400,12 +399,21 @@ impl StatusBar {
                     (Vec::new(), Vec::new())
                 };
                 status_clicks = clicks;
+                if !plugin_spans.is_empty() {
+                    plugin_spans.push(Span::raw(PLUGIN_SEPARATOR));
+                }
                 let plugin_width: usize = plugin_spans.iter().map(Span::width).sum();
                 // `truncate_tail` keeps the tail, so a narrow bar collapses to
                 // the incoming model, which is the half worth keeping.
                 let model =
                     truncate_tail(&model_text, available.saturating_sub(plugin_width)).into_owned();
 
+                right_spans.push(Span::styled(
+                    figures.to_owned(),
+                    Style::new().fg(theme::current().foreground),
+                ));
+                status_base = Some(right_spans.len());
+                right_spans.extend(plugin_spans);
                 model_idx = Some(right_spans.len());
                 right_spans.push(Span::styled(
                     model,
@@ -422,8 +430,6 @@ impl StatusBar {
                     thinking_idx = Some(rest_base + idx);
                 }
                 right_spans.append(&mut rest_spans);
-                status_base = Some(right_spans.len());
-                right_spans.extend(plugin_spans);
             }
         }
 
@@ -685,6 +691,13 @@ mod tests {
     const SESSION_COST: f64 = 1.5;
     const SESSION_COST_TEXT: &str = "\u{03a3}$1.500";
     const SIGMA: char = '\u{03a3}';
+    const PLUGIN_TEXT: &str = "PLUGIN";
+    const PLUGIN_CLICK: u32 = 7;
+    const THINKING: &str = "high";
+    const THINKING_TEXT: &str = " [high]";
+    const AUTO_SCROLL_TEXT: &str = " auto-scroll paused";
+    /// Wide enough for every item of [`full_context`] at its full width.
+    const FULL_WIDTH: u16 = 200;
     /// Only guards against hangs; generous so a loaded runner cannot trip it.
     const WATCHER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -741,6 +754,37 @@ mod tests {
         }
     }
 
+    fn plugin_content() -> StatusContentSnapshot {
+        StatusContentSnapshot {
+            entries: vec![(
+                Arc::from("usage"),
+                vec![StatusEntry {
+                    text: PLUGIN_TEXT.into(),
+                    style: "accent".into(),
+                    click: Some(PLUGIN_CLICK),
+                }],
+            )],
+            generation: 1,
+            ..Default::default()
+        }
+    }
+
+    /// Shows every item that can share the bar with the others.
+    fn full_context(content: &StatusContentSnapshot) -> StatusBarContext<'_> {
+        let mut ctx = StatusBarContext {
+            auto_scroll: false,
+            thinking_label: Some(Cow::Borrowed(THINKING)),
+            fast: true,
+            workflow: true,
+            restricted: true,
+            status_content: Some(content),
+            ..context(&Status::Idle)
+        };
+        ctx.stats.global_cost = Some(SESSION_COST);
+        ctx.stats.show_global = true;
+        ctx
+    }
+
     fn draw(
         bar: &StatusBar,
         ctx: &StatusBarContext,
@@ -759,26 +803,104 @@ mod tests {
     }
 
     #[test]
-    fn status_bar_orders_model_context_cost_then_plugin_at_right() {
-        let snapshot = StatusContentSnapshot {
-            entries: vec![(
-                Arc::from("usage"),
-                vec![StatusEntry {
-                    text: "PLUGIN".into(),
-                    style: "accent".into(),
-                    click: None,
-                }],
-            )],
-            generation: 1,
-            ..Default::default()
+    fn status_bar_puts_changing_items_inside_the_steady_ones() {
+        let content = plugin_content();
+        let mut bar = StatusBar::new(FLASH_TTL, test_cwd());
+        bar.flash(FLASH_MSG.into());
+        let ctx = StatusBarContext {
+            status: &Status::Streaming,
+            ..full_context(&content)
         };
-        let text = render_context(Some(&snapshot), 120);
-        let model = text.find(MODEL_ID).unwrap();
-        let context = text.find("12.0k/200.0k (6%)").unwrap();
-        let cost = text.find(CHAT_COST_TEXT).unwrap();
-        let plugin = text.find("PLUGIN").unwrap();
-        assert!(model < context && context < cost && cost < plugin, "{text}");
-        assert!(text.trim_end().ends_with(NORMAL_LABEL.trim()), "{text}");
+        let text = draw(&bar, &ctx, FULL_WIDTH).0;
+        let spinner = text.find(|ch: char| !ch.is_ascii()).unwrap();
+        let [mode, rest @ ..] = [
+            MODE_LABEL,
+            AUTO_SCROLL_TEXT,
+            FLASH_MSG,
+            "12.0k/200.0k (6%)",
+            CHAT_COST_TEXT,
+            SESSION_COST_TEXT,
+            PLUGIN_TEXT,
+            MODEL_ID,
+            THINKING_TEXT,
+            FAST_LABEL,
+            WORKFLOW_LABEL,
+            RESTRICTED_LABEL,
+            NORMAL_LABEL,
+        ]
+        .map(|item| text.find(item).unwrap_or_else(|| panic!("{item}: {text}")));
+        assert!(mode < spinner && spinner < rest[0], "{text}");
+        assert!(rest.is_sorted(), "{text}");
+        assert!(text.ends_with(NORMAL_LABEL), "{text}");
+    }
+
+    #[test_case(|ctx| ctx.status = &Status::Streaming ; "streaming")]
+    #[test_case(|ctx| ctx.restoring = true ; "restoring")]
+    #[test_case(|ctx| { ctx.status = &Status::Streaming; ctx.restoring = true } ; "streaming_during_a_restore")]
+    #[test_case(|ctx| ctx.stats.cost = Some(100.0 * CHAT_COST) ; "growing_cost")]
+    #[test_case(|ctx| ctx.stats.context_size = 10 * CONTEXT_SIZE ; "growing_context")]
+    #[test_case(|ctx| ctx.stats.show_global = false ; "no_session_total")]
+    #[test_case(|ctx| ctx.status_content = None ; "no_plugin_content")]
+    fn steady_items_stay_in_place(change: fn(&mut StatusBarContext)) {
+        let content = plugin_content();
+        let bar = StatusBar::new(FLASH_TTL, test_cwd());
+        let places = |ctx: &StatusBarContext| {
+            let (text, _, hits) = draw(&bar, ctx, FULL_WIDTH);
+            let places: Vec<_> = hits
+                .into_iter()
+                .filter(|hit| !matches!(hit.target, ClickTarget::StatusEntry(_)))
+                .map(|hit| (hit.target, hit.rect))
+                .collect();
+            (places, text)
+        };
+        let mut ctx = full_context(&content);
+        let (before, before_text) = places(&ctx);
+        change(&mut ctx);
+        let (after, after_text) = places(&ctx);
+        assert_ne!(before_text, after_text);
+        assert_eq!(before, after, "\n{before_text}\n{after_text}");
+    }
+
+    #[test]
+    fn click_targets_cover_their_text_at_every_width() {
+        let content = plugin_content();
+        let bar = StatusBar::new(FLASH_TTL, test_cwd());
+        for width in 1..=FULL_WIDTH {
+            let (text, buffer, hits) = draw(&bar, &full_context(&content), width);
+            for HitTarget { rect, target } in hits {
+                let label = match target {
+                    ClickTarget::ModeChip => Cow::Owned(format!(" {MODE_LABEL}")),
+                    ClickTarget::AutoScrollChip => AUTO_SCROLL_TEXT.into(),
+                    ClickTarget::StatusEntry(PLUGIN_CLICK) => PLUGIN_TEXT.into(),
+                    ClickTarget::ModelChip => truncate_tail(MODEL_ID, rect.width.into()),
+                    ClickTarget::ThinkingChip => THINKING_TEXT.into(),
+                    ClickTarget::PermissionChip => NORMAL_LABEL.into(),
+                    other => panic!("unexpected {other:?}"),
+                };
+                let covered: String = (rect.x..rect.right())
+                    .map(|x| buffer[(x, rect.y)].symbol())
+                    .collect();
+                assert!(
+                    label.starts_with(&covered),
+                    "{target:?} covers {covered:?} at {width}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_bar_too_narrow_for_its_figures_keeps_the_settings() {
+        let ctx = StatusBarContext {
+            thinking_label: Some(Cow::Borrowed(THINKING)),
+            restricted: true,
+            ..context(&Status::Idle)
+        };
+        let text = draw(&StatusBar::new(FLASH_TTL, test_cwd()), &ctx, 40).0;
+        assert!(!text.contains(CHAT_COST_TEXT), "{text}");
+        assert!(
+            text.contains(&format!("{THINKING_TEXT}{RESTRICTED_LABEL}")),
+            "{text}"
+        );
     }
 
     /// A run picks a changed model up at its next request, so between the
@@ -795,20 +917,8 @@ mod tests {
 
     #[test]
     fn status_bar_narrow_width_keeps_plugin_and_model_minimum() {
-        let snapshot = StatusContentSnapshot {
-            entries: vec![(
-                Arc::from("usage"),
-                vec![StatusEntry {
-                    text: "PLUGIN".into(),
-                    style: "accent".into(),
-                    click: None,
-                }],
-            )],
-            generation: 1,
-            ..Default::default()
-        };
-        let text = render_context(Some(&snapshot), 56);
-        assert!(text.contains("PLUGIN"), "{text}");
+        let text = render_context(Some(&plugin_content()), 58);
+        assert!(text.contains(PLUGIN_TEXT), "{text}");
         assert!(text.contains("..-model"), "{text}");
     }
 

@@ -868,24 +868,17 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             if let Some(invalidation) = invalidation
                                 && let Some(tx) = rt.ui_action_tx.as_ref()
                             {
-                                let usage_has_content = rt
+                                let generation = rt
                                     .lua
-                                    .app_data_ref::<crate::api::ui::StatusContentStore>()
-                                    .map(|store| store.has_plugin_content("usage"))
-                                    .unwrap_or(false);
-                                if !usage_has_content {
-                                    let generation = rt
-                                        .lua
-                                        .app_data_ref::<StatusContentWriter>()
-                                        .map(|writer| writer.generation())
-                                        .unwrap_or_default();
-                                    let _ = tx.try_send(UiAction::ProviderUsageAck(
-                                        crate::ProviderUsageAck {
-                                            invalidation,
-                                            status_generation: generation,
-                                        },
-                                    ));
-                                }
+                                    .app_data_ref::<StatusContentWriter>()
+                                    .map(|writer| writer.generation())
+                                    .unwrap_or_default();
+                                let _ = tx.try_send(UiAction::ProviderUsageAck(
+                                    crate::ProviderUsageAck {
+                                        invalidation,
+                                        status_generation: generation,
+                                    },
+                                ));
                             }
                         }
                         Request::MessageLabel { label, ctx, reply } => {
