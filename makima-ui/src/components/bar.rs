@@ -545,7 +545,8 @@ mod tests {
     }
 
     /// The bottom bar of the retired Rust status bar's fixture, at the orders and
-    /// priorities the `bars` plugin publishes (`plugins/bars/bars_items.lua`).
+    /// priorities the `bars` plugin published before its new layout, frozen
+    /// here so the fit keeps reproducing the old narrow bars.
     fn todays_bar(plugin: bool, thinking_and_restricted: bool) -> Vec<BarEntry> {
         let mut items = vec![
             ranked(item("mode", BarSide::Left, 10, "build"), 50),

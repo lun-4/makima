@@ -1,11 +1,10 @@
 -- The items of makima's bars, built from the frontend's agent and session
 -- views. Pure, so the spec checks every item without a UI.
 --
--- Bottom bar, left: mode, spinner, auto-scroll, retry, then the notices.
--- Bottom bar, right: context, chat cost, the session total, plugin items
--- (usage at order 50, goal at 55), model, thinking, fast, workflow,
--- restricted and permission. Top bar: the chat badge and the tasks hint on
--- the left, cwd:branch on the right.
+-- What concerns the running model sits on the left of the bottom bar, the
+-- agent's state on its right, and the session's state on top. Steady items
+-- (model, mode, permission, cwd) take the outer edges, and items that change
+-- sit inward.
 
 local M = {}
 
@@ -27,7 +26,6 @@ local BASH_STYLE = "mode_bash"
 local MODE_STYLES = { build = "mode_build", plan = "mode_plan" }
 local CUSTOM_MODE_STYLE = "mode_custom"
 local STREAMING = "streaming"
-local IDLE_SPINNER = " "
 local AUTO_SCROLL_PAUSED = "auto-scroll paused"
 local RETRYING_IN = " · retrying in "
 local STORAGE_DISCONNECTED = "storage disconnected "
@@ -50,26 +48,28 @@ local MILLION = 1000000
 local PERCENT = 100
 
 -- Where each item sits, and how it gives way: lower priority shrinks or
--- hides first.
+-- hides first. Other plugins' items rank at 20 or below (usage and goal use
+-- 20, the default is 0), so they give way before every item here. On the
+-- bottom right they sit between auto-scroll (order 40) and workflow (70).
 local LAYOUT = {
-  mode = { bar = BOTTOM, side = LEFT, order = 10, priority = 50 },
-  spinner = { bar = BOTTOM, side = LEFT, order = 20, priority = 50 },
-  auto_scroll = { bar = BOTTOM, side = LEFT, order = 30, priority = 40 },
-  retry = { bar = BOTTOM, side = LEFT, order = 40, priority = 35, truncate = CUT_END },
-  storage = { bar = BOTTOM, side = LEFT, order = 50, priority = 5, truncate = CUT_END },
-  save_error = { bar = BOTTOM, side = LEFT, order = 60, priority = 5, truncate = CUT_END },
-  context = { bar = BOTTOM, side = RIGHT, order = 10, priority = 30 },
-  cost = { bar = BOTTOM, side = RIGHT, order = 20, priority = 25 },
-  total_cost = { bar = BOTTOM, side = RIGHT, order = 30, priority = 22 },
-  model = { bar = BOTTOM, side = RIGHT, order = 60, priority = 10, truncate = CUT_START, min_width = 8 },
-  thinking = { bar = BOTTOM, side = RIGHT, order = 70, priority = 40 },
-  fast = { bar = BOTTOM, side = RIGHT, order = 75, priority = 40 },
-  workflow = { bar = BOTTOM, side = RIGHT, order = 80, priority = 40 },
-  restricted = { bar = BOTTOM, side = RIGHT, order = 85, priority = 40 },
-  permission = { bar = BOTTOM, side = RIGHT, order = 90, priority = 60, pinned = true },
-  badge = { bar = TOP, side = LEFT, order = 10, priority = 50 },
-  tasks = { bar = TOP, side = LEFT, order = 20, priority = 50 },
-  cwd = { bar = TOP, side = RIGHT, order = 10, priority = 10, truncate = CUT_START, min_width = 0 },
+  model = { bar = BOTTOM, side = LEFT, order = 10, priority = 70, truncate = CUT_START, min_width = 8 },
+  thinking = { bar = BOTTOM, side = LEFT, order = 20, priority = 60 },
+  fast = { bar = BOTTOM, side = LEFT, order = 30, priority = 60 },
+  context = { bar = BOTTOM, side = LEFT, order = 40, priority = 40 },
+  cost = { bar = BOTTOM, side = LEFT, order = 50, priority = 35 },
+  spinner = { bar = BOTTOM, side = LEFT, order = 60, priority = 65 },
+  retry = { bar = BOTTOM, side = LEFT, order = 70, priority = 30, truncate = CUT_END },
+  auto_scroll = { bar = BOTTOM, side = RIGHT, order = 40, priority = 50 },
+  workflow = { bar = BOTTOM, side = RIGHT, order = 70, priority = 60 },
+  mode = { bar = BOTTOM, side = RIGHT, order = 80, priority = 80 },
+  badge = { bar = TOP, side = LEFT, order = 10, priority = 70 },
+  tasks = { bar = TOP, side = LEFT, order = 20, priority = 30 },
+  storage = { bar = TOP, side = RIGHT, order = 10, priority = 50, truncate = CUT_END },
+  save_error = { bar = TOP, side = RIGHT, order = 20, priority = 50, truncate = CUT_END },
+  total_cost = { bar = TOP, side = RIGHT, order = 30, priority = 40 },
+  restricted = { bar = TOP, side = RIGHT, order = 40, priority = 80, pinned = true },
+  permission = { bar = TOP, side = RIGHT, order = 50, priority = 80, pinned = true },
+  cwd = { bar = TOP, side = RIGHT, order = 60, priority = 60, truncate = CUT_START, min_width = 8 },
 }
 
 -- The action a click on each item runs.
@@ -155,7 +155,7 @@ local function mode(agent, session)
   return item("mode", agent.mode.label, MODE_STYLES[agent.mode.id] or CUSTOM_MODE_STYLE)
 end
 
--- One cell, so nothing after it moves when a turn or a restore starts.
+-- Only while a turn or a restore runs.
 local function spinner(agent, session)
   if agent.status == STREAMING then
     return item("spinner", { { spinner = true, style = "spinner" } })
@@ -163,7 +163,6 @@ local function spinner(agent, session)
   if session and session.restoring then
     return item("spinner", { { spinner = true, style = NOTICE } })
   end
-  return item("spinner", IDLE_SPINNER)
 end
 
 local function retry(info)

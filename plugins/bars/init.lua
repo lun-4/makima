@@ -1,6 +1,7 @@
--- Fills makima's top and bottom bars from the frontend's views: the mode,
--- model, settings, figures and notices of the chat on screen, and the
--- badge, tasks hint, permission and working directory of its session.
+-- Fills makima's top and bottom bars from the frontend's views: the model,
+-- settings, figures and mode of the chat on screen at the bottom, and the
+-- badge, tasks hint, notices, permission and working directory of its
+-- session on top.
 --
 -- It keeps items for every chat and session, scoped to them, so the bars
 -- follow focus without a round trip. Each view event publishes its changes

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use makima_config::project::GatedFile;
 use makima_config::{PluginFileConfig, PluginsConfig};
@@ -14,6 +14,7 @@ use super::views::spawn_child_chat;
 use super::*;
 use crate::app::App;
 use crate::click::ClickTarget;
+use crate::components::RetryInfo;
 use crate::components::bar::{self, BarRows, CUT_MARK};
 use crate::theme::{self, Theme};
 
@@ -65,32 +66,82 @@ end })
 const REPLACEMENT_TOP: &str = "chats:1";
 const REPLACEMENT_BOTTOM: &str = "model:anthropic/test-model";
 
-/// The Rust top bar at 200 columns, whitespace runs collapsed. The working
+/// The top bar at 200 columns, whitespace runs collapsed. The working
 /// directory, new on every run, stands at [`CWD_MARK`].
-const GOLDEN_TOP: &str = "[Main] (Ctrl+X to see 1 tasks) {cwd}";
+const GOLDEN_TOP: &str =
+    "[Main] (Ctrl+X to see 1 tasks) Session not saved Σ$1.500 [restricted] [normal] {cwd}";
 const CWD_MARK: &str = "{cwd}";
 const HOME_MARK: &str = "~";
-/// The Rust bottom bar at 200 columns, whitespace runs collapsed, with the
-/// plugin item stand-in between the session total and the model.
-const GOLDEN_BOTTOM: &str = "[BUILD] auto-scroll paused Session not saved 12.0k/200.0k (6%) $0.250 Σ$1.500 PLUGIN anthropic/test-model [thinking: high] [fast] [workflow] [restricted] [normal]";
-/// The Rust bars' click targets, top bar first and left to right: the text each
+/// The bottom bar at 200 columns, whitespace runs collapsed, with the plugin
+/// item stand-in between auto-scroll and workflow.
+const GOLDEN_BOTTOM: &str = "anthropic/test-model [thinking: high] [fast] 12.0k/200.0k (6%) $0.250 auto-scroll paused PLUGIN [workflow] [BUILD]";
+/// The bars' click targets, top bar first and left to right: the text each
 /// covers, trimmed, and the action a click on it runs.
 const GOLDEN_CLICKS: [(&str, BuiltinAction); 7] = [
     ("[Main]", BuiltinAction::Tasks),
     ("(Ctrl+X to see 1 tasks)", BuiltinAction::Tasks),
-    ("[BUILD]", BuiltinAction::ModeMenu),
-    ("auto-scroll paused", BuiltinAction::ResumeAutoScroll),
+    ("[normal]", BuiltinAction::PermissionMenu),
     ("anthropic/test-model", BuiltinAction::ModelPicker),
     ("[thinking: high]", BuiltinAction::ThinkingMenu),
-    ("[normal]", BuiltinAction::PermissionMenu),
+    ("auto-scroll paused", BuiltinAction::ResumeAutoScroll),
+    ("[BUILD]", BuiltinAction::ModeMenu),
 ];
+/// The bottom bar's items left to right while a restore spins and a retry
+/// waits.
+const BUSY_BOTTOM: [&str; 11] = [
+    "model",
+    "thinking",
+    "fast",
+    "context",
+    "cost",
+    "spinner",
+    "retry",
+    "auto_scroll",
+    "usage",
+    "workflow",
+    "mode",
+];
+/// The bottom bar on a terminal too short for the top bar: the pinned
+/// `[restricted]` and permission join it at the right edge.
+const SHORT_BOTTOM: &str = "anthropic/test-model [thinking: high] [fast] 12.0k/200.0k (6%) $0.250 auto-scroll paused PLUGIN [workflow] [BUILD] [restricted] [normal]";
+/// Too few rows for the top bar beside the bottom bar and the chat.
+const SHORT_HEIGHT: u16 = 3;
+const RETRY_MESSAGE: &str = "rate limited";
+const RETRY_ATTEMPT: u32 = 2;
+/// Long past, so the countdown reads `0s` however long the test runs.
+const RETRY_DEADLINE_MS: u64 = 0;
 
+/// Each bar's items, lowest priority first; the items of one group share
+/// their priority.
+const BOTTOM_GIVE_WAY: [&[&str]; 9] = [
+    &["usage"],
+    &["retry"],
+    &["cost"],
+    &["context"],
+    &["auto_scroll"],
+    &["thinking", "fast", "workflow"],
+    &["spinner"],
+    &["model"],
+    &["mode"],
+];
+const TOP_GIVE_WAY: [&[&str]; 6] = [
+    &["tasks"],
+    &["total_cost"],
+    &["storage", "save_error"],
+    &["cwd"],
+    &["badge"],
+    &["restricted", "permission"],
+];
+const SPINNER: &str = "spinner";
+const MODE: &str = "mode";
 const PERMISSION: &str = "permission";
-const MODEL: &str = "model";
-const MODEL_MIN_WIDTH: usize = 8;
-const NOTICES: [&str; 2] = ["storage", "save_error"];
-const FIGURES: [&str; 3] = ["context", "cost", "total_cost"];
-const SETTINGS: [&str; 4] = ["thinking", "fast", "workflow", "restricted"];
+const NEVER_CUT: [&str; 2] = [MODE, PERMISSION];
+/// Items that shrink from the start, keeping their tail and at least
+/// [`MIN_TAIL_WIDTH`] columns.
+const TAIL_KEEPERS: [&str; 2] = ["model", "cwd"];
+const MIN_TAIL_WIDTH: usize = 8;
+/// The items the sweep sees cut: every one that truncates.
+const TRUNCATED: [&str; 5] = ["usage", "retry", "save_error", "model", "cwd"];
 
 /// A runtime billing {INPUT_TOKENS} a turn, in a working directory on branch
 /// {BRANCH}.
@@ -204,8 +255,12 @@ fn with_full_order(test: impl FnOnce(&mut EventLoop<'_>, &PluginHost)) {
 }
 
 pub(super) fn draw(app: &mut App, width: u16) -> Buffer {
+    draw_sized(app, width, HEIGHT)
+}
+
+fn draw_sized(app: &mut App, width: u16, height: u16) -> Buffer {
     let _ = app.reconcile_bar();
-    let mut terminal = Terminal::new(TestBackend::new(width, HEIGHT)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|frame| app.view(frame)).unwrap();
     terminal.backend().buffer().clone()
 }
@@ -276,12 +331,6 @@ fn golden_clicks() -> Vec<(String, BuiltinAction)> {
         .collect()
 }
 
-/// The collapsed text of the first and last rows {items} sit on.
-fn bar_rows(buffer: &Buffer, items: &[(Rect, ClickTarget, String)]) -> (String, String) {
-    let (first, last) = (items.first().unwrap().0.y, items.last().unwrap().0.y);
-    (collapse(&row(buffer, first)), collapse(&row(buffer, last)))
-}
-
 fn click(app: &mut App, rect: Rect) {
     let (column, row) = (rect.x + rect.width / 2, rect.y);
     for kind in [
@@ -297,13 +346,17 @@ fn click(app: &mut App, rect: Rect) {
     }
 }
 
-/// What each bottom bar item shows in a frame {width} wide, by its name.
-fn bottom_items(app: &mut App, host: &PluginHost, width: u16) -> BTreeMap<String, String> {
-    let buffer = draw(app, width);
+/// The name and text of each bar item, left to right.
+type Shown = Vec<(String, String)>;
+
+/// What the bar items show in a frame {width} by {height}: the top row's,
+/// then the bottom row's.
+fn shown_items(app: &mut App, host: &PluginHost, width: u16, height: u16) -> (Shown, Shown) {
+    let buffer = draw_sized(app, width, height);
     let snapshot = host.bar_reader().load_full();
-    app.bar_rects
+    let mut placed: Vec<(Rect, String, String)> = app
+        .bar_rects
         .iter()
-        .filter(|(_, rect)| rect.y == HEIGHT - 1)
         .map(|(handle, rect)| {
             let entry = snapshot
                 .items
@@ -311,30 +364,101 @@ fn bottom_items(app: &mut App, host: &PluginHost, width: u16) -> BTreeMap<String
                 .find(|entry| entry.handle == *handle)
                 .unwrap();
             let name = entry.id.rsplit(ITEM_ID_SEPARATOR).next().unwrap();
-            (name.to_owned(), covered(&buffer, *rect))
+            (*rect, name.to_owned(), covered(&buffer, *rect))
         })
+        .collect();
+    placed.sort_by_key(|(rect, ..)| (rect.y, rect.x));
+    let (bottom, top): (Vec<_>, Vec<_>) = placed
+        .into_iter()
+        .partition(|(rect, ..)| rect.y == height - 1);
+    let strip = |row: Vec<(Rect, String, String)>| -> Shown {
+        row.into_iter()
+            .map(|(_, name, text)| (name, text))
+            .collect()
+    };
+    (strip(top), strip(bottom))
+}
+
+fn names(shown: &Shown) -> Vec<&str> {
+    shown.iter().map(|(name, _)| name.as_str()).collect()
+}
+
+/// Spins a restore and waits on a retry in the main chat.
+fn busy(event_loop: &mut EventLoop<'_>, host: &PluginHost) {
+    let app = &mut event_loop.sessions[0].app;
+    app.restoring.store(true, Ordering::Relaxed);
+    app.chats[0].retry_info = Some(RetryInfo {
+        attempt: RETRY_ATTEMPT,
+        message: RETRY_MESSAGE.into(),
+        deadline_ms: RETRY_DEADLINE_MS,
+    });
+    publish(event_loop, host);
+}
+
+/// Checks one bar {width} columns wide against its {groups}, lowest priority
+/// first: while an item shows, every higher one shows whole, and the
+/// `start`-truncated items keep their tail and [`MIN_TAIL_WIDTH`] columns.
+/// Returns the items shown cut.
+fn check_give_way(
+    groups: &[&[&str]],
+    full: &BTreeMap<String, String>,
+    shown: &Shown,
+    width: u16,
+) -> Vec<String> {
+    let rank = |name: &str| {
+        groups
+            .iter()
+            .position(|group| group.contains(&name))
+            .unwrap_or_else(|| panic!("{name} has no priority"))
+    };
+    let shown_by_name: BTreeMap<&str, &str> = shown
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
+    let whole = |name: &str| {
+        shown_by_name
+            .get(name)
+            .is_some_and(|text| text.width() == full[name].width())
+    };
+    let context = format!("{width}: {shown:?}");
+    if let Some(lowest) = shown.iter().map(|(name, _)| rank(name)).min() {
+        for name in full.keys().filter(|name| rank(name) > lowest) {
+            assert!(whole(name), "{name} gives way out of order at {context}");
+        }
+    }
+    for name in NEVER_CUT.iter().filter(|name| full.contains_key(**name)) {
+        assert!(whole(name), "{name} is never cut at {context}");
+    }
+    for name in TAIL_KEEPERS {
+        if let Some(text) = shown_by_name.get(name) {
+            assert!(text.width() >= MIN_TAIL_WIDTH, "{name} at {context}");
+            assert!(
+                full[name].ends_with(text.trim_start_matches(CUT_MARK)),
+                "{name} keeps its tail at {context}"
+            );
+        }
+    }
+    shown
+        .iter()
+        .filter(|(name, _)| !whole(name))
+        .map(|(name, _)| name.clone())
         .collect()
 }
 
 #[test]
-fn bars_parity_golden_wide() {
-    with_full_order(|event_loop, _| {
-        let app = &mut event_loop.sessions[0].app;
-        let buffer = draw(app, WIDE);
-        let items = targets(app, &buffer, is_bar_item);
-        let (top, bottom) = bar_rows(&buffer, &items);
-        assert_eq!((items[0].0.y, items.last().unwrap().0.y), (0, HEIGHT - 1));
-        assert_eq!(top, golden_top(app));
-        assert_eq!(bottom, GOLDEN_BOTTOM);
-    });
-}
-
-#[test]
-fn bars_parity_click_targets() {
+fn bars_new_layout_order_wide() {
     with_full_order(|event_loop, host| {
         let actions = host.ui_action_rx();
         let app = &mut event_loop.sessions[0].app;
         let buffer = draw(app, WIDE);
+        assert_eq!(collapse(&row(&buffer, 0)), golden_top(app));
+        assert_eq!(collapse(&row(&buffer, HEIGHT - 1)), GOLDEN_BOTTOM);
+        let (_, idle) = shown_items(app, host, WIDE, HEIGHT);
+        assert!(
+            !names(&idle).contains(&SPINNER),
+            "an idle chat shows no spinner: {idle:?}"
+        );
+
         let mut clicks = Vec::new();
         for (rect, target, text) in targets(app, &buffer, is_bar_item) {
             let ClickTarget::BarItem(handle) = target else {
@@ -354,54 +478,50 @@ fn bars_parity_click_targets() {
             clicks.push((text, action));
         }
         assert_eq!(clicks, golden_clicks());
+
+        busy(event_loop, host);
+        let app = &mut event_loop.sessions[0].app;
+        let (_, busy) = shown_items(app, host, WIDE, HEIGHT);
+        assert_eq!(names(&busy), BUSY_BOTTOM);
     });
 }
 
 #[test]
-fn bars_parity_narrow_guarantees() {
+fn bars_new_layout_narrow_priorities() {
+    with_full_order(|event_loop, host| {
+        busy(event_loop, host);
+        let app = &mut event_loop.sessions[0].app;
+        let (top, bottom) = shown_items(app, host, WIDE, HEIGHT);
+        let (full_top, full_bottom): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            (top.into_iter().collect(), bottom.into_iter().collect());
+        let mut cut = BTreeSet::new();
+        for width in (NARROWEST..WIDE).rev() {
+            let (top, bottom) = shown_items(app, host, width, HEIGHT);
+            cut.extend(check_give_way(&TOP_GIVE_WAY, &full_top, &top, width));
+            cut.extend(check_give_way(
+                &BOTTOM_GIVE_WAY,
+                &full_bottom,
+                &bottom,
+                width,
+            ));
+        }
+        let (top, bottom) = shown_items(app, host, NARROWEST, HEIGHT);
+        assert_eq!(
+            (names(&top), names(&bottom)),
+            (vec![PERMISSION], vec![MODE])
+        );
+        assert_eq!(cut, BTreeSet::from(TRUNCATED.map(str::to_owned)));
+    });
+}
+
+#[test]
+fn bars_pinned_fallback_on_short_terminal() {
     with_full_order(|event_loop, host| {
         let app = &mut event_loop.sessions[0].app;
-        let full = bottom_items(app, host, WIDE);
-        let (mut cut_model, mut cut_notice) = (false, false);
-        for width in NARROWEST..WIDE {
-            let shown = bottom_items(app, host, width);
-            let whole = |name: &&str| shown.get(*name) == full.get(*name);
-            let context = format!("{width}: {shown:?}");
-            assert!(
-                whole(&PERMISSION),
-                "the permission is never cut at {context}"
-            );
-            if FIGURES.iter().any(|name| shown.contains_key(*name)) {
-                assert!(
-                    SETTINGS.iter().all(whole),
-                    "figures give way before the settings at {context}"
-                );
-            }
-            if let Some(model) = shown.get(MODEL) {
-                assert!(model.width() >= MODEL_MIN_WIDTH, "{context}");
-                assert!(
-                    full[MODEL].ends_with(model.trim_start_matches(CUT_MARK)),
-                    "the model keeps its tail at {context}"
-                );
-                cut_model |= model != &full[MODEL];
-            }
-            let notice_shown = NOTICES.iter().any(|name| shown.contains_key(*name));
-            if notice_shown {
-                assert!(whole(&MODEL), "{context}");
-            }
-            if full
-                .keys()
-                .any(|name| !NOTICES.contains(&name.as_str()) && !whole(&name.as_str()))
-            {
-                assert!(!notice_shown, "notices shrink first at {context}");
-            }
-            cut_notice |= NOTICES.iter().any(|name| {
-                shown
-                    .get(*name)
-                    .is_some_and(|text| text.ends_with(CUT_MARK))
-            });
-        }
-        assert!(cut_model && cut_notice, "the model and a notice shrank");
+        let (top, _) = shown_items(app, host, WIDE, SHORT_HEIGHT);
+        assert_eq!(top, Shown::new(), "the top bar takes no row");
+        let buffer = draw_sized(app, WIDE, SHORT_HEIGHT);
+        assert_eq!(collapse(&row(&buffer, SHORT_HEIGHT - 1)), SHORT_BOTTOM);
     });
 }
 

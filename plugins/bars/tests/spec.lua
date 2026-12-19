@@ -130,17 +130,17 @@ case("cwd_collapses_home_and_names_the_branch", function()
   eq(bars.cwd_label(HOME, nil, nil), HOME)
 end)
 
+-- The items of a quiet chat, in the new layout. Idle, it shows no spinner.
 -- name: { bar, side, order, priority, truncate, min_width, pinned, text }
-local FIXTURE_ITEMS = {
-  mode = { "bottom", "left", 10, 50, nil, nil, nil, "build" },
-  spinner = { "bottom", "left", 20, 50, nil, nil, nil, " " },
-  context = { "bottom", "right", 10, 30, nil, nil, nil, "12.0k/200.0k (6%)" },
-  cost = { "bottom", "right", 20, 25, nil, nil, nil, "$0.250" },
-  model = { "bottom", "right", 60, 10, "start", 8, nil, "test-model" },
-  permission = { "bottom", "right", 90, 60, nil, nil, true, "[normal]" },
-  badge = { "top", "left", 10, 50, nil, nil, nil, "[Main]" },
-  tasks = { "top", "left", 20, 50, nil, nil, nil, "(Ctrl+X to see tasks)" },
-  cwd = { "top", "right", 10, 10, "start", 0, nil, "~/projects/makima:main" },
+local DEFAULT_ITEMS = {
+  model = { "bottom", "left", 10, 70, "start", 8, nil, "test-model" },
+  context = { "bottom", "left", 40, 40, nil, nil, nil, "12.0k/200.0k (6%)" },
+  cost = { "bottom", "left", 50, 35, nil, nil, nil, "$0.250" },
+  mode = { "bottom", "right", 80, 80, nil, nil, nil, "build" },
+  badge = { "top", "left", 10, 70, nil, nil, nil, "[Main]" },
+  tasks = { "top", "left", 20, 30, nil, nil, nil, "(Ctrl+X to see tasks)" },
+  permission = { "top", "right", 50, 80, nil, nil, true, "[normal]" },
+  cwd = { "top", "right", 60, 60, "start", 8, nil, "~/projects/makima:main" },
 }
 
 local function check_items(built, expected)
@@ -170,25 +170,25 @@ local function all_items(agent, session)
   return built
 end
 
-case("fixture_items_match_the_phase_three_set", function()
-  check_items(all_items(agent_view(), session_view()), FIXTURE_ITEMS)
+case("default_items_in_the_new_layout", function()
+  check_items(all_items(agent_view(), session_view()), DEFAULT_ITEMS)
 end)
 
 case("every_item_in_place", function()
-  local expected = table.clone(FIXTURE_ITEMS)
-  expected.auto_scroll = { "bottom", "left", 30, 40, nil, nil, nil, "auto-scroll paused" }
-  expected.retry = { "bottom", "left", 40, 35, "end", nil, nil, "rate limited · retrying in <countdown> (#2)" }
-  expected.storage = { "bottom", "left", 50, 5, "end", nil, nil, "storage disconnected <elapsed>: disk full" }
-  expected.save_error = { "bottom", "left", 60, 5, "end", nil, nil, "Session not saved" }
-  expected.total_cost = { "bottom", "right", 30, 22, nil, nil, nil, "Σ$1.500" }
-  expected.thinking = { "bottom", "right", 70, 40, nil, nil, nil, "[thinking: high]" }
-  expected.fast = { "bottom", "right", 75, 40, nil, nil, nil, "[fast]" }
-  expected.workflow = { "bottom", "right", 80, 40, nil, nil, nil, "[workflow]" }
-  expected.restricted = { "bottom", "right", 85, 40, nil, nil, nil, "[restricted]" }
-  expected.spinner = { "bottom", "left", 20, 50, nil, nil, nil, "<spinner>" }
-  expected.model = { "bottom", "right", 60, 10, "start", 8, nil, "test-model [switch queued]" }
-  expected.permission = { "bottom", "right", 90, 60, nil, nil, true, "[yolo]" }
-  expected.tasks = { "top", "left", 20, 50, nil, nil, nil, "(Ctrl+X to see 1 tasks)" }
+  local expected = table.clone(DEFAULT_ITEMS)
+  expected.model = { "bottom", "left", 10, 70, "start", 8, nil, "test-model [switch queued]" }
+  expected.thinking = { "bottom", "left", 20, 60, nil, nil, nil, "[thinking: high]" }
+  expected.fast = { "bottom", "left", 30, 60, nil, nil, nil, "[fast]" }
+  expected.spinner = { "bottom", "left", 60, 65, nil, nil, nil, "<spinner>" }
+  expected.retry = { "bottom", "left", 70, 30, "end", nil, nil, "rate limited · retrying in <countdown> (#2)" }
+  expected.auto_scroll = { "bottom", "right", 40, 50, nil, nil, nil, "auto-scroll paused" }
+  expected.workflow = { "bottom", "right", 70, 60, nil, nil, nil, "[workflow]" }
+  expected.storage = { "top", "right", 10, 50, "end", nil, nil, "storage disconnected <elapsed>: disk full" }
+  expected.save_error = { "top", "right", 20, 50, "end", nil, nil, "Session not saved" }
+  expected.total_cost = { "top", "right", 30, 40, nil, nil, nil, "Σ$1.500" }
+  expected.restricted = { "top", "right", 40, 80, nil, nil, true, "[restricted]" }
+  expected.permission = { "top", "right", 50, 80, nil, nil, true, "[yolo]" }
+  expected.tasks = { "top", "left", 20, 30, nil, nil, nil, "(Ctrl+X to see 1 tasks)" }
   local agent = agent_view({
     status = "streaming",
     model = { id = "test-model", switch_queued = true },
@@ -214,7 +214,8 @@ case("every_item_in_place", function()
   eq(built.spinner.content[1].style, "spinner")
 end)
 
-case("restoring_spins_in_the_notice_style", function()
+case("spinner_only_while_busy", function()
+  eq(bars.agent_items(agent_view(), session_view()).spinner, nil)
   local spinner = bars.agent_items(agent_view(), session_view({ restoring = true })).spinner
   eq(spinner.content[1].spinner, true)
   eq(spinner.content[1].style, "status_notice")

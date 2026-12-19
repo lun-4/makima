@@ -22,15 +22,15 @@ fn with_bars(test: impl FnOnce(&mut EventLoop<'_>, &PluginHost)) {
     run_event_loop_with_host(harness, |harness| harness.runtime(harness.session()), test);
 }
 
-/// The bottom bar, as the `bars` plugin draws it from the published views.
-fn status_line(event_loop: &mut EventLoop<'_>, host: &PluginHost) -> String {
+/// The top bar, as the `bars` plugin draws it from the published views.
+fn top_line(event_loop: &mut EventLoop<'_>, host: &PluginHost) -> String {
     publish(event_loop, host);
     let buffer = draw(&mut event_loop.sessions[0].app, WIDTH);
-    row(&buffer, buffer.area.height - 1)
+    row(&buffer, 0)
 }
 
 fn shows_outage(event_loop: &mut EventLoop<'_>, host: &PluginHost) -> bool {
-    status_line(event_loop, host).contains(STORAGE_DISCONNECTED)
+    top_line(event_loop, host).contains(STORAGE_DISCONNECTED)
 }
 
 /// A tab opened, or put in place of another, during an outage starts with
@@ -84,7 +84,7 @@ fn storage_refusal_shows_why_storage_is_disconnected() {
             event_loop.sessions[0].app.storage_refusal.is_some()
         });
 
-        assert!(status_line(event_loop, host).contains(REFUSAL));
+        assert!(top_line(event_loop, host).contains(REFUSAL));
 
         fault.set_refusal(None);
         fault.set_status(None);
@@ -93,7 +93,7 @@ fn storage_refusal_shows_why_storage_is_disconnected() {
                 && event_loop.sessions[0].app.storage_refusal.is_none()
         });
 
-        assert!(!status_line(event_loop, host).contains(REFUSAL));
+        assert!(!top_line(event_loop, host).contains(REFUSAL));
     });
 }
 
