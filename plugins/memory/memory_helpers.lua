@@ -15,6 +15,8 @@ local WRITE_REJECT_PREFIX = "invalid tag(s) rejected: "
 local READ_REJECT_PREFIX = "warning: ignored invalid tag(s): "
 local UNREADABLE_PREFIX = "warning: unreadable memory files: "
 local NO_MATCH_MSG = "no memory files matched any of the given tags; use `list` to see available tags"
+local EDIT_HINT = "Notes are plain files; to change one, use the `edit` tool on "
+local NOTE_PLACEHOLDER = "<name>"
 local PRUNE_ADVISORY = "Consider removing or consolidating stale memories to stay under " .. M.MAX_TAGS .. " tags."
 
 local COMMANDS = { "list", "read", "write", "delete" }
@@ -133,10 +135,16 @@ function M.format_rejected(rejected)
   return table.concat(out, ", ")
 end
 
-function M.validate_input(input)
+-- `dir` only feeds the unknown-command hint, so it may be nil.
+function M.validate_input(input, dir)
   local cmd = input.command
   if not VALID_COMMANDS[cmd] then
-    return "unknown command '" .. tostring(cmd) .. "'. Valid commands: " .. table.concat(COMMANDS, ", ")
+    local name = makima.text.truncate_line(tostring(cmd), MAX_REJECT_DISPLAY)
+    local msg = "unknown command '" .. name .. "'. Valid commands: " .. table.concat(COMMANDS, ", ")
+    if dir then
+      msg = msg .. ". " .. EDIT_HINT .. (M.safe_resolve(dir, input.path) or M.safe_resolve(dir, NOTE_PLACEHOLDER))
+    end
+    return msg
   end
   if input.tags ~= nil and type(input.tags) ~= "table" then
     return "'tags' must be an array"

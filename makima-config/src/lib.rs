@@ -59,6 +59,7 @@ pub const DEFAULT_MAX_RETAINED_AGENTS: usize = 1024;
 pub const DEFAULT_COMPACTION_BUFFER: CompactionBuffer = CompactionBuffer::Percent(20);
 pub const DEFAULT_COMPACTION_STRATEGY: &str = "summary";
 pub const DEFAULT_IDENTITY_NAME: &str = "makima";
+pub const DEFAULT_BACKGROUND_WAIT_TIMEOUT_SECS: u64 = 600;
 const DISABLE_AUTOCOMPACT_ENV: &str = "MAKIMA_DISABLE_AUTOCOMPACT";
 /// What one turn asks to generate. A number of makima's own choosing rather than
 /// "whatever the window can spare", because the latter ties the output cap to a
@@ -272,7 +273,7 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         ty: "bool | string",
         default: ConfigValue::Bool(false),
         min: None,
-        description: "Start every session with extended thinking (true/\"adaptive\", \"off\", an effort level (\"minimal\" to \"max\"), or a token budget). The thinking setting the main agent last used, saved as the default for new sessions, wins over it",
+        description: "Start every session with extended thinking (true/\"adaptive\", \"off\", an effort level (\"minimal\" to \"max\"), or a token budget). The thinking setting last chosen for the main agent, saved as the default for new sessions, wins over it",
     },
 ];
 
@@ -523,6 +524,7 @@ pub struct UiFileConfig {
     pub splash_animation: Option<bool>,
     pub scrollbar: Option<bool>,
     pub inline_images: Option<bool>,
+    pub copy_markdown: Option<bool>,
     pub notifications: Option<NotificationMethod>,
     pub flash_duration_ms: Option<u64>,
     pub typewriter_ms_per_char: Option<u64>,
@@ -549,6 +551,7 @@ impl UiFileConfig {
             splash_animation,
             scrollbar,
             inline_images,
+            copy_markdown,
             notifications,
             flash_duration_ms,
             typewriter_ms_per_char,
@@ -731,6 +734,7 @@ pub struct AgentFileConfig {
     pub stale_read_check: Option<bool>,
     pub rtk: Option<bool>,
     pub shell: Option<Shell>,
+    pub background_wait_timeout_secs: Option<u64>,
 }
 
 impl AgentFileConfig {
@@ -755,7 +759,8 @@ impl AgentFileConfig {
             identity_name,
             stale_read_check,
             rtk,
-            shell
+            shell,
+            background_wait_timeout_secs
         );
     }
 }
@@ -893,6 +898,12 @@ pub struct UiConfig {
     pub inline_images: bool,
 
     #[config(
+        default = true,
+        desc = "Copy messages as Markdown when selecting them with the mouse. When off, the text is copied as it is drawn"
+    )]
+    pub copy_markdown: bool,
+
+    #[config(
         default = NotificationMethod::Auto,
         ty = "string",
         default_doc = "auto",
@@ -957,6 +968,7 @@ impl UiConfig {
             splash_animation: f.splash_animation.unwrap_or(true),
             scrollbar: f.scrollbar.unwrap_or(true),
             inline_images: f.inline_images.unwrap_or(true),
+            copy_markdown: f.copy_markdown.unwrap_or(true),
             notifications: f.notifications.unwrap_or_default(),
             flash_duration_ms: f.flash_duration_ms.unwrap_or(DEFAULT_FLASH_DURATION_MS),
             typewriter_ms_per_char: f
@@ -1220,6 +1232,12 @@ pub struct AgentConfig {
     )]
     pub shell: Shell,
 
+    #[config(
+        default = DEFAULT_BACKGROUND_WAIT_TIMEOUT_SECS,
+        desc = "Seconds a headless run (`--print`, SDK mode, ACP) waits for background calls while no agent runs a turn, before it interrupts them and exits; 0 waits without a limit"
+    )]
+    pub background_wait_timeout_secs: u64,
+
     /// Off when `MAKIMA_DISABLE_AUTOCOMPACT` is `1` or `true`; a manual
     /// `/compact` still compacts.
     #[config(skip, default = "true")]
@@ -1243,6 +1261,13 @@ fn auto_compact_from_env() -> bool {
 }
 
 impl AgentConfig {
+    /// How long a headless run waits for background calls while no agent
+    /// runs a turn, or `None` to wait as long as they run.
+    pub fn background_wait_limit(&self) -> Option<Duration> {
+        (self.background_wait_timeout_secs > 0)
+            .then(|| Duration::from_secs(self.background_wait_timeout_secs))
+    }
+
     fn from_file(file: AgentFileConfig) -> Self {
         Self {
             max_output_bytes: file.max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES),
@@ -1275,6 +1300,9 @@ impl AgentConfig {
             stale_read_check: file.stale_read_check.unwrap_or(true),
             rtk: file.rtk.unwrap_or(true),
             shell: file.shell.unwrap_or_default(),
+            background_wait_timeout_secs: file
+                .background_wait_timeout_secs
+                .unwrap_or(DEFAULT_BACKGROUND_WAIT_TIMEOUT_SECS),
             auto_compact: auto_compact_from_env(),
             max_turns: None,
             allowed_tools: Vec::new(),

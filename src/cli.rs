@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -10,6 +11,9 @@ use makima_config::project::TrustMode;
 use makima_providers::ModelId;
 
 use crate::print::OutputFormat;
+use crate::storage_setup::{StorageServer, parse_storage_server, select_from_env};
+
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:7744";
 
 #[derive(Clone, ValueEnum, Default)]
 pub enum PromptVariant {
@@ -129,6 +133,12 @@ pub struct Cli {
     #[arg(long)]
     pub max_turns: Option<u32>,
 
+    /// Seconds a headless run waits for background calls while no agent runs
+    /// a turn, before it interrupts them and exits; 0 waits without a limit.
+    /// Overrides `agent.background_wait_timeout_secs`
+    #[arg(long, value_name = "SECS")]
+    pub background_timeout: Option<u64>,
+
     /// System prompt override
     #[arg(long)]
     pub system_prompt: Option<String>,
@@ -144,6 +154,10 @@ pub struct Cli {
     /// Include partial streaming messages in SDK output
     #[arg(long)]
     pub include_partial_messages: bool,
+
+    /// Where sessions and state are stored: auto (the local makima.db, or the host's `makima storage serve` when the state dir is shared with it), off (always the local makima.db), or a ws:// url of a storage server. Overrides MAKIMA_STORAGE_SERVER
+    #[arg(long, global = true, value_name = "auto|off|ws://...", value_parser = parse_storage_server)]
+    pub storage_server: Option<StorageServer>,
 
     /// Permission prompt tool (accepted for compat, used in SDK mode)
     #[arg(long, hide = true)]
@@ -220,7 +234,8 @@ impl Cli {
     }
 
     /// `--allowed-tools` replaces the allowlist and rejects an unknown name;
-    /// `--disallowed-tools` adds to the denylist and skips one.
+    /// `--disallowed-tools` adds to the denylist unchecked, because plugins
+    /// have yet to register their tools.
     pub fn apply_tool_flags(&self, agent: &mut AgentConfig) -> Result<()> {
         if !self.allowed_tools.is_empty() {
             agent.allowed_tools = self
@@ -232,9 +247,14 @@ impl Cli {
         agent.disabled_tools.extend(
             self.disallowed_tools
                 .iter()
-                .filter_map(|t| normalize_tool_name(t).ok()),
+                .flat_map(|name| tool_name_forms(name)),
         );
         Ok(())
+    }
+
+    /// `--storage-server`, else `MAKIMA_STORAGE_SERVER`, else auto.
+    pub fn storage_selection(&self) -> Result<StorageServer> {
+        select_from_env(self.storage_server.clone())
     }
 
     pub fn is_sdk_mode(&self) -> bool {
@@ -310,6 +330,44 @@ pub enum Command {
         #[command(subcommand)]
         action: TrustAction,
     },
+    /// Manage the session store (makima.db)
+    Storage {
+        #[command(subcommand)]
+        action: StorageAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum StorageAction {
+    /// Serve this machine's makima.db to makimas in VMs that share the state dir
+    Serve {
+        /// Address to listen on
+        #[arg(long, default_value = DEFAULT_LISTEN)]
+        listen: SocketAddr,
+        /// The ws:// url clients connect to, when it differs from the listen address (required to listen on 0.0.0.0 or ::)
+        #[arg(long, value_name = "WS_URL", value_parser = parse_advertise)]
+        advertise: Option<String>,
+    },
+    /// Print a session's journal as JSONL
+    Export {
+        /// Session ID
+        session_id: String,
+    },
+    /// Delete the logs and state files the import archived under sessions/archive/
+    PruneArchive {
+        /// Skip the confirmation prompt
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+fn parse_advertise(value: &str) -> Result<String, String> {
+    match parse_storage_server(value)? {
+        StorageServer::Url(url) => Ok(url),
+        StorageServer::Auto | StorageServer::Off => {
+            Err(format!("expected a ws:// url, got '{value}'"))
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -361,7 +419,14 @@ pub enum AuthAction {
     Status,
 }
 
-fn normalize_tool_name(name: &str) -> Result<String> {
+/// The names a tool from the command line may be registered under: as written,
+/// which can have capitals for a plugin's tool, or Claude Code's PascalCase in
+/// snake_case.
+pub fn tool_name_forms(name: &str) -> [String; 2] {
+    [name.to_owned(), snake_case(name)]
+}
+
+fn snake_case(name: &str) -> String {
     let mut result = String::with_capacity(name.len() + 4);
     for (i, c) in name.chars().enumerate() {
         if c.is_ascii_uppercase() {
@@ -373,6 +438,11 @@ fn normalize_tool_name(name: &str) -> Result<String> {
             result.push(c);
         }
     }
+    result
+}
+
+fn normalize_tool_name(name: &str) -> Result<String> {
+    let result = snake_case(name);
     if !is_builtin_tool(&result) {
         bail!(
             "unknown tool '{}'. Valid tools: {}",

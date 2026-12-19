@@ -70,6 +70,9 @@ pub(super) struct Segment {
     /// `reflow_segment`; partial splices (`apply_highlight_result`) leave it
     /// set so the segment still reflows later.
     pub(super) stale: bool,
+    /// The width a message was laid out for. Copying lays it out again to find the
+    /// source of each line, which is far less to keep than the sources themselves.
+    pub(super) layout_width: u16,
 }
 
 impl Segment {
@@ -103,6 +106,11 @@ impl Segment {
         self.lines = lines;
         self.stale = false;
         self.invalidate_height();
+    }
+
+    pub fn set_message_lines(&mut self, lines: Vec<Line<'static>>, width: u16) {
+        self.set_lines(lines);
+        self.layout_width = width;
     }
 
     /// Height in the document layout. While `stale` is set this is the height
@@ -170,6 +178,14 @@ impl Segment {
     /// Maps a display row (after wrapping) back to the source line index.
     pub fn source_line_at(&self, rel_row: u16, width: u16) -> Option<usize> {
         self.rows_from(rel_row, width).line()
+    }
+
+    /// The line drawn at a display row, and the bytes of it in one cell of that row.
+    pub fn grapheme_at(&self, row: u16, col: u16, width: u16) -> Option<(usize, Range<usize>)> {
+        let walk = self.rows_from(row, width);
+        let line = walk.line()?;
+        let grapheme = wrap::grapheme_at(&self.lines[line], width, row - walk.row, col);
+        Some((line, grapheme))
     }
 
     /// A cursor parked on the source line that covers display row `start_row`.

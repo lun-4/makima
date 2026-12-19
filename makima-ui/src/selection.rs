@@ -9,8 +9,8 @@
 //!
 //! Copy runs inside `view()`, not on mouse-up. The terminal buffer only
 //! holds valid cell data during rendering, so that is the only moment we
-//! can scrape the text. Code bar prefixes (`│ `) are stripped during
-//! scraping so you get clean source.
+//! can scrape the text. Code and quote bar prefixes (`│ `) are stripped
+//! during scraping so you get clean source.
 //!
 //! While a selection is active, `has_selection` freezes auto-scroll in the
 //! messages panel so the viewport stays put while the user drags.
@@ -31,9 +31,9 @@ use std::cmp::Ordering;
 use std::ops::Range;
 use std::time::Instant;
 
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use unicode_width::UnicodeWidthStr;
 
@@ -352,18 +352,18 @@ impl LineBreaks {
         let mut line_starts = Vec::new();
         let mut word_wraps = Vec::new();
         let mut row: u16 = 0;
+        let quote_bar = theme::current().quote_bar();
         for line in lines {
-            // Continuation rows belong to the line above, so they set no bits
-            // of their own. They are still walked at their real height: a stale
-            // segment holds code wrapped for a wider terminal, and counting one
-            // row each slides every later bit off its row.
-            let starts_line = !is_code_wrap_continuation(line);
-            if starts_line {
+            // Continuation rows belong to the line above, so they do not start
+            // one. They are still walked at their real height: a stale segment
+            // holds rows wrapped for a wider terminal, and counting one row
+            // each slides every later bit off its row.
+            if !is_bar_continuation(line, quote_bar) {
                 set_bit(&mut line_starts, row);
             }
             wrap::breaks(line, width, |kind| {
                 row = row.saturating_add(1);
-                if starts_line && kind == Break::Word {
+                if kind == Break::Word {
                     set_bit(&mut word_wraps, row);
                 }
             });
@@ -390,9 +390,11 @@ impl LineBreaks {
     }
 }
 
-fn is_code_wrap_continuation(line: &Line<'_>) -> bool {
+/// In a list, the indentation comes before the bar and is styled as part of it.
+fn is_bar_continuation(line: &Line<'_>, quote_bar: Style) -> bool {
     line.spans
-        .first()
+        .iter()
+        .find(|s| s.style != quote_bar || !s.content.trim().is_empty())
         .is_some_and(|s| s.content.as_ref() == CODE_BAR_WRAP)
 }
 
@@ -486,11 +488,13 @@ pub fn apply_highlight(buf: &mut Buffer, area: Rect, ss: &ScreenSelection) {
     }
 }
 
-pub(crate) fn strip_code_bar_prefix(
-    cell: &ratatui::buffer::Cell,
-    out: &mut String,
-    line_start: usize,
-) -> usize {
+fn is_quote_bar(cell: &Cell, bar: Style) -> bool {
+    matches!(cell.symbol(), "│" | " ")
+        && cell.style().fg == bar.fg
+        && cell.modifier.contains(bar.add_modifier)
+}
+
+pub(crate) fn strip_code_bar_prefix(cell: &Cell, out: &mut String, line_start: usize) -> usize {
     if cell.style().fg != theme::current().code_gutter.fg || cell.symbol() != "│" {
         return 0;
     }
@@ -535,11 +539,16 @@ pub(crate) fn append_rows(
     let right = area.right().saturating_sub(1);
     let row_start = rows.start.max(area.y);
     let row_end = rows.end.min(area.bottom());
+    let quote_bar = theme::current().quote_bar();
     for row in row_start..row_end {
         let rel_row = row - top;
         let is_new_line = breaks.is_line_start(rel_row);
 
-        let (col_start, col_end) = col_range(ss, area.x, right, row);
+        let (mut col_start, col_end) = col_range(ss, area.x, right, row);
+        let opens_row = col_start == area.x;
+        while col_start <= col_end && is_quote_bar(&buf[(col_start, row)], quote_bar) {
+            col_start += 1;
+        }
         let line_start = out.len();
         // Wide chars (CJK, emoji) leave continuation cells with " "; skip them.
         // An empty column range copies nothing from this row, so there is no
@@ -560,7 +569,7 @@ pub(crate) fn append_rows(
             skip_next = w.saturating_sub(1);
         }
 
-        let stripped = if col_start == area.x {
+        let stripped = if opens_row && col_start <= col_end {
             strip_code_bar_prefix(&buf[(col_start, row)], out, line_start)
         } else {
             0

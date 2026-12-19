@@ -7,19 +7,25 @@ use crate::support::BUNDLE;
 use makima_lua::test_support::EventHandleTestExt;
 use std::sync::Arc;
 
-use makima_agent::AgentMode;
+use makima_agent::agent::tool_dispatch;
 use makima_agent::cancel::CancelToken;
-use makima_agent::tools::ToolRegistry;
 use makima_agent::tools::test_support::stub_ctx;
+use makima_agent::tools::{CallOrigin, ToolRegistry, TurnToolBindings};
+use makima_agent::{AgentMode, ToolDoneEvent};
 use makima_lua::test_support::{HANG_GUARD, PluginHostTestExt, poll_until};
 use makima_lua::test_support::{InMemoryFs, run_command};
 use makima_lua::{CommandArgumentContext, CommandArgumentItem, CommandArgumentLifecycle};
+use serde_json::{Value, json};
 use test_case::test_case;
 
 const NOTE_PATH: &str = "note.md";
 const NOTE_BODY: &str = "hello-makima";
 const WROTE_PREFIX: &str = "wrote note.md";
+const DELETED_NOTE: &str = "deleted note.md";
 const PROJECTS_DIR: &str = "projects";
+const MEMORY_TOOL: &str = "memory";
+const NOTE_PLACEHOLDER: &str = "<name>";
+const EDIT_HINT: &str = "use the `edit` tool on ";
 
 fn exec(reg: &Arc<ToolRegistry>, tool: &str, input: serde_json::Value) -> String {
     let mut ctx = stub_ctx(&AgentMode::Build);
@@ -91,6 +97,74 @@ fn memory_write_read_roundtrip_stays_in_memory() {
         !state.exists(),
         "the round-trip must not touch the real disk"
     );
+}
+
+/// Runs a memory call the way a model's call runs, schema validation included.
+fn dispatch_memory(reg: &Arc<ToolRegistry>, input: &Value) -> ToolDoneEvent {
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    ctx.registry = Arc::clone(reg);
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(
+        &ctx.registry,
+        &ctx.local_tools,
+        ctx.mcp.as_ref(),
+    ));
+    smol::block_on(tool_dispatch::run(
+        MEMORY_TOOL.into(),
+        MEMORY_TOOL,
+        input,
+        &ctx,
+        CallOrigin::Model,
+    ))
+}
+
+#[test_case(json!({ "command": "edit", "path": NOTE_PATH }), NOTE_PATH ; "note_path")]
+#[test_case(json!({ "command": "str_replace" }), NOTE_PLACEHOLDER ; "no_path")]
+#[test_case(json!({ "command": "edit", "path": "../escape.md" }), NOTE_PLACEHOLDER ; "path_outside_the_notes")]
+fn memory_edit_command_points_at_the_edit_tool(input: Value, file_name: &str) {
+    let (_handle, guard) = makima_lua::test_support::spawn_host_for_tests(BUNDLE, &[MEMORY_TOOL]);
+    let reg = guard.host().registry();
+    let wrote = dispatch_memory(
+        &reg,
+        &json!({ "command": "write", "path": NOTE_PATH, "content": NOTE_BODY }),
+    );
+    assert!(!wrote.is_error, "got: {}", wrote.output.as_text());
+    let (note, _) = guard
+        .backend()
+        .files()
+        .into_iter()
+        .find(|(path, _)| path.ends_with(NOTE_PATH))
+        .expect("note in the backend");
+
+    let done = dispatch_memory(&reg, &input);
+
+    let error = done.output.as_text();
+    assert!(done.is_error, "got: {error}");
+    let hint = format!("{EDIT_HINT}{}", note.with_file_name(file_name).display());
+    assert!(error.ends_with(&hint), "expected '{hint}', got: {error}");
+}
+
+#[test]
+fn memory_runs_every_valid_command() {
+    let (_handle, guard) = makima_lua::test_support::spawn_host_for_tests(BUNDLE, &[MEMORY_TOOL]);
+    let reg = guard.host().registry();
+
+    for (input, expected) in [
+        (
+            json!({ "command": "write", "path": NOTE_PATH, "content": NOTE_BODY }),
+            WROTE_PREFIX,
+        ),
+        (json!({ "command": "list" }), NOTE_PATH),
+        (json!({ "command": "read", "path": NOTE_PATH }), NOTE_BODY),
+        (
+            json!({ "command": "delete", "path": NOTE_PATH }),
+            DELETED_NOTE,
+        ),
+    ] {
+        let done = dispatch_memory(&reg, &input);
+        let output = done.output.as_text();
+        assert!(!done.is_error, "{input} failed: {output}");
+        assert!(output.contains(expected), "{input} returned: {output}");
+    }
 }
 
 #[test]

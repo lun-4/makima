@@ -111,6 +111,10 @@ pub enum ManagerError {
     Factory(String),
     #[error("agent {0} or its descendants have pending work")]
     BusySubtree(AgentId),
+    #[error(
+        "agent {0} holds background calls, or results of them it has not received; send it a message so that it takes them, or close it"
+    )]
+    HoldsCalls(AgentId),
     #[error("agent policy update failed: {0}")]
     Policy(String),
     #[error("agent persistence failed: {0}")]

@@ -167,7 +167,7 @@ impl FilePickerModal {
             _ if key::SCROLL_HALF_DOWN.matches(key) => move_selection(s, s.viewport.half_page()),
             _ if key::SCROLL_LINE_UP.matches(key) => move_selection(s, -1),
             _ if key::SCROLL_LINE_DOWN.matches(key) => move_selection(s, 1),
-            _ if super::is_ctrl(&key) => {}
+            _ if super::is_ctrl(&key) || super::is_alt(&key) => {}
             KeyCode::Char(c) => edit_query(s, |search| search.push_char(c)),
             _ => {}
         }
@@ -1121,6 +1121,14 @@ mod tests {
         picker.handle_key(key(KeyCode::Char('a')));
         assert!(picker.handle_paste("bc"));
         assert_eq!(picker.session.as_ref().unwrap().search.value(), "abc");
+    }
+
+    #[test]
+    fn alt_letter_is_not_typed_into_the_search() {
+        let (mut picker, _done_tx) = pending_picker();
+        picker.handle_key(key(KeyCode::Char('a')));
+        picker.handle_key(key::UNDO.to_key_event());
+        assert_eq!(picker.session.as_ref().unwrap().search.value(), "a");
     }
 
     #[test]

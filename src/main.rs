@@ -6,6 +6,7 @@ mod print;
 mod project_trust;
 mod sdk_mode;
 mod setup;
+mod storage_setup;
 mod update;
 
 #[cfg(test)]

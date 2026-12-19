@@ -27,7 +27,8 @@ use makima_ui::{AppSession, RunOutcome, StartupSessions};
 use super::load_config;
 use crate::cli::Cli;
 use crate::headless::HeadlessParams;
-use crate::{logging, setup};
+use crate::setup;
+use crate::storage_setup::open_store;
 
 const CONFIG_FALLBACK_WARNING: &str = "config reload failed, using previous config";
 const MODEL_FALLBACK_WARNING: &str = "model resolution failed, keeping previous model";
@@ -144,7 +145,7 @@ fn build_stack(
         &mut warnings,
     )?;
 
-    if let Err(e) = plugin_host.load_configured_builtins(&config) {
+    if let Err(e) = super::start_logging_and_load_builtins(&mut plugin_host, &config) {
         let e = color_eyre::eyre::Report::from(e).wrap_err("load builtin plugins");
         if reloading {
             warnings.push(format!("{e:#}"));
@@ -325,6 +326,8 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     let explicit_model = cli.model.is_some();
     let mut apply_explicit_model = explicit_model;
     let storage = StateDir::resolve().context("resolve data directory")?;
+    let store_warnings =
+        open_store(&cli.storage_selection()?, &storage, &mut io::stderr())?.warnings;
     let (cwd, resumed) = initial_workspace(&cli, launch_cwd.clone(), &storage)?;
     if cwd != launch_cwd {
         env::set_current_dir(&cwd)
@@ -339,7 +342,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
         build_startup_stack(&cli, &cwd, &storage, &tiers, |question| {
             can_ask.then(|| makima_ui::ask_trust(question))
         })?;
-    logging::init(&stack.config.storage);
+    startup_warnings.extend(store_warnings);
     startup_warnings.extend(super::unmatched_permission_rules(&stack.config.permissions));
 
     if cli.is_sdk_mode() || cli.print {
@@ -347,6 +350,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
             eprintln!("warning: {warning}");
         }
     }
+    super::check_disallowed_tools(&cli, ToolRegistry::global())?;
 
     if cli.is_sdk_mode() || cli.print {
         let sdk = cli.is_sdk_mode();
@@ -393,7 +397,6 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     let mut focused = 0;
     let mut warnings = startup_warnings;
     let mut teardown = Teardown::default();
-    let opened_sessions = makima_ui::OpenedSessions::default();
     loop {
         let outcome = makima_ui::run(
             makima_ui::EventLoopParams {
@@ -431,7 +434,6 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                 append_system_prompt: cli.append_system_prompt.clone(),
                 project_config: trust.project_config.clone(),
                 trust_question: trust.state.question().cloned(),
-                opened_sessions: opened_sessions.clone(),
                 startup_notice: notice.take(),
             },
             initial_prompt.take(),
@@ -493,6 +495,11 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                 sessions = StartupSessions::Reload(reloaded);
                 stack = new_stack;
                 warnings = new_warnings;
+                warnings.extend(
+                    super::check_disallowed_tools(&cli, ToolRegistry::global())
+                        .err()
+                        .map(|error| error.to_string()),
+                );
                 focused = f;
                 tracing::info!(
                     elapsed_ms = started.elapsed().as_millis() as u64,

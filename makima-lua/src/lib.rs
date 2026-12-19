@@ -20,7 +20,7 @@ pub mod session_snapshot;
 mod splash;
 pub mod ui_sink;
 
-pub use api::keymap::{KeymapEntry, KeymapReader, KeymapSnapshot};
+pub use api::keymap::{KeymapEntry, KeymapReader, KeymapSnapshot, normalize_key};
 pub use api::options::{OptionSpec, OptionType, PluginOptionSpecs};
 pub use api::time::format_ago;
 pub use api::ui::label::{MessageLabel, MessageLabelAgent, MessageLabelContext};

@@ -32,6 +32,7 @@ use makima_agent::rewind::{RewindTarget, RewindTargetId};
 use makima_agent::session::recovery::{OpenModel, SessionSource, open_session};
 use makima_agent::session::writer::SessionWriter;
 use makima_agent::session::{AnswerKey, AnswerRouter, PendingAnswer};
+use makima_agent::test_util::{ForbidStoreCalls, GateStore, poll_until};
 use makima_agent::tools::{
     TASK_SPAWN_TOOL_NAME, ToolAudience, ToolRegistry, cli_tool_ctx, local_tool,
 };
@@ -42,6 +43,7 @@ use makima_agent::{
     ModeRegistry, Post, PostLevel, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
     TurnContext, TurnFailure, TurnFailureKind, TurnId, TurnOutcome,
 };
+use makima_config::project::{GatedFile, TrustQuestion};
 use makima_config::{PermissionsConfig, ProjectConfig, UiConfig};
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::test_support::EventHandleTestExt;
@@ -61,6 +63,8 @@ use makima_storage::session_state::{
     StoredTurnOrigin, StoredTurnOutcome, StoredTurnProvenance, StoredTurnResult, StoredTurnStatus,
 };
 use makima_storage::sessions::{HistorySnapshot as StoredHistorySnapshot, StoredMode, StoredPost};
+use makima_storage::store::fault::FaultStore;
+use makima_storage::store::{StoreError, install};
 use ratatui::layout::Rect;
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -97,6 +101,9 @@ const MISSING_DIR: &str = "gone";
 const WALK_TIMEOUT: Duration = Duration::from_secs(30);
 const TEST_IMAGE_DATA: &str = "dGVzdA==";
 const IMAGE_PATH_PASTE: &str = "file:///tmp/nonexistent.png";
+const TRUST_NEVER_GRANTED: &str = "the trust grant never landed";
+const RECENTS_NEVER_SAVED: &str = "the last recent model never landed";
+const STORED_PROMPT: &str = "a prompt from an earlier run";
 const LOCAL_COMMAND_ATTACHMENTS_ERROR: &str =
     "command failed: local commands cannot include non-text content";
 const RUNNING_TURN_TEXT: &str = "running turn";
@@ -393,6 +400,11 @@ fn build_app_in(
     handle: makima_lua::EventHandle,
     ui: UiConfig,
 ) -> App {
+    // `App::new` prepares under `ForbidStoreCalls`, which only a
+    // `GateStore` enforces. A shared temp dir may hold no usable store.
+    if let Ok(store) = dir.store() {
+        install(&dir, Arc::new(GateStore::new(store, |_| Ok(()))));
+    }
     let model = test_model();
     let command_runtime = Arc::new(crate::command_runtime::CommandRuntime::new_for_test(
         &[],
@@ -765,11 +777,7 @@ fn tempdir_app() -> (TempDir, StateDir, SessionWriter, App) {
     let root = parked_root();
     app.edit_session_fixture(|session| session.bind_root_id(root.id()).unwrap());
     bind_root(&mut app, root);
-    let writer = SessionWriter::open_session(
-        &tmp.path().join(makima_storage::sessions::SESSIONS_DIR),
-        &app.session_fixture(),
-    )
-    .unwrap();
+    let writer = SessionWriter::open_session(&dir, &app.session_fixture()).unwrap();
     app.journal().unwrap().bind_writer(writer.clone()).unwrap();
     (tmp, dir, writer, app)
 }
@@ -1159,6 +1167,31 @@ fn settle_command_palette(app: &mut App) {
     );
 }
 
+#[test]
+fn undo_takes_back_a_paste_then_the_typed_words() {
+    let mut app = test_app();
+    for c in "fix  this ".chars() {
+        app.update(Msg::Key(key(KeyCode::Char(c))));
+    }
+    app.update(Msg::Paste("pasted\nacross\nlines".into()));
+
+    for expected in ["fix  this ", "fix  ", ""] {
+        app.update(Msg::Key(kb::UNDO.to_key_event()));
+        assert_eq!(app.input_box.buffer.value(), expected);
+    }
+}
+
+#[test]
+fn undo_does_not_bring_back_a_sent_prompt() {
+    let mut app = test_app();
+    type_and_submit(&mut app, "sent prompt");
+    assert!(app.input_box.is_empty());
+
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+
+    assert!(app.input_box.is_empty());
+}
+
 fn type_slash(app: &mut App) {
     app.update(Msg::Key(key(KeyCode::Char('/'))));
     settle_command_palette(app);
@@ -1491,6 +1524,7 @@ fn push_turn_result(app: &mut App, agent_id: AgentId, turn_id: TurnId, context_s
             source_turn: None,
         },
         duration_ms: 0,
+        background_calls: Vec::new(),
     };
     let seq = session.next_state_seq();
     session.push_state(StoredStateRecord {
@@ -2739,3 +2773,101 @@ mod shell;
 mod subagents;
 mod turns;
 mod view;
+
+#[test]
+fn stored_input_state_never_blocks_the_ui_thread() {
+    let tmp = TempDir::new().unwrap();
+    let dir = StateDir::from_path(tmp.path().to_path_buf());
+    let local = dir.store().unwrap();
+    local.push_input_history(STORED_PROMPT, 100).unwrap();
+    makima_storage::model::push_recent(&dir, &model_id(MODEL_SPEC_GLM4)).unwrap();
+    install(&dir, Arc::new(GateStore::new(local, |_| Ok(()))));
+    let mut app = build_app(dir, None);
+    let _ui = ForbidStoreCalls::on_this_thread();
+
+    app.record_recent_model(&model_id(MODEL_SPEC_GPT9));
+    let _ = app.tick();
+
+    assert_eq!(
+        app.model_picker.recents(),
+        [model_id(MODEL_SPEC_GPT9), model_id(MODEL_SPEC_GLM4)]
+    );
+    app.input_box.history_up();
+    assert_eq!(app.input_box.buffer.value(), STORED_PROMPT);
+}
+
+#[test]
+fn recent_model_recorded_while_the_store_is_unreachable_keeps_the_list() {
+    let tmp = TempDir::new().unwrap();
+    let dir = StateDir::from_path(tmp.path().to_path_buf());
+    let fault = Arc::new(FaultStore::new(dir.store().unwrap()));
+    install(&dir, fault.clone());
+    let mut app = build_app(dir, None);
+    app.record_recent_model(&model_id(MODEL_SPEC_GLM4));
+    fault.fail_writes(Some(StoreError::Disconnected));
+
+    app.record_recent_model(&model_id(MODEL_SPEC_GPT9));
+
+    assert_eq!(
+        app.model_picker.recents(),
+        [model_id(MODEL_SPEC_GPT9), model_id(MODEL_SPEC_GLM4)]
+    );
+}
+
+/// `/trust` stores the grant off the UI thread, then reloads.
+#[test]
+fn trust_grant_is_stored_off_the_ui_thread_before_the_reload() {
+    let tmp = TempDir::new().unwrap();
+    let dir = StateDir::from_path(tmp.path().join("state"));
+    let folder = tmp.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    install(
+        &dir,
+        Arc::new(GateStore::new(dir.store().unwrap(), |_| Ok(()))),
+    );
+    let mut app = build_app(dir.clone(), None);
+    app.trust_question = Some(TrustQuestion {
+        folder: makima_storage::trusted_folders::CanonicalFolder::resolve(&folder).unwrap(),
+        present: vec![GatedFile::InitLua],
+        added: Vec::new(),
+    });
+    let ui = ForbidStoreCalls::on_this_thread();
+
+    assert!(app.trust_folder().is_empty());
+    let actions = smol::block_on(poll_until(SETTLE_TIMEOUT, || {
+        let (_, actions) = app.poll_trust_grant();
+        (!actions.is_empty()).then_some(actions)
+    }))
+    .expect(TRUST_NEVER_GRANTED);
+    drop(ui);
+
+    assert!(matches!(actions.as_slice(), [Action::ManualExit]));
+    assert_eq!(app.exit_request, ExitRequest::Reload);
+    let trusted = makima_storage::trusted_folders::TrustedFolders::new(&dir)
+        .list()
+        .unwrap();
+    assert_eq!(trusted.len(), 1);
+}
+
+/// Quick recordings reach the store in the order they were made, so the
+/// stored list matches the picker once the last one lands.
+#[test]
+fn rapid_recent_models_are_saved_in_order() {
+    const RECORDED: usize = 6;
+    let tmp = TempDir::new().unwrap();
+    let dir = StateDir::from_path(tmp.path().to_path_buf());
+    let mut app = build_app(dir.clone(), None);
+    let models: Vec<_> = (0..RECORDED)
+        .map(|index| model_id(&format!("{TEST_MODEL_PROVIDER}/recent-{index}")))
+        .collect();
+    for model in &models {
+        app.record_recent_model(model);
+    }
+
+    let stored = smol::block_on(poll_until(SETTLE_TIMEOUT, || {
+        let stored = makima_storage::model::read_recents(&dir);
+        (stored.first() == models.last()).then_some(stored)
+    }))
+    .expect(RECENTS_NEVER_SAVED);
+    assert_eq!(stored, app.model_picker.recents());
+}

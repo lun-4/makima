@@ -58,6 +58,49 @@ fn enter_inserts_skill() {
     assert!(!app.file_completion.is_active());
 }
 
+#[test]
+fn undo_takes_back_an_accepted_completion() {
+    const TYPED: &str = "@skill:rev";
+    let (_tmp, mut app, backend) = completion_app();
+    seed_skill(&backend, "review");
+    for c in TYPED.chars() {
+        app.update(Msg::Key(key(KeyCode::Char(c))));
+    }
+    converge_completion(&mut app);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_ne!(app.input_box.buffer.value(), TYPED);
+
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+
+    assert_eq!(app.input_box.buffer.value(), TYPED);
+    assert!(app.file_completion.is_active());
+
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+
+    assert!(app.input_box.is_empty());
+    assert!(!app.file_completion.is_active());
+}
+
+#[test]
+fn ctrl_c_closes_the_popup_and_undo_opens_it_again() {
+    const TYPED: &str = "@skill:rev";
+    let (_tmp, mut app, _backend) = completion_app();
+    for c in TYPED.chars() {
+        app.update(Msg::Key(key(KeyCode::Char(c))));
+    }
+    assert!(app.file_completion.is_active());
+
+    app.update(Msg::Key(kb::QUIT.to_key_event()));
+
+    assert!(app.input_box.is_empty());
+    assert!(!app.file_completion.is_active());
+
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+
+    assert_eq!(app.input_box.buffer.value(), TYPED);
+    assert!(app.file_completion.is_active());
+}
+
 #[test_case(KeyModifiers::ALT ; "alt_left")]
 #[test_case(KeyModifiers::CONTROL ; "ctrl_left")]
 fn word_motion_left_with_completion_open_reaches_input(mods: KeyModifiers) {

@@ -23,12 +23,16 @@ pub(super) async fn relay_session_events_scoped(
     let mut cost = None;
     let mut usage = TokenUsage::default();
     while let Ok(mut envelope) = sub_rx.recv_async().await {
+        // Closing an agent cancels its background calls, so their end comes
+        // after the agent is gone.
+        let outlives_agent = matches!(envelope.event, AgentEvent::BackgroundDone(_));
         if silent
-            || state.as_ref().is_some_and(|state| {
-                state
-                    .upgrade()
-                    .is_none_or(|state| state.detached.load(Ordering::Acquire))
-            })
+            || !outlives_agent
+                && state.as_ref().is_some_and(|state| {
+                    state
+                        .upgrade()
+                        .is_none_or(|state| state.detached.load(Ordering::Acquire))
+                })
         {
             continue;
         }

@@ -22,8 +22,16 @@ local RETENTION_LIMIT_ERR = "retention_limit:"
 local RETENTION_LIMIT_HINT =
   ". Ask the user to free finished tasks with /task-retire <task_id> (task_list shows the ids) or raise agent.max_retained_agents."
 local DETAILS_HINT = "Details (click to expand)"
-local BODY_INDENT_COLS = 4
+-- Sized for a batch child, the narrowest body: the tool and batch indents
+-- (2 + 2), plus the column the transcript always keeps for its scrollbar.
+local BODY_CHROME_COLS = 5
 local MIN_MD_WIDTH = 20
+local WAITING_TEXT = "Waiting for the subagent…"
+local ACTIVITY_EVENTS = { "ToolStart", "ToolDone" }
+local TOOL_START_EVENT = "ToolStart"
+local ACTIVITY_LINES = 2
+local ACTIVITY_BULLET = "· "
+local FIRST_LINE_PATTERN = "^[^\n]*"
 
 local description = [[Launch an autonomous subagent to perform tasks independently. Best combined with batch.
 
@@ -222,6 +230,7 @@ local function project_result(result)
     turn_id = result.turn_id,
     status = result.status,
     cancellation_reason = result.cancellation_reason,
+    background_calls = result.background_calls,
   }
 end
 
@@ -441,7 +450,7 @@ local function markdown_preview(text, ctx, prefix, on_rendered)
   end
   append_lines(plain)
   local prefix_cols = prefix and utf8.len(prefix) or 0
-  local width = math.max(makima.ui.terminal_size().cols - BODY_INDENT_COLS - prefix_cols, MIN_MD_WIDTH)
+  local width = math.max(makima.ui.terminal_size().cols - BODY_CHROME_COLS - prefix_cols, MIN_MD_WIDTH)
   makima.async.run(function()
     local lines = tool_text.markdown(text, width)
     if not lines then
@@ -723,21 +732,72 @@ local function restore_stop(input, output, is_error, ctx)
   return stop_view(input, output, is_error, ctx:state())
 end
 
-local function wait_handler(input, ctx)
-  local task, access_err, agent = resolve_task(input.task_id, ctx)
-  local state = task and { description = task.description } or nil
-  local function reply(output, is_error)
-    return rendered_reply(wait_view(input, output, is_error, ctx, state), output, is_error, state)
+-- Tool handlers cannot create autocmds, so one listener made paused at load
+-- routes each agent's tool events to the waits watching that agent. It runs
+-- only while a wait watches; the rest of the time tool calls start no callback.
+local activity_feeds = {}
+
+local activity_autocmd = makima.api.create_autocmd(ACTIVITY_EVENTS, {
+  paused = true,
+  callback = function(ev)
+    for feed in pairs(activity_feeds[ev.data.agent_id] or {}) do
+      feed(ev)
+    end
+  end,
+})
+
+-- Keeps {buf} showing the subagent's last few tool calls, one header line
+-- each, and returns the function that stops watching.
+local function activity_feed(agent_id, buf)
+  local recent = {}
+  local max_bytes = math.max(makima.ui.terminal_size().cols - BODY_CHROME_COLS, MIN_MD_WIDTH)
+  local function render()
+    local lines = { { { WAITING_TEXT, "dim" } } }
+    for _, call in ipairs(recent) do
+      local style = call.is_error and "error" or (call.done and "dim" or nil)
+      lines[#lines + 1] = { { makima.text.truncate_line(ACTIVITY_BULLET .. call.summary, max_bytes), style } }
+    end
+    buf:set_lines(lines)
   end
-  if not task then
-    return reply(access_err, true)
+  local function on_event(ev)
+    local data = ev.data
+    if ev.event == TOOL_START_EVENT then
+      local summary = (data.summary or ""):match(FIRST_LINE_PATTERN)
+      if summary == "" then
+        summary = data.tool
+      end
+      table.insert(recent, { tool_id = data.tool_id, summary = summary })
+      if #recent > ACTIVITY_LINES then
+        table.remove(recent, 1)
+      end
+    else
+      for _, call in ipairs(recent) do
+        if call.tool_id == data.tool_id then
+          call.done, call.is_error = true, data.is_error
+        end
+      end
+    end
+    render()
   end
-  local waiting = makima.ui.buf()
-  waiting:line({ { "Waiting for the subagent…", "dim" } })
-  ctx:live_buf(waiting)
-  makima.async.on_cancel(function(reason)
-    waiting:set_lines({ { { "Wait failed: " .. reason, "error" } } })
-  end)
+  render()
+  if next(activity_feeds) == nil then
+    makima.api.set_autocmd_paused(activity_autocmd, false)
+  end
+  local feeds = activity_feeds[agent_id] or {}
+  activity_feeds[agent_id] = feeds
+  feeds[on_event] = true
+  return function()
+    feeds[on_event] = nil
+    if next(feeds) == nil and activity_feeds[agent_id] == feeds then
+      activity_feeds[agent_id] = nil
+    end
+    if next(activity_feeds) == nil then
+      makima.api.set_autocmd_paused(activity_autocmd, true)
+    end
+  end
+end
+
+local function await_turn(input, ctx, agent)
   local ticket, turn_err
   if input.turn_id then
     ticket, turn_err = agent:turn(ctx, input.turn_id)
@@ -748,23 +808,49 @@ local function wait_handler(input, ctx)
     if turn_err and turn_err:sub(1, #TURN_UNAVAILABLE_ERR) == TURN_UNAVAILABLE_ERR then
       turn_err = TURN_UNAVAILABLE_ERR
     end
-    return reply(turn_err or TURN_UNAVAILABLE_ERR, true)
+    return turn_err or TURN_UNAVAILABLE_ERR, true
   end
   local result, wait_err = ticket:wait(ctx, { timeout = input.timeout })
   if result then
     result = project_result(result)
   end
   if wait_err == TURN_WAIT_TIMEOUT then
-    return reply(makima.json.encode({ status = "running" }))
+    return makima.json.encode({ status = "running" })
   end
   if wait_err then
-    return reply(tostring(wait_err), true)
+    return tostring(wait_err), true
   end
-  return reply(makima.json.encode(result and {
+  return makima.json.encode(result and {
     status = "done",
     result = result,
     error = result.error,
-  } or { status = "running" }))
+  } or { status = "running" })
+end
+
+local function wait_handler(input, ctx)
+  local task, access_err, agent = resolve_task(input.task_id, ctx)
+  local state = task and { description = task.description } or nil
+  local function reply(output, is_error)
+    return rendered_reply(wait_view(input, output, is_error, ctx, state), output, is_error, state)
+  end
+  if not task then
+    return reply(access_err, true)
+  end
+  ctx:agent_link(task_link(input, state))
+  local waiting = makima.ui.buf()
+  local stop_feed = activity_feed(agent:id(), waiting)
+  ctx:live_buf(waiting)
+  makima.async.on_cancel(function(reason)
+    stop_feed()
+    waiting:set_lines({ { { "Wait failed: " .. reason, "error" } } })
+  end)
+  -- The feed outlives the handler unless every exit stops it, a raise included.
+  local ok, output, is_error = pcall(await_turn, input, ctx, agent)
+  stop_feed()
+  if not ok then
+    error(output, 0)
+  end
+  return reply(output, is_error)
 end
 
 local function restore_wait(input, output, is_error, ctx)

@@ -1,27 +1,36 @@
 mod acp;
+mod storage;
 mod subcmd;
 mod tui;
 
 use std::env;
+use std::io;
 use std::path::PathBuf;
 
 use color_eyre::Result;
-use color_eyre::eyre::Context;
+use color_eyre::eyre::{Context, bail};
 
+use makima_agent::mcp::{TOOL_SEARCH_TOOL_NAME, internal_tool_name};
 use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
 use makima_config::project::ProjectConfig;
-use makima_config::{Config, PermissionsConfig, load_permissions};
-use makima_lua::PluginHost;
+use makima_config::{Config, PermissionsConfig, is_valid_server_name, load_permissions};
+use makima_lua::{PluginError, PluginHost};
 use makima_storage::StateDir;
 use tracing::warn;
 
-use crate::cli::{AuthAction, Cli, Command, McpAction, TrustAction};
+use crate::cli::{
+    AuthAction, Cli, Command, McpAction, StorageAction, TrustAction, tool_name_forms,
+};
 use crate::project_trust;
-use crate::update;
+use crate::storage_setup::open_store_or_warn;
+use crate::{logging, update};
 
 const CWD_ERR: &str = "cannot read the current directory (was it deleted?)";
 const UNMATCHED_RULE_WARNING: &str = "permission rule matches no tool in this project";
+const UNKNOWN_DISALLOWED_ERR: &str =
+    "--disallowed-tools names a tool that no loaded plugin provides";
+const MCP_DISALLOWED_ERR: &str = "--disallowed-tools does not support MCP tools yet";
 
 fn startup_cwd() -> Result<PathBuf> {
     env::current_dir().context(CWD_ERR)
@@ -53,6 +62,9 @@ fn apply_cli_overrides(cli: &Cli, config: &mut Config) -> Result<()> {
     if cli.print {
         config.agent.max_turns = cli.max_turns;
     }
+    if let Some(secs) = cli.background_timeout {
+        config.agent.background_wait_timeout_secs = secs;
+    }
     config.validate()?;
     Ok(())
 }
@@ -77,6 +89,16 @@ pub fn load_config(
     Ok(config)
 }
 
+/// Starts logging first, so what the bundled plugins log while they load
+/// reaches the log file.
+fn start_logging_and_load_builtins(
+    plugin_host: &mut PluginHost,
+    config: &Config,
+) -> Result<(), PluginError> {
+    logging::init(&config.storage);
+    plugin_host.load_configured_builtins(config)
+}
+
 /// Logs each permission rule whose tool nothing registered, and returns it as
 /// a startup warning, so a typo'd section such as `[bassh]` shows up.
 /// Call once logging is up and every plugin has registered its tools.
@@ -92,13 +114,57 @@ fn unmatched_permission_rules(permissions: &PermissionsConfig) -> Vec<String> {
         .collect()
 }
 
+/// Fails on a `--disallowed-tools` name that no loaded plugin registered, so a
+/// script cannot carry on with a tool it meant to block. A tool that its plugin
+/// registered as off passes, being blocked already. Call once every plugin has
+/// registered its tools.
+fn check_disallowed_tools(cli: &Cli, registry: &ToolRegistry) -> Result<()> {
+    let (mcp, unknown): (Vec<&str>, Vec<&str>) = cli
+        .disallowed_tools
+        .iter()
+        .map(String::as_str)
+        .filter(|name| {
+            !name.is_empty() && !tool_name_forms(name).iter().any(|form| registry.has(form))
+        })
+        .partition(|name| {
+            *name == TOOL_SEARCH_TOOL_NAME
+                || internal_tool_name(name)
+                    .split_once('.')
+                    .is_some_and(|(server, _)| is_valid_server_name(server))
+        });
+    let mut errors = Vec::new();
+    if !unknown.is_empty() {
+        let tools = registry.iter();
+        let mut available: Vec<&str> = tools
+            .iter()
+            .filter(|entry| entry.tool.enabled_by_default())
+            .map(|entry| entry.name())
+            .collect();
+        available.sort_unstable();
+        errors.push(format!(
+            "{UNKNOWN_DISALLOWED_ERR}: '{}'. Available tools: {}",
+            unknown.join("', '"),
+            available.join(", ")
+        ));
+    }
+    if !mcp.is_empty() {
+        errors.push(format!("{MCP_DISALLOWED_ERR}: '{}'", mcp.join("', '")));
+    }
+    if !errors.is_empty() {
+        bail!(errors.join("\n"));
+    }
+    Ok(())
+}
+
 pub fn dispatch(mut cli: Cli) -> Result<()> {
     // `--trust` and `--no-project` hold for this process, so every entry
     // point under them reads the same shared project config the TUI would.
+    // The selection is resolved only by commands that open the store, so a
+    // bad MAKIMA_STORAGE_SERVER cannot break `makima update`.
     let trust_mode = cli.trust_mode();
     match cli.command.take() {
         Some(Command::Auth { action }) => {
-            let storage = StateDir::resolve().context("resolve data directory")?;
+            let storage = select_store(&cli)?;
             let (_host, providers, config) = subcmd::provider_host(
                 &startup_cwd()?,
                 cli.no_plugins,
@@ -120,6 +186,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             }
         }
         Some(Command::Index { path }) => {
+            select_store(&cli)?;
             subcmd::index(
                 &startup_cwd()?,
                 &path,
@@ -128,19 +195,22 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
                 trust_mode,
             )?;
         }
-        Some(Command::Models { refresh }) => subcmd::models(
-            &startup_cwd()?,
-            cli.no_plugins,
-            cli.no_jit,
-            refresh,
-            trust_mode,
-        )?,
+        Some(Command::Models { refresh }) => {
+            select_store(&cli)?;
+            subcmd::models(
+                &startup_cwd()?,
+                cli.no_plugins,
+                cli.no_jit,
+                refresh,
+                trust_mode,
+            )?
+        }
         Some(Command::Sessions { json }) => {
-            let storage = StateDir::resolve().context("resolve data directory")?;
+            let storage = select_store(&cli)?;
             subcmd::sessions(&storage, json)?;
         }
         Some(Command::Mcp { action }) => {
-            let storage = StateDir::resolve().context("resolve data directory")?;
+            let storage = select_store(&cli)?;
             match action {
                 McpAction::Auth { server } => {
                     subcmd::mcp_auth(&startup_cwd()?, &server, &storage, trust_mode)?
@@ -163,8 +233,12 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             cli.automode |= automode;
             acp::run(&cli, startup_cwd()?, model, trust_mode)?;
         }
-        Some(Command::Trust { action }) => {
+        Some(Command::Storage { action }) => {
             let storage = StateDir::resolve().context("resolve state directory")?;
+            storage_command(action, &cli, &storage)?;
+        }
+        Some(Command::Trust { action }) => {
+            let storage = select_store(&cli)?;
             match action {
                 TrustAction::Add { path, yes } => {
                     project_trust::add(&storage, path.as_deref(), yes)?
@@ -183,6 +257,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             tools,
             names,
         }) => {
+            select_store(&cli)?;
             subcmd::prompt(
                 &startup_cwd()?,
                 &variant,
@@ -201,16 +276,54 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
     Ok(())
 }
 
+/// Opens the store the flag, the environment or a server file selects, so
+/// every command that reads stored state, even only through the shared
+/// state dir (trusted folders, saved models), reads the same one.
+fn select_store(cli: &Cli) -> Result<StateDir> {
+    let storage = StateDir::resolve().context("resolve data directory")?;
+    open_store_or_warn(&cli.storage_selection()?, &storage)?;
+    Ok(storage)
+}
+
+fn storage_command(action: StorageAction, cli: &Cli, storage: &StateDir) -> Result<()> {
+    match action {
+        StorageAction::Serve { listen, advertise } => {
+            let config = subcmd::global_config(&startup_cwd()?, cli.no_plugins, cli.no_jit)?;
+            logging::init(&config.storage);
+            storage::serve(storage, listen, advertise)
+        }
+        StorageAction::Export { session_id } => {
+            open_store_or_warn(&cli.storage_selection()?, storage)?;
+            storage::export(storage, &session_id, &mut io::stdout().lock())
+        }
+        StorageAction::PruneArchive { yes } => {
+            if open_store_or_warn(&cli.storage_selection()?, storage)?.remote {
+                bail!(storage::REMOTE_PRUNE_ERR);
+            }
+            storage::prune_archive(
+                storage,
+                yes,
+                &mut io::stdin().lock(),
+                &mut io::stdout().lock(),
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::BUNDLE;
+    use crate::storage_setup::{INVALID_SELECTION_ERR, STORAGE_SERVER_ENV};
+    use std::collections::HashMap;
+    use std::env;
     use std::sync::Arc;
 
     use clap::Parser;
     use test_case::test_case;
 
-    use makima_config::RawConfig;
+    use makima_config::{PluginsConfig, RawConfig};
+    use makima_lua::ui_sink::{HeadlessUi, HostUi};
 
     const ALLOWED: &str = "Read";
     const ALLOWED_NORMALIZED: &str = "read";
@@ -219,8 +332,14 @@ mod tests {
     const EXISTING_ALLOWED: &str = "grep";
     const EXISTING_DISALLOWED: &str = "read";
     const UNKNOWN_TOOL: &str = "Bogus";
+    const CAPITALS_TOOL: &str = "myDeploy";
+    const OFF_TOOL: &str = "insert_lines";
+    const LOADED_PLUGINS: [&str; 4] = ["bash", "edit", "plan_submit_tool", "task"];
     const MAX_TURNS: &str = "3";
     const MAX_TURNS_VALUE: u32 = 3;
+    const BACKGROUND_TIMEOUT: &str = "0";
+    const BACKGROUND_TIMEOUT_VALUE: u64 = 0;
+    const INVALID_STORAGE_SERVER: &str = "http://not-a-ws-url";
 
     /// One entry per run path, as `(global flags, subcommand)`: ACP is the only
     /// mode behind a subcommand, so its global flags must come before it.
@@ -266,7 +385,7 @@ mod tests {
             );
             assert_eq!(
                 config.agent.disabled_tools,
-                [DISALLOWED_NORMALIZED],
+                [DISALLOWED, DISALLOWED_NORMALIZED],
                 "{global:?}"
             );
         }
@@ -291,8 +410,24 @@ mod tests {
         assert_eq!(config.agent.allowed_tools, [ALLOWED_NORMALIZED]);
         assert_eq!(
             config.agent.disabled_tools,
-            [EXISTING_DISALLOWED, DISALLOWED_NORMALIZED]
+            [EXISTING_DISALLOWED, DISALLOWED, DISALLOWED_NORMALIZED]
         );
+    }
+
+    #[test]
+    fn background_timeout_applies_in_every_mode() {
+        for (global, subcommand) in MODES {
+            let config = overridden(
+                global,
+                subcommand,
+                &["--background-timeout", BACKGROUND_TIMEOUT],
+            );
+            assert_eq!(
+                config.agent.background_wait_timeout_secs, BACKGROUND_TIMEOUT_VALUE,
+                "{global:?}"
+            );
+            assert_eq!(config.agent.background_wait_limit(), None, "{global:?}");
+        }
     }
 
     #[test_case(&[], &[], None ; "tui")]
@@ -354,12 +489,68 @@ mod tests {
         }
     }
 
+    /// Runs the check with {LOADED_PLUGINS} and a user plugin's {CAPITALS_TOOL}
+    /// loaded. Every other bundled plugin is off.
+    fn check_disallowed(names: &str) -> Result<()> {
+        let registry = Arc::new(ToolRegistry::new());
+        let mut host = PluginHost::with_jit(
+            BUNDLE,
+            Arc::clone(&registry),
+            true,
+            HostUi::Sink(Box::new(HeadlessUi)),
+        )
+        .expect("live host boots");
+        host.load_builtins(&PluginsConfig {
+            enabled: true,
+            names: LOADED_PLUGINS.map(str::to_owned).to_vec(),
+            opts: HashMap::new(),
+        })
+        .expect("builtins load");
+        let tool = format!(
+            r#"makima.api.register_tool({{
+                name = "{CAPITALS_TOOL}", description = "Deploys",
+                schema = {{ type = "object", properties = {{}} }},
+                handler = function() return "" end,
+            }})"#
+        );
+        host.load_source("deploy", &tool).expect("tool registers");
+        let cli = Cli::parse_from(["makima", "--disallowed-tools", names]);
+        check_disallowed_tools(&cli, &registry)
+    }
+
+    #[test_case(CAPITALS_TOOL ; "plugin_tool_with_capitals")]
+    #[test_case("task_spawn,plan_submit" ; "plugin_named_differently")]
+    #[test_case(OFF_TOOL ; "registered_as_off")]
+    #[test_case("Bash,TaskSpawn" ; "pascal_case")]
+    #[test_case("" ; "empty")]
+    fn known_disallowed_tools_pass(names: &str) {
+        check_disallowed(names).unwrap();
+    }
+
+    #[test_case("bash,Bogus", UNKNOWN_DISALLOWED_ERR, "Bogus" ; "unknown")]
+    #[test_case("webfetch", UNKNOWN_DISALLOWED_ERR, "webfetch" ; "plugin_is_disabled")]
+    #[test_case("WebFetch,Task", UNKNOWN_DISALLOWED_ERR, "WebFetch', 'Task" ; "pascal_case_of_no_tool")]
+    #[test_case("providers", UNKNOWN_DISALLOWED_ERR, "providers" ; "plugin_without_tools")]
+    #[test_case("Bash(./run.sh:*)", UNKNOWN_DISALLOWED_ERR, "Bash(./run.sh:*)" ; "claude_code_rule")]
+    #[test_case("srv.get", MCP_DISALLOWED_ERR, "srv.get" ; "mcp_qualified")]
+    #[test_case("srv__get", MCP_DISALLOWED_ERR, "srv__get" ; "mcp_wire")]
+    #[test_case("mcp__my_srv__get", MCP_DISALLOWED_ERR, "mcp__my_srv__get" ; "mcp_claude_code")]
+    #[test_case(TOOL_SEARCH_TOOL_NAME, MCP_DISALLOWED_ERR, TOOL_SEARCH_TOOL_NAME ; "mcp_search")]
+    #[test_case("srv__get,Bogus", UNKNOWN_DISALLOWED_ERR, "Bogus" ; "unknown_beside_mcp")]
+    #[test_case("Bogus,srv__get", MCP_DISALLOWED_ERR, "srv__get" ; "mcp_beside_unknown")]
+    fn other_disallowed_tools_fail(names: &str, error: &str, rejected: &str) {
+        let message = check_disallowed(names).unwrap_err().to_string();
+        assert!(
+            message.contains(&format!("{error}: '{rejected}'")),
+            "{message}"
+        );
+    }
+
     #[test]
-    fn unknown_disallowed_tool_is_skipped_in_every_mode() {
-        for (global, subcommand) in MODES {
-            let config = overridden(global, subcommand, &["--disallowed-tools", UNKNOWN_TOOL]);
-            assert!(config.agent.disabled_tools.is_empty(), "{global:?}");
-        }
+    fn unknown_disallowed_tool_error_lists_the_tools_that_are_on() {
+        let message = check_disallowed(UNKNOWN_TOOL).unwrap_err().to_string();
+        assert!(message.contains(CAPITALS_TOOL), "{message}");
+        assert!(!message.contains(OFF_TOOL), "{message}");
     }
 
     #[test]
@@ -378,8 +569,6 @@ mod tests {
     /// The flags have to survive the real loader, not just the override step.
     #[test]
     fn load_config_applies_the_cli_overrides() {
-        use makima_agent::tools::ToolRegistry;
-        use makima_lua::ui_sink::{HeadlessUi, HostUi};
         use tempfile::tempdir;
 
         let dir = tempdir().expect("tempdir");
@@ -407,5 +596,37 @@ mod tests {
         assert_eq!(config.agent.allowed_tools, [ALLOWED_NORMALIZED]);
         assert_eq!(config.agent.max_turns, Some(MAX_TURNS_VALUE));
         plugin_host.begin_shutdown();
+    }
+
+    #[test_case(&["index", "src/main.rs"]; "index")]
+    #[test_case(&["models"]; "models")]
+    #[test_case(&["prompt"]; "prompt")]
+    fn commands_reading_state_honor_the_storage_server_env(command: &[&str]) {
+        makima_storage::paths::init_shared_for_test();
+        // SAFETY: nextest runs every test in its own process, so no other
+        // thread reads the environment meanwhile.
+        unsafe { env::set_var(STORAGE_SERVER_ENV, INVALID_STORAGE_SERVER) };
+
+        let result = dispatch(Cli::parse_from(cli_args(&[], command, &[])));
+        unsafe { env::remove_var(STORAGE_SERVER_ENV) };
+
+        let error = result.expect_err("an invalid storage server fails the command");
+        assert!(error.to_string().contains(INVALID_SELECTION_ERR), "{error}");
+    }
+
+    #[test]
+    fn invalid_storage_server_env_spares_commands_without_a_store() {
+        makima_storage::paths::init_shared_for_test();
+        // SAFETY: nextest runs every test in its own process, so no other
+        // thread reads the environment meanwhile.
+        unsafe { env::set_var(STORAGE_SERVER_ENV, INVALID_STORAGE_SERVER) };
+
+        let error = dispatch(Cli::parse_from(["makima", "rollback"])).unwrap_err();
+        unsafe { env::remove_var(STORAGE_SERVER_ENV) };
+
+        assert!(
+            !error.to_string().contains(INVALID_SELECTION_ERR),
+            "{error}"
+        );
     }
 }

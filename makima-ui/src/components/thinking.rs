@@ -1,5 +1,6 @@
 use crate::markdown::{paint_semantic, should_truncate};
-use makima_markdown::render::{Line as RLine, Renderer, code_block_start};
+use makima_markdown::block_starts;
+use makima_markdown::render::{Line as RLine, Renderer};
 use ratatui::style::Style;
 use ratatui::text::Line;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -54,9 +55,10 @@ pub(crate) fn render_tail(
     text_style: Style,
     mut live: Option<&mut LiveTail>,
 ) -> Option<Vec<Line<'static>>> {
+    let block_starts = block_starts(text);
     let mut source_lines = rows.saturating_add(1);
     loop {
-        let start = tail_start(text, source_lines);
+        let start = tail_start(text, &block_starts, source_lines);
         let semantic = match live.as_deref_mut() {
             Some(live) => live.render(text, start, width),
             None => Renderer::new().render(&text[start..], width),
@@ -75,23 +77,13 @@ pub(crate) fn render_tail(
     }
 }
 
-fn tail_start(text: &str, min_lines: usize) -> usize {
+/// The start of the block that holds the first of the last `min_lines` lines.
+fn tail_start(text: &str, block_starts: &[usize], min_lines: usize) -> usize {
     let Some((newline, _)) = text.rmatch_indices('\n').nth(min_lines.saturating_sub(1)) else {
         return 0;
     };
-    let start = newline + 1;
-    let code_start = code_block_start(text, start);
-    if code_start != start || !text[start..].trim_start().starts_with('|') {
-        return code_start;
-    }
-    let mut table_start = start;
-    for line in text[..start].split_inclusive('\n').rev() {
-        if !line.trim_start().starts_with('|') {
-            break;
-        }
-        table_start -= line.len();
-    }
-    code_block_start(text, table_start)
+    let before = block_starts.partition_point(|&start| start <= newline + 1);
+    before.checked_sub(1).map_or(0, |block| block_starts[block])
 }
 
 fn is_blank(line: &Line<'_>) -> bool {
@@ -121,6 +113,11 @@ mod tests {
     #[test_case(format!("intro\n````rust\n{}```\nmore", "let a = 1;\n".repeat(MANY)); "open_fence")]
     #[test_case(format!("| head | value |\n| --- | --- |\n{}", "| row | value |\n".repeat(MANY)); "table")]
     #[test_case("| h |\n|---|\n| v |\na\nb\nc\n\nd".to_owned(); "text_after_table")]
+    #[test_case(format!("intro\n> ```rust\n{}> ```\n> after", "> let a = 1;\n".repeat(MANY)); "quoted_fence")]
+    #[test_case(format!("> | head | value |\n> | --- | --- |\n{}", "> | row | value |\n".repeat(MANY)); "quoted_table")]
+    #[test_case("> one two three four five six\n>\n>> nested\n\n".repeat(MANY); "quotes")]
+    #[test_case(format!("intro\n\n1. step\n   ```rust\n{}   ```\n1. step\n\nafter", "   let a = 1;\n\n".repeat(MANY)); "fence_in_list")]
+    #[test_case("- step\n\n  more\n\n[a]: b\n    c\n\n    code\n\n".repeat(MANY / 4); "blocks_that_look_like_others")]
     fn tail_matches_full_render(text: String) {
         let mut live = LiveTail::default();
         for end in text.char_indices().map(|(end, _)| end).chain([text.len()]) {

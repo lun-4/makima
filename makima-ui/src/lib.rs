@@ -65,7 +65,7 @@ pub(crate) fn model_id(text: &str) -> ModelId {
     ModelId::parse(text).expect("test model id is provider/model")
 }
 
-pub use event_loop::{EventLoopParams, OpenedSessions, StartupSessions};
+pub use event_loop::{EventLoopParams, StartupSessions};
 
 pub enum RunOutcome {
     Exit {
@@ -85,17 +85,16 @@ pub fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Result<Ru
         let el = event_loop::EventLoop::new(&mut terminal, params)?;
         el.run(initial_prompt)?
     };
+    for notice in &report.unsaved {
+        eprintln!("Warning: {notice}");
+    }
     Ok(match report.exit {
         components::ExitRequest::Reload => RunOutcome::Reload {
             tabs: report.tabs.iter().map(|session| session.id).collect(),
             focused: report.focused,
         },
         exit => {
-            let session = report
-                .tabs
-                .get(report.focused)
-                .filter(|s| app::session_has_content(s))
-                .map(|s| (s.id, s.title().to_owned()));
+            let session = report.resumable();
             let started = Instant::now();
             drop(report);
             tracing::info!(

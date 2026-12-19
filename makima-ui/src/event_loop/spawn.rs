@@ -18,8 +18,8 @@ use makima_agent::tools::FileWriteLocks;
 use makima_agent::{AgentConfig, CancelToken, McpConfigErrors, McpHandle, McpSnapshotReader};
 use makima_config::project::TrustQuestion;
 use makima_config::{ProjectConfig, SessionDefaults, UiConfig};
-use makima_domain::ModelPolicy;
 use makima_domain::Timeouts;
+use makima_domain::{ModelPolicy, StoredThinking};
 use makima_lua::orchestration::ModelCatalog;
 use makima_lua::{EventHandle, HintReader, KeymapReader, StatusContentReader};
 use makima_providers::provider::{BoxFuture, Provider};
@@ -34,7 +34,7 @@ use crate::command_runtime::CommandRuntime;
 use crate::model_capabilities::ModelCapabilityCache;
 
 use super::{
-    LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR, NOT_LIVE_ERR, OpenedSessions,
+    LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR, NOT_LIVE_ERR,
     PreparedSessionRuntime, SessionLockState, SessionRuntime,
 };
 
@@ -47,7 +47,6 @@ pub(super) struct SpawnCtx {
     pub(super) prepare_provider: ModelPreparer,
     pub(super) providers: Arc<ProviderRegistry>,
     pub(super) storage: StateDir,
-    pub(super) sessions_dir: PathBuf,
     pub(super) config: AgentConfig,
     pub(super) ui_config: UiConfig,
     pub(super) input_history_size: usize,
@@ -70,7 +69,6 @@ pub(super) struct SpawnCtx {
     pub(super) command_runtime: Arc<CommandRuntime>,
     pub(super) model_capabilities: Arc<ModelCapabilityCache>,
     pub(super) trust_question: Option<TrustQuestion>,
-    pub(super) opened_sessions: OpenedSessions,
 }
 
 pub(super) struct UiSessionServices;
@@ -111,8 +109,8 @@ impl SpawnCtx {
             .map_err(|error| error.to_string())
     }
 
-    pub(super) fn saved_model(&self) -> Option<Model> {
-        session_defaults::saved_model(&self.storage, &self.providers, &self.model_policy)
+    pub(super) fn usable_model(&self, saved: Option<ModelId>) -> Option<Model> {
+        session_defaults::usable_model(saved, &self.providers, &self.model_policy)
     }
 
     /// A reset starts on the saved model and thinking like a blank tab, `-m`
@@ -123,6 +121,7 @@ impl SpawnCtx {
         seed: ResetSeed,
         current: &ModelId,
         provider: Option<&PreparedProvider>,
+        saved_thinking: Option<StoredThinking>,
     ) -> ResetSeed {
         let startup = self.model_slot.load();
         let candidates = [
@@ -137,9 +136,7 @@ impl SpawnCtx {
             .flatten()
             .find(|(model, _)| model.id == *current)
             .map(|(model, provider)| PreparedProvider { model, provider });
-        let thinking = session_defaults::saved_prefs(&self.storage)
-            .default_thinking
-            .or(self.session_defaults.thinking);
+        let thinking = saved_thinking.or(self.session_defaults.thinking);
         seed.with_defaults(prepared, thinking)
     }
 
@@ -229,8 +226,6 @@ impl SpawnCtx {
         }));
         options.file_write_locks = Some(Arc::clone(&self.file_write_locks));
         let initial_wd = PathBuf::from(&session.cwd);
-        let session_id = session.id;
-        options.reopened = self.opened_sessions.contains(session_id);
         // A new tab can be seeded from its focused tab rather than the startup model.
         let model = if !session.checkpoint_required() {
             supplied_model.inspect(|model| session.model = model.id.clone())
@@ -348,7 +343,6 @@ impl SpawnCtx {
             mcp_handle: self.mcp_handle.clone(),
             provider,
             resumed,
-            opened: self.opened_sessions.clone(),
             #[cfg(test)]
             before_publish: None,
         })

@@ -229,8 +229,11 @@ local opts = makima.api.register_options({
   insert_lines = { default = false, desc = "Provide the opt-in `insert_lines` tool." },
 })
 
-local function register_tool_if(enabled, tool)
-  if enabled then
+-- A tool that is off is still registered, so the host knows its name. User
+-- plugins load first, and one of them may have taken the name of such a tool.
+local function register_optional_tool(enabled, tool)
+  if enabled or not makima.api.get_tool(tool.name) then
+    tool.enabled_by_default = enabled
     makima.api.register_tool(tool)
   end
 end
@@ -293,7 +296,7 @@ makima.api.register_tool({
   end,
 })
 
-register_tool_if(opts.multiedit, {
+register_optional_tool(opts.multiedit, {
   name = "multiedit",
   kind = "edit",
   mutable_path = "path",
@@ -382,7 +385,7 @@ register_tool_if(opts.multiedit, {
   end,
 })
 
-register_tool_if(opts.edit_lines, {
+register_optional_tool(opts.edit_lines, {
   name = "edit_lines",
   kind = "edit",
   mutable_path = "path",
@@ -451,7 +454,7 @@ register_tool_if(opts.edit_lines, {
   end,
 })
 
-register_tool_if(opts.insert_lines, {
+register_optional_tool(opts.insert_lines, {
   name = "insert_lines",
   kind = "edit",
   mutable_path = "path",

@@ -50,7 +50,9 @@ open = { workspace = true }
 windows-sys = { workspace = true }
 
 [dev-dependencies]
+fastrand = { workspace = true }
 makima-plugins = { workspace = true }
+makima-storage = { workspace = true, features = ["test-support"] }
 test-case = { workspace = true }
 tempfile = { workspace = true }
 criterion = { workspace = true }

@@ -20,8 +20,8 @@ use makima_agent::tools::{
     timeout_annotation,
 };
 use makima_agent::{
-    AgentEvent, AgentId, AgentMode, CallScope, CancelToken, EventSender, Instructions,
-    SessionMailbox, SharedBuf, ToolOutput,
+    AgentEvent, AgentId, AgentMode, CallScope, CancelToken, EventSender, Instructions, SharedBuf,
+    ToolOutput,
 };
 use makima_commands::{CommandOutcome, InputDispatch, TargetCapabilities};
 use makima_config::{

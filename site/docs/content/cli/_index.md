@@ -25,6 +25,7 @@ Pass a prompt with `-p` / `--prompt`, or pipe it on stdin. With both, stdin foll
 | `--yolo` | yes | yes | yes (or `--permission-mode bypassPermissions`) |
 | `--no-plugins` / `--no-commands` / `--no-rtk` / `--no-jit` | yes | yes | yes |
 | `--trust` / `--no-project` | yes | yes | yes |
+| `--storage-server` | yes | yes | yes |
 | `--allowed-tools` / `--disallowed-tools` | yes | yes | yes |
 | `-c` / `--continue [ID]` | yes (ID, or picker with no ID) | no (ID ignored; bare flag errors) | yes (ID only) |
 | `-l` / `--last` | yes | no (always new session) | yes |
@@ -34,10 +35,11 @@ Pass a prompt with `-p` / `--prompt`, or pipe it on stdin. With both, stdin foll
 | `--system-prompt`, `--append-system-prompt` | yes | yes | yes |
 | `--session-id`, `--fork-session` | no | no | yes |
 | `--max-turns` | no | yes | yes |
+| `--background-timeout` | no | yes | yes |
 | `--permission-mode` | no | no | yes |
 | `--include-partial-messages` | no | no | yes |
 
-ACP applies the global flags too, so `makima --allowed-tools read,grep --yolo acp` covers every ACP session. `--max-turns` does not apply there: an ACP server outlives one run. See [ACP](/docs/acp/).
+ACP applies the global flags too, so `makima --allowed-tools read,grep --yolo acp` covers every ACP session. `--max-turns` does not apply there: an ACP server outlives one run. `--background-timeout` does. See [ACP](/docs/acp/).
 
 ### Shared flags (detail)
 
@@ -58,6 +60,7 @@ ACP applies the global flags too, so `makima --allowed-tools read,grep --yolo ac
 | `--no-jit` | Run plugin Lua on the interpreter with full debug info |
 | `--trust` | Load the project's `.makima` files for this run without asking or recording an answer. See [Folder Trust](/docs/folder-trust/#containers-and-ci) |
 | `--no-project` | Load nothing from the project's `.makima` directory (`init.lua`, `permissions.toml`, `mcp.toml`, `.env`, commands, skills), whatever the folder's trust. For a repository whose `.makima` files are broken. See [Folder Trust](/docs/folder-trust/#loading-nothing-from-the-project) |
+| `--storage-server <auto\|off\|URL>` | Where sessions and state live: `auto` (default) opens the local `makima.db`, or the host's storage server when the state dir is shared with it; `off` always opens `makima.db`; a `ws://` URL connects to that server. Overrides `MAKIMA_STORAGE_SERVER`. Also accepted after a subcommand. See [Storage](/docs/storage/#choosing-the-mode-yourself) |
 | `--yolo` | Skip permission prompts on gated tools (alias: `--dangerously-skip-permissions`). Deny rules still apply |
 | `--exit-on-done` | Exit when the agent finishes (TUI automation wrappers) |
 | `--allowed-tools <LIST>` | Comma-separated allow list (PascalCase or snake_case) |
@@ -65,6 +68,7 @@ ACP applies the global flags too, so `makima --allowed-tools read,grep --yolo ac
 | `--session-id <ID>` | Session id for SDK mode |
 | `--fork-session` | Load a session's history under a new id (SDK) |
 | `--max-turns <N>` | Cap agent turns (`--print` and SDK) |
+| `--background-timeout <SECS>` | Seconds a headless run waits for background calls while no agent runs a turn; `0` waits without a limit. See [Headless](/docs/headless/#waiting-for-background-calls) |
 | `--system-prompt <TEXT>` | Replace the system prompt entirely |
 | `--append-system-prompt <TEXT>` | Append to the built-in system prompt |
 | `--permission-mode <MODE>` | SDK: `default`, `acceptEdits`, `plan`, or `bypassPermissions` |
@@ -72,7 +76,11 @@ ACP applies the global flags too, so `makima --allowed-tools read,grep --yolo ac
 
 ### Tool name lists
 
-`--allowed-tools` / `--disallowed-tools` accept Claude Code PascalCase (`Read,Edit,Bash`) or snake_case (`read,edit,bash`). Makima lowercases PascalCase to snake_case and checks the result against the built-in tool names, so `CodeExecution` works but `MultiEdit` errors: it normalizes to `multi_edit`, and the tool is called `multiedit`. Write `multiedit` or `edit_lines` as-is. Unknown names in `--allowed-tools` error out with the list of valid names; `--disallowed-tools` skips them. The opt-in edit tools (`edit_lines`, `insert_lines`, `multiedit`) are always valid names here, even while disabled; listing one does nothing until you enable the tool in config.
+`--allowed-tools` / `--disallowed-tools` accept Claude Code PascalCase (`Read,Edit,Bash`) or snake_case (`read,edit,bash`). Makima lowercases PascalCase to snake_case, so `CodeExecution` works but `MultiEdit` errors: it normalizes to `multi_edit`, and the tool is called `multiedit`. Write `multiedit` or `edit_lines` as-is. An unknown name in either list stops Makima with an error that lists the tools to choose from. The optional edit tools (`edit_lines`, `insert_lines`, `multiedit`) are valid names even while their option is off; listing one does nothing until you turn the option on.
+
+`--allowed-tools` knows only the built-in tools. `--disallowed-tools` takes any tool that a loaded plugin provides, your own plugins included, because Makima checks it after the plugins have loaded. Any other name stops the run, so a script never carries on with a tool it meant to block. That includes Claude Code tools Makima does not have, such as `NotebookEdit`, and the tool of a plugin you turned off: after `plugins.webfetch = { enabled = false }`, drop `webfetch` from the list.
+
+`--disallowed-tools` cannot block MCP tools yet, and their names are an error too. Use a [deny rule](/docs/permissions/#mcp-tool-permissions) to refuse their calls instead.
 
 ### Permission modes (SDK)
 
@@ -122,7 +130,17 @@ One spec per line, warnings on stderr. Built-in and custom providers are listed 
 makima sessions --json
 ```
 
-Lists saved TUI, SDK, and ACP sessions across all directories, most recently updated first. Makima uses the first user text sent to the main agent to replace the default title. The command requires `--json` and returns an array with `id`, `title`, `updated_at` (epoch seconds), `cwd`, and `open_elsewhere` (true if another process holds the session lock). Run `makima -c <ID>` from the session directory to continue it.
+Lists saved TUI, SDK, and ACP sessions across all directories, most recently updated first. Makima uses the first user text sent to the main agent to replace the default title. The command requires `--json` and returns an array with `id`, `title`, `updated_at` (epoch seconds), `cwd`, `message_count`, and `open_elsewhere` (true if another makima holds the session open). Run `makima -c <ID>` from the session directory to continue it.
+
+### `makima storage`
+
+```bash
+makima storage export <ID>          # one session as JSONL on stdout
+makima storage prune-archive [--yes] # delete sessions/archive/ after an upgrade
+makima storage serve [--listen ADDR] [--advertise URL]
+```
+
+`export` prints the session's records one JSON line each, header first, in the format older session files used. `prune-archive` shows the size of `sessions/archive/` and asks before it deletes it; `--yes` skips the question. `serve` shares the state dir's `makima.db` with makimas in VMs: it listens on `--listen` (default `127.0.0.1:7744`), writes `storage-server.json` for them to find, and runs until Ctrl-C. Listening on every interface needs `--advertise` with the `ws://` URL clients dial. See [Storage](/docs/storage/).
 
 ### `makima mcp`
 

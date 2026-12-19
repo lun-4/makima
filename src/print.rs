@@ -7,12 +7,13 @@
 //! We adopt new fields when Claude Code adds them but never invent our own.
 //! Check their docs before changing anything here.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::ValueEnum;
 use color_eyre::Result;
@@ -22,6 +23,7 @@ use makima_agent::cancel::CancelToken;
 use makima_agent::command::{StandardCommands, StandardCompletions, session_capabilities};
 use makima_agent::headless::{
     self, FrontendProfile, InteractiveParams, ProviderPreparation, SESSION_SHUTDOWN_TIMEOUT,
+    call_names, wait_limit_notice,
 };
 use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::session::defaults as session_defaults;
@@ -34,7 +36,7 @@ use makima_agent::{AgentEvent, AgentInput, DoneReason, Envelope, ImageSource};
 use makima_commands::{
     CommandContent, CommandOutcome, CommandRegistry, InputDispatch, IsolatedTurn, TargetHandle,
 };
-use makima_domain::id::{MakimaId, SessionRef};
+use makima_domain::id::{MakimaId, SessionRef, TurnId};
 use makima_lua::EventHandle;
 use makima_lua::orchestration::{
     ACTIVE_DISCOVERY_BOUND, Discovery, HeadlessServices, ModelCatalog, PinnedCommandTarget,
@@ -43,6 +45,7 @@ use makima_lua::orchestration::{
 use makima_providers::TokenUsage;
 use makima_providers::image_file::{load_file_image, media_type_for};
 use makima_storage::StateDir;
+use makima_storage::session_state::StoredCall;
 use makima_storage::sessions::{SessionMeta, read_prefs};
 use serde::Serialize;
 use serde_json::Value;
@@ -412,6 +415,191 @@ fn operation_result(outcome: Result<String, String>, session_id: &SessionRef) ->
     }
 }
 
+/// A run that waits for its background calls.
+struct Waiting<F> {
+    /// The calls last named on stderr.
+    named: Vec<StoredCall>,
+    /// Made once, so that the limit's clock outlives the events that arrive,
+    /// and gone once it ended.
+    calls: Option<Pin<Box<F>>>,
+}
+
+/// Reads the events of a run up to its last root turn, which is the reply. The
+/// first turns are that of the prompt, or those that a command already ran.
+/// When they succeed but leave background calls, the run goes on until the
+/// calls and the turns that their results start ended, or until no turn ran
+/// for {wait_limit}.
+fn collect_turns(
+    session: &PrintSession,
+    from_prompt: bool,
+    wait_limit: Option<Duration>,
+    verbose_out: &mut Option<VerboseOutput>,
+    stderr: &mut impl Write,
+) -> Result<(PrintTurnState, Option<f64>)> {
+    let handle = &session.handle;
+    let session_id = &handle.session_id;
+    let manager = &handle.manager;
+    let root = session.root.target.actor().map_err(|error| eyre!(error))?;
+    let events = handle.events.subscribe();
+    // A result can have started the next turn before this one is read.
+    let goes_on = |(turn, state): &(TurnId, PrintTurnState)| {
+        !state.is_error
+            && (manager.awaits_background_calls()
+                || root
+                    .latest_ticket()
+                    .is_some_and(|latest| latest.turn_id() != *turn))
+    };
+    let start_waiting = || Waiting {
+        named: Vec::new(),
+        calls: Some(Box::pin(manager.wait_finished(wait_limit))),
+    };
+    let mut waiting = None;
+    let mut state = PrintTurnState::default();
+    let mut finished = None;
+    // Summed as the turns land: rates move mid-run, and only a turn knows the
+    // rate it paid.
+    let mut cost = None;
+    let mut num_turns = 0;
+    let mut usage = TokenUsage::default();
+    loop {
+        let event = if let Some(Waiting { named, calls: wait }) = &mut waiting {
+            let calls = manager.background_calls();
+            // A closed stderr does not end the run.
+            if !calls.is_empty() && calls != *named {
+                let _ = writeln!(
+                    stderr,
+                    "waiting for background calls: {}",
+                    call_names(&calls)
+                );
+                *named = calls;
+            }
+            let mut ended: Option<Vec<StoredCall>> = None;
+            let event = wait.as_mut().and_then(|running| {
+                smol::block_on(futures_lite::future::or(events.next(), async {
+                    ended = Some(running.await);
+                    None
+                }))
+            });
+            if let Some(interrupted) = ended {
+                *wait = None;
+                if let Some(limit) = wait_limit.filter(|_| !interrupted.is_empty()) {
+                    let _ = writeln!(stderr, "{}", wait_limit_notice(limit, &interrupted));
+                }
+            }
+            // Work that ended has queued all its events.
+            event.or_else(|| events.try_next())
+        } else if from_prompt {
+            smol::block_on(events.next())
+        } else {
+            events.try_next()
+        };
+        let Some(SessionEvent::Agent(envelope)) = event else {
+            if from_prompt || waiting.is_some() || !finished.as_ref().is_some_and(goes_on) {
+                break;
+            }
+            waiting = Some(start_waiting());
+            continue;
+        };
+        if matches!(envelope.event, AgentEvent::StreamClosed) {
+            break;
+        }
+        let Envelope {
+            ref event,
+            ref subagent,
+            ..
+        } = envelope;
+        let parent_tool_use_id = subagent.as_ref().map(|s| s.parent_tool_use_id.as_str());
+        add_event_cost(&mut cost, event);
+
+        match event {
+            AgentEvent::TextDelta { text } => {
+                if parent_tool_use_id.is_none() {
+                    state.result_text.push_str(text);
+                }
+            }
+            AgentEvent::Retry {
+                attempt,
+                message,
+                delay_ms,
+            } => {
+                if let Some(out) = verbose_out {
+                    out.emit(&RetryEvent {
+                        event_type: "system",
+                        subtype: "api_retry",
+                        attempt: *attempt,
+                        retry_delay_ms: *delay_ms,
+                        error: message,
+                        session_id,
+                    })?;
+                }
+            }
+            AgentEvent::TurnComplete(tc) => {
+                if let Some(out) = verbose_out {
+                    let content_value = serde_json::to_value(&tc.message.content)?;
+                    out.emit(&AssistantEvent {
+                        event_type: "assistant",
+                        message: AssistantMessage {
+                            model: tc.model.to_string(),
+                            role: "assistant",
+                            content: &content_value,
+                            usage: &tc.usage,
+                        },
+                        session_id,
+                        parent_tool_use_id,
+                    })?;
+                }
+            }
+            AgentEvent::ToolResultsSubmitted { message } => {
+                if let Some(out) = verbose_out {
+                    let content_value = serde_json::to_value(&message.content)?;
+                    out.emit(&UserEvent {
+                        event_type: "user",
+                        message: UserMessage {
+                            role: "user",
+                            content: &content_value,
+                        },
+                        session_id,
+                        parent_tool_use_id,
+                    })?;
+                }
+            }
+            AgentEvent::TurnOutcome(outcome) => {
+                if state.accept_outcome(&envelope) {
+                    let turn = finished.insert((outcome.turn_id(), mem::take(&mut state)));
+                    num_turns += turn.1.num_turns;
+                    usage += turn.1.usage;
+                    let reads_on = if waiting.is_some() {
+                        !turn.1.is_error
+                    } else {
+                        !from_prompt || goes_on(turn)
+                    };
+                    if !reads_on {
+                        break;
+                    }
+                    if from_prompt {
+                        waiting.get_or_insert_with(start_waiting);
+                    }
+                }
+            }
+            AgentEvent::ControlComplete { .. } => break,
+            AgentEvent::ControlError { message } => {
+                state.is_error = true;
+                state.result_text = message.clone();
+                finished = None;
+                break;
+            }
+            _ => {}
+        }
+    }
+    // The last turn gives the reply, and the run's totals count every turn.
+    let state = finished.map_or(state, |(_, last)| PrintTurnState {
+        num_turns,
+        usage,
+        ..last
+    });
+    Ok((state, cost))
+}
+
 pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
     let HeadlessParams {
         cli,
@@ -432,6 +620,7 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
         lua_handle,
         ..
     } = params;
+    let wait_limit = config.background_wait_limit();
     let Cli {
         images: image_paths,
         output_format: format,
@@ -517,14 +706,6 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
                         }
                         _ => false,
                     };
-                    let events = handle.events.subscribe();
-                    let next = || {
-                        if wait {
-                            smol::block_on(events.next())
-                        } else {
-                            events.try_next()
-                        }
-                    };
                     let tool_names = &handle.tool_names;
                     let config = admission
                         .actor()
@@ -550,96 +731,13 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
                             })?;
                         }
 
-                        let mut state = PrintTurnState::default();
-                        let mut finished = None;
-                        // Summed as the turns land: rates move mid-run, and only a turn knows the
-                        // rate it paid.
-                        let mut cost = None;
-
-                        while let Some(SessionEvent::Agent(envelope)) = next() {
-                            if matches!(envelope.event, AgentEvent::StreamClosed) {
-                                break;
-                            }
-                            let Envelope {
-                                ref event,
-                                ref subagent,
-                                ..
-                            } = envelope;
-                            let parent_tool_use_id =
-                                subagent.as_ref().map(|s| s.parent_tool_use_id.as_str());
-                            add_event_cost(&mut cost, event);
-
-                            match event {
-                                AgentEvent::TextDelta { text } => {
-                                    if parent_tool_use_id.is_none() {
-                                        state.result_text.push_str(text);
-                                    }
-                                }
-                                AgentEvent::Retry {
-                                    attempt,
-                                    message,
-                                    delay_ms,
-                                } => {
-                                    if let Some(out) = &mut verbose_out {
-                                        out.emit(&RetryEvent {
-                                            event_type: "system",
-                                            subtype: "api_retry",
-                                            attempt: *attempt,
-                                            retry_delay_ms: *delay_ms,
-                                            error: message,
-                                            session_id,
-                                        })?;
-                                    }
-                                }
-                                AgentEvent::TurnComplete(tc) => {
-                                    if let Some(out) = &mut verbose_out {
-                                        let content_value =
-                                            serde_json::to_value(&tc.message.content)?;
-                                        out.emit(&AssistantEvent {
-                                            event_type: "assistant",
-                                            message: AssistantMessage {
-                                                model: tc.model.to_string(),
-                                                role: "assistant",
-                                                content: &content_value,
-                                                usage: &tc.usage,
-                                            },
-                                            session_id,
-                                            parent_tool_use_id,
-                                        })?;
-                                    }
-                                }
-                                AgentEvent::ToolResultsSubmitted { message } => {
-                                    if let Some(out) = &mut verbose_out {
-                                        let content_value = serde_json::to_value(&message.content)?;
-                                        out.emit(&UserEvent {
-                                            event_type: "user",
-                                            message: UserMessage {
-                                                role: "user",
-                                                content: &content_value,
-                                            },
-                                            session_id,
-                                            parent_tool_use_id,
-                                        })?;
-                                    }
-                                }
-                                AgentEvent::TurnOutcome(_) => {
-                                    if state.accept_outcome(&envelope) {
-                                        if wait {
-                                            break;
-                                        }
-                                        finished = Some(mem::take(&mut state));
-                                    }
-                                }
-                                AgentEvent::ControlComplete { .. } => break,
-                                AgentEvent::ControlError { message } => {
-                                    state.is_error = true;
-                                    state.result_text = message.clone();
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
-                        let state = finished.unwrap_or(state);
+                        let (state, cost) = collect_turns(
+                            session,
+                            wait,
+                            wait_limit,
+                            &mut verbose_out,
+                            &mut io::stderr(),
+                        )?;
                         Ok((
                             PrintResult {
                                 result_type: "result",

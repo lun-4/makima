@@ -987,6 +987,8 @@ a compaction) settled, not after a config change alone, and adds `settled`;
 `"ConfigChanged"` adds `generation`, `selection` and `mode` (a `selection`
 is the model as `Agent:config` reports it);
 `"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`;
+`"ToolStart"` adds `summary`, the tool's header summary, which may span
+several lines (a one-line header takes the first);
 `"ToolDone"` adds `is_error` and `bytes`, the size of the text the model
 reads. A call that ran also has `input` (the input the tool received) and
 `duration_ms` (the execution alone, without the wait for a permission or a
@@ -1026,6 +1028,7 @@ unless it is made in a `"PluginsLoaded"` callback, as with the bundled
   - `agent` (`Agent`) only fire for this agent's events.
   - `once` (`boolean`) remove the handler after it fires once (default false).
   - `pattern` (`string|string[]`) only fire when the pattern matches. `"*"` matches everything. Omit to match all.
+  - `paused` (`boolean`) start paused, see `set_autocmd_paused` (default false).
 
 **Returns:** (`integer|nil`, `string|nil`) Autocmd id. Returns nil and an error when called from a delegated tool handler.
 
@@ -1061,6 +1064,33 @@ Does nothing if the {id} does not exist.
 
 ```lua
 makima.api.del_autocmd(id)
+```
+
+---
+
+### `makima.api.set_autocmd_paused()` {#makima-api-set_autocmd_paused}
+
+```lua
+makima.api.set_autocmd_paused({id}, {paused})
+```
+
+Pause or resume one of the plugin's autocmds. A paused autocmd stays
+registered but never fires, so the host builds no `ev` and starts no
+callback for it. Tool handlers cannot create autocmds, but they can
+pause and resume the ones their plugin made, so a listener needed only
+while a tool runs can be made paused at load and resumed by the tool.
+Does nothing if the {id} does not exist or belongs to another plugin.
+
+**Parameters:**
+
+- `{id}` (`integer`) Id returned by `create_autocmd`.
+- `{paused}` (`boolean`) True to pause, false to resume.
+
+**Example:**
+
+```lua
+local id = makima.api.create_autocmd("ToolDone", { paused = true, callback = on_done })
+makima.api.set_autocmd_paused(id, false)
 ```
 
 ---
@@ -2324,15 +2354,23 @@ Only new requests change. Removing a tool that is already detached succeeds.
 ### `Agent:set_model()` {#Agent-set_model}
 
 ```lua
-Agent:set_model({ctx}, {patch})
+Agent:set_model({ctx}, {patch}, {opts?})
 ```
 
-Switch model through a reserved actor configuration operation.
+Switch model through a reserved actor configuration operation. It saves
+no default for new sessions unless `opts.save_default` says the user chose
+this: then, on a session's main agent where the frontend saves defaults,
+the patched fields (model, thinking) are saved as committed, ordered where
+the change commits so a newer choice still wins. While nothing is saved
+yet, the other field is saved as committed too. The write runs in the
+background; `makima.session.confirm_default_thinking` reports its outcome.
+On a subagent, or in print, the option saves nothing.
 
 **Parameters:**
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
 - `{patch}` (`table|string`) Partial selection `{provider?, id?, thinking?, fast?}` (provider and id together; any model or reported selection passes, its other keys ignored), or `"provider/model-id"` text.
+- `{opts?}` (`table?`) `save_default` (boolean, default false): save the choice as the default for new sessions.
 
 **Returns:** (`table?`, `string?`) The committed selection, reported as `Agent:config` reports `model`; it is accepted as a subsequent patch, subject to destination policy.
 
@@ -2670,7 +2708,9 @@ duration_ms (immutable elapsed milliseconds for this turn), usage,
 input_tokens, output_tokens (per-turn counters), output (captured array),
 origin. usage contains input_tokens, output_tokens, cache_creation_input_tokens
 and cache_read_input_tokens; top-level input_tokens includes cached tokens.
-captured is the last output when present. Completed results include reason
+captured is the last output when present. background_calls lists the calls this
+agent moved to the background that still ran when the turn ended, each with id,
+tool and summary. It is absent when there were none. Completed results include reason
 ("end_turn", "max_tokens" when the last reply stopped at the token limit,
 "max_turns" or "compact"). Failed results include error
 ({ kind, message }), user_message and retryable; cancelled results include
@@ -3144,19 +3184,20 @@ makima.base64.encode("hello") -- "aGVsbG8="
 makima.base64.decode({str})
 ```
 
-Decode a Base64-encoded {str} back to its original bytes. Like `vim.base64.decode`.
-Throws if {str} is not valid Base64.
+Decode a Base64-encoded {str} back to its original bytes. Like `vim.base64.decode`,
+but invalid Base64 returns nil plus an error instead of throwing.
 
 **Parameters:**
 
 - `{str}` (`string|buffer`) Base64-encoded text.
 
-**Returns:** (`string`) Decoded bytes as a string.
+**Returns:** (`string?`, `string?`) Decoded bytes as a string, or nil plus an error.
 
 **Example:**
 
 ```lua
-makima.base64.decode("aGVsbG8=") -- "hello"
+local bytes, err = makima.base64.decode("aGVsbG8=")
+print(bytes) -- hello
 ```
 
 
@@ -4587,6 +4628,11 @@ Bind a key to a Lua function, just like `vim.keymap.set`. Only
 normal mode (`"n"`) is supported right now. If {lhs} is already
 mapped, the old binding is replaced and a warning is logged.
 
+Without control, shift is part of the character it types: `"<S-a>"` is
+`"A"`, and `"<S-Space>"` is `"<Space>"`. `"<S-1>"` is `"1"`, so bind
+`"!"` for Shift+1 on a US layout. With alt, only letters work this way:
+terminals send Alt+Shift+1 as either `"<M-S-1>"` or `"<M-!>"`.
+
 **Parameters:**
 
 - `{mode}` (`string`) Mode letter. Currently only `"n"` is accepted.
@@ -5641,10 +5687,14 @@ local _, err = makima.session.set_title({ id = id, title = "refactor" })
 makima.session.set_default_thinking({settings})
 ```
 
-Persists the default thinking setting for new sessions without changing
-any live session. Every frontend starts a blank session on it, ahead of
-`always_thinking`. `settings.thinking` is a thinking setting as
-`Agent:set_model` accepts it. It returns once the value is on disk, with the write error
+Writes the default thinking setting for new sessions directly, without
+changing any live session or the saved model. Every frontend starts a
+blank session on it, ahead of `always_thinking`. It is ordered as a choice
+made when it is called, so a later choice replaces it. To save a level the
+user just picked for the main agent, pass `{ save_default = true }` to
+`Agent:set_model` instead, which orders the choice where it commits and
+saves the model with it while none is saved. `settings.thinking` is a
+thinking setting as `Agent:set_model` accepts it. It returns once the value is on disk, with the write error
 when it is not, or an error when a newer choice replaced it. Print saves nothing, so there it returns an error and
 leaves the saved default alone.
 
@@ -5669,15 +5719,15 @@ makima.session.confirm_default_thinking({settings})
 ```
 
 Waits for the default thinking recorded so far to be written and answers
-whether the files hold `settings.thinking`. Setting the main agent's thinking with
-`Agent:set_model` records it as the default; this reports that save's
-outcome without recording again, so it cannot overwrite a newer choice
-another agent or process made since. It errors when that choice replaced
-that setting, or when the write failed. Print saves nothing, so there it returns an error.
+whether the files hold `settings.thinking`. `Agent:set_model` with
+`{ save_default = true }` records the main agent's level as the default;
+this reports that save's outcome without recording again, so it cannot
+overwrite a newer choice another agent or process made since. It errors
+when that choice replaced that setting, or when the write failed. Print saves nothing, so there it returns an error.
 
 **Parameters:**
 
-- `{settings}` (`table`) Model settings `{thinking}` that were just applied; `Agent:config(ctx).model` passes as is.
+- `{settings}` (`table`) Model settings `{thinking}` that were just applied; the selection `Agent:set_model` returns passes as is.
 
 **Returns:** (`table|nil`, `string|nil`) `{thinking}` with the normalized setting, or nil and an error.
 
@@ -7728,7 +7778,7 @@ makima.ui.markdown({text}, {width})
 
 Renders Markdown into styled lines ready to display in a buffer.
 Each span's style is either a named string ("bold", "heading",
-"inline_code", etc.) or a `{fg, bold?, italic?, underline?}` table
+"inline_code", "link", etc.) or a `{fg, bold?, italic?, underline?}` table
 for syntax-highlighted code blocks.
 
 **Parameters:**

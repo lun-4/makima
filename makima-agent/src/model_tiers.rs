@@ -1,152 +1,134 @@
-//! The user's tier overrides, saved in the state dir across runs.
+//! The user's tier overrides, saved in the store across runs.
 
-use std::collections::BTreeMap;
-use std::path::Path;
-
-use makima_providers::{ModelId, ModelTier, ModelTiers, TierOverrides};
-use makima_storage::{StateDir, atomic_write};
-use serde::Deserialize;
+use makima_providers::{ModelTiers, TierOverrides};
+use makima_storage::StateDir;
+use makima_storage::ordered_saves::OrderedSaves;
+use makima_storage::store::settings;
 use tracing::warn;
 
-const TIERS_FILE: &str = "model-tiers";
+// Stored format: { "tier": {"provider": .., "id": ..}, ... } keyed by tier,
+// matching the in-memory map. Tier-keyed storage preserves a model assigned to
+// multiple tiers; a model-keyed map would collapse them to a single entry.
 
-/// The assignments saved in {dir}, where every later change is saved.
+/// The assignments saved for {dir}, where every later change is saved. A
+/// change is saved off the caller's thread, which may be the UI loop, in
+/// the order the changes were made.
 pub fn load(dir: &StateDir) -> ModelTiers {
-    let file = dir.path().join(TIERS_FILE);
-    ModelTiers::new(read_overrides(&file), move |overrides| {
-        write_overrides(&file, overrides)
+    let saved = dir.clone();
+    let saves = OrderedSaves::default();
+    ModelTiers::new(read_overrides(dir), move |overrides| {
+        let (dir, overrides) = (saved.clone(), overrides.clone());
+        saves.queue(move || write_overrides(&dir, &overrides));
     })
 }
 
-// On-disk format: { "tier": {"provider": .., "id": ..}, ... } keyed by tier,
-// matching the in-memory map. Tier-keyed storage preserves a model assigned to
-// multiple tiers; a model-keyed file would collapse them to a single entry.
-// Earlier versions wrote each model as `provider/model-id` text, which still
-// reads.
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum StoredTierModel {
-    Id(ModelId),
-    Legacy(String),
+fn read_overrides(dir: &StateDir) -> TierOverrides {
+    dir.store()
+        .and_then(|store| settings::read_json(store.as_ref(), settings::MODEL_TIERS))
+        .unwrap_or_else(|error| {
+            warn!(%error, "failed to read tier overrides, ignoring them");
+            None
+        })
+        .unwrap_or_default()
 }
 
-fn read_overrides(path: &Path) -> TierOverrides {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return TierOverrides::new();
-    };
-    if raw.trim().is_empty() {
-        return TierOverrides::new();
-    }
-    match serde_json::from_str::<BTreeMap<ModelTier, StoredTierModel>>(&raw) {
-        Ok(map) => map
-            .into_iter()
-            .filter_map(|(tier, model)| match model {
-                StoredTierModel::Id(model) => Some((tier, model)),
-                StoredTierModel::Legacy(text) => {
-                    ModelId::parse(&text).ok().map(|model| (tier, model))
-                }
-            })
-            .collect(),
-        Err(e) => {
-            warn!(path = %path.display(), error = %e, "failed to parse tier overrides, ignoring");
-            TierOverrides::new()
-        }
-    }
-}
-
-fn write_overrides(path: &Path, overrides: &TierOverrides) {
-    let json = match serde_json::to_vec_pretty(overrides) {
-        Ok(v) => v,
-        Err(e) => {
-            warn!(error = %e, "failed to serialize tier overrides");
-            return;
-        }
-    };
-    if let Err(e) = atomic_write(path, &json) {
-        warn!(path = %path.display(), error = %e, "failed to persist tier overrides");
+fn write_overrides(dir: &StateDir, overrides: &TierOverrides) {
+    let written = dir
+        .store()
+        .and_then(|store| settings::write_json(store.as_ref(), settings::MODEL_TIERS, overrides));
+    if let Err(error) = written {
+        warn!(%error, "failed to persist tier overrides");
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use makima_providers::{ModelId, ModelTier};
     use tempfile::TempDir;
 
     use super::*;
+    use crate::test_util::{ForbidStoreCalls, GateStore, HANG_GUARD, poll_until};
+    use makima_storage::store::{SqliteStore, Store, install};
 
     const PROVIDER: &str = "p";
+    const RAPID_ASSIGNMENTS: usize = 20;
+    const SENTINEL: &str = "queued-last";
+    const NEVER_SAVED: &str = "the last tier assignment never landed";
 
     fn model(id: &str) -> ModelId {
         ModelId::new(PROVIDER, id)
     }
 
-    #[test]
-    fn persistence_handles_missing_or_invalid_input() {
-        let tmp = TempDir::new().unwrap();
-        assert!(read_overrides(&tmp.path().join("does-not-exist")).is_empty());
+    fn state(tmp: &TempDir) -> StateDir {
+        StateDir::from_path(tmp.path().to_path_buf())
+    }
 
-        for bad in [
-            b"".as_slice(),
-            b"   \n".as_slice(),
-            b"not json at all".as_slice(),
-        ] {
-            let path = tmp.path().join(TIERS_FILE);
-            std::fs::write(&path, bad).unwrap();
-            assert!(read_overrides(&path).is_empty());
+    /// Quick assignments land in the order they were made: once the last
+    /// one queued is stored, every earlier one is too, and none after it.
+    #[test]
+    fn rapid_assignments_are_saved_in_order() {
+        let tmp = TempDir::new().unwrap();
+        let dir = state(&tmp);
+        let tiers = load(&dir);
+        for index in 0..RAPID_ASSIGNMENTS {
+            tiers.assign(model(&index.to_string()), ModelTier::Strong);
         }
+        tiers.assign(model(SENTINEL), ModelTier::Weak);
+
+        let saved = smol::block_on(poll_until(HANG_GUARD, || {
+            let saved = read_overrides(&dir);
+            saved.contains_key(&ModelTier::Weak).then_some(saved)
+        }))
+        .expect(NEVER_SAVED);
+        assert_eq!(
+            saved.get(&ModelTier::Strong),
+            Some(&model(&(RAPID_ASSIGNMENTS - 1).to_string()))
+        );
     }
 
     #[test]
-    fn assignments_persist_across_loads() {
+    fn missing_overrides_read_empty() {
         let tmp = TempDir::new().unwrap();
-        let dir = StateDir::from_path(tmp.path().to_path_buf());
-        let tiers = load(&dir);
-        tiers.assign(model("a"), ModelTier::Strong);
-        tiers.assign(model("b"), ModelTier::Weak);
-        tiers.unassign(&model("b"), ModelTier::Weak);
+        assert!(read_overrides(&state(&tmp)).is_empty());
+    }
 
-        let reloaded = load(&dir);
-        assert_eq!(reloaded.tier_override(ModelTier::Strong), Some(model("a")));
-        assert_eq!(reloaded.tier_override(ModelTier::Weak), None);
+    /// Assignments come from the UI loop: saving them never blocks it on
+    /// the store.
+    #[test]
+    fn assignments_persist_across_loads_off_the_calling_thread() {
+        let tmp = TempDir::new().unwrap();
+        let dir = state(&tmp);
+        let local: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
+        install(&dir, Arc::new(GateStore::new(local, |_| Ok(()))));
+        let tiers = load(&dir);
+        {
+            let _ui = ForbidStoreCalls::on_this_thread();
+            tiers.assign(model("a"), ModelTier::Strong);
+            tiers.assign(model("b"), ModelTier::Weak);
+            tiers.unassign(&model("b"), ModelTier::Weak);
+        }
+
+        let mut expected = TierOverrides::new();
+        expected.insert(ModelTier::Strong, model("a"));
+        let persisted = smol::block_on(poll_until(HANG_GUARD, || {
+            (read_overrides(&dir) == expected).then_some(())
+        }));
+        assert!(persisted.is_some());
     }
 
     #[test]
     fn write_then_read_preserves_multi_tier_assignment() {
         let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join(TIERS_FILE);
+        let dir = state(&tmp);
 
         let mut overrides = TierOverrides::new();
         overrides.insert(ModelTier::Strong, model("qwen3"));
         overrides.insert(ModelTier::Medium, model("qwen3"));
         overrides.insert(ModelTier::Weak, model("qwen3:8b"));
-        write_overrides(&path, &overrides);
+        write_overrides(&dir, &overrides);
 
-        assert_eq!(read_overrides(&path), overrides);
-    }
-
-    /// Overrides the previous version saved as `provider/model-id` text still
-    /// load, split on the first slash, and the next save writes them structured.
-    #[test]
-    fn previous_version_text_overrides_still_load() {
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join(TIERS_FILE);
-        std::fs::write(
-            &path,
-            r#"{"strong": "openrouter/openai/gpt-oss-120b", "weak": "no-slash"}"#,
-        )
-        .unwrap();
-
-        let overrides = read_overrides(&path);
-        assert_eq!(
-            overrides,
-            TierOverrides::from([(
-                ModelTier::Strong,
-                ModelId::new("openrouter", "openai/gpt-oss-120b")
-            )])
-        );
-        write_overrides(&path, &overrides);
-        let written: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(written["strong"]["id"], "openai/gpt-oss-120b");
+        assert_eq!(read_overrides(&dir), overrides);
     }
 }

@@ -73,6 +73,7 @@ impl Fixture {
             output: vec![json!({ "answer": "output".repeat(MAX_INLINE_TURN_RESULT_BYTES) })],
             provenance: TurnProvenance::default(),
             duration_ms: 7,
+            background_calls: Vec::new(),
         };
         let mut stored = expected.to_stored(session, Some(&store)).unwrap();
         assert!(matches!(stored.text, StoredPayload::Offloaded(_)));

@@ -148,8 +148,8 @@ makima.api.register_tool({
     type = "object",
     properties = {
       command = {
+        -- No enum: the host would reject an unknown command before `validate_input` can add its hint.
         type = "string",
-        enum = { "list", "read", "write", "delete" },
         description = "- `list [tags]`: tag-grouped index, no bodies.\n"
           .. "- `read path|tags`: one body (path) or collated bodies (tags).\n"
           .. "- `write path tags content`: create or overwrite a note.\n"
@@ -199,19 +199,19 @@ makima.api.register_tool({
     if type(input.tags) == "string" then
       input.tags = { input.tags }
     end
-    local verr = helpers.validate_input(input)
+    local cwd, dir_err = ctx:resolve_path(".")
+    local dir
+    if cwd then
+      dir, dir_err = resolve_dir(cwd)
+    end
+    local verr = helpers.validate_input(input, dir)
     if verr then
       return { llm_output = "error: " .. verr, is_error = true }
     end
-    local cwd, cwd_err = ctx:resolve_path(".")
-    if not cwd then
-      return { llm_output = "error: " .. tostring(cwd_err), is_error = true }
+    if not dir then
+      return { llm_output = "error: " .. tostring(dir_err), is_error = true }
     end
     local cmd = input.command
-    local dir, dir_err = resolve_dir(cwd)
-    if not dir then
-      return { llm_output = "error: " .. dir_err, is_error = true }
-    end
 
     local result, err
     if cmd == "list" then

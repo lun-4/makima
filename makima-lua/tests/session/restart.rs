@@ -7,6 +7,7 @@ use std::{
 };
 
 use crate::support::{CannedProvider, RestartHost, TestSession};
+use makima_agent::session::writer::forget;
 use makima_agent::{
     AgentActorHandle, AgentId, AgentRef, McpSession, WakeError,
     manager::{AgentIncarnation, ReactivationError},
@@ -17,7 +18,7 @@ use makima_agent::{
 };
 use makima_commands::CommandInvocation;
 use makima_config::ToolKey;
-use makima_domain::id::SessionRef;
+use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::test_support::bounded;
 use makima_lua::{
     orchestration::{AgentOrchestration, OrchestrationServices, TrustedTarget},
@@ -31,9 +32,9 @@ use makima_providers::{
     provider::{BoxFuture, Provider},
 };
 use makima_storage::session_state::{SessionStateView, StoredAgentLifecycle};
+use makima_storage::store::StoredRecord;
 use makima_storage::{
-    StateDir, sessions::SESSIONS_DIR, sessions::StoredEffect, sessions::StoredMode,
-    sessions::StoredRule,
+    StateDir, sessions::StoredEffect, sessions::StoredMode, sessions::StoredRule,
 };
 use serde_json::{Value, json};
 use test_case::test_case;
@@ -365,17 +366,13 @@ fn restart_host_reloads_plugins_and_session() {
     session.push_message(makima_providers::Message::user(SAVED_MESSAGE.into()));
     session.save(&state).unwrap();
     let session_id = session.id;
-    let log_path = dir
-        .path()
-        .join(SESSIONS_DIR)
-        .join(format!("{session_id}.jsonl"));
     let fs = Arc::new(InMemoryFs::new());
     let plugin_path = dir.path().join("plugins").join(format!("{PLUGIN}.lua"));
     let file_path = dir.path().join(FILE_NAME);
     fs.seed(&plugin_path, PLUGIN_SOURCE.as_bytes().to_vec());
     fs.seed(&file_path, FILE_BODY.as_bytes().to_vec());
     let mut harness = RestartHost::open(dir.path(), session_id, fs, vec![PLUGIN.into()]);
-    let published = std::fs::read(&log_path).unwrap();
+    let published = stored_journal(dir.path(), session_id);
     let old_root = harness.root.target.clone();
     let old_registry = harness.host.registry();
     let old_fs = Arc::clone(&harness.fs);
@@ -431,7 +428,7 @@ fn restart_host_reloads_plugins_and_session() {
     let restored = harness.history.load();
     assert_eq!(restored.messages.len(), 1);
     assert_eq!(restored.messages[0].user_text(), Some(SAVED_MESSAGE));
-    assert_eq!(std::fs::read(log_path).unwrap(), published);
+    assert_eq!(stored_journal(dir.path(), session_id), published);
     assert!(!plugin_path.exists());
     assert!(!file_path.exists());
 }
@@ -550,6 +547,14 @@ fn saved(host: &RestartHost, path: &Path) -> Value {
     serde_json::from_slice(bytes).unwrap()
 }
 
+fn stored_journal(state_dir: &Path, id: MakimaId) -> Vec<StoredRecord> {
+    StateDir::from_path(state_dir.into())
+        .store()
+        .unwrap()
+        .load_all(&id.to_string())
+        .unwrap()
+}
+
 fn reject_without_mutation(
     host: &RestartHost,
     provider: &RestartProvider,
@@ -557,14 +562,9 @@ fn reject_without_mutation(
     error: &str,
     closed: bool,
 ) {
-    let disk = host
-        .root
-        .template
-        .cwd
-        .join(SESSIONS_DIR)
-        .join(format!("{}.jsonl", host.session.id));
+    let state_dir = &host.root.template.cwd;
     smol::block_on(bounded(host.manager.journal().flush())).unwrap();
-    let published = std::fs::read(&disk).unwrap();
+    let published = stored_journal(state_dir, host.session.id);
     let ids = saved(host, path);
     let id = ids["agent_id"].as_str().unwrap().parse().unwrap();
     let before = serde_json::to_vec(&host.manager.journal().agent(id).unwrap()).unwrap();
@@ -577,7 +577,7 @@ fn reject_without_mutation(
     assert_eq!(provider.request_count(), requests);
     smol::block_on(bounded(host.manager.journal().flush())).unwrap();
     assert!(
-        std::fs::read(disk).unwrap() == published,
+        stored_journal(state_dir, host.session.id) == published,
         "rejected operation changed the durable session log"
     );
     let after = host.manager.journal().checkpoint_snapshot().unwrap();
@@ -699,19 +699,15 @@ fn restart_reactivation_refreshes_catalog_miss_and_retries_without_admission(
         ModelTiers::default(),
     ));
     let host = host.restart_host_with_provider_registry(dir.path(), registry);
-    let disk = dir
-        .path()
-        .join(SESSIONS_DIR)
-        .join(format!("{}.jsonl", host.session.id));
     smol::block_on(bounded(host.manager.journal().flush())).unwrap();
-    let before = std::fs::read(&disk).unwrap();
+    let before = stored_journal(dir.path(), host.session.id);
     let unavailable = if error == MODEL_UNAVAILABLE {
         format!("{error}: {model_spec}")
     } else {
         format!("{error}: {provider_id}")
     };
     reject_without_mutation(&host, &provider, &path, &unavailable, false);
-    assert_eq!(std::fs::read(&disk).unwrap(), before);
+    assert_eq!(stored_journal(dir.path(), host.session.id), before);
     assert_eq!(
         *calls.lock().unwrap(),
         usize::from(failure != "removed_provider")
@@ -1352,6 +1348,7 @@ fn restart_folded_config_and_shared_rules_override_legacy_metadata(yolo: bool) {
     spawn_model.settings.fast = Some(false);
     child.updated_seq = stored.next_state_seq();
     stored.push_agent_revision(child.updated_seq, child.clone());
+    forget(&state_dir, session_id).unwrap();
     stored.save(&state_dir).unwrap();
     let reloaded = TestSession::load(session_id, &state_dir).unwrap();
     let mut expected = folded;

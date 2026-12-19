@@ -230,7 +230,6 @@ fn startup_draws_and_quits_while_saved_model_is_preparing() {
                 session_defaults: ctx.session_defaults,
                 project_config: ctx.project_config,
                 trust_question: None,
-                opened_sessions: OpenedSessions::default(),
                 startup_notice: None,
                 system_prompt_override: None,
                 append_system_prompt: None,
@@ -287,7 +286,8 @@ fn gated_tab_open_prepare_keeps_loop_running_then_opens_tab() {
             },
             reply_tx,
         );
-        started.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
+        pump_until(event_loop, |_| !started.is_empty());
+        started.recv().unwrap();
         let _ = event_loop.tick();
         assert!(reply_rx.is_empty());
         assert!(event_loop.position(stored.id).is_none());

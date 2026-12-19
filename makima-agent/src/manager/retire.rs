@@ -172,6 +172,16 @@ impl AgentManagerHandle {
         }) {
             return Err(ManagerError::BusySubtree(agent_id));
         }
+        // After a restart, nothing wakes an idle agent for these.
+        if !self
+            .0
+            .journal
+            .background_calls(agent_id)
+            .map_err(ManagerError::InvalidGraph)?
+            .is_empty()
+        {
+            return Err(ManagerError::HoldsCalls(agent_id));
+        }
         Ok(Some((
             JournalCommit {
                 agents: vec![StoredAgentRecord {

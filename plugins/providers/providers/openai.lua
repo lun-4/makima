@@ -211,8 +211,8 @@ function M.account_id(token)
     return nil
   end
   payload = payload:gsub("%-", "+"):gsub("_", "/")
-  local ok, decoded = pcall(makima.base64.decode, payload .. string.rep("=", -#payload % 4))
-  local claims = ok and makima.json.decode(decoded)
+  local decoded = makima.base64.decode(payload .. string.rep("=", -#payload % 4))
+  local claims = decoded and makima.json.decode(decoded)
   if type(claims) ~= "table" then
     return nil
   end
