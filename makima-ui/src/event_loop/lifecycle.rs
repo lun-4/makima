@@ -273,7 +273,7 @@ impl EventLoop<'_> {
         rt.app.storage_refusal.clone_from(&self.storage.1);
         if self.pending_status_invalidation.is_some() {
             rt.app
-                .suppress_status_content
+                .suppress_provider_items
                 .store(true, Ordering::Release);
         }
         self.sessions.push(rt);

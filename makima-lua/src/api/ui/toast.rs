@@ -356,7 +356,7 @@ pub(crate) fn abort_load(lua: &Lua, plugin: &str, generation: u64) {
 /// The load generation of the copy of {owner} whose code runs now: the one
 /// the task is bound to, else the one loading, else the committed one.
 /// `None` when that copy is already gone.
-fn registering_copy(lua: &Lua, owner: &Arc<str>) -> Option<u64> {
+pub(super) fn registering_copy(lua: &Lua, owner: &Arc<str>) -> Option<u64> {
     let live = plugin_authority(lua, Arc::clone(owner));
     let committed = || {
         live.is_alive()

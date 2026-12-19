@@ -62,7 +62,6 @@ pub enum ClickTarget {
     AgentChip,
     TasksHint,
     AutoScrollChip,
-    StatusEntry(u32),
     Toast(u32),
     ToastClose(u32),
     MenuRow(u16),

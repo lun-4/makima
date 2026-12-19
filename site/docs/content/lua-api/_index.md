@@ -141,6 +141,7 @@ The rules:
 | [`makima.ui.Win`](#makima-ui-Win) | Handle to a floating or split window. |
 | [`makima.ui.Buf`](#makima-ui-Buf) | A content buffer that holds styled lines of text. |
 | [`makima.ui.Toast`](#makima-ui-Toast) | Handle to an open toast, returned by `makima.ui.toast`. |
+| [`makima.ui.bar`](#makima-ui-bar) | Status bar items. |
 | [`makima.uv`](#makima-uv) | System and environment utilities, modelled after `vim.uv`. |
 | [`makima.yaml`](#makima-yaml) | YAML encoding and decoding. |
 
@@ -8175,48 +8176,6 @@ local win = makima.ui.open_win(buf, {
 
 ---
 
-### `makima.ui.set_status_content()` {#makima-ui-set_status_content}
-
-```lua
-makima.ui.set_status_content({spans})
-```
-
-Sets styled status content for your plugin. Each span is {text, style_name} or {text, style_name, on_click}. An empty table clears your plugin's content. Only your own content is affected. Clickable entries run their callback when clicked in the status bar.
-
-**Parameters:**
-
-- `{spans}` (`table`) Sequence of {text, style_name} or {text, style_name, on_click} entries.
-
-**Example:**
-
-```lua
-makima.ui.set_status_content({ {"connected", "success"}, {" readonly", "muted"} })
--- clickable entry:
-makima.ui.set_status_content({ {"refresh", "accent", function() makima.notify("refreshing") end} })
-```
-
----
-
-### `makima.ui.set_root_status_content()` {#makima-ui-set_root_status_content}
-
-```lua
-makima.ui.set_root_status_content({ctx}, {spans})
-```
-
-Set your plugin's status spans for the root pinned to this trusted TUI invocation.
-They appear only when this exact root's chat is displayed, not on other roots
-or children. The spans coexist with global status and are removed on root close
-or plugin unload. Unlike global status, root spans are not clickable.
-
-**Parameters:**
-
-- `{ctx}` ([`LuaCtx`](#LuaCtx)) Trusted context pinned to a live TUI root.
-- `{spans}` (`table`) Sequence of {text, style_name} pairs. Styles may be semantic names or #RRGGBB foreground colors. Pass {} to clear.
-
-**Returns:** (`boolean?`, `string?`) Success or an authority error.
-
----
-
 ### `makima.ui.set_status_hint()` {#makima-ui-set_status_hint}
 
 ```lua
@@ -8805,6 +8764,120 @@ The toast's id, which stays the same for its whole life.
 
 ```lua
 local id = toast:id()
+```
+
+
+## makima.ui.bar {#makima-ui-bar}
+
+Status bar items. A plugin describes each item as data, and the
+frontend lays the bars out.
+
+```lua
+makima.ui.bar.set("hello", { bar = "bottom", side = "left", order = 5, content = "hi" })
+makima.ui.bar.clear("hello")
+```
+
+---
+
+### `makima.ui.bar.set()` {#makima-ui-bar-set}
+
+```lua
+makima.ui.bar.set({id}, {item})
+```
+
+Show an item in a status bar, or replace the one your plugin already
+shows under {id}. You describe it as data. The frontend places it,
+shrinks or hides it when the bar is too narrow, animates its spinner
+and timers, and runs `on_click` when the user clicks it. Items belong to
+your plugin: another plugin can use the same id, unloading your plugin
+removes yours, and a reload keeps only the ones the new copy sets.
+
+Delegated tool handlers cannot show items. An item scoped to an agent
+goes away when that agent closes.
+
+**Parameters:**
+
+- `{id}` (`string`) Your name for the item.
+- `{item}` (`table`) Item fields:
+  - `bar` (`string`) "top" or "bottom".
+  - `side` (`string`) "left" or "right".
+  - `order` (`integer`) where it sits among the items on its side, which run left to right in ascending order.
+  - `content` (`string|table`) plain text, or a list of spans. A span is `{text, style?}`, `{spinner = true, style?}`, `{countdown_to = unix_ms, style?}` (seconds left) or `{elapsed_since = unix_ms, style?}` (time passed). A style is a theme name or a `#rrggbb` color.
+  - `style` (`string?`) the style of spans that name none.
+  - `priority` (`integer`) higher keeps its room longer when the bar is narrow. Default 0.
+  - `truncate` (`string?`) "start" keeps the tail, "end" keeps the head. Absent shows the item whole or not at all.
+  - `min_width` (`integer`) the narrowest a truncated item gets before it hides. Default 0.
+  - `pinned` (`boolean`) a top item that moves to the bottom bar when the top bar has no room. Default false.
+  - `scope` (`string|table`) "global" (default) shows it everywhere, `{ session = id }` only while that session is focused, `{ agent = AgentRef }` only while that agent's chat is on screen.
+  - `provider_scoped` (`boolean`) hide it after a provider change until the usage callbacks have run. Default false.
+  - `on_click` (`function?`) called when the user clicks the item.
+
+  Any other key is an error.
+
+
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error that names the bad field.
+
+**Example:**
+
+```lua
+makima.ui.bar.set("build", {
+  bar = "bottom",
+  side = "right",
+  order = 10,
+  content = { { spinner = true, style = "accent" }, { " building" } },
+  on_click = function()
+    makima.notify("still building")
+  end,
+})
+```
+
+---
+
+### `makima.ui.bar.update()` {#makima-ui-bar-update}
+
+```lua
+makima.ui.bar.update({batch})
+```
+
+Set or clear several of your items at once. The bar changes once, so
+the user never sees half of the batch. If any item is invalid, nothing
+changes and the error names that item.
+
+**Parameters:**
+
+- `{batch}` (`table`) `{ [id] = item | false }`: an item as `set` takes it, or false to clear that id.
+
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error.
+
+**Example:**
+
+```lua
+makima.ui.bar.update({
+  model = { bar = "bottom", side = "left", order = 1, content = "opus" },
+  retry = false,
+})
+```
+
+---
+
+### `makima.ui.bar.clear()` {#makima-ui-bar-clear}
+
+```lua
+makima.ui.bar.clear({id?})
+```
+
+Remove one of your items, or all of them when you pass no id.
+
+**Parameters:**
+
+- `{id?}` (`string?`) The item to remove.
+
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error.
+
+**Example:**
+
+```lua
+makima.ui.bar.clear("build")
 ```
 
 

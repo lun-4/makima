@@ -24,6 +24,10 @@ pub use api::keymap::{KeymapEntry, KeymapReader, KeymapSnapshot, normalize_key};
 pub use api::options::{OptionSpec, OptionType, PluginOptionSpecs};
 pub use api::time::format_ago;
 pub use api::top::{HostNotice, NoticeLevel};
+pub use api::ui::bar::{
+    BarEntry, BarItem, BarReader, BarRow, BarScope, BarSide, BarSnapshot, BarSpan, BarSpanKind,
+    BarTruncate,
+};
 pub use api::ui::label::{MessageLabel, MessageLabelAgent, MessageLabelContext};
 pub use api::ui::toast::{
     ToastEntry, ToastEvent, ToastReader, ToastScope, ToastSnapshot, ToastSpec,
@@ -32,8 +36,8 @@ pub use api::util::command::{
     Anchor, Axis, Border, BuiltinAction, CommandArgumentItem, Dimension, Edge, FloatConfig,
     FloatConfigPatch, HintReader, HintSnapshot, ProviderUsageAck, ProviderUsageInvalidation,
     ProviderUsageLimit, ProviderUsageReply, ProviderUsageSnapshot, ProviderUsageWindow,
-    SessionReply, SessionRequest, Split, StatusContent, StatusContentReader, StatusContentSnapshot,
-    StatusEntry, TitlePos, UiAction, UiReply, WinCommand, WinEvent, WinView,
+    SessionReply, SessionRequest, Split, TitlePos, UiAction, UiReply, WinCommand, WinEvent,
+    WinView,
 };
 pub use api::util::picker::{PickerConfig, PickerEvent, PickerItemSpec, PickerResult};
 pub use bundle::Bundle;

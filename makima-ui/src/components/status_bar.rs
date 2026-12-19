@@ -3,10 +3,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{RetryInfo, Status};
-use makima_agent::AgentId;
-use makima_lua::StatusContentSnapshot;
-#[cfg(test)]
-use makima_lua::StatusEntry;
 
 use crate::animation::spinner_frame;
 use crate::click::{ClickTarget, HitTarget};
@@ -27,7 +23,6 @@ use crate::repaint::{Cadence, Dirty};
 
 const TRUNCATE_PREFIX: &str = "..";
 const IDLE_SPINNER: &str = "  ";
-const PLUGIN_SEPARATOR: &str = " ";
 const FAST_LABEL: &str = " [fast]";
 const WORKFLOW_LABEL: &str = " [workflow]";
 const RESTRICTED_LABEL: &str = " [restricted]";
@@ -77,9 +72,6 @@ pub struct StatusBarContext<'a> {
     pub yolo: bool,
     pub restricted: bool,
     pub restoring: bool,
-    pub status_content: Option<&'a StatusContentSnapshot>,
-    pub displayed_agent: Option<AgentId>,
-    pub suppress_status_content: bool,
     pub hover: Option<ClickTarget>,
     /// `None` until discovery says whether the model thinks. The chosen level
     /// is kept meanwhile but not sent, so its chip carries a pending marker.
@@ -341,34 +333,14 @@ impl StatusBar {
         } else {
             Cow::Borrowed(ctx.model_id)
         };
-        let model_min_width = 8.min(model_text.width());
-        let (mut plugin_spans, status_clicks) = if !ctx.suppress_status_content {
-            ctx.status_content
-                .map(|snapshot| {
-                    status_content_spans(
-                        snapshot,
-                        ctx.displayed_agent,
-                        available.saturating_sub(model_min_width + PLUGIN_SEPARATOR.width()),
-                    )
-                })
-                .unwrap_or_default()
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        if !plugin_spans.is_empty() {
-            plugin_spans.push(Span::raw(PLUGIN_SEPARATOR));
-        }
-        let plugin_width: usize = plugin_spans.iter().map(Span::width).sum();
         // `truncate_tail` keeps the tail, so a narrow bar collapses to
         // the incoming model, which is the half worth keeping.
-        let model = truncate_tail(&model_text, available.saturating_sub(plugin_width)).into_owned();
+        let model = truncate_tail(&model_text, available).into_owned();
 
         right_spans.push(Span::styled(
             figures.to_owned(),
             Style::new().fg(theme::current().foreground),
         ));
-        let status_base = right_spans.len();
-        right_spans.extend(plugin_spans);
         let model_idx = right_spans.len();
         right_spans.push(Span::styled(
             model,
@@ -429,12 +401,6 @@ impl StatusBar {
             });
         }
         let model_rect = span_rect(right_area, &right_spans, model_idx);
-        let status_rects: Vec<(Rect, u32)> = status_clicks
-            .iter()
-            .filter_map(|(idx, id)| {
-                span_rect(right_area, &right_spans, status_base + idx).map(|rect| (rect, *id))
-            })
-            .collect();
         let thinking_rect = thinking_idx.and_then(|idx| span_rect(right_area, &right_spans, idx));
         frame.render_widget(Paragraph::new(Line::from(left_spans)), left_area);
         frame.render_widget(
@@ -451,12 +417,6 @@ impl StatusBar {
             hits.push(HitTarget {
                 rect,
                 target: ClickTarget::ThinkingChip,
-            });
-        }
-        for (rect, id) in status_rects {
-            hits.push(HitTarget {
-                rect,
-                target: ClickTarget::StatusEntry(id),
             });
         }
         hits
@@ -490,49 +450,6 @@ fn span_rect(area: Rect, spans: &[Span], index: usize) -> Option<Rect> {
     let x = area.x + spans[..index].iter().map(Span::width).sum::<usize>() as u16;
     let right = x.saturating_add(span.width() as u16).min(area.right());
     (right > x && x < area.right()).then(|| Rect::new(x, area.y, right - x, 1))
-}
-
-fn status_content_spans(
-    snapshot: &StatusContentSnapshot,
-    displayed: Option<AgentId>,
-    max_width: usize,
-) -> (Vec<Span<'static>>, Vec<(usize, u32)>) {
-    let mut remaining = max_width;
-    let mut spans = Vec::new();
-    let mut clicks = Vec::new();
-    let mut has_content = false;
-    for entries in snapshot.for_agent(displayed) {
-        let mut owner_has_content = false;
-        for entry in entries {
-            if entry.text.is_empty() {
-                continue;
-            }
-            let separator = usize::from(has_content && !owner_has_content);
-            if remaining <= separator {
-                return (spans, clicks);
-            }
-            remaining -= separator;
-            let clipped = truncate::head(&entry.text, remaining);
-            let width = clipped.width();
-            if width == 0 {
-                continue;
-            }
-            if separator != 0 {
-                spans.push(Span::raw(" "));
-            }
-            remaining -= width;
-            if let Some(id) = entry.click {
-                clicks.push((spans.len(), id));
-            }
-            spans.push(Span::styled(
-                clipped.to_owned(),
-                theme::style_by_name(&entry.style),
-            ));
-            has_content = true;
-            owner_has_content = true;
-        }
-    }
-    (spans, clicks)
 }
 
 /// Marks a model change adopted but not yet reached by the run, which picks
@@ -615,7 +532,6 @@ fn watch_branch(cwd: &Path) -> Option<BranchWatcher> {
 mod tests {
     use std::env;
     use std::fs;
-    use std::sync::Arc;
 
     use super::*;
     use makima_providers::{Effort, ThinkingConfig, ThinkingConfigExt};
@@ -635,8 +551,6 @@ mod tests {
     const SESSION_COST: f64 = 1.5;
     const SESSION_COST_TEXT: &str = "\u{03a3}$1.500";
     const SIGMA: char = '\u{03a3}';
-    const PLUGIN_TEXT: &str = "PLUGIN";
-    const PLUGIN_CLICK: u32 = 7;
     const THINKING: &str = "high";
     const THINKING_TEXT: &str = " [high]";
     const AUTO_SCROLL_TEXT: &str = " auto-scroll paused";
@@ -649,18 +563,9 @@ mod tests {
         env::current_dir().unwrap()
     }
 
-    fn render_context(status_content: Option<&StatusContentSnapshot>, width: u16) -> String {
-        render_context_with(status_content, width, false)
-    }
-
-    fn render_context_with(
-        status_content: Option<&StatusContentSnapshot>,
-        width: u16,
-        model_switch_queued: bool,
-    ) -> String {
+    fn render_context(width: u16, model_switch_queued: bool) -> String {
         let ctx = StatusBarContext {
             model_switch_queued,
-            status_content,
             ..context(&Status::Idle)
         };
         draw(&StatusBar::new(FLASH_TTL, test_cwd()), &ctx, width).0
@@ -688,9 +593,6 @@ mod tests {
             yolo: false,
             restricted: false,
             restoring: false,
-            status_content: None,
-            displayed_agent: None,
-            suppress_status_content: false,
             hover: None,
             thinking_supported: Some(false),
             storage: StoreStatus::Connected,
@@ -698,30 +600,14 @@ mod tests {
         }
     }
 
-    fn plugin_content() -> StatusContentSnapshot {
-        StatusContentSnapshot {
-            entries: vec![(
-                Arc::from("usage"),
-                vec![StatusEntry {
-                    text: PLUGIN_TEXT.into(),
-                    style: "accent".into(),
-                    click: Some(PLUGIN_CLICK),
-                }],
-            )],
-            generation: 1,
-            ..Default::default()
-        }
-    }
-
     /// Shows every item that can share the bar with the others.
-    fn full_context(content: &StatusContentSnapshot) -> StatusBarContext<'_> {
+    fn full_context() -> StatusBarContext<'static> {
         let mut ctx = StatusBarContext {
             auto_scroll: false,
             thinking_label: Some(Cow::Borrowed(THINKING)),
             fast: true,
             workflow: true,
             restricted: true,
-            status_content: Some(content),
             ..context(&Status::Idle)
         };
         ctx.stats.global_cost = Some(SESSION_COST);
@@ -748,12 +634,11 @@ mod tests {
 
     #[test]
     fn status_bar_puts_changing_items_inside_the_steady_ones() {
-        let content = plugin_content();
         let mut bar = StatusBar::new(FLASH_TTL, test_cwd());
         let _ = bar.set_writer_warning(Some(NOTICE_MSG.into()));
         let ctx = StatusBarContext {
             status: &Status::Streaming,
-            ..full_context(&content)
+            ..full_context()
         };
         let text = draw(&bar, &ctx, FULL_WIDTH).0;
         let spinner = text.find(|ch: char| !ch.is_ascii()).unwrap();
@@ -764,7 +649,6 @@ mod tests {
             "12.0k/200.0k (6%)",
             CHAT_COST_TEXT,
             SESSION_COST_TEXT,
-            PLUGIN_TEXT,
             MODEL_ID,
             THINKING_TEXT,
             FAST_LABEL,
@@ -784,20 +668,14 @@ mod tests {
     #[test_case(|ctx| ctx.stats.cost = Some(100.0 * CHAT_COST) ; "growing_cost")]
     #[test_case(|ctx| ctx.stats.context_size = 10 * CONTEXT_SIZE ; "growing_context")]
     #[test_case(|ctx| ctx.stats.show_global = false ; "no_session_total")]
-    #[test_case(|ctx| ctx.status_content = None ; "no_plugin_content")]
     fn steady_items_stay_in_place(change: fn(&mut StatusBarContext)) {
-        let content = plugin_content();
         let bar = StatusBar::new(FLASH_TTL, test_cwd());
         let places = |ctx: &StatusBarContext| {
             let (text, _, hits) = draw(&bar, ctx, FULL_WIDTH);
-            let places: Vec<_> = hits
-                .into_iter()
-                .filter(|hit| !matches!(hit.target, ClickTarget::StatusEntry(_)))
-                .map(|hit| (hit.target, hit.rect))
-                .collect();
+            let places: Vec<_> = hits.into_iter().map(|hit| (hit.target, hit.rect)).collect();
             (places, text)
         };
-        let mut ctx = full_context(&content);
+        let mut ctx = full_context();
         let (before, before_text) = places(&ctx);
         change(&mut ctx);
         let (after, after_text) = places(&ctx);
@@ -807,15 +685,13 @@ mod tests {
 
     #[test]
     fn click_targets_cover_their_text_at_every_width() {
-        let content = plugin_content();
         let bar = StatusBar::new(FLASH_TTL, test_cwd());
         for width in 1..=FULL_WIDTH {
-            let (text, buffer, hits) = draw(&bar, &full_context(&content), width);
+            let (text, buffer, hits) = draw(&bar, &full_context(), width);
             for HitTarget { rect, target } in hits {
                 let label = match target {
                     ClickTarget::ModeChip => Cow::Owned(format!(" {MODE_LABEL}")),
                     ClickTarget::AutoScrollChip => AUTO_SCROLL_TEXT.into(),
-                    ClickTarget::StatusEntry(PLUGIN_CLICK) => PLUGIN_TEXT.into(),
                     ClickTarget::ModelChip => truncate_tail(MODEL_ID, rect.width.into()),
                     ClickTarget::ThinkingChip => THINKING_TEXT.into(),
                     ClickTarget::PermissionChip => NORMAL_LABEL.into(),
@@ -854,76 +730,9 @@ mod tests {
     #[test_case(true ; "queued_switch_is_marked")]
     #[test_case(false ; "no_queued_switch_shows_only_the_model")]
     fn status_bar_marks_a_queued_model_switch(queued: bool) {
-        let text = render_context_with(None, 120, queued);
+        let text = render_context(BAR_WIDTH, queued);
         assert!(text.contains(MODEL_ID), "the running model stays: {text}");
         assert_eq!(text.contains(MODEL_SWITCH_QUEUED), queued, "{text}");
-    }
-
-    #[test]
-    fn status_bar_narrow_width_keeps_plugin_and_model_minimum() {
-        let text = render_context(Some(&plugin_content()), 58);
-        assert!(text.contains(PLUGIN_TEXT), "{text}");
-        assert!(text.contains("..-model"), "{text}");
-    }
-
-    #[test]
-    fn status_content_preserves_authored_span_spacing() {
-        let snapshot = StatusContentSnapshot {
-            entries: vec![(
-                Arc::from("usage"),
-                vec![
-                    StatusEntry {
-                        text: "5h30%".into(),
-                        style: "accent".into(),
-                        click: None,
-                    },
-                    StatusEntry {
-                        text: " ".into(),
-                        style: "dim".into(),
-                        click: None,
-                    },
-                    StatusEntry {
-                        text: "w90%".into(),
-                        style: "accent".into(),
-                        click: None,
-                    },
-                ],
-            )],
-            generation: 1,
-            ..Default::default()
-        };
-        let (spans, _) = status_content_spans(&snapshot, None, 32);
-        let text: String = spans.iter().map(|span| span.content.as_ref()).collect();
-        assert_eq!(text, "5h30% w90%");
-    }
-
-    #[test]
-    fn status_content_separates_plugin_entries_once() {
-        let snapshot = StatusContentSnapshot {
-            entries: vec![
-                (
-                    Arc::from("one"),
-                    vec![StatusEntry {
-                        text: "a".into(),
-                        style: "accent".into(),
-                        click: None,
-                    }],
-                ),
-                (
-                    Arc::from("two"),
-                    vec![StatusEntry {
-                        text: "b".into(),
-                        style: "accent".into(),
-                        click: None,
-                    }],
-                ),
-            ],
-            generation: 1,
-            ..Default::default()
-        };
-        let (spans, _) = status_content_spans(&snapshot, None, 32);
-        let text: String = spans.iter().map(|span| span.content.as_ref()).collect();
-        assert_eq!(text, "a b");
     }
 
     fn render(global_cost: Option<f64>, show_global: bool) -> String {

@@ -1,8 +1,10 @@
 use super::*;
 use crate::BUNDLE;
 use crate::model_id;
+use makima_agent::SpanStyle;
 use makima_agent::SubmitWhen;
 use makima_agent::TurnAdmissionOptions;
+use makima_lua::{BarScope, BarSpan, BarSpanKind};
 use makima_providers::PreparedProvider;
 use test_case::test_case;
 
@@ -66,6 +68,7 @@ enum GoalCompetingWork {
 fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
     const OBJECTIVE: &str = "Run the regression suite";
     const USER_TEXT: &str = "prioritize this first";
+    const GOAL_COLOR: &str = "#FFD700";
     let (requests_tx, requests) = flume::unbounded();
     let mut host = PluginHost::with_command_registry(
         BUNDLE,
@@ -84,7 +87,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
     host.load_source(
         "goal_test_status",
         r#"
-            makima.ui.set_status_content({{"OTHER", "accent"}})
+            assert(makima.ui.bar.set("other", { bar = "bottom", side = "right", order = 1, content = "OTHER" }))
             makima.api.register_command({
                 name = "/goal-test-child", tui_only = true,
                 handler = function(_, ctx)
@@ -99,7 +102,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
     .unwrap();
     let actions = host.ui_action_rx();
     let registry = host.command_registry();
-    let status = host.status_content_reader();
+    let bar = host.bar_reader();
     let request = || {
         requests
             .recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT)
@@ -110,7 +113,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
             let session = harness.session();
             let ctx = harness.ctx.as_mut().unwrap();
             ctx.lua_event_handle = host.event_handle();
-            ctx.status_content_reader = status.clone();
+            ctx.bar_reader = bar.clone();
             ctx.command_runtime = Arc::new(CommandRuntime::new_for_test(
                 &[],
                 registry.clone(),
@@ -153,25 +156,54 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                     "{result:?}"
                 );
             };
+            // The bar items the displayed chat would show: the global ones and
+            // the ones scoped to its agent.
             let badge = |event_loop: &mut EventLoop<'_>, expected: &str| {
                 let app = &mut event_loop.sessions[0].app;
-                let _ = app.reconcile_status_content();
-                let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
-                terminal.draw(|frame| app.view(frame)).unwrap();
-                let buf = terminal.backend().buffer();
-                let text = crate::components::buffer_text(buf);
-                assert!(text.contains("OTHER"), "{text}");
-                assert!(text.contains(expected), "{text}");
-                if !expected.is_empty() {
-                    let gold = buf
-                        .content()
+                let _ = app.reconcile_bar();
+                let displayed = app.chats[app.active_chat].agent_id.unwrap();
+                let shown: Vec<(&str, &BarSpan)> = app
+                    .bar
+                    .get()
+                    .unwrap()
+                    .items
+                    .iter()
+                    .filter(|entry| match &entry.item.scope {
+                        BarScope::Global => true,
+                        BarScope::Agent(agent) => *agent == displayed,
+                        BarScope::Session(_) => false,
+                    })
+                    .flat_map(|entry| {
+                        entry
+                            .item
+                            .content
+                            .iter()
+                            .map(|span| (entry.id.as_str(), span))
+                    })
+                    .collect();
+                let text = |span: &BarSpan| match &span.kind {
+                    BarSpanKind::Text(text) => text.clone(),
+                    other => panic!("unexpected span {other:?}"),
+                };
+                assert!(
+                    shown
                         .iter()
-                        .filter(|cell| cell.fg == ratatui::style::Color::Rgb(255, 215, 0))
-                        .map(|cell| cell.symbol())
-                        .collect::<String>();
-                    assert!(gold.contains(expected), "{gold}");
+                        .any(|(id, span)| *id == "other" && text(span) == "OTHER"),
+                    "{shown:?}"
+                );
+                let goal: Vec<&BarSpan> = shown
+                    .iter()
+                    .filter(|(id, _)| id.starts_with("goal:"))
+                    .map(|(_, span)| *span)
+                    .collect();
+                if expected.is_empty() {
+                    assert!(goal.is_empty(), "{goal:?}");
                 } else {
-                    assert!(!text.contains("goal:"), "{text}");
+                    let [span] = goal[..] else {
+                        panic!("{goal:?}");
+                    };
+                    assert_eq!(text(span), expected);
+                    assert_eq!(span.style, SpanStyle::Named(GOAL_COLOR.into()));
                 }
             };
             let settle = |event_loop: &mut EventLoop<'_>, turn: TurnId| {

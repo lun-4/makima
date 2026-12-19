@@ -22,11 +22,12 @@ use crate::api::keymap::KeymapReader;
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
 use crate::api::session::HeadlessSession;
 use crate::api::top::HostNotice;
+use crate::api::ui::bar::BarReader;
 use crate::api::ui::label::{MessageLabel, MessageLabelContext};
 use crate::api::ui::toast::{ToastEvent, ToastReader};
 #[cfg(debug_assertions)]
 use crate::api::util::command::CommandGenerationMap;
-use crate::api::util::command::{HintReader, StatusContentReader, UiAction};
+use crate::api::util::command::{HintReader, UiAction};
 use crate::api::util::picker::PickerEvent;
 use crate::bundle::Bundle;
 use crate::error::PluginError;
@@ -592,8 +593,8 @@ impl PluginHost {
         self.inner.hint_reader.clone()
     }
 
-    pub fn status_content_reader(&self) -> StatusContentReader {
-        self.inner.status_content_reader.clone()
+    pub fn bar_reader(&self) -> BarReader {
+        self.inner.bar_reader.clone()
     }
 
     /// The open toasts, for the frontend that renders them. Taking them marks
@@ -835,8 +836,7 @@ impl EventHandle {
         self.post(Request::RestoreToolAsync { item, event_tx });
     }
 
-    /// Runs the callback registered for a clickable `set_status_content`
-    /// entry.
+    /// Runs the `on_click` of the bar item with {id}.
     pub fn click_region(&self, id: u32) {
         self.post(Request::ClickRegion { id });
     }

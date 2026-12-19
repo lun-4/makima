@@ -1,5 +1,6 @@
 local helpers = require("usage_helpers")
 
+local BAR_ID = "usage"
 local REFRESH_SECONDS = 30
 local MODAL_TICK_MS = 500
 local MODAL_WIDTH = "60%"
@@ -16,7 +17,15 @@ end
 
 local function repaint_status(state)
   shown = helpers.next_status(shown, state)
-  makima.ui.set_status_content(shown.spans)
+  local ok, err
+  if #shown.spans == 0 then
+    ok, err = makima.ui.bar.clear(BAR_ID)
+  else
+    ok, err = makima.ui.bar.set(BAR_ID, helpers.bar_item(shown.spans))
+  end
+  if not ok then
+    makima.log.warn("usage bar item: " .. tostring(err))
+  end
 end
 
 local function fetch(force)

@@ -49,8 +49,8 @@ case("normalize_accepts_snapshot_tagged_and_direct_ready_states", function()
 end)
 
 case("compact_status_skips_non_ready_and_percentless_lanes", function()
-  eq(#h.status_content({ state = "loading" }), 0)
-  local spans = h.status_content({
+  eq(#h.bar_spans({ state = "loading" }), 0)
+  local spans = h.bar_spans({
     provider = "Anthropic",
     status = "ready",
     limits = {
@@ -67,7 +67,7 @@ case("compact_status_skips_non_ready_and_percentless_lanes", function()
 end)
 
 case("compact_status_appends_the_provider_shortname_hint", function()
-  local spans = h.status_content(ready({
+  local spans = h.bar_spans(ready({
     { window = { kind = "weekly" }, percentage = 5 },
     { window = { kind = "weekly", model = "Fable" }, percentage = 0, ui_shortname_hint = "f" },
     { window = { kind = "hours", value = 5 }, percentage = 12, ui_shortname_hint = "o" },
@@ -76,7 +76,7 @@ case("compact_status_appends_the_provider_shortname_hint", function()
 end)
 
 case("status_gradient_has_exact_low_mid_high_colors", function()
-  local spans = h.status_content(ready({
+  local spans = h.bar_spans(ready({
     { window = { kind = "hours", value = 1 }, percentage = 0 },
     { window = { kind = "hours", value = 1 }, percentage = 50 },
     { window = { kind = "hours", value = 1 }, percentage = 100 },
@@ -84,6 +84,17 @@ case("status_gradient_has_exact_low_mid_high_colors", function()
   eq(spans[1][2], "#5896ff")
   eq(spans[3][2], "#ab79ad")
   eq(spans[5][2], "#ff5c5c")
+end)
+
+case("bar_item_is_a_provider_scoped_item_the_host_accepts", function()
+  local item = h.bar_item(h.bar_spans(ready({ { window = { kind = "hours", value = 5 }, percentage = 30 } })))
+  eq(item.provider_scoped, true)
+  eq(item.truncate, "end")
+  eq(text(item.content), "5h30%")
+  local ok, err = makima.ui.bar.set("usage", item)
+  eq(err, nil)
+  eq(ok, true)
+  eq(makima.ui.bar.clear("usage"), true)
 end)
 
 local FIGURES = "5h30%"

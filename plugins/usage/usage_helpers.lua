@@ -4,6 +4,8 @@ local PREFIX = "  "
 local EMPTY = "—"
 local DAY = 24 * 60 * 60
 local MODAL_BORDER_ROWS = 2
+local BAR_ORDER = 50
+local BAR_PRIORITY = 20
 
 function M.is_close_key(key)
   return key == "q" or key == "esc" or key == "ctrl+c"
@@ -139,7 +141,7 @@ local function percentage_style(percentage)
   return color
 end
 
-function M.status_content(state)
+function M.bar_spans(state)
   local tag, usage = M.normalize(state)
   if tag ~= "ready" or type(usage) ~= "table" then
     return {}
@@ -157,6 +159,21 @@ function M.status_content(state)
     end
   end
   return spans
+end
+
+-- The bar item showing {spans}. It belongs to the provider, so the host hides
+-- it after a provider change until this plugin has caught up.
+function M.bar_item(spans)
+  return {
+    bar = "bottom",
+    side = "right",
+    order = BAR_ORDER,
+    priority = BAR_PRIORITY,
+    truncate = "end",
+    scope = "global",
+    provider_scoped = true,
+    content = spans,
+  }
 end
 
 -- A `provider_id` is `provider:instance:auth`. A model or session switch, and
@@ -181,7 +198,7 @@ function M.next_status(shown, state)
       return { provider_id = state.provider_id, spans = dimmed }
     end
   end
-  return { provider_id = state.provider_id, spans = M.status_content(state) }
+  return { provider_id = state.provider_id, spans = M.bar_spans(state) }
 end
 
 local function line(text, style)

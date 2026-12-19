@@ -96,9 +96,9 @@ use makima_domain::add_cost;
 use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
 use makima_lua::orchestration::PinnedCommandTarget;
 use makima_lua::{
-    BuiltinAction, CompletionCtx, EventHandle, FloatConfig, HintReader, HintSnapshot, ItemSpec,
-    KeymapReader, Split, StatusContentReader, StatusContentSnapshot, ToastEntry, ToastEvent,
-    ToastReader, ToastSnapshot, WinCommand, WinEvent, WinView, normalize_key,
+    BarReader, BarSnapshot, BuiltinAction, CompletionCtx, EventHandle, FloatConfig, HintReader,
+    HintSnapshot, ItemSpec, KeymapReader, Split, ToastEntry, ToastEvent, ToastReader,
+    ToastSnapshot, WinCommand, WinEvent, WinView, normalize_key,
 };
 #[cfg(test)]
 use makima_providers::Model;
@@ -506,9 +506,11 @@ pub struct App {
     pub(super) keymap_reader: KeymapReader,
     pub(super) hint_reader: HintReader,
     hints: Watch<HintSnapshot>,
-    pub(super) status_content_reader: StatusContentReader,
-    status_content: Watch<StatusContentSnapshot>,
-    pub(crate) suppress_status_content: Arc<AtomicBool>,
+    pub(super) bar_reader: BarReader,
+    pub(crate) bar: Watch<BarSnapshot>,
+    /// Hides `provider_scoped` bar items until plugins have caught up with a
+    /// provider change.
+    pub(crate) suppress_provider_items: Arc<AtomicBool>,
     pub(super) toast_reader: ToastReader,
     toasts: Watch<ToastSnapshot>,
     pub(crate) restore_event_tx: Option<makima_agent::EventSender>,
@@ -585,7 +587,7 @@ impl App {
         mcp_config_errors: McpConfigErrors,
         keymap_reader: KeymapReader,
         hint_reader: HintReader,
-        status_content_reader: StatusContentReader,
+        bar_reader: BarReader,
         toast_reader: ToastReader,
         ui_config: UiConfig,
         input_history_size: usize,
@@ -725,11 +727,11 @@ impl App {
             providers,
             lua_event_handle,
             hints: Watch::seeded(hint_reader.load_full()),
-            status_content: Watch::seeded(status_content_reader.load_full()),
-            suppress_status_content: Arc::new(AtomicBool::new(false)),
+            bar: Watch::seeded(bar_reader.load_full()),
+            suppress_provider_items: Arc::new(AtomicBool::new(false)),
             keymap_reader,
             hint_reader,
-            status_content_reader,
+            bar_reader,
             toasts: Watch::seeded(toast_reader.load_full()),
             toast_reader,
             restore_event_tx: None,
@@ -755,7 +757,7 @@ impl App {
         mcp_config_errors: McpConfigErrors,
         keymap_reader: KeymapReader,
         hint_reader: HintReader,
-        status_content_reader: StatusContentReader,
+        bar_reader: BarReader,
         toast_reader: ToastReader,
         session_writer: Option<SessionWriter>,
         ui_config: UiConfig,
@@ -804,7 +806,7 @@ impl App {
             mcp_config_errors,
             keymap_reader,
             hint_reader,
-            status_content_reader,
+            bar_reader,
             toast_reader,
             ui_config,
             input_history_size,
@@ -1560,10 +1562,6 @@ impl App {
             }
             ClickTarget::AutoScrollChip => {
                 self.active_chat().enable_auto_scroll();
-                vec![]
-            }
-            ClickTarget::StatusEntry(id) => {
-                self.lua_event_handle.click_region(id);
                 vec![]
             }
             ClickTarget::ToastClose(id) => {
@@ -4267,9 +4265,9 @@ impl App {
 
     /// Every poller that feeds the screen, in one place and never in `view`;
     /// see [`crate::repaint`] for why.
-    pub(crate) fn reconcile_status_content(&mut self) -> (u64, Dirty) {
-        let snapshot = self.status_content_reader.load_full();
-        let dirty = self.status_content.poll(Arc::clone(&snapshot));
+    pub(crate) fn reconcile_bar(&mut self) -> (u64, Dirty) {
+        let snapshot = self.bar_reader.load_full();
+        let dirty = self.bar.poll(Arc::clone(&snapshot));
         (snapshot.generation, dirty)
     }
 
@@ -4299,9 +4297,7 @@ impl App {
             | self.mcp_picker.refresh()
             | self.model_picker.refresh()
             | self.hints.poll(self.hint_reader.load_full())
-            | self
-                .status_content
-                .poll(self.status_content_reader.load_full())
+            | self.bar.poll(self.bar_reader.load_full())
             | self.toasts.poll(self.toast_reader.load_full())
             | self.tick_file_picker()
             | self.tick_file_completion()

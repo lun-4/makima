@@ -66,6 +66,7 @@ mod sessions;
 mod storage;
 mod targets;
 mod turns;
+mod usage;
 use futures_lite::future::poll_once;
 use makima_agent::actor::{
     ActorError, ActorHistory, ConfigPatch, TurnContext, TurnOrigin, TurnProvenance,
@@ -657,7 +658,7 @@ impl RuntimeHarness {
             timeouts: Timeouts::default(),
             keymap_reader: KeymapReader::empty(),
             hint_reader: HintReader::empty(),
-            status_content_reader: StatusContentReader::empty(),
+            bar_reader: host.bar_reader(),
             toast_reader: ToastReader::empty(),
             lua_event_handle: host.event_handle(),
             mcp_handle: None,

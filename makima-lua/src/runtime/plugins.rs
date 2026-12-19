@@ -30,11 +30,12 @@ use crate::api::timer::TimerStore;
 use crate::api::tool::{
     LocalCallbacks, LuaTool, MutablePathSpec, PermissionScopeSpec, resolve_rules,
 };
+use crate::api::ui::HintStore;
+use crate::api::ui::bar::{BarStore, BarWriter};
 use crate::api::ui::toast::{ToastStore, ToastWriter};
-use crate::api::ui::{ClickRegions, HintStore, StatusContentStore};
 use crate::api::util::command::{
     CommandEntry, CommandGenerationMap, CommandHandlerMap, HintWriter, PendingCommandMap,
-    RetiredCommandHandlerMap, StatusContentWriter, UiAction,
+    RetiredCommandHandlerMap, UiAction,
 };
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::lua_serde::from_lua;
@@ -178,7 +179,7 @@ impl LuaRuntime {
         command_generations: Arc<Mutex<CommandGenerationMap>>,
         keymap_writer: KeymapWriter,
         hint_writer: HintWriter,
-        status_content_writer: StatusContentWriter,
+        bar_writer: BarWriter,
         toast_writer: ToastWriter,
         jit: bool,
         plugin_rules: Arc<PluginRuleStore>,
@@ -270,10 +271,8 @@ impl LuaRuntime {
         lua.set_app_data(keymap_writer);
         lua.set_app_data(HintStore::new());
         lua.set_app_data(hint_writer);
-        lua.set_app_data(StatusContentStore::new());
-        lua.set_app_data(ClickRegions::default());
         lua.set_app_data(crate::api::ui::label::LabelPolicies::default());
-        lua.set_app_data(status_content_writer);
+        lua.set_app_data(BarStore::new(bar_writer));
         lua.set_app_data(ToastStore::new(toast_writer));
         lua.set_app_data(Arc::clone(&registry));
         lua.set_app_data(Arc::clone(&modes));
@@ -780,6 +779,7 @@ impl LuaRuntime {
         if let Some(mut store) = self.lua.app_data_mut::<SessionOptionStore>() {
             store.commit(Arc::clone(&name), generation);
         }
+        crate::api::ui::bar::retire_older_copies(&self.lua, &name, generation);
         self.commit_commands(&name, &registrations.commands);
         registrations.commit(&self.lua, &name);
         with_jobs(&self.lua, |store| {

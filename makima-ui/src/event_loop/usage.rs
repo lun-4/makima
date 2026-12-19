@@ -75,11 +75,11 @@ fn usage_report(result: ProviderUsageFetchResult) -> UsageReport {
 
 impl EventLoop<'_> {
     /// Usage belongs to the focused tab's provider: a change there reloads it
-    /// and holds status content back until plugins have caught up.
+    /// and hides provider-scoped bar items until plugins have caught up.
     pub(super) fn handle_provider_change(&mut self) {
         self.ctx.model_capabilities.clear();
         let provider = self.focused_model_slot().load().provider.identity();
-        self.suppress_status_content(true);
+        self.suppress_provider_items(true);
         self.drive_provider_usage(ProviderUsageInput::Transition { provider });
         self.next_status_invalidation = self.next_status_invalidation.wrapping_add(1);
         let invalidation = ProviderUsageInvalidation(self.next_status_invalidation);
@@ -89,7 +89,7 @@ impl EventLoop<'_> {
             Some(invalidation),
         ) {
             self.pending_status_invalidation = None;
-            self.suppress_status_content(false);
+            self.suppress_provider_items(false);
         }
         let current = self.focused_model_slot().load();
         self.ctx.lua_event_handle.fire_autocmd(
@@ -110,26 +110,26 @@ impl EventLoop<'_> {
             .sessions
             .iter_mut()
             .map(|runtime| {
-                let (generation, d) = runtime.app.reconcile_status_content();
+                let (generation, d) = runtime.app.reconcile_bar();
                 runtime.app.pending_dirty |= d;
                 generation
             })
             .collect::<Vec<_>>();
         if generations
             .iter()
-            .any(|generation| *generation < ack.status_generation)
+            .any(|generation| *generation < ack.bar_generation)
         {
             return;
         }
         self.pending_status_invalidation = None;
-        self.suppress_status_content(false);
+        self.suppress_provider_items(false);
     }
 
-    pub(super) fn suppress_status_content(&self, suppress: bool) {
+    pub(super) fn suppress_provider_items(&self, suppress: bool) {
         for runtime in &self.sessions {
             runtime
                 .app
-                .suppress_status_content
+                .suppress_provider_items
                 .store(suppress, Ordering::Release);
         }
     }

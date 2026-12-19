@@ -1390,7 +1390,7 @@ fn provider_usage_publication_updates_mirror_before_callback_and_unload_cleans_i
     );
 }
 
-/// The host hides plugin status content from a provider change until the
+/// The host hides provider-scoped bar items from a provider change until the
 /// snapshot is acknowledged. Every session reports changes into one channel,
 /// so one can arrive while the focused provider, and its figures, stay.
 #[test_case(USAGE_PROVIDER, "5h30%" ; "same_provider_keeps_its_figures")]
@@ -1442,11 +1442,15 @@ fn usage_figures_survive_only_a_refresh_of_their_provider(provider_id: &str, exp
     );
 
     let shown: String = host
-        .status_content_reader()
+        .bar_reader()
         .load_full()
-        .for_agent(None)
-        .flatten()
-        .map(|entry| entry.text.as_str())
+        .items
+        .iter()
+        .flat_map(|entry| &entry.item.content)
+        .filter_map(|span| match &span.kind {
+            crate::BarSpanKind::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
         .collect();
     assert_eq!(shown, expected);
 }

@@ -268,7 +268,7 @@ impl RequestProbe {
     /// `"click_fallback"` and `"restore"` carry their restore item's.
     pub fn try_recv(&self) -> Option<(&'static str, Vec<usize>)> {
         Some(match self.0.try_recv().ok()? {
-            Request::ClickRegion { .. } => ("status_click", Vec::new()),
+            Request::ClickRegion { .. } => ("bar_click", Vec::new()),
             Request::ToastEvent { .. } => ("toast_event", Vec::new()),
             Request::Notify { .. } => ("notify", Vec::new()),
             Request::ClickTool { fallback: None, .. } => ("click", Vec::new()),

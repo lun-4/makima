@@ -435,7 +435,7 @@ impl<'de> Visitor<'de> for SpanVisitor {
 }
 
 /// A span style: a theme name, or an inline [`StyleTable`].
-struct LuaStyle(SpanStyle);
+pub(super) struct LuaStyle(pub(super) SpanStyle);
 
 impl<'de> Deserialize<'de> for LuaStyle {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

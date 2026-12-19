@@ -667,42 +667,6 @@ fn markdown_mixed_document_routes_styles_per_block_kind() {
 }
 
 #[test]
-fn status_content_store_orders_plugins_and_tracks_changes() {
-    let mut store = StatusContentStore::new();
-    assert!(store.set(
-        Arc::from("zzz"),
-        vec![crate::api::util::command::StatusEntry {
-            text: "z".into(),
-            style: "muted".into(),
-            click: None
-        }]
-    ));
-    assert!(store.set(
-        Arc::from("aaa"),
-        vec![crate::api::util::command::StatusEntry {
-            text: "a".into(),
-            style: "accent".into(),
-            click: None
-        }]
-    ));
-    assert!(!store.set(
-        Arc::from("aaa"),
-        vec![crate::api::util::command::StatusEntry {
-            text: "a".into(),
-            style: "accent".into(),
-            click: None
-        }]
-    ));
-
-    let entries = store.snapshot_entries();
-    assert_eq!(entries[0].0.as_ref(), "aaa");
-    assert_eq!(entries[1].0.as_ref(), "zzz");
-    assert!(store.clear_plugin("aaa"));
-    assert!(!store.clear_plugin("aaa"));
-    assert_eq!(store.snapshot_entries()[0].0.as_ref(), "zzz");
-}
-
-#[test]
 fn format_time_uses_explicit_clock_formats() {
     let lua = Lua::new();
     lua.set_app_data(ClockFormat::Hour12);
@@ -713,55 +677,6 @@ fn format_time_uses_explicit_clock_formats() {
     let twenty_four: String = f.call((0_u64, "time")).unwrap();
     assert!(twelve.contains("AM") || twelve.contains("PM"));
     assert!(!twenty_four.contains("AM") && !twenty_four.contains("PM"));
-}
-
-#[test]
-fn status_content_api_validates_strings_and_owns_plugin_entry() {
-    let lua = Lua::new();
-    lua.set_app_data(StatusContentStore::new());
-    let (writer, reader) = StatusContentWriter::new();
-    lua.set_app_data(writer);
-    let ui = create_ui_table(&lua, None, Arc::from("plug"), None).unwrap();
-    let other_ui = create_ui_table(&lua, None, Arc::from("other"), None).unwrap();
-    lua.globals().set("ui", ui).unwrap();
-    lua.globals().set("other_ui", other_ui).unwrap();
-
-    lua.load(r#"ui.set_status_content({ { "ready", "success" } })"#)
-        .exec()
-        .unwrap();
-    let snapshot = reader.load_full();
-    assert_eq!(snapshot.generation, 1);
-    assert_eq!(snapshot.entries[0].0.as_ref(), "plug");
-    assert_eq!(
-        snapshot.entries[0].1[0],
-        crate::api::util::command::StatusEntry {
-            text: "ready".into(),
-            style: "success".into(),
-            click: None
-        }
-    );
-
-    lua.load(r#"ui.set_status_content({ { "ready", "success" } })"#)
-        .exec()
-        .unwrap();
-    assert_eq!(reader.load_full().generation, 1);
-
-    for source in [
-        r#"ui.set_status_content({ { 1, "success" } })"#,
-        r#"ui.set_status_content({ { "ready", false } })"#,
-    ] {
-        assert!(lua.load(source).exec().is_err(), "{source}");
-    }
-    lua.load(r#"ui.set_status_content(nil)"#).exec().unwrap();
-
-    lua.load(r#"other_ui.set_status_content({ { "other", "muted" } })"#)
-        .exec()
-        .unwrap();
-    lua.load("ui.set_status_content({})").exec().unwrap();
-    let snapshot = reader.load_full();
-    assert_eq!(snapshot.generation, 3);
-    assert_eq!(snapshot.entries.len(), 1);
-    assert_eq!(snapshot.entries[0].0.as_ref(), "other");
 }
 
 #[test_case(&[("plug", &["a"])], Some("plug"), &[] ; "clear_plugin_drops_its_hints")]

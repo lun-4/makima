@@ -121,6 +121,12 @@ pub(crate) struct LuaAgentRef {
     held: Option<AgentRef>,
 }
 
+impl LuaAgentRef {
+    pub(crate) fn agent_id(&self) -> AgentId {
+        self.id
+    }
+}
+
 #[derive(Clone)]
 struct LuaAgentTurn {
     agent: LuaAgent,

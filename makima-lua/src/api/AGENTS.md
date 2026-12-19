@@ -32,7 +32,7 @@ Two click channels share one event name and one 1-based `row` convention:
 - Float windows deliver `{type = "click", row, col}` from `win:recv()`. `row = 0` means the click landed on chrome or outside the content; `col` is the 1-based content column. Rows in the pinned top and bottom bands carry their real content row.
 - Transcript tool buffers deliver `{row}` through `buf:on("click")`; `row = 0` is the same chrome/outside sentinel.
 
-`makima.ui.set_status_content` entries accept an optional third element, a click callback. The runtime keeps one registry key per (plugin, entry index), replaces it on re-register, and frees it on plugin unload, so click callbacks do not leak.
+`makima.ui.bar` items accept an optional `on_click` callback. `BarStore` (`api/ui/bar.rs`) keeps one registry key per (plugin, item id) next to the item's stable `u32` handle, which the frontend sends back through `EventHandle::click_region`. The key is released when the item is replaced without a callback, cleared, dropped with its agent on `AgentClosed`, unloaded with its plugin, or left behind by an older copy when a reload commits (each item records the load generation of the copy that set it), so click callbacks do not leak.
 
 ## Callback seams
 

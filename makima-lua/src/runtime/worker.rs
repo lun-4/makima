@@ -25,12 +25,10 @@ use crate::api::options::collect_plugin_options;
 use crate::api::registry::release_keys;
 use crate::api::session_option::validate_option_value;
 use crate::api::tool::ToolCallReply;
+use crate::api::ui::bar::{BarReader, BarWriter};
 use crate::api::ui::label::{LabelPolicies, run_policy};
 use crate::api::ui::toast::{ToastReader, ToastWriter};
-use crate::api::ui::{ClickRegions, StatusContentStore};
-use crate::api::util::command::{
-    CommandEntry, CommandGenerationMap, HintWriter, StatusContentWriter, UiAction,
-};
+use crate::api::util::command::{CommandEntry, CommandGenerationMap, HintWriter, UiAction};
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::lua_serde::into_lua_serde;
 use crate::api::util::picker::{PickerCallbacks, PickerEvent};
@@ -76,7 +74,7 @@ pub(crate) struct LuaThread {
     pub shutdown: Arc<AtomicBool>,
     pub keymap_reader: KeymapReader,
     pub hint_reader: crate::api::util::command::HintReader,
-    pub status_content_reader: crate::api::util::command::StatusContentReader,
+    pub bar_reader: BarReader,
     pub toast_reader: ToastReader,
     pub ui_action_rx: flume::Receiver<UiAction>,
     pub modes: Arc<makima_agent::ModeRegistry>,
@@ -193,7 +191,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
     let (ui_action_tx, ui_action_rx) = flume::unbounded::<UiAction>();
     let (keymap_writer, keymap_reader) = KeymapWriter::new();
     let (hint_writer, hint_reader) = HintWriter::new();
-    let (status_content_writer, status_content_reader) = StatusContentWriter::new();
+    let (bar_writer, bar_reader) = BarWriter::new();
     let (toast_writer, toast_reader) = ToastWriter::new();
     let command_generations = Arc::new(Mutex::new(CommandGenerationMap::new()));
     let runtime_lanes = lanes.clone();
@@ -214,7 +212,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                 runtime_command_generations,
                 keymap_writer,
                 hint_writer,
-                status_content_writer,
+                bar_writer,
                 toast_writer,
                 jit,
                 plugin_rules,
@@ -783,11 +781,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             .detach();
                         }
                         Request::ClickRegion { id } => {
-                            let func = rt
-                                .lua
-                                .app_data_ref::<ClickRegions>()
-                                .and_then(|regions| regions.function(&rt.lua, id));
-                            if let Some(func) = func {
+                            if let Some(func) = crate::api::ui::bar::click_callback(&rt.lua, id) {
                                 let handle = TaskCell::new(CancelToken::none(), None, None)
                                     .into_handle();
                                 let lua = rt.lua.clone();
@@ -803,7 +797,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                         ),
                                     );
                                     if let Err(e) = call.await {
-                                        tracing::warn!(id, error = %e, "status click failed");
+                                        tracing::warn!(id, error = %e, "bar item click failed");
                                     }
                                 })
                                 .detach();
@@ -828,11 +822,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                 if let Some(mut hooks) = rt.lua.app_data_mut::<crate::hook::AgentHooks>() {
                                     hooks.set(&rt.lua, agent.id(), None);
                                 }
-                                let changed = rt.lua.app_data_mut::<StatusContentStore>()
-                                    .is_some_and(|mut store| store.clear_root(agent.id()));
-                                if changed {
-                                    crate::api::ui::publish_status_content_snapshot(&rt.lua);
-                                }
+                                crate::api::ui::bar::drop_agent(&rt.lua, agent.id());
                             }
                             dispatch_host_autocmd(&rt.lua, &event, &data, agent.as_ref());
                             let root = agent.as_ref().is_none_or(|agent| {
@@ -878,15 +868,10 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             if let Some(invalidation) = invalidation
                                 && let Some(tx) = rt.ui_action_tx.as_ref()
                             {
-                                let generation = rt
-                                    .lua
-                                    .app_data_ref::<StatusContentWriter>()
-                                    .map(|writer| writer.generation())
-                                    .unwrap_or_default();
                                 let _ = tx.try_send(UiAction::ProviderUsageAck(
                                     crate::ProviderUsageAck {
                                         invalidation,
-                                        status_generation: generation,
+                                        bar_generation: crate::api::ui::bar::generation(&rt.lua),
                                     },
                                 ));
                             }
@@ -1162,7 +1147,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
         shutdown,
         keymap_reader,
         hint_reader,
-        status_content_reader,
+        bar_reader,
         toast_reader,
         ui_action_rx,
         modes,

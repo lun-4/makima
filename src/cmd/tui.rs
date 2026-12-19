@@ -424,7 +424,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                 session_picker,
                 keymap_reader: stack.plugin_host.keymap_reader(),
                 hint_reader: stack.plugin_host.hint_reader(),
-                status_content_reader: stack.plugin_host.status_content_reader(),
+                bar_reader: stack.plugin_host.bar_reader(),
                 toast_reader: stack.plugin_host.attach_toast_renderer(),
                 ui_action_rx: stack.plugin_host.ui_action_rx(),
                 lua_event_handle: stack.plugin_host.event_handle(),
