@@ -102,7 +102,7 @@ The rules:
 | [`makima.async.Permit`](#makima-async-Permit) | One slot in a semaphore, obtained from `Semaphore:acquire()`. |
 | [`makima.base64`](#makima-base64) | Base64 encoding and decoding, modelled after `vim.base64`. |
 | [`makima.compaction`](#makima-compaction) | Named compaction strategies. |
-| [`makima.crypto`](#makima-crypto) | Hashing on binary strings. |
+| [`makima.crypto`](#makima-crypto) | Hashing on binary strings and secure random bytes. |
 | [`makima.env`](#makima-env) | Paths to makima's own directories (config, state, logs, cache), and whether |
 | [`makima.fn`](#makima-fn) | Process and environment helpers, modeled after Neovim's `vim.fn` job |
 | [`makima.fs`](#makima-fs) | File-system utilities, modelled after `vim.fs` and `vim.uv`. |
@@ -3298,8 +3298,8 @@ local summary = makima.compaction.get("summary")
 
 ## makima.crypto {#makima-crypto}
 
-Hashing on binary strings. Digests come back as raw bytes, not hex.
-Both functions accept strings and Luau buffers.
+Hashing on binary strings and secure random bytes. Digests come back
+as raw bytes, not hex. The hash functions accept strings and Luau buffers.
 
 ```lua
 local signature = makima.crypto.hmac_sha256(key, makima.crypto.sha256(body))
@@ -3348,6 +3348,28 @@ HMAC-SHA256 of {data} keyed with {key}, as 32 raw bytes.
 
 ```lua
 local mac = makima.crypto.hmac_sha256("secret", "message")
+```
+
+---
+
+### `makima.crypto.random_bytes()` {#makima-crypto-random_bytes}
+
+```lua
+makima.crypto.random_bytes({count})
+```
+
+{count} bytes from the operating system's secure random source.
+
+**Parameters:**
+
+- `{count}` (`integer`) How many bytes, at most 1024; more throws.
+
+**Returns:** (`string?`, `string?`) Raw random bytes, or nil plus an error when the OS source fails.
+
+**Example:**
+
+```lua
+local verifier, err = makima.crypto.random_bytes(32)
 ```
 
 
@@ -8703,8 +8725,8 @@ buf:blit(fb32, 160, 100, { format = "bgra", char = "█" })
 
 System and environment utilities, modelled after `vim.uv`.
 
-Provides access to the working directory, home directory, and environment
-variables. None of these functions throw.
+Provides access to the working directory, home directory, environment
+variables and the system name. None of these functions throw.
 
 ```lua
 local home = makima.uv.os_homedir()
@@ -8798,6 +8820,26 @@ Requires the `env` [plugin permission](#plugin-permissions).
 for name, value in pairs(makima.uv.os_environ()) do
   print(name .. "=" .. value)
 end
+```
+
+---
+
+### `makima.uv.os_uname()` {#makima-uv-os_uname}
+
+```lua
+makima.uv.os_uname()
+```
+
+The operating system and CPU architecture makima was built for. Like
+`vim.uv.os_uname`, without `release` and `version`.
+
+**Returns:** (`table`) `{ sysname, machine }`, such as `{ sysname = "Linux", machine = "x86_64" }`.
+
+**Example:**
+
+```lua
+local uname = makima.uv.os_uname()
+print(uname.sysname .. " " .. uname.machine) -- Darwin aarch64
 ```
 
 

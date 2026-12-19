@@ -27,6 +27,7 @@ return {
   { module = "openrouter", kind = "compat" },
   { module = "requesty", kind = "compat" },
   { module = "tensorx", kind = "compat" },
+  { module = "stencil" },
   { module = "ollama", kind = "local" },
   { module = "llama_cpp", kind = "local" },
 }
