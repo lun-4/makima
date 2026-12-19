@@ -415,8 +415,8 @@ impl LoginPicker {
                     .cloned()
                     .chain(iter::once(input_line_with_cursor(input, *secret)))
                     .collect();
-                let (popup, inner) = notes_modal(frame, area, lines);
-                let row = crate::wrap::total_rows(&above, inner.width);
+                let (popup, inner, scroll) = notes_modal(frame, area, lines);
+                let row = crate::wrap::total_rows(&above, inner.width).saturating_sub(scroll);
                 if row < inner.height {
                     self.input_area = Rect::new(inner.x, inner.y + row, inner.width, 1);
                 }
@@ -444,7 +444,10 @@ impl Overlay for LoginPicker {
 }
 
 fn note_lines(notes: &[String]) -> impl Iterator<Item = Line<'static>> + '_ {
-    notes.iter().map(|note| Line::from(note.clone()))
+    notes
+        .iter()
+        .flat_map(|note| note.lines())
+        .map(|line| Line::from(line.to_owned()))
 }
 
 fn placeholder_line(text: &str) -> Line<'static> {
@@ -454,21 +457,25 @@ fn placeholder_line(text: &str) -> Line<'static> {
     ))
 }
 
-/// Returns the popup and the area its lines are drawn in.
-fn notes_modal(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) -> (Rect, Rect) {
+/// Returns the popup, the area its lines are drawn in, and how many wrapped
+/// rows scrolled off the top. Lines that do not fit scroll off the top, so
+/// the last line, where an input sits, always shows.
+fn notes_modal(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) -> (Rect, Rect, u16) {
     let modal = Modal {
         title: TITLE,
-        size: ModalSize::NOTES,
+        size: ModalSize::PICKER,
     };
-    let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-    let (popup, inner) = modal.render(frame, area, height);
+    let rows = crate::wrap::total_rows(&lines, modal.inner_width(area));
+    let (popup, inner) = modal.render(frame, area, rows);
+    let scroll = rows.saturating_sub(inner.height);
     frame.render_widget(
         ratatui::widgets::Paragraph::new(lines)
             .style(Style::new().bg(theme::current().background))
-            .wrap(Wrap { trim: true }),
+            .wrap(Wrap { trim: true })
+            .scroll((scroll, 0)),
         inner,
     );
-    (popup, inner)
+    (popup, inner, scroll)
 }
 
 fn input_line_with_cursor(input: &TextBuffer, secret: bool) -> Line<'static> {
@@ -668,6 +675,44 @@ mod tests {
         picker.close();
         assert!(!picker.click_input(Position::new(rect.x, rect.y)));
         assert!(picker.hits().is_empty());
+    }
+
+    #[test_case(80, 24 ; "wide")]
+    #[test_case(40, 12 ; "cramped")]
+    fn input_stays_visible_below_wrapped_notes(width: u16, height: u16) {
+        const PASTED: &str = "pasted";
+        const SECOND_LINE: &str = "second line";
+        let state = TempDir::new().unwrap();
+        let mut picker = LoginPicker::new(
+            Arc::new(ProviderRegistry::default()),
+            StateDir::from_path(state.path().to_path_buf()),
+            Arc::new(ModelPolicy::default()),
+        );
+        picker.notes = vec![
+            format!("Opening https://auth.example.test/?{}", "q".repeat(600)),
+            format!("first line\n{SECOND_LINE}"),
+        ];
+        picker.step = Step::Input {
+            input: TextBuffer::new(PASTED.into()),
+            prompt: URL_PROMPT.into(),
+            secret: false,
+            reply: flume::unbounded().0,
+        };
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                picker.view(frame, frame.area());
+            })
+            .unwrap();
+        let rect = picker.input_area;
+        assert_ne!(rect, Rect::default());
+        let buffer = terminal.backend().buffer();
+        let row: String = (rect.x..rect.right())
+            .map(|x| buffer[(x, rect.y)].symbol())
+            .collect();
+        assert!(row.contains(PASTED), "input row was {row:?}");
+        assert!(crate::components::buffer_text(buffer).contains(SECOND_LINE));
     }
 
     fn ctrl(c: char) -> KeyEvent {

@@ -21,7 +21,6 @@ impl ModalSize {
     pub const FILES: Self = Self::new(60, 80);
     pub const HELP: Self = Self::new(50, 80);
     pub const SEARCH: Self = Self::new(50, 60);
-    pub const NOTES: Self = Self::new(65, 45);
 
     const fn new(width_percent: u16, max_height_percent: u16) -> Self {
         Self {
@@ -46,9 +45,7 @@ impl Modal<'_> {
         let [popup] = Layout::vertical([Constraint::Length(total_h)])
             .flex(Flex::Center)
             .areas(area);
-        let [popup] = Layout::horizontal([Constraint::Percentage(self.size.width_percent)])
-            .flex(Flex::Center)
-            .areas(popup);
+        let popup = self.centered_columns(popup);
 
         frame.render_widget(Clear, popup);
 
@@ -56,6 +53,21 @@ impl Modal<'_> {
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
         (popup, inner)
+    }
+
+    /// Width of the area `render` draws content in, so callers can measure
+    /// wrapped content before rendering.
+    pub fn inner_width(&self, area: Rect) -> u16 {
+        self.centered_columns(area)
+            .width
+            .saturating_sub(CHROME_LINES)
+    }
+
+    fn centered_columns(&self, area: Rect) -> Rect {
+        let [columns] = Layout::horizontal([Constraint::Percentage(self.size.width_percent)])
+            .flex(Flex::Center)
+            .areas(area);
+        columns
     }
 }
 
