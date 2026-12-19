@@ -1150,3 +1150,33 @@ fn toast_spec_rejects_bad_fields(spec: &str, expected: &str) {
         .to_string();
     assert!(error.contains(expected), "{error}");
 }
+
+const VIEW_READER: &str = "view_reader";
+/// Every view read a plugin can make without an agent, one result each.
+const HEADLESS_VIEW_READS: &str = r#"
+local results = {}
+for _, read in ipairs({ makima.ui.session_view, makima.ui.session_views, makima.ui.agent_views }) do
+  local views, err = read()
+  table.insert(results, tostring(views) .. ":" .. tostring(err))
+end
+makima.notify(table.concat(results, "|"))
+"#;
+const VIEW_READS: usize = 3;
+
+#[test]
+fn headless_view_reads_error() {
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let actions = host.ui_action_rx();
+    host.load_source(VIEW_READER, HEADLESS_VIEW_READS).unwrap();
+    let notice = actions
+        .try_iter()
+        .find_map(|action| match action {
+            UiAction::Notice { text, .. } => Some(text),
+            _ => None,
+        })
+        .expect("load reported the view reads");
+    assert_eq!(
+        notice,
+        vec![format!("nil:{NO_UI_ERR}"); VIEW_READS].join("|")
+    );
+}

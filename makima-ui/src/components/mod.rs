@@ -37,7 +37,7 @@ mod truncate;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{KeyEvent, KeyModifiers};
 use makima_agent::{
@@ -251,6 +251,23 @@ pub struct RetryInfo {
     pub attempt: u32,
     pub message: String,
     pub deadline: Instant,
+    /// The same deadline as unix milliseconds, taken once so every view of
+    /// it agrees.
+    pub deadline_ms: u64,
+}
+
+impl RetryInfo {
+    pub fn new(attempt: u32, message: String, delay: Duration) -> Self {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
+        Self {
+            attempt,
+            message,
+            deadline: Instant::now() + delay,
+            deadline_ms: now_ms + delay.as_millis() as u64,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

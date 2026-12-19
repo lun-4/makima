@@ -40,6 +40,7 @@ pub(crate) mod blit;
 pub(crate) mod buf;
 pub(crate) mod label;
 pub(crate) mod toast;
+pub(crate) mod view;
 pub(crate) mod win;
 
 use crate::runtime::{
@@ -48,6 +49,10 @@ use crate::runtime::{
 use buf::lines_to_lua;
 use label::{set_assistant_label__doc, set_thinking_label__doc};
 use toast::{toast__doc, toast__register};
+use view::{
+    agent_view__doc, agent_view__register, agent_views__doc, agent_views__register,
+    session_view__doc, session_view__register, session_views__doc, session_views__register,
+};
 use win::WinHandle;
 
 const POST_OPTIONS: &[&str] = &[POST_AGENT_KEY, "level"];
@@ -916,6 +921,7 @@ lua_table! {
     extend "makima.ui" => pub(crate) fn add_ui_fns(plugin: Arc<str>), DOCS [
         buf, theme_color, format_time, highlight, markdown, humantime, terminal_size,
         display_width, truncate_text, focused_agent, post, toast(plugin),
+        agent_view, agent_views, session_view, session_views,
         manual action, manual open_editor, manual open_list_picker, manual open_win,
         manual set_status_hint,
         manual set_window_title, manual set_assistant_label, manual set_thinking_label,

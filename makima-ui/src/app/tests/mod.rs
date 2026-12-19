@@ -1222,7 +1222,7 @@ fn lifecycle_app() -> (
     let _ = app.command_palette.sync("/deploy a");
     settle_command_palette(&mut app);
     app.command_palette
-        .sync_arguments("/deploy a", 9, &app.root_mode().id_key());
+        .sync_arguments("/deploy a", 9, app.root_mode().id_key());
     let items = vec![CommandArgumentItem {
         label: "alpha".into(),
         insertion: "alpha".into(),

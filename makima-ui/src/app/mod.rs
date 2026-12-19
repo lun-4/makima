@@ -16,6 +16,7 @@ pub(crate) mod shell;
 #[cfg(test)]
 pub(crate) mod tests;
 pub(crate) mod view;
+mod views;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::iter;
@@ -62,6 +63,7 @@ use crate::components::tool_display;
 use crate::components::{
     Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, RetryInfo, Status, is_ctrl,
 };
+use crate::git_branch::GitBranch;
 use crate::image;
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
@@ -430,6 +432,7 @@ pub struct App {
     plan_form_target: Option<AgentId>,
     plan_forms: HashMap<Option<AgentId>, (PlanForm, bool)>,
     pub(super) status_bar: StatusBar,
+    pub(crate) git_branch: GitBranch,
     pub(crate) storage_status: StoreStatus,
     pub(crate) storage_refusal: Option<String>,
     pub(super) menu: Menu,
@@ -672,7 +675,8 @@ impl App {
             plan_form: PlanForm::new(),
             plan_form_target: None,
             plan_forms: HashMap::new(),
-            status_bar: StatusBar::new(flash, config.context.cwd().to_path_buf()),
+            status_bar: StatusBar::new(flash),
+            git_branch: GitBranch::new(config.context.cwd().to_path_buf()),
             storage_status: StoreStatus::Connected,
             storage_refusal: None,
             menu: Menu::default(),
@@ -905,6 +909,18 @@ impl App {
             .unwrap_or_else(|| PathBuf::from(self.state.projection.cwd()))
     }
 
+    /// Points the branch watcher at the focused chat's cwd, allocating only
+    /// when it moved.
+    pub(crate) fn follow_cwd(&mut self) -> Dirty {
+        let moved = match self.focused_config() {
+            Some(config) => self.git_branch.set_cwd(config.context.cwd()),
+            None => self
+                .git_branch
+                .set_cwd(Path::new(self.state.projection.cwd())),
+        };
+        Dirty::from(moved)
+    }
+
     pub(crate) fn selected_agent_id(&self) -> Option<makima_agent::AgentId> {
         self.chats
             .get(self.active_chat)
@@ -920,17 +936,7 @@ impl App {
     }
 
     pub(super) fn focused_streaming(&self) -> bool {
-        if let Some(actor) = self
-            .selected_agent_id()
-            .and_then(|id| self.root_agent.as_ref()?.manager().actor(id).ok())
-        {
-            return matches!(
-                actor.snapshot().status,
-                makima_agent::actor::ActorStatus::Running(_)
-                    | makima_agent::actor::ActorStatus::Compacting(_)
-            );
-        }
-        *self.status_for_chat(self.active_chat) == Status::Streaming
+        self.chat_streaming(self.active_chat)
     }
 
     fn focused_can_cancel(&self) -> bool {
@@ -2109,7 +2115,7 @@ impl App {
             .set_cwd(Arc::from(self.focused_cwd().to_string_lossy().as_ref()));
         if self
             .command_palette
-            .sync_arguments(input, cursor, &self.focused_mode().id_key())
+            .sync_arguments(input, cursor, self.focused_mode().id_key())
         {
             self.command_runtime
                 .finish_theme_preview(self.command_target.id(), false);
@@ -2788,7 +2794,7 @@ impl App {
     /// available-models list, already loaded.
     fn completion_ctx(&self) -> CompletionCtx {
         CompletionCtx {
-            mode: self.focused_mode().id_key(),
+            mode: self.focused_mode().id_key().to_owned(),
             models: self
                 .available_models
                 .load_full()
@@ -3375,12 +3381,11 @@ impl App {
         } = envelope.event
         {
             self.chats[chat_idx].stream_reset();
-            let retry = RetryInfo {
+            self.chats[chat_idx].retry_info = Some(RetryInfo::new(
                 attempt,
                 message,
-                deadline: Instant::now() + Duration::from_millis(delay_ms),
-            };
-            self.chats[chat_idx].retry_info = Some(retry);
+                Duration::from_millis(delay_ms),
+            ));
             return vec![];
         }
 
@@ -3950,7 +3955,7 @@ impl App {
     /// canonical path.
     pub(crate) fn apply_directory_change(&mut self, path: PathBuf) {
         self.refresh_session_projection();
-        self.status_bar.set_cwd(path.clone());
+        self.git_branch.set_cwd(&path);
         self.fire_session_autocmd(
             SESSION_CWD_CHANGED_EVENT,
             serde_json::json!({ "cwd": path.to_string_lossy() }),
@@ -4310,7 +4315,7 @@ impl App {
             | self.tick_error_expiry()
             | self.poll_image_paste()
             | self.btw_modal.poll()
-            | self.status_bar.poll_branch_update()
+            | self.git_branch.poll()
             | self.mcp_picker.refresh()
             | self.model_picker.refresh()
             | self.hints.poll(self.hint_reader.load_full())

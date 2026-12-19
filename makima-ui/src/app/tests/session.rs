@@ -491,7 +491,7 @@ fn unmatched_completion_items_keep_session_until_dismissal() {
     let _ = app.command_palette.sync("/deploy z");
     settle_command_palette(&mut app);
     app.command_palette
-        .sync_arguments("/deploy z", 9, &app.root_mode().id_key());
+        .sync_arguments("/deploy z", 9, app.root_mode().id_key());
 
     wait_for(
         || {

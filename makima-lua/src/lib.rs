@@ -32,6 +32,10 @@ pub use api::ui::label::{MessageLabel, MessageLabelAgent, MessageLabelContext};
 pub use api::ui::toast::{
     ToastEntry, ToastEvent, ToastReader, ToastScope, ToastSnapshot, ToastSpec,
 };
+pub use api::ui::view::{
+    AgentStatus, AgentView, AgentViewEntry, ContextView, FrontendViewStore, InputPrefix, ModeView,
+    ModelView, RetryView, SessionView, StorageView, ViewSnapshot,
+};
 pub use api::util::command::{
     Anchor, Axis, Border, BuiltinAction, CommandArgumentItem, Dimension, Edge, FloatConfig,
     FloatConfigPatch, HintReader, HintSnapshot, ProviderUsageAck, ProviderUsageInvalidation,

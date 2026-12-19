@@ -84,6 +84,7 @@ mod tests;
 mod toast_timers;
 mod ui_actions;
 mod usage;
+mod views;
 mod wake;
 
 use actions::WakeOperation;
@@ -113,6 +114,7 @@ use runtime::{
 };
 use spawn::SpawnCtx;
 use toast_timers::ToastTimers;
+use views::PublishedViews;
 use wake::{InternalEvent, Wake};
 
 const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -294,6 +296,7 @@ pub(crate) struct EventLoop<'t> {
     /// it again meanwhile; they are answered when it lands.
     opening_sessions: HashMap<MakimaId, Vec<RuntimeTarget>>,
     toast_timers: ToastTimers,
+    views: PublishedViews,
 }
 
 impl<'t> EventLoop<'t> {
@@ -482,6 +485,7 @@ impl<'t> EventLoop<'t> {
             storage: (StoreStatus::Connected, None),
             opening_sessions: HashMap::new(),
             toast_timers: ToastTimers::default(),
+            views: PublishedViews::default(),
         };
         event_loop.sync_orchestration();
         for runtime in &mut event_loop.sessions {
@@ -529,9 +533,15 @@ impl<'t> EventLoop<'t> {
                     runtime.app.persist_input();
                 }
                 let changed = runtime.app.refresh_session_projection();
+                runtime.view_dirty |= changed;
                 dirty |= Dirty::from(changed && index == self.focused);
             }
-            if dirty.take() {
+            // A drawn frame re-reads what the bars show, so the views of the
+            // session it draws are compared again too.
+            let draw = dirty.take();
+            self.sessions[self.focused].view_dirty |= draw;
+            self.publish_views();
+            if draw {
                 paint_due = None;
                 let app = &mut self.sessions[self.focused].app;
                 if let Err(e) = self.terminal.draw(|f| {
@@ -605,6 +615,15 @@ impl<'t> EventLoop<'t> {
     }
 
     fn handle_wake(&mut self, wake: Wake) -> Result<()> {
+        match &wake {
+            Wake::Agent(index, _) | Wake::Actor(index, _) | Wake::Shell(index, _) => {
+                if let Some(runtime) = self.sessions.get_mut(*index) {
+                    runtime.view_dirty = true;
+                }
+            }
+            Wake::Input(_) => self.sessions[self.focused].view_dirty = true,
+            _ => self.mark_views_dirty(),
+        }
         match wake {
             Wake::Input(ev) => self.handle_input(ev),
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
@@ -768,14 +787,15 @@ impl<'t> EventLoop<'t> {
             {
                 approvals.push((i, step));
             }
+            let mut runtime_dirty = rt.app.sync_writer_warning();
             while let Ok(commit) = rt.config_commits.try_recv() {
-                if rt.project_config(&commit) {
-                    dirty = Dirty::YES;
-                }
+                runtime_dirty |= Dirty::from(rt.project_config(&commit));
             }
-            dirty |= rt.app.sync_writer_warning();
             let (session_dirty, actions) = tick_session(&mut rt.app, i == self.focused, now);
-            dirty |= session_dirty;
+            runtime_dirty |= session_dirty;
+            rt.view_dirty |= runtime_dirty == Dirty::YES;
+            rt.poll_view_flags();
+            dirty |= runtime_dirty;
             if !actions.is_empty() {
                 login_actions.push((i, actions));
             }
@@ -909,6 +929,7 @@ impl<'t> EventLoop<'t> {
 
         let dirty = Dirty::from(!ready.is_empty());
         for (index, preamble) in ready {
+            self.sessions[index].view_dirty = true;
             let actions = self.sessions[index].app.start_mailbox_run(preamble);
             self.dispatch(index, actions);
         }

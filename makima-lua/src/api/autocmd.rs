@@ -548,13 +548,24 @@ impl FromLua for ExecOpts {
 /// `"cancelled"`). A completed one adds `context_size` and `messages`, the
 /// history the compaction installed, in the shape `Agent:history` returns; a
 /// failed one adds `error`.
+/// `"AgentViewChanged"` comes from the interactive frontend, once for each
+/// change to what a chat shows. Its `ev.data` is the view itself, as
+/// `makima.ui.agent_view` returns it in `view`; a chat that goes away fires
+/// once more with `closed = true`.
 ///
 /// Host events with no agent, where `ctx` is nil: `"SessionReset"`,
-/// `"SessionFocusChanged"`, `"SessionCwdChanged"`, `"ProviderChanged"`,
+/// `"SessionFocusChanged"`, `"SessionStatusChanged"`, `"SessionViewChanged"`,
+/// `"SessionCwdChanged"`, `"ProviderChanged"`,
 /// `"SessionPickerRequested"`, `"SplashShown"`, `"SplashHidden"`,
 /// `"StoreChanged"` and `"PluginsLoaded"`. `"SessionReset"` and `"SessionFocusChanged"` carry
 /// `data.session_id`: the session left behind, and the one now focused, which
 /// also has `data.previous_session_id` except on initial startup.
+/// `"SessionStatusChanged"` carries `data.session_id`, `data.title`,
+/// `data.focused` and `data.status` (`"working"`, `"needs_input"` or
+/// `"idle"`). `"SessionViewChanged"` fires once for each change to what the
+/// interactive frontend shows for a session, and its `ev.data` is the view,
+/// as `makima.ui.session_view` returns it; a session that closes fires once
+/// more with `closed = true`, after its chats' closed views.
 /// `"SessionCwdChanged"` carries `data.cwd`, the session's new working
 /// directory, after `/cd` moves it. `"StoreChanged"` carries `data.registry`
 /// and, for registrations, `data.key`. `"PluginsLoaded"` fires once after

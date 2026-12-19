@@ -104,11 +104,7 @@ fn status_bar_motion_reaches_app_cadence(
     app.status = status;
     app.restoring.store(restoring, Ordering::Relaxed);
     if retrying {
-        app.chats[0].retry_info = Some(RetryInfo {
-            attempt: 1,
-            message: RETRY_MESSAGE.into(),
-            deadline: Instant::now() + RETRY_DELAY,
-        });
+        app.chats[0].retry_info = Some(RetryInfo::new(1, RETRY_MESSAGE.into(), RETRY_DELAY));
     }
     app.cadence()
 }

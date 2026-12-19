@@ -33,6 +33,7 @@ use crate::app::{EMPTY_PROMPT_ERR, REPLACEMENT_IN_PROGRESS};
 use crate::components::{Action, SessionReplacementKind};
 use crate::repaint::Dirty;
 
+use super::views::ViewFlags;
 use super::{
     AGENT_SHUTDOWN_TIMEOUT, LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR,
     NOT_LIVE_ERR, PendingPlanApproval, RunNotificationState, SESSION_OP_TIMEOUT, SessionLockState,
@@ -141,6 +142,10 @@ pub(super) struct SessionRuntime {
     pub(super) deleted: bool,
     pub(super) restore_pending: bool,
     pub(super) pending_approval: Option<PendingPlanApproval>,
+    /// An update or tick may have changed what this session shows, so its
+    /// views are compared again before the next publish.
+    pub(super) view_dirty: bool,
+    pub(super) view_flags: ViewFlags,
     #[cfg(test)]
     pub(super) test_storage: Option<tempfile::TempDir>,
 }
@@ -272,6 +277,8 @@ impl PreparedSessionRuntime {
             deleted: false,
             restore_pending: self.resumed,
             pending_approval: None,
+            view_dirty: true,
+            view_flags: ViewFlags::default(),
             #[cfg(test)]
             test_storage: None,
         })
@@ -597,7 +604,7 @@ pub(super) fn tick_session(app: &mut App, focused: bool, now: Instant) -> (Dirty
         dirty |= app.tick_error_expiry();
         dirty |= app.poll_image_paste();
         dirty |= app.btw_modal.poll();
-        dirty |= app.status_bar.poll_branch_update();
+        dirty |= app.git_branch.poll();
         dirty |= app.mcp_picker.refresh();
     }
     (dirty, actions)

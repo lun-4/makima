@@ -1010,13 +1010,24 @@ or before a turn; it replaces `"AutoCompacting"`) and adds `strategy`,
 `"cancelled"`). A completed one adds `context_size` and `messages`, the
 history the compaction installed, in the shape `Agent:history` returns; a
 failed one adds `error`.
+`"AgentViewChanged"` comes from the interactive frontend, once for each
+change to what a chat shows. Its `ev.data` is the view itself, as
+`makima.ui.agent_view` returns it in `view`; a chat that goes away fires
+once more with `closed = true`.
 
 Host events with no agent, where `ctx` is nil: `"SessionReset"`,
-`"SessionFocusChanged"`, `"SessionCwdChanged"`, `"ProviderChanged"`,
+`"SessionFocusChanged"`, `"SessionStatusChanged"`, `"SessionViewChanged"`,
+`"SessionCwdChanged"`, `"ProviderChanged"`,
 `"SessionPickerRequested"`, `"SplashShown"`, `"SplashHidden"`,
 `"StoreChanged"` and `"PluginsLoaded"`. `"SessionReset"` and `"SessionFocusChanged"` carry
 `data.session_id`: the session left behind, and the one now focused, which
 also has `data.previous_session_id` except on initial startup.
+`"SessionStatusChanged"` carries `data.session_id`, `data.title`,
+`data.focused` and `data.status` (`"working"`, `"needs_input"` or
+`"idle"`). `"SessionViewChanged"` fires once for each change to what the
+interactive frontend shows for a session, and its `ev.data` is the view,
+as `makima.ui.session_view` returns it; a session that closes fires once
+more with `closed = true`, after its chats' closed views.
 `"SessionCwdChanged"` carries `data.cwd`, the session's new working
 directory, after `/cd` moves it. `"StoreChanged"` carries `data.registry`
 and, for registrations, `data.key`. `"PluginsLoaded"` fires once after
@@ -8014,6 +8025,108 @@ local toast, err = makima.ui.toast({
     makima.log.info("build toast closed: " .. reason)
   end,
 })
+```
+
+---
+
+### `makima.ui.agent_view()` {#makima-ui-agent_view}
+
+```lua
+makima.ui.agent_view({agent})
+```
+
+The view of {agent}'s chat: its model, mode, settings, context, cost and
+retry, as the interactive frontend shows them. Returns nil and an error
+without an interactive UI (for example `makima --print`) or when the
+agent has no chat.
+
+**Parameters:**
+
+- `{agent}` ([`AgentRef`](#makima-agent-AgentRef)) The agent, from `agent:ref()`, `makima.agent.root` or an entry of `agent_views`.
+
+**Returns:** (`table|nil`, `string|nil`) A `{view, agent}` entry, where `agent` is the agent's `AgentRef`, or nil and an error. `view` has `session_id`, `agent` (the agent id), `name`, `subagent`, `finished`, `status` ("idle" or "streaming"), `model` (`{ id, switch_queued }`), `thinking`, `thinking_supported?`, `fast`, `workflow`, `mode` (`{ id, label, color? }`, color as `#rrggbb`), `context` (`{ size, window }`), `cost?`, `retry?` (`{ message, attempt, deadline_ms }`, the deadline in unix milliseconds), `auto_scroll` and `closed`.
+
+**Example:**
+
+```lua
+local entry = makima.ui.agent_view(agent:ref())
+if entry then
+  makima.log.info(entry.view.model.id)
+end
+```
+
+---
+
+### `makima.ui.agent_views()` {#makima-ui-agent_views}
+
+```lua
+makima.ui.agent_views({session_id?})
+```
+
+Every chat's view, as `makima.ui.agent_view` returns it. A plugin that
+loads after the views were published seeds itself from this instead of
+waiting for `AgentViewChanged`.
+
+**Parameters:**
+
+- `{session_id?}` (`string?`) Only that session's chats. Omit for every session.
+
+**Returns:** (`table|nil`, `string|nil`) A list of `{view, agent}` entries, or nil and an error without an interactive UI.
+
+**Example:**
+
+```lua
+for _, entry in ipairs(makima.ui.agent_views() or {}) do
+  makima.log.info(entry.view.name)
+end
+```
+
+---
+
+### `makima.ui.session_view()` {#makima-ui-session_view}
+
+```lua
+makima.ui.session_view({session_id?})
+```
+
+The view of a session: its title, focus, permissions, storage state,
+working directory and branch, costs and tasks, as the interactive
+frontend shows them.
+
+**Parameters:**
+
+- `{session_id?}` (`string?`) The session. Omit for the focused one.
+
+**Returns:** (`table|nil`, `string|nil`) The view, or nil and an error without an interactive UI or for an unknown session. It has `session_id`, `focused`, `title`, `displayed_agent?` (the agent whose chat is on screen, including a task picker preview), `active_agent?`, `yolo`, `restricted`, `storage` (`{ connected, since_ms?, refusal? }`), `save_error?`, `cwd`, `branch?`, `total_cost?`, `chat_count`, `running_tasks`, `tasks_key`, `input_prefix?` ("bash" while the input starts with `!`), `restoring` and `closed`.
+
+**Example:**
+
+```lua
+local session = makima.ui.session_view()
+if session and session.branch then
+  makima.log.info(session.cwd .. ":" .. session.branch)
+end
+```
+
+---
+
+### `makima.ui.session_views()` {#makima-ui-session_views}
+
+```lua
+makima.ui.session_views()
+```
+
+Every session's view, as `makima.ui.session_view` returns it, in tab
+order.
+
+**Returns:** (`table|nil`, `string|nil`) A list of session views, or nil and an error without an interactive UI.
+
+**Example:**
+
+```lua
+for _, session in ipairs(makima.ui.session_views() or {}) do
+  makima.log.info(session.title)
+end
 ```
 
 ---

@@ -451,7 +451,7 @@ fn argument_completion_retains_old_rows_while_request_pending() {
     app.input_box.set_input("/deploy b".into());
     let _ = app.command_palette.sync("/deploy b");
     app.command_palette
-        .sync_arguments("/deploy b", 9, &app.root_mode().id_key());
+        .sync_arguments("/deploy b", 9, app.root_mode().id_key());
     assert!(app.command_palette.completion_session_id().is_some());
     assert!(rendered(&mut app).contains("old-result"));
     wait_for(

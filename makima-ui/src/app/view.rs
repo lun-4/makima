@@ -63,7 +63,8 @@ impl App {
         self.hits.clear();
         self.float_mgr.begin_frame();
         self.sync_focused_queue();
-        self.status_bar.set_cwd(self.focused_cwd());
+        // This frame draws the cwd it moves to, so no other frame is owed.
+        let _ = self.follow_cwd();
         let form_visible = self.permission_active() || self.plan_form_active();
         let layout = self.compute_layout(frame.area(), form_visible);
         let render_chat = self.resolve_render_chat();
@@ -343,7 +344,8 @@ impl App {
 
         let left_width: usize = left_spans.iter().map(Span::width).sum();
         let cwd_max = (area.width as usize).saturating_sub(left_width + 1);
-        let cwd = status_bar::truncate_tail(self.status_bar.cwd_branch(), cwd_max);
+        let cwd_branch = self.git_branch.cwd_branch_label();
+        let cwd = status_bar::truncate_tail(&cwd_branch, cwd_max);
         let right_span = Span::styled(cwd.into_owned(), t.status_dim);
 
         let [left_area, right_area] = Layout::horizontal([

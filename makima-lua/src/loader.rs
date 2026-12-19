@@ -25,6 +25,7 @@ use crate::api::top::HostNotice;
 use crate::api::ui::bar::BarReader;
 use crate::api::ui::label::{MessageLabel, MessageLabelContext};
 use crate::api::ui::toast::{ToastEvent, ToastReader};
+use crate::api::ui::view::{FrontendViewStore, ViewSnapshot};
 #[cfg(debug_assertions)]
 use crate::api::util::command::CommandGenerationMap;
 use crate::api::util::command::{HintReader, UiAction};
@@ -571,6 +572,7 @@ impl PluginHost {
             modes: Arc::clone(&self.inner.modes),
             tools: Arc::clone(&self.registry),
             session_options: self.inner.session_options.clone(),
+            views: self.inner.views.clone(),
             #[cfg(debug_assertions)]
             command_generations: Arc::clone(&self.inner.command_generations),
         }
@@ -620,6 +622,7 @@ pub struct EventHandle {
     pub(crate) modes: Arc<makima_agent::ModeRegistry>,
     pub(crate) tools: Arc<ToolRegistry>,
     pub(crate) session_options: SessionOptionCatalog,
+    pub(crate) views: FrontendViewStore,
     #[cfg(debug_assertions)]
     pub(crate) command_generations: Arc<Mutex<CommandGenerationMap>>,
 }
@@ -892,6 +895,12 @@ impl EventHandle {
             data,
             agent: None,
         });
+    }
+
+    /// Replaces the views plugins read through `makima.ui.agent_views` and
+    /// `makima.ui.session_views`.
+    pub fn publish_views(&self, snapshot: ViewSnapshot) {
+        self.views.publish(snapshot);
     }
 
     /// Fires {event} as {agent}'s, so callbacks get its handle and a ctx.

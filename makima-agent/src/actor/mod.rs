@@ -2416,6 +2416,12 @@ impl AgentActorHandle {
         self.inner.state.lock_unpoisoned().policy.clone()
     }
 
+    /// What the actor is doing now, without the allocations of a full
+    /// [`Self::snapshot`].
+    pub fn status(&self) -> ActorStatus {
+        self.inner.state.lock_unpoisoned().status
+    }
+
     /// The request this agent's next turn would send, assembled under its
     /// committed policy without admitting a turn, and under its running
     /// {turn} when given. Context updates the admission computes are

@@ -691,11 +691,8 @@ fn top_bar_shows_active_chat_running_count_and_cwd() {
     assert!(bar.contains("1 tasks"), "running count: {bar}");
     assert!(bar.contains(kb::TASKS.label), "ctrl-x hint: {bar}");
     // The right side may truncate the cwd, but the branch should remain visible.
-    let branch = app
-        .status_bar
-        .cwd_branch()
-        .rsplit_once(':')
-        .map_or_else(|| app.status_bar.cwd_branch(), |(_, branch)| branch);
+    let cwd_branch = app.git_branch.cwd_branch_label();
+    let branch = app.git_branch.branch().unwrap_or(&cwd_branch);
     assert!(bar.contains(branch), "branch shown: {bar}");
     // No per-subagent rows in the bar.
     assert!(!bar.contains("research"), "no name rows: {bar}");

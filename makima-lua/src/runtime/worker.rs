@@ -28,6 +28,7 @@ use crate::api::tool::ToolCallReply;
 use crate::api::ui::bar::{BarReader, BarWriter};
 use crate::api::ui::label::{LabelPolicies, run_policy};
 use crate::api::ui::toast::{ToastReader, ToastWriter};
+use crate::api::ui::view::FrontendViewStore;
 use crate::api::util::command::{CommandEntry, CommandGenerationMap, HintWriter, UiAction};
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::lua_serde::into_lua_serde;
@@ -76,6 +77,7 @@ pub(crate) struct LuaThread {
     pub hint_reader: crate::api::util::command::HintReader,
     pub bar_reader: BarReader,
     pub toast_reader: ToastReader,
+    pub views: FrontendViewStore,
     pub ui_action_rx: flume::Receiver<UiAction>,
     pub modes: Arc<makima_agent::ModeRegistry>,
     pub session_options: makima_agent::session::coordinator::SessionOptionCatalog,
@@ -193,6 +195,8 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
     let (hint_writer, hint_reader) = HintWriter::new();
     let (bar_writer, bar_reader) = BarWriter::new();
     let (toast_writer, toast_reader) = ToastWriter::new();
+    let views = FrontendViewStore::default();
+    let views_thread = views.clone();
     let command_generations = Arc::new(Mutex::new(CommandGenerationMap::new()));
     let runtime_lanes = lanes.clone();
     let runtime_session_options = session_options.clone();
@@ -225,6 +229,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                         services.set_reactivator(reactivator.clone());
                     }
                     r.lua.set_app_data(orchestration_services);
+                    r.lua.set_app_data(views_thread);
                     if let Some(prepare) = session_provider_preparer {
                         r.lua.set_app_data(prepare);
                     }
@@ -1149,6 +1154,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
         hint_reader,
         bar_reader,
         toast_reader,
+        views,
         ui_action_rx,
         modes,
         session_options,

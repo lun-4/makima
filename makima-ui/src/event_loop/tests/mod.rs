@@ -67,6 +67,7 @@ mod storage;
 mod targets;
 mod turns;
 mod usage;
+mod views;
 use futures_lite::future::poll_once;
 use makima_agent::actor::{
     ActorError, ActorHistory, ConfigPatch, TurnContext, TurnOrigin, TurnProvenance,
@@ -468,15 +469,24 @@ fn test_tty() -> ratatui::DefaultTerminal {
 }
 
 fn run_event_loop(
-    mut harness: RuntimeHarness,
+    harness: RuntimeHarness,
     runtime: impl FnOnce(&mut RuntimeHarness) -> SessionRuntime,
     test: impl FnOnce(&mut EventLoop<'_>),
+) {
+    run_event_loop_with_host(harness, runtime, |event_loop, _| test(event_loop));
+}
+
+/// [`run_event_loop`] whose {test} also gets the harness's plugin host.
+fn run_event_loop_with_host(
+    mut harness: RuntimeHarness,
+    runtime: impl FnOnce(&mut RuntimeHarness) -> SessionRuntime,
+    test: impl FnOnce(&mut EventLoop<'_>, &PluginHost),
 ) {
     guard_store(&harness.ctx().storage);
     let runtime = runtime(&mut harness);
     let mut terminal = test_tty();
     let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
-    test(&mut event_loop);
+    test(&mut event_loop, &harness._host);
     smol::block_on(
         event_loop
             .model_discovery
@@ -535,6 +545,7 @@ fn event_loop_on<'t>(
         storage: (StoreStatus::Connected, None),
         opening_sessions: HashMap::new(),
         toast_timers: ToastTimers::default(),
+        views: PublishedViews::default(),
     }
 }
 

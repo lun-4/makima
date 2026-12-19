@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{RetryInfo, Status};
@@ -11,7 +10,6 @@ use crate::theme;
 
 use makima_providers::format_tokens;
 use makima_storage::store::StoreStatus;
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -83,56 +81,20 @@ pub struct StatusBarContext<'a> {
 pub struct StatusBar {
     writer_warning: Option<String>,
     started_at: Instant,
-    cwd: PathBuf,
-    cwd_branch: String,
     pub flash_duration: Duration,
-    branch_watcher: Option<BranchWatcher>,
-}
-
-struct BranchWatcher {
-    /// Nothing reads this field. It is here so it dies with the bar, and
-    /// dropping it stops notify's event thread and closes the inotify fd.
-    _watcher: RecommendedWatcher,
-    rx: flume::Receiver<()>,
 }
 
 impl StatusBar {
-    pub fn new(flash_duration: Duration, cwd: PathBuf) -> Self {
+    pub fn new(flash_duration: Duration) -> Self {
         Self {
             writer_warning: None,
             started_at: Instant::now(),
-            cwd_branch: cwd_branch_label(&cwd),
-            branch_watcher: watch_branch(&cwd),
-            cwd,
             flash_duration,
         }
     }
 
-    pub fn set_cwd(&mut self, cwd: PathBuf) {
-        if self.cwd == cwd {
-            return;
-        }
-        self.cwd_branch = cwd_branch_label(&cwd);
-        drop(self.branch_watcher.take());
-        self.branch_watcher = watch_branch(&cwd);
-        self.cwd = cwd;
-    }
-
-    pub(crate) fn cwd_branch(&self) -> &str {
-        &self.cwd_branch
-    }
-
-    pub fn poll_branch_update(&mut self) -> Dirty {
-        let Some(watcher) = &self.branch_watcher else {
-            return Dirty::NO;
-        };
-        if watcher.rx.try_iter().next().is_none() {
-            return Dirty::NO;
-        }
-        let branch = cwd_branch_label(&self.cwd);
-        let changed = branch != self.cwd_branch;
-        self.cwd_branch = branch;
-        Dirty::from(changed)
+    pub(crate) fn writer_warning(&self) -> Option<&str> {
+        self.writer_warning.as_deref()
     }
 
     pub(crate) fn set_writer_warning(&mut self, warning: Option<String>) -> Dirty {
@@ -460,88 +422,15 @@ pub(crate) fn truncate_tail(s: &str, max_width: usize) -> Cow<'_, str> {
     truncate::ellipsize_start(s, max_width, TRUNCATE_PREFIX)
 }
 
-fn collapse_home(path: &str) -> String {
-    let Some(home) = makima_storage::paths::home() else {
-        return path.to_string();
-    };
-    collapse_home_with(path, &home.to_string_lossy())
-}
-
-fn collapse_home_with(path: &str, home: &str) -> String {
-    path.strip_prefix(home)
-        .map(|rest| format!("~{rest}"))
-        .unwrap_or_else(|| path.to_string())
-}
-
-fn cwd_branch_label(cwd: &Path) -> String {
-    let cwd = cwd.to_string_lossy();
-    let label = collapse_home(&cwd);
-    match detect_branch(&cwd) {
-        Some(branch) => format!("{label}:{branch}"),
-        None => label,
-    }
-}
-
-fn detect_branch(cwd: &str) -> Option<String> {
-    let head = std::fs::read_to_string(find_git_dir(Path::new(cwd))?.join("HEAD")).ok()?;
-    let head = head.trim();
-    head.strip_prefix("ref: refs/heads/")
-        .map(str::to_string)
-        .or_else(|| Some(head.get(..7)?.to_string()))
-}
-
-fn find_git_dir(cwd: &Path) -> Option<std::path::PathBuf> {
-    let mut dir = cwd;
-    loop {
-        let git = dir.join(".git");
-        if git.is_dir() {
-            return Some(git);
-        }
-        if git.is_file() {
-            // Linked worktrees store a pointer here instead of a Git directory.
-            let contents = std::fs::read_to_string(git).ok()?;
-            let path = contents.trim().strip_prefix("gitdir: ")?;
-            let path = Path::new(path);
-            return Some(if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                dir.join(path)
-            });
-        }
-        dir = dir.parent()?;
-    }
-}
-
-fn watch_branch(cwd: &Path) -> Option<BranchWatcher> {
-    let git_dir = find_git_dir(cwd)?;
-    let (tx, rx) = flume::bounded(1);
-    let mut watcher = notify::recommended_watcher(move |res: Result<Event, _>| {
-        if res.is_ok_and(|e| e.paths.iter().any(|p| p.ends_with("HEAD"))) {
-            let _ = tx.try_send(());
-        }
-    })
-    .ok()?;
-    watcher.watch(&git_dir, RecursiveMode::NonRecursive).ok()?;
-    Some(BranchWatcher {
-        _watcher: watcher,
-        rx,
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use std::env;
-    use std::fs;
-
     use super::*;
     use makima_providers::{Effort, ThinkingConfig, ThinkingConfigExt};
     use ratatui::buffer::Buffer;
-    use tempfile::TempDir;
     use test_case::test_case;
 
     const FLASH_TTL: Duration = Duration::from_secs(3600);
     const NOTICE_MSG: &str = "Session not saved";
-    const STALE_BRANCH: &str = "/nowhere:gone";
     const BAR_WIDTH: u16 = 120;
     const MODEL_ID: &str = "test-model";
     const MODE_LABEL: &str = "build";
@@ -556,19 +445,12 @@ mod tests {
     const AUTO_SCROLL_TEXT: &str = " auto-scroll paused";
     /// Wide enough for every item of [`full_context`] at its full width.
     const FULL_WIDTH: u16 = 200;
-    /// Only guards against hangs; generous so a loaded runner cannot trip it.
-    const WATCHER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
-
-    fn test_cwd() -> PathBuf {
-        env::current_dir().unwrap()
-    }
-
     fn render_context(width: u16, model_switch_queued: bool) -> String {
         let ctx = StatusBarContext {
             model_switch_queued,
             ..context(&Status::Idle)
         };
-        draw(&StatusBar::new(FLASH_TTL, test_cwd()), &ctx, width).0
+        draw(&StatusBar::new(FLASH_TTL), &ctx, width).0
     }
 
     fn context(status: &Status) -> StatusBarContext<'_> {
@@ -634,7 +516,7 @@ mod tests {
 
     #[test]
     fn status_bar_puts_changing_items_inside_the_steady_ones() {
-        let mut bar = StatusBar::new(FLASH_TTL, test_cwd());
+        let mut bar = StatusBar::new(FLASH_TTL);
         let _ = bar.set_writer_warning(Some(NOTICE_MSG.into()));
         let ctx = StatusBarContext {
             status: &Status::Streaming,
@@ -669,7 +551,7 @@ mod tests {
     #[test_case(|ctx| ctx.stats.context_size = 10 * CONTEXT_SIZE ; "growing_context")]
     #[test_case(|ctx| ctx.stats.show_global = false ; "no_session_total")]
     fn steady_items_stay_in_place(change: fn(&mut StatusBarContext)) {
-        let bar = StatusBar::new(FLASH_TTL, test_cwd());
+        let bar = StatusBar::new(FLASH_TTL);
         let places = |ctx: &StatusBarContext| {
             let (text, _, hits) = draw(&bar, ctx, FULL_WIDTH);
             let places: Vec<_> = hits.into_iter().map(|hit| (hit.target, hit.rect)).collect();
@@ -685,7 +567,7 @@ mod tests {
 
     #[test]
     fn click_targets_cover_their_text_at_every_width() {
-        let bar = StatusBar::new(FLASH_TTL, test_cwd());
+        let bar = StatusBar::new(FLASH_TTL);
         for width in 1..=FULL_WIDTH {
             let (text, buffer, hits) = draw(&bar, &full_context(), width);
             for HitTarget { rect, target } in hits {
@@ -715,7 +597,7 @@ mod tests {
             restricted: true,
             ..context(&Status::Idle)
         };
-        let text = draw(&StatusBar::new(FLASH_TTL, test_cwd()), &ctx, 40).0;
+        let text = draw(&StatusBar::new(FLASH_TTL), &ctx, 40).0;
         assert!(!text.contains(CHAT_COST_TEXT), "{text}");
         assert!(
             text.contains(&format!("{THINKING_TEXT}{RESTRICTED_LABEL}")),
@@ -740,7 +622,7 @@ mod tests {
         let mut ctx = context(&status);
         ctx.stats.global_cost = global_cost;
         ctx.stats.show_global = show_global;
-        draw(&StatusBar::new(FLASH_TTL, test_cwd()), &ctx, BAR_WIDTH).0
+        draw(&StatusBar::new(FLASH_TTL), &ctx, BAR_WIDTH).0
     }
 
     /// A restricted folder says so for the whole session: the startup card is
@@ -753,7 +635,7 @@ mod tests {
             restricted,
             ..context(&Status::Idle)
         };
-        draw(&StatusBar::new(FLASH_TTL, test_cwd()), &ctx, BAR_WIDTH)
+        draw(&StatusBar::new(FLASH_TTL), &ctx, BAR_WIDTH)
             .0
             .contains(RESTRICTED_LABEL.trim())
     }
@@ -765,7 +647,7 @@ mod tests {
     #[test_case(true, false, 12, true ; "yolo_narrow_hovered")]
     #[test_case(false, true, 12, true ; "normal_narrow_hovered")]
     fn permission_chip_is_visible_and_clickable(yolo: bool, error: bool, width: u16, hover: bool) {
-        let bar = StatusBar::new(FLASH_TTL, test_cwd());
+        let bar = StatusBar::new(FLASH_TTL);
         let status = if error { Status::error() } else { Status::Idle };
         let ctx = StatusBarContext {
             mode_label: Cow::Borrowed("NORMAL"),
@@ -819,13 +701,6 @@ mod tests {
         shown
     }
 
-    #[test_case("/home/user/projects/app", "/home/user", "~/projects/app" ; "inside_home")]
-    #[test_case("/tmp/other", "/home/user", "/tmp/other"                  ; "outside_home")]
-    #[test_case("/home/user", "/home/user", "~"                           ; "exact_home")]
-    fn collapse_home_cases(path: &str, home: &str, expected: &str) {
-        assert_eq!(collapse_home_with(path, home), expected);
-    }
-
     #[test_case("~/projects/makima:main", 30, "~/projects/makima:main" ; "fits_untouched")]
     #[test_case("~/projects/makima:main", 10, "..ima:main"          ; "ascii_tail")]
     #[test_case("~/文档/proj:分支", 8, "..j:分支"                  ; "cjk_path_and_branch")]
@@ -836,130 +711,10 @@ mod tests {
         assert_eq!(truncate_tail(input, max_width), expected);
     }
 
-    fn tmp_with_head(content: Option<&str>) -> (TempDir, String) {
-        let dir = TempDir::new().unwrap();
-        if let Some(head) = content {
-            let git = dir.path().join(".git");
-            fs::create_dir(&git).unwrap();
-            fs::write(git.join("HEAD"), head).unwrap();
-        }
-        let path = dir.path().to_string_lossy().into_owned();
-        (dir, path)
-    }
-
-    #[test_case(Some("ref: refs/heads/feature/foo\n"), Some("feature/foo") ; "regular_ref")]
-    #[test_case(Some("abc1234deadbeef\n"),            Some("abc1234")      ; "detached_head")]
-    #[test_case(None,                                 None                 ; "no_git_dir")]
-    fn detect_branch_cases(head: Option<&str>, expected: Option<&str>) {
-        let (_dir, path) = tmp_with_head(head);
-        assert_eq!(detect_branch(&path), expected.map(String::from));
-    }
-
-    #[test]
-    fn detect_branch_from_subdirectory() {
-        let (_dir, path) = tmp_with_head(Some("ref: refs/heads/main\n"));
-        let sub = Path::new(&path).join("sub");
-        fs::create_dir(&sub).unwrap();
-        assert_eq!(
-            detect_branch(&sub.to_string_lossy()),
-            Some("main".to_string())
-        );
-    }
-
-    #[test]
-    fn detect_branch_from_worktree_gitfile() {
-        let (_main, main_path) = tmp_with_head(None);
-        let worktree = TempDir::new().unwrap();
-        let git_dir = Path::new(&main_path).join(".git");
-        fs::create_dir(&git_dir).unwrap();
-        let worktree_git = git_dir.join("worktrees/feature");
-        fs::create_dir_all(&worktree_git).unwrap();
-        fs::write(worktree_git.join("HEAD"), "ref: refs/heads/feature\n").unwrap();
-        fs::write(
-            worktree.path().join(".git"),
-            format!("gitdir: {}\n", worktree_git.display()),
-        )
-        .unwrap();
-
-        assert_eq!(
-            detect_branch(&worktree.path().to_string_lossy()),
-            Some("feature".to_string())
-        );
-    }
-
-    /// The watcher fires for any write near `.git/HEAD`, most of which leave
-    /// the branch alone, so repainting on each one means a repaint per commit,
-    /// stash and index refresh while a build touches the repo. Either way the
-    /// poll has to leave the bounded channel empty, or the watcher's
-    /// `try_send` drops the next real switch.
-    #[test_case(false => Dirty::NO  ; "unchanged_branch")]
-    #[test_case(true  => Dirty::YES ; "switched_branch")]
-    fn poll_branch_update_reports_only_real_changes(stale: bool) -> Dirty {
-        let (_dir, path) = tmp_with_head(Some("ref: refs/heads/main\n"));
-        let cwd = PathBuf::from(path);
-        let label = cwd_branch_label(&cwd);
-        let (tx, rx) = flume::bounded(1);
-        let mut bar = StatusBar::new(FLASH_TTL, cwd);
-        bar.cwd_branch = if stale {
-            STALE_BRANCH.into()
-        } else {
-            label.clone()
-        };
-        bar.branch_watcher.as_mut().unwrap().rx = rx;
-        tx.send(()).unwrap();
-
-        let dirty = bar.poll_branch_update();
-        assert_eq!(bar.cwd_branch, label);
-        assert!(
-            tx.try_send(()).is_ok(),
-            "a full channel makes the watcher drop the next switch"
-        );
-        dirty
-    }
-
-    /// Dropping a watcher only asks notify's event thread to stop, and the
-    /// sender dies on that thread, so wait for the channel to close instead of
-    /// asserting on the spot.
-    fn assert_watcher_dropped(rx: &flume::Receiver<()>) {
-        let deadline = Instant::now() + WATCHER_SHUTDOWN_TIMEOUT;
-        loop {
-            match rx.recv_deadline(deadline) {
-                Err(flume::RecvTimeoutError::Disconnected) => return,
-                Ok(()) => {}
-                Err(flume::RecvTimeoutError::Timeout) => {
-                    panic!("the replaced watcher kept its event thread alive")
-                }
-            }
-        }
-    }
-
-    /// A bar builds a watcher for its first cwd and another for every `/cd`,
-    /// so a watcher that is only replaced leaves a thread and an inotify fd
-    /// behind per directory the session ever visited.
-    #[test]
-    fn set_cwd_drops_the_previous_branch_watcher() {
-        let (_first, first) = tmp_with_head(Some("ref: refs/heads/main\n"));
-        let (_second, second) = tmp_with_head(Some("ref: refs/heads/main\n"));
-        let (_third, third) = tmp_with_head(Some("ref: refs/heads/main\n"));
-
-        let mut bar = StatusBar::new(FLASH_TTL, PathBuf::from(&first));
-        let first_rx = bar.branch_watcher.as_ref().unwrap().rx.clone();
-        bar.set_cwd(PathBuf::from(&second));
-        let second_rx = bar.branch_watcher.as_ref().unwrap().rx.clone();
-        bar.set_cwd(PathBuf::from(&third));
-
-        assert_watcher_dropped(&first_rx);
-        assert_watcher_dropped(&second_rx);
-        assert!(
-            !bar.branch_watcher.as_ref().unwrap().rx.is_disconnected(),
-            "the bar must keep watching the cwd it moved to"
-        );
-    }
-
     #[test]
     fn writer_warning_stays_until_recovery() {
         const WARNING: &str = "Session not saved: disk full";
-        let mut bar = StatusBar::new(Duration::ZERO, test_cwd());
+        let mut bar = StatusBar::new(Duration::ZERO);
         assert_eq!(bar.set_writer_warning(Some(WARNING.into())), Dirty::YES);
         assert_eq!(bar.writer_warning.as_deref(), Some(WARNING));
         assert_eq!(bar.set_writer_warning(Some(WARNING.into())), Dirty::NO);
@@ -977,7 +732,7 @@ mod tests {
             thinking_supported: supported,
             ..context(&Status::Idle)
         };
-        let (text, _, hits) = draw(&StatusBar::new(FLASH_TTL, test_cwd()), &ctx, BAR_WIDTH);
+        let (text, _, hits) = draw(&StatusBar::new(FLASH_TTL), &ctx, BAR_WIDTH);
         assert!(text.contains(expected), "{text}");
         assert!(
             hits.iter()
@@ -993,7 +748,7 @@ mod tests {
             storage,
             ..context(&Status::Idle)
         };
-        let (text, buffer, _) = draw(&StatusBar::new(FLASH_TTL, test_cwd()), &ctx, BAR_WIDTH);
+        let (text, buffer, _) = draw(&StatusBar::new(FLASH_TTL), &ctx, BAR_WIDTH);
         let Some(column) = text.find(STORAGE_DISCONNECTED_LABEL) else {
             return false;
         };
@@ -1011,7 +766,7 @@ mod tests {
             storage_refusal: Some(REFUSAL),
             ..context(&Status::Idle)
         };
-        let (text, _, _) = draw(&StatusBar::new(FLASH_TTL, test_cwd()), &ctx, BAR_WIDTH);
+        let (text, _, _) = draw(&StatusBar::new(FLASH_TTL), &ctx, BAR_WIDTH);
         text.contains(STORAGE_DISCONNECTED_LABEL) && text.contains(&format!(": {REFUSAL}"))
     }
 
@@ -1025,7 +780,7 @@ mod tests {
         const NOTICE_WORD: &str = "unsaved ";
         const NOTICE_REPEATS: usize = 40;
         let notice = NOTICE_WORD.repeat(NOTICE_REPEATS);
-        let mut bar = StatusBar::new(FLASH_TTL, test_cwd());
+        let mut bar = StatusBar::new(FLASH_TTL);
         let ctx = if refusal {
             StatusBarContext {
                 storage: StoreStatus::Disconnected { since_ms: 0 },
@@ -1054,7 +809,7 @@ mod tests {
         const HEART: &str = "❤\u{fe0f}";
         const REPEATS: usize = 80;
         let notice = HEART.repeat(REPEATS);
-        let mut bar = StatusBar::new(FLASH_TTL, test_cwd());
+        let mut bar = StatusBar::new(FLASH_TTL);
         let _ = bar.set_writer_warning(Some(notice.clone()));
         let ctx = StatusBarContext {
             storage: StoreStatus::Disconnected { since_ms: 0 },

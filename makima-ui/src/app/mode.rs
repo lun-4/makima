@@ -78,11 +78,11 @@ impl Mode {
         }
     }
 
-    pub(crate) fn id_key(&self) -> String {
+    pub(crate) fn id_key(&self) -> &str {
         match self {
-            Self::Build => "build".to_owned(),
-            Self::Plan => "plan".to_owned(),
-            Self::Custom(name) => name.to_string(),
+            Self::Build => "build",
+            Self::Plan => "plan",
+            Self::Custom(name) => name,
         }
     }
 }
@@ -161,8 +161,8 @@ impl App {
         if modes.is_empty() {
             return vec![];
         }
-        let current = self.focused_mode().id_key();
-        let idx = modes.iter().position(|d| d.id.key() == current);
+        let current = self.focused_mode();
+        let idx = modes.iter().position(|d| d.id.key() == current.id_key());
         let next = match idx {
             Some(i) => &modes[(i + 1) % modes.len()],
             None => &modes[0],

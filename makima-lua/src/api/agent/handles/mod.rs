@@ -122,6 +122,14 @@ pub(crate) struct LuaAgentRef {
 }
 
 impl LuaAgentRef {
+    pub(crate) fn held(agent: AgentRef) -> Self {
+        Self {
+            manager: agent.manager(),
+            id: agent.id(),
+            held: Some(agent),
+        }
+    }
+
     pub(crate) fn agent_id(&self) -> AgentId {
         self.id
     }
