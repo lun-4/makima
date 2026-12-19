@@ -106,7 +106,7 @@ Every scrollable surface has a draggable scrollbar. Chips, menu rows, pickers, d
 |--------|--------|
 | Click and drag a scrollbar | Scroll that surface |
 | Click a scrollbar track | Jump the scrollbar thumb to that row |
-| Click a status or top bar chip | Open its menu, picker, or action |
+| Click a top or bottom bar item | Open its menu, picker, or action |
 | Click a picker or menu row | Select and confirm that row |
 | Click outside a modal | Close it, like `Esc` |
 | Click and drag over text | Select text, and copy it on release |

@@ -5,7 +5,7 @@ use crate::components::keybindings::KeybindContext;
 use crate::components::split_layout::SplitLayout;
 
 impl App {
-    /// Layout geometry for tests: `(msg_area, bottom_area, status_area,
+    /// Layout geometry for tests: `(msg_area, bottom_area, bar_bottom_area,
     /// input_area, splits)`.
     pub(crate) fn layout_geometry(&self, area: Rect) -> (Rect, Rect, Rect, Rect, SplitLayout) {
         let form_visible = self.permission_active() || self.plan_form_active();
@@ -13,7 +13,7 @@ impl App {
         (
             layout.msg_area,
             layout.bottom_area,
-            layout.status_area,
+            layout.bar_bottom_area,
             layout.input_area,
             layout.splits,
         )
@@ -21,7 +21,7 @@ impl App {
 
     pub(crate) fn top_bar_rect(&self, area: Rect) -> Rect {
         let form_visible = self.permission_active() || self.plan_form_active();
-        self.compute_layout(area, form_visible).top_bar_area
+        self.compute_layout(area, form_visible).bar_top_area
     }
 
     pub(crate) fn active_keybind_contexts(&self) -> Vec<KeybindContext> {

@@ -1,7 +1,7 @@
 use super::*;
 use makima_config::{PluginFileConfig, PluginsConfig};
 use makima_lua::test_support::{PluginHostTestExt, probed_event_handle};
-use makima_lua::{NoticeLevel, ToastReader, ToastScope};
+use makima_lua::{NoticeLevel, SessionView, ToastReader, ToastScope};
 use makima_providers::PreparedProvider;
 use std::collections::HashMap;
 use std::iter;
@@ -326,14 +326,12 @@ fn real_turn_autocmds_reach_the_tui() {
 }
 
 #[test]
-fn status_bar_global_cost_grows_after_actor_turns() {
+fn session_total_cost_grows_after_actor_turns() {
     const CHILD_NAME: &str = "other chat";
     const CHILD_KEY: &str = "cost-test-child";
     const PROMPT: &str = "bill this request";
     const INPUT_TOKENS: u32 = 1_000;
     const TURN_COST: f64 = 0.003;
-    const WIDTH: u16 = 120;
-    const HEIGHT: u16 = 24;
 
     let (requests, requests_rx) = flume::unbounded();
     with_event_loop_runtime(
@@ -375,12 +373,12 @@ fn status_bar_global_cost_grows_after_actor_turns() {
             event_loop.sync_orchestration();
             select_child_chat(event_loop, child.id(), CHILD_NAME);
             let child_chat = event_loop.sessions[0].app.active_chat;
-            let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
-            let render = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
-                terminal.draw(|frame| app.view(frame)).unwrap();
-                crate::components::buffer_text(terminal.backend().buffer())
+            let total_cost = |app: &App| {
+                let mut view = SessionView::default();
+                app.fill_session_view(true, &mut view);
+                view.total_cost.map(|cost| format!("{cost:.3}"))
             };
-            assert!(!render(&mut terminal, &mut event_loop.sessions[0].app).contains("Σ$"));
+            assert_eq!(total_cost(&event_loop.sessions[0].app), None);
 
             for turns in 1..=2 {
                 let cost = TURN_COST * f64::from(turns);
@@ -398,7 +396,7 @@ fn status_bar_global_cost_grows_after_actor_turns() {
                 );
                 let app = &mut event_loop.sessions[0].app;
                 app.active_chat = child_chat;
-                assert!(render(&mut terminal, app).contains(&format!("Σ${cost:.3}")));
+                assert_eq!(total_cost(app), Some(format!("{cost:.3}")));
                 assert_eq!(app.chats[child_chat].cost, None);
             }
         },

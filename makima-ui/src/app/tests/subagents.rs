@@ -4,7 +4,7 @@ use makima_agent::SnapshotLine;
 use makima_agent::tools::TASK_SPAWN_TOOL_NAME;
 use test_case::test_case;
 
-const THINKING_PENDING_CHIP: &str = "[thinking?]";
+const MAIN_CHAT_NAME: &str = "Main";
 
 #[test]
 fn main_chat_post_ignores_the_stale_run_filter() {
@@ -193,7 +193,9 @@ fn unbound_subagent_chat_marks_thinking_pending() {
     app.active_chat = chat_idx;
     app.sync_focused_queue();
     assert!(app.focused_config().is_none());
-    assert!(rendered(&mut app).contains(THINKING_PENDING_CHIP));
+    let view = agent_view(&app, chat_idx);
+    assert_eq!(view.thinking, ThinkingConfig::Adaptive);
+    assert_eq!(view.thinking_supported, None, "the level is pending");
 }
 
 /// A visible child's compaction shows the row in the child's chat, as the
@@ -648,26 +650,20 @@ fn finished_subagent_entry_is_finished_flag() {
 }
 
 #[test]
-fn focused_running_subagent_draws_status_bar_spinner_while_main_is_idle() {
+fn focused_running_subagent_view_streams_while_main_is_idle() {
     let mut app = app_with_subagent();
     app.status = Status::Idle;
     app.active_chat = 1;
     assert!(!app.chats[1].is_finished());
-    assert!(
-        app.cadence().moves(),
-        "the footer spinner must keep repainting"
-    );
-
-    let rows = rendered_rows(&mut app, 80, 24);
-    let status = rows.last().expect("status row");
-    assert!(
-        status.chars().any(|ch| SPINNER_GLYPHS.contains(ch)),
-        "focused running subagent must animate the status bar: {status}"
+    assert_eq!(
+        agent_view(&app, 1).status,
+        AgentStatus::Streaming,
+        "the bar spins for a focused running subagent"
     );
 }
 
 #[test]
-fn top_bar_shows_active_chat_running_count_and_cwd() {
+fn session_view_counts_running_tasks_and_names_the_cwd() {
     let mut app = app_with_subagent_id("task1");
     app.update(subagent_msg(
         AgentEvent::TextDelta { text: "y".into() },
@@ -676,70 +672,49 @@ fn top_bar_shows_active_chat_running_count_and_cwd() {
     ));
     finish_subagent(&mut app, "task2", false);
 
-    let bar_h = app.top_bar_rect(Rect::new(0, 0, 120, 24)).height;
-    let rows = rendered_rows(&mut app, 120, 24);
-    let bar: String = rows
-        .iter()
-        .take(bar_h as usize)
-        .map(|s| s.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let main = agent_view(&app, 0);
+    assert_eq!((main.name.as_str(), main.subagent), (MAIN_CHAT_NAME, false));
+    let view = session_view(&app);
+    assert_eq!(view.running_tasks, 1, "one running subagent");
+    assert_eq!(view.tasks_key, kb::TASKS.label);
+    assert_eq!(view.cwd, app.git_branch.cwd().to_string_lossy());
+    assert_eq!(view.branch.as_deref(), app.git_branch.branch());
 
-    // Active chat badge for the main chat.
-    assert!(bar.contains("[Main]"), "active badge: {bar}");
-    // One running subagent besides the main chat.
-    assert!(bar.contains("1 tasks"), "running count: {bar}");
-    assert!(bar.contains(kb::TASKS.label), "ctrl-x hint: {bar}");
-    // The right side may truncate the cwd, but the branch should remain visible.
-    let cwd_branch = app.git_branch.cwd_branch_label();
-    let branch = app.git_branch.branch().unwrap_or(&cwd_branch);
-    assert!(bar.contains(branch), "branch shown: {bar}");
-    // No per-subagent rows in the bar.
-    assert!(!bar.contains("research"), "no name rows: {bar}");
-
-    // A second running subagent bumps the count.
     app.update(subagent_msg(
         AgentEvent::TextDelta { text: "z".into() },
         "task3",
         Some("third"),
     ));
-    let rows = rendered_area(&mut app);
-    let bar: String = rows
-        .iter()
-        .take(bar_h as usize)
-        .map(|s| s.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(bar.contains("2 tasks"), "two running: {bar}");
+    assert_eq!(session_view(&app).running_tasks, 2, "two running");
 }
 
 #[test]
-fn top_bar_shows_task_hint_when_no_subagents_are_running() {
-    let mut app = test_app();
-    let rows = rendered_area(&mut app);
-    let bar: String = rows.first().map(|s| s.as_str()).unwrap_or("").to_string();
-    assert!(bar.contains("[Main]"), "badge always present: {bar}");
-    assert!(
-        bar.contains("to see tasks"),
-        "task hint always present: {bar}"
-    );
-    assert!(bar.contains(kb::TASKS.label), "ctrl-x hint: {bar}");
+fn session_view_counts_no_tasks_without_subagents() {
+    let app = test_app();
+    assert_eq!(session_view(&app).running_tasks, 0);
+    assert_eq!(agent_view(&app, 0).name, MAIN_CHAT_NAME);
 }
 
 #[test]
-fn top_bar_shows_subagent_badge_when_tabbed_into_subagent() {
+fn subagent_view_names_the_focused_subagent() {
     let mut app = app_with_subagent();
     app.active_chat = 1;
-    let rows = rendered_area(&mut app);
-    let bar: String = rows.first().map(|s| s.as_str()).unwrap_or("").to_string();
-    assert!(bar.contains("↳"), "subagent badge: {bar}");
-    assert!(bar.contains("research"), "subagent name: {bar}");
-    // The task hint includes all non-main subagents, including the active one.
-    assert!(bar.contains("1 tasks"), "running count: {bar}");
+    let view = agent_view(&app, 1);
+    assert!(view.subagent);
+    assert_eq!(view.name, "research");
+    let session = session_view(&app);
+    assert_eq!(
+        session.active_agent,
+        app.chats[1].agent_id.map(|id| id.to_string())
+    );
+    assert_eq!(
+        session.running_tasks, 1,
+        "the count includes the focused subagent"
+    );
 }
 
 #[test]
-fn top_bar_hint_excludes_finished_subagents() {
+fn session_view_excludes_finished_subagents() {
     let mut app = app_with_subagent_id("task1");
     app.update(subagent_msg(
         AgentEvent::TextDelta { text: "y".into() },
@@ -747,10 +722,7 @@ fn top_bar_hint_excludes_finished_subagents() {
         Some("build"),
     ));
     finish_subagent(&mut app, "task1", false);
-    // task2 still running, task1 finished: from Main, one more running.
-    let rows = rendered_area(&mut app);
-    let bar: String = rows.first().map(|s| s.as_str()).unwrap_or("").to_string();
-    assert!(bar.contains("1 tasks"), "only running counted: {bar}");
+    assert_eq!(session_view(&app).running_tasks, 1, "only running counted");
 }
 
 #[test_case(false, false; "parent_first")]

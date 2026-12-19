@@ -544,7 +544,7 @@ mod tests {
         buffer_text(&draw(items, BarRow::Bottom, true, width))
     }
 
-    /// The bottom bar of today's `status_bar.rs` fixture, at the orders and
+    /// The bottom bar of the retired Rust status bar's fixture, at the orders and
     /// priorities the `bars` plugin publishes (`plugins/bars/bars_items.lua`).
     fn todays_bar(plugin: bool, thinking_and_restricted: bool) -> Vec<BarEntry> {
         let mut items = vec![

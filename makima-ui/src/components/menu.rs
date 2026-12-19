@@ -256,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn permission_menu_renders_above_status_chip() {
+    fn permission_menu_renders_above_its_bar_item() {
         let mut terminal = Terminal::new(TestBackend::new(FRAME_WIDTH, FRAME_HEIGHT)).unwrap();
         let anchor = Rect::new(FRAME_WIDTH - 8, FRAME_HEIGHT - 1, 8, 1);
         let mut menu = Menu::default();

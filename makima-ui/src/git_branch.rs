@@ -5,7 +5,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use flume::Receiver;
-use makima_storage::paths;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::repaint::Dirty;
@@ -57,15 +56,6 @@ impl GitBranch {
         self.branch.as_deref()
     }
 
-    /// `cwd:branch`, with the home directory as `~`.
-    pub(crate) fn cwd_branch_label(&self) -> String {
-        let label = collapse_home(&self.cwd.to_string_lossy());
-        match &self.branch {
-            Some(branch) => format!("{label}:{branch}"),
-            None => label,
-        }
-    }
-
     pub(crate) fn poll(&mut self) -> Dirty {
         let Some(watcher) = &self.watcher else {
             return Dirty::NO;
@@ -78,19 +68,6 @@ impl GitBranch {
         self.branch = branch;
         Dirty::from(changed)
     }
-}
-
-fn collapse_home(path: &str) -> String {
-    let Some(home) = paths::home() else {
-        return path.to_string();
-    };
-    collapse_home_with(path, &home.to_string_lossy())
-}
-
-fn collapse_home_with(path: &str, home: &str) -> String {
-    path.strip_prefix(home)
-        .map(|rest| format!("~{rest}"))
-        .unwrap_or_else(|| path.to_string())
 }
 
 fn detect_branch(cwd: &Path) -> Option<String> {
@@ -155,13 +132,6 @@ mod tests {
     /// Only guards against hangs; generous so a loaded runner cannot trip it.
     const WATCHER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
-    #[test_case("/home/user/projects/app", "/home/user", "~/projects/app" ; "inside_home")]
-    #[test_case("/tmp/other", "/home/user", "/tmp/other"                  ; "outside_home")]
-    #[test_case("/home/user", "/home/user", "~"                           ; "exact_home")]
-    fn collapse_home_cases(path: &str, home: &str, expected: &str) {
-        assert_eq!(collapse_home_with(path, home), expected);
-    }
-
     fn tmp_with_head(content: Option<&str>) -> (TempDir, PathBuf) {
         let dir = TempDir::new().unwrap();
         if let Some(head) = content {
@@ -213,7 +183,6 @@ mod tests {
         let branch = GitBranch::new(path.clone());
         assert_eq!(branch.cwd(), path);
         assert_eq!(branch.branch(), Some(MAIN));
-        assert!(branch.cwd_branch_label().ends_with(&format!(":{MAIN}")));
     }
 
     /// The watcher fires for any write near `.git/HEAD`, most of which leave

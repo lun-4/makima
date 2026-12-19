@@ -32,7 +32,7 @@ const INPUT_TOKENS: u32 = 500_000;
 const CHAT_COST: f64 = 0.25;
 const CONTEXT_SIZE: u32 = 12_000;
 const SAVE_ERROR: &str = "Session not saved";
-const BARS_PLUGIN: &str = "bars";
+pub(super) const BARS_PLUGIN: &str = "bars";
 const ITEM_ID_SEPARATOR: char = '/';
 const STAND_IN_PLUGIN: &str = "stand_in";
 /// Stands in for the plugin items (usage, goal), at usage's order and
@@ -65,16 +65,15 @@ end })
 const REPLACEMENT_TOP: &str = "chats:1";
 const REPLACEMENT_BOTTOM: &str = "model:anthropic/test-model";
 
-/// Today's top bar at 200 columns, whitespace runs collapsed. The working
+/// The Rust top bar at 200 columns, whitespace runs collapsed. The working
 /// directory, new on every run, stands at [`CWD_MARK`].
 const GOLDEN_TOP: &str = "[Main] (Ctrl+X to see 1 tasks) {cwd}";
 const CWD_MARK: &str = "{cwd}";
-/// Today's bottom bar at 200 columns, whitespace runs collapsed. Plugin
-/// content no longer renders in the Rust bar, so [`PLUGIN_SLOT`] marks where
-/// it did: between the session total and the model.
+const HOME_MARK: &str = "~";
+/// The Rust bottom bar at 200 columns, whitespace runs collapsed, with the
+/// plugin item stand-in between the session total and the model.
 const GOLDEN_BOTTOM: &str = "[BUILD] auto-scroll paused Session not saved 12.0k/200.0k (6%) $0.250 Σ$1.500 PLUGIN anthropic/test-model [thinking: high] [fast] [workflow] [restricted] [normal]";
-const PLUGIN_SLOT: &str = " PLUGIN";
-/// Today's click targets, top bar first and left to right: the text each
+/// The Rust bars' click targets, top bar first and left to right: the text each
 /// covers, trimmed, and the action a click on it runs.
 const GOLDEN_CLICKS: [(&str, BuiltinAction); 7] = [
     ("[Main]", BuiltinAction::Tasks),
@@ -162,17 +161,17 @@ fn full_order(event_loop: &mut EventLoop<'_>) {
         present: vec![GatedFile::InitLua],
         added: Vec::new(),
     });
-    let _ = app.status_bar.set_writer_warning(Some(SAVE_ERROR.into()));
+    app.writer_warning = Some(SAVE_ERROR.into());
 }
 
 /// Publishes the views and waits for the plugins to answer them.
-fn publish(event_loop: &mut EventLoop<'_>, host: &PluginHost) {
+pub(super) fn publish(event_loop: &mut EventLoop<'_>, host: &PluginHost) {
     event_loop.mark_views_dirty();
     event_loop.publish_views();
     host.drain_tasks_for_test();
 }
 
-fn load_builtins(harness: &mut RuntimeHarness, names: &[&str]) {
+pub(super) fn load_builtins(harness: &mut RuntimeHarness, names: &[&str]) {
     harness
         ._host
         .load_builtins(&PluginsConfig {
@@ -184,17 +183,15 @@ fn load_builtins(harness: &mut RuntimeHarness, names: &[&str]) {
 }
 
 /// Runs {test} on the full-order state, with the `bars` plugin and the
-/// plugin item stand-in when {bars} says so.
-fn with_full_order(bars: bool, test: impl FnOnce(&mut EventLoop<'_>, &PluginHost)) {
+/// plugin item stand-in.
+fn with_full_order(test: impl FnOnce(&mut EventLoop<'_>, &PluginHost)) {
     let (requests, _requests_rx) = flume::unbounded();
     let mut harness = RuntimeHarness::new();
-    if bars {
-        load_builtins(&mut harness, &[BARS_PLUGIN]);
-        harness
-            ._host
-            .load_source(STAND_IN_PLUGIN, STAND_IN)
-            .unwrap();
-    }
+    load_builtins(&mut harness, &[BARS_PLUGIN]);
+    harness
+        ._host
+        .load_source(STAND_IN_PLUGIN, STAND_IN)
+        .unwrap();
     run_event_loop_with_host(
         harness,
         |harness| full_order_runtime(harness, requests),
@@ -206,7 +203,7 @@ fn with_full_order(bars: bool, test: impl FnOnce(&mut EventLoop<'_>, &PluginHost
     );
 }
 
-fn draw(app: &mut App, width: u16) -> Buffer {
+pub(super) fn draw(app: &mut App, width: u16) -> Buffer {
     let _ = app.reconcile_bar();
     let mut terminal = Terminal::new(TestBackend::new(width, HEIGHT)).unwrap();
     terminal.draw(|frame| app.view(frame)).unwrap();
@@ -219,7 +216,7 @@ fn covered(buffer: &Buffer, rect: Rect) -> String {
         .collect()
 }
 
-fn row(buffer: &Buffer, y: u16) -> String {
+pub(super) fn row(buffer: &Buffer, y: u16) -> String {
     covered(buffer, Rect::new(0, y, buffer.area.width, 1))
 }
 
@@ -254,25 +251,22 @@ fn targets(
         .collect()
 }
 
-/// The action a click on each of today's chips runs (`App::dispatch_click`).
-fn chip_action(target: ClickTarget) -> Option<BuiltinAction> {
-    Some(match target {
-        ClickTarget::AgentChip | ClickTarget::TasksHint => BuiltinAction::Tasks,
-        ClickTarget::ModeChip => BuiltinAction::ModeMenu,
-        ClickTarget::AutoScrollChip => BuiltinAction::ResumeAutoScroll,
-        ClickTarget::ModelChip => BuiltinAction::ModelPicker,
-        ClickTarget::ThinkingChip => BuiltinAction::ThinkingMenu,
-        ClickTarget::PermissionChip => BuiltinAction::PermissionMenu,
-        _ => return None,
-    })
-}
-
 fn is_bar_item(target: ClickTarget) -> bool {
     matches!(target, ClickTarget::BarItem(_))
 }
 
+/// [`GOLDEN_TOP`] in {app}'s working directory, with the home directory as
+/// `~`.
 fn golden_top(app: &App) -> String {
-    GOLDEN_TOP.replace(CWD_MARK, &app.git_branch.cwd_branch_label())
+    let cwd = app.git_branch.cwd().to_string_lossy();
+    let home = makima_storage::paths::home().map(|home| home.to_string_lossy().into_owned());
+    let cwd = home
+        .and_then(|home| {
+            cwd.strip_prefix(home.as_str())
+                .map(|rest| format!("{HOME_MARK}{rest}"))
+        })
+        .unwrap_or_else(|| cwd.into_owned());
+    GOLDEN_TOP.replace(CWD_MARK, &format!("{cwd}:{BRANCH}"))
 }
 
 fn golden_clicks() -> Vec<(String, BuiltinAction)> {
@@ -322,33 +316,9 @@ fn bottom_items(app: &mut App, host: &PluginHost, width: u16) -> BTreeMap<String
         .collect()
 }
 
-/// Records the goldens the parity tests hold the `bars` plugin to, from the
-/// Rust bars it replaces.
-#[test]
-fn golden_matches_todays_rust_bars() {
-    with_full_order(false, |event_loop, _| {
-        let app = &mut event_loop.sessions[0].app;
-        let buffer = draw(app, WIDE);
-        let chips = targets(app, &buffer, |target| chip_action(target).is_some());
-        let (top, bottom) = bar_rows(&buffer, &chips);
-        assert!(
-            app.git_branch
-                .cwd_branch_label()
-                .ends_with(&format!(":{BRANCH}"))
-        );
-        assert_eq!(top, golden_top(app));
-        assert_eq!(bottom, GOLDEN_BOTTOM.replace(PLUGIN_SLOT, ""));
-        let clicks: Vec<_> = chips
-            .into_iter()
-            .map(|(_, target, text)| (text, chip_action(target).unwrap()))
-            .collect();
-        assert_eq!(clicks, golden_clicks());
-    });
-}
-
 #[test]
 fn bars_parity_golden_wide() {
-    with_full_order(true, |event_loop, _| {
+    with_full_order(|event_loop, _| {
         let app = &mut event_loop.sessions[0].app;
         let buffer = draw(app, WIDE);
         let items = targets(app, &buffer, is_bar_item);
@@ -361,7 +331,7 @@ fn bars_parity_golden_wide() {
 
 #[test]
 fn bars_parity_click_targets() {
-    with_full_order(true, |event_loop, host| {
+    with_full_order(|event_loop, host| {
         let actions = host.ui_action_rx();
         let app = &mut event_loop.sessions[0].app;
         let buffer = draw(app, WIDE);
@@ -389,7 +359,7 @@ fn bars_parity_click_targets() {
 
 #[test]
 fn bars_parity_narrow_guarantees() {
-    with_full_order(true, |event_loop, host| {
+    with_full_order(|event_loop, host| {
         let app = &mut event_loop.sessions[0].app;
         let full = bottom_items(app, host, WIDE);
         let (mut cut_model, mut cut_notice) = (false, false);

@@ -333,7 +333,7 @@ fn session_view_fields_cover_outage_save_error_yolo_restricted() {
             }))
             .unwrap();
         let app = &mut event_loop.sessions[0].app;
-        let _ = app.status_bar.set_writer_warning(Some(SAVE_ERROR.into()));
+        app.writer_warning = Some(SAVE_ERROR.into());
         app.permissions.set_yolo(true);
         app.trust_question = Some(TrustQuestion {
             folder: CanonicalFolder::resolve(project.path()).unwrap(),

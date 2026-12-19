@@ -1040,7 +1040,7 @@ impl EventLoop<'_> {
 
 /// What an open that failed tells the user: while the store is out of reach,
 /// which step the outage stopped rather than the bare store error, which
-/// reads like the status bar's own notice. Blocking.
+/// reads like the bar's own storage notice. Blocking.
 fn open_failure(storage: &StateDir, opening: &Opening, error: &Report) -> String {
     let disconnected = storage
         .store()

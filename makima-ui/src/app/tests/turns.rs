@@ -672,7 +672,14 @@ fn focused_retry_tracks_only_target_until_request_progress(child: bool) {
         subagent: info.clone(),
         identity: Some(work_identity(app.run_id)),
     })));
-    assert_eq!(app.focused_retry().unwrap().message, RETRY_MESSAGE);
+    assert_eq!(
+        app.chats[app.active_chat]
+            .retry_info
+            .as_ref()
+            .unwrap()
+            .message,
+        RETRY_MESSAGE
+    );
     if child {
         assert!(app.chats[0].retry_info.is_none());
     }
@@ -683,7 +690,7 @@ fn focused_retry_tracks_only_target_until_request_progress(child: bool) {
         subagent: info,
         identity: Some(work_identity(app.run_id)),
     })));
-    assert!(app.focused_retry().is_none());
+    assert!(app.chats[app.active_chat].retry_info.is_none());
 }
 
 #[test]

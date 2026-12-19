@@ -25,7 +25,7 @@ const SESSION_TEXT: &str = "MYSESSION";
 const OTHER_SESSION_TEXT: &str = "ELSEWHERE";
 const SUBAGENT_NAME: &str = "research";
 
-fn entry(handle: u32, content: &str, scope: BarScope) -> BarEntry {
+pub(super) fn entry(handle: u32, content: &str, scope: BarScope) -> BarEntry {
     BarEntry {
         handle,
         plugin: PLUGIN.into(),
@@ -55,7 +55,7 @@ fn spinner(scope: BarScope) -> BarEntry {
     entry
 }
 
-fn show_bar(app: &mut App, items: Vec<BarEntry>) -> BarWriterHandle {
+pub(super) fn show_bar(app: &mut App, items: Vec<BarEntry>) -> BarWriterHandle {
     let (writer, reader) = bar_writer_pair();
     writer.publish(items);
     app.bar_reader = reader;
@@ -197,6 +197,32 @@ fn bar_item_hover_underlines() {
     let buf = render_buffer(&mut app);
     assert!(underlined(&buf, hovered));
     assert!(!underlined(&buf, plain));
+}
+
+/// The top bar takes a row only once it has items, and then one row however
+/// many subagents run.
+#[test]
+fn top_row_appears_with_top_items_and_stays_one_row() {
+    let area = Rect::new(0, 0, FRAME_WIDTH, FRAME_HEIGHT);
+    let mut app = app_with_subagent();
+    assert_eq!(app.top_bar_rect(area).height, 0, "no top items, no row");
+
+    let mut top = entry(PLAIN, GLOBAL_TEXT, BarScope::Global);
+    top.item.bar = BarRow::Top;
+    show_bar(&mut app, vec![top]);
+    assert_eq!(app.top_bar_rect(area).height, 1);
+    for i in 2..=6 {
+        app.update(subagent_msg(
+            AgentEvent::TextDelta { text: "x".into() },
+            &format!("task{i}"),
+            Some("name"),
+        ));
+    }
+    assert_eq!(
+        app.top_bar_rect(area).height,
+        1,
+        "the top bar stays one row"
+    );
 }
 
 #[test]

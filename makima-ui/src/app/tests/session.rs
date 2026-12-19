@@ -12,7 +12,6 @@ fn sdk_created_session_restores_title_tool_output_post_and_cost() {
     const REPLY: &str = "SDK turn complete";
     const INPUT_TOKENS: u32 = 1_000;
     const COST: f64 = 0.006;
-    const DISPLAY_COST: &str = "$0.006";
 
     struct ScriptedProvider;
 
@@ -178,8 +177,9 @@ fn sdk_created_session_restores_title_tool_output_post_and_cost() {
                 .as_ref()
                 .is_some_and(|output| output.as_text() == OUTPUT)
     }));
+    assert_eq!(agent_view(&app, 0).cost, Some(COST));
     let screen = rendered(&mut app);
-    for text in [OUTPUT, POST, DISPLAY_COST] {
+    for text in [OUTPUT, POST] {
         assert!(screen.contains(text), "missing {text:?} in {screen:?}");
     }
 }

@@ -1082,7 +1082,7 @@ fn theme_arg_ambiguous_flashes() {
 /// ends the moment the walker thread answers; the deadline only turns a
 /// missing hop into a failure instead of a hang.
 #[test]
-fn tick_forwards_the_file_picker_flash_to_the_status_bar() {
+fn tick_forwards_the_file_picker_flash() {
     let tmp = TempDir::new().unwrap();
     let mut app = test_app();
     app.file_picker

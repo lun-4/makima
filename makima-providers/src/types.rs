@@ -531,7 +531,6 @@ pub trait ThinkingConfigExt {
     fn parse(input: &str, current: Self) -> Result<Self, &'static str>
     where
         Self: Sized;
-    fn status_label(self) -> Option<Cow<'static, str>>;
     fn enabled(self) -> bool;
 }
 
@@ -549,15 +548,6 @@ impl ThinkingConfigExt for ThinkingConfig {
             });
         }
         ThinkingConfig::parse_setting(input).map_err(|_| THINKING_USAGE)
-    }
-
-    fn status_label(self) -> Option<Cow<'static, str>> {
-        match self {
-            Self::Off => None,
-            Self::Adaptive => Some(Cow::Borrowed("thinking")),
-            Self::Effort(e) => Some(Cow::Owned(format!("thinking: {e}"))),
-            Self::Budget(n) => Some(Cow::Owned(format!("thinking: {n}"))),
-        }
     }
 }
 

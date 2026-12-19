@@ -1,3 +1,4 @@
+use super::bar::{entry, show_bar};
 use super::*;
 use crate::components::toasts::{
     BORDERS, CLOSE_MARK, CUT_MARK, MAX_BODY_ROWS, MIN_WIDTH, NARROW_MARGIN,
@@ -7,7 +8,7 @@ use makima_agent::SnapshotLine;
 use makima_lua::test_support::{
     RequestProbe, ToastWriterHandle, probed_event_handle, toast_writer_pair,
 };
-use makima_lua::{NoticeLevel, ToastEntry, ToastEvent, ToastScope, ToastSpec};
+use makima_lua::{BarRow, BarScope, NoticeLevel, ToastEntry, ToastEvent, ToastScope, ToastSpec};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::{Buffer, Cell};
@@ -18,8 +19,10 @@ use test_case::test_case;
 const FRAME_WIDTH: u16 = 100;
 const NARROW_FRAME_WIDTH: u16 = 40;
 const FRAME_HEIGHT: u16 = 40;
-const TOP_BAR_ROWS: u16 = 1;
-const STATUS_BAR_ROWS: u16 = 1;
+const TOP_BAR_ITEM: u32 = 1;
+const BOTTOM_BAR_ITEM: u32 = 2;
+const TOP_BAR_TEXT: &str = "TOPBAR";
+const BOTTOM_BAR_TEXT: &str = "BOTTOMBAR";
 const OLDER: u32 = 1;
 const NEWER: u32 = 2;
 const OTHER: u32 = 3;
@@ -100,9 +103,19 @@ fn assert_styled(cell: &Cell, style: Style) {
     assert!(cell.modifier.contains(style.add_modifier));
 }
 
-#[test]
-fn toasts_stack_top_right_newest_first() {
+/// Toasts hang below the top bar row and stop above the bottom one, or use
+/// the whole frame when there are no bars.
+#[test_case(true ; "between_the_bars")]
+#[test_case(false ; "without_bars")]
+fn toasts_stack_top_right_newest_first(bars: bool) {
     let mut app = app_without_splash();
+    let bar_rows = u16::from(bars);
+    if bars {
+        let mut top = entry(TOP_BAR_ITEM, TOP_BAR_TEXT, BarScope::Global);
+        top.item.bar = BarRow::Top;
+        let bottom = entry(BOTTOM_BAR_ITEM, BOTTOM_BAR_TEXT, BarScope::Global);
+        show_bar(&mut app, vec![top, bottom]);
+    }
     let writer = show_toasts(
         &mut app,
         vec![toast(OLDER, OLDER_BODY), toast(NEWER, NEWER_BODY)],
@@ -110,7 +123,7 @@ fn toasts_stack_top_right_newest_first() {
     let buf = render_buffer(&mut app, FRAME_WIDTH);
     let newer = toast_rect(&app, NEWER);
     let older = toast_rect(&app, OLDER);
-    assert_eq!(newer.y, TOP_BAR_ROWS);
+    assert_eq!(newer.y, bar_rows);
     assert_eq!(older.y, newer.bottom());
     assert_eq!((newer.right(), older.right()), (FRAME_WIDTH, FRAME_WIDTH));
     assert!(inner_text(&buf, newer, newer.y + 1).contains(NEWER_BODY));
@@ -123,7 +136,7 @@ fn toasts_stack_top_right_newest_first() {
     assert!(shown.len() < CROWD as usize);
     assert_eq!(shown[0], CROWD, "the newest stays on top");
     let lowest = toast_rect(&app, *shown.last().unwrap());
-    assert!(lowest.bottom() <= FRAME_HEIGHT - STATUS_BAR_ROWS);
+    assert!(lowest.bottom() <= FRAME_HEIGHT - bar_rows);
 }
 
 #[test_case(WORD, LONG_REPEAT, MAX_BODY_ROWS, true ; "ascii_cut")]

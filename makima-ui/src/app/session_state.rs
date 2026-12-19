@@ -30,9 +30,9 @@ use crate::AppSession;
 
 use super::mode::{Mode, PlanState};
 
-/// Where the status bar's request options come from: an agent's committed
+/// Where a chat view's request options come from: an agent's committed
 /// config, or a subagent chat's own settings once its agent is gone. Resolving
-/// both together keeps a frame from mixing one source's thinking with
+/// both together keeps a view from mixing one source's thinking with
 /// another's fast flag.
 pub(crate) enum ConfigSource {
     Actor(Arc<makima_agent::EffectiveAgentConfig>),

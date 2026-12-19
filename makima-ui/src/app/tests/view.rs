@@ -24,25 +24,6 @@ fn next_splash_text(app: &mut App) -> String {
     splash_text(app)
 }
 
-#[test]
-fn top_bar_is_always_one_row() {
-    let area = Rect::new(0, 0, 80, 24);
-    // Persistent even with no subagents.
-    assert_eq!(test_app().top_bar_rect(area).height, 1);
-
-    // Stays one row regardless of how many subagents are running.
-    let mut app = app_with_subagent();
-    assert_eq!(app.top_bar_rect(area).height, 1);
-    for i in 2..=6 {
-        app.update(subagent_msg(
-            AgentEvent::TextDelta { text: "x".into() },
-            &format!("task{i}"),
-            Some("name"),
-        ));
-    }
-    assert_eq!(app.top_bar_rect(area).height, 1, "top bar stays one row");
-}
-
 /// The whole point of issue 778: a settled session paints nothing at all. Any
 /// poller that starts reporting a change on every tick trips this.
 #[test]
@@ -88,27 +69,6 @@ fn waiting_tool_animates_at_the_spinner_rate() {
     assert_eq!(app.cadence(), Cadence::SPINNER);
 }
 
-/// The bar spins for a whole streaming turn, again while a restore is in
-/// flight, and once more for a retry countdown. The old `is_animating` only
-/// knew about the restore, so the other two froze mid turn.
-#[test_case(Status::Streaming, false, false => Cadence::SPINNER ; "streaming_turn")]
-#[test_case(Status::Idle, true, false => Cadence::SPINNER ; "restoring_session")]
-#[test_case(Status::Idle, false, true => Cadence::SPINNER ; "retry_countdown")]
-#[test_case(Status::Idle, false, false => Cadence::IDLE ; "nothing_in_flight")]
-fn status_bar_motion_reaches_app_cadence(
-    status: Status,
-    restoring: bool,
-    retrying: bool,
-) -> Cadence {
-    let mut app = app_without_splash();
-    app.status = status;
-    app.restoring.store(restoring, Ordering::Relaxed);
-    if retrying {
-        app.chats[0].retry_info = Some(RetryInfo::new(1, RETRY_MESSAGE.into(), RETRY_DELAY));
-    }
-    app.cadence()
-}
-
 /// `App::cadence` asks `overlays()` as a group, so a moving overlay only
 /// reaches the loop through that fold.
 #[test]
@@ -135,14 +95,11 @@ fn open_overlay_motion_reaches_app_cadence() {
     assert_eq!(app.cadence(), Cadence::IDLE);
 }
 
-/// The run error goes out as a sticky notice for the root agent; the bar
-/// keeps showing what it shows on a healthy run.
+/// The run error goes out as a sticky notice for the root agent; the view
+/// the bars draw from shows what it shows on a healthy run.
 #[test]
 fn run_error_is_not_bar_text() {
     const FAILURE: &str = "provider refused the request";
-    const CONTEXT_FIGURES: &str = "(0%)";
-    const WIDTH: u16 = 160;
-    const HEIGHT: u16 = 30;
     let mut app = test_app();
     app.status = Status::Streaming;
     app.run_id = 1;
@@ -171,13 +128,10 @@ fn run_error_is_not_bar_text() {
             .agent(app.chats[0].agent_id)
             .sticky()]
     );
-    let bar = rendered_rows(&mut app, WIDTH, HEIGHT).pop().unwrap();
-    assert!(!bar.contains(FAILURE), "{bar}");
-    assert!(bar.contains(CONTEXT_FIGURES), "{bar}");
-    assert!(
-        bar.contains(&app.root_config().model.id.to_string()),
-        "{bar}"
-    );
+    let view = agent_view(&app, 0);
+    assert_eq!(view.status, AgentStatus::Idle);
+    assert_eq!(view.model.id, app.root_config().model.id.to_string());
+    assert!(view.retry.is_none());
 }
 
 #[test_case(Duration::ZERO,          true  ; "keeps_fresh_error")]

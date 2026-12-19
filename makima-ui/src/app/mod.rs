@@ -21,7 +21,7 @@ mod views;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::iter;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -57,7 +57,6 @@ use crate::components::permission_prompt::PermissionPrompt;
 use crate::components::plan_form::{PlanForm, PlanFormAction};
 use crate::components::scrollbar;
 use crate::components::search_modal::{SearchAction, SearchModal};
-use crate::components::status_bar::StatusBar;
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
 use crate::components::tool_display;
 use crate::components::{
@@ -433,10 +432,11 @@ pub struct App {
     pub(super) plan_form: PlanForm,
     plan_form_target: Option<AgentId>,
     plan_forms: HashMap<Option<AgentId>, (PlanForm, bool)>,
-    pub(super) status_bar: StatusBar,
     pub(crate) git_branch: GitBranch,
     pub(crate) storage_status: StoreStatus,
     pub(crate) storage_refusal: Option<String>,
+    /// Why the session journal last failed to save, until it saves again.
+    pub(crate) writer_warning: Option<String>,
     pub(super) menu: Menu,
     pub status: Status,
     pub(crate) state: session_state::SessionState,
@@ -454,8 +454,8 @@ pub struct App {
     pub(crate) run_id: u64,
     /// The model the in-flight turn started on. A turn captures its provider
     /// when it starts, so a model changed part-way through applies to the next
-    /// turn; this is what lets the status bar say so instead of showing a name
-    /// the running turn is not using.
+    /// turn; this is what lets the chat's view say so instead of naming a
+    /// model the running turn is not using.
     pub(crate) run_model: Option<ModelId>,
     pub(crate) run_context_window: Option<u32>,
     pub(super) zones: ZoneRegistry,
@@ -615,7 +615,6 @@ impl App {
         let mut state = SessionState::from_session(&session)?;
         state.adopt(&config);
         let typewriter = ui_config.typewriter_ms_per_char;
-        let flash = ui_config.flash_duration();
         let mut input_box = InputBox::new(InputHistory::default(), ui_config.max_input_lines);
         let (history_tx, stored_history) = flume::bounded(1);
         let (recents_tx, stored_recents) = flume::bounded(1);
@@ -683,10 +682,10 @@ impl App {
             plan_form: PlanForm::new(),
             plan_form_target: None,
             plan_forms: HashMap::new(),
-            status_bar: StatusBar::new(flash),
             git_branch: GitBranch::new(config.context.cwd().to_path_buf()),
             storage_status: StoreStatus::Connected,
             storage_refusal: None,
+            writer_warning: None,
             menu: Menu::default(),
             status: Status::Idle,
             session_key: state.projection.id.to_string(),
@@ -907,10 +906,6 @@ impl App {
 
     pub(crate) fn root_mode(&self) -> Mode {
         Mode::from(&self.root_config().mode)
-    }
-
-    pub(super) fn focused_retry(&self) -> Option<&RetryInfo> {
-        self.chats[self.active_chat].retry_info.as_ref()
     }
 
     pub(crate) fn focused_cwd(&self) -> PathBuf {
@@ -1539,10 +1534,6 @@ impl App {
                 Some(Surface::Plan) => self.handle_key(key),
                 _ => vec![],
             },
-            ClickTarget::PermissionChip => {
-                self.toggle_permission_menu(self.hits.rect_of(target));
-                vec![]
-            }
             ClickTarget::PickerInput(picker) => {
                 match picker {
                     PickerId::Model => self.model_picker.click_input(pos),
@@ -1557,19 +1548,6 @@ impl App {
                 };
                 vec![]
             }
-            ClickTarget::ModeChip => {
-                self.toggle_mode_menu(self.hits.rect_of(target));
-                vec![]
-            }
-            ClickTarget::ThinkingChip => {
-                self.toggle_thinking_menu(self.hits.rect_of(target));
-                vec![]
-            }
-            ClickTarget::ModelChip => self.run_builtin(BuiltinAction::ModelPicker),
-            ClickTarget::AgentChip | ClickTarget::TasksHint => {
-                self.run_builtin(BuiltinAction::Tasks)
-            }
-            ClickTarget::AutoScrollChip => self.run_builtin(BuiltinAction::ResumeAutoScroll),
             ClickTarget::ToastClose(id) => {
                 self.lua_event_handle.toast_event(id, ToastEvent::Dismissed);
                 vec![]
@@ -2768,7 +2746,7 @@ impl App {
                     }
                     KeyCode::Esc => {
                         if let Some(t) = self.last_esc.take()
-                            && t.elapsed() < self.status_bar.flash_duration
+                            && t.elapsed() < self.ui_config.flash_duration()
                         {
                             if self.focused_can_cancel() {
                                 self.handle_cancel()
@@ -4396,12 +4374,6 @@ impl App {
                 Cadence::after(MIDDLE_SCROLL_INTERVAL),
             ),
             Cadence::any(self.overlays().into_iter().map(Overlay::cadence)),
-            StatusBar::cadence(
-                self.status_for_chat(self.active_chat),
-                self.restoring.load(Ordering::Relaxed),
-                self.focused_retry().is_some(),
-                self.storage_status,
-            ),
             self.bar_cadence(),
             self.selection_state
                 .as_ref()

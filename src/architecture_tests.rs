@@ -36,6 +36,46 @@ const FORBIDDEN_RUST_USAGE_UI_IDENTIFIERS: &[&str] = &[
     "usage_readout",
     "usage_slot",
 ];
+/// The retired Rust top and status bars, which the bundled `bars` plugin
+/// draws now.
+const FORBIDDEN_RUST_BAR_IDENTIFIERS: &[&str] = &[
+    "StatusBar",
+    "StatusBarContext",
+    "UsageStats",
+    "PermissionChip",
+    "ModeChip",
+    "ThinkingChip",
+    "ModelChip",
+    "AgentChip",
+    "TasksHint",
+    "AutoScrollChip",
+    "subagent_label",
+    "render_status_bar",
+    "render_top_bar",
+    "STORAGE_DISCONNECTED_LABEL",
+    "MODEL_SWITCH_QUEUED",
+];
+/// Labels the retired Rust bars drew, rejected anywhere in a string literal.
+const FORBIDDEN_RUST_BAR_LABELS: &[&str] = &[
+    "[yolo]",
+    "[normal]",
+    "[fast]",
+    "[workflow]",
+    "[restricted]",
+    "auto-scroll paused",
+    "storage disconnected",
+    "to see tasks",
+    "[switch queued]",
+    "[thinking",
+];
+/// `(file, label, reason)`: a string that holds a bar label but is no bar
+/// presentation.
+const ALLOWED_RUST_BAR_LABELS: &[(&str, &str, &str)] = &[(
+    "makima-ui/src/event_loop/runtime.rs",
+    "storage disconnected",
+    "the notice for an action an outage stopped",
+)];
+const BARS_PLUGIN: &str = "plugins/bars/init.lua";
 /// Built-in provider ids, which Rust must not name: every provider is
 /// registered from Lua by `plugins/providers`.
 const PROVIDER_IDS: &[&str] = &[
@@ -370,6 +410,32 @@ fn rust_frontends_do_not_own_usage_presentation() {
             !source.strings.iter().any(|value| value == "/usage"),
             "{path} contains retired Rust `/usage` command literal"
         );
+    }
+}
+
+#[test]
+fn rust_frontends_do_not_own_bar_presentation() {
+    assert!(
+        Path::new(BARS_PLUGIN).is_file(),
+        "bundled bars plugin is missing"
+    );
+    for source in production_sources(&["makima-ui/src"]).expect(SOURCE_SCAN_ERROR) {
+        let path = source.path.to_string_lossy();
+        for identifier in FORBIDDEN_RUST_BAR_IDENTIFIERS {
+            assert!(
+                !source.identifiers.iter().any(|name| name == identifier),
+                "{path} contains retired Rust bar identifier `{identifier}`"
+            );
+        }
+        for label in FORBIDDEN_RUST_BAR_LABELS {
+            let allowed = ALLOWED_RUST_BAR_LABELS
+                .iter()
+                .any(|(file, allowed, _)| source.path == Path::new(file) && allowed == label);
+            assert!(
+                allowed || !source.strings.iter().any(|value| value.contains(label)),
+                "{path} contains retired Rust bar label `{label}`"
+            );
+        }
     }
 }
 

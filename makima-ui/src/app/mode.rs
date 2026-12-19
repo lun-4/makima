@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::agent::QueuedMessage;
 use crate::theme;
 use makima_agent::{AgentInput, AgentMode, ModeDef, ModeId, ModeRegistry};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 
 use super::{App, Notice};
 
@@ -201,28 +201,6 @@ impl App {
         // `msg.text` is already `@`-expanded at submit time (`submit_prompt`);
         // no second expansion here.
         AgentInput::new(msg.text.clone(), msg.images.clone())
-    }
-
-    pub(super) fn mode_label(&self) -> (Cow<'static, str>, Style) {
-        let label: Cow<'static, str> = if self.is_bash_input() {
-            "[BASH]".into()
-        } else if let Some(config) = self.focused_config() {
-            config
-                .mode_def
-                .as_ref()
-                .map_or_else(
-                    || config.mode.id().key().to_owned(),
-                    |mode| mode.label.to_string(),
-                )
-                .into()
-        } else {
-            self.focused_mode()
-                .label(&self.lua_event_handle.mode_registry())
-        };
-        let style = Style::new()
-            .fg(self.effective_mode_color())
-            .add_modifier(Modifier::BOLD);
-        (label, style)
     }
 
     pub(crate) fn is_bash_input(&self) -> bool {

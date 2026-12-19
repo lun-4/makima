@@ -92,11 +92,15 @@ impl App {
         session_has_content(&self.state.projection)
     }
 
-    pub(crate) fn sync_writer_warning(&mut self) -> crate::repaint::Dirty {
+    pub(crate) fn sync_writer_warning(&mut self) -> Dirty {
         let warning = self
             .journal()
             .and_then(|journal| journal.persistence_error());
-        self.status_bar.set_writer_warning(warning)
+        if self.writer_warning == warning {
+            return Dirty::NO;
+        }
+        self.writer_warning = warning;
+        Dirty::YES
     }
 
     pub(crate) fn persist_input(&mut self) {

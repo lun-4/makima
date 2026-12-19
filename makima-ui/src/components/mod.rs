@@ -27,7 +27,6 @@ pub mod queue_panel;
 pub(crate) mod scrollbar;
 pub(crate) mod search_modal;
 pub(crate) mod split_layout;
-pub mod status_bar;
 pub(crate) mod streaming_content;
 pub(crate) mod theme_picker;
 pub(crate) mod thinking;
@@ -250,9 +249,8 @@ impl PartialEq for Status {
 pub struct RetryInfo {
     pub attempt: u32,
     pub message: String,
-    pub deadline: Instant,
-    /// The same deadline as unix milliseconds, taken once so every view of
-    /// it agrees.
+    /// The deadline as unix milliseconds, taken once so every view of it
+    /// agrees.
     pub deadline_ms: u64,
 }
 
@@ -264,7 +262,6 @@ impl RetryInfo {
         Self {
             attempt,
             message,
-            deadline: Instant::now() + delay,
             deadline_ms: now_ms + delay.as_millis() as u64,
         }
     }

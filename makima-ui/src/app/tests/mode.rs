@@ -155,24 +155,23 @@ fn load_session_clears_plan() {
 #[test_case(false, true; "normal_to_yolo")]
 #[test_case(true, true; "yolo_current_choice")]
 #[test_case(true, false; "yolo_to_normal")]
-fn permission_chip_menu_sets_explicit_value(current: bool, enabled: bool) {
+fn permission_menu_sets_explicit_value(current: bool, enabled: bool) {
     let mut app = test_app();
     app.permissions.set_yolo(current);
-    let rows = rendered_area(&mut app);
-    let chip = if current { "[yolo]" } else { "[normal]" };
-    assert!(rows.last().unwrap().contains(chip));
-    assert!(click_target(&mut app, ClickTarget::PermissionChip).is_empty());
+    assert_eq!(session_view(&app).yolo, current);
+    assert!(app.run_builtin(BuiltinAction::PermissionMenu).is_empty());
     assert_eq!(app.permissions.is_yolo(), current);
     assert!(app.menu.is_open());
     assert!(click_target(&mut app, ClickTarget::MenuRow(u16::from(enabled))).is_empty());
     assert_eq!(app.permissions.is_yolo(), enabled);
+    assert_eq!(session_view(&app).yolo, enabled);
     assert!(!app.menu.is_open());
 }
 
 #[test]
 fn menu_mode_row_emits_change_mode() {
     let mut app = test_app();
-    click_target(&mut app, ClickTarget::ModeChip);
+    app.run_builtin(BuiltinAction::ModeMenu);
     render_app(&mut app, 100, 40);
     let actions = click_target(&mut app, ClickTarget::MenuRow(1));
     assert!(matches!(actions.as_slice(), [Action::ChangeMode(_)]));

@@ -118,7 +118,7 @@ impl App {
             StoreStatus::Disconnected { since_ms } => (false, Some(since_ms)),
         };
         set_opt_text(refusal, self.storage_refusal.as_deref());
-        set_opt_text(&mut view.save_error, self.status_bar.writer_warning());
+        set_opt_text(&mut view.save_error, self.writer_warning.as_deref());
         set_text(&mut view.cwd, &self.git_branch.cwd().to_string_lossy());
         set_opt_text(&mut view.branch, self.git_branch.branch());
         view.total_cost = self.session_cost();

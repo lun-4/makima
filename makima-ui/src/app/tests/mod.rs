@@ -49,8 +49,8 @@ use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::test_support::EventHandleTestExt;
 use makima_lua::test_support::{HintWriterHandle, hint_writer_pair};
 use makima_lua::{
-    BarReader, BuiltinAction, CommandArgumentItem, HintReader, KeymapReader, NoticeLevel,
-    ToastReader,
+    AgentStatus, AgentView, BarReader, BuiltinAction, CommandArgumentItem, HintReader,
+    KeymapReader, NoticeLevel, SessionView, ToastReader,
 };
 use makima_providers::PreparedProvider;
 use makima_providers::model::FastSupport;
@@ -74,6 +74,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
@@ -997,7 +998,6 @@ fn cancels(app: &App, actions: &[Action]) -> bool {
 
 const STRATEGY_FAILURE: &str = "no compaction strategy is available";
 
-const SPINNER_GLYPHS: &str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 const COMPACTION_STRATEGY: &str = "summary";
 const CHECKPOINT_SUMMARY: &str = "The parser fix landed; next run the tests.";
 const OLD_QUESTION: &str = "what broke the parser?";
@@ -1037,12 +1037,11 @@ fn show_old_conversation(chat: &mut Chat) {
     ));
 }
 
-/// The screen and whether the status bar spins.
+/// The screen and whether the focused chat's view says it is busy, which
+/// spins the bar.
 fn compaction_screen(app: &mut App) -> (String, bool) {
     let rows = rendered_rows(app, SCREEN.width, SCREEN.height);
-    let spinning = rows
-        .last()
-        .is_some_and(|status| status.chars().any(|ch| SPINNER_GLYPHS.contains(ch)));
+    let spinning = agent_view(app, app.active_chat).status == AgentStatus::Streaming;
     (rows.join("\n"), spinning)
 }
 
@@ -1354,6 +1353,20 @@ fn render_app(app: &mut App, width: u16, height: u16) {
 fn hit_center(app: &App, target: ClickTarget) -> (u16, u16) {
     let rect = app.hits.rect_of(target).expect("target is registered");
     (rect.x + rect.width / 2, rect.y + rect.height / 2)
+}
+
+/// What a bar plugin reads about chat {index}.
+fn agent_view(app: &App, index: usize) -> AgentView {
+    let mut view = AgentView::default();
+    app.fill_agent_view(&app.session_key, index, &mut view);
+    view
+}
+
+/// What a bar plugin reads about the focused session.
+fn session_view(app: &App) -> SessionView {
+    let mut view = SessionView::default();
+    app.fill_session_view(true, &mut view);
+    view
 }
 
 fn click_target(app: &mut App, target: ClickTarget) -> Vec<Action> {
