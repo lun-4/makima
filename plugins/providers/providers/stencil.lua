@@ -221,8 +221,6 @@ local function token_grant(ctx, fields, previous)
   }
 end
 
--- Opens the authorize page and exchanges the pasted redirect for tokens.
--- Nothing is stored until the tokens arrive.
 local function random_token(count)
   local bytes, err = makima.crypto.random_bytes(count)
   if not bytes then
@@ -231,6 +229,8 @@ local function random_token(count)
   return base64url(bytes)
 end
 
+-- Opens the authorize page and exchanges the pasted redirect for tokens.
+-- Nothing is stored until the tokens arrive.
 local function login(ctx, ui)
   local verifier, verifier_err = random_token(VERIFIER_BYTES)
   if not verifier then
