@@ -55,6 +55,7 @@ const PROVIDER_IDS: &[&str] = &[
     "openrouter",
     "regolo",
     "requesty",
+    "stencil",
     "synthetic",
     "tensorx",
     "vertex",

@@ -52,6 +52,7 @@ jiff = { workspace = true }
 humantime = { workspace = true }
 isahc = { workspace = true }
 htmd = { workspace = true }
+getrandom = { workspace = true }
 hmac = { workspace = true }
 open = { workspace = true }
 sha2 = { workspace = true }

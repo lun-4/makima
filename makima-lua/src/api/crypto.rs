@@ -1,4 +1,5 @@
-//! Hash primitives on binary strings, enough for request signing (SigV4) in Lua.
+//! Hash primitives on binary strings, enough for request signing (SigV4) in Lua,
+//! plus secure random bytes for OAuth PKCE verifiers and states.
 
 use hmac::{Hmac, Mac};
 use makima_lua_macro::{lua_fn, lua_table};
@@ -6,6 +7,8 @@ use mlua::{Lua, Result as LuaResult, String as LuaString};
 use sha2::{Digest, Sha256};
 
 use crate::api::util::lua_serde::LuaBytes;
+
+const MAX_RANDOM_BYTES: usize = 1024;
 
 /// SHA-256 digest of {data}, as 32 raw bytes.
 ///
@@ -33,15 +36,34 @@ fn hmac_sha256(lua: &Lua, key: LuaBytes, data: LuaBytes) -> LuaResult<LuaString>
     lua.create_string(mac.finalize().into_bytes())
 }
 
+/// {count} bytes from the operating system's secure random source.
+///
+/// @param count integer How many bytes, at most 1024.
+/// @return (string) Raw random bytes.
+/// @example
+/// local verifier = makima.crypto.random_bytes(32)
+#[lua_fn]
+fn random_bytes(lua: &Lua, count: usize) -> LuaResult<LuaString> {
+    if count > MAX_RANDOM_BYTES {
+        return Err(mlua::Error::runtime(format!(
+            "crypto.random_bytes: {count} exceeds the maximum of {MAX_RANDOM_BYTES}"
+        )));
+    }
+    let mut bytes = vec![0; count];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| mlua::Error::runtime(format!("crypto.random_bytes: {e}")))?;
+    lua.create_string(bytes)
+}
+
 lua_table! {
-    /// Hashing on binary strings. Digests come back as raw bytes, not hex.
-    /// Both functions accept strings and Luau buffers.
+    /// Hashing on binary strings and secure random bytes. Digests come back
+    /// as raw bytes, not hex. The hash functions accept strings and Luau buffers.
     ///
     /// ```lua
     /// local signature = makima.crypto.hmac_sha256(key, makima.crypto.sha256(body))
     /// ```
     "makima.crypto" => pub(crate) fn create_crypto_table(), DOCS [
-        sha256, hmac_sha256,
+        sha256, hmac_sha256, random_bytes,
     ]
 }
 
@@ -88,6 +110,24 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(hex(&mac.as_bytes()), expected);
+    }
+
+    #[test_case(0 ; "empty")]
+    #[test_case(32 ; "pkce_verifier")]
+    fn random_bytes_returns_requested_length(count: usize) {
+        let lua = Lua::new();
+        let bytes: LuaString = function(&lua, "random_bytes").call(count).unwrap();
+        assert_eq!(bytes.as_bytes().len(), count);
+    }
+
+    #[test]
+    fn random_bytes_over_limit_throws() {
+        let lua = Lua::new();
+        assert!(
+            function(&lua, "random_bytes")
+                .call::<LuaString>(MAX_RANDOM_BYTES + 1)
+                .is_err()
+        );
     }
 
     #[test]

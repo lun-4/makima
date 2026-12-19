@@ -354,6 +354,21 @@ Requesty routes across many models with one key, including managed routing polic
 
 No curated models. The provider lists them once it is configured.
 
+### Stencil (omp pass)
+
+- **Id**: `stencil`
+- **Env vars**: `STENCIL_CLOUD_URL`, `STENCIL_AUTH_URL`
+- **API**: `https://cloud.stencil.so`
+- **Login**: `makima auth login stencil` (stencil.so account (omp pass))
+
+| Tier | Model | Pricing (in/out per 1M tokens) | Limits |
+|------|-------|-------------------------------|--------|
+| weak | **deepseek/deepseek-v4.1-flash** (default) | $0.15 / $0.60 | 1048K ctx / 384K out |
+| medium | **openai/gpt-6.2-sol** (default) | $2.00 / $10.00 | 1050K ctx / 128K out |
+| strong | **anthropic/claude-opus-5-5** (default) | $4.00 / $20.00 | 1000K ctx / 128K out |
+
+Stencil Cloud serves the omp pass models. Run `makima auth login stencil` and sign in to your stencil.so account. The browser then lands on a `127.0.0.1` page that does not load: paste its URL back into makima. Any stencil.so account can use `meta/muse-glimmer-1.5` for free; the other models need an omp pass. Claude models use the Anthropic Messages API, OpenAI models use Responses, and the rest use Chat Completions. `STENCIL_CLOUD_URL` and `STENCIL_AUTH_URL` point at another deployment.
+
 ### Ollama
 
 - **Id**: `ollama`
