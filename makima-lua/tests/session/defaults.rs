@@ -89,7 +89,7 @@ fn first_thinking_choice_also_saves_the_running_model() {
     let shown: Vec<String> = flashes
         .try_iter()
         .filter_map(|action| match action {
-            UiAction::Flash(message) => Some(message),
+            UiAction::Notice { text: message, .. } => Some(message),
             _ => None,
         })
         .collect();

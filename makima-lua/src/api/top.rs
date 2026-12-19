@@ -23,7 +23,6 @@ use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::runtime::{DeferQueue, DeferredCallback};
 
 const HOST_NOTICE_SOURCE: &str = "makima";
-const WARN_LEVEL: &str = "warn";
 
 /// The one `makima.notify` override for the whole process. `create_makima_global`
 /// runs per plugin load, so an override stored on the `makima` table itself would
@@ -33,11 +32,38 @@ const WARN_LEVEL: &str = "warn";
 #[derive(Default)]
 pub(crate) struct NotifyHandler(pub(crate) Mutex<Option<(Arc<str>, RegistryKey)>>);
 
+/// How serious a notice is. A notice without one is `Info`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NoticeLevel {
+    #[default]
+    Info,
+    Warn,
+    Error,
+}
+
+impl NoticeLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+}
+
+from_lua_serde!(NoticeLevel);
+into_lua_serde!(NoticeLevel);
+
 /// `makima.notify` options: `title` labels the notice, the rest reaches the
 /// handler untouched.
 #[derive(Serialize, Deserialize)]
 struct NotifyOpts {
     title: Option<String>,
+    key: Option<String>,
+    timeout_ms: Option<u64>,
+    session_id: Option<String>,
+    agent_id: Option<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, LuaJson>,
 }
@@ -128,22 +154,20 @@ lua_class! {
     "makima.Timer" => Timer, TIMER_DOCS [stop]
 }
 
-/// Show a one line notice. By default it goes to `makima.ui.flash`, with
-/// `{opts.title}` in front of the message when you pass one. A run with
-/// no UI, such as `makima --print` or the sdk, logs the notice instead of
-/// dropping it.
+/// Show a one line notice. By default the notice goes to the frontend,
+/// with `{opts.title}` in front of the message when you pass one: the TUI
+/// shows it in the status bar, and a run with no UI, such as
+/// `makima --print` or the sdk, writes it to stderr.
 ///
 /// There is one handler for the whole process. Once a plugin calls
 /// `makima.set_notify_handler`, notices from every plugin go through it.
-/// That is how a UI plugin turns flashes into stacked toasts without
+/// That is how a UI plugin turns notices into stacked toasts without
 /// any of the callers knowing about it.
 ///
-/// {level} reaches the handler untouched, and the default ignores it.
-///
 /// @param msg string Notice text.
-/// @param level string? Optional. Severity name such as "info", "warn" or "error".
-/// @param opts table? Optional. `title` (string) labels the notice. Free form otherwise.
-/// @return
+/// @param level string? Optional. "info" (the default), "warn" or "error". Any other name raises an error.
+/// @param opts table? Optional. `title` (string) labels the notice. `key` (string), `timeout_ms` (integer), `session_id` (string) and `agent_id` (string) are hints for the handler. Other keys reach the handler untouched.
+/// @return (boolean|nil, string|nil) true, or nil and an error when the calling invocation has expired.
 /// @example
 /// makima.notify("saved!")
 /// makima.notify("build failed", "error", { title = "make" })
@@ -153,11 +177,19 @@ fn notify(
     #[ctx] tx: Option<flume::Sender<UiAction>>,
     #[ctx] plugin: Arc<str>,
     msg: String,
-    level: Option<String>,
+    level: Option<NoticeLevel>,
     opts: Option<NotifyOpts>,
-) -> LuaResult<()> {
-    crate::runtime::validate_plugin_effect(lua).map_err(mlua::Error::runtime)?;
-    deliver_notice(lua, tx.as_ref(), &plugin, msg, level, opts)
+) -> LuaResult<Pair<bool>> {
+    try_pair!(crate::runtime::validate_plugin_effect(lua));
+    try_pair!(deliver_notice(
+        lua,
+        tx.as_ref(),
+        &plugin,
+        msg,
+        level.unwrap_or_default(),
+        opts
+    ));
+    Ok((Some(true), None))
 }
 
 /// A host notice, delivered like `makima.notify` from the host itself.
@@ -171,7 +203,7 @@ pub(crate) fn warn_host(lua: &Lua, msg: String) {
         tx.as_ref(),
         HOST_NOTICE_SOURCE,
         msg,
-        Some(WARN_LEVEL.into()),
+        NoticeLevel::Warn,
         None,
     ) {
         tracing::warn!(%error, "host notice failed");
@@ -183,7 +215,7 @@ fn deliver_notice(
     tx: Option<&flume::Sender<UiAction>>,
     plugin: &str,
     msg: String,
-    level: Option<String>,
+    level: NoticeLevel,
     opts: Option<NotifyOpts>,
 ) -> LuaResult<()> {
     let title = opts.as_ref().and_then(|opts| opts.title.clone());
@@ -200,11 +232,13 @@ fn deliver_notice(
         if owner.is_alive() {
             crate::runtime::bind_plugin_owner(lua, owner_plugin, owner)?;
         }
-        // A broken override must not swallow the message, so fall through.
-        match func.call::<()>((msg.clone(), level.clone(), opts)) {
-            Ok(()) => return Ok(()),
+        // A handler that declines with `false`, or a broken one, must not
+        // swallow the message, so both fall through to the default.
+        match func.call::<Value>((msg.clone(), level, opts)) {
+            Ok(Value::Boolean(false)) => {}
+            Ok(_) => return Ok(()),
             Err(e) => {
-                tracing::warn!(error = %e, "makima.notify handler failed; falling through to flash");
+                tracing::warn!(error = %e, "makima.notify handler failed; falling through to the default");
             }
         }
     }
@@ -212,23 +246,34 @@ fn deliver_notice(
         Some(title) => format!("{title}: {msg}"),
         None => msg,
     };
-    if ui_send(tx, UiAction::Flash(text.clone())).is_err() {
-        tracing::info!(plugin = %plugin, level = level.as_deref(), "{text}");
+    if ui_send(
+        tx,
+        UiAction::Notice {
+            text: text.clone(),
+            level,
+        },
+    )
+    .is_err()
+    {
+        tracing::info!(plugin = %plugin, level = level.as_str(), "{text}");
     }
     Ok(())
 }
 
 /// Install the handler that every `makima.notify` call in the process goes
-/// through, in place of the default flash. Pass `nil` to put the default
+/// through, in place of the default notice. Pass `nil` to put the default
 /// back.
 ///
-/// The handler runs on the Lua thread, so keep it short and hand real
-/// work to `makima.async.run`. If it raises an error, the error is logged
-/// and the notice falls back to `makima.ui.flash`, so the user still sees
-/// it. Unloading the plugin that installed the handler also restores the
-/// default.
+/// The handler gets the message, the level name ("info" when the caller
+/// gave none) and the caller's opts. It runs on the Lua thread, so keep it
+/// short and hand real work to `makima.async.run`. A handler that returns
+/// `false` declines the notice, and the default sends it to the frontend
+/// instead; any other return value means the handler took it. If the
+/// handler raises an error, the error is logged and the default runs too,
+/// so the user still sees the notice. Unloading the plugin that installed
+/// the handler also restores the default.
 ///
-/// @param handler function|nil Handler `function(msg, level?, opts?)`, or nil.
+/// @param handler function|nil Handler `function(msg, level, opts?)`, or nil. Return `false` from it to decline a notice.
 /// @return (boolean|nil, string|nil) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
 /// @example
 /// local Toast = require("makima.toast")
@@ -305,6 +350,10 @@ mod tests {
     use super::*;
 
     const BY_FUNCTION: &str = "makima.set_notify_handler(function(msg) seen = msg end)";
+    const EXPIRED_INVOCATION: &str = AgentApiError::InvocationExpired.message();
+    const NOTICE: &str = "hi";
+    const EXTENDED_OPTS_SEEN: &str = "hi|info|make|build|1500|session-1|agent-1|kept";
+    const UNKNOWN_LEVEL_ERR: &str = "unknown variant `fatal`";
     const BY_ASSIGNMENT: &str = "makima.notify = function(msg) seen = msg end";
 
     /// Builds one plugin's `makima` table under the global {plugin}, wired the
@@ -335,37 +384,41 @@ mod tests {
         lua.globals().set(plugin, makima).unwrap();
     }
 
-    fn flashed(rx: &flume::Receiver<UiAction>) -> String {
-        match rx.try_recv().expect("a flash") {
-            UiAction::Flash(msg) => msg,
-            _ => panic!("expected Flash"),
+    fn try_notice(rx: &flume::Receiver<UiAction>) -> Option<(String, NoticeLevel)> {
+        match rx.try_recv().ok()? {
+            UiAction::Notice { text, level } => Some((text, level)),
+            _ => panic!("expected Notice"),
         }
+    }
+
+    fn noticed(rx: &flume::Receiver<UiAction>) -> String {
+        try_notice(rx).expect("a notice").0
     }
 
     #[test_case("" ; "no handler installed")]
     #[test_case("makima.set_notify_handler(function() end) makima.set_notify_handler(nil)" ; "handler removed again")]
-    fn notify_falls_back_to_flash(prelude: &str) {
+    fn notify_falls_back_to_the_default(prelude: &str) {
         let lua = Lua::new();
         let (tx, rx) = flume::unbounded();
         install(&lua, Some(tx), "makima");
         lua.load(format!(r#"{prelude} makima.notify("hi")"#))
             .exec()
             .unwrap();
-        assert_eq!(flashed(&rx), "hi");
+        assert_eq!(noticed(&rx), "hi");
     }
 
     #[test]
-    fn notify_title_labels_the_flash() {
+    fn notify_title_labels_the_notice() {
         let lua = Lua::new();
         let (tx, rx) = flume::unbounded();
         install(&lua, Some(tx), "makima");
         lua.load(r#"makima.notify("hi", nil, { title = "make" })"#)
             .exec()
             .unwrap();
-        assert_eq!(flashed(&rx), "make: hi");
+        assert_eq!(noticed(&rx), "make: hi");
     }
 
-    /// Headless runs (`makima --print`, sdk) have no UI to flash to, and a plugin
+    /// Headless runs (`makima --print`, sdk) have no UI to show it, and a plugin
     /// should not have to care.
     #[test]
     fn notify_without_a_ui_is_not_an_error() {
@@ -414,13 +467,92 @@ mod tests {
         clear_notify_handler(&lua, "makima");
         lua.load(r#"makima.notify("still routed")"#).exec().unwrap();
         assert_eq!(lua.globals().get::<String>("seen").unwrap(), "still routed");
-        assert!(rx.try_recv().is_err(), "the handler took it, not the flash");
+        assert!(
+            rx.try_recv().is_err(),
+            "the handler took it, not the default"
+        );
 
         clear_notify_handler(&lua, "makima_b");
-        lua.load(r#"makima.notify("back to flash")"#)
+        lua.load(r#"makima.notify("back to default")"#)
             .exec()
             .unwrap();
-        assert_eq!(flashed(&rx), "back to flash");
+        assert_eq!(noticed(&rx), "back to default");
+    }
+
+    #[test]
+    fn notify_expired_invocation_returns_error_pair() {
+        let lua = Lua::new();
+        let (tx, rx) = flume::unbounded();
+        install(&lua, Some(tx), "makima");
+        let scope = crate::runtime::TaskScope::detached(&lua);
+        crate::runtime::lock_cell(scope.handle()).scope_alive = false;
+        let (ok, err): (Option<bool>, Option<String>) = lua
+            .load(format!(r#"return makima.notify("{NOTICE}")"#))
+            .eval()
+            .unwrap();
+        assert_eq!(ok, None);
+        assert_eq!(err.as_deref(), Some(EXPIRED_INVOCATION));
+        assert!(try_notice(&rx).is_none());
+    }
+
+    #[test_case("return false", true ; "declined with false")]
+    #[test_case("error('broken handler')", true ; "raised an error")]
+    #[test_case("return nil", false ; "returned nil")]
+    #[test_case("return true", false ; "returned true")]
+    fn notify_handler_false_or_error_falls_through(handler_body: &str, falls_through: bool) {
+        let lua = Lua::new();
+        let (tx, rx) = flume::unbounded();
+        install(&lua, Some(tx), "makima");
+        let (ok, err): (Option<bool>, Option<String>) = lua
+            .load(format!(
+                r#"
+                makima.set_notify_handler(function() {handler_body} end)
+                return makima.notify("{NOTICE}", "warn")
+            "#
+            ))
+            .eval()
+            .unwrap();
+        assert_eq!((ok, err), (Some(true), None));
+        let expected = falls_through.then(|| (NOTICE.to_owned(), NoticeLevel::Warn));
+        assert_eq!(try_notice(&rx), expected);
+    }
+
+    #[test]
+    fn notify_handler_receives_extended_opts() {
+        let lua = Lua::new();
+        let (tx, _rx) = flume::unbounded();
+        install(&lua, Some(tx), "makima");
+        let seen: String = lua
+            .load(format!(
+                r#"
+                local seen
+                makima.set_notify_handler(function(msg, level, opts)
+                    seen = table.concat({{
+                        msg, level, opts.title, opts.key, tostring(opts.timeout_ms),
+                        opts.session_id, opts.agent_id, opts.custom,
+                    }}, "|")
+                end)
+                makima.notify("{NOTICE}", nil, {{
+                    title = "make", key = "build", timeout_ms = 1500,
+                    session_id = "session-1", agent_id = "agent-1", custom = "kept",
+                }})
+                return seen
+            "#
+            ))
+            .eval()
+            .unwrap();
+        assert_eq!(seen, EXTENDED_OPTS_SEEN);
+    }
+
+    #[test]
+    fn notify_rejects_an_unknown_level() {
+        let lua = Lua::new();
+        install(&lua, None, "makima");
+        let err = lua
+            .load(format!(r#"makima.notify("{NOTICE}", "fatal")"#))
+            .exec()
+            .expect_err("an unknown level is a programmer error");
+        assert!(format!("{err}").contains(UNKNOWN_LEVEL_ERR), "{err}");
     }
 
     #[test]

@@ -403,7 +403,7 @@ async fn managed_test_session(
         }})
         makima.api.create_autocmd("TurnEnd", {{
             callback = function(ev)
-                makima.ui.flash("{ACP_TURN_END}" .. ev.data.session_id)
+                makima.notify("{ACP_TURN_END}" .. ev.data.session_id)
             end,
         }})
     "#,

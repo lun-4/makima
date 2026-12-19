@@ -652,7 +652,7 @@ fn plugins_loaded_init(callback_body: &str) -> String {
         r#"makima.api.create_autocmd("{PLUGINS_LOADED_EVENT}", {{ callback = function(ev)
             {callback_body}
         end }})
-        makima.ui.flash(tostring({BUILTIN_COMMAND_PROBE}))"#
+        makima.notify(tostring({BUILTIN_COMMAND_PROBE}))"#
     )
 }
 
@@ -673,7 +673,9 @@ fn host_after_init(init: &str) -> (PluginHost, flume::Receiver<UiAction>) {
 /// one), so only flashes count.
 fn next_flash(rx: &flume::Receiver<UiAction>) -> String {
     loop {
-        if let UiAction::Flash(message) = rx.recv_timeout(HANG_GUARD).expect("no flash arrived") {
+        if let UiAction::Notice { text: message, .. } =
+            rx.recv_timeout(HANG_GUARD).expect("no flash arrived")
+        {
             return message;
         }
     }
@@ -682,7 +684,7 @@ fn next_flash(rx: &flume::Receiver<UiAction>) -> String {
 #[test]
 fn plugins_loaded_fires_once_after_builtins_and_not_before() {
     let init = plugins_loaded_init(&format!(
-        "makima.ui.flash(tostring({BUILTIN_COMMAND_PROBE}) .. '|' .. #ev.data.plugins)"
+        "makima.notify(tostring({BUILTIN_COMMAND_PROBE}) .. '|' .. #ev.data.plugins)"
     ));
     let (_host, rx) = host_after_init(&format!("makima.setup({{}})\n{init}"));
 
@@ -695,7 +697,7 @@ fn plugins_loaded_fires_once_after_builtins_and_not_before() {
     assert!(plugin_count.parse::<usize>().unwrap() > 0);
     assert!(
         !rx.try_iter()
-            .any(|action| matches!(action, UiAction::Flash(_))),
+            .any(|action| matches!(action, UiAction::Notice { .. })),
         "the event fires exactly once"
     );
 }
@@ -704,7 +706,7 @@ fn plugins_loaded_fires_once_after_builtins_and_not_before() {
 fn plugins_loaded_registration_overrides_the_builtin() {
     let init = plugins_loaded_init(&format!(
         r#"makima.keymap.set("n", "{BUILTIN_KEY}", function() end)
-        makima.ui.flash("{OVERRIDE_FLASH}")"#
+        makima.notify("{OVERRIDE_FLASH}")"#
     ));
     let (host, rx) = host_after_init(&format!("makima.setup({{}})\n{init}"));
     assert_eq!(next_flash(&rx), UNLOADED_FLASH);

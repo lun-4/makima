@@ -1467,7 +1467,9 @@ fn copy_typed_command_scenario(policy: Option<&str>) {
         Some(policy) => format!("source file.txt|destination folder/|{policy}"),
         None => "source file.txt|destination folder/|".to_owned(),
     };
-    assert!(matches!(message, makima_lua::UiAction::Flash(value) if value == expected_flash));
+    assert!(
+        matches!(message, makima_lua::UiAction::Notice { text: value, .. } if value == expected_flash)
+    );
     assert_eq!(copy_tree(fixture.root.path()), before_tree);
 }
 
@@ -1508,7 +1510,9 @@ fn copy_typed_completion_destination_policy(
         &fixture.actions,
         "copy policy handler did not record invocation",
     );
-    assert!(matches!(message, makima_lua::UiAction::Flash(value) if value == expected_flash));
+    assert!(
+        matches!(message, makima_lua::UiAction::Notice { text: value, .. } if value == expected_flash)
+    );
     assert_eq!(copy_tree(fixture.root.path()), before_tree);
 }
 

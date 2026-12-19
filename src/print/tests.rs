@@ -929,7 +929,7 @@ fn print_root_starts_on_its_discovered_provider() {
                     for _, model in ipairs(assert(assert(ctx:agent()):available_models(ctx))) do
                         found = found or (model.provider == "{DISCOVERY_PROVIDER}" and model.id == "{DISCOVERY_MODEL_ID}")
                     end
-                    makima.ui.flash(tostring(found))
+                    makima.notify(tostring(found))
                 end,
             }})
         "#
@@ -997,9 +997,9 @@ fn turn_end_autocmd_reads_its_own_print_session() {
         makima.api.create_autocmd("TurnEnd", { callback = function(ev)
             local msgs, err = makima.session.messages({ session = ev.data.session_id })
             if err then
-                makima.ui.flash(err)
+                makima.notify(err)
             else
-                makima.ui.flash(msgs[1].role .. "|" .. msgs[1].content[1].text)
+                makima.notify(msgs[1].role .. "|" .. msgs[1].content[1].text)
             end
         end })
     "#;
@@ -1171,7 +1171,7 @@ fn print_turn_uses_initialized_config(nested: bool, outcome: &str) {
             makima.api.create_autocmd("{PRINT_RUNNER_AUTOCMD}", {{
                 callback = function(_, ctx)
                     local ok, err = makima.api.run_command(ctx, "/cd {cwd}")
-                    makima.ui.flash(tostring(ok) .. "|" .. tostring(err))
+                    makima.notify(tostring(ok) .. "|" .. tostring(err))
                 end,
             }})
         "#,
@@ -1190,7 +1190,7 @@ fn print_turn_uses_initialized_config(nested: bool, outcome: &str) {
                 callback = function(ev, ctx)
                     local plan, plan_err = ev.agent:set_mode(ctx, "plan")
                     local build, build_err = ev.agent:set_mode(ctx, "build")
-                    makima.ui.flash(tostring(plan or plan_err) .. "|" .. tostring(build or build_err))
+                    makima.notify(tostring(plan or plan_err) .. "|" .. tostring(build or build_err))
                 end,
             }})
         "#
@@ -1240,7 +1240,7 @@ fn print_turn_uses_initialized_config(nested: bool, outcome: &str) {
                     assert(assert(child:config(ctx)).options.workflow == "enabled")
                     assert(assert(root:config(ctx)).options.workflow == "enabled")
                     assert(child:close(ctx))
-                    makima.ui.flash("{COMMAND_FINISHED}")
+                    makima.notify("{COMMAND_FINISHED}")
                 end,
             }})
         "#,

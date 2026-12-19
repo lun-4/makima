@@ -225,20 +225,20 @@ makima.api.register_command({
   handler = function(opts, ctx)
     local root, root_err = root_session(ctx)
     if not root then
-      makima.ui.flash(root_err)
+      makima.notify(root_err)
       return
     end
     local argument = reducer.trim(opts.args or "")
     local state, notice, verb = reconcile(root, ctx, "command", argument)
     if not state or notice then
-      makima.ui.flash("Goal: " .. tostring(notice))
+      makima.notify("Goal: " .. tostring(notice))
       return
     end
     if not verb then
       if argument == "pause" or argument == "clear" then
         root:remove_tool(ctx, KEY)
       end
-      makima.ui.flash(describe(state.record))
+      makima.notify(describe(state.record))
       return
     end
     local record = state.record
@@ -251,7 +251,7 @@ makima.api.register_command({
         if not paused then
           message = message .. "; could not pause the record: " .. tostring(pause_err)
         end
-        makima.ui.flash(message)
+        makima.notify(message)
         return
       end
     else
@@ -267,9 +267,9 @@ makima.api.register_command({
     -- No turn or queue entry is reserved by attachment or record publication.
     local sent, send_err = root:send(ctx, announcement, { when = "join" })
     if not sent then
-      makima.ui.flash("Goal is " .. record.state .. " but its announcement was not queued: " .. tostring(send_err))
+      makima.notify("Goal is " .. record.state .. " but its announcement was not queued: " .. tostring(send_err))
     elseif record.state == "capped" then
-      makima.ui.flash("Goal allowance exhausted; use /goal resume to extend it.")
+      makima.notify("Goal allowance exhausted; use /goal resume to extend it.")
     end
   end,
 })

@@ -254,7 +254,7 @@ makima.api.register_command({
   description = "Say hello from Lua",
   tui_only = false,
   handler = function()
-    makima.ui.flash("hello from a plugin!")
+    makima.notify("hello from a plugin!")
   end,
 })
 ```

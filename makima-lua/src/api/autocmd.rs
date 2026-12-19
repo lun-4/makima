@@ -814,7 +814,7 @@ mod tests {
                         if ev.data.fresh then
                             assert(durable:id() == ev.agent:id())
                             assert(durable:close(ctx))
-                            makima.ui.flash({FRESH_CLOSED:?})
+                            makima.notify({FRESH_CLOSED:?})
                             return
                         end
                         durable = ev.agent
@@ -822,7 +822,7 @@ mod tests {
                         assert(makima.ui.open_editor({CALLBACK_GATE:?}) == 0)
                         local closed, err = durable:close(ctx)
                         assert(closed == nil and err == ev.data.expected_error, err)
-                        makima.ui.flash({STALE_REJECTED:?})
+                        makima.notify({STALE_REJECTED:?})
                     end,
                 }}))
             "#,
@@ -865,7 +865,7 @@ mod tests {
             release.send(0).unwrap();
             assert!(matches!(
                 actions.recv_timeout(HANG_GUARD).unwrap(),
-                UiAction::Flash(message) if message == STALE_REJECTED
+                UiAction::Notice { text: message, .. } if message == STALE_REJECTED
             ));
             replacement.validate_live().unwrap();
             let after = manager.journal().checkpoint_snapshot().unwrap();
@@ -877,7 +877,7 @@ mod tests {
             events.fire_agent_autocmd(event, agent.clone(), serde_json::json!({ "fresh": true }));
             assert!(matches!(
                 actions.recv_timeout(HANG_GUARD).unwrap(),
-                UiAction::Flash(message) if message == FRESH_CLOSED
+                UiAction::Notice { text: message, .. } if message == FRESH_CLOSED
             ));
             assert!(!manager.is_live(agent.id()));
             assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());

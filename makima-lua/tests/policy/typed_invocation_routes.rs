@@ -26,7 +26,7 @@ const COMMAND_PLUGIN: &str = r#"
         handler = function(opts)
             local values = opts.values
             local tag = values.tag == nil and "<nil>" or values.tag
-            makima.ui.flash(table.concat({
+            makima.notify(table.concat({
                 opts.args,
                 table.concat(opts.fargs, ","),
                 values.label,
@@ -45,7 +45,7 @@ const GENERATION_A_PLUGIN: &str = r#"
         name = "/typed",
         tui_only = false,
         arguments = { { name = "value", type = "string" } },
-        handler = function(opts) makima.ui.flash("A:" .. opts.values.value) end,
+        handler = function(opts) makima.notify("A:" .. opts.values.value) end,
     })
 "#;
 
@@ -54,7 +54,7 @@ const GENERATION_B_PLUGIN: &str = r#"
         name = "/typed",
         tui_only = false,
         arguments = { { name = "value", type = "string" } },
-        handler = function(opts) makima.ui.flash("B:" .. opts.values.value) end,
+        handler = function(opts) makima.notify("B:" .. opts.values.value) end,
     })
 "#;
 
@@ -91,7 +91,7 @@ fn next_flash(actions: &flume::Receiver<UiAction>) -> String {
         .recv_timeout(HANG_GUARD)
         .expect("typed command handler did not run")
     {
-        UiAction::Flash(message) => message,
+        UiAction::Notice { text: message, .. } => message,
         _ => panic!("expected a flash from typed command handler"),
     }
 }
@@ -203,7 +203,7 @@ fn callbacks_none_lifecycle_rejects_retired_generation() {
             tui_only = false,
             arguments = { { name = "value", type = "string", completion = {
                 items = {},
-                on_cancel = function() makima.ui.flash("old-generation") end,
+                on_cancel = function() makima.notify("old-generation") end,
             } } },
             handler = function() end,
         })
@@ -242,7 +242,7 @@ fn callbacks_none_lifecycle_rejects_retired_generation() {
             tui_only = false,
             arguments = { { name = "value", type = "string", completion = {
                 items = {},
-                on_cancel = function(ctx) makima.ui.flash(ctx.arg) end,
+                on_cancel = function(ctx) makima.notify(ctx.arg) end,
             } } },
             handler = function() end,
         })
@@ -264,7 +264,7 @@ fn callbacks_none_lifecycle_rejects_retired_generation() {
     };
     handle_lifecycle_for_test(&host.event_handle(), context);
     handle_lifecycle_for_test(&host.event_handle(), current);
-    let Ok(UiAction::Flash(message)) = flashes.recv_timeout(HANG_GUARD) else {
+    let Ok(UiAction::Notice { text: message, .. }) = flashes.recv_timeout(HANG_GUARD) else {
         panic!("current generation lifecycle never flashed");
     };
     assert_eq!(

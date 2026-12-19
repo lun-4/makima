@@ -106,7 +106,7 @@ local function open(_, ctx)
   end
   local session_id, session_err = ctx and ctx:session_id()
   if not session_id then
-    makima.ui.flash("Usage: " .. tostring(session_err or "no session"))
+    makima.notify("Usage: " .. tostring(session_err or "no session"))
     return
   end
 

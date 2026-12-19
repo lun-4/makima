@@ -299,7 +299,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                 badge(event_loop, "");
                 command(event_loop, "/goal".into());
                 assert!(
-                    matches!(actions.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(), UiAction::Flash(text) if text.contains("pinned session root"))
+                    matches!(actions.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(), UiAction::Notice { text, .. } if text.contains("pinned session root"))
                 );
                 event_loop.sessions[0].app.active_chat = 0;
                 event_loop.sync_orchestration();
@@ -350,7 +350,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                 assert_eq!(actor.latest_ticket().unwrap().turn_id(), delivery_turn);
                 command(event_loop, "/goal".into());
                 assert!(
-                    matches!(actions.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(), UiAction::Flash(text) if text.contains("3/10, 3 lifetime"))
+                    matches!(actions.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(), UiAction::Notice { text, .. } if text.contains("3/10, 3 lifetime"))
                 );
             } else {
                 assert_eq!(

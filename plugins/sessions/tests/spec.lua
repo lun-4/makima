@@ -335,7 +335,6 @@ local function picker(events, query, opts)
   local originals = {
     buf = makima.ui.buf,
     open_win = makima.ui.open_win,
-    flash = makima.ui.flash,
     command = makima.api.register_command,
     autocmd = makima.api.create_autocmd,
     keymap = makima.keymap.set,
@@ -414,7 +413,7 @@ local function picker(events, query, opts)
     end
     return true
   end
-  makima.ui.flash = function() end
+  makima.set_notify_handler(function() end)
   makima.ui.buf = function()
     return {
       set_lines = function(_, value)
@@ -456,7 +455,8 @@ local function picker(events, query, opts)
     load_plugin()
     command({ values = { query = query } })
   end)
-  makima.ui.buf, makima.ui.open_win, makima.ui.flash = originals.buf, originals.open_win, originals.flash
+  makima.ui.buf, makima.ui.open_win = originals.buf, originals.open_win
+  makima.set_notify_handler(nil)
   makima.api.register_command, makima.api.create_autocmd = originals.command, originals.autocmd
   makima.keymap.set, makima.async.run = originals.keymap, originals.run
   makima.session.live, makima.session.list, makima.session.focus = originals.live, originals.list, originals.focus

@@ -11,6 +11,7 @@ use mlua::{Lua, RegistryKey, Result as LuaResult, Value};
 use serde::Serialize;
 use strum::{EnumString, VariantNames};
 
+use crate::api::top::NoticeLevel;
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::pair::{Pair, try_pair};
 
@@ -637,7 +638,10 @@ pub enum UiAction {
         config: crate::api::util::picker::PickerConfig,
         reply_tx: flume::Sender<crate::api::util::picker::PickerResult>,
     },
-    Flash(String),
+    Notice {
+        text: String,
+        level: NoticeLevel,
+    },
     SetWindowTitle(String),
     OpenEditor {
         target: Option<AgentRef>,

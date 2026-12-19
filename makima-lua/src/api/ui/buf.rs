@@ -243,7 +243,7 @@ fn get_lines(lua: &Lua, this: &BufHandle) -> LuaResult<LuaValue> {
 /// @return
 /// @example
 /// buf:on("click", function(ev)
-///   makima.ui.flash("Clicked row " .. ev.row)
+///   makima.notify("Clicked row " .. ev.row)
 /// end)
 #[lua_fn]
 fn on(lua: &Lua, this: &BufHandle, event: String, callback: Function) -> LuaResult<()> {

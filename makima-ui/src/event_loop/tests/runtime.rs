@@ -1612,7 +1612,7 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(
                                 assert(ticket, err)
                                 assert(child:is_live())
                                 assert(assert(child:config(ctx)).mode == "{READ_ONLY}")
-                                makima.ui.flash("{OBSERVED}")
+                                makima.notify("{OBSERVED}")
                             end,
                         }})
                         "#
@@ -1677,7 +1677,7 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(
                 );
                 assert!(matches!(
                     host.ui_action_rx().recv_timeout(PUMP_TIMEOUT).unwrap(),
-                    UiAction::Flash(text) if text == OBSERVED
+                    UiAction::Notice { text, .. } if text == OBSERVED
                 ));
             }
             let saved = received.recv_timeout(PUMP_TIMEOUT).unwrap().unwrap();

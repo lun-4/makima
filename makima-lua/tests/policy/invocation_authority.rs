@@ -45,7 +45,7 @@ fn suspended_command_effects_use_captured_owner(accepted: bool) {
             handler = function(_, ctx)
                 makima.async.await(1, function(callback)
                     makima.store.collect('invocation_gate').gate.release = callback
-                    makima.ui.flash('invocation parked')
+                    makima.notify('invocation parked')
                 end)
                 local ok, err = makima.api.register_command({
                     name = '/invocation_published', description = 'must retain original authority',
@@ -82,7 +82,7 @@ fn suspended_command_effects_use_captured_owner(accepted: bool) {
     smol::block_on(bounded(async {
         let parked = run_command(&host.command_registry(), PARK, 0, None);
         assert!(
-            matches!(host.ui_action_rx().recv_async().await.unwrap(), UiAction::Flash(text) if text == READY)
+            matches!(host.ui_action_rx().recv_async().await.unwrap(), UiAction::Notice { text, .. } if text == READY)
         );
         if accepted {
             host.load_source(OWNER, "").unwrap();

@@ -48,8 +48,8 @@ use crate::runtime::{
 };
 use crate::ui_sink::{HostUi, UiSink};
 use crate::{
-    Bundle, CommandArgumentItem, EventHandle, KeymapReader, PickerEvent, PluginError, PluginHost,
-    SplashFrame,
+    Bundle, CommandArgumentItem, EventHandle, KeymapReader, NoticeLevel, PickerEvent, PluginError,
+    PluginHost, SplashFrame,
 };
 
 pub use crate::api::fs::{FsBackend, FsError, FsMeta, InMemoryFs, InMemoryOffloadBackend, RealFs};
@@ -384,7 +384,7 @@ impl RecordingUi {
 }
 
 impl UiSink for RecordingUi {
-    fn notify(&mut self, text: String) {
+    fn notify(&mut self, text: String, _level: NoticeLevel) {
         let _ = self.0.send(text);
     }
 }

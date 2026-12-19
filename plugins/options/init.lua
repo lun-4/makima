@@ -3,7 +3,7 @@ local helpers = require("options_helpers")
 local function read_options(ctx, agent)
   local config, err = agent:config(ctx)
   if not config then
-    makima.ui.flash("Options unavailable: " .. tostring(err))
+    makima.notify("Options unavailable: " .. tostring(err))
     return nil
   end
   return helpers.options(makima.api.get_session_options(), config.options)
@@ -12,7 +12,7 @@ end
 local function command(_, ctx)
   local agent, agent_err = ctx and ctx:agent()
   if not agent then
-    makima.ui.flash("Options unavailable: " .. tostring(agent_err or "no agent"))
+    makima.notify("Options unavailable: " .. tostring(agent_err or "no agent"))
     return
   end
   local options = read_options(ctx, agent)
@@ -21,7 +21,7 @@ local function command(_, ctx)
   end
   local option_items = helpers.option_items(options)
   if #option_items == 0 then
-    makima.ui.flash("No session options available")
+    makima.notify("No session options available")
     return
   end
   local selected = makima.ui.open_list_picker(option_items, { title = "Session options" })
@@ -39,7 +39,7 @@ local function command(_, ctx)
   end
   local option = helpers.find(options, selected_item.id)
   if not option then
-    makima.ui.flash("Option is no longer available: " .. selected_item.id)
+    makima.notify("Option is no longer available: " .. selected_item.id)
     return
   end
   local value_items, cursor = helpers.value_items(option)
@@ -56,7 +56,7 @@ local function command(_, ctx)
   end
   local ok, err = agent:set_option(ctx, selected_item.id, value_item.value)
   if not ok then
-    makima.ui.flash("Option update failed: " .. tostring(err))
+    makima.notify("Option update failed: " .. tostring(err))
   end
 end
 

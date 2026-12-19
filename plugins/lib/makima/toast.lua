@@ -1,4 +1,4 @@
--- Corner toast notifications built on floating windows. `makima.ui.flash` gives
+-- Corner toast notifications built on floating windows. `makima.notify` gives
 -- you one line in the status area. A toast stays up long enough to read, can
 -- carry a title, and stacks under the toasts already on screen.
 

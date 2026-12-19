@@ -13,11 +13,11 @@ fn real_turn_autocmds_reach_the_tui() {
     const OBSERVER: &str = r#"
             assert(makima.api.create_autocmd("TurnEnd", { callback = function(ev)
                 local data = ev.data
-                makima.ui.flash(table.concat({ ev.event, data.agent_id, data.turn_id, data.status }, ":"))
+                makima.notify(table.concat({ ev.event, data.agent_id, data.turn_id, data.status }, ":"))
             end }))
             assert(makima.api.create_autocmd("SessionStatusChanged", { callback = function(ev)
                 local data = ev.data
-                makima.ui.flash(table.concat({ ev.event, data.session_id, data.status }, ":"))
+                makima.notify(table.concat({ ev.event, data.session_id, data.status }, ":"))
             end }))
         "#;
 
@@ -32,7 +32,7 @@ fn real_turn_autocmds_reach_the_tui() {
         let action = actions
             .recv_timeout(PUMP_TIMEOUT)
             .expect("autocmd did not send a UI action");
-        assert!(matches!(action, UiAction::Flash(_)));
+        assert!(matches!(action, UiAction::Notice { .. }));
         event_loop.handle_wake(Wake::Ui(action)).unwrap();
         event_loop.focused_app().flash_text().unwrap().to_owned()
     };

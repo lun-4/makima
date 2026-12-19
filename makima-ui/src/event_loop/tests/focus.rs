@@ -372,7 +372,7 @@ fn registered_lua_mode_set_uses_its_invocation_agent(restored: bool) {
                 name = "/spawn-mode-child", tui_only = false,
                 handler = function(_, ctx)
                     assert(makima.agent.spawn(ctx, {{ inherit_provider = true, silent = true }}))
-                    makima.ui.flash("{SPAWNED}")
+                    makima.notify("{SPAWNED}")
                 end,
             }})
             makima.api.register_command({{
@@ -383,7 +383,7 @@ fn registered_lua_mode_set_uses_its_invocation_agent(restored: bool) {
                         local agent = assert(ctx:agent())
                         assert(agent:set_mode(ctx, "plan"))
                     end
-                    makima.ui.flash("{DONE}")
+                    makima.notify("{DONE}")
                 end,
             }})
         "#,
@@ -405,7 +405,7 @@ fn registered_lua_mode_set_uses_its_invocation_agent(restored: bool) {
                 "/spawn-mode-child".into(),
             ));
             assert!(
-                matches!(host.ui_action_rx().recv_timeout(SESSION_OP_TIMEOUT).unwrap(), UiAction::Flash(text) if text == SPAWNED)
+                matches!(host.ui_action_rx().recv_timeout(SESSION_OP_TIMEOUT).unwrap(), UiAction::Notice { text, .. } if text == SPAWNED)
             );
             let child = manager
                 .snapshot()
@@ -424,7 +424,7 @@ fn registered_lua_mode_set_uses_its_invocation_agent(restored: bool) {
                 .await
         });
         assert!(
-            matches!(host.ui_action_rx().recv_timeout(SESSION_OP_TIMEOUT).unwrap(), UiAction::Flash(text) if text == DONE)
+            matches!(host.ui_action_rx().recv_timeout(SESSION_OP_TIMEOUT).unwrap(), UiAction::Notice { text, .. } if text == DONE)
         );
         smol::block_on(command);
         assert!(Arc::ptr_eq(

@@ -608,7 +608,7 @@ pub(super) fn register_command(
 ///   handler = function(_, ctx)
 ///     local ok, err = makima.api.run_command(ctx, "/sessions")
 ///     if not ok then
-///       makima.ui.flash("could not run /sessions: " .. err)
+///       makima.notify("could not run /sessions: " .. err)
 ///     end
 ///   end,
 /// })

@@ -23,6 +23,7 @@ pub mod ui_sink;
 pub use api::keymap::{KeymapEntry, KeymapReader, KeymapSnapshot, normalize_key};
 pub use api::options::{OptionSpec, OptionType, PluginOptionSpecs};
 pub use api::time::format_ago;
+pub use api::top::NoticeLevel;
 pub use api::ui::label::{MessageLabel, MessageLabelAgent, MessageLabelContext};
 pub use api::util::command::{
     Anchor, Axis, Border, BuiltinAction, CommandArgumentItem, Dimension, Edge, FloatConfig,

@@ -1343,7 +1343,7 @@ fn provider_usage_publication_updates_mirror_before_callback_and_unload_cleans_i
                 local current = makima.usage.get()
                 if current.provider_id == snapshot.provider_id
                     and current.status == snapshot.status then
-                    makima.ui.flash("usage:" .. current.status)
+                    makima.notify("usage:" .. current.status)
                 end
             end)
             "#,
@@ -1366,7 +1366,7 @@ fn provider_usage_publication_updates_mirror_before_callback_and_unload_cleans_i
     );
     assert!(matches!(
         actions.recv_timeout(HANG_GUARD),
-        Ok(UiAction::Flash(message)) if message == "usage:unsupported"
+        Ok(UiAction::Notice { text: message, .. }) if message == "usage:unsupported"
     ));
     assert!(matches!(
         actions.recv_timeout(HANG_GUARD),

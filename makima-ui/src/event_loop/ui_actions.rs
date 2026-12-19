@@ -1,8 +1,8 @@
 use makima_agent::SubmitWhen;
 use makima_agent::actor::TurnAdmissionOptions;
 use makima_agent::{AgentInput, TurnOrigin, TurnProvenance};
-use makima_lua::UiAction;
 use makima_lua::ui_sink::UiSink;
+use makima_lua::{NoticeLevel, UiAction};
 
 use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::components::ExitRequest;
@@ -12,7 +12,7 @@ use crate::terminal;
 use super::EventLoop;
 
 impl UiSink for EventLoop<'_> {
-    fn notify(&mut self, text: String) {
+    fn notify(&mut self, text: String, _level: NoticeLevel) {
         self.focused_app().flash(text);
     }
 
@@ -61,7 +61,7 @@ impl UiSink for EventLoop<'_> {
                     );
                 }
             }
-            UiAction::Flash(text) => self.notify(text),
+            UiAction::Notice { text, level } => self.notify(text, level),
             UiAction::MessageLabelChanged(label) => {
                 for session in &mut self.sessions {
                     session.app.message_labels.invalidate(label);

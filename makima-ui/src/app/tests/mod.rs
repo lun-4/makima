@@ -1705,7 +1705,7 @@ const COPY_TYPED_PLUGIN: &str = r#"
         },
         handler = function(opts)
             local policy = opts.values.policy or ""
-            makima.ui.flash(opts.values.source .. "|" .. opts.values.destination .. "|" .. policy)
+            makima.notify(opts.values.source .. "|" .. opts.values.destination .. "|" .. policy)
         end,
     })
 
@@ -1717,7 +1717,7 @@ const COPY_TYPED_PLUGIN: &str = r#"
             { name = "destination", type = "directory" },
         },
         handler = function(opts)
-            makima.ui.flash("default|" .. opts.values.source .. "|" .. opts.values.destination)
+            makima.notify("default|" .. opts.values.source .. "|" .. opts.values.destination)
         end,
     })
 
@@ -1729,7 +1729,7 @@ const COPY_TYPED_PLUGIN: &str = r#"
             { name = "destination", type = "directory", completion = false },
         },
         handler = function(opts)
-            makima.ui.flash("disabled|" .. opts.values.source .. "|" .. opts.values.destination)
+            makima.notify("disabled|" .. opts.values.source .. "|" .. opts.values.destination)
         end,
     })
 
@@ -1744,7 +1744,7 @@ const COPY_TYPED_PLUGIN: &str = r#"
             } },
         },
         handler = function(opts)
-            makima.ui.flash("replace|" .. opts.values.source .. "|" .. opts.values.destination)
+            makima.notify("replace|" .. opts.values.source .. "|" .. opts.values.destination)
         end,
     })
 
@@ -1759,7 +1759,7 @@ const COPY_TYPED_PLUGIN: &str = r#"
             } },
         },
         handler = function(opts)
-            makima.ui.flash("extend|" .. opts.values.source .. "|" .. opts.values.destination)
+            makima.notify("extend|" .. opts.values.source .. "|" .. opts.values.destination)
         end,
     })
     "#;

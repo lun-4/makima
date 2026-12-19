@@ -29,7 +29,7 @@ makima.api.register_command({
   description = "Say hello from Lua",
   tui_only = false,
   handler = function()
-    makima.ui.flash("hello from a plugin!")
+    makima.notify("hello from a plugin!")
   end,
 })
 ```
@@ -329,23 +329,23 @@ end
 makima.notify({msg}, {level?}, {opts?})
 ```
 
-Show a one line notice. By default it goes to `makima.ui.flash`, with
-`{opts.title}` in front of the message when you pass one. A run with
-no UI, such as `makima --print` or the sdk, logs the notice instead of
-dropping it.
+Show a one line notice. By default the notice goes to the frontend,
+with `{opts.title}` in front of the message when you pass one: the TUI
+shows it in the status bar, and a run with no UI, such as
+`makima --print` or the sdk, writes it to stderr.
 
 There is one handler for the whole process. Once a plugin calls
 `makima.set_notify_handler`, notices from every plugin go through it.
-That is how a UI plugin turns flashes into stacked toasts without
+That is how a UI plugin turns notices into stacked toasts without
 any of the callers knowing about it.
-
-{level} reaches the handler untouched, and the default ignores it.
 
 **Parameters:**
 
 - `{msg}` (`string`) Notice text.
-- `{level?}` (`string?`) Optional. Severity name such as "info", "warn" or "error".
-- `{opts?}` (`table?`) Optional. `title` (string) labels the notice. Free form otherwise.
+- `{level?}` (`string?`) Optional. "info" (the default), "warn" or "error". Any other name raises an error.
+- `{opts?}` (`table?`) Optional. `title` (string) labels the notice. `key` (string), `timeout_ms` (integer), `session_id` (string) and `agent_id` (string) are hints for the handler. Other keys reach the handler untouched.
+
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error when the calling invocation has expired.
 
 **Example:**
 
@@ -363,18 +363,21 @@ makima.set_notify_handler({handler})
 ```
 
 Install the handler that every `makima.notify` call in the process goes
-through, in place of the default flash. Pass `nil` to put the default
+through, in place of the default notice. Pass `nil` to put the default
 back.
 
-The handler runs on the Lua thread, so keep it short and hand real
-work to `makima.async.run`. If it raises an error, the error is logged
-and the notice falls back to `makima.ui.flash`, so the user still sees
-it. Unloading the plugin that installed the handler also restores the
-default.
+The handler gets the message, the level name ("info" when the caller
+gave none) and the caller's opts. It runs on the Lua thread, so keep it
+short and hand real work to `makima.async.run`. A handler that returns
+`false` declines the notice, and the default sends it to the frontend
+instead; any other return value means the handler took it. If the
+handler raises an error, the error is logged and the default runs too,
+so the user still sees the notice. Unloading the plugin that installed
+the handler also restores the default.
 
 **Parameters:**
 
-- `{handler}` (`function|nil`) Handler `function(msg, level?, opts?)`, or nil.
+- `{handler}` (`function|nil`) Handler `function(msg, level, opts?)`, or nil. Return `false` from it to decline a notice.
 
 **Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
 
@@ -887,7 +890,7 @@ makima.api.register_command({
   handler = function(_, ctx)
     local ok, err = makima.api.run_command(ctx, "/sessions")
     if not ok then
-      makima.ui.flash("could not run /sessions: " .. err)
+      makima.notify("could not run /sessions: " .. err)
     end
   end,
 })
@@ -5753,7 +5756,7 @@ skip announcing a save that will never happen.
 **Example:**
 
 ```lua
-if makima.session.saves_defaults() then makima.ui.flash("saving...") end
+if makima.session.saves_defaults() then makima.notify("saving...") end
 ```
 
 
@@ -7958,28 +7961,6 @@ local ok, err = makima.ui.post(ctx, "review found 3 issues", {
 
 ---
 
-### `makima.ui.flash()` {#makima-ui-flash}
-
-```lua
-makima.ui.flash({msg})
-```
-
-Shows a brief message in the status bar. The message disappears
-after a short time. Good for confirming an action like "copied!"
-or showing a transient warning.
-
-**Parameters:**
-
-- `{msg}` (`string`) Message text.
-
-**Example:**
-
-```lua
-makima.ui.flash("Copied to clipboard!")
-```
-
----
-
 ### `makima.ui.action()` {#makima-ui-action}
 
 ```lua
@@ -8038,7 +8019,7 @@ Returns the editor's exit code so you can check if the user saved.
 ```lua
 local code = makima.ui.open_editor("/tmp/scratch.lua")
 if code == 0 then
-  makima.ui.flash("File saved")
+  makima.notify("File saved")
 end
 ```
 
@@ -8081,7 +8062,7 @@ age follows the detail.
 ```lua
 local result = makima.ui.open_list_picker({ "alpha", "beta" }, { title = "Pick" })
 if result.type == "choice" then
-  makima.ui.flash("Picked " .. result.index)
+  makima.notify("Picked " .. result.index)
 end
 ```
 
@@ -8155,7 +8136,7 @@ Sets styled status content for your plugin. Each span is {text, style_name} or {
 ```lua
 makima.ui.set_status_content({ {"connected", "success"}, {" readonly", "muted"} })
 -- clickable entry:
-makima.ui.set_status_content({ {"refresh", "accent", function() makima.ui.flash("refreshing") end} })
+makima.ui.set_status_content({ {"refresh", "accent", function() makima.notify("refreshing") end} })
 ```
 
 ---
@@ -8626,7 +8607,7 @@ Calling `on()` again for the same event replaces the previous handler.
 
 ```lua
 buf:on("click", function(ev)
-  makima.ui.flash("Clicked row " .. ev.row)
+  makima.notify("Clicked row " .. ev.row)
 end)
 ```
 
@@ -9196,7 +9177,7 @@ function TextInput:click(rendered, row, col)
 ### `require("makima.toast")`
 
 ```lua
--- Corner toast notifications built on floating windows. `makima.ui.flash` gives
+-- Corner toast notifications built on floating windows. `makima.notify` gives
 -- you one line in the status area. A toast stays up long enough to read, can
 -- carry a title, and stacks under the toasts already on screen.
 

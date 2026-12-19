@@ -20,7 +20,7 @@ for _, alias in ipairs(aliases) do
         handler = function()
             local ok, err = makima.api.run_command(alias.target)
             if not ok then
-                makima.ui.flash("could not run " .. alias.target .. ": " .. err)
+                makima.notify("could not run " .. alias.target .. ": " .. err)
             end
         end,
     })

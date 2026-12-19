@@ -722,20 +722,6 @@ fn truncate_text(lua: &Lua, text: String, max_width: usize) -> LuaResult<LuaValu
     )
 }
 
-/// Shows a brief message in the status bar. The message disappears
-/// after a short time. Good for confirming an action like "copied!"
-/// or showing a transient warning.
-///
-/// @param msg string Message text.
-/// @return
-/// @example
-/// makima.ui.flash("Copied to clipboard!")
-#[lua_fn]
-fn flash(_lua: &Lua, #[ctx] tx: flume::Sender<UiAction>, msg: String) -> LuaResult<()> {
-    let _ = tx.try_send(UiAction::Flash(msg));
-    Ok(())
-}
-
 /// Sets the terminal emulator's window title. Pass an empty string to
 /// clear it.
 ///
@@ -800,7 +786,7 @@ fn action(_lua: &Lua, #[ctx] tx: flume::Sender<UiAction>, name: String) -> LuaRe
 /// @example
 /// local code = makima.ui.open_editor("/tmp/scratch.lua")
 /// if code == 0 then
-///   makima.ui.flash("File saved")
+///   makima.notify("File saved")
 /// end
 #[lua_fn]
 async fn open_editor(lua: Lua, #[ctx] tx: flume::Sender<UiAction>, path: String) -> LuaResult<i32> {
@@ -870,7 +856,7 @@ async fn open_editor(lua: Lua, #[ctx] tx: flume::Sender<UiAction>, path: String)
 /// @example
 /// local result = makima.ui.open_list_picker({ "alpha", "beta" }, { title = "Pick" })
 /// if result.type == "choice" then
-///   makima.ui.flash("Picked " .. result.index)
+///   makima.notify("Picked " .. result.index)
 /// end
 #[lua_fn]
 async fn open_list_picker(
@@ -1021,7 +1007,7 @@ pub(crate) const set_status_content__doc: FnDoc = FnDoc {
     }],
     returns: "",
     guard: None,
-    example: "makima.ui.set_status_content({ {\"connected\", \"success\"}, {\" readonly\", \"muted\"} })\n-- clickable entry:\nmakima.ui.set_status_content({ {\"refresh\", \"accent\", function() makima.ui.flash(\"refreshing\") end} })",
+    example: "makima.ui.set_status_content({ {\"connected\", \"success\"}, {\" readonly\", \"muted\"} })\n-- clickable entry:\nmakima.ui.set_status_content({ {\"refresh\", \"accent\", function() makima.notify(\"refreshing\") end} })",
 };
 
 /// Set your plugin's status spans for the root pinned to this trusted TUI invocation.
@@ -1173,7 +1159,7 @@ lua_table! {
     extend "makima.ui" => pub(crate) fn add_ui_fns(), DOCS [
         buf, theme_color, format_time, highlight, markdown, humantime, terminal_size,
         display_width, truncate_text, focused_agent, post,
-        manual flash, manual action, manual open_editor, manual open_list_picker, manual open_win,
+        manual action, manual open_editor, manual open_list_picker, manual open_win,
         manual set_status_content, set_root_status_content, manual set_status_hint,
         manual set_window_title, manual set_assistant_label, manual set_thinking_label,
     ]
@@ -1189,7 +1175,6 @@ pub(crate) fn create_ui_table(
     add_ui_fns(&t, lua)?;
 
     if let Some(tx) = ui_action_tx {
-        flash__register(&t, lua, tx.clone())?;
         set_window_title__register(&t, lua, tx.clone())?;
         action__register(&t, lua, tx.clone())?;
         open_editor__register(&t, lua, tx.clone())?;

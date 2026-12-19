@@ -943,7 +943,7 @@ fn live_lua_repeated_reset_rebinds_observers_and_retires_old_commands() {
         end)
         makima.api.create_autocmd("SessionReset", { callback = function(ev)
             local focus = assert(makima.ui.focused_agent())
-            makima.ui.flash(makima.json.encode({ ended = ev.data.session_id, root = focus:id() }))
+            makima.notify(makima.json.encode({ ended = ev.data.session_id, root = focus:id() }))
         end })
         makima.api.register_command({ name = "/sdk_reset_capture", tui_only = false,
             handler = function(_, ctx)
@@ -962,14 +962,14 @@ fn live_lua_repeated_reset_rebinds_observers_and_retires_old_commands() {
                 assert(value == nil and revision == 0, tostring(revision))
                 local snapshot = assert(makima.session.read({ session = ctx:session_id() }))
                 assert(snapshot.id == ctx:session_id())
-                makima.ui.flash(makima.json.encode({ session = snapshot.id, root = ctx:agent():ref():id() }))
+                makima.notify(makima.json.encode({ session = snapshot.id, root = ctx:agent():ref():id() }))
             end,
         })
         makima.api.register_tool({ name = "sdk_reset_active_tool", description = "exercise root-tool reset",
             schema = { type = "object", properties = {} }, handler = function(_, ctx)
                 local ok, err = makima.api.run_command(ctx, "/reset")
                 assert(ok == nil and type(err) == "string", tostring(err))
-                makima.ui.flash("active reset rejected")
+                makima.notify("active reset rejected")
                 return "active reset rejected"
             end,
         })
@@ -2884,7 +2884,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
                 assert(child:close(ctx))
                 local view, view_err = makima.fn.winsaveview()
                 assert(view == nil and view_err == "{no_ui}", view_err)
-                makima.ui.flash("{SDK_COMMAND_DONE}")
+                makima.notify("{SDK_COMMAND_DONE}")
             end,
         }})
     "#,

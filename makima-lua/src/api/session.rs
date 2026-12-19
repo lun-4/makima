@@ -424,7 +424,7 @@ fn settings_value(lua: &Lua, thinking: ThinkingConfig) -> LuaResult<Value> {
 ///
 /// @return boolean True when defaults for new sessions are saved.
 /// @example
-/// if makima.session.saves_defaults() then makima.ui.flash("saving...") end
+/// if makima.session.saves_defaults() then makima.notify("saving...") end
 #[lua_fn]
 fn saves_defaults(lua: &Lua) -> LuaResult<bool> {
     Ok(lua.app_data_ref::<NoPreferences>().is_none())
