@@ -34,7 +34,7 @@ use makima_lua::orchestration::{AgentOrchestration, Discovery, ModelCatalog};
 use makima_lua::ui_sink::UiSink;
 use makima_lua::{
     EventHandle, HintReader, KeymapReader, ProviderUsageInvalidation, ProviderUsageReply,
-    StatusContentReader, UiAction,
+    StatusContentReader, ToastEvent, ToastReader, UiAction,
 };
 use makima_providers::provider::Provider;
 use makima_providers::{Model, ProviderRegistry};
@@ -81,6 +81,7 @@ mod spawn;
 mod startup;
 #[cfg(test)]
 mod tests;
+mod toast_timers;
 mod ui_actions;
 mod usage;
 mod wake;
@@ -111,6 +112,7 @@ use runtime::{
     tick_session,
 };
 use spawn::SpawnCtx;
+use toast_timers::ToastTimers;
 use wake::{InternalEvent, Wake};
 
 const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -240,6 +242,7 @@ pub struct EventLoopParams {
     pub keymap_reader: KeymapReader,
     pub hint_reader: HintReader,
     pub status_content_reader: StatusContentReader,
+    pub toast_reader: ToastReader,
     pub ui_action_rx: flume::Receiver<UiAction>,
     pub lua_event_handle: EventHandle,
     pub model_policy: Arc<ModelPolicy>,
@@ -290,6 +293,7 @@ pub(crate) struct EventLoop<'t> {
     /// Sessions opening off the loop, each with the targets that asked for
     /// it again meanwhile; they are answered when it lands.
     opening_sessions: HashMap<MakimaId, Vec<RuntimeTarget>>,
+    toast_timers: ToastTimers,
 }
 
 impl<'t> EventLoop<'t> {
@@ -325,6 +329,7 @@ impl<'t> EventLoop<'t> {
             keymap_reader,
             hint_reader,
             status_content_reader,
+            toast_reader,
             ui_action_rx,
             lua_event_handle,
             model_policy,
@@ -394,6 +399,7 @@ impl<'t> EventLoop<'t> {
             keymap_reader,
             hint_reader,
             status_content_reader,
+            toast_reader,
             lua_event_handle,
             mcp_handle,
             mcp_config_errors,
@@ -475,6 +481,7 @@ impl<'t> EventLoop<'t> {
             openings: Vec::new(),
             storage: (StoreStatus::Connected, None),
             opening_sessions: HashMap::new(),
+            toast_timers: ToastTimers::default(),
         };
         event_loop.sync_orchestration();
         for runtime in &mut event_loop.sessions {
@@ -534,6 +541,7 @@ impl<'t> EventLoop<'t> {
                     break Err(e.into());
                 }
             }
+            self.expire_toasts();
 
             if let Some(i) = self.sessions.iter().position(|rt| {
                 rt.app.exit_request != ExitRequest::None && !rt.notifications.waiting_for_drain()
@@ -581,6 +589,19 @@ impl<'t> EventLoop<'t> {
         // and drain the storage writer before the process exits.
         let report = self.shutdown();
         result.map(|()| report)
+    }
+
+    /// Runs the timers of the toasts the focused session drew, so a toast
+    /// expires within one idle poll of its deadline.
+    fn expire_toasts(&mut self) {
+        let app = &self.sessions[self.focused].app;
+        for (id, epoch) in
+            self.toast_timers
+                .tick(Instant::now(), app.shown_toasts(), app.hovered_toast())
+        {
+            app.lua_event_handle
+                .toast_event(id, ToastEvent::Expired { epoch });
+        }
     }
 
     fn handle_wake(&mut self, wake: Wake) -> Result<()> {

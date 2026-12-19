@@ -122,7 +122,7 @@ impl ToastWriter {
         (Self { snapshot, attached }, reader)
     }
 
-    fn publish(&self, entries: Vec<Arc<ToastEntry>>) {
+    pub(crate) fn publish(&self, entries: Vec<Arc<ToastEntry>>) {
         let generation = self.snapshot.load().generation + 1;
         self.snapshot.store(Arc::new(ToastSnapshot {
             entries,

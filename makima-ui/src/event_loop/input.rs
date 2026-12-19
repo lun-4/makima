@@ -60,6 +60,10 @@ pub(super) fn route_terminal_lifecycle(app: &mut App, event: &Event) {
         let dirty = app.cancel_middle_scroll();
         app.pending_dirty |= dirty;
     }
+    if matches!(event, Event::FocusLost) {
+        let dirty = app.forget_pointer();
+        app.pending_dirty |= dirty;
+    }
 }
 
 pub(super) fn scroll_delta(kind: MouseEventKind, lines: u32) -> i32 {

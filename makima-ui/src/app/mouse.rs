@@ -217,7 +217,14 @@ impl App {
                     && target == Some(ClickTarget::ThinkingChip))
                 || (self.menu.kind() == Some(crate::components::menu::MenuKind::Permission)
                     && target == Some(ClickTarget::PermissionChip))
-                || target == Some(ClickTarget::Surface(Surface::Menu));
+                || matches!(
+                    target,
+                    Some(
+                        ClickTarget::Surface(Surface::Menu | Surface::Toasts)
+                            | ClickTarget::Toast(_)
+                            | ClickTarget::ToastClose(_)
+                    )
+                );
             if !owns {
                 self.menu.close();
                 return Dirty::NO;
@@ -229,7 +236,12 @@ impl App {
             return Dirty::NO;
         }
         self.pending_click = target.map(|target| (target, pos));
-        self.start_selection(pos);
+        if !matches!(
+            target,
+            Some(ClickTarget::Toast(_) | ClickTarget::ToastClose(_))
+        ) {
+            self.start_selection(pos);
+        }
         Dirty::NO
     }
 
@@ -379,12 +391,33 @@ impl App {
     }
 
     fn hover_update(&mut self, pos: Position) -> Dirty {
-        let target = self.hits.target_at(pos);
+        self.pointer = Some(pos);
+        self.refresh_hover()
+    }
+
+    /// Hover follows whatever the last frame drew under the pointer, so
+    /// something that slides under a still pointer takes it over.
+    pub(super) fn refresh_hover(&mut self) -> Dirty {
+        let target = self.pointer.and_then(|pos| self.hits.target_at(pos));
         if target == self.hover {
             Dirty::NO
         } else {
             self.hover = target;
             Dirty::YES
+        }
+    }
+
+    /// The terminal reports no pointer while it is unfocused, so nothing
+    /// stays hovered.
+    pub(crate) fn forget_pointer(&mut self) -> Dirty {
+        self.pointer = None;
+        self.refresh_hover()
+    }
+
+    pub(crate) fn hovered_toast(&self) -> Option<u32> {
+        match self.hover {
+            Some(ClickTarget::Toast(id) | ClickTarget::ToastClose(id)) => Some(id),
+            _ => None,
         }
     }
 

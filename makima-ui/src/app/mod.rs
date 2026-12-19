@@ -96,8 +96,8 @@ use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
 use makima_lua::orchestration::PinnedCommandTarget;
 use makima_lua::{
     BuiltinAction, CompletionCtx, EventHandle, FloatConfig, HintReader, HintSnapshot, ItemSpec,
-    KeymapReader, Split, StatusContentReader, StatusContentSnapshot, WinCommand, WinEvent, WinView,
-    normalize_key,
+    KeymapReader, Split, StatusContentReader, StatusContentSnapshot, ToastEntry, ToastEvent,
+    ToastReader, ToastSnapshot, WinCommand, WinEvent, WinView, normalize_key,
 };
 #[cfg(test)]
 use makima_providers::Model;
@@ -450,6 +450,9 @@ pub struct App {
     pub(super) pending_click: Option<(ClickTarget, Position)>,
     scroll_drag: Option<mouse::ScrollDrag>,
     pub(super) hover: Option<ClickTarget>,
+    /// Where the pointer last moved, so hover follows what is drawn under a
+    /// still pointer. `None` until it moves, and after focus loss.
+    pub(super) pointer: Option<Position>,
     pub(super) selection_state: Option<SelectionState>,
     middle_scroll: Option<MiddleScroll>,
     pub(super) clipboard: ClipboardState,
@@ -499,6 +502,8 @@ pub struct App {
     pub(super) status_content_reader: StatusContentReader,
     status_content: Watch<StatusContentSnapshot>,
     pub(crate) suppress_status_content: Arc<AtomicBool>,
+    pub(super) toast_reader: ToastReader,
+    toasts: Watch<ToastSnapshot>,
     pub(crate) restore_event_tx: Option<makima_agent::EventSender>,
     pub(super) restoring: Arc<AtomicBool>,
     /// The first live event for a restored chat reopens it.
@@ -574,6 +579,7 @@ impl App {
         keymap_reader: KeymapReader,
         hint_reader: HintReader,
         status_content_reader: StatusContentReader,
+        toast_reader: ToastReader,
         ui_config: UiConfig,
         input_history_size: usize,
         permissions: Arc<PermissionManager>,
@@ -678,6 +684,7 @@ impl App {
             pending_click: None,
             scroll_drag: None,
             hover: None,
+            pointer: None,
             selection_state: None,
             middle_scroll: None,
             clipboard: ClipboardState::new(),
@@ -714,6 +721,8 @@ impl App {
             keymap_reader,
             hint_reader,
             status_content_reader,
+            toasts: Watch::seeded(toast_reader.load_full()),
+            toast_reader,
             restore_event_tx: None,
             restoring: Arc::new(AtomicBool::new(false)),
             observed_live_agents: HashSet::new(),
@@ -738,6 +747,7 @@ impl App {
         keymap_reader: KeymapReader,
         hint_reader: HintReader,
         status_content_reader: StatusContentReader,
+        toast_reader: ToastReader,
         session_writer: Option<SessionWriter>,
         ui_config: UiConfig,
         input_history_size: usize,
@@ -786,6 +796,7 @@ impl App {
             keymap_reader,
             hint_reader,
             status_content_reader,
+            toast_reader,
             ui_config,
             input_history_size,
             permissions,
@@ -1517,6 +1528,10 @@ impl App {
             }
             ClickTarget::StatusEntry(id) => {
                 self.lua_event_handle.click_region(id);
+                vec![]
+            }
+            ClickTarget::ToastClose(id) => {
+                self.lua_event_handle.toast_event(id, ToastEvent::Dismissed);
                 vec![]
             }
             ClickTarget::WindowFooter { id, index } => {
@@ -4216,6 +4231,18 @@ impl App {
         (snapshot.generation, dirty)
     }
 
+    /// The toasts the last frame drew, which are the ones whose timers run.
+    pub(crate) fn shown_toasts(&self) -> impl Iterator<Item = &ToastEntry> + Clone {
+        let entries = self
+            .toasts
+            .get()
+            .map_or(&[][..], |snapshot| &snapshot.entries[..]);
+        self.hits
+            .toasts()
+            .filter_map(move |id| entries.iter().find(|entry| entry.id == id))
+            .map(Arc::as_ref)
+    }
+
     pub(crate) fn tick_at(&mut self, now: Instant) -> Dirty {
         self.poll_stored_state();
         // `|` never short-circuits: every poller must run on every tick.
@@ -4234,6 +4261,7 @@ impl App {
             | self
                 .status_content
                 .poll(self.status_content_reader.load_full())
+            | self.toasts.poll(self.toast_reader.load_full())
             | self.tick_file_picker()
             | self.tick_file_completion()
             | self.command_palette.tick();

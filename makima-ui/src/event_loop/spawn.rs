@@ -21,7 +21,7 @@ use makima_config::{ProjectConfig, SessionDefaults, UiConfig};
 use makima_domain::Timeouts;
 use makima_domain::{ModelPolicy, StoredThinking};
 use makima_lua::orchestration::ModelCatalog;
-use makima_lua::{EventHandle, HintReader, KeymapReader, StatusContentReader};
+use makima_lua::{EventHandle, HintReader, KeymapReader, StatusContentReader, ToastReader};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{Model, ModelId, PreparedProvider, ProviderRegistry};
 use makima_storage::StateDir;
@@ -57,6 +57,7 @@ pub(super) struct SpawnCtx {
     pub(super) keymap_reader: KeymapReader,
     pub(super) hint_reader: HintReader,
     pub(super) status_content_reader: StatusContentReader,
+    pub(super) toast_reader: ToastReader,
     pub(super) lua_event_handle: EventHandle,
     pub(super) mcp_handle: Option<McpHandle>,
     pub(super) mcp_config_errors: McpConfigErrors,
@@ -314,6 +315,7 @@ impl SpawnCtx {
             self.keymap_reader.clone(),
             self.hint_reader.clone(),
             self.status_content_reader.clone(),
+            self.toast_reader.clone(),
             self.ui_config.clone(),
             self.input_history_size,
             Arc::clone(&prepared.session().permissions),

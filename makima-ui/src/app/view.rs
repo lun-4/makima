@@ -8,6 +8,7 @@ use crate::components::keybindings::key;
 use crate::components::queue_panel;
 use crate::components::split_layout::{MIN_CHAT_ROWS, SplitLayout, carve};
 use crate::components::status_bar::{self, StatusBarContext, UsageStats};
+use crate::components::toasts::{self, PlacedToast};
 use crate::selection::{self, SelectableZone, SelectionZone, ZoneRegistry};
 use crate::theme;
 use makima_lua::Split;
@@ -49,6 +50,8 @@ struct ViewLayout {
     splits: SplitLayout,
     bottom_takeover: bool,
     top_bar_area: Rect,
+    /// Everything between the top bar and the status bar.
+    toast_area: Rect,
 }
 
 impl App {
@@ -99,7 +102,14 @@ impl App {
             .menu
             .area()
             .filter(|_| !self.has_modal_overlay() && !self.permission_active());
-        self.register_zones(&layout, overlay_rect, menu_rect);
+        let toast_snapshot = self.toasts.shared();
+        let stack = toast_snapshot.as_deref().map_or_else(Vec::new, |snapshot| {
+            toasts::layout(
+                toasts::visible(snapshot, self.state.projection.id),
+                layout.toast_area,
+            )
+        });
+        self.register_zones(&layout, overlay_rect, menu_rect, toasts::union(&stack));
         let dirty = self.validate_middle_scroll();
         self.pending_dirty |= dirty;
         self.apply_selection(frame, render_chat);
@@ -111,8 +121,23 @@ impl App {
                 .set_style(Style::new().fg(theme::current().mode_build));
         }
         self.render_active_input(frame, &layout);
-        let dirty = self.validate_scroll_drag();
+        self.render_toasts(frame, &stack);
+        let dirty = self.validate_scroll_drag() | self.refresh_hover();
         self.pending_dirty |= dirty;
+    }
+
+    /// Toasts sit over everything, modals and menus included, so their hits
+    /// go last and win.
+    fn render_toasts(&mut self, frame: &mut Frame, stack: &[PlacedToast]) {
+        toasts::render(frame, stack);
+        for toast in stack {
+            let id = toast.entry.id;
+            self.hits.surface(Surface::Toasts, toast.rect, false);
+            self.hits.push(toast.rect, ClickTarget::Toast(id));
+            if let Some(close) = toast.close_rect() {
+                self.hits.push(close, ClickTarget::ToastClose(id));
+            }
+        }
     }
 
     fn compute_layout(&self, area: Rect, form_visible: bool) -> ViewLayout {
@@ -212,6 +237,7 @@ impl App {
             splits,
             bottom_takeover,
             top_bar_area,
+            toast_area: content,
         }
     }
 
@@ -629,7 +655,13 @@ impl App {
         frame.render_widget(Paragraph::new(line), area);
     }
 
-    fn register_zones(&mut self, layout: &ViewLayout, overlay_rect: Rect, menu_rect: Option<Rect>) {
+    fn register_zones(
+        &mut self,
+        layout: &ViewLayout,
+        overlay_rect: Rect,
+        menu_rect: Option<Rect>,
+        toast_rect: Option<Rect>,
+    ) {
         // Push order = z-order. zone_at() walks in reverse, so later entries win.
         self.zones = ZoneRegistry::new();
 
@@ -697,6 +729,10 @@ impl App {
             && let Some(rect) = layout.splits.rect(Split::Below)
         {
             self.zones.push_overlay(selection::inset_border(rect));
+        }
+
+        if let Some(rect) = toast_rect {
+            self.zones.push_overlay(rect);
         }
 
         // Overlay zone was removed (e.g. dialog closed), drop the dangling selection

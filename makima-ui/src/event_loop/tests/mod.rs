@@ -533,6 +533,7 @@ fn event_loop_on<'t>(
         openings: Vec::new(),
         storage: (StoreStatus::Connected, None),
         opening_sessions: HashMap::new(),
+        toast_timers: ToastTimers::default(),
     }
 }
 
@@ -657,6 +658,7 @@ impl RuntimeHarness {
             keymap_reader: KeymapReader::empty(),
             hint_reader: HintReader::empty(),
             status_content_reader: StatusContentReader::empty(),
+            toast_reader: ToastReader::empty(),
             lua_event_handle: host.event_handle(),
             mcp_handle: None,
             mcp_config_errors: McpConfigErrors::new(temp_dir.path().to_path_buf()),

@@ -427,6 +427,7 @@ fn build_app_in(
         KeymapReader::empty(),
         HintReader::empty(),
         makima_lua::StatusContentReader::empty(),
+        makima_lua::ToastReader::empty(),
         writer,
         ui,
         100,
@@ -471,6 +472,7 @@ fn app_with_custom_commands(commands: &[CustomCommand]) -> App {
         KeymapReader::empty(),
         HintReader::empty(),
         makima_lua::StatusContentReader::empty(),
+        makima_lua::ToastReader::empty(),
         None,
         UiConfig::default(),
         100,
@@ -2771,6 +2773,7 @@ mod rewind;
 mod session;
 mod shell;
 mod subagents;
+mod toasts;
 mod turns;
 mod view;
 

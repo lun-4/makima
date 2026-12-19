@@ -40,6 +40,7 @@ use crate::api::env::ProvidersFileOverride;
 use crate::api::keymap::{KeymapEntry, KeymapWriter};
 use crate::api::options::PluginOpts;
 use crate::api::timer::next_deadline;
+use crate::api::ui::toast::{ToastEntry, ToastEvent, ToastReader, ToastWriter};
 use crate::api::util::command::{HintEntries, HintReader, HintWriter};
 use crate::orchestration::TrustedTarget;
 use crate::plugin_permissions::PluginPermissions;
@@ -244,6 +245,20 @@ pub fn hint_writer_pair() -> (HintWriterHandle, HintReader) {
     (HintWriterHandle(writer), reader)
 }
 
+/// Stands in for the Lua thread publishing the open toasts.
+pub struct ToastWriterHandle(ToastWriter);
+
+impl ToastWriterHandle {
+    pub fn publish(&self, entries: Vec<ToastEntry>) {
+        self.0.publish(entries.into_iter().map(Arc::new).collect());
+    }
+}
+
+pub fn toast_writer_pair() -> (ToastWriterHandle, ToastReader) {
+    let (writer, reader) = ToastWriter::new();
+    (ToastWriterHandle(writer), reader)
+}
+
 /// Observes which requests an [`EventHandle`] sends, without a
 /// running plugin host.
 pub struct RequestProbe(flume::Receiver<Request>);
@@ -294,6 +309,16 @@ impl RequestProbe {
         while let Ok(req) = self.0.try_recv() {
             if let Request::FireAutocmd { event, data, .. } = req {
                 return Some((event, data));
+            }
+        }
+        None
+    }
+
+    /// Next toast event as `(id, event)`, skipping other requests.
+    pub fn try_recv_toast_event(&self) -> Option<(u32, ToastEvent)> {
+        while let Ok(req) = self.0.try_recv() {
+            if let Request::ToastEvent { id, event } = req {
+                return Some((id, event));
             }
         }
         None

@@ -223,6 +223,7 @@ fn startup_draws_and_quits_while_saved_model_is_preparing() {
                 keymap_reader: ctx.keymap_reader,
                 hint_reader: ctx.hint_reader,
                 status_content_reader: ctx.status_content_reader,
+                toast_reader: ctx.toast_reader,
                 ui_action_rx: harness._host.ui_action_rx(),
                 lua_event_handle: ctx.lua_event_handle,
                 model_policy: ctx.model_policy,
