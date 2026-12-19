@@ -8,7 +8,7 @@ use ratatui::layout::{Position, Rect};
 
 use crate::repaint::Dirty;
 
-use super::{Action, App, FLASH_NO_AGENT_CHAT, InputAction};
+use super::{Action, App, FLASH_NO_AGENT_CHAT, InputAction, Notice};
 
 pub(super) const EDGE_SCROLL_LINES: i32 = 1;
 pub(super) const EDGE_SCROLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -343,7 +343,7 @@ impl App {
         if let Some(&index) = self.agent_chat_index.get(&id) {
             self.active_chat = index;
         } else {
-            self.flash(FLASH_NO_AGENT_CHAT.into());
+            self.notify(Notice::warn(FLASH_NO_AGENT_CHAT));
         }
     }
 

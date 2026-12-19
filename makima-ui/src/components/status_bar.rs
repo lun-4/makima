@@ -21,7 +21,6 @@ use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use tracing::info;
 use unicode_width::UnicodeWidthStr;
 
 use crate::repaint::{Cadence, Dirty};
@@ -90,7 +89,6 @@ pub struct StatusBarContext<'a> {
 }
 
 pub struct StatusBar {
-    flash: Option<(String, Instant)>,
     writer_warning: Option<String>,
     started_at: Instant,
     cwd: PathBuf,
@@ -109,7 +107,6 @@ struct BranchWatcher {
 impl StatusBar {
     pub fn new(flash_duration: Duration, cwd: PathBuf) -> Self {
         Self {
-            flash: None,
             writer_warning: None,
             started_at: Instant::now(),
             cwd_branch: cwd_branch_label(&cwd),
@@ -117,20 +114,6 @@ impl StatusBar {
             cwd,
             flash_duration,
         }
-    }
-
-    /// The single place a flash is set. Some failures surface nowhere else,
-    /// and a flash is gone within seconds, so mirror it to the log: tracing a
-    /// reported error afterwards should not depend on catching the status bar
-    /// before it clears.
-    pub fn flash(&mut self, msg: String) {
-        info!(flash = %msg, "status flash");
-        self.flash = Some((msg, Instant::now()));
-    }
-
-    #[cfg(test)]
-    pub fn flash_text(&self) -> Option<&str> {
-        self.flash.as_ref().map(|(s, _)| s.as_str())
     }
 
     pub fn set_cwd(&mut self, cwd: PathBuf) {
@@ -165,22 +148,6 @@ impl StatusBar {
             return Dirty::NO;
         }
         self.writer_warning = warning;
-        Dirty::YES
-    }
-
-    pub fn clear_flash(&mut self) {
-        self.flash = None;
-    }
-
-    pub fn clear_expired_hint(&mut self) -> Dirty {
-        if self
-            .flash
-            .as_ref()
-            .is_none_or(|(_, t)| t.elapsed() < self.flash_duration)
-        {
-            return Dirty::NO;
-        }
-        self.flash = None;
         Dirty::YES
     }
 
@@ -299,150 +266,132 @@ impl StatusBar {
         };
 
         let mut right_spans = Vec::new();
-        let mut model_idx = None;
         let mut thinking_idx = None;
-        let mut status_base = None;
-        let mut status_clicks: Vec<(usize, u32)> = Vec::new();
 
-        match ctx.status {
-            Status::Error { message: e, .. } => {
-                left_spans.push(Span::styled(format!(" {e}"), theme::current().error));
-            }
-            _ => {
-                let pct = if ctx.stats.context_window > 0 {
-                    (ctx.stats.context_size as f64 / ctx.stats.context_window as f64 * 100.0) as u32
+        let pct = if ctx.stats.context_window > 0 {
+            (ctx.stats.context_size as f64 / ctx.stats.context_window as f64 * 100.0) as u32
+        } else {
+            0
+        };
+
+        let mut rest_spans = Vec::new();
+
+        if let Some(ref label) = ctx.thinking_label {
+            thinking_idx = Some(rest_spans.len());
+            let pending = if ctx.thinking_supported.is_none() {
+                THINKING_PENDING_MARKER
+            } else {
+                ""
+            };
+            rest_spans.push(Span::styled(
+                format!(" [{label}{pending}]"),
+                if hovered(ClickTarget::ThinkingChip) {
+                    theme::current()
+                        .status_dim
+                        .add_modifier(Modifier::UNDERLINED)
                 } else {
-                    0
-                };
-
-                let mut rest_spans = Vec::new();
-
-                if let Some(ref label) = ctx.thinking_label {
-                    thinking_idx = Some(rest_spans.len());
-                    let pending = if ctx.thinking_supported.is_none() {
-                        THINKING_PENDING_MARKER
-                    } else {
-                        ""
-                    };
-                    rest_spans.push(Span::styled(
-                        format!(" [{label}{pending}]"),
-                        if hovered(ClickTarget::ThinkingChip) {
-                            theme::current()
-                                .status_dim
-                                .add_modifier(Modifier::UNDERLINED)
-                        } else {
-                            theme::current().status_dim
-                        },
-                    ));
-                } else if ctx.thinking_supported == Some(true) {
-                    thinking_idx = Some(rest_spans.len());
-                    rest_spans.push(Span::styled(
-                        " [thinking: off]",
-                        if hovered(ClickTarget::ThinkingChip) {
-                            theme::current()
-                                .status_dim
-                                .add_modifier(Modifier::UNDERLINED)
-                        } else {
-                            theme::current().status_dim
-                        },
-                    ));
-                }
-
-                if ctx.fast {
-                    rest_spans.push(Span::styled(FAST_LABEL, theme::current().status_dim));
-                }
-                if ctx.workflow {
-                    rest_spans.push(Span::styled(WORKFLOW_LABEL, theme::current().status_dim));
-                }
-                if ctx.restricted {
-                    rest_spans.push(Span::styled(RESTRICTED_LABEL, theme::current().status_dim));
-                }
-
-                let mut figures = format!(
-                    " {}/{} ({}%) ",
-                    format_tokens(ctx.stats.context_size),
-                    format_tokens(ctx.stats.context_window),
-                    pct,
-                );
-                if let Some(cost) = ctx.stats.cost {
-                    figures += &format!("${cost:.3} ");
-                }
-                if let Some(global) = ctx.stats.global_cost.filter(|_| ctx.stats.show_global) {
-                    figures += &format!(" \u{03a3}${global:.3} ");
-                }
-
-                let left_width: usize = left_spans.iter().map(Span::width).sum();
-                let rest_width: usize = rest_spans.iter().map(Span::width).sum();
-                // The figures give way before the settings to their right.
-                let figures =
-                    truncate::head(&figures, (area.width as usize).saturating_sub(rest_width));
-                let available =
-                    (area.width as usize).saturating_sub(left_width + figures.width() + rest_width);
-                let model_text = if ctx.model_switch_queued {
-                    Cow::Owned(format!("{} {MODEL_SWITCH_QUEUED}", ctx.model_id))
+                    theme::current().status_dim
+                },
+            ));
+        } else if ctx.thinking_supported == Some(true) {
+            thinking_idx = Some(rest_spans.len());
+            rest_spans.push(Span::styled(
+                " [thinking: off]",
+                if hovered(ClickTarget::ThinkingChip) {
+                    theme::current()
+                        .status_dim
+                        .add_modifier(Modifier::UNDERLINED)
                 } else {
-                    Cow::Borrowed(ctx.model_id)
-                };
-                let model_min_width = 8.min(model_text.width());
-                let (mut plugin_spans, clicks) = if !ctx.suppress_status_content {
-                    ctx.status_content
-                        .map(|snapshot| {
-                            status_content_spans(
-                                snapshot,
-                                ctx.displayed_agent,
-                                available
-                                    .saturating_sub(model_min_width + PLUGIN_SEPARATOR.width()),
-                            )
-                        })
-                        .unwrap_or_default()
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-                status_clicks = clicks;
-                if !plugin_spans.is_empty() {
-                    plugin_spans.push(Span::raw(PLUGIN_SEPARATOR));
-                }
-                let plugin_width: usize = plugin_spans.iter().map(Span::width).sum();
-                // `truncate_tail` keeps the tail, so a narrow bar collapses to
-                // the incoming model, which is the half worth keeping.
-                let model =
-                    truncate_tail(&model_text, available.saturating_sub(plugin_width)).into_owned();
-
-                right_spans.push(Span::styled(
-                    figures.to_owned(),
-                    Style::new().fg(theme::current().foreground),
-                ));
-                status_base = Some(right_spans.len());
-                right_spans.extend(plugin_spans);
-                model_idx = Some(right_spans.len());
-                right_spans.push(Span::styled(
-                    model,
-                    if hovered(ClickTarget::ModelChip) {
-                        theme::current()
-                            .status_dim
-                            .add_modifier(Modifier::UNDERLINED)
-                    } else {
-                        theme::current().status_dim
-                    },
-                ));
-                let rest_base = right_spans.len();
-                if let Some(idx) = thinking_idx {
-                    thinking_idx = Some(rest_base + idx);
-                }
-                right_spans.append(&mut rest_spans);
-            }
+                    theme::current().status_dim
+                },
+            ));
         }
 
-        let flash_notice = self
-            .writer_warning
-            .as_deref()
-            .or_else(|| self.flash.as_ref().map(|(msg, _)| msg.as_str()))
-            .map(|msg| format!(" {msg}"));
+        if ctx.fast {
+            rest_spans.push(Span::styled(FAST_LABEL, theme::current().status_dim));
+        }
+        if ctx.workflow {
+            rest_spans.push(Span::styled(WORKFLOW_LABEL, theme::current().status_dim));
+        }
+        if ctx.restricted {
+            rest_spans.push(Span::styled(RESTRICTED_LABEL, theme::current().status_dim));
+        }
+
+        let mut figures = format!(
+            " {}/{} ({}%) ",
+            format_tokens(ctx.stats.context_size),
+            format_tokens(ctx.stats.context_window),
+            pct,
+        );
+        if let Some(cost) = ctx.stats.cost {
+            figures += &format!("${cost:.3} ");
+        }
+        if let Some(global) = ctx.stats.global_cost.filter(|_| ctx.stats.show_global) {
+            figures += &format!(" \u{03a3}${global:.3} ");
+        }
+
+        let left_width: usize = left_spans.iter().map(Span::width).sum();
+        let rest_width: usize = rest_spans.iter().map(Span::width).sum();
+        // The figures give way before the settings to their right.
+        let figures = truncate::head(&figures, (area.width as usize).saturating_sub(rest_width));
+        let available =
+            (area.width as usize).saturating_sub(left_width + figures.width() + rest_width);
+        let model_text = if ctx.model_switch_queued {
+            Cow::Owned(format!("{} {MODEL_SWITCH_QUEUED}", ctx.model_id))
+        } else {
+            Cow::Borrowed(ctx.model_id)
+        };
+        let model_min_width = 8.min(model_text.width());
+        let (mut plugin_spans, status_clicks) = if !ctx.suppress_status_content {
+            ctx.status_content
+                .map(|snapshot| {
+                    status_content_spans(
+                        snapshot,
+                        ctx.displayed_agent,
+                        available.saturating_sub(model_min_width + PLUGIN_SEPARATOR.width()),
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        if !plugin_spans.is_empty() {
+            plugin_spans.push(Span::raw(PLUGIN_SEPARATOR));
+        }
+        let plugin_width: usize = plugin_spans.iter().map(Span::width).sum();
+        // `truncate_tail` keeps the tail, so a narrow bar collapses to
+        // the incoming model, which is the half worth keeping.
+        let model = truncate_tail(&model_text, available.saturating_sub(plugin_width)).into_owned();
+
+        right_spans.push(Span::styled(
+            figures.to_owned(),
+            Style::new().fg(theme::current().foreground),
+        ));
+        let status_base = right_spans.len();
+        right_spans.extend(plugin_spans);
+        let model_idx = right_spans.len();
+        right_spans.push(Span::styled(
+            model,
+            if hovered(ClickTarget::ModelChip) {
+                theme::current()
+                    .status_dim
+                    .add_modifier(Modifier::UNDERLINED)
+            } else {
+                theme::current().status_dim
+            },
+        ));
+        let rest_base = right_spans.len();
+        if let Some(idx) = thinking_idx {
+            thinking_idx = Some(rest_base + idx);
+        }
+        right_spans.append(&mut rest_spans);
+
+        let writer_notice = self.writer_warning.as_deref().map(|msg| format!(" {msg}"));
         let taken: usize = left_spans.iter().chain(&right_spans).map(Span::width).sum();
         let mut room = usize::from(area.width).saturating_sub(taken);
         for (notice, style) in [
             (storage_notice, theme::current().error),
-            (flash_notice, theme::current().status_notice),
+            (writer_notice, theme::current().status_notice),
         ] {
             let Some(notice) = notice.filter(|_| room > 0) else {
                 continue;
@@ -479,17 +428,13 @@ impl StatusBar {
                 target: ClickTarget::AutoScrollChip,
             });
         }
-        let model_rect = model_idx.and_then(|idx| span_rect(right_area, &right_spans, idx));
-        let status_rects: Vec<(Rect, u32)> = status_base
-            .map(|base| {
-                status_clicks
-                    .iter()
-                    .filter_map(|(idx, id)| {
-                        span_rect(right_area, &right_spans, base + idx).map(|rect| (rect, *id))
-                    })
-                    .collect()
+        let model_rect = span_rect(right_area, &right_spans, model_idx);
+        let status_rects: Vec<(Rect, u32)> = status_clicks
+            .iter()
+            .filter_map(|(idx, id)| {
+                span_rect(right_area, &right_spans, status_base + idx).map(|rect| (rect, *id))
             })
-            .unwrap_or_default();
+            .collect();
         let thinking_rect = thinking_idx.and_then(|idx| span_rect(right_area, &right_spans, idx));
         frame.render_widget(Paragraph::new(Line::from(left_spans)), left_area);
         frame.render_widget(
@@ -673,14 +618,13 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::repaint::expect::QUIET;
     use makima_providers::{Effort, ThinkingConfig, ThinkingConfigExt};
     use ratatui::buffer::Buffer;
     use tempfile::TempDir;
     use test_case::test_case;
 
     const FLASH_TTL: Duration = Duration::from_secs(3600);
-    const FLASH_MSG: &str = "Copied";
+    const NOTICE_MSG: &str = "Session not saved";
     const STALE_BRANCH: &str = "/nowhere:gone";
     const BAR_WIDTH: u16 = 120;
     const MODEL_ID: &str = "test-model";
@@ -806,7 +750,7 @@ mod tests {
     fn status_bar_puts_changing_items_inside_the_steady_ones() {
         let content = plugin_content();
         let mut bar = StatusBar::new(FLASH_TTL, test_cwd());
-        bar.flash(FLASH_MSG.into());
+        let _ = bar.set_writer_warning(Some(NOTICE_MSG.into()));
         let ctx = StatusBarContext {
             status: &Status::Streaming,
             ..full_context(&content)
@@ -816,7 +760,7 @@ mod tests {
         let [mode, rest @ ..] = [
             MODE_LABEL,
             AUTO_SCROLL_TEXT,
-            FLASH_MSG,
+            NOTICE_MSG,
             "12.0k/200.0k (6%)",
             CHAT_COST_TEXT,
             SESSION_COST_TEXT,
@@ -1012,13 +956,8 @@ mod tests {
     #[test_case(true, false, 12, true ; "yolo_narrow_hovered")]
     #[test_case(false, true, 12, true ; "normal_narrow_hovered")]
     fn permission_chip_is_visible_and_clickable(yolo: bool, error: bool, width: u16, hover: bool) {
-        let mut bar = StatusBar::new(FLASH_TTL, test_cwd());
-        bar.flash(FLASH_MSG.into());
-        let status = if error {
-            Status::error(FLASH_MSG.into())
-        } else {
-            Status::Idle
-        };
+        let bar = StatusBar::new(FLASH_TTL, test_cwd());
+        let status = if error { Status::error() } else { Status::Idle };
         let ctx = StatusBarContext {
             mode_label: Cow::Borrowed("NORMAL"),
             yolo,
@@ -1139,24 +1078,6 @@ mod tests {
         );
     }
 
-    /// Once the flash is gone nothing clears the debt, so only the tick that
-    /// removes it may report a change, or the loop never settles. The two
-    /// lifetimes stand in for time passing: rewinding an `Instant` by an hour
-    /// panics on a machine that booted less than an hour ago.
-    #[test_case(false, FLASH_TTL      => Dirty::NO  ; "no_flash")]
-    #[test_case(true,  FLASH_TTL      => Dirty::NO  ; "flash_still_visible")]
-    #[test_case(true,  Duration::ZERO => Dirty::YES ; "flash_expired")]
-    fn clear_expired_hint_owes_the_frame_only_once(flashing: bool, ttl: Duration) -> Dirty {
-        let mut bar = StatusBar::new(ttl, test_cwd());
-        if flashing {
-            bar.flash(FLASH_MSG.into());
-        }
-
-        let first = bar.clear_expired_hint();
-        assert_eq!(bar.clear_expired_hint(), Dirty::NO, "{QUIET}");
-        first
-    }
-
     /// The watcher fires for any write near `.git/HEAD`, most of which leave
     /// the branch alone, so repainting on each one means a repaint per commit,
     /// stash and index refresh while a build touches the repo. Either way the
@@ -1227,13 +1148,10 @@ mod tests {
     }
 
     #[test]
-    fn writer_warning_survives_flash_expiry_until_recovery() {
+    fn writer_warning_stays_until_recovery() {
         const WARNING: &str = "Session not saved: disk full";
         let mut bar = StatusBar::new(Duration::ZERO, test_cwd());
         assert_eq!(bar.set_writer_warning(Some(WARNING.into())), Dirty::YES);
-        bar.flash(FLASH_MSG.into());
-        assert_eq!(bar.clear_expired_hint(), Dirty::YES);
-        bar.clear_flash();
         assert_eq!(bar.writer_warning.as_deref(), Some(WARNING));
         assert_eq!(bar.set_writer_warning(Some(WARNING.into())), Dirty::NO);
         assert_eq!(bar.set_writer_warning(None), Dirty::YES);
@@ -1328,7 +1246,7 @@ mod tests {
         const REPEATS: usize = 80;
         let notice = HEART.repeat(REPEATS);
         let mut bar = StatusBar::new(FLASH_TTL, test_cwd());
-        bar.flash(notice.clone());
+        let _ = bar.set_writer_warning(Some(notice.clone()));
         let ctx = StatusBarContext {
             storage: StoreStatus::Disconnected { since_ms: 0 },
             storage_refusal: Some(&notice),

@@ -261,7 +261,7 @@ fn approval_option_only_change_makes_request_stale() {
             .stage_plan_selection(selection.clone());
         event_loop.handle_internal(ready);
         assert_eq!(
-            event_loop.sessions[index].app.status_bar.flash_text(),
+            event_loop.sessions[index].app.last_notice(),
             Some(APPROVAL_CHANGED)
         );
         assert_eq!(
@@ -332,8 +332,7 @@ fn approval_rejects_unsupported_explicit_options(fast: bool, clear: bool) {
         assert!(
             event_loop.sessions[index]
                 .app
-                .status_bar
-                .flash_text()
+                .last_notice()
                 .unwrap()
                 .contains(&expected)
         );

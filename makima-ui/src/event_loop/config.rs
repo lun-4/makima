@@ -26,6 +26,7 @@ use makima_providers::{ModelId, ModelSelectionPatch};
 use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
 
+use crate::app::Notice;
 use crate::command_runtime::CLOSED_TARGET_ERR;
 
 use super::{
@@ -348,11 +349,11 @@ impl EventLoop<'_> {
         match kind {
             SessionOpKind::ModelChanged { model } => match result {
                 Ok(()) => self.sessions[idx].app.record_recent_model(&model),
-                Err(error) => self.sessions[idx].app.flash(error),
+                Err(error) => self.sessions[idx].app.notify(Notice::error(error)),
             },
             SessionOpKind::ProviderRefreshed => {
                 if let Err(error) = result {
-                    self.sessions[idx].app.flash(error);
+                    self.sessions[idx].app.notify(Notice::error(error));
                 }
             }
             SessionOpKind::OptionToggled { id, committed } => match result {
@@ -361,15 +362,17 @@ impl EventLoop<'_> {
                         self.sessions[idx].app.apply_toggled_option(id, enabled);
                     }
                 }
-                Err(error) => self.sessions[idx].app.flash(error),
+                Err(error) => self.sessions[idx].app.notify(Notice::error(error)),
             },
             SessionOpKind::ModeChanged => match result {
                 Ok(()) => self.sessions[idx].settle_plan_approval(),
-                Err(error) => self.sessions[idx].app.flash(error),
+                Err(error) => self.sessions[idx].app.notify(Notice::error(error)),
             },
             SessionOpKind::ContextReloaded => match result {
-                Ok(()) => self.sessions[idx].app.flash(CONTEXT_RELOADED.into()),
-                Err(error) => self.sessions[idx].app.flash(error),
+                Ok(()) => self.sessions[idx]
+                    .app
+                    .notify(Notice::info(CONTEXT_RELOADED)),
+                Err(error) => self.sessions[idx].app.notify(Notice::error(error)),
             },
             SessionOpKind::DirectoryChanged { adopted } => match result {
                 Ok(()) => {
@@ -378,7 +381,9 @@ impl EventLoop<'_> {
                         self.sessions[idx].app.apply_directory_change(path);
                     }
                 }
-                Err(error) => self.sessions[idx].app.flash(format!("cd: {error}")),
+                Err(error) => self.sessions[idx]
+                    .app
+                    .notify(Notice::error(format!("cd: {error}"))),
             },
         }
         let (manager, root) = self.sessions[idx].handles.manager_and_root();

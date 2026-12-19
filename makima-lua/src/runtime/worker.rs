@@ -812,6 +812,9 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                         Request::ToastEvent { id, event } => {
                             crate::api::ui::toast::deliver_event(&rt.lua, id, event);
                         }
+                        Request::Notify { session_id, notice } => {
+                            crate::api::top::deliver_host_notice(&rt.lua, session_id, notice);
+                        }
                         Request::ObserveAgents(manager) => {
                             crate::agent_autocmd::observe(&rt.lua, &manager);
                             if let Ok(root) = manager.root() {

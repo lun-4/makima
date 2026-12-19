@@ -27,7 +27,7 @@ use tracing::warn;
 
 use crate::AppSession;
 use crate::agent::ProviderSlot;
-use crate::app::{REPLACEMENT_IN_PROGRESS, SubmitOutcome};
+use crate::app::{Notice, REPLACEMENT_IN_PROGRESS, SubmitOutcome};
 use crate::components::{SessionReplacementKind, SessionReplacementRequest};
 
 use super::runtime::install_runtime;
@@ -538,7 +538,7 @@ impl EventLoop<'_> {
             tab => tab,
         };
         if let Some(warning) = warning {
-            runtime.app.flash(warning);
+            runtime.app.notify(Notice::warn(warning));
         }
         self.finish_new_tab(runtime, tab);
     }
@@ -590,7 +590,7 @@ impl EventLoop<'_> {
         let app = &mut self.sessions[idx].app;
         if !draft.is_empty() && app.input_box.buffer.value().is_empty() {
             app.input_box.set_input(draft);
-            app.flash(DRAFT_CARRIED.into());
+            app.notify(Notice::info(DRAFT_CARRIED));
         }
         if kind.is_none() {
             self.set_focused(idx);
@@ -737,7 +737,7 @@ impl EventLoop<'_> {
             } => {
                 if let Err(error) = result {
                     let idx = self.runtime_position(&runtime).unwrap_or(self.focused);
-                    self.sessions[idx].app.flash(error);
+                    self.sessions[idx].app.notify(Notice::error(error));
                 }
             }
         }
@@ -871,8 +871,10 @@ impl EventLoop<'_> {
             ),
             Err(error) if session_store_disconnected(&error) => self.sessions[idx]
                 .app
-                .flash(disconnected_flash(LOAD_PLANNING_ACTION)),
-            Err(error) => self.sessions[idx].app.flash(error.to_string()),
+                .notify(Notice::error(disconnected_flash(LOAD_PLANNING_ACTION))),
+            Err(error) => self.sessions[idx]
+                .app
+                .notify(Notice::error(error.to_string())),
         }
     }
 
@@ -893,7 +895,7 @@ impl EventLoop<'_> {
     pub(super) fn request_replacement(&mut self, idx: usize, request: SessionReplacementRequest) {
         let app = &mut self.sessions[idx].app;
         if app.replacement_pending {
-            return app.flash(REPLACEMENT_IN_PROGRESS.into());
+            return app.notify(Notice::warn(REPLACEMENT_IN_PROGRESS));
         }
         app.replacement_pending = true;
         if matches!(request.kind, SessionReplacementKind::Reset { .. }) {
@@ -942,7 +944,7 @@ impl EventLoop<'_> {
         } = request;
         if let Err(error) = ensure_replacement_lock_available(&self.sessions[idx], session.id) {
             self.sessions[idx].app.replacement_pending = false;
-            self.sessions[idx].app.flash(error.into());
+            self.sessions[idx].app.notify(Notice::error(error));
             return;
         }
         let target = RuntimeTarget::Replace {
@@ -1002,7 +1004,8 @@ impl EventLoop<'_> {
             Ok(loaded) => loaded,
             Err(failure) => {
                 if failure.disconnected {
-                    self.focused_app().flash(failure.message.clone());
+                    self.focused_app()
+                        .notify(Notice::error(failure.message.clone()));
                 }
                 let _ = reply.send(Err(failure.message));
                 return;

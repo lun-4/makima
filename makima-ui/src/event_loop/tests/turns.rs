@@ -626,7 +626,7 @@ fn rewind_persistence_failure_preserves_chat_draft_and_queue() {
             assert!(!rt.app.rewind_pending);
             assert!(
                 rt.app
-                    .flash_text()
+                    .last_notice()
                     .is_some_and(|text| text.contains(REWIND_IO_ERROR))
             );
             assert_eq!(rt.app.main_chat().last_message_text(), REWIND_TARGET);
@@ -798,7 +798,8 @@ fn failed_turn_keeps_actor_queue_visible(cancel: bool) {
             fail.send(()).unwrap();
             pump_until(event_loop, |event_loop| {
                 actor.input_held()
-                    && matches!(&event_loop.sessions[0].app.status, Status::Error { message, .. } if message == FAILURE)
+                    && matches!(event_loop.sessions[0].app.status, Status::Error { .. })
+                    && event_loop.sessions[0].app.last_notice() == Some(FAILURE)
             });
             let runtime = &event_loop.sessions[0];
             assert_eq!(runtime.app.queue.text_messages(), [HELD]);
@@ -1010,15 +1011,12 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
             assert!(matches!(event, InternalEvent::StartupPrepared { .. }));
             event_loop.handle_internal(event);
             assert_eq!(
-                event_loop.sessions[0].app.flash_text(),
-                Some(
-                    restore_warning(
-                        &model_id(PREPARED_MODEL),
-                        &ConfigChangeError::ModelPreparation(RESTORE_FAILURE.into()).to_string(),
-                        &prepared_startup.model,
-                    )
-                    .as_str()
-                ),
+                event_loop.sessions[0].app.notices().last(),
+                Some(&Notice::warn(restore_warning(
+                    &model_id(PREPARED_MODEL),
+                    &ConfigChangeError::ModelPreparation(RESTORE_FAILURE.into()).to_string(),
+                    &prepared_startup.model,
+                ))),
             );
             if startup_pending {
                 assert_eq!(

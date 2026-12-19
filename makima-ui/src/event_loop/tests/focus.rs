@@ -134,7 +134,7 @@ fn closed_agent_rejects_without_root_fallback(command: &str) {
             }
         }
         assert_eq!(
-            event_loop.sessions[0].app.status_bar.flash_text(),
+            event_loop.sessions[0].app.last_notice(),
             Some(CommandError::StaleTarget.to_string().as_str())
         );
         assert!(Arc::ptr_eq(&config, &actor.effective_config().unwrap()));
@@ -280,8 +280,7 @@ fn restored_mode_change_reports_closed_target() {
         assert!(
             event_loop.sessions[0]
                 .app
-                .status_bar
-                .flash_text()
+                .last_notice()
                 .unwrap()
                 .contains(CLOSED_TARGET_ERR)
         );
@@ -342,7 +341,7 @@ fn restored_custom_turn_commands_have_no_root_authority(isolated: bool) {
         );
         event_loop.handle_command(runtime.recv_timeout_for_test(SESSION_OP_TIMEOUT).unwrap());
         assert_eq!(
-            event_loop.sessions[0].app.status_bar.flash_text(),
+            event_loop.sessions[0].app.last_notice(),
             Some(CommandError::StaleTarget.to_string().as_str())
         );
         assert!(event_loop.sessions[0].handles.queue.is_empty());

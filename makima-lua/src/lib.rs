@@ -23,7 +23,7 @@ pub mod ui_sink;
 pub use api::keymap::{KeymapEntry, KeymapReader, KeymapSnapshot, normalize_key};
 pub use api::options::{OptionSpec, OptionType, PluginOptionSpecs};
 pub use api::time::format_ago;
-pub use api::top::NoticeLevel;
+pub use api::top::{HostNotice, NoticeLevel};
 pub use api::ui::label::{MessageLabel, MessageLabelAgent, MessageLabelContext};
 pub use api::ui::toast::{
     ToastEntry, ToastEvent, ToastReader, ToastScope, ToastSnapshot, ToastSpec,

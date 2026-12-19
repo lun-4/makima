@@ -28,7 +28,7 @@ use crate::agent::{
     shared_queue::{QueueItem, QueueSender},
 };
 use crate::app::shell::ShellEvent;
-use crate::app::{App, Msg, PreparedApp, SubmitOutcome};
+use crate::app::{App, Msg, Notice, PreparedApp, SubmitOutcome};
 use crate::app::{EMPTY_PROMPT_ERR, REPLACEMENT_IN_PROGRESS};
 use crate::components::{Action, SessionReplacementKind};
 use crate::repaint::Dirty;
@@ -525,7 +525,7 @@ impl SessionRuntime {
             if let Some(message) =
                 makima_agent::session::recovery::continuation_notice(turns, calls)
             {
-                self.app.flash(message);
+                self.app.notify(Notice::warn(message));
             }
             self.app
                 .lua_event_handle

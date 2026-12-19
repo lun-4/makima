@@ -7,7 +7,7 @@ use crate::theme;
 use makima_agent::{AgentInput, AgentMode, ModeDef, ModeId, ModeRegistry};
 use ratatui::style::{Color, Modifier, Style};
 
-use super::App;
+use super::{App, Notice};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -130,7 +130,7 @@ impl App {
             && let (Some(target), Some(path)) = (self.root_agent.clone(), self.state.plan.path())
             && let Err(error) = makima_agent::plan_state::set_written(&target, path, false)
         {
-            self.flash(error.to_string());
+            self.notify(Notice::error(error.to_string()));
             return;
         }
         match trigger {

@@ -21,6 +21,7 @@ use crate::api::fs::{FsBackend, RealFs};
 use crate::api::keymap::KeymapReader;
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
 use crate::api::session::HeadlessSession;
+use crate::api::top::HostNotice;
 use crate::api::ui::label::{MessageLabel, MessageLabelContext};
 use crate::api::ui::toast::{ToastEvent, ToastReader};
 #[cfg(debug_assertions)]
@@ -843,6 +844,11 @@ impl EventHandle {
     /// Reports that toast {id} was dismissed or that its timer ran out.
     pub fn toast_event(&self, id: u32, event: ToastEvent) {
         self.post(Request::ToastEvent { id, event });
+    }
+
+    /// Hands a host {notice} about session {session_id} to `makima.notify`.
+    pub fn notify(&self, session_id: String, notice: HostNotice) {
+        self.post(Request::Notify { session_id, notice });
     }
 
     /// `row` is the 1-based line in the tool's live buffer, 0 for clicks

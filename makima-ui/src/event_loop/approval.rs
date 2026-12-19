@@ -25,6 +25,7 @@ use super::{
     bounded_session_op,
 };
 use crate::AppSession;
+use crate::app::Notice;
 use crate::components::{SessionReplacementKind, SessionReplacementRequest};
 use crate::plan_approval::{
     APPROVAL_CANCELLED, APPROVAL_CHANGED, APPROVAL_LOCK_LOST, ApprovedPlan, idle_error_message,
@@ -162,7 +163,7 @@ impl SessionRuntime {
 
     fn abort_plan_approval(&mut self, message: String) {
         self.end_plan_approval();
-        self.app.flash(message);
+        self.app.notify(Notice::error(message));
     }
 
     fn check_plan_approval(&self, prepared: &PreparedPlanApproval) -> Result<(), String> {
@@ -423,7 +424,7 @@ impl EventLoop<'_> {
                         },
                     )),
                 ),
-                Err(error) => self.sessions[idx].app.flash(error),
+                Err(error) => self.sessions[idx].app.notify(Notice::error(error)),
             }
             return;
         }
@@ -460,7 +461,7 @@ impl EventLoop<'_> {
         if let Some(presentation) = presentation
             && let Err(error) = presentation.release()
         {
-            runtime.app.flash(error);
+            runtime.app.notify(Notice::error(error));
         }
     }
 

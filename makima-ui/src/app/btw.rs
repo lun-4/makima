@@ -4,7 +4,7 @@ use makima_providers::ImageSource;
 
 use crate::components::btw_modal::BtwEvent;
 
-use super::App;
+use super::{App, Notice};
 
 impl App {
     pub(crate) fn start_btw(&mut self, question: String, images: Vec<ImageSource>) {
@@ -21,7 +21,7 @@ impl App {
     ) {
         let events = match agent.ask_isolated(question.clone(), images, CancelToken::none()) {
             Ok(events) => events,
-            Err(error) => return self.flash(error.to_string()),
+            Err(error) => return self.notify(Notice::error(error.to_string())),
         };
         let (modal_tx, modal_rx) = flume::bounded(64);
         self.btw_modal.open(&question, modal_rx);

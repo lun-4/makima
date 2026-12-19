@@ -461,7 +461,7 @@ fn rejects_active_managed_child_without_cancelling_it(drop_preparation: Option<b
         approve(event_loop, index, true);
         assert!(!event_loop.sessions[index].app.plan_approval_pending);
         assert_eq!(
-            event_loop.sessions[index].app.status_bar.flash_text(),
+            event_loop.sessions[index].app.last_notice(),
             Some(APPROVAL_BUSY)
         );
         assert_eq!(event_loop.sessions[index].app.run_id, run);
@@ -882,7 +882,7 @@ fn managed_child_approval(
         assert!(
             event_loop.sessions[index].pending_approval.is_some(),
             "child approval rejected before preparation: {:?}",
-            event_loop.sessions[index].app.status_bar.flash_text()
+            event_loop.sessions[index].app.last_notice()
         );
         let mut ready = next_ready(event_loop);
         if let Some((saved, failure)) = failure {
@@ -922,7 +922,7 @@ fn managed_child_approval(
             event_loop.handle_internal(ready);
             assert!(event_loop.sessions[index].pending_approval.is_none());
             assert_eq!(
-                event_loop.sessions[index].app.status_bar.flash_text(),
+                event_loop.sessions[index].app.last_notice(),
                 expected.as_deref()
             );
             event_loop.sessions[index].app.active_chat = child_chat;
@@ -1073,7 +1073,7 @@ fn managed_child_approval(
             assert!(!event_loop.sessions[index].app.plan_approval_pending);
             if lose_lock {
                 assert_eq!(
-                    event_loop.sessions[index].app.status_bar.flash_text(),
+                    event_loop.sessions[index].app.last_notice(),
                     Some(LOCK_LOST_MSG)
                 );
                 shutdown_manager(&manager);
@@ -1107,7 +1107,7 @@ fn managed_child_approval(
                 .as_ref()
                 .is_some_and(|pending| pending.committing),
             "child commit did not start: {:?}",
-            event_loop.sessions[index].app.status_bar.flash_text(),
+            event_loop.sessions[index].app.last_notice(),
         );
         assert!(event_loop.sessions[index].pending_approval.is_some());
         let committed = next_ready(event_loop);
@@ -1148,7 +1148,7 @@ fn managed_child_approval(
             assert_eq!(history_epoch(&child), child_epoch);
             assert!(requests.is_empty());
             assert_eq!(
-                event_loop.sessions[index].app.status_bar.flash_text(),
+                event_loop.sessions[index].app.last_notice(),
                 Some(CHECKPOINT_FLASH)
             );
             event_loop.sessions[index].app.active_chat = child_chat;
@@ -1489,7 +1489,7 @@ fn assert_preserved_selection(
     selection: &ModelSelectionPatch,
 ) {
     let app = &event_loop.sessions[index].app;
-    assert_eq!(app.status_bar.flash_text(), flash);
+    assert_eq!(app.last_notice(), flash);
     assert_eq!(app.root_config().model.id, model_id(SOURCE_MODEL));
     assert_eq!(app.root_mode(), Mode::Plan);
     assert_eq!(app.state.plan.path(), Some(path));
@@ -1898,8 +1898,7 @@ fn oversized_plan_rejects_approval_before_config_or_turn_commit(fresh: bool) {
         assert!(
             event_loop.sessions[index]
                 .app
-                .status_bar
-                .flash_text()
+                .last_notice()
                 .unwrap()
                 .contains("encoded bytes")
         );
@@ -2019,7 +2018,7 @@ fn lock_lost_while_waiting_keeps_lock_lost_message(fresh: bool) {
             !event_loop.sessions[index].app.plan_approval_pending
         });
         assert_eq!(
-            event_loop.sessions[index].app.status_bar.flash_text(),
+            event_loop.sessions[index].app.last_notice(),
             Some(LOCK_LOST_MSG)
         );
         assert!(requests.is_empty());
@@ -2035,7 +2034,7 @@ fn unavailable_agent_graph_is_not_reported_busy() {
         approve(event_loop, index, false);
         assert!(!event_loop.sessions[index].app.plan_approval_pending);
         assert_eq!(
-            event_loop.sessions[index].app.status_bar.flash_text(),
+            event_loop.sessions[index].app.last_notice(),
             Some(GRAPH_SHUTDOWN_MSG)
         );
         assert!(requests.is_empty());
@@ -2392,12 +2391,7 @@ fn without_override_uses_actor_predecessor(fresh: bool) {
             // A fresh context opens its session off the loop.
             let placed = !fresh || event_loop.sessions[index].id() != planning;
             if !app.plan_approval_pending && placed {
-                assert_eq!(
-                    app.root_mode(),
-                    Mode::Build,
-                    "{:?}",
-                    app.status_bar.flash_text()
-                );
+                assert_eq!(app.root_mode(), Mode::Build, "{:?}", app.last_notice());
             }
             let runtime = &event_loop.sessions[index];
             let (current_manager, current_root) = runtime.handles.manager_and_root();
@@ -2477,7 +2471,7 @@ fn busy_rejection_preserves_active_turn(fresh: bool) {
         );
         assert!(!event_loop.sessions[index].app.plan_approval_pending);
         assert_eq!(
-            event_loop.sessions[index].app.status_bar.flash_text(),
+            event_loop.sessions[index].app.last_notice(),
             Some(APPROVAL_BUSY)
         );
         assert!(Arc::ptr_eq(&config, &actor.effective_config().unwrap()));

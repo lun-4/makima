@@ -6,6 +6,7 @@ use super::{HookRun, LiveCtx, LoadResult, PreToolHookRun};
 use crate::api::completion::{CompletionCtx, ItemSpec};
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
 use crate::api::tool::ToolCallReply;
+use crate::api::top::HostNotice;
 use crate::api::ui::label::{MessageLabel, MessageLabelContext};
 use crate::api::ui::toast::ToastEvent;
 use crate::api::util::ctx::LuaCtx;
@@ -218,6 +219,11 @@ pub(crate) enum Request {
     ToastEvent {
         id: u32,
         event: ToastEvent,
+    },
+    /// A frontend's notice about session {session_id}, for `makima.notify`.
+    Notify {
+        session_id: String,
+        notice: HostNotice,
     },
     RunKeybindCallback {
         id: u64,

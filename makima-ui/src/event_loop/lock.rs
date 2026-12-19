@@ -11,6 +11,7 @@ use makima_storage::session_lock::{
 use makima_storage::store::StoreError;
 use tracing::warn;
 
+use crate::app::Notice;
 use crate::components::ExitRequest;
 
 use super::{AGENT_SHUTDOWN_TIMEOUT, InternalEvent, SessionRuntime, has_unsaved};
@@ -74,7 +75,7 @@ pub(super) fn mark_runtime_lock_lost(runtime: &mut SessionRuntime, deleted: bool
     } else {
         LOCK_LOST_MSG
     };
-    runtime.app.flash(notice.into());
+    runtime.app.notify(Notice::error(notice));
     runtime.app.exit_request = ExitRequest::Error;
     runtime.handles.cancel_root();
     warn!(id = %runtime.id(), deleted, "session lock lost; stopping without saving");
@@ -84,7 +85,7 @@ pub(super) fn stop_runtime_after_recovery_failure(runtime: &mut SessionRuntime, 
     runtime.cancel_background_work();
     runtime.lock_lost = true;
     runtime.end_plan_approval();
-    runtime.app.flash(error.to_owned());
+    runtime.app.notify(Notice::error(error.to_owned()));
     runtime.app.exit_request = ExitRequest::Error;
     runtime.coordinator.retire();
     let (manager, root) = runtime.handles.manager_and_root();

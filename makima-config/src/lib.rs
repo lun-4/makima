@@ -911,7 +911,7 @@ pub struct UiConfig {
     )]
     pub notifications: NotificationMethod,
 
-    #[config(default = DEFAULT_FLASH_DURATION_MS, desc = "Duration of flash messages (ms)")]
+    #[config(default = DEFAULT_FLASH_DURATION_MS, desc = "How long host notices stay up, and the double-Esc window (ms)")]
     pub flash_duration_ms: u64,
 
     #[config(default = DEFAULT_TYPEWRITER_MS_PER_CHAR, desc = "Typewriter effect speed (ms/char)")]

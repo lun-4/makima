@@ -1,11 +1,150 @@
 use super::*;
-use makima_lua::test_support::PluginHostTestExt;
+use makima_lua::NoticeLevel;
+use makima_lua::test_support::{PluginHostTestExt, probed_event_handle};
 use makima_providers::PreparedProvider;
+use std::sync::Mutex;
 use test_case::test_case;
 
 const SESSION_STATUS_CHANGED: &str = "SessionStatusChanged";
 
 const STATUS_COMPLETED: &str = "completed";
+
+const NOTICE_TEXT: &str = "the host has something to say";
+const NOTICE_RECORD: &str = "notice";
+const NOTIFY_REQUEST: &str = "notify";
+const NIL: &str = "nil";
+const RUN: u64 = 1;
+/// Echoes what `makima.notify` hands its handler into the window title, the
+/// one UI action that carries free text.
+const NOTICE_RECORDER: &str = r#"
+    assert(makima.set_notify_handler(function(msg, level, opts)
+        makima.ui.set_window_title(table.concat({
+            "notice", msg, level, tostring(opts.key), tostring(opts.session_id),
+            tostring(opts.agent_id), tostring(opts.timeout_ms),
+        }, "|"))
+    end))
+"#;
+
+enum HostNoticeSource {
+    Warning,
+    RunError,
+}
+
+#[test_case(HostNoticeSource::Warning ; "warning_expires_after_the_flash_duration")]
+#[test_case(HostNoticeSource::RunError ; "run_error_is_keyed_to_its_agent_and_sticky")]
+fn host_notice_reaches_notify_handler_with_opts(source: HostNoticeSource) {
+    let harness = RuntimeHarness::new();
+    harness
+        ._host
+        .load_source("notice_recorder", NOTICE_RECORDER)
+        .unwrap();
+    let actions = harness._host.ui_action_rx();
+    run_event_loop(
+        harness,
+        |harness| harness.runtime(harness.session()),
+        |event_loop| {
+            let session = event_loop.sessions[0].id().to_string();
+            let (_, root) = event_loop.sessions[0].handles.manager_and_root();
+            let root = root.to_string();
+            let timeout = event_loop.sessions[0]
+                .app
+                .ui_config
+                .flash_duration_ms
+                .to_string();
+            let expected = match source {
+                HostNoticeSource::Warning => {
+                    event_loop
+                        .handle_wake(Wake::Warn(NOTICE_TEXT.into()))
+                        .unwrap();
+                    ["warn", NIL, &session, NIL, &timeout]
+                }
+                HostNoticeSource::RunError => {
+                    let app = &mut event_loop.sessions[0].app;
+                    app.status = Status::Streaming;
+                    app.run_id = RUN;
+                    app.update(Msg::Agent(Box::new(Envelope {
+                        event: AgentEvent::ControlError {
+                            message: NOTICE_TEXT.into(),
+                        },
+                        subagent: None,
+                        identity: Some(ActorWorkIdentity::new(
+                            AgentId::generate(),
+                            ActorWorkKind::Control { operation_id: RUN },
+                            RUN,
+                        )),
+                    })));
+                    ["error", app::RUN_ERROR_KEY, &session, &root, NIL]
+                }
+            };
+            let recorded = loop {
+                match actions
+                    .recv_timeout(PUMP_TIMEOUT)
+                    .expect("the notify handler never ran")
+                {
+                    UiAction::SetWindowTitle(title) if title.starts_with(NOTICE_RECORD) => {
+                        break title;
+                    }
+                    _ => {}
+                }
+            };
+            let expected = [NOTICE_RECORD, NOTICE_TEXT].iter().chain(&expected);
+            assert_eq!(recorded, expected.copied().collect::<Vec<_>>().join("|"));
+        },
+    );
+}
+
+/// Captures what the tracing subscriber writes.
+#[derive(Clone, Default)]
+struct SharedLog(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for SharedLog {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test_case(NoticeLevel::Info, "INFO" ; "info")]
+#[test_case(NoticeLevel::Warn, "WARN" ; "warn")]
+#[test_case(NoticeLevel::Error, "ERROR" ; "error")]
+fn tui_notice_without_handler_logs_and_does_not_repost(level: NoticeLevel, logged_level: &str) {
+    with_event_loop(|event_loop| {
+        let (handle, probe) = probed_event_handle();
+        event_loop.ctx.lua_event_handle = handle.clone();
+        event_loop.sessions[0].app.lua_event_handle = handle;
+        let log = SharedLog::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            event_loop
+                .handle_wake(Wake::Ui(UiAction::Notice {
+                    text: NOTICE_TEXT.into(),
+                    level,
+                }))
+                .unwrap();
+        });
+
+        let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged
+                .lines()
+                .any(|line| line.contains(logged_level) && line.contains(NOTICE_TEXT)),
+            "{logged}"
+        );
+        assert!(event_loop.focused_app().notices().is_empty());
+        let requests: Vec<_> = std::iter::from_fn(|| probe.try_recv())
+            .map(|(kind, _)| kind)
+            .collect();
+        assert!(!requests.contains(&NOTIFY_REQUEST), "{requests:?}");
+    });
+}
 
 #[test]
 fn real_turn_autocmds_reach_the_tui() {
@@ -32,9 +171,12 @@ fn real_turn_autocmds_reach_the_tui() {
         let action = actions
             .recv_timeout(PUMP_TIMEOUT)
             .expect("autocmd did not send a UI action");
-        assert!(matches!(action, UiAction::Notice { .. }));
+        let UiAction::Notice { text, .. } = &action else {
+            panic!("autocmd sent a UI action that is not a notice");
+        };
+        let text = text.clone();
         event_loop.handle_wake(Wake::Ui(action)).unwrap();
-        event_loop.focused_app().flash_text().unwrap().to_owned()
+        text
     };
     run_event_loop(
         harness,

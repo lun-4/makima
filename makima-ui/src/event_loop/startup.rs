@@ -8,7 +8,7 @@ use makima_providers::{Model, PreparedProvider};
 
 use crate::AppSession;
 use crate::agent::pending::PendingProvider;
-use crate::app::App;
+use crate::app::{App, Notice};
 use crate::theme::ThemesProvider;
 
 use super::StartupSessions;
@@ -151,12 +151,14 @@ pub(super) fn flash_notices(
         app.login_picker.open();
     }
     if !mcp_config_errors.is_empty() {
-        app.flash(format!("MCP config error: {mcp_config_errors}"));
+        app.notify(Notice::error(format!(
+            "MCP config error: {mcp_config_errors}"
+        )));
     }
     if let Some(notice) = notice {
-        app.flash(notice);
+        app.notify(Notice::info(notice));
     }
     for warning in warnings {
-        app.flash(warning);
+        app.notify(Notice::warn(warning));
     }
 }

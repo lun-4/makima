@@ -10,6 +10,7 @@ use makima_agent::{AgentRef, CancelToken, GraphLifecycle, McpCommand};
 use makima_lua::orchestration::{OrchestrationServices, PinnedCommandTarget, TrustedTarget};
 
 use crate::agent::shared_queue::QueueItem;
+use crate::app::Notice;
 use crate::app::shell::ShellEvent;
 use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::components::Action;
@@ -50,9 +51,9 @@ impl EventLoop<'_> {
             WakeOperation::Rewind => app.rewind_pending = false,
         }
         if let Err(error) = result {
-            app.flash(error);
+            app.notify(Notice::error(error));
         } else if app.selected_agent_id() != Some(agent) {
-            app.flash(CLOSED_TARGET_ERR.into());
+            app.notify(Notice::error(CLOSED_TARGET_ERR));
         } else {
             match operation {
                 WakeOperation::Input(submission) => {
@@ -90,7 +91,7 @@ impl EventLoop<'_> {
                 self.back_to_planning(idx, parent.session);
             }
             Ok(RewindOutcome::PlanningSession(_)) => {}
-            Err(error) => rt.app.flash(error),
+            Err(error) => rt.app.notify(Notice::error(error)),
         }
     }
 
@@ -138,7 +139,7 @@ impl EventLoop<'_> {
         match self.hand_off_terminal(|terminal| terminal::open_in_editor(path, terminal)) {
             Ok(code) => code,
             Err(e) => {
-                self.sessions[idx].app.flash(e);
+                self.sessions[idx].app.notify(Notice::error(e));
                 -1
             }
         }
@@ -156,7 +157,7 @@ impl EventLoop<'_> {
         {
             self.sessions[idx]
                 .app
-                .flash(crate::app::RESTORE_IN_PROGRESS.into());
+                .notify(Notice::warn(crate::app::RESTORE_IN_PROGRESS));
             return;
         }
         self.sync_orchestration();
@@ -175,11 +176,11 @@ impl EventLoop<'_> {
             }
             Action::MoveToBackground { agent } => {
                 let (manager, _) = self.sessions[idx].handles.manager_and_root();
-                let message = match manager.move_latest_call(agent) {
-                    Ok(id) => format!("{MOVED_BACKGROUND_PREFIX}{id}"),
-                    Err(error) => error.to_string(),
+                let notice = match manager.move_latest_call(agent) {
+                    Ok(id) => Notice::info(format!("{MOVED_BACKGROUND_PREFIX}{id}")),
+                    Err(error) => Notice::error(error.to_string()),
                 };
-                self.sessions[idx].app.flash(message);
+                self.sessions[idx].app.notify(notice);
             }
             Action::WakeForInput { target, submission } => {
                 self.wake_agent(idx, target, WakeOperation::Input(submission));
@@ -202,7 +203,7 @@ impl EventLoop<'_> {
                 rt.app.rewind_pending = false;
                 match result {
                     Ok(guard) => rt.app.show_rewind(guard),
-                    Err(error) => rt.app.flash(error),
+                    Err(error) => rt.app.notify(Notice::error(error)),
                 }
             }
             Action::CommitRewind(index) => {
@@ -316,7 +317,9 @@ impl EventLoop<'_> {
                 visible,
             } => {
                 let Some(target) = self.sessions[idx].selected_live_agent() else {
-                    self.sessions[idx].app.flash(CLOSED_TARGET_ERR.into());
+                    self.sessions[idx]
+                        .app
+                        .notify(Notice::error(CLOSED_TARGET_ERR));
                     return;
                 };
                 let rt = &mut self.sessions[idx];
@@ -363,7 +366,7 @@ impl EventLoop<'_> {
                         self.sessions[idx].app.refresh_at_ref_labels(&edited);
                         self.sessions[idx].app.input_box.edit_input(&edited, 0);
                     }
-                    Err(e) => self.sessions[idx].app.flash(e),
+                    Err(e) => self.sessions[idx].app.notify(Notice::error(e)),
                 }
             }
             Action::Btw(question, images) => {
@@ -380,9 +383,9 @@ impl EventLoop<'_> {
     /// command that is accepted and deferred should not look ignored.
     pub(super) fn note_if_deferred(&mut self, idx: usize, what: &str) {
         if SessionStatus::of(&self.sessions[idx].app) != SessionStatus::Idle {
-            self.sessions[idx]
-                .app
-                .flash(format!("{what} applies when this turn finishes"));
+            self.sessions[idx].app.notify(Notice::info(format!(
+                "{what} applies when this turn finishes"
+            )));
         }
     }
 

@@ -332,11 +332,12 @@ makima.notify({msg}, {level?}, {opts?})
 
 Show a one line notice. By default the notice goes to the frontend,
 with `{opts.title}` in front of the message when you pass one: the TUI
-shows it in the status bar, and a run with no UI, such as
-`makima --print` or the sdk, writes it to stderr.
+logs it, and a run with no UI, such as `makima --print` or the sdk,
+writes it to stderr.
 
 There is one handler for the whole process. Once a plugin calls
-`makima.set_notify_handler`, notices from every plugin go through it.
+`makima.set_notify_handler`, notices from every plugin go through it,
+and so do the TUI's own, with `session_id` naming their session.
 That is how a UI plugin turns notices into stacked toasts without
 any of the callers knowing about it.
 

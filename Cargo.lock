@@ -3450,6 +3450,7 @@ dependencies = [
  "test-case",
  "toml",
  "tracing",
+ "tracing-subscriber",
  "unicode-width",
  "wait-timeout",
  "windows-sys 0.61.2",

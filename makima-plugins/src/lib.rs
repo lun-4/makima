@@ -21,6 +21,7 @@ mod tests {
     const PLUGINS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../plugins");
     const TESTS_DIR: &str = "tests";
     const README_PREFIX: &str = "README";
+    const REMOVED_FLASH_CALL: &str = "ui.flash";
 
     fn is_runtime(rel: &Path) -> bool {
         let in_tests = rel
@@ -76,5 +77,20 @@ mod tests {
         for (path, contents) in &expected {
             assert!(bundled[path] == *contents, "{path} differs from disk");
         }
+    }
+
+    #[test]
+    fn no_bundled_plugin_calls_ui_flash() {
+        let mut bundled = BTreeMap::new();
+        bundled_files(&PLUGINS, &mut bundled);
+        let callers: Vec<&str> = bundled
+            .iter()
+            .filter(|(_, contents)| String::from_utf8_lossy(contents).contains(REMOVED_FLASH_CALL))
+            .map(|(path, _)| path.as_str())
+            .collect();
+        assert!(
+            callers.is_empty(),
+            "{REMOVED_FLASH_CALL} is gone: {callers:?}"
+        );
     }
 }

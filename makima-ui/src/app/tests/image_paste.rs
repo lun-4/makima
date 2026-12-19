@@ -176,10 +176,7 @@ fn confirmed_local_builtin_rejects_pending_images() {
     let actions = type_and_submit(&mut app, "/new");
 
     assert!(actions.is_empty());
-    assert_eq!(
-        app.status_bar.flash_text(),
-        Some(LOCAL_COMMAND_ATTACHMENTS_ERROR)
-    );
+    assert_eq!(app.last_notice(), Some(LOCAL_COMMAND_ATTACHMENTS_ERROR));
     assert!(app.input_box.is_empty());
 }
 

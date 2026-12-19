@@ -7,7 +7,7 @@ use makima_providers::Model;
 
 use crate::AppSession;
 use crate::app::session_state::SessionState;
-use crate::app::{App, Status};
+use crate::app::{App, Notice, Status};
 use crate::chat::Chat;
 use crate::components::{Action, SessionReplacementKind, SessionReplacementRequest};
 
@@ -35,7 +35,7 @@ impl App {
         self.queue.clear_root_user_work();
         self.close_all_overlays();
         self.pending_auth.clear();
-        self.status_bar.clear_flash();
+        self.notices.clear();
         self.task_picker_original = None;
         self.last_esc = None;
         self.restoring = Arc::new(AtomicBool::new(false));
@@ -101,8 +101,8 @@ impl App {
         self.permissions.restore(snapshot);
         self.fixture_journal = Some(Arc::new(SessionJournal::from_session(&session).unwrap()));
         self.state = SessionState::from_session(&session).unwrap();
-        for w in self.state.warnings.drain(..) {
-            self.status_bar.flash(w);
+        for warning in std::mem::take(&mut self.state.warnings) {
+            self.notify(Notice::warn(warning));
         }
         self.reset_ui_chrome();
         self.restore_display();

@@ -1,5 +1,5 @@
 //! Elm-style `update(Msg) -> Vec<Action>`; side effects are dispatched by the caller.
-//! Double-esc: first esc flashes a hint, second within `flash_duration` cancels/rewinds.
+//! Double-esc: first esc raises a hint notice, second within `flash_duration` cancels/rewinds.
 //! `run_id` invalidates in-flight agent events. Only `record_run_start` and
 //! the cancel fence write it. Everything else only reads it.
 
@@ -7,6 +7,7 @@ mod btw;
 mod image_paste;
 pub(crate) mod mode;
 mod mouse;
+mod notice;
 mod queue;
 mod rewind;
 mod session;
@@ -132,6 +133,7 @@ pub(crate) use mode::{Mode, PlanState, PlanTrigger};
 #[cfg(test)]
 use mouse::EDGE_SCROLL_LINES;
 use mouse::{MIDDLE_SCROLL_INTERVAL, MiddleScroll};
+pub(crate) use notice::Notice;
 pub(crate) use queue::{
     EMPTY_PROMPT_ERR, MessageQueue, REPLACEMENT_IN_PROGRESS, RESTORE_IN_PROGRESS, SubmitOutcome,
 };
@@ -148,6 +150,8 @@ pub(crate) const RESTORE_PRESENTATION: u64 = u64::MAX;
 /// carries no work identity and bypasses the per-run staleness filter.
 const FLASH_CANCEL: &str = "Press esc again to stop...";
 const FLASH_REWIND: &str = "Press esc again to rewind...";
+const ESC_HINT_KEY: &str = "esc_hint";
+pub(crate) const RUN_ERROR_KEY: &str = "run_error";
 const AUTH_EXPIRED_MSG: &str =
     "Token expired. Run `makima auth login` in another terminal, then press Enter to retry.";
 const FLASH_NO_AGENT_CHAT: &str = "Agent chat is unavailable";
@@ -483,6 +487,9 @@ pub struct App {
     trust_grant: Option<flume::Receiver<Result<TrustQuestion, String>>>,
     #[cfg(test)]
     fixture_journal: Option<Arc<SessionJournal>>,
+    /// Every notice raised, for tests to assert on.
+    #[cfg(test)]
+    notices: Vec<Notice>,
     pub(crate) message_labels: MessageLabels,
     pub(crate) restore_in_progress: bool,
     /// The tab is opening another session in its place; prompts wait in the
@@ -705,6 +712,8 @@ impl App {
             trust_grant: None,
             #[cfg(test)]
             fixture_journal: None,
+            #[cfg(test)]
+            notices: Vec::new(),
             message_labels: MessageLabels::new(lua_event_handle.clone()),
             restore_in_progress: false,
             replacement_pending: false,
@@ -989,7 +998,7 @@ impl App {
                 model_picked,
             )
         {
-            self.flash(error.to_string());
+            self.notify(Notice::error(error.to_string()));
             return;
         }
         if model_picked {
@@ -1183,21 +1192,48 @@ impl App {
         self.set_recents(recents);
     }
 
-    pub(crate) fn flash(&mut self, msg: String) {
-        self.status_bar.flash(msg);
+    /// Hands {notice} about this session to `makima.notify`. Some failures
+    /// surface nowhere else and a notice is gone within seconds, so it is
+    /// mirrored to the log as well.
+    pub(crate) fn notify(&mut self, notice: Notice) {
+        tracing::info!(notice = %notice.text, level = notice.level.as_str(), "host notice");
+        #[cfg(test)]
+        self.notices.push(notice.clone());
+        self.lua_event_handle.notify(
+            self.state.projection.id.to_string(),
+            notice.into_host(self.ui_config.flash_duration_ms),
+        );
     }
 
     pub(super) fn copy(&mut self, text: &str) {
         match self.clipboard.copy_text(text) {
             Ok(CopyResult::Noop) => {}
-            Ok(CopyResult::Copied) => self.flash(FLASH_COPIED.into()),
-            Err(error) => self.flash(format!("Copy failed: {error}")),
+            Ok(CopyResult::Copied) => self.notify(Notice::info(FLASH_COPIED)),
+            Err(error) => self.notify(Notice::error(format!("Copy failed: {error}"))),
         }
     }
 
+    /// The root agent's run error stays until that agent runs again, so it
+    /// is keyed to the agent and never expires on its own.
+    fn notify_run_error(&mut self, message: String) {
+        let root = self.chats[0].agent_id;
+        self.notify(
+            Notice::error(message)
+                .key(RUN_ERROR_KEY)
+                .agent(root)
+                .sticky(),
+        );
+    }
+
     #[cfg(test)]
-    pub(crate) fn flash_text(&self) -> Option<&str> {
-        self.status_bar.flash_text()
+    pub(crate) fn notices(&self) -> &[Notice] {
+        &self.notices
+    }
+
+    /// The text of the latest notice, if any was raised.
+    #[cfg(test)]
+    pub(crate) fn last_notice(&self) -> Option<&str> {
+        self.notices.last().map(|notice| notice.text.as_str())
     }
 
     pub(crate) fn fire_session_autocmd(&self, event: &str, mut data: serde_json::Value) {
@@ -1608,7 +1644,7 @@ impl App {
             PickerId::Rewind => self.handle_rewind_key(key),
             PickerId::Lua => match self.lua_picker.handle_key(key) {
                 LuaPickerAction::Confirming(msg) => {
-                    self.flash(msg);
+                    self.notify(Notice::info(msg));
                     vec![]
                 }
                 LuaPickerAction::Consumed
@@ -1688,7 +1724,9 @@ impl App {
                                         Some(true) => "failed",
                                         Some(false) => "finished",
                                     });
-                                self.flash(format!("Background task {id}: {status}"));
+                                self.notify(Notice::info(format!(
+                                    "Background task {id}: {status}"
+                                )));
                             }
                             _ => self.active_chat = entry.chat_index,
                         }
@@ -2332,7 +2370,7 @@ impl App {
         {
             if let Err(error) = self.open_pinned_model_picker(target) {
                 self.close_model_picker();
-                self.flash(error.to_string());
+                self.notify(Notice::error(error.to_string()));
             }
             return;
         }
@@ -2340,7 +2378,7 @@ impl App {
             && (self.selected_agent_id().is_some() || self.coordinator.is_some())
         {
             self.close_model_picker();
-            self.flash(CommandError::StaleTarget.to_string());
+            self.notify(Notice::error(CommandError::StaleTarget.to_string()));
             return;
         }
         let config = self.focused_config().unwrap_or_else(|| self.root_config());
@@ -2428,13 +2466,13 @@ impl App {
 
     fn submit_plan(&mut self) -> Vec<Action> {
         let Some(path) = self.focused_plan_path() else {
-            self.flash(FLASH_NO_PLAN.into());
+            self.notify(Notice::warn(FLASH_NO_PLAN));
             return vec![];
         };
         let content = match std::fs::read_to_string(&path) {
             Ok(c) if !c.trim().is_empty() => c,
             _ => {
-                self.flash(FLASH_NO_PLAN_BODY.into());
+                self.notify(Notice::warn(FLASH_NO_PLAN_BODY));
                 return vec![];
             }
         };
@@ -2477,7 +2515,7 @@ impl App {
                 return match self.state.plan.path() {
                     Some(p) => vec![Action::OpenEditor(p.to_path_buf())],
                     None => {
-                        self.flash(FLASH_NO_PLAN.into());
+                        self.notify(Notice::warn(FLASH_NO_PLAN));
                         vec![]
                     }
                 };
@@ -2620,7 +2658,7 @@ impl App {
                         0,
                     )
                     .unwrap_or_else(|error| {
-                        self.flash(error);
+                        self.notify(Notice::error(error));
                         Vec::new()
                     });
             }
@@ -2719,14 +2757,12 @@ impl App {
                             }
                         } else {
                             self.last_esc = Some(Instant::now());
-                            self.status_bar.flash(
-                                if self.focused_can_cancel() {
-                                    FLASH_CANCEL
-                                } else {
-                                    FLASH_REWIND
-                                }
-                                .into(),
-                            );
+                            let hint = if self.focused_can_cancel() {
+                                FLASH_CANCEL
+                            } else {
+                                FLASH_REWIND
+                            };
+                            self.notify(Notice::info(hint).key(ESC_HINT_KEY));
                             vec![]
                         }
                     }
@@ -2853,7 +2889,7 @@ impl App {
     /// `.makima/` created mid-session is unrecoverable without quitting.
     fn trust_folder(&mut self) -> Vec<Action> {
         let Some(question) = self.trust_question.clone() else {
-            self.flash(NOTHING_TO_TRUST_MSG.into());
+            self.notify(Notice::info(NOTHING_TO_TRUST_MSG));
             return Vec::new();
         };
         let (granted, grant) = flume::bounded(1);
@@ -2879,12 +2915,15 @@ impl App {
         let question = match granted {
             Ok(question) => question,
             Err(error) => {
-                self.flash(error);
+                self.notify(Notice::error(error));
                 return (Dirty::YES, Vec::new());
             }
         };
         let covered: Vec<String> = question.present.iter().map(GatedFile::to_string).collect();
-        self.flash(format!("{TRUSTED_PREFIX}{}", covered.join(", ")));
+        self.notify(Notice::info(format!(
+            "{TRUSTED_PREFIX}{}",
+            covered.join(", ")
+        )));
         (Dirty::YES, self.quit_with(ExitRequest::Reload))
     }
 
@@ -2925,11 +2964,11 @@ impl App {
             return vec![];
         }
         if self.restore_in_progress {
-            self.flash(RESTORE_IN_PROGRESS.into());
+            self.notify(Notice::warn(RESTORE_IN_PROGRESS));
             return vec![];
         }
         if self.replacement_pending {
-            self.flash(REPLACEMENT_IN_PROGRESS.into());
+            self.notify(Notice::warn(REPLACEMENT_IN_PROGRESS));
             return vec![];
         }
         if sub.text.trim() == "exit" {
@@ -2942,7 +2981,7 @@ impl App {
         let class = classify_input(&sub.text);
         if !matches!(class, SlashClass::Command(_)) {
             if self.active_subagent_closed() {
-                self.flash(queue::NO_SUBAGENT_ERR.into());
+                self.notify(Notice::error(queue::NO_SUBAGENT_ERR));
                 return vec![];
             }
             if let Some(target) = self.focused_input_target()
@@ -2991,7 +3030,7 @@ impl App {
 
     pub(crate) fn accept_shell_command(&mut self, sub: &Submission, command: &str, visible: bool) {
         if command == "cd" || command.starts_with("cd ") {
-            self.flash("Only /cd can change the working directory".into());
+            self.notify(Notice::warn("Only /cd can change the working directory"));
         }
         let sigil = if visible { "!" } else { "!!" };
         self.active_chat()
@@ -3005,14 +3044,14 @@ impl App {
             .target_agent(&self.command_target)
             .filter(|target| Some(target.id()) == self.selected_agent_id())
         else {
-            self.flash(queue::NO_SUBAGENT_ERR.into());
+            self.notify(Notice::error(queue::NO_SUBAGENT_ERR));
             return Vec::new();
         };
         let run_id = self.run_id;
         let (_, fence) = match target.manager().local_cancel(target.id(), run_id) {
             Ok(cut) => cut,
             Err(error) => {
-                self.flash(error.to_string());
+                self.notify(Notice::error(error.to_string()));
                 return Vec::new();
             }
         };
@@ -3436,7 +3475,6 @@ impl App {
         if chat_idx == 0 {
             match result {
                 ChatEventResult::Done => {
-                    self.status_bar.clear_flash();
                     self.terminalize_turn(MISSING_TOOL_COMPLETION);
                     self.status = Status::Idle;
                     if self.exit_on_done {
@@ -3447,8 +3485,8 @@ impl App {
                     }
                 }
                 ChatEventResult::Error(message) => {
-                    self.status = Status::error(message.clone());
-                    self.status_bar.clear_flash();
+                    self.status = Status::error();
+                    self.notify_run_error(message.clone());
                     self.terminalize_turn(&message);
                     if self.exit_on_done {
                         self.exit_request = ExitRequest::Error;
@@ -3462,10 +3500,12 @@ impl App {
                 }
                 ChatEventResult::CompactionDone { status, error } if standalone => {
                     self.status = match status {
-                        CompactionStatus::Failed => Status::error(format!(
-                            "{COMPACTION_FAILED}: {}",
-                            error.unwrap_or_default()
-                        )),
+                        CompactionStatus::Failed => {
+                            let message =
+                                format!("{COMPACTION_FAILED}: {}", error.unwrap_or_default());
+                            self.notify_run_error(message);
+                            Status::error()
+                        }
                         CompactionStatus::Completed | CompactionStatus::Cancelled => Status::Idle,
                     };
                 }
@@ -3662,7 +3702,9 @@ impl App {
                     makima_commands::CommandOutcome::FrontendFeedback(feedback) => {
                         self.present_frontend_feedback(feedback)
                     }
-                    makima_commands::CommandOutcome::Failed(error) => self.flash(error.to_string()),
+                    makima_commands::CommandOutcome::Failed(error) => {
+                        self.notify(Notice::error(error.to_string()))
+                    }
                     makima_commands::CommandOutcome::ManualCompaction(_)
                     | makima_commands::CommandOutcome::Completed => break,
                 },
@@ -3699,11 +3741,11 @@ impl App {
                 }
             }
             other => {
-                self.flash(format!("unknown session option: {other}"));
+                self.notify(Notice::error(format!("unknown session option: {other}")));
                 return;
             }
         };
-        self.flash(message.into());
+        self.notify(Notice::info(message));
     }
 
     pub(crate) fn execute_host_request(
@@ -3772,11 +3814,11 @@ impl App {
                 let applied = match self.theme_provider.install(&name) {
                     Ok(()) => {
                         self.theme_provider.persist(&name);
-                        self.flash(format!("{THEME_APPLIED_PREFIX}: {name}"));
+                        self.notify(Notice::info(format!("{THEME_APPLIED_PREFIX}: {name}")));
                         true
                     }
                     Err(error) => {
-                        self.flash(error);
+                        self.notify(Notice::error(error));
                         false
                     }
                 };
@@ -3823,11 +3865,11 @@ impl App {
         admission: Option<&PinnedCommandTarget>,
     ) -> Vec<Action> {
         let Some(admission) = admission else {
-            self.flash(CommandError::StaleTarget.to_string());
+            self.notify(Notice::error(CommandError::StaleTarget.to_string()));
             return vec![];
         };
         if let Err(error) = admission.validate() {
-            self.flash(error);
+            self.notify(Notice::error(error));
             return vec![];
         }
         let images = turn
@@ -3847,7 +3889,7 @@ impl App {
         &mut self,
         feedback: makima_commands::FrontendFeedback,
     ) {
-        self.flash(feedback.to_string());
+        self.notify(Notice::info(feedback.to_string()));
     }
 
     pub(crate) fn submit_command_turn(
@@ -3856,7 +3898,7 @@ impl App {
         admission: Option<&PinnedCommandTarget>,
     ) -> Vec<Action> {
         let Some(admission) = admission else {
-            self.flash(CommandError::StaleTarget.to_string());
+            self.notify(Notice::error(CommandError::StaleTarget.to_string()));
             return vec![];
         };
         let images = turn
@@ -3886,12 +3928,12 @@ impl App {
         let actor = match admission.actor() {
             Ok(actor) => actor,
             Err(error) => {
-                self.flash(error);
+                self.notify(Notice::error(error));
                 return vec![];
             }
         };
         if let Err(error) = self.admit_user_turn_on(&admission.target, actor, input, None) {
-            self.flash(error);
+            self.notify(Notice::error(error));
         }
         vec![]
     }
@@ -3917,7 +3959,7 @@ impl App {
         if self.file_completion.is_active() {
             self.sync_file_completion();
         }
-        self.flash(format!("cd {}", path.display()));
+        self.notify(Notice::info(format!("cd {}", path.display())));
     }
 
     fn overlays(&self) -> [&dyn Overlay; 13] {
@@ -4254,7 +4296,6 @@ impl App {
             | self.poll_image_paste()
             | self.btw_modal.poll()
             | self.status_bar.poll_branch_update()
-            | self.status_bar.clear_expired_hint()
             | self.mcp_picker.refresh()
             | self.model_picker.refresh()
             | self.hints.poll(self.hint_reader.load_full())
@@ -4304,17 +4345,17 @@ impl App {
     }
 
     fn tick_file_picker(&mut self) -> Dirty {
-        let (dirty, flash) = self.file_picker.tick();
-        if let Some(flash) = flash {
-            self.status_bar.flash(flash);
+        let (dirty, notice) = self.file_picker.tick();
+        if let Some(notice) = notice {
+            self.notify(notice);
         }
         dirty
     }
 
     fn tick_file_completion(&mut self) -> Dirty {
-        let (dirty, flash) = self.file_completion.tick();
-        if let Some(flash) = flash {
-            self.status_bar.flash(flash);
+        let (dirty, failure) = self.file_completion.tick();
+        if let Some(failure) = failure {
+            self.notify(Notice::error(failure));
         }
         dirty
     }
@@ -4454,7 +4495,7 @@ impl App {
             PlanFormAction::OpenEditor => match self.focused_plan_path() {
                 Some(p) => vec![Action::OpenEditor(p)],
                 None => {
-                    self.flash(FLASH_NO_PLAN.into());
+                    self.notify(Notice::warn(FLASH_NO_PLAN));
                     vec![]
                 }
             },
@@ -4465,7 +4506,7 @@ impl App {
 
     fn implement_plan(&mut self, clear_context: bool) -> Vec<Action> {
         let Some(path) = self.focused_plan_path() else {
-            self.flash(FLASH_NO_PLAN.into());
+            self.notify(Notice::warn(FLASH_NO_PLAN));
             return vec![];
         };
         self.plan_approval_pending = true;

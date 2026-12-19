@@ -14,6 +14,7 @@ use makima_providers::provider::Provider;
 use makima_providers::{Model, ModelId, ModelTier};
 
 use crate::agent::pending::PendingProvider;
+use crate::app::Notice;
 use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::provider_usage::ProviderIdentity;
 
@@ -123,9 +124,9 @@ impl EventLoop<'_> {
                 prepared
             }
             Err(error) if root => {
-                return self
-                    .focused_app()
-                    .flash(format!("failed to prepare model {model}: {error}"));
+                return self.focused_app().notify(Notice::error(format!(
+                    "failed to prepare model {model}: {error}"
+                )));
             }
             Err(error) => {
                 let startup = self.ctx.model_slot.load();
@@ -135,7 +136,7 @@ impl EventLoop<'_> {
                 };
                 drop(startup);
                 let warning = restore_warning(&model, &error, &fallback.model);
-                self.focused_app().flash(warning);
+                self.focused_app().notify(Notice::warn(warning));
                 fallback
             }
         };

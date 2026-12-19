@@ -225,7 +225,7 @@ fn completion_notice_navigates_to_child(
         ));
     }
     if unavailable {
-        assert_eq!(app.status_bar.flash_text(), Some(FLASH_NO_AGENT_CHAT));
+        assert_eq!(app.last_notice(), Some(FLASH_NO_AGENT_CHAT));
     }
 }
 
@@ -997,7 +997,7 @@ fn theme_arg_exact_applies_and_persists() {
         .is_some()
     );
     assert_eq!(
-        app.status_bar.flash_text().unwrap(),
+        app.last_notice().unwrap(),
         format!("{THEME_APPLIED_PREFIX}: zenburn")
     );
 }
@@ -1022,7 +1022,7 @@ fn theme_arg_fuzzy_unique_applies() {
     assert!(app.theme_provider.generation() > gen_before);
     assert_eq!(app.theme_provider.current_theme_name(), "tokyonight");
     assert_eq!(
-        app.status_bar.flash_text().unwrap(),
+        app.last_notice().unwrap(),
         format!("{THEME_APPLIED_PREFIX}: tokyonight")
     );
 }
@@ -1046,8 +1046,10 @@ fn theme_arg_unknown_flashes() {
     assert!(!app.theme_picker.is_open());
     assert_eq!(app.theme_provider.generation(), gen_before);
     assert_eq!(
-        app.status_bar.flash_text().unwrap(),
-        "command failed: theme is unknown or ambiguous: nonexistent"
+        app.notices().last(),
+        Some(&Notice::error(
+            "command failed: theme is unknown or ambiguous: nonexistent"
+        ))
     );
 }
 
@@ -1069,7 +1071,7 @@ fn theme_arg_ambiguous_flashes() {
     assert!(!app.theme_picker.is_open());
     assert_eq!(app.theme_provider.generation(), gen_before);
     assert_eq!(
-        app.status_bar.flash_text().unwrap(),
+        app.last_notice().unwrap(),
         "command failed: theme is unknown or ambiguous: catppuccin"
     );
 }
@@ -1087,13 +1089,13 @@ fn tick_forwards_the_file_picker_flash_to_the_status_bar() {
         .open(&tmp.path().join(MISSING_DIR).to_string_lossy());
 
     let deadline = Instant::now() + WALK_TIMEOUT;
-    while app.status_bar.flash_text().is_none() {
+    while app.last_notice().is_none() {
         assert!(Instant::now() < deadline, "the picker never flashed");
         let _ = app.tick();
         std::thread::yield_now();
     }
 
-    assert_eq!(app.status_bar.flash_text(), Some(EMPTY_DIR_MSG));
+    assert_eq!(app.last_notice(), Some(EMPTY_DIR_MSG));
     assert!(!app.file_picker.is_open());
 }
 
@@ -1295,7 +1297,7 @@ fn run_cmdline_uses_registry_depth_limit() {
             .is_ok(),
         "resolution succeeds before the command outcome arrives"
     );
-    assert_eq!(app.status_bar.flash_text(), Some(MAX_COMMAND_DEPTH_ERROR));
+    assert_eq!(app.last_notice(), Some(MAX_COMMAND_DEPTH_ERROR));
     assert!(
         app.run_cmdline("/new", makima_commands::MAX_COMMAND_DEPTH as u8)
             .is_ok(),
@@ -1334,8 +1336,7 @@ fn slash_noncommand_is_rejected_and_flashes() {
     assert!(actions.is_empty());
     app.execute_pending_commands();
     assert!(
-        app.status_bar
-            .flash_text()
+        app.last_notice()
             .is_some_and(|text| text.contains("unknown command"))
     );
     assert!(!actions.iter().any(|a| matches!(a, Action::SendMessage(..))));
@@ -1375,7 +1376,7 @@ fn rejected_command_turn_flashes_error(root: bool) {
         prompt: None,
     };
     app.submit_command_turn(turn, Some(&admission));
-    assert!(app.status_bar.flash_text().is_some());
+    assert!(app.last_notice().is_some());
 }
 
 #[test]
@@ -1425,7 +1426,7 @@ fn open_editor(plan: PlanState, expect_flash: bool) {
     let actions = app.update(Msg::Key(kb::OPEN_EDITOR.to_key_event()));
     if expect_flash {
         assert!(actions.is_empty());
-        assert_eq!(app.status_bar.flash_text().unwrap(), FLASH_NO_PLAN);
+        assert_eq!(app.last_notice().unwrap(), FLASH_NO_PLAN);
         assert!(!app.plan_form.is_visible());
     } else {
         let expected = plan_path.unwrap();

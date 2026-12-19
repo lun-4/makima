@@ -160,12 +160,22 @@ fn compaction_done_settles_standalone_runs(
     match (standalone, error) {
         (false, _) => assert_eq!(app.status, Status::Streaming),
         (true, None) => assert_eq!(app.status, Status::Idle),
-        (true, Some(error)) => assert!(
-            matches!(&app.status, Status::Error { message, .. } if message.contains(COMPACTION_FAILED) && message.contains(error)),
-            "{:?}",
-            app.status
-        ),
+        (true, Some(error)) => {
+            assert!(
+                matches!(app.status, Status::Error { .. }),
+                "{:?}",
+                app.status
+            );
+            let notice = &app.notices()[0];
+            assert_eq!(notice.text, format!("{COMPACTION_FAILED}: {error}"));
+            assert_eq!(
+                (notice.level, notice.key, notice.sticky),
+                (NoticeLevel::Error, Some(RUN_ERROR_KEY), true)
+            );
+            return;
+        }
     }
+    assert!(app.notices().is_empty(), "{:?}", app.notices());
 }
 
 /// A completed standalone compaction moves the context gauge to the

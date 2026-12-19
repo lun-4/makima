@@ -145,7 +145,7 @@ fn new_session_during_an_outage_says_why_and_leaves_the_tab() {
 
         let expected = disconnected_flash(NEW_SESSION_ACTION);
         let app = &event_loop.sessions[0].app;
-        assert_eq!(app.status_bar.flash_text(), Some(expected.as_str()));
+        assert_eq!(app.notices().last(), Some(&Notice::error(expected)));
         assert_eq!(event_loop.sessions[0].id(), old);
         reconnect(&fault);
         let stored: Vec<_> = AppSession::list_all(&storage)

@@ -71,6 +71,17 @@ struct NotifyOpts {
 from_lua_serde!(NotifyOpts);
 into_lua_serde!(NotifyOpts);
 
+/// A notice the host raises itself. It reaches `makima.notify` from plugin
+/// `makima`, with its fields and the session it is about in the opts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostNotice {
+    pub text: String,
+    pub level: NoticeLevel,
+    pub key: Option<String>,
+    pub agent_id: Option<String>,
+    pub timeout_ms: Option<u64>,
+}
+
 /// Run {callback} after {ms} milliseconds, on the Lua thread and outside
 /// any task scope. The timer does not hang off the caller's cancel token
 /// or the 60 second `async.run` deadline, so the callback still fires
@@ -156,11 +167,12 @@ lua_class! {
 
 /// Show a one line notice. By default the notice goes to the frontend,
 /// with `{opts.title}` in front of the message when you pass one: the TUI
-/// shows it in the status bar, and a run with no UI, such as
-/// `makima --print` or the sdk, writes it to stderr.
+/// logs it, and a run with no UI, such as `makima --print` or the sdk,
+/// writes it to stderr.
 ///
 /// There is one handler for the whole process. Once a plugin calls
-/// `makima.set_notify_handler`, notices from every plugin go through it.
+/// `makima.set_notify_handler`, notices from every plugin go through it,
+/// and so do the TUI's own, with `session_id` naming their session.
 /// That is how a UI plugin turns notices into stacked toasts without
 /// any of the callers knowing about it.
 ///
@@ -192,20 +204,30 @@ fn notify(
     Ok((Some(true), None))
 }
 
-/// A host notice, delivered like `makima.notify` from the host itself.
+/// A host warning, delivered like `makima.notify` from the host itself.
 pub(crate) fn warn_host(lua: &Lua, msg: String) {
     tracing::warn!("{msg}");
+    deliver_host(lua, msg, NoticeLevel::Warn, None);
+}
+
+/// Delivers a frontend's {notice} about session {session_id}.
+pub(crate) fn deliver_host_notice(lua: &Lua, session_id: String, notice: HostNotice) {
+    let opts = NotifyOpts {
+        title: None,
+        key: notice.key,
+        timeout_ms: notice.timeout_ms,
+        session_id: Some(session_id),
+        agent_id: notice.agent_id,
+        extra: BTreeMap::new(),
+    };
+    deliver_host(lua, notice.text, notice.level, Some(opts));
+}
+
+fn deliver_host(lua: &Lua, msg: String, level: NoticeLevel, opts: Option<NotifyOpts>) {
     let tx = lua
         .app_data_ref::<flume::Sender<UiAction>>()
         .map(|tx| tx.clone());
-    if let Err(error) = deliver_notice(
-        lua,
-        tx.as_ref(),
-        HOST_NOTICE_SOURCE,
-        msg,
-        NoticeLevel::Warn,
-        None,
-    ) {
+    if let Err(error) = deliver_notice(lua, tx.as_ref(), HOST_NOTICE_SOURCE, msg, level, opts) {
         tracing::warn!(%error, "host notice failed");
     }
 }

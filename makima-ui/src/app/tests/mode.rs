@@ -285,7 +285,7 @@ fn malformed_model_arg_flashes_invalid_model() {
     assert!(actions.is_empty());
     assert_eq!(app.root_config().model.id, before);
     assert_eq!(
-        app.status_bar.flash_text().unwrap(),
+        app.last_notice().unwrap(),
         format!(
             "invalid typed arguments for /model: argument 0 (model) expected model at bytes 0..{}: {}",
             MALFORMED_MODEL.len(),
@@ -374,11 +374,11 @@ fn yolo_toggle() {
     assert!(!app.permissions.is_yolo());
     app.execute_command(cmd("/yolo"), 0);
     assert!(app.permissions.is_yolo());
-    let flash = app.status_bar.flash_text().unwrap();
+    let flash = app.last_notice().unwrap();
     assert!(flash.contains("enabled"), "flash={flash:?}");
     app.execute_command(cmd("/yolo"), 0);
     assert!(!app.permissions.is_yolo());
-    let flash = app.status_bar.flash_text().unwrap();
+    let flash = app.last_notice().unwrap();
     assert!(flash.contains("disabled"), "flash={flash:?}");
 }
 

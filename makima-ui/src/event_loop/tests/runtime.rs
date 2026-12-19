@@ -1651,7 +1651,7 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(
                 }
                 event_loop.handle_input(Event::Key(key::UNDO.to_key_event()));
                 let app = &event_loop.sessions[0].app;
-                assert!(app.input_box.is_empty(), "{:?}", app.flash_text());
+                assert!(app.input_box.is_empty(), "{:?}", app.last_notice());
             } else {
                 let outcome = smol::block_on(bounded_session_op(
                     async {

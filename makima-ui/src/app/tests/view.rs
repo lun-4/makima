@@ -139,12 +139,56 @@ fn open_overlay_motion_reaches_app_cadence() {
     assert_eq!(app.cadence(), Cadence::IDLE);
 }
 
+/// The run error goes out as a sticky notice for the root agent; the bar
+/// keeps showing what it shows on a healthy run.
+#[test]
+fn run_error_is_not_bar_text() {
+    const FAILURE: &str = "provider refused the request";
+    const CONTEXT_FIGURES: &str = "(0%)";
+    const WIDTH: u16 = 160;
+    const HEIGHT: u16 = 30;
+    let mut app = test_app();
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    app.update(agent_msg(AgentEvent::TurnOutcome(TurnOutcome::failed(
+        AgentId::generate(),
+        TurnId::generate(),
+        TokenUsage::default(),
+        1,
+        TurnFailure {
+            kind: TurnFailureKind::Provider,
+            diagnostic: FAILURE.into(),
+            user_message: FAILURE.into(),
+            retryable: false,
+        },
+    ))));
+
+    assert!(
+        matches!(app.status, Status::Error { .. }),
+        "{:?}",
+        app.status
+    );
+    assert_eq!(
+        app.notices(),
+        [Notice::error(FAILURE)
+            .key(RUN_ERROR_KEY)
+            .agent(app.chats[0].agent_id)
+            .sticky()]
+    );
+    let bar = rendered_rows(&mut app, WIDTH, HEIGHT).pop().unwrap();
+    assert!(!bar.contains(FAILURE), "{bar}");
+    assert!(bar.contains(CONTEXT_FIGURES), "{bar}");
+    assert!(
+        bar.contains(&app.root_config().model.id.to_string()),
+        "{bar}"
+    );
+}
+
 #[test_case(Duration::ZERO,          true  ; "keeps_fresh_error")]
 #[test_case(Duration::from_secs(60), false ; "clears_stale_error")]
 fn tick_error_expiry(age: Duration, expect_error: bool) {
     let mut app = test_app();
     app.status = Status::Error {
-        message: "fail".into(),
         since: Instant::now() - age,
     };
     let _ = app.tick_error_expiry();

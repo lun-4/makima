@@ -84,7 +84,7 @@ fn linked_post_opens_its_agent(restored: bool, missing: bool, drag: bool, shared
     ));
     assert_eq!(app.active_chat, usize::from(!missing && !drag));
     if missing {
-        assert_eq!(app.status_bar.flash_text(), Some(FLASH_NO_AGENT_CHAT));
+        assert_eq!(app.last_notice(), Some(FLASH_NO_AGENT_CHAT));
     }
     if drag {
         assert!(matches!(
@@ -163,7 +163,7 @@ fn linked_tool_header_opens_its_agent(click: HeaderClick, restored: bool) {
         usize::from(matches!(click, HeaderClick::Header))
     );
     assert_eq!(
-        app.status_bar.flash_text() == Some(FLASH_NO_AGENT_CHAT),
+        app.last_notice() == Some(FLASH_NO_AGENT_CHAT),
         matches!(click, HeaderClick::MissingTarget)
     );
 }

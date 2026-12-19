@@ -381,7 +381,7 @@ fn post_and_completion_keep_same_navigation_after_reload(missing: bool) {
                 }
             );
             if missing {
-                assert_eq!(app.status_bar.flash_text(), Some(FLASH_NO_AGENT_CHAT));
+                assert_eq!(app.last_notice(), Some(FLASH_NO_AGENT_CHAT));
             } else {
                 assert_eq!(app.chats[app.active_chat].agent_id, Some(target));
                 assert_eq!(
@@ -467,7 +467,7 @@ fn restored_notice_keeps_durable_target(nested: bool, missing: bool) {
         assert_eq!(app.active_chat, app.agent_chat_index[&agent_id]);
     } else {
         assert_eq!(app.active_chat, chat_index);
-        assert_eq!(app.status_bar.flash_text(), Some(FLASH_NO_AGENT_CHAT));
+        assert_eq!(app.last_notice(), Some(FLASH_NO_AGENT_CHAT));
     }
 }
 

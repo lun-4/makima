@@ -6,7 +6,7 @@ use makima_agent::{ImageMediaType, ImageSource};
 
 use crate::repaint::Dirty;
 
-use super::App;
+use super::{App, Notice};
 
 const IMAGE_NOT_SUPPORTED_MSG: &str = "Model does not support image input";
 
@@ -26,7 +26,7 @@ impl App {
         f: impl FnOnce() -> Result<ImageSource, String> + Send + 'static,
     ) {
         if !self.focused_supports_vision() {
-            self.status_bar.flash(IMAGE_NOT_SUPPORTED_MSG.into());
+            self.notify(Notice::warn(IMAGE_NOT_SUPPORTED_MSG));
             return;
         }
         let (tx, rx) = flume::bounded(1);
@@ -34,7 +34,7 @@ impl App {
             let _ = tx.send(f());
         });
         self.image_paste_rx.push(rx);
-        self.status_bar.flash(flash);
+        self.notify(Notice::info(flash));
     }
 
     pub fn poll_image_paste(&mut self) -> Dirty {
@@ -50,13 +50,13 @@ impl App {
             match result {
                 Ok(source) => {
                     if !self.focused_supports_vision() {
-                        self.status_bar.flash(IMAGE_NOT_SUPPORTED_MSG.into());
+                        self.notify(Notice::warn(IMAGE_NOT_SUPPORTED_MSG));
                     } else {
                         self.input_box.attach_image(source);
-                        self.status_bar.flash("Image attached".into());
+                        self.notify(Notice::info("Image attached"));
                     }
                 }
-                Err(e) => self.status_bar.flash(format!("Image paste failed: {e}")),
+                Err(e) => self.notify(Notice::error(format!("Image paste failed: {e}"))),
             }
         }
         dirty

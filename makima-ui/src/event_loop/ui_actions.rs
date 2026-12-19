@@ -4,6 +4,7 @@ use makima_agent::{AgentInput, TurnOrigin, TurnProvenance};
 use makima_lua::ui_sink::UiSink;
 use makima_lua::{NoticeLevel, UiAction};
 
+use crate::app::Notice;
 use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::components::ExitRequest;
 
@@ -12,8 +13,15 @@ use crate::terminal;
 use super::EventLoop;
 
 impl UiSink for EventLoop<'_> {
-    fn notify(&mut self, text: String, _level: NoticeLevel) {
-        self.focused_app().flash(text);
+    /// The TUI shows notices only through a `makima.notify` handler, so one
+    /// that reaches here had none or was declined. It is logged, never posted
+    /// back to Lua, where it would come straight back.
+    fn notify(&mut self, text: String, level: NoticeLevel) {
+        match level {
+            NoticeLevel::Info => tracing::info!(notice = %text, "unhandled notice"),
+            NoticeLevel::Warn => tracing::warn!(notice = %text, "unhandled notice"),
+            NoticeLevel::Error => tracing::error!(notice = %text, "unhandled notice"),
+        }
     }
 
     fn render(&mut self, action: UiAction) {
@@ -84,7 +92,7 @@ impl UiSink for EventLoop<'_> {
                 let code = match pinned {
                     Ok((index, path)) => self.open_editor(index, &path),
                     Err(error) => {
-                        self.focused_app().flash(error);
+                        self.focused_app().notify(Notice::error(error));
                         -1
                     }
                 };

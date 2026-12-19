@@ -17,7 +17,7 @@ use makima_storage::sessions::{ContextEntry, StoredMode, StoredPost, context_ent
 use crate::AppSession;
 use makima_providers::ModelSettings;
 
-use super::App;
+use super::{App, Notice};
 
 #[cfg(test)]
 mod test_support;
@@ -367,8 +367,8 @@ impl App {
 
     pub(crate) fn restore_resumed_session(&mut self) {
         self.restore_display();
-        for w in self.state.warnings.drain(..) {
-            self.status_bar.flash(w);
+        for warning in std::mem::take(&mut self.state.warnings) {
+            self.notify(Notice::warn(warning));
         }
     }
 

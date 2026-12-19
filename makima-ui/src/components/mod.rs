@@ -217,13 +217,15 @@ impl ExitRequest {
 pub enum Status {
     Idle,
     Streaming,
-    Error { message: String, since: Instant },
+    /// The last run failed; its message went out as a notice.
+    Error {
+        since: Instant,
+    },
 }
 
 impl Status {
-    pub fn error(message: String) -> Self {
+    pub fn error() -> Self {
         Self::Error {
-            message,
             since: Instant::now(),
         }
     }

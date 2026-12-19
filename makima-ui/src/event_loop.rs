@@ -48,7 +48,7 @@ use tracing::{info, warn};
 use crate::AppSession;
 use crate::agent::pending::PendingProvider;
 use crate::agent::{AGENT_SHUTDOWN_TIMEOUT, ProviderChanged, ProviderSlot, SystemPromptOverride};
-use crate::app::{self, App, Msg};
+use crate::app::{self, App, Msg, Notice};
 use crate::color_compat;
 use crate::command_runtime::{CommandEvent, CommandRuntime};
 use crate::components::arg_completion::{ModelArgSource, ThemeArgSource};
@@ -615,7 +615,7 @@ impl<'t> EventLoop<'t> {
                 self.sessions[i].app.handle_actor_event(event)
             }
             Wake::Shell(i, event) => self.sessions[i].app.handle_shell_event(event),
-            Wake::Warn(warning) => self.focused_app().flash(warning),
+            Wake::Warn(warning) => self.focused_app().notify(Notice::warn(warning)),
             Wake::Command(command) => self.handle_command(command),
             Wake::ProviderChanged => self.handle_provider_change(),
             Wake::Internal(event) => self.handle_internal(event),
@@ -735,7 +735,9 @@ impl<'t> EventLoop<'t> {
             InternalEvent::FocusLoaded { id, reply, result } => {
                 self.complete_focus(id, reply, result)
             }
-            InternalEvent::StorageFlash(message) => self.focused_app().flash(message),
+            InternalEvent::StorageFlash(message) => {
+                self.focused_app().notify(Notice::error(message))
+            }
         }
     }
 

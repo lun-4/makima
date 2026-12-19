@@ -95,7 +95,7 @@ fn plan_submit_builtin_empty_file_does_not_show_form() {
     assert!(app.run_builtin(BuiltinAction::PlanSubmit).is_empty());
     assert!(!app.plan_form.is_visible());
     assert!(!app.state.plan.is_ready());
-    assert!(app.status_bar.flash_text().is_some());
+    assert!(app.last_notice().is_some());
 }
 
 #[test_case(None, true, &[], &[], false; "inherited_registered")]
@@ -1993,7 +1993,6 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
 #[test_case(true, false ; "root_busy")]
 #[test_case(true, true ; "both_busy")]
 fn focused_status_render_does_not_leak_root_state(root_busy: bool, child_busy: bool) {
-    const ROOT_ERROR: &str = "root-only error";
     const CHILD_MODEL: &str = "child-model";
     let mut app = with_subagent(
         if root_busy {
@@ -2006,7 +2005,7 @@ fn focused_status_render_does_not_leak_root_state(root_busy: bool, child_busy: b
     app.status = if root_busy {
         Status::Streaming
     } else {
-        Status::error(ROOT_ERROR.into())
+        Status::error()
     };
     app.run_model = Some(ModelId::new(TEST_MODEL_PROVIDER, "old-root-model"));
     app.chats[1].model_id = Some(ModelId::new(TEST_MODEL_PROVIDER, CHILD_MODEL));
@@ -2014,11 +2013,9 @@ fn focused_status_render_does_not_leak_root_state(root_busy: bool, child_busy: b
         app.chats[1].mark_finished(DisplayRole::Done, DONE_TEXT);
     }
     let main = rendered_rows(&mut app, 160, 30).pop().unwrap();
-    assert_eq!(main.contains(ROOT_ERROR), !root_busy);
     assert_eq!(main.contains("[switch queued]"), root_busy);
     app.active_chat = 1;
     let child = rendered_rows(&mut app, 160, 30).pop().unwrap();
-    assert!(!child.contains(ROOT_ERROR));
     assert!(!child.contains("[switch queued]"));
     assert!(child.contains(CHILD_MODEL));
     assert_eq!(app.focused_streaming(), child_busy);
@@ -2101,7 +2098,7 @@ fn single_or_stale_esc_in_subagent_flashes() {
     let mut app = app_with_active_subagent();
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
     assert!(actions.is_empty());
-    assert_eq!(app.status_bar.flash_text().unwrap(), FLASH_CANCEL);
+    assert_eq!(app.last_notice().unwrap(), FLASH_CANCEL);
 
     app.last_esc = Some(Instant::now().checked_sub(Duration::from_secs(10)).unwrap());
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
