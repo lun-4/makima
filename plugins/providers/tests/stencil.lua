@@ -221,6 +221,30 @@ t.case("rejected_refresh_ends_the_login", function()
   t.eq(ctx.saved, nil)
 end)
 
+t.case("failed_refresh_after_unauthorized_reports_the_refresh_error", function()
+  local ctx, result, err = stream(stencil.DEFAULT_MODEL, tokens(), {
+    t.response({ "expired" }, { status = 401 }),
+    json({ error = "invalid_grant" }, 400),
+  })
+  t.eq(result, nil)
+  t.same(err, http.config_error(stencil.LOGIN_EXPIRED))
+  t.eq(ctx.saved, nil)
+
+  local saved = tokens()
+  ctx, result, err = stream(stencil.DEFAULT_MODEL, saved, {
+    t.response({ "expired" }, { status = 401 }),
+    t.response({ "down" }, { status = 503 }),
+  })
+  t.eq(result, nil)
+  t.eq(err.status, 503)
+  t.eq(ctx.saved, saved)
+end)
+
+t.case("chat_models_ask_for_the_least_reasoning_when_thinking_is_off", function()
+  local ctx = stream(stencil.DEFAULT_MODEL, tokens(), { chat_sse() })
+  t.eq(makima.json.decode(ctx.requests[1].body).reasoning_effort, "low")
+end)
+
 t.case("prepare_without_a_login_says_how_to_log_in", function()
   local instance, err = spec.prepare(t.provider_ctx({}), { id = stencil.DEFAULT_MODEL }, {})
   t.eq(instance, nil)

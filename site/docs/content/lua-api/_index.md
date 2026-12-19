@@ -3362,14 +3362,14 @@ makima.crypto.random_bytes({count})
 
 **Parameters:**
 
-- `{count}` (`integer`) How many bytes, at most 1024.
+- `{count}` (`integer`) How many bytes, at most 1024; more throws.
 
-**Returns:** (`string`) Raw random bytes.
+**Returns:** (`string?`, `string?`) Raw random bytes, or nil plus an error when the OS source fails.
 
 **Example:**
 
 ```lua
-local verifier = makima.crypto.random_bytes(32)
+local verifier, err = makima.crypto.random_bytes(32)
 ```
 
 

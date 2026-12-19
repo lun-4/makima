@@ -423,8 +423,8 @@ impl LoginPicker {
                 popup
             }
             Step::Done { message } => {
-                let lines = iter::once(Line::from(message.clone()))
-                    .chain(note_lines(&self.notes))
+                let lines = note_lines(&self.notes)
+                    .chain(iter::once(Line::from(message.clone())))
                     .collect();
                 notes_modal(frame, area, lines).0
             }
@@ -459,7 +459,8 @@ fn placeholder_line(text: &str) -> Line<'static> {
 
 /// Returns the popup, the area its lines are drawn in, and how many wrapped
 /// rows scrolled off the top. Lines that do not fit scroll off the top, so
-/// the last line, where an input sits, always shows.
+/// the last line, where an input or the outcome sits, always shows. Wrapping
+/// keeps leading spaces so the rows drawn match the rows measured.
 fn notes_modal(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) -> (Rect, Rect, u16) {
     let modal = Modal {
         title: TITLE,
@@ -471,7 +472,7 @@ fn notes_modal(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) -> (Rec
     frame.render_widget(
         ratatui::widgets::Paragraph::new(lines)
             .style(Style::new().bg(theme::current().background))
-            .wrap(Wrap { trim: true })
+            .wrap(Wrap { trim: false })
             .scroll((scroll, 0)),
         inner,
     );
@@ -713,6 +714,33 @@ mod tests {
             .collect();
         assert!(row.contains(PASTED), "input row was {row:?}");
         assert!(crate::components::buffer_text(buffer).contains(SECOND_LINE));
+    }
+
+    #[test_case(80, 24 ; "wide")]
+    #[test_case(40, 12 ; "cramped")]
+    fn outcome_stays_visible_below_wrapped_notes(width: u16, height: u16) {
+        const OUTCOME: &str = "Error: login expired";
+        let state = TempDir::new().unwrap();
+        let mut picker = LoginPicker::new(
+            Arc::new(ProviderRegistry::default()),
+            StateDir::from_path(state.path().to_path_buf()),
+            Arc::new(ModelPolicy::default()),
+        );
+        picker.notes = vec![format!(
+            "Opening https://auth.example.test/?{}",
+            "q".repeat(600)
+        )];
+        picker.step = Step::Done {
+            message: OUTCOME.into(),
+        };
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                picker.view(frame, frame.area());
+            })
+            .unwrap();
+        assert!(crate::components::buffer_text(terminal.backend().buffer()).contains(OUTCOME));
     }
 
     fn ctrl(c: char) -> KeyEvent {

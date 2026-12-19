@@ -65,6 +65,9 @@ local PASTE_PROMPT = "Paste the redirect URL (http://127.0.0.1:54547/callback?co
 -- omp spells `win32` as `windows`.
 local PLATFORMS = { Linux = "linux", Darwin = "darwin", Windows_NT = "windows" }
 local ARCHES = { x86_64 = "x64", aarch64 = "arm64", x86 = "ia32" }
+-- Cloud's chat models cannot turn reasoning off, and leaving the effort out
+-- picks their highest; off asks for the least instead.
+local CHAT_DIALECT = { supported = { "low", "medium", "high", "xhigh" }, adaptive = "high", off = "low" }
 local OPENAI_DIALECT = { supported = { "low", "medium", "high", "xhigh" }, adaptive = "medium", off = thinking.OFF }
 local WINDOWS = {
   { field = "rolling5h", kind = usage.hours(5) },
@@ -220,9 +223,23 @@ end
 
 -- Opens the authorize page and exchanges the pasted redirect for tokens.
 -- Nothing is stored until the tokens arrive.
+local function random_token(count)
+  local bytes, err = makima.crypto.random_bytes(count)
+  if not bytes then
+    return nil, err
+  end
+  return base64url(bytes)
+end
+
 local function login(ctx, ui)
-  local verifier = base64url(makima.crypto.random_bytes(VERIFIER_BYTES))
-  local state = base64url(makima.crypto.random_bytes(STATE_BYTES))
+  local verifier, verifier_err = random_token(VERIFIER_BYTES)
+  if not verifier then
+    return nil, verifier_err
+  end
+  local state, state_err = random_token(STATE_BYTES)
+  if not state then
+    return nil, state_err
+  end
   local opened, open_err = ui:open_browser(M.authorize_url(base64url(makima.crypto.sha256(verifier)), state))
   if not opened then
     return nil, open_err
@@ -325,10 +342,14 @@ local function authorized(ctx, state, call)
     return nil, err
   end
   local result, call_err = call()
-  if type(call_err) == "table" and call_err.status == UNAUTHORIZED and fresh(ctx, state, true) then
-    return call()
+  if type(call_err) ~= "table" or call_err.status ~= UNAUTHORIZED then
+    return result, call_err
   end
-  return result, call_err
+  local refreshed, refresh_err = fresh(ctx, state, true)
+  if not refreshed then
+    return nil, refresh_err
+  end
+  return call()
 end
 
 local function headers(state, extra)
@@ -431,7 +452,7 @@ local function stream(state, ctx, request, emit)
     end)
   end
   local body = chat.build_request(request, { max_tokens_field = "max_tokens", include_stream_usage = true })
-  body.reasoning_effort = thinking.effort(request.thinking, thinking.dialects.prefer_high, max)
+  body.reasoning_effort = thinking.effort(request.thinking, CHAT_DIALECT, max)
   return authorized(ctx, state, function()
     return http.post_stream(ctx, state.base .. CHAT_PATH, headers(state, extra), body, chat.stream, emit)
   end)

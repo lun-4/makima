@@ -7,6 +7,7 @@ use mlua::{Lua, Result as LuaResult, String as LuaString};
 use sha2::{Digest, Sha256};
 
 use crate::api::util::lua_serde::LuaBytes;
+use crate::api::util::pair::{Pair, try_pair};
 
 const MAX_RANDOM_BYTES: usize = 1024;
 
@@ -38,21 +39,20 @@ fn hmac_sha256(lua: &Lua, key: LuaBytes, data: LuaBytes) -> LuaResult<LuaString>
 
 /// {count} bytes from the operating system's secure random source.
 ///
-/// @param count integer How many bytes, at most 1024.
-/// @return (string) Raw random bytes.
+/// @param count integer How many bytes, at most 1024; more throws.
+/// @return (string?, string?) Raw random bytes, or nil plus an error when the OS source fails.
 /// @example
-/// local verifier = makima.crypto.random_bytes(32)
+/// local verifier, err = makima.crypto.random_bytes(32)
 #[lua_fn]
-fn random_bytes(lua: &Lua, count: usize) -> LuaResult<LuaString> {
+fn random_bytes(lua: &Lua, count: usize) -> LuaResult<Pair<LuaString>> {
     if count > MAX_RANDOM_BYTES {
         return Err(mlua::Error::runtime(format!(
             "crypto.random_bytes: {count} exceeds the maximum of {MAX_RANDOM_BYTES}"
         )));
     }
     let mut bytes = vec![0; count];
-    getrandom::fill(&mut bytes)
-        .map_err(|e| mlua::Error::runtime(format!("crypto.random_bytes: {e}")))?;
-    lua.create_string(bytes)
+    try_pair!(getrandom::fill(&mut bytes));
+    Ok((Some(lua.create_string(bytes)?), None))
 }
 
 lua_table! {
@@ -116,8 +116,10 @@ mod tests {
     #[test_case(32 ; "pkce_verifier")]
     fn random_bytes_returns_requested_length(count: usize) {
         let lua = Lua::new();
-        let bytes: LuaString = function(&lua, "random_bytes").call(count).unwrap();
-        assert_eq!(bytes.as_bytes().len(), count);
+        let (bytes, err): (Option<LuaString>, Option<String>) =
+            function(&lua, "random_bytes").call(count).unwrap();
+        assert_eq!(err, None);
+        assert_eq!(bytes.unwrap().as_bytes().len(), count);
     }
 
     #[test]
@@ -125,7 +127,7 @@ mod tests {
         let lua = Lua::new();
         assert!(
             function(&lua, "random_bytes")
-                .call::<LuaString>(MAX_RANDOM_BYTES + 1)
+                .call::<Option<LuaString>>(MAX_RANDOM_BYTES + 1)
                 .is_err()
         );
     }
