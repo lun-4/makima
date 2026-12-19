@@ -2761,6 +2761,7 @@ fn alt_m() -> KeyEvent {
 }
 
 mod at_completion;
+mod bar;
 mod btw;
 mod commands;
 mod image_paste;

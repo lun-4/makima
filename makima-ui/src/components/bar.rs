@@ -1,0 +1,786 @@
+//! The bar widget: plugins describe bar items as data, and this filters them
+//! for the chat on screen, fits them to the width, and draws them.
+
+use std::cell::OnceCell;
+use std::cmp::Ordering;
+use std::fmt::{self, Write};
+use std::str;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use makima_agent::SpanStyle;
+use makima_domain::id::{AgentId, MakimaId};
+use makima_lua::{BarEntry, BarRow, BarScope, BarSide, BarSpanKind, BarTruncate};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Modifier;
+use unicode_width::UnicodeWidthStr;
+
+use super::split_layout::MIN_CHAT_ROWS;
+use super::tool_display::resolve_overlay_span_style;
+use super::truncate;
+use crate::animation::{animation_elapsed_ms, spinner_frame};
+use crate::repaint::Cadence;
+
+pub(crate) const CUT_MARK: &str = "..";
+const GAP: usize = 1;
+const MS_PER_SEC: u64 = 1000;
+const SECS_PER_MINUTE: u64 = 60;
+const SECS_PER_HOUR: u64 = 3600;
+/// Room for the longest dynamic label: `u64::MAX` hours and their minutes.
+const SHORT_CAPACITY: usize = 32;
+
+/// Who is looking: the focused session and the agent whose chat is on
+/// screen, and whether provider-scoped items wait for plugins to catch up.
+pub(crate) struct Viewer {
+    pub(crate) session: MakimaId,
+    pub(crate) agent: Option<AgentId>,
+    pub(crate) suppress_provider: bool,
+}
+
+/// The items {viewer} sees, in either bar.
+pub(crate) fn visible<'a>(
+    items: &'a [Arc<BarEntry>],
+    viewer: &Viewer,
+) -> impl Iterator<Item = &'a BarEntry> {
+    let (session, agent, suppress_provider) =
+        (viewer.session, viewer.agent, viewer.suppress_provider);
+    let session_key = OnceCell::new();
+    items.iter().map(Arc::as_ref).filter(move |entry| {
+        !(suppress_provider && entry.item.provider_scoped)
+            && match &entry.item.scope {
+                BarScope::Global => true,
+                BarScope::Session(id) => *id == *session_key.get_or_init(|| session.to_string()),
+                BarScope::Agent(id) => agent == Some(*id),
+            }
+    })
+}
+
+/// Which bars take a row.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct BarRows {
+    pub(crate) top: bool,
+    pub(crate) bottom: bool,
+}
+
+/// The rows the bars take in a frame with {room} rows left for them and the
+/// chat. A bar keeps its row while any item names it, whoever sees it, so
+/// switching chats or suppressing provider items never moves the chat. The
+/// top bar yields to [`MIN_CHAT_ROWS`], and then its pinned items need the
+/// bottom row.
+pub(crate) fn rows(items: &[Arc<BarEntry>], room: u16) -> BarRows {
+    let in_bar = |bar| items.iter().any(|entry| entry.item.bar == bar);
+    let bottom = in_bar(BarRow::Bottom);
+    let top = in_bar(BarRow::Top) && room.saturating_sub(u16::from(bottom)) > MIN_CHAT_ROWS;
+    let pinned_top = items
+        .iter()
+        .any(|entry| entry.item.bar == BarRow::Top && entry.item.pinned);
+    BarRows {
+        top,
+        bottom: bottom || (pinned_top && !top),
+    }
+}
+
+/// What the clock shows this frame, so a line measures and draws the same.
+pub(crate) struct Clock {
+    pub(crate) unix_ms: u64,
+    pub(crate) spinner: char,
+}
+
+impl Clock {
+    pub(crate) fn now() -> Self {
+        Self {
+            unix_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis() as u64),
+            spinner: spinner_frame(animation_elapsed_ms()),
+        }
+    }
+}
+
+/// One item the line shows, `x` columns from the bar's left edge.
+pub(crate) struct Placed<'a> {
+    pub(crate) entry: &'a BarEntry,
+    x: u16,
+    width: usize,
+    cut: bool,
+    shown: bool,
+    visited: bool,
+}
+
+impl Placed<'_> {
+    pub(crate) fn rect(&self, area: Rect) -> Rect {
+        Rect::new(area.x + self.x, area.y, self.width as u16, 1)
+    }
+
+    fn cut(&self) -> Option<(BarTruncate, usize)> {
+        self.cut
+            .then_some(self.entry.item.truncate)
+            .flatten()
+            .map(|mode| (mode, self.width))
+    }
+}
+
+/// Lays the {items} that belong in {row} out on a line {width} columns wide,
+/// left to right. When the top bar has no row (`top_row` false), its pinned
+/// items join the bottom bar as the outermost items of their side.
+///
+/// Each side runs in ascending `order`, then plugin and id. The left side
+/// starts one space in, the right side ends at the edge, items sit one space
+/// apart, and spare width widens the gap between the sides. A line too wide
+/// gives way one item at a time, lowest priority first and, among equals, the
+/// one nearest the gap: a `truncate` item shrinks toward its `min_width`, and
+/// any item that still leaves the line too wide hides.
+pub(crate) fn layout_bar<'a>(
+    items: impl IntoIterator<Item = &'a BarEntry>,
+    row: BarRow,
+    top_row: bool,
+    width: u16,
+    clock: &Clock,
+) -> Vec<Placed<'a>> {
+    let guests = row == BarRow::Bottom && !top_row;
+    let mut slots: Vec<Placed> = items
+        .into_iter()
+        .filter(|entry| entry.item.bar == row || (guests && entry.item.pinned))
+        .map(|entry| Placed {
+            entry,
+            x: 0,
+            width: measure(entry, clock, None),
+            cut: false,
+            shown: true,
+            visited: false,
+        })
+        .filter(|slot| slot.width > 0)
+        .collect();
+    slots.sort_by(|a, b| line_order(a.entry, b.entry, row));
+    fit(&mut slots, usize::from(width), clock);
+    slots.retain(|slot| slot.shown);
+    place(&mut slots, width);
+    slots
+}
+
+fn line_order(a: &BarEntry, b: &BarEntry, row: BarRow) -> Ordering {
+    // Guests are outermost: first on the left, last on the right.
+    let key = |entry: &BarEntry| {
+        let side = entry.item.side;
+        let guest = entry.item.bar != row;
+        let leads = (side == BarSide::Left) == guest;
+        (side == BarSide::Right, !leads, entry.item.order)
+    };
+    key(a)
+        .cmp(&key(b))
+        .then_with(|| a.plugin.cmp(&b.plugin))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+fn line_width(slots: &[Placed]) -> usize {
+    let (mut total, mut left, mut right) = (0, false, false);
+    for slot in slots.iter().filter(|slot| slot.shown) {
+        total += GAP + slot.width;
+        match slot.entry.item.side {
+            BarSide::Left => left = true,
+            BarSide::Right => right = true,
+        }
+    }
+    total - usize::from(right && !left) * GAP
+}
+
+/// How many of the sorted {slots} sit on the left side.
+fn left_count(slots: &[Placed]) -> usize {
+    slots
+        .iter()
+        .take_while(|slot| slot.entry.item.side == BarSide::Left)
+        .count()
+}
+
+fn fit(slots: &mut [Placed], width: usize, clock: &Clock) {
+    let lefts = left_count(slots);
+    let gap_distance = |index: usize| {
+        if index < lefts {
+            (lefts - 1 - index, false)
+        } else {
+            (index - lefts, true)
+        }
+    };
+    while line_width(slots) > width {
+        let Some(next) = (0..slots.len())
+            .filter(|&index| !slots[index].visited)
+            .min_by_key(|&index| (slots[index].entry.item.priority, gap_distance(index)))
+        else {
+            return;
+        };
+        let over = line_width(slots) - width;
+        let slot = &mut slots[next];
+        slot.visited = true;
+        if let Some(mode) = slot.entry.item.truncate {
+            let target = slot
+                .width
+                .saturating_sub(over)
+                .max(usize::from(slot.entry.item.min_width));
+            if target < slot.width {
+                slot.width = measure(slot.entry, clock, Some((mode, target)));
+                slot.cut = true;
+            }
+        }
+        if slot.width == 0 || line_width(slots) > width {
+            slots[next].shown = false;
+        }
+    }
+}
+
+fn place(slots: &mut [Placed], width: u16) {
+    let lefts = left_count(slots);
+    let (left, right) = slots.split_at_mut(lefts);
+    let mut x = GAP;
+    for slot in left {
+        slot.x = x as u16;
+        x += slot.width + GAP;
+    }
+    let mut end = usize::from(width);
+    for slot in right.iter_mut().rev() {
+        end = end.saturating_sub(slot.width);
+        slot.x = end as u16;
+        end = end.saturating_sub(GAP);
+    }
+}
+
+pub(crate) fn render(
+    buf: &mut Buffer,
+    area: Rect,
+    placed: &[Placed],
+    clock: &Clock,
+    hovered: Option<u32>,
+) {
+    for item in placed {
+        let rect = item.rect(area);
+        let underline = item.entry.clickable && hovered == Some(item.entry.handle);
+        let mut x = rect.x;
+        pieces(item.entry, clock, item.cut(), |text, style| {
+            let mut style = resolve_overlay_span_style(style);
+            if underline {
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
+            let room = usize::from(rect.right().saturating_sub(x));
+            x = buf.set_stringn(x, rect.y, text, room, style).0;
+        });
+    }
+}
+
+/// What the clock alone changes in {items}: a spinner turns every frame, and
+/// a countdown or elapsed time owes a frame at its next whole second.
+pub(crate) fn cadence<'a>(items: impl IntoIterator<Item = &'a BarEntry>, unix_ms: u64) -> Cadence {
+    Cadence::any(items.into_iter().flat_map(|entry| &entry.item.content).map(
+        |span| match span.kind {
+            BarSpanKind::Text(_) => Cadence::IDLE,
+            BarSpanKind::Spinner => Cadence::SPINNER,
+            BarSpanKind::CountdownTo(at) => {
+                let left = at.saturating_sub(unix_ms);
+                Cadence::when(
+                    left >= MS_PER_SEC,
+                    Cadence::paint_in(Duration::from_millis(left % MS_PER_SEC + 1)),
+                )
+            }
+            BarSpanKind::ElapsedSince(since) => Cadence::paint_in(Duration::from_millis(
+                MS_PER_SEC - unix_ms.saturating_sub(since) % MS_PER_SEC,
+            )),
+        },
+    ))
+}
+
+fn measure(entry: &BarEntry, clock: &Clock, cut: Option<(BarTruncate, usize)>) -> usize {
+    let mut width = 0;
+    pieces(entry, clock, cut, |text, _| width += text.width());
+    width
+}
+
+/// Hands {emit} the text {entry} shows, piece by piece and left to right,
+/// within the `(mode, columns)` of {cut} when it has to shrink. The cut is
+/// marked with [`CUT_MARK`] unless even that does not fit, as
+/// [`truncate::ellipsize_end`] and [`truncate::ellipsize_start`] do.
+fn pieces(
+    entry: &BarEntry,
+    clock: &Clock,
+    cut: Option<(BarTruncate, usize)>,
+    mut emit: impl FnMut(&str, &SpanStyle),
+) {
+    let content = &entry.item.content;
+    let Some((mode, columns)) = cut.filter(|&(_, columns)| measure(entry, clock, None) > columns)
+    else {
+        for span in content {
+            emit(span_text(&span.kind, clock).as_str(), &span.style);
+        }
+        return;
+    };
+    let (mut budget, marked) = match columns.checked_sub(CUT_MARK.width()) {
+        Some(budget) => (budget, true),
+        None => (columns, false),
+    };
+    match mode {
+        BarTruncate::End => {
+            for span in content {
+                let text = span_text(&span.kind, clock);
+                let width = text.as_str().width();
+                if width > budget {
+                    emit(truncate::head(text.as_str(), budget), &span.style);
+                    if marked {
+                        emit(CUT_MARK, &span.style);
+                    }
+                    return;
+                }
+                emit(text.as_str(), &span.style);
+                budget -= width;
+            }
+        }
+        BarTruncate::Start => {
+            let mut whole = content.len();
+            for span in content.iter().rev() {
+                let width = span_text(&span.kind, clock).as_str().width();
+                if width > budget {
+                    break;
+                }
+                budget -= width;
+                whole -= 1;
+            }
+            let (cut, kept) = content.split_at(whole);
+            if let Some(span) = cut.last() {
+                if marked {
+                    emit(CUT_MARK, &span.style);
+                }
+                let text = span_text(&span.kind, clock);
+                emit(truncate::tail(text.as_str(), budget), &span.style);
+            }
+            for span in kept {
+                emit(span_text(&span.kind, clock).as_str(), &span.style);
+            }
+        }
+    }
+}
+
+/// A span's text this frame: borrowed for plain text, formatted on the stack
+/// for the clock-driven kinds.
+enum SpanText<'a> {
+    Borrowed(&'a str),
+    Short(Short),
+}
+
+impl SpanText<'_> {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(text) => text,
+            Self::Short(short) => short.as_str(),
+        }
+    }
+}
+
+fn span_text<'a>(kind: &'a BarSpanKind, clock: &Clock) -> SpanText<'a> {
+    let short = match *kind {
+        BarSpanKind::Text(ref text) => return SpanText::Borrowed(text),
+        BarSpanKind::Spinner => Short::of(format_args!("{}", clock.spinner)),
+        BarSpanKind::CountdownTo(at) => {
+            let secs = at.saturating_sub(clock.unix_ms) / MS_PER_SEC;
+            Short::of(format_args!("{secs}s"))
+        }
+        BarSpanKind::ElapsedSince(since) => {
+            elapsed_label(clock.unix_ms.saturating_sub(since) / MS_PER_SEC)
+        }
+    };
+    SpanText::Short(short)
+}
+
+fn elapsed_label(secs: u64) -> Short {
+    if secs < SECS_PER_MINUTE {
+        Short::of(format_args!("{secs}s"))
+    } else if secs < SECS_PER_HOUR {
+        Short::of(format_args!(
+            "{}m{}s",
+            secs / SECS_PER_MINUTE,
+            secs % SECS_PER_MINUTE
+        ))
+    } else {
+        Short::of(format_args!(
+            "{}h{}m",
+            secs / SECS_PER_HOUR,
+            secs % SECS_PER_HOUR / SECS_PER_MINUTE
+        ))
+    }
+}
+
+/// A label short enough to format without allocating.
+struct Short {
+    bytes: [u8; SHORT_CAPACITY],
+    len: usize,
+}
+
+impl Short {
+    fn of(args: fmt::Arguments) -> Self {
+        let mut short = Self {
+            bytes: [0; SHORT_CAPACITY],
+            len: 0,
+        };
+        let _ = short.write_fmt(args);
+        short
+    }
+
+    fn as_str(&self) -> &str {
+        str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
+    }
+}
+
+impl Write for Short {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let end = self.len + text.len();
+        self.bytes
+            .get_mut(self.len..end)
+            .ok_or(fmt::Error)?
+            .copy_from_slice(text.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use makima_lua::{BarItem, BarSpan};
+    use ratatui::style::Color;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::components::buffer_text;
+
+    const NOW_MS: u64 = 1_800_000_000_000;
+    const SPINNER: char = '\u{280b}';
+    const PLUGIN: &str = "bars";
+    const OTHER_PLUGIN: &str = "usage";
+    const TIGHT_ROOM: u16 = MIN_CHAT_ROWS;
+    const ROOMY: u16 = 24;
+    const SESSION: &str = "other-session";
+    const STYLE: &str = "#112233";
+    const STYLE_FG: Color = Color::Rgb(0x11, 0x22, 0x33);
+    const CUT_STYLE: &str = "#445566";
+    const CUT_STYLE_FG: Color = Color::Rgb(0x44, 0x55, 0x66);
+
+    fn clock() -> Clock {
+        Clock {
+            unix_ms: NOW_MS,
+            spinner: SPINNER,
+        }
+    }
+
+    fn text(text: &str) -> BarSpan {
+        BarSpan {
+            kind: BarSpanKind::Text(text.into()),
+            style: SpanStyle::Default,
+        }
+    }
+
+    fn item(id: &str, side: BarSide, order: i64, content: &str) -> BarEntry {
+        BarEntry {
+            handle: 0,
+            plugin: PLUGIN.into(),
+            id: id.into(),
+            clickable: false,
+            item: BarItem {
+                bar: BarRow::Bottom,
+                side,
+                order,
+                content: vec![text(content)],
+                priority: 0,
+                truncate: None,
+                min_width: 0,
+                pinned: false,
+                scope: BarScope::Global,
+                provider_scoped: false,
+            },
+        }
+    }
+
+    fn with(mut entry: BarEntry, change: impl FnOnce(&mut BarEntry)) -> BarEntry {
+        change(&mut entry);
+        entry
+    }
+
+    fn left(id: &str, order: i64) -> BarEntry {
+        item(id, BarSide::Left, order, id)
+    }
+
+    fn right(id: &str, order: i64) -> BarEntry {
+        item(id, BarSide::Right, order, id)
+    }
+
+    fn top(entry: BarEntry, pinned: bool) -> BarEntry {
+        with(entry, |entry| {
+            entry.item.bar = BarRow::Top;
+            entry.item.pinned = pinned;
+        })
+    }
+
+    fn ranked(entry: BarEntry, priority: i64) -> BarEntry {
+        with(entry, |entry| entry.item.priority = priority)
+    }
+
+    fn truncated(entry: BarEntry, mode: BarTruncate, min_width: u16) -> BarEntry {
+        with(entry, |entry| {
+            entry.item.truncate = Some(mode);
+            entry.item.min_width = min_width;
+        })
+    }
+
+    fn shared(items: Vec<BarEntry>) -> Vec<Arc<BarEntry>> {
+        items.into_iter().map(Arc::new).collect()
+    }
+
+    fn draw(items: &[BarEntry], row: BarRow, top_row: bool, width: u16) -> Buffer {
+        let clock = clock();
+        let placed = layout_bar(items, row, top_row, width, &clock);
+        let area = Rect::new(0, 0, width, 1);
+        let mut buf = Buffer::empty(area);
+        render(&mut buf, area, &placed, &clock, None);
+        buf
+    }
+
+    fn line(items: &[BarEntry], width: u16) -> String {
+        buffer_text(&draw(items, BarRow::Bottom, true, width))
+    }
+
+    /// The bottom bar of today's `status_bar.rs` fixture, as the phase 3
+    /// `bars` plugin publishes it.
+    fn todays_bar(plugin: bool, thinking_and_restricted: bool) -> Vec<BarEntry> {
+        let mut items = vec![
+            ranked(item("mode", BarSide::Left, 10, "build"), 50),
+            ranked(item("spinner", BarSide::Left, 20, " "), 50),
+            ranked(item("context", BarSide::Right, 10, "12.0k/200.0k (6%)"), 30),
+            ranked(item("cost", BarSide::Right, 20, "$0.250"), 25),
+            truncated(
+                ranked(item("model", BarSide::Right, 50, "test-model"), 10),
+                BarTruncate::Start,
+                8,
+            ),
+            with(
+                ranked(item("permission", BarSide::Right, 90, "[normal]"), 60),
+                |entry| entry.item.pinned = true,
+            ),
+        ];
+        if plugin {
+            items.push(with(
+                truncated(
+                    ranked(item("usage", BarSide::Right, 40, "PLUGIN"), 20),
+                    BarTruncate::End,
+                    0,
+                ),
+                |entry| entry.plugin = OTHER_PLUGIN.into(),
+            ));
+        }
+        if thinking_and_restricted {
+            items.push(ranked(item("thinking", BarSide::Right, 60, "[high]"), 40));
+            items.push(ranked(
+                item("restricted", BarSide::Right, 80, "[restricted]"),
+                40,
+            ));
+        }
+        items
+    }
+
+    #[test_case(true, false, 58, " build   12.0k/200.0k (6%) $0.250 PLUGIN ..-model [normal]" ; "plugin_at_58")]
+    #[test_case(false, true, 40, " build      [high] [restricted] [normal]" ; "thinking_and_restricted_at_40")]
+    fn layout_reproduces_todays_58_and_40_column_bars(
+        plugin: bool,
+        thinking_and_restricted: bool,
+        width: u16,
+        expected: &str,
+    ) {
+        assert_eq!(
+            line(&todays_bar(plugin, thinking_and_restricted), width),
+            expected
+        );
+    }
+
+    #[test_case(vec![left("a", 1), left("b", 2)], 8, " a b    " ; "left_starts_one_space_in")]
+    #[test_case(vec![right("c", 1), right("d", 2)], 8, "     c d" ; "right_ends_at_the_edge")]
+    #[test_case(vec![left("a", 1), right("c", 1)], 8, " a     c" ; "spare_width_widens_the_gap")]
+    #[test_case(vec![left("ab", 1), right("cd", 1)], 6, " ab cd" ; "one_space_between_sides")]
+    #[test_case(vec![left("a", 1), left("", 2), left("b", 3)], 5, " a b " ; "empty_items_take_no_space")]
+    fn spacing_matches_todays_bar(items: Vec<BarEntry>, width: u16, expected: &str) {
+        assert_eq!(line(&items, width), expected);
+    }
+
+    #[test]
+    fn orders_sides_and_breaks_ties() {
+        let tied = |plugin: &str, id: &str, side: BarSide, order: i64, content: &str| {
+            with(item(id, side, order, content), |entry| {
+                entry.plugin = plugin.into();
+            })
+        };
+        let items = [
+            tied("beta", "x", BarSide::Right, 5, "R3"),
+            tied("beta", "x", BarSide::Left, 5, "L4"),
+            tied("alpha", "y", BarSide::Left, 5, "L3"),
+            tied("alpha", "x", BarSide::Left, 5, "L2"),
+            tied("beta", "a", BarSide::Left, -1, "L1"),
+            tied("alpha", "z", BarSide::Right, 5, "R2"),
+            tied("gamma", "a", BarSide::Right, 1, "R1"),
+        ];
+        assert_eq!(line(&items, 24), " L1 L2 L3 L4    R1 R2 R3");
+    }
+
+    #[test_case(14, "abcdefghij XYZ" ; "both_fit")]
+    #[test_case(13, "   abcdefghij" ; "lower_hides_first")]
+    #[test_case(8, "abcdef.." ; "higher_shrinks_once_lower_is_gone")]
+    fn higher_priority_shrinks_only_after_lower_hidden(width: u16, expected: &str) {
+        let items = [
+            truncated(ranked(right("abcdefghij", 1), 20), BarTruncate::End, 0),
+            ranked(right("XYZ", 2), 10),
+        ];
+        assert_eq!(line(&items, width), expected);
+    }
+
+    #[test_case(vec![text("/home/user/project")] ; "one_span")]
+    #[test_case(vec![text("/home/"), text("user/"), text("project")] ; "across_spans")]
+    fn truncate_start_keeps_tail(content: Vec<BarSpan>) {
+        let entry = truncated(
+            with(right("path", 1), |entry| entry.item.content = content),
+            BarTruncate::Start,
+            0,
+        );
+        assert_eq!(line(&[entry], 9), "..project");
+    }
+
+    #[test]
+    fn truncate_end_keeps_head_and_styles_the_cut() {
+        let styled = |content: &str, style: &str| BarSpan {
+            style: SpanStyle::Named(style.into()),
+            ..text(content)
+        };
+        let entry = truncated(
+            with(right("path", 1), |entry| {
+                entry.item.content =
+                    vec![styled("/home/", STYLE), styled("user/project", CUT_STYLE)];
+            }),
+            BarTruncate::End,
+            0,
+        );
+        let buf = draw(&[entry], BarRow::Bottom, true, 9);
+        assert_eq!(buffer_text(&buf), "/home/u..");
+        let style_at = |x: u16| buf[(x, 0)].fg;
+        assert_eq!(style_at(0), STYLE_FG);
+        for x in 6..9 {
+            assert_eq!(style_at(x), CUT_STYLE_FG);
+        }
+    }
+
+    #[test_case(8, 18, "..t-model [normal]" ; "shrinks_above_the_floor")]
+    #[test_case(8, 17, "..-model [normal]" ; "stops_at_the_floor")]
+    #[test_case(8, 16, "        [normal]" ; "hides_below_the_floor")]
+    #[test_case(0, 12, "..l [normal]" ; "zero_floor_shrinks_further")]
+    fn min_width_floor(min_width: u16, width: u16, expected: &str) {
+        let items = [
+            truncated(
+                ranked(right("test-model", 1), 10),
+                BarTruncate::Start,
+                min_width,
+            ),
+            ranked(right("[normal]", 2), 60),
+        ];
+        assert_eq!(line(&items, width), expected);
+    }
+
+    #[test_case(vec![], ROOMY, BarRows::default() ; "no_items")]
+    #[test_case(vec![top(left("t", 1), false)], ROOMY, BarRows { top: true, bottom: false } ; "top_only")]
+    #[test_case(vec![left("b", 1)], ROOMY, BarRows { top: false, bottom: true } ; "bottom_only")]
+    fn empty_bar_takes_no_row(items: Vec<BarEntry>, room: u16, expected: BarRows) {
+        assert_eq!(rows(&shared(items), room), expected);
+    }
+
+    #[test]
+    fn pinned_items_fall_back_to_bottom() {
+        let pinned_only = shared(vec![top(right("N", 2), true)]);
+        assert_eq!(
+            rows(&pinned_only, TIGHT_ROOM),
+            BarRows {
+                top: false,
+                bottom: true
+            }
+        );
+        assert_eq!(
+            rows(&pinned_only, ROOMY),
+            BarRows {
+                top: true,
+                bottom: false
+            }
+        );
+
+        let items = [
+            top(left("T", 1), false),
+            top(left("PL", 2), true),
+            top(right("R", 1), true),
+            top(right("N", 2), true),
+            left("m", 1),
+            right("x", 1),
+        ];
+        let bottom = |top_row| buffer_text(&draw(&items, BarRow::Bottom, top_row, 16));
+        assert_eq!(bottom(false), " PL m      x R N");
+        assert_eq!(bottom(true), " m             x");
+    }
+
+    #[test]
+    fn row_kept_across_scope_switch_and_suppression() {
+        let items = shared(vec![
+            top(
+                with(left("session", 1), |entry| {
+                    entry.item.scope = BarScope::Session(SESSION.into());
+                }),
+                false,
+            ),
+            with(left("agent", 1), |entry| {
+                entry.item.scope = BarScope::Agent(AgentId::generate());
+            }),
+            with(right("usage", 1), |entry| entry.item.provider_scoped = true),
+        ]);
+        let viewer = Viewer {
+            session: MakimaId::generate(),
+            agent: Some(AgentId::generate()),
+            suppress_provider: true,
+        };
+        assert_eq!(visible(&items, &viewer).count(), 0);
+        assert_eq!(
+            rows(&items, ROOMY),
+            BarRows {
+                top: true,
+                bottom: true
+            }
+        );
+    }
+
+    #[test_case(BarSpanKind::CountdownTo(NOW_MS + 5_500), "5s", Some(501) ; "countdown_mid_second")]
+    #[test_case(BarSpanKind::CountdownTo(NOW_MS + 5_000), "5s", Some(1) ; "countdown_on_the_second")]
+    #[test_case(BarSpanKind::CountdownTo(NOW_MS + 500), "0s", None ; "countdown_last_second")]
+    #[test_case(BarSpanKind::CountdownTo(NOW_MS - 500), "0s", None ; "countdown_past")]
+    #[test_case(BarSpanKind::ElapsedSince(NOW_MS - 9_250), "9s", Some(750) ; "elapsed_seconds")]
+    #[test_case(BarSpanKind::ElapsedSince(NOW_MS - 61_000), "1m1s", Some(1_000) ; "elapsed_minutes")]
+    #[test_case(BarSpanKind::ElapsedSince(NOW_MS - 3_725_000), "1h2m", Some(1_000) ; "elapsed_hours")]
+    #[test_case(BarSpanKind::Spinner, "\u{280b}", Some(80) ; "spinner")]
+    fn countdown_and_elapsed_tick_each_second(
+        kind: BarSpanKind,
+        label: &str,
+        paint_ms: Option<u64>,
+    ) {
+        let entry = with(right("clock", 1), |entry| {
+            entry.item.content = vec![BarSpan {
+                kind,
+                style: SpanStyle::Default,
+            }];
+        });
+        assert_eq!(
+            line(std::slice::from_ref(&entry), label.width() as u16),
+            label
+        );
+        assert_eq!(
+            cadence([&entry], NOW_MS).paint(),
+            paint_ms.map(Duration::from_millis)
+        );
+    }
+
+    #[test]
+    fn text_only_items_owe_no_frames() {
+        assert_eq!(cadence(&todays_bar(true, true), NOW_MS), Cadence::IDLE);
+    }
+}

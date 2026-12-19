@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering;
 
 use crate::click::{ClickTarget, HitTarget, PickerId, ScrollOwner, Surface};
 use crate::components::Overlay;
+use crate::components::bar::{self, BarRows};
 use crate::components::input::Placeholder;
 use crate::components::keybindings::key;
 use crate::components::queue_panel;
@@ -11,7 +12,7 @@ use crate::components::status_bar::{self, StatusBarContext, UsageStats};
 use crate::components::toasts::{self, PlacedToast};
 use crate::selection::{self, SelectableZone, SelectionZone, ZoneRegistry};
 use crate::theme;
-use makima_lua::Split;
+use makima_lua::{BarRow, Split};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -50,7 +51,10 @@ struct ViewLayout {
     splits: SplitLayout,
     bottom_takeover: bool,
     top_bar_area: Rect,
-    /// Everything between the top bar and the status bar.
+    /// The bar widget's rows, at the very top and bottom of the frame.
+    bar_top_area: Rect,
+    bar_bottom_area: Rect,
+    /// Everything between the top bars and the status bar.
     toast_area: Rect,
 }
 
@@ -70,6 +74,7 @@ impl App {
         self.render_bottom_panel(frame, &layout);
         self.render_splits(frame, &layout);
         self.render_status_bar(frame, layout.status_area, render_chat);
+        self.render_bars(frame, &layout, render_chat);
         let mut modal_rects = self.render_picker_overlays(frame, &layout);
         if self.menu.is_open() && !self.has_modal_overlay() && !self.permission_active() {
             let hits = self.menu.view(frame, frame.area(), self.hover);
@@ -147,12 +152,25 @@ impl App {
         // ever deals with the content region above it. A manually deferred
         // (Alt+M) input demand pins an undefer hint on the row above it.
         let defer_hint_h = u16::from(self.held_input_pending());
+        let status_h = 1;
+        let bar_rows = self.bar.get().map_or_else(BarRows::default, |snapshot| {
+            bar::rows(
+                &snapshot.items,
+                area.height.saturating_sub(defer_hint_h + status_h),
+            )
+        });
+        let [bar_top_area, rest, bar_bottom_area] = Layout::vertical([
+            Constraint::Length(u16::from(bar_rows.top)),
+            Constraint::Min(1),
+            Constraint::Length(u16::from(bar_rows.bottom)),
+        ])
+        .areas(area);
         let [mut content, defer_hint_area, status_area] = Layout::vertical([
             Constraint::Min(1),
             Constraint::Length(defer_hint_h),
-            Constraint::Length(1),
+            Constraint::Length(status_h),
         ])
-        .areas(area);
+        .areas(rest);
 
         // A persistent one-line info bar pinned to the top: the active chat
         // badge, a running-subagent hint, and the cwd:branch. It never crowds
@@ -237,7 +255,46 @@ impl App {
             splits,
             bottom_takeover,
             top_bar_area,
+            bar_top_area,
+            bar_bottom_area,
             toast_area: content,
+        }
+    }
+
+    /// Who the bars are drawn for: the focused session and the chat on screen.
+    pub(super) fn bar_viewer(&self, render_chat: usize) -> bar::Viewer {
+        bar::Viewer {
+            session: self.state.projection.id,
+            agent: self.chats[render_chat].agent_id,
+            suppress_provider: self.suppress_provider_items.load(Ordering::Acquire),
+        }
+    }
+
+    fn render_bars(&mut self, frame: &mut Frame, layout: &ViewLayout, render_chat: usize) {
+        let Some(snapshot) = self.bar.shared() else {
+            return;
+        };
+        let viewer = self.bar_viewer(render_chat);
+        let clock = bar::Clock::now();
+        let hovered = match self.hover {
+            Some(ClickTarget::BarItem(handle)) => Some(handle),
+            _ => None,
+        };
+        let top_row = layout.bar_top_area.height > 0;
+        for (row, area) in [
+            (BarRow::Top, layout.bar_top_area),
+            (BarRow::Bottom, layout.bar_bottom_area),
+        ] {
+            if area.height == 0 {
+                continue;
+            }
+            let items = bar::visible(&snapshot.items, &viewer);
+            let placed = bar::layout_bar(items, row, top_row, area.width, &clock);
+            bar::render(frame.buffer_mut(), area, &placed, &clock, hovered);
+            for item in placed.iter().filter(|item| item.entry.clickable) {
+                self.hits
+                    .push(item.rect(area), ClickTarget::BarItem(item.entry.handle));
+            }
         }
     }
 
@@ -685,6 +742,11 @@ impl App {
         }
 
         self.zones.push_overlay(layout.status_area);
+        for area in [layout.bar_top_area, layout.bar_bottom_area] {
+            if area.height > 0 {
+                self.zones.push_overlay(area);
+            }
+        }
 
         if self.plan_form_active() {
             self.zones.push_overlay(layout.bottom_area);

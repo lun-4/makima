@@ -4,7 +4,7 @@
 use std::cell::OnceCell;
 use std::sync::Arc;
 
-use makima_agent::{SnapshotLine, SpanStyle};
+use makima_agent::SnapshotLine;
 use makima_domain::id::MakimaId;
 use makima_lua::{NoticeLevel, ToastEntry, ToastScope, ToastSnapshot};
 use ratatui::Frame;
@@ -14,7 +14,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear};
 use unicode_width::UnicodeWidthStr;
 
-use super::tool_display::resolve_span_style;
+use super::tool_display::resolve_overlay_span_style;
 use super::truncate;
 use crate::theme;
 
@@ -162,13 +162,6 @@ fn level_style(level: NoticeLevel) -> Style {
     })
 }
 
-fn span_style(style: &SpanStyle) -> Style {
-    match style {
-        SpanStyle::Default => Style::new(),
-        style => resolve_span_style(style),
-    }
-}
-
 /// The frame's toast width range: a narrow frame gets one fixed width.
 fn width_bounds(frame_width: u16) -> (u16, u16) {
     if frame_width < NARROW_FRAME {
@@ -191,7 +184,7 @@ fn wrap_body(body: &SnapshotLine, width: u16) -> (Vec<Piece<'_>>, u16, usize) {
         widest: 0,
     };
     let complete = body.spans.iter().all(|span| {
-        let style = span_style(&span.style);
+        let style = resolve_overlay_span_style(&span.style);
         span.text
             .split(HARD_BREAK)
             .enumerate()

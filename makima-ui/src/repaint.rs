@@ -196,6 +196,15 @@ impl Cadence {
         }
     }
 
+    /// Motion that owes its next frame in `frame`: a second-precision label
+    /// whose next second is due sooner than a whole [`AGE_FRAME`].
+    pub fn paint_in(frame: Duration) -> Self {
+        Self {
+            frame: Some(frame),
+            paint: Some(frame),
+        }
+    }
+
     /// `cadence` while `applies`, else [`Cadence::IDLE`].
     pub fn when(applies: bool, cadence: Self) -> Self {
         if applies { cadence } else { Self::IDLE }

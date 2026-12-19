@@ -40,6 +40,7 @@ use crate::api::env::ProvidersFileOverride;
 use crate::api::keymap::{KeymapEntry, KeymapWriter};
 use crate::api::options::PluginOpts;
 use crate::api::timer::next_deadline;
+use crate::api::ui::bar::{BarEntry, BarReader, BarWriter};
 use crate::api::ui::toast::{ToastEntry, ToastEvent, ToastReader, ToastWriter};
 use crate::api::util::command::{HintEntries, HintReader, HintWriter};
 use crate::orchestration::TrustedTarget;
@@ -259,6 +260,20 @@ pub fn toast_writer_pair() -> (ToastWriterHandle, ToastReader) {
     (ToastWriterHandle(writer), reader)
 }
 
+/// Stands in for the Lua thread publishing the bar items.
+pub struct BarWriterHandle(BarWriter);
+
+impl BarWriterHandle {
+    pub fn publish(&self, items: Vec<BarEntry>) {
+        self.0.publish(items.into_iter().map(Arc::new).collect());
+    }
+}
+
+pub fn bar_writer_pair() -> (BarWriterHandle, BarReader) {
+    let (writer, reader) = BarWriter::new();
+    (BarWriterHandle(writer), reader)
+}
+
 /// Observes which requests an [`EventHandle`] sends, without a
 /// running plugin host.
 pub struct RequestProbe(flume::Receiver<Request>);
@@ -277,6 +292,15 @@ impl RequestProbe {
             } => ("click_fallback", fb.item.clicks),
             Request::RestoreToolAsync { item, .. } => ("restore", item.clicks),
             _ => ("other", Vec::new()),
+        })
+    }
+
+    /// The handle of the next bar item click already sent, skipping other
+    /// requests.
+    pub fn try_recv_bar_click(&self) -> Option<u32> {
+        self.0.try_iter().find_map(|request| match request {
+            Request::ClickRegion { id } => Some(id),
+            _ => None,
         })
     }
 

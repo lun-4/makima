@@ -32,6 +32,7 @@ use crate::clipboard::{ClipboardState, CopyResult};
 use crate::command_runtime::{CommandRuntime, PreparedCommandTarget};
 use crate::model_capabilities::ModelCapabilityCache;
 
+use crate::components::bar;
 use crate::components::btw_modal::BtwModal;
 #[cfg(test)]
 use crate::components::command::ParsedCommand;
@@ -1566,6 +1567,10 @@ impl App {
             }
             ClickTarget::ToastClose(id) => {
                 self.lua_event_handle.toast_event(id, ToastEvent::Dismissed);
+                vec![]
+            }
+            ClickTarget::BarItem(handle) => {
+                self.lua_event_handle.click_region(handle);
                 vec![]
             }
             ClickTarget::WindowFooter { id, index } => {
@@ -4271,6 +4276,18 @@ impl App {
         (snapshot.generation, dirty)
     }
 
+    /// What the clock moves in the bar items the chat on screen shows.
+    fn bar_cadence(&self) -> Cadence {
+        let Some(snapshot) = self.bar.get() else {
+            return Cadence::IDLE;
+        };
+        let viewer = self.bar_viewer(self.resolve_render_chat());
+        bar::cadence(
+            bar::visible(&snapshot.items, &viewer),
+            bar::Clock::now().unix_ms,
+        )
+    }
+
     /// The toasts the last frame drew, which are the ones whose timers run.
     pub(crate) fn shown_toasts(&self) -> impl Iterator<Item = &ToastEntry> + Clone {
         let entries = self
@@ -4372,6 +4389,7 @@ impl App {
                 self.focused_retry().is_some(),
                 self.storage_status,
             ),
+            self.bar_cadence(),
             self.selection_state
                 .as_ref()
                 .map_or(Cadence::IDLE, SelectionState::cadence),

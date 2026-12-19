@@ -464,6 +464,13 @@ pub fn style_by_name(name: &str) -> Style {
         "warning" | "todo_in_progress" => t.todo_in_progress,
         "todo_pending" | "pending" => t.todo_pending,
         "todo_cancelled" | "cancelled" => t.todo_cancelled,
+        "status_notice" => t.status_notice,
+        "status_retry_error" => t.status_retry_error,
+        "status_retry_info" => t.status_retry_info,
+        "mode_bash" => Style::new().fg(t.mode_bash),
+        "mode_build" => Style::new().fg(t.mode_build),
+        "mode_plan" => Style::new().fg(t.mode_plan),
+        "mode_custom" => Style::new().fg(t.mode_custom),
         "completion.file" | "completion_file" => {
             t.completion_kinds.get("file").copied().unwrap_or(t.item)
         }
@@ -1613,6 +1620,13 @@ mode_build = "#112233"
         assert_eq!(style_by_name("warning"), t.todo_in_progress);
         assert_eq!(style_by_name("match"), t.item_match);
         assert_eq!(style_by_name("match_selected"), t.item_match_selected);
+        assert_eq!(style_by_name("status_notice"), t.status_notice);
+        assert_eq!(style_by_name("status_retry_error"), t.status_retry_error);
+        assert_eq!(style_by_name("status_retry_info"), t.status_retry_info);
+        assert_eq!(style_by_name("mode_bash"), Style::new().fg(t.mode_bash));
+        assert_eq!(style_by_name("mode_build"), Style::new().fg(t.mode_build));
+        assert_eq!(style_by_name("mode_plan"), Style::new().fg(t.mode_plan));
+        assert_eq!(style_by_name("mode_custom"), Style::new().fg(t.mode_custom));
         assert_eq!(
             style_by_name("#12aBcF").fg,
             Some(Color::Rgb(0x12, 0xab, 0xcf))

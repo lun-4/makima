@@ -653,6 +653,15 @@ pub(crate) fn resolve_span_style(style: &SpanStyle) -> Style {
     }
 }
 
+/// [`resolve_span_style`] for spans drawn over a base style: an unstyled
+/// span keeps the base instead of taking the tool style.
+pub(crate) fn resolve_overlay_span_style(style: &SpanStyle) -> Style {
+    match style {
+        SpanStyle::Default => Style::new(),
+        style => resolve_span_style(style),
+    }
+}
+
 pub fn build_tool_lines(
     msg: &DisplayMessage,
     status: ToolStatus,

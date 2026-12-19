@@ -1,11 +1,10 @@
 use super::*;
 use crate::BUNDLE;
 use crate::model_id;
-use makima_agent::SpanStyle;
 use makima_agent::SubmitWhen;
 use makima_agent::TurnAdmissionOptions;
-use makima_lua::{BarScope, BarSpan, BarSpanKind};
 use makima_providers::PreparedProvider;
+use ratatui::style::Color;
 use test_case::test_case;
 
 struct GoalRequest {
@@ -68,7 +67,9 @@ enum GoalCompetingWork {
 fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
     const OBJECTIVE: &str = "Run the regression suite";
     const USER_TEXT: &str = "prioritize this first";
-    const GOAL_COLOR: &str = "#FFD700";
+    const GOAL_COLOR: Color = Color::Rgb(0xFF, 0xD7, 0x00);
+    const OTHER_TEXT: &str = "OTHER";
+    const GOAL_PREFIX: &str = "goal:";
     let (requests_tx, requests) = flume::unbounded();
     let mut host = PluginHost::with_command_registry(
         BUNDLE,
@@ -156,54 +157,25 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                     "{result:?}"
                 );
             };
-            // The bar items the displayed chat would show: the global ones and
-            // the ones scoped to its agent.
+            // The bottom bar row as drawn for the displayed chat: the global
+            // item, and the goal badge in gold only on the root's chat.
             let badge = |event_loop: &mut EventLoop<'_>, expected: &str| {
                 let app = &mut event_loop.sessions[0].app;
                 let _ = app.reconcile_bar();
-                let displayed = app.chats[app.active_chat].agent_id.unwrap();
-                let shown: Vec<(&str, &BarSpan)> = app
-                    .bar
-                    .get()
-                    .unwrap()
-                    .items
-                    .iter()
-                    .filter(|entry| match &entry.item.scope {
-                        BarScope::Global => true,
-                        BarScope::Agent(agent) => *agent == displayed,
-                        BarScope::Session(_) => false,
-                    })
-                    .flat_map(|entry| {
-                        entry
-                            .item
-                            .content
-                            .iter()
-                            .map(|span| (entry.id.as_str(), span))
-                    })
+                let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+                terminal.draw(|frame| app.view(frame)).unwrap();
+                let buf = terminal.backend().buffer();
+                let row = buf.area.bottom() - 1;
+                let cells = || (0..buf.area.width).map(|x| &buf[(x, row)]);
+                let text: String = cells().map(|cell| cell.symbol()).collect();
+                assert!(text.contains(OTHER_TEXT), "{text}");
+                let gold: String = cells()
+                    .filter(|cell| cell.fg == GOAL_COLOR)
+                    .map(|cell| cell.symbol())
                     .collect();
-                let text = |span: &BarSpan| match &span.kind {
-                    BarSpanKind::Text(text) => text.clone(),
-                    other => panic!("unexpected span {other:?}"),
-                };
-                assert!(
-                    shown
-                        .iter()
-                        .any(|(id, span)| *id == "other" && text(span) == "OTHER"),
-                    "{shown:?}"
-                );
-                let goal: Vec<&BarSpan> = shown
-                    .iter()
-                    .filter(|(id, _)| id.starts_with("goal:"))
-                    .map(|(_, span)| *span)
-                    .collect();
+                assert_eq!(gold, expected, "{text}");
                 if expected.is_empty() {
-                    assert!(goal.is_empty(), "{goal:?}");
-                } else {
-                    let [span] = goal[..] else {
-                        panic!("{goal:?}");
-                    };
-                    assert_eq!(text(span), expected);
-                    assert_eq!(span.style, SpanStyle::Named(GOAL_COLOR.into()));
+                    assert!(!text.contains(GOAL_PREFIX), "{text}");
                 }
             };
             let settle = |event_loop: &mut EventLoop<'_>, turn: TurnId| {

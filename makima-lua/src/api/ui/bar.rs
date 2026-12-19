@@ -163,7 +163,7 @@ impl BarWriter {
         self.0.load().generation
     }
 
-    fn publish(&self, items: Vec<Arc<BarEntry>>) {
+    pub(crate) fn publish(&self, items: Vec<Arc<BarEntry>>) {
         let generation = self.generation() + 1;
         self.0.store(Arc::new(BarSnapshot { items, generation }));
     }
