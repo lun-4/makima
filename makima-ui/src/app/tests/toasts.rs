@@ -201,7 +201,7 @@ fn toast_close_with_menu_open_keeps_menu() {
     let (mut app, probe) = probed_app();
     show_toasts(&mut app, vec![toast(NEWER, NEWER_BODY)]);
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
-    app.toggle_permission_menu();
+    app.run_builtin(BuiltinAction::PermissionMenu);
     assert!(app.menu.is_open());
     click_target(&mut app, ClickTarget::ToastClose(NEWER));
     assert_eq!(

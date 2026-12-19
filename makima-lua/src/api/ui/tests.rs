@@ -16,14 +16,21 @@ use test_case::test_case;
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const ORANGE_HEX: &str = "#ff8000";
+const ACTION_PLUGIN: &str = "keymaps";
 
 #[test_case("show_all_thinking", BuiltinAction::ShowAllThinking ; "show")]
 #[test_case("collapse_all_thinking", BuiltinAction::CollapseAllThinking ; "collapse")]
 fn thinking_action_sends_builtin(name: &str, expected: BuiltinAction) {
     let lua = Lua::new();
     let (tx, rx) = flume::unbounded();
-    assert_eq!(action(&lua, tx, name.into()).unwrap(), (Some(true), None));
-    assert!(matches!(rx.try_recv(), Ok(UiAction::Builtin(actual)) if actual == expected));
+    assert_eq!(
+        action(&lua, tx, ACTION_PLUGIN.into(), name.into(), None).unwrap(),
+        (Some(true), None)
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(UiAction::Builtin { action, anchor: None }) if action == expected
+    ));
 }
 
 #[test_case(false ; "no_target")]

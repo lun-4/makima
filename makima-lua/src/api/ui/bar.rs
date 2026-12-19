@@ -329,6 +329,18 @@ pub(crate) fn retire_older_copies(lua: &Lua, plugin: &str, generation: u64) {
     release_keys(lua, keys);
 }
 
+/// The handle of {plugin}'s item {id}, while it shows.
+pub(crate) fn handle_of(lua: &Lua, plugin: &Arc<str>, id: &str) -> Option<u32> {
+    let store = lua.app_data_ref::<BarStore>()?;
+    Some(
+        store
+            .items
+            .get(&(Arc::clone(plugin), id.to_owned()))?
+            .entry
+            .handle,
+    )
+}
+
 /// The `on_click` of the item with {handle}.
 pub(crate) fn click_callback(lua: &Lua, handle: u32) -> Option<Function> {
     let store = lua.app_data_ref::<BarStore>()?;

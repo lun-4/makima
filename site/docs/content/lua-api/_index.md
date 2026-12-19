@@ -8134,7 +8134,7 @@ end
 ### `makima.ui.action()` {#makima-ui-action}
 
 ```lua
-makima.ui.action({name})
+makima.ui.action({name}, {opts?})
 ```
 
 Runs a built-in UI action by name, exactly as its default keybinding
@@ -8145,8 +8145,14 @@ and call this from it.
 Valid names: `"file_picker"`, `"search"`, `"tasks"`, `"help"`,
 `"plan_toggle"`, `"plan_editor"`, `"plan_submit"`, `"edit_input"`,
 `"pop_queue"`, `"prev_chat"`, `"next_chat"`, `"model_picker"`,
-`"show_all_thinking"`, `"collapse_all_thinking"`. The thinking actions
-affect the focused chat's transcript.
+`"show_all_thinking"`, `"collapse_all_thinking"`, `"mode_menu"`,
+`"thinking_menu"`, `"permission_menu"`, `"resume_auto_scroll"`. The
+thinking actions affect the focused chat's transcript.
+
+The menu actions open the menu next to `opts.anchor`, one of your
+`makima.ui.bar` items. When that item is not on screen, or you name
+none, the menu opens at the bottom left. Pressing the anchor again
+closes the menu.
 
 For slash commands rather than keybound actions, see
 `makima.api.run_command`.
@@ -8154,8 +8160,10 @@ For slash commands rather than keybound actions, see
 **Parameters:**
 
 - `{name}` (`string`) Action name, e.g. `"file_picker"`.
+- `{opts?}` (`table?`) Fields:
+  - `anchor` (`string?`) the id of one of your bar items.
 
-**Returns:** (`boolean|nil`, `string|nil`) `true` on success, or nil and an error message for an unknown name.
+**Returns:** (`boolean|nil`, `string|nil`) `true` on success, or nil and an error message for an unknown name or anchor.
 
 **Example:**
 
@@ -8164,6 +8172,16 @@ For slash commands rather than keybound actions, see
 makima.keymap.set("n", "<C-q>", function()
   makima.ui.action("file_picker")
 end)
+-- A bar item that opens the mode menu above itself:
+makima.ui.bar.set("mode", {
+  bar = "bottom",
+  side = "left",
+  order = 1,
+  content = "mode",
+  on_click = function()
+    makima.ui.action("mode_menu", { anchor = "mode" })
+  end,
+})
 ```
 
 ---

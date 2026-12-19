@@ -1,15 +1,20 @@
 use super::*;
+use crate::components::menu::MenuKind;
 use makima_agent::SpanStyle;
-use makima_lua::test_support::{BarWriterHandle, bar_writer_pair, probed_event_handle};
+use makima_lua::test_support::{
+    BarWriterHandle, RequestProbe, bar_writer_pair, probed_event_handle,
+};
 use makima_lua::{BarEntry, BarItem, BarRow, BarScope, BarSide, BarSpan, BarSpanKind};
 use ratatui::buffer::Buffer;
 use ratatui::style::Modifier;
+use test_case::test_case;
 
 const FRAME_WIDTH: u16 = 100;
 const FRAME_HEIGHT: u16 = 40;
 const PLUGIN: &str = "bars";
 const CLICKABLE: u32 = 7;
 const PLAIN: u32 = 8;
+const HIDDEN: u32 = 9;
 const OTHER_SESSION: &str = "another-session";
 const GLOBAL_TEXT: &str = "GLOBAL";
 const ROOT_TEXT: &str = "ROOTONLY";
@@ -54,6 +59,45 @@ fn show_bar(app: &mut App, items: Vec<BarEntry>) -> BarWriterHandle {
     app.bar_reader = reader;
     assert_eq!(app.tick(), Dirty::YES, "{OWED}");
     writer
+}
+
+fn clickable(handle: u32, content: &str, scope: BarScope) -> BarEntry {
+    BarEntry {
+        clickable: true,
+        ..entry(handle, content, scope)
+    }
+}
+
+/// An app that reports bar clicks to the probe, showing {items}.
+fn probed_bar_app(items: Vec<BarEntry>) -> (App, RequestProbe) {
+    let (handle, probe) = probed_event_handle();
+    let mut app = build_app_with_handle(StateDir::from_path(env::temp_dir()), None, handle);
+    bind_root(&mut app, parked_root());
+    show_bar(&mut app, items);
+    (app, probe)
+}
+
+/// A clickable global item on the top bar, so a menu hangs below it, far
+/// from the bottom-left fallback, and a clickable item that is published but
+/// hidden because it belongs to another session.
+fn anchored_app() -> (App, RequestProbe) {
+    let mut anchor = clickable(CLICKABLE, GLOBAL_TEXT, BarScope::Global);
+    anchor.item.bar = BarRow::Top;
+    let (mut app, probe) = probed_bar_app(vec![
+        anchor,
+        clickable(
+            HIDDEN,
+            OTHER_SESSION_TEXT,
+            BarScope::Session(OTHER_SESSION.into()),
+        ),
+    ]);
+    render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
+    (app, probe)
+}
+
+fn menu_area(app: &mut App) -> Rect {
+    render_app(app, FRAME_WIDTH, FRAME_HEIGHT);
+    app.menu.area().expect("the menu is drawn")
 }
 
 fn bottom_row(app: &mut App) -> String {
@@ -126,15 +170,10 @@ fn bar_scope_follows_render_chat_and_focused_session() {
 
 #[test]
 fn bar_item_click_dispatches_callback() {
-    let (handle, probe) = probed_event_handle();
-    let mut app = build_app_with_handle(StateDir::from_path(env::temp_dir()), None, handle);
-    bind_root(&mut app, parked_root());
-    let mut clickable = entry(CLICKABLE, GLOBAL_TEXT, BarScope::Global);
-    clickable.clickable = true;
-    show_bar(
-        &mut app,
-        vec![clickable, entry(PLAIN, ROOT_TEXT, BarScope::Global)],
-    );
+    let (mut app, probe) = probed_bar_app(vec![
+        clickable(CLICKABLE, GLOBAL_TEXT, BarScope::Global),
+        entry(PLAIN, ROOT_TEXT, BarScope::Global),
+    ]);
 
     click_target(&mut app, ClickTarget::BarItem(CLICKABLE));
     assert_eq!(probe.try_recv_bar_click(), Some(CLICKABLE));
@@ -144,11 +183,13 @@ fn bar_item_click_dispatches_callback() {
 #[test]
 fn bar_item_hover_underlines() {
     let mut app = app_without_splash();
-    let mut clickable = entry(CLICKABLE, GLOBAL_TEXT, BarScope::Global);
-    clickable.clickable = true;
-    let mut other = entry(PLAIN, ROOT_TEXT, BarScope::Global);
-    other.clickable = true;
-    show_bar(&mut app, vec![clickable, other]);
+    show_bar(
+        &mut app,
+        vec![
+            clickable(CLICKABLE, GLOBAL_TEXT, BarScope::Global),
+            clickable(PLAIN, ROOT_TEXT, BarScope::Global),
+        ],
+    );
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
     let hovered = app.hits.rect_of(ClickTarget::BarItem(CLICKABLE)).unwrap();
     let plain = app.hits.rect_of(ClickTarget::BarItem(PLAIN)).unwrap();
@@ -191,4 +232,67 @@ fn idle_bar_requests_no_frames() {
     assert!(bottom_row(&mut app).contains(GLOBAL_TEXT));
     assert_eq!(app.cadence(), Cadence::IDLE);
     assert_eq!(app.tick(), Dirty::NO, "{QUIET}");
+}
+
+#[test_case(BuiltinAction::ModeMenu, MenuKind::Mode ; "mode")]
+#[test_case(BuiltinAction::ThinkingMenu, MenuKind::Thinking ; "thinking")]
+#[test_case(BuiltinAction::PermissionMenu, MenuKind::Permission ; "permission")]
+fn bar_action_opens_anchored_menu(action: BuiltinAction, kind: MenuKind) {
+    let (mut app, _probe) = anchored_app();
+    let anchor = app.hits.rect_of(ClickTarget::BarItem(CLICKABLE)).unwrap();
+    assert!(app.run_anchored_builtin(action, Some(CLICKABLE)).is_empty());
+    assert_eq!(app.menu.kind(), Some(kind));
+    let area = menu_area(&mut app);
+    assert_eq!(
+        (area.x, area.y),
+        (anchor.x, anchor.bottom()),
+        "below the item"
+    );
+}
+
+#[test_case(BuiltinAction::ModeMenu ; "mode")]
+#[test_case(BuiltinAction::ThinkingMenu ; "thinking")]
+#[test_case(BuiltinAction::PermissionMenu ; "permission")]
+fn second_press_on_anchor_closes_menu(action: BuiltinAction) {
+    let (mut app, probe) = anchored_app();
+    app.run_anchored_builtin(action, Some(CLICKABLE));
+    click_target(&mut app, ClickTarget::BarItem(CLICKABLE));
+    assert!(!app.menu.is_open());
+    assert_eq!(probe.try_recv_bar_click(), None, "the press only closes");
+
+    click_target(&mut app, ClickTarget::BarItem(CLICKABLE));
+    assert_eq!(probe.try_recv_bar_click(), Some(CLICKABLE));
+}
+
+#[test_case(None ; "no_anchor")]
+#[test_case(Some(HIDDEN) ; "anchor_off_screen")]
+fn missing_anchor_falls_back(anchor: Option<u32>) {
+    let (mut app, _probe) = anchored_app();
+    app.run_anchored_builtin(BuiltinAction::ModeMenu, anchor);
+    assert_eq!(app.menu.kind(), Some(MenuKind::Mode));
+    let area = menu_area(&mut app);
+    assert_eq!(
+        (area.x, area.bottom()),
+        (0, FRAME_HEIGHT - 1),
+        "bottom left, above the bottom bar row"
+    );
+}
+
+#[test]
+fn resume_auto_scroll_action() {
+    let (mut app, _probe) = anchored_app();
+    app.update(Msg::Key(kb::SCROLL_TOP.to_key_event()));
+    assert!(!app.chats[0].auto_scroll());
+    assert!(
+        app.run_anchored_builtin(BuiltinAction::ResumeAutoScroll, Some(CLICKABLE))
+            .is_empty()
+    );
+    assert!(app.chats[0].auto_scroll());
+}
+
+#[test]
+fn tasks_action_opens_picker() {
+    let (mut app, _probe) = anchored_app();
+    app.run_anchored_builtin(BuiltinAction::Tasks, Some(CLICKABLE));
+    assert!(app.task_picker.is_open());
 }

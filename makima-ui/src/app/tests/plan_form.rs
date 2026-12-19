@@ -613,6 +613,27 @@ fn plan_model_picker_stages_without_switching(row: bool) {
     assert!(app.model_picker_purpose == ModelPickerPurpose::Session);
 }
 
+#[test_case(false, false, Some(ModelPickerPurpose::Session) ; "no_plan")]
+#[test_case(true, false, Some(ModelPickerPurpose::PlanImplementation) ; "plan_form")]
+#[test_case(true, true, None ; "approval_pending")]
+fn model_picker_action_respects_plan_form(
+    plan: bool,
+    approval_pending: bool,
+    purpose: Option<ModelPickerPurpose>,
+) {
+    let (_tmp, mut app, _target) = model_options_app(false, plan);
+    app.plan_approval_pending = approval_pending;
+    let actions = app.run_builtin(BuiltinAction::ModelPicker);
+    assert_eq!(app.model_picker.is_open(), purpose.is_some());
+    match purpose {
+        Some(purpose) => {
+            assert!(matches!(actions.as_slice(), [Action::RefreshModels]));
+            assert!(app.model_picker_purpose == purpose);
+        }
+        None => assert!(actions.is_empty()),
+    }
+}
+
 #[test_case(false ; "root")]
 #[test_case(true ; "child")]
 fn plan_model_chip_stages_without_switching(child: bool) {

@@ -209,22 +209,18 @@ impl App {
         }
 
         let target = self.hits.target_at(pos);
+        // A press outside the menu, its anchor included, only closes it, so
+        // a second press on the anchor never opens it again.
         if self.menu.is_open() {
-            let owns = matches!(target, Some(ClickTarget::MenuRow(_)))
-                || (self.menu.kind() == Some(crate::components::menu::MenuKind::Mode)
-                    && target == Some(ClickTarget::ModeChip))
-                || (self.menu.kind() == Some(crate::components::menu::MenuKind::Thinking)
-                    && target == Some(ClickTarget::ThinkingChip))
-                || (self.menu.kind() == Some(crate::components::menu::MenuKind::Permission)
-                    && target == Some(ClickTarget::PermissionChip))
-                || matches!(
-                    target,
-                    Some(
-                        ClickTarget::Surface(Surface::Menu | Surface::Toasts)
-                            | ClickTarget::Toast(_)
-                            | ClickTarget::ToastClose(_)
-                    )
-                );
+            let owns = matches!(
+                target,
+                Some(
+                    ClickTarget::MenuRow(_)
+                        | ClickTarget::Surface(Surface::Menu | Surface::Toasts)
+                        | ClickTarget::Toast(_)
+                        | ClickTarget::ToastClose(_)
+                )
+            );
             if !owns {
                 self.menu.close();
                 return Dirty::NO;

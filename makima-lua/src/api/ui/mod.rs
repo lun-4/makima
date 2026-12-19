@@ -61,6 +61,7 @@ const POST_OPTS_TYPE: &str = "post options";
 const DIMENSION_EXPECTED: &str = "a cell count or a \"N%\" string";
 const PERCENT_SUFFIX: char = '%';
 const DEFAULT_TERMINAL_SIZE: (u16, u16) = (80, 24);
+pub(crate) const UNKNOWN_ANCHOR_ERR: &str = "your plugin shows no bar item with the anchor id";
 
 pub(crate) struct HintStore {
     hints: BTreeMap<Arc<str>, Vec<(String, String)>>,
@@ -140,6 +141,14 @@ pub(crate) struct WinOpts {
 }
 
 from_lua_serde!(WinOpts);
+
+/// `makima.ui.action` options.
+#[derive(Default, Deserialize)]
+pub(crate) struct ActionOpts {
+    anchor: Option<String>,
+}
+
+from_lua_serde!(ActionOpts);
 
 impl WinOpts {
     fn into_config(self) -> FloatConfig {
@@ -575,26 +584,56 @@ fn set_window_title(
 /// Valid names: `"file_picker"`, `"search"`, `"tasks"`, `"help"`,
 /// `"plan_toggle"`, `"plan_editor"`, `"plan_submit"`, `"edit_input"`,
 /// `"pop_queue"`, `"prev_chat"`, `"next_chat"`, `"model_picker"`,
-/// `"show_all_thinking"`, `"collapse_all_thinking"`. The thinking actions
-/// affect the focused chat's transcript.
+/// `"show_all_thinking"`, `"collapse_all_thinking"`, `"mode_menu"`,
+/// `"thinking_menu"`, `"permission_menu"`, `"resume_auto_scroll"`. The
+/// thinking actions affect the focused chat's transcript.
+///
+/// The menu actions open the menu next to `opts.anchor`, one of your
+/// `makima.ui.bar` items. When that item is not on screen, or you name
+/// none, the menu opens at the bottom left. Pressing the anchor again
+/// closes the menu.
 ///
 /// For slash commands rather than keybound actions, see
 /// `makima.api.run_command`.
 ///
 /// @param name string Action name, e.g. `"file_picker"`.
-/// @return (boolean|nil, string|nil) `true` on success, or nil and an error message for an unknown name.
+/// @param opts table? Fields:
+///   - anchor (string?): the id of one of your bar items.
+/// @return (boolean|nil, string|nil) `true` on success, or nil and an error message for an unknown name or anchor.
 /// @example
 /// -- Open the built-in file picker with Ctrl+Q instead of Ctrl+S:
 /// makima.keymap.set("n", "<C-q>", function()
 ///   makima.ui.action("file_picker")
 /// end)
+/// -- A bar item that opens the mode menu above itself:
+/// makima.ui.bar.set("mode", {
+///   bar = "bottom",
+///   side = "left",
+///   order = 1,
+///   content = "mode",
+///   on_click = function()
+///     makima.ui.action("mode_menu", { anchor = "mode" })
+///   end,
+/// })
 #[lua_fn]
-fn action(_lua: &Lua, #[ctx] tx: flume::Sender<UiAction>, name: String) -> LuaResult<Pair<bool>> {
-    let builtin = try_pair!(name.parse::<BuiltinAction>().map_err(|_| format!(
+fn action(
+    lua: &Lua,
+    #[ctx] tx: flume::Sender<UiAction>,
+    #[ctx] plugin: Arc<str>,
+    name: String,
+    opts: Option<ActionOpts>,
+) -> LuaResult<Pair<bool>> {
+    let action = try_pair!(name.parse::<BuiltinAction>().map_err(|_| format!(
         "unknown action '{name}' (valid: {})",
         BuiltinAction::VARIANTS.join(", ")
     )));
-    try_pair!(ui_send(Some(&tx), UiAction::Builtin(builtin)));
+    let anchor = match opts.unwrap_or_default().anchor {
+        Some(id) => Some(try_pair!(
+            bar::handle_of(lua, &plugin, &id).ok_or_else(|| format!("{UNKNOWN_ANCHOR_ERR} '{id}'"))
+        )),
+        None => None,
+    };
+    try_pair!(ui_send(Some(&tx), UiAction::Builtin { action, anchor }));
     Ok((Some(true), None))
 }
 
@@ -940,7 +979,7 @@ pub(crate) fn create_ui_table(
 
     if let Some(tx) = ui_action_tx {
         set_window_title__register(&t, lua, tx.clone())?;
-        action__register(&t, lua, tx.clone())?;
+        action__register(&t, lua, tx.clone(), Arc::clone(&plugin))?;
         open_editor__register(&t, lua, tx.clone())?;
         open_list_picker__register(&t, lua, tx.clone())?;
         open_win__register(&t, lua, tx)?;

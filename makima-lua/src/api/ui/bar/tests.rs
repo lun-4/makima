@@ -10,9 +10,9 @@ use test_case::test_case;
 use super::*;
 use crate::PluginHost;
 use crate::agent_errors::AgentApiError;
-use crate::api::ui::create_ui_table;
+use crate::api::ui::{UNKNOWN_ANCHOR_ERR, create_ui_table};
 use crate::api::util::command::{
-    ProviderUsageInvalidation, ProviderUsageSnapshot, UiAction, WinCommand,
+    BuiltinAction, ProviderUsageInvalidation, ProviderUsageSnapshot, UiAction, WinCommand,
 };
 use crate::bundle::BUNDLE;
 use crate::runtime::{DelegatedTool, TaskScope, lock_cell};
@@ -22,6 +22,7 @@ const OWNER: &str = "owner";
 const OTHER: &str = "other";
 const ITEM: &str = r#"{ bar = "bottom", side = "right", order = 1, content = "x" }"#;
 const ITEM_ID: &str = "item";
+const MISSING_ID: &str = "missing";
 const PROBE_EVENT: &str = "BarProbe";
 const SET_OK: &str = "true|nil";
 const TRUSTED_AUTHORITY_REQUIRED: &str = AgentApiError::TrustedAuthorityRequired.message();
@@ -109,11 +110,15 @@ makima.api.create_autocmd("BarProbe", {
 "#;
 
 fn bare_lua(plugins: &[&str]) -> (Lua, BarReader) {
+    ui_lua(plugins, None)
+}
+
+fn ui_lua(plugins: &[&str], actions: Option<flume::Sender<UiAction>>) -> (Lua, BarReader) {
     let lua = Lua::new();
     let (writer, reader) = BarWriter::new();
     lua.set_app_data(BarStore::new(writer));
     for plugin in plugins {
-        let ui = create_ui_table(&lua, None, Arc::from(*plugin), None).unwrap();
+        let ui = create_ui_table(&lua, actions.clone(), Arc::from(*plugin), None).unwrap();
         lua.globals().set(*plugin, ui).unwrap();
     }
     (lua, reader)
@@ -520,4 +525,35 @@ fn reload_drops_old_copy_items() {
         matches!(window.try_recv(), Ok(WinCommand::Close)),
         "b's on_click was released and collected"
     );
+}
+
+#[test]
+fn action_anchor_resolves_own_item() {
+    let (tx, actions) = flume::unbounded();
+    let (lua, reader) = ui_lua(&[OWNER], Some(tx));
+    let set = format!(r#"return {OWNER}.bar.set("{ITEM_ID}", {ITEM})"#);
+    assert_eq!(call(&lua, &set), (Some(true), None));
+    let handle = reader.load_full().items[0].handle;
+    let source = format!(r#"return {OWNER}.action("mode_menu", {{ anchor = "{ITEM_ID}" }})"#);
+    assert_eq!(call(&lua, &source), (Some(true), None));
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(UiAction::Builtin { action: BuiltinAction::ModeMenu, anchor: Some(anchor) })
+            if anchor == handle
+    ));
+}
+
+#[test_case(MISSING_ID ; "unknown_id")]
+#[test_case(ITEM_ID ; "foreign_plugin_item")]
+fn action_anchor_unknown_id_errors(anchor: &str) {
+    let (tx, actions) = flume::unbounded();
+    let (lua, _reader) = ui_lua(&[OWNER, OTHER], Some(tx));
+    let set = format!(r#"return {OTHER}.bar.set("{ITEM_ID}", {ITEM})"#);
+    assert_eq!(call(&lua, &set), (Some(true), None));
+    let source = format!(r#"return {OWNER}.action("mode_menu", {{ anchor = "{anchor}" }})"#);
+    assert_eq!(
+        call(&lua, &source),
+        (None, Some(format!("{UNKNOWN_ANCHOR_ERR} '{anchor}'")))
+    );
+    assert!(actions.is_empty());
 }

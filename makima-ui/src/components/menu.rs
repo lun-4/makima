@@ -36,7 +36,9 @@ struct MenuState {
     kind: MenuKind,
     items: Vec<MenuItem>,
     selected: usize,
-    anchor: Rect,
+    /// What the menu hangs from; `None` opens it at the bottom left, just
+    /// above the bottom bar row.
+    anchor: Option<Rect>,
     area: Rect,
 }
 
@@ -54,7 +56,7 @@ impl Menu {
         self.state.as_ref().map(|s| s.kind)
     }
 
-    pub fn open(&mut self, kind: MenuKind, anchor: Rect, items: Vec<MenuItem>) {
+    pub fn open(&mut self, kind: MenuKind, anchor: Option<Rect>, items: Vec<MenuItem>) {
         let selected = items
             .iter()
             .position(|item| item.current)
@@ -68,7 +70,7 @@ impl Menu {
         });
     }
 
-    pub fn open_permission(&mut self, anchor: Rect, yolo: bool) {
+    pub fn open_permission(&mut self, anchor: Option<Rect>, yolo: bool) {
         let items = [("Normal", false), ("YOLO", true)]
             .into_iter()
             .map(|(label, enabled)| MenuItem {
@@ -140,14 +142,20 @@ impl Menu {
             .unwrap_or(0);
         let width = (label_width + BORDER).min(frame_area.width);
         let height = (state.items.len() as u16 + BORDER).min(frame_area.height);
-        let below = state.anchor.bottom().saturating_add(height) <= frame_area.bottom();
+        let anchor = state.anchor.unwrap_or(Rect {
+            x: frame_area.x,
+            y: frame_area.bottom().saturating_sub(1),
+            width: 0,
+            height: 1,
+        });
+        let below = anchor.bottom().saturating_add(height) <= frame_area.bottom();
         let y = if below {
-            state.anchor.bottom()
+            anchor.bottom()
         } else {
-            state.anchor.y.saturating_sub(height)
+            anchor.y.saturating_sub(height)
         };
         let area = Rect {
-            x: state.anchor.x.min(frame_area.right().saturating_sub(width)),
+            x: anchor.x.min(frame_area.right().saturating_sub(width)),
             y: y.min(frame_area.bottom().saturating_sub(height)),
             width,
             height,
@@ -213,7 +221,7 @@ mod tests {
     #[test_case(true ; "yolo")]
     fn permission_menu_has_exclusive_current_selection(yolo: bool) {
         let mut menu = Menu::default();
-        menu.open_permission(Rect::new(30, FRAME_HEIGHT - 1, 8, 1), yolo);
+        menu.open_permission(Some(Rect::new(30, FRAME_HEIGHT - 1, 8, 1)), yolo);
         assert_eq!(menu.kind(), Some(MenuKind::Permission));
         let state = menu.state.as_ref().unwrap();
         assert_eq!(state.items.len(), 2);
@@ -234,7 +242,7 @@ mod tests {
     #[test_case(true ; "yolo_to_normal")]
     fn permission_menu_keyboard_selection_sets_explicit_value(yolo: bool) {
         let mut menu = Menu::default();
-        menu.open_permission(Rect::default(), yolo);
+        menu.open_permission(None, yolo);
         if yolo {
             menu.up();
         } else {
@@ -252,7 +260,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(FRAME_WIDTH, FRAME_HEIGHT)).unwrap();
         let anchor = Rect::new(FRAME_WIDTH - 8, FRAME_HEIGHT - 1, 8, 1);
         let mut menu = Menu::default();
-        menu.open_permission(anchor, false);
+        menu.open_permission(Some(anchor), false);
         let mut hits = Vec::new();
         terminal
             .draw(|frame| {

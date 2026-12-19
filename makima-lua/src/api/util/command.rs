@@ -536,6 +536,10 @@ pub enum BuiltinAction {
     ModelPicker,
     ShowAllThinking,
     CollapseAllThinking,
+    ModeMenu,
+    ThinkingMenu,
+    PermissionMenu,
+    ResumeAutoScroll,
 }
 
 pub enum UiAction {
@@ -588,7 +592,11 @@ pub enum UiAction {
     WinRestView {
         scroll_top: u16,
     },
-    Builtin(BuiltinAction),
+    /// `anchor` is the handle of the bar item a menu opens next to.
+    Builtin {
+        action: BuiltinAction,
+        anchor: Option<u32>,
+    },
     /// A plugin set or withdrew this label's policy: cached labels are stale.
     MessageLabelChanged(crate::api::ui::label::MessageLabel),
 }
@@ -636,6 +644,10 @@ mod tests {
     #[test_case("plan_submit", BuiltinAction::PlanSubmit ; "plan_submit")]
     #[test_case("show_all_thinking", BuiltinAction::ShowAllThinking ; "show_all_thinking")]
     #[test_case("collapse_all_thinking", BuiltinAction::CollapseAllThinking ; "collapse_all_thinking")]
+    #[test_case("mode_menu", BuiltinAction::ModeMenu ; "mode_menu")]
+    #[test_case("thinking_menu", BuiltinAction::ThinkingMenu ; "thinking_menu")]
+    #[test_case("permission_menu", BuiltinAction::PermissionMenu ; "permission_menu")]
+    #[test_case("resume_auto_scroll", BuiltinAction::ResumeAutoScroll ; "resume_auto_scroll")]
     fn builtin_action_parses_from_lua_name(name: &str, expected: BuiltinAction) {
         assert_eq!(name.parse::<BuiltinAction>(), Ok(expected));
     }

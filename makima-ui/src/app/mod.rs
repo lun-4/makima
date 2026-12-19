@@ -120,7 +120,7 @@ use crate::theme::ThemesProvider;
 use makima_agent::journal::SessionJournal;
 #[cfg(test)]
 use makima_agent::session::writer::SessionWriter;
-use ratatui::layout::Position;
+use ratatui::layout::{Position, Rect};
 
 const SUBAGENT_STREAMING_STATUS: Status = Status::Streaming;
 /// Every tab records into the one recent-models list, so they share the order.
@@ -1530,7 +1530,7 @@ impl App {
                 _ => vec![],
             },
             ClickTarget::PermissionChip => {
-                self.toggle_permission_menu();
+                self.toggle_permission_menu(self.hits.rect_of(target));
                 vec![]
             }
             ClickTarget::PickerInput(picker) => {
@@ -1548,29 +1548,18 @@ impl App {
                 vec![]
             }
             ClickTarget::ModeChip => {
-                self.toggle_mode_menu();
+                self.toggle_mode_menu(self.hits.rect_of(target));
                 vec![]
             }
             ClickTarget::ThinkingChip => {
-                self.toggle_thinking_menu();
+                self.toggle_thinking_menu(self.hits.rect_of(target));
                 vec![]
             }
-            ClickTarget::ModelChip => {
-                if self.plan_approval_pending {
-                    vec![]
-                } else if self.plan_form_active() {
-                    self.handle_plan_form_action(PlanFormAction::OpenModelPicker)
-                } else {
-                    self.run_builtin(BuiltinAction::ModelPicker)
-                }
-            }
+            ClickTarget::ModelChip => self.run_builtin(BuiltinAction::ModelPicker),
             ClickTarget::AgentChip | ClickTarget::TasksHint => {
                 self.run_builtin(BuiltinAction::Tasks)
             }
-            ClickTarget::AutoScrollChip => {
-                self.active_chat().enable_auto_scroll();
-                vec![]
-            }
+            ClickTarget::AutoScrollChip => self.run_builtin(BuiltinAction::ResumeAutoScroll),
             ClickTarget::ToastClose(id) => {
                 self.lua_event_handle.toast_event(id, ToastEvent::Dismissed);
                 vec![]
@@ -1816,26 +1805,20 @@ impl App {
         }
     }
 
-    fn toggle_permission_menu(&mut self) {
+    fn toggle_permission_menu(&mut self, anchor: Option<Rect>) {
         if self.menu.kind() == Some(MenuKind::Permission) {
             self.menu.close();
             return;
         }
-        let Some(anchor) = self.hits.rect_of(ClickTarget::PermissionChip) else {
-            return;
-        };
         self.menu
             .open_permission(anchor, self.permissions.is_yolo());
     }
 
-    fn toggle_mode_menu(&mut self) {
+    fn toggle_mode_menu(&mut self, anchor: Option<Rect>) {
         if self.menu.kind() == Some(MenuKind::Mode) {
             self.menu.close();
             return;
         }
-        let Some(anchor) = self.hits.rect_of(ClickTarget::ModeChip) else {
-            return;
-        };
         let registry = self.lua_event_handle.mode_registry();
         let current = self.focused_mode().def(&registry).id.key().to_owned();
         let mut defs = registry.list();
@@ -1863,14 +1846,11 @@ impl App {
         self.menu.open(MenuKind::Mode, anchor, items);
     }
 
-    fn toggle_thinking_menu(&mut self) {
+    fn toggle_thinking_menu(&mut self, anchor: Option<Rect>) {
         if self.menu.kind() == Some(MenuKind::Thinking) {
             self.menu.close();
             return;
         }
-        let Some(anchor) = self.hits.rect_of(ClickTarget::ThinkingChip) else {
-            return;
-        };
         let current = self.displayed_config(self.active_chat).options().thinking;
         let items = ThinkingConfig::options()
             .iter()
@@ -2498,6 +2478,17 @@ impl App {
     /// `makima.ui.action`, so a Lua rebind can never drift from the
     /// original key's behavior.
     pub(crate) fn run_builtin(&mut self, action: BuiltinAction) -> Vec<Action> {
+        self.run_anchored_builtin(action, None)
+    }
+
+    /// A menu action opens next to the bar item with handle {anchor} when
+    /// that item is on screen, and at the bottom left otherwise.
+    pub(crate) fn run_anchored_builtin(
+        &mut self,
+        action: BuiltinAction,
+        anchor: Option<u32>,
+    ) -> Vec<Action> {
+        let anchor = anchor.and_then(|handle| self.hits.rect_of(ClickTarget::BarItem(handle)));
         match action {
             BuiltinAction::FilePicker => {
                 self.file_picker.open(&self.focused_cwd().to_string_lossy());
@@ -2539,11 +2530,21 @@ impl App {
                 self.active_chat = (self.active_chat + 1).min(self.chats.len() - 1);
             }
             BuiltinAction::ModelPicker => {
+                if self.plan_approval_pending {
+                    return vec![];
+                }
+                if self.plan_form_active() {
+                    return self.handle_plan_form_action(PlanFormAction::OpenModelPicker);
+                }
                 self.open_model_picker(ModelPickerPurpose::Session);
                 return vec![Action::RefreshModels];
             }
             BuiltinAction::ShowAllThinking => self.active_chat().show_all_thinking(),
             BuiltinAction::CollapseAllThinking => self.active_chat().collapse_all_thinking(),
+            BuiltinAction::ModeMenu => self.toggle_mode_menu(anchor),
+            BuiltinAction::ThinkingMenu => self.toggle_thinking_menu(anchor),
+            BuiltinAction::PermissionMenu => self.toggle_permission_menu(anchor),
+            BuiltinAction::ResumeAutoScroll => self.active_chat().enable_auto_scroll(),
         }
         vec![]
     }
