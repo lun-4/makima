@@ -50,7 +50,7 @@ what the agent may do inside it.
 
 ## In an Untrusted Folder
 
-Makima writes nothing into a folder you declined, and the status bar carries a
+Makima writes nothing into a folder you declined, and the top bar carries a
 `[restricted]` indicator for the whole session. A folder with no `.makima` at all
 shows no indicator.
 
