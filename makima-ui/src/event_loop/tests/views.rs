@@ -140,7 +140,7 @@ fn bar_texts(host: &PluginHost, plugin: &str) -> BTreeMap<String, String> {
 
 /// Spawns an idle child of the root and opens its chat, which becomes the
 /// active one.
-fn spawn_child_chat(event_loop: &mut EventLoop<'_>) -> AgentId {
+pub(super) fn spawn_child_chat(event_loop: &mut EventLoop<'_>) -> AgentId {
     let (manager, root_id) = event_loop.sessions[0].handles.manager_and_root();
     let root = manager.lookup(root_id).unwrap();
     let config = (*root.actor().unwrap().effective_config().unwrap()).clone();

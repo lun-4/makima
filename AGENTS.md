@@ -67,7 +67,7 @@ Invariant: no `Drop` reachable from Lua touches the VM. Luau can free a coroutin
 
 Invariant: only makima-storage touches `rusqlite` (architecture test), and `makima.db` is never opened on a shared mount; remote access goes through `Store`. Every `Store` call may block on disk or network: never call it on an async executor or the UI thread (use `smol::unblock` or a dedicated thread).
 
-Built-in lua plugins in ./plugins: index (return a compact skeleton of a source file using tree-sitter), bash, glob, question, skill, memory, webfetch, websearch, todo_write, read, write, edit, task, code_execution (python sandbox), batch, splash (the home-screen renderer; it owns the version UI via `makima.version()`), toasts (turns every `makima.notify` notice, the host's included, into a toast), providers (every built-in provider, the models.dev catalog providers, and custom providers from `providers.toml`).
+Built-in lua plugins in ./plugins: index (return a compact skeleton of a source file using tree-sitter), bash, glob, question, skill, memory, webfetch, websearch, todo_write, read, write, edit, task, code_execution (python sandbox), batch, splash (the home-screen renderer; it owns the version UI via `makima.version()`), toasts (turns every `makima.notify` notice, the host's included, into a toast), bars (fills the top and bottom bars from the agent and session views), providers (every built-in provider, the models.dev catalog providers, and custom providers from `providers.toml`).
 
 ## Providers
 

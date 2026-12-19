@@ -544,8 +544,8 @@ mod tests {
         buffer_text(&draw(items, BarRow::Bottom, true, width))
     }
 
-    /// The bottom bar of today's `status_bar.rs` fixture, as the phase 3
-    /// `bars` plugin publishes it.
+    /// The bottom bar of today's `status_bar.rs` fixture, at the orders and
+    /// priorities the `bars` plugin publishes (`plugins/bars/bars_items.lua`).
     fn todays_bar(plugin: bool, thinking_and_restricted: bool) -> Vec<BarEntry> {
         let mut items = vec![
             ranked(item("mode", BarSide::Left, 10, "build"), 50),
@@ -553,7 +553,7 @@ mod tests {
             ranked(item("context", BarSide::Right, 10, "12.0k/200.0k (6%)"), 30),
             ranked(item("cost", BarSide::Right, 20, "$0.250"), 25),
             truncated(
-                ranked(item("model", BarSide::Right, 50, "test-model"), 10),
+                ranked(item("model", BarSide::Right, 60, "test-model"), 10),
                 BarTruncate::Start,
                 8,
             ),
@@ -565,7 +565,7 @@ mod tests {
         if plugin {
             items.push(with(
                 truncated(
-                    ranked(item("usage", BarSide::Right, 40, "PLUGIN"), 20),
+                    ranked(item("usage", BarSide::Right, 50, "PLUGIN"), 20),
                     BarTruncate::End,
                     0,
                 ),
@@ -573,9 +573,9 @@ mod tests {
             ));
         }
         if thinking_and_restricted {
-            items.push(ranked(item("thinking", BarSide::Right, 60, "[high]"), 40));
+            items.push(ranked(item("thinking", BarSide::Right, 70, "[high]"), 40));
             items.push(ranked(
-                item("restricted", BarSide::Right, 80, "[restricted]"),
+                item("restricted", BarSide::Right, 85, "[restricted]"),
                 40,
             ));
         }

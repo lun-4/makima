@@ -13,6 +13,8 @@ use syntect::highlighting::{
 };
 
 const DEFAULT_THEME: &str = "makima";
+/// How far `status_yolo` fades the error colour toward the background.
+const YOLO_DIM_FACTOR: f32 = 0.15;
 const RESERVED_KEYS: &[&str] = &["palette", "ui", "inherits"];
 
 const HELIX_TO_TEXTMATE: &[(&str, &str)] = &[
@@ -467,10 +469,11 @@ pub fn style_by_name(name: &str) -> Style {
         "status_notice" => t.status_notice,
         "status_retry_error" => t.status_retry_error,
         "status_retry_info" => t.status_retry_info,
-        "mode_bash" => Style::new().fg(t.mode_bash),
-        "mode_build" => Style::new().fg(t.mode_build),
-        "mode_plan" => Style::new().fg(t.mode_plan),
-        "mode_custom" => Style::new().fg(t.mode_custom),
+        "status_yolo" => dim_style(t.error, YOLO_DIM_FACTOR),
+        "mode_bash" => mode_label_style(t.mode_bash),
+        "mode_build" => mode_label_style(t.mode_build),
+        "mode_plan" => mode_label_style(t.mode_plan),
+        "mode_custom" => mode_label_style(t.mode_custom),
         "completion.file" | "completion_file" => {
             t.completion_kinds.get("file").copied().unwrap_or(t.item)
         }
@@ -1062,6 +1065,12 @@ pub(crate) fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
     (a as f32 + (b as f32 - a as f32) * t.clamp(0.0, 1.0)) as u8
 }
 
+/// The `mode_*` styles only ever draw a mode label, which is bold in
+/// {color}.
+fn mode_label_style(color: Color) -> Style {
+    Style::new().fg(color).add_modifier(Modifier::BOLD)
+}
+
 pub(crate) fn dim_style(style: Style, factor: f32) -> Style {
     match (style.fg, current().background) {
         (Some(Color::Rgb(fr, fg, fb)), Color::Rgb(br, bg, bb)) => style.fg(Color::Rgb(
@@ -1623,10 +1632,26 @@ mode_build = "#112233"
         assert_eq!(style_by_name("status_notice"), t.status_notice);
         assert_eq!(style_by_name("status_retry_error"), t.status_retry_error);
         assert_eq!(style_by_name("status_retry_info"), t.status_retry_info);
-        assert_eq!(style_by_name("mode_bash"), Style::new().fg(t.mode_bash));
-        assert_eq!(style_by_name("mode_build"), Style::new().fg(t.mode_build));
-        assert_eq!(style_by_name("mode_plan"), Style::new().fg(t.mode_plan));
-        assert_eq!(style_by_name("mode_custom"), Style::new().fg(t.mode_custom));
+        assert_eq!(
+            style_by_name("status_yolo"),
+            dim_style(t.error, YOLO_DIM_FACTOR)
+        );
+        assert_eq!(
+            style_by_name("mode_bash"),
+            Style::new().fg(t.mode_bash).add_modifier(Modifier::BOLD)
+        );
+        assert_eq!(
+            style_by_name("mode_build"),
+            Style::new().fg(t.mode_build).add_modifier(Modifier::BOLD)
+        );
+        assert_eq!(
+            style_by_name("mode_plan"),
+            Style::new().fg(t.mode_plan).add_modifier(Modifier::BOLD)
+        );
+        assert_eq!(
+            style_by_name("mode_custom"),
+            Style::new().fg(t.mode_custom).add_modifier(Modifier::BOLD)
+        );
         assert_eq!(
             style_by_name("#12aBcF").fg,
             Some(Color::Rgb(0x12, 0xab, 0xcf))

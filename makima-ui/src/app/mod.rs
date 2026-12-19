@@ -462,7 +462,7 @@ pub struct App {
     pub(super) hits: HitRegistry,
     /// Every bar item the last frame placed, so an action can anchor to one
     /// that takes no clicks.
-    bar_rects: Vec<(u32, Rect)>,
+    pub(super) bar_rects: Vec<(u32, Rect)>,
     pub(super) pending_click: Option<(ClickTarget, Position)>,
     scroll_drag: Option<mouse::ScrollDrag>,
     pub(super) hover: Option<ClickTarget>,
