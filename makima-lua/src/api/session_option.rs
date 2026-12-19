@@ -89,6 +89,10 @@ impl SessionOptionStore {
         self.generations.insert(plugin, generation);
     }
 
+    pub(crate) fn committed(&self, plugin: &str) -> Option<u64> {
+        self.generations.get(plugin).copied()
+    }
+
     pub(crate) fn invalidate(&mut self, plugin: &str) {
         if let Some(generation) = self.generations.get_mut(plugin) {
             *generation += 1;

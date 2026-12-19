@@ -153,6 +153,7 @@ pub fn api_docs() -> Vec<&'static ModuleDoc> {
         &api::ui::DOCS,
         &api::ui::win::DOCS,
         &api::ui::buf::DOCS,
+        &api::ui::toast::DOCS,
         &api::uv::DOCS,
         &api::yaml::DOCS,
         &api::top::DOCS,

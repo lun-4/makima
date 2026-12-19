@@ -41,6 +41,7 @@ use crate::docs::{FnDoc, ParamDoc};
 pub(crate) mod blit;
 pub(crate) mod buf;
 pub(crate) mod label;
+pub(crate) mod toast;
 pub(crate) mod win;
 
 use crate::runtime::{
@@ -48,6 +49,7 @@ use crate::runtime::{
 };
 use buf::lines_to_lua;
 use label::{set_assistant_label__doc, set_thinking_label__doc};
+use toast::{toast__doc, toast__register};
 use win::WinHandle;
 
 const POST_OPTIONS: &[&str] = &[POST_AGENT_KEY, "level"];
@@ -1156,9 +1158,9 @@ lua_table! {
     /// buf:line("hello from my plugin!")
     /// local win = makima.ui.open_win(buf, { title = "Greeting", width = "50%", height = 5 })
     /// ```
-    extend "makima.ui" => pub(crate) fn add_ui_fns(), DOCS [
+    extend "makima.ui" => pub(crate) fn add_ui_fns(plugin: Arc<str>), DOCS [
         buf, theme_color, format_time, highlight, markdown, humantime, terminal_size,
-        display_width, truncate_text, focused_agent, post,
+        display_width, truncate_text, focused_agent, post, toast(plugin),
         manual action, manual open_editor, manual open_list_picker, manual open_win,
         manual set_status_content, set_root_status_content, manual set_status_hint,
         manual set_window_title, manual set_assistant_label, manual set_thinking_label,
@@ -1172,7 +1174,7 @@ pub(crate) fn create_ui_table(
     pending_hint: Option<crate::api::ui::PendingHintStore>,
 ) -> LuaResult<Table> {
     let t = lua.create_table()?;
-    add_ui_fns(&t, lua)?;
+    add_ui_fns(&t, lua, Arc::clone(&plugin))?;
 
     if let Some(tx) = ui_action_tx {
         set_window_title__register(&t, lua, tx.clone())?;

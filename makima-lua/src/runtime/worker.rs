@@ -26,6 +26,7 @@ use crate::api::registry::release_keys;
 use crate::api::session_option::validate_option_value;
 use crate::api::tool::ToolCallReply;
 use crate::api::ui::label::{LabelPolicies, run_policy};
+use crate::api::ui::toast::{ToastReader, ToastWriter};
 use crate::api::ui::{ClickRegions, StatusContentStore};
 use crate::api::util::command::{
     CommandEntry, CommandGenerationMap, HintWriter, StatusContentWriter, UiAction,
@@ -76,6 +77,7 @@ pub(crate) struct LuaThread {
     pub keymap_reader: KeymapReader,
     pub hint_reader: crate::api::util::command::HintReader,
     pub status_content_reader: crate::api::util::command::StatusContentReader,
+    pub toast_reader: ToastReader,
     pub ui_action_rx: flume::Receiver<UiAction>,
     pub modes: Arc<makima_agent::ModeRegistry>,
     pub session_options: makima_agent::session::coordinator::SessionOptionCatalog,
@@ -192,6 +194,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
     let (keymap_writer, keymap_reader) = KeymapWriter::new();
     let (hint_writer, hint_reader) = HintWriter::new();
     let (status_content_writer, status_content_reader) = StatusContentWriter::new();
+    let (toast_writer, toast_reader) = ToastWriter::new();
     let command_generations = Arc::new(Mutex::new(CommandGenerationMap::new()));
     let runtime_lanes = lanes.clone();
     let runtime_session_options = session_options.clone();
@@ -212,6 +215,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                 keymap_writer,
                 hint_writer,
                 status_content_writer,
+                toast_writer,
                 jit,
                 plugin_rules,
                 runtime_session_options,
@@ -805,6 +809,9 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                 .detach();
                             }
                         }
+                        Request::ToastEvent { id, event } => {
+                            crate::api::ui::toast::deliver_event(&rt.lua, id, event);
+                        }
                         Request::ObserveAgents(manager) => {
                             crate::agent_autocmd::observe(&rt.lua, &manager);
                             if let Ok(root) = manager.root() {
@@ -1153,6 +1160,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
         keymap_reader,
         hint_reader,
         status_content_reader,
+        toast_reader,
         ui_action_rx,
         modes,
         session_options,

@@ -7,6 +7,7 @@ use crate::api::completion::{CompletionCtx, ItemSpec};
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
 use crate::api::tool::ToolCallReply;
 use crate::api::ui::label::{MessageLabel, MessageLabelContext};
+use crate::api::ui::toast::ToastEvent;
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::picker::PickerEvent;
 use crate::coalesced_latest::{CoalescedLatest, CoalescedWork};
@@ -212,6 +213,11 @@ pub(crate) enum Request {
     },
     ClickRegion {
         id: u32,
+    },
+    /// The frontend dismissed toast {id}, or its timer ran out.
+    ToastEvent {
+        id: u32,
+        event: ToastEvent,
     },
     RunKeybindCallback {
         id: u64,

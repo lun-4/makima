@@ -22,6 +22,7 @@ use crate::api::keymap::KeymapReader;
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
 use crate::api::session::HeadlessSession;
 use crate::api::ui::label::{MessageLabel, MessageLabelContext};
+use crate::api::ui::toast::{ToastEvent, ToastReader};
 #[cfg(debug_assertions)]
 use crate::api::util::command::CommandGenerationMap;
 use crate::api::util::command::{HintReader, StatusContentReader, UiAction};
@@ -594,6 +595,14 @@ impl PluginHost {
         self.inner.status_content_reader.clone()
     }
 
+    /// The open toasts, for the frontend that renders them. Taking them marks
+    /// a renderer as attached, so `makima.ui.toast` opens toasts instead of
+    /// answering the no-UI error.
+    pub fn attach_toast_renderer(&self) -> ToastReader {
+        self.inner.toast_reader.attach();
+        self.inner.toast_reader.clone()
+    }
+
     pub fn ui_action_rx(&self) -> flume::Receiver<UiAction> {
         self.inner.ui_action_rx.clone()
     }
@@ -829,6 +838,11 @@ impl EventHandle {
     /// entry.
     pub fn click_region(&self, id: u32) {
         self.post(Request::ClickRegion { id });
+    }
+
+    /// Reports that toast {id} was dismissed or that its timer ran out.
+    pub fn toast_event(&self, id: u32, event: ToastEvent) {
+        self.post(Request::ToastEvent { id, event });
     }
 
     /// `row` is the 1-based line in the tool's live buffer, 0 for clicks

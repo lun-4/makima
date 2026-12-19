@@ -254,6 +254,7 @@ impl RequestProbe {
     pub fn try_recv(&self) -> Option<(&'static str, Vec<usize>)> {
         Some(match self.0.try_recv().ok()? {
             Request::ClickRegion { .. } => ("status_click", Vec::new()),
+            Request::ToastEvent { .. } => ("toast_event", Vec::new()),
             Request::ClickTool { fallback: None, .. } => ("click", Vec::new()),
             Request::ClickTool {
                 fallback: Some(fb), ..

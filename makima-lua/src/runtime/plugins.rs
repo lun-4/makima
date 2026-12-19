@@ -30,6 +30,7 @@ use crate::api::timer::TimerStore;
 use crate::api::tool::{
     LocalCallbacks, LuaTool, MutablePathSpec, PermissionScopeSpec, resolve_rules,
 };
+use crate::api::ui::toast::{ToastStore, ToastWriter};
 use crate::api::ui::{ClickRegions, HintStore, StatusContentStore};
 use crate::api::util::command::{
     CommandEntry, CommandGenerationMap, CommandHandlerMap, HintWriter, PendingCommandMap,
@@ -125,6 +126,11 @@ pub(crate) fn loading_plugin_generation(lua: &Lua, plugin: &str) -> Option<u64> 
         .map(|loading| loading.1)
 }
 
+/// The load generation of {plugin}'s committed copy.
+pub(crate) fn committed_plugin_generation(lua: &Lua, plugin: &str) -> Option<u64> {
+    lua.app_data_ref::<SessionOptionStore>()?.committed(plugin)
+}
+
 pub(crate) fn require_plugin_load(lua: &Lua, plugin: &str, api: &str) -> mlua::Result<()> {
     validate_plugin_effect(lua).map_err(mlua::Error::runtime)?;
     if loading_plugin_is(lua, plugin) {
@@ -173,6 +179,7 @@ impl LuaRuntime {
         keymap_writer: KeymapWriter,
         hint_writer: HintWriter,
         status_content_writer: StatusContentWriter,
+        toast_writer: ToastWriter,
         jit: bool,
         plugin_rules: Arc<PluginRuleStore>,
         session_options: makima_agent::session::coordinator::SessionOptionCatalog,
@@ -267,6 +274,7 @@ impl LuaRuntime {
         lua.set_app_data(ClickRegions::default());
         lua.set_app_data(crate::api::ui::label::LabelPolicies::default());
         lua.set_app_data(status_content_writer);
+        lua.set_app_data(ToastStore::new(toast_writer));
         lua.set_app_data(Arc::clone(&registry));
         lua.set_app_data(Arc::clone(&modes));
         if let Some(state_dir) = state_dir {
@@ -756,6 +764,7 @@ impl LuaRuntime {
         .await;
         if let Err(error) = published {
             self.abort_candidate_jobs(&name, generation);
+            crate::api::ui::toast::abort_load(&self.lua, &name, generation);
             registrations.discard(&self.lua);
             return Err(error);
         }

@@ -140,6 +140,7 @@ The rules:
 | [`makima.ui`](#makima-ui) | Functions for building interactive UI. |
 | [`makima.ui.Win`](#makima-ui-Win) | Handle to a floating or split window. |
 | [`makima.ui.Buf`](#makima-ui-Buf) | A content buffer that holds styled lines of text. |
+| [`makima.ui.Toast`](#makima-ui-Toast) | Handle to an open toast, returned by `makima.ui.toast`. |
 | [`makima.uv`](#makima-uv) | System and environment utilities, modelled after `vim.uv`. |
 | [`makima.yaml`](#makima-yaml) | YAML encoding and decoding. |
 
@@ -7961,6 +7962,58 @@ local ok, err = makima.ui.post(ctx, "review found 3 issues", {
 
 ---
 
+### `makima.ui.toast()` {#makima-ui-toast}
+
+```lua
+makima.ui.toast({spec})
+```
+
+Open a toast: a short notice that the frontend stacks in a corner of the
+screen. You describe it as data. The frontend lays it out, wraps the
+body, and closes it when its timer runs out or the user dismisses it.
+A toast needs a renderer, so without an interactive UI (for example
+`makima --print`) the call answers nil and an error, and you can fall
+back to something else.
+
+The handle you get back works until the toast closes. Dropping it leaves
+the toast open. `on_close` runs once, as its own task after the toast is
+gone, with the reason: "closed" (from `toast:close()`), "dismissed" (the
+user closed it) or "timeout". It belongs to the copy of your plugin that
+gave it: once that copy is unloaded or reloaded, it never runs, even for
+a toast that is still open.
+
+**Parameters:**
+
+- `{spec}` (`table`) Toast fields:
+  - `body` (`string|table`) required. Plain text, or a list of `{text, style?}` spans. A style is a theme name or a `#rrggbb` color.
+  - `level` (`string`) "info" (default), "warn" or "error".
+  - `title` (`string?`) text shown in the top border.
+  - `timeout_ms` (`integer?`) close the toast after this long once it is shown. Absent or 0 keeps it open until it is dismissed or closed.
+  - `dismissible` (`boolean`) whether the user can close it. Default true.
+  - `scope` (`string|table`) "global" (default) shows it in every session; `{ session = id }` shows it only while that session is focused.
+  - `on_close` (`function?`) `on_close(reason)`, called once the toast is gone.
+
+  Any other key is an error.
+
+
+**Returns:** ([`Toast|nil`](#makima-ui-Toast), `string|nil`) The toast handle, or nil and an error.
+
+**Example:**
+
+```lua
+local toast, err = makima.ui.toast({
+  level = "warn",
+  title = "build",
+  body = { { "3 warnings", "warning" } },
+  timeout_ms = 4000,
+  on_close = function(reason)
+    makima.log.info("build toast closed: " .. reason)
+  end,
+})
+```
+
+---
+
 ### `makima.ui.action()` {#makima-ui-action}
 
 ```lua
@@ -8677,6 +8730,78 @@ local fb = buffer.create(160 * 100 * 3)
 buffer.writeu8(fb, (y * 160 + x) * 3, 255) -- red channel
 buf:blit(fb, 160, 100)
 buf:blit(fb32, 160, 100, { format = "bgra", char = "█" })
+```
+
+
+## makima.ui.Toast {#makima-ui-Toast}
+
+Handle to an open toast, returned by `makima.ui.toast`. Dropping it
+leaves the toast open. Once the toast has closed, `update` and
+`close` answer nil and "toast closed".
+
+```lua
+local toast = assert(makima.ui.toast({ body = "indexing..." }))
+toast:update({ body = "indexed 120 files", timeout_ms = 3000 })
+```
+
+---
+
+### `Toast:update()` {#Toast-update}
+
+```lua
+Toast:update({fields})
+```
+
+Change the toast in place. Only the fields you pass change, and
+`on_close` replaces the callback when you give one. Every update counts
+as new content, so the frontend restarts the toast's timer.
+
+**Parameters:**
+
+- `{fields}` (`table`) Any of the fields `makima.ui.toast` takes.
+
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and "toast closed".
+
+**Example:**
+
+```lua
+toast:update({ body = "indexed 120 files", timeout_ms = 3000 })
+```
+
+---
+
+### `Toast:close()` {#Toast-close}
+
+```lua
+Toast:close()
+```
+
+Close the toast. Its `on_close` runs afterwards with "closed".
+
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and "toast closed".
+
+**Example:**
+
+```lua
+toast:close()
+```
+
+---
+
+### `Toast:id()` {#Toast-id}
+
+```lua
+Toast:id()
+```
+
+The toast's id, which stays the same for its whole life.
+
+**Returns:** (`integer`) The id.
+
+**Example:**
+
+```lua
+local id = toast:id()
 ```
 
 

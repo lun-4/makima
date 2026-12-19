@@ -25,6 +25,9 @@ pub use api::options::{OptionSpec, OptionType, PluginOptionSpecs};
 pub use api::time::format_ago;
 pub use api::top::NoticeLevel;
 pub use api::ui::label::{MessageLabel, MessageLabelAgent, MessageLabelContext};
+pub use api::ui::toast::{
+    ToastEntry, ToastEvent, ToastReader, ToastScope, ToastSnapshot, ToastSpec,
+};
 pub use api::util::command::{
     Anchor, Axis, Border, BuiltinAction, CommandArgumentItem, Dimension, Edge, FloatConfig,
     FloatConfigPatch, HintReader, HintSnapshot, ProviderUsageAck, ProviderUsageInvalidation,

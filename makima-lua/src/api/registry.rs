@@ -16,6 +16,7 @@ use crate::api::store::{PendingStore, Store};
 use crate::api::timer::{PendingTimerStore, TimerStore};
 use crate::api::tool::{PendingRules, PendingTools};
 use crate::api::ui::label::LabelPolicies;
+use crate::api::ui::toast::ToastStore;
 use crate::api::ui::{ClickRegions, HintStore, PendingHintStore, StatusContentStore};
 use crate::api::usage::UsageMirror;
 use crate::api::util::command::{CommandEntry, PendingCommandMap};
@@ -74,6 +75,7 @@ unload_order!(
     ClickRegions,
     LabelPolicies,
     StatusContentStore,
+    ToastStore,
     CompletionStore,
     ExpanderStore,
 );
