@@ -67,6 +67,12 @@ const FORBIDDEN_RUST_BAR_LABELS: &[&str] = &[
     "to see tasks",
     "[switch queued]",
     "[thinking",
+    "retrying in",
+    "Σ",
+    "\\u{03a3}",
+    "↳",
+    "\\u{21b3}",
+    "[BASH]",
 ];
 /// `(file, label, reason)`: a string that holds a bar label but is no bar
 /// presentation.

@@ -25,6 +25,7 @@ const ITEM: &str = r#"{ bar = "bottom", side = "right", order = 1, content = "x"
 const ITEM_ID: &str = "item";
 const MISSING_ID: &str = "missing";
 const PROBE_EVENT: &str = "BarProbe";
+const SESSION_ID: &str = "session";
 const SET_OK: &str = "true|nil";
 const BAR_AUTHORITY_REQUIRED: &str = AgentApiError::BarAuthorityRequired.message();
 const MISSING_BAR_ERR: &str = "missing field `bar`";
@@ -424,8 +425,18 @@ fn bar_unload_clears_items() {
     );
 }
 
-#[test]
-fn agent_closed_drops_agent_items_and_keys() {
+/// How the frontend reports that the agent's chat went away.
+enum ChatEnd {
+    Chat,
+    Session,
+}
+
+/// An agent's items outlive the agent: its chat stays on screen after it
+/// stops. They go, click keys and all, when the frontend closes the chat or
+/// the session that held it.
+#[test_case(ChatEnd::Chat ; "chat_closed")]
+#[test_case(ChatEnd::Session ; "session_closed")]
+fn chat_closed_drops_agent_items_and_keys(end: ChatEnd) {
     let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
     let root = smol::block_on(manager.create_root(Vec::new(), None, Box::new(MockBackend::STRICT)))
         .unwrap();
@@ -452,6 +463,17 @@ fn agent_closed_drops_agent_items_and_keys() {
     assert!(window.is_empty(), "the item's on_click holds the window");
 
     events.fire_agent_autocmd(AGENT_CLOSED_EVENT, root.clone(), serde_json::json!({}));
+    host.wait_for_worker_barrier_for_test();
+    assert_eq!(
+        ids(&reader),
+        owned(&[(OWNER, "agent"), (OWNER, "global")]),
+        "the stopped agent's chat keeps its items"
+    );
+
+    match end {
+        ChatEnd::Chat => events.chat_closed(root.id()),
+        ChatEnd::Session => events.session_closed(SESSION_ID.into(), vec![root.id()]),
+    }
     host.wait_for_worker_barrier_for_test();
     assert_eq!(ids(&reader), owned(&[(OWNER, "global")]));
     host.collect_garbage_for_test().unwrap();

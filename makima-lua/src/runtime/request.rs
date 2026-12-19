@@ -225,10 +225,15 @@ pub(crate) enum Request {
         session_id: String,
         notice: HostNotice,
     },
-    /// The frontend closed session {session_id}, so what is scoped to it can
-    /// never show again.
+    /// The frontend closed session {session_id} and the chats of its
+    /// {agents}, so what is scoped to them can never show again.
     SessionClosed {
         session_id: String,
+        agents: Vec<AgentId>,
+    },
+    /// The frontend closed {agent}'s chat in a session that stays open.
+    ChatClosed {
+        agent: AgentId,
     },
     RunKeybindCallback {
         id: u64,

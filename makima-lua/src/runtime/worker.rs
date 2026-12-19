@@ -815,9 +815,12 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                         Request::Notify { session_id, notice } => {
                             deliver_host_notice(&rt.lua, session_id, notice);
                         }
-                        Request::SessionClosed { session_id } => {
+                        Request::SessionClosed { session_id, agents } => {
                             toast::drop_session(&rt.lua, &session_id);
-                            bar::drop_session(&rt.lua, &session_id);
+                            bar::drop_session(&rt.lua, &session_id, &agents);
+                        }
+                        Request::ChatClosed { agent } => {
+                            bar::drop_chat(&rt.lua, agent);
                         }
                         Request::ObserveAgents(manager) => {
                             crate::agent_autocmd::observe(&rt.lua, &manager);
@@ -828,11 +831,10 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                         Request::FireAutocmd { event, data, agent } => {
                             if event == crate::agent_autocmd::AGENT_CLOSED_EVENT
                                 && let Some(agent) = &agent
+                                && let Some(mut hooks) =
+                                    rt.lua.app_data_mut::<crate::hook::AgentHooks>()
                             {
-                                if let Some(mut hooks) = rt.lua.app_data_mut::<crate::hook::AgentHooks>() {
-                                    hooks.set(&rt.lua, agent.id(), None);
-                                }
-                                bar::drop_agent(&rt.lua, agent.id());
+                                hooks.set(&rt.lua, agent.id(), None);
                             }
                             dispatch_host_autocmd(&rt.lua, &event, &data, agent.as_ref());
                             let root = agent.as_ref().is_none_or(|agent| {

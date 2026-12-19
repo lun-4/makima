@@ -4267,16 +4267,21 @@ impl App {
         (snapshot.generation, dirty)
     }
 
-    /// What the clock moves in the bar items the chat on screen shows.
+    /// What the clock moves in the bar items the last frame placed. An item
+    /// the fit hid, or one in a top bar without a row, owes no frame; a
+    /// snapshot that changes what shows repaints on its own.
     fn bar_cadence(&self) -> Cadence {
         let Some(snapshot) = self.bar.get() else {
             return Cadence::IDLE;
         };
-        let viewer = self.bar_viewer(self.resolve_render_chat());
-        bar::cadence(
-            bar::visible(&snapshot.items, &viewer),
-            bar::Clock::now().unix_ms,
-        )
+        let placed = self.bar_rects.iter().filter_map(|(handle, _)| {
+            snapshot
+                .items
+                .iter()
+                .find(|entry| entry.handle == *handle)
+                .map(Arc::as_ref)
+        });
+        bar::cadence(placed, bar::Clock::now().unix_ms)
     }
 
     /// The toasts the last frame drew, which are the ones whose timers run.

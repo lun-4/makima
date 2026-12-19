@@ -1633,7 +1633,7 @@ mod tests {
     }
 
     #[test]
-    fn project_walker_disconnect_flashes_and_closes() {
+    fn project_walker_disconnect_notifies_and_closes() {
         let nucleo = Nucleo::new(Config::DEFAULT.match_paths(), Arc::new(|| {}), None, 1);
         let (done_tx, done_rx) = flume::bounded(1);
         drop(done_tx);

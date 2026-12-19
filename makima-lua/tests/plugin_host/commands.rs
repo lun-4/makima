@@ -462,7 +462,7 @@ fn register_command_typed_arguments_registers_descriptor_completion_and_context(
         .unwrap();
     assert_eq!(items[0].label, "count:integer:fast");
 
-    let flashes = host.ui_action_rx();
+    let notices = host.ui_action_rx();
     handle.command_argument_lifecycle(
         makima_lua::CommandArgumentContext {
             command: Arc::from("/typed"),
@@ -489,7 +489,7 @@ fn register_command_typed_arguments_registers_descriptor_completion_and_context(
         makima_agent::CancelToken::none(),
     );
     assert!(matches!(
-        flashes.recv_timeout(HANG_GUARD).unwrap(),
+        notices.recv_timeout(HANG_GUARD).unwrap(),
         makima_lua::UiAction::Notice { text: message, .. } if message == "cancel:count"
     ));
 }
@@ -608,7 +608,7 @@ fn command_completion_static_dynamic_and_lifecycle_hooks() {
     assert_eq!(items[0].insertion, "staging");
 
     let item = items[0].clone();
-    let flashes = host.ui_action_rx();
+    let notices = host.ui_action_rx();
     let mut messages = Vec::new();
     for (event, item) in [
         (
@@ -624,9 +624,9 @@ fn command_completion_static_dynamic_and_lifecycle_hooks() {
             item,
             makima_agent::CancelToken::none(),
         );
-        match flashes.recv_timeout(HANG_GUARD).unwrap() {
+        match notices.recv_timeout(HANG_GUARD).unwrap() {
             makima_lua::UiAction::Notice { text: message, .. } => messages.push(message),
-            _ => panic!("expected flash"),
+            _ => panic!("expected a notice"),
         }
     }
     assert_eq!(
@@ -692,12 +692,12 @@ fn dropping_command_completion_session_runs_lua_cancel_hook() {
         result,
         makima_commands::CompletionResult::Items(_)
     ));
-    let flashes = host.ui_action_rx();
+    let notices = host.ui_action_rx();
 
     drop(session);
 
     assert!(matches!(
-        flashes.recv_timeout(HANG_GUARD).unwrap(),
+        notices.recv_timeout(HANG_GUARD).unwrap(),
         makima_lua::UiAction::Notice { text: message, .. } if message == CANCEL_FLASH
     ));
 }
@@ -731,7 +731,7 @@ fn reloaded_command_does_not_receive_old_completion_cancel() {
         ),
         makima_commands::CompletionResult::Items(_)
     ));
-    let flashes = host.ui_action_rx();
+    let notices = host.ui_action_rx();
 
     host.load_source(
         "completion_reload_plugin",
@@ -750,7 +750,7 @@ fn reloaded_command_does_not_receive_old_completion_cancel() {
     .unwrap();
 
     drop(session);
-    assert!(flashes.try_recv().is_err());
+    assert!(notices.try_recv().is_err());
 }
 
 #[test]
@@ -798,13 +798,13 @@ fn command_completion_timeout_returns_empty_and_keeps_host_live() {
         .expect("completion timeout did not reply");
     assert!(items.is_empty());
 
-    let flashes = host.ui_action_rx();
+    let notices = host.ui_action_rx();
     run_command(&host.command_registry(), "/slow", 0, None)
         .recv_timeout(HANG_GUARD)
         .expect("timed-out completion stopped the Lua host")
         .expect("command handler should succeed");
     assert!(matches!(
-        flashes.recv_timeout(HANG_GUARD),
+        notices.recv_timeout(HANG_GUARD),
         Ok(makima_lua::UiAction::Notice { text: message, .. }) if message == "recovered"
     ));
 }
@@ -826,7 +826,7 @@ fn omitted_arguments_publish_empty_typed_schema() {
 
 #[test_case::test_case("a  b c", "a  b c|nil|nil" ; "raw_text_preserves_whitespace")]
 #[test_case::test_case("", "|nil|nil" ; "empty_args")]
-fn command_handler_receives_raw_args_without_typed_fields(args: &str, expected_flash: &str) {
+fn command_handler_receives_raw_args_without_typed_fields(args: &str, expected_notice: &str) {
     let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     host.load_source(
         "p",
@@ -849,7 +849,7 @@ fn command_handler_receives_raw_args_without_typed_fields(args: &str, expected_f
         .recv_timeout(HANG_GUARD)
         .expect("command handler did not run");
     assert!(
-        matches!(action, makima_lua::UiAction::Notice { text: msg, .. } if msg == expected_flash)
+        matches!(action, makima_lua::UiAction::Notice { text: msg, .. } if msg == expected_notice)
     );
     assert_eq!(echoed.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
 }
@@ -999,12 +999,12 @@ const RUN_COMMAND_NO_ACTION: &str = "run_command did not reach the frontend runn
 
 const RUN_COMMAND_EVENT: &str = "RunCommandProbe";
 
-/// An autocmd asks for `/cd ~/src` and flashes the `ok, err` pair the
+/// An autocmd asks for `/cd ~/src` and shows the `ok, err` pair the
 /// frontend's runner gives back. A callback outside any command runs at depth
 /// 0 and asks for depth 1, so a chain of aliases keeps counting toward the cap.
 #[test_case::test_case(Ok(()), "true|nil" ; "dispatched")]
 #[test_case::test_case(Err("unknown command".into()), "nil|unknown command" ; "rejected")]
-fn run_command_goes_to_the_frontend_runner(reply: Result<(), String>, expected_flash: &str) {
+fn run_command_goes_to_the_frontend_runner(reply: Result<(), String>, expected_notice: &str) {
     let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     let (runs_tx, runs) = flume::unbounded();
     let manager = install_command_root(
@@ -1035,7 +1035,7 @@ fn run_command_goes_to_the_frontend_runner(reply: Result<(), String>, expected_f
     assert_eq!((cmdline.as_str(), depth), ("/cd ~/src", 1));
     let action = rx.recv_timeout(HANG_GUARD).expect(RUN_COMMAND_NO_ACTION);
     assert!(
-        matches!(action, makima_lua::UiAction::Notice { text: msg, .. } if msg == expected_flash)
+        matches!(action, makima_lua::UiAction::Notice { text: msg, .. } if msg == expected_notice)
     );
 }
 
@@ -1156,7 +1156,7 @@ fn nested_run_command_rejects_unknown_command() {
 
     let action = rx
         .recv_timeout(HANG_GUARD)
-        .expect("nested run_command did not flash its result");
+        .expect("nested run_command sent no notice of its result");
     assert!(
         matches!(action, makima_lua::UiAction::Notice { text: msg, .. } if msg == "nil|unknown command")
     );

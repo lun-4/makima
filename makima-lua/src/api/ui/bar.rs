@@ -425,19 +425,22 @@ fn release_taken(lua: &Lua, f: impl FnOnce(&mut BarStore) -> Vec<RegistryKey>) {
     release_keys(lua, keys);
 }
 
-/// Drops the items scoped to {agent}, which can never show again.
-pub(crate) fn drop_agent(lua: &Lua, agent: AgentId) {
+/// Drops the items scoped to {agent}, whose chat closed.
+pub(crate) fn drop_chat(lua: &Lua, agent: AgentId) {
     release_taken(lua, |store| {
         store.remove_where(|stored| stored.entry.item.scope == BarScope::Agent(agent))
     });
 }
 
-/// Drops the items scoped to {session}, which closed.
-pub(crate) fn drop_session(lua: &Lua, session: &str) {
+/// Drops the items scoped to {session} or to the chat of one of its
+/// {agents}: the session closed.
+pub(crate) fn drop_session(lua: &Lua, session: &str, agents: &[AgentId]) {
     release_taken(lua, |store| {
-        store.remove_where(
-            |stored| matches!(&stored.entry.item.scope, BarScope::Session(id) if id == session),
-        )
+        store.remove_where(|stored| match &stored.entry.item.scope {
+            BarScope::Global => false,
+            BarScope::Session(id) => id == session,
+            BarScope::Agent(agent) => agents.contains(agent),
+        })
     });
 }
 
@@ -758,8 +761,9 @@ fn apply(lua: &Lua, plugin: &Arc<str>, changes: Vec<Change<Function>>) -> LuaRes
 /// load that fails leaves the bar as it was before the load.
 ///
 /// Delegated tool handlers cannot show items. An item scoped to an agent
-/// goes away when that agent closes, and one scoped to a session when that
-/// session closes.
+/// goes away when that agent's chat closes (a stopped agent's chat stays,
+/// and so do its items), and one scoped to a session when that session
+/// closes.
 ///
 /// @param id string Your name for the item.
 /// @param item table Item fields:

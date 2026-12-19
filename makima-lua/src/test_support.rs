@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use futures::future::LocalBoxFuture;
 use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::tools::ToolRegistry;
-use makima_agent::{ModeRegistry, SharedBuf, SnapshotLine};
+use makima_agent::{AgentId, ModeRegistry, SharedBuf, SnapshotLine};
 use makima_commands::{
     CommandBehavior, CommandContent, CommandError, CommandFuture, CommandHost, CommandOutcome,
     CommandRegistry, HostRequest, HostResponse, TargetCapabilities,
@@ -340,11 +340,19 @@ impl RequestProbe {
         None
     }
 
-    /// The session of the next closed-session report, skipping other
-    /// requests.
-    pub fn try_recv_session_closed(&self) -> Option<String> {
+    /// The session and the agents of the next closed-session report,
+    /// skipping other requests.
+    pub fn try_recv_session_closed(&self) -> Option<(String, Vec<AgentId>)> {
         self.0.try_iter().find_map(|request| match request {
-            Request::SessionClosed { session_id } => Some(session_id),
+            Request::SessionClosed { session_id, agents } => Some((session_id, agents)),
+            _ => None,
+        })
+    }
+
+    /// The agent of the next closed-chat report, skipping other requests.
+    pub fn try_recv_chat_closed(&self) -> Option<AgentId> {
+        self.0.try_iter().find_map(|request| match request {
+            Request::ChatClosed { agent } => Some(agent),
             _ => None,
         })
     }

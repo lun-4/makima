@@ -1227,7 +1227,7 @@ fn closed_session_drops_scoped_toasts_and_items() {
     fixture
         .host
         .event_handle()
-        .session_closed(TOAST_SESSION.into());
+        .session_closed(TOAST_SESSION.into(), Vec::new());
     fixture.host.wait_for_worker_barrier_for_test();
 
     assert_eq!(fixture.toast_ids(), [global]);

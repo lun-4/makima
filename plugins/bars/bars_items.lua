@@ -18,6 +18,9 @@ local NOTICE = "status_notice"
 local ERROR = "error"
 local RETRY_ERROR = "status_retry_error"
 local RETRY_INFO = "status_retry_info"
+local ACCENT = "accent"
+local SPINNER_STYLE = "spinner"
+local TASKS_STYLE = "item_desc"
 
 local BASH_PREFIX = "bash"
 local BASH_LABEL = "[BASH]"
@@ -42,6 +45,20 @@ local YOLO = "[yolo]"
 local YOLO_STYLE = "status_yolo"
 local HOME_MARK = "~"
 local BRANCH_SEPARATOR = ":"
+local THINKING = "thinking"
+local THINKING_LEVEL = "thinking: "
+-- The thinking chip's text for each kind of thinking config.
+local THINKING_LABELS = {
+  adaptive = function()
+    return THINKING
+  end,
+  effort = function(thinking)
+    return THINKING_LEVEL .. thinking.level
+  end,
+  budget = function(thinking)
+    return THINKING_LEVEL .. tostring(thinking.tokens)
+  end,
+}
 
 local THOUSAND = 1000
 local MILLION = 1000000
@@ -106,18 +123,6 @@ local function format_cost(cost)
   return string.format("$%.3f", cost)
 end
 
-local THINKING_LABELS = {
-  adaptive = function()
-    return "thinking"
-  end,
-  effort = function(thinking)
-    return "thinking: " .. thinking.level
-  end,
-  budget = function(thinking)
-    return "thinking: " .. tostring(thinking.tokens)
-  end,
-}
-
 -- The thinking chip: the level, marked pending while discovery has not said
 -- whether the model thinks ({supported} nil), or off when the model could.
 function M.thinking_label(thinking, supported)
@@ -134,7 +139,7 @@ end
 -- `[name]`, or `[↳ name]` in the accent for a subagent.
 function M.badge(agent)
   if agent.subagent then
-    return "[" .. SUBAGENT_MARK .. agent.name .. "]", "accent"
+    return "[" .. SUBAGENT_MARK .. agent.name .. "]", ACCENT
   end
   return "[" .. agent.name .. "]", DIM
 end
@@ -158,7 +163,7 @@ end
 -- Only while a turn or a restore runs.
 local function spinner(agent, session)
   if agent.status == STREAMING then
-    return item("spinner", { { spinner = true, style = "spinner" } })
+    return item("spinner", { { spinner = true, style = SPINNER_STYLE } })
   end
   if session and session.restoring then
     return item("spinner", { { spinner = true, style = NOTICE } })
@@ -233,7 +238,7 @@ end
 function M.session_items(session, active, home)
   local items = {
     permission = item("permission", session.yolo and YOLO or NORMAL, session.yolo and YOLO_STYLE or DIM),
-    tasks = item("tasks", tasks_hint(session), "item_desc"),
+    tasks = item("tasks", tasks_hint(session), TASKS_STYLE),
     cwd = item("cwd", M.cwd_label(session.cwd, session.branch, home), DIM),
   }
   if not session.storage.connected then

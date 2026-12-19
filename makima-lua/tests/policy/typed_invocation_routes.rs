@@ -86,7 +86,7 @@ fn setup() -> (
     (host, registry, target, actions)
 }
 
-fn next_flash(actions: &flume::Receiver<UiAction>) -> String {
+fn next_notice(actions: &flume::Receiver<UiAction>) -> String {
     match actions
         .recv_timeout(HANG_GUARD)
         .expect("typed command handler did not run")
@@ -108,7 +108,7 @@ fn dispatch_via_registry(
         outcome,
         InputDispatch::Dispatched(CommandOutcome::Completed)
     ));
-    next_flash(actions)
+    next_notice(actions)
 }
 
 #[test]
@@ -189,7 +189,7 @@ fn queued_execute_command_rejects_retired_generation_before_worker_consumes_it()
         new_outcome,
         InputDispatch::Dispatched(CommandOutcome::Completed)
     ));
-    assert_eq!(next_flash(&actions), "B:generation-b");
+    assert_eq!(next_notice(&actions), "B:generation-b");
 }
 
 #[test]

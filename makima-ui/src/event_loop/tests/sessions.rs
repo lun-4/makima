@@ -49,7 +49,7 @@ fn in_tui_switch_rejects_a_session_from_another_workspace(planning: bool) {
 
 #[test_case(true; "back_to_planning")]
 #[test_case(false; "focus")]
-fn disconnected_store_flashes_when_a_stored_session_cannot_load(planning: bool) {
+fn disconnected_store_notifies_when_a_stored_session_cannot_load(planning: bool) {
     with_event_loop(|event_loop| {
         let current = event_loop.sessions[0].id();
         let storage = event_loop.ctx.storage.clone();

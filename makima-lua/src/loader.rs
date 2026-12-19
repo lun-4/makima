@@ -8,7 +8,7 @@ use std::time::Duration;
 use makima_agent::permissions::{PluginRuleStore, carries_builtin_defaults};
 use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::tools::{ToolRegistry, ToolSource};
-use makima_agent::{AgentManagerHandle, AgentRef, CancelToken};
+use makima_agent::{AgentId, AgentManagerHandle, AgentRef, CancelToken};
 use makima_commands::CommandRegistry;
 use makima_config::{Config, GatedFile, PluginsConfig, ProjectConfig, RawConfig};
 use makima_domain::Timeouts;
@@ -854,10 +854,19 @@ impl EventHandle {
         self.post(Request::Notify { session_id, notice });
     }
 
-    /// Reports that session {session_id} closed: its toasts close and its bar
-    /// items go.
-    pub fn session_closed(&self, session_id: String) {
-        self.post(Request::SessionClosed { session_id });
+    /// Reports that session {session_id} closed with the chats of its
+    /// {agents}: its toasts close, and the bar items scoped to it or to one
+    /// of those chats go.
+    pub fn session_closed(&self, session_id: String, agents: Vec<AgentId>) {
+        self.post(Request::SessionClosed { session_id, agents });
+    }
+
+    /// Reports that {agent}'s chat closed while its session stays open: the
+    /// bar items scoped to that agent go. Agent-scoped items live as long as
+    /// the chat, not the agent, since a chat stays on screen after its agent
+    /// stops.
+    pub fn chat_closed(&self, agent: AgentId) {
+        self.post(Request::ChatClosed { agent });
     }
 
     /// `row` is the 1-based line in the tool's live buffer, 0 for clicks

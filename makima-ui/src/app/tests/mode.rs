@@ -270,7 +270,7 @@ fn model_arg_spec_emits_change_model() {
 }
 
 #[test]
-fn malformed_model_arg_flashes_invalid_model() {
+fn malformed_model_arg_notifies_invalid_model() {
     let (mut app, _models) = app_with_model_slot();
     let before = app.root_config().model.id.clone();
 

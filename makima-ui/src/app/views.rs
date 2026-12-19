@@ -13,7 +13,6 @@ use makima_lua::{
     AgentStatus, AgentView, InputPrefix, ModeView, RetryView, SessionView, StorageView,
 };
 use makima_storage::store::StoreStatus;
-use ratatui::style::Color;
 
 use super::App;
 use super::mode::Mode;
@@ -160,7 +159,7 @@ impl App {
     }
 
     fn fill_mode(&self, index: usize, config: Option<&EffectiveAgentConfig>, view: &mut ModeView) {
-        let mode = match config {
+        match config {
             Some(config) => {
                 let id = config.mode.id();
                 set_text(&mut view.id, id.key());
@@ -171,7 +170,6 @@ impl App {
                         .as_ref()
                         .map_or_else(|| id.key(), |mode| &mode.label),
                 );
-                Mode::from(&config.mode)
             }
             None => {
                 let mode = if index == 0 {
@@ -184,15 +182,7 @@ impl App {
                     &mut view.label,
                     &mode.label(&self.lua_event_handle.mode_registry()),
                 );
-                mode
             }
-        };
-        match mode.color() {
-            Color::Rgb(r, g, b) => set_display(
-                view.color.get_or_insert_with(String::new),
-                format_args!("#{r:02x}{g:02x}{b:02x}"),
-            ),
-            _ => view.color = None,
         }
     }
 }

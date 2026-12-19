@@ -1,5 +1,6 @@
 use super::*;
 use crate::components::menu::MenuKind;
+use crate::components::split_layout::MIN_CHAT_ROWS;
 use makima_agent::SpanStyle;
 use makima_lua::test_support::{
     BarWriterHandle, RequestProbe, bar_writer_pair, probed_event_handle,
@@ -24,6 +25,11 @@ const TASK_TEXT: &str = "TASKONLY";
 const SESSION_TEXT: &str = "MYSESSION";
 const OTHER_SESSION_TEXT: &str = "ELSEWHERE";
 const SUBAGENT_NAME: &str = "research";
+/// Too short for the top bar to take a row.
+const SHORT_HEIGHT: u16 = MIN_CHAT_ROWS;
+/// Fills the bottom bar, whose left side starts one column in.
+const FILL_WIDTH: usize = FRAME_WIDTH as usize - 1;
+const FILL_CELL: &str = "=";
 
 pub(super) fn entry(handle: u32, content: &str, scope: BarScope) -> BarEntry {
     BarEntry {
@@ -233,10 +239,12 @@ fn spinner_claims_cadence_only_when_visible() {
         &mut app,
         vec![spinner(BarScope::Agent(AgentId::generate()))],
     );
+    render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
     assert_eq!(app.cadence(), Cadence::IDLE, "another chat's spinner");
 
     writer.publish(vec![spinner(BarScope::Agent(root))]);
     assert_eq!(app.tick(), Dirty::YES, "{OWED}");
+    render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
     assert_eq!(app.cadence(), Cadence::SPINNER);
 
     let mut provider_scoped = spinner(BarScope::Global);
@@ -244,9 +252,29 @@ fn spinner_claims_cadence_only_when_visible() {
     writer.publish(vec![provider_scoped]);
     assert_eq!(app.tick(), Dirty::YES, "{OWED}");
     app.suppress_provider_items.store(true, Ordering::Release);
+    render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
     assert_eq!(app.cadence(), Cadence::IDLE, "a suppressed spinner");
     app.suppress_provider_items.store(false, Ordering::Release);
+    render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
     assert_eq!(app.cadence(), Cadence::SPINNER);
+}
+
+/// A spinner the frame leaves out, hidden by the fit or in a top bar
+/// without a row, requests no frames.
+#[test_case(BarRow::Bottom, FRAME_HEIGHT ; "hidden_by_fit")]
+#[test_case(BarRow::Top, SHORT_HEIGHT ; "top_bar_without_row")]
+fn hidden_spinner_requests_no_frames(bar: BarRow, height: u16) {
+    let mut app = app_without_splash();
+    let mut fill = entry(CLICKABLE, &FILL_CELL.repeat(FILL_WIDTH), BarScope::Global);
+    fill.item.priority = 1;
+    let mut spinner = spinner(BarScope::Global);
+    spinner.item.bar = bar;
+    show_bar(&mut app, vec![fill, spinner]);
+
+    render_app(&mut app, FRAME_WIDTH, height);
+    assert_eq!(app.bar_item_rect(PLAIN), None, "the spinner is left out");
+    assert!(app.bar_item_rect(CLICKABLE).is_some(), "the fill shows");
+    assert_eq!(app.cadence(), Cadence::IDLE);
 }
 
 #[test]

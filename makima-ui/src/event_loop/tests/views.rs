@@ -38,7 +38,7 @@ local function agent_text(v)
   return table.concat({
     v.session_id, v.agent, v.name, tostring(v.subagent), tostring(v.finished), v.status,
     v.model.id, tostring(v.model.switch_queued), tostring(v.thinking_supported),
-    tostring(v.fast), tostring(v.workflow), v.mode.id, v.mode.label, tostring(v.mode.color),
+    tostring(v.fast), tostring(v.workflow), v.mode.id, v.mode.label,
     tostring(v.context.size), tostring(v.context.window), tostring(v.cost), retry,
     tostring(v.auto_scroll), tostring(v.closed),
   }, "|")
@@ -533,12 +533,50 @@ fn closed_session_reports_session_closed() {
             .push(test_runtime(model_named(OTHER_MODEL)));
         publish(event_loop, &probe);
         let other = event_loop.sessions.remove(1);
-        let session = other.id().to_string();
+        let (session, root) = (other.id().to_string(), other.handles.manager_and_root().1);
 
         event_loop.publish_views();
         release_runtime(other);
 
-        assert_eq!(probe.try_recv_session_closed(), Some(session));
+        assert_eq!(probe.try_recv_session_closed(), Some((session, vec![root])));
         assert_eq!(probe.try_recv_session_closed(), None);
+    });
+}
+
+#[test]
+fn closed_chat_reports_chat_closed() {
+    with_event_loop(|event_loop| {
+        let probe = probe_events(event_loop);
+        let child = spawn_child_chat(event_loop);
+        let app = &mut event_loop.sessions[0].app;
+        app.active_chat = 0;
+        let child_chat = app.agent_chat_index[&child];
+        publish(event_loop, &probe);
+
+        event_loop.sessions[0].app.chats.remove(child_chat);
+        event_loop.mark_views_dirty();
+        event_loop.publish_views();
+
+        assert_eq!(probe.try_recv_chat_closed(), Some(child));
+        assert_eq!(probe.try_recv_chat_closed(), None);
+    });
+}
+
+/// A runtime that takes over its session publishes under a new generation:
+/// the chat's view stays the same, yet its event fires again with the new
+/// runtime's agent reference.
+#[test]
+fn runtime_replacement_refreshes_agent_ref_event() {
+    with_event_loop(|event_loop| {
+        let probe = probe_events(event_loop);
+        publish(event_loop, &probe);
+        assert!(publish(event_loop, &probe).is_empty());
+        let root = event_loop.sessions[0].handles.manager_and_root().1;
+
+        event_loop.sessions[0].generation += 1;
+        let events = publish(event_loop, &probe);
+
+        assert_eq!(kinds(&events), [AGENT_VIEW_CHANGED]);
+        assert_eq!(events[0].1["agent"], json!(root.to_string()));
     });
 }

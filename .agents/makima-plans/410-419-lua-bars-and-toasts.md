@@ -322,7 +322,7 @@ Plugins and docs:
 0. **Capture golden output.** Before deleting `status_bar.rs`, render the fixtures of `full_context` (`status_bar.rs:773`) and `status_bar_puts_changing_items_inside_the_steady_ones` (`:806`). Also cover the top bar tests (`app/tests/subagents.rs:670-745`). At 200 columns, record the visible text (whitespace runs collapsed) and the click targets left to right, each with its covered text trimmed. Today's rects are pushed in a different order (`status_bar.rs:461-516`) and include leading spaces. Keep these as constants for the parity tests. Narrower widths are not captured: there the parity tests assert only the two worked strings and the guarantees, because today's 40-column output differs on purpose.
 
 1. **The `bars` plugin** (`plugins/bars/init.lua`, `tests/spec.lua`)
-   - **Inputs.** It keeps items for every agent and session, driven by `AgentViewChanged`, `SessionViewChanged` and `ConfigChanged`. At load it seeds from `session_views` and `agent_views`. Each event publishes through one `bar.update` batch.
+   - **Inputs.** It keeps items for every agent and session, driven by `AgentViewChanged` and `SessionViewChanged` (views already carry the config, so `ConfigChanged` is not needed). At load it seeds from `session_views` and `agent_views`. Each event publishes through one `bar.update` batch.
    - **Bottom bar today, left side:**
      - mode: `[BASH]` in `mode_bash` when `input_prefix == "bash"`
      - spinner: one cell, the glyph while streaming or restoring, blank while idle. With its separator it takes today's two-cell slot.
@@ -662,3 +662,17 @@ Findings are fixed or rebutted, and the diff is reviewed again until no critical
 **Open before phase 1**
 
 - The operator approves the rewritten #410 text and the new description for PR #442, and decides whether to file a separate toast issue that links #159.
+
+## As built (deviations from this plan)
+
+- **Bar rows are wired in phase 2,** alongside the Rust bars, so the click, scope and anchor tests have real rows. Phase 3 then removes the Rust bars.
+- **No notice outbox.** `App::notify` posts straight to the Lua `EventHandle`, which the App already holds.
+- **`Cadence::paint_in`** drives countdown and elapsed spans, because `Cadence::after` never owes a repaint. Bar cadence counts only the items drawn in the last frame.
+- **No `ClickRegions`.** Each stored bar item holds its own handle and click key. A bar call that changes nothing does not publish.
+- **No remembered menu anchor.** The existing outside-press rule closes an open menu when its anchor is pressed again.
+- **Agent-scoped bar items follow the frontend chat, not the actor.** They are dropped when the chat closes (`chat_closed`) or its session closes, not on `AgentClosed`, because a chat stays on screen after its agent stops.
+- **Bar priorities are the phase 4 tables shifted,** +10 on the bottom and +20 on top, so third-party plugin items rank lowest at 20 or below.
+- **`ModeView` has no colour.** Every mode label uses a bold `mode_*` theme style.
+- **Notice levels accept Neovim's `vim.log.levels`** as well as names. Headless output prefixes warnings and errors with their level.
+- **The double-Esc hint may linger** for up to `flash_duration` (1.5 s) after the cancel.
+- **`tools::task::failed_task_creation_returns_retained_quota` is flaky on `mistress` as well,** failing 2 of 20 runs. It is unrelated to this work.

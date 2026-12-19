@@ -1726,8 +1726,8 @@ fn event_root(host: &PluginHost) -> AgentRef {
     root
 }
 
-fn flash(flashes: &flume::Receiver<UiAction>) -> String {
-    match flashes.recv_timeout(EVENT_TIMEOUT).expect(NO_EVENT) {
+fn next_notice(notices: &flume::Receiver<UiAction>) -> String {
+    match notices.recv_timeout(EVENT_TIMEOUT).expect(NO_EVENT) {
         UiAction::Notice { text, .. } => text,
         _ => panic!("{NOT_EVENT}"),
     }
@@ -1777,12 +1777,12 @@ fn tool_done_payload_carries_the_call() {
         end })
         "#,
     );
-    let flashes = host.ui_action_rx();
+    let notices = host.ui_action_rx();
     let handle = host.event_handle();
     makima_lua::agent_autocmd::dispatch(&handle, &root, &envelope(tool_done()));
 
     assert_eq!(
-        flash(&flashes),
+        next_notice(&notices),
         format!(
             "{}|false|{TOOL_COMMAND}|{}",
             TOOL_TEXT.len(),
@@ -1817,7 +1817,7 @@ fn headless_messages_come_from_the_session_mirror() {
             "#
         ),
     );
-    let flashes = host.ui_action_rx();
+    let notices = host.ui_action_rx();
     history.store(Arc::new(HistorySnapshot::new(vec![Message::user(
         PROMPT.into(),
     )])));
@@ -1828,7 +1828,7 @@ fn headless_messages_come_from_the_session_mirror() {
     );
 
     assert_eq!(
-        flash(&flashes),
+        next_notice(&notices),
         format!("{PROMPT}|session {other} not live")
     );
 }
@@ -1846,7 +1846,7 @@ fn turn_start_payload_carries_the_message_that_started_it() {
         end })
         "#,
     );
-    let flashes = host.ui_action_rx();
+    let notices = host.ui_action_rx();
     root.actor()
         .unwrap()
         .submit(
@@ -1862,7 +1862,7 @@ fn turn_start_payload_carries_the_message_that_started_it() {
         )
         .unwrap();
 
-    assert_eq!(flash(&flashes), PROMPT);
+    assert_eq!(next_notice(&notices), PROMPT);
 }
 
 /// `makima -p` shuts its graph down as soon as the turn ends, so `TurnEnd`
@@ -1893,7 +1893,7 @@ fn turn_end_after_shutdown_keeps_its_session_id() {
         end })
         "#,
     );
-    let flashes = host.ui_action_rx();
+    let notices = host.ui_action_rx();
     assert!(
         smol::block_on(manager.shutdown(EVENT_TIMEOUT))
             .timed_out
@@ -1902,5 +1902,5 @@ fn turn_end_after_shutdown_keeps_its_session_id() {
     host.event_handle()
         .fire_agent_autocmd("TurnEnd", root, serde_json::json!({}));
 
-    assert_eq!(flash(&flashes), session.to_string());
+    assert_eq!(next_notice(&notices), session.to_string());
 }

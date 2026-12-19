@@ -5,7 +5,7 @@ use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use makima_agent::{AgentManagerHandle, AgentRef};
+use makima_agent::{AgentId, AgentManagerHandle, AgentRef};
 use makima_domain::id::MakimaId;
 use makima_lua::{AgentView, AgentViewEntry, SessionView, ViewSnapshot};
 use serde::Serialize;
@@ -27,6 +27,9 @@ pub(super) struct PublishedViews {
     /// The events of the views an update changed, held back until the
     /// snapshot they describe is published.
     events: Vec<ViewEvent>,
+    /// The agents whose chats an update closed, reported to the host after
+    /// their events.
+    closed_chats: Vec<AgentId>,
 }
 
 struct ViewEvent {
@@ -94,7 +97,8 @@ impl EventLoop<'_> {
         for gone in views.sessions.extract_if(.., |published| {
             sessions.iter().all(|rt| rt.id() != published.id)
         }) {
-            closed.push(gone.id);
+            let agents = gone.agents.iter().map(|agent| agent.entry.agent.id());
+            closed.push((gone.id, agents.collect()));
             views.events.extend(session_closed_events(gone));
             changed = true;
         }
@@ -115,8 +119,11 @@ impl EventLoop<'_> {
                 None => handle.fire_autocmd(event, data),
             }
         }
-        for session in closed {
-            handle.session_closed(session.to_string());
+        for agent in views.closed_chats.drain(..) {
+            handle.chat_closed(agent);
+        }
+        for (session, agents) in closed {
+            handle.session_closed(session.to_string(), agents);
         }
     }
 
@@ -196,6 +203,7 @@ impl PublishedViews {
                 .iter()
                 .all(|chat| chat.agent_id != Some(published.entry.agent.id()))
         }) {
+            self.closed_chats.push(gone.entry.agent.id());
             self.events.extend(agent_closed_event(gone.entry));
             changed = true;
         }
@@ -221,7 +229,8 @@ impl PublishedViews {
 
 /// Keeps {slot}'s freshly filled view when it differs, queueing its event.
 /// A runtime that took over the session ({stale_refs}) answers for the
-/// reference.
+/// reference, and the event hands plugins the fresh one even when the view
+/// stayed the same.
 fn refresh_agent(
     events: &mut Vec<ViewEvent>,
     manager: &AgentManagerHandle,
@@ -235,12 +244,14 @@ fn refresh_agent(
     }
     if *slot.entry.view != slot.scratch {
         slot.entry.view = Arc::new(slot.scratch.clone());
+        changed = true;
+    }
+    if changed {
         events.extend(view_event(
             AGENT_VIEW_CHANGED,
             Some(slot.entry.agent.clone()),
             &*slot.entry.view,
         ));
-        changed = true;
     }
     changed
 }

@@ -210,8 +210,8 @@ fn standalone_compaction_updates_context_and_cost(run_id: u64, current: bool) {
     assert_eq!(app.main_chat().cost, Some(COST));
 }
 
-/// A standalone `/compact` on an idle root shows a spinning row and spins
-/// the status bar while it runs, then the row says how it ended; the
+/// A standalone `/compact` on an idle root shows a spinning row and reports
+/// the chat as streaming while it runs, then the row says how it ended; the
 /// conversation before it stays on screen.
 #[test_case(CompactionStatus::Completed, None, COMPACTED_ROW ; "completed")]
 #[test_case(CompactionStatus::Cancelled, None, COMPACTION_CANCELLED ; "cancelled")]
@@ -257,7 +257,7 @@ fn root_standalone_compaction_shows_its_row(
         !screen.contains(kb::BACKGROUND.label),
         "a compaction is no call to background:\n{screen}"
     );
-    assert!(spinning, "the status bar must spin while compacting");
+    assert!(spinning, "the chat must stream while compacting");
     assert!(screen.contains(OLD_QUESTION) && screen.contains(OLD_ANSWER));
 
     app.update(compact(compaction_done(status, error)));

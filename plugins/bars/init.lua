@@ -105,13 +105,13 @@ local function on_agent(view, handle)
   if view.closed then
     agents[id] = nil
     stage(batch, id, {})
-  else
-    local agent = agents[id] or {}
-    agent.view = view
-    agent.ref = handle and handle:ref() or agent.ref
-    agents[id] = agent
-    stage_agent(batch, agent)
+    return publish(batch)
   end
+  local agent = agents[id] or {}
+  agent.view = view
+  agent.ref = handle and handle:ref() or agent.ref
+  agents[id] = agent
+  stage_agent(batch, agent)
   local session = sessions[view.session_id]
   if session and session.active_agent == id then
     stage_session(batch, session)

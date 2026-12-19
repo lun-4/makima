@@ -7,7 +7,6 @@ local OTHER_SESSION = "s2"
 local MAIN = "a1"
 local CHILD = "a2"
 local HOME = "/home/user"
-local MODE_COLOR = "#e03030"
 
 local function text(content)
   if type(content) == "string" then
@@ -39,7 +38,7 @@ local function agent_view(fields)
     thinking_supported = false,
     fast = false,
     workflow = false,
-    mode = { id = "build", label = "build", color = MODE_COLOR },
+    mode = { id = "build", label = "build" },
     context = { size = 12000, window = 200000 },
     cost = 0.25,
     auto_scroll = true,
@@ -106,7 +105,7 @@ end)
 
 case("mode_styles", function()
   local function style(id)
-    local view = agent_view({ mode = { id = id, label = id, color = MODE_COLOR } })
+    local view = agent_view({ mode = { id = id, label = id } })
     return bars.agent_items(view, session_view()).mode.style
   end
   eq(style("build"), "mode_build")

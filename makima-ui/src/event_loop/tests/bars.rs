@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use makima_config::project::GatedFile;
 use makima_config::{PluginFileConfig, PluginsConfig};
-use makima_lua::test_support::PluginHostTestExt;
+use makima_lua::test_support::{PluginHostTestExt, poll_until};
+use makima_lua::{BarEntry, BarScope};
 use makima_storage::trusted_folders::CanonicalFolder;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -110,6 +111,30 @@ const RETRY_MESSAGE: &str = "rate limited";
 const RETRY_ATTEMPT: u32 = 2;
 /// Long past, so the countdown reads `0s` however long the test runs.
 const RETRY_DEADLINE_MS: u64 = 0;
+const CLOSE_PROBE_PLUGIN: &str = "close_probe";
+const CLOSE_PROBE_ITEM: &str = "closed";
+/// Shows an item once the host has handled an `AgentClosed`.
+const CLOSE_PROBE: &str = r#"
+makima.api.create_autocmd("AgentClosed", { callback = function()
+  assert(makima.ui.bar.set("closed", { bar = "top", side = "right", order = 0, content = "closed" }))
+end })
+"#;
+const STICKY_PLUGIN: &str = "sticky";
+/// Sets a clickable item for each open chat and never clears one, so only
+/// the host can take a closed chat's item away.
+const STICKY: &str = r#"
+makima.api.create_autocmd("AgentViewChanged", { callback = function(ev)
+  if not ev.data.closed then
+    assert(makima.ui.bar.set(ev.data.agent, {
+      bar = "bottom", side = "left", order = 0, content = "sticky",
+      scope = { agent = assert(ev.agent:ref()) },
+      on_click = function() end,
+    }))
+  end
+end })
+"#;
+/// The items the bars show for every chat, whatever its state.
+const CHAT_ITEMS: [&str; 2] = ["model", MODE];
 
 /// Each bar's items, lowest priority first; the items of one group share
 /// their priority.
@@ -383,6 +408,37 @@ fn names(shown: &Shown) -> Vec<&str> {
     shown.iter().map(|(name, _)| name.as_str()).collect()
 }
 
+fn item_name(entry: &BarEntry) -> String {
+    entry
+        .id
+        .rsplit(ITEM_ID_SEPARATOR)
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+/// The names of the items {plugin} scopes to {agent}.
+fn agent_items(host: &PluginHost, plugin: &str, agent: AgentId) -> BTreeSet<String> {
+    host.bar_reader()
+        .load_full()
+        .items
+        .iter()
+        .filter(|entry| &*entry.plugin == plugin && entry.item.scope == BarScope::Agent(agent))
+        .map(|entry| item_name(entry))
+        .collect()
+}
+
+/// The names of the items scoped to {agent} that the last frame placed.
+fn placed_agent_items(app: &App, host: &PluginHost, agent: AgentId) -> BTreeSet<String> {
+    let snapshot = host.bar_reader().load_full();
+    app.bar_rects
+        .iter()
+        .filter_map(|(handle, _)| snapshot.items.iter().find(|entry| entry.handle == *handle))
+        .filter(|entry| entry.item.scope == BarScope::Agent(agent))
+        .map(|entry| item_name(entry))
+        .collect()
+}
+
 /// Spins a restore and waits on a retry in the main chat.
 fn busy(event_loop: &mut EventLoop<'_>, host: &PluginHost) {
     let app = &mut event_loop.sessions[0].app;
@@ -605,6 +661,90 @@ fn bars_mode_label_is_bold_in_its_colour(input: &str, label: &str, color: fn(&Th
                 let cell = &buffer[(x, HEIGHT - 1)];
                 assert!(cell.modifier.contains(Modifier::BOLD), "{bottom}");
                 assert_eq!(cell.fg, expected, "{bottom}");
+            }
+        },
+    );
+}
+
+/// A stopped subagent's chat stays on screen, and so do its items.
+#[test]
+fn stopped_subagent_chat_keeps_bar_items() {
+    let mut harness = RuntimeHarness::new();
+    load_builtins(&mut harness, &[BARS_PLUGIN]);
+    harness
+        ._host
+        .load_source(CLOSE_PROBE_PLUGIN, CLOSE_PROBE)
+        .unwrap();
+    run_event_loop_with_host(
+        harness,
+        |harness| harness.runtime(harness.session()),
+        |event_loop, host| {
+            let child = spawn_child_chat(event_loop);
+            publish(event_loop, host);
+            let items = agent_items(host, BARS_PLUGIN, child);
+            assert!(
+                CHAT_ITEMS.iter().all(|name| items.contains(*name)),
+                "{items:?}"
+            );
+
+            let (manager, _) = event_loop.sessions[0].handles.manager_and_root();
+            manager.close_subtree(child).unwrap();
+            poll_until("the host handled AgentClosed", || {
+                host.drain_tasks_for_test();
+                host.bar_reader()
+                    .load_full()
+                    .items
+                    .iter()
+                    .any(|entry| {
+                        &*entry.plugin == CLOSE_PROBE_PLUGIN && entry.id == CLOSE_PROBE_ITEM
+                    })
+                    .then_some(())
+            });
+            assert_eq!(agent_items(host, BARS_PLUGIN, child), items);
+
+            pump_until(event_loop, |_| true);
+            publish(event_loop, host);
+            let app = &mut event_loop.sessions[0].app;
+            assert_eq!(app.active_chat, app.agent_chat_index[&child]);
+            draw(app, WIDE);
+            let placed = placed_agent_items(app, host, child);
+            assert!(
+                CHAT_ITEMS.iter().all(|name| placed.contains(*name)),
+                "{placed:?}"
+            );
+        },
+    );
+}
+
+/// Closing a chat takes its items away, even those its plugin never clears.
+#[test]
+fn closed_chat_drops_agent_items() {
+    let mut harness = RuntimeHarness::new();
+    load_builtins(&mut harness, &[BARS_PLUGIN]);
+    harness._host.load_source(STICKY_PLUGIN, STICKY).unwrap();
+    run_event_loop_with_host(
+        harness,
+        |harness| harness.runtime(harness.session()),
+        |event_loop, host| {
+            let child = spawn_child_chat(event_loop);
+            let app = &mut event_loop.sessions[0].app;
+            app.active_chat = 0;
+            let (root, child_chat) = (app.chats[0].agent_id.unwrap(), app.agent_chat_index[&child]);
+            publish(event_loop, host);
+            for plugin in [STICKY_PLUGIN, BARS_PLUGIN] {
+                assert!(!agent_items(host, plugin, child).is_empty(), "{plugin}");
+            }
+
+            event_loop.sessions[0].app.chats.remove(child_chat);
+            publish(event_loop, host);
+
+            for plugin in [STICKY_PLUGIN, BARS_PLUGIN] {
+                assert_eq!(
+                    agent_items(host, plugin, child),
+                    BTreeSet::new(),
+                    "{plugin}"
+                );
+                assert!(!agent_items(host, plugin, root).is_empty(), "{plugin}");
             }
         },
     );

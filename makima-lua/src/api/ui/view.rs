@@ -35,14 +35,11 @@ pub struct ModelView {
     pub switch_queued: bool,
 }
 
-/// The agent's mode as the frontend names and colours it.
+/// The agent's mode as the frontend names it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ModeView {
     pub id: String,
     pub label: String,
-    /// `#rrggbb`, absent when the theme leaves the colour to the terminal.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub color: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -174,7 +171,7 @@ impl FrontendViewStore {
 /// agent has no chat.
 ///
 /// @param agent AgentRef The agent, from `agent:ref()`, `makima.agent.root` or an entry of `agent_views`.
-/// @return (table|nil, string|nil) A `{view, agent}` entry, where `agent` is the agent's `AgentRef`, or nil and an error. `view` has `session_id`, `agent` (the agent id), `name`, `subagent`, `finished`, `status` ("idle" or "streaming"), `model` (`{ id, switch_queued }`), `thinking`, `thinking_supported?`, `fast`, `workflow`, `mode` (`{ id, label, color? }`, color as `#rrggbb`), `context` (`{ size, window }`), `cost?`, `retry?` (`{ message, attempt, deadline_ms }`, the deadline in unix milliseconds), `auto_scroll` and `closed`.
+/// @return (table|nil, string|nil) A `{view, agent}` entry, where `agent` is the agent's `AgentRef`, or nil and an error. `view` has `session_id`, `agent` (the agent id), `name`, `subagent`, `finished`, `status` ("idle" or "streaming"), `model` (`{ id, switch_queued }`), `thinking`, `thinking_supported?`, `fast`, `workflow`, `mode` (`{ id, label }`), `context` (`{ size, window }`), `cost?`, `retry?` (`{ message, attempt, deadline_ms }`, the deadline in unix milliseconds), `auto_scroll` and `closed`.
 /// @example
 /// local entry = makima.ui.agent_view(agent:ref())
 /// if entry then

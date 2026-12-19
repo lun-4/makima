@@ -671,7 +671,7 @@ fn host_after_init(init: &str) -> (PluginHost, flume::Receiver<UiAction>) {
 
 /// Bundled plugins send other UI actions while they load (label policies, for
 /// one), so only flashes count.
-fn next_flash(rx: &flume::Receiver<UiAction>) -> String {
+fn next_notice(rx: &flume::Receiver<UiAction>) -> String {
     loop {
         if let UiAction::Notice { text: message, .. } =
             rx.recv_timeout(HANG_GUARD).expect("no flash arrived")
@@ -688,8 +688,8 @@ fn plugins_loaded_fires_once_after_builtins_and_not_before() {
     ));
     let (_host, rx) = host_after_init(&format!("makima.setup({{}})\n{init}"));
 
-    assert_eq!(next_flash(&rx), UNLOADED_FLASH);
-    let (observed, plugin_count) = next_flash(&rx)
+    assert_eq!(next_notice(&rx), UNLOADED_FLASH);
+    let (observed, plugin_count) = next_notice(&rx)
         .split_once('|')
         .map(|(a, b)| (a.to_owned(), b.to_owned()))
         .unwrap();
@@ -709,8 +709,8 @@ fn plugins_loaded_registration_overrides_the_builtin() {
         makima.notify("{OVERRIDE_FLASH}")"#
     ));
     let (host, rx) = host_after_init(&format!("makima.setup({{}})\n{init}"));
-    assert_eq!(next_flash(&rx), UNLOADED_FLASH);
-    assert_eq!(next_flash(&rx), OVERRIDE_FLASH);
+    assert_eq!(next_notice(&rx), UNLOADED_FLASH);
+    assert_eq!(next_notice(&rx), OVERRIDE_FLASH);
 
     let keymaps = host.keymap_reader().load();
     let owner = keymaps
