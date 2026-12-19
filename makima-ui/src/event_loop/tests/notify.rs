@@ -1,7 +1,9 @@
 use super::*;
-use makima_lua::NoticeLevel;
+use makima_config::{PluginFileConfig, PluginsConfig};
 use makima_lua::test_support::{PluginHostTestExt, probed_event_handle};
+use makima_lua::{NoticeLevel, ToastReader, ToastScope};
 use makima_providers::PreparedProvider;
+use std::collections::HashMap;
 use std::sync::Mutex;
 use test_case::test_case;
 
@@ -14,6 +16,8 @@ const NOTICE_RECORD: &str = "notice";
 const NOTIFY_REQUEST: &str = "notify";
 const NIL: &str = "nil";
 const RUN: u64 = 1;
+const TOASTS_PLUGIN: &str = "toasts";
+const WARN_LOG_LEVEL: &str = "WARN";
 /// Echoes what `makima.notify` hands its handler into the window title, the
 /// one UI action that carries free text.
 const NOTICE_RECORDER: &str = r#"
@@ -144,6 +148,88 @@ fn tui_notice_without_handler_logs_and_does_not_repost(level: NoticeLevel, logge
             .collect();
         assert!(!requests.contains(&NOTIFY_REQUEST), "{requests:?}");
     });
+}
+
+/// A harness with every bundled plugin loaded, `toasts` as {toasts_enabled} says,
+/// and a toast renderer attached.
+fn bundled_plugins_harness(toasts_enabled: bool) -> (RuntimeHarness, ToastReader) {
+    let mut harness = RuntimeHarness::new();
+    let toasts = harness._host.attach_toast_renderer();
+    let plugins = HashMap::from([(
+        TOASTS_PLUGIN.to_owned(),
+        PluginFileConfig {
+            enabled: Some(toasts_enabled),
+            ..Default::default()
+        },
+    )]);
+    harness
+        ._host
+        .load_builtins(&PluginsConfig::from_plugins(plugins))
+        .unwrap();
+    (harness, toasts)
+}
+
+#[test]
+fn toasts_enabled_host_notice_opens_session_toast() {
+    let (harness, toasts) = bundled_plugins_harness(true);
+    run_event_loop(
+        harness,
+        |harness| harness.runtime(harness.session()),
+        |event_loop| {
+            event_loop
+                .handle_wake(Wake::Warn(NOTICE_TEXT.into()))
+                .unwrap();
+            pump_until(event_loop, |_| !toasts.load_full().entries.is_empty());
+            let snapshot = toasts.load_full();
+            let spec = &snapshot.entries[0].spec;
+            assert_eq!(spec.level, NoticeLevel::Warn);
+            assert_eq!(
+                spec.scope,
+                ToastScope::Session(event_loop.sessions[0].id().to_string())
+            );
+        },
+    );
+}
+
+#[test]
+fn toasts_disabled_notices_logged() {
+    let (harness, toasts) = bundled_plugins_harness(false);
+    let actions = harness._host.ui_action_rx();
+    run_event_loop(
+        harness,
+        |harness| harness.runtime(harness.session()),
+        |event_loop| {
+            event_loop
+                .handle_wake(Wake::Warn(NOTICE_TEXT.into()))
+                .unwrap();
+            let notice = loop {
+                let action = actions
+                    .recv_timeout(PUMP_TIMEOUT)
+                    .expect("the notice never reached the default path");
+                if matches!(action, UiAction::Notice { .. }) {
+                    break action;
+                }
+            };
+            let log = SharedLog::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                event_loop.handle_wake(Wake::Ui(notice)).unwrap();
+            });
+
+            let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            assert!(
+                logged
+                    .lines()
+                    .any(|line| line.contains(WARN_LOG_LEVEL) && line.contains(NOTICE_TEXT)),
+                "{logged}"
+            );
+            assert!(toasts.load_full().entries.is_empty());
+        },
+    );
 }
 
 #[test]

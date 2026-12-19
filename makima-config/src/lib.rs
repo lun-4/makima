@@ -123,6 +123,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "splashes_default",
     "task",
     "thinking",
+    "toasts",
     "todo_write",
     "usage",
     "view_image",

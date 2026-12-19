@@ -85,8 +85,8 @@ pub struct HostNotice {
 /// Run {callback} after {ms} milliseconds, on the Lua thread and outside
 /// any task scope. The timer does not hang off the caller's cancel token
 /// or the 60 second `async.run` deadline, so the callback still fires
-/// once the tool call that scheduled it is over. That is what a toast
-/// needs to dismiss itself, and the difference from `makima.async.sleep`.
+/// once the tool call that scheduled it is over. That is what a window
+/// needs to close itself, and the difference from `makima.async.sleep`.
 ///
 /// You get back a handle. Its `:stop()` cancels a callback that has not
 /// fired yet, which is how you debounce: schedule, then stop and
@@ -99,7 +99,7 @@ pub struct HostNotice {
 /// @return makima.Timer|nil Handle with `:stop()` to cancel before it fires.
 /// @return string|nil Error on failure.
 /// @example
-/// -- A toast that dismisses itself 4 seconds later:
+/// -- A window that closes itself 4 seconds later:
 /// local buf = makima.ui.buf({ scratch = true })
 /// buf:line("copied!")
 /// local win = makima.ui.open_win(buf, { split = "right", width = 20, height = 3 })
@@ -298,9 +298,11 @@ fn deliver_notice(
 /// @param handler function|nil Handler `function(msg, level, opts?)`, or nil. Return `false` from it to decline a notice.
 /// @return (boolean|nil, string|nil) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
 /// @example
-/// local Toast = require("makima.toast")
 /// makima.set_notify_handler(function(msg, level, opts)
-///   Toast.show(msg, { title = opts and opts.title, level = level })
+///   local toast = makima.ui.toast({ body = msg, level = level, title = opts and opts.title })
+///   if not toast then
+///     return false
+///   end
 /// end)
 #[lua_fn]
 fn set_notify_handler(lua: &Lua, #[ctx] plugin: Arc<str>, handler: Value) -> LuaResult<Pair<bool>> {

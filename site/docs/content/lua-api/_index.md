@@ -287,8 +287,8 @@ makima.defer_fn({callback}, {ms})
 Run {callback} after {ms} milliseconds, on the Lua thread and outside
 any task scope. The timer does not hang off the caller's cancel token
 or the 60 second `async.run` deadline, so the callback still fires
-once the tool call that scheduled it is over. That is what a toast
-needs to dismiss itself, and the difference from `makima.async.sleep`.
+once the tool call that scheduled it is over. That is what a window
+needs to close itself, and the difference from `makima.async.sleep`.
 
 You get back a handle. Its `:stop()` cancels a callback that has not
 fired yet, which is how you debounce: schedule, then stop and
@@ -306,7 +306,7 @@ tasks, including their async children, cannot schedule deferred callbacks.
 **Example:**
 
 ```lua
--- A toast that dismisses itself 4 seconds later:
+-- A window that closes itself 4 seconds later:
 local buf = makima.ui.buf({ scratch = true })
 buf:line("copied!")
 local win = makima.ui.open_win(buf, { split = "right", width = 20, height = 3 })
@@ -386,9 +386,11 @@ the handler also restores the default.
 **Example:**
 
 ```lua
-local Toast = require("makima.toast")
 makima.set_notify_handler(function(msg, level, opts)
-  Toast.show(msg, { title = opts and opts.title, level = level })
+  local toast = makima.ui.toast({ body = msg, level = level, title = opts and opts.title })
+  if not toast then
+    return false
+  end
 end)
 ```
 
@@ -9298,19 +9300,6 @@ function TextInput:render(prefix, prefix_width, width)
 
 -- Click coordinates are 1-based display cells in the rendered input.
 function TextInput:click(rendered, row, col)
-```
-
-### `require("makima.toast")`
-
-```lua
--- Corner toast notifications built on floating windows. `makima.notify` gives
--- you one line in the status area. A toast stays up long enough to read, can
--- carry a title, and stacks under the toasts already on screen.
-
--- Show {text} as a toast, up to 5 lines of it. {opts}: title (string),
--- timeout_secs (integer, default 4). Returns right away and the toast
--- dismisses itself when the time is up.
-function Toast.show(text, opts)
 ```
 
 ### `require("makima.tool_text")`

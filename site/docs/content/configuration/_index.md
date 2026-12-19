@@ -322,6 +322,12 @@ makima.setup({
 |-------|------|---------|-----|-------------|
 | `allow_model` | boolean | `true` | - | Expose a `model` input that overrides the subagent model. Only disable if you do not trust callers to pick an exact model themselves. |
 
+### `plugins.toasts`
+
+| Field | Type | Default | Min | Description |
+|-------|------|---------|-----|-------------|
+| `timeout_ms` | integer | `4000` | 0 | How long an info or warn notice that sets no timeout_ms stays open, in milliseconds. 0 keeps it open. |
+
 ### `plugins.webfetch`
 
 | Field | Type | Default | Min | Description |
