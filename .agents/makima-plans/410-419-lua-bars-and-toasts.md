@@ -239,8 +239,8 @@ Plugins and docs:
 
        Provider-scoped items are hidden while suppression is on.
      - **Ordering.** Ascending `order`, with ties broken by plugin name and then id. The left side starts at the left edge. The right side ends at the right edge.
-     - **Spacing.** These rules match today's bar exactly:
-       - one space before the first left item
+     - **Spacing.** Both edges are flush (see "As built"):
+       - no padding before the first left item
        - one space between items on the same side
        - one space between the sides, when both have items; any spare width widens this gap
        - no padding after the last right item
@@ -479,7 +479,7 @@ Steady items (model, mode, permission and cwd) sit at the outer edges, and items
   - The usage acknowledgement's generation includes the items its `on_change` set.
 - **AC.7: Bar layout.**
   - `layout_bar` respects side, order, tie-breaking and spacing.
-  - The spacing rules hold: one space before the first left item, one between items, one between the sides (widened by spare width), and none after the last right item.
+  - The spacing rules hold: no padding before the first left item, one space between items, one between the sides (widened by spare width), and none after the last right item.
   - The fit never shrinks or hides a higher-priority item while a lower one is shown.
   - `start` and `end` truncation and `min_width` behave as specified.
   - A bar with any items keeps its row across focus and session switches and provider suppression; a bar with none takes no row.
@@ -676,3 +676,4 @@ Findings are fixed or rebutted, and the diff is reviewed again until no critical
 - **Notice levels accept Neovim's `vim.log.levels`** as well as names. Headless output prefixes warnings and errors with their level.
 - **The double-Esc hint may linger** for up to `flash_duration` (1.5 s) after the cancel.
 - **`tools::task::failed_task_creation_returns_retained_quota` is flaky on `mistress` as well,** failing 2 of 20 runs. It is unrelated to this work.
+- **Both bar edges are flush (operator, after trying the UI).** The old status bar put one space before the first left item and none after the last right item. That asymmetry is gone: neither edge is padded. The 58- and 40-column fixture strings lose their leading space, and at 58 columns the model keeps one more column (`..t-model`).

@@ -27,8 +27,8 @@ const OTHER_SESSION_TEXT: &str = "ELSEWHERE";
 const SUBAGENT_NAME: &str = "research";
 /// Too short for the top bar to take a row.
 const SHORT_HEIGHT: u16 = MIN_CHAT_ROWS;
-/// Fills the bottom bar, whose left side starts one column in.
-const FILL_WIDTH: usize = FRAME_WIDTH as usize - 1;
+/// Fills the bottom bar from edge to edge.
+const FILL_WIDTH: usize = FRAME_WIDTH as usize;
 const FILL_CELL: &str = "=";
 
 pub(super) fn entry(handle: u32, content: &str, scope: BarScope) -> BarEntry {

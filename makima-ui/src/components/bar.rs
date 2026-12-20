@@ -124,9 +124,9 @@ impl Placed<'_> {
 /// left to right. When the top bar has no row (`top_row` false), its pinned
 /// items join the bottom bar as the outermost items of their side.
 ///
-/// Each side runs in ascending `order`, then plugin and id. The left side
-/// starts one space in, the right side ends at the edge, items sit one space
-/// apart, and spare width widens the gap between the sides. A line too wide
+/// Each side runs in ascending `order`, then plugin and id. Both sides sit
+/// flush with their edge, items sit one space apart, and spare width widens
+/// the gap between the sides. A line too wide
 /// gives way one item at a time, lowest priority first and, among equals, the
 /// one nearest the gap: a `truncate` item shrinks toward its `min_width`, and
 /// any item that still leaves the line too wide hides.
@@ -173,15 +173,12 @@ fn line_order(a: &BarEntry, b: &BarEntry, row: BarRow) -> Ordering {
 }
 
 fn line_width(slots: &[Placed]) -> usize {
-    let (mut total, mut left, mut right) = (0, false, false);
-    for slot in slots.iter().filter(|slot| slot.shown) {
-        total += GAP + slot.width;
-        match slot.entry.item.side {
-            BarSide::Left => left = true,
-            BarSide::Right => right = true,
-        }
-    }
-    total - usize::from(right && !left) * GAP
+    slots
+        .iter()
+        .filter(|slot| slot.shown)
+        .map(|slot| GAP + slot.width)
+        .sum::<usize>()
+        .saturating_sub(GAP)
 }
 
 /// How many of the sorted {slots} sit on the left side.
@@ -230,7 +227,7 @@ fn fit(slots: &mut [Placed], width: usize, clock: &Clock) {
 fn place(slots: &mut [Placed], width: u16) {
     let lefts = left_count(slots);
     let (left, right) = slots.split_at_mut(lefts);
-    let mut x = GAP;
+    let mut x = 0;
     for slot in left {
         slot.x = x as u16;
         x += slot.width + GAP;
@@ -546,8 +543,8 @@ mod tests {
 
     /// The bottom bar of the retired Rust status bar's fixture, at the orders and
     /// priorities the `bars` plugin published before its new layout, frozen
-    /// here so the fit keeps reproducing the old narrow bars.
-    fn todays_bar(plugin: bool, thinking_and_restricted: bool) -> Vec<BarEntry> {
+    /// here so the fit keeps the old narrow bars' guarantees.
+    fn old_bar(plugin: bool, thinking_and_restricted: bool) -> Vec<BarEntry> {
         let mut items = vec![
             ranked(item("mode", BarSide::Left, 10, "build"), 50),
             ranked(item("spinner", BarSide::Left, 20, " "), 50),
@@ -583,26 +580,26 @@ mod tests {
         items
     }
 
-    #[test_case(true, false, 58, " build   12.0k/200.0k (6%) $0.250 PLUGIN ..-model [normal]" ; "plugin_at_58")]
-    #[test_case(false, true, 40, " build      [high] [restricted] [normal]" ; "thinking_and_restricted_at_40")]
-    fn layout_reproduces_todays_58_and_40_column_bars(
+    #[test_case(true, false, 58, "build   12.0k/200.0k (6%) $0.250 PLUGIN ..t-model [normal]" ; "plugin_at_58")]
+    #[test_case(false, true, 40, "build       [high] [restricted] [normal]" ; "thinking_and_restricted_at_40")]
+    fn layout_fits_the_old_bar_at_58_and_40_columns(
         plugin: bool,
         thinking_and_restricted: bool,
         width: u16,
         expected: &str,
     ) {
         assert_eq!(
-            line(&todays_bar(plugin, thinking_and_restricted), width),
+            line(&old_bar(plugin, thinking_and_restricted), width),
             expected
         );
     }
 
-    #[test_case(vec![left("a", 1), left("b", 2)], 8, " a b    " ; "left_starts_one_space_in")]
+    #[test_case(vec![left("a", 1), left("b", 2)], 8, "a b     " ; "left_starts_at_the_edge")]
     #[test_case(vec![right("c", 1), right("d", 2)], 8, "     c d" ; "right_ends_at_the_edge")]
-    #[test_case(vec![left("a", 1), right("c", 1)], 8, " a     c" ; "spare_width_widens_the_gap")]
-    #[test_case(vec![left("ab", 1), right("cd", 1)], 6, " ab cd" ; "one_space_between_sides")]
-    #[test_case(vec![left("a", 1), left("", 2), left("b", 3)], 5, " a b " ; "empty_items_take_no_space")]
-    fn spacing_matches_todays_bar(items: Vec<BarEntry>, width: u16, expected: &str) {
+    #[test_case(vec![left("a", 1), right("c", 1)], 8, "a      c" ; "spare_width_widens_the_gap")]
+    #[test_case(vec![left("ab", 1), right("cd", 1)], 5, "ab cd" ; "one_space_between_sides")]
+    #[test_case(vec![left("a", 1), left("", 2), left("b", 3)], 5, "a b  " ; "empty_items_take_no_space")]
+    fn spacing_is_flush_at_both_edges(items: Vec<BarEntry>, width: u16, expected: &str) {
         assert_eq!(line(&items, width), expected);
     }
 
@@ -622,7 +619,7 @@ mod tests {
             tied("alpha", "z", BarSide::Right, 5, "R2"),
             tied("gamma", "a", BarSide::Right, 1, "R1"),
         ];
-        assert_eq!(line(&items, 24), " L1 L2 L3 L4    R1 R2 R3");
+        assert_eq!(line(&items, 24), "L1 L2 L3 L4     R1 R2 R3");
     }
 
     #[test_case(14, "abcdefghij XYZ" ; "both_fit")]
@@ -720,8 +717,8 @@ mod tests {
             right("x", 1),
         ];
         let bottom = |top_row| buffer_text(&draw(&items, BarRow::Bottom, top_row, 16));
-        assert_eq!(bottom(false), " PL m      x R N");
-        assert_eq!(bottom(true), " m             x");
+        assert_eq!(bottom(false), "PL m       x R N");
+        assert_eq!(bottom(true), "m              x");
     }
 
     #[test]
@@ -781,6 +778,6 @@ mod tests {
 
     #[test]
     fn text_only_items_owe_no_frames() {
-        assert_eq!(cadence(&todays_bar(true, true), NOW_MS), Cadence::IDLE);
+        assert_eq!(cadence(&old_bar(true, true), NOW_MS), Cadence::IDLE);
     }
 }
