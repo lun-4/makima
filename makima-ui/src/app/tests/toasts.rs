@@ -255,6 +255,31 @@ fn toast_body_press_starts_no_selection() {
     assert_eq!(probe.try_recv_toast_event(), None);
 }
 
+/// A narrow toast under a wide one leaves the transcript beside it
+/// selectable.
+#[test]
+fn press_beside_a_narrower_toast_selects_messages() {
+    let mut app = app_without_splash();
+    app.main_chat()
+        .push_user_message(TRANSCRIPT.repeat(TRANSCRIPT_ROWS));
+    show_toasts(
+        &mut app,
+        vec![toast(OLDER, SHORT_BODY), toast(NEWER, FITTING_BODY)],
+    );
+    render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
+    let (wide, narrow) = (toast_rect(&app, NEWER), toast_rect(&app, OLDER));
+    let (x, y) = (narrow.x - 1, narrow.y + 1);
+    assert!(x >= wide.x, "the press lands under the wide toast's span");
+    app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), x, y));
+    app.update(mouse_event(
+        MouseEventKind::Drag(MouseButton::Left),
+        x - DRAG_SPAN,
+        y,
+    ));
+    let state = app.selection_state.as_ref().expect("selection started");
+    assert_eq!(state.sel().zone, SelectionZone::Messages);
+}
+
 #[test]
 fn selection_highlight_skips_toasts() {
     let mut app = app_without_splash();

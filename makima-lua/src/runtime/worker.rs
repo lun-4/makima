@@ -787,21 +787,19 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             .detach();
                         }
                         Request::ClickRegion { id } => {
-                            if let Some(func) = bar::click_callback(&rt.lua, id) {
+                            if let Some((func, plugin)) = bar::click_callback(&rt.lua, id) {
+                                let owner = crate::orchestration::plugin_authority(&rt.lua, plugin.clone());
                                 let handle = TaskCell::new(CancelToken::none(), None, None)
                                     .into_handle();
                                 let lua = rt.lua.clone();
                                 let g = Rc::clone(&gate);
                                 ex.spawn(async move {
                                     let slot = Some(g.acquire().await);
-                                    let call = covered(
-                                        slot,
-                                        ScopedFuture::new(
-                                            lua.clone(),
-                                            handle,
-                                            func.call_async::<()>(()),
-                                        ),
-                                    );
+                                    let run = async {
+                                        bind_plugin_owner(&lua, plugin, owner)?;
+                                        func.call_async::<()>(()).await
+                                    };
+                                    let call = covered(slot, ScopedFuture::new(lua.clone(), handle, run));
                                     if let Err(e) = call.await {
                                         tracing::warn!(id, error = %e, "bar item click failed");
                                     }

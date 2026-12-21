@@ -108,14 +108,6 @@ pub(crate) fn layout<'a>(
     placed
 }
 
-/// The smallest rect covering every toast, if any shows.
-pub(crate) fn union(toasts: &[PlacedToast]) -> Option<Rect> {
-    toasts
-        .iter()
-        .map(|toast| toast.rect)
-        .reduce(|a, b| a.union(b))
-}
-
 pub(crate) fn render(frame: &mut Frame, toasts: &[PlacedToast]) {
     let t = theme::current();
     let body_style = Style::new().fg(t.foreground);

@@ -11,6 +11,7 @@ use super::*;
 use crate::PluginHost;
 use crate::agent_autocmd::AGENT_CLOSED_EVENT;
 use crate::agent_errors::AgentApiError;
+use crate::api::ui::toast::TOAST_NOT_OWNED;
 use crate::api::ui::{UNKNOWN_ANCHOR_ERR, create_ui_table};
 use crate::api::util::command::{
     BuiltinAction, ProviderUsageInvalidation, ProviderUsageSnapshot, UiAction, WinCommand,
@@ -129,6 +130,23 @@ makima.api.create_autocmd("BarProbe", {
     assert(makima.ui.bar.set("late", { bar = "top", side = "right", order = 1, content = "late" }))
   end,
 })
+"#;
+
+/// Opens a toast and shares its handle with other plugins.
+const SHARED_TOAST_SOURCE: &str = r#"
+makima.store.register("bar_click_toast", "shared", { toast = assert(makima.ui.toast({ body = "other" })) })
+"#;
+
+/// An item whose `on_click` tries to close the shared toast and reports
+/// the result.
+const FOREIGN_CLOSE_SOURCE: &str = r#"
+assert(makima.ui.bar.set("closer", {
+  bar = "bottom", side = "left", order = 1, content = "closer",
+  on_click = function()
+    local ok, err = makima.store.collect("bar_click_toast").shared.toast:close()
+    makima.notify(tostring(ok) .. "|" .. tostring(err))
+  end,
+}))
 "#;
 
 fn bare_lua(plugins: &[&str]) -> (Lua, BarReader) {
@@ -600,6 +618,22 @@ fn failed_load_restores_bar_items_and_releases_keys(reload: bool) {
             "the restored item runs the live copy's on_click"
         );
     }
+}
+
+/// A click runs as the plugin that set the item, so it cannot close a toast
+/// another plugin opened.
+#[test]
+fn click_acts_as_the_item_owner() {
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let _toasts = host.attach_toast_renderer();
+    let reader = host.bar_reader();
+    let actions = host.ui_action_rx();
+    host.load_source(OTHER, SHARED_TOAST_SOURCE).unwrap();
+    host.load_source(OWNER, FOREIGN_CLOSE_SOURCE).unwrap();
+    let handle = reader.load_full().items[0].handle;
+
+    host.event_handle().click_region(handle);
+    assert_eq!(next_notice(&actions), format!("nil|{TOAST_NOT_OWNED}"));
 }
 
 #[test]

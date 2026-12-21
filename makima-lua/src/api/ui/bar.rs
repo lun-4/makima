@@ -476,9 +476,9 @@ pub(crate) fn handle_of(lua: &Lua, plugin: &Arc<str>, id: &str) -> Option<u32> {
     )
 }
 
-/// The `on_click` of the item with {handle}, while the copy of its plugin
-/// that set it is the committed one.
-pub(crate) fn click_callback(lua: &Lua, handle: u32) -> Option<Function> {
+/// The `on_click` of the item with {handle} and the plugin that set it,
+/// while the copy of that plugin that set it is the committed one.
+pub(crate) fn click_callback(lua: &Lua, handle: u32) -> Option<(Function, Arc<str>)> {
     let store = lua.app_data_ref::<BarStore>()?;
     let stored = store
         .items
@@ -487,7 +487,8 @@ pub(crate) fn click_callback(lua: &Lua, handle: u32) -> Option<Function> {
     if stored.generation != committed_plugin_generation(lua, &stored.entry.plugin) {
         return None;
     }
-    lua.registry_value(stored.on_click.as_ref()?).ok()
+    let func = lua.registry_value(stored.on_click.as_ref()?).ok()?;
+    Some((func, Arc::clone(&stored.entry.plugin)))
 }
 
 /// `content`: a plain string, or a list of spans.

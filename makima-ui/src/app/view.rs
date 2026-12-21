@@ -110,7 +110,7 @@ impl App {
                 layout.toast_area,
             )
         });
-        self.register_zones(&layout, overlay_rect, menu_rect, toasts::union(&stack));
+        self.register_zones(&layout, overlay_rect, menu_rect, &stack);
         let dirty = self.validate_middle_scroll();
         self.pending_dirty |= dirty;
         self.apply_selection(frame, render_chat);
@@ -587,7 +587,7 @@ impl App {
         layout: &ViewLayout,
         overlay_rect: Rect,
         menu_rect: Option<Rect>,
-        toast_rect: Option<Rect>,
+        toasts: &[PlacedToast],
     ) {
         // Push order = z-order. zone_at() walks in reverse, so later entries win.
         self.zones = ZoneRegistry::new();
@@ -658,8 +658,8 @@ impl App {
             self.zones.push_overlay(selection::inset_border(rect));
         }
 
-        if let Some(rect) = toast_rect {
-            self.zones.push_overlay(rect);
+        for toast in toasts {
+            self.zones.push_overlay(toast.rect);
         }
 
         // Overlay zone was removed (e.g. dialog closed), drop the dangling selection

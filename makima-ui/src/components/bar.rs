@@ -12,7 +12,7 @@ use makima_domain::id::AgentId;
 use makima_lua::{BarEntry, BarRow, BarScope, BarSide, BarSpanKind, BarTruncate};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
 use super::split_layout::MIN_CHAT_ROWS;
@@ -20,6 +20,7 @@ use super::tool_display::resolve_overlay_span_style;
 use super::truncate;
 use crate::animation::{animation_elapsed_ms, spinner_frame};
 use crate::repaint::Cadence;
+use crate::theme;
 
 pub(crate) const CUT_MARK: &str = "..";
 const GAP: usize = 1;
@@ -247,12 +248,13 @@ pub(crate) fn render(
     clock: &Clock,
     hovered: Option<u32>,
 ) {
+    let base = Style::new().fg(theme::current().foreground);
     for item in placed {
         let rect = item.rect(area);
         let underline = item.entry.clickable && hovered == Some(item.entry.handle);
         let mut x = rect.x;
         pieces(item.entry, clock, item.cut(), |text, style| {
-            let mut style = resolve_overlay_span_style(style);
+            let mut style = base.patch(resolve_overlay_span_style(style));
             if underline {
                 style = style.add_modifier(Modifier::UNDERLINED);
             }
@@ -665,6 +667,13 @@ mod tests {
         for x in 6..9 {
             assert_eq!(style_at(x), CUT_STYLE_FG);
         }
+    }
+
+    #[test]
+    fn unstyled_span_uses_theme_foreground() {
+        let _guard = crate::theme::theme_test_guard();
+        let buf = draw(&[left("plain", 1)], BarRow::Bottom, true, 9);
+        assert_eq!(buf[(0, 0)].fg, theme::current().foreground);
     }
 
     #[test_case(8, 18, "..t-model [normal]" ; "shrinks_above_the_floor")]

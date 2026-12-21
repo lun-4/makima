@@ -19,13 +19,14 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::agent_errors::AgentApiError;
 use crate::api::registry::release_keys;
 use crate::api::timer::require_trusted_authority;
+use crate::api::ui::toast::registering_copy;
 use crate::api::util::command::{UiAction, ui_send};
 use crate::api::util::lua_serde::{LuaJson, from_lua_serde, into_lua_serde};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::orchestration::plugin_authority;
 use crate::runtime::{
     DeferQueue, DeferredCallback, TaskScope, bind_plugin_owner, deny_delegated_registration,
-    in_delegated_tool, validate_plugin_effect,
+    in_delegated_tool, loading_plugin_generation, validate_plugin_effect,
 };
 
 const HOST_NOTICE_SOURCE: &str = "makima";
@@ -51,11 +52,38 @@ const LEVEL_EXPECTED: &str = "a level name or a vim.log.levels number from 0 to 
 
 /// The one `makima.notify` override for the whole process. `create_makima_global`
 /// runs per plugin load, so an override stored on the `makima` table itself would
-/// only ever reach the plugin that installed it. The owner's name rides along
-/// so [`clear_notify_handler`] can hand the slot back when that plugin is
-/// unloaded, instead of leaving everyone calling into a dead env.
+/// only ever reach the plugin that installed it. The owner's name and load
+/// generation ride along so [`clear_notify_handler`] can hand the slot back
+/// when that plugin is unloaded, and a reload keeps only the committed copy's
+/// handler, instead of leaving everyone calling into a dead env.
 #[derive(Default)]
-pub(crate) struct NotifyHandler(pub(crate) Mutex<Option<(Arc<str>, RegistryKey)>>);
+pub(crate) struct NotifyHandler(Mutex<NotifySlot>);
+
+#[derive(Default)]
+struct NotifySlot {
+    current: Option<InstalledHandler>,
+    /// What a loading copy's first change to the slot replaced: a failed
+    /// load puts it back, a committed one releases it.
+    displaced: Option<DisplacedHandler>,
+}
+
+struct InstalledHandler {
+    plugin: Arc<str>,
+    generation: Option<u64>,
+    key: RegistryKey,
+}
+
+struct DisplacedHandler {
+    plugin: Arc<str>,
+    generation: u64,
+    handler: Option<InstalledHandler>,
+}
+
+impl DisplacedHandler {
+    fn is_load(&self, plugin: &str, generation: u64) -> bool {
+        &*self.plugin == plugin && self.generation == generation
+    }
+}
 
 /// How serious a notice is. A notice without one is `Info`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,8 +347,11 @@ fn deliver_notice(
     let title = opts.as_ref().and_then(|opts| opts.title.clone());
     let handler_fn = lua.app_data_ref::<NotifyHandler>().and_then(|slot| {
         let guard = locked(&slot);
-        let (plugin, key) = guard.as_ref()?;
-        Some((plugin.clone(), lua.registry_value::<Function>(key).ok()?))
+        let installed = guard.current.as_ref()?;
+        Some((
+            Arc::clone(&installed.plugin),
+            lua.registry_value::<Function>(&installed.key).ok()?,
+        ))
     });
     if let Some((owner_plugin, func)) = handler_fn {
         // Trusted plugin code installed the handler, so it keeps that
@@ -399,9 +430,14 @@ pub(crate) fn install_notify_handler(lua: &Lua, plugin: Arc<str>, handler: Value
     deny_delegated_registration(lua)?;
     // Validate the argument before touching the slot: a wrong-typed
     // handler must not silently clear a previously installed one.
-    let new_key = match handler {
+    let loading = loading_plugin_generation(lua, &plugin);
+    let installed = match handler {
         Value::Nil => None,
-        Value::Function(f) => Some((plugin, lua.create_registry_value(f)?)),
+        Value::Function(f) => Some(InstalledHandler {
+            generation: registering_copy(lua, &plugin),
+            key: lua.create_registry_value(f)?,
+            plugin: Arc::clone(&plugin),
+        }),
         _ => {
             return Err(mlua::Error::runtime(
                 "set_notify_handler expects a function or nil",
@@ -411,26 +447,78 @@ pub(crate) fn install_notify_handler(lua: &Lua, plugin: Arc<str>, handler: Value
     let slot = lua
         .app_data_ref::<NotifyHandler>()
         .ok_or_else(|| mlua::Error::runtime("notify handler slot not initialized"))?;
-    let old = mem::replace(&mut *locked(&slot), new_key);
-    if let Some((_, key)) = old {
-        release_keys(lua, [key]);
-    }
+    let mut guard = locked(&slot);
+    let old = mem::replace(&mut guard.current, installed);
+    let released = match loading {
+        Some(generation) if guard.displaced.is_none() => {
+            guard.displaced = Some(DisplacedHandler {
+                plugin,
+                generation,
+                handler: old,
+            });
+            None
+        }
+        _ => old,
+    };
+    drop(guard);
+    release_keys(lua, released.map(|handler| handler.key));
     Ok(())
 }
 
-fn locked(slot: &NotifyHandler) -> MutexGuard<'_, Option<(Arc<str>, RegistryKey)>> {
+fn locked(slot: &NotifyHandler) -> MutexGuard<'_, NotifySlot> {
     slot.0.lock_unpoisoned()
+}
+
+fn release_taken(lua: &Lua, take: impl FnOnce(&mut NotifySlot) -> Vec<InstalledHandler>) {
+    let Some(slot) = lua.app_data_ref::<NotifyHandler>() else {
+        return;
+    };
+    let taken = take(&mut locked(&slot));
+    release_keys(lua, taken.into_iter().map(|handler| handler.key));
 }
 
 /// Hand the slot back when {plugin} is unloaded. Its handler closes over an
 /// env that is going away, and nobody else knows to clean up after it.
 pub(crate) fn clear_notify_handler(lua: &Lua, plugin: &str) {
-    let Some(slot) = lua.app_data_ref::<NotifyHandler>() else {
-        return;
-    };
-    if let Some((_, key)) = locked(&slot).take_if(|(owner, _)| &**owner == plugin) {
-        release_keys(lua, [key]);
-    }
+    release_taken(lua, |slot| {
+        let displaced = slot
+            .displaced
+            .take_if(|displaced| &*displaced.plugin == plugin)
+            .and_then(|displaced| displaced.handler);
+        let current = slot.current.take_if(|current| &*current.plugin == plugin);
+        displaced.into_iter().chain(current).collect()
+    });
+}
+
+/// Puts back the handler that {plugin}'s failed load at {generation}
+/// replaced, and drops the one it installed.
+pub(crate) fn abort_notify_load(lua: &Lua, plugin: &str, generation: u64) {
+    release_taken(lua, |slot| {
+        let Some(displaced) = slot
+            .displaced
+            .take_if(|displaced| displaced.is_load(plugin, generation))
+        else {
+            return Vec::new();
+        };
+        mem::replace(&mut slot.current, displaced.handler)
+            .into_iter()
+            .collect()
+    });
+}
+
+/// Drops the handler an older copy of {plugin} than the one committing at
+/// {generation} installed, and the one that load replaced.
+pub(crate) fn retire_older_notify_handler(lua: &Lua, plugin: &str, generation: u64) {
+    release_taken(lua, |slot| {
+        let displaced = slot
+            .displaced
+            .take_if(|displaced| displaced.is_load(plugin, generation))
+            .and_then(|displaced| displaced.handler);
+        let retired = slot.current.take_if(|current| {
+            &*current.plugin == plugin && current.generation != Some(generation)
+        });
+        displaced.into_iter().chain(retired).collect()
+    });
 }
 
 lua_table! {

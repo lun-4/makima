@@ -811,6 +811,18 @@ end
 "#;
 
 const RELOADED_SOURCE: &str = "-- the reloaded copy opens no toast";
+const LIVE_COPY: &str = "live";
+const PING: &str = "ping";
+const PING_SOURCE: &str = r#"makima.notify("ping")"#;
+
+/// Shows each notice as a toast titled with the copy whose handler took it.
+fn titled_handler_source(copy: &str) -> String {
+    format!(
+        r#"makima.set_notify_handler(function(msg)
+  assert(makima.ui.toast({{ title = "{copy}", body = msg }}))
+end)"#
+    )
+}
 const FAILING_TAIL: &str = r#"error("the load fails")"#;
 
 /// A toast and a bar item scoped to session `s1`, whose `on_click` alone
@@ -1064,6 +1076,38 @@ fn dismiss_ignores_epoch() {
         fixture.notices_until(CLOSED_BY_DISMISS),
         [UPDATED, UPDATED, CLOSED_BY_DISMISS]
     );
+}
+
+/// A failed reload leaves the live copy's handler in place, and a committed
+/// one that installs none leaves the default.
+#[test_case(true ; "failed_reload_keeps_live_handler")]
+#[test_case(false ; "committed_reload_retires_old_handler")]
+fn notify_handler_follows_the_committed_copy(fail: bool) {
+    let fixture = ToastFixture::new();
+    fixture
+        .host
+        .load_source(TOAST_OWNER, &titled_handler_source(LIVE_COPY))
+        .unwrap();
+    if fail {
+        let candidate = format!("{}\n{FAILING_TAIL}", titled_handler_source("candidate"));
+        assert!(fixture.host.load_source(TOAST_OWNER, &candidate).is_err());
+    } else {
+        fixture
+            .host
+            .load_source(TOAST_OWNER, RELOADED_SOURCE)
+            .unwrap();
+    }
+    fixture
+        .host
+        .load_source(TOAST_WITNESS, PING_SOURCE)
+        .unwrap();
+
+    if fail {
+        assert_eq!(fixture.only_toast().spec.title.as_deref(), Some(LIVE_COPY));
+    } else {
+        assert_eq!(fixture.notices_until(PING), [PING]);
+        assert!(fixture.toast_ids().is_empty());
+    }
 }
 
 #[test]

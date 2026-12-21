@@ -20,6 +20,10 @@ use super::spawn::SpawnCtx;
 
 const NO_SESSIONS_ERR: &str = "event loop needs at least one session";
 const RELOAD_ACTION: &str = "reload the open sessions";
+const MCP_CONFIG_ERROR_KEY: &str = "mcp_config_error";
+const STARTUP_NOTICE_KEY: &str = "startup_notice";
+const STARTUP_WARNINGS_KEY: &str = "startup_warnings";
+const WARNING_SEPARATOR: &str = "; ";
 
 static PROCESS_WARMUP: Once = Once::new();
 
@@ -139,7 +143,8 @@ pub(super) fn open_runtimes(
     Ok((runtimes, prepares))
 }
 
-/// What the user must see on the first frame of the focused session.
+/// What the user must see on the first frame of the focused session. Each
+/// kind has its own key, so no notice replaces another.
 pub(super) fn flash_notices(
     app: &mut App,
     needs_login: bool,
@@ -151,14 +156,57 @@ pub(super) fn flash_notices(
         app.login_picker.open();
     }
     if !mcp_config_errors.is_empty() {
-        app.notify(Notice::error(format!(
-            "MCP config error: {mcp_config_errors}"
-        )));
+        app.notify(
+            Notice::error(format!("MCP config error: {mcp_config_errors}"))
+                .key(MCP_CONFIG_ERROR_KEY),
+        );
     }
     if let Some(notice) = notice {
-        app.notify(Notice::info(notice));
+        app.notify(Notice::info(notice).key(STARTUP_NOTICE_KEY));
     }
-    for warning in warnings {
-        app.notify(Notice::warn(warning));
+    if !warnings.is_empty() {
+        app.notify(Notice::warn(warnings.join(WARNING_SEPARATOR)).key(STARTUP_WARNINGS_KEY));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use makima_lua::NoticeLevel;
+
+    use super::*;
+
+    const STARTUP_NOTICE: &str = "resumed";
+    const FIRST_WARNING: &str = "first";
+    const SECOND_WARNING: &str = "second";
+
+    #[test]
+    fn flash_notices_keep_each_kind_apart() {
+        let mut app = crate::app::tests::test_app();
+        flash_notices(
+            &mut app,
+            false,
+            &McpConfigErrors::new(PathBuf::new()),
+            Some(STARTUP_NOTICE.into()),
+            vec![FIRST_WARNING.into(), SECOND_WARNING.into()],
+        );
+        let shown: Vec<_> = app
+            .notices()
+            .iter()
+            .map(|notice| (notice.key, notice.level, notice.text.as_str()))
+            .collect();
+        let warnings = format!("{FIRST_WARNING}{WARNING_SEPARATOR}{SECOND_WARNING}");
+        assert_eq!(
+            shown,
+            [
+                (Some(STARTUP_NOTICE_KEY), NoticeLevel::Info, STARTUP_NOTICE),
+                (
+                    Some(STARTUP_WARNINGS_KEY),
+                    NoticeLevel::Warn,
+                    warnings.as_str()
+                ),
+            ]
+        );
     }
 }

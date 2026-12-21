@@ -772,6 +772,7 @@ impl LuaRuntime {
             self.abort_candidate_jobs(&name, generation);
             bar::abort_load(&self.lua, &name, generation);
             toast::abort_load(&self.lua, &name, generation);
+            crate::api::top::abort_notify_load(&self.lua, &name, generation);
             registrations.discard(&self.lua);
             return Err(error);
         }
@@ -789,6 +790,7 @@ impl LuaRuntime {
         }
         bar::retire_older_copies(&self.lua, &name, generation);
         toast::retire_older_copies(&self.lua, &name, generation);
+        crate::api::top::retire_older_notify_handler(&self.lua, &name, generation);
         self.commit_commands(&name, &registrations.commands);
         registrations.commit(&self.lua, &name);
         with_jobs(&self.lua, |store| {
