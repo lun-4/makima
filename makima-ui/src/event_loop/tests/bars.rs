@@ -65,12 +65,12 @@ makima.api.create_autocmd("AgentViewChanged", { callback = function(ev)
 end })
 "#;
 const REPLACEMENT_TOP: &str = "chats:1";
+const MAIN_NAME: &str = "Main";
 const REPLACEMENT_BOTTOM: &str = "model:anthropic/test-model";
 
 /// The top bar at 200 columns, whitespace runs collapsed. The working
 /// directory, new on every run, stands at [`CWD_MARK`].
-const GOLDEN_TOP: &str =
-    "[Main] (Ctrl+X to see 1 tasks) Session not saved Σ$1.500 [restricted] [normal] {cwd}";
+const GOLDEN_TOP: &str = "Main Session not saved Σ$1.500 [restricted] [normal] {cwd}";
 const CWD_MARK: &str = "{cwd}";
 const HOME_MARK: &str = "~";
 /// The bottom bar at 200 columns, whitespace runs collapsed, with the plugin
@@ -78,9 +78,8 @@ const HOME_MARK: &str = "~";
 const GOLDEN_BOTTOM: &str = "anthropic/test-model [thinking: high] [fast] 12.0k/200.0k (6%) $0.250 auto-scroll paused PLUGIN [workflow] [BUILD]";
 /// The bars' click targets, top bar first and left to right: the text each
 /// covers, trimmed, and the action a click on it runs.
-const GOLDEN_CLICKS: [(&str, BuiltinAction); 7] = [
-    ("[Main]", BuiltinAction::Tasks),
-    ("(Ctrl+X to see 1 tasks)", BuiltinAction::Tasks),
+const GOLDEN_CLICKS: [(&str, BuiltinAction); 6] = [
+    ("Main", BuiltinAction::Tasks),
     ("[normal]", BuiltinAction::PermissionMenu),
     ("anthropic/test-model", BuiltinAction::ModelPicker),
     ("[thinking: high]", BuiltinAction::ThinkingMenu),
@@ -149,12 +148,11 @@ const BOTTOM_GIVE_WAY: [&[&str]; 9] = [
     &["model"],
     &["mode"],
 ];
-const TOP_GIVE_WAY: [&[&str]; 6] = [
-    &["tasks"],
+const TOP_GIVE_WAY: [&[&str]; 5] = [
     &["total_cost"],
     &["storage", "save_error"],
     &["cwd"],
-    &["badge"],
+    &["breadcrumb"],
     &["restricted", "permission"],
 ];
 const SPINNER: &str = "spinner";
@@ -332,7 +330,10 @@ fn targets(
 }
 
 fn is_bar_item(target: ClickTarget) -> bool {
-    matches!(target, ClickTarget::BarItem(_))
+    matches!(
+        target,
+        ClickTarget::BarItem(_) | ClickTarget::BarSpan { .. }
+    )
 }
 
 /// [`GOLDEN_TOP`] in {app}'s working directory, with the home directory as
@@ -517,7 +518,8 @@ fn bars_new_layout_order_wide() {
 
         let mut clicks = Vec::new();
         for (rect, target, text) in targets(app, &buffer, is_bar_item) {
-            let ClickTarget::BarItem(handle) = target else {
+            let (ClickTarget::BarItem(handle) | ClickTarget::BarSpan { handle, .. }) = target
+            else {
                 unreachable!("only bar items are picked");
             };
             click(app, rect);
@@ -633,6 +635,84 @@ fn replacement_bar_plugin_renders() {
             let buffer = draw(&mut event_loop.sessions[0].app, WIDE);
             assert_eq!(collapse(&row(&buffer, 0)), REPLACEMENT_TOP);
             assert_eq!(collapse(&row(&buffer, HEIGHT - 1)), REPLACEMENT_BOTTOM);
+        },
+    );
+}
+
+/// Clicks the breadcrumb segment {name}, lets the plugin and the loop act on
+/// it, and returns the redrawn top row.
+fn click_segment(event_loop: &mut EventLoop<'_>, host: &PluginHost, name: &str) -> Buffer {
+    let app = &mut event_loop.sessions[0].app;
+    let buffer = draw(app, WIDE);
+    let (rect, ..) = targets(app, &buffer, is_bar_item)
+        .into_iter()
+        .find(|(.., text)| text == name)
+        .unwrap_or_else(|| panic!("no segment {name}: {}", row(&buffer, 0)));
+    click(app, rect);
+    host.drain_tasks_for_test();
+    let action = host
+        .ui_action_rx()
+        .recv_timeout(PUMP_TIMEOUT)
+        .expect("the click ran no action");
+    event_loop.render(action);
+    publish(event_loop, host);
+    draw(&mut event_loop.sessions[0].app, WIDE)
+}
+
+/// The text of the bold cells of the top row: the lit segment.
+fn lit(buffer: &Buffer) -> String {
+    (0..buffer.area.width)
+        .map(|x| &buffer[(x, 0)])
+        .filter(|cell| cell.modifier.contains(Modifier::BOLD))
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
+/// The open chat's segment opens the switcher, whose preview lights another
+/// segment of the same path, and a click on an ancestor switches to it.
+#[test]
+fn breadcrumb_segments_switch_chats() {
+    let mut harness = RuntimeHarness::new();
+    load_builtins(&mut harness, &[BARS_PLUGIN]);
+    run_event_loop_with_host(
+        harness,
+        |harness| harness.runtime(harness.session()),
+        |event_loop, host| {
+            let child = spawn_child_chat(event_loop);
+            publish(event_loop, host);
+            let app = &event_loop.sessions[0].app;
+            let child_chat = app.agent_chat_index[&child];
+            let child_name = app.chats[child_chat].name.clone();
+            let path = format!("{MAIN_NAME} › {child_name} ");
+            let state = |event_loop: &EventLoop<'_>| {
+                let app = &event_loop.sessions[0].app;
+                (app.task_picker.is_open(), app.resolve_render_chat())
+            };
+            let buffer = draw(&mut event_loop.sessions[0].app, WIDE);
+            assert!(row(&buffer, 0).starts_with(&path), "{}", row(&buffer, 0));
+            assert_eq!(lit(&buffer), child_name);
+
+            click_segment(event_loop, host, &child_name);
+            assert_eq!(state(event_loop), (true, child_chat));
+            let app = &mut event_loop.sessions[0].app;
+            assert!(app.task_picker.select(0));
+            publish(event_loop, host);
+            let buffer = draw(&mut event_loop.sessions[0].app, WIDE);
+            assert_eq!(state(event_loop), (true, 0));
+            assert!(
+                row(&buffer, 0).starts_with(&path),
+                "a preview leaves the path alone: {}",
+                row(&buffer, 0)
+            );
+            assert_eq!(lit(&buffer), MAIN_NAME);
+
+            click_segment(event_loop, host, &child_name);
+            assert_eq!(state(event_loop), (false, child_chat));
+
+            let buffer = click_segment(event_loop, host, MAIN_NAME);
+            assert_eq!(state(event_loop), (false, 0));
+            assert_eq!(event_loop.sessions[0].app.active_chat, 0);
+            assert!(!row(&buffer, 0).contains(&child_name));
         },
     );
 }

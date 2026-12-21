@@ -20,7 +20,6 @@ local RETRY_ERROR = "status_retry_error"
 local RETRY_INFO = "status_retry_info"
 local ACCENT = "accent"
 local SPINNER_STYLE = "spinner"
-local TASKS_STYLE = "item_desc"
 
 local BASH_PREFIX = "bash"
 local BASH_LABEL = "[BASH]"
@@ -36,7 +35,13 @@ local SWITCH_QUEUED = " [switch queued]"
 local THINKING_PENDING = "?"
 local THINKING_OFF = "[thinking: off]"
 local SESSION_TOTAL = "Σ"
-local SUBAGENT_MARK = "↳ "
+local PATH_SEPARATOR = " › "
+local ELLIPSIS = "…"
+-- The columns of an agent's name in the breadcrumb: at most, and at least
+-- for an ancestor and for the chat at its end.
+local MAX_NAME = 40
+local MIN_ANCESTOR = 4
+local MIN_CURRENT = 16
 local FAST = "[fast]"
 local WORKFLOW = "[workflow]"
 local RESTRICTED = "[restricted]"
@@ -79,8 +84,8 @@ local LAYOUT = {
   auto_scroll = { bar = BOTTOM, side = RIGHT, order = 40, priority = 50 },
   workflow = { bar = BOTTOM, side = RIGHT, order = 70, priority = 60 },
   mode = { bar = BOTTOM, side = RIGHT, order = 80, priority = 80 },
-  badge = { bar = TOP, side = LEFT, order = 10, priority = 70 },
-  tasks = { bar = TOP, side = LEFT, order = 20, priority = 30 },
+  breadcrumb = { bar = TOP, side = LEFT, order = 10, priority = 70, shrink_priority = 45, over_tasks = true },
+  active = { bar = TOP, side = LEFT, order = 20, priority = 65 },
   storage = { bar = TOP, side = RIGHT, order = 10, priority = 50, truncate = CUT_END },
   save_error = { bar = TOP, side = RIGHT, order = 20, priority = 50, truncate = CUT_END },
   total_cost = { bar = TOP, side = RIGHT, order = 30, priority = 40 },
@@ -96,9 +101,10 @@ M.ACTIONS = {
   model = "model_picker",
   thinking = "thinking_menu",
   permission = "permission_menu",
-  badge = "tasks",
-  tasks = "tasks",
+  active = "tasks",
 }
+-- Its clicks name a segment, so `init.lua` runs them itself.
+M.BREADCRUMB = "breadcrumb"
 
 local function item(name, content, style)
   local spec = { content = content, style = style }
@@ -136,12 +142,101 @@ function M.thinking_label(thinking, supported)
   return nil
 end
 
--- `[name]`, or `[↳ name]` in the accent for a subagent.
-function M.badge(agent)
-  if agent.subagent then
-    return "[" .. SUBAGENT_MARK .. agent.name .. "]", ACCENT
+-- {name} in at most {width} columns.
+local function cut(name, width)
+  if makima.ui.display_width(name) <= width then
+    return name
   end
-  return "[" .. agent.name .. "]", DIM
+  return makima.ui.truncate_text(name, width - 1).head:gsub("%s+$", "") .. ELLIPSIS
+end
+
+-- The views from the main chat down to {id}, which {agents} holds by id.
+local function path_to(id, agents)
+  local path = {}
+  local agent = agents[id]
+  while agent do
+    table.insert(path, 1, agent)
+    agent = agent.parent and agents[agent.parent]
+  end
+  return path
+end
+
+-- {path} as spans, one clickable segment per agent and the one on screen
+-- ({shown}) lit. Ancestors' names take {ancestor} columns and the last one
+-- {current}. The segments {from} to {to} collapse into a mark that stands
+-- for the last of them.
+local function path_spans(path, shown, ancestor, current, from, to)
+  local spans = {}
+  local lit = false
+  for index, agent in ipairs(path) do
+    lit = lit or (#path > 1 and agent.agent == shown)
+    local collapsed = from and index >= from and index <= to
+    if not collapsed or index == to then
+      if #spans > 0 then
+        spans[#spans + 1] = { text = PATH_SEPARATOR, style = DIM, dim = true }
+      end
+      spans[#spans + 1] = {
+        text = collapsed and ELLIPSIS or cut(agent.name, index == #path and current or ancestor),
+        id = agent.agent,
+        style = lit and ACCENT or DIM,
+        bold = lit,
+      }
+      lit = false
+    end
+  end
+  return spans
+end
+
+-- The path to the chat {session} has open. Previewing in the task switcher
+-- lights another segment and leaves the path alone, so no segment moves under
+-- the pointer. In a narrow bar the longest ancestors shorten first, then they
+-- collapse from the second one on, and the open chat's name is cut last.
+function M.breadcrumb(session, agents)
+  local path = path_to(session.active_agent, agents)
+  if #path == 0 then
+    return nil
+  end
+  local shown = session.displayed_agent
+  local last = #path
+  local longest = 0
+  for index = 1, last - 1 do
+    longest = math.max(longest, math.min(makima.ui.display_width(path[index].name), MAX_NAME))
+  end
+  local shorter = {}
+  local function add(...)
+    shorter[#shorter + 1] = path_spans(path, shown, ...)
+  end
+  for width = longest - 1, MIN_ANCESTOR, -1 do
+    add(width, MAX_NAME)
+  end
+  for to = 2, last - 1 do
+    add(MIN_ANCESTOR, MAX_NAME, 2, to)
+  end
+  local from = last > 1 and 1 or nil
+  if from then
+    add(MIN_ANCESTOR, MAX_NAME, from, last - 1)
+  end
+  local current = math.min(makima.ui.display_width(path[last].name), MAX_NAME)
+  for width = current - 1, MIN_CURRENT, -1 do
+    add(MIN_ANCESTOR, width, from, last - 1)
+  end
+  local spec = item(M.BREADCRUMB, path_spans(path, shown, MAX_NAME, MAX_NAME))
+  spec.shorter = #shorter > 0 and shorter or nil
+  return spec
+end
+
+-- `N` and a spinner while {session} has agents with a turn running, the main
+-- one and the one on screen included.
+local function active_agents(session, agents)
+  local count = 0
+  for _, agent in pairs(agents) do
+    if agent.session_id == session.session_id and agent.status == STREAMING then
+      count += 1
+    end
+  end
+  if count > 0 then
+    return item("active", { { tostring(count) }, { spinner = true } }, SPINNER_STYLE)
+  end
 end
 
 -- {cwd}, with {home} as `~`, and `:branch` when there is one.
@@ -226,19 +321,13 @@ local function storage(view)
   return item("storage", spans, ERROR)
 end
 
-local function tasks_hint(session)
-  if session.running_tasks > 0 then
-    return string.format("(%s to see %d tasks)", session.tasks_key, session.running_tasks)
-  end
-  return string.format("(%s to see tasks)", session.tasks_key)
-end
-
--- The items of {session}, by name. {active} is the view of the chat the
--- session has open, and {home} the directory shown as `~`.
-function M.session_items(session, active, home)
+-- The items of {session}, by name. {agents} holds the agents' views by id,
+-- and {home} is the directory shown as `~`.
+function M.session_items(session, agents, home)
   local items = {
+    breadcrumb = M.breadcrumb(session, agents),
+    active = active_agents(session, agents),
     permission = item("permission", session.yolo and YOLO or NORMAL, session.yolo and YOLO_STYLE or DIM),
-    tasks = item("tasks", tasks_hint(session), TASKS_STYLE),
     cwd = item("cwd", M.cwd_label(session.cwd, session.branch, home), DIM),
   }
   if not session.storage.connected then
@@ -252,9 +341,6 @@ function M.session_items(session, active, home)
   end
   if session.restricted then
     items.restricted = item("restricted", RESTRICTED, DIM)
-  end
-  if active then
-    items.badge = item("badge", M.badge(active))
   end
   return items
 end

@@ -312,7 +312,7 @@ impl App {
             .map(|(_, rect)| *rect)
     }
 
-    pub(super) fn resolve_render_chat(&self) -> usize {
+    pub(crate) fn resolve_render_chat(&self) -> usize {
         self.task_picker
             .selected_item()
             .map_or(self.active_chat, |entry| entry.chat_index)

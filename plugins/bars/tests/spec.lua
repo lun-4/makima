@@ -6,6 +6,7 @@ local SESSION = "s1"
 local OTHER_SESSION = "s2"
 local MAIN = "a1"
 local CHILD = "a2"
+local GRANDCHILD = "a3"
 local HOME = "/home/user"
 
 local function text(content)
@@ -14,7 +15,8 @@ local function text(content)
   end
   local parts = {}
   for _, span in ipairs(content) do
-    parts[#parts + 1] = span[1]
+    parts[#parts + 1] = span.text
+      or span[1]
       or (span.countdown_to and "<countdown>")
       or (span.elapsed_since and "<elapsed>")
       or "<spinner>"
@@ -113,14 +115,131 @@ case("mode_styles", function()
   eq(style("review"), "mode_custom")
 end)
 
-case("subagent_badge", function()
-  local child = agent_view({ agent = CHILD, name = "reviewer", subagent = true })
-  local badge = bars.session_items(session_view(), child, HOME).badge
-  eq(badge.content, "[↳ reviewer]")
-  eq(badge.style, "accent")
-  badge = bars.session_items(session_view(), agent_view(), HOME).badge
-  eq(badge.content, "[Main]")
-  eq(badge.style, "status_dim")
+-- Views by agent id, as the plugin keeps them.
+local function by_id(...)
+  local agents = {}
+  for _, view in ipairs({ ... }) do
+    agents[view.agent] = view
+  end
+  return agents
+end
+
+-- Main, a child of it and a child of that, with the names given.
+local function family(child, grandchild)
+  return by_id(
+    agent_view(),
+    agent_view({ agent = CHILD, name = child, subagent = true, parent = MAIN }),
+    agent_view({ agent = GRANDCHILD, name = grandchild, subagent = true, parent = CHILD })
+  )
+end
+
+local function crumbs(agents, fields)
+  return bars.breadcrumb(session_view(fields), agents)
+end
+
+-- The id of the one lit segment of {content}, or nil.
+local function lit(content)
+  local found
+  for _, span in ipairs(content) do
+    eq(span.bold == true, span.style == "accent", "a lit segment is bold and in the accent")
+    if span.bold then
+      eq(found, nil, "one segment is lit")
+      found = span.id
+    end
+  end
+  return found
+end
+
+case("breadcrumb_runs_from_main_to_the_open_chat", function()
+  local agents = family("research", "grep callers")
+  local item = crumbs(agents, { active_agent = GRANDCHILD, displayed_agent = GRANDCHILD })
+  eq(text(item.content), "Main › research › grep callers")
+  local ids = {}
+  for _, span in ipairs(item.content) do
+    ids[#ids + 1] = span.id or "-"
+  end
+  eq(table.concat(ids, " "), "a1 - a2 - a3", "each agent is a segment of its own, and chevrons are not")
+  eq(lit(item.content), GRANDCHILD)
+  eq(text(crumbs(agents, { active_agent = CHILD, displayed_agent = CHILD }).content), "Main › research")
+end)
+
+case("breadcrumb_of_the_main_chat_alone_is_quiet", function()
+  local item = crumbs(family("research", "grep callers"))
+  eq(text(item.content), "Main")
+  eq(lit(item.content), nil)
+  eq(item.content[1].style, "status_dim")
+  eq(item.shorter, nil)
+end)
+
+case("previewing_lights_another_segment_of_the_same_path", function()
+  local agents = family("research", "grep callers")
+  agents.other = agent_view({ agent = "other", name = "other", subagent = true, parent = MAIN })
+  local function preview(shown)
+    local item = crumbs(agents, { active_agent = GRANDCHILD, displayed_agent = shown })
+    eq(text(item.content), "Main › research › grep callers")
+    return lit(item.content)
+  end
+  eq(preview(MAIN), MAIN)
+  eq(preview(CHILD), CHILD)
+  eq(preview("other"), nil, "a chat off the path lights nothing")
+end)
+
+case("breadcrumb_shortens_ancestors_then_collapses_then_cuts_the_open_chat", function()
+  local agents = family("research", "grep every caller")
+  local item = crumbs(agents, { active_agent = GRANDCHILD, displayed_agent = GRANDCHILD })
+  local shown = {}
+  for _, content in ipairs(item.shorter) do
+    shown[#shown + 1] = text(content)
+    eq(content[#content].id, GRANDCHILD, "the open chat keeps its segment")
+    eq(lit(content), GRANDCHILD)
+  end
+  eq(
+    table.concat(shown, "\n"),
+    table.concat({
+      "Main › resear… › grep every caller",
+      "Main › resea… › grep every caller",
+      "Main › rese… › grep every caller",
+      "Main › res… › grep every caller",
+      "Main › … › grep every caller",
+      "… › grep every caller",
+      "… › grep every call…",
+    }, "\n")
+  )
+end)
+
+case("a_collapsed_mark_stands_for_the_nearest_hidden_ancestor", function()
+  local agents = family("research", "grep callers")
+  local function mark(shown)
+    local shorter = crumbs(agents, { active_agent = GRANDCHILD, displayed_agent = shown }).shorter
+    for _, content in ipairs(shorter) do
+      if content[1].text == "…" then
+        return content
+      end
+    end
+  end
+  eq(mark(GRANDCHILD)[1].id, CHILD)
+  eq(lit(mark(MAIN)), CHILD, "the mark lights for any chat it hides")
+end)
+
+case("breadcrumb_cuts_by_display_width", function()
+  local item = crumbs(family("研究する人研究する人", "x"), { active_agent = CHILD, displayed_agent = CHILD })
+  eq(text(item.shorter[#item.shorter]), "… › 研究する人研究…")
+  item = crumbs(family(string.rep("n", 60), "x"), { active_agent = CHILD, displayed_agent = CHILD })
+  eq(text(item.content), "Main › " .. string.rep("n", 39) .. "…", "a runaway name has a limit")
+end)
+
+case("active_count_covers_every_agent_of_the_session", function()
+  local function count(...)
+    return bars.session_items(session_view(), by_id(...), HOME).active
+  end
+  local main = agent_view({ status = "streaming" })
+  local child = agent_view({ agent = CHILD, subagent = true, status = "streaming" })
+  local idle = agent_view({ agent = GRANDCHILD, subagent = true })
+  local elsewhere = agent_view({ agent = "a4", session_id = OTHER_SESSION, status = "streaming" })
+  eq(count(agent_view(), idle, elsewhere), nil)
+  eq(text(count(main, idle, elsewhere).content), "1<spinner>")
+  eq(text(count(main, child, idle, elsewhere).content), "2<spinner>")
+  eq(count(main).style, "spinner", "the same colour as the bottom bar's spinner")
 end)
 
 case("cwd_collapses_home_and_names_the_branch", function()
@@ -136,8 +255,7 @@ local DEFAULT_ITEMS = {
   context = { "bottom", "left", 40, 40, nil, nil, nil, "12.0k/200.0k (6%)" },
   cost = { "bottom", "left", 50, 35, nil, nil, nil, "$0.250" },
   mode = { "bottom", "right", 80, 80, nil, nil, nil, "build" },
-  badge = { "top", "left", 10, 70, nil, nil, nil, "[Main]" },
-  tasks = { "top", "left", 20, 30, nil, nil, nil, "(Ctrl+X to see tasks)" },
+  breadcrumb = { "top", "left", 10, 70, nil, nil, nil, "Main" },
   permission = { "top", "right", 50, 80, nil, nil, true, "[normal]" },
   cwd = { "top", "right", 60, 60, "start", 8, nil, "~/projects/makima:main" },
 }
@@ -163,7 +281,7 @@ end
 
 local function all_items(agent, session)
   local built = bars.agent_items(agent, session)
-  for name, item in pairs(bars.session_items(session, agent, HOME)) do
+  for name, item in pairs(bars.session_items(session, by_id(agent), HOME)) do
     built[name] = item
   end
   return built
@@ -187,7 +305,7 @@ case("every_item_in_place", function()
   expected.total_cost = { "top", "right", 30, 40, nil, nil, nil, "Σ$1.500" }
   expected.restricted = { "top", "right", 40, 80, nil, nil, true, "[restricted]" }
   expected.permission = { "top", "right", 50, 80, nil, nil, true, "[yolo]" }
-  expected.tasks = { "top", "left", 20, 30, nil, nil, nil, "(Ctrl+X to see 1 tasks)" }
+  expected.active = { "top", "left", 20, 65, nil, nil, nil, "1<spinner>" }
   local agent = agent_view({
     status = "streaming",
     model = { id = "test-model", switch_queued = true },
@@ -221,8 +339,7 @@ case("spinner_only_while_busy", function()
 end)
 
 case("session_total_needs_another_chat", function()
-  eq(bars.session_items(session_view({ total_cost = 1.5 }), nil, HOME).total_cost, nil)
-  eq(bars.session_items(session_view({ total_cost = 1.5 }), nil, HOME).badge, nil)
+  eq(bars.session_items(session_view({ total_cost = 1.5 }), {}, HOME).total_cost, nil)
 end)
 
 -- The plugin itself, against fake views and a recording bar.
@@ -244,6 +361,10 @@ makima.ui.bar.update = function(batch)
 end
 makima.ui.action = function(name, opts)
   actions[#actions + 1] = { name, opts.anchor }
+  return true
+end
+makima.ui.focus_agent = function(ref)
+  actions[#actions + 1] = { "focus_agent", nil, ref }
   return true
 end
 makima.api.create_autocmd = function(event, spec)
@@ -278,7 +399,7 @@ case("seeds_from_view_lists", function()
   local batch = batches[1]
   eq(batch[MAIN .. "/model"].scope.agent, MAIN_REF)
   eq(batch[SESSION .. "/permission"].scope.session, SESSION)
-  eq(batch[SESSION .. "/badge"].content, "[Main]")
+  eq(text(batch[SESSION .. "/breadcrumb"].content), "Main")
 end)
 
 case("each_view_event_publishes_one_batch", function()
@@ -286,18 +407,63 @@ case("each_view_event_publishes_one_batch", function()
   eq(#batches, 0, "nothing to seed without a UI")
   autocmds.SessionViewChanged({ data = session_view() })
   eq(#batches, 1)
-  eq(batches[1][SESSION .. "/badge"], nil, "the badge waits for the active chat's view")
+  eq(batches[1][SESSION .. "/breadcrumb"], nil, "the breadcrumb waits for the active chat's view")
   autocmds.AgentViewChanged({ data = agent_view(), agent = handle(MAIN_REF) })
   eq(#batches, 2)
   eq(batches[2][MAIN .. "/mode"].content, "build")
-  eq(batches[2][SESSION .. "/badge"].content, "[Main]")
-  autocmds.AgentViewChanged({
-    data = agent_view({ agent = CHILD, name = "reviewer", subagent = true }),
-    agent = handle(CHILD_REF),
-  })
+  eq(text(batches[2][SESSION .. "/breadcrumb"].content), "Main")
+  local child = { agent = CHILD, name = "reviewer", subagent = true, parent = MAIN }
+  autocmds.AgentViewChanged({ data = agent_view(child), agent = handle(CHILD_REF) })
   eq(#batches, 3)
-  eq(batches[3][SESSION .. "/badge"], nil, "another chat leaves the session's items alone")
   eq(batches[3][CHILD .. "/model"].scope.agent, CHILD_REF)
+  child.cost = 9
+  autocmds.AgentViewChanged({ data = agent_view(child), agent = handle(CHILD_REF) })
+  eq(batches[4][SESSION .. "/breadcrumb"], nil, "what the top bar does not show leaves it alone")
+  child.status = "streaming"
+  autocmds.AgentViewChanged({ data = agent_view(child), agent = handle(CHILD_REF) })
+  eq(text(batches[5][SESSION .. "/active"].content), "1<spinner>", "another chat counts too")
+  child.closed = true
+  autocmds.AgentViewChanged({ data = agent_view(child), agent = handle(CHILD_REF) })
+  eq(batches[6][SESSION .. "/active"], false)
+end)
+
+case("renaming_an_ancestor_redraws_the_breadcrumb", function()
+  local child = { agent = CHILD, name = "reviewer", subagent = true, parent = MAIN }
+  setup({ session_view({ active_agent = CHILD, displayed_agent = CHILD }) }, {
+    { view = agent_view(), agent = MAIN_REF },
+    { view = agent_view(child), agent = CHILD_REF },
+  })
+  eq(text(batches[1][SESSION .. "/breadcrumb"].content), "Main › reviewer")
+  autocmds.AgentViewChanged({ data = agent_view({ name = "Root" }), agent = handle(MAIN_REF) })
+  eq(text(batches[2][SESSION .. "/breadcrumb"].content), "Root › reviewer")
+end)
+
+case("a_parent_that_arrives_late_extends_the_breadcrumb", function()
+  local child = { agent = CHILD, name = "reviewer", subagent = true }
+  setup({ session_view({ active_agent = CHILD, displayed_agent = CHILD }) }, {
+    { view = agent_view(), agent = MAIN_REF },
+    { view = agent_view(child), agent = CHILD_REF },
+  })
+  eq(text(batches[1][SESSION .. "/breadcrumb"].content), "reviewer")
+  child.parent = MAIN
+  autocmds.AgentViewChanged({ data = agent_view(child), agent = handle(CHILD_REF) })
+  eq(text(batches[2][SESSION .. "/breadcrumb"].content), "Main › reviewer")
+end)
+
+case("a_breadcrumb_click_switches_and_the_open_chat_toggles_the_switcher", function()
+  local child = { agent = CHILD, name = "reviewer", subagent = true, parent = MAIN }
+  setup({ session_view({ active_agent = CHILD, displayed_agent = CHILD }) }, {
+    { view = agent_view(), agent = MAIN_REF },
+    { view = agent_view(child), agent = CHILD_REF },
+  })
+  local breadcrumb = batches[1][SESSION .. "/breadcrumb"]
+  eq(breadcrumb.over_tasks, true)
+  breadcrumb.on_click(MAIN)
+  eq(actions[1][1], "focus_agent")
+  eq(actions[1][3], MAIN_REF)
+  breadcrumb.on_click(CHILD)
+  eq(actions[2][1], "tasks")
+  eq(#actions, 2)
 end)
 
 case("dropped_items_are_cleared", function()
@@ -337,15 +503,16 @@ case("closed_views_clear_their_items", function()
 end)
 
 case("clicks_run_the_item_action_anchored_to_it", function()
-  setup({ session_view() }, { { view = agent_view({ thinking_supported = true }), agent = MAIN_REF } })
+  local main = agent_view({ thinking_supported = true, status = "streaming" })
+  setup({ session_view() }, { { view = main, agent = MAIN_REF } })
   local batch = batches[1]
+  batch[SESSION .. "/breadcrumb"] = nil
   local expected = {
     [MAIN .. "/mode"] = "mode_menu",
     [MAIN .. "/model"] = "model_picker",
     [MAIN .. "/thinking"] = "thinking_menu",
     [SESSION .. "/permission"] = "permission_menu",
-    [SESSION .. "/badge"] = "tasks",
-    [SESSION .. "/tasks"] = "tasks",
+    [SESSION .. "/active"] = "tasks",
   }
   for id, item in pairs(batch) do
     eq(item.on_click ~= nil, expected[id] ~= nil, id)
