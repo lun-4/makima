@@ -3381,7 +3381,8 @@ impl App {
             self.chats[chat_idx].set_pending_turn_usage(tc.usage.format(tc.cost));
             if let Some(tool_id) = &subagent_id {
                 let formatted = tc.usage.format_sum_cost(self.chats[chat_idx].cost);
-                self.chats[0].set_tool_turn_usage(tool_id, formatted);
+                let parent = self.parent_chat(self.chats[chat_idx].parent_agent_id);
+                self.chats[parent].set_tool_turn_usage(tool_id, formatted);
             }
         }
 
@@ -3544,6 +3545,12 @@ impl App {
         self.chats[chat_idx].push_post(post);
     }
 
+    /// The chat whose task header stands for a child of {parent}: the main
+    /// one when the parent is unknown.
+    fn parent_chat(&self, parent: Option<AgentId>) -> usize {
+        parent.and_then(|id| self.chat_of(id)).unwrap_or(0)
+    }
+
     fn resolve_or_create_chat(&mut self, subagent: &SubagentInfo) -> usize {
         let name = || {
             self.root_agent
@@ -3574,9 +3581,10 @@ impl App {
         self.agent_chat_index.insert(subagent.agent_id, idx);
         self.observed_live_agents.insert(subagent.agent_id);
         let name = name();
-        self.chats[0].update_tool_summary(id, &name);
+        let parent = self.parent_chat(subagent.parent_agent_id);
+        self.chats[parent].update_tool_summary(id, &name);
         if let Some(ref model) = subagent.model {
-            self.chats[0].update_tool_model(id, &model.to_string());
+            self.chats[parent].update_tool_model(id, &model.to_string());
         }
         let mut chat = Chat::new(
             name,

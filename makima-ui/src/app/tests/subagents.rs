@@ -378,6 +378,43 @@ fn subagent_turn_complete_updates_matching_parent_header_with_last_turn() {
     assert_eq!(app.chats[0].tool_turn_usage("task2"), None);
 }
 
+/// A nested subagent describes itself on the task header in its parent's chat,
+/// as a direct child does in the main chat.
+#[test]
+fn nested_subagent_updates_the_header_in_its_parents_chat() {
+    const NESTED_ID: &str = "nested-task";
+    const NESTED_NAME: &str = "grep callers";
+    const NESTED_MODEL: &str = "nested-model";
+    let mut app = streaming_app();
+    let child = subagent_info(TASK_ID, SUBAGENT_NAME);
+    let model = ModelId::new(TEST_MODEL_PROVIDER, NESTED_MODEL);
+    let mut nested = subagent_info(NESTED_ID, NESTED_NAME);
+    nested.parent_agent_id = Some(child.agent_id);
+    nested.model = Some(model.clone());
+    for (event, subagent) in [
+        (tool_start(NESTED_ID, TASK_SPAWN_TOOL_NAME), child),
+        (turn_complete(SUB_TOKENS, model, SUB_COST), nested),
+    ] {
+        app.update(Msg::Agent(Box::new(Envelope {
+            event,
+            subagent: Some(subagent),
+            identity: Some(work_identity(1)),
+        })));
+    }
+
+    let parent = &app.chats[1];
+    let header = (0..parent.message_count())
+        .filter_map(|index| parent.message_at(index))
+        .find(|message| matches!(&message.role, DisplayRole::Tool(tool) if tool.id == NESTED_ID))
+        .unwrap();
+    assert_eq!(header.text, NESTED_NAME);
+    assert!(header.annotation.as_ref().unwrap().contains(NESTED_MODEL));
+    assert_eq!(
+        parent.tool_turn_usage(NESTED_ID),
+        Some(sub_usage_text().as_str())
+    );
+}
+
 #[test_case(false ; "plain_tool_takes_the_parent_turn")]
 #[test_case(true  ; "subagent_stamp_is_not_overwritten")]
 fn parent_turn_flush_stamps_the_last_unstamped_tool(subagent_ran: bool) {
