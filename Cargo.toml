@@ -55,6 +55,7 @@ tree-sitter-rust = { workspace = true }
 
 [workspace]
 members = [
+  "cordis-graph",
   "makima-acp",
   "makima-domain",
   "makima-agent",
@@ -88,6 +89,7 @@ repository = "https://github.com/lun-4/makima"
 rust-version = "1.98"
 
 [workspace.dependencies]
+cordis-graph = { path = "cordis-graph" }
 makima-agent = { path = "makima-agent" }
 makima-domain = { path = "makima-domain" }
 makima-acp = { path = "makima-acp" }
@@ -169,6 +171,8 @@ windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
 nucleo = "0.5"
 nucleo-matcher = "0.3"
 open = "5"
+pretty_assertions = "1"
+proptest = "1"
 criterion = { version = "0.5", features = ["html_reports"] }
 etcetera = "0.11"
 dotenvy = "0.15"
