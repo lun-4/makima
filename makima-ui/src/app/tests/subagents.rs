@@ -1265,7 +1265,7 @@ fn subagent_closed_marks_despawned_and_rejects_input() {
     assert_eq!(app.chats[chat_idx].last_message_text(), CANCELLED_TEXT);
 
     match app.submit_prompt(queued_msg("poke")) {
-        SubmitOutcome::Rejected(e) => assert_eq!(e, crate::app::queue::NO_SUBAGENT_ERR),
+        SubmitOutcome::Rejected(e) => assert_eq!(e, crate::app::queue::CLOSED_AGENT_ERR),
         _ => panic!("closed subagent must reject, not start a main turn"),
     }
     assert!(

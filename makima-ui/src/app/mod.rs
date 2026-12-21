@@ -144,7 +144,6 @@ pub(crate) use queue::{
 pub(crate) use session::session_has_content;
 use session_state::{ConfigSource, SessionState};
 
-const CANCEL_MSG: &str = "Cancelled.";
 pub(crate) const COMPACTION_FAILED: &str = "Compaction failed";
 const FLASH_COPIED: &str = "Copied selection";
 /// Presentation reserved for re-bake replies. They belong to no agent run, so
@@ -2984,7 +2983,7 @@ impl App {
         let class = classify_input(&sub.text);
         if !matches!(class, SlashClass::Command(_)) {
             if self.active_subagent_closed() {
-                self.notify(Notice::error(queue::NO_SUBAGENT_ERR));
+                self.notify(Notice::error(queue::CLOSED_AGENT_ERR));
                 return vec![];
             }
             if let Some(target) = self.focused_input_target()
@@ -3047,7 +3046,7 @@ impl App {
             .target_agent(&self.command_target)
             .filter(|target| Some(target.id()) == self.selected_agent_id())
         else {
-            self.notify(Notice::error(queue::NO_SUBAGENT_ERR));
+            self.notify(Notice::error(queue::CLOSED_AGENT_ERR));
             return Vec::new();
         };
         let run_id = self.run_id;
@@ -3072,8 +3071,10 @@ impl App {
         self.close_all_overlays();
         self.input_queue.clear();
         self.active_input = None;
-        self.main_chat()
-            .push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
+        self.main_chat().push(DisplayMessage::new(
+            DisplayRole::Error,
+            CANCELLED_TEXT.into(),
+        ));
         self.status = Status::Idle;
         vec![Action::CancelAgent]
     }

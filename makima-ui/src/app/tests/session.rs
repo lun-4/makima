@@ -655,7 +655,7 @@ fn restored_task_keyboard_submission_never_reaches_main(missing_identity: bool) 
     assert!(app.queue.root_text_messages().is_empty());
     assert!(matches!(
         app.submit_prompt(queued_msg(INPUT)),
-        SubmitOutcome::Rejected(error) if error == crate::app::queue::NO_SUBAGENT_ERR
+        SubmitOutcome::Rejected(error) if error == crate::app::queue::CLOSED_AGENT_ERR
     ));
     const SHELL_INPUT: &str = "!pwd";
     app.input_box.set_input(SHELL_INPUT.into());

@@ -28,7 +28,7 @@ pub(crate) const RESTORE_IN_PROGRESS: &str = "Session restore is in progress";
 pub(crate) const REPLACEMENT_IN_PROGRESS: &str =
     "This tab is opening another session; your prompt is kept";
 pub(crate) const EMPTY_PROMPT_ERR: &str = "prompt is empty";
-pub(crate) const NO_SUBAGENT_ERR: &str = "subagent is no longer accepting messages";
+pub(crate) const CLOSED_AGENT_ERR: &str = "This agent is no longer accepting messages";
 
 pub(crate) enum SubmitOutcome {
     Started(Vec<Action>),
@@ -260,10 +260,10 @@ impl App {
 
     fn submit_to_focused_actor(&mut self, msg: QueuedMessage) -> SubmitOutcome {
         if self.active_subagent_closed() {
-            return SubmitOutcome::Rejected(NO_SUBAGENT_ERR.into());
+            return SubmitOutcome::Rejected(CLOSED_AGENT_ERR.into());
         }
         let Some(target) = self.focused_input_target() else {
-            return SubmitOutcome::Rejected(NO_SUBAGENT_ERR.into());
+            return SubmitOutcome::Rejected(CLOSED_AGENT_ERR.into());
         };
         let input = self.build_agent_input(&msg);
         match self.admit_user_turn(&target, input, Some(msg.text)) {
