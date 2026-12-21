@@ -510,6 +510,7 @@ async fn session(ws: &mut Ws, inbox: &Receiver<Call>) -> Ended {
             Step::Call(Some(Call { request, reply })) => {
                 let id = next_id;
                 next_id += 1;
+                let debug_started = std::time::Instant::now();
                 let frame = match encode(id, request) {
                     Ok(frame) => frame,
                     Err(error) => {
@@ -517,7 +518,14 @@ async fn session(ws: &mut Ws, inbox: &Receiver<Call>) -> Ended {
                         continue;
                     }
                 };
-                if !send(ws, Message::text(frame)).await {
+                let debug_len = frame.len();
+                let debug_encoded = debug_started.elapsed();
+                let sent = send(ws, Message::text(frame)).await;
+                eprintln!(
+                    "DEBUG call {id}: {debug_len} bytes, encode {debug_encoded:?}, total {:?}, sent {sent}",
+                    debug_started.elapsed()
+                );
+                if !sent {
                     return Ended::Lost;
                 }
                 pending.insert(id, reply);
@@ -536,12 +544,22 @@ async fn session(ws: &mut Ws, inbox: &Receiver<Call>) -> Ended {
 /// `false` once the connection is lost, including a server that stopped
 /// reading without closing it.
 async fn send(ws: &mut Ws, message: Message) -> bool {
-    async { ws.send(message).await.is_ok() }
-        .or(async {
-            Timer::after(SEND_TIMEOUT).await;
-            false
-        })
-        .await
+    let debug_started = std::time::Instant::now();
+    async {
+        let result = ws.send(message).await;
+        eprintln!(
+            "DEBUG ws.send returned {:?} after {:?}",
+            result.as_ref().err(),
+            debug_started.elapsed()
+        );
+        result.is_ok()
+    }
+    .or(async {
+        Timer::after(SEND_TIMEOUT).await;
+        eprintln!("DEBUG send timer fired after {:?}", debug_started.elapsed());
+        false
+    })
+    .await
 }
 
 fn encode(id: u64, request: Request) -> Result<String, StoreError> {
