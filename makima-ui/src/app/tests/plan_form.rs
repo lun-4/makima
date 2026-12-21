@@ -1379,7 +1379,6 @@ fn subagent_history_finishes_workflow_chat() {
         1,
     ));
     assert!(app.chats[1].is_finished());
-    assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
 }
 
 #[test]
@@ -1430,7 +1429,6 @@ fn stamped_child_tool_done_does_not_finish_the_child_turn() {
         identity: Some(work_identity(1)),
     })));
     assert!(app.chats[1].is_finished());
-    assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
 }
 
 #[test]
@@ -1467,7 +1465,7 @@ fn outer_task_done_does_not_duplicate_stamped_child_completion() {
     }))));
 
     assert_eq!(app.chats[1].message_count(), count_after_outcome);
-    assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
+    assert_eq!(app.chats[1].last_message_text(), "answer");
 }
 
 #[test]
@@ -1858,7 +1856,7 @@ fn focused_agent_status_independent_of_root(root_busy: bool) {
         Status::Idle
     };
     assert!(app.focused_streaming());
-    app.chats[1].mark_finished(DisplayRole::Done, DONE_TEXT);
+    app.chats[1].finish();
     assert!(!app.focused_streaming());
 }
 
@@ -1917,7 +1915,7 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
                         };
                         app.active_chat = usize::from(child);
                         if !selected_busy {
-                            app.chats[1].mark_finished(DisplayRole::Done, DONE_TEXT);
+                            app.chats[1].finish();
                         }
                         app.sync_focused_queue();
                         if child && selected_busy {
@@ -2017,7 +2015,7 @@ fn subagent_view_does_not_leak_root_state(root_busy: bool, child_busy: bool) {
     app.run_model = Some(ModelId::new(TEST_MODEL_PROVIDER, "old-root-model"));
     app.chats[1].model_id = Some(ModelId::new(TEST_MODEL_PROVIDER, CHILD_MODEL));
     if !child_busy {
-        app.chats[1].mark_finished(DisplayRole::Done, DONE_TEXT);
+        app.chats[1].finish();
     }
     assert_eq!(agent_view(&app, 0).model.switch_queued, root_busy);
     app.active_chat = 1;

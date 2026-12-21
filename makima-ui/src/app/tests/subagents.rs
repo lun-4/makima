@@ -474,18 +474,22 @@ fn cancel_preserves_descendant_chats_and_indices() {
     assert!(!app.chats[1].streaming_text_is_empty());
 }
 
-#[test_case(|app: &mut App| finish_subagent_task(app, false), DONE_TEXT,      &DisplayRole::Done  ; "task_success")]
-#[test_case(|app: &mut App| finish_subagent_task(app, true),  "result",       &DisplayRole::Error ; "task_failure")]
-fn subagent_terminal_marker(
-    terminate: fn(&mut App),
+/// A completed turn ends on the reply itself, which the task switcher shows
+/// as the row's snippet. A failed one adds its error.
+#[test_case(false, "x", &DisplayRole::Assistant ; "task_success")]
+#[test_case(true, "result", &DisplayRole::Error ; "task_failure")]
+fn subagent_end_adds_a_row_only_on_failure(
+    failed: bool,
     expected_text: &str,
     expected_role: &DisplayRole,
 ) {
     let mut app = app_with_subagent();
-    terminate(&mut app);
+    finish_subagent_task(&mut app, failed);
+    assert!(app.chats[1].is_finished());
     assert_eq!(app.chats[1].last_message_text(), expected_text);
     assert_eq!(app.chats[1].last_message_role(), Some(expected_role));
-    assert_ne!(app.chats[0].last_message_role(), Some(expected_role));
+    let row = &app.task_entries()[1];
+    assert_eq!(row.snippet, expected_text);
 }
 
 #[test_case(error_app  as fn(&mut App) ; "error")]
@@ -496,7 +500,6 @@ fn subagent_already_done_not_double_marked(terminate: fn(&mut App)) {
     let count_before = app.chats[1].message_count();
     terminate(&mut app);
     assert_eq!(app.chats[1].message_count(), count_before);
-    assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
 }
 
 #[test]
@@ -756,7 +759,7 @@ fn task_entries_preserve_hierarchy_with_unknown_ancestry(
         add_picker_agent(&mut app, grandchild, child, "grandchild");
     }
     let child_index = app.agent_chat_index[&child];
-    app.chats[child_index].mark_finished(DisplayRole::Assistant, DONE_TEXT);
+    app.chats[child_index].finish();
     add_picker_agent(&mut app, AgentId::generate(), root, "sibling");
 
     let entries = app.task_entries();
@@ -1322,7 +1325,7 @@ fn subagent_closed_promotes_and_routes_live_root_permission(deferred: bool) {
     assert!(auth.is_empty());
 }
 
-#[test_case(false, DONE_TEXT, &DisplayRole::Done ; "completed")]
+#[test_case(false, "reply", &DisplayRole::Assistant ; "completed")]
 #[test_case(true, "failed", &DisplayRole::Error ; "failed")]
 fn subagent_closed_preserves_terminal_status(
     failed: bool,
@@ -1336,7 +1339,7 @@ fn subagent_closed_preserves_terminal_status(
     if failed {
         app.chats[chat_idx].mark_failed(expected_text);
     } else {
-        app.chats[chat_idx].mark_finished(DisplayRole::Done, expected_text);
+        app.chats[chat_idx].mark_finished(DisplayRole::Assistant, expected_text);
     }
 
     app.update(Msg::Agent(Box::new(Envelope {
@@ -1366,7 +1369,7 @@ fn final_history_after_subagent_closed_leaves_chat_closed() {
         }],
         ..Default::default()
     }];
-    app.chats[chat_idx].mark_finished(DisplayRole::Done, DONE_TEXT);
+    app.chats[chat_idx].finish();
 
     close_input_child(&mut app, &info);
     app.update(Msg::Agent(Box::new(Envelope {
@@ -1413,7 +1416,7 @@ fn turn_complete_after_subagent_closed_only_updates_chat_cost() {
         cache_creation: 10,
         cache_read: 5,
     };
-    app.chats[chat_idx].mark_finished(DisplayRole::Done, DONE_TEXT);
+    app.chats[chat_idx].finish();
 
     close_input_child(&mut app, &info);
     app.update(Msg::Agent(Box::new(Envelope {
@@ -1509,7 +1512,8 @@ fn progress_after_subagent_closed_does_not_reopen_chat() {
     let chat_idx = app.active_chat;
     let agent_id = app.chats[chat_idx].agent_id.unwrap();
     let info = subagent_info_for_agent(agent_id, TASK_ID, "research");
-    app.chats[chat_idx].mark_finished(DisplayRole::Done, DONE_TEXT);
+    app.chats[chat_idx].finish();
+    let last_text = app.chats[chat_idx].last_message_text().to_owned();
 
     close_input_child(&mut app, &info);
     for event in [
@@ -1527,7 +1531,7 @@ fn progress_after_subagent_closed_does_not_reopen_chat() {
 
     app.chats[chat_idx].flush();
     assert!(app.chats[chat_idx].is_finished());
-    assert_eq!(app.chats[chat_idx].last_message_text(), DONE_TEXT);
+    assert_eq!(app.chats[chat_idx].last_message_text(), last_text);
 
     app.update(post_msg(Some(info)));
     assert_last_is_post(&app.chats[chat_idx]);

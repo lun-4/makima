@@ -41,7 +41,6 @@ use crate::repaint::{Cadence, Dirty};
 use crate::theme::ThemesProvider;
 use std::time::SystemTime;
 
-pub(crate) const DONE_TEXT: &str = "Done!";
 pub(crate) const ERROR_TEXT: &str = "Error";
 pub(crate) const CANCELLED_TEXT: &str = "Cancelled";
 /// One notice per streak: a wedged model can spend twenty nudges, and twenty
@@ -646,19 +645,22 @@ impl Chat {
         self.finished = false;
     }
 
+    pub fn finish(&mut self) {
+        self.finished = true;
+        self.messages_panel.flush();
+    }
+
     pub fn mark_finished(&mut self, role: DisplayRole, text: &str) {
         if self.finished {
             return;
         }
-        self.finished = true;
-        self.messages_panel.flush();
+        self.finish();
         self.messages_panel
             .push(DisplayMessage::new(role, text.into()));
     }
 
     pub fn mark_failed(&mut self, text: &str) {
-        self.finished = true;
-        self.messages_panel.flush();
+        self.finish();
         self.messages_panel
             .push(DisplayMessage::new(DisplayRole::Error, text.into()));
     }

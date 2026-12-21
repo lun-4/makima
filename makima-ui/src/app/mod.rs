@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::AppSession;
 use crate::chat::Chat;
-use crate::chat::{CANCELLED_TEXT, ChatEventResult, DONE_TEXT, ERROR_TEXT};
+use crate::chat::{CANCELLED_TEXT, ChatEventResult, ERROR_TEXT};
 use crate::click::{ClickTarget, CompletionGrid, HitRegistry, PickerId, ScrollOwner, Surface};
 use crate::clipboard::{ClipboardState, CopyResult};
 use crate::command_runtime::{CommandRuntime, PreparedCommandTarget};
@@ -3267,7 +3267,7 @@ impl App {
             self.chats[chat_idx].retry_info = None;
             match outcome {
                 makima_agent::TurnOutcome::Completed { .. } => {
-                    self.chats[chat_idx].mark_finished(DisplayRole::Done, DONE_TEXT);
+                    self.chats[chat_idx].finish();
                 }
                 makima_agent::TurnOutcome::Cancelled { .. } => {
                     self.chats[chat_idx].mark_finished(DisplayRole::Error, CANCELLED_TEXT);
@@ -3291,9 +3291,8 @@ impl App {
                 .or_else(|| self.chat_index.get(&tool_use_id).copied());
             if subagent_agent_id.is_none()
                 && let Some(sub_idx) = subagent_chat
-                && !self.chats[sub_idx].is_finished()
             {
-                self.chats[sub_idx].mark_finished(DisplayRole::Done, DONE_TEXT);
+                self.chats[sub_idx].finish();
             }
             self.sync_task_picker();
             return vec![];
@@ -3346,23 +3345,12 @@ impl App {
                 .then(|| self.chat_index.get(&e.id).copied())
                 .flatten();
             if let Some(sub_idx) = sub_idx {
-                let (role, text) = if e.is_error {
+                if e.is_error {
                     let text = e.output.as_text();
-                    let text = if text.is_empty() {
-                        ERROR_TEXT.into()
-                    } else {
-                        text
-                    };
-                    (DisplayRole::Error, text)
+                    let text = if text.is_empty() { ERROR_TEXT } else { &text };
+                    self.chats[sub_idx].mark_finished(DisplayRole::Error, text);
                 } else {
-                    (DisplayRole::Done, DONE_TEXT.into())
-                };
-                if !self.chats[sub_idx].is_finished() {
-                    if e.is_error {
-                        self.chats[sub_idx].mark_failed(&text);
-                    } else {
-                        self.chats[sub_idx].mark_finished(role, &text);
-                    }
+                    self.chats[sub_idx].finish();
                 }
             }
             self.sync_task_picker();
