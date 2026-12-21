@@ -1046,22 +1046,13 @@ fn calls_in_flight_are_bounded_per_connection() {
                 .unwrap();
         }
         ws.send(Message::text(UNKNOWN_METHOD)).await.unwrap();
-        let debug_started = std::time::Instant::now();
         loop {
             let text = match ws.next().await {
                 Some(Ok(Message::Text(text))) => text,
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
-                    eprintln!("DEBUG control frame at {:?}", debug_started.elapsed());
-                    continue;
-                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 other => panic!("the server closed before answering: {other:?}"),
             };
             let reply: RpcResponse = serde_json::from_str(&text).unwrap();
-            eprintln!(
-                "DEBUG reply {:?} at {:?}",
-                reply.id,
-                debug_started.elapsed()
-            );
             if reply.id != Some(HELLO_ID) {
                 return reply;
             }
