@@ -592,6 +592,8 @@ pub enum UiAction {
     WinRestView {
         scroll_top: u16,
     },
+    /// Switches the focused session to this agent's chat.
+    FocusAgent(makima_agent::AgentId),
     /// `anchor` is the handle of the bar item a menu opens next to.
     Builtin {
         action: BuiltinAction,

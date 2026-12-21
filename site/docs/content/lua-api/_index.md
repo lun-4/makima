@@ -8213,6 +8213,35 @@ makima.ui.bar.set("mode", {
 
 ---
 
+### `makima.ui.focus_agent()` {#makima-ui-focus_agent}
+
+```lua
+makima.ui.focus_agent({agent})
+```
+
+Switches the focused session to {agent}'s chat, closing the task switcher
+if it is open. The user sees a warning when the session shows no chat for
+that agent.
+
+**Parameters:**
+
+- `{agent}` ([`AgentRef`](#makima-agent-AgentRef)) The agent, from `agent:ref()` or an entry of `agent_views`.
+
+**Returns:** (`boolean|nil`, `string|nil`) `true` once asked, or nil and an error.
+
+**Example:**
+
+```lua
+for _, entry in ipairs(makima.ui.agent_views() or {}) do
+  if entry.view.status == "streaming" then
+    makima.ui.focus_agent(entry.agent)
+    break
+  end
+end
+```
+
+---
+
 ### `makima.ui.open_editor()` {#makima-ui-open_editor}
 
 ```lua

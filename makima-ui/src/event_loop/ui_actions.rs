@@ -140,6 +140,7 @@ impl UiSink for EventLoop<'_> {
             UiAction::WinRestView { scroll_top } => {
                 self.focused_app().set_scroll_top(scroll_top);
             }
+            UiAction::FocusAgent(agent) => self.focused_app().open_agent_chat(agent),
             UiAction::Builtin { action, anchor } => {
                 let actions = self.focused_app().run_anchored_builtin(action, anchor);
                 self.dispatch(self.focused, actions);

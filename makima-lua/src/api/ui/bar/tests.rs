@@ -690,6 +690,22 @@ fn click_passes_the_span_id(span: Option<&str>, expected: &str) {
     assert_eq!(next_notice(&actions), expected);
 }
 
+#[test]
+fn focus_agent_names_the_referenced_agent() {
+    let (tx, actions) = flume::unbounded();
+    let (lua, _reader) = ui_lua(&[OWNER], Some(tx));
+    let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
+    let root = smol::block_on(manager.create_root(Vec::new(), None, Box::new(MockBackend::STRICT)))
+        .unwrap();
+    lua.globals()
+        .set("agent", LuaAgentRef::held(root.clone()))
+        .unwrap();
+
+    let focus = format!("return {OWNER}.focus_agent(agent)");
+    assert_eq!(call(&lua, &focus), (Some(true), None));
+    assert!(matches!(actions.try_recv(), Ok(UiAction::FocusAgent(id)) if id == root.id()));
+}
+
 #[test_case(MISSING_ID ; "unknown_id")]
 #[test_case(ITEM_ID ; "foreign_plugin_item")]
 fn action_anchor_unknown_id_errors(anchor: &str) {

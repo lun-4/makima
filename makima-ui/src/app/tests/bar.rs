@@ -263,6 +263,18 @@ fn other_items_still_dismiss_the_switcher() {
 }
 
 #[test]
+fn switching_to_an_agent_settles_the_switcher() {
+    let mut app = app_with_subagent();
+    let root = app.chats[0].agent_id.expect("root chat has an agent");
+    app.active_chat = 1;
+    app.open_tasks();
+
+    app.open_agent_chat(root);
+    assert!(!app.task_picker.is_open());
+    assert_eq!((app.resolve_render_chat(), app.active_chat), (0, 0));
+}
+
+#[test]
 fn bar_item_hover_underlines() {
     let mut app = app_without_splash();
     show_bar(

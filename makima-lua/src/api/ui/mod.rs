@@ -887,6 +887,29 @@ fn focused_agent(lua: &Lua) -> LuaResult<Pair<LuaAgentRef>> {
     Ok((Some(try_pair!(focused_agent_ref(lua))), None))
 }
 
+/// Switches the focused session to {agent}'s chat, closing the task switcher
+/// if it is open. The user sees a warning when the session shows no chat for
+/// that agent.
+///
+/// @param agent AgentRef The agent, from `agent:ref()` or an entry of `agent_views`.
+/// @return (boolean|nil, string|nil) `true` once asked, or nil and an error.
+/// @example
+/// for _, entry in ipairs(makima.ui.agent_views() or {}) do
+///   if entry.view.status == "streaming" then
+///     makima.ui.focus_agent(entry.agent)
+///     break
+///   end
+/// end
+#[lua_fn]
+fn focus_agent(
+    _lua: &Lua,
+    #[ctx] tx: flume::Sender<UiAction>,
+    agent: UserDataRef<LuaAgentRef>,
+) -> LuaResult<Pair<bool>> {
+    try_pair!(ui_send(Some(&tx), UiAction::FocusAgent(agent.agent_id())));
+    Ok((Some(true), None))
+}
+
 /// Show {text} as a row in the chat of the agent {ctx} is pinned to. A post
 /// is for the user only: it never reaches the model, and later focus changes
 /// do not move it. It is saved with the session and comes back on restore.
@@ -961,7 +984,7 @@ lua_table! {
         buf, theme_color, format_time, highlight, markdown, humantime, terminal_size,
         display_width, truncate_text, focused_agent, post, toast(plugin),
         agent_view, agent_views, session_view, session_views,
-        manual action, manual open_editor, manual open_list_picker, manual open_win,
+        manual action, manual focus_agent, manual open_editor, manual open_list_picker, manual open_win,
         manual set_status_hint,
         manual set_window_title, manual set_assistant_label, manual set_thinking_label,
     ]
@@ -980,6 +1003,7 @@ pub(crate) fn create_ui_table(
     if let Some(tx) = ui_action_tx {
         set_window_title__register(&t, lua, tx.clone())?;
         action__register(&t, lua, tx.clone(), Arc::clone(&plugin))?;
+        focus_agent__register(&t, lua, tx.clone())?;
         open_editor__register(&t, lua, tx.clone())?;
         open_list_picker__register(&t, lua, tx.clone())?;
         open_win__register(&t, lua, tx)?;
