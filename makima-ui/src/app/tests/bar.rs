@@ -68,6 +68,7 @@ pub(super) fn entry(handle: u32, content: &str, scope: BarScope) -> BarEntry {
             truncate: None,
             min_width: 0,
             pinned: false,
+            over_tasks: false,
             scope,
             provider_scoped: false,
         },
@@ -204,26 +205,61 @@ fn bar_item_click_dispatches_callback() {
 }
 
 /// A top bar item of two segments, `GLOBAL > ROOTONLY`, at the left edge.
-fn segments() -> BarEntry {
+fn segments(over_tasks: bool) -> BarEntry {
     let segment = |text: &str| BarSpan {
         id: Some(text.into()),
         ..span(text)
     };
     let mut entry = clickable(CLICKABLE, "", BarScope::Global);
     entry.item.bar = BarRow::Top;
+    entry.item.over_tasks = over_tasks;
     entry.item.content = vec![segment(GLOBAL_TEXT), span(SEPARATOR), segment(ROOT_TEXT)];
     entry
+}
+
+fn click_top_row(app: &mut App, x: u16) {
+    render_app(app, FRAME_WIDTH, FRAME_HEIGHT);
+    for kind in [MouseEventKind::Down, MouseEventKind::Up] {
+        app.update(mouse_event(kind(MouseButton::Left), x, 0));
+    }
 }
 
 #[test_case(FIRST_SEGMENT, GLOBAL_TEXT ; "first")]
 #[test_case(LAST_SEGMENT, ROOT_TEXT ; "last")]
 fn segment_click_names_the_segment(target: ClickTarget, id: &str) {
-    let (mut app, probe) = probed_bar_app(vec![segments()]);
+    let (mut app, probe) = probed_bar_app(vec![segments(false)]);
     click_target(&mut app, target);
     assert_eq!(
         probe.try_recv_bar_click(),
         Some((CLICKABLE, Some(id.into())))
     );
+}
+
+#[test]
+fn over_tasks_item_stays_live_beside_the_switcher() {
+    let (mut app, probe) = probed_bar_app(vec![segments(true)]);
+    app.open_tasks();
+
+    click_target(&mut app, LAST_SEGMENT);
+    assert_eq!(
+        probe.try_recv_bar_click(),
+        Some((CLICKABLE, Some(ROOT_TEXT.into())))
+    );
+    click_top_row(&mut app, GLOBAL_TEXT.len() as u16);
+    assert_eq!(probe.try_recv_bar_click(), None);
+    assert!(
+        app.task_picker.is_open(),
+        "a press between the segments does not dismiss the switcher"
+    );
+}
+
+#[test]
+fn other_items_still_dismiss_the_switcher() {
+    let (mut app, probe) = probed_bar_app(vec![segments(false)]);
+    app.open_tasks();
+    click_top_row(&mut app, 0);
+    assert_eq!(probe.try_recv_bar_click(), None);
+    assert!(!app.task_picker.is_open());
 }
 
 #[test]

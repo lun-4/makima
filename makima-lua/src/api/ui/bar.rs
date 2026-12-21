@@ -120,6 +120,8 @@ pub struct BarItem {
     pub truncate: Option<BarTruncate>,
     pub min_width: u16,
     pub pinned: bool,
+    /// Keeps its clicks while the task switcher is open.
+    pub over_tasks: bool,
     pub scope: BarScope,
     /// Hidden while the host waits for plugins to catch up with a provider
     /// change.
@@ -652,6 +654,8 @@ struct BarItemFields {
     min_width: u16,
     #[serde(default)]
     pinned: bool,
+    #[serde(default)]
+    over_tasks: bool,
     #[serde(rename = "scope")]
     _scope: Option<IgnoredAny>,
     #[serde(default)]
@@ -680,6 +684,7 @@ impl BarItemFields {
             truncate: self.truncate,
             min_width: self.min_width,
             pinned: self.pinned,
+            over_tasks: self.over_tasks,
             scope,
             provider_scoped: self.provider_scoped,
         }
@@ -826,6 +831,7 @@ fn apply(lua: &Lua, plugin: &Arc<str>, changes: Vec<Change<Function>>) -> LuaRes
 ///   - truncate (string?): "start" keeps the tail, "end" keeps the head. Absent shows the item whole or not at all.
 ///   - min_width (integer): the narrowest a truncated item gets before it hides. Default 0.
 ///   - pinned (boolean): a top item that moves to the bottom bar when the top bar has no room. Default false.
+///   - over_tasks (boolean): keep it clickable while the task switcher is open. Default false.
 ///   - scope (string|table): "global" (default) shows it everywhere, `{ session = id }` only while that session is focused, `{ agent = AgentRef }` only while that agent's chat is on screen.
 ///   - provider_scoped (boolean): hide it after a provider change until the usage callbacks have run. Default false.
 ///   - on_click (function?): called when the user clicks the item, with the `id` of the clicked span if it has one.

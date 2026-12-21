@@ -8973,6 +8973,7 @@ closes.
   - `truncate` (`string?`) "start" keeps the tail, "end" keeps the head. Absent shows the item whole or not at all.
   - `min_width` (`integer`) the narrowest a truncated item gets before it hides. Default 0.
   - `pinned` (`boolean`) a top item that moves to the bottom bar when the top bar has no room. Default false.
+  - `over_tasks` (`boolean`) keep it clickable while the task switcher is open. Default false.
   - `scope` (`string|table`) "global" (default) shows it everywhere, `{ session = id }` only while that session is focused, `{ agent = AgentRef }` only while that agent's chat is on screen.
   - `provider_scoped` (`boolean`) hide it after a provider change until the usage callbacks have run. Default false.
   - `on_click` (`function?`) called when the user clicks the item, with the `id` of the clicked span if it has one.

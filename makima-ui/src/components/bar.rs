@@ -579,6 +579,7 @@ mod tests {
                 truncate: None,
                 min_width: 0,
                 pinned: false,
+                over_tasks: false,
                 scope: BarScope::Global,
                 provider_scoped: false,
             },

@@ -279,6 +279,23 @@ impl App {
         }
     }
 
+    /// Keeps the `over_tasks` bar items live beside the task switcher's
+    /// {popup}.
+    fn raise_bar_items(&mut self, popup: Rect) {
+        let Some(snapshot) = self.bar.shared() else {
+            return;
+        };
+        for &(handle, rect) in &self.bar_rects {
+            let raised = snapshot
+                .items
+                .iter()
+                .any(|entry| entry.handle == handle && entry.item.over_tasks);
+            if raised && !rect.intersects(popup) {
+                self.hits.raise_bar_item(handle, rect);
+            }
+        }
+    }
+
     /// The id of the bar item {handle}'s span at {index}.
     pub(super) fn bar_span_id(&self, handle: u32, index: usize) -> Option<String> {
         let snapshot = self.bar.shared()?;
@@ -480,6 +497,7 @@ impl App {
             rects.push(rect);
             let hits = self.task_picker.hits();
             self.absorb_hits(hits);
+            self.raise_bar_items(rect);
         }
 
         if self.lua_picker.is_open() {

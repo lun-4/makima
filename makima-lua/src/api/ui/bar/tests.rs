@@ -227,7 +227,7 @@ fn bar_set_accepts_every_field() {
     let source = format!(
         r##"return {OWNER}.bar.set("{ITEM_ID}", {{
             bar = "top", side = "left", order = -2, style = "accent", priority = 7,
-            shrink_priority = 4, shorter = {{ "a", {{ {{ text = "b" }} }} }},
+            shrink_priority = 4, over_tasks = true, shorter = {{ "a", {{ {{ text = "b" }} }} }},
             truncate = "start", min_width = 3, pinned = true, scope = {{ session = "s1" }},
             provider_scoped = true, on_click = function() end,
             content = {{
@@ -284,6 +284,7 @@ fn bar_set_accepts_every_field() {
             truncate: Some(BarTruncate::Start),
             min_width: 3,
             pinned: true,
+            over_tasks: true,
             scope: BarScope::Session("s1".into()),
             provider_scoped: true,
         }

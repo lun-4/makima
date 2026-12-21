@@ -46,6 +46,7 @@ pub enum Surface {
     Queue,
     Completion,
     Toasts,
+    Bar,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +140,24 @@ impl HitRegistry {
             self.modal = Some((surface, rect, self.hits.len()));
         }
         self.push(rect, ClickTarget::Surface(surface));
+    }
+
+    /// Puts the bar item with {handle}, drawn at {rect}, over the open modal:
+    /// its targets stay live, and a press between them does not dismiss the
+    /// modal.
+    pub fn raise_bar_item(&mut self, handle: u32, rect: Rect) {
+        let targets: Vec<HitTarget> = self
+            .hits
+            .iter()
+            .filter(|hit| match hit.target {
+                ClickTarget::BarItem(item) => item == handle,
+                ClickTarget::BarSpan { handle: item, .. } => item == handle,
+                _ => false,
+            })
+            .copied()
+            .collect();
+        self.surface(Surface::Bar, rect, false);
+        self.hits.extend(targets);
     }
 
     pub fn modal(&self) -> Option<(Surface, Rect)> {
