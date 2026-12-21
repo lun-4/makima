@@ -437,7 +437,7 @@ function ListPicker.open(items, opts)
             return { type = "delete", index = original_indices[cursor] }
           else
             confirming = cursor
-            makima.ui.flash("Press Ctrl+D again to delete")
+            makima.notify("Press Ctrl+D again to delete")
           end
         end
       elseif submit_keys[ev.key] then

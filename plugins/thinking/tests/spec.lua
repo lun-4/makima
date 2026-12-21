@@ -18,7 +18,6 @@ local function selector(events, target)
     root = makima.agent.root,
     buf = makima.ui.buf,
     open_win = makima.ui.open_win,
-    flash = makima.ui.flash,
     register_command = makima.api.register_command,
     keymap = makima.keymap.set,
     levels = makima.model.thinking_levels,
@@ -51,10 +50,10 @@ local function selector(events, target)
       end,
     }
   end
-  makima.ui.flash = function(text)
+  makima.set_notify_handler(function(text)
     flashed = text
     log[#log + 1] = text
-  end
+  end)
   makima.ui.buf = function()
     return {
       set_lines = function() end,
@@ -94,7 +93,8 @@ local function selector(events, target)
       end,
     })
   end)
-  makima.ui.buf, makima.ui.open_win, makima.ui.flash = originals.buf, originals.open_win, originals.flash
+  makima.ui.buf, makima.ui.open_win = originals.buf, originals.open_win
+  makima.set_notify_handler(nil)
   makima.api.register_command, makima.keymap.set = originals.register_command, originals.keymap
   makima.model.thinking_levels = originals.levels
   makima.session.confirm_default_thinking = originals.default

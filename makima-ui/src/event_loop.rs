@@ -33,8 +33,8 @@ use makima_domain::id::MakimaId;
 use makima_lua::orchestration::{AgentOrchestration, Discovery, ModelCatalog};
 use makima_lua::ui_sink::UiSink;
 use makima_lua::{
-    EventHandle, HintReader, KeymapReader, ProviderUsageInvalidation, ProviderUsageReply,
-    StatusContentReader, UiAction,
+    BarReader, EventHandle, HintReader, KeymapReader, ProviderUsageInvalidation,
+    ProviderUsageReply, ToastEvent, ToastReader, UiAction,
 };
 use makima_providers::provider::Provider;
 use makima_providers::{Model, ProviderRegistry};
@@ -48,7 +48,7 @@ use tracing::{info, warn};
 use crate::AppSession;
 use crate::agent::pending::PendingProvider;
 use crate::agent::{AGENT_SHUTDOWN_TIMEOUT, ProviderChanged, ProviderSlot, SystemPromptOverride};
-use crate::app::{self, App, Msg};
+use crate::app::{self, App, Msg, Notice};
 use crate::color_compat;
 use crate::command_runtime::{CommandEvent, CommandRuntime};
 use crate::components::arg_completion::{ModelArgSource, ThemeArgSource};
@@ -81,8 +81,10 @@ mod spawn;
 mod startup;
 #[cfg(test)]
 mod tests;
+mod toast_timers;
 mod ui_actions;
 mod usage;
+mod views;
 mod wake;
 
 use actions::WakeOperation;
@@ -111,6 +113,8 @@ use runtime::{
     tick_session,
 };
 use spawn::SpawnCtx;
+use toast_timers::ToastTimers;
+use views::PublishedViews;
 use wake::{InternalEvent, Wake};
 
 const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -239,7 +243,8 @@ pub struct EventLoopParams {
     pub session_picker: bool,
     pub keymap_reader: KeymapReader,
     pub hint_reader: HintReader,
-    pub status_content_reader: StatusContentReader,
+    pub bar_reader: BarReader,
+    pub toast_reader: ToastReader,
     pub ui_action_rx: flume::Receiver<UiAction>,
     pub lua_event_handle: EventHandle,
     pub model_policy: Arc<ModelPolicy>,
@@ -290,6 +295,8 @@ pub(crate) struct EventLoop<'t> {
     /// Sessions opening off the loop, each with the targets that asked for
     /// it again meanwhile; they are answered when it lands.
     opening_sessions: HashMap<MakimaId, Vec<RuntimeTarget>>,
+    toast_timers: ToastTimers,
+    views: PublishedViews,
 }
 
 impl<'t> EventLoop<'t> {
@@ -324,7 +331,8 @@ impl<'t> EventLoop<'t> {
             session_picker,
             keymap_reader,
             hint_reader,
-            status_content_reader,
+            bar_reader,
+            toast_reader,
             ui_action_rx,
             lua_event_handle,
             model_policy,
@@ -393,7 +401,8 @@ impl<'t> EventLoop<'t> {
             timeouts,
             keymap_reader,
             hint_reader,
-            status_content_reader,
+            bar_reader,
+            toast_reader,
             lua_event_handle,
             mcp_handle,
             mcp_config_errors,
@@ -475,6 +484,8 @@ impl<'t> EventLoop<'t> {
             openings: Vec::new(),
             storage: (StoreStatus::Connected, None),
             opening_sessions: HashMap::new(),
+            toast_timers: ToastTimers::default(),
+            views: PublishedViews::default(),
         };
         event_loop.sync_orchestration();
         for runtime in &mut event_loop.sessions {
@@ -506,6 +517,7 @@ impl<'t> EventLoop<'t> {
         // The first frame always paints. After that only a poller, an event or
         // an animation tick owes another.
         let mut dirty = Dirty::YES;
+        let mut motion = Dirty::NO;
         let mut paint_due: Option<Instant> = None;
         let result = loop {
             self.sync_orchestration();
@@ -522,9 +534,11 @@ impl<'t> EventLoop<'t> {
                     runtime.app.persist_input();
                 }
                 let changed = runtime.app.refresh_session_projection();
+                runtime.view_dirty |= changed;
                 dirty |= Dirty::from(changed && index == self.focused);
             }
-            if dirty.take() {
+            let changed = dirty.take();
+            if self.settle_frame(changed, motion.take()) {
                 paint_due = None;
                 let app = &mut self.sessions[self.focused].app;
                 if let Err(e) = self.terminal.draw(|f| {
@@ -534,6 +548,7 @@ impl<'t> EventLoop<'t> {
                     break Err(e.into());
                 }
             }
+            self.expire_toasts();
 
             if let Some(i) = self.sessions.iter().position(|rt| {
                 rt.app.exit_request != ExitRequest::None && !rt.notifications.waiting_for_drain()
@@ -574,7 +589,7 @@ impl<'t> EventLoop<'t> {
                 // us. A deadline set before the sleep survives the cadence
                 // going idle, so motion that just stopped still gets a last
                 // paint to clear itself off the screen.
-                None => dirty |= Dirty::from(paint_due.is_some_and(|due| Instant::now() >= due)),
+                None => motion |= Dirty::from(paint_due.is_some_and(|due| Instant::now() >= due)),
             }
         };
         // Fatal errors still save every session, kill MCP process groups,
@@ -583,7 +598,39 @@ impl<'t> EventLoop<'t> {
         result.map(|()| report)
     }
 
+    /// Publishes the views and answers whether the focused session owes a
+    /// paint. A frame owed to a change compares that session's views again,
+    /// since the bars it draws re-read them; one owed to motion alone (a
+    /// spinner, a countdown) redraws what the views already describe.
+    fn settle_frame(&mut self, changed: bool, motion: bool) -> bool {
+        self.sessions[self.focused].view_dirty |= changed;
+        self.publish_views();
+        changed || motion
+    }
+
+    /// Runs the timers of the toasts the focused session drew, so a toast
+    /// expires within one idle poll of its deadline.
+    fn expire_toasts(&mut self) {
+        let app = &self.sessions[self.focused].app;
+        for (id, epoch) in
+            self.toast_timers
+                .tick(Instant::now(), app.shown_toasts(), app.hovered_toast())
+        {
+            app.lua_event_handle
+                .toast_event(id, ToastEvent::Expired { epoch });
+        }
+    }
+
     fn handle_wake(&mut self, wake: Wake) -> Result<()> {
+        match &wake {
+            Wake::Agent(index, _) | Wake::Actor(index, _) | Wake::Shell(index, _) => {
+                if let Some(runtime) = self.sessions.get_mut(*index) {
+                    runtime.view_dirty = true;
+                }
+            }
+            Wake::Input(_) => self.sessions[self.focused].view_dirty = true,
+            _ => self.mark_views_dirty(),
+        }
         match wake {
             Wake::Input(ev) => self.handle_input(ev),
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
@@ -594,7 +641,7 @@ impl<'t> EventLoop<'t> {
                 self.sessions[i].app.handle_actor_event(event)
             }
             Wake::Shell(i, event) => self.sessions[i].app.handle_shell_event(event),
-            Wake::Warn(warning) => self.focused_app().flash(warning),
+            Wake::Warn(warning) => self.focused_app().notify(Notice::warn(warning)),
             Wake::Command(command) => self.handle_command(command),
             Wake::ProviderChanged => self.handle_provider_change(),
             Wake::Internal(event) => self.handle_internal(event),
@@ -714,7 +761,9 @@ impl<'t> EventLoop<'t> {
             InternalEvent::FocusLoaded { id, reply, result } => {
                 self.complete_focus(id, reply, result)
             }
-            InternalEvent::StorageFlash(message) => self.focused_app().flash(message),
+            InternalEvent::StorageFlash(message) => {
+                self.focused_app().notify(Notice::error(message))
+            }
         }
     }
 
@@ -745,14 +794,15 @@ impl<'t> EventLoop<'t> {
             {
                 approvals.push((i, step));
             }
+            let mut runtime_dirty = rt.app.sync_writer_warning();
             while let Ok(commit) = rt.config_commits.try_recv() {
-                if rt.project_config(&commit) {
-                    dirty = Dirty::YES;
-                }
+                runtime_dirty |= Dirty::from(rt.project_config(&commit));
             }
-            dirty |= rt.app.sync_writer_warning();
             let (session_dirty, actions) = tick_session(&mut rt.app, i == self.focused, now);
-            dirty |= session_dirty;
+            runtime_dirty |= session_dirty;
+            rt.view_dirty |= runtime_dirty == Dirty::YES;
+            rt.poll_view_flags();
+            dirty |= runtime_dirty;
             if !actions.is_empty() {
                 login_actions.push((i, actions));
             }
@@ -886,6 +936,7 @@ impl<'t> EventLoop<'t> {
 
         let dirty = Dirty::from(!ready.is_empty());
         for (index, preamble) in ready {
+            self.sessions[index].view_dirty = true;
             let actions = self.sessions[index].app.start_mailbox_run(preamble);
             self.dispatch(index, actions);
         }

@@ -1133,10 +1133,13 @@ impl AgentManagerHandle {
             return None;
         }
         let (sender, events) = flume::unbounded();
+        // A spawn attaches observers at commit, while its publication still
+        // keeps the node from being resident; only an activation attaches
+        // them later, once it makes the node resident.
         for actor in graph
             .nodes
             .values()
-            .filter(|node| node.residency == AgentResidency::Resident && node.temporary.is_none())
+            .filter(|node| node.activation.is_none() && node.temporary.is_none())
             .filter_map(|node| node.actor.as_ref())
         {
             actor.attach_graph_observer(sender.clone());

@@ -1,4 +1,5 @@
 use super::*;
+use crate::BarSpanKind;
 use crate::api::agent::create_agent_table;
 use crate::api::util::ctx::LuaCtx;
 use crate::bundle::BUNDLE;
@@ -32,6 +33,7 @@ use test_case::test_case;
 
 use crate::test_support::HANG_GUARD;
 const OPTION_OWNER: &str = "option_invocation";
+const USAGE_PROVIDER: &str = "provider:1:0";
 const TOP_LEVEL_ONLY_ERR: &str = "may only be called at the top level during plugin load";
 const OLD_REFERENCE: &str = "@old:x";
 const CONTENT_REQUIRED_ERR: &str = "'content' is required";
@@ -1342,7 +1344,7 @@ fn provider_usage_publication_updates_mirror_before_callback_and_unload_cleans_i
                 local current = makima.usage.get()
                 if current.provider_id == snapshot.provider_id
                     and current.status == snapshot.status then
-                    makima.ui.flash("usage:" .. current.status)
+                    makima.notify("usage:" .. current.status)
                 end
             end)
             "#,
@@ -1365,7 +1367,7 @@ fn provider_usage_publication_updates_mirror_before_callback_and_unload_cleans_i
     );
     assert!(matches!(
         actions.recv_timeout(HANG_GUARD),
-        Ok(UiAction::Flash(message)) if message == "usage:unsupported"
+        Ok(UiAction::Notice { text: message, .. }) if message == "usage:unsupported"
     ));
     assert!(matches!(
         actions.recv_timeout(HANG_GUARD),
@@ -1387,6 +1389,71 @@ fn provider_usage_publication_updates_mirror_before_callback_and_unload_cleans_i
         ),
         "post-unload invalidation must ack without a Flash from the unloaded callback"
     );
+}
+
+/// The host hides provider-scoped bar items from a provider change until the
+/// snapshot is acknowledged. Every session reports changes into one channel,
+/// so one can arrive while the focused provider, and its figures, stay.
+#[test_case(USAGE_PROVIDER, "5h30%" ; "same_provider_keeps_its_figures")]
+#[test_case("provider:2:0", "5h30%" ; "new_instance_keeps_the_figures")]
+#[test_case("other:2:0", "" ; "other_provider_clears_them")]
+fn usage_figures_survive_only_a_refresh_of_their_provider(provider_id: &str, expected: &str) {
+    use crate::{ProviderUsageInvalidation, ProviderUsageLimit, ProviderUsageWindow, UiAction};
+
+    const INVALIDATION: ProviderUsageInvalidation = ProviderUsageInvalidation(1);
+
+    let mut host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    host.load_builtins(&PluginsConfig {
+        enabled: true,
+        names: vec!["usage".into()],
+        opts: HashMap::new(),
+    })
+    .unwrap();
+    let handle = host.event_handle();
+    let actions = host.ui_action_rx();
+    let wait_for = |wanted: fn(&UiAction) -> bool| {
+        while !wanted(&actions.recv_timeout(HANG_GUARD).expect("UI action")) {}
+    };
+    let snapshot = |provider_id: &str, status: &str, limits| crate::ProviderUsageSnapshot {
+        provider_id: provider_id.into(),
+        provider: "Provider".into(),
+        model: "model".into(),
+        status: status.into(),
+        limits,
+        plan: None,
+        error: None,
+    };
+    handle.fire_autocmd("SessionFocusChanged", serde_json::json!({}));
+    wait_for(|action| matches!(action, UiAction::UsageFetch { .. }));
+
+    let limit = ProviderUsageLimit {
+        window: ProviderUsageWindow::Hours { value: 5 },
+        percentage: Some(30),
+        reset_at_ms: None,
+        detail: None,
+        ui_shortname_hint: None,
+    };
+    handle.provider_usage_changed(snapshot(USAGE_PROVIDER, "ready", vec![limit]), None);
+    handle.provider_usage_changed(
+        snapshot(provider_id, "loading", Vec::new()),
+        Some(INVALIDATION),
+    );
+    wait_for(
+        |action| matches!(action, UiAction::ProviderUsageAck(ack) if ack.invalidation == INVALIDATION),
+    );
+
+    let shown: String = host
+        .bar_reader()
+        .load_full()
+        .items
+        .iter()
+        .flat_map(|entry| &entry.item.content)
+        .filter_map(|span| match &span.kind {
+            BarSpanKind::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, expected);
 }
 
 /// End-to-end: a plugin registers a keymap override, the override is published

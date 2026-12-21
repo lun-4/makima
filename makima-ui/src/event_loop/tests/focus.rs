@@ -134,7 +134,7 @@ fn closed_agent_rejects_without_root_fallback(command: &str) {
             }
         }
         assert_eq!(
-            event_loop.sessions[0].app.status_bar.flash_text(),
+            event_loop.sessions[0].app.last_notice(),
             Some(CommandError::StaleTarget.to_string().as_str())
         );
         assert!(Arc::ptr_eq(&config, &actor.effective_config().unwrap()));
@@ -280,8 +280,7 @@ fn restored_mode_change_reports_closed_target() {
         assert!(
             event_loop.sessions[0]
                 .app
-                .status_bar
-                .flash_text()
+                .last_notice()
                 .unwrap()
                 .contains(CLOSED_TARGET_ERR)
         );
@@ -342,7 +341,7 @@ fn restored_custom_turn_commands_have_no_root_authority(isolated: bool) {
         );
         event_loop.handle_command(runtime.recv_timeout_for_test(SESSION_OP_TIMEOUT).unwrap());
         assert_eq!(
-            event_loop.sessions[0].app.status_bar.flash_text(),
+            event_loop.sessions[0].app.last_notice(),
             Some(CommandError::StaleTarget.to_string().as_str())
         );
         assert!(event_loop.sessions[0].handles.queue.is_empty());
@@ -372,7 +371,7 @@ fn registered_lua_mode_set_uses_its_invocation_agent(restored: bool) {
                 name = "/spawn-mode-child", tui_only = false,
                 handler = function(_, ctx)
                     assert(makima.agent.spawn(ctx, {{ inherit_provider = true, silent = true }}))
-                    makima.ui.flash("{SPAWNED}")
+                    makima.notify("{SPAWNED}")
                 end,
             }})
             makima.api.register_command({{
@@ -383,7 +382,7 @@ fn registered_lua_mode_set_uses_its_invocation_agent(restored: bool) {
                         local agent = assert(ctx:agent())
                         assert(agent:set_mode(ctx, "plan"))
                     end
-                    makima.ui.flash("{DONE}")
+                    makima.notify("{DONE}")
                 end,
             }})
         "#,
@@ -405,7 +404,7 @@ fn registered_lua_mode_set_uses_its_invocation_agent(restored: bool) {
                 "/spawn-mode-child".into(),
             ));
             assert!(
-                matches!(host.ui_action_rx().recv_timeout(SESSION_OP_TIMEOUT).unwrap(), UiAction::Flash(text) if text == SPAWNED)
+                matches!(host.ui_action_rx().recv_timeout(SESSION_OP_TIMEOUT).unwrap(), UiAction::Notice { text, .. } if text == SPAWNED)
             );
             let child = manager
                 .snapshot()
@@ -424,7 +423,7 @@ fn registered_lua_mode_set_uses_its_invocation_agent(restored: bool) {
                 .await
         });
         assert!(
-            matches!(host.ui_action_rx().recv_timeout(SESSION_OP_TIMEOUT).unwrap(), UiAction::Flash(text) if text == DONE)
+            matches!(host.ui_action_rx().recv_timeout(SESSION_OP_TIMEOUT).unwrap(), UiAction::Notice { text, .. } if text == DONE)
         );
         smol::block_on(command);
         assert!(Arc::ptr_eq(

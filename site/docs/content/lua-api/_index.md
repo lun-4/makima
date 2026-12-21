@@ -29,7 +29,7 @@ makima.api.register_command({
   description = "Say hello from Lua",
   tui_only = false,
   handler = function()
-    makima.ui.flash("hello from a plugin!")
+    makima.notify("hello from a plugin!")
   end,
 })
 ```
@@ -140,6 +140,8 @@ The rules:
 | [`makima.ui`](#makima-ui) | Functions for building interactive UI. |
 | [`makima.ui.Win`](#makima-ui-Win) | Handle to a floating or split window. |
 | [`makima.ui.Buf`](#makima-ui-Buf) | A content buffer that holds styled lines of text. |
+| [`makima.ui.Toast`](#makima-ui-Toast) | Handle to an open toast, returned by `makima.ui.toast`. |
+| [`makima.ui.bar`](#makima-ui-bar) | Status bar items. |
 | [`makima.uv`](#makima-uv) | System and environment utilities, modelled after `vim.uv`. |
 | [`makima.yaml`](#makima-yaml) | YAML encoding and decoding. |
 
@@ -286,8 +288,8 @@ makima.defer_fn({callback}, {ms})
 Run {callback} after {ms} milliseconds, on the Lua thread and outside
 any task scope. The timer does not hang off the caller's cancel token
 or the 60 second `async.run` deadline, so the callback still fires
-once the tool call that scheduled it is over. That is what a toast
-needs to dismiss itself, and the difference from `makima.async.sleep`.
+once the tool call that scheduled it is over. That is what a window
+needs to close itself, and the difference from `makima.async.sleep`.
 
 You get back a handle. Its `:stop()` cancels a callback that has not
 fired yet, which is how you debounce: schedule, then stop and
@@ -305,7 +307,7 @@ tasks, including their async children, cannot schedule deferred callbacks.
 **Example:**
 
 ```lua
--- A toast that dismisses itself 4 seconds later:
+-- A window that closes itself 4 seconds later:
 local buf = makima.ui.buf({ scratch = true })
 buf:line("copied!")
 local win = makima.ui.open_win(buf, { split = "right", width = 20, height = 3 })
@@ -329,23 +331,28 @@ end
 makima.notify({msg}, {level?}, {opts?})
 ```
 
-Show a one line notice. By default it goes to `makima.ui.flash`, with
-`{opts.title}` in front of the message when you pass one. A run with
-no UI, such as `makima --print` or the sdk, logs the notice instead of
-dropping it.
+Show a one line notice. By default the notice goes to the frontend,
+with `{opts.title}` in front of the message when you pass one: the TUI
+logs it, and a run with no UI, such as `makima --print` or the sdk,
+writes it to stderr.
 
 There is one handler for the whole process. Once a plugin calls
-`makima.set_notify_handler`, notices from every plugin go through it.
-That is how a UI plugin turns flashes into stacked toasts without
+`makima.set_notify_handler`, notices from every plugin go through it,
+and so do the TUI's own, with `session_id` naming their session.
+That is how a UI plugin turns notices into stacked toasts without
 any of the callers knowing about it.
 
-{level} reaches the handler untouched, and the default ignores it.
+The level also takes Neovim's `vim.log.levels` numbers, so a
+`vim.notify` call works as is: 0 (TRACE), 1 (DEBUG) and 2 (INFO) show as
+info, 3 as warn and 4 as error. 5 (OFF) drops the notice.
 
 **Parameters:**
 
 - `{msg}` (`string`) Notice text.
-- `{level?}` (`string?`) Optional. Severity name such as "info", "warn" or "error".
-- `{opts?}` (`table?`) Optional. `title` (string) labels the notice. Free form otherwise.
+- `{level?}` (`string|integer?`) Optional. "info" (the default), "warn" or "error"; "trace" and "debug" show as info. Or a `vim.log.levels` number from 0 to 5. Any other value raises an error.
+- `{opts?}` (`table?`) Optional. `title` (string) labels the notice. `key` (string), `timeout_ms` (integer), `session_id` (string) and `agent_id` (string) are hints for the handler. Other keys reach the handler untouched.
+
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error when the calling invocation has expired.
 
 **Example:**
 
@@ -363,27 +370,32 @@ makima.set_notify_handler({handler})
 ```
 
 Install the handler that every `makima.notify` call in the process goes
-through, in place of the default flash. Pass `nil` to put the default
+through, in place of the default notice. Pass `nil` to put the default
 back.
 
-The handler runs on the Lua thread, so keep it short and hand real
-work to `makima.async.run`. If it raises an error, the error is logged
-and the notice falls back to `makima.ui.flash`, so the user still sees
-it. Unloading the plugin that installed the handler also restores the
-default.
+The handler gets the message, the level name ("info" when the caller
+gave none) and the caller's opts. It runs on the Lua thread, so keep it
+short and hand real work to `makima.async.run`. A handler that returns
+`false` declines the notice, and the default sends it to the frontend
+instead; any other return value means the handler took it. If the
+handler raises an error, the error is logged and the default runs too,
+so the user still sees the notice. Unloading the plugin that installed
+the handler also restores the default.
 
 **Parameters:**
 
-- `{handler}` (`function|nil`) Handler `function(msg, level?, opts?)`, or nil.
+- `{handler}` (`function|nil`) Handler `function(msg, level, opts?)`, or nil. Return `false` from it to decline a notice.
 
 **Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
 
 **Example:**
 
 ```lua
-local Toast = require("makima.toast")
 makima.set_notify_handler(function(msg, level, opts)
-  Toast.show(msg, { title = opts and opts.title, level = level })
+  local toast = makima.ui.toast({ body = msg, level = level, title = opts and opts.title })
+  if not toast then
+    return false
+  end
 end)
 ```
 
@@ -887,7 +899,7 @@ makima.api.register_command({
   handler = function(_, ctx)
     local ok, err = makima.api.run_command(ctx, "/sessions")
     if not ok then
-      makima.ui.flash("could not run /sessions: " .. err)
+      makima.notify("could not run /sessions: " .. err)
     end
   end,
 })
@@ -1002,13 +1014,24 @@ or before a turn; it replaces `"AutoCompacting"`) and adds `strategy`,
 `"cancelled"`). A completed one adds `context_size` and `messages`, the
 history the compaction installed, in the shape `Agent:history` returns; a
 failed one adds `error`.
+`"AgentViewChanged"` comes from the interactive frontend, once for each
+change to what a chat shows. Its `ev.data` is the view itself, as
+`makima.ui.agent_view` returns it in `view`; a chat that goes away fires
+once more with `closed = true`.
 
 Host events with no agent, where `ctx` is nil: `"SessionReset"`,
-`"SessionFocusChanged"`, `"SessionCwdChanged"`, `"ProviderChanged"`,
+`"SessionFocusChanged"`, `"SessionStatusChanged"`, `"SessionViewChanged"`,
+`"SessionCwdChanged"`, `"ProviderChanged"`,
 `"SessionPickerRequested"`, `"SplashShown"`, `"SplashHidden"`,
 `"StoreChanged"` and `"PluginsLoaded"`. `"SessionReset"` and `"SessionFocusChanged"` carry
 `data.session_id`: the session left behind, and the one now focused, which
 also has `data.previous_session_id` except on initial startup.
+`"SessionStatusChanged"` carries `data.session_id`, `data.title`,
+`data.focused` and `data.status` (`"working"`, `"needs_input"` or
+`"idle"`). `"SessionViewChanged"` fires once for each change to what the
+interactive frontend shows for a session, and its `ev.data` is the view,
+as `makima.ui.session_view` returns it; a session that closes fires once
+more with `closed = true`, after its chats' closed views.
 `"SessionCwdChanged"` carries `data.cwd`, the session's new working
 directory, after `/cd` moves it. `"StoreChanged"` carries `data.registry`
 and, for registrations, `data.key`. `"PluginsLoaded"` fires once after
@@ -5775,7 +5798,7 @@ skip announcing a save that will never happen.
 **Example:**
 
 ```lua
-if makima.session.saves_defaults() then makima.ui.flash("saving...") end
+if makima.session.saves_defaults() then makima.notify("saving...") end
 ```
 
 
@@ -7980,24 +8003,157 @@ local ok, err = makima.ui.post(ctx, "review found 3 issues", {
 
 ---
 
-### `makima.ui.flash()` {#makima-ui-flash}
+### `makima.ui.toast()` {#makima-ui-toast}
 
 ```lua
-makima.ui.flash({msg})
+makima.ui.toast({spec})
 ```
 
-Shows a brief message in the status bar. The message disappears
-after a short time. Good for confirming an action like "copied!"
-or showing a transient warning.
+Open a toast: a short notice that the frontend stacks in a corner of the
+screen. You describe it as data. The frontend lays it out, wraps the
+body, and closes it when its timer runs out or the user dismisses it.
+A toast needs a renderer, so without an interactive UI (for example
+`makima --print`) the call answers nil and an error, and you can fall
+back to something else.
+
+The handle you get back works until the toast closes. Dropping it leaves
+the toast open. `on_close` runs once, as its own task after the toast is
+gone, with the reason: "closed" (from `toast:close()`, or because the
+toast's session closed), "dismissed" (the user closed it) or "timeout".
+A toast and its `on_close` belong to the copy of your plugin that opened
+it: unloading or reloading that copy, or a load of it that fails, closes
+the toast without running `on_close`.
 
 **Parameters:**
 
-- `{msg}` (`string`) Message text.
+- `{spec}` (`table`) Toast fields:
+  - `body` (`string|table`) required. Plain text, or a list of `{text, style?}` spans. A style is a theme name or a `#rrggbb` color.
+  - `level` (`string`) "info" (default), "warn" or "error".
+  - `title` (`string?`) text shown in the top border.
+  - `timeout_ms` (`integer?`) close the toast after this long once it is shown. Absent or 0 keeps it open until it is dismissed or closed.
+  - `dismissible` (`boolean`) whether the user can close it. Default true.
+  - `scope` (`string|table`) "global" (default) shows it in every session; `{ session = id }` shows it only while that session is focused.
+  - `on_close` (`function?`) `on_close(reason)`, called once the toast is gone.
+
+  Any other key is an error.
+
+
+**Returns:** ([`Toast|nil`](#makima-ui-Toast), `string|nil`) The toast handle, or nil and an error.
 
 **Example:**
 
 ```lua
-makima.ui.flash("Copied to clipboard!")
+local toast, err = makima.ui.toast({
+  level = "warn",
+  title = "build",
+  body = { { "3 warnings", "warning" } },
+  timeout_ms = 4000,
+  on_close = function(reason)
+    makima.log.info("build toast closed: " .. reason)
+  end,
+})
+```
+
+---
+
+### `makima.ui.agent_view()` {#makima-ui-agent_view}
+
+```lua
+makima.ui.agent_view({agent})
+```
+
+The view of {agent}'s chat: its model, mode, settings, context, cost and
+retry, as the interactive frontend shows them. Returns nil and an error
+without an interactive UI (for example `makima --print`) or when the
+agent has no chat.
+
+**Parameters:**
+
+- `{agent}` ([`AgentRef`](#makima-agent-AgentRef)) The agent, from `agent:ref()`, `makima.agent.root` or an entry of `agent_views`.
+
+**Returns:** (`table|nil`, `string|nil`) A `{view, agent}` entry, where `agent` is the agent's `AgentRef`, or nil and an error. `view` has `session_id`, `agent` (the agent id), `name`, `subagent`, `finished`, `status` ("idle" or "streaming"), `model` (`{ id, switch_queued }`), `thinking`, `thinking_supported?`, `fast`, `workflow`, `mode` (`{ id, label }`), `context` (`{ size, window }`), `cost?`, `retry?` (`{ message, attempt, deadline_ms }`, the deadline in unix milliseconds), `auto_scroll` and `closed`.
+
+**Example:**
+
+```lua
+local entry = makima.ui.agent_view(agent:ref())
+if entry then
+  makima.log.info(entry.view.model.id)
+end
+```
+
+---
+
+### `makima.ui.agent_views()` {#makima-ui-agent_views}
+
+```lua
+makima.ui.agent_views({session_id?})
+```
+
+Every chat's view, as `makima.ui.agent_view` returns it. A plugin that
+loads after the views were published seeds itself from this instead of
+waiting for `AgentViewChanged`.
+
+**Parameters:**
+
+- `{session_id?}` (`string?`) Only that session's chats. Omit for every session.
+
+**Returns:** (`table|nil`, `string|nil`) A list of `{view, agent}` entries, or nil and an error without an interactive UI.
+
+**Example:**
+
+```lua
+for _, entry in ipairs(makima.ui.agent_views() or {}) do
+  makima.log.info(entry.view.name)
+end
+```
+
+---
+
+### `makima.ui.session_view()` {#makima-ui-session_view}
+
+```lua
+makima.ui.session_view({session_id?})
+```
+
+The view of a session: its title, focus, permissions, storage state,
+working directory and branch, costs and tasks, as the interactive
+frontend shows them.
+
+**Parameters:**
+
+- `{session_id?}` (`string?`) The session. Omit for the focused one.
+
+**Returns:** (`table|nil`, `string|nil`) The view, or nil and an error without an interactive UI or for an unknown session. It has `session_id`, `focused`, `title`, `displayed_agent?` (the agent whose chat is on screen, including a task picker preview), `active_agent?`, `yolo`, `restricted`, `storage` (`{ connected, since_ms?, refusal? }`), `save_error?`, `cwd`, `branch?`, `total_cost?`, `chat_count`, `running_tasks`, `tasks_key`, `input_prefix?` ("bash" while the input starts with `!`), `restoring` and `closed`.
+
+**Example:**
+
+```lua
+local session = makima.ui.session_view()
+if session and session.branch then
+  makima.log.info(session.cwd .. ":" .. session.branch)
+end
+```
+
+---
+
+### `makima.ui.session_views()` {#makima-ui-session_views}
+
+```lua
+makima.ui.session_views()
+```
+
+Every session's view, as `makima.ui.session_view` returns it, in tab
+order.
+
+**Returns:** (`table|nil`, `string|nil`) A list of session views, or nil and an error without an interactive UI.
+
+**Example:**
+
+```lua
+for _, session in ipairs(makima.ui.session_views() or {}) do
+  makima.log.info(session.title)
+end
 ```
 
 ---
@@ -8005,7 +8161,7 @@ makima.ui.flash("Copied to clipboard!")
 ### `makima.ui.action()` {#makima-ui-action}
 
 ```lua
-makima.ui.action({name})
+makima.ui.action({name}, {opts?})
 ```
 
 Runs a built-in UI action by name, exactly as its default keybinding
@@ -8016,8 +8172,14 @@ and call this from it.
 Valid names: `"file_picker"`, `"search"`, `"tasks"`, `"help"`,
 `"plan_toggle"`, `"plan_editor"`, `"plan_submit"`, `"edit_input"`,
 `"pop_queue"`, `"prev_chat"`, `"next_chat"`, `"model_picker"`,
-`"show_all_thinking"`, `"collapse_all_thinking"`. The thinking actions
-affect the focused chat's transcript.
+`"show_all_thinking"`, `"collapse_all_thinking"`, `"mode_menu"`,
+`"thinking_menu"`, `"permission_menu"`, `"resume_auto_scroll"`. The
+thinking actions affect the focused chat's transcript.
+
+The menu actions open the menu next to `opts.anchor`, one of your
+`makima.ui.bar` items. When that item is not on screen, or you name
+none, the menu opens at the bottom left. Pressing the anchor again
+closes the menu.
 
 For slash commands rather than keybound actions, see
 `makima.api.run_command`.
@@ -8025,8 +8187,10 @@ For slash commands rather than keybound actions, see
 **Parameters:**
 
 - `{name}` (`string`) Action name, e.g. `"file_picker"`.
+- `{opts?}` (`table?`) Fields:
+  - `anchor` (`string?`) the id of one of your bar items.
 
-**Returns:** (`boolean|nil`, `string|nil`) `true` on success, or nil and an error message for an unknown name.
+**Returns:** (`boolean|nil`, `string|nil`) `true` on success, or nil and an error message for an unknown name or anchor.
 
 **Example:**
 
@@ -8035,6 +8199,16 @@ For slash commands rather than keybound actions, see
 makima.keymap.set("n", "<C-q>", function()
   makima.ui.action("file_picker")
 end)
+-- A bar item that opens the mode menu above itself:
+makima.ui.bar.set("mode", {
+  bar = "bottom",
+  side = "left",
+  order = 1,
+  content = "mode",
+  on_click = function()
+    makima.ui.action("mode_menu", { anchor = "mode" })
+  end,
+})
 ```
 
 ---
@@ -8060,7 +8234,7 @@ Returns the editor's exit code so you can check if the user saved.
 ```lua
 local code = makima.ui.open_editor("/tmp/scratch.lua")
 if code == 0 then
-  makima.ui.flash("File saved")
+  makima.notify("File saved")
 end
 ```
 
@@ -8096,14 +8270,14 @@ age follows the detail.
   - `on_change` (`function`) `on_change(item, index)` with the original item and its 1-based index, fired when the selection moves.
   - `on_timeout` (`function`) `on_timeout()` when the idle window elapses.
 
-**Returns:** (`table`) `{ type = "choice", index = n }` with the 1-based index of the chosen item, `{ type = "delete", index = n }` when the user presses Ctrl+D twice on an item (the first press flashes "Press Ctrl+D again to delete"), or `{ type = "close" }` when dismissed with Esc or Ctrl+C, or when the UI channel drops mid-pick.
+**Returns:** (`table`) `{ type = "choice", index = n }` with the 1-based index of the chosen item, `{ type = "delete", index = n }` when the user presses Ctrl+D twice on an item (the first press shows the notice "Press Ctrl+D again to delete"), or `{ type = "close" }` when dismissed with Esc or Ctrl+C, or when the UI channel drops mid-pick.
 
 **Example:**
 
 ```lua
 local result = makima.ui.open_list_picker({ "alpha", "beta" }, { title = "Pick" })
 if result.type == "choice" then
-  makima.ui.flash("Picked " .. result.index)
+  makima.notify("Picked " .. result.index)
 end
 ```
 
@@ -8160,55 +8334,13 @@ local win = makima.ui.open_win(buf, {
 
 ---
 
-### `makima.ui.set_status_content()` {#makima-ui-set_status_content}
-
-```lua
-makima.ui.set_status_content({spans})
-```
-
-Sets styled status content for your plugin. Each span is {text, style_name} or {text, style_name, on_click}. An empty table clears your plugin's content. Only your own content is affected. Clickable entries run their callback when clicked in the status bar.
-
-**Parameters:**
-
-- `{spans}` (`table`) Sequence of {text, style_name} or {text, style_name, on_click} entries.
-
-**Example:**
-
-```lua
-makima.ui.set_status_content({ {"connected", "success"}, {" readonly", "muted"} })
--- clickable entry:
-makima.ui.set_status_content({ {"refresh", "accent", function() makima.ui.flash("refreshing") end} })
-```
-
----
-
-### `makima.ui.set_root_status_content()` {#makima-ui-set_root_status_content}
-
-```lua
-makima.ui.set_root_status_content({ctx}, {spans})
-```
-
-Set your plugin's status spans for the root pinned to this trusted TUI invocation.
-They appear only when this exact root's chat is displayed, not on other roots
-or children. The spans coexist with global status and are removed on root close
-or plugin unload. Unlike global status, root spans are not clickable.
-
-**Parameters:**
-
-- `{ctx}` ([`LuaCtx`](#LuaCtx)) Trusted context pinned to a live TUI root.
-- `{spans}` (`table`) Sequence of {text, style_name} pairs. Styles may be semantic names or #RRGGBB foreground colors. Pass {} to clear.
-
-**Returns:** (`boolean?`, `string?`) Success or an authority error.
-
----
-
 ### `makima.ui.set_status_hint()` {#makima-ui-set_status_hint}
 
 ```lua
 makima.ui.set_status_hint({spans})
 ```
 
-Shows key hints in the status bar for your plugin. Each hint is a {key, label} pair. Pass nil to clear your plugin's hints. Only your own hints are affected, other plugins keep theirs.
+Shows key hints in the input box's hint row for your plugin. Each hint is a {key, label} pair. Pass nil to clear your plugin's hints. Only your own hints are affected, other plugins keep theirs.
 
 **Parameters:**
 
@@ -8648,7 +8780,7 @@ Calling `on()` again for the same event replaces the previous handler.
 
 ```lua
 buf:on("click", function(ev)
-  makima.ui.flash("Clicked row " .. ev.row)
+  makima.notify("Clicked row " .. ev.row)
 end)
 ```
 
@@ -8718,6 +8850,197 @@ local fb = buffer.create(160 * 100 * 3)
 buffer.writeu8(fb, (y * 160 + x) * 3, 255) -- red channel
 buf:blit(fb, 160, 100)
 buf:blit(fb32, 160, 100, { format = "bgra", char = "█" })
+```
+
+
+## makima.ui.Toast {#makima-ui-Toast}
+
+Handle to an open toast, returned by `makima.ui.toast`. Dropping it
+leaves the toast open. Once the toast has closed, `update` and
+`close` answer nil and "toast closed".
+
+```lua
+local toast = assert(makima.ui.toast({ body = "indexing..." }))
+toast:update({ body = "indexed 120 files", timeout_ms = 3000 })
+```
+
+---
+
+### `Toast:update()` {#Toast-update}
+
+```lua
+Toast:update({fields})
+```
+
+Change the toast in place. Only the fields you pass change, and
+`on_close` replaces the callback when you give one. Every update counts
+as new content, so the frontend restarts the toast's timer. Only the
+plugin that opened the toast can change it.
+
+**Parameters:**
+
+- `{fields}` (`table`) Any of the fields `makima.ui.toast` takes.
+
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and "toast closed" or "toast belongs to another plugin".
+
+**Example:**
+
+```lua
+toast:update({ body = "indexed 120 files", timeout_ms = 3000 })
+```
+
+---
+
+### `Toast:close()` {#Toast-close}
+
+```lua
+Toast:close()
+```
+
+Close the toast. Its `on_close` runs afterwards with "closed". Only the
+plugin that opened the toast can close it.
+
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and "toast closed" or "toast belongs to another plugin".
+
+**Example:**
+
+```lua
+toast:close()
+```
+
+---
+
+### `Toast:id()` {#Toast-id}
+
+```lua
+Toast:id()
+```
+
+The toast's id, which stays the same for its whole life.
+
+**Returns:** (`integer`) The id.
+
+**Example:**
+
+```lua
+local id = toast:id()
+```
+
+
+## makima.ui.bar {#makima-ui-bar}
+
+Status bar items. A plugin describes each item as data, and the
+frontend lays the bars out.
+
+```lua
+makima.ui.bar.set("hello", { bar = "bottom", side = "left", order = 5, content = "hi" })
+makima.ui.bar.clear("hello")
+```
+
+---
+
+### `makima.ui.bar.set()` {#makima-ui-bar-set}
+
+```lua
+makima.ui.bar.set({id}, {item})
+```
+
+Show an item in a status bar, or replace the one your plugin already
+shows under {id}. You describe it as data. The frontend places it,
+shrinks or hides it when the bar is too narrow, animates its spinner
+and timers, and runs `on_click` when the user clicks it. Items belong to
+your plugin: another plugin can use the same id, unloading your plugin
+removes yours, and a reload keeps only the ones the new copy sets. A
+load that fails leaves the bar as it was before the load.
+
+Delegated tool handlers cannot show items. An item scoped to an agent
+goes away when that agent's chat closes (a stopped agent's chat stays,
+and so do its items), and one scoped to a session when that session
+closes.
+
+**Parameters:**
+
+- `{id}` (`string`) Your name for the item.
+- `{item}` (`table`) Item fields:
+  - `bar` (`string`) "top" or "bottom".
+  - `side` (`string`) "left" or "right".
+  - `order` (`integer`) where it sits among the items on its side, which run left to right in ascending order.
+  - `content` (`string|table`) plain text, or a list of spans. A span is `{text, style?}`, `{spinner = true, style?}`, `{countdown_to = unix_ms, style?}` (seconds left) or `{elapsed_since = unix_ms, style?}` (time passed). A style is a theme name or a `#rrggbb` color.
+  - `style` (`string?`) the style of spans that name none.
+  - `priority` (`integer`) higher keeps its room longer when the bar is narrow. Default 0.
+  - `truncate` (`string?`) "start" keeps the tail, "end" keeps the head. Absent shows the item whole or not at all.
+  - `min_width` (`integer`) the narrowest a truncated item gets before it hides. Default 0.
+  - `pinned` (`boolean`) a top item that moves to the bottom bar when the top bar has no room. Default false.
+  - `scope` (`string|table`) "global" (default) shows it everywhere, `{ session = id }` only while that session is focused, `{ agent = AgentRef }` only while that agent's chat is on screen.
+  - `provider_scoped` (`boolean`) hide it after a provider change until the usage callbacks have run. Default false.
+  - `on_click` (`function?`) called when the user clicks the item.
+
+  Any other key is an error.
+
+
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error that names the bad field.
+
+**Example:**
+
+```lua
+makima.ui.bar.set("build", {
+  bar = "bottom",
+  side = "right",
+  order = 10,
+  content = { { spinner = true, style = "accent" }, { " building" } },
+  on_click = function()
+    makima.notify("still building")
+  end,
+})
+```
+
+---
+
+### `makima.ui.bar.update()` {#makima-ui-bar-update}
+
+```lua
+makima.ui.bar.update({batch})
+```
+
+Set or clear several of your items at once. The bar changes once, so
+the user never sees half of the batch. If any item is invalid, nothing
+changes and the error names that item.
+
+**Parameters:**
+
+- `{batch}` (`table`) `{ [id] = item | false }`: an item as `set` takes it, or false to clear that id.
+
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error.
+
+**Example:**
+
+```lua
+makima.ui.bar.update({
+  model = { bar = "bottom", side = "left", order = 1, content = "opus" },
+  retry = false,
+})
+```
+
+---
+
+### `makima.ui.bar.clear()` {#makima-ui-bar-clear}
+
+```lua
+makima.ui.bar.clear({id?})
+```
+
+Remove one of your items, or all of them when you pass no id.
+
+**Parameters:**
+
+- `{id?}` (`string?`) The item to remove.
+
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error.
+
+**Example:**
+
+```lua
+makima.ui.bar.clear("build")
 ```
 
 
@@ -9233,19 +9556,6 @@ function TextInput:render(prefix, prefix_width, width)
 
 -- Click coordinates are 1-based display cells in the rendered input.
 function TextInput:click(rendered, row, col)
-```
-
-### `require("makima.toast")`
-
-```lua
--- Corner toast notifications built on floating windows. `makima.ui.flash` gives
--- you one line in the status area. A toast stays up long enough to read, can
--- carry a title, and stacks under the toasts already on screen.
-
--- Show {text} as a toast, up to 5 lines of it. {opts}: title (string),
--- timeout_secs (integer, default 4). Returns right away and the toast
--- dismisses itself when the time is up.
-function Toast.show(text, opts)
 ```
 
 ### `require("makima.tool_text")`

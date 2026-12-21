@@ -16,6 +16,7 @@ pub enum AgentApiError {
     TrustedSubscriptionRequired,
     TrustedRunCommandRequired,
     TrustedTimerRequired,
+    BarAuthorityRequired,
     DelegatedRegistration,
     DelegatedHostMutation,
     DelegatedForeignSession,
@@ -66,6 +67,7 @@ impl AgentApiError {
             Self::TrustedSubscriptionRequired => "agent subscriptions require trusted authority",
             Self::TrustedRunCommandRequired => "run_command requires trusted authority",
             Self::TrustedTimerRequired => "timers and deferred callbacks require trusted authority",
+            Self::BarAuthorityRequired => "bar items require trusted authority",
             Self::DelegatedRegistration => "delegated tool handlers cannot register host callbacks",
             Self::DelegatedHostMutation => {
                 "delegated tool handlers cannot change session modes, global modes or preferences; address the tool's own agent through ctx instead"

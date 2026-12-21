@@ -423,7 +423,7 @@ fn pending_logs(dir: &StateDir) -> usize {
 }
 
 /// Every mode logs the remote store going away and coming back; the TUI also
-/// shows it in the status bar.
+/// shows it in its bottom bar.
 fn log_status_transitions(store: Arc<dyn Store>, url: String) {
     smol::spawn(async move {
         let mut last = StoreStatus::Connected;

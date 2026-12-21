@@ -33,7 +33,7 @@ fn btw_empty_is_rejected_by_registry() {
     );
     assert!(actions.is_empty());
     assert_eq!(
-        app.status_bar.flash_text().unwrap(),
+        app.last_notice().unwrap(),
         "invalid typed arguments for /btw: raw arguments are required"
     );
 }

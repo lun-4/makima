@@ -25,10 +25,10 @@ fn in_tui_switch_rejects_a_session_from_another_workspace(planning: bool) {
         if planning {
             event_loop.back_to_planning(0, session.id);
             pump_until(event_loop, |event_loop| {
-                event_loop.sessions[0].app.flash_text().is_some()
+                event_loop.sessions[0].app.last_notice().is_some()
             });
             assert_eq!(
-                event_loop.sessions[0].app.flash_text(),
+                event_loop.sessions[0].app.last_notice(),
                 Some(expected.as_str())
             );
         } else {
@@ -49,7 +49,7 @@ fn in_tui_switch_rejects_a_session_from_another_workspace(planning: bool) {
 
 #[test_case(true; "back_to_planning")]
 #[test_case(false; "focus")]
-fn disconnected_store_flashes_when_a_stored_session_cannot_load(planning: bool) {
+fn disconnected_store_notifies_when_a_stored_session_cannot_load(planning: bool) {
     with_event_loop(|event_loop| {
         let current = event_loop.sessions[0].id();
         let storage = event_loop.ctx.storage.clone();
@@ -72,7 +72,7 @@ fn disconnected_store_flashes_when_a_stored_session_cannot_load(planning: bool) 
             );
         }
         pump_until(event_loop, |event_loop| {
-            event_loop.sessions[0].app.flash_text().is_some()
+            event_loop.sessions[0].app.last_notice().is_some()
         });
         install(&storage, inner);
 
@@ -82,7 +82,7 @@ fn disconnected_store_flashes_when_a_stored_session_cannot_load(planning: bool) 
             LOAD_FOCUS_ACTION
         });
         assert_eq!(
-            event_loop.sessions[0].app.flash_text(),
+            event_loop.sessions[0].app.last_notice(),
             Some(expected.as_str())
         );
         if !planning {
@@ -880,7 +880,10 @@ fn a_reopened_session_shows_that_background_calls_were_interrupted() {
 
         runtime.activate_deferred();
         let notice = continuation_notice(0, 1);
-        assert_eq!(runtime.app.status_bar.flash_text(), notice.as_deref());
+        assert_eq!(
+            runtime.app.notices().last(),
+            notice.map(Notice::warn).as_ref()
+        );
         let (manager, root) = runtime.handles.manager_and_root();
         smol::block_on(manager.wait_settled());
         let actor = manager.reference(root).actor().unwrap();

@@ -1,5 +1,10 @@
+use super::bar::{entry, show_bar};
 use super::*;
+use makima_lua::BarScope;
 use test_case::test_case;
+
+const BOTTOM_BAR_HANDLE: u32 = 1;
+const BOTTOM_BAR_TEXT: &str = "BOTTOMBAR";
 
 #[test]
 fn permission_deferred_while_typing() {
@@ -567,10 +572,14 @@ fn alt_m_toggle_ignores_auto_deferred_head() {
 }
 
 #[test]
-fn defer_hint_pins_above_status_bar_until_restored() {
+fn defer_hint_pins_above_the_bottom_bar_until_restored() {
     let hint_row = |rows: &[String]| rows[RENDER_AREA.height as usize - 2].clone();
 
     let mut app = test_app();
+    show_bar(
+        &mut app,
+        vec![entry(BOTTOM_BAR_HANDLE, BOTTOM_BAR_TEXT, BarScope::Global)],
+    );
     app.last_input = None;
     assert!(!app.begin_input_demand(bash_perm_demand()));
     let baseline = rendered_area(&mut app);
@@ -590,6 +599,7 @@ fn defer_hint_pins_above_status_bar_until_restored() {
         row.starts_with('('),
         "the hint sits flush with the left edge: {row:?}"
     );
+    assert!(deferred.last().unwrap().contains(BOTTOM_BAR_TEXT));
 
     app.update(Msg::Key(alt_m()));
     let restored = rendered_area(&mut app);

@@ -318,7 +318,7 @@ fn register_command_model_argument_kind() {
                 for i, value in ipairs(opts.values.model) do
                     shown[i] = value.provider .. "/" .. value.id .. ":" .. tostring(value.thinking)
                 end
-                makima.ui.flash(table.concat(opts.fargs, ",") .. "|" .. table.concat(shown, "|"))
+                makima.notify(table.concat(opts.fargs, ",") .. "|" .. table.concat(shown, "|"))
             end,
         })
         "#,
@@ -343,7 +343,7 @@ fn register_command_model_argument_kind() {
         .recv_timeout(HANG_GUARD)
         .expect("model command handler did not run");
     assert!(
-        matches!(action, makima_lua::UiAction::Flash(msg) if msg == "openai/gpt-5,thinking=high,zai/glm-5|openai/gpt-5:high|zai/glm-5:nil")
+        matches!(action, makima_lua::UiAction::Notice { text: msg, .. } if msg == "openai/gpt-5,thinking=high,zai/glm-5|openai/gpt-5:high|zai/glm-5:nil")
     );
     assert_eq!(echoed.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
 }
@@ -409,7 +409,7 @@ fn register_command_typed_arguments_registers_descriptor_completion_and_context(
                     get_items = function(ctx)
                         return {{ label = ctx.argument .. ":" .. ctx.type .. ":" .. ctx.values.mode, insertion = "2" }}
                     end,
-                    on_cancel = function(ctx) makima.ui.flash("cancel:" .. ctx.argument) end,
+                    on_cancel = function(ctx) makima.notify("cancel:" .. ctx.argument) end,
                 } },
             },
             handler = function() end,
@@ -462,7 +462,7 @@ fn register_command_typed_arguments_registers_descriptor_completion_and_context(
         .unwrap();
     assert_eq!(items[0].label, "count:integer:fast");
 
-    let flashes = host.ui_action_rx();
+    let notices = host.ui_action_rx();
     handle.command_argument_lifecycle(
         makima_lua::CommandArgumentContext {
             command: Arc::from("/typed"),
@@ -489,8 +489,8 @@ fn register_command_typed_arguments_registers_descriptor_completion_and_context(
         makima_agent::CancelToken::none(),
     );
     assert!(matches!(
-        flashes.recv_timeout(HANG_GUARD).unwrap(),
-        makima_lua::UiAction::Flash(message) if message == "cancel:count"
+        notices.recv_timeout(HANG_GUARD).unwrap(),
+        makima_lua::UiAction::Notice { text: message, .. } if message == "cancel:count"
     ));
 }
 
@@ -559,10 +559,10 @@ fn command_completion_static_dynamic_and_lifecycle_hooks() {
                             return { { label = ctx.arg .. ":dynamic", insertion = "staging" } }
                         end,
                         on_highlight = function(ctx, item)
-                            makima.ui.flash("highlight:" .. ctx.session .. ":" .. ctx.generation .. ":" .. item.insertion)
+                            makima.notify("highlight:" .. ctx.session .. ":" .. ctx.generation .. ":" .. item.insertion)
                         end,
-                        on_accept = function(_, item) makima.ui.flash("accept:" .. item.insertion) end,
-                        on_cancel = function(ctx) makima.ui.flash("cancel:" .. ctx.command) end,
+                        on_accept = function(_, item) makima.notify("accept:" .. item.insertion) end,
+                        on_cancel = function(ctx) makima.notify("cancel:" .. ctx.command) end,
                     },
                 },
             },
@@ -608,7 +608,7 @@ fn command_completion_static_dynamic_and_lifecycle_hooks() {
     assert_eq!(items[0].insertion, "staging");
 
     let item = items[0].clone();
-    let flashes = host.ui_action_rx();
+    let notices = host.ui_action_rx();
     let mut messages = Vec::new();
     for (event, item) in [
         (
@@ -624,9 +624,9 @@ fn command_completion_static_dynamic_and_lifecycle_hooks() {
             item,
             makima_agent::CancelToken::none(),
         );
-        match flashes.recv_timeout(HANG_GUARD).unwrap() {
-            makima_lua::UiAction::Flash(message) => messages.push(message),
-            _ => panic!("expected flash"),
+        match notices.recv_timeout(HANG_GUARD).unwrap() {
+            makima_lua::UiAction::Notice { text: message, .. } => messages.push(message),
+            _ => panic!("expected a notice"),
         }
     }
     assert_eq!(
@@ -672,7 +672,7 @@ fn dropping_command_completion_session_runs_lua_cancel_hook() {
             tui_only = false,
             arguments = { { name = "value", type = "string", completion = {
                 get_items = function() return {{ label = "stage", insertion = "staging" }} end,
-                on_cancel = function(ctx) makima.ui.flash("cancelled:" .. ctx.command) end,
+                on_cancel = function(ctx) makima.notify("cancelled:" .. ctx.command) end,
             } } },
             handler = function() end,
         })
@@ -692,13 +692,13 @@ fn dropping_command_completion_session_runs_lua_cancel_hook() {
         result,
         makima_commands::CompletionResult::Items(_)
     ));
-    let flashes = host.ui_action_rx();
+    let notices = host.ui_action_rx();
 
     drop(session);
 
     assert!(matches!(
-        flashes.recv_timeout(HANG_GUARD).unwrap(),
-        makima_lua::UiAction::Flash(message) if message == CANCEL_FLASH
+        notices.recv_timeout(HANG_GUARD).unwrap(),
+        makima_lua::UiAction::Notice { text: message, .. } if message == CANCEL_FLASH
     ));
 }
 
@@ -731,7 +731,7 @@ fn reloaded_command_does_not_receive_old_completion_cancel() {
         ),
         makima_commands::CompletionResult::Items(_)
     ));
-    let flashes = host.ui_action_rx();
+    let notices = host.ui_action_rx();
 
     host.load_source(
         "completion_reload_plugin",
@@ -741,7 +741,7 @@ fn reloaded_command_does_not_receive_old_completion_cancel() {
             tui_only = false,
             arguments = {{ name = "value", type = "string", completion = {
                 items = {{ label = "stage", insertion = "staging" }},
-                on_cancel = function() makima.ui.flash("new-generation") end,
+                on_cancel = function() makima.notify("new-generation") end,
             }}},
             handler = function() end,
         })
@@ -750,7 +750,7 @@ fn reloaded_command_does_not_receive_old_completion_cancel() {
     .unwrap();
 
     drop(session);
-    assert!(flashes.try_recv().is_err());
+    assert!(notices.try_recv().is_err());
 }
 
 #[test]
@@ -767,7 +767,7 @@ fn command_completion_timeout_returns_empty_and_keeps_host_live() {
                     while true do end
                 end,
             } } },
-            handler = function() makima.ui.flash("recovered") end,
+            handler = function() makima.notify("recovered") end,
         })
         "#,
     )
@@ -798,14 +798,14 @@ fn command_completion_timeout_returns_empty_and_keeps_host_live() {
         .expect("completion timeout did not reply");
     assert!(items.is_empty());
 
-    let flashes = host.ui_action_rx();
+    let notices = host.ui_action_rx();
     run_command(&host.command_registry(), "/slow", 0, None)
         .recv_timeout(HANG_GUARD)
         .expect("timed-out completion stopped the Lua host")
         .expect("command handler should succeed");
     assert!(matches!(
-        flashes.recv_timeout(HANG_GUARD),
-        Ok(makima_lua::UiAction::Flash(message)) if message == "recovered"
+        notices.recv_timeout(HANG_GUARD),
+        Ok(makima_lua::UiAction::Notice { text: message, .. }) if message == "recovered"
     ));
 }
 
@@ -826,7 +826,7 @@ fn omitted_arguments_publish_empty_typed_schema() {
 
 #[test_case::test_case("a  b c", "a  b c|nil|nil" ; "raw_text_preserves_whitespace")]
 #[test_case::test_case("", "|nil|nil" ; "empty_args")]
-fn command_handler_receives_raw_args_without_typed_fields(args: &str, expected_flash: &str) {
+fn command_handler_receives_raw_args_without_typed_fields(args: &str, expected_notice: &str) {
     let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     host.load_source(
         "p",
@@ -836,7 +836,7 @@ fn command_handler_receives_raw_args_without_typed_fields(args: &str, expected_f
             tui_only = false,
             arguments = { raw = true },
             handler = function(opts)
-                makima.ui.flash(opts.args .. "|" .. tostring(opts.fargs) .. "|" .. tostring(opts.values))
+                makima.notify(opts.args .. "|" .. tostring(opts.fargs) .. "|" .. tostring(opts.values))
             end,
         })
         "#,
@@ -848,7 +848,9 @@ fn command_handler_receives_raw_args_without_typed_fields(args: &str, expected_f
     let action = rx
         .recv_timeout(HANG_GUARD)
         .expect("command handler did not run");
-    assert!(matches!(action, makima_lua::UiAction::Flash(msg) if msg == expected_flash));
+    assert!(
+        matches!(action, makima_lua::UiAction::Notice { text: msg, .. } if msg == expected_notice)
+    );
     assert_eq!(echoed.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
 }
 
@@ -866,7 +868,7 @@ const COPY_COMMAND_PLUGIN: &str = r#"
             if type(policy) == "table" then
                 policy = table.concat(policy, ",")
             end
-            makima.ui.flash(opts.values.source .. "|" .. opts.values.destination .. "|" .. (policy or ""))
+            makima.notify(opts.values.source .. "|" .. opts.values.destination .. "|" .. (policy or ""))
         end,
     })
     "#;
@@ -895,7 +897,7 @@ fn typed_copy_command_dispatches_through_registry_and_decodes_values() {
         actions
             .recv_timeout(HANG_GUARD)
             .expect("copy command handler did not run"),
-        makima_lua::UiAction::Flash(message)
+        makima_lua::UiAction::Notice { text: message, .. }
             if message == "src/main.rs|build|overwrite"
     ));
 }
@@ -915,7 +917,7 @@ const COPY_DESTINATION_PLUGIN: &str = r#"
             { name = "policy", type = "enum", choices = { "overwrite", "skip" }, optional = true },
         },
         handler = function(opts)
-            makima.ui.flash("ran")
+            makima.notify("ran")
         end,
     })
     "#;
@@ -997,12 +999,12 @@ const RUN_COMMAND_NO_ACTION: &str = "run_command did not reach the frontend runn
 
 const RUN_COMMAND_EVENT: &str = "RunCommandProbe";
 
-/// An autocmd asks for `/cd ~/src` and flashes the `ok, err` pair the
+/// An autocmd asks for `/cd ~/src` and shows the `ok, err` pair the
 /// frontend's runner gives back. A callback outside any command runs at depth
 /// 0 and asks for depth 1, so a chain of aliases keeps counting toward the cap.
 #[test_case::test_case(Ok(()), "true|nil" ; "dispatched")]
 #[test_case::test_case(Err("unknown command".into()), "nil|unknown command" ; "rejected")]
-fn run_command_goes_to_the_frontend_runner(reply: Result<(), String>, expected_flash: &str) {
+fn run_command_goes_to_the_frontend_runner(reply: Result<(), String>, expected_notice: &str) {
     let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     let (runs_tx, runs) = flume::unbounded();
     let manager = install_command_root(
@@ -1019,7 +1021,7 @@ fn run_command_goes_to_the_frontend_runner(reply: Result<(), String>, expected_f
             r#"
             makima.api.create_autocmd("{RUN_COMMAND_EVENT}", {{ callback = function(_, ctx)
                 local ok, err = makima.api.run_command(ctx, "  //cd ~/src  ")
-                makima.ui.flash(tostring(ok) .. "|" .. tostring(err))
+                makima.notify(tostring(ok) .. "|" .. tostring(err))
             end }})
             "#
         ),
@@ -1032,7 +1034,9 @@ fn run_command_goes_to_the_frontend_runner(reply: Result<(), String>, expected_f
     let (cmdline, depth) = runs.recv_timeout(HANG_GUARD).expect(RUN_COMMAND_NO_ACTION);
     assert_eq!((cmdline.as_str(), depth), ("/cd ~/src", 1));
     let action = rx.recv_timeout(HANG_GUARD).expect(RUN_COMMAND_NO_ACTION);
-    assert!(matches!(action, makima_lua::UiAction::Flash(msg) if msg == expected_flash));
+    assert!(
+        matches!(action, makima_lua::UiAction::Notice { text: msg, .. } if msg == expected_notice)
+    );
 }
 
 /// `/go` nests `makima.api.run_command(ctx, "/bogus")` from inside a real command
@@ -1050,7 +1054,7 @@ fn nested_run_command_strips_extra_leading_slashes() {
             tui_only = false,
             arguments = { raw = true, required = true },
             handler = function(opts)
-                makima.ui.flash("target|" .. opts.args)
+                makima.notify("target|" .. opts.args)
             end,
         })
         makima.api.register_command({
@@ -1058,7 +1062,7 @@ fn nested_run_command_strips_extra_leading_slashes() {
             tui_only = false,
             handler = function(_, ctx)
                 local ok, err = makima.api.run_command(ctx, "  //target value  ")
-                makima.ui.flash(tostring(ok) .. "|" .. tostring(err))
+                makima.notify(tostring(ok) .. "|" .. tostring(err))
             end,
         })
         "#,
@@ -1078,7 +1082,7 @@ fn nested_run_command_strips_extra_leading_slashes() {
             let action = rx
                 .recv_timeout(HANG_GUARD)
                 .expect("nested run_command did not finish");
-            let makima_lua::UiAction::Flash(message) = action else {
+            let makima_lua::UiAction::Notice { text: message, .. } = action else {
                 panic!("nested run_command emitted an unexpected UI action");
             };
             message
@@ -1100,7 +1104,7 @@ fn nested_run_command_reports_recursion_limit() {
             handler = function(_, ctx)
                 local ok, err = makima.api.run_command(ctx, "/cycle")
                 if not ok then
-                    makima.ui.flash(err)
+                    makima.notify(err)
                 end
             end,
         })
@@ -1120,7 +1124,7 @@ fn nested_run_command_reports_recursion_limit() {
         .recv_timeout(HANG_GUARD)
         .expect("recursive run_command did not report an error");
     assert!(
-        matches!(action, makima_lua::UiAction::Flash(msg) if msg == "maximum command recursion depth exceeded")
+        matches!(action, makima_lua::UiAction::Notice { text: msg, .. } if msg == "maximum command recursion depth exceeded")
     );
 }
 
@@ -1135,7 +1139,7 @@ fn nested_run_command_rejects_unknown_command() {
             tui_only = false,
             handler = function(_, ctx)
                 local ok, err = makima.api.run_command(ctx, "/bogus")
-                makima.ui.flash(tostring(ok) .. "|" .. tostring(err))
+                makima.notify(tostring(ok) .. "|" .. tostring(err))
             end,
         })
         "#,
@@ -1152,8 +1156,10 @@ fn nested_run_command_rejects_unknown_command() {
 
     let action = rx
         .recv_timeout(HANG_GUARD)
-        .expect("nested run_command did not flash its result");
-    assert!(matches!(action, makima_lua::UiAction::Flash(msg) if msg == "nil|unknown command"));
+        .expect("nested run_command sent no notice of its result");
+    assert!(
+        matches!(action, makima_lua::UiAction::Notice { text: msg, .. } if msg == "nil|unknown command")
+    );
 }
 
 #[test_case::test_case(
@@ -1236,7 +1242,7 @@ fn failed_command_reregistration_preserves_previous_generation() {
         makima.api.register_command({
             name = "/stable",
             tui_only = false,
-            handler = function() makima.ui.flash("stable") end,
+            handler = function() makima.notify("stable") end,
         })
         local ok = pcall(makima.api.register_command, {
             name = "/stable",
@@ -1247,7 +1253,7 @@ fn failed_command_reregistration_preserves_previous_generation() {
                     on_accept = true,
                 } },
             },
-            handler = function() makima.ui.flash("replacement") end,
+            handler = function() makima.notify("replacement") end,
         })
         assert(not ok)
         "#,
@@ -1264,7 +1270,7 @@ fn failed_command_reregistration_preserves_previous_generation() {
 
     assert!(matches!(
         actions.recv_timeout(HANG_GUARD).unwrap(),
-        makima_lua::UiAction::Flash(message) if message == "stable"
+        makima_lua::UiAction::Notice { text: message, .. } if message == "stable"
     ));
 }
 

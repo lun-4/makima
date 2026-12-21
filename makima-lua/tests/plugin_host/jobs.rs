@@ -192,7 +192,7 @@ makima.api.register_tool({{
             on_stdout = function(_, line) output = line end,
             on_exit = function(_, code)
                 exit_code = tostring(code)
-                makima.ui.flash(output .. "/" .. exit_code)
+                makima.notify(output .. "/" .. exit_code)
             end,
         }})
         return makima.fn.jobwait(id, 1) == nil and "started" or "did not time out"
@@ -218,7 +218,7 @@ makima.api.register_tool({{
 
     assert!(matches!(
         actions.recv_timeout(HANG_GUARD).expect("plugin-owned job never exited"),
-        UiAction::Flash(state) if state == "plugin-output/7"
+        UiAction::Notice { text: state, .. } if state == "plugin-output/7"
     ));
     assert_eq!(
         exec_tool(&reg, "plugin_job_state", json!({})).unwrap(),
@@ -444,7 +444,7 @@ fn async_run_from_parked_command_handler_runs_promptly() {
             tui_only = false,
             handler = function()
                 makima.async.run(function()
-                    makima.ui.flash("task-ran")
+                    makima.notify("task-ran")
                 end)
                 makima.async.await(1, function(_cb) end)
             end,
@@ -458,7 +458,7 @@ fn async_run_from_parked_command_handler_runs_promptly() {
     let action = rx
         .recv_timeout(HANG_GUARD)
         .expect("async.run task starved while its command handler was parked");
-    assert!(matches!(action, makima_lua::UiAction::Flash(msg) if msg == "task-ran"));
+    assert!(matches!(action, makima_lua::UiAction::Notice { text: msg, .. } if msg == "task-ran"));
 }
 
 /// Job callbacks must fire while a detached command handler is parked
@@ -475,7 +475,7 @@ fn job_callbacks_fire_while_command_handler_parked() {
             tui_only = false,
             handler = function()
                 makima.fn.jobstart("echo hi", {
-                    on_stdout = function(_, line) makima.ui.flash("job:" .. line) end,
+                    on_stdout = function(_, line) makima.notify("job:" .. line) end,
                 })
                 makima.async.await(1, function(_cb) end)
             end,
@@ -489,5 +489,5 @@ fn job_callbacks_fire_while_command_handler_parked() {
     let action = rx
         .recv_timeout(HANG_GUARD)
         .expect("job callbacks starved while command handler was parked");
-    assert!(matches!(action, makima_lua::UiAction::Flash(msg) if msg == "job:hi"));
+    assert!(matches!(action, makima_lua::UiAction::Notice { text: msg, .. } if msg == "job:hi"));
 }

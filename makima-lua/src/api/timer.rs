@@ -213,8 +213,18 @@ pub(crate) fn due_tasks(lua: &Lua) -> Vec<PendingAsyncTask> {
 }
 
 pub(crate) fn require_trusted_authority(lua: &Lua) -> Result<(), String> {
+    require_trusted(lua, AgentApiError::TrustedTimerRequired)
+}
+
+/// [`require_trusted_authority`] for bar items, which the host keeps showing
+/// after the call returns.
+pub(crate) fn require_trusted_bar_authority(lua: &Lua) -> Result<(), String> {
+    require_trusted(lua, AgentApiError::BarAuthorityRequired)
+}
+
+fn require_trusted(lua: &Lua, refusal: AgentApiError) -> Result<(), String> {
     if crate::runtime::in_delegated_tool(lua) {
-        return Err(AgentApiError::TrustedTimerRequired.into());
+        return Err(refusal.into());
     }
     crate::runtime::validate_plugin_effect(lua)
 }

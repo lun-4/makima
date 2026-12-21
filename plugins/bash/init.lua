@@ -350,23 +350,23 @@ makima.api.register_command({
   handler = function(_, ctx)
     local agent, err = ctx and ctx:agent()
     if not agent then
-      makima.ui.flash(err or "no agent")
+      makima.notify(err or "no agent")
       return
     end
     local config
     config, err = agent:config(ctx)
     if not config then
-      makima.ui.flash(err)
+      makima.notify(err)
       return
     end
     local value = auto_mode_enabled(config.options) and "disabled" or "enabled"
     local ok
     ok, err = agent:set_option(ctx, AUTO_MODE, value)
     if not ok then
-      makima.ui.flash(err)
+      makima.notify(err)
       return
     end
-    makima.ui.flash("auto mode: " .. (value == "enabled" and "on" or "off"))
+    makima.notify("auto mode: " .. (value == "enabled" and "on" or "off"))
   end,
 })
 

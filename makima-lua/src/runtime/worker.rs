@@ -25,11 +25,12 @@ use crate::api::options::collect_plugin_options;
 use crate::api::registry::release_keys;
 use crate::api::session_option::validate_option_value;
 use crate::api::tool::ToolCallReply;
+use crate::api::top::deliver_host_notice;
+use crate::api::ui::bar::{self, BarReader, BarWriter};
 use crate::api::ui::label::{LabelPolicies, run_policy};
-use crate::api::ui::{ClickRegions, StatusContentStore};
-use crate::api::util::command::{
-    CommandEntry, CommandGenerationMap, HintWriter, StatusContentWriter, UiAction,
-};
+use crate::api::ui::toast::{self, ToastReader, ToastWriter};
+use crate::api::ui::view::FrontendViewStore;
+use crate::api::util::command::{CommandEntry, CommandGenerationMap, HintWriter, UiAction};
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::lua_serde::into_lua_serde;
 use crate::api::util::picker::{PickerCallbacks, PickerEvent};
@@ -75,7 +76,9 @@ pub(crate) struct LuaThread {
     pub shutdown: Arc<AtomicBool>,
     pub keymap_reader: KeymapReader,
     pub hint_reader: crate::api::util::command::HintReader,
-    pub status_content_reader: crate::api::util::command::StatusContentReader,
+    pub bar_reader: BarReader,
+    pub toast_reader: ToastReader,
+    pub views: FrontendViewStore,
     pub ui_action_rx: flume::Receiver<UiAction>,
     pub modes: Arc<makima_agent::ModeRegistry>,
     pub session_options: makima_agent::session::coordinator::SessionOptionCatalog,
@@ -191,7 +194,10 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
     let (ui_action_tx, ui_action_rx) = flume::unbounded::<UiAction>();
     let (keymap_writer, keymap_reader) = KeymapWriter::new();
     let (hint_writer, hint_reader) = HintWriter::new();
-    let (status_content_writer, status_content_reader) = StatusContentWriter::new();
+    let (bar_writer, bar_reader) = BarWriter::new();
+    let (toast_writer, toast_reader) = ToastWriter::new();
+    let views = FrontendViewStore::default();
+    let views_thread = views.clone();
     let command_generations = Arc::new(Mutex::new(CommandGenerationMap::new()));
     let runtime_lanes = lanes.clone();
     let runtime_session_options = session_options.clone();
@@ -211,7 +217,8 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                 runtime_command_generations,
                 keymap_writer,
                 hint_writer,
-                status_content_writer,
+                bar_writer,
+                toast_writer,
                 jit,
                 plugin_rules,
                 runtime_session_options,
@@ -223,6 +230,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                         services.set_reactivator(reactivator.clone());
                     }
                     r.lua.set_app_data(orchestration_services);
+                    r.lua.set_app_data(views_thread);
                     if let Some(prepare) = session_provider_preparer {
                         r.lua.set_app_data(prepare);
                     }
@@ -779,31 +787,38 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             .detach();
                         }
                         Request::ClickRegion { id } => {
-                            let func = rt
-                                .lua
-                                .app_data_ref::<ClickRegions>()
-                                .and_then(|regions| regions.function(&rt.lua, id));
-                            if let Some(func) = func {
+                            if let Some((func, plugin)) = bar::click_callback(&rt.lua, id) {
+                                let owner = crate::orchestration::plugin_authority(&rt.lua, plugin.clone());
                                 let handle = TaskCell::new(CancelToken::none(), None, None)
                                     .into_handle();
                                 let lua = rt.lua.clone();
                                 let g = Rc::clone(&gate);
                                 ex.spawn(async move {
                                     let slot = Some(g.acquire().await);
-                                    let call = covered(
-                                        slot,
-                                        ScopedFuture::new(
-                                            lua.clone(),
-                                            handle,
-                                            func.call_async::<()>(()),
-                                        ),
-                                    );
+                                    let run = async {
+                                        bind_plugin_owner(&lua, plugin, owner)?;
+                                        func.call_async::<()>(()).await
+                                    };
+                                    let call = covered(slot, ScopedFuture::new(lua.clone(), handle, run));
                                     if let Err(e) = call.await {
-                                        tracing::warn!(id, error = %e, "status click failed");
+                                        tracing::warn!(id, error = %e, "bar item click failed");
                                     }
                                 })
                                 .detach();
                             }
+                        }
+                        Request::ToastEvent { id, event } => {
+                            toast::deliver_event(&rt.lua, id, event);
+                        }
+                        Request::Notify { session_id, notice } => {
+                            deliver_host_notice(&rt.lua, session_id, notice);
+                        }
+                        Request::SessionClosed { session_id, agents } => {
+                            toast::drop_session(&rt.lua, &session_id);
+                            bar::drop_session(&rt.lua, &session_id, &agents);
+                        }
+                        Request::ChatClosed { agent } => {
+                            bar::drop_chat(&rt.lua, agent);
                         }
                         Request::ObserveAgents(manager) => {
                             crate::agent_autocmd::observe(&rt.lua, &manager);
@@ -814,15 +829,10 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                         Request::FireAutocmd { event, data, agent } => {
                             if event == crate::agent_autocmd::AGENT_CLOSED_EVENT
                                 && let Some(agent) = &agent
+                                && let Some(mut hooks) =
+                                    rt.lua.app_data_mut::<crate::hook::AgentHooks>()
                             {
-                                if let Some(mut hooks) = rt.lua.app_data_mut::<crate::hook::AgentHooks>() {
-                                    hooks.set(&rt.lua, agent.id(), None);
-                                }
-                                let changed = rt.lua.app_data_mut::<StatusContentStore>()
-                                    .is_some_and(|mut store| store.clear_root(agent.id()));
-                                if changed {
-                                    crate::api::ui::publish_status_content_snapshot(&rt.lua);
-                                }
+                                hooks.set(&rt.lua, agent.id(), None);
                             }
                             dispatch_host_autocmd(&rt.lua, &event, &data, agent.as_ref());
                             let root = agent.as_ref().is_none_or(|agent| {
@@ -868,24 +878,12 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             if let Some(invalidation) = invalidation
                                 && let Some(tx) = rt.ui_action_tx.as_ref()
                             {
-                                let usage_has_content = rt
-                                    .lua
-                                    .app_data_ref::<crate::api::ui::StatusContentStore>()
-                                    .map(|store| store.has_plugin_content("usage"))
-                                    .unwrap_or(false);
-                                if !usage_has_content {
-                                    let generation = rt
-                                        .lua
-                                        .app_data_ref::<StatusContentWriter>()
-                                        .map(|writer| writer.generation())
-                                        .unwrap_or_default();
-                                    let _ = tx.try_send(UiAction::ProviderUsageAck(
-                                        crate::ProviderUsageAck {
-                                            invalidation,
-                                            status_generation: generation,
-                                        },
-                                    ));
-                                }
+                                let _ = tx.try_send(UiAction::ProviderUsageAck(
+                                    crate::ProviderUsageAck {
+                                        invalidation,
+                                        bar_generation: bar::generation(&rt.lua),
+                                    },
+                                ));
                             }
                         }
                         Request::MessageLabel { label, ctx, reply } => {
@@ -1159,7 +1157,9 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
         shutdown,
         keymap_reader,
         hint_reader,
-        status_content_reader,
+        bar_reader,
+        toast_reader,
+        views,
         ui_action_rx,
         modes,
         session_options,

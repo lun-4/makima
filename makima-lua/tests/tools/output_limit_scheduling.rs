@@ -44,7 +44,7 @@ makima.api.register_tool({
     },
     handler = function(input, ctx)
         if input.deadline then ctx:set_deadline(input.deadline) end
-        makima.ui.flash(input.mode .. ":ready")
+        makima.notify(input.mode .. ":ready")
         local reply = {
             llm_output = input.body,
             output_limits = { max_lines = 0, trailer = input.trailer },
@@ -58,7 +58,8 @@ makima.api.register_tool({
             makima.async.on_cancel(function()
                 ctx:finish({ llm_output = input.body,
                     output_limits = { max_lines = 0, trailer = input.trailer }, is_error = true })
-                makima.ui.flash("cancel:finished")
+                -- notify is refused once the invocation is cancelled
+                makima.ui.set_window_title("cancel:finished")
             end)
             makima.async.await(1, function(callback) end)
             return nil
@@ -253,9 +254,11 @@ async fn sibling(ctx: &ToolContext) {
     assert_eq!(done.output.as_text(), SIBLING_REPLY);
 }
 
-async fn flash(actions: &flume::Receiver<UiAction>, expected: &str) {
+async fn signal(actions: &flume::Receiver<UiAction>, expected: &str) {
     loop {
-        if let UiAction::Flash(actual) = checked(actions.recv_async()).await.unwrap() {
+        if let UiAction::Notice { text: actual, .. } | UiAction::SetWindowTitle(actual) =
+            checked(actions.recv_async()).await.unwrap()
+        {
             assert_eq!(actual, expected);
             return;
         }
@@ -281,11 +284,11 @@ fn blocked_store_and_store_lock_leave_same_host_sibling_responsive() {
     smol::block_on(async {
         let ctx = dispatch_ctx(&registry, &gate);
         let first = dispatch(ctx.clone(), "return", BODY, TRAILER, false, None);
-        flash(&actions, "return:ready").await;
+        signal(&actions, "return:ready").await;
         checked(gate.entered.recv_async()).await.unwrap();
 
         let second = dispatch(ctx.clone(), "return", OTHER_BODY, TRAILER, false, None);
-        flash(&actions, "return:ready").await;
+        signal(&actions, "return:ready").await;
         sibling(&ctx).await;
         assert!(
             gate.entered.is_empty(),
@@ -391,9 +394,9 @@ fn synchronous_cancel_callback_can_finish_with_output_limits() {
     ctx.cancel = cancel;
     smol::block_on(async {
         let caller = dispatch(ctx.clone(), "cancel_finish", BODY, TRAILER, true, None);
-        flash(&actions, "cancel_finish:ready").await;
+        signal(&actions, "cancel_finish:ready").await;
         trigger.cancel();
-        flash(&actions, "cancel:finished").await;
+        signal(&actions, "cancel:finished").await;
         checked(gate.entered.recv_async()).await.unwrap();
         sibling(&ctx).await;
         gate.release();

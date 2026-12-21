@@ -11,6 +11,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::animation::spinner_frame;
+use crate::app::Notice;
 use crate::click::{ClickTarget, HitTarget, PickerId, ScrollOwner};
 use crate::components::Overlay;
 use crate::components::coherent_completion::{CoherentCompletion, Publication};
@@ -191,8 +192,8 @@ impl FilePickerModal {
         ])
     }
 
-    /// Returns the frame owed plus a message to flash if the picker gave up.
-    pub fn tick(&mut self) -> (Dirty, Option<String>) {
+    /// Returns the frame owed plus the notice saying why, if the picker gave up.
+    pub fn tick(&mut self) -> (Dirty, Option<Notice>) {
         let Some(s) = self.session.as_mut() else {
             return (Dirty::NO, None);
         };
@@ -214,17 +215,17 @@ impl FilePickerModal {
                 }
                 WalkStatus::Crashed => {
                     self.session = None;
-                    return (Dirty::YES, Some(WALKER_CRASHED_MSG.into()));
+                    return (Dirty::YES, Some(Notice::error(WALKER_CRASHED_MSG)));
                 }
                 WalkStatus::Walking => {}
             }
         }
 
-        // An empty walk has nothing to pick. Flash and close no matter how the
+        // An empty walk has nothing to pick. Say so and close no matter how the
         // picker got here, even if the debounce already flipped it visible.
         if !s.walking && s.walker.nucleo.injector().injected_items() == 0 {
             self.session = None;
-            return (Dirty::YES, Some(EMPTY_DIR_MSG.into()));
+            return (Dirty::YES, Some(Notice::info(EMPTY_DIR_MSG)));
         }
 
         if !s.visible {
@@ -714,11 +715,11 @@ mod tests {
     }
 
     /// Neither ending leaves anything to pick, so the picker closes itself.
-    /// The close comes back as a frame and a flash, and the empty picker then
+    /// The close comes back as a frame and a notice, and the empty picker then
     /// stops owing frames, or the loop never settles again.
-    #[test_case(true  => EMPTY_DIR_MSG      ; "walk_finished_with_nothing")]
-    #[test_case(false => WALKER_CRASHED_MSG ; "walker_died")]
-    fn self_close_flashes_once_then_stays_quiet(walk_finished: bool) -> String {
+    #[test_case(true  => Notice::info(EMPTY_DIR_MSG)       ; "walk_finished_with_nothing")]
+    #[test_case(false => Notice::error(WALKER_CRASHED_MSG) ; "walker_died")]
+    fn self_close_notices_once_then_stays_quiet(walk_finished: bool) -> Notice {
         let (mut picker, done_tx) = pending_picker();
         if walk_finished {
             done_tx.send(()).unwrap();
@@ -726,11 +727,11 @@ mod tests {
             drop(done_tx);
         }
 
-        let (dirty, flash) = picker.tick();
+        let (dirty, notice) = picker.tick();
         assert!(picker.session.is_none());
         assert_eq!(dirty, Dirty::YES, "{OWED}");
         assert_eq!(picker.tick(), (Dirty::NO, None), "{QUIET}");
-        flash.unwrap()
+        notice.unwrap()
     }
 
     /// A walk with nothing to show yet still opens once it drags on, so the

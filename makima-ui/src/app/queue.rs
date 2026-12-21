@@ -13,7 +13,7 @@ use makima_commands::COMPACT_COMMAND_NAME;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use super::{Action, App, Status};
+use super::{Action, App, Notice, Status};
 
 use crate::agent::shared_queue::{QueueSender, visible_pending};
 use crate::components::input::Submission;
@@ -250,7 +250,7 @@ impl App {
             SubmitOutcome::Started(actions) => actions,
             SubmitOutcome::Queued => vec![],
             SubmitOutcome::Rejected(error) => {
-                self.flash(error);
+                self.notify(Notice::error(error));
                 return vec![];
             }
         };

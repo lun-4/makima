@@ -1,5 +1,10 @@
+use super::bar::{entry, show_bar};
 use super::*;
+use makima_lua::{BarRow, BarScope, UiAction};
 use test_case::test_case;
+
+const TOP_BAR_ITEM: u32 = 1;
+const TOP_BAR_TEXT: &str = "TOPBAR";
 
 #[test]
 fn scrolled_argument_completion_accepts_offscreen_candidate() {
@@ -300,6 +305,9 @@ fn scrollbar_render_invalidates_stale_drag(change: u8) {
 #[test_case(2; "upper_help_modal")]
 fn rendered_upper_surface_blocks_covered_picker_and_wheel(surface: u8) {
     let mut app = app_with_tall_model_picker();
+    let mut top_bar = entry(TOP_BAR_ITEM, TOP_BAR_TEXT, BarScope::Global);
+    top_bar.item.bar = BarRow::Top;
+    show_bar(&mut app, vec![top_bar]);
     render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
     let covered_rows: Vec<_> = (0..40)
         .filter_map(|index| {
@@ -387,6 +395,7 @@ fn rendered_upper_surface_blocks_covered_picker_and_wheel(surface: u8) {
         picker_offset
     );
     assert_eq!(app.chats[0].scroll_top(), chat_offset);
+    // A wheel over the top bar row moves neither.
     assert!(
         app.update(Msg::Scroll {
             column: 0,
@@ -529,25 +538,11 @@ fn rendered_outside_click_dismisses_only_upper_modal() {
 }
 
 #[test]
-fn click_mode_chip_opens_menu() {
+fn model_picker_action_opens_model_picker() {
     let mut app = test_app();
-    click_target(&mut app, ClickTarget::ModeChip);
-    assert!(app.menu.is_open());
-}
-
-#[test]
-fn click_model_chip_opens_model_picker() {
-    let mut app = test_app();
-    let actions = click_target(&mut app, ClickTarget::ModelChip);
+    let actions = app.run_builtin(BuiltinAction::ModelPicker);
     assert!(matches!(actions.as_slice(), [Action::RefreshModels]));
     assert!(app.model_picker.is_open());
-}
-
-#[test]
-fn click_agent_badge_opens_tasks() {
-    let mut app = test_app();
-    click_target(&mut app, ClickTarget::AgentChip);
-    assert!(app.task_picker.is_open());
 }
 
 #[test]
@@ -1467,7 +1462,7 @@ fn copy_typed_command_scenario(policy: Option<&str>) {
         Some(policy) => format!("source file.txt|destination folder/|{policy}"),
         None => "source file.txt|destination folder/|".to_owned(),
     };
-    assert!(matches!(message, makima_lua::UiAction::Flash(value) if value == expected_flash));
+    assert!(matches!(message, UiAction::Notice { text: value, .. } if value == expected_flash));
     assert_eq!(copy_tree(fixture.root.path()), before_tree);
 }
 
@@ -1508,7 +1503,7 @@ fn copy_typed_completion_destination_policy(
         &fixture.actions,
         "copy policy handler did not record invocation",
     );
-    assert!(matches!(message, makima_lua::UiAction::Flash(value) if value == expected_flash));
+    assert!(matches!(message, UiAction::Notice { text: value, .. } if value == expected_flash));
     assert_eq!(copy_tree(fixture.root.path()), before_tree);
 }
 

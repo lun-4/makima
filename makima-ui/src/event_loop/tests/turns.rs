@@ -4,6 +4,7 @@ use crate::model_id;
 use makima_agent::SubmitWhen;
 use makima_agent::TurnAdmissionOptions;
 use makima_providers::PreparedProvider;
+use ratatui::style::Color;
 use test_case::test_case;
 
 struct GoalRequest {
@@ -66,6 +67,9 @@ enum GoalCompetingWork {
 fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
     const OBJECTIVE: &str = "Run the regression suite";
     const USER_TEXT: &str = "prioritize this first";
+    const GOAL_COLOR: Color = Color::Rgb(0xFF, 0xD7, 0x00);
+    const OTHER_TEXT: &str = "OTHER";
+    const GOAL_PREFIX: &str = "goal:";
     let (requests_tx, requests) = flume::unbounded();
     let mut host = PluginHost::with_command_registry(
         BUNDLE,
@@ -84,7 +88,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
     host.load_source(
         "goal_test_status",
         r#"
-            makima.ui.set_status_content({{"OTHER", "accent"}})
+            assert(makima.ui.bar.set("other", { bar = "bottom", side = "right", order = 1, content = "OTHER" }))
             makima.api.register_command({
                 name = "/goal-test-child", tui_only = true,
                 handler = function(_, ctx)
@@ -99,7 +103,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
     .unwrap();
     let actions = host.ui_action_rx();
     let registry = host.command_registry();
-    let status = host.status_content_reader();
+    let bar = host.bar_reader();
     let request = || {
         requests
             .recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT)
@@ -110,7 +114,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
             let session = harness.session();
             let ctx = harness.ctx.as_mut().unwrap();
             ctx.lua_event_handle = host.event_handle();
-            ctx.status_content_reader = status.clone();
+            ctx.bar_reader = bar.clone();
             ctx.command_runtime = Arc::new(CommandRuntime::new_for_test(
                 &[],
                 registry.clone(),
@@ -153,25 +157,25 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                     "{result:?}"
                 );
             };
+            // The bottom bar row as drawn for the displayed chat: the global
+            // item, and the goal badge in gold only on the root's chat.
             let badge = |event_loop: &mut EventLoop<'_>, expected: &str| {
                 let app = &mut event_loop.sessions[0].app;
-                let _ = app.reconcile_status_content();
+                let _ = app.reconcile_bar();
                 let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
                 terminal.draw(|frame| app.view(frame)).unwrap();
                 let buf = terminal.backend().buffer();
-                let text = crate::components::buffer_text(buf);
-                assert!(text.contains("OTHER"), "{text}");
-                assert!(text.contains(expected), "{text}");
-                if !expected.is_empty() {
-                    let gold = buf
-                        .content()
-                        .iter()
-                        .filter(|cell| cell.fg == ratatui::style::Color::Rgb(255, 215, 0))
-                        .map(|cell| cell.symbol())
-                        .collect::<String>();
-                    assert!(gold.contains(expected), "{gold}");
-                } else {
-                    assert!(!text.contains("goal:"), "{text}");
+                let row = buf.area.bottom() - 1;
+                let cells = || (0..buf.area.width).map(|x| &buf[(x, row)]);
+                let text: String = cells().map(|cell| cell.symbol()).collect();
+                assert!(text.contains(OTHER_TEXT), "{text}");
+                let gold: String = cells()
+                    .filter(|cell| cell.fg == GOAL_COLOR)
+                    .map(|cell| cell.symbol())
+                    .collect();
+                assert_eq!(gold, expected, "{text}");
+                if expected.is_empty() {
+                    assert!(!text.contains(GOAL_PREFIX), "{text}");
                 }
             };
             let settle = |event_loop: &mut EventLoop<'_>, turn: TurnId| {
@@ -299,7 +303,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                 badge(event_loop, "");
                 command(event_loop, "/goal".into());
                 assert!(
-                    matches!(actions.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(), UiAction::Flash(text) if text.contains("pinned session root"))
+                    matches!(actions.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(), UiAction::Notice { text, .. } if text.contains("pinned session root"))
                 );
                 event_loop.sessions[0].app.active_chat = 0;
                 event_loop.sync_orchestration();
@@ -350,7 +354,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                 assert_eq!(actor.latest_ticket().unwrap().turn_id(), delivery_turn);
                 command(event_loop, "/goal".into());
                 assert!(
-                    matches!(actions.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(), UiAction::Flash(text) if text.contains("3/10, 3 lifetime"))
+                    matches!(actions.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(), UiAction::Notice { text, .. } if text.contains("3/10, 3 lifetime"))
                 );
             } else {
                 assert_eq!(
@@ -626,7 +630,7 @@ fn rewind_persistence_failure_preserves_chat_draft_and_queue() {
             assert!(!rt.app.rewind_pending);
             assert!(
                 rt.app
-                    .flash_text()
+                    .last_notice()
                     .is_some_and(|text| text.contains(REWIND_IO_ERROR))
             );
             assert_eq!(rt.app.main_chat().last_message_text(), REWIND_TARGET);
@@ -798,7 +802,8 @@ fn failed_turn_keeps_actor_queue_visible(cancel: bool) {
             fail.send(()).unwrap();
             pump_until(event_loop, |event_loop| {
                 actor.input_held()
-                    && matches!(&event_loop.sessions[0].app.status, Status::Error { message, .. } if message == FAILURE)
+                    && matches!(event_loop.sessions[0].app.status, Status::Error { .. })
+                    && event_loop.sessions[0].app.last_notice() == Some(FAILURE)
             });
             let runtime = &event_loop.sessions[0];
             assert_eq!(runtime.app.queue.text_messages(), [HELD]);
@@ -1010,15 +1015,12 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
             assert!(matches!(event, InternalEvent::StartupPrepared { .. }));
             event_loop.handle_internal(event);
             assert_eq!(
-                event_loop.sessions[0].app.flash_text(),
-                Some(
-                    restore_warning(
-                        &model_id(PREPARED_MODEL),
-                        &ConfigChangeError::ModelPreparation(RESTORE_FAILURE.into()).to_string(),
-                        &prepared_startup.model,
-                    )
-                    .as_str()
-                ),
+                event_loop.sessions[0].app.notices().last(),
+                Some(&Notice::warn(restore_warning(
+                    &model_id(PREPARED_MODEL),
+                    &ConfigChangeError::ModelPreparation(RESTORE_FAILURE.into()).to_string(),
+                    &prepared_startup.model,
+                ))),
             );
             if startup_pending {
                 assert_eq!(

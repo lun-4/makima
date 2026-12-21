@@ -127,7 +127,7 @@ makima.setup({
 })
 ```
 
-The name resolves once the registry has it: a bundled name is applied before the first frame, and a splash you registered in `init.lua` itself is applied at load time. An unknown name falls back to the `default` splash with a flash, and nothing is persisted.
+The name resolves once the registry has it: a bundled name is applied before the first frame, and a splash you registered in `init.lua` itself is applied at load time. An unknown name falls back to the `default` splash with a notice, and nothing is persisted.
 
 ## Switching splashes programmatically
 

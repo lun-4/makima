@@ -275,7 +275,7 @@ slot:on_change(function(ctx, event)
     assert(retained.count == 8 and retained_revision == revision)
     assert(ctx:mode() == nil)
     assert(event.agent ~= nil and (event.reason == "commit" or event.reason == "resume"))
-    makima.ui.flash("state notification delivered")
+    makima.notify("state notification delivered")
 end)
 makima.api.register_command({
     name = "state_dormant", description = "exercise dormant state", tui_only = false, handler = function(_, ctx)
@@ -341,7 +341,7 @@ fn trusted_dormant_state_and_nonveto_install_notifications() {
     let notices = host.ui_action_rx();
     let receive = || {
         let notice = smol::block_on(bounded(notices.recv_async())).unwrap();
-        assert!(matches!(notice, UiAction::Flash(ref text) if text == NOTICE));
+        assert!(matches!(notice, UiAction::Notice { ref text, .. } if text == NOTICE));
     };
     receive();
     host.event_handle().notify_state_restored(root.clone());
@@ -927,12 +927,12 @@ slot:on_change(function(ctx, event)
         local current, revision = slot:get(ctx)
         assert(current.count == 5 and migrations == 1 and revision > notified_revision)
         assert(event.revision == notified_revision)
-        makima.ui.flash("resume revision:" .. tostring(notified_revision))
+        makima.notify("resume revision:" .. tostring(notified_revision))
         error("notification cannot veto")
     end
     assert(event.reason == "commit" and event.revision > last)
     last = event.revision
-    makima.ui.flash("host commit:" .. tostring(event.revision))
+    makima.notify("host commit:" .. tostring(event.revision))
 end)
 "#;
 const RESUME_PREFIX: &str = "resume revision:";
@@ -978,7 +978,7 @@ fn resume_callback_keeps_replayed_revision_and_host_notices_keep_commit_order() 
     host.event_handle().notify_state_restored(root.clone());
     let actions = host.ui_action_rx();
     let receive = || match smol::block_on(bounded(actions.recv_async())).unwrap() {
-        UiAction::Flash(text) => text,
+        UiAction::Notice { text, .. } => text,
         _ => panic!("unexpected notification"),
     };
     assert_eq!(receive(), format!("{RESUME_PREFIX}{}", replayed.0));

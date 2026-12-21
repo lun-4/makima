@@ -6,7 +6,9 @@ use super::{HookRun, LiveCtx, LoadResult, PreToolHookRun};
 use crate::api::completion::{CompletionCtx, ItemSpec};
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
 use crate::api::tool::ToolCallReply;
+use crate::api::top::HostNotice;
 use crate::api::ui::label::{MessageLabel, MessageLabelContext};
+use crate::api::ui::toast::ToastEvent;
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::picker::PickerEvent;
 use crate::coalesced_latest::{CoalescedLatest, CoalescedWork};
@@ -212,6 +214,26 @@ pub(crate) enum Request {
     },
     ClickRegion {
         id: u32,
+    },
+    /// The frontend dismissed toast {id}, or its timer ran out.
+    ToastEvent {
+        id: u32,
+        event: ToastEvent,
+    },
+    /// A frontend's notice about session {session_id}, for `makima.notify`.
+    Notify {
+        session_id: String,
+        notice: HostNotice,
+    },
+    /// The frontend closed session {session_id} and the chats of its
+    /// {agents}, so what is scoped to them can never show again.
+    SessionClosed {
+        session_id: String,
+        agents: Vec<AgentId>,
+    },
+    /// The frontend closed {agent}'s chat in a session that stays open.
+    ChatClosed {
+        agent: AgentId,
     },
     RunKeybindCallback {
         id: u64,

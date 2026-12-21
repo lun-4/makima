@@ -1,9 +1,10 @@
 use makima_agent::SubmitWhen;
 use makima_agent::actor::TurnAdmissionOptions;
 use makima_agent::{AgentInput, TurnOrigin, TurnProvenance};
-use makima_lua::UiAction;
 use makima_lua::ui_sink::UiSink;
+use makima_lua::{NoticeLevel, UiAction};
 
+use crate::app::Notice;
 use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::components::ExitRequest;
 
@@ -11,9 +12,18 @@ use crate::terminal;
 
 use super::EventLoop;
 
+const UNHANDLED_NOTICE: &str = "unhandled notice";
+
 impl UiSink for EventLoop<'_> {
-    fn notify(&mut self, text: String) {
-        self.focused_app().flash(text);
+    /// The TUI shows notices only through a `makima.notify` handler, so one
+    /// that reaches here had none or was declined. It is logged, never posted
+    /// back to Lua, where it would come straight back.
+    fn notify(&mut self, text: String, level: NoticeLevel) {
+        match level {
+            NoticeLevel::Info => tracing::info!(notice = %text, "{UNHANDLED_NOTICE}"),
+            NoticeLevel::Warn => tracing::warn!(notice = %text, "{UNHANDLED_NOTICE}"),
+            NoticeLevel::Error => tracing::error!(notice = %text, "{UNHANDLED_NOTICE}"),
+        }
     }
 
     fn render(&mut self, action: UiAction) {
@@ -61,7 +71,7 @@ impl UiSink for EventLoop<'_> {
                     );
                 }
             }
-            UiAction::Flash(text) => self.notify(text),
+            UiAction::Notice { text, level } => self.notify(text, level),
             UiAction::MessageLabelChanged(label) => {
                 for session in &mut self.sessions {
                     session.app.message_labels.invalidate(label);
@@ -84,7 +94,7 @@ impl UiSink for EventLoop<'_> {
                 let code = match pinned {
                     Ok((index, path)) => self.open_editor(index, &path),
                     Err(error) => {
-                        self.focused_app().flash(error);
+                        self.focused_app().notify(Notice::error(error));
                         -1
                     }
                 };
@@ -130,8 +140,8 @@ impl UiSink for EventLoop<'_> {
             UiAction::WinRestView { scroll_top } => {
                 self.focused_app().set_scroll_top(scroll_top);
             }
-            UiAction::Builtin(action) => {
-                let actions = self.focused_app().run_builtin(action);
+            UiAction::Builtin { action, anchor } => {
+                let actions = self.focused_app().run_anchored_builtin(action, anchor);
                 self.dispatch(self.focused, actions);
             }
         }

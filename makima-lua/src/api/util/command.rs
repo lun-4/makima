@@ -4,13 +4,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
-use makima_agent::{AgentId, AgentRef, SharedBuf};
+use makima_agent::{AgentRef, SharedBuf};
 use makima_commands::{ArgumentValue, CommandArguments, ModelQuery, PositionalArgument};
 use makima_domain::id::MakimaId;
 use mlua::{Lua, RegistryKey, Result as LuaResult, Value};
 use serde::Serialize;
 use strum::{EnumString, VariantNames};
 
+use crate::api::top::NoticeLevel;
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::pair::{Pair, try_pair};
 
@@ -45,81 +46,6 @@ impl From<&ArgumentValue> for ArgumentScalar {
                 Self::Text(value.to_string_lossy().into_owned())
             }
         }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct StatusEntry {
-    pub text: String,
-    pub style: String,
-    pub click: Option<u32>,
-}
-
-pub type StatusContent = Vec<StatusEntry>;
-pub type StatusContentEntries = Vec<(Arc<str>, StatusContent)>;
-pub type RootStatusContent = Vec<(AgentId, StatusContent)>;
-
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct StatusContentSnapshot {
-    pub entries: StatusContentEntries,
-    pub roots: RootStatusContent,
-    pub generation: u64,
-}
-
-impl StatusContentSnapshot {
-    pub fn for_agent(&self, displayed: Option<AgentId>) -> impl Iterator<Item = &StatusContent> {
-        self.entries.iter().map(|(_, content)| content).chain(
-            self.roots
-                .iter()
-                .filter_map(move |(root, content)| (Some(*root) == displayed).then_some(content)),
-        )
-    }
-}
-
-#[derive(Clone)]
-pub struct StatusContentReader(Arc<ArcSwap<StatusContentSnapshot>>);
-
-impl StatusContentReader {
-    pub fn empty() -> Self {
-        Self(Arc::new(ArcSwap::from_pointee(
-            StatusContentSnapshot::default(),
-        )))
-    }
-
-    pub fn load_full(&self) -> Arc<StatusContentSnapshot> {
-        self.0.load_full()
-    }
-}
-
-pub(crate) struct StatusContentWriter {
-    store: Arc<ArcSwap<StatusContentSnapshot>>,
-    generation: AtomicU64,
-}
-
-impl StatusContentWriter {
-    pub fn new() -> (Self, StatusContentReader) {
-        let inner = Arc::new(ArcSwap::from_pointee(StatusContentSnapshot::default()));
-        (
-            Self {
-                store: Arc::clone(&inner),
-                generation: AtomicU64::new(0),
-            },
-            StatusContentReader(inner),
-        )
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
-
-    pub fn publish(&self, mut snapshot: StatusContentSnapshot) -> bool {
-        let current = self.store.load();
-        if current.entries == snapshot.entries && current.roots == snapshot.roots {
-            return false;
-        }
-        snapshot.generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        self.store.store(Arc::new(snapshot));
-        true
     }
 }
 
@@ -578,7 +504,7 @@ pub struct ProviderUsageInvalidation(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderUsageAck {
     pub invalidation: ProviderUsageInvalidation,
-    pub status_generation: u64,
+    pub bar_generation: u64,
 }
 
 /// Viewport of the focused chat transcript, zero-based like the rest of the
@@ -610,6 +536,10 @@ pub enum BuiltinAction {
     ModelPicker,
     ShowAllThinking,
     CollapseAllThinking,
+    ModeMenu,
+    ThinkingMenu,
+    PermissionMenu,
+    ResumeAutoScroll,
 }
 
 pub enum UiAction {
@@ -637,7 +567,10 @@ pub enum UiAction {
         config: crate::api::util::picker::PickerConfig,
         reply_tx: flume::Sender<crate::api::util::picker::PickerResult>,
     },
-    Flash(String),
+    Notice {
+        text: String,
+        level: NoticeLevel,
+    },
     SetWindowTitle(String),
     OpenEditor {
         target: Option<AgentRef>,
@@ -659,7 +592,11 @@ pub enum UiAction {
     WinRestView {
         scroll_top: u16,
     },
-    Builtin(BuiltinAction),
+    /// `anchor` is the handle of the bar item a menu opens next to.
+    Builtin {
+        action: BuiltinAction,
+        anchor: Option<u32>,
+    },
     /// A plugin set or withdrew this label's policy: cached labels are stale.
     MessageLabelChanged(crate::api::ui::label::MessageLabel),
 }
@@ -707,6 +644,10 @@ mod tests {
     #[test_case("plan_submit", BuiltinAction::PlanSubmit ; "plan_submit")]
     #[test_case("show_all_thinking", BuiltinAction::ShowAllThinking ; "show_all_thinking")]
     #[test_case("collapse_all_thinking", BuiltinAction::CollapseAllThinking ; "collapse_all_thinking")]
+    #[test_case("mode_menu", BuiltinAction::ModeMenu ; "mode_menu")]
+    #[test_case("thinking_menu", BuiltinAction::ThinkingMenu ; "thinking_menu")]
+    #[test_case("permission_menu", BuiltinAction::PermissionMenu ; "permission_menu")]
+    #[test_case("resume_auto_scroll", BuiltinAction::ResumeAutoScroll ; "resume_auto_scroll")]
     fn builtin_action_parses_from_lua_name(name: &str, expected: BuiltinAction) {
         assert_eq!(name.parse::<BuiltinAction>(), Ok(expected));
     }
@@ -824,29 +765,5 @@ mod tests {
         let mut cfg = original.clone();
         cfg.apply_patch(FloatConfigPatch::default());
         assert_eq!(cfg, original);
-    }
-
-    #[test]
-    fn status_content_publishes_only_changes() {
-        let (writer, reader) = StatusContentWriter::new();
-        let entries = vec![(
-            Arc::from("plug"),
-            vec![StatusEntry {
-                text: "ready".into(),
-                style: "success".into(),
-                click: None,
-            }],
-        )];
-
-        let snapshot = StatusContentSnapshot {
-            entries,
-            ..Default::default()
-        };
-        assert!(writer.publish(snapshot.clone()));
-        assert_eq!(reader.load_full().generation, 1);
-        assert!(!writer.publish(snapshot));
-        assert_eq!(reader.load_full().generation, 1);
-        assert!(writer.publish(StatusContentSnapshot::default()));
-        assert_eq!(reader.load_full().generation, 2);
     }
 }

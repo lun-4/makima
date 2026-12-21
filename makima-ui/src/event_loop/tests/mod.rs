@@ -54,6 +54,7 @@ use makima_domain::id::SessionRef;
 use makima_storage::StorageError;
 use makima_storage::sessions::{SESSIONS_DIR, SessionError, SessionRecord};
 
+mod bars;
 mod config;
 mod discovery;
 mod focus;
@@ -66,6 +67,8 @@ mod sessions;
 mod storage;
 mod targets;
 mod turns;
+mod usage;
+mod views;
 use futures_lite::future::poll_once;
 use makima_agent::actor::{
     ActorError, ActorHistory, ConfigPatch, TurnContext, TurnOrigin, TurnProvenance,
@@ -467,15 +470,24 @@ fn test_tty() -> ratatui::DefaultTerminal {
 }
 
 fn run_event_loop(
-    mut harness: RuntimeHarness,
+    harness: RuntimeHarness,
     runtime: impl FnOnce(&mut RuntimeHarness) -> SessionRuntime,
     test: impl FnOnce(&mut EventLoop<'_>),
+) {
+    run_event_loop_with_host(harness, runtime, |event_loop, _| test(event_loop));
+}
+
+/// [`run_event_loop`] whose {test} also gets the harness's plugin host.
+fn run_event_loop_with_host(
+    mut harness: RuntimeHarness,
+    runtime: impl FnOnce(&mut RuntimeHarness) -> SessionRuntime,
+    test: impl FnOnce(&mut EventLoop<'_>, &PluginHost),
 ) {
     guard_store(&harness.ctx().storage);
     let runtime = runtime(&mut harness);
     let mut terminal = test_tty();
     let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
-    test(&mut event_loop);
+    test(&mut event_loop, &harness._host);
     smol::block_on(
         event_loop
             .model_discovery
@@ -533,6 +545,8 @@ fn event_loop_on<'t>(
         openings: Vec::new(),
         storage: (StoreStatus::Connected, None),
         opening_sessions: HashMap::new(),
+        toast_timers: ToastTimers::default(),
+        views: PublishedViews::default(),
     }
 }
 
@@ -656,7 +670,8 @@ impl RuntimeHarness {
             timeouts: Timeouts::default(),
             keymap_reader: KeymapReader::empty(),
             hint_reader: HintReader::empty(),
-            status_content_reader: StatusContentReader::empty(),
+            bar_reader: host.bar_reader(),
+            toast_reader: ToastReader::empty(),
             lua_event_handle: host.event_handle(),
             mcp_handle: None,
             mcp_config_errors: McpConfigErrors::new(temp_dir.path().to_path_buf()),

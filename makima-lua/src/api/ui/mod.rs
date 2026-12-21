@@ -1,5 +1,5 @@
 use makima_domain::LockExt;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -11,23 +11,20 @@ use makima_config::ClockFormat;
 use makima_highlight::StyledSegment;
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_markdown::render::{Line as MarkdownLine, Span as MarkdownSpan, StyleToken};
-use mlua::{
-    FromLua, Function, Lua, RegistryKey, Result as LuaResult, Table, UserDataRef, Value as LuaValue,
-};
-use serde::de::{self, IgnoredAny, Unexpected, Visitor};
+use mlua::{FromLua, Function, Lua, Result as LuaResult, Table, UserDataRef, Value as LuaValue};
+use serde::de::{self, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use strum::VariantNames;
 
 use makima_agent::types::InlineStyle;
-use makima_agent::{AgentId, POST_LEVELS, Post, PostLevel, SnapshotLine, SnapshotSpan, SpanStyle};
+use makima_agent::{POST_LEVELS, Post, PostLevel, SnapshotLine, SnapshotSpan, SpanStyle};
 
 use crate::agent_errors::AgentApiError;
 use crate::api::agent::{LuaAgent, LuaAgentRef, focused_agent_ref, send_post};
-use crate::api::registry::{PluginRegistry, clear_plugin, release_keys};
+use crate::api::registry::PluginRegistry;
 use crate::api::util::command::{
     Anchor, Border, BuiltinAction, Dimension, FloatConfig, FloatConfigPatch, HintEntries,
-    HintWriter, Split, StatusContent, StatusContentEntries, StatusContentSnapshot,
-    StatusContentWriter, StatusEntry, TitlePos, UiAction, WinCommand, WinEvent, ui_send,
+    HintWriter, Split, TitlePos, UiAction, WinCommand, WinEvent, ui_send,
 };
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::lua_serde::{
@@ -38,9 +35,12 @@ use crate::api::util::picker::{
     PickerCallbackEntry, PickerCallbacks, PickerItems, PickerOpts, PickerResult,
 };
 use crate::docs::{FnDoc, ParamDoc};
+pub(crate) mod bar;
 pub(crate) mod blit;
 pub(crate) mod buf;
 pub(crate) mod label;
+pub(crate) mod toast;
+pub(crate) mod view;
 pub(crate) mod win;
 
 use crate::runtime::{
@@ -48,126 +48,20 @@ use crate::runtime::{
 };
 use buf::lines_to_lua;
 use label::{set_assistant_label__doc, set_thinking_label__doc};
+use toast::{toast__doc, toast__register};
+use view::{
+    agent_view__doc, agent_view__register, agent_views__doc, agent_views__register,
+    session_view__doc, session_view__register, session_views__doc, session_views__register,
+};
 use win::WinHandle;
 
 const POST_OPTIONS: &[&str] = &[POST_AGENT_KEY, "level"];
 const POST_AGENT_KEY: &str = "agent";
 const POST_OPTS_TYPE: &str = "post options";
-const STATUS_SPAN_TYPE: &str = "status content entry";
-const STATUS_CLICK_SLOT: i64 = 3;
-const STATUS_CLICK_TYPE_ERR: &str = "set_status_content click must be a function or nil";
 const DIMENSION_EXPECTED: &str = "a cell count or a \"N%\" string";
 const PERCENT_SUFFIX: char = '%';
 const DEFAULT_TERMINAL_SIZE: (u16, u16) = (80, 24);
-
-pub(crate) struct StatusContentStore {
-    content: BTreeMap<Arc<str>, StatusContent>,
-    roots: BTreeMap<(String, Arc<str>), (AgentId, StatusContent)>,
-}
-
-impl StatusContentStore {
-    pub fn new() -> Self {
-        Self {
-            content: BTreeMap::new(),
-            roots: BTreeMap::new(),
-        }
-    }
-
-    pub fn set(&mut self, plugin: Arc<str>, content: StatusContent) -> bool {
-        let content: StatusContent = content
-            .into_iter()
-            .filter(|entry| !entry.text.is_empty())
-            .collect();
-        if content.is_empty() {
-            return self.content.remove(&plugin).is_some();
-        }
-        if self.content.get(&plugin) == Some(&content) {
-            return false;
-        }
-        self.content.insert(plugin, content);
-        true
-    }
-
-    fn set_root(&mut self, root: AgentId, plugin: Arc<str>, content: StatusContent) {
-        let key = (root.to_string(), plugin);
-        if content.is_empty() {
-            self.roots.remove(&key);
-        } else {
-            self.roots.insert(key, (root, content));
-        }
-    }
-
-    pub fn clear_root(&mut self, root: AgentId) -> bool {
-        let len = self.roots.len();
-        self.roots.retain(|_, (id, _)| *id != root);
-        self.roots.len() != len
-    }
-
-    pub fn has_plugin_content(&self, plugin: &str) -> bool {
-        self.content.contains_key(plugin)
-    }
-
-    fn snapshot_entries(&self) -> StatusContentEntries {
-        self.content
-            .iter()
-            .map(|(plugin, content)| (Arc::clone(plugin), content.clone()))
-            .collect()
-    }
-
-    pub fn snapshot(&self) -> StatusContentSnapshot {
-        StatusContentSnapshot {
-            entries: self.snapshot_entries(),
-            roots: self.roots.values().cloned().collect(),
-            ..Default::default()
-        }
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct ClickRegions {
-    next_id: u32,
-    ids: HashMap<(Arc<str>, usize), u32>,
-    keys: HashMap<u32, RegistryKey>,
-}
-
-impl ClickRegions {
-    fn register(
-        &mut self,
-        lua: &Lua,
-        plugin: &Arc<str>,
-        index: usize,
-        func: mlua::Function,
-    ) -> LuaResult<u32> {
-        let id = match self.ids.get(&(Arc::clone(plugin), index)) {
-            Some(id) => *id,
-            None => {
-                self.next_id += 1;
-                self.ids.insert((Arc::clone(plugin), index), self.next_id);
-                self.next_id
-            }
-        };
-        if let Some(old) = self.keys.remove(&id) {
-            release_keys(lua, [old]);
-        }
-        let key = lua.create_registry_value(func)?;
-        self.keys.insert(id, key);
-        Ok(id)
-    }
-
-    fn clear_entry(&mut self, lua: &Lua, plugin: &Arc<str>, index: usize) -> LuaResult<()> {
-        if let Some(id) = self.ids.remove(&(Arc::clone(plugin), index))
-            && let Some(key) = self.keys.remove(&id)
-        {
-            lua.remove_registry_value(key)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn function(&self, lua: &Lua, id: u32) -> Option<mlua::Function> {
-        let key = self.keys.get(&id)?;
-        lua.registry_value::<mlua::Function>(key).ok()
-    }
-}
+pub(crate) const UNKNOWN_ANCHOR_ERR: &str = "your plugin shows no bar item with the anchor id";
 
 pub(crate) struct HintStore {
     hints: BTreeMap<Arc<str>, Vec<(String, String)>>,
@@ -198,41 +92,6 @@ impl HintStore {
     }
 }
 
-impl PluginRegistry for StatusContentStore {
-    type Released = bool;
-
-    fn clear_plugin(&mut self, plugin: &str) -> bool {
-        let len = self.roots.len();
-        self.roots.retain(|(_, owner), _| owner.as_ref() != plugin);
-        self.content.remove(plugin).is_some() || self.roots.len() != len
-    }
-
-    fn settle(lua: &Lua, changed: bool) {
-        if changed {
-            publish_status_content_snapshot(lua);
-        }
-    }
-}
-
-impl PluginRegistry for ClickRegions {
-    type Released = Vec<RegistryKey>;
-
-    fn clear_plugin(&mut self, plugin: &str) -> Vec<RegistryKey> {
-        let keys = self
-            .ids
-            .iter()
-            .filter(|((owner, _), _)| owner.as_ref() == plugin)
-            .filter_map(|(_, id)| self.keys.remove(id))
-            .collect();
-        self.ids.retain(|(owner, _), _| owner.as_ref() != plugin);
-        keys
-    }
-
-    fn settle(lua: &Lua, keys: Vec<RegistryKey>) {
-        release_keys(lua, keys);
-    }
-}
-
 impl PluginRegistry for HintStore {
     type Released = ();
 
@@ -251,14 +110,6 @@ pub(crate) fn publish_hint_snapshot(lua: &Lua) {
         if let Some(writer) = lua.app_data_ref::<HintWriter>() {
             writer.publish(entries);
         }
-    }
-}
-
-pub(crate) fn publish_status_content_snapshot(lua: &Lua) {
-    if let Some(store) = lua.app_data_ref::<StatusContentStore>()
-        && let Some(writer) = lua.app_data_ref::<StatusContentWriter>()
-    {
-        writer.publish(store.snapshot());
     }
 }
 
@@ -290,6 +141,14 @@ pub(crate) struct WinOpts {
 }
 
 from_lua_serde!(WinOpts);
+
+/// `makima.ui.action` options.
+#[derive(Default, Deserialize)]
+pub(crate) struct ActionOpts {
+    anchor: Option<String>,
+}
+
+from_lua_serde!(ActionOpts);
 
 impl WinOpts {
     fn into_config(self) -> FloatConfig {
@@ -423,39 +282,6 @@ into_lua_serde!(TerminalSize);
 struct TruncatedText<'a> {
     head: &'a str,
     tail: &'a str,
-}
-
-/// `{text, style_name}` pairs for `set_root_status_content`.
-#[derive(Deserialize)]
-struct RootStatusSpans(Vec<(String, String)>);
-
-from_lua_serde!(RootStatusSpans);
-
-/// One `set_status_content` entry: `{text, style_name, on_click?}`.
-struct StatusSpanSpec {
-    text: String,
-    style: String,
-    click: Option<Function>,
-}
-
-/// The data slots of a [`StatusSpanSpec`]; the third, the click callback,
-/// is read by hand.
-#[derive(Deserialize)]
-struct StatusSpanFields(String, String, #[serde(default)] IgnoredAny);
-
-impl FromLua for StatusSpanSpec {
-    fn from_lua(value: LuaValue, _: &Lua) -> LuaResult<Self> {
-        let LuaValue::Table(entry) = &value else {
-            return Err(table_expected(&value, STATUS_SPAN_TYPE));
-        };
-        let click = match entry.get::<LuaValue>(STATUS_CLICK_SLOT)? {
-            LuaValue::Function(click) => Some(click),
-            LuaValue::Nil => None,
-            _ => return Err(mlua::Error::runtime(STATUS_CLICK_TYPE_ERR)),
-        };
-        let StatusSpanFields(text, style, _) = from_lua_data(value)?;
-        Ok(Self { text, style, click })
-    }
 }
 
 /// A `set_status_hint` entry: `{key, label?}`.
@@ -726,20 +552,6 @@ fn truncate_text(lua: &Lua, text: String, max_width: usize) -> LuaResult<LuaValu
     )
 }
 
-/// Shows a brief message in the status bar. The message disappears
-/// after a short time. Good for confirming an action like "copied!"
-/// or showing a transient warning.
-///
-/// @param msg string Message text.
-/// @return
-/// @example
-/// makima.ui.flash("Copied to clipboard!")
-#[lua_fn]
-fn flash(_lua: &Lua, #[ctx] tx: flume::Sender<UiAction>, msg: String) -> LuaResult<()> {
-    let _ = tx.try_send(UiAction::Flash(msg));
-    Ok(())
-}
-
 /// Sets the terminal emulator's window title. Pass an empty string to
 /// clear it.
 ///
@@ -772,26 +584,56 @@ fn set_window_title(
 /// Valid names: `"file_picker"`, `"search"`, `"tasks"`, `"help"`,
 /// `"plan_toggle"`, `"plan_editor"`, `"plan_submit"`, `"edit_input"`,
 /// `"pop_queue"`, `"prev_chat"`, `"next_chat"`, `"model_picker"`,
-/// `"show_all_thinking"`, `"collapse_all_thinking"`. The thinking actions
-/// affect the focused chat's transcript.
+/// `"show_all_thinking"`, `"collapse_all_thinking"`, `"mode_menu"`,
+/// `"thinking_menu"`, `"permission_menu"`, `"resume_auto_scroll"`. The
+/// thinking actions affect the focused chat's transcript.
+///
+/// The menu actions open the menu next to `opts.anchor`, one of your
+/// `makima.ui.bar` items. When that item is not on screen, or you name
+/// none, the menu opens at the bottom left. Pressing the anchor again
+/// closes the menu.
 ///
 /// For slash commands rather than keybound actions, see
 /// `makima.api.run_command`.
 ///
 /// @param name string Action name, e.g. `"file_picker"`.
-/// @return (boolean|nil, string|nil) `true` on success, or nil and an error message for an unknown name.
+/// @param opts table? Fields:
+///   - anchor (string?): the id of one of your bar items.
+/// @return (boolean|nil, string|nil) `true` on success, or nil and an error message for an unknown name or anchor.
 /// @example
 /// -- Open the built-in file picker with Ctrl+Q instead of Ctrl+S:
 /// makima.keymap.set("n", "<C-q>", function()
 ///   makima.ui.action("file_picker")
 /// end)
+/// -- A bar item that opens the mode menu above itself:
+/// makima.ui.bar.set("mode", {
+///   bar = "bottom",
+///   side = "left",
+///   order = 1,
+///   content = "mode",
+///   on_click = function()
+///     makima.ui.action("mode_menu", { anchor = "mode" })
+///   end,
+/// })
 #[lua_fn]
-fn action(_lua: &Lua, #[ctx] tx: flume::Sender<UiAction>, name: String) -> LuaResult<Pair<bool>> {
-    let builtin = try_pair!(name.parse::<BuiltinAction>().map_err(|_| format!(
+fn action(
+    lua: &Lua,
+    #[ctx] tx: flume::Sender<UiAction>,
+    #[ctx] plugin: Arc<str>,
+    name: String,
+    opts: Option<ActionOpts>,
+) -> LuaResult<Pair<bool>> {
+    let action = try_pair!(name.parse::<BuiltinAction>().map_err(|_| format!(
         "unknown action '{name}' (valid: {})",
         BuiltinAction::VARIANTS.join(", ")
     )));
-    try_pair!(ui_send(Some(&tx), UiAction::Builtin(builtin)));
+    let anchor = match opts.unwrap_or_default().anchor {
+        Some(id) => Some(try_pair!(
+            bar::handle_of(lua, &plugin, &id).ok_or_else(|| format!("{UNKNOWN_ANCHOR_ERR} '{id}'"))
+        )),
+        None => None,
+    };
+    try_pair!(ui_send(Some(&tx), UiAction::Builtin { action, anchor }));
     Ok((Some(true), None))
 }
 
@@ -804,7 +646,7 @@ fn action(_lua: &Lua, #[ctx] tx: flume::Sender<UiAction>, name: String) -> LuaRe
 /// @example
 /// local code = makima.ui.open_editor("/tmp/scratch.lua")
 /// if code == 0 then
-///   makima.ui.flash("File saved")
+///   makima.notify("File saved")
 /// end
 #[lua_fn]
 async fn open_editor(lua: Lua, #[ctx] tx: flume::Sender<UiAction>, path: String) -> LuaResult<i32> {
@@ -870,11 +712,11 @@ async fn open_editor(lua: Lua, #[ctx] tx: flume::Sender<UiAction>, path: String)
 ///   - timeout_ms (integer): idle window; when it elapses `on_timeout` fires, and keeps firing while the dialog stays idle. Zero or omitted disables the window.
 ///   - on_change (function): `on_change(item, index)` with the original item and its 1-based index, fired when the selection moves.
 ///   - on_timeout (function): `on_timeout()` when the idle window elapses.
-/// @return (table) `{ type = "choice", index = n }` with the 1-based index of the chosen item, `{ type = "delete", index = n }` when the user presses Ctrl+D twice on an item (the first press flashes "Press Ctrl+D again to delete"), or `{ type = "close" }` when dismissed with Esc or Ctrl+C, or when the UI channel drops mid-pick.
+/// @return (table) `{ type = "choice", index = n }` with the 1-based index of the chosen item, `{ type = "delete", index = n }` when the user presses Ctrl+D twice on an item (the first press shows the notice "Press Ctrl+D again to delete"), or `{ type = "close" }` when dismissed with Esc or Ctrl+C, or when the UI channel drops mid-pick.
 /// @example
 /// local result = makima.ui.open_list_picker({ "alpha", "beta" }, { title = "Pick" })
 /// if result.type == "choice" then
-///   makima.ui.flash("Picked " .. result.index)
+///   makima.notify("Picked " .. result.index)
 /// end
 #[lua_fn]
 async fn open_list_picker(
@@ -1014,69 +856,10 @@ fn open_win(
 }
 
 #[allow(non_upper_case_globals)]
-pub(crate) const set_status_content__doc: FnDoc = FnDoc {
-    name: "set_status_content",
-    args: "{spans}",
-    desc: "Sets styled status content for your plugin. Each span is {text, style_name} or {text, style_name, on_click}. An empty table clears your plugin's content. Only your own content is affected. Clickable entries run their callback when clicked in the status bar.",
-    params: &[ParamDoc {
-        name: "{spans}",
-        ty: "table",
-        desc: "Sequence of {text, style_name} or {text, style_name, on_click} entries.",
-    }],
-    returns: "",
-    guard: None,
-    example: "makima.ui.set_status_content({ {\"connected\", \"success\"}, {\" readonly\", \"muted\"} })\n-- clickable entry:\nmakima.ui.set_status_content({ {\"refresh\", \"accent\", function() makima.ui.flash(\"refreshing\") end} })",
-};
-
-/// Set your plugin's status spans for the root pinned to this trusted TUI invocation.
-/// They appear only when this exact root's chat is displayed, not on other roots
-/// or children. The spans coexist with global status and are removed on root close
-/// or plugin unload. Unlike global status, root spans are not clickable.
-/// @param ctx LuaCtx Trusted context pinned to a live TUI root.
-/// @param spans table Sequence of {text, style_name} pairs. Styles may be semantic names or #RRGGBB foreground colors. Pass {} to clear.
-/// @return (boolean?, string?) Success or an authority error.
-#[lua_fn]
-fn set_root_status_content(
-    lua: &Lua,
-    ctx: UserDataRef<LuaCtx>,
-    spans: RootStatusSpans,
-) -> LuaResult<Pair<bool>> {
-    if in_delegated_tool(lua) {
-        return Ok(err_pair("root status requires trusted authority"));
-    }
-    let trusted = try_pair!(ctx.trusted(lua));
-    try_pair!(trusted.validate_target(lua, &trusted.target));
-    let root = trusted.target.id();
-    if trusted.template.question_mode != makima_agent::tools::QuestionMode::Tui
-        || trusted.target.manager().root_id().ok() != Some(root)
-    {
-        return Ok(err_pair("root status requires the pinned TUI root"));
-    }
-    let content = spans
-        .0
-        .into_iter()
-        .filter(|(text, _)| !text.is_empty())
-        .map(|(text, style)| StatusEntry {
-            text,
-            style,
-            click: None,
-        })
-        .collect();
-    let mut store = try_pair!(
-        lua.app_data_mut::<StatusContentStore>()
-            .ok_or("status content unavailable")
-    );
-    store.set_root(root, Arc::clone(&trusted.plugin), content);
-    drop(store);
-    publish_status_content_snapshot(lua);
-    Ok((Some(true), None))
-}
-
-#[allow(non_upper_case_globals)]
 pub(crate) const set_status_hint__doc: FnDoc = FnDoc {
     name: "set_status_hint",
     args: "{spans}",
-    desc: "Shows key hints in the status bar for your plugin. Each hint is a {key, label} pair. Pass nil to clear your plugin's hints. Only your own hints are affected, other plugins keep theirs.",
+    desc: "Shows key hints in the input box's hint row for your plugin. Each hint is a {key, label} pair. Pass nil to clear your plugin's hints. Only your own hints are affected, other plugins keep theirs.",
     params: &[ParamDoc {
         name: "{spans}",
         ty: "table|nil",
@@ -1174,11 +957,12 @@ lua_table! {
     /// buf:line("hello from my plugin!")
     /// local win = makima.ui.open_win(buf, { title = "Greeting", width = "50%", height = 5 })
     /// ```
-    extend "makima.ui" => pub(crate) fn add_ui_fns(), DOCS [
+    extend "makima.ui" => pub(crate) fn add_ui_fns(plugin: Arc<str>), DOCS [
         buf, theme_color, format_time, highlight, markdown, humantime, terminal_size,
-        display_width, truncate_text, focused_agent, post,
-        manual flash, manual action, manual open_editor, manual open_list_picker, manual open_win,
-        manual set_status_content, set_root_status_content, manual set_status_hint,
+        display_width, truncate_text, focused_agent, post, toast(plugin),
+        agent_view, agent_views, session_view, session_views,
+        manual action, manual open_editor, manual open_list_picker, manual open_win,
+        manual set_status_hint,
         manual set_window_title, manual set_assistant_label, manual set_thinking_label,
     ]
 }
@@ -1190,74 +974,18 @@ pub(crate) fn create_ui_table(
     pending_hint: Option<crate::api::ui::PendingHintStore>,
 ) -> LuaResult<Table> {
     let t = lua.create_table()?;
-    add_ui_fns(&t, lua)?;
+    add_ui_fns(&t, lua, Arc::clone(&plugin))?;
+    t.set("bar", bar::create_bar_table(lua, Arc::clone(&plugin))?)?;
 
     if let Some(tx) = ui_action_tx {
-        flash__register(&t, lua, tx.clone())?;
         set_window_title__register(&t, lua, tx.clone())?;
-        action__register(&t, lua, tx.clone())?;
+        action__register(&t, lua, tx.clone(), Arc::clone(&plugin))?;
         open_editor__register(&t, lua, tx.clone())?;
         open_list_picker__register(&t, lua, tx.clone())?;
         open_win__register(&t, lua, tx)?;
     }
 
-    let p = Arc::clone(&plugin);
     let pending = pending_hint;
-    t.set(
-        "set_status_content",
-        lua.create_function(move |lua, spans: Option<Vec<StatusSpanSpec>>| {
-            let Some(spans) = spans else {
-                clear_plugin::<ClickRegions>(lua, &p);
-                let changed = lua
-                    .app_data_mut::<StatusContentStore>()
-                    .is_some_and(|mut store| store.set(Arc::clone(&p), Vec::new()));
-                if changed {
-                    publish_status_content_snapshot(lua);
-                }
-                return Ok(());
-            };
-            let mut content = Vec::with_capacity(spans.len());
-            for (index, StatusSpanSpec { text, style, click }) in spans.into_iter().enumerate() {
-                let click = match click {
-                    Some(func) => Some(
-                        lua.app_data_mut::<ClickRegions>()
-                            .ok_or_else(|| mlua::Error::runtime("click regions unavailable"))?
-                            .register(lua, &p, index, func)?,
-                    ),
-                    None => {
-                        if let Some(mut regions) = lua.app_data_mut::<ClickRegions>() {
-                            regions.clear_entry(lua, &p, index)?;
-                        }
-                        None
-                    }
-                };
-                content.push(StatusEntry { text, style, click });
-            }
-            if content.is_empty() {
-                clear_plugin::<ClickRegions>(lua, &p);
-            }
-            if let Some(mut regions) = lua.app_data_mut::<ClickRegions>() {
-                let len = content.len();
-                let stale: Vec<usize> = regions
-                    .ids
-                    .keys()
-                    .filter(|(owner, index)| owner.as_ref() == p.as_ref() && *index >= len)
-                    .map(|(_, index)| *index)
-                    .collect();
-                for index in stale {
-                    regions.clear_entry(lua, &p, index)?;
-                }
-            }
-            let changed = lua
-                .app_data_mut::<StatusContentStore>()
-                .is_some_and(|mut store| store.set(Arc::clone(&p), content));
-            if changed {
-                publish_status_content_snapshot(lua);
-            }
-            Ok(())
-        })?,
-    )?;
-
     for (name, kind) in [
         ("set_assistant_label", label::MessageLabel::Assistant),
         ("set_thinking_label", label::MessageLabel::Thinking),

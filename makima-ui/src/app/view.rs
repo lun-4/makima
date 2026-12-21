@@ -1,23 +1,23 @@
-use makima_providers::ThinkingConfigExt;
 use std::sync::atomic::Ordering;
 
 use crate::click::{ClickTarget, HitTarget, PickerId, ScrollOwner, Surface};
 use crate::components::Overlay;
+use crate::components::bar::{self, BarRows};
 use crate::components::input::Placeholder;
 use crate::components::keybindings::key;
 use crate::components::queue_panel;
 use crate::components::split_layout::{MIN_CHAT_ROWS, SplitLayout, carve};
-use crate::components::status_bar::{self, StatusBarContext, UsageStats};
+use crate::components::toasts::{self, PlacedToast};
 use crate::selection::{self, SelectableZone, SelectionZone, ZoneRegistry};
 use crate::theme;
-use makima_lua::Split;
+use makima_lua::{BarRow, Split};
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Widget};
 
-use super::{App, Mode, Status, mouse::MIDDLE_SCROLL_ANCHOR};
+use super::{App, Mode, mouse::MIDDLE_SCROLL_ANCHOR};
 
 #[cfg(test)]
 mod test_support;
@@ -41,32 +41,36 @@ fn subagent_input_hint(is_subagent: bool, despawned: bool) -> Option<Line<'stati
 struct ViewLayout {
     msg_area: Rect,
     bottom_area: Rect,
-    status_area: Rect,
     defer_hint_area: Rect,
     queue_area: Rect,
     panel_windows: Vec<(usize, Rect)>,
     input_area: Rect,
     splits: SplitLayout,
     bottom_takeover: bool,
-    top_bar_area: Rect,
+    /// The bar widget's rows, at the very top and bottom of the frame.
+    bar_top_area: Rect,
+    bar_bottom_area: Rect,
+    /// Everything between the top bar row and the defer hint.
+    toast_area: Rect,
 }
 
 impl App {
     pub fn view(&mut self, frame: &mut Frame) {
         self.hits.clear();
+        self.bar_rects.clear();
         self.float_mgr.begin_frame();
         self.sync_focused_queue();
-        self.status_bar.set_cwd(self.focused_cwd());
+        // This frame draws the cwd it moves to, so no other frame is owed.
+        let _ = self.follow_cwd();
         let form_visible = self.permission_active() || self.plan_form_active();
         let layout = self.compute_layout(frame.area(), form_visible);
         let render_chat = self.resolve_render_chat();
 
         self.render_background(frame);
-        self.render_top_bar(frame, &layout);
         self.render_messages(frame, &layout, render_chat);
         self.render_bottom_panel(frame, &layout);
         self.render_splits(frame, &layout);
-        self.render_status_bar(frame, layout.status_area, render_chat);
+        self.render_bars(frame, &layout, render_chat);
         let mut modal_rects = self.render_picker_overlays(frame, &layout);
         if self.menu.is_open() && !self.has_modal_overlay() && !self.permission_active() {
             let hits = self.menu.view(frame, frame.area(), self.hover);
@@ -99,7 +103,14 @@ impl App {
             .menu
             .area()
             .filter(|_| !self.has_modal_overlay() && !self.permission_active());
-        self.register_zones(&layout, overlay_rect, menu_rect);
+        let toast_snapshot = self.toasts.shared();
+        let stack = toast_snapshot.as_deref().map_or_else(Vec::new, |snapshot| {
+            toasts::layout(
+                toasts::visible(snapshot, &self.session_key),
+                layout.toast_area,
+            )
+        });
+        self.register_zones(&layout, overlay_rect, menu_rect, &stack);
         let dirty = self.validate_middle_scroll();
         self.pending_dirty |= dirty;
         self.apply_selection(frame, render_chat);
@@ -111,31 +122,43 @@ impl App {
                 .set_style(Style::new().fg(theme::current().mode_build));
         }
         self.render_active_input(frame, &layout);
-        let dirty = self.validate_scroll_drag();
+        self.render_toasts(frame, &stack);
+        let dirty = self.validate_scroll_drag() | self.refresh_hover();
         self.pending_dirty |= dirty;
+    }
+
+    /// Toasts sit over everything, modals and menus included, so their hits
+    /// go last and win.
+    fn render_toasts(&mut self, frame: &mut Frame, stack: &[PlacedToast]) {
+        toasts::render(frame, stack);
+        for toast in stack {
+            let id = toast.entry.id;
+            self.hits.surface(Surface::Toasts, toast.rect, false);
+            self.hits.push(toast.rect, ClickTarget::Toast(id));
+            if let Some(close) = toast.close_rect() {
+                self.hits.push(close, ClickTarget::ToastClose(id));
+            }
+        }
     }
 
     fn compute_layout(&self, area: Rect, form_visible: bool) -> ViewLayout {
         let permission_open = self.permission_active();
 
-        // Carve the full-width status bar first so the split carving below only
-        // ever deals with the content region above it. A manually deferred
-        // (Alt+M) input demand pins an undefer hint on the row above it.
+        // Carve the full-width bar rows first so the split carving below only
+        // ever deals with the content region between them. A manually
+        // deferred (Alt+M) input demand pins an undefer hint on the row above
+        // the bottom bar.
         let defer_hint_h = u16::from(self.held_input_pending());
-        let [mut content, defer_hint_area, status_area] = Layout::vertical([
+        let bar_rows = self.bar.get().map_or_else(BarRows::default, |snapshot| {
+            bar::rows(&snapshot.items, area.height.saturating_sub(defer_hint_h))
+        });
+        let [bar_top_area, content, defer_hint_area, bar_bottom_area] = Layout::vertical([
+            Constraint::Length(u16::from(bar_rows.top)),
             Constraint::Min(1),
             Constraint::Length(defer_hint_h),
-            Constraint::Length(1),
+            Constraint::Length(u16::from(bar_rows.bottom)),
         ])
         .areas(area);
-
-        // A persistent one-line info bar pinned to the top: the active chat
-        // badge, a running-subagent hint, and the cwd:branch. It never crowds
-        // the chat below the minimum height.
-        let top_bar_h = 1u16.min(content.height.saturating_sub(MIN_CHAT_ROWS));
-        let [top_bar_area, rest] =
-            Layout::vertical([Constraint::Length(top_bar_h), Constraint::Min(1)]).areas(content);
-        content = rest;
 
         // The active permission prompt owns the bottom area, and a deferred
         // (queued) below-input split reserves nothing, so drop `below` splits
@@ -204,15 +227,71 @@ impl App {
         ViewLayout {
             msg_area,
             bottom_area,
-            status_area,
             defer_hint_area,
             queue_area,
             panel_windows,
             input_area,
             splits,
             bottom_takeover,
-            top_bar_area,
+            bar_top_area,
+            bar_bottom_area,
+            toast_area: content,
         }
+    }
+
+    /// Who the bars are drawn for: the focused session and the chat on screen.
+    pub(super) fn bar_viewer(&self, render_chat: usize) -> bar::Viewer<'_> {
+        bar::Viewer {
+            session: &self.session_key,
+            agent: self.chats[render_chat].agent_id,
+            suppress_provider: self.suppress_provider_items.load(Ordering::Acquire),
+        }
+    }
+
+    fn render_bars(&mut self, frame: &mut Frame, layout: &ViewLayout, render_chat: usize) {
+        let Some(snapshot) = self.bar.shared() else {
+            return;
+        };
+        let clock = bar::Clock::now();
+        let top_row = layout.bar_top_area.height > 0;
+        let viewer = self.bar_viewer(render_chat);
+        let bars = [
+            (BarRow::Top, layout.bar_top_area),
+            (BarRow::Bottom, layout.bar_bottom_area),
+        ]
+        .map(|(row, area)| {
+            let placed = if area.height == 0 {
+                Vec::new()
+            } else {
+                let items = bar::visible(&snapshot.items, &viewer);
+                bar::layout_bar(items, row, top_row, area.width, &clock)
+            };
+            (area, placed)
+        });
+        let hovered = match self.hover {
+            Some(ClickTarget::BarItem(handle)) => Some(handle),
+            _ => None,
+        };
+        for (area, placed) in &bars {
+            bar::render(frame.buffer_mut(), *area, placed, &clock, hovered);
+            for item in placed {
+                let rect = item.rect(*area);
+                self.bar_rects.push((item.entry.handle, rect));
+                if item.entry.clickable {
+                    self.hits
+                        .push(rect, ClickTarget::BarItem(item.entry.handle));
+                }
+            }
+        }
+    }
+
+    /// Where the bar item with {handle} sits in the last frame, clickable or
+    /// not.
+    pub(super) fn bar_item_rect(&self, handle: u32) -> Option<Rect> {
+        self.bar_rects
+            .iter()
+            .find(|(placed, _)| *placed == handle)
+            .map(|(_, rect)| *rect)
     }
 
     pub(super) fn resolve_render_chat(&self) -> usize {
@@ -225,62 +304,6 @@ impl App {
         let bg =
             Block::default().style(ratatui::style::Style::new().bg(theme::current().background));
         bg.render(frame.area(), frame.buffer_mut());
-    }
-
-    fn render_top_bar(&mut self, frame: &mut Frame, layout: &ViewLayout) {
-        let area = layout.top_bar_area;
-        if area.height == 0 {
-            return;
-        }
-        let t = theme::current();
-        let active = &self.chats[self.active_chat];
-        let mut left_spans: Vec<Span> = Vec::new();
-        if active.subagent_id.is_some() {
-            left_spans.push(Span::styled(
-                status_bar::subagent_label(&active.name),
-                t.accent,
-            ));
-        } else {
-            left_spans.push(Span::styled(format!(" [{}]", active.name), t.status_dim));
-        }
-        // Always surface the running-task hint so tasks are discoverable from
-        // any view, even when none are running yet.
-        let n_running = self
-            .chats
-            .iter()
-            .skip(1)
-            .filter(|c| !c.is_finished())
-            .count();
-        let task_hint = if n_running > 0 {
-            format!(" ({} to see {n_running} tasks)", key::TASKS.label)
-        } else {
-            format!(" ({} to see tasks)", key::TASKS.label)
-        };
-        left_spans.push(Span::styled(task_hint, t.item_desc));
-
-        let left_width: usize = left_spans.iter().map(Span::width).sum();
-        let cwd_max = (area.width as usize).saturating_sub(left_width + 1);
-        let cwd = status_bar::truncate_tail(self.status_bar.cwd_branch(), cwd_max);
-        let right_span = Span::styled(cwd.into_owned(), t.status_dim);
-
-        let [left_area, right_area] = Layout::horizontal([
-            Constraint::Min(0),
-            Constraint::Length(right_span.width() as u16),
-        ])
-        .areas(area);
-        let badge_rect = bar_span_rect(left_area, &left_spans, 0);
-        let task_rect = bar_span_rect(left_area, &left_spans, 1);
-        frame.render_widget(Paragraph::new(Line::from(left_spans)), left_area);
-        frame.render_widget(
-            Paragraph::new(Line::from(right_span)).alignment(Alignment::Right),
-            right_area,
-        );
-        if let Some(rect) = badge_rect {
-            self.hits.push(rect, ClickTarget::AgentChip);
-        }
-        if let Some(rect) = task_rect {
-            self.hits.push(rect, ClickTarget::TasksHint);
-        }
     }
 
     fn render_messages(&mut self, frame: &mut Frame, layout: &ViewLayout, render_chat: usize) {
@@ -538,79 +561,9 @@ impl App {
         self.absorb_hits(hits);
     }
 
-    fn render_status_bar(&mut self, frame: &mut Frame, status_area: Rect, render_chat: usize) {
-        let chat = &self.chats[render_chat];
-        let (mode_label, mode_style) = self.mode_label();
-        // A subagent chat names its own model. The main chat shows the model the
-        // run is on, and marks a change the run has not reached yet.
-        let root_config = self.root_config();
-        let session_model = &root_config.model.id;
-        let (model, model_switch_queued) = match &chat.model_id {
-            Some(model) => (model, false),
-            None => match &self.run_model {
-                Some(running) if self.status == Status::Streaming => {
-                    (running, running != session_model)
-                }
-                _ => (session_model, false),
-            },
-        };
-        let config = self.focused_config();
-        let model_switch_queued = render_chat == 0 && model_switch_queued;
-        let model_label = match &config {
-            Some(config) if !model_switch_queued => config.model.id.to_string(),
-            _ => model.to_string(),
-        };
-        let displayed = self.displayed_config(render_chat);
-        let opts = displayed.options();
-        let status = if self.focused_streaming() {
-            Status::Streaming
-        } else if render_chat == 0 && matches!(self.status, Status::Error { .. }) {
-            self.status.clone()
-        } else {
-            Status::Idle
-        };
-        let ctx = StatusBarContext {
-            status: &status,
-            mode_label,
-            mode_style,
-            model_id: &model_label,
-            model_switch_queued,
-            stats: UsageStats {
-                global_cost: self.session_cost(),
-                context_size: chat.context_size,
-                cost: chat.cost,
-                context_window: if let Some(config) = &config {
-                    config.model.context_window
-                } else if self.focused_streaming() {
-                    self.run_context_window
-                        .unwrap_or_else(|| self.root_config().model.context_window)
-                } else {
-                    self.root_config().model.context_window
-                },
-                show_global: self.chats.len() > 1,
-            },
-            auto_scroll: chat.auto_scroll(),
-            retry_info: chat.retry_info.as_ref(),
-            thinking_label: opts.thinking.status_label(),
-            fast: opts.fast,
-            workflow: displayed.workflow(),
-            yolo: self.permissions.is_yolo(),
-            restricted: self.trust_question.is_some(),
-            restoring: self.restoring.load(Ordering::Relaxed),
-            status_content: self.status_content.get(),
-            displayed_agent: chat.agent_id,
-            suppress_status_content: self.suppress_status_content.load(Ordering::Acquire),
-            hover: self.hover,
-            thinking_supported: displayed.thinking_supported(),
-            storage: self.storage_status,
-            storage_refusal: self.storage_refusal.as_deref(),
-        };
-        let hits = self.status_bar.view(frame, status_area, &ctx);
-        self.absorb_hits(hits);
-    }
-
-    /// Left-aligned affordance pinned on the row above the status bar while an
-    /// Alt+M-deferred prompt waits: how to bring it back without submitting.
+    /// Left-aligned affordance pinned on the row above the bottom bar while
+    /// an Alt+M-deferred prompt waits: how to bring it back without
+    /// submitting.
     fn render_defer_hint(&mut self, frame: &mut Frame, area: Rect) {
         if area.height == 0 {
             return;
@@ -629,7 +582,13 @@ impl App {
         frame.render_widget(Paragraph::new(line), area);
     }
 
-    fn register_zones(&mut self, layout: &ViewLayout, overlay_rect: Rect, menu_rect: Option<Rect>) {
+    fn register_zones(
+        &mut self,
+        layout: &ViewLayout,
+        overlay_rect: Rect,
+        menu_rect: Option<Rect>,
+        toasts: &[PlacedToast],
+    ) {
         // Push order = z-order. zone_at() walks in reverse, so later entries win.
         self.zones = ZoneRegistry::new();
 
@@ -637,10 +596,6 @@ impl App {
             area: layout.msg_area,
             zone: SelectionZone::Messages,
         });
-
-        if layout.top_bar_area.height > 0 {
-            self.zones.push_overlay(layout.top_bar_area);
-        }
 
         if layout.input_area.height > 0 && !layout.bottom_takeover {
             let input_inner = Rect::new(
@@ -655,7 +610,11 @@ impl App {
             });
         }
 
-        self.zones.push_overlay(layout.status_area);
+        for area in [layout.bar_top_area, layout.bar_bottom_area] {
+            if area.height > 0 {
+                self.zones.push_overlay(area);
+            }
+        }
 
         if self.plan_form_active() {
             self.zones.push_overlay(layout.bottom_area);
@@ -699,6 +658,10 @@ impl App {
             self.zones.push_overlay(selection::inset_border(rect));
         }
 
+        for toast in toasts {
+            self.zones.push_overlay(toast.rect);
+        }
+
         // Overlay zone was removed (e.g. dialog closed), drop the dangling selection
         if let Some(ref state) = self.selection_state
             && state.sel().zone == SelectionZone::Overlay
@@ -738,13 +701,6 @@ impl App {
         }
         Some(Line::from(spans))
     }
-}
-
-fn bar_span_rect(area: Rect, spans: &[Span], index: usize) -> Option<Rect> {
-    let span = spans.get(index)?;
-    let x = area.x + spans[..index].iter().map(Span::width).sum::<usize>() as u16;
-    let right = x.saturating_add(span.width() as u16).min(area.right());
-    (right > x && x < area.right()).then(|| Rect::new(x, area.y, right - x, 1))
 }
 
 #[cfg(test)]

@@ -260,17 +260,17 @@ makima.api.register_command({
   handler = function()
     local dir = resolve_dir()
     if not dir then
-      makima.ui.flash("Cannot resolve memory directory")
+      makima.notify("Cannot resolve memory directory")
       return
     end
 
     local items, warnings = popup_build_items(dir)
     if #items == 0 then
-      makima.ui.flash("No memories yet")
+      makima.notify("No memories yet")
       return
     end
     if #warnings > 0 then
-      makima.ui.flash(#warnings .. " unreadable memory file(s)")
+      makima.notify(#warnings .. " unreadable memory file(s)")
     end
     local last_cursor = 1
     while true do
@@ -306,13 +306,13 @@ makima.api.register_command({
         local item = items[event.index]
         local ok, err = makima.fs.rm(makima.fs.joinpath(dir, item.label))
         if ok then
-          makima.ui.flash("Deleted " .. item.label)
+          makima.notify("Deleted " .. item.label)
           items = popup_build_items(dir)
           if #items == 0 then
             break
           end
         else
-          makima.ui.flash("Delete failed: " .. tostring(err))
+          makima.notify("Delete failed: " .. tostring(err))
         end
       else
         break

@@ -8,7 +8,7 @@ use std::time::Duration;
 use makima_agent::permissions::{PluginRuleStore, carries_builtin_defaults};
 use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::tools::{ToolRegistry, ToolSource};
-use makima_agent::{AgentManagerHandle, AgentRef, CancelToken};
+use makima_agent::{AgentId, AgentManagerHandle, AgentRef, CancelToken};
 use makima_commands::CommandRegistry;
 use makima_config::{Config, GatedFile, PluginsConfig, ProjectConfig, RawConfig};
 use makima_domain::Timeouts;
@@ -21,10 +21,14 @@ use crate::api::fs::{FsBackend, RealFs};
 use crate::api::keymap::KeymapReader;
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
 use crate::api::session::HeadlessSession;
+use crate::api::top::HostNotice;
+use crate::api::ui::bar::BarReader;
 use crate::api::ui::label::{MessageLabel, MessageLabelContext};
+use crate::api::ui::toast::{ToastEvent, ToastReader};
+use crate::api::ui::view::{FrontendViewStore, ViewSnapshot};
 #[cfg(debug_assertions)]
 use crate::api::util::command::CommandGenerationMap;
-use crate::api::util::command::{HintReader, StatusContentReader, UiAction};
+use crate::api::util::command::{HintReader, UiAction};
 use crate::api::util::picker::PickerEvent;
 use crate::bundle::Bundle;
 use crate::error::PluginError;
@@ -568,6 +572,7 @@ impl PluginHost {
             modes: Arc::clone(&self.inner.modes),
             tools: Arc::clone(&self.registry),
             session_options: self.inner.session_options.clone(),
+            views: self.inner.views.clone(),
             #[cfg(debug_assertions)]
             command_generations: Arc::clone(&self.inner.command_generations),
         }
@@ -590,8 +595,16 @@ impl PluginHost {
         self.inner.hint_reader.clone()
     }
 
-    pub fn status_content_reader(&self) -> StatusContentReader {
-        self.inner.status_content_reader.clone()
+    pub fn bar_reader(&self) -> BarReader {
+        self.inner.bar_reader.clone()
+    }
+
+    /// The open toasts, for the frontend that renders them. Taking them marks
+    /// a renderer as attached, so `makima.ui.toast` opens toasts instead of
+    /// answering the no-UI error.
+    pub fn attach_toast_renderer(&self) -> ToastReader {
+        self.inner.toast_reader.attach();
+        self.inner.toast_reader.clone()
     }
 
     pub fn ui_action_rx(&self) -> flume::Receiver<UiAction> {
@@ -609,6 +622,7 @@ pub struct EventHandle {
     pub(crate) modes: Arc<makima_agent::ModeRegistry>,
     pub(crate) tools: Arc<ToolRegistry>,
     pub(crate) session_options: SessionOptionCatalog,
+    pub(crate) views: FrontendViewStore,
     #[cfg(debug_assertions)]
     pub(crate) command_generations: Arc<Mutex<CommandGenerationMap>>,
 }
@@ -825,10 +839,34 @@ impl EventHandle {
         self.post(Request::RestoreToolAsync { item, event_tx });
     }
 
-    /// Runs the callback registered for a clickable `set_status_content`
-    /// entry.
+    /// Runs the `on_click` of the bar item with {id}.
     pub fn click_region(&self, id: u32) {
         self.post(Request::ClickRegion { id });
+    }
+
+    /// Reports that toast {id} was dismissed or that its timer ran out.
+    pub fn toast_event(&self, id: u32, event: ToastEvent) {
+        self.post(Request::ToastEvent { id, event });
+    }
+
+    /// Hands a host {notice} about session {session_id} to `makima.notify`.
+    pub fn notify(&self, session_id: String, notice: HostNotice) {
+        self.post(Request::Notify { session_id, notice });
+    }
+
+    /// Reports that session {session_id} closed with the chats of its
+    /// {agents}: its toasts close, and the bar items scoped to it or to one
+    /// of those chats go.
+    pub fn session_closed(&self, session_id: String, agents: Vec<AgentId>) {
+        self.post(Request::SessionClosed { session_id, agents });
+    }
+
+    /// Reports that {agent}'s chat closed while its session stays open: the
+    /// bar items scoped to that agent go. Agent-scoped items live as long as
+    /// the chat, not the agent, since a chat stays on screen after its agent
+    /// stops.
+    pub fn chat_closed(&self, agent: AgentId) {
+        self.post(Request::ChatClosed { agent });
     }
 
     /// `row` is the 1-based line in the tool's live buffer, 0 for clicks
@@ -872,6 +910,12 @@ impl EventHandle {
             data,
             agent: None,
         });
+    }
+
+    /// Replaces the views plugins read through `makima.ui.agent_views` and
+    /// `makima.ui.session_views`.
+    pub fn publish_views(&self, snapshot: ViewSnapshot) {
+        self.views.publish(snapshot);
     }
 
     /// Fires {event} as {agent}'s, so callbacks get its handle and a ctx.

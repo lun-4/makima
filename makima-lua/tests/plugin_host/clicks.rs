@@ -71,7 +71,7 @@ fn click_when_armed(
             .recv_timeout(HANG_GUARD)
             .expect("handler never armed")
         {
-            UiAction::Flash(message) if message == CLICK_ARMED => break,
+            UiAction::Notice { text: message, .. } if message == CLICK_ARMED => break,
             _ => {}
         }
     }
@@ -101,7 +101,7 @@ fn live_click_reaches_running_tool() {
                     ctx:finish("{CLICKED_MSG}")
                 end)
                 makima.fn.jobstart("sleep 30", {{}})
-                makima.ui.flash("{CLICK_ARMED}")
+                makima.notify("{CLICK_ARMED}")
             end
         }})"#,
     );
@@ -134,7 +134,7 @@ fn live_click_routes_to_root_buf_among_many() {
                 root:on("click", function() ctx:finish("{ROOT_MSG}") end)
                 ctx:live_buf(root)
                 makima.fn.jobstart("sleep 30", {{}})
-                makima.ui.flash("{CLICK_ARMED}")
+                makima.notify("{CLICK_ARMED}")
             end
         }})"#,
     );

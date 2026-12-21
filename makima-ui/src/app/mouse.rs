@@ -8,7 +8,7 @@ use ratatui::layout::{Position, Rect};
 
 use crate::repaint::Dirty;
 
-use super::{Action, App, FLASH_NO_AGENT_CHAT, InputAction};
+use super::{Action, App, FLASH_NO_AGENT_CHAT, InputAction, Notice};
 
 pub(super) const EDGE_SCROLL_LINES: i32 = 1;
 pub(super) const EDGE_SCROLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -209,15 +209,18 @@ impl App {
         }
 
         let target = self.hits.target_at(pos);
+        // A press outside the menu, its anchor included, only closes it, so
+        // a second press on the anchor never opens it again.
         if self.menu.is_open() {
-            let owns = matches!(target, Some(ClickTarget::MenuRow(_)))
-                || (self.menu.kind() == Some(crate::components::menu::MenuKind::Mode)
-                    && target == Some(ClickTarget::ModeChip))
-                || (self.menu.kind() == Some(crate::components::menu::MenuKind::Thinking)
-                    && target == Some(ClickTarget::ThinkingChip))
-                || (self.menu.kind() == Some(crate::components::menu::MenuKind::Permission)
-                    && target == Some(ClickTarget::PermissionChip))
-                || target == Some(ClickTarget::Surface(Surface::Menu));
+            let owns = matches!(
+                target,
+                Some(
+                    ClickTarget::MenuRow(_)
+                        | ClickTarget::Surface(Surface::Menu | Surface::Toasts)
+                        | ClickTarget::Toast(_)
+                        | ClickTarget::ToastClose(_)
+                )
+            );
             if !owns {
                 self.menu.close();
                 return Dirty::NO;
@@ -229,7 +232,12 @@ impl App {
             return Dirty::NO;
         }
         self.pending_click = target.map(|target| (target, pos));
-        self.start_selection(pos);
+        if !matches!(
+            target,
+            Some(ClickTarget::Toast(_) | ClickTarget::ToastClose(_))
+        ) {
+            self.start_selection(pos);
+        }
         Dirty::NO
     }
 
@@ -331,7 +339,7 @@ impl App {
         if let Some(&index) = self.agent_chat_index.get(&id) {
             self.active_chat = index;
         } else {
-            self.flash(FLASH_NO_AGENT_CHAT.into());
+            self.notify(Notice::warn(FLASH_NO_AGENT_CHAT));
         }
     }
 
@@ -379,12 +387,33 @@ impl App {
     }
 
     fn hover_update(&mut self, pos: Position) -> Dirty {
-        let target = self.hits.target_at(pos);
+        self.pointer = Some(pos);
+        self.refresh_hover()
+    }
+
+    /// Hover follows whatever the last frame drew under the pointer, so
+    /// something that slides under a still pointer takes it over.
+    pub(super) fn refresh_hover(&mut self) -> Dirty {
+        let target = self.pointer.and_then(|pos| self.hits.target_at(pos));
         if target == self.hover {
             Dirty::NO
         } else {
             self.hover = target;
             Dirty::YES
+        }
+    }
+
+    /// The terminal reports no pointer while it is unfocused, so nothing
+    /// stays hovered.
+    pub(crate) fn forget_pointer(&mut self) -> Dirty {
+        self.pointer = None;
+        self.refresh_hover()
+    }
+
+    pub(crate) fn hovered_toast(&self) -> Option<u32> {
+        match self.hover {
+            Some(ClickTarget::Toast(id) | ClickTarget::ToastClose(id)) => Some(id),
+            _ => None,
         }
     }
 

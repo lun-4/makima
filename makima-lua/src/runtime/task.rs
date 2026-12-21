@@ -992,3 +992,41 @@ pub(crate) fn enqueue_callback(
         .ok();
     Ok(())
 }
+
+/// Queues a toast's `on_close` {work_fn} with {reason} as its own task. It
+/// runs only if the copy of {plugin} that registered it, by load
+/// {generation}, is still live then.
+pub(crate) fn enqueue_close_callback(
+    lua: &Lua,
+    work_fn: RegistryKey,
+    plugin: Arc<str>,
+    generation: u64,
+    reason: &'static str,
+) {
+    let task = PendingAsyncTask {
+        work_fn,
+        cancel: CancelToken::none(),
+        deadline: Some(Instant::now() + ASYNC_RUN_DEFAULT_DEADLINE),
+        live_ctx: None,
+        owner: None,
+        plugin_grant: None,
+        managed_turn: None,
+        ancestors: Arc::default(),
+        delegated_tool: None,
+        command_depth: 0,
+        command_invocation: None,
+        pinned_target: None,
+        call: TaskCall::Close {
+            plugin,
+            generation,
+            reason,
+        },
+    };
+    let rejected = match lua.app_data_ref::<SpawnQueue>() {
+        Some(queue) => queue.tx.send(task).err().map(|error| error.into_inner()),
+        None => Some(task),
+    };
+    if let Some(task) = rejected {
+        release_keys(lua, [task.work_fn]);
+    }
+}

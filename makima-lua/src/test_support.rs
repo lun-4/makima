@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use futures::future::LocalBoxFuture;
 use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::tools::ToolRegistry;
-use makima_agent::{ModeRegistry, SharedBuf, SnapshotLine};
+use makima_agent::{AgentId, ModeRegistry, SharedBuf, SnapshotLine};
 use makima_commands::{
     CommandBehavior, CommandContent, CommandError, CommandFuture, CommandHost, CommandOutcome,
     CommandRegistry, HostRequest, HostResponse, TargetCapabilities,
@@ -40,6 +40,9 @@ use crate::api::env::ProvidersFileOverride;
 use crate::api::keymap::{KeymapEntry, KeymapWriter};
 use crate::api::options::PluginOpts;
 use crate::api::timer::next_deadline;
+use crate::api::ui::bar::{BarEntry, BarReader, BarWriter};
+use crate::api::ui::toast::{ToastEntry, ToastEvent, ToastReader, ToastWriter};
+use crate::api::ui::view::FrontendViewStore;
 use crate::api::util::command::{HintEntries, HintReader, HintWriter};
 use crate::orchestration::TrustedTarget;
 use crate::plugin_permissions::PluginPermissions;
@@ -48,8 +51,8 @@ use crate::runtime::{
 };
 use crate::ui_sink::{HostUi, UiSink};
 use crate::{
-    Bundle, CommandArgumentItem, EventHandle, KeymapReader, PickerEvent, PluginError, PluginHost,
-    SplashFrame,
+    Bundle, CommandArgumentItem, EventHandle, KeymapReader, NoticeLevel, PickerEvent, PluginError,
+    PluginHost, SplashFrame,
 };
 
 pub use crate::api::fs::{FsBackend, FsError, FsMeta, InMemoryFs, InMemoryOffloadBackend, RealFs};
@@ -244,6 +247,34 @@ pub fn hint_writer_pair() -> (HintWriterHandle, HintReader) {
     (HintWriterHandle(writer), reader)
 }
 
+/// Stands in for the Lua thread publishing the open toasts.
+pub struct ToastWriterHandle(ToastWriter);
+
+impl ToastWriterHandle {
+    pub fn publish(&self, entries: Vec<ToastEntry>) {
+        self.0.publish(entries.into_iter().map(Arc::new).collect());
+    }
+}
+
+pub fn toast_writer_pair() -> (ToastWriterHandle, ToastReader) {
+    let (writer, reader) = ToastWriter::new();
+    (ToastWriterHandle(writer), reader)
+}
+
+/// Stands in for the Lua thread publishing the bar items.
+pub struct BarWriterHandle(BarWriter);
+
+impl BarWriterHandle {
+    pub fn publish(&self, items: Vec<BarEntry>) {
+        self.0.publish(items.into_iter().map(Arc::new).collect());
+    }
+}
+
+pub fn bar_writer_pair() -> (BarWriterHandle, BarReader) {
+    let (writer, reader) = BarWriter::new();
+    (BarWriterHandle(writer), reader)
+}
+
 /// Observes which requests an [`EventHandle`] sends, without a
 /// running plugin host.
 pub struct RequestProbe(flume::Receiver<Request>);
@@ -253,13 +284,24 @@ impl RequestProbe {
     /// `"click_fallback"` and `"restore"` carry their restore item's.
     pub fn try_recv(&self) -> Option<(&'static str, Vec<usize>)> {
         Some(match self.0.try_recv().ok()? {
-            Request::ClickRegion { .. } => ("status_click", Vec::new()),
+            Request::ClickRegion { .. } => ("bar_click", Vec::new()),
+            Request::ToastEvent { .. } => ("toast_event", Vec::new()),
+            Request::Notify { .. } => ("notify", Vec::new()),
             Request::ClickTool { fallback: None, .. } => ("click", Vec::new()),
             Request::ClickTool {
                 fallback: Some(fb), ..
             } => ("click_fallback", fb.item.clicks),
             Request::RestoreToolAsync { item, .. } => ("restore", item.clicks),
             _ => ("other", Vec::new()),
+        })
+    }
+
+    /// The handle of the next bar item click already sent, skipping other
+    /// requests.
+    pub fn try_recv_bar_click(&self) -> Option<u32> {
+        self.0.try_iter().find_map(|request| match request {
+            Request::ClickRegion { id } => Some(id),
+            _ => None,
         })
     }
 
@@ -293,6 +335,33 @@ impl RequestProbe {
         while let Ok(req) = self.0.try_recv() {
             if let Request::FireAutocmd { event, data, .. } = req {
                 return Some((event, data));
+            }
+        }
+        None
+    }
+
+    /// The session and the agents of the next closed-session report,
+    /// skipping other requests.
+    pub fn try_recv_session_closed(&self) -> Option<(String, Vec<AgentId>)> {
+        self.0.try_iter().find_map(|request| match request {
+            Request::SessionClosed { session_id, agents } => Some((session_id, agents)),
+            _ => None,
+        })
+    }
+
+    /// The agent of the next closed-chat report, skipping other requests.
+    pub fn try_recv_chat_closed(&self) -> Option<AgentId> {
+        self.0.try_iter().find_map(|request| match request {
+            Request::ChatClosed { agent } => Some(agent),
+            _ => None,
+        })
+    }
+
+    /// Next toast event as `(id, event)`, skipping other requests.
+    pub fn try_recv_toast_event(&self) -> Option<(u32, ToastEvent)> {
+        while let Ok(req) = self.0.try_recv() {
+            if let Request::ToastEvent { id, event } = req {
+                return Some((id, event));
             }
         }
         None
@@ -384,7 +453,7 @@ impl RecordingUi {
 }
 
 impl UiSink for RecordingUi {
-    fn notify(&mut self, text: String) {
+    fn notify(&mut self, text: String, _level: NoticeLevel) {
         let _ = self.0.send(text);
     }
 }
@@ -606,6 +675,7 @@ pub(crate) fn hostless_handle(
         modes: Arc::new(ModeRegistry::builtin()),
         tools: Arc::new(ToolRegistry::new()),
         session_options: SessionOptionCatalog::default(),
+        views: FrontendViewStore::default(),
         command_generations: Arc::default(),
     }
 }
@@ -655,6 +725,13 @@ pub trait PluginHostTestExt: Sized {
         &self,
         name: &str,
         source: &str,
+    ) -> Result<flume::Receiver<Result<(), PluginError>>, PluginError>;
+
+    /// Queues {plugin}'s unload on the normal lane, behind what is already
+    /// queued there; the receiver yields its result.
+    fn queue_unload_for_test(
+        &self,
+        plugin: &str,
     ) -> Result<flume::Receiver<Result<(), PluginError>>, PluginError>;
 
     /// Runs two full Lua garbage collections.
@@ -731,6 +808,22 @@ impl PluginHostTestExt for PluginHost {
                 plugin_dir: None,
                 permissions: PluginPermissions::trusted(),
                 opts: PluginOpts::default(),
+                reply,
+            })
+            .map_err(|_| PluginError::HostDead)?;
+        Ok(reply_rx)
+    }
+
+    fn queue_unload_for_test(
+        &self,
+        plugin: &str,
+    ) -> Result<flume::Receiver<Result<(), PluginError>>, PluginError> {
+        let (reply, reply_rx) = flume::bounded(1);
+        self.inner
+            .lanes
+            .tx
+            .send(Request::ClearPlugin {
+                plugin: Arc::from(plugin),
                 reply,
             })
             .map_err(|_| PluginError::HostDead)?;

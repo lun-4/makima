@@ -60,7 +60,7 @@ impl PickerItem for PickerEntry {
 pub enum LuaPickerAction {
     /// Consumed (navigation, search edit, first delete-press arm).
     Consumed,
-    /// A delete key needs a second press; carries the flash message.
+    /// A delete key needs a second press; carries the notice to show.
     Confirming(String),
     /// The chosen item, 0-based original index.
     Choice(usize),

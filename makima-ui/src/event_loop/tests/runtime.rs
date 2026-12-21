@@ -1612,7 +1612,7 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(
                                 assert(ticket, err)
                                 assert(child:is_live())
                                 assert(assert(child:config(ctx)).mode == "{READ_ONLY}")
-                                makima.ui.flash("{OBSERVED}")
+                                makima.notify("{OBSERVED}")
                             end,
                         }})
                         "#
@@ -1651,7 +1651,7 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(
                 }
                 event_loop.handle_input(Event::Key(key::UNDO.to_key_event()));
                 let app = &event_loop.sessions[0].app;
-                assert!(app.input_box.is_empty(), "{:?}", app.flash_text());
+                assert!(app.input_box.is_empty(), "{:?}", app.last_notice());
             } else {
                 let outcome = smol::block_on(bounded_session_op(
                     async {
@@ -1677,7 +1677,7 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(
                 );
                 assert!(matches!(
                     host.ui_action_rx().recv_timeout(PUMP_TIMEOUT).unwrap(),
-                    UiAction::Flash(text) if text == OBSERVED
+                    UiAction::Notice { text, .. } if text == OBSERVED
                 ));
             }
             let saved = received.recv_timeout(PUMP_TIMEOUT).unwrap().unwrap();

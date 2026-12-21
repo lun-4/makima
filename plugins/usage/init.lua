@@ -1,5 +1,6 @@
 local helpers = require("usage_helpers")
 
+local BAR_ID = "usage"
 local REFRESH_SECONDS = 30
 local MODAL_TICK_MS = 500
 local MODAL_WIDTH = "60%"
@@ -8,13 +9,23 @@ local MODAL_HEIGHT = "70%"
 local active = false
 local modal = nil
 local generation = 0
+local shown = { spans = {} }
 
 local function quota_state()
   return makima.usage.get()
 end
 
 local function repaint_status(state)
-  makima.ui.set_status_content(helpers.status_content(state or quota_state()))
+  shown = helpers.next_status(shown, state)
+  local ok, err
+  if #shown.spans == 0 then
+    ok, err = makima.ui.bar.clear(BAR_ID)
+  else
+    ok, err = makima.ui.bar.set(BAR_ID, helpers.bar_item(shown.spans))
+  end
+  if not ok then
+    makima.log.warn("usage bar item: " .. tostring(err))
+  end
 end
 
 local function fetch(force)
@@ -35,7 +46,10 @@ local function activate()
       modal.dirty = true
     end
   end)
-  repaint_status()
+  local state = quota_state()
+  if state then
+    repaint_status(state)
+  end
   makima.async.run(function()
     fetch(false)
   end)
@@ -101,7 +115,7 @@ local function open(_, ctx)
   end
   local session_id, session_err = ctx and ctx:session_id()
   if not session_id then
-    makima.ui.flash("Usage: " .. tostring(session_err or "no session"))
+    makima.notify("Usage: " .. tostring(session_err or "no session"))
     return
   end
 
@@ -174,7 +188,6 @@ makima.api.create_autocmd("SessionFocusChanged", {
 
 makima.api.create_autocmd("ProviderChanged", {
   callback = function()
-    makima.ui.set_status_content(nil)
     if active then
       makima.async.run(function()
         fetch(false)

@@ -97,6 +97,7 @@ pub const MIN_RETRY_BASE_MS: u64 = 1;
 pub const MIN_RETRY_MAX_MS: u64 = 1;
 
 pub const DEFAULT_BUILTINS: &[&str] = &[
+    "bars",
     "bash",
     "batch",
     "code_execution",
@@ -123,6 +124,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "splashes_default",
     "task",
     "thinking",
+    "toasts",
     "todo_write",
     "usage",
     "view_image",
@@ -911,7 +913,7 @@ pub struct UiConfig {
     )]
     pub notifications: NotificationMethod,
 
-    #[config(default = DEFAULT_FLASH_DURATION_MS, desc = "Duration of flash messages (ms)")]
+    #[config(default = DEFAULT_FLASH_DURATION_MS, desc = "How long host notices stay up, and the double-Esc window (ms)")]
     pub flash_duration_ms: u64,
 
     #[config(default = DEFAULT_TYPEWRITER_MS_PER_CHAR, desc = "Typewriter effect speed (ms/char)")]

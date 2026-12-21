@@ -243,7 +243,7 @@ fn get_lines(lua: &Lua, this: &BufHandle) -> LuaResult<LuaValue> {
 /// @return
 /// @example
 /// buf:on("click", function(ev)
-///   makima.ui.flash("Clicked row " .. ev.row)
+///   makima.notify("Clicked row " .. ev.row)
 /// end)
 #[lua_fn]
 fn on(lua: &Lua, this: &BufHandle, event: String, callback: Function) -> LuaResult<()> {
@@ -435,7 +435,7 @@ impl<'de> Visitor<'de> for SpanVisitor {
 }
 
 /// A span style: a theme name, or an inline [`StyleTable`].
-struct LuaStyle(SpanStyle);
+pub(super) struct LuaStyle(pub(super) SpanStyle);
 
 impl<'de> Deserialize<'de> for LuaStyle {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

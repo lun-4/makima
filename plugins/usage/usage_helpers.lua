@@ -4,6 +4,8 @@ local PREFIX = "  "
 local EMPTY = "—"
 local DAY = 24 * 60 * 60
 local MODAL_BORDER_ROWS = 2
+local BAR_ORDER = 50
+local BAR_PRIORITY = 20
 
 function M.is_close_key(key)
   return key == "q" or key == "esc" or key == "ctrl+c"
@@ -139,7 +141,7 @@ local function percentage_style(percentage)
   return color
 end
 
-function M.status_content(state)
+function M.bar_spans(state)
   local tag, usage = M.normalize(state)
   if tag ~= "ready" or type(usage) ~= "table" then
     return {}
@@ -157,6 +159,46 @@ function M.status_content(state)
     end
   end
   return spans
+end
+
+-- The bar item showing {spans}. It belongs to the provider, so the host hides
+-- it after a provider change until this plugin has caught up.
+function M.bar_item(spans)
+  return {
+    bar = "bottom",
+    side = "right",
+    order = BAR_ORDER,
+    priority = BAR_PRIORITY,
+    truncate = "end",
+    scope = "global",
+    provider_scoped = true,
+    content = spans,
+  }
+end
+
+-- A `provider_id` is `provider:instance:auth`. A model or session switch, and
+-- `/login`, bring a new instance; renewing an expired login bumps `auth` instead.
+local function keeps_figures(old_id, new_id)
+  local old, new = string.split(old_id, ":"), string.split(new_id, ":")
+  return old[1] == new[1] and (old[2] ~= new[2] or old[3] == new[3])
+end
+
+-- What the status bar shows once `state` replaces `shown`, the previous result.
+-- A refresh publishes `loading` or `error` without figures, so the last ones stay.
+function M.next_status(shown, state)
+  local tag = M.normalize(state)
+  if shown.provider_id and keeps_figures(shown.provider_id, state.provider_id) then
+    if tag == "loading" then
+      return { provider_id = state.provider_id, spans = shown.spans }
+    elseif tag == "error" then
+      local dimmed = {}
+      for index, span in ipairs(shown.spans) do
+        dimmed[index] = { span[1], "status_dim" }
+      end
+      return { provider_id = state.provider_id, spans = dimmed }
+    end
+  end
+  return { provider_id = state.provider_id, spans = M.bar_spans(state) }
 end
 
 local function line(text, style)

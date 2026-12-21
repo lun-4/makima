@@ -29,6 +29,7 @@ use makima_agent::{
 };
 use makima_config::{PermissionsConfig, ProjectConfig};
 use makima_domain::id::SessionRef;
+use makima_lua::UiAction;
 use makima_lua::orchestration::TrustedTarget;
 use makima_lua::test_support::run_command;
 use makima_providers::{
@@ -1299,9 +1300,9 @@ fn command_spawn_uses_production_mcp_template(enabled: bool, restricted: bool, p
                         local result = assert(assert(child:send(ctx, "invoke MCP", {{ when = "idle" }})):wait(ctx))
                         assert(result.text == "{expected}", makima.json.encode(result))
                         assert(child:close(ctx))
-                        makima.ui.flash(result.text)
+                        makima.notify(result.text)
                     end)
-                    if not ok then makima.ui.flash(tostring(err)) end
+                    if not ok then makima.notify(tostring(err)) end
                 end,
             }})
         "#,
@@ -1332,7 +1333,7 @@ fn command_spawn_uses_production_mcp_template(enabled: bool, restricted: bool, p
         })
         .await
         .unwrap();
-        let makima_lua::UiAction::Flash(text) = action else {
+        let UiAction::Notice { text, .. } = action else {
             panic!("unexpected command-origin MCP action");
         };
         assert_eq!(text, expected);
@@ -1412,7 +1413,7 @@ fn lua_child_standalone_compaction_failure_reaches_its_chat() {
                         }},
                     }}))
                     assert(assert(child:send(ctx, "first turn", {{ when = "idle" }})):wait(ctx))
-                    makima.ui.flash(child:id())
+                    makima.notify(child:id())
                 end,
             }})
         "#,
@@ -1428,7 +1429,7 @@ fn lua_child_standalone_compaction_failure_reaches_its_chat() {
         within(
             async {
                 commands.dispatch_input(&target, COMMAND.into()).await;
-                let Ok(makima_lua::UiAction::Flash(child)) = actions.recv_async().await else {
+                let Ok(UiAction::Notice { text: child, .. }) = actions.recv_async().await else {
                     panic!("the command did not report its child");
                 };
                 let child = manager.actor(child.parse().unwrap()).unwrap();

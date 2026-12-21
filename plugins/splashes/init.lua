@@ -169,7 +169,7 @@ local function queue_rollback(failed_persisted)
     local ok, err = save_preference(committed.name)
     rollback_queued = false
     if not ok then
-      makima.ui.flash("splash rollback failed: " .. tostring(err))
+      makima.notify("splash rollback failed: " .. tostring(err))
     end
   end)
 end
@@ -232,7 +232,7 @@ local function render(prev, w, h, t, fade)
     local pending = startup
     startup = nil
     makima.async.run(function()
-      makima.ui.flash("unknown splash: " .. pending)
+      makima.notify("unknown splash: " .. pending)
     end)
   end
   if candidate then
@@ -290,7 +290,7 @@ local function apply_startup()
   makima.async.run(function()
     local ok, err = commit(selection, true)
     if not ok then
-      makima.ui.flash("splash selection failed: " .. tostring(err))
+      makima.notify("splash selection failed: " .. tostring(err))
     end
   end)
 end
@@ -300,7 +300,7 @@ local function command(opts)
   if name then
     local ok, err = select_and_commit(name:lower(), true)
     if not ok then
-      makima.ui.flash("splash selection failed: " .. tostring(err))
+      makima.notify("splash selection failed: " .. tostring(err))
     end
     return
   end
@@ -314,7 +314,7 @@ local function command(opts)
     on_change = function(item)
       local _, err = stage(item.name)
       if err then
-        makima.ui.flash("splash preview failed: " .. tostring(err))
+        makima.notify("splash preview failed: " .. tostring(err))
       end
     end,
   })
@@ -326,7 +326,7 @@ local function command(opts)
     end
     local ok, err = commit(selection, true)
     if not ok then
-      makima.ui.flash("splash selection failed: " .. tostring(err))
+      makima.notify("splash selection failed: " .. tostring(err))
     end
   else
     cancel()
@@ -350,13 +350,13 @@ makima.api.create_autocmd("SplashSelect", {
   callback = function(ev)
     local data = ev.data
     if type(data) ~= "table" or type(data.name) ~= "string" then
-      makima.ui.flash("SplashSelect requires data.name (string)")
+      makima.notify("SplashSelect requires data.name (string)")
       return
     end
     makima.async.run(function()
       local ok, err = select_and_commit(data.name:lower(), data.persist ~= false)
       if not ok then
-        makima.ui.flash("splash selection failed: " .. tostring(err))
+        makima.notify("splash selection failed: " .. tostring(err))
       end
     end)
   end,
@@ -386,7 +386,7 @@ makima.api.register_command({
         on_highlight = function(_, item)
           local _, err = stage(item.insertion)
           if err then
-            makima.ui.flash("splash preview failed: " .. tostring(err))
+            makima.notify("splash preview failed: " .. tostring(err))
           end
         end,
         on_accept = function(_, item)
@@ -396,7 +396,7 @@ makima.api.register_command({
           end
           local ok, err = commit(selection, true)
           if not ok then
-            makima.ui.flash("splash selection failed: " .. tostring(err))
+            makima.notify("splash selection failed: " .. tostring(err))
           end
         end,
         on_cancel = cancel,
@@ -417,7 +417,7 @@ if invalid_saved then
   makima.async.run(function()
     local ok, err = save_preference(FALLBACK_NAME)
     if not ok then
-      makima.ui.flash("splash rollback failed: " .. tostring(err))
+      makima.notify("splash rollback failed: " .. tostring(err))
     end
   end)
 end

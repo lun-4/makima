@@ -12,7 +12,6 @@ fn sdk_created_session_restores_title_tool_output_post_and_cost() {
     const REPLY: &str = "SDK turn complete";
     const INPUT_TOKENS: u32 = 1_000;
     const COST: f64 = 0.006;
-    const DISPLAY_COST: &str = "$0.006";
 
     struct ScriptedProvider;
 
@@ -178,8 +177,9 @@ fn sdk_created_session_restores_title_tool_output_post_and_cost() {
                 .as_ref()
                 .is_some_and(|output| output.as_text() == OUTPUT)
     }));
+    assert_eq!(agent_view(&app, 0).cost, Some(COST));
     let screen = rendered(&mut app);
-    for text in [OUTPUT, POST, DISPLAY_COST] {
+    for text in [OUTPUT, POST] {
         assert!(screen.contains(text), "missing {text:?} in {screen:?}");
     }
 }
@@ -381,7 +381,7 @@ fn post_and_completion_keep_same_navigation_after_reload(missing: bool) {
                 }
             );
             if missing {
-                assert_eq!(app.status_bar.flash_text(), Some(FLASH_NO_AGENT_CHAT));
+                assert_eq!(app.last_notice(), Some(FLASH_NO_AGENT_CHAT));
             } else {
                 assert_eq!(app.chats[app.active_chat].agent_id, Some(target));
                 assert_eq!(
@@ -467,7 +467,7 @@ fn restored_notice_keeps_durable_target(nested: bool, missing: bool) {
         assert_eq!(app.active_chat, app.agent_chat_index[&agent_id]);
     } else {
         assert_eq!(app.active_chat, chat_index);
-        assert_eq!(app.status_bar.flash_text(), Some(FLASH_NO_AGENT_CHAT));
+        assert_eq!(app.last_notice(), Some(FLASH_NO_AGENT_CHAT));
     }
 }
 
@@ -491,7 +491,7 @@ fn unmatched_completion_items_keep_session_until_dismissal() {
     let _ = app.command_palette.sync("/deploy z");
     settle_command_palette(&mut app);
     app.command_palette
-        .sync_arguments("/deploy z", 9, &app.root_mode().id_key());
+        .sync_arguments("/deploy z", 9, app.root_mode().id_key());
 
     wait_for(
         || {

@@ -257,7 +257,7 @@ fn lua_command_runs_without_authority_for_closed_task(closed_before_dispatch: bo
                             assert(makima.agent.spawn(ctx, {{
                                 inherit_provider = true, silent = true,
                             }}))
-                            makima.ui.flash("{SPAWNED}")
+                            makima.notify("{SPAWNED}")
                         end,
                     }})
                     makima.api.register_command({{
@@ -268,7 +268,7 @@ fn lua_command_runs_without_authority_for_closed_task(closed_before_dispatch: bo
                                 inherit_provider = true, silent = true,
                             }})
                             assert(not ok or child == nil)
-                            makima.ui.flash("{OBSERVED}")
+                            makima.notify("{OBSERVED}")
                         end,
                     }})
                     "#
@@ -283,7 +283,7 @@ fn lua_command_runs_without_authority_for_closed_task(closed_before_dispatch: bo
         ));
         assert!(matches!(
             actions.recv_timeout(HANG_GUARD).unwrap(),
-            UiAction::Flash(text) if text == SPAWNED
+            UiAction::Notice { text, .. } if text == SPAWNED
         ));
         let (manager, root_id) = event_loop.sessions[0].handles.manager_and_root();
         let child_id = manager
@@ -322,7 +322,7 @@ fn lua_command_runs_without_authority_for_closed_task(closed_before_dispatch: bo
         ));
         assert!(matches!(
             actions.recv_timeout(HANG_GUARD).unwrap(),
-            UiAction::Flash(text) if text == OBSERVED
+            UiAction::Notice { text, .. } if text == OBSERVED
         ));
         assert!(manager.lookup(root_id).unwrap().validate_live().is_ok());
         smol::block_on(futures_lite::future::race(
@@ -724,7 +724,7 @@ fn temporary_child_creates_no_chat() {
                             inherit_provider = true, tools = {}, show = false,
                         }))
                         assert(shown:send(ctx, "run", { when = "idle" }))
-                        makima.ui.flash(temporary:id() .. " " .. shown:id())
+                        makima.notify(temporary:id() .. " " .. shown:id())
                     end,
                 })
                 "#,
@@ -736,7 +736,7 @@ fn temporary_child_creates_no_chat() {
                 &event_loop.sessions[0].app.command_target,
                 "/spawn-temporary-child".into(),
             ));
-            let UiAction::Flash(ids) = host
+            let UiAction::Notice { text: ids, .. } = host
                 .ui_action_rx()
                 .recv_timeout(SESSION_OP_TIMEOUT)
                 .unwrap()
@@ -790,7 +790,7 @@ fn tasks_selection_routes_keyboard_submission_through_child_actor() {
                         name = "/spawn-tasks-child", tui_only = false,
                         handler = function(_, ctx)
                             assert(makima.agent.spawn(ctx, {{ inherit_provider = true, show = false }}))
-                            makima.ui.flash("{SPAWNED}")
+                            makima.notify("{SPAWNED}")
                         end,
                     }})
                     "#
@@ -804,7 +804,7 @@ fn tasks_selection_routes_keyboard_submission_through_child_actor() {
         ));
         assert!(matches!(
             host.ui_action_rx().recv_timeout(SESSION_OP_TIMEOUT).unwrap(),
-            UiAction::Flash(text) if text == SPAWNED
+            UiAction::Notice { text, .. } if text == SPAWNED
         ));
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let child = manager
@@ -997,7 +997,7 @@ fn model_picker_keeps_admitted_child_through_confirmation(
                         name = "/spawn-picker-child", tui_only = false,
                         handler = function(_, ctx)
                             assert(makima.agent.spawn(ctx, {{ inherit_provider = true, silent = true }}))
-                            makima.ui.flash("{SPAWNED}")
+                            makima.notify("{SPAWNED}")
                         end,
                     }})
                     "#
@@ -1011,7 +1011,7 @@ fn model_picker_keeps_admitted_child_through_confirmation(
         ));
         assert!(matches!(
             host.ui_action_rx().recv_timeout(SESSION_OP_TIMEOUT).unwrap(),
-            UiAction::Flash(text) if text == SPAWNED
+            UiAction::Notice { text, .. } if text == SPAWNED
         ));
         event_loop.sessions[0]
             .handles
@@ -1180,7 +1180,7 @@ fn keymap_run_command_addresses_its_pinned_target_after_focus_moves() {
                         name = "/spawn-keymap-child", tui_only = false,
                         handler = function(_, ctx)
                             assert(makima.agent.spawn(ctx, {{ inherit_provider = true, silent = true }}))
-                            makima.ui.flash("{SPAWNED}")
+                            makima.notify("{SPAWNED}")
                         end,
                     }})
                     makima.api.register_command({{
@@ -1188,7 +1188,7 @@ fn keymap_run_command_addresses_its_pinned_target_after_focus_moves() {
                         handler = function(_, ctx)
                             local target = assert(ctx:agent())
                             assert(target:set_model(ctx, {{ thinking = "{PINNED_THINKING}" }}))
-                            makima.ui.flash("{INNER_DONE}")
+                            makima.notify("{INNER_DONE}")
                         end,
                     }})
                     makima.keymap.set("n", "<C-y>", function(_, ctx)
@@ -1204,7 +1204,7 @@ fn keymap_run_command_addresses_its_pinned_target_after_focus_moves() {
         smol::block_on(registry.dispatch_input(&command_target, "/spawn-keymap-child".into()));
         assert!(matches!(
             actions.recv_timeout(ACTION_TIMEOUT).unwrap(),
-            UiAction::Flash(text) if text == SPAWNED
+            UiAction::Notice { text, .. } if text == SPAWNED
         ));
         let (manager, root_id) = event_loop.sessions[0].handles.manager_and_root();
         let child_id = manager
@@ -1233,7 +1233,7 @@ fn keymap_run_command_addresses_its_pinned_target_after_focus_moves() {
         event_loop.sync_orchestration();
         assert!(matches!(
             actions.recv_timeout(ACTION_TIMEOUT).unwrap(),
-            UiAction::Flash(text) if text == INNER_DONE
+            UiAction::Notice { text, .. } if text == INNER_DONE
         ));
         assert_eq!(thinking(child_id), pinned_thinking);
         assert_eq!(thinking(root_id), root_thinking);
@@ -1272,7 +1272,7 @@ fn nested_lua_command_acts_on_target_pinned_before_selection_changes() {
                         name = "/spawn-pin-child", tui_only = false,
                         handler = function(_, ctx)
                             assert(makima.agent.spawn(ctx, {{ inherit_provider = true, silent = true }}))
-                            makima.ui.flash("{SPAWNED}")
+                            makima.notify("{SPAWNED}")
                         end,
                     }})
                     makima.api.register_command({{
@@ -1287,7 +1287,7 @@ fn nested_lua_command_acts_on_target_pinned_before_selection_changes() {
                         handler = function(_, ctx)
                             local target = assert(ctx:agent())
                             assert(target:set_model(ctx, {{ thinking = "{PINNED_THINKING}" }}))
-                            makima.ui.flash("{INNER_DONE}")
+                            makima.notify("{INNER_DONE}")
                         end,
                     }})
                     "#
@@ -1300,7 +1300,7 @@ fn nested_lua_command_acts_on_target_pinned_before_selection_changes() {
         smol::block_on(registry.dispatch_input(&command_target, "/spawn-pin-child".into()));
         assert!(matches!(
             actions.recv_timeout(ACTION_TIMEOUT).unwrap(),
-            UiAction::Flash(text) if text == SPAWNED
+            UiAction::Notice { text, .. } if text == SPAWNED
         ));
         let (manager, root_id) = event_loop.sessions[0].handles.manager_and_root();
         let child_id = manager
@@ -1349,7 +1349,7 @@ fn nested_lua_command_acts_on_target_pinned_before_selection_changes() {
             .unwrap();
         assert!(matches!(
             actions.recv_timeout(ACTION_TIMEOUT).unwrap(),
-            UiAction::Flash(text) if text == INNER_DONE
+            UiAction::Notice { text, .. } if text == INNER_DONE
         ));
         smol::block_on(outer);
         assert_eq!(thinking(root_id), pinned_thinking);

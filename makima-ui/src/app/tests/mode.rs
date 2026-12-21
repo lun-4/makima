@@ -155,24 +155,23 @@ fn load_session_clears_plan() {
 #[test_case(false, true; "normal_to_yolo")]
 #[test_case(true, true; "yolo_current_choice")]
 #[test_case(true, false; "yolo_to_normal")]
-fn permission_chip_menu_sets_explicit_value(current: bool, enabled: bool) {
+fn permission_menu_sets_explicit_value(current: bool, enabled: bool) {
     let mut app = test_app();
     app.permissions.set_yolo(current);
-    let rows = rendered_area(&mut app);
-    let chip = if current { "[yolo]" } else { "[normal]" };
-    assert!(rows.last().unwrap().contains(chip));
-    assert!(click_target(&mut app, ClickTarget::PermissionChip).is_empty());
+    assert_eq!(session_view(&app).yolo, current);
+    assert!(app.run_builtin(BuiltinAction::PermissionMenu).is_empty());
     assert_eq!(app.permissions.is_yolo(), current);
     assert!(app.menu.is_open());
     assert!(click_target(&mut app, ClickTarget::MenuRow(u16::from(enabled))).is_empty());
     assert_eq!(app.permissions.is_yolo(), enabled);
+    assert_eq!(session_view(&app).yolo, enabled);
     assert!(!app.menu.is_open());
 }
 
 #[test]
 fn menu_mode_row_emits_change_mode() {
     let mut app = test_app();
-    click_target(&mut app, ClickTarget::ModeChip);
+    app.run_builtin(BuiltinAction::ModeMenu);
     render_app(&mut app, 100, 40);
     let actions = click_target(&mut app, ClickTarget::MenuRow(1));
     assert!(matches!(actions.as_slice(), [Action::ChangeMode(_)]));
@@ -271,7 +270,7 @@ fn model_arg_spec_emits_change_model() {
 }
 
 #[test]
-fn malformed_model_arg_flashes_invalid_model() {
+fn malformed_model_arg_notifies_invalid_model() {
     let (mut app, _models) = app_with_model_slot();
     let before = app.root_config().model.id.clone();
 
@@ -285,7 +284,7 @@ fn malformed_model_arg_flashes_invalid_model() {
     assert!(actions.is_empty());
     assert_eq!(app.root_config().model.id, before);
     assert_eq!(
-        app.status_bar.flash_text().unwrap(),
+        app.last_notice().unwrap(),
         format!(
             "invalid typed arguments for /model: argument 0 (model) expected model at bytes 0..{}: {}",
             MALFORMED_MODEL.len(),
@@ -374,11 +373,11 @@ fn yolo_toggle() {
     assert!(!app.permissions.is_yolo());
     app.execute_command(cmd("/yolo"), 0);
     assert!(app.permissions.is_yolo());
-    let flash = app.status_bar.flash_text().unwrap();
+    let flash = app.last_notice().unwrap();
     assert!(flash.contains("enabled"), "flash={flash:?}");
     app.execute_command(cmd("/yolo"), 0);
     assert!(!app.permissions.is_yolo());
-    let flash = app.status_bar.flash_text().unwrap();
+    let flash = app.last_notice().unwrap();
     assert!(flash.contains("disabled"), "flash={flash:?}");
 }
 

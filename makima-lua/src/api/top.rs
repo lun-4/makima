@@ -5,39 +5,170 @@
 
 use makima_domain::LockExt;
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::fmt;
+use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use makima_lua_macro::{lua_class, lua_fn, lua_table};
 use mlua::{Function, Lua, RegistryKey, Result as LuaResult, Value};
-use serde::{Deserialize, Serialize};
+use serde::de::{self, Unexpected, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::agent_errors::AgentApiError;
 use crate::api::registry::release_keys;
 use crate::api::timer::require_trusted_authority;
+use crate::api::ui::toast::registering_copy;
 use crate::api::util::command::{UiAction, ui_send};
 use crate::api::util::lua_serde::{LuaJson, from_lua_serde, into_lua_serde};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
-use crate::runtime::{DeferQueue, DeferredCallback};
+use crate::orchestration::plugin_authority;
+use crate::runtime::{
+    DeferQueue, DeferredCallback, TaskScope, bind_plugin_owner, committed_plugin_generation,
+    deny_delegated_registration, in_delegated_tool, loading_plugin_generation,
+    validate_plugin_effect,
+};
 
 const HOST_NOTICE_SOURCE: &str = "makima";
-const WARN_LEVEL: &str = "warn";
+/// Neovim's `vim.log.levels`.
+const LOG_TRACE: u64 = 0;
+const LOG_INFO: u64 = 2;
+const LOG_WARN: u64 = 3;
+const LOG_ERROR: u64 = 4;
+const LOG_OFF: u64 = 5;
+const LEVEL_TRACE: &str = "trace";
+const LEVEL_DEBUG: &str = "debug";
+const LEVEL_INFO: &str = "info";
+const LEVEL_WARN: &str = "warn";
+const LEVEL_ERROR: &str = "error";
+const LEVEL_NAMES: &[&str] = &[
+    LEVEL_TRACE,
+    LEVEL_DEBUG,
+    LEVEL_INFO,
+    LEVEL_WARN,
+    LEVEL_ERROR,
+];
+const LEVEL_EXPECTED: &str = "a level name or a vim.log.levels number from 0 to 5";
 
 /// The one `makima.notify` override for the whole process. `create_makima_global`
 /// runs per plugin load, so an override stored on the `makima` table itself would
-/// only ever reach the plugin that installed it. The owner's name rides along
-/// so [`clear_notify_handler`] can hand the slot back when that plugin is
-/// unloaded, instead of leaving everyone calling into a dead env.
+/// only ever reach the plugin that installed it. The owner's name and load
+/// generation ride along so [`clear_notify_handler`] can hand the slot back
+/// when that plugin is unloaded, and a reload keeps only the committed copy's
+/// handler, instead of leaving everyone calling into a dead env.
 #[derive(Default)]
-pub(crate) struct NotifyHandler(pub(crate) Mutex<Option<(Arc<str>, RegistryKey)>>);
+pub(crate) struct NotifyHandler(Mutex<NotifySlot>);
+
+#[derive(Default)]
+struct NotifySlot {
+    current: Option<InstalledHandler>,
+    /// What a loading copy's first change to the slot replaced: a failed
+    /// load puts it back, a committed one releases it.
+    displaced: Option<DisplacedHandler>,
+}
+
+struct InstalledHandler {
+    plugin: Arc<str>,
+    generation: Option<u64>,
+    key: RegistryKey,
+}
+
+struct DisplacedHandler {
+    plugin: Arc<str>,
+    generation: u64,
+    handler: Option<InstalledHandler>,
+}
+
+impl DisplacedHandler {
+    fn is_load(&self, plugin: &str, generation: u64) -> bool {
+        &*self.plugin == plugin && self.generation == generation
+    }
+}
+
+/// How serious a notice is. A notice without one is `Info`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NoticeLevel {
+    #[default]
+    Info,
+    Warn,
+    Error,
+}
+
+impl NoticeLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => LEVEL_INFO,
+            Self::Warn => LEVEL_WARN,
+            Self::Error => LEVEL_ERROR,
+        }
+    }
+}
+
+from_lua_serde!(NoticeLevel);
+into_lua_serde!(NoticeLevel);
+
+/// The level `makima.notify` takes: a name, or a number from Neovim's
+/// `vim.log.levels`, so `vim.notify` calls carry over. Trace and debug show
+/// as info; `None` is OFF, which drops the notice.
+struct NotifyLevel(Option<NoticeLevel>);
+
+impl<'de> Deserialize<'de> for NotifyLevel {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(NotifyLevelVisitor)
+    }
+}
+
+struct NotifyLevelVisitor;
+
+impl Visitor<'_> for NotifyLevelVisitor {
+    type Value = NotifyLevel;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str(LEVEL_EXPECTED)
+    }
+
+    fn visit_u64<E: de::Error>(self, level: u64) -> Result<NotifyLevel, E> {
+        let level = match level {
+            LOG_TRACE..=LOG_INFO => NoticeLevel::Info,
+            LOG_WARN => NoticeLevel::Warn,
+            LOG_ERROR => NoticeLevel::Error,
+            LOG_OFF => return Ok(NotifyLevel(None)),
+            _ => return Err(E::invalid_value(Unexpected::Unsigned(level), &self)),
+        };
+        Ok(NotifyLevel(Some(level)))
+    }
+
+    fn visit_i64<E: de::Error>(self, level: i64) -> Result<NotifyLevel, E> {
+        match u64::try_from(level) {
+            Ok(level) => self.visit_u64(level),
+            Err(_) => Err(E::invalid_value(Unexpected::Signed(level), &self)),
+        }
+    }
+
+    fn visit_str<E: de::Error>(self, name: &str) -> Result<NotifyLevel, E> {
+        let level = match name {
+            LEVEL_TRACE | LEVEL_DEBUG | LEVEL_INFO => NoticeLevel::Info,
+            LEVEL_WARN => NoticeLevel::Warn,
+            LEVEL_ERROR => NoticeLevel::Error,
+            _ => return Err(E::unknown_variant(name, LEVEL_NAMES)),
+        };
+        Ok(NotifyLevel(Some(level)))
+    }
+}
+
+from_lua_serde!(NotifyLevel);
 
 /// `makima.notify` options: `title` labels the notice, the rest reaches the
 /// handler untouched.
 #[derive(Serialize, Deserialize)]
 struct NotifyOpts {
     title: Option<String>,
+    key: Option<String>,
+    timeout_ms: Option<u64>,
+    session_id: Option<String>,
+    agent_id: Option<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, LuaJson>,
 }
@@ -45,11 +176,22 @@ struct NotifyOpts {
 from_lua_serde!(NotifyOpts);
 into_lua_serde!(NotifyOpts);
 
+/// A notice the host raises itself. It reaches `makima.notify` from plugin
+/// `makima`, with its fields and the session it is about in the opts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostNotice {
+    pub text: String,
+    pub level: NoticeLevel,
+    pub key: Option<String>,
+    pub agent_id: Option<String>,
+    pub timeout_ms: Option<u64>,
+}
+
 /// Run {callback} after {ms} milliseconds, on the Lua thread and outside
 /// any task scope. The timer does not hang off the caller's cancel token
 /// or the 60 second `async.run` deadline, so the callback still fires
-/// once the tool call that scheduled it is over. That is what a toast
-/// needs to dismiss itself, and the difference from `makima.async.sleep`.
+/// once the tool call that scheduled it is over. That is what a window
+/// needs to close itself, and the difference from `makima.async.sleep`.
 ///
 /// You get back a handle. Its `:stop()` cancels a callback that has not
 /// fired yet, which is how you debounce: schedule, then stop and
@@ -62,7 +204,7 @@ into_lua_serde!(NotifyOpts);
 /// @return makima.Timer|nil Handle with `:stop()` to cancel before it fires.
 /// @return string|nil Error on failure.
 /// @example
-/// -- A toast that dismisses itself 4 seconds later:
+/// -- A window that closes itself 4 seconds later:
 /// local buf = makima.ui.buf({ scratch = true })
 /// buf:line("copied!")
 /// local win = makima.ui.open_win(buf, { split = "right", width = 20, height = 3 })
@@ -128,22 +270,25 @@ lua_class! {
     "makima.Timer" => Timer, TIMER_DOCS [stop]
 }
 
-/// Show a one line notice. By default it goes to `makima.ui.flash`, with
-/// `{opts.title}` in front of the message when you pass one. A run with
-/// no UI, such as `makima --print` or the sdk, logs the notice instead of
-/// dropping it.
+/// Show a one line notice. By default the notice goes to the frontend,
+/// with `{opts.title}` in front of the message when you pass one: the TUI
+/// logs it, and a run with no UI, such as `makima --print` or the sdk,
+/// writes it to stderr.
 ///
 /// There is one handler for the whole process. Once a plugin calls
-/// `makima.set_notify_handler`, notices from every plugin go through it.
-/// That is how a UI plugin turns flashes into stacked toasts without
+/// `makima.set_notify_handler`, notices from every plugin go through it,
+/// and so do the TUI's own, with `session_id` naming their session.
+/// That is how a UI plugin turns notices into stacked toasts without
 /// any of the callers knowing about it.
 ///
-/// {level} reaches the handler untouched, and the default ignores it.
+/// The level also takes Neovim's `vim.log.levels` numbers, so a
+/// `vim.notify` call works as is: 0 (TRACE), 1 (DEBUG) and 2 (INFO) show as
+/// info, 3 as warn and 4 as error. 5 (OFF) drops the notice.
 ///
 /// @param msg string Notice text.
-/// @param level string? Optional. Severity name such as "info", "warn" or "error".
-/// @param opts table? Optional. `title` (string) labels the notice. Free form otherwise.
-/// @return
+/// @param level string|integer? Optional. "info" (the default), "warn" or "error"; "trace" and "debug" show as info. Or a `vim.log.levels` number from 0 to 5. Any other value raises an error.
+/// @param opts table? Optional. `title` (string) labels the notice. `key` (string), `timeout_ms` (integer), `session_id` (string) and `agent_id` (string) are hints for the handler. Other keys reach the handler untouched.
+/// @return (boolean|nil, string|nil) true, or nil and an error when the calling invocation has expired.
 /// @example
 /// makima.notify("saved!")
 /// makima.notify("build failed", "error", { title = "make" })
@@ -153,27 +298,41 @@ fn notify(
     #[ctx] tx: Option<flume::Sender<UiAction>>,
     #[ctx] plugin: Arc<str>,
     msg: String,
-    level: Option<String>,
+    level: Option<NotifyLevel>,
     opts: Option<NotifyOpts>,
-) -> LuaResult<()> {
-    crate::runtime::validate_plugin_effect(lua).map_err(mlua::Error::runtime)?;
-    deliver_notice(lua, tx.as_ref(), &plugin, msg, level, opts)
+) -> LuaResult<Pair<bool>> {
+    try_pair!(validate_plugin_effect(lua));
+    let Some(level) = level.map_or(Some(NoticeLevel::default()), |NotifyLevel(level)| level) else {
+        return Ok((Some(true), None));
+    };
+    try_pair!(deliver_notice(lua, tx.as_ref(), &plugin, msg, level, opts));
+    Ok((Some(true), None))
 }
 
-/// A host notice, delivered like `makima.notify` from the host itself.
+/// A host warning, delivered like `makima.notify` from the host itself.
 pub(crate) fn warn_host(lua: &Lua, msg: String) {
     tracing::warn!("{msg}");
+    deliver_host(lua, msg, NoticeLevel::Warn, None);
+}
+
+/// Delivers a frontend's {notice} about session {session_id}.
+pub(crate) fn deliver_host_notice(lua: &Lua, session_id: String, notice: HostNotice) {
+    let opts = NotifyOpts {
+        title: None,
+        key: notice.key,
+        timeout_ms: notice.timeout_ms,
+        session_id: Some(session_id),
+        agent_id: notice.agent_id,
+        extra: BTreeMap::new(),
+    };
+    deliver_host(lua, notice.text, notice.level, Some(opts));
+}
+
+fn deliver_host(lua: &Lua, msg: String, level: NoticeLevel, opts: Option<NotifyOpts>) {
     let tx = lua
         .app_data_ref::<flume::Sender<UiAction>>()
         .map(|tx| tx.clone());
-    if let Err(error) = deliver_notice(
-        lua,
-        tx.as_ref(),
-        HOST_NOTICE_SOURCE,
-        msg,
-        Some(WARN_LEVEL.into()),
-        None,
-    ) {
+    if let Err(error) = deliver_notice(lua, tx.as_ref(), HOST_NOTICE_SOURCE, msg, level, opts) {
         tracing::warn!(%error, "host notice failed");
     }
 }
@@ -183,28 +342,36 @@ fn deliver_notice(
     tx: Option<&flume::Sender<UiAction>>,
     plugin: &str,
     msg: String,
-    level: Option<String>,
+    level: NoticeLevel,
     opts: Option<NotifyOpts>,
 ) -> LuaResult<()> {
     let title = opts.as_ref().and_then(|opts| opts.title.clone());
     let handler_fn = lua.app_data_ref::<NotifyHandler>().and_then(|slot| {
         let guard = locked(&slot);
-        let (plugin, key) = guard.as_ref()?;
-        Some((plugin.clone(), lua.registry_value::<Function>(key).ok()?))
+        let installed = guard.current.as_ref()?;
+        Some((
+            Arc::clone(&installed.plugin),
+            installed.generation,
+            lua.registry_value::<Function>(&installed.key).ok()?,
+        ))
     });
-    if let Some((owner_plugin, func)) = handler_fn {
+    if let Some((owner_plugin, generation, func)) = handler_fn {
         // Trusted plugin code installed the handler, so it keeps that
         // authority when a delegated tool notifies; its own timers must work.
-        let _scope = crate::runtime::TaskScope::detached(lua);
-        let owner = crate::orchestration::plugin_authority(lua, owner_plugin.clone());
-        if owner.is_alive() {
-            crate::runtime::bind_plugin_owner(lua, owner_plugin, owner)?;
+        // A handler from a copy still loading runs unbound, so what it
+        // registers belongs to that copy and goes if its load fails.
+        let _scope = TaskScope::detached(lua);
+        let owner = plugin_authority(lua, owner_plugin.clone());
+        if owner.is_alive() && generation == committed_plugin_generation(lua, &owner_plugin) {
+            bind_plugin_owner(lua, owner_plugin, owner)?;
         }
-        // A broken override must not swallow the message, so fall through.
-        match func.call::<()>((msg.clone(), level.clone(), opts)) {
-            Ok(()) => return Ok(()),
+        // A handler that declines with `false`, or a broken one, must not
+        // swallow the message, so both fall through to the default.
+        match func.call::<Value>((msg.clone(), level, opts)) {
+            Ok(Value::Boolean(false)) => {}
+            Ok(_) => return Ok(()),
             Err(e) => {
-                tracing::warn!(error = %e, "makima.notify handler failed; falling through to flash");
+                tracing::warn!(error = %e, "makima.notify handler failed; falling through to the default");
             }
         }
     }
@@ -212,35 +379,48 @@ fn deliver_notice(
         Some(title) => format!("{title}: {msg}"),
         None => msg,
     };
-    if ui_send(tx, UiAction::Flash(text.clone())).is_err() {
-        tracing::info!(plugin = %plugin, level = level.as_deref(), "{text}");
+    if ui_send(
+        tx,
+        UiAction::Notice {
+            text: text.clone(),
+            level,
+        },
+    )
+    .is_err()
+    {
+        tracing::info!(plugin = %plugin, level = level.as_str(), "{text}");
     }
     Ok(())
 }
 
 /// Install the handler that every `makima.notify` call in the process goes
-/// through, in place of the default flash. Pass `nil` to put the default
+/// through, in place of the default notice. Pass `nil` to put the default
 /// back.
 ///
-/// The handler runs on the Lua thread, so keep it short and hand real
-/// work to `makima.async.run`. If it raises an error, the error is logged
-/// and the notice falls back to `makima.ui.flash`, so the user still sees
-/// it. Unloading the plugin that installed the handler also restores the
-/// default.
+/// The handler gets the message, the level name ("info" when the caller
+/// gave none) and the caller's opts. It runs on the Lua thread, so keep it
+/// short and hand real work to `makima.async.run`. A handler that returns
+/// `false` declines the notice, and the default sends it to the frontend
+/// instead; any other return value means the handler took it. If the
+/// handler raises an error, the error is logged and the default runs too,
+/// so the user still sees the notice. Unloading the plugin that installed
+/// the handler also restores the default.
 ///
-/// @param handler function|nil Handler `function(msg, level?, opts?)`, or nil.
+/// @param handler function|nil Handler `function(msg, level, opts?)`, or nil. Return `false` from it to decline a notice.
 /// @return (boolean|nil, string|nil) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
 /// @example
-/// local Toast = require("makima.toast")
 /// makima.set_notify_handler(function(msg, level, opts)
-///   Toast.show(msg, { title = opts and opts.title, level = level })
+///   local toast = makima.ui.toast({ body = msg, level = level, title = opts and opts.title })
+///   if not toast then
+///     return false
+///   end
 /// end)
 #[lua_fn]
 fn set_notify_handler(lua: &Lua, #[ctx] plugin: Arc<str>, handler: Value) -> LuaResult<Pair<bool>> {
-    if crate::runtime::in_delegated_tool(lua) {
+    if in_delegated_tool(lua) {
         return Ok(err_pair(AgentApiError::DelegatedRegistration));
     }
-    try_pair!(crate::runtime::validate_plugin_effect(lua));
+    try_pair!(validate_plugin_effect(lua));
     install_notify_handler(lua, plugin, handler)?;
     Ok((Some(true), None))
 }
@@ -251,12 +431,17 @@ fn set_notify_handler(lua: &Lua, #[ctx] plugin: Arc<str>, handler: Value) -> Lua
 /// The assignment form can only report errors by raising, so a delegated
 /// caller gets a raised error here rather than a `(nil, err)` pair.
 pub(crate) fn install_notify_handler(lua: &Lua, plugin: Arc<str>, handler: Value) -> LuaResult<()> {
-    crate::runtime::deny_delegated_registration(lua)?;
+    deny_delegated_registration(lua)?;
     // Validate the argument before touching the slot: a wrong-typed
     // handler must not silently clear a previously installed one.
-    let new_key = match handler {
+    let loading = loading_plugin_generation(lua, &plugin);
+    let installed = match handler {
         Value::Nil => None,
-        Value::Function(f) => Some((plugin, lua.create_registry_value(f)?)),
+        Value::Function(f) => Some(InstalledHandler {
+            generation: registering_copy(lua, &plugin),
+            key: lua.create_registry_value(f)?,
+            plugin: Arc::clone(&plugin),
+        }),
         _ => {
             return Err(mlua::Error::runtime(
                 "set_notify_handler expects a function or nil",
@@ -266,26 +451,85 @@ pub(crate) fn install_notify_handler(lua: &Lua, plugin: Arc<str>, handler: Value
     let slot = lua
         .app_data_ref::<NotifyHandler>()
         .ok_or_else(|| mlua::Error::runtime("notify handler slot not initialized"))?;
-    let old = std::mem::replace(&mut *locked(&slot), new_key);
-    if let Some((_, key)) = old {
-        release_keys(lua, [key]);
-    }
+    let mut guard = locked(&slot);
+    let old = mem::replace(&mut guard.current, installed);
+    let released = match loading {
+        Some(generation) if guard.displaced.is_none() => {
+            guard.displaced = Some(DisplacedHandler {
+                plugin,
+                generation,
+                handler: old,
+            });
+            None
+        }
+        _ => old,
+    };
+    drop(guard);
+    release_keys(lua, released.map(|handler| handler.key));
     Ok(())
 }
 
-fn locked(slot: &NotifyHandler) -> std::sync::MutexGuard<'_, Option<(Arc<str>, RegistryKey)>> {
+fn locked(slot: &NotifyHandler) -> MutexGuard<'_, NotifySlot> {
     slot.0.lock_unpoisoned()
+}
+
+fn release_taken(lua: &Lua, take: impl FnOnce(&mut NotifySlot) -> Vec<InstalledHandler>) {
+    let Some(slot) = lua.app_data_ref::<NotifyHandler>() else {
+        return;
+    };
+    let taken = take(&mut locked(&slot));
+    release_keys(lua, taken.into_iter().map(|handler| handler.key));
 }
 
 /// Hand the slot back when {plugin} is unloaded. Its handler closes over an
 /// env that is going away, and nobody else knows to clean up after it.
 pub(crate) fn clear_notify_handler(lua: &Lua, plugin: &str) {
-    let Some(slot) = lua.app_data_ref::<NotifyHandler>() else {
-        return;
-    };
-    if let Some((_, key)) = locked(&slot).take_if(|(owner, _)| &**owner == plugin) {
-        release_keys(lua, [key]);
-    }
+    release_taken(lua, |slot| {
+        let displaced = slot
+            .displaced
+            .take_if(|displaced| &*displaced.plugin == plugin)
+            .and_then(|displaced| displaced.handler);
+        let current = slot.current.take_if(|current| &*current.plugin == plugin);
+        displaced.into_iter().chain(current).collect()
+    });
+}
+
+/// Puts back the handler that {plugin}'s failed load at {generation}
+/// replaced, and drops the one it installed. A handler another plugin
+/// installed since then stays.
+pub(crate) fn abort_notify_load(lua: &Lua, plugin: &str, generation: u64) {
+    release_taken(lua, |slot| {
+        let Some(displaced) = slot
+            .displaced
+            .take_if(|displaced| displaced.is_load(plugin, generation))
+        else {
+            return Vec::new();
+        };
+        let candidate_holds = slot.current.as_ref().is_none_or(|current| {
+            &*current.plugin == plugin && current.generation == Some(generation)
+        });
+        let dropped = if candidate_holds {
+            mem::replace(&mut slot.current, displaced.handler)
+        } else {
+            displaced.handler
+        };
+        dropped.into_iter().collect()
+    });
+}
+
+/// Drops the handler an older copy of {plugin} than the one committing at
+/// {generation} installed, and the one that load replaced.
+pub(crate) fn retire_older_notify_handler(lua: &Lua, plugin: &str, generation: u64) {
+    release_taken(lua, |slot| {
+        let displaced = slot
+            .displaced
+            .take_if(|displaced| displaced.is_load(plugin, generation))
+            .and_then(|displaced| displaced.handler);
+        let retired = slot.current.take_if(|current| {
+            &*current.plugin == plugin && current.generation != Some(generation)
+        });
+        displaced.into_iter().chain(retired).collect()
+    });
 }
 
 lua_table! {
@@ -305,6 +549,10 @@ mod tests {
     use super::*;
 
     const BY_FUNCTION: &str = "makima.set_notify_handler(function(msg) seen = msg end)";
+    const EXPIRED_INVOCATION: &str = AgentApiError::InvocationExpired.message();
+    const NOTICE: &str = "hi";
+    const EXTENDED_OPTS_SEEN: &str = "hi|info|make|build|1500|session-1|agent-1|kept";
+    const UNKNOWN_LEVEL_ERR: &str = "unknown variant `fatal`";
     const BY_ASSIGNMENT: &str = "makima.notify = function(msg) seen = msg end";
 
     /// Builds one plugin's `makima` table under the global {plugin}, wired the
@@ -335,37 +583,41 @@ mod tests {
         lua.globals().set(plugin, makima).unwrap();
     }
 
-    fn flashed(rx: &flume::Receiver<UiAction>) -> String {
-        match rx.try_recv().expect("a flash") {
-            UiAction::Flash(msg) => msg,
-            _ => panic!("expected Flash"),
+    fn try_notice(rx: &flume::Receiver<UiAction>) -> Option<(String, NoticeLevel)> {
+        match rx.try_recv().ok()? {
+            UiAction::Notice { text, level } => Some((text, level)),
+            _ => panic!("expected Notice"),
         }
+    }
+
+    fn noticed(rx: &flume::Receiver<UiAction>) -> String {
+        try_notice(rx).expect("a notice").0
     }
 
     #[test_case("" ; "no handler installed")]
     #[test_case("makima.set_notify_handler(function() end) makima.set_notify_handler(nil)" ; "handler removed again")]
-    fn notify_falls_back_to_flash(prelude: &str) {
+    fn notify_falls_back_to_the_default(prelude: &str) {
         let lua = Lua::new();
         let (tx, rx) = flume::unbounded();
         install(&lua, Some(tx), "makima");
         lua.load(format!(r#"{prelude} makima.notify("hi")"#))
             .exec()
             .unwrap();
-        assert_eq!(flashed(&rx), "hi");
+        assert_eq!(noticed(&rx), "hi");
     }
 
     #[test]
-    fn notify_title_labels_the_flash() {
+    fn notify_title_labels_the_notice() {
         let lua = Lua::new();
         let (tx, rx) = flume::unbounded();
         install(&lua, Some(tx), "makima");
         lua.load(r#"makima.notify("hi", nil, { title = "make" })"#)
             .exec()
             .unwrap();
-        assert_eq!(flashed(&rx), "make: hi");
+        assert_eq!(noticed(&rx), "make: hi");
     }
 
-    /// Headless runs (`makima --print`, sdk) have no UI to flash to, and a plugin
+    /// Headless runs (`makima --print`, sdk) have no UI to show it, and a plugin
     /// should not have to care.
     #[test]
     fn notify_without_a_ui_is_not_an_error() {
@@ -414,13 +666,122 @@ mod tests {
         clear_notify_handler(&lua, "makima");
         lua.load(r#"makima.notify("still routed")"#).exec().unwrap();
         assert_eq!(lua.globals().get::<String>("seen").unwrap(), "still routed");
-        assert!(rx.try_recv().is_err(), "the handler took it, not the flash");
+        assert!(
+            rx.try_recv().is_err(),
+            "the handler took it, not the default"
+        );
 
         clear_notify_handler(&lua, "makima_b");
-        lua.load(r#"makima.notify("back to flash")"#)
+        lua.load(r#"makima.notify("back to default")"#)
             .exec()
             .unwrap();
-        assert_eq!(flashed(&rx), "back to flash");
+        assert_eq!(noticed(&rx), "back to default");
+    }
+
+    #[test]
+    fn notify_expired_invocation_returns_error_pair() {
+        let lua = Lua::new();
+        let (tx, rx) = flume::unbounded();
+        install(&lua, Some(tx), "makima");
+        let scope = crate::runtime::TaskScope::detached(&lua);
+        crate::runtime::lock_cell(scope.handle()).scope_alive = false;
+        let (ok, err): (Option<bool>, Option<String>) = lua
+            .load(format!(r#"return makima.notify("{NOTICE}")"#))
+            .eval()
+            .unwrap();
+        assert_eq!(ok, None);
+        assert_eq!(err.as_deref(), Some(EXPIRED_INVOCATION));
+        assert!(try_notice(&rx).is_none());
+    }
+
+    #[test_case("return false", true ; "declined with false")]
+    #[test_case("error('broken handler')", true ; "raised an error")]
+    #[test_case("return nil", false ; "returned nil")]
+    #[test_case("return true", false ; "returned true")]
+    fn notify_handler_false_or_error_falls_through(handler_body: &str, falls_through: bool) {
+        let lua = Lua::new();
+        let (tx, rx) = flume::unbounded();
+        install(&lua, Some(tx), "makima");
+        let (ok, err): (Option<bool>, Option<String>) = lua
+            .load(format!(
+                r#"
+                makima.set_notify_handler(function() {handler_body} end)
+                return makima.notify("{NOTICE}", "warn")
+            "#
+            ))
+            .eval()
+            .unwrap();
+        assert_eq!((ok, err), (Some(true), None));
+        let expected = falls_through.then(|| (NOTICE.to_owned(), NoticeLevel::Warn));
+        assert_eq!(try_notice(&rx), expected);
+    }
+
+    #[test]
+    fn notify_handler_receives_extended_opts() {
+        let lua = Lua::new();
+        let (tx, _rx) = flume::unbounded();
+        install(&lua, Some(tx), "makima");
+        let seen: String = lua
+            .load(format!(
+                r#"
+                local seen
+                makima.set_notify_handler(function(msg, level, opts)
+                    seen = table.concat({{
+                        msg, level, opts.title, opts.key, tostring(opts.timeout_ms),
+                        opts.session_id, opts.agent_id, opts.custom,
+                    }}, "|")
+                end)
+                makima.notify("{NOTICE}", nil, {{
+                    title = "make", key = "build", timeout_ms = 1500,
+                    session_id = "session-1", agent_id = "agent-1", custom = "kept",
+                }})
+                return seen
+            "#
+            ))
+            .eval()
+            .unwrap();
+        assert_eq!(seen, EXTENDED_OPTS_SEEN);
+    }
+
+    #[test_case("'fatal'", UNKNOWN_LEVEL_ERR ; "unknown_name")]
+    #[test_case("6", LEVEL_EXPECTED ; "number_above_off")]
+    #[test_case("-1", LEVEL_EXPECTED ; "negative_number")]
+    #[test_case("2.5", LEVEL_EXPECTED ; "fractional_number")]
+    fn notify_rejects_an_unknown_level(level: &str, expected: &str) {
+        let lua = Lua::new();
+        install(&lua, None, "makima");
+        let err = lua
+            .load(format!(r#"makima.notify("{NOTICE}", {level})"#))
+            .exec()
+            .expect_err("an unknown level is a programmer error");
+        assert!(format!("{err}").contains(expected), "{err}");
+    }
+
+    #[test_case("nil", Some(NoticeLevel::Info) ; "default")]
+    #[test_case("0", Some(NoticeLevel::Info) ; "trace_number")]
+    #[test_case("1", Some(NoticeLevel::Info) ; "debug_number")]
+    #[test_case("2", Some(NoticeLevel::Info) ; "info_number")]
+    #[test_case("3", Some(NoticeLevel::Warn) ; "warn_number")]
+    #[test_case("4", Some(NoticeLevel::Error) ; "error_number")]
+    #[test_case("5", None ; "off_drops_the_notice")]
+    #[test_case("'trace'", Some(NoticeLevel::Info) ; "trace_name")]
+    #[test_case("'debug'", Some(NoticeLevel::Info) ; "debug_name")]
+    #[test_case("'info'", Some(NoticeLevel::Info) ; "info_name")]
+    #[test_case("'warn'", Some(NoticeLevel::Warn) ; "warn_name")]
+    #[test_case("'error'", Some(NoticeLevel::Error) ; "error_name")]
+    fn notify_accepts_vim_log_levels(level: &str, expected: Option<NoticeLevel>) {
+        let lua = Lua::new();
+        let (tx, rx) = flume::unbounded();
+        install(&lua, Some(tx), "makima");
+        let result: (Option<bool>, Option<String>) = lua
+            .load(format!(r#"return makima.notify("{NOTICE}", {level})"#))
+            .eval()
+            .unwrap();
+        assert_eq!(result, (Some(true), None));
+        assert_eq!(
+            try_notice(&rx),
+            expected.map(|level| (NOTICE.to_owned(), level))
+        );
     }
 
     #[test]

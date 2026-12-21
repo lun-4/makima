@@ -5,9 +5,9 @@ use std::sync::Arc;
 use crate::agent::QueuedMessage;
 use crate::theme;
 use makima_agent::{AgentInput, AgentMode, ModeDef, ModeId, ModeRegistry};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 
-use super::App;
+use super::{App, Notice};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -78,11 +78,11 @@ impl Mode {
         }
     }
 
-    pub(crate) fn id_key(&self) -> String {
+    pub(crate) fn id_key(&self) -> &str {
         match self {
-            Self::Build => "build".to_owned(),
-            Self::Plan => "plan".to_owned(),
-            Self::Custom(name) => name.to_string(),
+            Self::Build => "build",
+            Self::Plan => "plan",
+            Self::Custom(name) => name,
         }
     }
 }
@@ -130,7 +130,7 @@ impl App {
             && let (Some(target), Some(path)) = (self.root_agent.clone(), self.state.plan.path())
             && let Err(error) = makima_agent::plan_state::set_written(&target, path, false)
         {
-            self.flash(error.to_string());
+            self.notify(Notice::error(error.to_string()));
             return;
         }
         match trigger {
@@ -161,8 +161,8 @@ impl App {
         if modes.is_empty() {
             return vec![];
         }
-        let current = self.focused_mode().id_key();
-        let idx = modes.iter().position(|d| d.id.key() == current);
+        let current = self.focused_mode();
+        let idx = modes.iter().position(|d| d.id.key() == current.id_key());
         let next = match idx {
             Some(i) => &modes[(i + 1) % modes.len()],
             None => &modes[0],
@@ -201,28 +201,6 @@ impl App {
         // `msg.text` is already `@`-expanded at submit time (`submit_prompt`);
         // no second expansion here.
         AgentInput::new(msg.text.clone(), msg.images.clone())
-    }
-
-    pub(super) fn mode_label(&self) -> (Cow<'static, str>, Style) {
-        let label: Cow<'static, str> = if self.is_bash_input() {
-            "[BASH]".into()
-        } else if let Some(config) = self.focused_config() {
-            config
-                .mode_def
-                .as_ref()
-                .map_or_else(
-                    || config.mode.id().key().to_owned(),
-                    |mode| mode.label.to_string(),
-                )
-                .into()
-        } else {
-            self.focused_mode()
-                .label(&self.lua_event_handle.mode_registry())
-        };
-        let style = Style::new()
-            .fg(self.effective_mode_color())
-            .add_modifier(Modifier::BOLD);
-        (label, style)
     }
 
     pub(crate) fn is_bash_input(&self) -> bool {

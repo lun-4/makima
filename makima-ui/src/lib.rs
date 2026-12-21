@@ -14,6 +14,7 @@ mod clock;
 mod color_compat;
 mod command_runtime;
 mod components;
+mod git_branch;
 pub use components::keybindings;
 mod highlight;
 pub use highlight::highlight_ansi;

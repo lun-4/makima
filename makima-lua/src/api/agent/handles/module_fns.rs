@@ -32,11 +32,7 @@ pub(crate) fn focused_agent_ref(lua: &Lua) -> Result<LuaAgentRef, String> {
     let held = resolve_target(lua, None)?
         .ok_or(AgentApiError::NoFocusedAgent)?
         .target;
-    Ok(LuaAgentRef {
-        manager: held.manager(),
-        id: held.id(),
-        held: Some(held),
-    })
+    Ok(LuaAgentRef::held(held))
 }
 
 /// Read the root agent of this context's graph.

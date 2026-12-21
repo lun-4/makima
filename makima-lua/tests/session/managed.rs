@@ -441,7 +441,7 @@ makima.api.register_tool = function(spec)
     local wait = spec.handler
     spec.handler = function(input, ctx)
       -- The worker can run this callback only after the real handler yields.
-      makima.async.run(function() makima.ui.flash(input.turn_id) end)
+      makima.async.run(function() makima.notify(input.turn_id) end)
       return wait(input, ctx)
     end
   end
@@ -1719,7 +1719,7 @@ fn backgrounding_task_wait_resumes_parent_with_queued_prompt(wait_tool: &'static
         let child_turn = tool_results(&before_wait)[0]["turn_id"].clone();
         let actions = run.host.ui_action_rx();
         loop {
-            if let UiAction::Flash(turn) = actions.recv_async().await.unwrap()
+            if let UiAction::Notice { text: turn, .. } = actions.recv_async().await.unwrap()
                 && child_turn == turn
             {
                 break;

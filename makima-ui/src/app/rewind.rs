@@ -1,4 +1,4 @@
-use super::App;
+use super::{App, Notice};
 use crate::components::Action;
 use crate::components::list_picker::{PickerAction, PickerItem};
 use crate::repaint::Dirty;
@@ -82,7 +82,7 @@ impl App {
 
     pub(super) fn open_rewind(&mut self) -> Vec<Action> {
         if self.coordinator.is_none() {
-            self.flash(NO_REWIND_SESSION.into());
+            self.notify(Notice::warn(NO_REWIND_SESSION));
             return vec![];
         }
         self.rewind_pending = true;

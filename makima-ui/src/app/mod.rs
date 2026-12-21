@@ -1,5 +1,5 @@
 //! Elm-style `update(Msg) -> Vec<Action>`; side effects are dispatched by the caller.
-//! Double-esc: first esc flashes a hint, second within `flash_duration` cancels/rewinds.
+//! Double-esc: first esc raises a hint notice, second within `flash_duration` cancels/rewinds.
 //! `run_id` invalidates in-flight agent events. Only `record_run_start` and
 //! the cancel fence write it. Everything else only reads it.
 
@@ -7,6 +7,7 @@ mod btw;
 mod image_paste;
 pub(crate) mod mode;
 mod mouse;
+mod notice;
 mod queue;
 mod rewind;
 mod session;
@@ -15,11 +16,12 @@ pub(crate) mod shell;
 #[cfg(test)]
 pub(crate) mod tests;
 pub(crate) mod view;
+mod views;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::iter;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,6 +33,7 @@ use crate::clipboard::{ClipboardState, CopyResult};
 use crate::command_runtime::{CommandRuntime, PreparedCommandTarget};
 use crate::model_capabilities::ModelCapabilityCache;
 
+use crate::components::bar;
 use crate::components::btw_modal::BtwModal;
 #[cfg(test)]
 use crate::components::command::ParsedCommand;
@@ -54,12 +57,12 @@ use crate::components::permission_prompt::PermissionPrompt;
 use crate::components::plan_form::{PlanForm, PlanFormAction};
 use crate::components::scrollbar;
 use crate::components::search_modal::{SearchAction, SearchModal};
-use crate::components::status_bar::StatusBar;
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
 use crate::components::tool_display;
 use crate::components::{
     Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, RetryInfo, Status, is_ctrl,
 };
+use crate::git_branch::GitBranch;
 use crate::image;
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
@@ -83,6 +86,8 @@ use makima_agent::{
     McpPromptRef, McpSnapshotReader, Post, SharedBuf, SharedMessages, SubagentInfo, ToolDoneEvent,
     ToolOutput,
 };
+#[cfg(test)]
+use makima_commands::CommandOutcome;
 use makima_commands::{
     AgentTurn, BuiltinOperation, CommandAttachment, CommandContent, CommandError,
     HostContextRequest, HostContextResponse, HostRequest, HostResponse, SlashClass, TargetHandle,
@@ -95,9 +100,9 @@ use makima_domain::add_cost;
 use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
 use makima_lua::orchestration::PinnedCommandTarget;
 use makima_lua::{
-    BuiltinAction, CompletionCtx, EventHandle, FloatConfig, HintReader, HintSnapshot, ItemSpec,
-    KeymapReader, Split, StatusContentReader, StatusContentSnapshot, WinCommand, WinEvent, WinView,
-    normalize_key,
+    BarReader, BarSnapshot, BuiltinAction, CompletionCtx, EventHandle, FloatConfig, HintReader,
+    HintSnapshot, ItemSpec, KeymapReader, Split, ToastEntry, ToastEvent, ToastReader,
+    ToastSnapshot, WinCommand, WinEvent, WinView, normalize_key,
 };
 #[cfg(test)]
 use makima_providers::Model;
@@ -116,7 +121,7 @@ use crate::theme::ThemesProvider;
 use makima_agent::journal::SessionJournal;
 #[cfg(test)]
 use makima_agent::session::writer::SessionWriter;
-use ratatui::layout::Position;
+use ratatui::layout::{Position, Rect};
 
 const SUBAGENT_STREAMING_STATUS: Status = Status::Streaming;
 /// Every tab records into the one recent-models list, so they share the order.
@@ -132,6 +137,7 @@ pub(crate) use mode::{Mode, PlanState, PlanTrigger};
 #[cfg(test)]
 use mouse::EDGE_SCROLL_LINES;
 use mouse::{MIDDLE_SCROLL_INTERVAL, MiddleScroll};
+pub(crate) use notice::Notice;
 pub(crate) use queue::{
     EMPTY_PROMPT_ERR, MessageQueue, REPLACEMENT_IN_PROGRESS, RESTORE_IN_PROGRESS, SubmitOutcome,
 };
@@ -148,6 +154,8 @@ pub(crate) const RESTORE_PRESENTATION: u64 = u64::MAX;
 /// carries no work identity and bypasses the per-run staleness filter.
 const FLASH_CANCEL: &str = "Press esc again to stop...";
 const FLASH_REWIND: &str = "Press esc again to rewind...";
+const ESC_HINT_KEY: &str = "esc_hint";
+pub(crate) const RUN_ERROR_KEY: &str = "run_error";
 const AUTH_EXPIRED_MSG: &str =
     "Token expired. Run `makima auth login` in another terminal, then press Enter to retry.";
 const FLASH_NO_AGENT_CHAT: &str = "Agent chat is unavailable";
@@ -424,12 +432,17 @@ pub struct App {
     pub(super) plan_form: PlanForm,
     plan_form_target: Option<AgentId>,
     plan_forms: HashMap<Option<AgentId>, (PlanForm, bool)>,
-    pub(super) status_bar: StatusBar,
+    pub(crate) git_branch: GitBranch,
     pub(crate) storage_status: StoreStatus,
     pub(crate) storage_refusal: Option<String>,
+    /// Why the session journal last failed to save, until it saves again.
+    pub(crate) writer_warning: Option<String>,
     pub(super) menu: Menu,
     pub status: Status,
     pub(crate) state: session_state::SessionState,
+    /// The session's id as plugins write it in a scope, kept so matching a
+    /// scope never formats the id.
+    session_key: String,
     /// The config the root was seeded with, shown until the root answers.
     seed_config: Arc<makima_agent::EffectiveAgentConfig>,
     pub exit_request: ExitRequest,
@@ -441,15 +454,21 @@ pub struct App {
     pub(crate) run_id: u64,
     /// The model the in-flight turn started on. A turn captures its provider
     /// when it starts, so a model changed part-way through applies to the next
-    /// turn; this is what lets the status bar say so instead of showing a name
-    /// the running turn is not using.
+    /// turn; this is what lets the chat's view say so instead of naming a
+    /// model the running turn is not using.
     pub(crate) run_model: Option<ModelId>,
     pub(crate) run_context_window: Option<u32>,
     pub(super) zones: ZoneRegistry,
     pub(super) hits: HitRegistry,
+    /// Every bar item the last frame placed, so an action can anchor to one
+    /// that takes no clicks.
+    pub(super) bar_rects: Vec<(u32, Rect)>,
     pub(super) pending_click: Option<(ClickTarget, Position)>,
     scroll_drag: Option<mouse::ScrollDrag>,
     pub(super) hover: Option<ClickTarget>,
+    /// Where the pointer last moved, so hover follows what is drawn under a
+    /// still pointer. `None` until it moves, and after focus loss.
+    pub(super) pointer: Option<Position>,
     pub(super) selection_state: Option<SelectionState>,
     middle_scroll: Option<MiddleScroll>,
     pub(super) clipboard: ClipboardState,
@@ -480,6 +499,9 @@ pub struct App {
     trust_grant: Option<flume::Receiver<Result<TrustQuestion, String>>>,
     #[cfg(test)]
     fixture_journal: Option<Arc<SessionJournal>>,
+    /// Every notice raised, for tests to assert on.
+    #[cfg(test)]
+    notices: Vec<Notice>,
     pub(crate) message_labels: MessageLabels,
     pub(crate) restore_in_progress: bool,
     /// The tab is opening another session in its place; prompts wait in the
@@ -496,9 +518,13 @@ pub struct App {
     pub(super) keymap_reader: KeymapReader,
     pub(super) hint_reader: HintReader,
     hints: Watch<HintSnapshot>,
-    pub(super) status_content_reader: StatusContentReader,
-    status_content: Watch<StatusContentSnapshot>,
-    pub(crate) suppress_status_content: Arc<AtomicBool>,
+    pub(super) bar_reader: BarReader,
+    pub(crate) bar: Watch<BarSnapshot>,
+    /// Hides `provider_scoped` bar items until plugins have caught up with a
+    /// provider change.
+    pub(crate) suppress_provider_items: Arc<AtomicBool>,
+    pub(super) toast_reader: ToastReader,
+    toasts: Watch<ToastSnapshot>,
     pub(crate) restore_event_tx: Option<makima_agent::EventSender>,
     pub(super) restoring: Arc<AtomicBool>,
     /// The first live event for a restored chat reopens it.
@@ -573,7 +599,8 @@ impl App {
         mcp_config_errors: McpConfigErrors,
         keymap_reader: KeymapReader,
         hint_reader: HintReader,
-        status_content_reader: StatusContentReader,
+        bar_reader: BarReader,
+        toast_reader: ToastReader,
         ui_config: UiConfig,
         input_history_size: usize,
         permissions: Arc<PermissionManager>,
@@ -588,7 +615,6 @@ impl App {
         let mut state = SessionState::from_session(&session)?;
         state.adopt(&config);
         let typewriter = ui_config.typewriter_ms_per_char;
-        let flash = ui_config.flash_duration();
         let mut input_box = InputBox::new(InputHistory::default(), ui_config.max_input_lines);
         let (history_tx, stored_history) = flume::bounded(1);
         let (recents_tx, stored_recents) = flume::bounded(1);
@@ -656,11 +682,13 @@ impl App {
             plan_form: PlanForm::new(),
             plan_form_target: None,
             plan_forms: HashMap::new(),
-            status_bar: StatusBar::new(flash, config.context.cwd().to_path_buf()),
+            git_branch: GitBranch::new(config.context.cwd().to_path_buf()),
             storage_status: StoreStatus::Connected,
             storage_refusal: None,
+            writer_warning: None,
             menu: Menu::default(),
             status: Status::Idle,
+            session_key: state.projection.id.to_string(),
             state,
             tool_filter: ToolFilter::from_config(agent_config, &config.model, &[]),
             seed_config: Arc::new(config),
@@ -675,9 +703,11 @@ impl App {
             run_context_window: None,
             zones: ZoneRegistry::new(),
             hits: HitRegistry::default(),
+            bar_rects: Vec::new(),
             pending_click: None,
             scroll_drag: None,
             hover: None,
+            pointer: None,
             selection_state: None,
             middle_scroll: None,
             clipboard: ClipboardState::new(),
@@ -698,6 +728,8 @@ impl App {
             trust_grant: None,
             #[cfg(test)]
             fixture_journal: None,
+            #[cfg(test)]
+            notices: Vec::new(),
             message_labels: MessageLabels::new(lua_event_handle.clone()),
             restore_in_progress: false,
             replacement_pending: false,
@@ -709,11 +741,13 @@ impl App {
             providers,
             lua_event_handle,
             hints: Watch::seeded(hint_reader.load_full()),
-            status_content: Watch::seeded(status_content_reader.load_full()),
-            suppress_status_content: Arc::new(AtomicBool::new(false)),
+            bar: Watch::seeded(bar_reader.load_full()),
+            suppress_provider_items: Arc::new(AtomicBool::new(false)),
             keymap_reader,
             hint_reader,
-            status_content_reader,
+            bar_reader,
+            toasts: Watch::seeded(toast_reader.load_full()),
+            toast_reader,
             restore_event_tx: None,
             restoring: Arc::new(AtomicBool::new(false)),
             observed_live_agents: HashSet::new(),
@@ -737,7 +771,8 @@ impl App {
         mcp_config_errors: McpConfigErrors,
         keymap_reader: KeymapReader,
         hint_reader: HintReader,
-        status_content_reader: StatusContentReader,
+        bar_reader: BarReader,
+        toast_reader: ToastReader,
         session_writer: Option<SessionWriter>,
         ui_config: UiConfig,
         input_history_size: usize,
@@ -785,7 +820,8 @@ impl App {
             mcp_config_errors,
             keymap_reader,
             hint_reader,
-            status_content_reader,
+            bar_reader,
+            toast_reader,
             ui_config,
             input_history_size,
             permissions,
@@ -872,14 +908,22 @@ impl App {
         Mode::from(&self.root_config().mode)
     }
 
-    pub(super) fn focused_retry(&self) -> Option<&RetryInfo> {
-        self.chats[self.active_chat].retry_info.as_ref()
-    }
-
     pub(crate) fn focused_cwd(&self) -> PathBuf {
         self.focused_config()
             .map(|config| config.context.cwd().to_path_buf())
             .unwrap_or_else(|| PathBuf::from(self.state.projection.cwd()))
+    }
+
+    /// Points the branch watcher at the focused chat's cwd, allocating only
+    /// when it moved.
+    pub(crate) fn follow_cwd(&mut self) -> Dirty {
+        let moved = match self.focused_config() {
+            Some(config) => self.git_branch.set_cwd(config.context.cwd()),
+            None => self
+                .git_branch
+                .set_cwd(Path::new(self.state.projection.cwd())),
+        };
+        Dirty::from(moved)
     }
 
     pub(crate) fn selected_agent_id(&self) -> Option<makima_agent::AgentId> {
@@ -897,17 +941,7 @@ impl App {
     }
 
     pub(super) fn focused_streaming(&self) -> bool {
-        if let Some(actor) = self
-            .selected_agent_id()
-            .and_then(|id| self.root_agent.as_ref()?.manager().actor(id).ok())
-        {
-            return matches!(
-                actor.snapshot().status,
-                makima_agent::actor::ActorStatus::Running(_)
-                    | makima_agent::actor::ActorStatus::Compacting(_)
-            );
-        }
-        *self.status_for_chat(self.active_chat) == Status::Streaming
+        self.chat_streaming(self.active_chat)
     }
 
     fn focused_can_cancel(&self) -> bool {
@@ -978,7 +1012,7 @@ impl App {
                 model_picked,
             )
         {
-            self.flash(error.to_string());
+            self.notify(Notice::error(error.to_string()));
             return;
         }
         if model_picked {
@@ -1172,21 +1206,48 @@ impl App {
         self.set_recents(recents);
     }
 
-    pub(crate) fn flash(&mut self, msg: String) {
-        self.status_bar.flash(msg);
+    /// Hands {notice} about this session to `makima.notify`. Some failures
+    /// surface nowhere else and a notice is gone within seconds, so it is
+    /// mirrored to the log as well.
+    pub(crate) fn notify(&mut self, notice: Notice) {
+        tracing::info!(notice = %notice.text, level = notice.level.as_str(), "host notice");
+        #[cfg(test)]
+        self.notices.push(notice.clone());
+        self.lua_event_handle.notify(
+            self.state.projection.id.to_string(),
+            notice.into_host(self.ui_config.flash_duration_ms),
+        );
     }
 
     pub(super) fn copy(&mut self, text: &str) {
         match self.clipboard.copy_text(text) {
             Ok(CopyResult::Noop) => {}
-            Ok(CopyResult::Copied) => self.flash(FLASH_COPIED.into()),
-            Err(error) => self.flash(format!("Copy failed: {error}")),
+            Ok(CopyResult::Copied) => self.notify(Notice::info(FLASH_COPIED)),
+            Err(error) => self.notify(Notice::error(format!("Copy failed: {error}"))),
         }
     }
 
+    /// The root agent's run error stays until that agent runs again, so it
+    /// is keyed to the agent and never expires on its own.
+    fn notify_run_error(&mut self, message: String) {
+        let root = self.chats[0].agent_id;
+        self.notify(
+            Notice::error(message)
+                .key(RUN_ERROR_KEY)
+                .agent(root)
+                .sticky(),
+        );
+    }
+
     #[cfg(test)]
-    pub(crate) fn flash_text(&self) -> Option<&str> {
-        self.status_bar.flash_text()
+    pub(crate) fn notices(&self) -> &[Notice] {
+        &self.notices
+    }
+
+    /// The text of the latest notice, if any was raised.
+    #[cfg(test)]
+    pub(crate) fn last_notice(&self) -> Option<&str> {
+        self.notices.last().map(|notice| notice.text.as_str())
     }
 
     pub(crate) fn fire_session_autocmd(&self, event: &str, mut data: serde_json::Value) {
@@ -1473,10 +1534,6 @@ impl App {
                 Some(Surface::Plan) => self.handle_key(key),
                 _ => vec![],
             },
-            ClickTarget::PermissionChip => {
-                self.toggle_permission_menu();
-                vec![]
-            }
             ClickTarget::PickerInput(picker) => {
                 match picker {
                     PickerId::Model => self.model_picker.click_input(pos),
@@ -1491,32 +1548,12 @@ impl App {
                 };
                 vec![]
             }
-            ClickTarget::ModeChip => {
-                self.toggle_mode_menu();
+            ClickTarget::ToastClose(id) => {
+                self.lua_event_handle.toast_event(id, ToastEvent::Dismissed);
                 vec![]
             }
-            ClickTarget::ThinkingChip => {
-                self.toggle_thinking_menu();
-                vec![]
-            }
-            ClickTarget::ModelChip => {
-                if self.plan_approval_pending {
-                    vec![]
-                } else if self.plan_form_active() {
-                    self.handle_plan_form_action(PlanFormAction::OpenModelPicker)
-                } else {
-                    self.run_builtin(BuiltinAction::ModelPicker)
-                }
-            }
-            ClickTarget::AgentChip | ClickTarget::TasksHint => {
-                self.run_builtin(BuiltinAction::Tasks)
-            }
-            ClickTarget::AutoScrollChip => {
-                self.active_chat().enable_auto_scroll();
-                vec![]
-            }
-            ClickTarget::StatusEntry(id) => {
-                self.lua_event_handle.click_region(id);
+            ClickTarget::BarItem(handle) => {
+                self.lua_event_handle.click_region(handle);
                 vec![]
             }
             ClickTarget::WindowFooter { id, index } => {
@@ -1593,7 +1630,7 @@ impl App {
             PickerId::Rewind => self.handle_rewind_key(key),
             PickerId::Lua => match self.lua_picker.handle_key(key) {
                 LuaPickerAction::Confirming(msg) => {
-                    self.flash(msg);
+                    self.notify(Notice::info(msg));
                     vec![]
                 }
                 LuaPickerAction::Consumed
@@ -1673,7 +1710,9 @@ impl App {
                                         Some(true) => "failed",
                                         Some(false) => "finished",
                                     });
-                                self.flash(format!("Background task {id}: {status}"));
+                                self.notify(Notice::info(format!(
+                                    "Background task {id}: {status}"
+                                )));
                             }
                             _ => self.active_chat = entry.chat_index,
                         }
@@ -1754,26 +1793,20 @@ impl App {
         }
     }
 
-    fn toggle_permission_menu(&mut self) {
+    fn toggle_permission_menu(&mut self, anchor: Option<Rect>) {
         if self.menu.kind() == Some(MenuKind::Permission) {
             self.menu.close();
             return;
         }
-        let Some(anchor) = self.hits.rect_of(ClickTarget::PermissionChip) else {
-            return;
-        };
         self.menu
             .open_permission(anchor, self.permissions.is_yolo());
     }
 
-    fn toggle_mode_menu(&mut self) {
+    fn toggle_mode_menu(&mut self, anchor: Option<Rect>) {
         if self.menu.kind() == Some(MenuKind::Mode) {
             self.menu.close();
             return;
         }
-        let Some(anchor) = self.hits.rect_of(ClickTarget::ModeChip) else {
-            return;
-        };
         let registry = self.lua_event_handle.mode_registry();
         let current = self.focused_mode().def(&registry).id.key().to_owned();
         let mut defs = registry.list();
@@ -1801,14 +1834,11 @@ impl App {
         self.menu.open(MenuKind::Mode, anchor, items);
     }
 
-    fn toggle_thinking_menu(&mut self) {
+    fn toggle_thinking_menu(&mut self, anchor: Option<Rect>) {
         if self.menu.kind() == Some(MenuKind::Thinking) {
             self.menu.close();
             return;
         }
-        let Some(anchor) = self.hits.rect_of(ClickTarget::ThinkingChip) else {
-            return;
-        };
         let current = self.displayed_config(self.active_chat).options().thinking;
         let items = ThinkingConfig::options()
             .iter()
@@ -2053,7 +2083,7 @@ impl App {
             .set_cwd(Arc::from(self.focused_cwd().to_string_lossy().as_ref()));
         if self
             .command_palette
-            .sync_arguments(input, cursor, &self.focused_mode().id_key())
+            .sync_arguments(input, cursor, self.focused_mode().id_key())
         {
             self.command_runtime
                 .finish_theme_preview(self.command_target.id(), false);
@@ -2317,7 +2347,7 @@ impl App {
         {
             if let Err(error) = self.open_pinned_model_picker(target) {
                 self.close_model_picker();
-                self.flash(error.to_string());
+                self.notify(Notice::error(error.to_string()));
             }
             return;
         }
@@ -2325,7 +2355,7 @@ impl App {
             && (self.selected_agent_id().is_some() || self.coordinator.is_some())
         {
             self.close_model_picker();
-            self.flash(CommandError::StaleTarget.to_string());
+            self.notify(Notice::error(CommandError::StaleTarget.to_string()));
             return;
         }
         let config = self.focused_config().unwrap_or_else(|| self.root_config());
@@ -2413,13 +2443,13 @@ impl App {
 
     fn submit_plan(&mut self) -> Vec<Action> {
         let Some(path) = self.focused_plan_path() else {
-            self.flash(FLASH_NO_PLAN.into());
+            self.notify(Notice::warn(FLASH_NO_PLAN));
             return vec![];
         };
         let content = match std::fs::read_to_string(&path) {
             Ok(c) if !c.trim().is_empty() => c,
             _ => {
-                self.flash(FLASH_NO_PLAN_BODY.into());
+                self.notify(Notice::warn(FLASH_NO_PLAN_BODY));
                 return vec![];
             }
         };
@@ -2436,6 +2466,17 @@ impl App {
     /// `makima.ui.action`, so a Lua rebind can never drift from the
     /// original key's behavior.
     pub(crate) fn run_builtin(&mut self, action: BuiltinAction) -> Vec<Action> {
+        self.run_anchored_builtin(action, None)
+    }
+
+    /// A menu action opens next to the bar item with handle {anchor} when
+    /// that item is on screen, and at the bottom left otherwise.
+    pub(crate) fn run_anchored_builtin(
+        &mut self,
+        action: BuiltinAction,
+        anchor: Option<u32>,
+    ) -> Vec<Action> {
+        let anchor = anchor.and_then(|handle| self.bar_item_rect(handle));
         match action {
             BuiltinAction::FilePicker => {
                 self.file_picker.open(&self.focused_cwd().to_string_lossy());
@@ -2462,7 +2503,7 @@ impl App {
                 return match self.state.plan.path() {
                     Some(p) => vec![Action::OpenEditor(p.to_path_buf())],
                     None => {
-                        self.flash(FLASH_NO_PLAN.into());
+                        self.notify(Notice::warn(FLASH_NO_PLAN));
                         vec![]
                     }
                 };
@@ -2477,11 +2518,21 @@ impl App {
                 self.active_chat = (self.active_chat + 1).min(self.chats.len() - 1);
             }
             BuiltinAction::ModelPicker => {
+                if self.plan_approval_pending {
+                    return vec![];
+                }
+                if self.plan_form_active() {
+                    return self.handle_plan_form_action(PlanFormAction::OpenModelPicker);
+                }
                 self.open_model_picker(ModelPickerPurpose::Session);
                 return vec![Action::RefreshModels];
             }
             BuiltinAction::ShowAllThinking => self.active_chat().show_all_thinking(),
             BuiltinAction::CollapseAllThinking => self.active_chat().collapse_all_thinking(),
+            BuiltinAction::ModeMenu => self.toggle_mode_menu(anchor),
+            BuiltinAction::ThinkingMenu => self.toggle_thinking_menu(anchor),
+            BuiltinAction::PermissionMenu => self.toggle_permission_menu(anchor),
+            BuiltinAction::ResumeAutoScroll => self.active_chat().enable_auto_scroll(),
         }
         vec![]
     }
@@ -2605,7 +2656,7 @@ impl App {
                         0,
                     )
                     .unwrap_or_else(|error| {
-                        self.flash(error);
+                        self.notify(Notice::error(error));
                         Vec::new()
                     });
             }
@@ -2695,7 +2746,7 @@ impl App {
                     }
                     KeyCode::Esc => {
                         if let Some(t) = self.last_esc.take()
-                            && t.elapsed() < self.status_bar.flash_duration
+                            && t.elapsed() < self.ui_config.flash_duration()
                         {
                             if self.focused_can_cancel() {
                                 self.handle_cancel()
@@ -2704,14 +2755,12 @@ impl App {
                             }
                         } else {
                             self.last_esc = Some(Instant::now());
-                            self.status_bar.flash(
-                                if self.focused_can_cancel() {
-                                    FLASH_CANCEL
-                                } else {
-                                    FLASH_REWIND
-                                }
-                                .into(),
-                            );
+                            let hint = if self.focused_can_cancel() {
+                                FLASH_CANCEL
+                            } else {
+                                FLASH_REWIND
+                            };
+                            self.notify(Notice::info(hint).key(ESC_HINT_KEY));
                             vec![]
                         }
                     }
@@ -2734,7 +2783,7 @@ impl App {
     /// available-models list, already loaded.
     fn completion_ctx(&self) -> CompletionCtx {
         CompletionCtx {
-            mode: self.focused_mode().id_key(),
+            mode: self.focused_mode().id_key().to_owned(),
             models: self
                 .available_models
                 .load_full()
@@ -2838,7 +2887,7 @@ impl App {
     /// `.makima/` created mid-session is unrecoverable without quitting.
     fn trust_folder(&mut self) -> Vec<Action> {
         let Some(question) = self.trust_question.clone() else {
-            self.flash(NOTHING_TO_TRUST_MSG.into());
+            self.notify(Notice::info(NOTHING_TO_TRUST_MSG));
             return Vec::new();
         };
         let (granted, grant) = flume::bounded(1);
@@ -2864,12 +2913,15 @@ impl App {
         let question = match granted {
             Ok(question) => question,
             Err(error) => {
-                self.flash(error);
+                self.notify(Notice::error(error));
                 return (Dirty::YES, Vec::new());
             }
         };
         let covered: Vec<String> = question.present.iter().map(GatedFile::to_string).collect();
-        self.flash(format!("{TRUSTED_PREFIX}{}", covered.join(", ")));
+        self.notify(Notice::info(format!(
+            "{TRUSTED_PREFIX}{}",
+            covered.join(", ")
+        )));
         (Dirty::YES, self.quit_with(ExitRequest::Reload))
     }
 
@@ -2910,11 +2962,11 @@ impl App {
             return vec![];
         }
         if self.restore_in_progress {
-            self.flash(RESTORE_IN_PROGRESS.into());
+            self.notify(Notice::warn(RESTORE_IN_PROGRESS));
             return vec![];
         }
         if self.replacement_pending {
-            self.flash(REPLACEMENT_IN_PROGRESS.into());
+            self.notify(Notice::warn(REPLACEMENT_IN_PROGRESS));
             return vec![];
         }
         if sub.text.trim() == "exit" {
@@ -2927,7 +2979,7 @@ impl App {
         let class = classify_input(&sub.text);
         if !matches!(class, SlashClass::Command(_)) {
             if self.active_subagent_closed() {
-                self.flash(queue::NO_SUBAGENT_ERR.into());
+                self.notify(Notice::error(queue::NO_SUBAGENT_ERR));
                 return vec![];
             }
             if let Some(target) = self.focused_input_target()
@@ -2976,7 +3028,7 @@ impl App {
 
     pub(crate) fn accept_shell_command(&mut self, sub: &Submission, command: &str, visible: bool) {
         if command == "cd" || command.starts_with("cd ") {
-            self.flash("Only /cd can change the working directory".into());
+            self.notify(Notice::warn("Only /cd can change the working directory"));
         }
         let sigil = if visible { "!" } else { "!!" };
         self.active_chat()
@@ -2990,14 +3042,14 @@ impl App {
             .target_agent(&self.command_target)
             .filter(|target| Some(target.id()) == self.selected_agent_id())
         else {
-            self.flash(queue::NO_SUBAGENT_ERR.into());
+            self.notify(Notice::error(queue::NO_SUBAGENT_ERR));
             return Vec::new();
         };
         let run_id = self.run_id;
         let (_, fence) = match target.manager().local_cancel(target.id(), run_id) {
             Ok(cut) => cut,
             Err(error) => {
-                self.flash(error.to_string());
+                self.notify(Notice::error(error.to_string()));
                 return Vec::new();
             }
         };
@@ -3318,12 +3370,11 @@ impl App {
         } = envelope.event
         {
             self.chats[chat_idx].stream_reset();
-            let retry = RetryInfo {
+            self.chats[chat_idx].retry_info = Some(RetryInfo::new(
                 attempt,
                 message,
-                deadline: Instant::now() + Duration::from_millis(delay_ms),
-            };
-            self.chats[chat_idx].retry_info = Some(retry);
+                Duration::from_millis(delay_ms),
+            ));
             return vec![];
         }
 
@@ -3421,7 +3472,6 @@ impl App {
         if chat_idx == 0 {
             match result {
                 ChatEventResult::Done => {
-                    self.status_bar.clear_flash();
                     self.terminalize_turn(MISSING_TOOL_COMPLETION);
                     self.status = Status::Idle;
                     if self.exit_on_done {
@@ -3432,8 +3482,8 @@ impl App {
                     }
                 }
                 ChatEventResult::Error(message) => {
-                    self.status = Status::error(message.clone());
-                    self.status_bar.clear_flash();
+                    self.status = Status::error();
+                    self.notify_run_error(message.clone());
                     self.terminalize_turn(&message);
                     if self.exit_on_done {
                         self.exit_request = ExitRequest::Error;
@@ -3447,10 +3497,12 @@ impl App {
                 }
                 ChatEventResult::CompactionDone { status, error } if standalone => {
                     self.status = match status {
-                        CompactionStatus::Failed => Status::error(format!(
-                            "{COMPACTION_FAILED}: {}",
-                            error.unwrap_or_default()
-                        )),
+                        CompactionStatus::Failed => {
+                            let message =
+                                format!("{COMPACTION_FAILED}: {}", error.unwrap_or_default());
+                            self.notify_run_error(message);
+                            Status::error()
+                        }
                         CompactionStatus::Completed | CompactionStatus::Cancelled => Status::Idle,
                     };
                 }
@@ -3638,18 +3690,17 @@ impl App {
                 crate::command_runtime::CommandEvent::Outcome {
                     outcome, admission, ..
                 } => match outcome {
-                    makima_commands::CommandOutcome::AgentTurn(turn) => {
+                    CommandOutcome::AgentTurn(turn) => {
                         actions.extend(self.submit_command_turn(turn, admission.as_deref()))
                     }
-                    makima_commands::CommandOutcome::IsolatedTurn(turn) => {
+                    CommandOutcome::IsolatedTurn(turn) => {
                         actions.extend(self.submit_isolated_turn(turn, admission.as_deref()))
                     }
-                    makima_commands::CommandOutcome::FrontendFeedback(feedback) => {
+                    CommandOutcome::FrontendFeedback(feedback) => {
                         self.present_frontend_feedback(feedback)
                     }
-                    makima_commands::CommandOutcome::Failed(error) => self.flash(error.to_string()),
-                    makima_commands::CommandOutcome::ManualCompaction(_)
-                    | makima_commands::CommandOutcome::Completed => break,
+                    CommandOutcome::Failed(error) => self.notify(Notice::error(error.to_string())),
+                    CommandOutcome::ManualCompaction(_) | CommandOutcome::Completed => break,
                 },
             }
         }
@@ -3684,11 +3735,11 @@ impl App {
                 }
             }
             other => {
-                self.flash(format!("unknown session option: {other}"));
+                self.notify(Notice::error(format!("unknown session option: {other}")));
                 return;
             }
         };
-        self.flash(message.into());
+        self.notify(Notice::info(message));
     }
 
     pub(crate) fn execute_host_request(
@@ -3757,11 +3808,11 @@ impl App {
                 let applied = match self.theme_provider.install(&name) {
                     Ok(()) => {
                         self.theme_provider.persist(&name);
-                        self.flash(format!("{THEME_APPLIED_PREFIX}: {name}"));
+                        self.notify(Notice::info(format!("{THEME_APPLIED_PREFIX}: {name}")));
                         true
                     }
                     Err(error) => {
-                        self.flash(error);
+                        self.notify(Notice::error(error));
                         false
                     }
                 };
@@ -3808,11 +3859,11 @@ impl App {
         admission: Option<&PinnedCommandTarget>,
     ) -> Vec<Action> {
         let Some(admission) = admission else {
-            self.flash(CommandError::StaleTarget.to_string());
+            self.notify(Notice::error(CommandError::StaleTarget.to_string()));
             return vec![];
         };
         if let Err(error) = admission.validate() {
-            self.flash(error);
+            self.notify(Notice::error(error));
             return vec![];
         }
         let images = turn
@@ -3832,7 +3883,7 @@ impl App {
         &mut self,
         feedback: makima_commands::FrontendFeedback,
     ) {
-        self.flash(feedback.to_string());
+        self.notify(Notice::info(feedback.to_string()));
     }
 
     pub(crate) fn submit_command_turn(
@@ -3841,7 +3892,7 @@ impl App {
         admission: Option<&PinnedCommandTarget>,
     ) -> Vec<Action> {
         let Some(admission) = admission else {
-            self.flash(CommandError::StaleTarget.to_string());
+            self.notify(Notice::error(CommandError::StaleTarget.to_string()));
             return vec![];
         };
         let images = turn
@@ -3871,12 +3922,12 @@ impl App {
         let actor = match admission.actor() {
             Ok(actor) => actor,
             Err(error) => {
-                self.flash(error);
+                self.notify(Notice::error(error));
                 return vec![];
             }
         };
         if let Err(error) = self.admit_user_turn_on(&admission.target, actor, input, None) {
-            self.flash(error);
+            self.notify(Notice::error(error));
         }
         vec![]
     }
@@ -3890,7 +3941,7 @@ impl App {
     /// canonical path.
     pub(crate) fn apply_directory_change(&mut self, path: PathBuf) {
         self.refresh_session_projection();
-        self.status_bar.set_cwd(path.clone());
+        self.git_branch.set_cwd(&path);
         self.fire_session_autocmd(
             SESSION_CWD_CHANGED_EVENT,
             serde_json::json!({ "cwd": path.to_string_lossy() }),
@@ -3902,7 +3953,7 @@ impl App {
         if self.file_completion.is_active() {
             self.sync_file_completion();
         }
-        self.flash(format!("cd {}", path.display()));
+        self.notify(Notice::info(format!("cd {}", path.display())));
     }
 
     fn overlays(&self) -> [&dyn Overlay; 13] {
@@ -4210,10 +4261,39 @@ impl App {
 
     /// Every poller that feeds the screen, in one place and never in `view`;
     /// see [`crate::repaint`] for why.
-    pub(crate) fn reconcile_status_content(&mut self) -> (u64, Dirty) {
-        let snapshot = self.status_content_reader.load_full();
-        let dirty = self.status_content.poll(Arc::clone(&snapshot));
+    pub(crate) fn reconcile_bar(&mut self) -> (u64, Dirty) {
+        let snapshot = self.bar_reader.load_full();
+        let dirty = self.bar.poll(Arc::clone(&snapshot));
         (snapshot.generation, dirty)
+    }
+
+    /// What the clock moves in the bar items the last frame placed. An item
+    /// the fit hid, or one in a top bar without a row, owes no frame; a
+    /// snapshot that changes what shows repaints on its own.
+    fn bar_cadence(&self) -> Cadence {
+        let Some(snapshot) = self.bar.get() else {
+            return Cadence::IDLE;
+        };
+        let placed = self.bar_rects.iter().filter_map(|(handle, _)| {
+            snapshot
+                .items
+                .iter()
+                .find(|entry| entry.handle == *handle)
+                .map(Arc::as_ref)
+        });
+        bar::cadence(placed, bar::Clock::now().unix_ms)
+    }
+
+    /// The toasts the last frame drew, which are the ones whose timers run.
+    pub(crate) fn shown_toasts(&self) -> impl Iterator<Item = &ToastEntry> + Clone {
+        let entries = self
+            .toasts
+            .get()
+            .map_or(&[][..], |snapshot| &snapshot.entries[..]);
+        self.hits
+            .toasts()
+            .filter_map(move |id| entries.iter().find(|entry| entry.id == id))
+            .map(Arc::as_ref)
     }
 
     pub(crate) fn tick_at(&mut self, now: Instant) -> Dirty {
@@ -4226,14 +4306,12 @@ impl App {
             | self.tick_error_expiry()
             | self.poll_image_paste()
             | self.btw_modal.poll()
-            | self.status_bar.poll_branch_update()
-            | self.status_bar.clear_expired_hint()
+            | self.git_branch.poll()
             | self.mcp_picker.refresh()
             | self.model_picker.refresh()
             | self.hints.poll(self.hint_reader.load_full())
-            | self
-                .status_content
-                .poll(self.status_content_reader.load_full())
+            | self.bar.poll(self.bar_reader.load_full())
+            | self.toasts.poll(self.toast_reader.load_full())
             | self.tick_file_picker()
             | self.tick_file_completion()
             | self.command_palette.tick();
@@ -4276,17 +4354,17 @@ impl App {
     }
 
     fn tick_file_picker(&mut self) -> Dirty {
-        let (dirty, flash) = self.file_picker.tick();
-        if let Some(flash) = flash {
-            self.status_bar.flash(flash);
+        let (dirty, notice) = self.file_picker.tick();
+        if let Some(notice) = notice {
+            self.notify(notice);
         }
         dirty
     }
 
     fn tick_file_completion(&mut self) -> Dirty {
-        let (dirty, flash) = self.file_completion.tick();
-        if let Some(flash) = flash {
-            self.status_bar.flash(flash);
+        let (dirty, failure) = self.file_completion.tick();
+        if let Some(failure) = failure {
+            self.notify(Notice::error(failure));
         }
         dirty
     }
@@ -4301,12 +4379,7 @@ impl App {
                 Cadence::after(MIDDLE_SCROLL_INTERVAL),
             ),
             Cadence::any(self.overlays().into_iter().map(Overlay::cadence)),
-            StatusBar::cadence(
-                self.status_for_chat(self.active_chat),
-                self.restoring.load(Ordering::Relaxed),
-                self.focused_retry().is_some(),
-                self.storage_status,
-            ),
+            self.bar_cadence(),
             self.selection_state
                 .as_ref()
                 .map_or(Cadence::IDLE, SelectionState::cadence),
@@ -4426,7 +4499,7 @@ impl App {
             PlanFormAction::OpenEditor => match self.focused_plan_path() {
                 Some(p) => vec![Action::OpenEditor(p)],
                 None => {
-                    self.flash(FLASH_NO_PLAN.into());
+                    self.notify(Notice::warn(FLASH_NO_PLAN));
                     vec![]
                 }
             },
@@ -4437,7 +4510,7 @@ impl App {
 
     fn implement_plan(&mut self, clear_context: bool) -> Vec<Action> {
         let Some(path) = self.focused_plan_path() else {
-            self.flash(FLASH_NO_PLAN.into());
+            self.notify(Notice::warn(FLASH_NO_PLAN));
             return vec![];
         };
         self.plan_approval_pending = true;

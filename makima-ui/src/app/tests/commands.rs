@@ -225,7 +225,7 @@ fn completion_notice_navigates_to_child(
         ));
     }
     if unavailable {
-        assert_eq!(app.status_bar.flash_text(), Some(FLASH_NO_AGENT_CHAT));
+        assert_eq!(app.last_notice(), Some(FLASH_NO_AGENT_CHAT));
     }
 }
 
@@ -451,7 +451,7 @@ fn argument_completion_retains_old_rows_while_request_pending() {
     app.input_box.set_input("/deploy b".into());
     let _ = app.command_palette.sync("/deploy b");
     app.command_palette
-        .sync_arguments("/deploy b", 9, &app.root_mode().id_key());
+        .sync_arguments("/deploy b", 9, app.root_mode().id_key());
     assert!(app.command_palette.completion_session_id().is_some());
     assert!(rendered(&mut app).contains("old-result"));
     wait_for(
@@ -968,7 +968,7 @@ fn picker_enter_stays_at_navigated() {
 
 /// `/theme <name>` (exact) applies and persists the theme on a tempdir-backed
 /// disk provider: generation bumps, the current name updates, the pick is
-/// readable back from the `StateDir`, and the flash names the theme.
+/// readable back from the `StateDir`, and the notice names the theme.
 #[test]
 fn theme_arg_exact_applies_and_persists() {
     let _guard = crate::theme::theme_test_guard();
@@ -997,7 +997,7 @@ fn theme_arg_exact_applies_and_persists() {
         .is_some()
     );
     assert_eq!(
-        app.status_bar.flash_text().unwrap(),
+        app.last_notice().unwrap(),
         format!("{THEME_APPLIED_PREFIX}: zenburn")
     );
 }
@@ -1022,15 +1022,15 @@ fn theme_arg_fuzzy_unique_applies() {
     assert!(app.theme_provider.generation() > gen_before);
     assert_eq!(app.theme_provider.current_theme_name(), "tokyonight");
     assert_eq!(
-        app.status_bar.flash_text().unwrap(),
+        app.last_notice().unwrap(),
         format!("{THEME_APPLIED_PREFIX}: tokyonight")
     );
 }
 
-/// `/theme <name>` that is not in the catalog flashes `load`'s unknown-theme
+/// `/theme <name>` that is not in the catalog notifies with `load`'s unknown-theme
 /// error and changes nothing.
 #[test]
-fn theme_arg_unknown_flashes() {
+fn theme_arg_unknown_notifies() {
     let _guard = crate::theme::theme_test_guard();
     let mut app = test_app();
     let gen_before = app.theme_provider.generation();
@@ -1046,14 +1046,16 @@ fn theme_arg_unknown_flashes() {
     assert!(!app.theme_picker.is_open());
     assert_eq!(app.theme_provider.generation(), gen_before);
     assert_eq!(
-        app.status_bar.flash_text().unwrap(),
-        "command failed: theme is unknown or ambiguous: nonexistent"
+        app.notices().last(),
+        Some(&Notice::error(
+            "command failed: theme is unknown or ambiguous: nonexistent"
+        ))
     );
 }
 
-/// `/theme <fragment>` with 2+ fuzzy matches flashes and changes nothing.
+/// `/theme <fragment>` with 2+ fuzzy matches notifies and changes nothing.
 #[test]
-fn theme_arg_ambiguous_flashes() {
+fn theme_arg_ambiguous_notifies() {
     let _guard = crate::theme::theme_test_guard();
     let mut app = test_app();
     let gen_before = app.theme_provider.generation();
@@ -1069,31 +1071,34 @@ fn theme_arg_ambiguous_flashes() {
     assert!(!app.theme_picker.is_open());
     assert_eq!(app.theme_provider.generation(), gen_before);
     assert_eq!(
-        app.status_bar.flash_text().unwrap(),
+        app.last_notice().unwrap(),
         "command failed: theme is unknown or ambiguous: catppuccin"
     );
 }
 
-/// When the picker gives up on a directory it cannot list, the flash is the
+/// When the picker gives up on a directory it cannot list, the notice is the
 /// only trace the user gets. Forwarding it moved from `view` into `tick`, and
 /// dropping that hop closes the picker with no explanation at all. The loop
 /// ends the moment the walker thread answers; the deadline only turns a
 /// missing hop into a failure instead of a hang.
 #[test]
-fn tick_forwards_the_file_picker_flash_to_the_status_bar() {
+fn tick_forwards_the_file_picker_notice() {
     let tmp = TempDir::new().unwrap();
     let mut app = test_app();
     app.file_picker
         .open(&tmp.path().join(MISSING_DIR).to_string_lossy());
 
     let deadline = Instant::now() + WALK_TIMEOUT;
-    while app.status_bar.flash_text().is_none() {
-        assert!(Instant::now() < deadline, "the picker never flashed");
+    while app.last_notice().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the picker never sent its notice"
+        );
         let _ = app.tick();
         std::thread::yield_now();
     }
 
-    assert_eq!(app.status_bar.flash_text(), Some(EMPTY_DIR_MSG));
+    assert_eq!(app.last_notice(), Some(EMPTY_DIR_MSG));
     assert!(!app.file_picker.is_open());
 }
 
@@ -1295,7 +1300,7 @@ fn run_cmdline_uses_registry_depth_limit() {
             .is_ok(),
         "resolution succeeds before the command outcome arrives"
     );
-    assert_eq!(app.status_bar.flash_text(), Some(MAX_COMMAND_DEPTH_ERROR));
+    assert_eq!(app.last_notice(), Some(MAX_COMMAND_DEPTH_ERROR));
     assert!(
         app.run_cmdline("/new", makima_commands::MAX_COMMAND_DEPTH as u8)
             .is_ok(),
@@ -1328,14 +1333,13 @@ fn run_cmdline_forwards_depth_to_lua_command() {
 }
 
 #[test]
-fn slash_noncommand_is_rejected_and_flashes() {
+fn slash_noncommand_is_rejected_with_notice() {
     let mut app = test_app();
     let actions = type_and_submit(&mut app, "/nonexistent");
     assert!(actions.is_empty());
     app.execute_pending_commands();
     assert!(
-        app.status_bar
-            .flash_text()
+        app.last_notice()
             .is_some_and(|text| text.contains("unknown command"))
     );
     assert!(!actions.iter().any(|a| matches!(a, Action::SendMessage(..))));
@@ -1351,7 +1355,7 @@ fn slash_escape_sends_literal_input(text: &str, expected: &str) {
 
 #[test_case(false; "child")]
 #[test_case(true; "main")]
-fn rejected_command_turn_flashes_error(root: bool) {
+fn rejected_command_turn_notifies_error(root: bool) {
     let (mut app, _rx) = app_with_subagent_actor(TASK_ID);
     let target = app
         .command_runtime
@@ -1375,7 +1379,7 @@ fn rejected_command_turn_flashes_error(root: bool) {
         prompt: None,
     };
     app.submit_command_turn(turn, Some(&admission));
-    assert!(app.status_bar.flash_text().is_some());
+    assert!(app.last_notice().is_some());
 }
 
 #[test]
@@ -1418,14 +1422,14 @@ fn mcp_toggle_dispatches_action() {
 #[test_case(PlanState::None,                                       true  ; "no_plan")]
 #[test_case(PlanState::Drafting(PathBuf::from("/tmp/plan.md")),     false ; "plan_drafting")]
 #[test_case(PlanState::Ready(PathBuf::from("/tmp/plan.md")),       false ; "plan_ready")]
-fn open_editor(plan: PlanState, expect_flash: bool) {
+fn open_editor(plan: PlanState, expect_notice: bool) {
     let mut app = test_app();
     let plan_path = plan.path().map(Path::to_path_buf);
     app.state.plan = plan;
     let actions = app.update(Msg::Key(kb::OPEN_EDITOR.to_key_event()));
-    if expect_flash {
+    if expect_notice {
         assert!(actions.is_empty());
-        assert_eq!(app.status_bar.flash_text().unwrap(), FLASH_NO_PLAN);
+        assert_eq!(app.last_notice().unwrap(), FLASH_NO_PLAN);
         assert!(!app.plan_form.is_visible());
     } else {
         let expected = plan_path.unwrap();

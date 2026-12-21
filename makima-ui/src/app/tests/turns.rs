@@ -160,12 +160,22 @@ fn compaction_done_settles_standalone_runs(
     match (standalone, error) {
         (false, _) => assert_eq!(app.status, Status::Streaming),
         (true, None) => assert_eq!(app.status, Status::Idle),
-        (true, Some(error)) => assert!(
-            matches!(&app.status, Status::Error { message, .. } if message.contains(COMPACTION_FAILED) && message.contains(error)),
-            "{:?}",
-            app.status
-        ),
+        (true, Some(error)) => {
+            assert!(
+                matches!(app.status, Status::Error { .. }),
+                "{:?}",
+                app.status
+            );
+            let notice = &app.notices()[0];
+            assert_eq!(notice.text, format!("{COMPACTION_FAILED}: {error}"));
+            assert_eq!(
+                (notice.level, notice.key, notice.sticky),
+                (NoticeLevel::Error, Some(RUN_ERROR_KEY), true)
+            );
+            return;
+        }
     }
+    assert!(app.notices().is_empty(), "{:?}", app.notices());
 }
 
 /// A completed standalone compaction moves the context gauge to the
@@ -200,8 +210,8 @@ fn standalone_compaction_updates_context_and_cost(run_id: u64, current: bool) {
     assert_eq!(app.main_chat().cost, Some(COST));
 }
 
-/// A standalone `/compact` on an idle root shows a spinning row and spins
-/// the status bar while it runs, then the row says how it ended; the
+/// A standalone `/compact` on an idle root shows a spinning row and reports
+/// the chat as streaming while it runs, then the row says how it ended; the
 /// conversation before it stays on screen.
 #[test_case(CompactionStatus::Completed, None, COMPACTED_ROW ; "completed")]
 #[test_case(CompactionStatus::Cancelled, None, COMPACTION_CANCELLED ; "cancelled")]
@@ -247,7 +257,7 @@ fn root_standalone_compaction_shows_its_row(
         !screen.contains(kb::BACKGROUND.label),
         "a compaction is no call to background:\n{screen}"
     );
-    assert!(spinning, "the status bar must spin while compacting");
+    assert!(spinning, "the chat must stream while compacting");
     assert!(screen.contains(OLD_QUESTION) && screen.contains(OLD_ANSWER));
 
     app.update(compact(compaction_done(status, error)));
@@ -662,7 +672,14 @@ fn focused_retry_tracks_only_target_until_request_progress(child: bool) {
         subagent: info.clone(),
         identity: Some(work_identity(app.run_id)),
     })));
-    assert_eq!(app.focused_retry().unwrap().message, RETRY_MESSAGE);
+    assert_eq!(
+        app.chats[app.active_chat]
+            .retry_info
+            .as_ref()
+            .unwrap()
+            .message,
+        RETRY_MESSAGE
+    );
     if child {
         assert!(app.chats[0].retry_info.is_none());
     }
@@ -673,7 +690,7 @@ fn focused_retry_tracks_only_target_until_request_progress(child: bool) {
         subagent: info,
         identity: Some(work_identity(app.run_id)),
     })));
-    assert!(app.focused_retry().is_none());
+    assert!(app.chats[app.active_chat].retry_info.is_none());
 }
 
 #[test]

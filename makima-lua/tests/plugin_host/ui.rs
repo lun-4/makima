@@ -28,12 +28,12 @@ fn host_list_picker_roundtrip_with_age() {
                         timeout_ms = 5000,
                         footer = { { "Enter", "open" }, { "Ctrl+O", "edit" } },
                         on_change = function(item, index)
-                            makima.ui.flash("change:" .. tostring(item.label or item) .. ":" .. index)
+                            makima.notify("change:" .. tostring(item.label or item) .. ":" .. index)
                         end,
-                        on_timeout = function() makima.ui.flash("timeout") end,
+                        on_timeout = function() makima.notify("timeout") end,
                     }
                 )
-                makima.ui.flash("result:" .. result.type .. ":" .. tostring(result.index))
+                makima.notify("result:" .. result.type .. ":" .. tostring(result.index))
             end,
         })
         "#,
@@ -87,7 +87,7 @@ fn host_list_picker_roundtrip_with_age() {
     );
 
     handle.picker_event(id, PickerEvent::Change { index: 0 });
-    let UiAction::Flash(msg) = rx.recv_timeout(HANG_GUARD).unwrap() else {
+    let UiAction::Notice { text: msg, .. } = rx.recv_timeout(HANG_GUARD).unwrap() else {
         panic!("expected a Flash action from on_change");
     };
     assert_eq!(
@@ -96,7 +96,7 @@ fn host_list_picker_roundtrip_with_age() {
     );
 
     handle.picker_event(id, PickerEvent::Timeout);
-    let UiAction::Flash(msg) = rx.recv_timeout(HANG_GUARD).unwrap() else {
+    let UiAction::Notice { text: msg, .. } = rx.recv_timeout(HANG_GUARD).unwrap() else {
         panic!("expected a Flash action from on_timeout");
     };
     assert_eq!(msg, "timeout");
@@ -108,7 +108,7 @@ fn host_list_picker_roundtrip_with_age() {
         .recv_timeout(HANG_GUARD)
         .expect("picker reply must complete the command")
         .expect("picker command should succeed");
-    let UiAction::Flash(msg) = rx.recv_timeout(HANG_GUARD).unwrap() else {
+    let UiAction::Notice { text: msg, .. } = rx.recv_timeout(HANG_GUARD).unwrap() else {
         panic!("expected a Flash action for the picker result");
     };
     assert_eq!(
@@ -138,10 +138,10 @@ fn host_list_picker_ui_drop_drains_callbacks() {
             handler = function()
                 local result = makima.ui.open_list_picker({ "alpha" }, {
                     on_change = function(item, index)
-                        makima.ui.flash("change:" .. index)
+                        makima.notify("change:" .. index)
                     end,
                 })
-                makima.ui.flash("result:" .. result.type)
+                makima.notify("result:" .. result.type)
             end,
         })
         "#,
@@ -166,7 +166,7 @@ fn host_list_picker_ui_drop_drains_callbacks() {
         .recv_timeout(HANG_GUARD)
         .expect("dropped reply must unblock the handler")
         .expect("dropped picker command should still complete");
-    let UiAction::Flash(msg) = rx.recv_timeout(HANG_GUARD).unwrap() else {
+    let UiAction::Notice { text: msg, .. } = rx.recv_timeout(HANG_GUARD).unwrap() else {
         panic!("expected a Flash action for the picker result");
     };
     assert_eq!(
@@ -177,7 +177,7 @@ fn host_list_picker_ui_drop_drains_callbacks() {
     let (_live_completion, live_id, _live_reply_tx) = open_picker();
     handle.picker_event(id, PickerEvent::Change { index: 0 });
     handle.picker_event(live_id, PickerEvent::Change { index: 0 });
-    let UiAction::Flash(msg) = rx.recv_timeout(HANG_GUARD).unwrap() else {
+    let UiAction::Notice { text: msg, .. } = rx.recv_timeout(HANG_GUARD).unwrap() else {
         panic!("expected the live picker's on_change flash");
     };
     assert_eq!(

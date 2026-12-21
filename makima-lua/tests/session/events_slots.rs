@@ -1726,9 +1726,9 @@ fn event_root(host: &PluginHost) -> AgentRef {
     root
 }
 
-fn flash(flashes: &flume::Receiver<UiAction>) -> String {
-    match flashes.recv_timeout(EVENT_TIMEOUT).expect(NO_EVENT) {
-        UiAction::Flash(text) => text,
+fn next_notice(notices: &flume::Receiver<UiAction>) -> String {
+    match notices.recv_timeout(EVENT_TIMEOUT).expect(NO_EVENT) {
+        UiAction::Notice { text, .. } => text,
         _ => panic!("{NOT_EVENT}"),
     }
 }
@@ -1768,7 +1768,7 @@ fn tool_done_payload_carries_the_call() {
         "tool_done",
         r#"
         makima.api.create_autocmd("ToolDone", { callback = function(ev)
-            makima.ui.flash(table.concat({
+            makima.notify(table.concat({
                 tostring(ev.data.bytes),
                 tostring(ev.data.is_error),
                 tostring(ev.data.input.command),
@@ -1777,12 +1777,12 @@ fn tool_done_payload_carries_the_call() {
         end })
         "#,
     );
-    let flashes = host.ui_action_rx();
+    let notices = host.ui_action_rx();
     let handle = host.event_handle();
     makima_lua::agent_autocmd::dispatch(&handle, &root, &envelope(tool_done()));
 
     assert_eq!(
-        flash(&flashes),
+        next_notice(&notices),
         format!(
             "{}|false|{TOOL_COMMAND}|{}",
             TOOL_TEXT.len(),
@@ -1812,12 +1812,12 @@ fn headless_messages_come_from_the_session_mirror() {
             makima.api.create_autocmd("{PROBE}", {{ callback = function(ev)
                 local msgs = assert(makima.session.messages({{ session = ev.data.own }}))
                 local _, err = makima.session.messages({{ session = ev.data.other }})
-                makima.ui.flash(msgs[1].content[1].text .. "|" .. err)
+                makima.notify(msgs[1].content[1].text .. "|" .. err)
             end }})
             "#
         ),
     );
-    let flashes = host.ui_action_rx();
+    let notices = host.ui_action_rx();
     history.store(Arc::new(HistorySnapshot::new(vec![Message::user(
         PROMPT.into(),
     )])));
@@ -1828,7 +1828,7 @@ fn headless_messages_come_from_the_session_mirror() {
     );
 
     assert_eq!(
-        flash(&flashes),
+        next_notice(&notices),
         format!("{PROMPT}|session {other} not live")
     );
 }
@@ -1842,11 +1842,11 @@ fn turn_start_payload_carries_the_message_that_started_it() {
         "turn_start",
         r#"
         makima.api.create_autocmd("TurnStart", { callback = function(ev)
-            makima.ui.flash(ev.data.text)
+            makima.notify(ev.data.text)
         end })
         "#,
     );
-    let flashes = host.ui_action_rx();
+    let notices = host.ui_action_rx();
     root.actor()
         .unwrap()
         .submit(
@@ -1862,7 +1862,7 @@ fn turn_start_payload_carries_the_message_that_started_it() {
         )
         .unwrap();
 
-    assert_eq!(flash(&flashes), PROMPT);
+    assert_eq!(next_notice(&notices), PROMPT);
 }
 
 /// `makima -p` shuts its graph down as soon as the turn ends, so `TurnEnd`
@@ -1889,11 +1889,11 @@ fn turn_end_after_shutdown_keeps_its_session_id() {
         "turn_end_session",
         r#"
         makima.api.create_autocmd("TurnEnd", { callback = function(ev)
-            makima.ui.flash(tostring(ev.data.session_id))
+            makima.notify(tostring(ev.data.session_id))
         end })
         "#,
     );
-    let flashes = host.ui_action_rx();
+    let notices = host.ui_action_rx();
     assert!(
         smol::block_on(manager.shutdown(EVENT_TIMEOUT))
             .timed_out
@@ -1902,5 +1902,5 @@ fn turn_end_after_shutdown_keeps_its_session_id() {
     host.event_handle()
         .fire_agent_autocmd("TurnEnd", root, serde_json::json!({}));
 
-    assert_eq!(flash(&flashes), session.to_string());
+    assert_eq!(next_notice(&notices), session.to_string());
 }

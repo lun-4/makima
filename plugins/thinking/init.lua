@@ -78,23 +78,23 @@ local function set_thinking(ctx, agent, mode)
   end
   local applied = "Thinking: " .. committed.thinking
   if not is_root(ctx, agent) then
-    makima.ui.flash(applied)
+    makima.notify(applied)
     return
   end
   if makima.session.saves_defaults() then
-    makima.ui.flash(applied .. " (saving default…)")
+    makima.notify(applied .. " (saving default…)")
   end
   local _, default_err = makima.session.confirm_default_thinking(committed)
   if not default_err then
-    makima.ui.flash(applied .. " (default for new sessions)")
+    makima.notify(applied .. " (default for new sessions)")
   elseif default_err == PRINT_SAVES_NOTHING then
-    makima.ui.flash(applied)
+    makima.notify(applied)
   elseif default_err == UNVERIFIED then
-    makima.ui.flash(applied .. " (" .. UNVERIFIED .. ")")
+    makima.notify(applied .. " (" .. UNVERIFIED .. ")")
   elseif default_err == SAVE_PENDING then
-    makima.ui.flash(applied .. " (default pending: another process is saving, will retry)")
+    makima.notify(applied .. " (default pending: another process is saving, will retry)")
   else
-    makima.ui.flash(applied .. " (default not saved: " .. default_err .. ")")
+    makima.notify(applied .. " (default not saved: " .. default_err .. ")")
   end
 end
 
@@ -198,6 +198,6 @@ makima.api.register_command({
 makima.keymap.set("n", "<M-t>", function(_, ctx)
   local ok, err = pcall(open_selector, ctx)
   if not ok then
-    makima.ui.flash(tostring(err))
+    makima.notify(tostring(err))
   end
 end, { desc = "Thinking effort" })

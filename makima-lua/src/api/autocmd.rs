@@ -548,13 +548,24 @@ impl FromLua for ExecOpts {
 /// `"cancelled"`). A completed one adds `context_size` and `messages`, the
 /// history the compaction installed, in the shape `Agent:history` returns; a
 /// failed one adds `error`.
+/// `"AgentViewChanged"` comes from the interactive frontend, once for each
+/// change to what a chat shows. Its `ev.data` is the view itself, as
+/// `makima.ui.agent_view` returns it in `view`; a chat that goes away fires
+/// once more with `closed = true`.
 ///
 /// Host events with no agent, where `ctx` is nil: `"SessionReset"`,
-/// `"SessionFocusChanged"`, `"SessionCwdChanged"`, `"ProviderChanged"`,
+/// `"SessionFocusChanged"`, `"SessionStatusChanged"`, `"SessionViewChanged"`,
+/// `"SessionCwdChanged"`, `"ProviderChanged"`,
 /// `"SessionPickerRequested"`, `"SplashShown"`, `"SplashHidden"`,
 /// `"StoreChanged"` and `"PluginsLoaded"`. `"SessionReset"` and `"SessionFocusChanged"` carry
 /// `data.session_id`: the session left behind, and the one now focused, which
 /// also has `data.previous_session_id` except on initial startup.
+/// `"SessionStatusChanged"` carries `data.session_id`, `data.title`,
+/// `data.focused` and `data.status` (`"working"`, `"needs_input"` or
+/// `"idle"`). `"SessionViewChanged"` fires once for each change to what the
+/// interactive frontend shows for a session, and its `ev.data` is the view,
+/// as `makima.ui.session_view` returns it; a session that closes fires once
+/// more with `closed = true`, after its chats' closed views.
 /// `"SessionCwdChanged"` carries `data.cwd`, the session's new working
 /// directory, after `/cd` moves it. `"StoreChanged"` carries `data.registry`
 /// and, for registrations, `data.key`. `"PluginsLoaded"` fires once after
@@ -814,7 +825,7 @@ mod tests {
                         if ev.data.fresh then
                             assert(durable:id() == ev.agent:id())
                             assert(durable:close(ctx))
-                            makima.ui.flash({FRESH_CLOSED:?})
+                            makima.notify({FRESH_CLOSED:?})
                             return
                         end
                         durable = ev.agent
@@ -822,7 +833,7 @@ mod tests {
                         assert(makima.ui.open_editor({CALLBACK_GATE:?}) == 0)
                         local closed, err = durable:close(ctx)
                         assert(closed == nil and err == ev.data.expected_error, err)
-                        makima.ui.flash({STALE_REJECTED:?})
+                        makima.notify({STALE_REJECTED:?})
                     end,
                 }}))
             "#,
@@ -865,7 +876,7 @@ mod tests {
             release.send(0).unwrap();
             assert!(matches!(
                 actions.recv_timeout(HANG_GUARD).unwrap(),
-                UiAction::Flash(message) if message == STALE_REJECTED
+                UiAction::Notice { text: message, .. } if message == STALE_REJECTED
             ));
             replacement.validate_live().unwrap();
             let after = manager.journal().checkpoint_snapshot().unwrap();
@@ -877,7 +888,7 @@ mod tests {
             events.fire_agent_autocmd(event, agent.clone(), serde_json::json!({ "fresh": true }));
             assert!(matches!(
                 actions.recv_timeout(HANG_GUARD).unwrap(),
-                UiAction::Flash(message) if message == FRESH_CLOSED
+                UiAction::Notice { text: message, .. } if message == FRESH_CLOSED
             ));
             assert!(!manager.is_live(agent.id()));
             assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());

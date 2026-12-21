@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -17,7 +18,7 @@ use makima_storage::sessions::{ContextEntry, StoredMode, StoredPost, context_ent
 use crate::AppSession;
 use makima_providers::ModelSettings;
 
-use super::App;
+use super::{App, Notice};
 
 #[cfg(test)]
 mod test_support;
@@ -91,11 +92,15 @@ impl App {
         session_has_content(&self.state.projection)
     }
 
-    pub(crate) fn sync_writer_warning(&mut self) -> crate::repaint::Dirty {
+    pub(crate) fn sync_writer_warning(&mut self) -> Dirty {
         let warning = self
             .journal()
             .and_then(|journal| journal.persistence_error());
-        self.status_bar.set_writer_warning(warning)
+        if self.writer_warning == warning {
+            return Dirty::NO;
+        }
+        self.writer_warning = warning;
+        Dirty::YES
     }
 
     pub(crate) fn persist_input(&mut self) {
@@ -367,8 +372,8 @@ impl App {
 
     pub(crate) fn restore_resumed_session(&mut self) {
         self.restore_display();
-        for w in self.state.warnings.drain(..) {
-            self.status_bar.flash(w);
+        for warning in mem::take(&mut self.state.warnings) {
+            self.notify(Notice::warn(warning));
         }
     }
 

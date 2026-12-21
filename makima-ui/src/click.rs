@@ -45,6 +45,7 @@ pub enum Surface {
     Plan,
     Queue,
     Completion,
+    Toasts,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,14 +55,9 @@ pub enum ClickTarget {
     PickerInput(PickerId),
     DeferInput,
     KeyHint(KeyEvent),
-    PermissionChip,
-    ModeChip,
-    ThinkingChip,
-    ModelChip,
-    AgentChip,
-    TasksHint,
-    AutoScrollChip,
-    StatusEntry(u32),
+    BarItem(u32),
+    Toast(u32),
+    ToastClose(u32),
     MenuRow(u16),
     PickerRow { picker: PickerId, index: usize },
     PermissionHint { row: u16, cell: u16 },
@@ -149,5 +145,13 @@ impl HitRegistry {
 
     pub fn inside_modal(&self, pos: Position) -> bool {
         self.modal.is_some_and(|(_, rect, _)| rect.contains(pos))
+    }
+
+    /// The ids of the toasts drawn this frame.
+    pub fn toasts(&self) -> impl Iterator<Item = u32> + Clone + '_ {
+        self.hits.iter().filter_map(|hit| match hit.target {
+            ClickTarget::Toast(id) => Some(id),
+            _ => None,
+        })
     }
 }

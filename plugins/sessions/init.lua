@@ -246,7 +246,7 @@ local function refresh()
     return
   end
   if live_err then
-    makima.ui.flash(live_err)
+    makima.notify(live_err)
     render()
     return
   end
@@ -324,12 +324,12 @@ local function open_selected()
   end
   if not s.focused then
     if not Helpers.can_open(s) then
-      makima.ui.flash(OPEN_ELSEWHERE_MSG)
+      makima.notify(OPEN_ELSEWHERE_MSG)
       return
     end
     local _, err = makima.session.focus(s.id)
     if err then
-      makima.ui.flash(err)
+      makima.notify(err)
       return
     end
   end
@@ -339,7 +339,7 @@ end
 local function open_blank()
   local _, err = makima.session.new({ focus = true })
   if err then
-    makima.ui.flash(err)
+    makima.notify(err)
     return
   end
   close()
@@ -353,7 +353,7 @@ local function delete_current(s)
   close()
   local _, err = makima.session.delete(s.id)
   if err then
-    makima.ui.flash(err)
+    makima.notify(err)
   end
 end
 
@@ -374,7 +374,7 @@ local function delete_selected()
   end
   local _, err = makima.session.delete(s.id)
   if err then
-    makima.ui.flash(err)
+    makima.notify(err)
     return
   end
   board.deleted[s.id] = true
@@ -413,7 +413,7 @@ local function commit_rename()
   end
   local _, err = makima.session.set_title({ id = id, title = title })
   if err then
-    makima.ui.flash(err)
+    makima.notify(err)
   else
     local si = find_stored(id)
     if si then
@@ -524,7 +524,7 @@ local function open_picker(filter)
       return
     end
     if err then
-      makima.ui.flash(err)
+      makima.notify(err)
       stored = {}
     end
     -- A delete may have landed while the scan was in flight; never let the
@@ -606,9 +606,9 @@ makima.api.create_autocmd("SessionStatusChanged", {
     last_status[d.session_id] = d.status
     if not d.focused then
       if d.status == "needs_input" then
-        makima.ui.flash("◆ " .. d.title .. " needs input · /sessions")
+        makima.notify("◆ " .. d.title .. " needs input · /sessions")
       elseif d.status == "idle" and prev == "working" then
-        makima.ui.flash("✓ " .. d.title .. " finished · /sessions")
+        makima.notify("✓ " .. d.title .. " finished · /sessions")
       end
     end
     if board then
@@ -644,15 +644,15 @@ makima.api.register_command({
   handler = function(opts, ctx)
     local title = trim(opts.args)
     if title == "" then
-      makima.ui.flash(RENAME_USAGE)
+      makima.notify(RENAME_USAGE)
       return
     end
     local id, err = ctx and ctx:session_id()
     if not id then
-      makima.ui.flash(err or "no session")
+      makima.notify(err or "no session")
       return
     end
     local _, set_err = makima.session.set_title({ id = id, title = title })
-    makima.ui.flash(set_err or ('Renamed to "' .. title .. '"'))
+    makima.notify(set_err or ('Renamed to "' .. title .. '"'))
   end,
 })

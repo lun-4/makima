@@ -48,7 +48,10 @@ use makima_config::{PermissionsConfig, ProjectConfig, UiConfig};
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::test_support::EventHandleTestExt;
 use makima_lua::test_support::{HintWriterHandle, hint_writer_pair};
-use makima_lua::{BuiltinAction, CommandArgumentItem, HintReader, KeymapReader};
+use makima_lua::{
+    AgentStatus, AgentView, BarReader, BuiltinAction, CommandArgumentItem, HintReader,
+    KeymapReader, NoticeLevel, SessionView, ToastReader,
+};
 use makima_providers::PreparedProvider;
 use makima_providers::model::FastSupport;
 use makima_providers::provider::{BoxFuture, Provider};
@@ -71,6 +74,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
@@ -426,7 +430,8 @@ fn build_app_in(
         McpConfigErrors::new(PathBuf::new()),
         KeymapReader::empty(),
         HintReader::empty(),
-        makima_lua::StatusContentReader::empty(),
+        BarReader::empty(),
+        ToastReader::empty(),
         writer,
         ui,
         100,
@@ -470,7 +475,8 @@ fn app_with_custom_commands(commands: &[CustomCommand]) -> App {
         McpConfigErrors::new(PathBuf::new()),
         KeymapReader::empty(),
         HintReader::empty(),
-        makima_lua::StatusContentReader::empty(),
+        BarReader::empty(),
+        ToastReader::empty(),
         None,
         UiConfig::default(),
         100,
@@ -992,7 +998,6 @@ fn cancels(app: &App, actions: &[Action]) -> bool {
 
 const STRATEGY_FAILURE: &str = "no compaction strategy is available";
 
-const SPINNER_GLYPHS: &str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 const COMPACTION_STRATEGY: &str = "summary";
 const CHECKPOINT_SUMMARY: &str = "The parser fix landed; next run the tests.";
 const OLD_QUESTION: &str = "what broke the parser?";
@@ -1032,12 +1037,11 @@ fn show_old_conversation(chat: &mut Chat) {
     ));
 }
 
-/// The screen and whether the status bar spins.
+/// The screen and whether the focused chat's view says it is busy, which
+/// spins the bar.
 fn compaction_screen(app: &mut App) -> (String, bool) {
     let rows = rendered_rows(app, SCREEN.width, SCREEN.height);
-    let spinning = rows
-        .last()
-        .is_some_and(|status| status.chars().any(|ch| SPINNER_GLYPHS.contains(ch)));
+    let spinning = agent_view(app, app.active_chat).status == AgentStatus::Streaming;
     (rows.join("\n"), spinning)
 }
 
@@ -1220,7 +1224,7 @@ fn lifecycle_app() -> (
     let _ = app.command_palette.sync("/deploy a");
     settle_command_palette(&mut app);
     app.command_palette
-        .sync_arguments("/deploy a", 9, &app.root_mode().id_key());
+        .sync_arguments("/deploy a", 9, app.root_mode().id_key());
     let items = vec![CommandArgumentItem {
         label: "alpha".into(),
         insertion: "alpha".into(),
@@ -1349,6 +1353,20 @@ fn render_app(app: &mut App, width: u16, height: u16) {
 fn hit_center(app: &App, target: ClickTarget) -> (u16, u16) {
     let rect = app.hits.rect_of(target).expect("target is registered");
     (rect.x + rect.width / 2, rect.y + rect.height / 2)
+}
+
+/// What a bar plugin reads about chat {index}.
+fn agent_view(app: &App, index: usize) -> AgentView {
+    let mut view = AgentView::default();
+    app.fill_agent_view(&app.session_key, index, &mut view);
+    view
+}
+
+/// What a bar plugin reads about the focused session.
+fn session_view(app: &App) -> SessionView {
+    let mut view = SessionView::default();
+    app.fill_session_view(true, &mut view);
+    view
 }
 
 fn click_target(app: &mut App, target: ClickTarget) -> Vec<Action> {
@@ -1705,7 +1723,7 @@ const COPY_TYPED_PLUGIN: &str = r#"
         },
         handler = function(opts)
             local policy = opts.values.policy or ""
-            makima.ui.flash(opts.values.source .. "|" .. opts.values.destination .. "|" .. policy)
+            makima.notify(opts.values.source .. "|" .. opts.values.destination .. "|" .. policy)
         end,
     })
 
@@ -1717,7 +1735,7 @@ const COPY_TYPED_PLUGIN: &str = r#"
             { name = "destination", type = "directory" },
         },
         handler = function(opts)
-            makima.ui.flash("default|" .. opts.values.source .. "|" .. opts.values.destination)
+            makima.notify("default|" .. opts.values.source .. "|" .. opts.values.destination)
         end,
     })
 
@@ -1729,7 +1747,7 @@ const COPY_TYPED_PLUGIN: &str = r#"
             { name = "destination", type = "directory", completion = false },
         },
         handler = function(opts)
-            makima.ui.flash("disabled|" .. opts.values.source .. "|" .. opts.values.destination)
+            makima.notify("disabled|" .. opts.values.source .. "|" .. opts.values.destination)
         end,
     })
 
@@ -1744,7 +1762,7 @@ const COPY_TYPED_PLUGIN: &str = r#"
             } },
         },
         handler = function(opts)
-            makima.ui.flash("replace|" .. opts.values.source .. "|" .. opts.values.destination)
+            makima.notify("replace|" .. opts.values.source .. "|" .. opts.values.destination)
         end,
     })
 
@@ -1759,7 +1777,7 @@ const COPY_TYPED_PLUGIN: &str = r#"
             } },
         },
         handler = function(opts)
-            makima.ui.flash("extend|" .. opts.values.source .. "|" .. opts.values.destination)
+            makima.notify("extend|" .. opts.values.source .. "|" .. opts.values.destination)
         end,
     })
     "#;
@@ -2759,6 +2777,7 @@ fn alt_m() -> KeyEvent {
 }
 
 mod at_completion;
+mod bar;
 mod btw;
 mod commands;
 mod image_paste;
@@ -2771,6 +2790,7 @@ mod rewind;
 mod session;
 mod shell;
 mod subagents;
+mod toasts;
 mod turns;
 mod view;
 

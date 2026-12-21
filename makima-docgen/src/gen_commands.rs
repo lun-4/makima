@@ -20,7 +20,7 @@ for _, alias in ipairs(aliases) do
         handler = function()
             local ok, err = makima.api.run_command(alias.target)
             if not ok then
-                makima.ui.flash("could not run " .. alias.target .. ": " .. err)
+                makima.notify("could not run " .. alias.target .. ": " .. err)
             end
         end,
     })
@@ -233,7 +233,7 @@ pub fn generate() -> color_eyre::Result<String> {
     doc_line!(out);
     doc_line!(
         out,
-        "- **`/model <model>`**: a full `provider/id` works even if it is not in the list of discovered models. A fragment selects a model if it has exactly one fuzzy match in that list. Zero or multiple matches flash a note and keep the current model."
+        "- **`/model <model>`**: a full `provider/id` works even if it is not in the list of discovered models. A fragment selects a model if it has exactly one fuzzy match in that list. Zero or multiple matches show a notice and keep the current model."
     );
     doc_line!(
         out,
@@ -241,7 +241,7 @@ pub fn generate() -> color_eyre::Result<String> {
     );
     doc_line!(
         out,
-        "- **`/theme <name>`**: the exact name is applied and persisted. A fragment that matches one theme name (like `toky` for `tokyonight`) is resolved the same way; unknown or ambiguous names flash a note and leave the current theme. With no argument, the picker opens and previews each theme as you navigate."
+        "- **`/theme <name>`**: the exact name is applied and persisted. A fragment that matches one theme name (like `toky` for `tokyonight`) is resolved the same way; unknown or ambiguous names show a notice and leave the current theme. With no argument, the picker opens and previews each theme as you navigate."
     );
 
     doc_line!(out);
@@ -249,7 +249,7 @@ pub fn generate() -> color_eyre::Result<String> {
     doc_line!(out);
     doc_line!(
         out,
-        "Sessions run concurrently. `/new` starts a fresh session while the old one keeps working in the background, and `/sessions` shows the live status of each (working, needs input, idle) so you can jump between them. The picker lists this directory's sessions; a session open in another terminal is greyed out and cannot be opened from here. When a background session finishes or needs input, Makima flashes a note in the status bar. `/rename` renames the current session; in the session picker, `Ctrl+N` / `Ctrl+R` / `Ctrl+D` create, rename, and delete. Deleting the current session moves you to another one and keeps the picker open."
+        "Sessions run concurrently. `/new` starts a fresh session while the old one keeps working in the background, and `/sessions` shows the live status of each (working, needs input, idle) so you can jump between them. The picker lists this directory's sessions; a session open in another terminal is greyed out and cannot be opened from here. When a background session finishes or needs input, Makima shows a toast. `/rename` renames the current session; in the session picker, `Ctrl+N` / `Ctrl+R` / `Ctrl+D` create, rename, and delete. Deleting the current session moves you to another one and keeps the picker open."
     );
 
     doc_line!(out);
@@ -261,7 +261,7 @@ pub fn generate() -> color_eyre::Result<String> {
     );
     doc_line!(
         out,
-        "- **`/thinking`**: bare opens the selector; an optional setting applies it. On the main agent it also becomes the default for new sessions, even when that level was already set, and the status bar says when that save is under way, done, pending (another process holds the save, so it is retried) or failed; on a subagent it applies only there. Completion lists the finite options supplied by the host. Positive numeric token budgets are accepted as arguments but are not suggested. A level shown with a `?` in the status bar, like `[thinking: high?]`, is kept but not sent yet: makima does not know yet whether the model can think. Config: `always_thinking`."
+        "- **`/thinking`**: bare opens the selector; an optional setting applies it. On the main agent it also becomes the default for new sessions, even when that level was already set, and a notice says when that save is under way, done, pending (another process holds the save, so it is retried) or failed; on a subagent it applies only there. Completion lists the finite options supplied by the host. Positive numeric token budgets are accepted as arguments but are not suggested. A level shown with a `?` in the status bar, like `[thinking: high?]`, is kept but not sent yet: makima does not know yet whether the model can think. Config: `always_thinking`."
     );
     doc_line!(
         out,

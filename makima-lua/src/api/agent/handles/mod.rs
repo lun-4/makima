@@ -121,6 +121,20 @@ pub(crate) struct LuaAgentRef {
     held: Option<AgentRef>,
 }
 
+impl LuaAgentRef {
+    pub(crate) fn held(agent: AgentRef) -> Self {
+        Self {
+            manager: agent.manager(),
+            id: agent.id(),
+            held: Some(agent),
+        }
+    }
+
+    pub(crate) fn agent_id(&self) -> AgentId {
+        self.id
+    }
+}
+
 #[derive(Clone)]
 struct LuaAgentTurn {
     agent: LuaAgent,
@@ -697,7 +711,7 @@ mod tests {
                         handler = function(_, ctx)
                             local agent = assert(ctx:agent())
                             local code = makima.ui.open_editor("plan.md")
-                            makima.ui.flash(agent:id() .. "|" .. tostring(code))
+                            makima.notify(agent:id() .. "|" .. tostring(code))
                         end,
                     })
                     makima.api.register_command({
@@ -735,7 +749,9 @@ mod tests {
             assert_eq!(path, PathBuf::from(EDITOR_PATH));
             let code = if close_target { -1 } else { 0 };
             reply_tx.send(code).unwrap();
-            let UiAction::Flash(message) = actions.recv_timeout(RETIRE_TIMEOUT).unwrap() else {
+            let UiAction::Notice { text: message, .. } =
+                actions.recv_timeout(RETIRE_TIMEOUT).unwrap()
+            else {
                 panic!("expected editor result");
             };
             assert_eq!(message, format!("{}|{code}", original.id()));

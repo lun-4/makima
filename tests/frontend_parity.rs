@@ -649,7 +649,7 @@ fn root_turn_fires_autocmd(frontend: Frontend) {
 assert(makima.api.create_autocmd("{TURN_END}", {{
   callback = function(ev)
     if ev.data.parent_id then return end
-    makima.ui.flash(assert(makima.json.encode({{
+    makima.notify(assert(makima.json.encode({{
       event = ev.event,
       session_id = ev.data.session_id,
       status = ev.data.status,
@@ -1087,7 +1087,7 @@ assert(makima.api.create_autocmd({{ "{TURN_START}", "{TURN_END}" }}, {{
   callback = function(ev)
     local snapshot, err = makima.session.read({{ session = "{id}" }})
     assert(snapshot, err)
-    makima.ui.flash(assert(makima.json.encode({{ event = ev.event, usage = snapshot.usage }})))
+    makima.notify(assert(makima.json.encode({{ event = ev.event, usage = snapshot.usage }})))
   end,
 }}))
 "#,
@@ -1691,7 +1691,7 @@ makima.api.register_command({{
 }})
 makima.api.register_command({{
   name = "{RESUME_COMMAND}", tui_only = false,
-  handler = function() makima.ui.flash(assert(makima.json.encode("{RESUME_OUTPUT}"))) end,
+  handler = function() makima.notify(assert(makima.json.encode("{RESUME_OUTPUT}"))) end,
 }})
 makima.api.register_tool({{
   name = "{RESUME_TOOL}", description = "Runs a command after recovery", resumable = true,

@@ -5,11 +5,11 @@ use super::task::{
     lock_cell, resolve_root_buf, run_detached,
 };
 use super::tool_call::strip_traceback;
-use super::{CANCELLED_MSG, HANDLER_TIMEOUT_MSG, LiveCtx};
+use super::{CANCELLED_MSG, HANDLER_TIMEOUT_MSG, LiveCtx, committed_plugin_generation};
 use crate::agent_errors::AgentApiError;
 use crate::api::registry::release_keys;
 use crate::api::util::ctx::LuaCtx;
-use crate::orchestration::TrustedTarget;
+use crate::orchestration::{PluginAuthority, TrustedTarget, plugin_authority};
 use makima_agent::cancel::CancelToken;
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::{CurrentManagedTurn, SharedBuf};
@@ -32,7 +32,7 @@ pub(crate) struct PendingAsyncTask {
     pub deadline: Option<Instant>,
     pub live_ctx: Option<LiveCtx>,
     pub owner: Option<Arc<BufsClaim>>,
-    pub plugin_grant: Option<(Arc<str>, Arc<crate::orchestration::PluginAuthority>)>,
+    pub plugin_grant: Option<(Arc<str>, Arc<PluginAuthority>)>,
     pub managed_turn: Option<CurrentManagedTurn>,
     pub ancestors: Arc<[u64]>,
     pub delegated_tool: Option<DelegatedTool>,
@@ -46,6 +46,13 @@ pub(crate) enum TaskCall {
     Plain,
     /// Timer fires pass their id as the first argument.
     Timer(u64),
+    /// A toast's `on_close` gets its close reason. It runs only while the
+    /// copy of {plugin} that registered it, by load {generation}, is live.
+    Close {
+        plugin: Arc<str>,
+        generation: u64,
+        reason: &'static str,
+    },
     /// Event callbacks get a trusted ctx for the pinned target, or nothing
     /// when the event has no agent.
     Event {
@@ -154,7 +161,7 @@ pub(super) fn spawn_deferred_callback(
     gate: &Rc<InflightGate>,
     cb: DeferredCallback,
 ) {
-    let owner = crate::orchestration::plugin_authority(lua, cb.plugin.clone());
+    let owner = plugin_authority(lua, cb.plugin.clone());
     let lua = lua.clone();
     let gate = Rc::clone(gate);
     ex.spawn(async move {
@@ -242,6 +249,7 @@ pub(super) async fn run_work_fn(
     let fut = match call {
         TaskCall::Plain => func.call_async::<LuaValue>(()),
         TaskCall::Timer(id) => func.call_async::<LuaValue>((*id,)),
+        TaskCall::Close { reason, .. } => func.call_async::<LuaValue>(*reason),
         TaskCall::Event {
             plugin,
             incarnation,
@@ -274,7 +282,7 @@ pub(super) fn spawn_async_task(
     ex: &Rc<smol::LocalExecutor<'_>>,
     gate: &Rc<InflightGate>,
     callbacks: &Rc<InflightGate>,
-    task: PendingAsyncTask,
+    mut task: PendingAsyncTask,
 ) {
     if task.cancel.is_cancelled() {
         tracing::debug!(
@@ -295,6 +303,16 @@ pub(super) fn spawn_async_task(
             None => Some(g.acquire().await),
         };
         let _callback = callback;
+        if let TaskCall::Close {
+            plugin, generation, ..
+        } = &task.call
+        {
+            let Some(owner) = live_copy(&lua, plugin, *generation) else {
+                release_keys(&lua, [task.work_fn]);
+                return;
+            };
+            task.plugin_grant = Some((Arc::clone(plugin), owner));
+        }
 
         let mut cell = TaskCell::new(task.cancel.clone(), task.deadline, task.live_ctx.clone());
         cell.managed_turn = task.managed_turn;
@@ -315,9 +333,9 @@ pub(super) fn spawn_async_task(
             cell.set_plugin_origin(owner.plugin_origin.clone());
             cell.plugin_owner = owner.plugin_owner.clone();
         }
-        if let Some((plugin, owner)) = task.plugin_grant {
-            cell.set_plugin_origin(Some((plugin, owner.generation())));
-            cell.plugin_owner = Some(owner);
+        if let Some((plugin, owner)) = &task.plugin_grant {
+            cell.set_plugin_origin(Some((Arc::clone(plugin), owner.generation())));
+            cell.plugin_owner = Some(Arc::clone(owner));
         }
         let scope = TaskScope::new(&lua, cell);
         let handle = Arc::clone(scope.handle());
@@ -333,6 +351,9 @@ pub(super) fn spawn_async_task(
             match &task.call {
                 TaskCall::Event { plugin, event, .. } if !task.cancel.is_cancelled() => {
                     tracing::warn!(error = %e, %plugin, %event, "autocmd callback failed");
+                }
+                TaskCall::Close { plugin, reason, .. } => {
+                    tracing::warn!(error = %e, %plugin, reason, "toast on_close failed");
                 }
                 _ => {
                     let tool_id = task.live_ctx.as_ref().map(|l| l.tool_use_id.as_str());
@@ -362,6 +383,14 @@ pub(super) fn spawn_async_task(
         release_keys(&lua, [task.work_fn]);
     })
     .detach();
+}
+
+/// {plugin}'s authority, if its copy at load {generation} is the live one.
+/// An unload revokes the authority, and a reload commits a later generation.
+fn live_copy(lua: &Lua, plugin: &Arc<str>, generation: u64) -> Option<Arc<PluginAuthority>> {
+    let owner = plugin_authority(lua, Arc::clone(plugin));
+    (owner.is_alive() && committed_plugin_generation(lua, plugin) == Some(generation))
+        .then_some(owner)
 }
 
 /// Barrier for load/clear ops: drains queued `makima.async.run` tasks and

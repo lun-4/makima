@@ -1,4 +1,5 @@
 pub(crate) mod arg_completion;
+pub(crate) mod bar;
 pub(crate) mod btw_modal;
 pub(crate) mod code_view;
 mod coherent_completion;
@@ -26,16 +27,16 @@ pub mod queue_panel;
 pub(crate) mod scrollbar;
 pub(crate) mod search_modal;
 pub(crate) mod split_layout;
-pub mod status_bar;
 pub(crate) mod streaming_content;
 pub(crate) mod theme_picker;
 pub(crate) mod thinking;
+pub(crate) mod toasts;
 pub(crate) mod tool_display;
 mod truncate;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{KeyEvent, KeyModifiers};
 use makima_agent::{
@@ -216,13 +217,15 @@ impl ExitRequest {
 pub enum Status {
     Idle,
     Streaming,
-    Error { message: String, since: Instant },
+    /// The last run failed; its message went out as a notice.
+    Error {
+        since: Instant,
+    },
 }
 
 impl Status {
-    pub fn error(message: String) -> Self {
+    pub fn error() -> Self {
         Self::Error {
-            message,
             since: Instant::now(),
         }
     }
@@ -246,7 +249,22 @@ impl PartialEq for Status {
 pub struct RetryInfo {
     pub attempt: u32,
     pub message: String,
-    pub deadline: Instant,
+    /// The deadline as unix milliseconds, taken once so every view of it
+    /// agrees.
+    pub deadline_ms: u64,
+}
+
+impl RetryInfo {
+    pub fn new(attempt: u32, message: String, delay: Duration) -> Self {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
+        Self {
+            attempt,
+            message,
+            deadline_ms: now_ms + delay.as_millis() as u64,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

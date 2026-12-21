@@ -1662,6 +1662,42 @@ fn graph_events_tag_every_actor_and_end_with_the_graph() {
     });
 }
 
+/// A child runs from its commit on, so a graph subscriber that arrives while
+/// the child's publication waits on the journal still hears it.
+#[test]
+fn graph_events_reach_a_child_still_publishing() {
+    receipt_test(async {
+        let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
+        let (writer, syncing, release, _directory) = ReceiptGate::writer(
+            |record| matches!(record, Record::Agent { d, .. } if d.parent.is_some()),
+        );
+        manager.journal().bind_writer(writer).unwrap();
+        let root = plain_root(&manager).await.unwrap();
+        let spawning = manager.clone();
+        let (done, spawned) = flume::bounded(1);
+        smol::spawn(async move {
+            let child = trusted_child(&spawning, &root, AgentMetadata::default(), Vec::new());
+            let _ = done.send(child.await);
+        })
+        .detach();
+        syncing.recv_async().await.unwrap();
+        let events = manager.subscribe_events(GRAPH_SUBSCRIBER).unwrap();
+        drop(release);
+        let child = spawned.recv_async().await.unwrap().unwrap();
+        let actor = child.actor().unwrap();
+        let actor_events = actor.subscribe_events();
+        actor.close();
+        while !matches!(
+            actor_events.recv_async().await.unwrap(),
+            ActorEvent::Close { .. }
+        ) {}
+        assert!(events.events.try_iter().any(|(agent_id, event)| {
+            agent_id == child.id() && matches!(event, ActorEvent::Close { .. })
+        }));
+        manager.shutdown(HANG_GUARD).await;
+    });
+}
+
 /// A temporary child and its temporary grandchild run turns, spawn, change
 /// config through both commit paths, and are charged without a single agent
 /// record, history, or state record, stay out

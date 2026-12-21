@@ -1,6 +1,10 @@
 use super::*;
 use crate::BUNDLE;
+use makima_lua::InputPrefix;
 use test_case::test_case;
+
+/// Long enough that a second Esc always lands in the double-Esc window.
+const LONG_FLASH_MS: u64 = 3_600_000;
 
 #[test_case(Mode::Plan,  true  ; "plan_mode_tooldone_opens_form")]
 #[test_case(Mode::Build, false ; "build_mode_tooldone_no_form")]
@@ -95,7 +99,7 @@ fn plan_submit_builtin_empty_file_does_not_show_form() {
     assert!(app.run_builtin(BuiltinAction::PlanSubmit).is_empty());
     assert!(!app.plan_form.is_visible());
     assert!(!app.state.plan.is_ready());
-    assert!(app.status_bar.flash_text().is_some());
+    assert!(app.last_notice().is_some());
 }
 
 #[test_case(None, true, &[], &[], false; "inherited_registered")]
@@ -613,9 +617,30 @@ fn plan_model_picker_stages_without_switching(row: bool) {
     assert!(app.model_picker_purpose == ModelPickerPurpose::Session);
 }
 
+#[test_case(false, false, Some(ModelPickerPurpose::Session) ; "no_plan")]
+#[test_case(true, false, Some(ModelPickerPurpose::PlanImplementation) ; "plan_form")]
+#[test_case(true, true, None ; "approval_pending")]
+fn model_picker_action_respects_plan_form(
+    plan: bool,
+    approval_pending: bool,
+    purpose: Option<ModelPickerPurpose>,
+) {
+    let (_tmp, mut app, _target) = model_options_app(false, plan);
+    app.plan_approval_pending = approval_pending;
+    let actions = app.run_builtin(BuiltinAction::ModelPicker);
+    assert_eq!(app.model_picker.is_open(), purpose.is_some());
+    match purpose {
+        Some(purpose) => {
+            assert!(matches!(actions.as_slice(), [Action::RefreshModels]));
+            assert!(app.model_picker_purpose == purpose);
+        }
+        None => assert!(actions.is_empty()),
+    }
+}
+
 #[test_case(false ; "root")]
 #[test_case(true ; "child")]
-fn plan_model_chip_stages_without_switching(child: bool) {
+fn plan_model_picker_action_stages_without_switching(child: bool) {
     let (_tmp, mut app, target) = model_options_app(child, true);
     let original = target
         .effective_config()
@@ -625,7 +650,7 @@ fn plan_model_chip_stages_without_switching(child: bool) {
     let root = app.root_config().model_selection();
     let persisted = model_persistence(&app);
     assert!(matches!(
-        click_target(&mut app, ClickTarget::ModelChip).as_slice(),
+        app.run_builtin(BuiltinAction::ModelPicker).as_slice(),
         [Action::RefreshModels]
     ));
     assert!(app.model_picker.is_open());
@@ -890,7 +915,7 @@ fn pending_plan_footer_blocks_space_and_requests_cancellation() {
     assert!(click_target(&mut app, ClickTarget::KeyHint(key(KeyCode::Char(' ')))).is_empty());
     assert!(!app.plan_form.parallel());
     assert_eq!(rendered_plan_rows(&mut app), before);
-    assert!(click_target(&mut app, ClickTarget::ModelChip).is_empty());
+    assert!(app.run_builtin(BuiltinAction::ModelPicker).is_empty());
     assert!(!app.model_picker.is_open());
     assert!(matches!(
         click_target(&mut app, ClickTarget::KeyHint(key(KeyCode::Esc))).as_slice(),
@@ -1249,7 +1274,7 @@ fn dead_host_override_falls_back_to_builtin() {
 #[test]
 fn streaming_cancel_wins_over_esc_override() {
     let mut app = streaming_app();
-    app.status_bar.flash_duration = Duration::from_secs(3600);
+    app.ui_config.flash_duration_ms = LONG_FLASH_MS;
     app.last_esc = Some(Instant::now());
     let _probe = install_override(&mut app, KeyCode::Esc, KeyModifiers::NONE);
 
@@ -1294,7 +1319,7 @@ fn bash_prefix_overrides_mode() {
     let mut app = test_app();
 
     app.input_box.set_input("! ls".into());
-    assert_eq!(&*app.mode_label().0, "[BASH]");
+    assert_eq!(session_view(&app).input_prefix, Some(InputPrefix::Bash));
 
     app.update(Msg::Key(key(KeyCode::BackTab)));
     assert_eq!(
@@ -1304,7 +1329,8 @@ fn bash_prefix_overrides_mode() {
     );
 
     app.input_box.set_input("ls".into());
-    assert_eq!(&*app.mode_label().0, "[BUILD]");
+    assert_eq!(session_view(&app).input_prefix, None);
+    assert_eq!(agent_view(&app, 0).mode.id, Mode::Build.id_key());
 }
 
 #[test]
@@ -1325,11 +1351,10 @@ fn model_switch_updates_active_run_status() {
         app.run_id,
     ));
 
-    let status = rendered_rows(&mut app, 120, 24).pop().expect("status row");
+    let view = agent_view(&app, 0);
 
-    assert!(status.contains(SWITCHED_MODEL_SPEC));
-    assert!(status.contains(&makima_providers::format_tokens(expected_context_window)));
-    assert!(!status.contains(&makima_providers::format_tokens(INITIAL_CONTEXT_WINDOW)));
+    assert_eq!(view.model.id, SWITCHED_MODEL_SPEC);
+    assert_eq!(view.context.window, expected_context_window);
 }
 
 /// Workflow sessions have synthetic ids that no ToolDone matches, so
@@ -1702,17 +1727,17 @@ fn below_split_reserves_bottom_and_suppresses_input() {
 }
 
 /// `carve` already tests the per-direction geometry; this pins the app wiring:
-/// a split shrinks the chat while the full-width status bar stays put. Below is
+/// a split shrinks the chat while the full-width bottom bar stays put. Below is
 /// tested separately since it also hides the input box.
 #[test_case(makima_lua::Split::Above ; "above")]
 #[test_case(makima_lua::Split::Left ; "left")]
 #[test_case(makima_lua::Split::Right ; "right")]
-fn non_below_split_reserves_band_and_keeps_status_full_width(dir: makima_lua::Split) {
+fn non_below_split_reserves_band_and_keeps_bottom_bar_full_width(dir: makima_lua::Split) {
     let mut app = test_app();
     let (msg_before, _b, _s, _i, _sp) = app.layout_geometry(TEST_AREA);
 
     open_split_window(&mut app, dir);
-    let (msg_after, _bottom, status_after, _input, splits) = app.layout_geometry(TEST_AREA);
+    let (msg_after, _bottom, bar_after, _input, splits) = app.layout_geometry(TEST_AREA);
 
     assert!(splits.rect(dir).is_some(), "split must reserve a band");
     assert!(
@@ -1720,8 +1745,8 @@ fn non_below_split_reserves_band_and_keeps_status_full_width(dir: makima_lua::Sp
         "chat must shrink to make room for the split",
     );
     assert_eq!(
-        status_after.width, TEST_AREA.width,
-        "status bar stays full width regardless of the split",
+        bar_after.width, TEST_AREA.width,
+        "the bottom bar stays full width regardless of the split",
     );
 }
 
@@ -1992,8 +2017,7 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
 #[test_case(false, true ; "child_busy")]
 #[test_case(true, false ; "root_busy")]
 #[test_case(true, true ; "both_busy")]
-fn focused_status_render_does_not_leak_root_state(root_busy: bool, child_busy: bool) {
-    const ROOT_ERROR: &str = "root-only error";
+fn subagent_view_does_not_leak_root_state(root_busy: bool, child_busy: bool) {
     const CHILD_MODEL: &str = "child-model";
     let mut app = with_subagent(
         if root_busy {
@@ -2006,21 +2030,24 @@ fn focused_status_render_does_not_leak_root_state(root_busy: bool, child_busy: b
     app.status = if root_busy {
         Status::Streaming
     } else {
-        Status::error(ROOT_ERROR.into())
+        Status::error()
     };
     app.run_model = Some(ModelId::new(TEST_MODEL_PROVIDER, "old-root-model"));
     app.chats[1].model_id = Some(ModelId::new(TEST_MODEL_PROVIDER, CHILD_MODEL));
     if !child_busy {
         app.chats[1].mark_finished(DisplayRole::Done, DONE_TEXT);
     }
-    let main = rendered_rows(&mut app, 160, 30).pop().unwrap();
-    assert_eq!(main.contains(ROOT_ERROR), !root_busy);
-    assert_eq!(main.contains("[switch queued]"), root_busy);
+    assert_eq!(agent_view(&app, 0).model.switch_queued, root_busy);
     app.active_chat = 1;
-    let child = rendered_rows(&mut app, 160, 30).pop().unwrap();
-    assert!(!child.contains(ROOT_ERROR));
-    assert!(!child.contains("[switch queued]"));
-    assert!(child.contains(CHILD_MODEL));
+    let child = agent_view(&app, 1);
+    assert!(!child.model.switch_queued);
+    assert!(child.model.id.ends_with(CHILD_MODEL), "{}", child.model.id);
+    assert_eq!(
+        child.status == AgentStatus::Streaming,
+        child_busy,
+        "{:?}",
+        child.status
+    );
     assert_eq!(app.focused_streaming(), child_busy);
 }
 
@@ -2097,11 +2124,11 @@ fn double_esc_in_subagent_cancels_subagent() {
 }
 
 #[test]
-fn single_or_stale_esc_in_subagent_flashes() {
+fn single_or_stale_esc_in_subagent_notifies() {
     let mut app = app_with_active_subagent();
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
     assert!(actions.is_empty());
-    assert_eq!(app.status_bar.flash_text().unwrap(), FLASH_CANCEL);
+    assert_eq!(app.last_notice().unwrap(), FLASH_CANCEL);
 
     app.last_esc = Some(Instant::now().checked_sub(Duration::from_secs(10)).unwrap());
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));

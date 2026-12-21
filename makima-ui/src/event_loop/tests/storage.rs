@@ -2,31 +2,35 @@ use std::sync::Arc;
 
 use makima_storage::store::fault::FaultStore;
 use makima_storage::store::{self, StoreStatus};
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
 use test_case::test_case;
 
 use super::super::lifecycle::NEW_SESSION_ACTION;
 use super::super::runtime::disconnected_flash;
+use super::bars::{BARS_PLUGIN, draw, load_builtins, publish, row};
 use super::*;
-use crate::components::status_bar::STORAGE_DISCONNECTED_LABEL;
 
-/// Wide enough for the chips and a short refusal; a narrower bar shrinks
-/// the refusal first.
+/// Wide enough for the bar's items and a short refusal; a narrower bar
+/// shrinks the refusal first.
 const WIDTH: u16 = 200;
-const HEIGHT: u16 = 12;
 const OUTAGE_SINCE_MS: u64 = 1;
+const STORAGE_DISCONNECTED: &str = "storage disconnected";
 
-fn status_line(event_loop: &mut EventLoop<'_>) -> String {
-    let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
-    terminal
-        .draw(|frame| event_loop.sessions[0].app.view(frame))
-        .unwrap();
-    crate::components::buffer_text(terminal.backend().buffer())
+/// Runs {test} with the `bars` plugin drawing the bars.
+fn with_bars(test: impl FnOnce(&mut EventLoop<'_>, &PluginHost)) {
+    let mut harness = RuntimeHarness::new();
+    load_builtins(&mut harness, &[BARS_PLUGIN]);
+    run_event_loop_with_host(harness, |harness| harness.runtime(harness.session()), test);
 }
 
-fn shows_outage(event_loop: &mut EventLoop<'_>) -> bool {
-    status_line(event_loop).contains(STORAGE_DISCONNECTED_LABEL)
+/// The top bar, as the `bars` plugin draws it from the published views.
+fn top_line(event_loop: &mut EventLoop<'_>, host: &PluginHost) -> String {
+    publish(event_loop, host);
+    let buffer = draw(&mut event_loop.sessions[0].app, WIDTH);
+    row(&buffer, 0)
+}
+
+fn shows_outage(event_loop: &mut EventLoop<'_>, host: &PluginHost) -> bool {
+    top_line(event_loop, host).contains(STORAGE_DISCONNECTED)
 }
 
 /// A tab opened, or put in place of another, during an outage starts with
@@ -69,7 +73,7 @@ fn tab_opened_during_an_outage_shows_it(replace: bool) {
 #[test]
 fn storage_refusal_shows_why_storage_is_disconnected() {
     const REFUSAL: &str = "storage token rejected";
-    with_event_loop(|event_loop| {
+    with_bars(|event_loop, host| {
         let fault = Arc::new(FaultStore::new(event_loop.ctx.storage.store().unwrap()));
         watch_storage_status(fault.clone(), event_loop.internal_tx.clone());
         fault.set_status(Some(StoreStatus::Disconnected {
@@ -80,7 +84,7 @@ fn storage_refusal_shows_why_storage_is_disconnected() {
             event_loop.sessions[0].app.storage_refusal.is_some()
         });
 
-        assert!(status_line(event_loop).contains(REFUSAL));
+        assert!(top_line(event_loop, host).contains(REFUSAL));
 
         fault.set_refusal(None);
         fault.set_status(None);
@@ -89,17 +93,17 @@ fn storage_refusal_shows_why_storage_is_disconnected() {
                 && event_loop.sessions[0].app.storage_refusal.is_none()
         });
 
-        assert!(!status_line(event_loop).contains(REFUSAL));
+        assert!(!top_line(event_loop, host).contains(REFUSAL));
     });
 }
 
 #[test]
 fn storage_status_transition_marks_dirty() {
-    with_event_loop(|event_loop| {
+    with_bars(|event_loop, host| {
         let fault = Arc::new(FaultStore::new(event_loop.ctx.storage.store().unwrap()));
         store::install(&event_loop.ctx.storage, fault.clone());
         watch_storage_status(fault.clone(), event_loop.internal_tx.clone());
-        assert!(!shows_outage(event_loop));
+        assert!(!shows_outage(event_loop, host));
 
         fault.set_status(Some(StoreStatus::Disconnected {
             since_ms: OUTAGE_SINCE_MS,
@@ -108,14 +112,14 @@ fn storage_status_transition_marks_dirty() {
             event_loop.sessions[0].app.storage_status != StoreStatus::Connected
         });
 
-        assert!(shows_outage(event_loop));
+        assert!(shows_outage(event_loop, host));
 
         fault.set_status(None);
         pump_until(event_loop, |event_loop| {
             event_loop.sessions[0].app.storage_status == StoreStatus::Connected
         });
 
-        assert!(!shows_outage(event_loop));
+        assert!(!shows_outage(event_loop, host));
     });
 }
 
@@ -145,7 +149,7 @@ fn new_session_during_an_outage_says_why_and_leaves_the_tab() {
 
         let expected = disconnected_flash(NEW_SESSION_ACTION);
         let app = &event_loop.sessions[0].app;
-        assert_eq!(app.status_bar.flash_text(), Some(expected.as_str()));
+        assert_eq!(app.notices().last(), Some(&Notice::error(expected)));
         assert_eq!(event_loop.sessions[0].id(), old);
         reconnect(&fault);
         let stored: Vec<_> = AppSession::list_all(&storage)

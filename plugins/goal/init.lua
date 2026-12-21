@@ -1,5 +1,8 @@
 local reducer = require("goal_reducer")
 local KEY = "goal"
+local BAR_ORDER = 55
+local BAR_PRIORITY = 20
+local BADGE_COLOR = "#FFD700"
 local VERBS = {
   { name = "pause", description = "Pause the active goal" },
   { name = "resume", description = "Resume a paused goal" },
@@ -33,17 +36,31 @@ local function describe(record)
   return status
 end
 
-local function update_badge(ctx, state)
+local function update_badge(root, state)
   local record = state and state.record
-  local spans = {}
+  local id = KEY .. ":" .. root:id()
+  local ok, err
   if record and record.state == "active" then
     local progress = reducer.progress(record)
     if state.exposed and state.exposed.scope == record.scope then
       progress = progress + 1
     end
-    spans[1] = { string.format("goal:%d/10", progress), "#FFD700" }
+    local ref
+    ref, err = root:ref()
+    if ref then
+      ok, err = makima.ui.bar.set(id, {
+        bar = "bottom",
+        side = "right",
+        order = BAR_ORDER,
+        priority = BAR_PRIORITY,
+        truncate = "end",
+        content = { { string.format("goal:%d/10", progress), BADGE_COLOR } },
+        scope = { agent = ref },
+      })
+    end
+  else
+    ok, err = makima.ui.bar.clear(id)
   end
-  local ok, err = makima.ui.set_root_status_content(ctx, spans)
   if not ok then
     makima.log.warn("Goal status: " .. tostring(err))
   end
@@ -123,14 +140,14 @@ local function reconcile(root, ctx, trigger, argument)
     -- A durable write may already have committed; the next inspection must
     -- recover the authoritative record, not reuse a potentially older cache.
     sessions[root_id] = nil
-    update_badge(ctx, nil)
+    update_badge(root, nil)
     return nil, err
   end
   if trigger == "closing" then
     sessions[root_id] = nil
-    update_badge(ctx, nil)
+    update_badge(root, nil)
   elseif not verb then
-    update_badge(ctx, state)
+    update_badge(root, state)
   end
   if trigger == "idle" and result.wake and state.eligible and state.eligible == boundary_turn then
     state.eligible = nil
@@ -225,20 +242,20 @@ makima.api.register_command({
   handler = function(opts, ctx)
     local root, root_err = root_session(ctx)
     if not root then
-      makima.ui.flash(root_err)
+      makima.notify(root_err)
       return
     end
     local argument = reducer.trim(opts.args or "")
     local state, notice, verb = reconcile(root, ctx, "command", argument)
     if not state or notice then
-      makima.ui.flash("Goal: " .. tostring(notice))
+      makima.notify("Goal: " .. tostring(notice))
       return
     end
     if not verb then
       if argument == "pause" or argument == "clear" then
         root:remove_tool(ctx, KEY)
       end
-      makima.ui.flash(describe(state.record))
+      makima.notify(describe(state.record))
       return
     end
     local record = state.record
@@ -251,13 +268,13 @@ makima.api.register_command({
         if not paused then
           message = message .. "; could not pause the record: " .. tostring(pause_err)
         end
-        makima.ui.flash(message)
+        makima.notify(message)
         return
       end
     else
       root:remove_tool(ctx, KEY)
     end
-    update_badge(ctx, state)
+    update_badge(root, state)
     local announcement = "[system: goal " .. verb .. " to " .. string.format("%q", record.objective)
     if record.state == "active" then
       announcement = announcement .. "; use the goal tool]"
@@ -267,9 +284,9 @@ makima.api.register_command({
     -- No turn or queue entry is reserved by attachment or record publication.
     local sent, send_err = root:send(ctx, announcement, { when = "join" })
     if not sent then
-      makima.ui.flash("Goal is " .. record.state .. " but its announcement was not queued: " .. tostring(send_err))
+      makima.notify("Goal is " .. record.state .. " but its announcement was not queued: " .. tostring(send_err))
     elseif record.state == "capped" then
-      makima.ui.flash("Goal allowance exhausted; use /goal resume to extend it.")
+      makima.notify("Goal allowance exhausted; use /goal resume to extend it.")
     end
   end,
 })

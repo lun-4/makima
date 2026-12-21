@@ -25,7 +25,7 @@ const MOUSE_BINDS: &[(&str, &str)] = &[
         "Jump the scrollbar thumb to that row",
     ),
     (
-        "Click a status or top bar chip",
+        "Click a top or bottom bar item",
         "Open its menu, picker, or action",
     ),
     ("Click a picker or menu row", "Select and confirm that row"),

@@ -926,7 +926,7 @@ fn lost_session_says_why_and_is_resumable_only_if_it_exists(deleted: bool) {
     } else {
         LOCK_LOST_MSG
     };
-    assert_eq!(runtime.app.status_bar.flash_text(), Some(notice));
+    assert_eq!(runtime.app.notices().last(), Some(&Notice::error(notice)));
     let mut terminal = test_tty();
     let report = event_loop_on(&mut harness, runtime, &mut terminal).shutdown();
     let resumable = report.resumable().map(|(session, _)| session);
@@ -1288,7 +1288,7 @@ fn double_reset_leaves_no_orphan_session() {
         event_loop.request_replacement(0, reset_request(event_loop));
         event_loop.request_replacement(0, reset_request(event_loop));
         pump_until(event_loop, |event_loop| {
-            event_loop.sessions[0].app.status_bar.flash_text() == Some(REPLACEMENT_IN_PROGRESS)
+            event_loop.sessions[0].app.last_notice() == Some(REPLACEMENT_IN_PROGRESS)
         });
         pump_until(event_loop, |_| !entered.is_empty());
         release.send(()).unwrap();
@@ -1315,10 +1315,7 @@ fn prompt_typed_during_a_replacement_moves_to_the_new_session() {
         let runtime = &mut event_loop.sessions[0];
         runtime.app.input_box.set_input(DRAFT.into());
         runtime.update(Msg::Key(crate::components::key(KeyCode::Enter)));
-        assert_eq!(
-            runtime.app.status_bar.flash_text(),
-            Some(REPLACEMENT_IN_PROGRESS)
-        );
+        assert_eq!(runtime.app.last_notice(), Some(REPLACEMENT_IN_PROGRESS));
         assert_eq!(runtime.app.input_box.buffer.value(), DRAFT);
         assert_eq!(
             runtime.submit_text(DRAFT.into()).err().as_deref(),
@@ -1331,7 +1328,7 @@ fn prompt_typed_during_a_replacement_moves_to_the_new_session() {
         });
         let app = &event_loop.sessions[0].app;
         assert_eq!(app.input_box.buffer.value(), DRAFT);
-        assert_eq!(app.status_bar.flash_text(), Some(DRAFT_CARRIED));
+        assert_eq!(app.last_notice(), Some(DRAFT_CARRIED));
     });
 }
 
@@ -1383,10 +1380,7 @@ fn enter_right_after_new_is_held_before_defaults_load() {
         let runtime = &mut event_loop.sessions[0];
         runtime.app.input_box.set_input(DRAFT.into());
         runtime.update(Msg::Key(crate::components::key(KeyCode::Enter)));
-        assert_eq!(
-            runtime.app.status_bar.flash_text(),
-            Some(REPLACEMENT_IN_PROGRESS)
-        );
+        assert_eq!(runtime.app.last_notice(), Some(REPLACEMENT_IN_PROGRESS));
         let (manager, root) = runtime.handles.manager_and_root();
         let snapshot = manager.actor(root).unwrap().snapshot();
         assert!(snapshot.active_turn.is_none());

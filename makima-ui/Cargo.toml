@@ -55,6 +55,7 @@ makima-plugins = { workspace = true }
 makima-storage = { workspace = true, features = ["test-support"] }
 test-case = { workspace = true }
 tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }
 criterion = { workspace = true }
 
 # `cargo bench` would otherwise build the unit tests in the bench profile,

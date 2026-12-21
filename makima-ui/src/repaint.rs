@@ -126,6 +126,12 @@ impl<T> Watch<T> {
     pub fn get(&self) -> Option<&T> {
         self.0.as_deref()
     }
+
+    /// The value as its own `Arc`, for a caller that borrows it while it
+    /// mutates the watch's owner.
+    pub fn shared(&self) -> Option<Arc<T>> {
+        self.0.clone()
+    }
 }
 
 impl<T> Default for Watch<T> {
@@ -187,6 +193,15 @@ impl Cadence {
         Self {
             frame: Some(frame),
             paint: None,
+        }
+    }
+
+    /// Motion that owes its next frame in `frame`: a second-precision label
+    /// whose next second is due sooner than a whole [`AGE_FRAME`].
+    pub fn paint_in(frame: Duration) -> Self {
+        Self {
+            frame: Some(frame),
+            paint: Some(frame),
         }
     }
 

@@ -30,10 +30,12 @@ use crate::api::timer::TimerStore;
 use crate::api::tool::{
     LocalCallbacks, LuaTool, MutablePathSpec, PermissionScopeSpec, resolve_rules,
 };
-use crate::api::ui::{ClickRegions, HintStore, StatusContentStore};
+use crate::api::ui::HintStore;
+use crate::api::ui::bar::{self, BarStore, BarWriter};
+use crate::api::ui::toast::{self, ToastStore, ToastWriter};
 use crate::api::util::command::{
     CommandEntry, CommandGenerationMap, CommandHandlerMap, HintWriter, PendingCommandMap,
-    RetiredCommandHandlerMap, StatusContentWriter, UiAction,
+    RetiredCommandHandlerMap, UiAction,
 };
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::lua_serde::from_lua;
@@ -119,10 +121,21 @@ pub(crate) fn loading_plugin_is(lua: &Lua, plugin: &str) -> bool {
         .is_some_and(|loading| loading.0.as_ref() == plugin)
 }
 
+/// The plugin whose load is running its main chunk.
+pub(crate) fn loading_plugin(lua: &Lua) -> Option<Arc<str>> {
+    lua.app_data_ref::<LoadingPlugin>()
+        .map(|loading| Arc::clone(&loading.0))
+}
+
 pub(crate) fn loading_plugin_generation(lua: &Lua, plugin: &str) -> Option<u64> {
     lua.app_data_ref::<LoadingPlugin>()
         .filter(|loading| loading.0.as_ref() == plugin)
         .map(|loading| loading.1)
+}
+
+/// The load generation of {plugin}'s committed copy.
+pub(crate) fn committed_plugin_generation(lua: &Lua, plugin: &str) -> Option<u64> {
+    lua.app_data_ref::<SessionOptionStore>()?.committed(plugin)
 }
 
 pub(crate) fn require_plugin_load(lua: &Lua, plugin: &str, api: &str) -> mlua::Result<()> {
@@ -172,7 +185,8 @@ impl LuaRuntime {
         command_generations: Arc<Mutex<CommandGenerationMap>>,
         keymap_writer: KeymapWriter,
         hint_writer: HintWriter,
-        status_content_writer: StatusContentWriter,
+        bar_writer: BarWriter,
+        toast_writer: ToastWriter,
         jit: bool,
         plugin_rules: Arc<PluginRuleStore>,
         session_options: makima_agent::session::coordinator::SessionOptionCatalog,
@@ -263,10 +277,9 @@ impl LuaRuntime {
         lua.set_app_data(keymap_writer);
         lua.set_app_data(HintStore::new());
         lua.set_app_data(hint_writer);
-        lua.set_app_data(StatusContentStore::new());
-        lua.set_app_data(ClickRegions::default());
         lua.set_app_data(crate::api::ui::label::LabelPolicies::default());
-        lua.set_app_data(status_content_writer);
+        lua.set_app_data(BarStore::new(bar_writer));
+        lua.set_app_data(ToastStore::new(toast_writer));
         lua.set_app_data(Arc::clone(&registry));
         lua.set_app_data(Arc::clone(&modes));
         if let Some(state_dir) = state_dir {
@@ -706,6 +719,7 @@ impl LuaRuntime {
             .map_or(1, |store| store.next_generation(&name));
         let registrations =
             PluginRegistrations::begin(&self.lua, &name, generation).map_err(map_err)?;
+        bar::begin_load(&self.lua, &name, generation);
         let published = async {
             let require_root = plugin_dir.as_ref().map(|d| d.join("lua"));
             // Global and project config share one root, so a plugin sees the
@@ -756,6 +770,9 @@ impl LuaRuntime {
         .await;
         if let Err(error) = published {
             self.abort_candidate_jobs(&name, generation);
+            bar::abort_load(&self.lua, &name, generation);
+            toast::abort_load(&self.lua, &name, generation);
+            crate::api::top::abort_notify_load(&self.lua, &name, generation);
             registrations.discard(&self.lua);
             return Err(error);
         }
@@ -771,6 +788,9 @@ impl LuaRuntime {
         if let Some(mut store) = self.lua.app_data_mut::<SessionOptionStore>() {
             store.commit(Arc::clone(&name), generation);
         }
+        bar::retire_older_copies(&self.lua, &name, generation);
+        toast::retire_older_copies(&self.lua, &name, generation);
+        crate::api::top::retire_older_notify_handler(&self.lua, &name, generation);
         self.commit_commands(&name, &registrations.commands);
         registrations.commit(&self.lua, &name);
         with_jobs(&self.lua, |store| {

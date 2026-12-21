@@ -1339,7 +1339,7 @@ fn closed_child_callback_posts_stay_in_the_child_chat() {
                     local child = assert(makima.agent.spawn(ctx, {{ inherit_provider = true, tools = {{}}, show = false }}))
                     assert(child:on_close(ctx, function(event, callback_ctx)
                         local ok, err = makima.ui.post(callback_ctx, "{POST}")
-                        makima.ui.flash(ok and "{ACK}" or err)
+                        makima.notify(ok and "{ACK}" or err)
                     end))
                     assert(child:close(ctx))
                 end,
@@ -1359,7 +1359,8 @@ fn closed_child_callback_posts_stay_in_the_child_chat() {
         );
         let ack = bounded_at("closed callback acknowledgement", async {
             loop {
-                if let UiAction::Flash(message) = flashes.recv_async().await.unwrap() {
+                if let UiAction::Notice { text: message, .. } = flashes.recv_async().await.unwrap()
+                {
                     break message;
                 }
             }

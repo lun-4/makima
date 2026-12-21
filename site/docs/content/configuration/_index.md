@@ -76,7 +76,7 @@ All fields are optional. Typos in field names cause an error right away.
 | `inline_images` | bool | `true` | - | Render inline images in terminals with graphics support (Kitty graphics and tmux passthrough are detected automatically without manual multiplexer flags), falling back to an [image] line when off |
 | `copy_markdown` | bool | `true` | - | Copy messages as Markdown when selecting them with the mouse. When off, the text is copied as it is drawn |
 | `notifications` | string | `auto` | - | Terminal notification method: auto, osc9, bell, or off |
-| `flash_duration_ms` | u64 | `1500` | - | Duration of flash messages (ms) |
+| `flash_duration_ms` | u64 | `1500` | - | How long host notices stay up, and the double-Esc window (ms) |
 | `typewriter_ms_per_char` | u64 | `4` | - | Typewriter effect speed (ms/char) |
 | `mouse_scroll_lines` | u32 | `3` | 1 | Lines per mouse wheel scroll |
 | `max_input_lines` | u32 | `20` | 1 | Maximum visible input lines |
@@ -321,6 +321,12 @@ makima.setup({
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
 | `allow_model` | boolean | `true` | - | Expose a `model` input that overrides the subagent model. Only disable if you do not trust callers to pick an exact model themselves. |
+
+### `plugins.toasts`
+
+| Field | Type | Default | Min | Description |
+|-------|------|---------|-----|-------------|
+| `timeout_ms` | integer | `4000` | 0 | How long an info or warn notice that sets no timeout_ms stays open, in milliseconds. 0 keeps it open. |
 
 ### `plugins.webfetch`
 
