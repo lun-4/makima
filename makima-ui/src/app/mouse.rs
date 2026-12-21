@@ -335,14 +335,17 @@ impl App {
         (Dirty::NO, vec![])
     }
 
-    /// Switches to {id}'s chat, which settles an open task switcher.
-    pub(crate) fn open_agent_chat(&mut self, id: AgentId) {
-        let index = self
-            .agent_chat_index
+    /// The chat of agent {id}, the main one included.
+    pub(super) fn chat_of(&self, id: AgentId) -> Option<usize> {
+        self.agent_chat_index
             .get(&id)
             .copied()
-            .or_else(|| (self.chats[0].agent_id == Some(id)).then_some(0));
-        if let Some(index) = index {
+            .or_else(|| (self.chats[0].agent_id == Some(id)).then_some(0))
+    }
+
+    /// Switches to {id}'s chat, which settles an open task switcher.
+    pub(crate) fn open_agent_chat(&mut self, id: AgentId) {
+        if let Some(index) = self.chat_of(id) {
             self.task_picker.close();
             self.task_picker_original = None;
             self.active_chat = index;

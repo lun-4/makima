@@ -121,7 +121,6 @@ pub enum PermissionPrompt {
         ask: AnswerKey,
         tool: ToolKey,
         scopes: Vec<String>,
-        is_subagent: bool,
         allow_scopes: Vec<String>,
         state: PromptState,
         buffer: TextBuffer,
@@ -148,18 +147,12 @@ impl PermissionPrompt {
     }
 
     #[cfg(test)]
-    pub fn open(&mut self, tool: ToolKey, scopes: Vec<String>, is_subagent: bool) {
+    pub fn open(&mut self, tool: ToolKey, scopes: Vec<String>) {
         let pending = AnswerRouter::default().register(AgentId::generate());
-        self.open_request(pending.key(), tool, scopes, is_subagent);
+        self.open_request(pending.key(), tool, scopes);
     }
 
-    pub(crate) fn open_request(
-        &mut self,
-        ask: AnswerKey,
-        tool: ToolKey,
-        scopes: Vec<String>,
-        is_subagent: bool,
-    ) {
+    pub(crate) fn open_request(&mut self, ask: AnswerKey, tool: ToolKey, scopes: Vec<String>) {
         let allow_scopes = generalized_scopes(&tool, &scopes);
         let allow_scopes = if allow_scopes == scopes {
             vec![]
@@ -170,7 +163,6 @@ impl PermissionPrompt {
             ask,
             tool,
             scopes,
-            is_subagent,
             allow_scopes,
             state: PromptState::Normal,
             buffer: TextBuffer::new(String::new()),
@@ -284,11 +276,11 @@ impl PermissionPrompt {
         false
     }
 
-    fn body_lines(&self) -> Vec<Line<'static>> {
+    /// {asker} names the agent that asks, when it needs naming.
+    fn body_lines(&self, asker: Option<&str>) -> Vec<Line<'static>> {
         let Self::Open {
             tool,
             scopes,
-            is_subagent,
             allow_scopes,
             state,
             buffer,
@@ -301,13 +293,15 @@ impl PermissionPrompt {
         let label_style = t.tool_dim;
         let value_style = Style::new().fg(t.foreground);
 
-        let mut tool_spans = vec![Span::raw("  "), Span::styled("tool  ", label_style)];
-        if *is_subagent {
-            tool_spans.push(Span::styled("[subtask] ", t.item_desc));
+        let mut lines = vec![Line::raw("")];
+        let asker = asker.map(|name| ("agent ", name.to_owned()));
+        for (label, value) in asker.into_iter().chain([("tool  ", tool.to_string())]) {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(label, label_style),
+                Span::styled(value, value_style),
+            ]));
         }
-        tool_spans.push(Span::styled(tool.to_string(), value_style));
-
-        let mut lines = vec![Line::raw(""), Line::from(tool_spans)];
         for (i, s) in scopes.iter().enumerate() {
             let label = if i == 0 { "scope " } else { "    + " };
             lines.push(Line::from(vec![
@@ -417,7 +411,7 @@ impl PermissionPrompt {
         }
     }
 
-    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> Vec<HitTarget> {
+    pub fn view(&mut self, frame: &mut Frame, area: Rect, asker: Option<&str>) -> Vec<HitTarget> {
         if !self.is_open() {
             return Vec::new();
         }
@@ -432,7 +426,7 @@ impl PermissionPrompt {
         frame.render_widget(block, area);
         frame.render_widget(Block::default().style(Style::new().bg(t.background)), inner);
 
-        let body = self.body_lines();
+        let body = self.body_lines(asker);
         let guidance_start = {
             let mut measure = Measure::new(inner.width);
             let mut row = 0u16;
@@ -527,7 +521,7 @@ impl PermissionPrompt {
     }
 
     pub fn click_guidance(&mut self, pos: ratatui::layout::Position) {
-        let Some(line) = self.body_lines().into_iter().rev().nth(1) else {
+        let Some(line) = self.body_lines(None).into_iter().rev().nth(1) else {
             return;
         };
         let Self::Open {
@@ -556,9 +550,9 @@ impl PermissionPrompt {
         buffer.set_cursor_byte_offset(index);
     }
 
-    pub fn height(&self, width: u16) -> u16 {
+    pub fn height(&self, width: u16, asker: Option<&str>) -> u16 {
         let inner_width = width.saturating_sub(2);
-        let body_rows = Paragraph::new(self.body_lines())
+        let body_rows = Paragraph::new(self.body_lines(asker))
             .wrap(Wrap { trim: false })
             .line_count(inner_width) as u16;
         body_rows + self.hint_rows().len() as u16 + 3
@@ -625,7 +619,7 @@ mod tests {
 
     fn open_prompt() -> PermissionPrompt {
         let mut prompt = PermissionPrompt::new();
-        prompt.open(ToolKey::native("bash"), vec!["execute".into()], false);
+        prompt.open(ToolKey::native("bash"), vec!["execute".into()]);
         prompt
     }
 
@@ -710,7 +704,7 @@ mod tests {
     #[test]
     fn wildcard_tool_key_opens() {
         let mut prompt = PermissionPrompt::new();
-        prompt.open(ToolKey::Wildcard, vec![], false);
+        prompt.open(ToolKey::Wildcard, vec![]);
         assert!(matches!(prompt, PermissionPrompt::Open { .. }));
     }
 
@@ -733,7 +727,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
         let mut hits = Vec::new();
         terminal
-            .draw(|frame| hits = prompt.view(frame, frame.area()))
+            .draw(|frame| hits = prompt.view(frame, frame.area(), None))
             .unwrap();
         let hit = hits
             .iter()
@@ -768,7 +762,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 60)).unwrap();
         let mut hits = Vec::new();
         terminal
-            .draw(|frame| hits = prompt.view(frame, Rect::new(2, 3, width + 2, 50)))
+            .draw(|frame| hits = prompt.view(frame, Rect::new(2, 3, width + 2, 50), None))
             .unwrap();
         let hit = hits
             .iter()
@@ -786,7 +780,7 @@ mod tests {
         assert_eq!(buffer.value(), expected);
         terminal
             .draw(|frame| {
-                prompt.view(frame, Rect::new(2, 3, width + 2, 50));
+                prompt.view(frame, Rect::new(2, 3, width + 2, 50), None);
             })
             .unwrap();
         let rendered = terminal.backend().buffer();
@@ -801,7 +795,7 @@ mod tests {
             *buffer = TextBuffer::new("e\u{301}cole".to_string());
             buffer.set_cursor(0, 1);
         }
-        let lines = prompt.body_lines();
+        let lines = prompt.body_lines(None);
         let guide = &lines[lines.len() - 2];
         assert!(guide.spans.iter().any(|span| span.content == "e\u{301}"));
     }

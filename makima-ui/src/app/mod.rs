@@ -377,7 +377,6 @@ pub(crate) struct PermissionPayload {
     ask: AnswerKey,
     tool: ToolKey,
     scopes: Vec<String>,
-    is_subagent: bool,
 }
 
 /// One entry in the input-arbitration queue. FIFO: only the head can activate.
@@ -3442,12 +3441,7 @@ impl App {
                 kind: InputKind::Permission,
                 blocked_by_modal: self.has_blocking_modal(),
                 hold_until_submit: false,
-                perm: Some(PermissionPayload {
-                    ask,
-                    tool,
-                    scopes,
-                    is_subagent: subagent_agent_id.is_some(),
-                }),
+                perm: Some(PermissionPayload { ask, tool, scopes }),
             };
             let defer = self.begin_input_demand(demand);
             if !defer && self.ui_config.bell.permission {
@@ -4046,6 +4040,13 @@ impl App {
         self.pending_dirty |= dirty;
     }
 
+    /// The name of the agent behind the open permission prompt, unless its
+    /// chat is the one on screen.
+    pub(super) fn permission_asker(&self) -> Option<&str> {
+        let chat = self.chat_of(self.permission_prompt.answer_key()?.agent_id())?;
+        (chat != self.resolve_render_chat()).then(|| self.chats[chat].name.as_str())
+    }
+
     pub(crate) fn permission_active(&self) -> bool {
         self.active_input == Some(InputKind::Permission) && self.permission_prompt.is_open()
     }
@@ -4077,7 +4078,7 @@ impl App {
         self.active_input = Some(demand.kind);
         if let Some(perm) = demand.perm {
             self.permission_prompt
-                .open_request(perm.ask, perm.tool, perm.scopes, perm.is_subagent);
+                .open_request(perm.ask, perm.tool, perm.scopes);
         }
         false
     }
@@ -4124,12 +4125,8 @@ impl App {
         let bell = match d.kind {
             InputKind::Permission => {
                 if let Some(perm) = d.perm {
-                    self.permission_prompt.open_request(
-                        perm.ask,
-                        perm.tool,
-                        perm.scopes,
-                        perm.is_subagent,
-                    );
+                    self.permission_prompt
+                        .open_request(perm.ask, perm.tool, perm.scopes);
                 }
                 self.ui_config.bell.permission
             }
@@ -4202,16 +4199,11 @@ impl App {
     fn active_permission_payload(&self) -> PermissionPayload {
         match &self.permission_prompt {
             PermissionPrompt::Open {
-                ask,
-                tool,
-                scopes,
-                is_subagent,
-                ..
+                ask, tool, scopes, ..
             } => PermissionPayload {
                 ask: ask.clone(),
                 tool: tool.clone(),
                 scopes: scopes.clone(),
-                is_subagent: *is_subagent,
             },
             PermissionPrompt::Closed => unreachable!("permission_active requires an open prompt"),
         }

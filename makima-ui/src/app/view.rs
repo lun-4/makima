@@ -162,7 +162,9 @@ impl App {
         let bottom_takeover = form_visible || below_active;
         let max_bottom = inner.height.saturating_sub(MIN_CHAT_ROWS);
         let bottom_height = if permission_open {
-            self.permission_prompt.height(inner.width).min(max_bottom)
+            self.permission_prompt
+                .height(inner.width, self.permission_asker())
+                .min(max_bottom)
         } else if below_active {
             0
         } else if form_visible {
@@ -437,7 +439,10 @@ impl App {
             );
             self.hits
                 .surface(Surface::Permission, layout.bottom_area, false);
-            let hits = self.permission_prompt.view(frame, layout.bottom_area);
+            let asker = self.permission_asker().map(str::to_owned);
+            let hits = self
+                .permission_prompt
+                .view(frame, layout.bottom_area, asker.as_deref());
             self.absorb_hits(hits);
         } else if self.question_active()
             && let Some(rect) = layout.splits.rect(Split::Below)

@@ -735,7 +735,6 @@ fn plan_picker_yields_to_blocking_overlay(surface: BlockingSurface) {
             app.permission_prompt.open(
                 makima_config::ToolKey::native("bash"),
                 vec!["execute".into()],
-                false,
             );
             app.active_input = Some(InputKind::Permission);
         }
@@ -1661,7 +1660,6 @@ fn ctrl_c_denies_permission_prompt() {
     app.permission_prompt.open(
         makima_config::ToolKey::native("bash"),
         vec!["execute".into()],
-        false,
     );
     app.active_input = Some(InputKind::Permission);
     assert!(app.permission_prompt.is_open());
@@ -1808,11 +1806,8 @@ fn permission_prompt_takes_bottom_precedence_over_below_split() {
     open_split_window(&mut app, makima_lua::Split::Below);
     open_split_window(&mut app, makima_lua::Split::Left);
     open_split_window(&mut app, makima_lua::Split::Above);
-    app.permission_prompt.open(
-        makima_config::ToolKey::native("bash"),
-        vec!["ls".into()],
-        false,
-    );
+    app.permission_prompt
+        .open(makima_config::ToolKey::native("bash"), vec!["ls".into()]);
     app.active_input = Some(InputKind::Permission);
 
     let (_msg, _bottom, _status, _input, splits) = app.layout_geometry(TEST_AREA);
@@ -1951,7 +1946,9 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
                             }
                             RenderSurface::Permission => {
                                 let mut demand = bash_perm_demand();
-                                demand.perm.as_mut().unwrap().is_subagent = child;
+                                let asker = app.chats[app.active_chat].agent_id.unwrap();
+                                demand.perm.as_mut().unwrap().ask =
+                                    AnswerRouter::default().register(asker).key();
                                 assert!(!app.begin_input_demand(demand));
                                 assert!(app.permission_active());
                             }
@@ -1983,18 +1980,7 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
                             .into_iter()
                             .skip(start as usize)
                             .take(geometry.2.y.saturating_sub(start) as usize)
-                            .map(|row| {
-                                let row = if row.contains("[subtask] ") {
-                                    let mut normalized = row.replace("[subtask] ", "");
-                                    if let Some(border) = normalized.rfind('│') {
-                                        normalized.insert_str(border, "          ");
-                                    }
-                                    normalized
-                                } else {
-                                    row
-                                };
-                                row.trim_end().to_owned()
-                            })
+                            .map(|row| row.trim_end().to_owned())
                             .collect();
                         assert!(!panel.is_empty());
                         panels.push(panel);

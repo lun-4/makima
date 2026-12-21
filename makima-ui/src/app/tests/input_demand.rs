@@ -77,13 +77,35 @@ fn permission_immediate_when_idle() {
     );
 }
 
+/// A prompt names its agent only when another chat is on screen, and treats
+/// the main agent like any other.
+#[test_case(0, 1 ; "subagent_seen_from_main")]
+#[test_case(1, 0 ; "main_seen_from_subagent")]
+#[test_case(0, 0 ; "main_in_its_own_chat")]
+#[test_case(1, 1 ; "subagent_in_its_own_chat")]
+fn permission_names_an_asker_from_another_chat(viewed: usize, asker: usize) {
+    const LABEL: &str = "agent ";
+    let mut app = app_with_subagent();
+    app.active_chat = viewed;
+    let mut demand = bash_perm_demand();
+    let agent = app.chats[asker].agent_id.unwrap();
+    demand.perm.as_mut().unwrap().ask = AnswerRouter::default().register(agent).key();
+    assert!(!app.begin_input_demand(demand));
+
+    let rows = rendered_rows(&mut app, 100, 40);
+    let named = rows
+        .iter()
+        .find_map(|row| row.trim_matches(['│', ' ']).strip_prefix(LABEL));
+    let expected = (viewed != asker).then(|| app.chats[asker].name.as_str());
+    assert_eq!(named, expected);
+}
+
 #[test]
 fn permission_drawn_on_top_of_model_picker() {
     let mut app = app_with_tall_model_picker();
     app.permission_prompt.open(
         makima_config::ToolKey::native(PERM_TOOL),
         vec![PERM_SCOPE.into()],
-        false,
     );
     app.active_input = Some(InputKind::Permission);
     assert!(app.permission_active());
