@@ -54,6 +54,9 @@ const UNREAD_REQUESTS: u64 = 32;
 /// buffers hold, under `MAX_MESSAGE_BYTES`.
 const STALLING_RECORDS: usize = 8;
 const SHORT_CALL: Duration = Duration::from_millis(100);
+/// Outlasts encoding `stalling_records` on a loaded machine, so only the
+/// client's send deadline can end a stalled call.
+const STALLED_CALL: Duration = Duration::from_secs(120);
 const UNKNOWN_METHOD_ID: u64 = 7;
 const UNKNOWN_METHOD: &str = r#"{"jsonrpc":"2.0","id":7,"method":"no_such_method"}"#;
 const UNNAMED_ERROR: &str = "the server could not read a request";
@@ -630,10 +633,17 @@ fn server_that_stops_reading_is_a_lost_connection() {
     let server = stalling_server(&harness.listener);
     let client = harness.client();
     let _unread = server.join().unwrap();
+    let append = Request::Append {
+        lease: stranger_lease(),
+        session_id: SESSION.to_owned(),
+        base_ord: 1,
+        records: stalling_records(),
+    };
 
-    let appended = client.append(&stranger_lease(), SESSION, 1, stalling_records());
-
-    assert_eq!(appended, Err(StoreError::Disconnected));
+    assert_eq!(
+        client.call::<AppendAck>(append, STALLED_CALL),
+        Err(StoreError::Disconnected)
+    );
     wait_for(&client, false);
     let running = harness.start();
     wait_for(&client, true);
