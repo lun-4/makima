@@ -815,6 +815,19 @@ const LIVE_COPY: &str = "live";
 const PING: &str = "ping";
 const PING_SOURCE: &str = r#"makima.notify("ping")"#;
 
+const CANDIDATE_COPY: &str = "candidate";
+const INSTALLER_PLUGIN: &str = "installer";
+const INSTALLER_COPY: &str = "installer";
+
+/// Shares a function that installs this plugin's titled handler.
+const INSTALLER_SOURCE: &str = r#"
+makima.store.register("notify_installer", "install", function()
+  assert(makima.set_notify_handler(function(msg)
+    assert(makima.ui.toast({ title = "installer", body = msg }))
+  end))
+end)
+"#;
+
 /// Shows each notice as a toast titled with the copy whose handler took it.
 fn titled_handler_source(copy: &str) -> String {
     format!(
@@ -1108,6 +1121,55 @@ fn notify_handler_follows_the_committed_copy(fail: bool) {
         assert_eq!(fixture.notices_until(PING), [PING]);
         assert!(fixture.toast_ids().is_empty());
     }
+}
+
+/// A notice delivered while a reload runs reaches the loading copy's handler,
+/// and what that handler opens belongs to the loading copy: a failed load
+/// closes it, a committed one keeps it.
+#[test_case(true ; "failed_load_closes_it")]
+#[test_case(false ; "committed_load_keeps_it")]
+fn notice_during_reload_belongs_to_the_loading_copy(fail: bool) {
+    let fixture = ToastFixture::new();
+    fixture
+        .host
+        .load_source(TOAST_OWNER, &titled_handler_source(LIVE_COPY))
+        .unwrap();
+    let mut candidate = format!("{}\n{PING_SOURCE}", titled_handler_source(CANDIDATE_COPY));
+    if fail {
+        candidate = format!("{candidate}\n{FAILING_TAIL}");
+        assert!(fixture.host.load_source(TOAST_OWNER, &candidate).is_err());
+        assert!(fixture.toast_ids().is_empty());
+    } else {
+        fixture.host.load_source(TOAST_OWNER, &candidate).unwrap();
+        assert_eq!(
+            fixture.only_toast().spec.title.as_deref(),
+            Some(CANDIDATE_COPY)
+        );
+    }
+}
+
+/// A handler another plugin installs while a load runs survives that load
+/// failing.
+#[test]
+fn failed_load_keeps_a_handler_installed_since() {
+    let fixture = ToastFixture::new();
+    fixture
+        .host
+        .load_source(INSTALLER_PLUGIN, INSTALLER_SOURCE)
+        .unwrap();
+    let candidate = format!(
+        "{}\nmakima.store.collect(\"notify_installer\").install()\n{FAILING_TAIL}",
+        titled_handler_source(CANDIDATE_COPY)
+    );
+    assert!(fixture.host.load_source(TOAST_OWNER, &candidate).is_err());
+    fixture
+        .host
+        .load_source(TOAST_WITNESS, PING_SOURCE)
+        .unwrap();
+    assert_eq!(
+        fixture.only_toast().spec.title.as_deref(),
+        Some(INSTALLER_COPY)
+    );
 }
 
 #[test]

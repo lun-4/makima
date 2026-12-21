@@ -25,8 +25,9 @@ use crate::api::util::lua_serde::{LuaJson, from_lua_serde, into_lua_serde};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::orchestration::plugin_authority;
 use crate::runtime::{
-    DeferQueue, DeferredCallback, TaskScope, bind_plugin_owner, deny_delegated_registration,
-    in_delegated_tool, loading_plugin_generation, validate_plugin_effect,
+    DeferQueue, DeferredCallback, TaskScope, bind_plugin_owner, committed_plugin_generation,
+    deny_delegated_registration, in_delegated_tool, loading_plugin_generation,
+    validate_plugin_effect,
 };
 
 const HOST_NOTICE_SOURCE: &str = "makima";
@@ -350,15 +351,18 @@ fn deliver_notice(
         let installed = guard.current.as_ref()?;
         Some((
             Arc::clone(&installed.plugin),
+            installed.generation,
             lua.registry_value::<Function>(&installed.key).ok()?,
         ))
     });
-    if let Some((owner_plugin, func)) = handler_fn {
+    if let Some((owner_plugin, generation, func)) = handler_fn {
         // Trusted plugin code installed the handler, so it keeps that
         // authority when a delegated tool notifies; its own timers must work.
+        // A handler from a copy still loading runs unbound, so what it
+        // registers belongs to that copy and goes if its load fails.
         let _scope = TaskScope::detached(lua);
         let owner = plugin_authority(lua, owner_plugin.clone());
-        if owner.is_alive() {
+        if owner.is_alive() && generation == committed_plugin_generation(lua, &owner_plugin) {
             bind_plugin_owner(lua, owner_plugin, owner)?;
         }
         // A handler that declines with `false`, or a broken one, must not
@@ -491,7 +495,8 @@ pub(crate) fn clear_notify_handler(lua: &Lua, plugin: &str) {
 }
 
 /// Puts back the handler that {plugin}'s failed load at {generation}
-/// replaced, and drops the one it installed.
+/// replaced, and drops the one it installed. A handler another plugin
+/// installed since then stays.
 pub(crate) fn abort_notify_load(lua: &Lua, plugin: &str, generation: u64) {
     release_taken(lua, |slot| {
         let Some(displaced) = slot
@@ -500,9 +505,15 @@ pub(crate) fn abort_notify_load(lua: &Lua, plugin: &str, generation: u64) {
         else {
             return Vec::new();
         };
-        mem::replace(&mut slot.current, displaced.handler)
-            .into_iter()
-            .collect()
+        let candidate_holds = slot.current.as_ref().is_none_or(|current| {
+            &*current.plugin == plugin && current.generation == Some(generation)
+        });
+        let dropped = if candidate_holds {
+            mem::replace(&mut slot.current, displaced.handler)
+        } else {
+            displaced.handler
+        };
+        dropped.into_iter().collect()
     });
 }
 
