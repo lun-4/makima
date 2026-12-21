@@ -22,6 +22,7 @@ default-filter = """
 default-filter = """
 (package(makima-agent) & kind(lib) & (test(tools::offload) | test(session::writer) | test(shell::tests)))
 | (package(makima-storage) & kind(lib))
+| (package(makima-store-remote) & kind(lib))
 | (package(makima-match) & kind(lib))
 | (package(makima-lua) & kind(lib))
 | (package(makima-lua) & binary(integration) & test(/^plugin_host::/) & test(configured_shell_is_used_when_builtins_load))

@@ -1047,8 +1047,10 @@ fn calls_in_flight_are_bounded_per_connection() {
         }
         ws.send(Message::text(UNKNOWN_METHOD)).await.unwrap();
         loop {
-            let Some(Ok(Message::Text(text))) = ws.next().await else {
-                panic!("the server closed before answering");
+            let text = match ws.next().await {
+                Some(Ok(Message::Text(text))) => text,
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                other => panic!("the server closed before answering: {other:?}"),
             };
             let reply: RpcResponse = serde_json::from_str(&text).unwrap();
             if reply.id != Some(HELLO_ID) {
