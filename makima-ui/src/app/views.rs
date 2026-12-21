@@ -64,6 +64,7 @@ impl App {
         }
         set_text(&mut view.name, &chat.name);
         view.subagent = chat.subagent_id.is_some();
+        set_opt_display(&mut view.parent, chat.parent_agent_id);
         view.finished = chat.is_finished();
         view.status = if streaming {
             AgentStatus::Streaming

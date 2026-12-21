@@ -63,6 +63,8 @@ pub struct AgentView {
     pub agent: String,
     pub name: String,
     pub subagent: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     pub finished: bool,
     pub status: AgentStatus,
     pub model: ModelView,
@@ -171,7 +173,7 @@ impl FrontendViewStore {
 /// agent has no chat.
 ///
 /// @param agent AgentRef The agent, from `agent:ref()`, `makima.agent.root` or an entry of `agent_views`.
-/// @return (table|nil, string|nil) A `{view, agent}` entry, where `agent` is the agent's `AgentRef`, or nil and an error. `view` has `session_id`, `agent` (the agent id), `name`, `subagent`, `finished`, `status` ("idle" or "streaming"), `model` (`{ id, switch_queued }`), `thinking`, `thinking_supported?`, `fast`, `workflow`, `mode` (`{ id, label }`), `context` (`{ size, window }`), `cost?`, `retry?` (`{ message, attempt, deadline_ms }`, the deadline in unix milliseconds), `auto_scroll` and `closed`.
+/// @return (table|nil, string|nil) A `{view, agent}` entry, where `agent` is the agent's `AgentRef`, or nil and an error. `view` has `session_id`, `agent` (the agent id), `name`, `subagent`, `parent?` (the id of the agent that spawned it), `finished`, `status` ("idle" or "streaming"), `model` (`{ id, switch_queued }`), `thinking`, `thinking_supported?`, `fast`, `workflow`, `mode` (`{ id, label }`), `context` (`{ size, window }`), `cost?`, `retry?` (`{ message, attempt, deadline_ms }`, the deadline in unix milliseconds), `auto_scroll` and `closed`.
 /// @example
 /// local entry = makima.ui.agent_view(agent:ref())
 /// if entry then
