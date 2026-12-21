@@ -65,8 +65,6 @@ local function session_view(fields)
     cwd = HOME .. "/projects/makima",
     branch = "main",
     chat_count = 1,
-    running_tasks = 0,
-    tasks_key = "Ctrl+X",
     restoring = false,
     closed = false,
   }
@@ -323,7 +321,6 @@ case("every_item_in_place", function()
     save_error = "Session not saved",
     total_cost = 1.5,
     chat_count = 2,
-    running_tasks = 1,
   })
   local built = all_items(agent, session)
   check_items(built, expected)

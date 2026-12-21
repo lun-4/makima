@@ -703,36 +703,13 @@ fn focused_running_subagent_view_streams_while_main_is_idle() {
 }
 
 #[test]
-fn session_view_counts_running_tasks_and_names_the_cwd() {
-    let mut app = app_with_subagent_id("task1");
-    app.update(subagent_msg(
-        AgentEvent::TextDelta { text: "y".into() },
-        "task2",
-        Some("build"),
-    ));
-    finish_subagent(&mut app, "task2", false);
-
+fn session_view_names_the_cwd_and_branch() {
+    let app = test_app();
     let main = agent_view(&app, 0);
     assert_eq!((main.name.as_str(), main.subagent), (MAIN_CHAT_NAME, false));
     let view = session_view(&app);
-    assert_eq!(view.running_tasks, 1, "one running subagent");
-    assert_eq!(view.tasks_key, kb::TASKS.label);
     assert_eq!(view.cwd, app.git_branch.cwd().to_string_lossy());
     assert_eq!(view.branch.as_deref(), app.git_branch.branch());
-
-    app.update(subagent_msg(
-        AgentEvent::TextDelta { text: "z".into() },
-        "task3",
-        Some("third"),
-    ));
-    assert_eq!(session_view(&app).running_tasks, 2, "two running");
-}
-
-#[test]
-fn session_view_counts_no_tasks_without_subagents() {
-    let app = test_app();
-    assert_eq!(session_view(&app).running_tasks, 0);
-    assert_eq!(agent_view(&app, 0).name, MAIN_CHAT_NAME);
 }
 
 #[test]
@@ -747,22 +724,6 @@ fn subagent_view_names_the_focused_subagent() {
         session.active_agent,
         app.chats[1].agent_id.map(|id| id.to_string())
     );
-    assert_eq!(
-        session.running_tasks, 1,
-        "the count includes the focused subagent"
-    );
-}
-
-#[test]
-fn session_view_excludes_finished_subagents() {
-    let mut app = app_with_subagent_id("task1");
-    app.update(subagent_msg(
-        AgentEvent::TextDelta { text: "y".into() },
-        "task2",
-        Some("build"),
-    ));
-    finish_subagent(&mut app, "task1", false);
-    assert_eq!(session_view(&app).running_tasks, 1, "only running counted");
 }
 
 #[test_case(false, false; "parent_first")]

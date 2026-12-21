@@ -119,8 +119,6 @@ pub struct SessionView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_cost: Option<f64>,
     pub chat_count: usize,
-    pub running_tasks: usize,
-    pub tasks_key: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_prefix: Option<InputPrefix>,
     pub restoring: bool,
@@ -226,7 +224,7 @@ fn agent_views(lua: &Lua, session_id: Option<String>) -> LuaResult<Pair<Vec<Agen
 /// frontend shows them.
 ///
 /// @param session_id string? The session. Omit for the focused one.
-/// @return (table|nil, string|nil) The view, or nil and an error without an interactive UI or for an unknown session. It has `session_id`, `focused`, `title`, `displayed_agent?` (the agent whose chat is on screen, including a task picker preview), `active_agent?`, `yolo`, `restricted`, `storage` (`{ connected, since_ms?, refusal? }`), `save_error?`, `cwd`, `branch?`, `total_cost?`, `chat_count`, `running_tasks`, `tasks_key`, `input_prefix?` ("bash" while the input starts with `!`), `restoring` and `closed`.
+/// @return (table|nil, string|nil) The view, or nil and an error without an interactive UI or for an unknown session. It has `session_id`, `focused`, `title`, `displayed_agent?` (the agent whose chat is on screen, including a task picker preview), `active_agent?`, `yolo`, `restricted`, `storage` (`{ connected, since_ms?, refusal? }`), `save_error?`, `cwd`, `branch?`, `total_cost?`, `chat_count`, `input_prefix?` ("bash" while the input starts with `!`), `restoring` and `closed`.
 /// @example
 /// local session = makima.ui.session_view()
 /// if session and session.branch then
