@@ -169,7 +169,7 @@ jobs:
       - run: brew install ripgrep
       - run: just lint
       # The release workflow runs the full suite on macOS.
-      - run: cargo nextest run --profile ci-macos -p makima-agent -p makima-storage -p makima-match -p makima-lua -p makima-ui --lib --test integration
+      - run: cargo nextest run --profile ci-macos -p makima-agent -p makima-storage -p makima-store-remote -p makima-match -p makima-lua -p makima-ui --lib --test integration
 
   ci-pass:
     name: CI
