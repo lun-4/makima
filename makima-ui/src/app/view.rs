@@ -268,21 +268,22 @@ impl App {
             };
             (area, placed)
         });
-        let hovered = match self.hover {
-            Some(ClickTarget::BarItem(handle)) => Some(handle),
-            _ => None,
-        };
         for (area, placed) in &bars {
-            bar::render(frame.buffer_mut(), *area, placed, &clock, hovered);
+            bar::render(frame.buffer_mut(), *area, placed, &clock, self.hover);
             for item in placed {
-                let rect = item.rect(*area);
-                self.bar_rects.push((item.entry.handle, rect));
-                if item.entry.clickable {
-                    self.hits
-                        .push(rect, ClickTarget::BarItem(item.entry.handle));
+                self.bar_rects.push((item.entry.handle, item.rect(*area)));
+                for hit in item.hits(*area, &clock) {
+                    self.hits.push(hit.rect, hit.target);
                 }
             }
         }
+    }
+
+    /// The id of the bar item {handle}'s span at {index}.
+    pub(super) fn bar_span_id(&self, handle: u32, index: usize) -> Option<String> {
+        let snapshot = self.bar.shared()?;
+        let entry = snapshot.items.iter().find(|entry| entry.handle == handle)?;
+        entry.item.span(index)?.id.clone()
     }
 
     /// Where the bar item with {handle} sits in the last frame, clickable or

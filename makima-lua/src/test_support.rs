@@ -296,11 +296,11 @@ impl RequestProbe {
         })
     }
 
-    /// The handle of the next bar item click already sent, skipping other
-    /// requests.
-    pub fn try_recv_bar_click(&self) -> Option<u32> {
+    /// The handle and span of the next bar item click already sent, skipping
+    /// other requests.
+    pub fn try_recv_bar_click(&self) -> Option<(u32, Option<String>)> {
         self.0.try_iter().find_map(|request| match request {
-            Request::ClickRegion { id } => Some(id),
+            Request::ClickRegion { id, span } => Some((id, span)),
             _ => None,
         })
     }

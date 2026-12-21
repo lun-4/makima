@@ -7,9 +7,8 @@ use std::str;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use makima_agent::SpanStyle;
 use makima_domain::id::AgentId;
-use makima_lua::{BarEntry, BarRow, BarScope, BarSide, BarSpanKind, BarTruncate};
+use makima_lua::{BarEntry, BarRow, BarScope, BarSide, BarSpan, BarSpanKind, BarTruncate};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -19,6 +18,7 @@ use super::split_layout::MIN_CHAT_ROWS;
 use super::tool_display::resolve_overlay_span_style;
 use super::truncate;
 use crate::animation::{animation_elapsed_ms, spinner_frame};
+use crate::click::{ClickTarget, HitTarget};
 use crate::repaint::Cadence;
 use crate::theme;
 
@@ -98,14 +98,21 @@ impl Clock {
     }
 }
 
+/// How an item gave way: cut to a number of columns, or to one of its
+/// `shorter` contents.
+#[derive(Clone, Copy)]
+enum Shrunk {
+    Cut(BarTruncate, usize),
+    Shorter(usize),
+}
+
 /// One item the line shows, `x` columns from the bar's left edge.
 pub(crate) struct Placed<'a> {
     pub(crate) entry: &'a BarEntry,
     x: u16,
     width: usize,
-    cut: bool,
+    shrunk: Option<Shrunk>,
     shown: bool,
-    visited: bool,
 }
 
 impl Placed<'_> {
@@ -113,11 +120,61 @@ impl Placed<'_> {
         Rect::new(area.x + self.x, area.y, self.width as u16, 1)
     }
 
-    fn cut(&self) -> Option<(BarTruncate, usize)> {
-        self.cut
-            .then_some(self.entry.item.truncate)
-            .flatten()
-            .map(|mode| (mode, self.width))
+    /// Where a click on the item lands: on each span with an id, or anywhere
+    /// on an item without one.
+    pub(crate) fn hits(&self, area: Rect, clock: &Clock) -> Vec<HitTarget> {
+        let (rect, handle) = (self.rect(area), self.entry.handle);
+        if !self.entry.clickable {
+            return Vec::new();
+        }
+        if self.entry.item.content.iter().all(|span| span.id.is_none()) {
+            return vec![HitTarget {
+                rect,
+                target: ClickTarget::BarItem(handle),
+            }];
+        }
+        let mut hits: Vec<HitTarget> = Vec::new();
+        let mut x = rect.x;
+        pieces(self.entry, clock, self.shrunk, |index, span, text| {
+            let width = (text.width() as u16).min(rect.right().saturating_sub(x));
+            if span.id.is_some() {
+                hits.push(HitTarget {
+                    rect: Rect::new(x, rect.y, width, 1),
+                    target: ClickTarget::BarSpan {
+                        handle,
+                        span: index,
+                    },
+                });
+            }
+            x += width;
+        });
+        hits
+    }
+
+    /// How the item gives up {over} columns, or `None` when it cannot shrink
+    /// or already did.
+    fn shrink(&self, over: usize, clock: &Clock) -> Option<Shrunk> {
+        if self.shrunk.is_some() {
+            return None;
+        }
+        let item = &self.entry.item;
+        let target = self.width.saturating_sub(over);
+        if let Some(last) = item.shorter.len().checked_sub(1) {
+            let fits = (0..last)
+                .find(|&index| measure(self.entry, clock, Some(Shrunk::Shorter(index))) <= target);
+            return Some(Shrunk::Shorter(fits.unwrap_or(last)));
+        }
+        item.truncate
+            .map(|mode| Shrunk::Cut(mode, target.max(usize::from(item.min_width))))
+    }
+
+    /// The priority the item gives way at next.
+    fn rank(&self) -> i64 {
+        let item = &self.entry.item;
+        let shrinks = item.truncate.is_some() || !item.shorter.is_empty();
+        item.shrink_priority
+            .filter(|_| shrinks && self.shrunk.is_none())
+            .unwrap_or(item.priority)
     }
 }
 
@@ -129,8 +186,10 @@ impl Placed<'_> {
 /// flush with their edge, items sit one space apart, and spare width widens
 /// the gap between the sides. A line too wide
 /// gives way one item at a time, lowest priority first and, among equals, the
-/// one nearest the gap: a `truncate` item shrinks toward its `min_width`, and
-/// any item that still leaves the line too wide hides.
+/// one nearest the gap: a `truncate` item shrinks toward its `min_width`, one
+/// with `shorter` contents takes the first that fits, and any item that still
+/// leaves the line too wide hides. A `shrink_priority` moves the shrinking
+/// ahead of that.
 pub(crate) fn layout_bar<'a>(
     items: impl IntoIterator<Item = &'a BarEntry>,
     row: BarRow,
@@ -146,9 +205,8 @@ pub(crate) fn layout_bar<'a>(
             entry,
             x: 0,
             width: measure(entry, clock, None),
-            cut: false,
+            shrunk: None,
             shown: true,
-            visited: false,
         })
         .filter(|slot| slot.width > 0)
         .collect();
@@ -201,26 +259,19 @@ fn fit(slots: &mut [Placed], width: usize, clock: &Clock) {
     };
     while line_width(slots) > width {
         let Some(next) = (0..slots.len())
-            .filter(|&index| !slots[index].visited)
-            .min_by_key(|&index| (slots[index].entry.item.priority, gap_distance(index)))
+            .filter(|&index| slots[index].shown)
+            .min_by_key(|&index| (slots[index].rank(), gap_distance(index)))
         else {
             return;
         };
         let over = line_width(slots) - width;
         let slot = &mut slots[next];
-        slot.visited = true;
-        if let Some(mode) = slot.entry.item.truncate {
-            let target = slot
-                .width
-                .saturating_sub(over)
-                .max(usize::from(slot.entry.item.min_width));
-            if target < slot.width {
-                slot.width = measure(slot.entry, clock, Some((mode, target)));
-                slot.cut = true;
-            }
-        }
-        if slot.width == 0 || line_width(slots) > width {
-            slots[next].shown = false;
+        if let Some(shrunk) = slot.shrink(over, clock) {
+            slot.shrunk = Some(shrunk);
+            slot.width = measure(slot.entry, clock, slot.shrunk);
+            slot.shown = slot.width > 0;
+        } else {
+            slot.shown = false;
         }
     }
 }
@@ -246,17 +297,30 @@ pub(crate) fn render(
     area: Rect,
     placed: &[Placed],
     clock: &Clock,
-    hovered: Option<u32>,
+    hovered: Option<ClickTarget>,
 ) {
     let base = Style::new().fg(theme::current().foreground);
     for item in placed {
         let rect = item.rect(area);
-        let underline = item.entry.clickable && hovered == Some(item.entry.handle);
+        let handle = item.entry.handle;
         let mut x = rect.x;
-        pieces(item.entry, clock, item.cut(), |text, style| {
-            let mut style = base.patch(resolve_overlay_span_style(style));
-            if underline {
-                style = style.add_modifier(Modifier::UNDERLINED);
+        pieces(item.entry, clock, item.shrunk, |index, span, text| {
+            let mut style = base.patch(resolve_overlay_span_style(&span.style));
+            let under_pointer = match hovered {
+                Some(ClickTarget::BarItem(item)) => item == handle,
+                Some(ClickTarget::BarSpan { handle: item, span }) => {
+                    item == handle && span == index
+                }
+                _ => false,
+            };
+            for (set, modifier) in [
+                (span.bold, Modifier::BOLD),
+                (span.dim, Modifier::DIM),
+                (under_pointer, Modifier::UNDERLINED),
+            ] {
+                if set {
+                    style = style.add_modifier(modifier);
+                }
             }
             let room = usize::from(rect.right().saturating_sub(x));
             x = buf.set_stringn(x, rect.y, text, room, style).0;
@@ -285,29 +349,42 @@ pub(crate) fn cadence<'a>(items: impl IntoIterator<Item = &'a BarEntry>, unix_ms
     ))
 }
 
-fn measure(entry: &BarEntry, clock: &Clock, cut: Option<(BarTruncate, usize)>) -> usize {
+fn measure(entry: &BarEntry, clock: &Clock, shrunk: Option<Shrunk>) -> usize {
     let mut width = 0;
-    pieces(entry, clock, cut, |text, _| width += text.width());
+    pieces(entry, clock, shrunk, |_, _, text| width += text.width());
     width
 }
 
-/// Hands {emit} the text {entry} shows, piece by piece and left to right,
-/// within the `(mode, columns)` of {cut} when it has to shrink. The cut is
+/// Hands {emit} the text {entry} shows, piece by piece and left to right, each
+/// with its span and that span's [`BarItem::span`] index. A cut is
 /// marked with [`CUT_MARK`] unless even that does not fit, as
 /// [`truncate::ellipsize_end`] and [`truncate::ellipsize_start`] do.
+///
+/// [`BarItem::span`]: makima_lua::BarItem::span
 fn pieces(
     entry: &BarEntry,
     clock: &Clock,
-    cut: Option<(BarTruncate, usize)>,
-    mut emit: impl FnMut(&str, &SpanStyle),
+    shrunk: Option<Shrunk>,
+    mut emit: impl FnMut(usize, &BarSpan, &str),
 ) {
-    let content = &entry.item.content;
-    let Some((mode, columns)) = cut.filter(|&(_, columns)| measure(entry, clock, None) > columns)
-    else {
-        for span in content {
-            emit(span_text(&span.kind, clock).as_str(), &span.style);
+    let item = &entry.item;
+    let (content, first) = match shrunk {
+        Some(Shrunk::Shorter(chosen)) => (
+            &item.shorter[chosen],
+            item.content.len() + item.shorter[..chosen].iter().map(Vec::len).sum::<usize>(),
+        ),
+        _ => (&item.content, 0),
+    };
+    let (mode, columns) = match shrunk {
+        Some(Shrunk::Cut(mode, columns)) if measure(entry, clock, None) > columns => {
+            (mode, columns)
         }
-        return;
+        _ => {
+            for (index, span) in content.iter().enumerate() {
+                emit(first + index, span, span_text(&span.kind, clock).as_str());
+            }
+            return;
+        }
     };
     let (mut budget, marked) = match columns.checked_sub(CUT_MARK.width()) {
         Some(budget) => (budget, true),
@@ -315,17 +392,17 @@ fn pieces(
     };
     match mode {
         BarTruncate::End => {
-            for span in content {
+            for (index, span) in content.iter().enumerate() {
                 let text = span_text(&span.kind, clock);
                 let width = text.as_str().width();
                 if width > budget {
-                    emit(truncate::head(text.as_str(), budget), &span.style);
+                    emit(index, span, truncate::head(text.as_str(), budget));
                     if marked {
-                        emit(CUT_MARK, &span.style);
+                        emit(index, span, CUT_MARK);
                     }
                     return;
                 }
-                emit(text.as_str(), &span.style);
+                emit(index, span, text.as_str());
                 budget -= width;
             }
         }
@@ -339,16 +416,16 @@ fn pieces(
                 budget -= width;
                 whole -= 1;
             }
-            let (cut, kept) = content.split_at(whole);
-            if let Some(span) = cut.last() {
+            if let Some(index) = whole.checked_sub(1) {
+                let span = &content[index];
                 if marked {
-                    emit(CUT_MARK, &span.style);
+                    emit(index, span, CUT_MARK);
                 }
                 let text = span_text(&span.kind, clock);
-                emit(truncate::tail(text.as_str(), budget), &span.style);
+                emit(index, span, truncate::tail(text.as_str(), budget));
             }
-            for span in kept {
-                emit(span_text(&span.kind, clock).as_str(), &span.style);
+            for (index, span) in content.iter().enumerate().skip(whole) {
+                emit(index, span, span_text(&span.kind, clock).as_str());
             }
         }
     }
@@ -440,7 +517,8 @@ impl Write for Short {
 mod tests {
     use std::slice;
 
-    use makima_lua::{BarItem, BarSpan};
+    use makima_agent::SpanStyle;
+    use makima_lua::BarItem;
     use ratatui::style::Color;
     use test_case::test_case;
 
@@ -471,6 +549,16 @@ mod tests {
         BarSpan {
             kind: BarSpanKind::Text(text.into()),
             style: SpanStyle::Default,
+            bold: false,
+            dim: false,
+            id: None,
+        }
+    }
+
+    fn segment(name: &str) -> BarSpan {
+        BarSpan {
+            id: Some(name.into()),
+            ..text(name)
         }
     }
 
@@ -485,7 +573,9 @@ mod tests {
                 side,
                 order,
                 content: vec![text(content)],
+                shorter: Vec::new(),
                 priority: 0,
+                shrink_priority: None,
                 truncate: None,
                 min_width: 0,
                 pinned: false,
@@ -692,6 +782,78 @@ mod tests {
         assert_eq!(line(&items, width), expected);
     }
 
+    /// `ab > cdef`, or without the first segment when that is too wide.
+    fn path() -> BarEntry {
+        with(left("path", 1), |entry| {
+            entry.clickable = true;
+            entry.item.content = vec![segment("ab"), text(" > "), segment("cdef")];
+            entry.item.shorter = vec![
+                vec![segment("a"), text(" > "), segment("cdef")],
+                vec![segment("cdef")],
+            ];
+        })
+    }
+
+    #[test_case(9, "ab > cdef" ; "content_first")]
+    #[test_case(8, "a > cdef" ; "then_the_first_that_fits")]
+    #[test_case(7, "cdef   " ; "then_the_last")]
+    #[test_case(3, "   " ; "hides_when_none_fits")]
+    fn shorter_contents_give_way_in_order(width: u16, expected: &str) {
+        assert_eq!(line(&[path()], width), expected);
+    }
+
+    #[test_case(None, "ab > cdef     " ; "by_default_the_lower_priority_hides_first")]
+    #[test_case(Some(5), "a > cdef [cwd]" ; "ahead_of_it_the_path_shrinks")]
+    fn shrink_priority_moves_only_the_shrinking(shrink_priority: Option<i64>, expected: &str) {
+        let path = with(ranked(path(), 20), |entry| {
+            entry.item.shrink_priority = shrink_priority;
+        });
+        let items = [path, ranked(left("[cwd]", 2), 10)];
+        assert_eq!(line(&items, 14), expected);
+    }
+
+    #[test_case(9, &[(0, 2, "ab"), (5, 4, "cdef")] ; "whole")]
+    #[test_case(8, &[(0, 1, "a"), (4, 4, "cdef")] ; "shortened")]
+    fn each_span_with_an_id_is_its_own_target(width: u16, expected: &[(u16, u16, &str)]) {
+        let items = [path()];
+        let clock = clock();
+        let placed = layout_bar(&items, BarRow::Bottom, true, width, &clock);
+        let hits: Vec<(u16, u16, &str)> = placed[0]
+            .hits(Rect::new(0, 0, width, 1), &clock)
+            .into_iter()
+            .map(|hit| {
+                let ClickTarget::BarSpan { span, .. } = hit.target else {
+                    panic!("{:?}", hit.target);
+                };
+                let id = items[0].item.span(span).unwrap().id.as_deref().unwrap();
+                (hit.rect.x, hit.rect.width, id)
+            })
+            .collect();
+        assert_eq!(hits, expected);
+    }
+
+    #[test]
+    fn span_modifiers_and_hover_stay_on_their_span() {
+        let items = [with(path(), |entry| {
+            entry.item.content[1].dim = true;
+            entry.item.content[2].bold = true;
+        })];
+        let clock = clock();
+        let area = Rect::new(0, 0, 9, 1);
+        let placed = layout_bar(&items, BarRow::Bottom, true, area.width, &clock);
+        let mut buf = Buffer::empty(area);
+        let hovered = ClickTarget::BarSpan { handle: 0, span: 0 };
+        render(&mut buf, area, &placed, &clock, Some(hovered));
+        let modifiers: Vec<Modifier> = (0..area.width).map(|x| buf[(x, 0)].modifier).collect();
+        let expected = [
+            [Modifier::UNDERLINED].repeat(2),
+            [Modifier::DIM].repeat(3),
+            [Modifier::BOLD].repeat(4),
+        ]
+        .concat();
+        assert_eq!(modifiers, expected);
+    }
+
     #[test_case(vec![], ROOMY, BarRows::default() ; "no_items")]
     #[test_case(vec![top(left("t", 1), false)], ROOMY, BarRows { top: true, bottom: false } ; "top_only")]
     #[test_case(vec![left("b", 1)], ROOMY, BarRows { top: false, bottom: true } ; "bottom_only")]
@@ -773,10 +935,7 @@ mod tests {
         paint_ms: Option<u64>,
     ) {
         let entry = with(right("clock", 1), |entry| {
-            entry.item.content = vec![BarSpan {
-                kind,
-                style: SpanStyle::Default,
-            }];
+            entry.item.content = vec![BarSpan { kind, ..text("") }];
         });
         assert_eq!(line(slice::from_ref(&entry), label.width() as u16), label);
         assert_eq!(

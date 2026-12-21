@@ -8965,15 +8965,17 @@ closes.
   - `bar` (`string`) "top" or "bottom".
   - `side` (`string`) "left" or "right".
   - `order` (`integer`) where it sits among the items on its side, which run left to right in ascending order.
-  - `content` (`string|table`) plain text, or a list of spans. A span is `{text, style?}`, `{spinner = true, style?}`, `{countdown_to = unix_ms, style?}` (seconds left) or `{elapsed_since = unix_ms, style?}` (time passed). A style is a theme name or a `#rrggbb` color.
+  - `content` (`string|table`) plain text, or a list of spans. A span is `{text, style?}`, `{spinner = true, style?}`, `{countdown_to = unix_ms, style?}` (seconds left) or `{elapsed_since = unix_ms, style?}` (time passed). A style is a theme name or a `#rrggbb` color. The keyed form also takes `bold`, `dim` and an `id`, and writes text as `{text = "...", id = "..."}`. Once a span has an id, only the spans with one are clickable.
+  - `shorter` (`table?`) a list of contents to show instead when `content` is too wide. The first one that fits wins, so put the ones you prefer first.
   - `style` (`string?`) the style of spans that name none.
   - `priority` (`integer`) higher keeps its room longer when the bar is narrow. Default 0.
+  - `shrink_priority` (`integer?`) the priority at which an item with `shorter` or `truncate` shrinks, when that should come before it hides. Default `priority`.
   - `truncate` (`string?`) "start" keeps the tail, "end" keeps the head. Absent shows the item whole or not at all.
   - `min_width` (`integer`) the narrowest a truncated item gets before it hides. Default 0.
   - `pinned` (`boolean`) a top item that moves to the bottom bar when the top bar has no room. Default false.
   - `scope` (`string|table`) "global" (default) shows it everywhere, `{ session = id }` only while that session is focused, `{ agent = AgentRef }` only while that agent's chat is on screen.
   - `provider_scoped` (`boolean`) hide it after a provider change until the usage callbacks have run. Default false.
-  - `on_click` (`function?`) called when the user clicks the item.
+  - `on_click` (`function?`) called when the user clicks the item, with the `id` of the clicked span if it has one.
 
   Any other key is an error.
 

@@ -149,6 +149,14 @@ assert(makima.ui.bar.set("closer", {
 }))
 "#;
 
+/// An item that reports the span each click names.
+const SPAN_CLICK_SOURCE: &str = r#"
+assert(makima.ui.bar.set("spans", {
+  bar = "top", side = "left", order = 1, content = { { text = "x", id = "seg" } },
+  on_click = function(span) makima.notify(tostring(span)) end,
+}))
+"#;
+
 fn bare_lua(plugins: &[&str]) -> (Lua, BarReader) {
     ui_lua(plugins, None)
 }
@@ -219,11 +227,13 @@ fn bar_set_accepts_every_field() {
     let source = format!(
         r##"return {OWNER}.bar.set("{ITEM_ID}", {{
             bar = "top", side = "left", order = -2, style = "accent", priority = 7,
+            shrink_priority = 4, shorter = {{ "a", {{ {{ text = "b" }} }} }},
             truncate = "start", min_width = 3, pinned = true, scope = {{ session = "s1" }},
             provider_scoped = true, on_click = function() end,
             content = {{
                 {{ "a" }}, {{ "b", "#ff0000" }}, {{ spinner = true }},
                 {{ countdown_to = 5, style = "warning" }}, {{ elapsed_since = 9 }},
+                {{ text = "c", id = "seg", bold = true, dim = true }},
             }},
         }})"##
     );
@@ -236,6 +246,9 @@ fn bar_set_accepts_every_field() {
     let span = |kind, style: &SpanStyle| BarSpan {
         kind,
         style: style.clone(),
+        bold: false,
+        dim: false,
+        id: None,
     };
     assert_eq!(
         entry.item,
@@ -255,8 +268,19 @@ fn bar_set_accepts_every_field() {
                     &SpanStyle::Named("warning".into())
                 ),
                 span(BarSpanKind::ElapsedSince(9), &accent),
+                BarSpan {
+                    bold: true,
+                    dim: true,
+                    id: Some("seg".into()),
+                    ..span(BarSpanKind::Text("c".into()), &accent)
+                },
+            ],
+            shorter: vec![
+                vec![span(BarSpanKind::Text("a".into()), &accent)],
+                vec![span(BarSpanKind::Text("b".into()), &accent)],
             ],
             priority: 7,
+            shrink_priority: Some(4),
             truncate: Some(BarTruncate::Start),
             min_width: 3,
             pinned: true,
@@ -277,7 +301,7 @@ fn bar_set_accepts_every_field() {
 #[test_case(r#"{ bar = "top", side = "right", order = 1, content = "x", scope = { sesion = "s" } }"#, BAD_SCOPE_ERR ; "nested_scope_path")]
 #[test_case(r#"{ bar = "top", side = "right", order = 1, content = "x", scope = { agent = "a", session = "s" } }"#, AGENT_SCOPE_KEYS_ERR ; "agent_scope_with_other_keys")]
 #[test_case(r#"{ bar = "top", side = "right", order = 1, content = { { 1 } } }"#, BAD_SPAN_ERR ; "span_path")]
-#[test_case(r#"{ bar = "top", side = "right", order = 1, content = { { spinner = true, elapsed_since = 1 } } }"#, DYNAMIC_SPAN_ERR ; "two_span_kinds")]
+#[test_case(r#"{ bar = "top", side = "right", order = 1, content = { { spinner = true, elapsed_since = 1 } } }"#, SPAN_KIND_ERR ; "two_span_kinds")]
 #[test_case(r#""x""#, NOT_A_TABLE_ERR ; "not_a_table")]
 fn bar_set_validates_and_names_field(item: &str, expected: &str) {
     let (lua, reader) = bare_lua(&[OWNER]);
@@ -612,7 +636,7 @@ fn failed_load_restores_bar_items_and_releases_keys(reload: bool) {
             .iter()
             .find(|entry| entry.id == LIVE_CLICKABLE_ID)
             .unwrap();
-        host.event_handle().click_region(clickable.handle);
+        host.event_handle().click_region(clickable.handle, None);
         assert!(
             matches!(live.recv_timeout(HANG_GUARD), Ok(WinCommand::SetCursor(_))),
             "the restored item runs the live copy's on_click"
@@ -632,7 +656,7 @@ fn click_acts_as_the_item_owner() {
     host.load_source(OWNER, FOREIGN_CLOSE_SOURCE).unwrap();
     let handle = reader.load_full().items[0].handle;
 
-    host.event_handle().click_region(handle);
+    host.event_handle().click_region(handle, None);
     assert_eq!(next_notice(&actions), format!("nil|{TOAST_NOT_OWNED}"));
 }
 
@@ -650,6 +674,19 @@ fn action_anchor_resolves_own_item() {
         Ok(UiAction::Builtin { action: BuiltinAction::ModeMenu, anchor: Some(anchor) })
             if anchor == handle
     ));
+}
+
+#[test_case(None, "nil" ; "whole_item")]
+#[test_case(Some("seg"), "seg" ; "named_span")]
+fn click_passes_the_span_id(span: Option<&str>, expected: &str) {
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let actions = host.ui_action_rx();
+    host.load_source(OWNER, SPAN_CLICK_SOURCE).unwrap();
+    let handle = host.bar_reader().load_full().items[0].handle;
+
+    host.event_handle()
+        .click_region(handle, span.map(str::to_owned));
+    assert_eq!(next_notice(&actions), expected);
 }
 
 #[test_case(MISSING_ID ; "unknown_id")]

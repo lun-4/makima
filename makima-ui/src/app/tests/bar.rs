@@ -30,6 +30,26 @@ const SHORT_HEIGHT: u16 = MIN_CHAT_ROWS;
 /// Fills the bottom bar from edge to edge.
 const FILL_WIDTH: usize = FRAME_WIDTH as usize;
 const FILL_CELL: &str = "=";
+const SEPARATOR: &str = " > ";
+/// The targets of [`segments`].
+const FIRST_SEGMENT: ClickTarget = ClickTarget::BarSpan {
+    handle: CLICKABLE,
+    span: 0,
+};
+const LAST_SEGMENT: ClickTarget = ClickTarget::BarSpan {
+    handle: CLICKABLE,
+    span: 2,
+};
+
+fn span(text: &str) -> BarSpan {
+    BarSpan {
+        kind: BarSpanKind::Text(text.into()),
+        style: SpanStyle::Default,
+        bold: false,
+        dim: false,
+        id: None,
+    }
+}
 
 pub(super) fn entry(handle: u32, content: &str, scope: BarScope) -> BarEntry {
     BarEntry {
@@ -41,11 +61,10 @@ pub(super) fn entry(handle: u32, content: &str, scope: BarScope) -> BarEntry {
             bar: BarRow::Bottom,
             side: BarSide::Left,
             order: i64::from(handle),
-            content: vec![BarSpan {
-                kind: BarSpanKind::Text(content.into()),
-                style: SpanStyle::Default,
-            }],
+            content: vec![span(content)],
+            shorter: Vec::new(),
             priority: 0,
+            shrink_priority: None,
             truncate: None,
             min_width: 0,
             pinned: false,
@@ -180,8 +199,31 @@ fn bar_item_click_dispatches_callback() {
     ]);
 
     click_target(&mut app, ClickTarget::BarItem(CLICKABLE));
-    assert_eq!(probe.try_recv_bar_click(), Some(CLICKABLE));
+    assert_eq!(probe.try_recv_bar_click(), Some((CLICKABLE, None)));
     assert_eq!(app.hits.rect_of(ClickTarget::BarItem(PLAIN)), None);
+}
+
+/// A top bar item of two segments, `GLOBAL > ROOTONLY`, at the left edge.
+fn segments() -> BarEntry {
+    let segment = |text: &str| BarSpan {
+        id: Some(text.into()),
+        ..span(text)
+    };
+    let mut entry = clickable(CLICKABLE, "", BarScope::Global);
+    entry.item.bar = BarRow::Top;
+    entry.item.content = vec![segment(GLOBAL_TEXT), span(SEPARATOR), segment(ROOT_TEXT)];
+    entry
+}
+
+#[test_case(FIRST_SEGMENT, GLOBAL_TEXT ; "first")]
+#[test_case(LAST_SEGMENT, ROOT_TEXT ; "last")]
+fn segment_click_names_the_segment(target: ClickTarget, id: &str) {
+    let (mut app, probe) = probed_bar_app(vec![segments()]);
+    click_target(&mut app, target);
+    assert_eq!(
+        probe.try_recv_bar_click(),
+        Some((CLICKABLE, Some(id.into())))
+    );
 }
 
 #[test]
@@ -313,7 +355,7 @@ fn second_press_on_anchor_closes_menu(action: BuiltinAction) {
     assert_eq!(probe.try_recv_bar_click(), None, "the press only closes");
 
     click_target(&mut app, ClickTarget::BarItem(CLICKABLE));
-    assert_eq!(probe.try_recv_bar_click(), Some(CLICKABLE));
+    assert_eq!(probe.try_recv_bar_click(), Some((CLICKABLE, None)));
 }
 
 #[test_case(None ; "no_anchor")]

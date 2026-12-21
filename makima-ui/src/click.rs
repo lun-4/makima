@@ -56,6 +56,8 @@ pub enum ClickTarget {
     DeferInput,
     KeyHint(KeyEvent),
     BarItem(u32),
+    // `span` counts as `makima_lua::BarItem::span` does.
+    BarSpan { handle: u32, span: usize },
     Toast(u32),
     ToastClose(u32),
     MenuRow(u16),

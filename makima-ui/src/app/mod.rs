@@ -1553,7 +1553,13 @@ impl App {
                 vec![]
             }
             ClickTarget::BarItem(handle) => {
-                self.lua_event_handle.click_region(handle);
+                self.lua_event_handle.click_region(handle, None);
+                vec![]
+            }
+            ClickTarget::BarSpan { handle, span } => {
+                if let Some(id) = self.bar_span_id(handle, span) {
+                    self.lua_event_handle.click_region(handle, Some(id));
+                }
                 vec![]
             }
             ClickTarget::WindowFooter { id, index } => {

@@ -30,11 +30,10 @@ pub(crate) const ON_CLICK_TYPE_ERR: &str = "on_click: expected a function";
 pub(crate) const AGENT_SCOPE_ERR: &str =
     "scope.agent: expected an AgentRef, from agent:ref() or makima.agent.root(ctx)";
 pub(crate) const AGENT_SCOPE_KEYS_ERR: &str = "scope: an agent scope takes only `agent`";
-const DYNAMIC_SPAN_ERR: &str =
-    "a span table needs exactly one of `spinner = true`, `countdown_to` or `elapsed_since`";
+const SPAN_KIND_ERR: &str =
+    "a span table needs exactly one of `text`, `spinner = true`, `countdown_to` or `elapsed_since`";
 const CONTENT_EXPECTED: &str = "a string or a list of spans";
-const SPAN_EXPECTED: &str =
-    "a span {text, style?} or {spinner = true | countdown_to = ms | elapsed_since = ms, style?}";
+const SPAN_EXPECTED: &str = "a span {text, style?} or {text = string | spinner = true | countdown_to = ms | elapsed_since = ms, style?, bold?, dim?, id?}";
 const SCOPE_PREFIX: &str = "scope";
 const STORE_MISSING: &str = "bar store unavailable";
 const ITEM_TYPE: &str = "bar item";
@@ -96,6 +95,11 @@ pub enum BarSpanKind {
 pub struct BarSpan {
     pub kind: BarSpanKind,
     pub style: SpanStyle,
+    pub bold: bool,
+    pub dim: bool,
+    /// Makes the span a click target of its own, which `on_click` gets by
+    /// this name.
+    pub id: Option<String>,
 }
 
 /// What a plugin asked a bar item to be.
@@ -105,8 +109,13 @@ pub struct BarItem {
     pub side: BarSide,
     pub order: i64,
     pub content: Vec<BarSpan>,
+    /// What to show instead when `content` is too wide, in order of
+    /// preference.
+    pub shorter: Vec<Vec<BarSpan>>,
     /// Higher keeps its room longer when the bar is too narrow.
     pub priority: i64,
+    /// When the item shrinks, if not at its `priority`.
+    pub shrink_priority: Option<i64>,
     /// `None` shows the item whole or not at all.
     pub truncate: Option<BarTruncate>,
     pub min_width: u16,
@@ -115,6 +124,17 @@ pub struct BarItem {
     /// Hidden while the host waits for plugins to catch up with a provider
     /// change.
     pub provider_scoped: bool,
+}
+
+impl BarItem {
+    /// The span at {index}, counting through `content` and then each of the
+    /// `shorter` contents.
+    pub fn span(&self, index: usize) -> Option<&BarSpan> {
+        self.content
+            .iter()
+            .chain(self.shorter.iter().flatten())
+            .nth(index)
+    }
 }
 
 /// One live item. `handle` stays the same for as long as the plugin keeps
@@ -513,6 +533,9 @@ impl<'de> Visitor<'de> for ContentVisitor {
         Ok(vec![BarSpan {
             kind: BarSpanKind::Text(text.to_owned()),
             style: SpanStyle::Default,
+            bold: false,
+            dim: false,
+            id: None,
         }])
     }
 
@@ -560,35 +583,53 @@ impl<'de> Visitor<'de> for SpanVisitor {
         Ok(BarSpan {
             kind: BarSpanKind::Text(text),
             style: style.map_or(SpanStyle::Default, |LuaStyle(style)| style),
+            bold: false,
+            dim: false,
+            id: None,
         })
     }
 
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<BarSpan, A::Error> {
-        let span = DynamicSpan::deserialize(MapAccessDeserializer::new(map))?;
-        let kind = match (span.spinner, span.countdown_to, span.elapsed_since) {
-            (true, None, None) => BarSpanKind::Spinner,
-            (false, Some(unix_ms), None) => BarSpanKind::CountdownTo(unix_ms),
-            (false, None, Some(unix_ms)) => BarSpanKind::ElapsedSince(unix_ms),
-            _ => return Err(de::Error::custom(DYNAMIC_SPAN_ERR)),
+        let span = SpanFields::deserialize(MapAccessDeserializer::new(map))?;
+        let kind = match (
+            span.text,
+            span.spinner,
+            span.countdown_to,
+            span.elapsed_since,
+        ) {
+            (Some(text), false, None, None) => BarSpanKind::Text(text),
+            (None, true, None, None) => BarSpanKind::Spinner,
+            (None, false, Some(unix_ms), None) => BarSpanKind::CountdownTo(unix_ms),
+            (None, false, None, Some(unix_ms)) => BarSpanKind::ElapsedSince(unix_ms),
+            _ => return Err(de::Error::custom(SPAN_KIND_ERR)),
         };
         Ok(BarSpan {
             kind,
             style: span
                 .style
                 .map_or(SpanStyle::Default, |LuaStyle(style)| style),
+            bold: span.bold,
+            dim: span.dim,
+            id: span.id,
         })
     }
 }
 
-/// `{spinner = true | countdown_to = ms | elapsed_since = ms, style?}`.
+/// `{text = string | spinner = true | countdown_to = ms | elapsed_since = ms, style?, bold?, dim?, id?}`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DynamicSpan {
+struct SpanFields {
+    text: Option<String>,
     #[serde(default)]
     spinner: bool,
     countdown_to: Option<u64>,
     elapsed_since: Option<u64>,
     style: Option<LuaStyle>,
+    #[serde(default)]
+    bold: bool,
+    #[serde(default)]
+    dim: bool,
+    id: Option<String>,
 }
 
 /// The data fields of an item; `on_click` and `scope` are read by hand,
@@ -600,9 +641,12 @@ struct BarItemFields {
     side: BarSide,
     order: i64,
     content: BarContent,
+    #[serde(default)]
+    shorter: Vec<BarContent>,
     style: Option<LuaStyle>,
     #[serde(default)]
     priority: i64,
+    shrink_priority: Option<i64>,
     truncate: Option<BarTruncate>,
     #[serde(default)]
     min_width: u16,
@@ -617,8 +661,9 @@ struct BarItemFields {
 impl BarItemFields {
     fn into_item(self, scope: BarScope) -> BarItem {
         let BarContent(mut content) = self.content;
+        let mut shorter: Vec<_> = self.shorter.into_iter().map(|content| content.0).collect();
         if let Some(LuaStyle(style)) = self.style {
-            for span in &mut content {
+            for span in content.iter_mut().chain(shorter.iter_mut().flatten()) {
                 if span.style == SpanStyle::Default {
                     span.style = style.clone();
                 }
@@ -629,7 +674,9 @@ impl BarItemFields {
             side: self.side,
             order: self.order,
             content,
+            shorter,
             priority: self.priority,
+            shrink_priority: self.shrink_priority,
             truncate: self.truncate,
             min_width: self.min_width,
             pinned: self.pinned,
@@ -771,15 +818,17 @@ fn apply(lua: &Lua, plugin: &Arc<str>, changes: Vec<Change<Function>>) -> LuaRes
 ///   - bar (string): "top" or "bottom".
 ///   - side (string): "left" or "right".
 ///   - order (integer): where it sits among the items on its side, which run left to right in ascending order.
-///   - content (string|table): plain text, or a list of spans. A span is `{text, style?}`, `{spinner = true, style?}`, `{countdown_to = unix_ms, style?}` (seconds left) or `{elapsed_since = unix_ms, style?}` (time passed). A style is a theme name or a `#rrggbb` color.
+///   - content (string|table): plain text, or a list of spans. A span is `{text, style?}`, `{spinner = true, style?}`, `{countdown_to = unix_ms, style?}` (seconds left) or `{elapsed_since = unix_ms, style?}` (time passed). A style is a theme name or a `#rrggbb` color. The keyed form also takes `bold`, `dim` and an `id`, and writes text as `{text = "...", id = "..."}`. Once a span has an id, only the spans with one are clickable.
+///   - shorter (table?): a list of contents to show instead when `content` is too wide. The first one that fits wins, so put the ones you prefer first.
 ///   - style (string?): the style of spans that name none.
 ///   - priority (integer): higher keeps its room longer when the bar is narrow. Default 0.
+///   - shrink_priority (integer?): the priority at which an item with `shorter` or `truncate` shrinks, when that should come before it hides. Default `priority`.
 ///   - truncate (string?): "start" keeps the tail, "end" keeps the head. Absent shows the item whole or not at all.
 ///   - min_width (integer): the narrowest a truncated item gets before it hides. Default 0.
 ///   - pinned (boolean): a top item that moves to the bottom bar when the top bar has no room. Default false.
 ///   - scope (string|table): "global" (default) shows it everywhere, `{ session = id }` only while that session is focused, `{ agent = AgentRef }` only while that agent's chat is on screen.
 ///   - provider_scoped (boolean): hide it after a provider change until the usage callbacks have run. Default false.
-///   - on_click (function?): called when the user clicks the item.
+///   - on_click (function?): called when the user clicks the item, with the `id` of the clicked span if it has one.
 /// Any other key is an error.
 /// @return (boolean|nil, string|nil) true, or nil and an error that names the bad field.
 /// @example
