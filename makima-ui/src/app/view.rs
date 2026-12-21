@@ -22,22 +22,6 @@ use super::{App, Mode, mouse::MIDDLE_SCROLL_ANCHOR};
 #[cfg(test)]
 mod test_support;
 
-const SUBAGENT_INPUT_HINT: &str = "sends to this subagent \u{b7} TAB mode \u{b7} ESC cancel";
-const DESPAWNED_SUBAGENT_INPUT_HINT: &str =
-    "DESPAWNED \u{b7} sends to this subagent \u{b7} TAB mode \u{b7} ESC cancel";
-
-/// Target hint shown under the input box so a user typing on a subagent chat
-/// knows their Enter goes to that subagent, not the main agent.
-fn subagent_input_hint(is_subagent: bool, despawned: bool) -> Option<Line<'static>> {
-    is_subagent.then(|| {
-        Line::from(if despawned {
-            DESPAWNED_SUBAGENT_INPUT_HINT
-        } else {
-            SUBAGENT_INPUT_HINT
-        })
-    })
-}
-
 struct ViewLayout {
     msg_area: Rect,
     bottom_area: Rect,
@@ -379,14 +363,10 @@ impl App {
             } else {
                 Placeholder::Blank
             };
-            let panel_hint =
-                subagent_input_hint(!self.is_main_chat(), self.active_subagent_closed())
-                    .or_else(|| {
-                        (self.focused_mode() == Mode::Plan)
-                            .then(|| self.plan_form.hint_line())
-                            .flatten()
-                    })
-                    .or_else(|| self.lua_hint_line());
+            let panel_hint = (self.focused_mode() == Mode::Plan)
+                .then(|| self.plan_form.hint_line())
+                .flatten()
+                .or_else(|| self.lua_hint_line());
             let cwd = self.focused_cwd().to_string_lossy().into_owned();
             let focused = !self.any_overlay_open();
             let buffer = &self.input_box.buffer;
@@ -719,25 +699,5 @@ impl App {
             }
         }
         Some(Line::from(spans))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use ratatui::text::Line;
-
-    use super::{DESPAWNED_SUBAGENT_INPUT_HINT, SUBAGENT_INPUT_HINT, subagent_input_hint};
-
-    #[test]
-    fn subagent_input_hint_cases() {
-        assert_eq!(
-            subagent_input_hint(true, false),
-            Some(Line::from(SUBAGENT_INPUT_HINT))
-        );
-        assert_eq!(
-            subagent_input_hint(true, true),
-            Some(Line::from(DESPAWNED_SUBAGENT_INPUT_HINT))
-        );
-        assert!(subagent_input_hint(false, false).is_none());
     }
 }

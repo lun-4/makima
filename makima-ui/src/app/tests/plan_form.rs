@@ -1990,14 +1990,10 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
                                         normalized.insert_str(border, "          ");
                                     }
                                     normalized
-                                } else { row };
-                                row.replace(
-                                    "DESPAWNED · sends to this subagent · TAB mode · ESC cancel",
-                                    &"─".repeat("DESPAWNED · sends to this subagent · TAB mode · ESC cancel".chars().count()),
-                                )
-                                .replace("sends to this subagent · TAB mode · ESC cancel", &"─".repeat("sends to this subagent · TAB mode · ESC cancel".chars().count()))
-                                .trim_end()
-                                .to_owned()
+                                } else {
+                                    row
+                                };
+                                row.trim_end().to_owned()
                             })
                             .collect();
                         assert!(!panel.is_empty());
