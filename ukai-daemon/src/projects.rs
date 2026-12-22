@@ -151,6 +151,20 @@ pub(crate) fn copy_on(state: &State, id: &str, machine: NodeId) -> Option<Copy> 
     }
 }
 
+/// Where a project is on this machine.
+pub(crate) fn folder_here(state: &State, id: &str) -> Result<String, ProjectError> {
+    let project = find(state, id)?;
+    if project.primary.machine == state.node {
+        return Ok(project.primary.path);
+    }
+    copy_on(state, id, state.node)
+        .map(|copy| copy.path)
+        .ok_or_else(|| ProjectError::NoCopy {
+            project: project.name,
+            machine: state.name.clone(),
+        })
+}
+
 /// What a copy's folder is called: readable, unique, and one plain path component whatever the
 /// project is called.
 pub(crate) fn folder_name(project: &Project, id: &str) -> String {

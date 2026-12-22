@@ -8,6 +8,7 @@ mod discovery;
 mod handover;
 mod launch;
 mod mesh;
+mod plugins;
 mod process;
 mod projects;
 mod server;
@@ -20,11 +21,11 @@ pub use self::{
     copies::{CopyError, LOST_CONTACT},
     discovery::{DaemonFile, NO_DAEMON, NoDaemon, find},
     handover::{AdoptError, HandoverError, Offer, Offered},
-    launch::{
-        LaunchRequest, LaunchSpec, MAKIMA_LAUNCHER, Mount, NativeSpawner, NetworkAccess, Spawner,
-        SpecError,
-    },
+    launch::{LaunchRequest, LaunchSpec, Mount, NativeSpawner, NetworkAccess, Spawner, SpecError},
     mesh::{BAD_SECRET, MeshError, NOT_ENROLLED, REVOKED, TICKET_LIFETIME},
+    plugins::{
+        Clock, NO_PUSH, NOT_REMOTE, PLUGINS_GONE, PLUGINS_STUCK, PluginLimits, PluginOptions,
+    },
     process::detach,
     projects::ProjectError,
     server::{Daemon, Network, Options, StartError},

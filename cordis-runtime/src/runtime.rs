@@ -12,7 +12,7 @@ use cordis_graph::{
 use thiserror::Error;
 
 use crate::{
-    composition::{Composition, Declaration, Resolved},
+    composition::{Composition, Declaration, IdleReason, Resolved},
     narrowing::Narrowing,
 };
 
@@ -112,6 +112,21 @@ pub struct EntryState {
     pub state: LifecycleState,
     /// Force-released, and idle until its source or place in the composition changes.
     pub released: bool,
+}
+
+/// How an entry of the composition is doing, for the user.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EntryStatus<P> {
+    pub path: String,
+    /// What runs, which is not what the composition names while a replacement starts or after a
+    /// force-release.
+    pub package: P,
+    /// `None` for an entry that is not to run.
+    pub state: Option<LifecycleState>,
+    pub released: bool,
+    pub requires: Vec<Slot>,
+    pub provides: Vec<Slot>,
+    pub diagnostic: Option<String>,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -897,6 +912,9 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
     /// Clears a quarantined entry. It stays idle until its source or the composition changes, and
     /// the entry it displaced serves again.
     pub fn force_release(&mut self, entry: &str) -> Result<(), RuntimeError> {
+        if !self.fibers.contains_key(entry) {
+            return self.release_removed(entry);
+        }
         let fiber = self.fiber(entry)?;
         let stuck = [fiber.successor.as_ref(), Some(&fiber.current)]
             .into_iter()
@@ -909,16 +927,7 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
             )
             .find(|instance| self.graph.state(*instance) == Ok(LifecycleState::Quarantined))
             .unwrap_or(fiber.current.instance);
-        let fallback = fiber
-            .wanted
-            .fallback
-            .clone()
-            .map(|(package, config)| Resolved {
-                package,
-                config,
-                fallback: None,
-                ..fiber.wanted.clone()
-            });
+        let fallback = fiber.wanted.fallback.as_deref().cloned();
         let idle = stuck == fiber.current.instance && fiber.successor.is_none();
         self.graph.request(Intent::ForceRelease(stuck))?;
         if let Some(fiber) = self.fibers.get_mut(entry)
@@ -937,6 +946,17 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
             }
         }
         Ok(())
+    }
+
+    /// An entry that left the composition may still hold its contracts.
+    fn release_removed(&mut self, entry: &str) -> Result<(), RuntimeError> {
+        let stuck = self.others.iter().find_map(|(instance, other)| {
+            let quarantined = self.graph.state(*instance) == Ok(LifecycleState::Quarantined);
+            (other.entry == entry && quarantined).then_some(*instance)
+        });
+        let stuck = stuck.ok_or_else(|| RuntimeError::UnknownEntry(entry.to_owned()))?;
+        self.graph.request(Intent::ForceRelease(stuck))?;
+        self.retire(stuck)
     }
 
     /// Stops everything. The runtime is done when [`Self::next_step`] returns `None` and
@@ -973,8 +993,79 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
                     .map(|fiber| match &fiber.last_error {
                         Some(error) => format!("'{}': {error}", fiber.wanted.path),
                         None => format!("'{}' is not running", fiber.wanted.path),
-                    }),
+                    })
+                    .or_else(|| self.refusal(&slot)),
             })
+    }
+
+    fn refusal(&self, slot: &Slot) -> Option<String> {
+        self.composition
+            .idle
+            .iter()
+            .find_map(|idle| match &idle.reason {
+                IdleReason::Refused(reason) if idle.provides.contains(slot) => {
+                    Some(format!("'{}': {reason}", idle.path))
+                }
+                _ => None,
+            })
+    }
+
+    /// Whether something starts or stops, after which contracts may be served that are not now.
+    #[must_use]
+    pub fn is_moving(&self) -> bool {
+        self.activations
+            .values()
+            .any(|activation| !matches!(activation.phase, Phase::Active))
+    }
+
+    /// Every plugin entry of the composition.
+    #[must_use]
+    pub fn entries(&self) -> Vec<EntryStatus<P>> {
+        let running = self.fibers.values().map(|fiber| {
+            let spec = &fiber.current.spec;
+            EntryStatus {
+                path: fiber.wanted.path.clone(),
+                package: spec.package.clone(),
+                state: self.graph.state(fiber.current.instance).ok(),
+                released: fiber.released,
+                requires: fiber.wanted.requires.clone(),
+                provides: fiber.wanted.provides.clone(),
+                diagnostic: fiber.last_error.clone(),
+            }
+        });
+        let idle = self.composition.idle.iter().map(|idle| EntryStatus {
+            path: idle.path.clone(),
+            package: idle.package.clone(),
+            state: None,
+            released: false,
+            requires: idle.requires.clone(),
+            provides: idle.provides.clone(),
+            diagnostic: match &idle.reason {
+                IdleReason::Disabled => None,
+                IdleReason::Refused(reason) => Some(reason.clone()),
+            },
+        });
+        let mut entries: Vec<_> = running.chain(idle).collect();
+        entries.sort_by(|one, other| one.path.cmp(&other.path));
+        entries
+    }
+
+    /// Instances outside the composition that hold on to their contracts, by entry.
+    #[must_use]
+    pub fn stuck(&self) -> BTreeSet<&str> {
+        self.others
+            .iter()
+            .filter(|(instance, _)| self.graph.state(**instance) == Ok(LifecycleState::Quarantined))
+            .map(|(_, other)| other.entry.as_str())
+            .collect()
+    }
+
+    /// The entry that an activation belongs to, also for a child.
+    #[must_use]
+    pub fn entry_name(&self, activation: ActivationId) -> Option<String> {
+        self.activations
+            .get(&activation)
+            .map(|live| self.entry_of(live.instance))
     }
 
     /// The limits on an activation's use of a contract, as the composition states them now.

@@ -1,0 +1,565 @@
+//! The thread that owns the VM.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
+};
+
+use cordis_runtime::{ContractKey, Event as Happened, LifecycleState, Limits};
+use futures::{
+    StreamExt,
+    future::{LocalBoxFuture, pending},
+    stream::FuturesUnordered,
+};
+use futures_lite::FutureExt;
+use serde_json::{Value as Json, json};
+use smol::Timer;
+use ukai_lua::{Handler, Host, Options, Package};
+use ukai_plugins::{
+    COMPOSITION_FILE, GUARD, SPAWNER, Sources, allowed_launchers,
+    contracts::{MACHINES, NodeEvent, PROJECTS, ThreadEvent, Warning, named},
+    fail_safe, recompose,
+};
+use ukai_protocol::{CommandInfo, EntryInfo, EntryState, Event, PluginsInfo};
+
+use super::{
+    Command, News, PluginOptions, Reply, Unstarted,
+    backing::{self, Backing},
+};
+
+const MEMORY_LIMIT: usize = 256 << 20;
+const CALL_TIMED_OUT: &str = "it took too long";
+const LEFT_OVER: &str = "left the composition and could not be cleaned up; force-release it";
+
+/// What a handler did wrong, by entry.
+type Complaint = (String, String);
+
+pub(super) fn run(unstarted: Unstarted, backing: Backing) {
+    let Unstarted {
+        commands,
+        allowed,
+        options,
+    } = unstarted;
+    let limits = options.limits;
+    let host = Host::new(
+        Options {
+            limits: Limits {
+                load: limits.load,
+                drain: limits.drain,
+            },
+            lua_slice: limits.slice,
+            memory_limit: MEMORY_LIMIT,
+            guard: GUARD,
+        },
+        BTreeMap::new(),
+        backing.natives(),
+    );
+    let host = match host {
+        Ok(host) => host,
+        // Whoever asks hears that nobody is there.
+        Err(error) => return tracing::error!(%error, "no VM for plugins"),
+    };
+    let mut driver = Driver {
+        host,
+        allowed,
+        seen: BTreeMap::new(),
+        went_missing: false,
+        composed: false,
+        started: false,
+        problem: None,
+        waiting: Vec::new(),
+        settling: Vec::new(),
+        running: FuturesUnordered::new(),
+        complaints: BTreeMap::new(),
+        online: BTreeSet::new(),
+        backing,
+        options,
+    };
+    driver.online = driver.backing.online();
+    if let Err(error) = driver.apply() {
+        tracing::error!(error, "the plugins of ukai.luau do not run");
+    }
+    smol::block_on(driver.drive(&commands));
+}
+
+struct Driver {
+    host: Host,
+    options: PluginOptions,
+    backing: Backing,
+    allowed: Arc<Mutex<Vec<String>>>,
+    /// `ukai.luau` and what it includes, as they were when they were last applied.
+    seen: BTreeMap<PathBuf, Result<Option<String>, String>>,
+    /// An editor that saves may take a file away for a moment.
+    went_missing: bool,
+    /// Whether the user's own composition ever ran.
+    composed: bool,
+    started: bool,
+    /// Why what the files say now does not run.
+    problem: Option<String>,
+    /// Questions whose answer depends on something that still starts or stops.
+    waiting: Vec<Command>,
+    settling: Vec<Reply<()>>,
+    running: FuturesUnordered<LocalBoxFuture<'static, Option<Complaint>>>,
+    complaints: BTreeMap<String, String>,
+    online: BTreeSet<String>,
+}
+
+enum Wake {
+    Command(Command),
+    Answered(Option<Complaint>),
+    Moved,
+    Closed,
+}
+
+impl Driver {
+    async fn drive(&mut self, commands: &flume::Receiver<Command>) {
+        let mut stop: Option<(flume::Sender<()>, Instant)> = None;
+        let mut next_poll = Instant::now() + self.options.poll;
+        loop {
+            self.settle();
+            self.started = true;
+            if let Some((_, deadline)) = &stop
+                && (self.host.is_empty() || Instant::now() >= *deadline)
+            {
+                break;
+            }
+            if stop.is_none() && Instant::now() >= next_poll {
+                next_poll = Instant::now() + self.options.poll;
+                self.look_at_files();
+                continue;
+            }
+            match self.wake(commands, next_poll).await {
+                Wake::Command(Command::Stop(reply)) => {
+                    if let Err(error) = self.host.shutdown() {
+                        tracing::warn!(%error, "plugins not told to stop");
+                    }
+                    let limit = self.options.limits.drain * 2;
+                    stop = Some((reply, Instant::now() + limit));
+                }
+                Wake::Command(command) if stop.is_none() => self.answer(command),
+                Wake::Answered(complaint) => self.note(complaint),
+                Wake::Command(_) | Wake::Moved => {}
+                Wake::Closed => break,
+            }
+        }
+        if let Some((reply, _)) = stop {
+            let _ = reply.send(());
+        }
+    }
+
+    async fn wake(&mut self, commands: &flume::Receiver<Command>, next_poll: Instant) -> Wake {
+        let clock = Arc::clone(&self.options.clock);
+        let deadline = self
+            .host
+            .next_deadline()
+            .map(|deadline| Instant::now() + deadline.saturating_duration_since(clock()));
+        let until = deadline.map_or(next_poll, |deadline| deadline.min(next_poll));
+        let command = async {
+            match commands.recv_async().await {
+                Ok(command) => Wake::Command(command),
+                Err(_) => Wake::Closed,
+            }
+        };
+        let task = async {
+            match self.host.wait_for_task(|| clock()).await {
+                Ok(true) => Wake::Moved,
+                Ok(false) => pending().await,
+                Err(error) => {
+                    tracing::error!(%error, "a plugin task was lost");
+                    Wake::Moved
+                }
+            }
+        };
+        let running = &mut self.running;
+        let answered = async {
+            match running.next().await {
+                Some(complaint) => Wake::Answered(complaint),
+                None => pending().await,
+            }
+        };
+        let time = async {
+            Timer::at(until).await;
+            Wake::Moved
+        };
+        command.or(answered).or(task).or(time).await
+    }
+
+    fn settle(&mut self) {
+        if let Err(error) = self.host.settle((self.options.clock)()) {
+            tracing::error!(%error, "the plugin runtime is confused");
+        }
+        let events = self.host.take_events();
+        for event in &events {
+            report(event);
+            if let Happened::Active { entry } = event {
+                self.complaints.remove(entry);
+            }
+        }
+        if !events.is_empty() {
+            self.tell_clients();
+        }
+        for command in std::mem::take(&mut self.waiting) {
+            self.answer(command);
+        }
+        if !self.host.is_moving() {
+            for reply in self.settling.drain(..) {
+                let _ = reply.send(Ok(()));
+            }
+        }
+    }
+
+    fn answer(&mut self, command: Command) {
+        match command {
+            Command::Spec { ref project, .. }
+                if self.host.is_moving()
+                    && !self.host.is_served(&spawner(), project.as_deref()) =>
+            {
+                self.waiting.push(command);
+            }
+            Command::Spec {
+                project,
+                request,
+                reply,
+            } => {
+                let host = &self.host;
+                let spec = host.call(&spawner(), project.as_deref(), "spec", &request);
+                let call = async move { spec.await.map_err(|error| error.to_string()) };
+                self.reply_with(self.options.limits.call, call.boxed_local(), reply);
+            }
+            Command::Govern { .. } | Command::Run { .. } if self.host.is_moving() => {
+                self.waiting.push(command);
+            }
+            Command::Govern {
+                hook,
+                project,
+                argument,
+                reply,
+            } => self.govern(hook, &project, &argument, reply),
+            Command::Run {
+                name,
+                arguments,
+                reply,
+            } => match self.command(&name) {
+                Some(command) => {
+                    let run = self.host.handle(&command, "run", &json!(arguments));
+                    let run = async move { Ok(run.await?.unwrap_or_default()) };
+                    self.reply_with(self.options.limits.work, run.boxed_local(), reply);
+                }
+                None => drop(reply.send(Err(format!("no command '{name}'")))),
+            },
+            Command::Commands(reply) => {
+                let commands = self.host.handlers(backing::COMMANDS, &[]).into_iter();
+                let named = |mut command: Handler| {
+                    let name = command.fields.remove("name").unwrap_or_default();
+                    let description = command.fields.remove("description").unwrap_or_default();
+                    (name, description)
+                };
+                let commands: BTreeMap<String, String> = commands.map(named).collect();
+                let info = |(name, description)| CommandInfo { name, description };
+                let _ = reply.send(commands.into_iter().map(info).collect());
+            }
+            Command::List(reply) => drop(reply.send(self.list())),
+            Command::Reload(reply) => match self.apply() {
+                Ok(()) => self.settling.push(reply),
+                Err(error) => drop(reply.send(Err(error))),
+            },
+            Command::Release { entry, reply } => match self.host.force_release(&entry) {
+                Ok(()) => self.settling.push(reply),
+                Err(error) => drop(reply.send(Err(error.to_string()))),
+            },
+            Command::News(news) => self.spread(news),
+            Command::Stop(_) => {}
+        }
+    }
+
+    /// Polls a call beside everything else, and never longer than `limit`.
+    fn reply_with(
+        &self,
+        limit: Duration,
+        call: LocalBoxFuture<'static, Result<Json, String>>,
+        reply: Reply<Json>,
+    ) {
+        self.running.push(
+            async move {
+                let _ = reply.send(within(limit, call).await);
+                None
+            }
+            .boxed_local(),
+        );
+    }
+
+    fn command(&self, name: &str) -> Option<Handler> {
+        // An entry has two of them while it is replaced, and the newest counts.
+        let mut commands = self.host.handlers(backing::COMMANDS, &[]).into_iter();
+        commands.rfind(|command| {
+            command
+                .fields
+                .get("name")
+                .is_some_and(|known| known == name)
+        })
+    }
+
+    fn govern(&self, hook: &'static str, project: &str, argument: &Json, reply: Reply<Vec<Json>>) {
+        if let Some(absent) = self.absent_policy() {
+            let _ = reply.send(Err(absent));
+            return;
+        }
+        let policies = self
+            .host
+            .handlers(backing::POLICIES, &[(PROJECTS, project)]);
+        let asked: Vec<_> = policies
+            .into_iter()
+            .map(|policy| (self.host.handle(&policy, hook, argument), policy.entry))
+            .collect();
+        let limit = self.options.limits.call;
+        let answers = async move {
+            let mut answers = Vec::new();
+            for (answer, entry) in asked {
+                let answer = within(limit, answer).await;
+                answers.extend(answer.map_err(|error| format!("'{entry}' failed: {error}"))?);
+            }
+            Ok(answers)
+        };
+        self.running.push(
+            async move {
+                let _ = reply.send(answers.await);
+                None
+            }
+            .boxed_local(),
+        );
+    }
+
+    /// An entry that should have a say in copies and does not run. Copies wait for the user then,
+    /// since nobody knows what it would have refused.
+    fn absent_policy(&self) -> Option<String> {
+        let transfer = named("transfer")?.key();
+        self.host.entries().into_iter().find_map(|entry| {
+            let governs = entry.requires.iter().any(|slot| slot.contract == transfer);
+            let runs = entry.state == Some(LifecycleState::Active);
+            (governs && !runs).then(|| {
+                let why = entry.diagnostic.unwrap_or_default();
+                format!(
+                    "'{}' decides about copies and does not run: {why}",
+                    entry.path
+                )
+            })
+        })
+    }
+
+    fn list(&self) -> PluginsInfo {
+        let running = self.host.entries().into_iter().map(|entry| EntryInfo {
+            package: match entry.package {
+                Package::Native(name) => format!("native {name}"),
+                Package::Luau { module, .. } => module,
+            },
+            state: match (entry.state, &entry.diagnostic) {
+                (Some(state), _) => state_of(state),
+                (None, Some(_)) => EntryState::Refused,
+                (None, None) => EntryState::Disabled,
+            },
+            released: entry.released,
+            diagnostic: entry
+                .diagnostic
+                .or_else(|| self.complaints.get(&entry.path).cloned()),
+            path: entry.path,
+        });
+        let left_over = self.host.stuck().into_iter().map(|path| EntryInfo {
+            path,
+            package: String::new(),
+            state: EntryState::Quarantined,
+            released: false,
+            diagnostic: Some(LEFT_OVER.to_owned()),
+        });
+        PluginsInfo {
+            entries: running.chain(left_over).collect(),
+            problem: self.problem.clone(),
+        }
+    }
+
+    /// Nobody was told anything before the first entries ran, so that is no change.
+    fn tell_clients(&self) {
+        if self.started {
+            self.backing.clients.broadcast(&Event::PluginsChanged);
+        }
+    }
+
+    fn note(&mut self, complaint: Option<Complaint>) {
+        let Some((entry, error)) = complaint else {
+            return;
+        };
+        // The same thing goes wrong with every event.
+        if self.complaints.get(&entry) != Some(&error) {
+            tracing::warn!(entry, error, "a plugin failed to handle an event");
+            self.complaints.insert(entry, error);
+            self.tell_clients();
+        }
+    }
+
+    fn spread(&mut self, news: News) {
+        match news {
+            News::Warning(text) => {
+                self.notify(backing::WARNINGS, &[], &json!(Warning { text }));
+            }
+            News::Directory => {
+                self.notify(backing::DIRECTORY, &[], &Json::Null);
+                let online = self.backing.online();
+                let before = std::mem::replace(&mut self.online, online.clone());
+                for node in before.symmetric_difference(&online) {
+                    if let Some(node) = self.backing.node(node) {
+                        let about = [(MACHINES, node.id.as_str())];
+                        let event = json!(NodeEvent { node: node.clone() });
+                        self.notify(backing::NODES, &about, &event);
+                    }
+                }
+            }
+            News::Thread { session, kind } => {
+                let Some(thread) = self.backing.thread(&session) else {
+                    return;
+                };
+                let project = thread.project.clone().unwrap_or_default();
+                let machine = thread.machine.clone();
+                let about = [(PROJECTS, project.as_str()), (MACHINES, machine.as_str())];
+                self.notify(
+                    backing::THREADS,
+                    &about,
+                    &json!(ThreadEvent { thread, kind }),
+                );
+            }
+        }
+    }
+
+    fn notify(&self, registry: &str, about: &[(&str, &str)], event: &Json) {
+        for handler in self.host.handlers(registry, about) {
+            let handled = self.host.handle(&handler, "", event);
+            let limit = self.options.limits.work;
+            self.running.push(
+                async move {
+                    let failed = within(limit, handled).await.err()?;
+                    Some((handler.entry, failed))
+                }
+                .boxed_local(),
+            );
+        }
+    }
+
+    /// Reads everything again and moves to what it says. An error leaves what runs as it is.
+    fn apply(&mut self) -> Result<(), String> {
+        self.went_missing = false;
+        let mut seen = BTreeMap::new();
+        let read = &mut |path: &Path| {
+            let text = read(path);
+            seen.insert(path.to_owned(), text.clone());
+            text
+        };
+        let config = &self.options.config;
+        let composed = Sources::read(config)
+            .map_err(|error| error.to_string())
+            .and_then(|sources| {
+                recompose(&mut self.host, config, &sources, read).map_err(|error| error.to_string())
+            });
+        if composed.is_err() {
+            // So that a file that was never reached is looked at too.
+            read(&config.join(COMPOSITION_FILE)).ok();
+        }
+        self.seen = seen;
+        match &composed {
+            Ok(()) => self.composed = true,
+            Err(error) if !self.composed => self.fail_safe(error),
+            Err(_) => {}
+        }
+        *self.allowed.lock().unwrap_or_else(PoisonError::into_inner) =
+            allowed_launchers(&self.host);
+        self.problem = composed.clone().err();
+        self.tell_clients();
+        composed
+    }
+
+    fn fail_safe(&mut self, error: &str) {
+        let plan = fail_safe(&format!("{COMPOSITION_FILE} could not be applied: {error}"));
+        let tree = ukai_plugins::bundled();
+        if let Err(error) = self.host.reload(tree, |_| Ok(plan)) {
+            tracing::error!(%error, "not even the bundled plugins run");
+        }
+    }
+
+    fn look_at_files(&mut self) {
+        let now: BTreeMap<PathBuf, _> = self
+            .seen
+            .keys()
+            .map(|path| (path.clone(), read(path)))
+            .collect();
+        if now == self.seen {
+            self.went_missing = false;
+            return;
+        }
+        let gone = |path| matches!(now.get(path), Some(Ok(None)));
+        let vanished = self
+            .seen
+            .iter()
+            .any(|(path, text)| gone(path) && !matches!(text, Ok(None)));
+        if vanished && !std::mem::replace(&mut self.went_missing, true) {
+            return;
+        }
+        if let Err(error) = self.apply() {
+            tracing::warn!(
+                error,
+                "the changed composition does not run, going on as before"
+            );
+        }
+    }
+}
+
+fn spawner() -> ContractKey {
+    ContractKey::new(format!("{}{SPAWNER}", GUARD.contracts), 1)
+}
+
+fn read(path: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("cannot read {}: {error}", path.display())),
+    }
+}
+
+async fn within<T>(
+    limit: Duration,
+    call: LocalBoxFuture<'static, Result<T, String>>,
+) -> Result<T, String> {
+    call.or(async {
+        Timer::after(limit).await;
+        Err(CALL_TIMED_OUT.to_owned())
+    })
+    .await
+}
+
+fn state_of(state: LifecycleState) -> EntryState {
+    match state {
+        LifecycleState::Inactive => EntryState::Inactive,
+        LifecycleState::Loading => EntryState::Loading,
+        LifecycleState::Active => EntryState::Active,
+        LifecycleState::Unloading => EntryState::Unloading,
+        LifecycleState::Failed => EntryState::Failed,
+        LifecycleState::Quarantined => EntryState::Quarantined,
+    }
+}
+
+fn report(event: &Happened) {
+    match event {
+        Happened::Active { entry } => tracing::info!(entry, "plugin entry runs"),
+        Happened::Stopped { entry } => tracing::info!(entry, "plugin entry stopped"),
+        Happened::LoadFailed {
+            entry,
+            reason,
+            fell_back,
+        } => tracing::warn!(entry, reason, fell_back, "plugin entry did not start"),
+        Happened::CleanupFailed { entry, reason } => {
+            tracing::warn!(entry, reason, "plugin entry was not cleaned up");
+        }
+        Happened::Blocked { entry, reason } => {
+            tracing::warn!(entry, reason, "plugin entry cannot start");
+        }
+    }
+}

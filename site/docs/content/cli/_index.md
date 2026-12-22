@@ -156,6 +156,10 @@ makima ukai project relocate <ID> <PATH>
 makima ukai project remove <ID>
 makima ukai project copy <ID> --to <NODE> [--from <NODE>] [--yes]
 makima ukai project remove-copy <ID> --on <NODE>
+makima ukai plugins
+makima ukai check
+makima ukai reload-plugins [--watch]
+makima ukai force-release <ENTRY>
 ```
 
 `daemon` runs ukai's daemon in the foreground until Ctrl-C, so keep it alive with your own supervisor. It also serves `makima.db` as `makima storage serve` does, with the same flags, and the two cannot run together. A plain makima never needs it.
@@ -190,13 +194,17 @@ Every enrolled machine is fully trusted. `revoke` shuts one out for good, for ex
 
 `ukai` talks to the daemon of this machine. A project is a folder your machines share: `add` records one (the current directory by default), `relocate` follows a folder you moved, and `remove` forgets the record and leaves every folder alone.
 
-`copy` brings a project to another machine, straight from its primary, the folder you added. It takes what git would keep: tracked files, plus untracked ones that no ignore rule matches, so a `.env` travels unless you ignore it. `.git/` and `.jj/` go along whole. You see the size first, and Makima asks before it sends more than 1 GiB; `--yes` skips the question. If you commit in the middle of a copy, it starts over, and after three restarts it gives up. The copy shows up in its place only once all of it has arrived.
+`copy` brings a project to another machine, straight from its primary, the folder you added. It takes what git would keep: tracked files, plus untracked ones that no ignore rule matches, so a `.env` travels unless you ignore it. `.git/` and `.jj/` go along whole. You see the size first, and Makima asks before it sends more than 1 GiB; `--yes` skips the question, and the entry `transfer-policy` sets the limit. If you commit in the middle of a copy, it starts over, and after three restarts it gives up. The copy shows up in its place only once all of it has arrived.
 
 Copies land in `projects/` in the [data directory](/docs/configuration/#directory-layout) of the machine that gets them, or in the `--projects-dir` its daemon was started with. A copy is not kept in sync: run `git pull` in it. If the primary is offline, `copy` lists the other copies, and `--from` picks one of them. It may be older than the primary.
 
 Give `copy` the root of a repository. A folder inside one, a git worktree, or a second jj workspace has its history somewhere else, so it is refused.
 
 `remove-copy` shows the path and asks before it deletes the folder. Folders that ukai did not make itself, such as a former primary, only leave the list and stay on disk.
+
+#### Plugins of the daemon
+
+`plugins` lists the entries that the daemon runs, with their state and what is wrong with them. `check` looks at `ukai.luau` and your plugins without a daemon, and exits with 1 if it finds a problem. `reload-plugins` reads all of it again, and with `--watch` whenever a file changes. `force-release` lets go of an entry that could not clean up. See [ukai Plugins](/docs/ukai-plugins/).
 
 ### `makima mcp`
 

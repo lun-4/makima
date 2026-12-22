@@ -39,6 +39,7 @@ use ukai_protocol::{OfferedThread, Takeover};
 use crate::{
     activity::{Activity, Attached},
     launch::{LaunchRequest, Spawner, SpecError, check},
+    plugins::{News, Plugins},
     projects,
     state::{State, StateError},
     worker::{Channel, Worker, WorkerError},
@@ -98,7 +99,9 @@ pub struct WorkerOptions {
     pub state: PathBuf,
     /// What every worker needs besides its project and its session's files.
     pub paths: Vec<PathBuf>,
-    pub allowed_launchers: Vec<String>,
+    /// What every worker gets on top of the daemon's own environment.
+    pub env: BTreeMap<String, String>,
+    /// The entry `spawner`, unless `ukai.luau` replaces it.
     pub spawner: Arc<dyn Spawner>,
     /// How often idle workers are looked for.
     pub idle_poll: Duration,
@@ -162,6 +165,7 @@ pub struct Threads(Arc<Inner>);
 struct Inner {
     state: Arc<State>,
     workers: WorkerOptions,
+    plugins: Plugins,
     threads: Mutex<BTreeMap<String, Arc<Thread>>>,
     changed: Arc<Event>,
     closing: AtomicBool,
@@ -189,6 +193,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Thread {
     fn new(owned: OwnedSession, activity: Arc<Activity>) -> Self {
+        activity.belongs_to(&owned.session_id);
         Self {
             owned: Mutex::new(owned),
             activity,
@@ -242,10 +247,14 @@ impl Thread {
 
 impl Threads {
     /// Blocks on the disk.
-    pub(crate) fn load(state: Arc<State>, workers: WorkerOptions) -> Result<Self, StateError> {
+    pub(crate) fn load(
+        state: Arc<State>,
+        workers: WorkerOptions,
+        plugins: Plugins,
+    ) -> Result<Self, StateError> {
         let changed = Arc::<Event>::default();
         let threads = state.owned_sessions()?.into_iter().map(|owned| {
-            let activity = Activity::new(Arc::clone(&state.now), Arc::clone(&changed));
+            let activity = activity(&state, &changed, &plugins);
             let id = owned.session_id.clone();
             (id, Arc::new(Thread::new(owned, Arc::new(activity))))
         });
@@ -253,6 +262,7 @@ impl Threads {
         Ok(Self(Arc::new(Inner {
             state,
             workers,
+            plugins,
             threads,
             changed,
             closing: AtomicBool::new(false),
@@ -294,7 +304,9 @@ impl Threads {
             model,
         } = new;
         let activity = self.activity();
-        let worker = self.launch(&cwd, None, Arc::clone(&activity)).await?;
+        let worker = self
+            .launch(&cwd, None, project.as_deref(), Arc::clone(&activity))
+            .await?;
         let started = self.open_new(&worker, model).await;
         let (session_id, lease) = match started {
             Ok(OpenedSession {
@@ -519,7 +531,7 @@ impl Threads {
     /// Asks a worker that is there for nothing else.
     async fn list_models(&self) -> Result<Vec<ModelEntry>, ThreadError> {
         let cwd = &self.0.workers.state;
-        let worker = self.launch(cwd, None, self.activity()).await?;
+        let worker = self.launch(cwd, None, None, self.activity()).await?;
         let listed = if worker.needs_login {
             Err(ThreadError::NoProvider(self.machine()))
         } else {
@@ -536,8 +548,26 @@ impl Threads {
     }
 
     fn activity(&self) -> Arc<Activity> {
-        let now = Arc::clone(&self.0.state.now);
-        Arc::new(Activity::new(now, Arc::clone(&self.0.changed)))
+        let Inner {
+            state,
+            changed,
+            plugins,
+            ..
+        } = &*self.0;
+        Arc::new(activity(state, changed, plugins))
+    }
+
+    /// Ends the worker of a thread. The next message starts another one.
+    pub(crate) async fn end_worker(&self, session_id: &str) -> Result<(), ThreadError> {
+        let thread = self.find(session_id)?;
+        let _gate = thread.gate.lock().await;
+        if let Some(worker) = thread.running() {
+            worker.stop().await;
+            self.rest(&thread).await;
+            lock(&thread.worker).take();
+            self.0.changed.notify(usize::MAX);
+        }
+        Ok(())
     }
 
     /// Starts a worker in `cwd`, for a stored session or a new one.
@@ -545,6 +575,7 @@ impl Threads {
         &self,
         cwd: &Path,
         session_id: Option<&str>,
+        project: Option<&str>,
         activity: Arc<Activity>,
     ) -> Result<Worker, ThreadError> {
         if self.0.closing.load(Ordering::Acquire) {
@@ -554,12 +585,13 @@ impl Threads {
             return Err(ThreadError::MissingFolder(cwd.to_owned()));
         }
         let workers = &self.0.workers;
-        let request = launch_request(workers, cwd, session_id);
-        let spec = workers
-            .spawner
-            .spec(&request)
+        let plugins = &self.0.plugins;
+        let request = launch_request(workers, cwd, session_id, project);
+        let spec = plugins
+            .launch_spec(&request)
+            .await
             .map_err(ThreadError::Spawner)?;
-        check(&spec, &request, &workers.allowed_launchers)?;
+        check(&spec, &request, &plugins.allowed_launchers())?;
         Ok(Worker::launch(&spec, &workers.store.token, activity).await?)
     }
 
@@ -586,7 +618,12 @@ impl Threads {
         let id: MakimaId = session_id.parse().map_err(|_| unknown())?;
         let activity = Arc::clone(&thread.activity);
         let worker = self
-            .launch(Path::new(&owned.cwd), Some(&session_id), activity)
+            .launch(
+                Path::new(&owned.cwd),
+                Some(&session_id),
+                owned.project.as_deref(),
+                activity,
+            )
             .await?;
         let opened = async {
             if worker.needs_login {
@@ -737,7 +774,23 @@ fn token(session_id: &str, lease: SessionLease) -> LeaseToken {
     }
 }
 
-fn launch_request(workers: &WorkerOptions, cwd: &Path, session_id: Option<&str>) -> LaunchRequest {
+/// Tells plugins what the agents of its thread do.
+fn activity(state: &State, changed: &Arc<Event>, plugins: &Plugins) -> Activity {
+    let plugins = plugins.clone();
+    Activity::new(Arc::clone(&state.now), Arc::clone(changed)).telling(move |session, kind| {
+        plugins.tell(News::Thread {
+            session: session.to_owned(),
+            kind,
+        });
+    })
+}
+
+fn launch_request(
+    workers: &WorkerOptions,
+    cwd: &Path,
+    session_id: Option<&str>,
+    project: Option<&str>,
+) -> LaunchRequest {
     let store = format!("--storage-server={}", workers.store.url);
     let argv = [workers.program.as_os_str(), store.as_ref()]
         .into_iter()
@@ -751,7 +804,9 @@ fn launch_request(workers: &WorkerOptions, cwd: &Path, session_id: Option<&str>)
     paths.extend([cwd.to_owned(), offload]);
     LaunchRequest {
         argv,
+        env: workers.env.clone(),
         cwd: cwd.to_owned(),
+        project: project.map(str::to_owned),
         paths,
     }
 }

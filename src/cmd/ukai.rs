@@ -1,5 +1,6 @@
 //! `makima daemon` and `makima ukai`.
 
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -19,12 +20,13 @@ use serde_json::Value;
 use smol::channel;
 use tracing::error;
 use ukai_daemon::{
-    Client, ClientError, Daemon, MAKIMA_LAUNCHER, NativeSpawner, Network, Options, Relay,
+    Client, ClientError, Daemon, NativeSpawner, Network, Options, PluginOptions, Relay,
     WorkerOptions, now_ms,
 };
+use ukai_plugins::{Sources, check_config};
 use ukai_protocol::{
-    CONFIRM_ABOVE_BYTES, CopyInfo, CopyPlan, Event, NodeInfo, PRIMARY_OFFLINE_CODE, Place,
-    ProjectInfo, Request, RevocationImpact, TransferState,
+    CopyInfo, CopyPlan, EntryInfo, EntryState, Event, NodeInfo, PRIMARY_OFFLINE_CODE, Place,
+    PluginsInfo, ProjectInfo, Request, RevocationImpact, TransferState,
 };
 
 use super::storage::{SHUTDOWN_SIGNALS, Serving, format_size, is_yes, prepare_serve};
@@ -39,7 +41,7 @@ pub const ENROLLED_MSG: &str = "enrolled; `makima ukai nodes` lists your machine
 pub const REVOKED_MSG: &str = "revoked; it is shut out of every machine that hears of this";
 pub const REVOKE_PROMPT: &str = "revoke it for good? [y/N] ";
 pub const NOT_REVOKED_ERR: &str = "nothing was revoked";
-pub const COPY_PROMPT: &str = "that is a lot; copy it? [y/N] ";
+pub const COPY_PROMPT: &str = "copy it? [y/N] ";
 pub const NOT_COPIED_ERR: &str = "nothing was copied";
 pub const PICK_SOURCE_MSG: &str = "pick a copy with --from:";
 pub const DELETE_PROMPT: &str = "delete this folder and everything in it? [y/N] ";
@@ -47,6 +49,14 @@ pub const FORGET_PROMPT: &str =
     "forget this copy? ukai did not make the folder, so it stays [y/N] ";
 pub const COPY_REMOVED_MSG: &str = "removed the copy";
 pub const COPY_KEPT_ERR: &str = "nothing was removed";
+pub const RELOADED_MSG: &str = "reloaded";
+pub const RELEASED_MSG: &str = "released";
+pub const CHECKED_MSG: &str = "no problems in";
+pub const PROBLEMS_ERR: &str = "problems found:";
+const NOT_APPLIED: &str =
+    "ukai.luau does not run as it is now, and the entries are those from before:";
+/// How often `reload-plugins --watch` looks at the files.
+const WATCH_POLL: Duration = Duration::from_millis(300);
 const PROJECTS_DIR: &str = "projects";
 const DATE_FORMAT: &str = "%Y-%m-%d %H:%M";
 /// Progress is printed once per this many percent.
@@ -94,11 +104,19 @@ pub fn daemon(
             .join(PROJECTS_DIR),
     };
     let mut signals = Signals::new(SHUTDOWN_SIGNALS).context("listen for shutdown signals")?;
-    run_daemon(state, listen, advertise, network, projects, async move {
+    let config = paths::config_dir().context("resolve the config directory")?;
+    let folders = Folders { projects, config };
+    run_daemon(state, listen, advertise, network, folders, async move {
         signals.next().await;
     })?;
     eprintln!("{DAEMON_STOPPED_MSG}");
     Ok(())
+}
+
+struct Folders {
+    projects: PathBuf,
+    /// Where `ukai.luau` is.
+    config: PathBuf,
 }
 
 /// Workers run this very program, also after an update replaced its file, and also behind a
@@ -127,7 +145,7 @@ fn worker_options(state: &StateDir, serving: &Serving) -> Result<WorkerOptions> 
         store: serving.endpoint(),
         state: state.path().to_owned(),
         paths: needed,
-        allowed_launchers: vec![MAKIMA_LAUNCHER.to_owned()],
+        env: BTreeMap::new(),
         spawner: Arc::new(NativeSpawner),
         idle_poll: IDLE_POLL,
     })
@@ -138,19 +156,20 @@ fn run_daemon(
     listen: SocketAddr,
     advertise: Option<String>,
     network: Network,
-    projects: PathBuf,
+    folders: Folders,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let serving = prepare_serve(state, listen, advertise, &mut io::stderr())?;
     let daemon = Daemon::start(Options {
         state: state.clone(),
         ukai: ukai_dir(state),
-        projects,
+        projects: folders.projects,
         makima_version: env!("CARGO_PKG_VERSION").to_owned(),
         store: serving.store() as Arc<_>,
         migration_poll: MIGRATION_POLL,
         network,
         workers: worker_options(state, &serving)?,
+        plugins: PluginOptions::new(folders.config),
         now: Arc::new(now_ms),
     })?;
     eprintln!("{DAEMON_READY_MSG} {}", daemon.node());
@@ -178,8 +197,28 @@ pub fn run(
     input: &mut dyn BufRead,
     mut out: &mut dyn Write,
 ) -> Result<()> {
+    if let UkaiAction::Check = action {
+        return check(&paths::config_dir()?, out);
+    }
     let mut client = Client::connect(state, CLIENT_NAME)?;
     match action {
+        UkaiAction::Check => {}
+        UkaiAction::Plugins => plugins(&mut client, out)?,
+        UkaiAction::ForceRelease { entry } => {
+            client.wait_forever()?;
+            client.request::<Value>(&Request::ForceRelease { entry })?;
+            writeln!(out, "{RELEASED_MSG}")?;
+            plugins(&mut client, out)?;
+        }
+        UkaiAction::ReloadPlugins { watch } => {
+            client.wait_forever()?;
+            let reloaded = reload(&mut client, out);
+            if !watch {
+                return reloaded;
+            }
+            reloaded.or_else(|error| writeln!(out, "{error}"))?;
+            watch_plugins(&mut client, &paths::config_dir()?, out)?;
+        }
         UkaiAction::Nodes => {
             let nodes: Vec<NodeInfo> = client.request(&Request::ListNodes {})?;
             print_lines(&mut out, nodes.iter().map(node_line))?;
@@ -187,6 +226,83 @@ pub fn run(
         UkaiAction::Project { action } => project(&mut client, action, input, out)?,
     }
     Ok(())
+}
+
+/// Everything that can be wrong with the user's plugins without running them.
+fn check(config: &Path, out: &mut dyn Write) -> Result<()> {
+    let report = check_config(config)?;
+    if report.problems.is_empty() {
+        writeln!(out, "{CHECKED_MSG} {} files", report.checked)?;
+        return Ok(());
+    }
+    bail!("{PROBLEMS_ERR}\n{}", report.problems.join("\n"));
+}
+
+fn reload(client: &mut Client, out: &mut dyn Write) -> Result<()> {
+    client.request::<Value>(&Request::ReloadPlugins {})?;
+    writeln!(out, "{RELOADED_MSG}")?;
+    plugins(client, out)
+}
+
+/// Returns only with an error.
+fn watch_plugins(client: &mut Client, config: &Path, out: &mut dyn Write) -> Result<()> {
+    let mut known = Sources::read(config)?;
+    loop {
+        thread::sleep(WATCH_POLL);
+        // An editor may be halfway through.
+        let Ok(now) = Sources::read(config) else {
+            continue;
+        };
+        if now == known {
+            continue;
+        }
+        known = now;
+        match reload(client, out) {
+            Err(error) if error.downcast_ref().is_some_and(is_refusal) => {
+                writeln!(out, "{error}")?;
+            }
+            reloaded => reloaded?,
+        }
+    }
+}
+
+/// Whether the daemon answered, and did not like it.
+fn is_refusal(error: &ClientError) -> bool {
+    matches!(error, ClientError::Daemon(_))
+}
+
+fn plugins(client: &mut Client, mut out: &mut dyn Write) -> Result<()> {
+    let info: PluginsInfo = client.request(&Request::ListPlugins {})?;
+    if let Some(problem) = &info.problem {
+        writeln!(out, "{NOT_APPLIED}\n  {problem}")?;
+    }
+    print_lines(&mut out, info.entries.iter().flat_map(entry_lines))?;
+    Ok(())
+}
+
+fn entry_lines(entry: &EntryInfo) -> Vec<String> {
+    let state = match entry.state {
+        EntryState::Disabled => "disabled",
+        EntryState::Refused => "refused",
+        EntryState::Inactive => "waiting",
+        EntryState::Loading => "starting",
+        EntryState::Active => "active",
+        EntryState::Unloading => "stopping",
+        EntryState::Failed => "failed",
+        EntryState::Quarantined => "quarantined",
+    };
+    let released = if entry.released {
+        ", force-released"
+    } else {
+        ""
+    };
+    let mut lines = vec![format!(
+        "{}  {state}{released}  {}",
+        entry.path, entry.package
+    )];
+    let diagnostic = entry.diagnostic.iter().flat_map(|text| text.lines());
+    lines.extend(diagnostic.map(|line| format!("  {line}")));
+    lines
 }
 
 /// `makima daemon enroll` and `makima daemon revoke`.
@@ -334,8 +450,13 @@ fn project(
                 planned => planned?,
             };
             print_lines(&mut out, plan_lines(&plan, &to, &nodes))?;
-            if plan.bytes > CONFIRM_ABOVE_BYTES && !yes && !confirm(COPY_PROMPT, input, out)? {
-                bail!(NOT_COPIED_ERR);
+            if let Some(reason) = &plan.confirm
+                && !yes
+            {
+                writeln!(out, "{reason}")?;
+                if !confirm(COPY_PROMPT, input, out)? {
+                    bail!(NOT_COPIED_ERR);
+                }
             }
             let id: String = client.request(&Request::StartCopy {
                 project,
@@ -492,6 +613,7 @@ mod tests {
     use crate::cmd::storage::ALREADY_SERVING_ERR;
 
     const LOOPBACK: &str = "127.0.0.1:0";
+    const CONFIG_DIR: &str = "config";
     const START_LIMIT: Duration = Duration::from_secs(20);
 
     fn offline() -> Network {
@@ -538,7 +660,10 @@ mod tests {
                     LOOPBACK.parse().unwrap(),
                     None,
                     offline(),
-                    root.join(PROJECTS_DIR),
+                    Folders {
+                        projects: root.join(PROJECTS_DIR),
+                        config: root.join(CONFIG_DIR),
+                    },
                     async move {
                         let _ = stopped.recv().await;
                     },
@@ -664,6 +789,88 @@ mod tests {
                 assert!(!path.exists() && folder.is_dir());
             });
         });
+    }
+
+    fn write(path: PathBuf, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn plugins_are_listed_reloaded_and_released_by_name() {
+        const POLICY: &str =
+            "return { configure = { ['transfer-policy'] = { confirm_above_bytes = 0 } } }";
+        let (desk, laptop) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write(laptop.path().join("config/ukai.luau"), POLICY);
+        with_daemon(laptop.path(), |state| {
+            let shown = output(UkaiAction::Plugins, state).unwrap();
+            assert!(shown.contains("spawner  active  native spawner"), "{shown}");
+            let reload = || output(UkaiAction::ReloadPlugins { watch: false }, state);
+            assert!(reload().unwrap().starts_with(RELOADED_MSG));
+            write(
+                laptop.path().join("config/ukai.luau"),
+                "return { nonsense = 1 }",
+            );
+            let refused = reload().unwrap_err().to_string();
+            assert!(refused.contains("nonsense"), "{refused}");
+            let shown = output(UkaiAction::Plugins, state).unwrap();
+            assert!(shown.starts_with(NOT_APPLIED), "{shown}");
+            let entry = "nobody".to_owned();
+            assert!(output(UkaiAction::ForceRelease { entry }, state).is_err());
+            write(laptop.path().join("config/ukai.luau"), POLICY);
+            reload().unwrap();
+
+            with_daemon(desk.path(), |at_desk| {
+                let folder = desk.path().join("app");
+                let project = first_word(&add(&folder, at_desk));
+                fs::write(folder.join("a"), "a").unwrap();
+                member(enroll_with(print_ticket(at_desk)), state, "").unwrap();
+                let list = || output(on_project(ProjectAction::List), state).unwrap();
+                eventually(|| list().contains(&project).then_some(()));
+                let nodes = output(UkaiAction::Nodes, state).unwrap();
+                let this = nodes.lines().find(|line| line.contains("this machine"));
+                let copy = ProjectAction::Copy {
+                    project,
+                    to: first_word(this.unwrap()),
+                    from: None,
+                    yes: false,
+                };
+                let mut out = Vec::new();
+                let asked = run(on_project(copy), state, &mut "n\n".as_bytes(), &mut out);
+                assert_eq!(asked.unwrap_err().to_string(), NOT_COPIED_ERR);
+                assert!(String::from_utf8(out).unwrap().contains("that is a lot"));
+            });
+        });
+    }
+
+    #[test]
+    fn check_reports_a_type_error_and_a_composition_that_cannot_run() {
+        const PLUGIN: &str = "--!strict\nlocal plugin = require '@ukai-plugin'\nreturn plugin.consumer<<unknown>> { name = 'mine', init = function() end }\n";
+        let config = tempfile::tempdir().unwrap();
+        let checked = || {
+            let mut out = Vec::new();
+            check(config.path(), &mut out)?;
+            Ok::<_, color_eyre::Report>(String::from_utf8(out)?)
+        };
+        write(config.path().join("ukai/mine.luau"), PLUGIN);
+        write(
+            config.path().join("ukai.luau"),
+            "return { add = { { id = 'mine', package = 'mine' } } }",
+        );
+        assert!(checked().unwrap().starts_with(CHECKED_MSG));
+        write(
+            config.path().join("ukai/mine.luau"),
+            &PLUGIN.replace("'mine'", "5"),
+        );
+        let problems = checked().unwrap_err().to_string();
+        assert!(problems.contains("mine.luau:3:"), "{problems}");
+        write(config.path().join("ukai/mine.luau"), PLUGIN);
+        write(
+            config.path().join("ukai.luau"),
+            "return { add = { { id = 'mine', package = 'yours' } } }",
+        );
+        let problems = checked().unwrap_err().to_string();
+        assert!(problems.contains("'yours'"), "{problems}");
     }
 
     fn copy_info(machine: &str, created_by_ukai: bool) -> CopyInfo {

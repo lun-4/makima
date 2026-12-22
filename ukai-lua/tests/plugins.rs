@@ -8,15 +8,16 @@ use std::{
 
 use cordis_runtime::{ContractKey, Entry, Event, Layer, Limits};
 use luau_check::{Definitions, Diagnostic, ModuleResolver, check};
-use mlua::MultiValue;
 use serde_json::{Value, json};
 use test_case::test_case;
 use ukai_lua::{
-    CallError, FACADE, FACADE_SOURCE, Host, NATIVE, NATIVE_TYPES, NativeEntry, NativeMethod,
-    Options, Package, SourceTree, resolve,
+    CallError, ComposeError, FACADE, Guard, Host, NARROWING_UNKNOWN, NOT_GRANTED, NativeEntry,
+    NativeMethod, Options, Package, Plan, SCHEMA, SourceTree, host_modules, resolve,
 };
 
 type Plugin = Entry<Package, Value>;
+
+const WATCHERS: &str = "watchers";
 
 const GREETER: &str = "
 local plugin = require '@ukai-plugin'
@@ -25,7 +26,11 @@ return plugin.contract<<Service>> { name = 'test/greeter', version = 1 }
 ";
 const JOURNAL: &str = "
 local plugin = require '@ukai-plugin'
-export type Service = { read note: (Service, line: string) -> () }
+export type Service = {
+  read note: (Service, line: string) -> (),
+  read echo: (Service, value: unknown) -> unknown,
+  read watch: (Service, owner: plugin.Owner, handler: unknown) -> (),
+}
 return plugin.contract<<Service>> { name = 'test/journal', version = 1 }
 ";
 const LOUD: &str = "
@@ -84,6 +89,13 @@ fn sources(extra: &[(&str, &str)]) -> SourceTree {
     .collect()
 }
 
+fn plan(entries: &[Plugin]) -> Plan {
+    Plan {
+        entries: entries.to_vec(),
+        ..Plan::default()
+    }
+}
+
 fn plugin(id: &str) -> Plugin {
     Entry::plugin(id, Package::luau(format!("@test/{id}")), json!({}))
 }
@@ -98,19 +110,32 @@ impl Fixture {
     fn new(sources: SourceTree) -> Self {
         let journal = Arc::new(Mutex::new(Vec::new()));
         let lines = Arc::clone(&journal);
-        let note: NativeMethod = Arc::new(move |lua, caller, arguments| {
-            let line: String = lua.unpack_multi(arguments)?;
+        let note = NativeMethod::sync(move |caller, arguments| {
+            let line = arguments[0].as_str().unwrap().to_owned();
             if !caller.narrowing.permits("lines", |allowed| allowed == line) {
-                return Err(mlua::Error::runtime(format!("'{line}' is not granted")));
+                return Err(format!("'{line}' is not granted"));
             }
             lines.lock().unwrap().push(line);
-            Ok(MultiValue::new())
+            Ok(Value::Null)
         });
+        let echo = NativeMethod::Async(Arc::new(|_, mut arguments| {
+            Box::pin(async move { arguments.pop().ok_or_else(String::new) })
+        }));
+        let watch = NativeMethod::Register {
+            registry: WATCHERS,
+            fields: &["name"],
+        };
         let natives = BTreeMap::from([(
             "journal".to_owned(),
             NativeEntry {
                 contract: ContractKey::new("test/journal", 1),
-                methods: BTreeMap::from([("note".to_owned(), note)]),
+                methods: BTreeMap::from([
+                    ("note".to_owned(), note),
+                    ("echo".to_owned(), echo),
+                    ("watch".to_owned(), watch),
+                ]),
+                dimensions: &["lines"],
+                validate: Arc::new(|_| Ok(())),
             },
         )]);
         let options = Options {
@@ -120,6 +145,10 @@ impl Fixture {
             },
             lua_slice: Duration::from_millis(200),
             memory_limit: 64 * 1024 * 1024,
+            guard: Guard {
+                contracts: "guarded/",
+                trusted: "@bundled/",
+            },
         };
         Self {
             host: Host::new(options, sources, natives).unwrap(),
@@ -129,7 +158,7 @@ impl Fixture {
     }
 
     fn compose(&mut self, entries: &[Plugin]) {
-        self.host.compose(entries).unwrap();
+        self.host.compose(&plan(entries)).unwrap();
         self.settle();
     }
 
@@ -201,7 +230,10 @@ fn a_changed_helper_reloads_its_importers_and_a_broken_one_changes_nothing() {
     fixture.compose(&entries);
     fixture.host.take_events();
     let changed = sources(&[("@test/words", "return { hello = 'hey' }")]);
-    fixture.host.reload(changed, &entries).unwrap();
+    fixture
+        .host
+        .reload(changed, |_| Ok(plan(&entries)))
+        .unwrap();
     fixture.settle();
     assert_eq!(fixture.greet("test/relay").unwrap(), "hey luna");
     let active = |entry: &str| Event::Active {
@@ -211,7 +243,7 @@ fn a_changed_helper_reloads_its_importers_and_a_broken_one_changes_nothing() {
     assert!(events.contains(&active("loud")) && !events.contains(&active("relay")));
 
     let broken = sources(&[("@test/words", "return {")]);
-    assert!(fixture.host.reload(broken, &entries).is_err());
+    assert!(fixture.host.reload(broken, |_| Ok(plan(&entries))).is_err());
     fixture.settle();
     assert_eq!(fixture.greet("test/relay").unwrap(), "hey luna");
     assert!(fixture.host.take_events().is_empty());
@@ -265,7 +297,7 @@ fn a_provider_publishes_from_a_task_and_its_consumers_wait() {
     let mut fixture = Fixture::new(sources(&[("@test/late", late)]));
     fixture
         .host
-        .compose(&[plugin("late"), plugin("relay")])
+        .compose(&plan(&[plugin("late"), plugin("relay")]))
         .unwrap();
     fixture.host.settle(fixture.now).unwrap();
     assert!(matches!(
@@ -337,7 +369,7 @@ fn reaching(line: &str) -> String {
 #[test]
 fn a_plugin_may_do_harmless_things() {
     let mut fixture = Fixture::new(sources(&[("@test/ok", &reaching("local x = 1"))]));
-    fixture.host.compose(&[plugin("ok")]).unwrap();
+    fixture.host.compose(&plan(&[plugin("ok")])).unwrap();
 }
 
 #[test_case("require '@ukai-native'", "cannot require" ; "host_functions")]
@@ -347,7 +379,7 @@ fn a_plugin_may_do_harmless_things() {
 #[test_case("leaked = 1", "readonly" ; "globals_of_its_own")]
 fn a_plugin_cannot_reach(line: &str, reason: &str) {
     let mut fixture = Fixture::new(sources(&[("@test/bad", &reaching(line))]));
-    let error = fixture.host.compose(&[plugin("bad")]).unwrap_err();
+    let error = fixture.host.compose(&plan(&[plugin("bad")])).unwrap_err();
     assert!(error.to_string().contains(reason), "{error}");
 }
 
@@ -366,7 +398,7 @@ fn a_task_ends_with_its_activation() {
     let mut fixture = Fixture::new(sources(&[("@test/subject", &noting(body))]));
     fixture
         .host
-        .compose(&[journal(), plugin("subject")])
+        .compose(&plan(&[journal(), plugin("subject")]))
         .unwrap();
     fixture.host.settle(fixture.now).unwrap();
     fixture.compose(&[journal()]);
@@ -395,13 +427,13 @@ impl ModuleResolver for Sources {
 
 fn type_errors(root: &str, extra: &[(&str, &str)]) -> Vec<Diagnostic> {
     let mut tree = sources(extra);
-    tree.insert(FACADE.to_owned(), FACADE_SOURCE.to_owned());
-    tree.insert(NATIVE.to_owned(), NATIVE_TYPES.to_owned());
+    tree.extend(host_modules());
     let definitions: &[Definitions<'_>] = &[];
     check(&[root], definitions, &Sources(tree)).unwrap()
 }
 
 #[test_case(FACADE)]
+#[test_case(SCHEMA)]
 #[test_case("@test/loud")]
 #[test_case("@test/relay")]
 fn the_facade_and_its_plugins_pass_the_strict_checker(module: &str) {
@@ -417,4 +449,216 @@ fn the_checker_knows_what_a_contract_serves() {
         errors.iter().any(|error| error.message.contains("wave")),
         "{errors:#?}"
     );
+}
+
+const GUARDED: &str = "
+local plugin = require '@ukai-plugin'
+export type Service = {}
+return plugin.contract<<Service>> { name = 'guarded/thing', version = 1 }
+";
+const THING: &str = "
+local plugin = require '@ukai-plugin'
+local thing = require '@test/guarded'
+return plugin.provider<<{}, thing.Service>> {
+  name = 'thing', contract = thing, build = function(context, settings) return {} end,
+}
+";
+const NEEDY: &str = "
+local plugin = require '@ukai-plugin'
+local thing = require '@test/guarded'
+return plugin.consumer<<{}>> { name = 'needy', requires = { thing }, init = function() end }
+";
+
+fn granted(entries: &[Plugin], entry: &str, contracts: &[&str]) -> Plan {
+    let contracts = contracts.iter().map(|name| (*name).to_owned()).collect();
+    Plan {
+        grants: BTreeMap::from([(entry.to_owned(), contracts)]),
+        ..plan(entries)
+    }
+}
+
+fn diagnostic(fixture: &Fixture, entry: &str) -> Option<String> {
+    let entries = fixture.host.entries();
+    let found = entries.into_iter().find(|status| status.path == entry);
+    found.unwrap().diagnostic
+}
+
+#[test]
+fn an_entry_without_its_grant_stays_out_and_says_so() {
+    let tree = sources(&[
+        ("@test/guarded", GUARDED),
+        ("@bundled/thing", THING),
+        ("@test/needy", NEEDY),
+        ("@bundled/needy", NEEDY),
+    ]);
+    let mut fixture = Fixture::new(tree);
+    let bundled = |id: &str| Entry::plugin(id, Package::luau("@bundled/needy"), json!({}));
+    let thing = Entry::plugin("thing", Package::luau("@bundled/thing"), json!({}));
+    let entries = [thing, plugin("needy"), bundled("trusted"), plugin("loud")];
+    fixture.compose(&entries);
+    let why = diagnostic(&fixture, "needy").unwrap();
+    assert!(
+        why.contains(NOT_GRANTED) && why.contains("guarded/thing"),
+        "{why}"
+    );
+    let active = |fixture: &mut Fixture| -> Vec<String> {
+        let events = fixture.host.take_events().into_iter();
+        let entries = events.filter_map(|event| match event {
+            Event::Active { entry } => Some(entry),
+            _ => None,
+        });
+        let mut entries: Vec<String> = entries.collect();
+        entries.sort();
+        entries
+    };
+    assert_eq!(active(&mut fixture), ["loud", "thing", "trusted"]);
+    let other = granted(&entries, "loud", &["guarded/thing"]);
+    fixture.host.compose(&other).unwrap();
+    fixture.settle();
+    assert!(
+        diagnostic(&fixture, "needy").is_some(),
+        "a grant for another entry"
+    );
+    fixture.host.take_events();
+    let right = granted(&entries, "needy", &["guarded/thing"]);
+    fixture.host.compose(&right).unwrap();
+    fixture.settle();
+    assert_eq!(diagnostic(&fixture, "needy"), None);
+    assert!(active(&mut fixture).contains(&"needy".to_owned()));
+}
+
+#[test]
+fn a_child_gets_no_more_than_its_entry_was_granted() {
+    let subject = noting(
+        "local tried, why = pcall(function()
+           plugin.connectOptional(context, require '@test/guarded', function() log:note('connected') end)
+         end)
+         if not tried then log:note(tostring(why)) end",
+    );
+    let mut fixture = Fixture::new(sources(&[
+        ("@test/guarded", GUARDED),
+        ("@bundled/thing", THING),
+        ("@test/subject", &subject),
+    ]));
+    let thing = Entry::plugin("thing", Package::luau("@bundled/thing"), json!({}));
+    let entries = [journal(), thing, plugin("subject")];
+    fixture.compose(&entries);
+    assert!(fixture.lines()[0].contains(NOT_GRANTED));
+    let allowed = granted(&entries, "subject", &["guarded/thing"]);
+    fixture.host.compose(&allowed).unwrap();
+    fixture.settle();
+    assert_eq!(fixture.lines(), ["connected"]);
+}
+
+fn narrowed(contract: &str, dimension: &str, allowed: &str) -> Plugin {
+    let mut entry = plugin("subject");
+    let allowed = [allowed.to_owned()].into();
+    let layer = Layer(BTreeMap::from([(dimension.to_owned(), allowed)]));
+    entry.narrow.insert(contract.to_owned(), layer);
+    entry
+}
+
+#[test]
+fn a_narrowed_method_is_out_of_reach() {
+    let body = "log:note('one') log:echo('two')";
+    let mut fixture = Fixture::new(sources(&[("@test/subject", &noting(body))]));
+    fixture.compose(&[journal(), narrowed("test/journal", "methods", "note")]);
+    assert_eq!(fixture.lines(), ["one"]);
+    let why = diagnostic(&fixture, "subject").unwrap();
+    assert!(why.contains("'echo'"), "{why}");
+}
+
+#[test_case("test/jurnal", "lines" ; "contract")]
+#[test_case("test/journal", "line" ; "dimension")]
+fn a_misspelled_narrowing_is_refused(contract: &str, dimension: &str) {
+    let mut fixture = Fixture::new(sources(&[("@test/subject", &noting(""))]));
+    let entries = [journal(), narrowed(contract, dimension, "x")];
+    let refused = fixture.host.compose(&plan(&entries)).unwrap_err();
+    assert!(matches!(refused, ComposeError::Narrowing { .. }));
+    assert!(refused.to_string().contains(NARROWING_UNKNOWN));
+}
+
+#[test]
+fn a_handler_lives_as_long_as_its_owner() {
+    let body = "log:watch(context.owner, {
+        name = 'subject',
+        seen = function(self, what) return log:echo('saw ' .. what) end,
+    })";
+    let mut fixture = Fixture::new(sources(&[("@test/subject", &noting(body))]));
+    fixture.compose(&[journal(), plugin("subject")]);
+    let handlers = fixture.host.handlers(WATCHERS, &[]);
+    assert_eq!(handlers[0].entry, "subject");
+    let handle = |fixture: &Fixture, field: &str| {
+        smol::block_on(fixture.host.handle(&handlers[0], field, &json!("you")))
+    };
+    assert_eq!(handle(&fixture, "seen"), Ok(Some(json!("saw you"))));
+    assert_eq!(handle(&fixture, "heard"), Ok(None));
+    fixture.compose(&[journal(), narrowed("test/journal", "lines", "a")]);
+    assert!(
+        fixture
+            .host
+            .handlers(WATCHERS, &[("lines", "b")])
+            .is_empty()
+    );
+    assert_eq!(fixture.host.handlers(WATCHERS, &[("lines", "a")]).len(), 1);
+    fixture.compose(&[journal()]);
+    assert!(fixture.host.handlers(WATCHERS, &[]).is_empty());
+    assert!(handle(&fixture, "seen").is_err());
+}
+
+#[test]
+fn a_file_that_returns_data_can_do_nothing_else() {
+    let fixture = Fixture::new(sources(&[]));
+    let data = fixture
+        .host
+        .evaluate("@config/ukai", "return { a = { 1 } }");
+    assert_eq!(data, Ok(json!({ "a": [1] })));
+    for reaching in [
+        "os.execute('true')",
+        "io.open('x')",
+        "require '@ukai-native'",
+    ] {
+        let source = format!("local _ = {reaching} return {{}}");
+        assert!(fixture.host.evaluate("@config/ukai", &source).is_err());
+    }
+    assert!(
+        fixture
+            .host
+            .evaluate("@config/ukai", "while true do end")
+            .is_err()
+    );
+}
+
+const LIMITS: &str = "
+local schema = require '@ukai-schema'
+local settings = schema.object {
+  above = schema.default(schema.number, 5),
+  names = schema.optional(schema.array(schema.string)),
+}
+";
+
+#[test_case("{}", Ok("5") ; "completed")]
+#[test_case("{ above = 7, names = { 'a' } }", Ok("7") ; "given")]
+#[test_case("{ above = 'x' }", Err("above is a number") ; "wrong_type")]
+#[test_case("{ names = { 1 } }", Err("names.1 is a string") ; "wrong_item")]
+#[test_case("{ abov = 1 }", Err("no setting abov") ; "misspelled")]
+fn a_schema_checks_settings(given: &str, expected: Result<&str, &str>) {
+    let fixture = Fixture::new(sources(&[]));
+    let source = format!("{LIMITS} return tostring(settings.parse({given}).above)");
+    match (fixture.host.evaluate("@config/x", &source), expected) {
+        (Ok(above), Ok(expected)) => assert_eq!(above, json!(expected)),
+        (Err(error), Err(expected)) => assert!(error.contains(expected), "{error}"),
+        (parsed, _) => panic!("{parsed:?}"),
+    }
+}
+
+#[test]
+fn the_checker_knows_what_a_schema_describes() {
+    let good = format!(
+        "--!strict\n{LIMITS} local above: number = settings.parse({{}}).above return above"
+    );
+    let errors = type_errors("@test/good", &[("@test/good", &good)]);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let bad = good.replace("above: number", "above: string");
+    assert!(!type_errors("@test/bad", &[("@test/bad", &bad)]).is_empty());
 }

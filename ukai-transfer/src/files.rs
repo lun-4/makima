@@ -168,12 +168,15 @@ fn is_history(name: &OsStr) -> bool {
     name == GIT_DIR || name == JJ_DIR
 }
 
-/// Refuses folders whose history is somewhere else, since their copy would have none.
-pub(crate) fn check_root(folder: &Path) -> Result<(), SendError> {
+/// Whether the history of a folder is somewhere else, so that its copy would have none.
+#[must_use]
+pub fn is_worktree(folder: &Path) -> bool {
     let elsewhere = |path: PathBuf| exists(&path) && !is_real_dir(&path);
-    if elsewhere(folder.join(GIT_DIR)) || elsewhere(folder.join(JJ_DIR).join(JJ_REPO)) {
-        return Err(SendError::Worktree);
-    }
+    elsewhere(folder.join(GIT_DIR)) || elsewhere(folder.join(JJ_DIR).join(JJ_REPO))
+}
+
+/// Refuses a part of a repository, whose history is above it.
+pub(crate) fn check_root(folder: &Path) -> Result<(), SendError> {
     if !is_repository(folder) && folder.ancestors().skip(1).any(is_repository) {
         return Err(SendError::InsideRepository);
     }

@@ -1,8 +1,10 @@
 //! Real daemons with real databases, driven by real clients.
 
 mod copies;
+mod plugins;
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::{Read, Write},
     net::Ipv4Addr,
@@ -12,7 +14,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use makima_storage::{
@@ -25,7 +27,8 @@ use tempfile::TempDir;
 use test_case::test_case;
 use ukai_daemon::{
     Address, BAD_SECRET, Client, ClientError, Daemon, DaemonFile, NOT_ENROLLED, NativeSpawner,
-    Network, NoDaemon, Options, REVOKED, Relay, StartError, TICKET_LIFETIME, WorkerOptions, find,
+    Network, NoDaemon, Options, PluginLimits, PluginOptions, REVOKED, Relay, StartError,
+    TICKET_LIFETIME, WorkerOptions, find,
 };
 use ukai_net::Net;
 use ukai_protocol::{Event, Hello, NodeInfo, PROTOCOL_VERSION, ProjectInfo, Refusal, Request};
@@ -39,6 +42,9 @@ const OFTEN: Duration = Duration::from_millis(50);
 struct Machine {
     root: TempDir,
     clock: Arc<AtomicU64>,
+    /// How much later it is for plugins, in milliseconds.
+    late: Arc<AtomicU64>,
+    limits: PluginLimits,
 }
 
 struct Running {
@@ -60,6 +66,8 @@ impl Machine {
         Self {
             root: tempfile::tempdir().unwrap(),
             clock: Arc::new(AtomicU64::new(1_000_000)),
+            late: Arc::default(),
+            limits: PluginLimits::default(),
         }
     }
 
@@ -99,6 +107,15 @@ impl Machine {
                 redial: OFTEN,
             },
             workers: self.no_workers(),
+            plugins: PluginOptions {
+                poll: OFTEN,
+                limits: self.limits,
+                clock: {
+                    let (start, late) = (Instant::now(), Arc::clone(&self.late));
+                    Arc::new(move || start + Duration::from_millis(late.load(Ordering::Relaxed)))
+                },
+                ..PluginOptions::new(self.config())
+            },
             now: {
                 let clock = Arc::clone(&self.clock);
                 Arc::new(move || clock.fetch_add(1, Ordering::Relaxed))
@@ -125,6 +142,10 @@ impl Machine {
         })
     }
 
+    fn config(&self) -> PathBuf {
+        self.root.path().join("config")
+    }
+
     /// For tests that start no thread.
     fn no_workers(&self) -> WorkerOptions {
         WorkerOptions {
@@ -135,7 +156,7 @@ impl Machine {
             },
             state: self.state().path().to_owned(),
             paths: Vec::new(),
-            allowed_launchers: Vec::new(),
+            env: BTreeMap::new(),
             spawner: Arc::new(NativeSpawner),
             idle_poll: NEVER,
         }

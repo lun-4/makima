@@ -7,6 +7,8 @@
 //! Linux only: the tests look at the workers in `/proc`.
 #![cfg(target_os = "linux")]
 
+#[path = "daemon_workers/plugins.rs"]
+mod plugins;
 #[path = "daemon_workers/rc.rs"]
 mod rc;
 #[path = "support/terminal.rs"]
@@ -40,8 +42,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 use ukai_daemon::{
-    Attachment, Daemon, IDLE_LIMIT, LaunchRequest, LaunchSpec, MAKIMA_LAUNCHER, MODELS_LIFETIME,
-    NO_PROVIDER, NativeSpawner, Network, NetworkAccess, NewThread, Options, Relay, Spawner,
+    Attachment, Daemon, IDLE_LIMIT, LaunchRequest, LaunchSpec, MODELS_LIFETIME, NO_PROVIDER,
+    NativeSpawner, Network, NetworkAccess, NewThread, Options, PluginOptions, Relay, Spawner,
     ThreadError, ThreadInfo, ThreadState, Threads, WorkerOptions, now_ms,
 };
 
@@ -236,6 +238,13 @@ impl Place {
         self.0.join(".config").join(APP_DIR)
     }
 
+    fn plugins(&self) -> PluginOptions {
+        PluginOptions {
+            poll: OFTEN,
+            ..PluginOptions::new(self.config())
+        }
+    }
+
     fn env(&self) -> BTreeMap<String, String> {
         let at = |path: &str| self.0.join(path).to_str().unwrap().to_owned();
         let mut env: BTreeMap<String, String> = [
@@ -384,13 +393,14 @@ impl Host {
                 },
                 state: state.path().to_owned(),
                 paths: vec![place.config()],
-                allowed_launchers: vec![MAKIMA_LAUNCHER.to_owned()],
+                env: place.env(),
                 spawner: Arc::new(InPlace {
                     env: place.env(),
                     network,
                 }),
                 idle_poll: OFTEN,
             },
+            plugins: place.plugins(),
             now: Arc::new(move || now.load(Ordering::Relaxed)),
             state,
         })
@@ -432,8 +442,12 @@ impl Host {
     }
 
     fn try_thread(&self, place: &Place) -> Result<String, ThreadError> {
+        self.try_thread_of(None, place)
+    }
+
+    fn try_thread_of(&self, project: Option<&str>, place: &Place) -> Result<String, ThreadError> {
         smol::block_on(self.threads.start(NewThread {
-            project: None,
+            project: project.map(str::to_owned),
             cwd: place.project(),
             model: None,
         }))

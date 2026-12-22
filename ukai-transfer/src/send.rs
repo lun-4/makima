@@ -14,8 +14,8 @@ use zstd::Encoder;
 
 use crate::{
     files::{
-        FileSet, INSIDE_REPOSITORY, Kind, Plan, WORKTREE, check_root, is_gone, is_installed, list,
-        look,
+        FileSet, INSIDE_REPOSITORY, Kind, Plan, WORKTREE, check_root, is_gone, is_installed,
+        is_worktree, list, look,
     },
     frames::{Control, FrameWriter, Total, write_control},
 };
@@ -66,8 +66,16 @@ pub struct Source {
 }
 
 impl Source {
-    /// `git` is the program to list repositories with.
+    /// `git` is the program to list repositories with. Refuses a worktree.
     pub fn open(folder: &Path, git: &OsStr) -> Result<Self, SendError> {
+        if is_worktree(folder) {
+            return Err(SendError::Worktree);
+        }
+        Self::open_worktree(folder, git)
+    }
+
+    /// As [`Self::open`], for a caller that knows that the copy of a worktree has no history.
+    pub fn open_worktree(folder: &Path, git: &OsStr) -> Result<Self, SendError> {
         let folder = match fs::canonicalize(folder) {
             Ok(folder) if folder.is_dir() => folder,
             Err(error) if !is_gone(&error) => return Err(SendError::read(folder, error)),

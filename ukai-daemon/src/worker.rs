@@ -24,12 +24,12 @@ use futures_lite::{
     io::{AsyncRead, BufReader},
 };
 use makima_protocol::{
-    acp::{ContentBlock, PromptMeta, PromptParams, SESSION_PROMPT},
+    acp::{ContentBlock, PromptMeta, PromptParams, SESSION_PROMPT, SESSION_REQUEST_PERMISSION},
     hello::{ClientId, ClientsParams, HelloParams, HelloResult, PROTOCOL_VERSION, WorkerToken},
     input::{AdmissionOutcome, Admitted, InputState},
     launch::{Launched, Listening},
     method::{
-        CLIENTS, HELLO, SESSION_ACTIVATE, SESSION_ADMITTED, SESSION_INPUT, SESSION_OPEN,
+        CLIENTS, HELLO, QUESTION, SESSION_ACTIVATE, SESSION_ADMITTED, SESSION_INPUT, SESSION_OPEN,
         SESSION_STATE, SESSION_SYNC, SHUTDOWN, SUBSCRIBE,
     },
     rpc::{CodecError, Message, Notification, Request, RequestId, RpcError, encode_notification},
@@ -44,6 +44,7 @@ use smol::{
     process::{Child, ChildStdin, Command},
 };
 use thiserror::Error;
+use ukai_plugins::contracts::Happening;
 
 use crate::{
     activity::{Activity, is_work},
@@ -657,7 +658,11 @@ impl Waiting {
                 }
             }
             // Agents ask every client. The daemon is none that could answer.
-            Message::Request(_) => {}
+            Message::Request(Request { method, .. }) => match method.as_str() {
+                SESSION_REQUEST_PERMISSION => activity.happened(Happening::Permission),
+                QUESTION => activity.happened(Happening::Question),
+                _ => {}
+            },
         }
         Ok(())
     }

@@ -22,8 +22,10 @@ test *ARGS:
 test-socket *ARGS:
     MAKIMA_TEST_WIRE_SOCKET=1 cargo nextest run --workspace -E 'test(/wire::/) | (package(makima-ui) & test(/event_loop::/))' {{ARGS}}
 
+# clippy, then Luau's type checker over ukai's bundled plugins and the drift check of their contracts.
 lint:
     cargo clippy --all --tests --benches -- -D warnings
+    cargo nextest run -p ukai-plugins -E 'test(bundled) | test(generated)'
 
 lint-fix:
     cargo clippy --all --tests --benches --fix
@@ -39,6 +41,10 @@ fmt:
 pylint:
     ruff check scripts/
     ty check scripts/
+
+# The Luau declarations of ukai's contracts, from ukai-plugins/src/contracts.rs.
+gen-contracts:
+    cargo run -p ukai-plugins --example gen-contracts
 
 gen-docs:
     cargo run -p makima-docgen

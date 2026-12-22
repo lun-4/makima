@@ -4,6 +4,8 @@
 export type Native = {
   read check: (activation: number) -> (),
   read active: (activation: number) -> boolean,
+  -- Lets Rust tell whose an owner is.
+  read own: (activation: number, owner: unknown) -> (),
   read effect: (activation: number, kind: 'inverse' | 'drain', run: () -> ()) -> number,
   read take: (activation: number, effect: number) -> (() -> ())?,
   read spawn: (activation: number, task: () -> ()) -> number,

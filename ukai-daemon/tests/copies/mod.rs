@@ -323,6 +323,11 @@ struct Puppet {
 impl Puppet {
     /// Joins a daemon as a machine that has the primary of a project.
     fn join(host: &Running, client: &mut Client) -> Self {
+        Self::join_with(host, client, &json!({}))
+    }
+
+    /// As [`Self::join`], with contracts of other versions.
+    fn join_with(host: &Running, client: &mut Client, contracts: &Value) -> Self {
         let net = Net::start(ukai_net::Options {
             secret: PUPPET_KEY,
             relay: Relay::Off,
@@ -349,7 +354,7 @@ impl Puppet {
             .write(id, Body::Project(project), &key, 1)
             .unwrap();
         for line in [
-            json!({ "type": "hello", "version": 1, "name": "puppet", "secret": secret_of(&ticket(client)) }),
+            json!({ "type": "hello", "version": 1, "name": "puppet", "secret": secret_of(&ticket(client)), "contracts": contracts }),
             json!({ "type": "welcome" }),
             json!({ "type": "entries", "entries": [entry] }),
         ] {
@@ -554,4 +559,82 @@ fn a_daemon_that_stops_or_dies_leaves_no_unfinished_copy() {
     fs::create_dir_all(root.join("app-12345678")).unwrap();
     host.start().unwrap().stop();
     assert_eq!(names(&root), ["app-12345678"]);
+}
+
+#[test]
+fn contract_versions() {
+    let version = |major, minor| json!({ "transfer": { "major": major, "minor": minor } });
+    for (theirs, works) in [(version(1, 9), true), (version(2, 0), false)] {
+        let host = Machine::new();
+        let (up, mut client) = host.up();
+        let puppet = Puppet::join_with(&up, &mut client, &theirs);
+        let here = client.welcome.node.clone();
+        let id = copy(&mut client, PUPPET_PROJECT, &here, None).unwrap();
+        if works {
+            drop(puppet.asked());
+        }
+        let failed = failure(&mut client, &id);
+        assert_eq!(failed.contains("update one of them"), !works, "{failed}");
+        drop((client, puppet));
+        up.stop();
+    }
+}
+
+const POLICY: &str = "--!strict
+local plugin = require '@ukai-plugin'
+local transfer = require '@ukai-contracts/transfer'
+return plugin.consumer<<{ read broken: boolean? }>> {
+  name = 'mine', requires = { transfer },
+  init = function(context, settings)
+    if settings.broken then
+      error 'the policy is broken'
+    end
+    context:require(transfer):govern(context.owner, {
+      receive = function(_self: transfer.Policy, receiving: transfer.Receiving): transfer.Decision
+        return { folder = '../mine/' .. receiving.name, confirm = 'sure?' }
+      end,
+    })
+  end,
+}
+";
+
+/// A policy of the user names folders and asks, and copies wait for one that does not run.
+#[test]
+fn a_replaced_transfer_policy_decides() {
+    let (desk, laptop) = (Machine::new(), Machine::new());
+    laptop.plugin("mine", POLICY);
+    let policy = |config: &str| {
+        format!(
+            "return {{ replace = {{ ['transfer-policy'] = {{ package = 'mine', config = {config} }} }}, grants = {{ ['transfer-policy'] = {{ 'ukai/transfer' }} }} }}"
+        )
+    };
+    laptop.compose(&policy("{ broken = true }"));
+    let (desk_up, mut at_desk) = desk.up();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    let project = add(&mut at_desk, &repository(&desk)).unwrap();
+    join(&mut at_desk, &mut at_laptop);
+    knows(&mut at_laptop, &project);
+    let laptop_id = at_laptop.welcome.node.clone();
+    let refused = plan(&mut at_laptop, &project.id, &laptop_id).unwrap_err();
+    assert!(
+        refused.to_string().contains("the policy is broken"),
+        "{refused}"
+    );
+    let id = copy(&mut at_laptop, &project.id, &laptop_id, None).unwrap();
+    assert!(failure(&mut at_laptop, &id).contains("does not run"));
+
+    laptop.compose(&policy("{}"));
+    at_laptop
+        .request::<Value>(&Request::ReloadPlugins {})
+        .unwrap();
+    let planned = plan(&mut at_laptop, &project.id, &laptop_id).unwrap();
+    assert_eq!(planned.confirm.as_deref(), Some("sure?"));
+    let id = copy(&mut at_laptop, &project.id, &laptop_id, None).unwrap();
+    let path = copied(&mut at_laptop, &id);
+    let name = Path::new(&path).file_name().unwrap().to_str().unwrap();
+    assert!(name.contains("mine-app"), "{name}");
+    assert_eq!(names(&laptop.projects()), [name]);
+    drop((at_desk, at_laptop));
+    desk_up.stop();
+    laptop_up.stop();
 }

@@ -1,0 +1,392 @@
+//! Plugins in a daemon, as their user sees them: files, commands and the list of entries.
+//!
+//! The plugins here register a command that counts its calls. A count that goes on shows that the
+//! entry was not restarted.
+
+use ukai_protocol::{EntryInfo, EntryState, PluginsInfo};
+
+use super::*;
+
+const PATIENCE: Duration = Duration::from_secs(20);
+const COUNTER: &str = "--!strict
+local plugin = require '@ukai-plugin'
+local commands = require '@ukai-contracts/commands'
+local directory = require '@ukai-contracts/directory'
+local words = require './words'
+
+return plugin.consumer<<{ read name: string, read greeting: string?, read broken: boolean? }>> {
+  name = 'counter',
+  requires = { commands, directory },
+  init = function(context, settings)
+    if settings.broken then
+      error 'the counter is broken'
+    end
+    local calls = 0
+    context:require(commands):register(context.owner, {
+      name = settings.name,
+      description = 'Counts',
+      run = function(_self: commands.Command, arguments: string): string
+        calls += 1
+        if arguments == 'projects' then
+          return tostring(#context:require(directory):projects())
+        elseif arguments == 'nodes' then
+          return tostring(#context:require(directory):nodes())
+        end
+        return `{settings.greeting or words.hello} {calls}`
+      end,
+    })
+  end,
+}
+";
+const WORDS: &str = "return { hello = 'hello' }";
+const PLAIN: &str = "--!strict
+local plugin = require '@ukai-plugin'
+return plugin.consumer<<unknown>> { name = 'plain', init = function() end }
+";
+/// `%s` runs in `init`.
+const TASKS: &str = "--!strict
+local plugin = require '@ukai-plugin'
+local contract = plugin.contract<<{}>> { name = 'test/late', version = 1 }
+local function forever()
+  while true do
+    coroutine.yield()
+  end
+end
+return plugin.define<<unknown>> {
+  name = 'tasks',
+  provides = { contract } :: any,
+  init = function(context, _settings, publish)
+    %s
+  end,
+}
+";
+
+impl Machine {
+    pub(crate) fn write(&self, path: &str, text: &str) {
+        let path = self.config().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // As careful editors do, so that no half of a file is read.
+        let partial = path.with_extension("tmp");
+        fs::write(&partial, text).unwrap();
+        fs::rename(partial, path).unwrap();
+    }
+
+    pub(crate) fn plugin(&self, name: &str, text: &str) {
+        self.write(&format!("ukai/{name}.luau"), text);
+    }
+
+    pub(crate) fn compose(&self, text: &str) {
+        self.write("ukai.luau", text);
+    }
+
+    fn with_counter() -> Self {
+        let machine = Self::new();
+        machine.plugin("counter", COUNTER);
+        machine.plugin("words", WORDS);
+        machine
+    }
+}
+
+fn info(client: &mut Client) -> PluginsInfo {
+    client.request(&Request::ListPlugins {}).unwrap()
+}
+
+fn entry(client: &mut Client, path: &str) -> EntryInfo {
+    let mut entries = info(client).entries.into_iter();
+    entries.find(|entry| entry.path == path).unwrap()
+}
+
+fn state(client: &mut Client, path: &str) -> EntryState {
+    entry(client, path).state
+}
+
+fn diagnostic(client: &mut Client, path: &str) -> String {
+    entry(client, path).diagnostic.unwrap_or_default()
+}
+
+fn reload(client: &mut Client) -> Result<Value, ClientError> {
+    client.request(&Request::ReloadPlugins {})
+}
+
+fn run(client: &mut Client, name: &str, arguments: &str) -> Result<String, ClientError> {
+    client.request(&Request::RunCommand {
+        name: name.to_owned(),
+        arguments: arguments.to_owned(),
+    })
+}
+
+/// Waits for news of the daemon until `check` holds.
+fn wait_for(client: &mut Client, what: &str, mut check: impl FnMut(&mut Client) -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !check(client) {
+        assert!(
+            Instant::now() < deadline,
+            "waiting for {what}: {:#?}",
+            info(client)
+        );
+        thread::yield_now();
+    }
+}
+
+fn added(entries: &str, rest: &str) -> String {
+    format!("return {{ add = {{ {entries} }}, {rest} }}")
+}
+
+const ONE: &str = "{ id = 'one', package = 'counter', config = { name = 'one' } }";
+const GRANTED: &str = "grants = { one = { 'ukai/commands', 'ukai/directory' } }";
+
+#[test]
+fn live_config() {
+    let machine = Machine::with_counter();
+    machine.compose(&added(ONE, GRANTED));
+    let (up, mut client) = machine.up();
+    assert_eq!(run(&mut client, "one", "").unwrap(), "hello 1");
+    assert_eq!(run(&mut client, "one", "nodes").unwrap(), "1");
+
+    let narrow = "narrow = { one = { ['ukai/directory'] = { methods = { 'projects' } } } }";
+    machine.compose(&added(ONE, &format!("{GRANTED}, {narrow}")));
+    wait_for(&mut client, "the narrowing", |client| {
+        run(client, "one", "nodes").is_err()
+    });
+    let counted = run(&mut client, "one", "").unwrap();
+    assert_ne!(counted, "hello 1", "narrowing restarted the entry");
+
+    machine.plugin("words", "return { hello = ");
+    let broken = reload(&mut client).unwrap_err().to_string();
+    assert!(broken.contains("@user/words"), "{broken}");
+    assert_ne!(run(&mut client, "one", "").unwrap(), "hello 1");
+    machine.plugin("words", WORDS);
+
+    let raising = ONE.replace("name = 'one' }", "name = 'one', broken = true }");
+    machine.compose(&added(&raising, GRANTED));
+    reload(&mut client).unwrap();
+    assert!(diagnostic(&mut client, "one").contains("the counter is broken"));
+    assert_eq!(state(&mut client, "one"), EntryState::Active);
+    assert!(run(&mut client, "one", "").unwrap().starts_with("hello"));
+
+    machine.compose("return { nonsense = 1 }");
+    wait_for(&mut client, "the complaint", |client| {
+        info(client)
+            .problem
+            .is_some_and(|problem| problem.contains("nonsense"))
+    });
+    assert!(run(&mut client, "one", "").is_ok());
+    machine.compose(&added(ONE, GRANTED));
+    wait_for(&mut client, "the repair", |client| {
+        info(client).problem.is_none()
+    });
+    assert!(run(&mut client, "one", "").is_ok());
+    drop(client);
+    up.stop();
+}
+
+#[test]
+fn grants() {
+    let machine = Machine::with_counter();
+    let project = machine.folder("app");
+    let elsewhere = format!("{project}/.makima");
+    fs::create_dir_all(&elsewhere).unwrap();
+    for name in ["ukai.luau", "../ukai.luau"] {
+        fs::write(format!("{elsewhere}/{name}"), added("", GRANTED)).unwrap();
+    }
+    machine.compose(&added(ONE, ""));
+    let (up, mut client) = machine.up();
+    add(&mut client, &project).unwrap();
+    reload(&mut client).unwrap();
+    assert_eq!(state(&mut client, "one"), EntryState::Refused);
+    let why = diagnostic(&mut client, "one");
+    assert!(
+        why.contains("not granted: ukai/commands, ukai/directory"),
+        "{why}"
+    );
+    assert!(run(&mut client, "one", "").is_err());
+
+    let narrow = "narrow = { one = { ['ukai/directory'] = { projects = { 'prj_other' } } } }";
+    machine.compose(&added(ONE, &format!("{GRANTED}, {narrow}")));
+    reload(&mut client).unwrap();
+    assert_eq!(state(&mut client, "one"), EntryState::Active);
+    assert_eq!(run(&mut client, "one", "projects").unwrap(), "0");
+    machine.compose(&added(ONE, GRANTED));
+    reload(&mut client).unwrap();
+    assert_eq!(run(&mut client, "one", "projects").unwrap(), "1");
+    drop(client);
+    up.stop();
+}
+
+#[test]
+fn group_include() {
+    let machine = Machine::with_counter();
+    machine.plugin("plain", PLAIN);
+    let group = "{ id = 'work', include = 'ukai.d/work.luau' }";
+    let grants = "grants = { ['work/two'] = { 'ukai/commands', 'ukai/directory' }, one = { 'ukai/commands', 'ukai/directory' } }";
+    let entries = format!("{ONE}, {group}");
+    let work = |greeting: &str| {
+        format!(
+            "return {{ {{ id = 'two', package = 'counter', config = {{ name = 'two', greeting = '{greeting}' }} }}, {{ id = 'plain', package = 'plain' }} }}"
+        )
+    };
+    machine.write("ukai.d/work.luau", &work("hi"));
+    machine.compose(&added(&entries, grants));
+    let (up, mut client) = machine.up();
+    assert_eq!(run(&mut client, "two", "").unwrap(), "hi 1");
+    assert_eq!(run(&mut client, "one", "").unwrap(), "hello 1");
+
+    machine.write("ukai.d/work.luau", &work("hey"));
+    wait_for(&mut client, "the changed include", |client| {
+        run(client, "two", "")
+            .unwrap_or_default()
+            .starts_with("hey")
+    });
+    assert_eq!(run(&mut client, "one", "").unwrap(), "hello 2");
+
+    let patch = "configure = { ['work/two'] = { name = 'two', greeting = 'yo' } }";
+    machine.compose(&added(&entries, &format!("{grants}, {patch}")));
+    reload(&mut client).unwrap();
+    assert_eq!(run(&mut client, "two", "").unwrap(), "yo 1");
+
+    machine.compose(&added(
+        &entries,
+        &format!("{grants}, disable = {{ 'work' }}"),
+    ));
+    reload(&mut client).unwrap();
+    for path in ["work/two", "work/plain"] {
+        assert_eq!(state(&mut client, path), EntryState::Disabled);
+    }
+    assert!(run(&mut client, "two", "").is_err());
+    assert_eq!(run(&mut client, "one", "").unwrap(), "hello 3");
+
+    let circle = "return { { id = 'again', include = 'work.luau' } }";
+    machine.write("ukai.d/work.luau", circle);
+    let refused = reload(&mut client).unwrap_err().to_string();
+    assert!(
+        refused.contains("cycle") && refused.contains("work.luau"),
+        "{refused}"
+    );
+    assert_eq!(run(&mut client, "one", "").unwrap(), "hello 4");
+    drop(client);
+    up.stop();
+}
+
+#[test]
+fn module_reload() {
+    let machine = Machine::with_counter();
+    machine.plugin(
+        "alone",
+        &COUNTER.replace("require './words'", "{ hello = 'alone' }"),
+    );
+    let named = |id: &str, package: &str| {
+        format!("{{ id = '{id}', package = '{package}', config = {{ name = '{id}' }} }}")
+    };
+    let entries = [
+        named("one", "counter"),
+        named("two", "counter"),
+        named("three", "alone"),
+    ];
+    let grant =
+        ["one", "two", "three"].map(|id| format!("{id} = {{ 'ukai/commands', 'ukai/directory' }}"));
+    machine.compose(&added(
+        &entries.join(", "),
+        &format!("grants = {{ {} }}", grant.join(", ")),
+    ));
+    let (up, mut client) = machine.up();
+    let say =
+        |client: &mut Client| ["one", "two", "three"].map(|name| run(client, name, "").unwrap());
+    assert_eq!(say(&mut client), ["hello 1", "hello 1", "alone 1"]);
+    machine.plugin("words", "return { hello = 'hey' }");
+    reload(&mut client).unwrap();
+    assert_eq!(say(&mut client), ["hey 1", "hey 1", "alone 2"]);
+    machine.plugin("words", "return {");
+    assert!(reload(&mut client).is_err());
+    assert_eq!(say(&mut client), ["hey 2", "hey 2", "alone 3"]);
+    drop(client);
+    up.stop();
+}
+
+const TASK_ENTRY: &str = "{ id = 'tasks', package = 'tasks' }";
+
+/// Later than every limit.
+fn pass_limits(machine: &Machine) {
+    let limits = machine.limits;
+    let time = (limits.load + limits.drain) * 2;
+    machine
+        .late
+        .fetch_add(time.as_millis() as u64, Ordering::Relaxed);
+}
+
+#[test]
+fn pending_deadlines() {
+    let machine = Machine::new();
+    machine.plugin("tasks", &TASKS.replace("%s", "context:spawn(forever)"));
+    machine.compose(&added(TASK_ENTRY, ""));
+    let (up, mut client) = machine.up();
+    assert_eq!(state(&mut client, "tasks"), EntryState::Loading);
+    machine.compose(&added(TASK_ENTRY, "disable = { 'tasks' }"));
+    // No time passes, so nothing but the cancelled load lets this end.
+    reload(&mut client).unwrap();
+    assert_eq!(state(&mut client, "tasks"), EntryState::Disabled);
+
+    machine.compose(&added(TASK_ENTRY, ""));
+    wait_for(&mut client, "the setup", |client| {
+        state(client, "tasks") == EntryState::Loading
+    });
+    pass_limits(&machine);
+    wait_for(&mut client, "the deadline of the setup", |client| {
+        state(client, "tasks") == EntryState::Failed
+    });
+    assert!(diagnostic(&mut client, "tasks").contains("deadline"));
+
+    let draining = "publish(contract, {}) context:drain(forever)";
+    machine.plugin("tasks", &TASKS.replace("%s", draining));
+    reload(&mut client).unwrap();
+    assert_eq!(state(&mut client, "tasks"), EntryState::Active);
+    machine.compose(&added(TASK_ENTRY, "disable = { 'tasks' }"));
+    wait_for(&mut client, "the entry to be disabled", |client| {
+        state(client, "tasks") == EntryState::Disabled
+    });
+    pass_limits(&machine);
+    wait_for(&mut client, "the deadline of the drain", |client| {
+        let mut entries = info(client).entries.into_iter();
+        entries.any(|entry| entry.state == EntryState::Quarantined)
+    });
+    let entry = "tasks".to_owned();
+    client
+        .request::<Value>(&Request::ForceRelease { entry })
+        .unwrap();
+    assert_eq!(state(&mut client, "tasks"), EntryState::Disabled);
+    drop(client);
+    up.stop();
+}
+
+/// Commands stand for everything that calls a plugin from outside.
+#[test]
+fn lua_deadline() {
+    let mut machine = Machine::with_counter();
+    machine.limits.slice = Duration::from_millis(100);
+    machine.limits.work = Duration::from_millis(500);
+    let hanging = COUNTER.replace("calls += 1", "calls += 1 while arguments == 'spin' do end while arguments == 'wait' do coroutine.yield() end");
+    machine.plugin("hanging", &hanging);
+    let entries =
+        format!("{ONE}, {{ id = 'stuck', package = 'hanging', config = {{ name = 'stuck' }} }}");
+    let grants = "grants = { one = { 'ukai/commands', 'ukai/directory' }, stuck = { 'ukai/commands', 'ukai/directory' } }";
+    machine.compose(&added(&entries, grants));
+    let (up, mut client) = machine.up();
+    let spinning = run(&mut client, "stuck", "spin").unwrap_err().to_string();
+    assert!(spinning.contains("deadline"), "{spinning}");
+    let waiting = run(&mut client, "stuck", "wait").unwrap_err().to_string();
+    assert!(waiting.contains("too long"), "{waiting}");
+    assert_eq!(run(&mut client, "one", "").unwrap(), "hello 1");
+    machine.compose(&added(
+        &entries,
+        &format!("{grants}, disable = {{ 'stuck' }}"),
+    ));
+    reload(&mut client).unwrap();
+    assert_eq!(state(&mut client, "stuck"), EntryState::Disabled);
+    assert!(
+        info(&mut client)
+            .entries
+            .iter()
+            .all(|entry| entry.state != EntryState::Quarantined)
+    );
+    drop(client);
+    up.stop();
+}

@@ -17,6 +17,7 @@ mod gen_lua_api;
 mod gen_plugins;
 mod gen_providers;
 mod gen_tools;
+mod gen_ukai;
 mod lua_util;
 
 use std::fs;
@@ -33,7 +34,7 @@ const CONTENT_DIR: &str = "site/docs/content";
 
 type Page = (&'static str, fn() -> Result<String>);
 
-const PAGES: [Page; 8] = [
+const PAGES: [Page; 9] = [
     ("tools", || Ok(gen_tools::generate())),
     ("plugins", || Ok(gen_plugins::generate())),
     ("providers", || Ok(gen_providers::generate())),
@@ -42,6 +43,7 @@ const PAGES: [Page; 8] = [
     ("keybindings", || Ok(gen_keybindings::generate())),
     ("commands", gen_commands::generate),
     ("folder-trust", || Ok(gen_folder_trust::generate())),
+    ("ukai-contracts", || Ok(gen_ukai::generate())),
 ];
 
 fn page_path(section: &str) -> PathBuf {

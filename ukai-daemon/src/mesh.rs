@@ -13,6 +13,7 @@ use smol::{LocalExecutor, Timer};
 use thiserror::Error;
 use ukai_directory::{Body, Choices, Digest, Key, Node, NodeId, SignedEntry};
 use ukai_net::{Address, ByteStream, Link, Net, NetError, Streams};
+use ukai_plugins::contracts::{Version, crossing};
 use ukai_protocol::{Event, NodeInfo, RevocationImpact};
 
 use crate::{
@@ -41,6 +42,16 @@ pub enum MeshError {
     Refused(String),
     #[error("the other node speaks another version of ukai; update one of them")]
     Version,
+    #[error(
+        "{node} speaks version {} of ukai/{contract} and this machine {}; update one of them",
+        .theirs.major, .ours.major
+    )]
+    Contract {
+        node: String,
+        contract: String,
+        theirs: Version,
+        ours: Version,
+    },
     #[error("the other node went away")]
     Closed,
     #[error("no node {0}")]
@@ -90,6 +101,9 @@ enum Peer {
         name: String,
         /// Proves that the newcomer holds a ticket of the other node.
         secret: Option<String>,
+        /// The contracts that other nodes may use. One that is not named is at its first version.
+        #[serde(default)]
+        contracts: Contracts,
     },
     Welcome,
     Refused {
@@ -105,6 +119,7 @@ enum Peer {
 }
 
 type Outgoing = flume::Sender<String>;
+type Contracts = BTreeMap<String, Version>;
 
 fn send(link: &Outgoing, message: &Peer) -> bool {
     match serde_json::to_string(message) {
@@ -125,6 +140,7 @@ struct Connected {
     node: NodeId,
     outgoing: Outgoing,
     streams: Streams,
+    contracts: Contracts,
     /// Dropped with this record, which ends the link at once.
     _open: flume::Sender<()>,
 }
@@ -214,6 +230,28 @@ impl Mesh {
             return Err(MeshError::Offline(self.name(node)));
         };
         Ok(streams.open().recv().map_err(|_| NetError::Stopped)??)
+    }
+
+    /// Whether this node and `node`, which is online, understand each other about a contract.
+    pub(crate) fn check_contract(&self, node: NodeId, contract: &str) -> Result<(), MeshError> {
+        let known = lock(&self.connected)
+            .iter()
+            .rev()
+            .find(|link| link.node == node)
+            .map(|link| link.contracts.get(contract).copied());
+        let theirs = known.ok_or_else(|| MeshError::Offline(self.name(node)))?;
+        let first = Version { major: 1, minor: 0 };
+        let theirs = theirs.unwrap_or(first);
+        let ours = crossing().get(contract).copied().unwrap_or(first);
+        if ours.works_with(theirs) {
+            return Ok(());
+        }
+        Err(MeshError::Contract {
+            node: self.name(node),
+            contract: contract.to_owned(),
+            theirs,
+            ours,
+        })
     }
 
     pub(crate) fn nodes(&self) -> Vec<NodeInfo> {
@@ -309,13 +347,18 @@ impl Mesh {
         if let Err(error) = &greeted {
             tracing::info!(%node, %error, "link refused");
         }
-        let welcome = greeted.is_ok();
         let (open, closed) = flume::bounded(0);
-        if welcome {
+        let (greeted, contracts) = match greeted {
+            Ok(contracts) => (Ok(()), Some(contracts)),
+            Err(error) => (Err(error), None),
+        };
+        let welcome = contracts.is_some();
+        if let Some(contracts) = contracts {
             lock(&self.connected).push(Connected {
                 node,
                 outgoing: link.outgoing.clone(),
                 streams: link.streams.clone(),
+                contracts,
                 _open: open,
             });
             let digest = self.state.directory().digest();
@@ -354,13 +397,13 @@ impl Mesh {
         self.clients.broadcast(&Event::DirectoryChanged);
     }
 
-    /// Ends well once both sides welcomed each other.
+    /// Ends well once both sides welcomed each other, with the other side's contracts.
     async fn greet(
         &self,
         node: NodeId,
         link: &Link,
         secret: Option<String>,
-    ) -> Result<(), MeshError> {
+    ) -> Result<Contracts, MeshError> {
         let enrolling = secret.is_some();
         send(
             &link.outgoing,
@@ -368,12 +411,14 @@ impl Mesh {
                 version: PEER_PROTOCOL_VERSION,
                 name: self.state.name.clone(),
                 secret,
+                contracts: crossing(),
             },
         );
         let Peer::Hello {
             version,
             name,
             secret,
+            contracts,
         } = receive(&link.incoming).await?
         else {
             return Err(MeshError::Version);
@@ -390,7 +435,7 @@ impl Mesh {
         }
         send(&link.outgoing, &Peer::Welcome);
         match receive(&link.incoming).await? {
-            Peer::Welcome => Ok(()),
+            Peer::Welcome => Ok(contracts),
             Peer::Refused { reason } => Err(MeshError::Refused(reason)),
             Peer::Hello { .. } | Peer::Digest { .. } | Peer::Entries { .. } => {
                 Err(MeshError::Version)

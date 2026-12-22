@@ -15,6 +15,14 @@ impl ModuleGraph {
             .insert(importer.to_owned());
     }
 
+    /// Drops what a module imported, before it is evaluated again.
+    pub fn forget(&mut self, importer: &str) {
+        self.importers.retain(|_, importers| {
+            importers.remove(importer);
+            !importers.is_empty()
+        });
+    }
+
     /// The changed modules and everything that imports them, directly or not.
     #[must_use]
     pub fn affected<'a>(&self, changed: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {

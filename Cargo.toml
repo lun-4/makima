@@ -30,6 +30,7 @@ makima-lua = { workspace = true }
 makima-plugins = { workspace = true }
 makima-protocol = { workspace = true }
 ukai-daemon = { workspace = true }
+ukai-plugins = { workspace = true }
 ukai-protocol = { workspace = true }
 clap = { workspace = true }
 color-eyre = { workspace = true }
@@ -86,6 +87,7 @@ members = [
   "ukai-directory",
   "ukai-lua",
   "ukai-net",
+  "ukai-plugins",
   "ukai-protocol",
   "ukai-transfer",
 ]
@@ -127,7 +129,9 @@ makima-match = { path = "makima-match" }
 makima-plugins = { path = "makima-plugins" }
 ukai-daemon = { path = "ukai-daemon" }
 ukai-directory = { path = "ukai-directory" }
+ukai-lua = { path = "ukai-lua" }
 ukai-net = { path = "ukai-net" }
+ukai-plugins = { path = "ukai-plugins" }
 ukai-protocol = { path = "ukai-protocol" }
 ukai-transfer = { path = "ukai-transfer" }
 serde = { version = "1", features = ["derive", "rc"] }

@@ -19,19 +19,22 @@ use makima_storage::paths::canonicalize_clean;
 use makima_store_remote::protocol::generate_token;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
-use ukai_directory::{Body, Copy, NodeId};
+use ukai_directory::{Body, Copy, NodeId, Project};
 use ukai_net::{ByteReader, ByteStream, ByteWriter};
+use ukai_plugins::contracts::{Decision, Receiving, Sending};
 use ukai_protocol::{CopyPlan, Event, FAILED_CODE, PRIMARY_OFFLINE_CODE, TransferState};
-use ukai_transfer::{Incoming, Plan, ReceiveError, SendError, Source};
+use ukai_transfer::{Incoming, Plan, ReceiveError, SendError, Source, is_worktree};
 
 use crate::{
     mesh::{Mesh, MeshError},
+    plugins::Plugins,
     projects::{self, ProjectError},
     server::Clients,
     state::{State, StateError},
 };
 
 const GIT: &str = "git";
+const TRANSFER: &str = "transfer";
 const TRANSFER_ID_CHARS: usize = 16;
 const MAX_LINE_BYTES: u64 = 1 << 20;
 const BUFFER_BYTES: usize = 64 << 10;
@@ -57,6 +60,9 @@ pub enum CopyError {
     InUse(String),
     #[error("cannot delete {path}: {error}")]
     Delete { path: String, error: io::Error },
+    /// What a transfer policy says.
+    #[error("{0}")]
+    Refused(String),
     #[error("{0}")]
     Peer(RpcError),
     #[error("the other machine went away: {0}")]
@@ -118,6 +124,7 @@ pub(crate) struct Copies {
     state: Arc<State>,
     clients: Arc<Clients>,
     mesh: Arc<Mesh>,
+    plugins: Plugins,
     root: PathBuf,
     /// What happens to this machine's copies right now, by project.
     active: Mutex<BTreeMap<String, Activity>>,
@@ -135,12 +142,14 @@ impl Copies {
         state: Arc<State>,
         clients: Arc<Clients>,
         mesh: Arc<Mesh>,
+        plugins: Plugins,
         root: PathBuf,
     ) -> Self {
         Self {
             state,
             clients,
             mesh,
+            plugins,
             root,
             active: Mutex::default(),
             settled: Condvar::new(),
@@ -209,6 +218,7 @@ impl Copies {
     }
 
     fn open(&self, node: NodeId, ask: &Ask) -> Result<BufReader<ByteReader>, CopyError> {
+        self.mesh.check_contract(node, TRANSFER)?;
         let ByteStream { reader, mut writer } = self.mesh.open(node)?;
         write_line(&mut writer, ask)?;
         writer.finish()?;
@@ -287,7 +297,21 @@ impl Copies {
                 .ok_or_else(|| self.no_copy(&entry.name, here))?
                 .path
         };
-        Ok(Source::open(Path::new(&path), OsStr::new(GIT))?)
+        let folder = Path::new(&path);
+        let worktree = is_worktree(folder);
+        let sending = Sending {
+            project: project.to_owned(),
+            path: path.clone(),
+            worktree,
+        };
+        self.plugins
+            .may_send(&sending)
+            .map_err(CopyError::Refused)?;
+        let open = match worktree {
+            true => Source::open_worktree,
+            false => Source::open,
+        };
+        Ok(open(folder, OsStr::new(GIT))?)
     }
 
     fn no_copy(&self, project: &str, machine: NodeId) -> ProjectError {
@@ -310,18 +334,47 @@ impl Copies {
 
     fn plan_here(&self, project: &str, from: Option<String>) -> Result<CopyPlan, CopyError> {
         let route = self.route(project, from)?;
-        let project = project.to_owned();
-        let plan: Plan = self.ask(route.source, &Ask::Measure { project })?;
+        let ask = Ask::Measure {
+            project: project.to_owned(),
+        };
+        let plan: Plan = self.ask(route.source, &ask)?;
+        let (name, decision) = self.decide(project, &route, Some(&plan))?;
         Ok(CopyPlan {
             from: route.source.to_string(),
-            path: self.root.join(route.name).to_string_lossy().into_owned(),
+            path: self.root.join(name).to_string_lossy().into_owned(),
             files: plan.files,
             bytes: plan.bytes,
             warnings: plan.warnings,
+            confirm: decision.confirm,
         })
     }
 
-    /// Where a copy for this machine comes from and what it is called, or why there is none.
+    /// Asks the policies about a copy for this machine. Returns the name of its folder too.
+    fn decide(
+        &self,
+        project: &str,
+        route: &Route,
+        plan: Option<&Plan>,
+    ) -> Result<(String, Decision), CopyError> {
+        let receiving = Receiving {
+            project: project.to_owned(),
+            name: route.project.name.clone(),
+            from: route.source.to_string(),
+            files: plan.map(|plan| plan.files),
+            bytes: plan.map(|plan| plan.bytes),
+        };
+        let mut decision = self
+            .plugins
+            .may_receive(&receiving)
+            .map_err(CopyError::Refused)?;
+        let mut named = route.project.clone();
+        if let Some(folder) = decision.folder.take() {
+            named.name = folder;
+        }
+        Ok((projects::folder_name(&named, project), decision))
+    }
+
+    /// Where a copy for this machine comes from, or why there is none.
     fn route(&self, project: &str, from: Option<String>) -> Result<Route, CopyError> {
         let here = self.state.node;
         let entry = projects::find(&self.state, project)?;
@@ -355,7 +408,7 @@ impl Copies {
         }
         Ok(Route {
             source,
-            name: projects::folder_name(&entry, project),
+            project: entry,
         })
     }
 
@@ -417,6 +470,7 @@ impl Copies {
     }
 
     fn receive(&self, project: &str, id: &str, route: &Route) -> Result<String, CopyError> {
+        let (name, _) = self.decide(project, route, None)?;
         let ask = Ask::Send {
             project: project.to_owned(),
         };
@@ -434,7 +488,7 @@ impl Copies {
         if primary.machine == self.state.node {
             return Err(self.already_there(primary.path));
         }
-        let folder = incoming.place(&route.name)?;
+        let folder = incoming.place(&name)?;
         let path = canonicalize_clean(&folder).to_string_lossy().into_owned();
         let copy = Copy {
             path: path.clone(),
@@ -494,8 +548,7 @@ impl Copies {
 
 struct Route {
     source: NodeId,
-    /// Of the folder in the projects root.
-    name: String,
+    project: Project,
 }
 
 fn write_line(out: &mut impl Write, message: &impl Serialize) -> io::Result<()> {

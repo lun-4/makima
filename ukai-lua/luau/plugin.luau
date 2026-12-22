@@ -42,8 +42,9 @@ export type Publish = <T>(Contract<T>, T) -> ()
 
 type AnyContract = { read name: string, read version: number, read witness: (never) -> unknown }
 
+-- As in `@ukai-schema`. `parse` checks settings, and says with its second argument where a problem is.
 export type Schema<S> = {
-  read parse: (unknown) -> S,
+  read parse: (value: unknown, at: string?) -> S,
 }
 
 export type Definition = {
@@ -149,6 +150,7 @@ local function contextFor(activation: number, requires: { AnyContract }): Contex
     end,
   }
   activations[owner] = activation
+  native.own(activation, owner)
   local services: { [string]: unknown } = {}
   for _, contract in requires do
     services[keyOf(contract)] = serviceProxy(activation, keyOf(contract))
@@ -243,6 +245,49 @@ function plugin.consumer<S>(spec: ConsumerSpec<S>): Definition
       spec.init(context, settings)
     end,
   }
+end
+
+-- Limits on what an entry may do with a contract: allowed values by dimension, such as `methods`.
+export type Narrow = { [string]: { [string]: { string } } }
+
+-- An entry of the composition: a plugin, a group of entries, or a group from another file.
+export type Entry = {
+  read id: string,
+  -- A file in the plugin folder without its ending, or the name of a bundled entry.
+  read package: string?,
+  read config: unknown,
+  read entries: { Entry }?,
+  -- A file that returns `{ Entry }`, relative to this one.
+  read include: string?,
+  -- Ids of the projects whose threads use what is isolated here.
+  read projects: { string }?,
+  read disabled: boolean?,
+  -- Contracts that get a provider of their own in here: a list, or names of realms to share them in.
+  read isolate: ({ string } | { [string]: string })?,
+  read narrow: Narrow?,
+}
+
+-- What `ukai.luau` returns. Entries are named by path, as in `group/child`.
+export type Composition = {
+  read add: { Entry }?,
+  read enable: { string }?,
+  read disable: { string }?,
+  read configure: { [string]: unknown }?,
+  -- Another package for an entry, which stays as the fallback.
+  read replace: { [string]: string | { read package: string, read config: unknown } }?,
+  read narrow: { [string]: Narrow }?,
+  -- The `ukai/` contracts that each entry of yours may use.
+  read grants: { [string]: { string } }?,
+}
+
+-- Returns its argument, so that the type checker knows what it is.
+function plugin.compose(composition: Composition): Composition
+  return composition
+end
+
+-- As `compose`, for a file that is included.
+function plugin.entries(entries: { Entry }): { Entry }
+  return entries
 end
 
 -- Runs `connect` whenever a provider of `contract` is there, without making the parent wait for one.

@@ -15,13 +15,14 @@ pub use cordis_graph::{
 
 pub use self::{
     composition::{
-        Body, Composition, CompositionError, Declaration, Entry, IncludeError, IncludeLoader,
-        Resolved, expand,
+        Body, Composition, CompositionError, Declaration, Entry, Idle, IdleReason, IncludeError,
+        IncludeLoader, Resolved, expand,
     },
     modules::ModuleGraph,
     narrowing::{Layer, Narrowing},
     patch::{Patch, PatchError, apply},
     runtime::{
-        EffectId, EffectKind, EntryState, Event, Limits, ResolveError, Runtime, RuntimeError, Step,
+        EffectId, EffectKind, EntryState, EntryStatus, Event, Limits, ResolveError, Runtime,
+        RuntimeError, Step,
     },
 };

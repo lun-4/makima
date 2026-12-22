@@ -16,8 +16,6 @@ pub const PRIMARY_OFFLINE_CODE: i64 = -32002;
 /// The daemon does not have the session, and never will from this request. After
 /// any other failure of an adoption it may.
 pub const NOT_ADOPTED_CODE: i64 = -32003;
-/// Clients ask the user before they start a bigger copy.
-pub const CONFIRM_ABOVE_BYTES: u64 = 1 << 30;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Hello {
@@ -86,6 +84,13 @@ requests! {
     // Whether the daemon would take a session over, answered with [`Takeover`].
     "_ukai/threads/offer" => OfferThread { session: String },
     "_ukai/threads/adopt" => AdoptThread { thread: Box<OfferedThread> },
+    "_ukai/plugins/list" => ListPlugins {},
+    // Fails, and changes nothing, when what the files say cannot run.
+    "_ukai/plugins/reload" => ReloadPlugins {},
+    "_ukai/plugins/force_release" => ForceRelease { entry: String },
+    "_ukai/commands/list" => ListCommands {},
+    // Answered with what to show, if anything.
+    "_ukai/commands/run" => RunCommand { name: String, arguments: String },
 }
 
 /// Where a worker that the daemon takes over saves from then on.
@@ -183,6 +188,55 @@ pub struct CopyPlan {
     pub files: u64,
     pub bytes: u64,
     pub warnings: Vec<String>,
+    /// Clients show this and ask the user before they start the copy.
+    #[serde(default)]
+    pub confirm: Option<String>,
+}
+
+/// The plugins of a daemon.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PluginsInfo {
+    pub entries: Vec<EntryInfo>,
+    /// Why what `ukai.luau` says now does not run. The entries are those from before.
+    pub problem: Option<String>,
+}
+
+/// An entry of the composition.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct EntryInfo {
+    /// As in `group/child`.
+    pub path: String,
+    /// What runs, or would.
+    pub package: String,
+    pub state: EntryState,
+    /// Force-released. Its package stays off until its source or its place in the composition
+    /// changes, and the package shown is the one that stands in, if there is one.
+    pub released: bool,
+    pub diagnostic: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryState {
+    /// The composition switched it off.
+    Disabled,
+    /// It may not run, for example for want of a grant.
+    Refused,
+    /// It waits for what it requires.
+    Inactive,
+    Loading,
+    Active,
+    Unloading,
+    Failed,
+    /// It could not clean up, and holds on to what it provides until it is force-released.
+    Quarantined,
+}
+
+/// A command that a plugin registered.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CommandInfo {
+    pub name: String,
+    pub description: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -208,6 +262,8 @@ pub enum Event {
     DirectoryChanged,
     /// A newer makima migrated `makima.db` under the daemon.
     RestartNeeded { message: String },
+    /// Entries started, stopped or failed: list them again.
+    PluginsChanged,
     /// News of a copy. `id` is what starting it answered.
     Transfer {
         id: String,

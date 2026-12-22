@@ -7,8 +7,8 @@ use std::{
 
 use cordis_runtime::{
     ActivationId, Body, Composition, CompositionError, ContractKey, Declaration, EffectId,
-    EffectKind, Entry, Event, IncludeError, Layer, LifecycleState, Limits, ModuleGraph, Patch,
-    Runtime, RuntimeError, Step, apply, expand,
+    EffectKind, Entry, Event, IdleReason, IncludeError, Layer, LifecycleState, Limits, ModuleGraph,
+    Patch, Runtime, RuntimeError, Step, apply, expand,
 };
 
 type Plugin = Entry<&'static str, u32>;
@@ -69,7 +69,7 @@ impl Host {
             Declaration {
                 requires: requires.iter().copied().map(contract).collect(),
                 provides: provides.iter().copied().map(contract).collect(),
-                exclusive: false,
+                ..Declaration::default()
             },
         );
         self
@@ -79,7 +79,7 @@ impl Host {
         &self,
         entries: &[Plugin],
     ) -> Result<Composition<&'static str, u32>, CompositionError> {
-        Composition::preflight(entries, self.runtime.composition(), &mut |package, _| {
+        Composition::preflight(entries, self.runtime.composition(), &mut |_, package, _| {
             Ok(self.declarations[package].clone())
         })
     }
@@ -714,4 +714,112 @@ fn a_private_realm_survives_a_new_group_beside_it() {
     host.compose(&[private("infra", "container")]);
     let log = host.compose(&[private("extra", "other"), private("infra", "container")]);
     assert_eq!(log, ["load other"]);
+}
+
+/// Consumers of a broker depend on it, not on what is registered with it.
+#[test]
+fn a_broker_survives_provider_churn() {
+    let mut host = Host::new();
+    host.package("nodes", &[], &["nodes"])
+        .package("link", &["nodes"], &[])
+        .package("list", &["nodes"], &[]);
+    host.compose(&[plugin("nodes"), plugin("list")]);
+    for _ in 0..3 {
+        let joined = host.compose(&[plugin("nodes"), plugin("list"), plugin("link")]);
+        assert_eq!(joined, ["load link"]);
+        let left = host.compose(&[plugin("nodes"), plugin("list")]);
+        assert_eq!(order(&left), ["link"]);
+    }
+}
+
+#[test]
+fn an_entry_that_moves_between_groups_takes_its_bindings_along() {
+    let mut host = Host::new();
+    host.package("native", &[], &["spawner"])
+        .package("container", &[], &["spawner"])
+        .package("audit", &["spawner"], &[]);
+    let groups = |inside: Vec<Plugin>, outside: Vec<Plugin>| {
+        let mut private = vec![plugin("container")];
+        private.extend(inside);
+        [
+            plugin("native"),
+            isolated(Entry::group("infra", private), "spawner", None),
+            Entry::group("tools", outside),
+        ]
+    };
+    let bound = |host: &Host, entry: &str| {
+        let instance = host.runtime.entry_state(entry).unwrap().instance;
+        host.runtime.spec_of(instance).unwrap().requires[0].clone()
+    };
+    host.compose(&groups(vec![], vec![plugin("audit")]));
+    let outer = bound(&host, "tools/audit");
+    let log = host.compose(&groups(vec![plugin("audit")], vec![]));
+    assert_eq!(order(&log), ["audit", "load audit"]);
+    assert!(host.runtime.entry_state("tools/audit").is_err());
+    let inner = bound(&host, "infra/audit");
+    assert_ne!(inner.realm, outer.realm);
+    assert_eq!(
+        host.runtime.composition().describe_realm(&inner.realm),
+        "the private realm of 'infra'"
+    );
+}
+
+#[test]
+fn a_refused_entry_stays_out_without_stopping_the_rest() {
+    const WHY: &str = "not granted";
+    let mut host = Host::new();
+    host.package("clock", &[], &["clock"])
+        .package("audit", &["clock"], &["audit"]);
+    let entries = [plugin("clock"), plugin("audit")];
+    host.compose(&entries);
+    host.declarations.get_mut("audit").unwrap().refused = Some(WHY.to_owned());
+    assert_eq!(order(&host.compose(&entries)), ["audit"]);
+    assert_eq!(host.state("clock"), LifecycleState::Active);
+    let idle = &host.runtime.composition().idle()[0];
+    assert_eq!(idle.reason, IdleReason::Refused(WHY.to_owned()));
+    let refused = host.runtime.resolve(&contract("audit"), None).unwrap_err();
+    assert!(refused.to_string().contains(WHY), "{refused}");
+    let statuses = host.runtime.entries();
+    assert_eq!(statuses[0].state, None);
+    assert_eq!(statuses[0].diagnostic.as_deref(), Some(WHY));
+}
+
+#[test]
+fn a_fallback_keeps_its_own_declaration() {
+    let mut host = Host::new();
+    host.package("native", &[], &["spawner"])
+        .package("fancy", &["clock"], &["spawner"])
+        .package("clock", &[], &["clock"]);
+    let replaced = apply(
+        vec![plugin("clock"), Entry::plugin("spawner", "native", 0)],
+        vec![Patch::Replace {
+            entry: "spawner".to_owned(),
+            package: "fancy",
+            config: 0,
+        }],
+    )
+    .unwrap();
+    host.broken_inverse.insert("fancy");
+    host.compose(&replaced);
+    // Without its clock the replacement stops, and its broken inverse quarantines it.
+    host.compose(&replaced[1..]);
+    host.runtime.force_release("spawner").unwrap();
+    host.settle();
+    assert_eq!(host.serving("spawner", None), Some("native"));
+}
+
+#[test]
+fn a_quarantined_entry_can_be_released_after_it_left_the_composition() {
+    let mut host = Host::new();
+    host.package("container", &[], &["spawner"])
+        .package("native", &[], &["spawner"]);
+    host.broken_inverse.insert("container");
+    host.compose(&[plugin("container")]);
+    host.compose(&[plugin("native")]);
+    assert_eq!(host.serving("spawner", None), None);
+    assert!(host.runtime.stuck().contains("container"));
+    host.runtime.force_release("container").unwrap();
+    host.settle();
+    assert_eq!(host.serving("spawner", None), Some("native"));
+    assert!(host.runtime.force_release("container").is_err());
 }

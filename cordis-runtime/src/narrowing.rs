@@ -23,6 +23,13 @@ impl Narrowing {
         Self { layers }
     }
 
+    /// Every dimension that some layer limits.
+    pub fn dimensions(&self) -> impl Iterator<Item = &str> {
+        self.layers
+            .iter()
+            .flat_map(|layer| layer.0.keys().map(String::as_str))
+    }
+
     /// Whether every layer that limits `dimension` has a value that `matches`.
     pub fn permits(&self, dimension: &str, matches: impl Fn(&str) -> bool) -> bool {
         self.layers

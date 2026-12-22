@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashSet,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
     time::Duration,
 };
 
@@ -12,6 +12,7 @@ use makima_protocol::{
     hello::ClientId,
     input::{InputState, TurnStatus},
 };
+use ukai_plugins::contracts::Happening;
 
 use crate::state::Now;
 
@@ -22,7 +23,12 @@ pub(crate) struct Activity {
     doing: Mutex<Doing>,
     /// Shared by every thread: whoever lists them looks again.
     changed: Arc<Event>,
+    session: OnceLock<String>,
+    tell: Option<Box<Tell>>,
 }
+
+/// Hears what happens in the session it is told.
+type Tell = dyn Fn(&str, Happening) + Send + Sync;
 
 /// Whether calls in the background keep a worker. The plan (S3) names only turns, so one that has
 /// nothing but those leaves in the end.
@@ -67,6 +73,26 @@ impl Activity {
             now,
             doing: Mutex::new(doing),
             changed,
+            session: OnceLock::new(),
+            tell: None,
+        }
+    }
+
+    pub(crate) fn telling(self, tell: impl Fn(&str, Happening) + Send + Sync + 'static) -> Self {
+        Self {
+            tell: Some(Box::new(tell)),
+            ..self
+        }
+    }
+
+    /// A new session gets its id after its worker has started.
+    pub(crate) fn belongs_to(&self, session: &str) {
+        self.session.get_or_init(|| session.to_owned());
+    }
+
+    pub(crate) fn happened(&self, kind: Happening) {
+        if let (Some(tell), Some(session)) = (&self.tell, self.session.get()) {
+            tell(session, kind);
         }
     }
 
@@ -86,13 +112,17 @@ impl Activity {
     }
 
     pub(crate) fn agent(&self, agent: AgentId, works: bool) {
+        let mut finished = false;
         self.change(|doing| {
             if works {
                 doing.working.insert(agent);
             } else {
-                doing.working.remove(&agent);
+                finished = doing.working.remove(&agent) && doing.working.is_empty();
             }
         });
+        if finished {
+            self.happened(Happening::Finished);
+        }
     }
 
     pub(crate) fn worker_ended(&self) {

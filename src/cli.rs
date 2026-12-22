@@ -520,6 +520,21 @@ pub enum UkaiAction {
     },
     /// List your machines
     Nodes,
+    /// List the entries of the daemon's composition, with what is wrong with them
+    Plugins,
+    /// Check ukai.luau and your plugins without running them; needs no daemon
+    Check,
+    /// Let go of an entry that could not clean up. It stays off until its source or ukai.luau changes
+    ForceRelease {
+        /// As `makima ukai plugins` shows it, for example group/child
+        entry: String,
+    },
+    /// Read ukai.luau and your plugins again
+    ReloadPlugins {
+        /// Go on, and reload whenever a file changes
+        #[arg(long)]
+        watch: bool,
+    },
 }
 
 #[derive(Subcommand)]

@@ -13,26 +13,35 @@ use std::{
 
 use cordis_runtime::{
     ActivationId, Binding, Body, Composition, CompositionError, ContractKey, Declaration, EffectId,
-    EffectKind, Entry, Event, InstanceId, Limits, ResolveError, Runtime, RuntimeError, Step,
+    EffectKind, Entry, EntryStatus, Event, InstanceId, Limits, ResolveError, Runtime, RuntimeError,
+    Step,
 };
 use futures::{
-    future::{AbortHandle, Abortable, LocalBoxFuture},
+    FutureExt,
+    future::{AbortHandle, Abortable, LocalBoxFuture, ready},
     stream::{FuturesUnordered, StreamExt},
 };
 use luau_host::{
     HostConfig, HostError, INTERRUPT_DEADLINE_MSG, InterruptCheck, LuauHost, Watchdog,
 };
-use mlua::{Function, IntoLuaMulti, Lua, LuaSerdeExt, MultiValue, Table, Value};
+use mlua::{Function, IntoLuaMulti, Lua, LuaSerdeExt, MultiValue, SerializeOptions, Table, Value};
 use serde_json::Value as Json;
 use thiserror::Error;
 
 use crate::{
-    modules::{Modules, SharedModules, SourceTree, load},
-    native::{Caller, NativeEntry},
+    modules::{Modules, SharedModules, SourceTree, evaluate, load},
+    native::{Caller, METHODS, NativeEntry, NativeMethod},
 };
 
 const HOST_GONE: &str = "the plugin host is gone";
 const ACTIVATION_ENDED: &str = "the activation has ended";
+const HANDLER_GONE: &str = "the handler is gone";
+const NEEDS_OWNER: &str = "the first argument is the owner of a context";
+const OWNERS: &str = "ukai_owners";
+/// Tells the handlers of a registry apart.
+const NAME_FIELD: &str = "name";
+pub const NOT_GRANTED: &str = "not granted";
+pub const NARROWING_UNKNOWN: &str = "narrows something that does not exist";
 const NOTHING_PUBLISHED: &str = "init returned without publishing, and no task is left to do it";
 
 #[derive(Clone, Copy, Debug)]
@@ -41,6 +50,28 @@ pub struct Options {
     /// How long Lua may run without yielding.
     pub lua_slice: Duration,
     pub memory_limit: usize,
+    pub guard: Guard,
+}
+
+/// Which contracts need a grant, and which modules get them without one.
+#[derive(Clone, Copy, Debug)]
+pub struct Guard {
+    /// What the names of guarded contracts begin with.
+    pub contracts: &'static str,
+    /// What the names of trusted modules begin with.
+    pub trusted: &'static str,
+}
+
+/// Contracts that the user granted, by entry.
+pub type Grants = BTreeMap<String, BTreeSet<String>>;
+
+/// Everything a composition consists of.
+#[derive(Clone, Debug, Default)]
+pub struct Plan {
+    pub entries: Vec<Entry<Package, Json>>,
+    pub grants: Grants,
+    /// Entries that may not run, and why.
+    pub refused: BTreeMap<String, String>,
 }
 
 /// What an entry runs.
@@ -66,6 +97,11 @@ pub enum ComposeError {
     Composition(#[from] CompositionError),
     #[error(transparent)]
     Runtime(#[from] RuntimeError),
+    #[error("entry '{entry}' {NARROWING_UNKNOWN}: {what}")]
+    Narrowing { entry: String, what: String },
+    /// The composition could not be worked out.
+    #[error("{0}")]
+    Evaluation(String),
 }
 
 #[derive(Debug, Error)]
@@ -77,8 +113,28 @@ pub enum CallError {
         contract: ContractKey,
         method: String,
     },
+    #[error("{0}")]
+    Native(String),
     #[error(transparent)]
     Lua(#[from] mlua::Error),
+}
+
+/// Something a plugin registered with a native contract.
+#[derive(Clone, Debug)]
+pub struct Handler {
+    pub entry: String,
+    /// The strings that its registry asks for.
+    pub fields: BTreeMap<String, String>,
+    key: (ActivationId, EffectId),
+}
+
+struct Registration {
+    registry: &'static str,
+    contract: String,
+    /// Whose narrowing applies.
+    caller: ActivationId,
+    fields: BTreeMap<String, String>,
+    value: Value,
 }
 
 #[derive(Clone)]
@@ -102,13 +158,15 @@ struct Activation {
     initialising: bool,
     loading: bool,
     tasks: BTreeMap<EffectId, AbortHandle>,
+    authority: Option<BTreeSet<String>>,
 }
 
 struct State {
     runtime: Runtime<Package, Json>,
     natives: BTreeMap<String, NativeEntry>,
     definitions: BTreeMap<(String, u64), Definition>,
-    children: BTreeMap<InstanceId, Definition>,
+    children: BTreeMap<InstanceId, (Definition, Option<BTreeSet<String>>)>,
+    registrations: BTreeMap<(ActivationId, EffectId), Registration>,
     activations: BTreeMap<u64, (ActivationId, Activation)>,
     effects: BTreeMap<(ActivationId, EffectId), Function>,
     spawned: Vec<(ActivationId, EffectId, Function)>,
@@ -137,7 +195,7 @@ impl State {
     }
 
     fn definition(&self, instance: InstanceId) -> Option<Definition> {
-        if let Some(child) = self.children.get(&instance) {
+        if let Some((child, _)) = self.children.get(&instance) {
             return Some(child.clone());
         }
         match &self.runtime.spec_of(instance)?.package {
@@ -146,6 +204,33 @@ impl State {
                 self.definitions.get(&(module.clone(), *revision)).cloned()
             }
         }
+    }
+}
+
+/// Checks the grants of an entry or a child against what it requires.
+fn ungranted(guard: Guard, granted: &BTreeSet<String>, requires: &[ContractKey]) -> Option<String> {
+    let missing: Vec<&str> = requires
+        .iter()
+        .map(ContractKey::name)
+        .filter(|name| name.starts_with(guard.contracts) && !granted.contains(*name))
+        .collect();
+    (!missing.is_empty()).then(|| format!("{NOT_GRANTED}: {}", missing.join(", ")))
+}
+
+/// Absent values are `nil` for plugins, not a null of their own.
+fn to_lua(lua: &Lua, value: &Json) -> mlua::Result<Value> {
+    let options = SerializeOptions::new()
+        .serialize_none_to_null(false)
+        .serialize_unit_to_null(false);
+    lua.to_value_with(value, options)
+}
+
+/// Plain data on its way to Lua. An async native method returns it so that its future holds no VM.
+struct Data(Json);
+
+impl IntoLuaMulti for Data {
+    fn into_lua_multi(self, lua: &Lua) -> mlua::Result<MultiValue> {
+        to_lua(lua, &self.0)?.into_lua_multi(lua)
     }
 }
 
@@ -243,11 +328,12 @@ impl Host {
             natives,
             definitions: BTreeMap::new(),
             children: BTreeMap::new(),
+            registrations: BTreeMap::new(),
             activations: BTreeMap::new(),
             effects: BTreeMap::new(),
             spawned: Vec::new(),
         }));
-        let native = native_table(&lua, &Arc::downgrade(&state))?;
+        let native = native_table(&lua, &Arc::downgrade(&state), options.guard)?;
         Ok(Self {
             modules: Modules::new(sources, native),
             state,
@@ -260,33 +346,35 @@ impl Host {
     }
 
     /// Checks a composition and starts moving to it. An error changes nothing.
-    pub fn compose(&mut self, entries: &[Entry<Package, Json>]) -> Result<(), ComposeError> {
-        let mut entries = entries.to_vec();
+    pub fn compose(&mut self, plan: &Plan) -> Result<(), ComposeError> {
+        let mut entries = plan.entries.clone();
         stamp(&mut entries, &self.revisions);
         let previous = lock(&self.state).runtime.composition().clone();
         let mut evaluated = BTreeMap::new();
-        let next = Composition::preflight(&entries, &previous, &mut |package, config| {
-            self.declare(package, config, &mut evaluated)
+        let next = Composition::preflight(&entries, &previous, &mut |path, package, config| {
+            self.declare(plan, path, package, config, &mut evaluated)
         })?;
         let mut state = lock(&self.state);
+        check_narrowing(&next, &state.natives)?;
         state.definitions.extend(evaluated);
         state.runtime.reconcile(next)?;
         Ok(())
     }
 
-    /// Takes new module sources and restarts the entries that import a changed one. An error, such
-    /// as one that does not parse, keeps the old sources and changes nothing.
+    /// Takes new module sources, asks `plan` for the composition, and restarts the entries that
+    /// import a changed module. An error, such as one that does not parse, keeps the old sources
+    /// and changes nothing.
     pub fn reload(
         &mut self,
         sources: SourceTree,
-        entries: &[Entry<Package, Json>],
+        plan: impl FnOnce(&Self) -> Result<Plan, ComposeError>,
     ) -> Result<(), ComposeError> {
         let (affected, previous) = lock_modules(&self.modules).update(sources);
         let revisions = self.revisions.clone();
         for module in affected {
             *self.revisions.entry(module).or_default() += 1;
         }
-        let composed = self.compose(entries);
+        let composed = plan(self).and_then(|plan| self.compose(&plan));
         if composed.is_err() {
             lock_modules(&self.modules).restore(previous);
             self.revisions = revisions;
@@ -294,12 +382,24 @@ impl Host {
         composed
     }
 
+    /// Runs a file that only returns data, such as `ukai.luau`. It has what a plugin module has,
+    /// which is no way to cause anything.
+    pub fn evaluate(&self, name: &str, source: &str) -> Result<Json, String> {
+        let _slice = Slice::begin(&self.lua, self.options.lua_slice);
+        evaluate(&self.lua, &self.modules, name, source)
+            .and_then(|value| self.lua.from_value(value))
+            .map_err(|error| error.to_string())
+    }
+
     fn declare(
         &self,
+        plan: &Plan,
+        path: &str,
         package: &Package,
         config: &Json,
         evaluated: &mut BTreeMap<(String, u64), Definition>,
     ) -> Result<Declaration, String> {
+        let refused = plan.refused.get(path).cloned();
         let (module, revision) = match package {
             Package::Native(name) => {
                 let state = lock(&self.state);
@@ -307,8 +407,10 @@ impl Host {
                     .natives
                     .get(name)
                     .ok_or_else(|| format!("no native entry '{name}'"))?;
+                (native.validate)(config)?;
                 return Ok(Declaration {
                     provides: vec![native.contract.clone()],
+                    refused,
                     ..Declaration::default()
                 });
             }
@@ -329,12 +431,20 @@ impl Host {
         };
         self.settings(&definition, config)
             .map_err(|error| error.to_string())?;
-        Ok(definition.declaration)
+        let mut declaration = definition.declaration;
+        declaration.refused = refused;
+        if !module.starts_with(self.options.guard.trusted) {
+            let granted = plan.grants.get(path).cloned().unwrap_or_default();
+            let missing = ungranted(self.options.guard, &granted, &declaration.requires);
+            declaration.refused = declaration.refused.or(missing);
+            declaration.authority = Some(granted);
+        }
+        Ok(declaration)
     }
 
     fn settings(&self, definition: &Definition, config: &Json) -> mlua::Result<Value> {
         let _slice = Slice::begin(&self.lua, self.options.lua_slice);
-        definition.parse.call(self.lua.to_value(config)?)
+        definition.parse.call(to_lua(&self.lua, config)?)
     }
 
     /// Runs steps until only awaited work is left.
@@ -569,6 +679,10 @@ impl Host {
                 Package::Luau { .. } => None,
             });
             let config = spec.map(|spec| spec.config.clone()).unwrap_or_default();
+            let authority = match state.children.get(&instance) {
+                Some((_, authority)) => authority.clone(),
+                None => spec.and_then(|spec| spec.authority.clone()),
+            };
             let unpublished = definition
                 .iter()
                 .flat_map(|definition| &definition.declaration.provides)
@@ -589,6 +703,7 @@ impl Host {
                         initialising: true,
                         loading: true,
                         tasks: BTreeMap::new(),
+                        authority,
                     },
                 ),
             );
@@ -619,22 +734,37 @@ impl Host {
             activations,
             effects,
             children,
+            registrations,
             ..
         } = &mut *state;
         activations.retain(|_, (id, _)| runtime.is_live(*id));
         let live: BTreeSet<ActivationId> = activations.values().map(|(id, _)| *id).collect();
         effects.retain(|(id, _), _| live.contains(id));
+        registrations.retain(|(id, _), _| live.contains(id));
         children.retain(|instance, _| runtime.knows(*instance));
     }
 
-    /// Calls a method of whatever serves `contract` for `project`, as the daemon itself.
-    pub async fn call(
+    /// Calls a method of whatever serves `contract` for `project`, as the daemon itself. The future
+    /// stands on its own, so calls run beside each other and beside tasks. Whoever polls it bounds
+    /// it as a whole.
+    pub fn call(
         &self,
         contract: &ContractKey,
         project: Option<&str>,
         method: &str,
         argument: &Json,
-    ) -> Result<Json, CallError> {
+    ) -> LocalBoxFuture<'static, Result<Json, CallError>> {
+        self.start_call(contract, project, method, argument)
+            .unwrap_or_else(|error| ready(Err(error)).boxed_local())
+    }
+
+    fn start_call(
+        &self,
+        contract: &ContractKey,
+        project: Option<&str>,
+        method: &str,
+        argument: &Json,
+    ) -> Result<LocalBoxFuture<'static, Result<Json, CallError>>, CallError> {
         let service = {
             let mut state = lock(&self.state);
             let id = state.runtime.resolve(contract, project)?;
@@ -645,19 +775,148 @@ impl Host {
             contract: contract.clone(),
             method: method.to_owned(),
         };
-        let Some(Service::Luau(service)) = service else {
-            return Err(missing());
+        let service = match service.ok_or_else(missing)? {
+            Service::Luau(service) => service,
+            Service::Native(native) => {
+                let arguments = vec![argument.clone()];
+                return match native.methods.get(method) {
+                    Some(NativeMethod::Sync(method)) => {
+                        let result = method(&Caller::host(), arguments).map_err(CallError::Native);
+                        Ok(ready(result).boxed_local())
+                    }
+                    Some(NativeMethod::Async(method)) => {
+                        let result = method(Caller::host(), arguments);
+                        Ok(result
+                            .map(|result| result.map_err(CallError::Native))
+                            .boxed_local())
+                    }
+                    Some(NativeMethod::Register { .. }) | None => Err(missing()),
+                };
+            }
         };
-        let Some(function) = service
+        let function = service
             .as_table()
             .and_then(|table| table.get::<Option<Function>>(method).ok().flatten())
-        else {
-            return Err(missing());
-        };
-        let argument = self.lua.to_value(argument)?;
-        let call = function.call_async::<Value>((service, argument));
-        let result = sliced(&self.lua, self.options.lua_slice, call).await?;
-        Ok(self.lua.from_value(result)?)
+            .ok_or_else(missing)?;
+        let argument = to_lua(&self.lua, argument)?;
+        let call = self.run_function(function, (service, argument));
+        Ok(call.map(|result| Ok(result?)).boxed_local())
+    }
+
+    fn run_function(
+        &self,
+        function: Function,
+        arguments: impl IntoLuaMulti + 'static,
+    ) -> LocalBoxFuture<'static, mlua::Result<Json>> {
+        let (lua, slice) = (self.lua.clone(), self.options.lua_slice);
+        async move {
+            let call = function.call_async::<Value>(arguments);
+            let result = sliced(&lua, slice, call).await?;
+            lua.from_value(result)
+        }
+        .boxed_local()
+    }
+
+    /// Whether somebody serves `contract` for `project` right now.
+    #[must_use]
+    pub fn is_served(&self, contract: &ContractKey, project: Option<&str>) -> bool {
+        lock(&self.state).runtime.resolve(contract, project).is_ok()
+    }
+
+    /// Whether something starts or stops.
+    #[must_use]
+    pub fn is_moving(&self) -> bool {
+        lock(&self.state).runtime.is_moving()
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> Vec<EntryStatus<Package>> {
+        lock(&self.state).runtime.entries()
+    }
+
+    /// Removed entries that could not be cleaned up and hold on to their contracts.
+    #[must_use]
+    pub fn stuck(&self) -> Vec<String> {
+        let state = lock(&self.state);
+        state
+            .runtime
+            .stuck()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The settings that the composition has for an entry.
+    #[must_use]
+    pub fn settings_of(&self, entry: &str) -> Option<Json> {
+        let state = lock(&self.state);
+        let entries = state.runtime.composition().entries();
+        let found = entries.iter().find(|resolved| resolved.path == entry)?;
+        Some(found.config.clone())
+    }
+
+    /// What is registered in `registry`, oldest first, without entries that are narrowed to other
+    /// values of the `about` dimensions.
+    #[must_use]
+    pub fn handlers(&self, registry: &str, about: &[(&str, &str)]) -> Vec<Handler> {
+        let state = lock(&self.state);
+        let mut handlers: Vec<Handler> = state
+            .registrations
+            .iter()
+            .filter(|((owner, _), registration)| {
+                let narrowing = state
+                    .runtime
+                    .narrowing(registration.caller, &registration.contract);
+                registration.registry == registry
+                    && state.runtime.check(*owner).is_ok()
+                    && about.iter().all(|(dimension, value)| {
+                        narrowing.permits(dimension, |allowed| allowed == *value)
+                    })
+            })
+            .map(|(key, registration)| Handler {
+                entry: state
+                    .runtime
+                    .entry_name(registration.caller)
+                    .unwrap_or_default(),
+                fields: registration.fields.clone(),
+                key: *key,
+            })
+            .collect();
+        handlers.sort_by_key(|handler| handler.key.1);
+        handlers
+    }
+
+    /// Runs a handler: the function `field` of a table, or the handler itself. `None` when a table
+    /// has no such field. Bounded by whoever polls it.
+    pub fn handle(
+        &self,
+        handler: &Handler,
+        field: &str,
+        argument: &Json,
+    ) -> LocalBoxFuture<'static, Result<Option<Json>, String>> {
+        let value = lock(&self.state)
+            .registrations
+            .get(&handler.key)
+            .map(|registration| registration.value.clone());
+        let started = value
+            .ok_or_else(|| mlua::Error::runtime(HANDLER_GONE))
+            .and_then(|value| {
+                let argument = to_lua(&self.lua, argument)?;
+                Ok(match value {
+                    Value::Function(function) => Some(self.run_function(function, argument)),
+                    Value::Table(table) => table
+                        .get::<Option<Function>>(field)?
+                        .map(|function| self.run_function(function, (table, argument))),
+                    _ => None,
+                })
+            });
+        async move {
+            let Some(call) = started.map_err(|error| error.to_string())? else {
+                return Ok(None);
+            };
+            call.await.map(Some).map_err(|error| error.to_string())
+        }
+        .boxed_local()
     }
 
     pub fn force_release(&mut self, entry: &str) -> Result<(), RuntimeError> {
@@ -670,6 +929,12 @@ impl Host {
 
     pub fn shutdown(&mut self) -> Result<(), RuntimeError> {
         lock(&self.state).runtime.shutdown()
+    }
+
+    /// Whether everything stopped after [`Self::shutdown`].
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        lock(&self.state).runtime.is_empty()
     }
 
     pub fn take_events(&mut self) -> Vec<Event> {
@@ -689,6 +954,42 @@ fn ignore_ended(error: RuntimeError) -> Result<(), RuntimeError> {
         RuntimeError::ActivationEnded => Ok(()),
         error => Err(error),
     }
+}
+
+/// A limit on something that does not exist would limit nothing, without anybody noticing.
+fn check_narrowing(
+    composition: &Composition<Package, Json>,
+    natives: &BTreeMap<String, NativeEntry>,
+) -> Result<(), ComposeError> {
+    let entries = composition.entries();
+    let mut contracts: BTreeMap<&str, &[&str]> = entries
+        .iter()
+        .flat_map(|entry| entry.requires.iter().chain(&entry.provides))
+        .map(|slot| (slot.contract.name(), &[][..]))
+        .collect();
+    contracts.extend(
+        natives
+            .values()
+            .map(|native| (native.contract.name(), native.dimensions)),
+    );
+    for entry in entries {
+        for (contract, narrowing) in &entry.narrowing {
+            let unknown = |what: String| ComposeError::Narrowing {
+                entry: entry.path.clone(),
+                what,
+            };
+            let dimensions = contracts
+                .get(contract.as_str())
+                .ok_or_else(|| unknown(contract.clone()))?;
+            let mut limited = narrowing.dimensions();
+            if let Some(dimension) =
+                limited.find(|limited| *limited != METHODS && !dimensions.contains(limited))
+            {
+                return Err(unknown(format!("{dimension} of {contract}")));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn stamp(entries: &mut [Entry<Package, Json>], revisions: &BTreeMap<String, u64>) {
@@ -734,14 +1035,27 @@ fn read_definition(value: &Value) -> mlua::Result<Definition> {
             requires: contracts("requires")?,
             provides: contracts("provides")?,
             exclusive: table.get("exclusive")?,
+            ..Declaration::default()
         },
         parse: table.get("parse")?,
         start: table.get("start")?,
     })
 }
 
-fn native_table(lua: &Lua, state: &Weak<Mutex<State>>) -> mlua::Result<Table> {
+fn native_table(lua: &Lua, state: &Weak<Mutex<State>>, guard: Guard) -> mlua::Result<Table> {
     let table = lua.create_table()?;
+    let owners = lua.create_table()?;
+    let weak = lua.create_table()?;
+    weak.raw_set("__mode", "k")?;
+    owners.set_metatable(Some(weak))?;
+    lua.set_named_registry_value(OWNERS, owners)?;
+    table.set(
+        "own",
+        lua.create_function(|lua, (raw, owner): (u64, Table)| {
+            lua.named_registry_value::<Table>(OWNERS)?
+                .raw_set(owner, raw)
+        })?,
+    )?;
     let shared = Weak::clone(state);
     table.set(
         "check",
@@ -853,12 +1167,19 @@ fn native_table(lua: &Lua, state: &Weak<Mutex<State>>) -> mlua::Result<Table> {
             let definition = read_definition(&Value::Table(definition))?;
             let state = upgrade(&shared)?;
             let mut state = lock(&state);
-            let (id, _) = state.activation(raw)?;
+            let (id, live) = state.activation(raw)?;
+            let authority = live.authority.clone();
+            let missing = authority
+                .as_ref()
+                .and_then(|granted| ungranted(guard, granted, &definition.declaration.requires));
+            if let Some(missing) = missing {
+                return Err(mlua::Error::runtime(format!("child: {missing}")));
+            }
             let instance = state
                 .runtime
                 .install_child(id, &name, definition.declaration.clone())
                 .map_err(mlua::Error::external)?;
-            state.children.insert(instance, definition);
+            state.children.insert(instance, (definition, authority));
             Ok(())
         })?,
     )?;
@@ -873,20 +1194,28 @@ fn read_service(
     contract: &str,
     field: Value,
 ) -> mlua::Result<Value> {
+    let name = field.to_string()?;
     let service = {
         let state = upgrade(shared)?;
         let mut state = lock(&state);
-        let (_, live) = state.activation(raw)?;
-        let provider = live
+        let (caller, live) = state.activation(raw)?;
+        let slot = live
             .bindings
             .iter()
             .find(|binding| binding.slot.contract.to_string() == contract)
-            .map(|binding| binding.generation.activation())
+            .cloned()
             .ok_or_else(|| mlua::Error::runtime(format!("{contract} is not bound")))?;
+        let provider = slot.generation.activation();
         // Not `check`: a provider about to stop still serves the cleanup of its consumers.
         if !state.runtime.is_live(provider) {
             return Err(mlua::Error::runtime(format!(
                 "service {contract} is gone: its provider has stopped"
+            )));
+        }
+        let narrowing = state.runtime.narrowing(caller, slot.slot.contract.name());
+        if !narrowing.permits(METHODS, |allowed| allowed == name) {
+            return Err(mlua::Error::runtime(format!(
+                "{contract} is narrowed, and '{name}' is not in its {METHODS}"
             )));
         }
         let (_, provider) = state.activation(provider.raw())?;
@@ -894,29 +1223,148 @@ fn read_service(
     };
     match service {
         Some(Service::Luau(Value::Table(service))) => service.get(field),
-        Some(Service::Native(native)) => {
-            let name = field.to_string()?;
-            let Some(method) = native.methods.get(&name).cloned() else {
-                return Ok(Value::Nil);
-            };
-            let (shared, contract) = (Weak::clone(shared), native.contract.name().to_owned());
-            lua.create_function(move |lua, mut arguments: MultiValue| {
-                arguments.pop_front();
-                let caller = {
-                    let state = upgrade(&shared)?;
-                    let mut state = lock(&state);
-                    let (activation, _) = state.activation(raw)?;
-                    Caller {
-                        activation,
-                        narrowing: state.runtime.narrowing(activation, &contract),
-                    }
-                };
-                method(lua, &caller, arguments)?.into_lua_multi(lua)
-            })
-            .map(Value::Function)
-        }
+        Some(Service::Native(native)) => match native.methods.get(&name) {
+            Some(method) => {
+                native_function(lua, shared, raw, native.contract.name(), method.clone())
+                    .map(Value::Function)
+            }
+            None => Ok(Value::Nil),
+        },
         Some(Service::Luau(_)) | None => Err(mlua::Error::runtime(format!(
             "service {contract} has no fields"
         ))),
     }
+}
+
+fn caller(shared: &Weak<Mutex<State>>, raw: u64, contract: &str) -> mlua::Result<Caller> {
+    let state = upgrade(shared)?;
+    let mut state = lock(&state);
+    let (activation, _) = state.activation(raw)?;
+    Ok(Caller {
+        activation: Some(activation),
+        entry: state.runtime.entry_name(activation).unwrap_or_default(),
+        narrowing: state.runtime.narrowing(activation, contract),
+    })
+}
+
+/// A method for Lua. The service itself comes first, as in `service:method()`.
+fn native_function(
+    lua: &Lua,
+    shared: &Weak<Mutex<State>>,
+    raw: u64,
+    contract: &str,
+    method: NativeMethod,
+) -> mlua::Result<Function> {
+    let (shared, contract) = (Weak::clone(shared), contract.to_owned());
+    let plain = |lua: &Lua, arguments: MultiValue| -> mlua::Result<Vec<Json>> {
+        arguments
+            .into_iter()
+            .skip(1)
+            .map(|argument| lua.from_value(argument))
+            .collect()
+    };
+    match method {
+        NativeMethod::Sync(method) => lua.create_function(move |lua, arguments: MultiValue| {
+            let caller = caller(&shared, raw, &contract)?;
+            method(&caller, plain(lua, arguments)?)
+                .map(Data)
+                .map_err(mlua::Error::runtime)
+        }),
+        NativeMethod::Async(method) => {
+            lua.create_async_function(move |lua, arguments: MultiValue| {
+                // Nothing of the VM goes into the future, which the collector may drop.
+                let started = caller(&shared, raw, &contract)
+                    .and_then(|caller| Ok(method(caller, plain(&lua, arguments)?)));
+                drop(lua);
+                async move { started?.await.map(Data).map_err(mlua::Error::runtime) }
+            })
+        }
+        NativeMethod::Register { registry, fields } => lua.create_function(
+            move |lua, (_service, owner, value): (Value, Table, Value)| {
+                let owners: Table = lua.named_registry_value(OWNERS)?;
+                let owner = owners
+                    .raw_get::<Option<u64>>(owner)?
+                    .ok_or_else(|| mlua::Error::runtime(NEEDS_OWNER))?;
+                let fields = handler_fields(&value, fields)?;
+                register(
+                    lua,
+                    &shared,
+                    (raw, owner),
+                    registry,
+                    &contract,
+                    fields,
+                    value,
+                )
+            },
+        ),
+    }
+}
+
+fn handler_fields(handler: &Value, names: &[&str]) -> mlua::Result<BTreeMap<String, String>> {
+    match handler {
+        Value::Function(_) if names.is_empty() => Ok(BTreeMap::new()),
+        Value::Table(table) => names
+            .iter()
+            .map(|name| {
+                let text = table
+                    .get::<Option<String>>(*name)?
+                    .ok_or_else(|| mlua::Error::runtime(format!("the handler has no '{name}'")))?;
+                Ok(((*name).to_owned(), text))
+            })
+            .collect(),
+        _ => Err(mlua::Error::runtime(format!(
+            "a handler is no {}",
+            handler.type_name()
+        ))),
+    }
+}
+
+fn register(
+    lua: &Lua,
+    shared: &Weak<Mutex<State>>,
+    (raw, owner): (u64, u64),
+    registry: &'static str,
+    contract: &str,
+    fields: BTreeMap<String, String>,
+    value: Value,
+) -> mlua::Result<()> {
+    let state = upgrade(shared)?;
+    let mut state = lock(&state);
+    let (caller, _) = state.activation(raw)?;
+    // A replacement starts before the one it replaces stops, and brings the same names.
+    let entry = state.runtime.entry_name(caller);
+    let taken = fields.contains_key(NAME_FIELD)
+        && state.registrations.values().any(|other| {
+            other.registry == registry
+                && other.fields.get(NAME_FIELD) == fields.get(NAME_FIELD)
+                && state.runtime.entry_name(other.caller) != entry
+        });
+    if taken {
+        return Err(mlua::Error::runtime(format!(
+            "'{}' is registered already",
+            fields.get(NAME_FIELD).map_or("", String::as_str)
+        )));
+    }
+    let (owner, _) = state.activation(owner)?;
+    let effect = state
+        .runtime
+        .add_effect(owner, EffectKind::Inverse)
+        .map_err(mlua::Error::external)?;
+    let key = (owner, effect);
+    let registered = Weak::clone(shared);
+    let inverse = lua.create_function(move |_, ()| {
+        let state = upgrade(&registered)?;
+        lock(&state).registrations.remove(&key);
+        Ok(())
+    })?;
+    state.effects.insert(key, inverse);
+    let registration = Registration {
+        registry,
+        contract: contract.to_owned(),
+        caller,
+        fields,
+        value,
+    };
+    state.registrations.insert(key, registration);
+    Ok(())
 }

@@ -383,7 +383,15 @@ fn switch(
             Switched::Lost(reason)
         }
     };
-    if custody.settle(true) && matches!(switched, Switched::Over(_)) {
+    let left = custody.settle(true);
+    // The daemon may have died after it said yes, and tools wait for what comes out of this.
+    let died = || {
+        matches!(
+            successor.store().schema_version(),
+            Err(StoreError::Disconnected)
+        )
+    };
+    if matches!(switched, Switched::Over(_)) && (left || died()) {
         return Switched::Lost(DAEMON_LEFT.to_owned());
     }
     switched

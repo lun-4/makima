@@ -7,9 +7,11 @@ description = "ukai's per-machine daemon"
 license.workspace = true
 
 [dependencies]
+cordis-runtime = { workspace = true }
 ed25519-dalek = { workspace = true }
 event-listener = { workspace = true }
 flume = { workspace = true }
+futures = { workspace = true }
 futures-lite = { workspace = true }
 makima-domain = { workspace = true }
 makima-protocol = { workspace = true }
@@ -21,7 +23,9 @@ smol = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 ukai-directory = { workspace = true }
+ukai-lua = { workspace = true }
 ukai-net = { workspace = true }
+ukai-plugins = { workspace = true }
 ukai-protocol = { workspace = true }
 ukai-transfer = { workspace = true }
 

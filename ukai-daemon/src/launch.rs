@@ -9,40 +9,42 @@ use std::{
 };
 
 use makima_storage::paths::normalize_path;
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
-
-/// How the setting names makima itself, wherever its program is.
-pub const MAKIMA_LAUNCHER: &str = "makima";
+use ukai_plugins::{
+    MAKIMA_LAUNCHER,
+    contracts::{Network, Request, Spec},
+};
 
 /// What a worker needs to run.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LaunchRequest {
     /// Runs the worker without a sandbox. The program comes first.
     pub argv: Vec<String>,
+    /// On top of the daemon's own environment.
+    pub env: BTreeMap<String, String>,
     pub cwd: PathBuf,
+    /// The id of the thread's project, which decides who the spawner is.
+    pub project: Option<String>,
     /// Everything it reads or writes, apart from the store.
     pub paths: Vec<PathBuf>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LaunchSpec {
     pub argv: Vec<String>,
     /// On top of the daemon's own environment.
-    #[serde(default)]
     pub env: BTreeMap<String, String>,
     pub cwd: PathBuf,
     pub mounts: Vec<Mount>,
     pub network: NetworkAccess,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Mount {
     pub path: PathBuf,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NetworkAccess {
     Host,
     None,
@@ -70,14 +72,79 @@ pub struct NativeSpawner;
 
 impl Spawner for NativeSpawner {
     fn spec(&self, request: &LaunchRequest) -> Result<LaunchSpec, String> {
-        let LaunchRequest { argv, cwd, paths } = request.clone();
+        let LaunchRequest {
+            argv,
+            env,
+            cwd,
+            paths,
+            project: _,
+        } = request.clone();
         Ok(LaunchSpec {
             argv,
-            env: BTreeMap::new(),
+            env,
             cwd,
             mounts: paths.into_iter().map(|path| Mount { path }).collect(),
             network: NetworkAccess::Host,
         })
+    }
+}
+
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+impl From<&LaunchRequest> for Request {
+    fn from(request: &LaunchRequest) -> Self {
+        Self {
+            argv: request.argv.iter().cloned().collect(),
+            env: request.env.clone(),
+            cwd: text(&request.cwd),
+            paths: request.paths.iter().map(|path| text(path)).collect(),
+            project: request.project.clone(),
+        }
+    }
+}
+
+impl From<Request> for LaunchRequest {
+    fn from(request: Request) -> Self {
+        Self {
+            argv: request.argv.0,
+            env: request.env,
+            cwd: request.cwd.into(),
+            paths: request.paths.0.into_iter().map(PathBuf::from).collect(),
+            project: request.project,
+        }
+    }
+}
+
+impl From<LaunchSpec> for Spec {
+    fn from(spec: LaunchSpec) -> Self {
+        Self {
+            argv: spec.argv.into_iter().collect(),
+            env: Some(spec.env),
+            cwd: text(&spec.cwd),
+            mounts: spec.mounts.iter().map(|mount| text(&mount.path)).collect(),
+            network: match spec.network {
+                NetworkAccess::Host => Network::Host,
+                NetworkAccess::None => Network::None,
+            },
+        }
+    }
+}
+
+impl From<Spec> for LaunchSpec {
+    fn from(spec: Spec) -> Self {
+        let mounts = spec.mounts.0.into_iter();
+        Self {
+            argv: spec.argv.0,
+            env: spec.env.unwrap_or_default(),
+            cwd: spec.cwd.into(),
+            mounts: mounts.map(|path| Mount { path: path.into() }).collect(),
+            network: match spec.network {
+                Network::Host => NetworkAccess::Host,
+                Network::None => NetworkAccess::None,
+            },
+        }
     }
 }
 
@@ -126,7 +193,9 @@ mod tests {
     fn request() -> LaunchRequest {
         LaunchRequest {
             argv: vec!["/opt/makima/bin/makima".to_owned(), "worker".to_owned()],
+            env: BTreeMap::from([("LANG".to_owned(), "C".to_owned())]),
             cwd: "/home/me/app".into(),
+            project: Some("prj_1".to_owned()),
             paths: vec!["/home/me/app".into(), "/home/me/.config/makima".into()],
         }
     }
@@ -163,6 +232,14 @@ mod tests {
     #[test_case(|spec| spec.network = NetworkAccess::None, SpecError::Network ; "no_network")]
     fn a_spec_that_cannot_work_is_refused(change: fn(&mut LaunchSpec), why: SpecError) {
         assert_eq!(checked(change), Err(why));
+    }
+
+    #[test]
+    fn nothing_is_lost_on_the_way_through_a_plugin() {
+        let request = request();
+        assert_eq!(LaunchRequest::from(Request::from(&request)), request);
+        let spec = NativeSpawner.spec(&request).unwrap();
+        assert_eq!(LaunchSpec::from(Spec::from(spec.clone())), spec);
     }
 
     #[test]

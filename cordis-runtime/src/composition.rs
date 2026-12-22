@@ -16,6 +16,11 @@ pub struct Declaration {
     pub provides: Vec<ContractKey>,
     /// Two activations of this entry cannot run at once, so a replacement stops the old one first.
     pub exclusive: bool,
+    /// The contracts the entry was granted, which the host holds its children to. `None` for an
+    /// entry that needs no grants. A change restarts the entry.
+    pub authority: Option<BTreeSet<String>>,
+    /// Why the entry may not run. The rest of the composition does not mind.
+    pub refused: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -171,8 +176,27 @@ pub struct Resolved<P, C> {
     pub requires: Vec<Slot>,
     pub provides: Vec<Slot>,
     pub exclusive: bool,
+    pub authority: Option<BTreeSet<String>>,
     pub narrowing: BTreeMap<String, Narrowing>,
-    pub fallback: Option<(P, C)>,
+    /// What serves the entry after a force-release, with a declaration of its own.
+    pub fallback: Option<Box<Self>>,
+}
+
+/// A plugin entry that the composition names and does not run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Idle<P> {
+    pub path: String,
+    pub package: P,
+    pub reason: IdleReason,
+    pub requires: Vec<Slot>,
+    pub provides: Vec<Slot>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IdleReason {
+    /// It was not asked for its declaration, so nobody knows what it would provide.
+    Disabled,
+    Refused(String),
 }
 
 impl<P: PartialEq, C: PartialEq> Resolved<P, C> {
@@ -184,6 +208,7 @@ impl<P: PartialEq, C: PartialEq> Resolved<P, C> {
             && self.requires == other.requires
             && self.provides == other.provides
             && self.exclusive == other.exclusive
+            && self.authority == other.authority
     }
 }
 
@@ -200,6 +225,7 @@ struct Selection {
 #[derive(Clone, Debug)]
 pub struct Composition<P, C> {
     pub(crate) entries: Vec<Resolved<P, C>>,
+    pub(crate) idle: Vec<Idle<P>>,
     projects: BTreeMap<String, Selection>,
     pub(crate) realm_owners: BTreeMap<u64, String>,
 }
@@ -208,6 +234,7 @@ impl<P, C> Default for Composition<P, C> {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
+            idle: Vec::new(),
             projects: BTreeMap::new(),
             realm_owners: BTreeMap::new(),
         }
@@ -221,7 +248,7 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Composition<P, C> {
     pub fn preflight(
         entries: &[Entry<P, C>],
         previous: &Self,
-        declare: &mut dyn FnMut(&P, &C) -> Result<Declaration, String>,
+        declare: &mut dyn FnMut(&str, &P, &C) -> Result<Declaration, String>,
     ) -> Result<Self, CompositionError> {
         let mut flattening = Flattening {
             composition: Self::default(),
@@ -243,6 +270,11 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Composition<P, C> {
     #[must_use]
     pub fn entries(&self) -> &[Resolved<P, C>] {
         &self.entries
+    }
+
+    #[must_use]
+    pub fn idle(&self) -> &[Idle<P>] {
+        &self.idle
     }
 
     /// The realm in which threads of `project` resolve `contract`.
@@ -338,7 +370,7 @@ struct Flattening<'a, P, C> {
     composition: Composition<P, C>,
     previous: &'a Composition<P, C>,
     next_realm: u64,
-    declare: &'a mut dyn FnMut(&P, &C) -> Result<Declaration, String>,
+    declare: &'a mut dyn FnMut(&str, &P, &C) -> Result<Declaration, String>,
 }
 
 impl<P: Clone + PartialEq, C: Clone + PartialEq> Flattening<'_, P, C> {
@@ -363,6 +395,7 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Flattening<'_, P, C> {
                 return Err(CompositionError::DuplicateEntry(path));
             }
             if entry.disabled {
+                self.disable(entry, path);
                 continue;
             }
             let place = self.enter(entry, &path, outer);
@@ -391,6 +424,24 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Flattening<'_, P, C> {
             }
         }
         Ok(())
+    }
+
+    fn disable(&mut self, entry: &Entry<P, C>, path: String) {
+        match &entry.body {
+            Body::Plugin { package, .. } => self.composition.idle.push(Idle {
+                path,
+                package: package.clone(),
+                reason: IdleReason::Disabled,
+                requires: Vec::new(),
+                provides: Vec::new(),
+            }),
+            Body::Group { entries, .. } => {
+                for child in entries {
+                    self.disable(child, format!("{path}{PATH_SEPARATOR}{}", child.id));
+                }
+            }
+            Body::Include { .. } => {}
+        }
     }
 
     fn enter(&mut self, entry: &Entry<P, C>, path: &str, outer: &Place) -> Place {
@@ -449,11 +500,44 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Flattening<'_, P, C> {
         fallback: Option<(P, C)>,
         place: &Place,
     ) -> Result<(), CompositionError> {
-        let declaration =
-            (self.declare)(package, config).map_err(|reason| CompositionError::Declaration {
-                entry: path.clone(),
-                reason,
-            })?;
+        let (mut spec, refused) =
+            self.resolve(&path, package, config, place)
+                .map_err(|reason| CompositionError::Declaration {
+                    entry: path.clone(),
+                    reason,
+                })?;
+        if let Some(reason) = refused {
+            self.composition.idle.push(Idle {
+                path,
+                package: spec.package,
+                reason: IdleReason::Refused(reason),
+                requires: spec.requires,
+                provides: spec.provides,
+            });
+            return Ok(());
+        }
+        // A displaced entry that cannot run is no way back, and no reason to stop the rest.
+        spec.fallback = fallback
+            .and_then(|(package, config)| self.resolve(&path, &package, &config, place).ok())
+            .and_then(|(fallback, refused)| refused.is_none().then(|| Box::new(fallback)));
+        self.composition.entries.push(spec);
+        Ok(())
+    }
+
+    fn resolve(
+        &mut self,
+        path: &str,
+        package: &P,
+        config: &C,
+        place: &Place,
+    ) -> Result<(Resolved<P, C>, Option<String>), String> {
+        let Declaration {
+            requires,
+            provides,
+            exclusive,
+            authority,
+            refused,
+        } = (self.declare)(path, package, config)?;
         let slots = |contracts: Vec<ContractKey>| {
             contracts
                 .into_iter()
@@ -463,16 +547,17 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Flattening<'_, P, C> {
                 })
                 .collect()
         };
-        self.composition.entries.push(Resolved {
-            path,
+        let spec = Resolved {
+            path: path.to_owned(),
             package: package.clone(),
             config: config.clone(),
-            requires: slots(declaration.requires),
-            provides: slots(declaration.provides),
-            exclusive: declaration.exclusive,
+            requires: slots(requires),
+            provides: slots(provides),
+            exclusive,
+            authority,
             narrowing: place.narrowing.clone(),
-            fallback,
-        });
-        Ok(())
+            fallback: None,
+        };
+        Ok((spec, refused))
     }
 }

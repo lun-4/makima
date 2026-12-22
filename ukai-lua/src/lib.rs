@@ -5,8 +5,13 @@ mod host;
 mod modules;
 mod native;
 
+pub use luau_host::HostError;
+
 pub use self::{
-    host::{CallError, ComposeError, Host, Options, Package},
-    modules::{FACADE, FACADE_SOURCE, NATIVE, NATIVE_TYPES, SourceTree, resolve},
-    native::{Caller, NativeEntry, NativeMethod},
+    host::{
+        CallError, ComposeError, Grants, Guard, Handler, Host, NARROWING_UNKNOWN, NOT_GRANTED,
+        Options, Package, Plan,
+    },
+    modules::{FACADE, NATIVE, SCHEMA, SourceTree, host_modules, resolve},
+    native::{AsyncMethod, Caller, METHODS, NativeEntry, NativeMethod, SyncMethod},
 };

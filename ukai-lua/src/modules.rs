@@ -10,8 +10,10 @@ use mlua::{Function, Lua, Table, Value};
 
 pub const FACADE: &str = "@ukai-plugin";
 pub const NATIVE: &str = "@ukai-native";
-pub const FACADE_SOURCE: &str = include_str!("../luau/plugin.luau");
-pub const NATIVE_TYPES: &str = include_str!("../luau/native.luau");
+pub const SCHEMA: &str = "@ukai-schema";
+const FACADE_SOURCE: &str = include_str!("../luau/plugin.luau");
+const SCHEMA_SOURCE: &str = include_str!("../luau/schema.luau");
+const NATIVE_TYPES: &str = include_str!("../luau/native.luau");
 
 const ALIAS: char = '@';
 const PARENT: &str = "..";
@@ -19,6 +21,18 @@ const LOADING: &str = "modules import each other: ";
 
 /// Module sources by name, such as `@user/spawner`.
 pub type SourceTree = BTreeMap<String, String>;
+
+/// What the type checker needs besides the plugins' own modules.
+#[must_use]
+pub fn host_modules() -> SourceTree {
+    [
+        (FACADE, FACADE_SOURCE),
+        (SCHEMA, SCHEMA_SOURCE),
+        (NATIVE, NATIVE_TYPES),
+    ]
+    .map(|(name, source)| (name.to_owned(), source.to_owned()))
+    .into()
+}
 
 /// The module that `path` means inside `requirer`. Relative paths stay inside the requirer's root.
 #[must_use]
@@ -54,7 +68,7 @@ pub(crate) struct Modules {
     sources: SourceTree,
     loaded: BTreeMap<String, Value>,
     loading: Vec<String>,
-    pub(crate) imports: ModuleGraph,
+    imports: ModuleGraph,
 }
 
 pub(crate) type SharedModules = Arc<Mutex<Modules>>;
@@ -63,6 +77,7 @@ pub(crate) type SharedModules = Arc<Mutex<Modules>>;
 pub(crate) struct Previous {
     sources: SourceTree,
     loaded: BTreeMap<String, Value>,
+    imports: ModuleGraph,
 }
 
 impl Modules {
@@ -86,15 +101,20 @@ impl Modules {
         let affected = self.imports.affected(changed);
         let previous = Previous {
             loaded: self.loaded.clone(),
+            imports: self.imports.clone(),
             sources: std::mem::replace(&mut self.sources, sources),
         };
         self.loaded.retain(|name, _| !affected.contains(name));
+        for module in &affected {
+            self.imports.forget(module);
+        }
         (affected, previous)
     }
 
     pub(crate) fn restore(&mut self, previous: Previous) {
         self.sources = previous.sources;
         self.loaded = previous.loaded;
+        self.imports = previous.imports;
     }
 }
 
@@ -118,14 +138,14 @@ pub(crate) fn load(lua: &Lua, modules: &SharedModules, name: &str) -> mlua::Resu
                 cycle.join(" -> ")
             )));
         }
-        let source = if name == FACADE {
-            FACADE_SOURCE.to_owned()
-        } else {
-            state
+        let source = match name {
+            FACADE => FACADE_SOURCE.to_owned(),
+            SCHEMA => SCHEMA_SOURCE.to_owned(),
+            name => state
                 .sources
                 .get(name)
                 .cloned()
-                .ok_or_else(|| mlua::Error::runtime(format!("no module '{name}'")))?
+                .ok_or_else(|| mlua::Error::runtime(format!("no module '{name}'")))?,
         };
         state.loading.push(name.to_owned());
         source
@@ -138,7 +158,13 @@ pub(crate) fn load(lua: &Lua, modules: &SharedModules, name: &str) -> mlua::Resu
     Ok(value)
 }
 
-fn evaluate(lua: &Lua, modules: &SharedModules, name: &str, source: &str) -> mlua::Result<Value> {
+/// Runs a chunk as the module `name`, without remembering it.
+pub(crate) fn evaluate(
+    lua: &Lua,
+    modules: &SharedModules,
+    name: &str,
+    source: &str,
+) -> mlua::Result<Value> {
     let env = lua.create_table()?;
     env.set("require", require_from(lua, Arc::downgrade(modules), name)?)?;
     let meta = lua.create_table()?;

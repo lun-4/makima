@@ -6,7 +6,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -41,6 +41,7 @@ use crate::{
     copies::{Copies, CopyError},
     discovery::{Announcement, DaemonFile, token},
     mesh::{Mesh, MeshError},
+    plugins::{Backing, News, PluginOptions, Plugins},
     projects::{self, ProjectError},
     state::{Now, State, StateError},
     threads::{AdoptionError, ThreadError, Threads, WorkerOptions},
@@ -69,6 +70,7 @@ pub struct Options {
     pub migration_poll: Duration,
     pub network: Network,
     pub workers: WorkerOptions,
+    pub plugins: PluginOptions,
     pub now: Now,
 }
 
@@ -113,6 +115,8 @@ enum RequestError {
     Thread(#[from] ThreadError),
     #[error(transparent)]
     Adoption(#[from] AdoptionError),
+    #[error("{0}")]
+    Plugins(String),
 }
 
 impl From<RequestError> for RpcError {
@@ -130,6 +134,7 @@ impl From<RequestError> for RpcError {
 pub struct Daemon {
     shared: Shared,
     threads: Threads,
+    plugins: Plugins,
     listener: std::net::TcpListener,
     store: Arc<dyn Store>,
     migration_poll: Duration,
@@ -143,6 +148,7 @@ struct Shared {
     copies: Arc<Copies>,
     clients: Arc<Clients>,
     threads: Threads,
+    plugins: Plugins,
     token: Arc<str>,
     makima_version: Arc<str>,
 }
@@ -152,6 +158,7 @@ pub(crate) struct Clients {
     outboxes: Mutex<Vec<flume::Sender<String>>>,
     /// Told to every client that attaches from now on.
     standing: Mutex<Option<Event>>,
+    plugins: OnceLock<Plugins>,
 }
 
 impl Clients {
@@ -163,11 +170,23 @@ impl Clients {
         outboxes.push(outbox.clone());
     }
 
+    fn tell_plugins(&self, news: News) {
+        if let Some(plugins) = self.plugins.get() {
+            plugins.tell(news);
+        }
+    }
+
     pub(crate) fn broadcast(&self, event: &Event) {
+        if *event == Event::DirectoryChanged {
+            self.tell_plugins(News::Directory);
+        }
         lock(&self.outboxes).retain(|outbox| send_event(outbox, event));
     }
 
     fn announce(&self, event: Event) {
+        if let Event::RestartNeeded { message } = &event {
+            self.tell_plugins(News::Warning(message.clone()));
+        }
         let mut outboxes = lock(&self.outboxes);
         outboxes.retain(|outbox| send_event(outbox, &event));
         *lock(&self.standing) = Some(event);
@@ -206,6 +225,7 @@ impl Daemon {
             migration_poll,
             network,
             workers,
+            plugins,
             now,
         } = options;
         let mut announcement = Announcement::lock(&state).map_err(|error| match error {
@@ -221,14 +241,19 @@ impl Daemon {
             &host_id.hostname,
             now,
         )?);
-        let threads = Threads::load(Arc::clone(&node), workers)?;
+        let (plugins, unstarted) = Plugins::new(plugins);
+        let spawner = Arc::clone(&workers.spawner);
+        let threads = Threads::load(Arc::clone(&node), workers, plugins.clone())?;
         let net = Net::start(ukai_net::Options {
             secret: node.secret(),
             relay: network.relay,
             discovery: network.discovery,
             bind: network.bind,
         })?;
-        let clients = Arc::<Clients>::default();
+        let clients = Arc::new(Clients {
+            plugins: plugins.clone().into(),
+            ..Clients::default()
+        });
         let mesh = Arc::new(Mesh::new(
             Arc::clone(&node),
             Arc::clone(&clients),
@@ -239,6 +264,7 @@ impl Daemon {
             Arc::clone(&node),
             Arc::clone(&clients),
             Arc::clone(&mesh),
+            plugins.clone(),
             projects,
         ));
         let listener = std::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
@@ -255,6 +281,14 @@ impl Daemon {
                 token: token.clone(),
             },
         )?;
+        unstarted.start(Backing {
+            state: Arc::clone(&node),
+            mesh: Arc::clone(&mesh),
+            copies: Arc::clone(&copies),
+            clients: Arc::clone(&clients),
+            threads: threads.clone(),
+            spawner,
+        })?;
         Ok(Self {
             shared: Shared {
                 state: node,
@@ -262,10 +296,12 @@ impl Daemon {
                 copies,
                 clients,
                 threads: threads.clone(),
+                plugins: plugins.clone(),
                 token: token.into(),
                 makima_version: makima_version.into(),
             },
             threads,
+            plugins,
             listener,
             store,
             migration_poll,
@@ -338,7 +374,10 @@ impl Daemon {
             ),
         );
         drop(executor);
-        smol::block_on(self.threads.shut_down());
+        smol::block_on(async {
+            self.threads.shut_down().await;
+            self.plugins.stop().await;
+        });
         self.shared.mesh.close();
         self.shared.copies.settle(SETTLE_TIMEOUT);
         Ok(())
@@ -365,6 +404,13 @@ impl Daemon {
                 Err(error) => tracing::warn!(%error, "schema version not read"),
             }
         }
+    }
+}
+
+impl Drop for Daemon {
+    /// The plugins hold on to the rest of the daemon.
+    fn drop(&mut self) {
+        self.plugins.stop_soon();
     }
 }
 
@@ -489,8 +535,10 @@ fn perform(request: Request, shared: &Shared) -> Result<Value, RequestError> {
         mesh,
         copies,
         threads,
+        plugins,
         ..
     } = shared;
+    let of_plugins = RequestError::Plugins;
     let value = match request {
         Request::ListNodes {} => return Ok(json!(mesh.nodes())),
         Request::CreateTicket {} => return Ok(json!(mesh.create_ticket()?)),
@@ -505,6 +553,26 @@ fn perform(request: Request, shared: &Shared) -> Result<Value, RequestError> {
         Request::AdoptThread { thread } => {
             smol::block_on(threads.adopt(*thread))?;
             return Ok(Value::Null);
+        }
+        Request::ListPlugins {} => {
+            return Ok(json!(smol::block_on(plugins.list()).map_err(of_plugins)?));
+        }
+        Request::ReloadPlugins {} => {
+            smol::block_on(plugins.reload()).map_err(of_plugins)?;
+            return Ok(Value::Null);
+        }
+        Request::ForceRelease { entry } => {
+            smol::block_on(plugins.force_release(entry)).map_err(of_plugins)?;
+            return Ok(Value::Null);
+        }
+        Request::ListCommands {} => {
+            return Ok(json!(
+                smol::block_on(plugins.commands()).map_err(of_plugins)?
+            ));
+        }
+        Request::RunCommand { name, arguments } => {
+            let shown = smol::block_on(plugins.run(name, arguments));
+            return Ok(json!(shown.map_err(of_plugins)?));
         }
         Request::RemoveCopy {
             project,

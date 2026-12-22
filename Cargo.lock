@@ -3898,6 +3898,7 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-rust",
  "ukai-daemon",
+ "ukai-plugins",
  "ukai-protocol",
  "uuid",
 ]
@@ -4035,6 +4036,7 @@ dependencies = [
  "test-case",
  "tree-sitter",
  "tree-sitter-lua",
+ "ukai-plugins",
 ]
 
 [[package]]
@@ -8639,9 +8641,11 @@ dependencies = [
 name = "ukai-daemon"
 version = "0.7.0"
 dependencies = [
+ "cordis-runtime",
  "ed25519-dalek",
  "event-listener",
  "flume 0.11.1",
+ "futures",
  "futures-lite",
  "makima-domain",
  "makima-protocol",
@@ -8656,7 +8660,9 @@ dependencies = [
  "thiserror 2.0.20",
  "tracing",
  "ukai-directory",
+ "ukai-lua",
  "ukai-net",
+ "ukai-plugins",
  "ukai-protocol",
  "ukai-transfer",
 ]
@@ -8697,6 +8703,22 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "ukai-plugins"
+version = "0.7.0"
+dependencies = [
+ "cordis-runtime",
+ "include_dir",
+ "luau-check",
+ "makima-storage",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "test-case",
+ "thiserror 2.0.20",
+ "ukai-lua",
 ]
 
 [[package]]

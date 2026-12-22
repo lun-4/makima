@@ -1,0 +1,209 @@
++++
+title = "ukai Plugins"
+weight = 25
+[extra]
+group = "Guides"
++++
+
+# Writing ukai plugins
+
+The [ukai daemon](/docs/cli/#makima-daemon-and-makima-ukai) makes a few decisions that you may see differently: how a worker is started, what may be copied between your machines, when you hear about a finished turn. Each decision is a small plugin, and you can replace it.
+
+These are not [makima plugins](/docs/plugins/). They run in the daemon, in a Luau VM of their own, and have another API. Your makima plugins keep running in the workers.
+
+## Put workers in a sandbox
+
+Say you want every worker of the daemon in [bubblewrap](https://github.com/containers/bubblewrap). Write a plugin that provides the contract `ukai/spawner`, and save it as `~/.config/makima/ukai/bwrap-spawner.luau`:
+
+```luau
+--!strict
+local plugin = require '@ukai-plugin'
+local spawner = require '@ukai-contracts/spawner'
+
+return plugin.provider<<unknown, spawner.Service>> {
+  name = 'bwrap-spawner',
+  contract = spawner,
+  build = function(_context, _settings)
+    return {
+      spec = function(_self: spawner.Service, request: spawner.Request): spawner.Spec
+        local argv = { 'bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp' }
+        for _, path in request.paths do
+          for _, argument in { '--bind-try', path, path } do
+            table.insert(argv, argument)
+          end
+        end
+        table.insert(argv, '--')
+        for _, argument in request.argv do
+          table.insert(argv, argument)
+        end
+        return { argv = argv, env = request.env, cwd = request.cwd, mounts = request.paths, network = 'host' }
+      end,
+    }
+  end,
+}
+```
+
+Then tell the daemon to use it, in `~/.config/makima/ukai.luau`:
+
+```luau
+--!strict
+local plugin = require '@ukai-plugin'
+
+return plugin.compose {
+  replace = { spawner = 'bwrap-spawner' },
+  configure = { workers = { allowed_launchers = { 'bwrap', 'makima' } } },
+}
+```
+
+Check both, and look at the result:
+
+```bash
+makima ukai check      # types and composition, without a daemon
+makima ukai plugins    # what runs in the daemon, and what is wrong with it
+```
+
+The next worker starts in the sandbox. Workers that run already stay as they are.
+
+The daemon checks every spec before it starts anything. The launcher has to be in `allowed_launchers`, `mounts` has to cover every path of the request, and `network` has to be `host`. That catches a mistake in what your plugin says. It cannot see what `bwrap` really does.
+
+## What `ukai.luau` can say
+
+ukai starts with a default composition, a list of entries. `ukai.luau` returns changes to it:
+
+| Field | What it does |
+|-------|--------------|
+| `add` | Adds entries: a plugin, a group, or an include |
+| `enable`, `disable` | Switches entries on and off by path |
+| `configure` | Gives an entry other settings |
+| `replace` | Runs another package for an entry, and keeps the old one as the fallback |
+| `narrow` | Limits what an entry may do with a contract |
+| `grants` | Lets an entry of yours use `ukai/` contracts |
+
+A package is a file in `~/.config/makima/ukai/` without its ending, or the name of a bundled entry. Entries in a group are named by path, as in `work/audit`. The [reference](/docs/ukai-contracts/) lists the bundled entries, their settings, and every contract.
+
+The daemon looks at `ukai.luau` and its includes every second and applies what changed. It only touches entries that differ. A file that does not parse, or a composition that cannot run, changes nothing: `makima ukai plugins` shows the problem, and everything goes on as before.
+
+One case is different. If the daemon *starts* with a composition that cannot run, it starts no worker until you fix it. It cannot know whether you had a sandbox in there.
+
+### Grants
+
+Your plugins get nothing from ukai unless you say so. A plugin that requires `ukai/threads` stays off, with a diagnostic, until you grant it:
+
+```luau
+--!strict
+local plugin = require '@ukai-plugin'
+
+return plugin.compose {
+  add = { { id = 'audit', package = 'audit' } },
+  grants = { audit = { 'ukai/threads' } },
+  narrow = { audit = { ['ukai/threads'] = { methods = { 'list', 'subscribe' } } } },
+}
+```
+
+Only `~/.config/makima/ukai.luau` can grant. An included file cannot, and the daemon never reads a composition from a project. `narrow` goes one step further: here `audit` can watch threads, but not start or prompt one. A misspelled contract or dimension in `narrow` is an error, because it would limit nothing.
+
+**Grants limit mistakes, not malicious code.** All plugins share one VM in the daemon, and the daemon runs as you. A spawner decides which program runs. Read a plugin before you put it in the folder, as you would with a shell script.
+
+### Groups, includes and projects
+
+A group switches several entries at once. An include is a group from another file, which returns a list of entries. Its path is relative to the file that names it.
+
+A group can also `isolate` a contract: its entries get a provider of their own. With `projects`, the threads of those projects use it. This puts one project in the sandbox and leaves the others alone:
+
+```luau
+--!strict
+local plugin = require '@ukai-plugin'
+
+return plugin.compose {
+  add = {
+    {
+      id = 'infra',
+      projects = { 'prj_7f3a0c12de45' },
+      isolate = { 'ukai/spawner' },
+      entries = { { id = 'sandbox', package = 'bwrap-spawner' } },
+    },
+  },
+  configure = { workers = { allowed_launchers = { 'bwrap', 'makima' } } },
+}
+```
+
+`makima ukai project list` shows the ids. If `infra/sandbox` does not run, new threads of that project fail and say why. They never fall back to the spawner outside, because isolation means isolation.
+
+## Writing a plugin
+
+A module returns `plugin.provider`, which serves a contract, or `plugin.consumer`, which only uses some. `requires` lists what it needs, and ukai starts it once all of that is there.
+
+Every side effect goes through the context, so that ukai can undo it when the plugin is replaced, disabled or reloaded:
+
+- `context:effect(acquire)` runs `acquire` and keeps the function it returns. That one runs at the end, newest first.
+- `context:drain(finish)` waits for `finish` before anything is undone.
+- `context:spawn(task)` runs something beside the rest. It may wait, and it is cancelled at the end.
+- Methods that register a handler take `context.owner`, and forget the handler with it.
+
+`init` and `build` cannot wait. Methods that ask the machine for something, such as `threads:start`, do wait: call them from a handler or a task. Lists answer at once.
+
+Describe settings with `@ukai-schema`. It fills in defaults, refuses a misspelled setting, and tells the type checker what you get:
+
+```luau
+--!strict
+local plugin = require '@ukai-plugin'
+local schema = require '@ukai-schema'
+local commands = require '@ukai-contracts/commands'
+local threads = require '@ukai-contracts/threads'
+
+local settings = schema.object {
+  name = schema.default(schema.string, 'busy'),
+}
+
+return plugin.consumer<<schema.Output<typeof(settings)>>> {
+  name = 'busy',
+  requires = { commands, threads },
+  schema = settings,
+  init = function(context, config)
+    local known = context:require(threads)
+    context:require(commands):register(context.owner, {
+      name = config.name,
+      description = 'Counts the threads that work',
+      run = function(_self: commands.Command, _arguments: string): string
+        local count = 0
+        for _, thread in known:list().threads do
+          if thread.state == 'working' then
+            count += 1
+          end
+        end
+        return `{count} working`
+      end,
+    })
+  end,
+}
+```
+
+### While you work on it
+
+```bash
+makima ukai reload-plugins --watch
+```
+
+This reloads whenever a file in the plugin folder changes. ukai knows which module requires which, and restarts only the entries that a change reaches. The new source starts before the old one stops. If the new one fails in `init`, the old one goes on.
+
+## When something goes wrong
+
+A plugin that never returns is interrupted after a second. One that waits is given up after ten seconds if a new thread or a copy needs its answer, and after two and a half minutes if it runs a command or handles an event. Running threads do not notice. Only what needs the plugin's answer fails, for example a new thread when the spawner hangs.
+
+If a plugin fails while it cleans up, ukai cannot know what is left of it. The entry is `quarantined`: it keeps what it provides, and nothing takes its place. Have a look, then let go of it:
+
+```bash
+makima ukai force-release spawner
+```
+
+If you replaced a bundled entry, that one serves again. Your plugin stays off until you change its source or its entry. In a group with an isolated contract there is no fallback, so new threads of its projects keep failing until a spawner runs there.
+
+Two things to know about replacing `spawner` and `transfer-policy`:
+
+- If your spawner fails the first time it starts, the one before it goes on, and that may be the one without a sandbox. `makima ukai plugins` shows it. Look there after you change a spawner.
+- Copies wait for you while an entry that requires `ukai/transfer` does not run, since nobody knows what it would have refused. Disable the entry to copy without it.
+
+## What does not work yet
+
+- Threads and models of other machines. `threads:list` names those machines under `missing`, and starting a thread or listing models there raises an error.
+- Pushes. `notify:push` raises an error, and `notifications` shows it as its diagnostic after the first finished turn that nobody watched.
