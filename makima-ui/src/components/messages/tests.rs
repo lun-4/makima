@@ -329,7 +329,7 @@ fn agent_link_target_follows_wrapping_and_scroll(linked: bool) {
     let expected = linked.then_some(agent_id);
     for row in 0..HEIGHT {
         assert_eq!(panel.agent_link_at(row, area), expected);
-        let cell = &terminal.backend().buffer()[(0, row)];
+        let cell = &terminal.backend().buffer()[(GUTTER, row)];
         assert_eq!(cell.modifier.contains(AGENT_LINK), linked);
     }
     assert_eq!(panel.agent_link_at(HEIGHT, area), None);
@@ -678,7 +678,7 @@ const HIGHLIGHT_DEADLINE: Duration = Duration::from_secs(60);
 
 #[test_case(-1 => Cadence::SMOOTH ; "expanded_thinking_reveals")]
 #[test_case(3 => Cadence::SMOOTH ; "tail_thinking_reveals")]
-#[test_case(0 => Cadence::IDLE ; "header_only_reveals_nothing")]
+#[test_case(0 => Cadence::SPINNER ; "header_only_just_spins")]
 fn thinking_animates_only_while_it_is_on_screen(thinking_lines: i64) -> Cadence {
     let config = UiConfig {
         thinking_lines,
@@ -1129,8 +1129,9 @@ fn stream_reset_clears_streaming_and_fails_tools() {
     assert_eq!(msg_status(&panel, "t1"), ToolStatus::Error);
 }
 
-fn assistant_prefix_len() -> u16 {
-    assistant_style().prefix.width() as u16
+/// The screen column the text of a default assistant message starts at.
+fn assistant_text_col() -> u16 {
+    GUTTER + assistant_style().prefix.width() as u16
 }
 
 fn collapsed_thinking_hint() -> String {
@@ -1166,7 +1167,7 @@ fn panel_with_msgs(texts: &[&str], width: u16, height: u16) -> MessagesPanel {
 fn extract_partial_column_selection() {
     let panel = panel_with_msgs(&["Hello world"], 80, 24);
     let area = Rect::new(0, 0, 80, 24);
-    let world_start = assistant_prefix_len() + "Hello ".len() as u16;
+    let world_start = assistant_text_col() + "Hello ".len() as u16;
     let sel = make_sel(area, (0, world_start), (0, world_start + 4));
     let text = panel.extract_selection_text(&sel, area);
     assert_eq!(text, "world");
@@ -1216,11 +1217,7 @@ fn extract_mixed_fully_enclosed_and_partial() {
     let heights = panel.segment_heights().to_vec();
     let area = Rect::new(0, 0, 80, 24);
     let seg1_start = heights[0] + heights[1];
-    let sel = make_sel(
-        area,
-        (0, 0),
-        (seg1_start as u32, assistant_prefix_len() + 6),
-    );
+    let sel = make_sel(area, (0, 0), (seg1_start as u32, assistant_text_col() + 6));
     let text = panel.extract_selection_text(&sel, area);
     assert!(text.contains("full segment"));
     assert!(text.contains("partial"));
@@ -1240,9 +1237,9 @@ fn extract_partial_col_symmetric(msgs: &[&str], expect_start: &str, expect_end: 
     render(&mut panel, 80, 24);
     let total: u16 = panel.segment_heights().iter().sum();
     let area = Rect::new(0, 0, 80, 24);
-    let prefix_len = assistant_prefix_len();
-    let down = make_sel(area, (0, prefix_len), ((total - 1) as u32, 79));
-    let up = make_sel(area, ((total - 1) as u32, 79), (0, prefix_len));
+    let text_col = assistant_text_col();
+    let down = make_sel(area, (0, text_col), ((total - 1) as u32, 79));
+    let up = make_sel(area, ((total - 1) as u32, 79), (0, text_col));
     let text_down = panel.extract_selection_text(&down, area);
     let text_up = panel.extract_selection_text(&up, area);
     assert!(text_down.contains(expect_start));
@@ -1287,7 +1284,7 @@ fn extract_partial_last_line_truncated() {
     let total: u16 = panel.segment_heights().iter().sum();
     let area = Rect::new(0, 0, 80, 24);
     let last_row = (total - 1) as u32;
-    let sel = make_sel(area, (0, 0), (last_row, 3));
+    let sel = make_sel(area, (0, 0), (last_row, GUTTER + 3));
     let text = panel.extract_selection_text(&sel, area);
     assert_eq!(text.lines().last().unwrap(), "ABCD");
 }
@@ -1364,11 +1361,19 @@ fn user_turn_renders_with_lifted_background() {
         .bg
         .expect("default theme defines a user band");
     assert_ne!(lifted, Color::Reset);
-    for x in 0..79 {
+    let chip_end = GUTTER + user_style().prefix.width() as u16 - 2;
+    for x in chip_end..79 {
         assert_eq!(buf[(x, 0)].bg, lifted, "user row must be lifted (x={x})");
     }
+    for x in 0..chip_end {
+        assert_eq!(
+            Some(buf[(x, 0)].bg),
+            theme::current().user.fg,
+            "chip (x={x})"
+        );
+    }
     assert_eq!(
-        buf[(0, 2)].bg,
+        buf[(assistant_text_col(), 2)].bg,
         Color::Reset,
         "assistant rows stay lifted-free"
     );
@@ -3253,7 +3258,7 @@ fn plugin_labels_render_and_select_by_display_width() {
         format!("{}{UNLABELLED_TEXT}", assistant_style().prefix)
     );
     let area = Rect::new(0, 0, 80, 24);
-    let world = (format!("{WIDE_ASSISTANT_LABEL}> ").width() + "Hello ".len()) as u16;
+    let world = GUTTER + (format!("{WIDE_ASSISTANT_LABEL}> ").width() + "Hello ".len()) as u16;
     let sel = make_sel(area, (0, world), (0, world + 4));
     assert_eq!(panel.extract_selection_text(&sel, area), "world");
 
@@ -3267,5 +3272,85 @@ fn plugin_labels_render_and_select_by_display_width() {
     assert_eq!(
         line_text(&panel, 0),
         format!("{RELABELLED}> {LABELLED_TEXT}")
+    );
+}
+
+fn row_from(terminal: &ratatui::Terminal<TestBackend>, x: u16, y: u16) -> String {
+    let buf = terminal.backend().buffer();
+    (x..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+}
+
+/// Only the glyph may change when a reply is done.
+#[test]
+fn finished_reply_keeps_the_shape_of_its_chip() {
+    let _guard = theme::theme_test_guard();
+    let mut panel = panel_with_tools(&[]);
+    panel.streaming_text.set_buffer("an answer");
+    let running = render(&mut panel, 80, 4);
+    panel.flush();
+    let finished = render(&mut panel, 80, 4);
+
+    let chip = theme::current().assistant_prefix.fg.expect("a color");
+    let (before, after) = (running.backend().buffer(), finished.backend().buffer());
+    assert_ne!(before[(0, 0)].symbol(), after[(0, 0)].symbol());
+    for x in 0..GUTTER {
+        assert_eq!((before[(x, 0)].bg, after[(x, 0)].bg), (chip, chip));
+    }
+    assert_eq!(
+        row_from(&running, GUTTER, 0),
+        row_from(&finished, GUTTER, 0)
+    );
+}
+
+#[test]
+fn wrapped_rows_stay_clear_of_the_gutter() {
+    const WIDTH: u16 = 24;
+    const HEIGHT: u16 = 24;
+    const LONG: &str = "several words that wrap over more than a single row";
+    let mut panel = panel_with_msgs(&[LONG], WIDTH, HEIGHT);
+    panel.push(DisplayMessage::new(DisplayRole::User, LONG.into()));
+    panel.push(DisplayMessage::new(DisplayRole::Error, LONG.into()));
+    panel.tool_start(ToolStartEvent {
+        summary: LONG.into(),
+        ..start("t1", BASH_TOOL_NAME)
+    });
+    let mut tool = done("t1");
+    tool.output = ToolOutput::Plain(LONG.to_owned().into());
+    panel.tool_done(tool);
+    let terminal = render(&mut panel, WIDTH, HEIGHT);
+
+    let mut first_rows = Vec::new();
+    let mut row = 0;
+    for height in panel.segment_heights() {
+        first_rows.push(row);
+        row += height;
+    }
+    assert!(row <= HEIGHT, "every row has to be on screen");
+    let buf = terminal.backend().buffer();
+    for y in (0..row).filter(|y| !first_rows.contains(y)) {
+        for x in 0..GUTTER {
+            assert_eq!(buf[(x, y)].symbol(), " ", "({x}, {y})");
+        }
+    }
+}
+
+/// Copying reads the plain label, whatever glyph closes the chip on screen.
+#[test_case(true ; "arrow")]
+#[test_case(false ; "plain")]
+fn chip_glyphs_are_not_copied(powerline_arrows: bool) {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            copy_markdown: false,
+            powerline_arrows,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+        Arc::new(InMemoryThemesProvider::bundled()),
+    );
+    panel.push(DisplayMessage::new(DisplayRole::User, "hello".into()));
+    render(&mut panel, 80, 4);
+    assert_eq!(
+        line_text(&panel, 0),
+        format!("{}hello", user_style().prefix)
     );
 }

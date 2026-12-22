@@ -1,11 +1,13 @@
 pub(crate) mod labels;
+mod mark;
 mod render;
 mod segment;
 mod selection;
 #[cfg(test)]
 mod tests;
 
-use self::render::RenderCursor;
+use self::mark::{GUTTER, Marks, content_area};
+use self::render::{Decor, RenderCursor};
 use self::segment::{Segment, SegmentCache};
 
 use self::labels::MessageLabels;
@@ -88,6 +90,7 @@ pub struct MessagesPanel {
     scroll_top: u16,
     auto_scroll: bool,
     viewport_height: u16,
+    /// Columns the text wraps to, without the gutter and the scrollbar.
     viewport_width: u16,
     cache: SegmentCache,
     last_total_lines: u16,
@@ -117,6 +120,7 @@ pub struct MessagesPanel {
     restore_event_tx: Option<EventSender>,
     restore_target: Option<AgentRef>,
     copy_markdown: bool,
+    powerline_arrows: bool,
     thinking_lines: i64,
     default_thinking_collapsed: bool,
     thinking_collapsed: bool,
@@ -179,7 +183,8 @@ impl MessagesPanel {
             scroll_top: u16::MAX,
             auto_scroll: true,
             viewport_height: 24,
-            viewport_width: crossterm::terminal::size().map_or(80, |(w, _)| w.saturating_sub(1)),
+            viewport_width: crossterm::terminal::size()
+                .map_or(80, |(w, _)| w.saturating_sub(1 + GUTTER)),
             cache: SegmentCache::new(),
             last_total_lines: 0,
             scrollbar_hit: None,
@@ -202,6 +207,7 @@ impl MessagesPanel {
             restore_event_tx: None,
             restore_target: None,
             copy_markdown: ui_config.copy_markdown,
+            powerline_arrows: ui_config.powerline_arrows,
             thinking_lines: ui_config.thinking_lines,
             default_thinking_collapsed: ui_config.thinking_lines != -1,
             thinking_collapsed: ui_config.thinking_lines != -1,
@@ -1160,9 +1166,14 @@ impl MessagesPanel {
             || (self.streaming_thinking.is_animating()
                 && (!self.streaming_thinking_collapsed() || self.thinking_lines != 0));
         Cadence::any([
-            // A running tool draws a spinner. Its output arriving is data, and
-            // `tick` reports that separately.
-            Cadence::when(self.in_progress_count() > 0, Cadence::SPINNER),
+            // A running tool and a streaming reply draw a spinner. Output
+            // arriving is data, and `tick` reports that separately.
+            Cadence::when(
+                self.in_progress_count() > 0
+                    || !self.streaming_thinking.is_empty()
+                    || !self.streaming_text.is_empty(),
+                Cadence::SPINNER,
+            ),
             Cadence::when(smooth, Cadence::SMOOTH),
             Cadence::when(self.show_idle_splash(), self.idle_splash.cadence()),
             Cadence::when(
@@ -1190,7 +1201,12 @@ impl MessagesPanel {
         images_visible: bool,
     ) {
         self.viewport_height = area.height;
-        let width = area.width.saturating_sub(1);
+        let transcript = Rect {
+            width: area.width.saturating_sub(1),
+            ..area
+        };
+        let viewport = content_area(transcript);
+        let width = viewport.width;
         let theme_gen = self.provider.generation();
         let theme_changed = self.theme_generation != theme_gen;
         let width_changed = self.viewport_width != width || theme_changed;
@@ -1276,7 +1292,7 @@ impl MessagesPanel {
         self.reflow_viewport(width, has_selection);
         let total_lines = self.resolve_scroll(width, streaming_sum, has_selection);
 
-        let viewport = Rect::new(area.x, area.y, width, area.height);
+        let marks = Marks::new(self.started_at.elapsed().as_millis(), self.powerline_arrows);
         let mut cursor = RenderCursor::new(self.scroll_top, viewport);
 
         let first_drawn = self
@@ -1291,15 +1307,21 @@ impl MessagesPanel {
             }
             let h = seg.text_height(width);
             let highlight = self.highlight_segment == Some(i);
-            let style = match &seg.tool_id {
-                Some(_) => Some(theme::current().tool_bg),
-                None => seg
-                    .msg_index
-                    .and_then(|idx| self.messages.get(idx))
-                    .filter(|msg| msg.role == DisplayRole::User)
-                    .map(|_| theme::current().user_bg),
+            let (mark, style) = if let Some(status) = seg.status {
+                (Some(marks.tool(status)), Some(theme::current().tool_bg))
+            } else if let Some(msg) = seg.msg_index.and_then(|idx| self.messages.get(idx)) {
+                let is_user = msg.role == DisplayRole::User;
+                let style = is_user.then(|| theme::current().user_bg);
+                (marks.message(msg), style)
+            } else {
+                (None, None)
             };
-            cursor.render(seg.lines(), h, style, highlight, frame);
+            let decor = Decor {
+                mark,
+                style,
+                highlight,
+            };
+            cursor.render(seg.lines(), h, decor, frame);
             for image in &mut seg.images {
                 cursor.render_image(image, self.image_picker.as_ref(), images_visible, frame);
             }
@@ -1308,27 +1330,36 @@ impl MessagesPanel {
         self.release_images_outside(first_drawn, last_drawn);
 
         let mut height_idx = 0usize;
-        let streamed: [(&StreamingContent, bool); 2] = [
-            (&self.streaming_thinking, thinking_collapsed),
-            (&self.streaming_text, false),
+        let streamed: [(&StreamingContent, DisplayRole, bool); 2] = [
+            (
+                &self.streaming_thinking,
+                DisplayRole::Thinking,
+                thinking_collapsed,
+            ),
+            (&self.streaming_text, DisplayRole::Assistant, false),
         ];
-        for (sc, collapsed) in streamed {
+        for (sc, role, collapsed) in streamed {
             if sc.is_empty() || height_idx >= streaming_heights.len() || cursor.past_bottom() {
                 continue;
             }
             if cached_count > 0 || height_idx > 0 {
                 let h = streaming_heights[height_idx];
                 height_idx += 1;
-                cursor.render(&spacer_lines, h, None, false, frame);
+                cursor.render(&spacer_lines, h, Decor::default(), frame);
             }
             if height_idx < streaming_heights.len() {
                 let h = streaming_heights[height_idx];
                 height_idx += 1;
-                if collapsed {
-                    cursor.render(&collapsed_thinking_lines, h, None, false, frame);
+                let lines = if collapsed {
+                    &collapsed_thinking_lines
                 } else {
-                    cursor.render(sc.cached_lines(), h, None, false, frame);
-                }
+                    sc.cached_lines()
+                };
+                let decor = Decor {
+                    mark: Some(marks.streaming(&role)),
+                    ..Decor::default()
+                };
+                cursor.render(lines, h, decor, frame);
             }
         }
 
@@ -1336,11 +1367,11 @@ impl MessagesPanel {
             && pp.total > 0
         {
             let ratio = pp.processed as f64 / pp.total as f64;
-            let bar_width = (width as f64 * 0.1).round() as u16;
+            let bar_width = (transcript.width as f64 * 0.1).round() as u16;
             let label = " Processing ";
             let label_width = label.len() as u16;
             let total_width = label_width + bar_width;
-            let bar_x = area.x + width.saturating_sub(total_width);
+            let bar_x = area.x + transcript.width.saturating_sub(total_width);
             let bar_y = area.y + area.height.saturating_sub(1);
             let bar_area = Rect::new(bar_x, bar_y, total_width, 1);
             crate::components::progress_bar::render(
@@ -1447,10 +1478,11 @@ impl MessagesPanel {
 
     pub fn extract_selection_text(&self, sel: &Selection, msg_area: Rect) -> String {
         let width = self.viewport_width;
+        let text_area = content_area(msg_area);
         if self.copy_markdown {
-            selection::extract_markdown(&self.cache, &self.messages, width, sel, msg_area)
+            selection::extract_markdown(&self.cache, &self.messages, width, sel, text_area)
         } else {
-            selection::extract_selection_text(&self.cache, width, sel, msg_area)
+            selection::extract_selection_text(&self.cache, width, sel, text_area)
         }
     }
 

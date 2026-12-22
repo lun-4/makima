@@ -9,13 +9,23 @@ use ratatui_image::{
     sliced::{SignedPosition, SlicedImage, SlicedProtocol},
 };
 
+use super::mark::{GUTTER, Mark};
 use crate::terminal_image::InlineImage;
 
 pub(super) struct RenderCursor {
     skip: u16,
     y: u16,
     bottom: u16,
+    /// Where text goes. The gutter is the columns to its left.
     viewport: Rect,
+}
+
+/// How a segment is drawn, besides its lines.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Decor {
+    pub mark: Option<Mark>,
+    pub style: Option<Style>,
+    pub highlight: bool,
 }
 
 impl RenderCursor {
@@ -58,7 +68,7 @@ impl RenderCursor {
         }
         let Some(protocol) = image.protocol(self.viewport.width) else {
             let fallback = image.fallback().map(Line::from);
-            self.render(fallback.as_slice(), height, None, false, frame);
+            self.render(fallback.as_slice(), height, Decor::default(), frame);
             return;
         };
         let visible_rows = height
@@ -89,14 +99,7 @@ impl RenderCursor {
         self.y += visible_rows;
     }
 
-    pub fn render(
-        &mut self,
-        lines: &[Line<'static>],
-        h: u16,
-        style: Option<Style>,
-        highlight: bool,
-        frame: &mut Frame,
-    ) {
+    pub fn render(&mut self, lines: &[Line<'static>], h: u16, decor: Decor, frame: &mut Frame) {
         if self.skip >= h {
             self.skip -= h;
             return;
@@ -108,12 +111,26 @@ impl RenderCursor {
             .saturating_sub(self.skip)
             .min(self.bottom.saturating_sub(self.y));
         let seg_area = Rect::new(self.viewport.x, self.y, self.viewport.width, visible_h);
-        let mut p = Paragraph::new(lines.to_vec()).wrap(Wrap { trim: false });
-        let mut base = style.unwrap_or_default();
-        if highlight {
+        let gutter = Rect {
+            x: self.viewport.x.saturating_sub(GUTTER),
+            width: GUTTER,
+            ..seg_area
+        };
+        let mut lines = lines.to_vec();
+        let mut base = decor.style.unwrap_or_default();
+        if decor.highlight {
             base = base.add_modifier(Modifier::REVERSED);
         }
-        p = p.style(base);
+        frame.buffer_mut().set_style(gutter, base);
+        if let Some(mark) = decor.mark {
+            if let Some(line) = lines.first_mut() {
+                mark.paint_label(line);
+            }
+            if self.skip == 0 {
+                frame.render_widget(mark.gutter(), gutter);
+            }
+        }
+        let mut p = Paragraph::new(lines).wrap(Wrap { trim: false }).style(base);
         if self.skip > 0 {
             p = p.scroll((self.skip, 0));
             self.skip = 0;

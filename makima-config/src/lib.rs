@@ -527,6 +527,7 @@ pub struct UiFileConfig {
     pub scrollbar: Option<bool>,
     pub inline_images: Option<bool>,
     pub copy_markdown: Option<bool>,
+    pub powerline_arrows: Option<bool>,
     pub notifications: Option<NotificationMethod>,
     pub flash_duration_ms: Option<u64>,
     pub typewriter_ms_per_char: Option<u64>,
@@ -554,6 +555,7 @@ impl UiFileConfig {
             scrollbar,
             inline_images,
             copy_markdown,
+            powerline_arrows,
             notifications,
             flash_duration_ms,
             typewriter_ms_per_char,
@@ -906,6 +908,12 @@ pub struct UiConfig {
     pub copy_markdown: bool,
 
     #[config(
+        default = true,
+        desc = "End message and tool labels in a Powerline arrow, which needs a Nerd Font or a terminal that draws the glyph itself. When off, they end in a plain `>`"
+    )]
+    pub powerline_arrows: bool,
+
+    #[config(
         default = NotificationMethod::Auto,
         ty = "string",
         default_doc = "auto",
@@ -971,6 +979,7 @@ impl UiConfig {
             scrollbar: f.scrollbar.unwrap_or(true),
             inline_images: f.inline_images.unwrap_or(true),
             copy_markdown: f.copy_markdown.unwrap_or(true),
+            powerline_arrows: f.powerline_arrows.unwrap_or(true),
             notifications: f.notifications.unwrap_or_default(),
             flash_duration_ms: f.flash_duration_ms.unwrap_or(DEFAULT_FLASH_DURATION_MS),
             typewriter_ms_per_char: f

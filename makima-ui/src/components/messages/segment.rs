@@ -7,6 +7,7 @@ use crate::terminal_image::InlineImage;
 use crate::wrap;
 use makima_providers::ImageSource;
 
+use super::super::ToolStatus;
 use super::super::code_view::SectionFlags;
 use super::super::tool_display::{HighlightRequest, ToolLines};
 use ratatui::text::{Line, Span};
@@ -64,7 +65,8 @@ pub(super) struct Segment {
     highlight_key: HighlightKey,
     pub spinner_lines: Vec<(usize, usize)>,
     snapshot_base: Option<usize>,
-    pub content_indent: &'static str,
+    /// Set for tool calls, whose label chip shows it.
+    pub status: Option<ToolStatus>,
     /// Lines were laid out at a width or theme that is no longer current.
     /// Cleared by `set_lines` (whole vector replaced) and up front by
     /// `reflow_segment`; partial splices (`apply_highlight_result`) leave it
@@ -249,7 +251,7 @@ impl Segment {
         self.highlight_key = HighlightKey::from_request(tl.highlight.as_ref(), theme_gen);
         self.spinner_lines = tl.spinner_lines;
         self.snapshot_base = tl.snapshot_base;
-        self.content_indent = tl.content_indent;
+        self.status = Some(tl.status);
         self.truncation = tl.truncation;
         self.set_lines(tl.lines);
     }
@@ -270,7 +272,7 @@ impl Segment {
             self.pending_highlight = None;
             self.spinner_lines = tl.spinner_lines;
             self.snapshot_base = tl.snapshot_base;
-            self.content_indent = tl.content_indent;
+            self.status = Some(tl.status);
         } else {
             self.apply_highlight(tl, worker, theme_gen);
         }
@@ -282,18 +284,8 @@ impl Segment {
 
     pub fn apply_highlight_result(&mut self, lines: Vec<Line<'static>>) {
         if let Some((start, end)) = self.highlight_range {
-            let indent = self.content_indent;
-            let indented: Vec<Line<'static>> = lines
-                .into_iter()
-                .map(|mut line| {
-                    if !indent.is_empty() {
-                        line.spans.insert(0, Span::raw(indent));
-                    }
-                    line
-                })
-                .collect();
-            let new_end = start + indented.len();
-            self.lines.splice(start..end, indented);
+            let new_end = start + lines.len();
+            self.lines.splice(start..end, lines);
             self.highlight_range = Some((start, new_end));
             self.shift_after(end, new_end as isize - end as isize);
             self.invalidate_height();
