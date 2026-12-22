@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use arc_swap::{ArcSwap, Guard};
+use makima_lua::{LuaPort, StateSetParams};
 use makima_storage::StateDir;
-use makima_storage::ordered_saves::OrderedSaves;
 use ratatui::style::{Color, Modifier, Style};
 use serde::Deserialize;
 use syntect::highlighting::{
@@ -13,6 +13,7 @@ use syntect::highlighting::{
 };
 
 const DEFAULT_THEME: &str = "makima";
+const THEME_NOT_SAVED: &str = "failed to persist theme name";
 /// How far `status_yolo` fades the error colour toward the background.
 const YOLO_DIM_FACTOR: f32 = 0.15;
 const RESERVED_KEYS: &[&str] = &["palette", "ui", "inherits"];
@@ -173,8 +174,8 @@ pub(crate) trait ThemesProvider: Send + Sync {
     fn persisted_name(&self) -> Option<String>;
     /// Remember the active theme in memory, without writing to disk.
     fn select(&self, name: &str);
-    /// Remember the active theme and persist it.
-    fn persist(&self, name: &str);
+    /// Remember the active theme and have `worker` store its name.
+    fn persist(&self, name: &str, worker: &LuaPort);
     /// Install `name` as the active theme and advance [`Self::generation`].
     fn install(&self, name: &str) -> Result<(), String>;
     /// The one theme epoch: every cache of theme-derived output, here and in
@@ -214,8 +215,9 @@ pub(crate) fn default_provider() -> &'static Arc<DiskThemesProvider> {
     &DEFAULT_PROVIDER
 }
 
-/// Today's behaviour, parameterised: the config themes root and the app's
-/// `StateDir`.
+/// The theme files are this client's, because they describe its terminal. So
+/// is the store that the saved name is read from: the trust question is drawn
+/// in that theme before there is a worker.
 pub(crate) struct DiskThemesProvider {
     storage: Option<StateDir>,
     themes_root: PathBuf,
@@ -223,7 +225,6 @@ pub(crate) struct DiskThemesProvider {
     /// The saved name, read from the store once (at startup, by the first
     /// theme) and kept current by `persist`, so the UI loop never reads it.
     persisted: Mutex<Option<Option<String>>>,
-    saves: OrderedSaves,
 }
 
 impl DiskThemesProvider {
@@ -237,7 +238,6 @@ impl DiskThemesProvider {
                 .unwrap_or_default(),
             current: Mutex::new(None),
             persisted: Mutex::new(None),
-            saves: OrderedSaves::default(),
         }
     }
 
@@ -258,7 +258,6 @@ impl DiskThemesProvider {
             themes_root,
             current: Mutex::new(None),
             persisted: Mutex::new(None),
-            saves: OrderedSaves::default(),
         }
     }
 }
@@ -307,14 +306,11 @@ impl ThemesProvider for DiskThemesProvider {
         *self.current.lock().unwrap() = Some(name.to_owned());
     }
 
-    fn persist(&self, name: &str) {
+    fn persist(&self, name: &str, worker: &LuaPort) {
         self.select(name);
         *self.persisted.lock().unwrap() = Some(Some(name.to_owned()));
-        if let Some(dir) = self.storage.clone() {
-            let name = name.to_owned();
-            self.saves
-                .queue(move || makima_storage::theme::persist_theme_name(&dir, &name));
-        }
+        let name = name.to_owned();
+        worker.save_state(StateSetParams::Theme { name }, THEME_NOT_SAVED);
     }
 
     fn install(&self, name: &str) -> Result<(), String> {
@@ -373,7 +369,7 @@ impl ThemesProvider for InMemoryThemesProvider {
         *self.current.lock().unwrap() = Some(name.to_owned());
     }
 
-    fn persist(&self, name: &str) {
+    fn persist(&self, name: &str, _worker: &LuaPort) {
         self.select(name);
         *self.persisted.lock().unwrap() = Some(name.to_owned());
     }
@@ -1097,6 +1093,7 @@ fn brighten_toward(style: Style, from: Color, to: Color, t: f32) -> Style {
 mod tests {
     use super::*;
     use makima_agent::test_util::{ForbidStoreCalls, GateStore, HANG_GUARD, poll_until};
+    use makima_lua::test_support::EventHandleTestExt;
     use makima_storage::store::install;
     use test_case::test_case;
 
@@ -1739,6 +1736,14 @@ background = \"#000000\"
         (tmp, provider)
     }
 
+    /// A worker that keeps its state where {provider} reads the saved name.
+    fn worker_of(provider: &DiskThemesProvider) -> LuaPort {
+        let worker = LuaPort::disconnected_for_test();
+        let state = provider.storage.clone().unwrap();
+        worker.sessions_for_test().keep_state_for_test(state);
+        worker
+    }
+
     #[test]
     fn disk_provider_loads_user_theme_first() {
         let (_tmp, p) = disk_provider_fixture();
@@ -1790,10 +1795,11 @@ background = \"#000000\"
         ];
         let (_tmp, p) = disk_provider_fixture();
         let dir = p.storage.clone().unwrap();
+        let worker = worker_of(&p);
         for name in PICKS {
-            p.persist(name);
+            p.persist(name, &worker);
         }
-        p.persist(DEFAULT_THEME);
+        p.persist(DEFAULT_THEME, &worker);
         let stored = smol::block_on(poll_until(HANG_GUARD, || {
             makima_storage::theme::read_theme_name(&dir).filter(|name| name == DEFAULT_THEME)
         }));
@@ -1805,7 +1811,7 @@ background = \"#000000\"
         const SAVED: &str = "gruvbox";
         let (_tmp, p) = disk_provider_fixture();
         let dir = p.storage.clone().unwrap();
-        makima_storage::theme::persist_theme_name(&dir, SAVED);
+        makima_storage::theme::persist_theme_name(&dir, SAVED).unwrap();
         install(
             &dir,
             Arc::new(GateStore::new(dir.store().unwrap(), |_| Ok(()))),
@@ -1828,7 +1834,7 @@ background = \"#000000\"
         );
         assert_eq!(p.persisted_name(), None);
         let ui = ForbidStoreCalls::on_this_thread();
-        p.persist("gruvbox");
+        p.persist("gruvbox", &worker_of(&p));
         assert_eq!(p.persisted_name().as_deref(), Some("gruvbox"));
         assert_eq!(p.current_name().as_deref(), Some("gruvbox"));
         assert_eq!(p.current_theme_name(), "gruvbox");

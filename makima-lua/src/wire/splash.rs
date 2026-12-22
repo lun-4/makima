@@ -223,6 +223,7 @@ pub(super) struct SplashReceiver(Option<Receiving>);
 
 struct Receiving {
     show: u64,
+    asked: SplashShow,
     shown: ShownSplash,
     frames: flume::Sender<SplashLines>,
 }
@@ -235,6 +236,7 @@ impl SplashReceiver {
             SplashCall::Show { show, frames } => {
                 self.0 = Some(Receiving {
                     show: show.show,
+                    asked: show.clone(),
                     shown: ShownSplash::default(),
                     frames,
                 });
@@ -252,6 +254,15 @@ impl SplashReceiver {
                 encode_notification(SPLASH_HIDE, &SplashHide { show }).map(Some)
             }
         }
+    }
+
+    /// Asks another connection for the splash that is up.
+    pub(super) fn show_again(&mut self) -> Result<Option<String>, CodecError> {
+        let Some(current) = &mut self.0 else {
+            return Ok(None);
+        };
+        current.shown = ShownSplash::default();
+        encode_notification(SPLASH_SHOW, &current.asked).map(Some)
     }
 
     /// Hands a frame to the UI. Answers what to tell the worker right away.

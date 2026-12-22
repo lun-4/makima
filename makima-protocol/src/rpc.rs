@@ -19,7 +19,10 @@ pub const NO_CLIENT_ATTACHED: &str = "no client attached";
 
 pub const RESULT_AND_ERROR: &str = "a response has either a result or an error, not both";
 pub const NOT_A_MESSAGE: &str = "neither a request, a notification nor a response";
-const LINE_END: char = '\n';
+pub const LINE_END: char = '\n';
+/// The longest line either end sends or reads. Any record that the store
+/// protocol carries fits twice.
+pub const MAX_FRAME_BYTES: usize = 128 << 20;
 
 #[derive(Debug, Error)]
 #[error("malformed worker protocol message: {0}")]

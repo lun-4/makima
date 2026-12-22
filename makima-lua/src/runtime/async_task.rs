@@ -330,6 +330,7 @@ pub(super) fn spawn_async_task(
             if owner.delegated_tool.is_some() {
                 cell.mutation_owner = Some(Arc::clone(&owner_handle));
             }
+            cell.client = owner.client;
             cell.set_plugin_origin(owner.plugin_origin.clone());
             cell.plugin_owner = owner.plugin_owner.clone();
         }

@@ -60,6 +60,8 @@ pub(super) enum Wake {
     Ask(usize, AskNews),
     Approval(usize, ApprovalNews),
     Command(usize, CommandEvent),
+    /// See [`SessionNews::Resumed`].
+    Resumed(usize),
     Actor(usize, ActorEvent),
     Shell(usize, ShellEvent),
     /// Something the session shows changed without an event.
@@ -74,6 +76,7 @@ impl Wake {
             SessionNews::Ask(news) => Self::Ask(index, news),
             SessionNews::Approval(news) => Self::Approval(index, news),
             SessionNews::Command(event) => Self::Command(index, event),
+            SessionNews::Resumed => Self::Resumed(index),
         }
     }
 }

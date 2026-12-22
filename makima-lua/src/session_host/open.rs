@@ -3,6 +3,9 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
+use makima_agent::AgentId;
+use makima_agent::journal::SessionJournalSnapshot;
+use makima_agent::plan_state::working_plan;
 use makima_agent::session::recovery::OpenSessionError;
 use makima_agent::session::writer::StoredSession;
 use makima_agent::session::{PrepareOptions, ResetSeed, SessionSource, set_title};
@@ -366,8 +369,9 @@ impl SessionHost {
         if in_place_of == Some(id) {
             return self.reopen(ctx, id);
         }
-        if let Some(runtime) = self.0.runtimes.lock_unpoisoned().get(&id) {
-            return Ok(describe(runtime, Vec::new()));
+        let open = self.0.runtimes.lock_unpoisoned().get(&id).map(Shown::of);
+        if let Some(open) = open {
+            return Ok(open.describe(Vec::new()));
         }
         let source = SessionSource::Existing(id);
         if matches!(reason, OpenReason::Startup | OpenReason::Reload) {
@@ -402,7 +406,8 @@ impl SessionHost {
             });
         let replaced = replaced.map(|(old, warnings)| {
             self.retire_replaced(old, false);
-            (describe(&current, warnings), self.serve_runtime(&current))
+            let opened = Shown::of(&current).describe(warnings);
+            (opened, self.serve_runtime(&current))
         });
         self.0.runtimes.lock_unpoisoned().insert(id, current);
         let (opened, ()) = replaced?;
@@ -497,7 +502,7 @@ impl SessionHost {
         let runtime = publish_claimed(ctx, prepared)?;
         let opened = OpenedSession {
             resumed,
-            ..describe(&runtime, warnings)
+            ..Shown::of(&runtime).describe(warnings)
         };
         self.serve_runtime(&runtime);
         let mut runtimes = self.0.runtimes.lock_unpoisoned();
@@ -578,13 +583,45 @@ fn shown_warnings(prepared: &PreparedSessionRuntime, warning: Option<String>) ->
     restored.into_iter().flatten().chain(warning).collect()
 }
 
-pub(super) fn describe(runtime: &SessionRuntime, warnings: Vec<String>) -> OpenedSession {
-    OpenedSession {
-        session_id: runtime.id(),
-        root: runtime.session.root().id(),
-        resumed: super::session_has_content(&runtime.projection()),
-        warnings,
+/// What a client is told of a runtime, taken from it so that nobody waits for
+/// the disk with the runtimes locked.
+pub(super) struct Shown {
+    session_id: MakimaId,
+    root: AgentId,
+    projection: Arc<SessionJournalSnapshot>,
+}
+
+impl Shown {
+    pub(super) fn of(runtime: &SessionRuntime) -> Self {
+        Self {
+            session_id: runtime.id(),
+            root: runtime.session.root().id(),
+            projection: runtime.projection(),
+        }
     }
+
+    /// Blocks on the disk.
+    pub(super) fn describe(self, warnings: Vec<String>) -> OpenedSession {
+        let Self {
+            session_id,
+            root,
+            projection,
+        } = self;
+        OpenedSession {
+            session_id,
+            root,
+            resumed: super::session_has_content(&projection),
+            plan_missing: plan_missing(&projection),
+            warnings,
+        }
+    }
+}
+
+fn plan_missing(projection: &SessionJournalSnapshot) -> bool {
+    let view = projection.fold().ok();
+    view.zip(projection.root_agent_id())
+        .and_then(|(view, root)| working_plan(&view, root))
+        .is_some_and(|path| !path.exists())
 }
 
 fn session_row(summary: SessionSummary) -> SessionRow {

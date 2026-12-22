@@ -173,6 +173,7 @@ fn next_ask(client: &SessionClient) -> AskNews {
         SessionNews::Agent(envelope) => panic!("{NOT_ASKED}, got {:?}", envelope.event),
         SessionNews::Approval(news) => panic!("{NOT_ASKED}, got {news:?}"),
         SessionNews::Command(event) => panic!("{NOT_ASKED}, got {event:?}"),
+        SessionNews::Resumed => panic!("{NOT_ASKED}"),
     }
 }
 
@@ -220,7 +221,10 @@ fn an_ask_reaches_the_client_and_its_answer_the_agent(wire: bool, kind: Kind) {
             SessionNews::Agent(envelope) => {
                 assert!(matches!(envelope.event, AgentEvent::QueueSettled));
             }
-            SessionNews::Ask(_) | SessionNews::Approval(_) | SessionNews::Command(_) => {
+            SessionNews::Ask(_)
+            | SessionNews::Approval(_)
+            | SessionNews::Command(_)
+            | SessionNews::Resumed => {
                 panic!("{NOT_ASKED}")
             }
         }
@@ -523,7 +527,7 @@ fn an_open_ask_keeps_a_worker_alive_that_lost_its_client_and_its_host() {
         .send(request(1, SUBSCRIBE, json!({ "session_id": SESSION })))
         .unwrap();
     let end = HostEnd::from(actions).with_sessions(sessions);
-    let mut worker = Box::pin(Worker::new(end, from_client, to_client).serve());
+    let mut worker = Box::pin(Worker::with_lines(end, from_client, to_client).serve());
     in_time(or(
         async {
             (&mut worker).await;
@@ -545,4 +549,26 @@ fn an_open_ask_keeps_a_worker_alive_that_lost_its_client_and_its_host() {
     );
     drop(pending);
     in_time(worker);
+}
+
+/// What a command asks is for the client that ran it.
+#[test]
+fn a_command_is_answered_by_the_client_it_asked_alone() {
+    let hub = Asks::default();
+    let router = AnswerRouter::default();
+    let [asked, _other] = [(LAPTOP, LAPTOP_NAME), (PHONE, PHONE_NAME)]
+        .map(|(client, name)| hub.attach(client, name, SESSION, router.clone()));
+    let (reply, answered) = flume::bounded(1);
+    let request = asked.expect(reply);
+    let refusal = |text: &str| {
+        let error = RpcError::new(METHOD_NOT_FOUND, text);
+        Response::error(Some(request.clone()), error)
+    };
+
+    hub.respond(PHONE, refusal(PHONE_NAME));
+    assert!(answered.is_empty());
+    hub.respond(LAPTOP, refusal(LAPTOP_NAME));
+
+    let error = answered.try_recv().unwrap().unwrap_err();
+    assert!(error.to_string().contains(LAPTOP_NAME), "{error}");
 }

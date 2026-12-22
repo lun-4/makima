@@ -209,9 +209,9 @@ fn a_click_on_a_cold_call_comes_back_as_a_fresh_body(detached: bool) {
 fn an_appearance_installs_only_a_theme_of_its_own(own_theme: bool, expected: Rgb) {
     let (requests, _requests) = flume::unbounded();
     let host = hostless_handle(requests.clone(), requests);
-    let mut worker = HostBridge::new(host, SessionHost::default(), own_theme, |_| {});
+    let mut worker = HostBridge::new(host, SessionHost::default(), own_theme);
     let sent = wire_appearance(&themed(RED), ToolOutputLines::DEFAULT).unwrap();
     set_theme(themed(BLUE));
-    worker.perform(HostCall::Appearance(Box::new(sent)));
+    worker.perform(None, HostCall::Appearance(Box::new(sent)));
     assert_eq!(current_theme().colors().get(ACCENT), Some(&expected));
 }

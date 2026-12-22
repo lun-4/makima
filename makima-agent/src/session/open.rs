@@ -47,8 +47,7 @@ use crate::session::writer::{SessionWriter, StoredSession, WriterStatus};
 use crate::tools::offload::{OffloadCleanup, OffloadStore};
 use crate::tools::{FileWriteLocks, ToolContext};
 use crate::{
-    AgentId, AgentManagerHandle, AgentRef, CancelToken, Envelope, SessionMailbox, SharedMessages,
-    TurnId,
+    AgentManagerHandle, AgentRef, CancelToken, Envelope, SessionMailbox, SharedMessages, TurnId,
 };
 
 use super::{AnswerRouter, ResetSeed, SessionEventPump};
@@ -546,7 +545,7 @@ pub async fn prepare(
             let guard = lease.publication_guard();
             (stored, guard, Some(lease), None, None)
         };
-        let root = stored.root_agent_id().unwrap_or_else(AgentId::generate);
+        let root = stored.root_or_new();
         stored.bind_root_id(root)?;
         adopt_legacy_queue(&mut stored, root)?;
         let carries_config = stored

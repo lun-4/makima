@@ -16,6 +16,7 @@ use makima_lua::{
     BarReader, CloseReason, HintReader, KeymapReader, LuaPort, McpReader, OpenParams,
     OpenedSession, SessionClient, ToastReader, ToolHeader,
 };
+#[cfg(test)]
 use makima_storage::StateDir;
 use tracing::warn;
 
@@ -32,8 +33,8 @@ const NO_CONFIG_ERR: &str = "the worker did not describe the session it opened";
 /// What every tab is made with.
 #[derive(Clone)]
 pub(super) struct TabCtx {
-    /// Of this client, for its input history, recent models and trusted
-    /// folders. Sessions are the worker's.
+    /// The worker's, for tests that look past the client.
+    #[cfg(test)]
     pub(super) storage: StateDir,
     pub(super) config: AgentConfig,
     pub(super) ui_config: UiConfig,
@@ -119,6 +120,7 @@ impl TabCtx {
             session_id,
             root,
             resumed: _,
+            plan_missing,
             warnings,
         } = opened;
         let projection = client.projection()?;
@@ -128,7 +130,7 @@ impl TabCtx {
             config,
             &self.config,
             projection,
-            self.storage.clone(),
+            plan_missing,
             self.mcp_reader.clone(),
             self.keymap_reader.clone(),
             self.hint_reader.clone(),

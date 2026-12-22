@@ -1,6 +1,7 @@
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent};
+use makima_lua::{LuaPort, WalkStatus};
 use makima_match::{
     CompletionMatch, CompletionMatchOptions, compare_completion_matches, completion_match,
 };
@@ -15,9 +16,7 @@ use crate::app::Notice;
 use crate::click::{ClickTarget, HitTarget, PickerId, ScrollOwner};
 use crate::components::Overlay;
 use crate::components::coherent_completion::{CoherentCompletion, Publication};
-use crate::components::file_walker::{
-    FileWalker, WALKER_CRASHED_MSG, WalkStatus, normalize_file_query,
-};
+use crate::components::file_walker::{FileWalker, WALKER_CRASHED_MSG, normalize_file_query};
 use crate::components::keybindings::key;
 use crate::components::list_view::{
     ListViewport, SearchLine, indented, match_row, no_matches_line,
@@ -69,14 +68,16 @@ struct Session {
 }
 
 pub struct FilePickerModal {
+    worker: LuaPort,
     scrollbar_hit: Option<ScrollbarHit>,
     row_hits: Vec<(Rect, usize)>,
     session: Option<Session>,
 }
 
 impl FilePickerModal {
-    pub fn new() -> Self {
+    pub fn new(worker: LuaPort) -> Self {
         Self {
+            worker,
             scrollbar_hit: None,
             row_hits: Vec::new(),
             session: None,
@@ -86,12 +87,8 @@ impl FilePickerModal {
     pub fn open(&mut self, cwd: &str) {
         self.close();
 
-        let Some(walker) = FileWalker::spawn(cwd) else {
-            return;
-        };
-
         self.session = Some(Session {
-            walker,
+            walker: FileWalker::spawn(&self.worker, cwd),
             publication: CoherentCompletion::default(),
             matches: Vec::new(),
             coarse_match_count: 0,
@@ -525,6 +522,7 @@ mod tests {
     use super::*;
     use crate::repaint::expect::{OWED, QUIET};
     use crossterm::event::{KeyEventKind, KeyEventState, KeyModifiers};
+    use makima_lua::test_support::EventHandleTestExt;
     use nucleo::{Config, Nucleo, Utf32String};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -652,7 +650,7 @@ mod tests {
     }
 
     fn pending_picker() -> (FilePickerModal, flume::Sender<()>) {
-        let mut picker = FilePickerModal::new();
+        let mut picker = FilePickerModal::new(LuaPort::disconnected_for_test());
         let notify = Arc::new(|| {});
         let nucleo = Nucleo::new(Config::DEFAULT.match_paths(), notify, None, 1);
         let (done_tx, done_rx) = flume::bounded(1);
@@ -1134,7 +1132,7 @@ mod tests {
 
     #[test]
     fn handle_paste_returns_false_when_closed() {
-        let mut picker = FilePickerModal::new();
+        let mut picker = FilePickerModal::new(LuaPort::disconnected_for_test());
         assert!(!picker.handle_paste("test"));
     }
 

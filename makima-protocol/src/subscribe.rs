@@ -14,6 +14,10 @@ pub struct SubscribeParams {
     /// rewritten, and the replay starts over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_version: Option<u32>,
+    /// The client holds the session's tools back already, as with
+    /// [`SESSION_HOLD`](crate::method::SESSION_HOLD).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 /// Sent once the client has every record up to the live ones. Both fields are

@@ -424,7 +424,7 @@ fn only_a_changed_surface_is_sent(method: &str) {
     let (_to_worker, from_client) = flume::unbounded();
     let end = host.end();
     thread::spawn(move || {
-        smol::block_on(Worker::new(end, from_client, to_client).serve());
+        smol::block_on(Worker::with_lines(end, from_client, to_client).serve());
     });
     // The worker looks at every surface before it sends an action, so a
     // notice marks the point where whatever was due has been sent.

@@ -210,6 +210,24 @@ pub fn plan_entries(view: &SessionStateView) -> Result<PlanSlot, String> {
     )
 }
 
+/// The plan file that {agent} goes on with, by its saved configuration or,
+/// from before sessions had one, by its plan entry.
+pub fn working_plan(view: &SessionStateView, agent: AgentId) -> Option<PathBuf> {
+    let config = view
+        .scopes
+        .get(&Some(agent))
+        .and_then(|scope| scope.config.as_ref());
+    match config {
+        Some(config) => (ModeId::parse(&config.mode.id) == ModeId::Plan)
+            .then(|| config.mode.restrict_write_to.clone())
+            .flatten(),
+        None => {
+            let mut entries = plan_entries(view).unwrap_or_default();
+            entries.remove(&agent).map(|entry| entry.path)
+        }
+    }
+}
+
 pub fn content_sha256(content: &str) -> String {
     format!("{:x}", Sha256::digest(content.as_bytes()))
 }

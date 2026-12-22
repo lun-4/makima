@@ -1,23 +1,25 @@
 //! The client's side: rebuilds each [`UiAction`] with buffers and channels of
 //! its own, and sends back what the UI does with them.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use std::{fs, io};
 
+use makima_agent::journal::Cursor;
 use makima_protocol::method::{
     BAR, COMMANDS_LIST, HINTS, KEYMAPS, MCP_LIST, MODES_LIST, SESSION_SYNC, SPLASH_UPDATE, STORAGE,
-    SUBSCRIBE, TOAST, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE, WIN_COMMAND, WIN_EVENT, WIN_OPEN,
-    WIN_RESYNC, WIN_UPDATE, WORKER_NOTICE,
+    SUBSCRIBE, SYNC, TOAST, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE, UNSUBSCRIBED, WIN_COMMAND,
+    WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE, WORKER_NOTICE,
 };
 use makima_protocol::mode::ModeList;
 use makima_protocol::rpc::{
     CodecError, INTERNAL_ERROR, Message, Notification, Request, RequestId, Response, RpcError,
 };
 use makima_protocol::session::{SESSION_REFUSED_CODE, SessionReply};
-use makima_protocol::subscribe::{SessionParams, SubscribeParams};
+use makima_protocol::subscribe::{SessionParams, SubscribeParams, SubscribeResult};
 use makima_protocol::window::{
     WindowCommandParams, WindowEvent, WindowEventParams, WindowId, WindowOpen, WindowResync,
     WindowUpdate,
@@ -25,17 +27,20 @@ use makima_protocol::window::{
 use makima_protocol::{key, status, ui};
 use serde::Serialize;
 use serde_json::{Value, from_value};
+use smol::Timer;
 use smol::future::or;
 use tempfile::TempDir;
 
 use super::asks::is_ask;
-use super::call::{ClickedChats, HostCall, PendingAnswer};
+use super::call::{ClickedChats, HostCall, HostRequest, PendingAnswer};
 use super::convert::command::menu;
 use super::convert::{list_picker, win_command, wire_event};
+use super::link::{Outbound, Peer};
 use super::port::{CallInbox, LuaPort, PortMessage};
 use super::session::{SessionReceiver, Subscribing, is_session_method, named_session};
 use super::session_call::{Outgoing, SessionCall};
 use super::shown::ShownBuffer;
+use super::socket::{DialError, Dialer};
 use super::splash::SplashReceiver;
 use super::surface::Surfaces;
 use super::{Tasks, encode_error, encode_notification, encode_result, next_done, unknown_method};
@@ -44,14 +49,29 @@ use crate::published::Published;
 use crate::{UiAction, WinCommand, WinEvent};
 
 const NO_COPY: &str = "no local copy to edit";
+/// Before each attempt to get back to a worker. The frontend waits meanwhile,
+/// so it gives up after a few seconds.
+const REDIAL_DELAYS: [Duration; 7] = [
+    Duration::ZERO,
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+    Duration::from_millis(1600),
+    Duration::from_millis(3200),
+];
 
 pub(super) struct Client {
-    worker: flume::Receiver<String>,
-    out: flume::Sender<String>,
+    worker: Peer,
+    /// Gets back to a worker behind a socket.
+    dialer: Option<Dialer>,
+    /// Since the worker last had everything again.
+    redials: usize,
     ui: flume::Sender<UiAction>,
     /// Closes when the frontend is gone.
     detached: flume::Receiver<Infallible>,
     windows: HashMap<WindowId, ShownWindow>,
+    last_window: u64,
     splash: SplashReceiver,
     tasks: Tasks<TaskDone>,
     /// What the UI reads, which this client alone writes.
@@ -65,16 +85,32 @@ pub(super) struct Client {
     sessions: HashMap<String, (u64, SessionReceiver)>,
     /// The session that each of its open requests is about.
     session_requests: HashMap<RequestId, String>,
+    /// What a worker that comes back has to hear again, by method.
+    retained: BTreeMap<&'static str, String>,
+    resuming: HashMap<RequestId, Resuming>,
+    /// The sessions whose agents this client let run.
+    activated: HashSet<String>,
+}
+
+/// What a request after a lost connection was for.
+enum Resuming {
+    Subscribed(String),
+    /// The session's stream sent all it had by then.
+    Settled(String),
+    /// So did the worker.
+    Everything,
 }
 
 struct ShownWindow {
+    /// Tells it apart from an earlier one with the same id.
+    opened: u64,
     shown: ShownBuffer,
     commands: flume::Sender<WinCommand>,
 }
 
 enum TaskDone {
     Answered(Result<String, CodecError>),
-    WindowClosed(WindowId),
+    WindowClosed(WindowId, u64),
 }
 
 enum Wake {
@@ -83,21 +119,24 @@ enum Wake {
     Port(PortMessage),
     Detached,
     Disconnected,
+    PortClosed,
 }
 
 impl Client {
     pub(super) fn new(
-        worker: flume::Receiver<String>,
-        out: flume::Sender<String>,
+        worker: Peer,
+        dialer: Option<Dialer>,
         ui: flume::Sender<UiAction>,
         detached: flume::Receiver<Infallible>,
     ) -> Self {
         Self {
             worker,
-            out,
+            dialer,
+            redials: 0,
             ui,
             detached,
             windows: HashMap::new(),
+            last_window: 0,
             splash: SplashReceiver::default(),
             tasks: Tasks::new(),
             surfaces: Surfaces::empty(),
@@ -108,6 +147,9 @@ impl Client {
             pending: HashMap::new(),
             sessions: HashMap::new(),
             session_requests: HashMap::new(),
+            retained: BTreeMap::new(),
+            resuming: HashMap::new(),
+            activated: HashSet::new(),
         }
     }
 
@@ -119,9 +161,14 @@ impl Client {
         self.calls.port(Arc::clone(&self.modes))
     }
 
-    /// Handles what the worker has sent so far, without waiting for more.
+    /// Returns once the client has everything that the worker shows a new one.
     pub(super) async fn catch_up(&mut self) -> Result<(), CodecError> {
-        while let Ok(line) = self.worker.try_recv() {
+        let (reply, caught_up) = flume::bounded(1);
+        self.on_port_message(PortMessage::Request(HostRequest::Sync { reply }))?;
+        while let Err(flume::TryRecvError::Empty) = caught_up.try_recv() {
+            let Some(line) = self.worker.lines.next().await else {
+                return Ok(());
+            };
             self.on_line(&line).await?;
         }
         Ok(())
@@ -132,24 +179,168 @@ impl Client {
             let handled = match self.next_wake().await {
                 Wake::Line(line) => self.on_line(&line).await,
                 Wake::Port(message) => self.on_port_message(message),
-                Wake::Detached => {
-                    if let Err(error) = self.flush_calls() {
-                        tracing::error!(%error, "last calls did not encode");
-                    }
-                    return;
-                }
+                Wake::Detached => return self.leave().await,
                 Wake::Task(TaskDone::Answered(line)) => line.map(|line| self.send(line)),
-                Wake::Task(TaskDone::WindowClosed(win)) => {
-                    self.windows.remove(&win);
+                Wake::Task(TaskDone::WindowClosed(win, opened)) => {
+                    self.windows
+                        .retain(|id, window| *id != win || window.opened != opened);
                     Ok(())
                 }
-                Wake::Disconnected => return,
+                Wake::Disconnected => {
+                    if !self.reconnect().await {
+                        return;
+                    }
+                    self.resume()
+                }
+                Wake::PortClosed => return,
             };
             if let Err(error) = handled {
                 tracing::error!(%error, "worker protocol failed, leaving the worker");
                 return;
             }
         }
+    }
+
+    /// Sends the last calls, and waits until they are out.
+    async fn leave(mut self) {
+        if let Err(error) = self.flush_calls() {
+            tracing::error!(%error, "last calls did not encode");
+        }
+        self.worker.out.close();
+        if let Some(sent) = &self.worker.sent {
+            let _ = sent.recv_async().await;
+        }
+    }
+
+    /// Fails what the lost worker was to answer, and gets back to it. False
+    /// when that is no use, or the frontend is gone meanwhile.
+    async fn reconnect(&mut self) -> bool {
+        let Some(dialer) = &self.dialer else {
+            return false;
+        };
+        for (_, answer) in self.pending.drain() {
+            // Whoever subscribes learns that it failed.
+            if let PendingAnswer::Subscribed(mirror, _) = answer {
+                self.sessions
+                    .retain(|_, (_, receiver)| !Arc::ptr_eq(&receiver.mirror(), &mirror));
+            }
+        }
+        self.session_requests.clear();
+        self.resuming.clear();
+        for (_, receiver) in self.sessions.values_mut() {
+            receiver.disconnected();
+        }
+        for (_, window) in self.windows.drain() {
+            let _ = window.commands.send(WinCommand::Close);
+        }
+        while let Some(delay) = REDIAL_DELAYS.get(self.redials) {
+            self.redials += 1;
+            let dialed = or(
+                async {
+                    let _ = self.detached.recv_async().await;
+                    None
+                },
+                async {
+                    Timer::after(*delay).await;
+                    Some(dialer.dial().await)
+                },
+            )
+            .await;
+            match dialed {
+                Some(Ok(worker)) => {
+                    tracing::info!(attempt = self.redials, "connected to the worker again");
+                    self.worker = worker;
+                    return true;
+                }
+                Some(Err(error @ DialError::Refused(_))) => {
+                    tracing::error!(%error, "leaving the worker");
+                    return false;
+                }
+                Some(Err(error)) => {
+                    tracing::warn!(%error, attempt = self.redials, "the worker is not back yet");
+                }
+                None => return false,
+            }
+        }
+        tracing::error!("the worker did not come back, leaving it");
+        false
+    }
+
+    /// Tells a worker that is back what it forgot, and goes on with every
+    /// session where its records ended.
+    fn resume(&mut self) -> Result<(), CodecError> {
+        for line in self.retained.values() {
+            self.send(line.clone());
+        }
+        if let Some(line) = self.splash.show_again()? {
+            self.send(line);
+        }
+        let sessions: Vec<_> = self
+            .sessions
+            .iter()
+            .map(|(session, (_, receiver))| {
+                (session.clone(), receiver.cursor(), receiver.is_held())
+            })
+            .collect();
+        for (session_id, cursor, held) in sessions {
+            let id = self.next_request();
+            let line = encode_subscribe(id.clone(), session_id.clone(), cursor, held)?;
+            self.resuming
+                .insert(id, Resuming::Subscribed(session_id.clone()));
+            self.send(line);
+            // The first one may be lost, and a second one does nothing.
+            if self.activated.contains(&session_id) {
+                let session_id = session_id.clone();
+                self.send(HostCall::Activate { session_id }.encode()?);
+            }
+            let id = self.next_request();
+            let line = encode_sync(id.clone(), session_id.clone())?;
+            self.resuming.insert(id, Resuming::Settled(session_id));
+            self.send(line);
+        }
+        let id = self.next_request();
+        let line = Message::Request(Request::new(id.clone(), SYNC, &())?).encode()?;
+        self.resuming.insert(id, Resuming::Everything);
+        self.send(line);
+        Ok(())
+    }
+
+    fn on_resumed(&mut self, resuming: Resuming, response: Response) {
+        match resuming {
+            Resuming::Subscribed(session) => {
+                let subscribed = response
+                    .into_result::<SubscribeResult>()
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| match self.sessions.get(&session) {
+                        Some((_, receiver)) => receiver
+                            .mirror()
+                            .caught_up(result)
+                            .map_err(|error| error.to_string()),
+                        None => Ok(()),
+                    });
+                if let Err(error) = subscribed {
+                    tracing::warn!(%error, session, "a session does not go on");
+                    self.end_session(&session);
+                }
+            }
+            Resuming::Settled(session) => {
+                if let Some((_, receiver)) = self.sessions.get_mut(&session) {
+                    receiver.resumed();
+                }
+            }
+            Resuming::Everything => {}
+        }
+        if self.resuming.is_empty() {
+            self.redials = 0;
+        }
+    }
+
+    /// The frontend learns of it from the end of the session's events.
+    fn end_session(&mut self, session_id: &str) {
+        self.sessions.remove(session_id);
+        self.activated.remove(session_id);
+        self.session_requests
+            .retain(|_, session| session != session_id);
     }
 
     async fn next_wake(&mut self) -> Wake {
@@ -170,21 +361,22 @@ impl Client {
             or(
                 async {
                     worker
-                        .recv_async()
+                        .lines
+                        .next()
                         .await
                         .map_or(Wake::Disconnected, Wake::Line)
                 },
                 or(async { Wake::Task(next_done(tasks).await) }, async {
-                    calls.next().await.map_or(Wake::Disconnected, Wake::Port)
+                    calls.next().await.map_or(Wake::PortClosed, Wake::Port)
                 }),
             ),
         )
         .await
     }
 
-    /// A worker that is gone shows up as a closed packet channel.
+    /// A worker that is gone shows up as the end of its lines.
     fn send(&self, line: String) {
-        let _ = self.out.send(line);
+        self.worker.out.send(line);
     }
 
     /// An action the UI is not there to take is dropped with its channels,
@@ -196,7 +388,15 @@ impl Client {
     fn on_port_message(&mut self, message: PortMessage) -> Result<(), CodecError> {
         match message {
             PortMessage::Call(call) => {
-                self.send(call.encode()?);
+                if let HostCall::Activate { session_id } = &call {
+                    self.activated.insert(session_id.clone());
+                }
+                let retained = self.dialer.is_some().then(|| call.retained()).flatten();
+                let line = call.encode()?;
+                if let Some(method) = retained {
+                    self.retained.insert(method, line.clone());
+                }
+                self.send(line);
             }
             PortMessage::Click { click, sink } => {
                 self.clicked.clicked(click.body.agent, sink);
@@ -216,10 +416,9 @@ impl Client {
             PortMessage::Subscribe(subscribing) => self.subscribe(*subscribing)?,
             PortMessage::SyncSession { session_id, reply } => {
                 let id = self.next_request();
-                let request =
-                    Request::new(id.clone(), SESSION_SYNC, &SessionParams { session_id })?;
+                let line = encode_sync(id.clone(), session_id)?;
                 self.pending.insert(id, PendingAnswer::Sync(reply));
-                self.send(Message::Request(request).encode()?);
+                self.send(line);
             }
             PortMessage::Session {
                 session_id,
@@ -255,9 +454,7 @@ impl Client {
                     .get(&session_id)
                     .is_some_and(|(current, _)| *current == subscription)
                 {
-                    self.sessions.remove(&session_id);
-                    self.session_requests
-                        .retain(|_, session| *session != session_id);
+                    self.end_session(&session_id);
                     self.send(encode_notification(
                         UNSUBSCRIBE,
                         &SessionParams { session_id },
@@ -281,12 +478,7 @@ impl Client {
             reply,
         } = subscribing;
         let id = self.next_request();
-        let params = SubscribeParams {
-            session_id: session_id.clone(),
-            after_ord: None,
-            log_version: None,
-        };
-        let line = Message::Request(Request::new(id.clone(), SUBSCRIBE, &params)?).encode()?;
+        let line = encode_subscribe(id.clone(), session_id.clone(), None, false)?;
         self.pending
             .insert(id, PendingAnswer::Subscribed(receiver.mirror(), reply));
         self.sessions.insert(session_id, (subscription, receiver));
@@ -324,10 +516,18 @@ impl Client {
     fn on_ask(&mut self, request: Request) -> Result<(), CodecError> {
         let id = request.id.clone();
         let session = named_session(&request.params).map(str::to_owned);
+        let mut early = None;
         let asked = match session.and_then(|session| self.sessions.get_mut(&session)) {
-            Some((_, receiver)) => receiver.asked(request),
+            Some((_, receiver)) => {
+                let asked = receiver.asked(request);
+                early = receiver.early_answer();
+                asked
+            }
             None => Err(RpcError::no_client_attached()),
         };
+        if let Some(answer) = early {
+            self.send(answer?);
+        }
         if let Err(error) = asked {
             tracing::warn!(%error, "an ask is not shown");
             self.send(encode_error(id, error)?);
@@ -339,7 +539,9 @@ impl Client {
         let Some(id) = &response.id else {
             return tracing::warn!("response to no request");
         };
-        if let Some(session) = self.session_requests.remove(id) {
+        if let Some(resuming) = self.resuming.remove(id) {
+            self.on_resumed(resuming, response);
+        } else if let Some(session) = self.session_requests.remove(id) {
             if let Some((_, receiver)) = self.sessions.get_mut(&session) {
                 receiver.on_response(response);
             }
@@ -412,6 +614,10 @@ impl Client {
                 {
                     let _ = window.commands.send(command);
                 }
+            }
+            UNSUBSCRIBED => {
+                let SessionParams { session_id } = from_value(params)?;
+                self.end_session(&session_id);
             }
             UI_ACTION => match from_value(params)? {
                 ui::UiAction::Notice { text, level } => self.show(UiAction::Notice {
@@ -564,7 +770,16 @@ impl Client {
         let buf = shown.lines();
         let (event_tx, events) = flume::unbounded();
         let (commands, cmd_rx) = flume::unbounded();
-        self.windows.insert(win, ShownWindow { shown, commands });
+        self.last_window += 1;
+        let opened = self.last_window;
+        self.windows.insert(
+            win,
+            ShownWindow {
+                opened,
+                shown,
+                commands,
+            },
+        );
         self.show(UiAction::OpenWin {
             buf,
             config: config.into(),
@@ -572,8 +787,12 @@ impl Client {
             event_tx,
             cmd_rx,
         });
-        self.tasks
-            .push(Box::pin(forward_events(win, events, self.out.clone())));
+        self.tasks.push(Box::pin(forward_events(
+            win,
+            opened,
+            events,
+            self.worker.out.clone(),
+        )));
     }
 
     fn update_window(&mut self, params: WindowUpdate) -> Result<(), CodecError> {
@@ -590,6 +809,30 @@ impl Client {
     }
 }
 
+fn encode_subscribe(
+    id: RequestId,
+    session_id: String,
+    cursor: Option<Cursor>,
+    held: bool,
+) -> Result<String, CodecError> {
+    let params = SubscribeParams {
+        session_id,
+        after_ord: cursor.map(|cursor| cursor.after_ord),
+        log_version: cursor.and_then(|cursor| cursor.log_version),
+        held,
+    };
+    Message::Request(Request::new(id, SUBSCRIBE, &params)?).encode()
+}
+
+fn encode_sync(id: RequestId, session_id: String) -> Result<String, CodecError> {
+    Message::Request(Request::new(
+        id,
+        SESSION_SYNC,
+        &SessionParams { session_id },
+    )?)
+    .encode()
+}
+
 fn answered(id: RequestId, result: Result<impl Serialize, RpcError>) -> TaskDone {
     TaskDone::Answered(match result {
         Ok(result) => encode_result(id, &result),
@@ -601,8 +844,9 @@ fn answered(id: RequestId, result: Result<impl Serialize, RpcError>) -> TaskDone
 /// even when the UI dropped it without a word.
 async fn forward_events(
     win: WindowId,
+    opened: u64,
     events: flume::Receiver<WinEvent>,
-    out: flume::Sender<String>,
+    out: Outbound,
 ) -> TaskDone {
     loop {
         let event = events.recv_async().await.unwrap_or(WinEvent::Close);
@@ -611,13 +855,11 @@ async fn forward_events(
         };
         let closed = event == WindowEvent::Close;
         match encode_notification(WIN_EVENT, &WindowEventParams { win, event }) {
-            Ok(line) => {
-                let _ = out.send(line);
-            }
+            Ok(line) => out.send(line),
             Err(error) => tracing::error!(%error, ?win, "window event did not encode"),
         }
         if closed {
-            return TaskDone::WindowClosed(win);
+            return TaskDone::WindowClosed(win, opened);
         }
     }
 }

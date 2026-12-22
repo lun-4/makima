@@ -1,10 +1,10 @@
 use color_eyre::Result;
 #[cfg(test)]
 use std::path::Path;
+#[cfg(test)]
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use makima_agent::ModeId;
 #[cfg(test)]
 use makima_agent::actor::AgentContextSnapshot;
 #[cfg(test)]
@@ -78,36 +78,45 @@ const PLAN_FILE_MISSING_WARNING: &str = "Plan file was deleted \u{2014} started 
 impl SessionState {
     #[cfg(test)]
     pub fn from_session(session: &AppSession) -> Result<Self> {
-        Self::from_projection(SessionJournal::from_session(session)?.projection())
+        let projection = SessionJournal::from_session(session)?.projection();
+        let plan_missing = Self::plan_missing(&projection);
+        Self::from_projection(projection, plan_missing)
     }
 
-    pub(crate) fn from_projection(projection: Arc<SessionJournalSnapshot>) -> Result<Self> {
+    /// What the worker says of {projection} when it opens the session.
+    #[cfg(test)]
+    pub fn plan_missing(projection: &SessionJournalSnapshot) -> bool {
+        let view = projection.fold().unwrap();
+        projection
+            .root_agent_id()
+            .and_then(|root| plan_state::working_plan(&view, root))
+            .is_some_and(|path| !path.exists())
+    }
+
+    /// {plan_missing} is the worker's word on the file of the saved plan.
+    pub(crate) fn from_projection(
+        projection: Arc<SessionJournalSnapshot>,
+        plan_missing: bool,
+    ) -> Result<Self> {
         let view = projection.fold()?;
         let root = projection.root_agent_id();
-        let stored = root
-            .and_then(|root| view.scopes.get(&Some(root)))
-            .and_then(|scope| scope.config.as_ref());
         let mut warnings = Vec::new();
-        let entries = plan_state::plan_entries(&view).unwrap_or_default();
-        let entry = root.and_then(|root| entries.get(&root));
-        let plan_path = stored.map_or_else(
-            || entry.map(|entry| entry.path.as_path()),
-            |config| {
-                (ModeId::parse(&config.mode.id) == ModeId::Plan)
-                    .then_some(config.mode.restrict_write_to.as_deref())
-                    .flatten()
-            },
-        );
-        let plan = match plan_path {
-            Some(p) if p.exists() => {
+        let plan = match root.and_then(|root| plan_state::working_plan(&view, root)) {
+            Some(path) if !plan_missing => {
+                let entries = plan_state::plan_entries(&view).unwrap_or_default();
+                let entry = root.and_then(|root| entries.get(&root));
                 if entry.is_some_and(|entry| entry.written) {
-                    PlanState::Ready(PathBuf::from(p))
+                    PlanState::Ready(path)
                 } else {
-                    PlanState::Drafting(PathBuf::from(p))
+                    PlanState::Drafting(path)
                 }
             }
             Some(_) => {
-                if stored.is_none() {
+                let configured = view
+                    .scopes
+                    .get(&root)
+                    .is_some_and(|scope| scope.config.is_some());
+                if !configured {
                     warnings.push(PLAN_FILE_MISSING_WARNING.into());
                 }
                 PlanState::None
@@ -246,7 +255,7 @@ impl From<Mode> for StoredMode {
 mod tests {
     use super::*;
     use crate::components::test_model;
-    use makima_agent::ModeDef;
+    use makima_agent::{ModeDef, ModeId};
     use makima_domain::id::AgentId;
     use makima_domain::{Effort, StoredThinking};
     use makima_providers::ThinkingConfig;
@@ -325,8 +334,7 @@ mod tests {
             fast: false,
             workflow: false,
             compaction: None,
-            mode: ModeDef::default_for(makima_agent::ModeId::Build)
-                .stored_snapshot(&AgentMode::Build),
+            mode: ModeDef::default_for(ModeId::Build).stored_snapshot(&AgentMode::Build),
             options: Default::default(),
         }
     }

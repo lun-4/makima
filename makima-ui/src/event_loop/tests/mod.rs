@@ -32,6 +32,7 @@ use makima_lua::{
     SessionSource, UiReply,
 };
 use makima_providers::{Message, ModelId, PreparedProvider};
+use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::session_lock::SessionPublicationGuard;
 use makima_storage::store::{SqliteStore, Store, StoreError};

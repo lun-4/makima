@@ -1,0 +1,994 @@
+//! The protocol over its real socket: who gets in, what a broken, slow or
+//! vanishing client costs the others, and what a client has again once it is
+//! back.
+
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use makima_agent::permissions::PermissionAnswer;
+use makima_agent::session::{AnswerRouter, PendingAnswer, SessionEventPump};
+use makima_agent::test_util::MockBackend;
+use makima_agent::tools::ToolRegistry;
+use makima_agent::{
+    AgentEvent, AgentId, AgentLimits, AgentManagerHandle, AgentRef, Envelope, Post, SharedBuf,
+    SnapshotLine,
+};
+use makima_config::ToolKey;
+use makima_domain::LockExt;
+use makima_domain::id::MakimaId;
+use makima_protocol::acp::{PromptWhen, SESSION_REQUEST_PERMISSION};
+use makima_protocol::hello::{
+    HELLO_REQUIRED_CODE, MAX_HELLO_BYTES, PROTOCOL_VERSION, UNSUPPORTED_PROTOCOL_VERSION_CODE,
+    WRONG_TOKEN_CODE, WorkerToken,
+};
+use makima_protocol::method::{HELLO, SESSION_OPEN, SUBSCRIBE, SYNC, UI_ACTION};
+use makima_protocol::rpc::{INVALID_PARAMS, INVALID_REQUEST, Notification, PARSE_ERROR};
+use makima_protocol::session::{CloseReason, OpenParams, OpenReason, OpenSession};
+use makima_storage::session_lock;
+use serde_json::{Value, json, to_value};
+use test_case::test_case;
+
+use super::*;
+use crate::bundle::BUNDLE;
+use crate::session_host::tests::{Fixture, hold_next_claim};
+use crate::test_support::{HANG_GUARD, block_on_bounded, hostless_handle, poll_until};
+use crate::{
+    BuiltinAction, FloatConfig, NoticeLevel, SessionNews, SessionServices, SessionSource,
+    TurnStatus, WinCommand, WinEvent,
+};
+
+const LAPTOP: &str = "laptop";
+const PHONE: &str = "phone";
+const SESSION: &str = "session";
+const CALL: &str = "call";
+const TOOL: &str = "bash";
+const PROMPT: &str = "go on";
+const SMALL_FRAME: usize = 1 << 10;
+const SMALL_QUEUE: usize = 4 << 20;
+const BIG_NOTICE: usize = 1 << 20;
+const SHORT: Duration = Duration::from_millis(200);
+const STILL_OPEN: &str = "the worker keeps the connection";
+
+/// A host that does nothing by itself, behind a socket.
+struct Served {
+    host: flume::Sender<UiAction>,
+    worker: ServedWorker,
+}
+
+impl Served {
+    fn new() -> Self {
+        Self::within(WireLimits::default())
+    }
+
+    fn within(limits: WireLimits) -> Self {
+        let (tx, _) = flume::unbounded();
+        let (host, actions) = flume::unbounded();
+        let end = HostEnd {
+            events: hostless_handle(tx.clone(), tx),
+            ..HostEnd::from(actions)
+        };
+        Self::serving(host, end, limits)
+    }
+
+    fn serving(host: flume::Sender<UiAction>, end: HostEnd, limits: WireLimits) -> Self {
+        let worker = ServedWorker::start_within(end, limits).unwrap();
+        Self { host, worker }
+    }
+
+    fn address(&self) -> WorkerAddress {
+        self.worker.address().clone()
+    }
+
+    fn connect(&self, name: &str) -> Frontend {
+        Frontend::connect(self.address(), name).unwrap()
+    }
+
+    fn notice(&self, text: String) {
+        let level = NoticeLevel::Info;
+        self.host.send(UiAction::Notice { text, level }).unwrap();
+    }
+}
+
+/// A client whose bytes the test sends and reads itself.
+struct Raw {
+    stream: TcpStream,
+    lines: BufReader<TcpStream>,
+}
+
+impl Raw {
+    fn dial(port: u16) -> Self {
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        let lines = BufReader::new(stream.try_clone().unwrap());
+        Self { stream, lines }
+    }
+
+    fn welcomed(address: &WorkerAddress) -> Self {
+        let mut raw = Self::dial(address.port);
+        raw.send(hello(&address.token.0, PROTOCOL_VERSION).as_bytes());
+        assert_eq!(
+            raw.answer(0)["result"]["protocol_version"],
+            PROTOCOL_VERSION
+        );
+        raw
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        self.stream.write_all(bytes).unwrap();
+        self.stream.write_all(b"\n").unwrap();
+    }
+
+    fn request(&mut self, id: i64, method: &str, params: Value) {
+        let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        self.send(request.to_string().as_bytes());
+    }
+
+    /// `None` once the worker hung up.
+    fn next(&mut self) -> Option<Value> {
+        let mut line = String::new();
+        match self.lines.read_line(&mut line) {
+            Ok(0) => None,
+            Ok(_) => Some(serde_json::from_str(&line).unwrap()),
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => None,
+            Err(error) => panic!("{STILL_OPEN}: {error}"),
+        }
+    }
+
+    fn answer(&mut self, id: i64) -> Value {
+        loop {
+            let message = self.next().expect("an answer");
+            if message["id"] == id {
+                return message;
+            }
+        }
+    }
+
+    /// The codes of the errors that belong to no request until the worker hung
+    /// up.
+    fn refusals(mut self) -> Vec<i64> {
+        let mut codes = Vec::new();
+        while let Some(message) = self.next() {
+            if message["id"].is_null()
+                && let Some(code) = message["error"]["code"].as_i64()
+            {
+                codes.push(code);
+            }
+        }
+        codes
+    }
+}
+
+fn hello(token: &str, version: u32) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": HELLO,
+        "params": { "protocol_version": version, "token": token, "client": PHONE },
+    })
+    .to_string()
+}
+
+/// A line between a client and its worker that can be cut.
+pub(super) struct Cable {
+    port: u16,
+    plugged: Arc<AtomicBool>,
+    /// How often something from the client got lost, while that is set.
+    losing: Arc<Mutex<Option<usize>>>,
+    streams: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl Cable {
+    pub(super) fn to(worker: u16) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let cable = Self {
+            port: listener.local_addr().unwrap().port(),
+            plugged: Arc::new(AtomicBool::new(true)),
+            losing: Arc::default(),
+            streams: Arc::default(),
+        };
+        let (plugged, streams) = (Arc::clone(&cable.plugged), Arc::clone(&cable.streams));
+        let losing = Arc::clone(&cable.losing);
+        thread::spawn(move || {
+            for client in listener.incoming() {
+                let client = client.unwrap();
+                let mut streams = streams.lock_unpoisoned();
+                if !plugged.load(Ordering::Acquire) {
+                    continue;
+                }
+                let worker = TcpStream::connect((Ipv4Addr::LOCALHOST, worker)).unwrap();
+                let mut sent = client.try_clone().unwrap();
+                let mut to_worker = worker.try_clone().unwrap();
+                let losing = Arc::clone(&losing);
+                thread::spawn(move || {
+                    let mut bytes = [0; SMALL_FRAME];
+                    while let Ok(read @ 1..) = sent.read(&mut bytes) {
+                        if let Some(lost) = &mut *losing.lock_unpoisoned() {
+                            *lost += 1;
+                        } else if to_worker.write_all(&bytes[..read]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = to_worker.shutdown(Shutdown::Write);
+                });
+                let mut told = worker.try_clone().unwrap();
+                let mut to_client = client.try_clone().unwrap();
+                thread::spawn(move || {
+                    let _ = io::copy(&mut told, &mut to_client);
+                    let _ = to_client.shutdown(Shutdown::Write);
+                });
+                streams.extend([client, worker]);
+            }
+        });
+        cable
+    }
+
+    /// Loses whatever the client sends from now on, until the line is cut.
+    fn lose(&self) {
+        *self.losing.lock_unpoisoned() = Some(0);
+    }
+
+    fn wait_until_lost(&self) {
+        poll_until("something to get lost", || {
+            self.losing.lock_unpoisoned().filter(|lost| *lost > 0)
+        });
+    }
+
+    pub(super) fn cut(&self) {
+        let mut streams = self.streams.lock_unpoisoned();
+        self.plugged.store(false, Ordering::Release);
+        for stream in streams.drain(..) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        *self.losing.lock_unpoisoned() = None;
+    }
+
+    pub(super) fn plug_in(&self) {
+        self.plugged.store(true, Ordering::Release);
+    }
+
+    pub(super) fn connect(&self, worker: &WorkerAddress, name: &str) -> Frontend {
+        let address = WorkerAddress {
+            port: self.port,
+            token: worker.token.clone(),
+        };
+        Frontend::connect(address, name).unwrap()
+    }
+}
+
+fn next_notice(frontend: &Frontend) -> String {
+    match frontend.actions().recv_timeout(HANG_GUARD).unwrap() {
+        UiAction::Notice { text, .. } => text,
+        _ => panic!("expected a notice"),
+    }
+}
+
+/// The worker is done with whatever {frontend} sent.
+fn settle(frontend: &Frontend) {
+    let synced = frontend.port().sync().unwrap();
+    synced.recv_timeout(HANG_GUARD).unwrap();
+}
+
+#[test_case(|_| hello("", PROTOCOL_VERSION), WRONG_TOKEN_CODE ; "no_token")]
+#[test_case(|token| hello(&token[1..], PROTOCOL_VERSION), WRONG_TOKEN_CODE ; "part_of_the_token")]
+#[test_case(|_| hello("x", PROTOCOL_VERSION + 1), WRONG_TOKEN_CODE ; "a_stranger_learns_no_version")]
+#[test_case(|token| hello(token, PROTOCOL_VERSION + 1), UNSUPPORTED_PROTOCOL_VERSION_CODE ; "another_version")]
+#[test_case(|_| json!({ "jsonrpc": "2.0", "id": 0, "method": SYNC }).to_string(), HELLO_REQUIRED_CODE ; "another_request_first")]
+#[test_case(|_| "GET / HTTP/1.1".into(), HELLO_REQUIRED_CODE ; "another_protocol")]
+#[test_case(|_| "x".repeat(MAX_HELLO_BYTES + 1), HELLO_REQUIRED_CODE ; "endless")]
+fn only_a_hello_with_the_token_lets_a_client_in(first: fn(&str) -> String, code: i64) {
+    let served = Served::new();
+    let address = served.address();
+    let mut stranger = Raw::dial(address.port);
+
+    stranger.send(first(&address.token.0).as_bytes());
+
+    let refusal = stranger.next().unwrap();
+    assert_eq!(refusal["error"]["code"], code);
+    assert!(!refusal.to_string().contains(&address.token.0));
+    assert_eq!(stranger.next(), None, "{STILL_OPEN}");
+    // A stranger costs the others nothing.
+    let friend = served.connect(LAPTOP);
+    served.notice(PROMPT.into());
+    assert_eq!(next_notice(&friend), PROMPT);
+}
+
+#[test]
+fn a_refused_frontend_does_not_try_again() {
+    let served = Served::new();
+    let address = WorkerAddress {
+        token: WorkerToken("guess".into()),
+        ..served.address()
+    };
+    let error = Frontend::connect(address, PHONE).err().unwrap();
+    assert!(error.to_string().contains("wrong worker token"), "{error}");
+}
+
+#[test]
+fn an_address_shows_no_token() {
+    let address = Served::new().address();
+    assert!(!format!("{address:?}").contains(&address.token.0));
+}
+
+#[test]
+fn a_peer_that_says_nothing_is_dropped_and_blocks_nobody_for_long() {
+    let limits = WireLimits {
+        hello_timeout: SHORT,
+        unwelcomed: 1,
+        ..WireLimits::default()
+    };
+    let served = Served::within(limits);
+    let port = served.address().port;
+    let mut silent = Raw::dial(port);
+    let mut turned_away = Raw::dial(port);
+
+    assert_eq!(turned_away.next(), None, "{STILL_OPEN}");
+    assert_eq!(silent.next(), None, "{STILL_OPEN}");
+    // Its place is free only a moment after it was hung up on.
+    poll_until("a free place", || {
+        Frontend::connect(served.address(), LAPTOP).ok()
+    });
+}
+
+#[test_case(b"{ not json", PARSE_ERROR ; "not_json")]
+#[test_case(b"[1, 2]", PARSE_ERROR ; "not_a_message")]
+#[test_case(&[0xff, 0xfe], INVALID_REQUEST ; "not_text")]
+#[test_case(&[b'x'; SMALL_FRAME + 1], INVALID_REQUEST ; "too_long")]
+fn a_broken_frame_ends_only_its_own_connection(frame: &[u8], code: i64) {
+    let limits = WireLimits {
+        frame_bytes: SMALL_FRAME,
+        ..WireLimits::default()
+    };
+    let served = Served::within(limits);
+    let friend = served.connect(LAPTOP);
+    let mut broken = Raw::welcomed(&served.address());
+
+    broken.send(frame);
+
+    assert_eq!(broken.refusals(), [code]);
+    served.notice(PROMPT.into());
+    assert_eq!(next_notice(&friend), PROMPT);
+}
+
+/// A client of another version may ask for more than this worker knows.
+#[test]
+fn a_message_that_makes_no_sense_is_refused_and_the_client_stays() {
+    let served = Served::new();
+    let mut client = Raw::welcomed(&served.address());
+    client.request(1, "_makima/from/tomorrow", Value::Null);
+    client.request(2, SUBSCRIBE, json!({ "session_id": 7 }));
+    client.request(3, SYNC, Value::Null);
+    assert_eq!(client.answer(1)["error"]["code"], METHOD_NOT_FOUND);
+    assert_eq!(client.answer(2)["error"]["code"], INVALID_PARAMS);
+    assert!(client.answer(3)["error"].is_null());
+}
+
+/// What waits for a client that reads nothing is bounded in size and in time.
+#[test_case(WireLimits { queue_bytes: SMALL_QUEUE, stall_timeout: HANG_GUARD * 4, linger: SHORT, ..WireLimits::default() } ; "too_much_waits")]
+#[test_case(WireLimits { stall_timeout: SHORT, linger: SHORT, ..WireLimits::default() } ; "for_too_long")]
+fn a_client_that_does_not_read_is_dropped_and_slows_nobody(limits: WireLimits) {
+    /// More than the sockets of a connection keep by themselves.
+    const NOTICES: usize = 32;
+    let served = Served::within(limits);
+    let friend = served.connect(LAPTOP);
+    let mut slow = Raw::welcomed(&served.address());
+    let sent: Vec<String> = (0..NOTICES)
+        .map(|index| format!("{index}{}", "x".repeat(BIG_NOTICE)))
+        .collect();
+
+    for notice in &sent {
+        served.notice(notice.clone());
+        assert!(next_notice(&friend) == *notice, "the friend gets them all");
+    }
+
+    let ping = json!({ "jsonrpc": "2.0", "method": "ping" }).to_string() + "\n";
+    poll_until("the worker to hang up", || {
+        slow.stream.write_all(ping.as_bytes()).err()
+    });
+    let mut got = Vec::new();
+    let _ = slow.lines.read_to_end(&mut got);
+    assert!(got.len() < NOTICES * BIG_NOTICE, "{STILL_OPEN}");
+    settle(&friend);
+}
+
+/// The agents of one session that a fixture drives.
+struct Agents {
+    root: AgentRef,
+    pump: Arc<SessionEventPump>,
+    stream: flume::Sender<Envelope>,
+    router: AnswerRouter,
+    _manager: AgentManagerHandle,
+}
+
+impl Agents {
+    fn served() -> (Self, Served) {
+        let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
+        let root =
+            block_on_bounded(manager.create_root(Vec::new(), None, Box::new(MockBackend::STRICT)))
+                .unwrap();
+        let (stream, raw) = flume::unbounded();
+        let agents = Self {
+            root,
+            pump: SessionEventPump::new(raw),
+            stream,
+            router: AnswerRouter::default(),
+            _manager: manager,
+        };
+        let sessions = SessionHost::default();
+        sessions.serve(SESSION.into(), agents.source());
+        let (tx, _) = flume::unbounded();
+        let (host, actions) = flume::unbounded();
+        let end = HostEnd {
+            events: hostless_handle(tx.clone(), tx),
+            ..HostEnd::from(actions)
+        };
+        let end = end.with_sessions(sessions);
+        (agents, Served::serving(host, end, WireLimits::default()))
+    }
+
+    fn source(&self) -> SessionSource {
+        SessionSource::new(self.root.clone(), &self.pump).with_services(SessionServices {
+            answers: self.router.clone(),
+            ..Default::default()
+        })
+    }
+
+    fn send(&self, event: AgentEvent) {
+        self.stream
+            .send(Envelope {
+                event,
+                subagent: None,
+                identity: None,
+            })
+            .unwrap();
+    }
+
+    fn ask(&self) -> PendingAnswer {
+        let pending = self.router.register(self.root.id());
+        self.send(AgentEvent::PermissionRequest {
+            id: CALL.into(),
+            ask: pending.key(),
+            tool: ToolKey::native(TOOL),
+            scopes: Vec::new(),
+        });
+        pending
+    }
+}
+
+fn follow(frontend: &Frontend, session: &str) -> SessionClient {
+    block_on_bounded(frontend.port().subscribe(session.to_owned())).unwrap()
+}
+
+fn next_ask(client: &SessionClient) -> AskNews {
+    loop {
+        match block_on_bounded(client.next()).expect("the session goes on") {
+            SessionNews::Ask(news) => return news,
+            SessionNews::Resumed => {}
+            _ => panic!("expected an ask"),
+        }
+    }
+}
+
+fn next_asked(client: &SessionClient) -> Asked {
+    let AskNews::Asked(asked) = next_ask(client) else {
+        panic!("expected a new ask");
+    };
+    *asked
+}
+
+fn allow() -> AskAnswer {
+    AskAnswer::Permission(PermissionAnswer::AllowOnce)
+}
+
+fn assert_allowed(pending: &PendingAnswer) {
+    let answer = block_on_bounded(pending.recv()).unwrap();
+    assert_eq!(answer, PermissionAnswer::AllowOnce.encode());
+}
+
+#[test]
+fn two_clients_of_a_session_hear_the_same_and_one_answer_counts() {
+    let (agents, served) = Agents::served();
+    let (laptop, phone) = (served.connect(LAPTOP), served.connect(PHONE));
+    let clients = [&laptop, &phone].map(|frontend| follow(frontend, SESSION));
+
+    agents.send(AgentEvent::Nudge);
+    for client in &clients {
+        let news = block_on_bounded(client.next()).unwrap();
+        assert!(
+            matches!(news, SessionNews::Agent(event) if matches!(event.event, AgentEvent::Nudge))
+        );
+    }
+    let pending = agents.ask();
+    let [on_laptop, on_phone] = clients.each_ref().map(next_asked);
+    assert_eq!(on_laptop.key, on_phone.key);
+    clients[1].answer(on_phone.key, allow());
+
+    assert_allowed(&pending);
+    let AskNews::Answered(answered) = next_ask(&clients[0]) else {
+        panic!("the laptop hears who was faster");
+    };
+    assert_eq!((answered.ask, &*answered.client), (on_laptop.key, PHONE));
+    clients[0].answer(on_laptop.key, AskAnswer::Permission(PermissionAnswer::Deny));
+    settle(&laptop);
+    settle(&phone);
+    assert!(clients.iter().all(SessionClient::is_empty));
+}
+
+#[test_case(true ; "while_another_one_looks")]
+#[test_case(false ; "alone")]
+fn an_ask_outlives_the_client_that_was_killed_over_it(others: bool) {
+    let (agents, served) = Agents::served();
+    let before = others.then(|| served.connect(LAPTOP));
+    let before = before.map(|laptop| (follow(&laptop, SESSION), laptop));
+    let mut killed = Raw::welcomed(&served.address());
+    killed.request(1, SUBSCRIBE, json!({ "session_id": SESSION }));
+    let pending = agents.ask();
+    while killed.next().unwrap()["method"] != SESSION_REQUEST_PERMISSION {}
+
+    drop(killed);
+
+    let (client, _frontend) = before.unwrap_or_else(|| {
+        let laptop = served.connect(LAPTOP);
+        (follow(&laptop, SESSION), laptop)
+    });
+    client.answer(next_asked(&client).key, allow());
+    assert_allowed(&pending);
+}
+
+/// The user answers while the line is cut, or the answer is on its way then.
+/// The agent gets it, and the user is not asked twice.
+#[test_case(true ; "on_its_way")]
+#[test_case(false ; "while_it_is_cut")]
+fn an_answer_counts_although_the_connection_was_lost(on_its_way: bool) {
+    let (agents, served) = Agents::served();
+    let address = served.address();
+    let cable = Cable::to(address.port);
+    let phone = cable.connect(&address, PHONE);
+    let client = follow(&phone, SESSION);
+    let pending = agents.ask();
+    let asked = next_asked(&client);
+    let withdrawn = agents.ask();
+    let gone = next_asked(&client);
+
+    if on_its_way {
+        cable.lose();
+        client.answer(asked.key, allow());
+        cable.wait_until_lost();
+    }
+    cable.cut();
+    drop(withdrawn);
+    if !on_its_way {
+        client.answer(asked.key, allow());
+    }
+    cable.plug_in();
+
+    assert_allowed(&pending);
+    assert!(matches!(next_ask(&client), AskNews::Withdrawn(key) if key == gone.key));
+    let resumed = block_on_bounded(client.next()).unwrap();
+    assert!(matches!(resumed, SessionNews::Resumed));
+    settle(&phone);
+    assert!(client.is_empty(), "nothing is asked again");
+}
+
+/// A worker with real sessions.
+struct Sessions {
+    served: Served,
+    worker: Fixture,
+}
+
+impl Sessions {
+    fn new() -> Self {
+        let worker = Fixture::new();
+        let end = HostEnd::from(&worker.plugins).with_sessions(worker.host.clone());
+        let (host, _) = flume::unbounded();
+        Self {
+            served: Served::serving(host, end, WireLimits::default()),
+            worker,
+        }
+    }
+
+    fn open(&self, frontend: &Frontend) -> MakimaId {
+        let opened = frontend.port().open_session(new_session());
+        block_on_bounded(opened).unwrap().session_id
+    }
+
+    /// Saves something that shows when it is lost or doubled.
+    fn post(&self, id: MakimaId, text: &str) {
+        self.worker.live(id, |runtime| {
+            let (manager, root) = runtime.manager_and_root();
+            let post = Post {
+                text: text.into(),
+                level: Default::default(),
+                agent: None,
+            };
+            manager.journal().record_post(root, post);
+        });
+    }
+
+    fn is_free(&self, id: MakimaId) -> bool {
+        session_lock::claim(&self.worker.storage, &id)
+            .unwrap()
+            .is_some()
+    }
+}
+
+fn new_session() -> OpenParams {
+    OpenParams {
+        session: OpenSession::New { model: None },
+        reason: OpenReason::Tab,
+        in_place_of: None,
+        beside: None,
+    }
+}
+
+fn posts(client: &SessionClient) -> Vec<String> {
+    let projection = client.projection().unwrap();
+    projection
+        .posts
+        .iter()
+        .map(|post| post.post.text.clone())
+        .collect()
+}
+
+/// The turn goes on while the client is away, and its records neither get lost
+/// nor come twice, however often the line is cut.
+#[test]
+fn a_client_that_comes_back_mid_turn_has_every_record_once() {
+    const CUTS: usize = 3;
+    let sessions = Sessions::new();
+    let address = sessions.served.address();
+    let cable = Cable::to(address.port);
+    let phone = cable.connect(&address, PHONE);
+    let id = sessions.open(&phone);
+    let client = follow(&phone, &id.to_string());
+    phone.port().activate_session(id.to_string());
+    let root = client.projection().unwrap().root_agent_id().unwrap();
+    let runs = || {
+        client
+            .input(root)
+            .is_some_and(|input| input.status != TurnStatus::Idle)
+    };
+    client.prompt(prompt(root)).unwrap();
+    poll_until("the turn runs", || runs().then_some(()));
+
+    let mut expected = Vec::new();
+    for cut in 0..CUTS {
+        let mut post = |when: &str| {
+            let text = format!("{when} cut {cut}");
+            sessions.post(id, &text);
+            expected.push(text);
+        };
+        post("long before");
+        // One of them may be on its way when the line is cut.
+        client.sync().recv_timeout(HANG_GUARD).unwrap();
+        post("right before");
+        cable.cut();
+        post("after");
+        cable.plug_in();
+        post("around the end of");
+        poll_until("the session goes on", || {
+            matches!(client.try_next(), Some(SessionNews::Resumed)).then_some(())
+        });
+        client.sync().recv_timeout(HANG_GUARD).unwrap();
+        assert_eq!(posts(&client), expected);
+        assert!(runs(), "the turn went on");
+    }
+
+    let live = sessions
+        .worker
+        .live(id, |runtime| runtime.session.projection());
+    let shown = client.projection().unwrap();
+    assert_eq!(shown.context_events(), live.context_events());
+    assert_eq!(shown.fold().unwrap(), live.fold().unwrap());
+}
+
+/// The call that lets the agents run may be lost with the connection.
+#[test]
+fn agents_run_although_their_start_got_lost() {
+    let sessions = Sessions::new();
+    let address = sessions.served.address();
+    let cable = Cable::to(address.port);
+    let phone = cable.connect(&address, PHONE);
+    let id = sessions.open(&phone);
+    let _client = follow(&phone, &id.to_string());
+    cable.lose();
+    phone.port().activate_session(id.to_string());
+    cable.wait_until_lost();
+    let runs = || {
+        sessions
+            .worker
+            .live(id, |runtime| !runtime.session.runner_start_is_pending())
+    };
+    assert!(!runs());
+
+    cable.cut();
+    cable.plug_in();
+    poll_until("the agents run", || runs().then_some(()));
+}
+
+fn prompt(agent: AgentId) -> Prompt {
+    Prompt {
+        agent,
+        incarnation: None,
+        text: PROMPT.into(),
+        images: Vec::new(),
+        mcp_prompt: None,
+        when: PromptWhen::Join,
+        shown: None,
+        draws: false,
+    }
+}
+
+/// The session is there for whoever comes next, and goes with the worker.
+#[test]
+fn a_session_opens_although_its_client_was_killed_meanwhile() {
+    let sessions = Sessions::new();
+    let (entered, claim) = hold_next_claim(&sessions.worker.storage);
+    let mut killed = Raw::welcomed(&sessions.served.address());
+    killed.request(1, SESSION_OPEN, to_value(new_session()).unwrap());
+    let id = entered.recv_timeout(HANG_GUARD).unwrap();
+
+    drop(killed);
+    claim.send(()).unwrap();
+
+    let laptop = sessions.served.connect(LAPTOP);
+    let client = poll_until("the session opens", || {
+        block_on_bounded(laptop.port().subscribe(id.to_string())).ok()
+    });
+    assert_eq!(client.projection().unwrap().id, id);
+    let stored = OpenParams {
+        session: OpenSession::Stored { id },
+        ..new_session()
+    };
+    let opened = block_on_bounded(laptop.port().open_session(stored)).unwrap();
+    assert_eq!(opened.session_id, id);
+    let Sessions { served, worker } = sessions;
+    drop((client, laptop, served));
+    let free = session_lock::claim(&worker.storage, &id).unwrap();
+    assert!(free.is_some(), "the worker released it");
+}
+
+#[test]
+fn a_client_that_leaves_ends_no_session_of_the_others() {
+    let sessions = Sessions::new();
+    let (laptop, phone) = (
+        sessions.served.connect(LAPTOP),
+        sessions.served.connect(PHONE),
+    );
+    let id = sessions.open(&phone);
+    let client = follow(&laptop, &id.to_string());
+
+    drop(phone);
+    settle(&laptop);
+    assert!(!sessions.is_free(id));
+    sessions.post(id, PROMPT);
+    client.sync().recv_timeout(HANG_GUARD).unwrap();
+    assert_eq!(posts(&client), [PROMPT]);
+}
+
+#[test]
+fn a_session_that_one_client_closes_ends_for_the_others() {
+    let sessions = Sessions::new();
+    let (laptop, phone) = (
+        sessions.served.connect(LAPTOP),
+        sessions.served.connect(PHONE),
+    );
+    let id = sessions.open(&phone);
+    let client = follow(&laptop, &id.to_string());
+
+    block_on_bounded(phone.port().close_session(id, CloseReason::Parked)).unwrap();
+
+    // Its last events come first.
+    while let Some(news) = block_on_bounded(client.next()) {
+        assert!(matches!(news, SessionNews::Agent(_)));
+    }
+    assert!(sessions.is_free(id));
+}
+
+#[test]
+fn a_frontend_leaves_a_worker_that_is_gone() {
+    let served = Served::new();
+    let address = served.address();
+    let cable = Cable::to(address.port);
+    let phone = cable.connect(&address, PHONE);
+    cable.cut();
+    poll_until("the client gives up", || {
+        phone.port().is_disconnected().then_some(())
+    });
+}
+
+/// How a client shows things is not part of any session, and a worker that it
+/// comes back to has to hear of it again.
+#[test]
+fn surfaces_and_views_are_exchanged_again_after_a_cut() {
+    let sessions = Sessions::new();
+    let address = sessions.served.address();
+    let cable = Cable::to(address.port);
+    let phone = cable.connect(&address, PHONE);
+    settle(&phone);
+    let modes = phone.port().modes();
+    assert!(!modes.modes.is_empty());
+
+    cable.cut();
+    cable.plug_in();
+    settle_again(&phone);
+
+    assert_eq!(phone.port().modes(), modes);
+}
+
+/// Requests may fail until the client is back.
+fn settle_again(frontend: &Frontend) {
+    poll_until("the client is back", || {
+        let synced = frontend.port().sync()?;
+        synced.recv_timeout(HANG_GUARD).ok()
+    });
+}
+
+fn keymap_source(action: &str) -> String {
+    format!(r#"makima.keymap.set("n", "<C-y>", function() makima.ui.action("{action}") end)"#)
+}
+
+/// The phone was active last, but the laptop's key is what the plugin serves.
+#[test]
+fn what_a_key_opens_goes_to_the_client_it_was_pressed_in() {
+    const PLUGIN: &str = "opens-help";
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    host.load_source(PLUGIN, &keymap_source("help")).unwrap();
+    let worker = ServedWorker::start(&host).unwrap();
+    let clients =
+        [LAPTOP, PHONE].map(|name| Frontend::connect(worker.address().clone(), name).unwrap());
+    let key = poll_until("the keymap", || {
+        let keymaps = clients[0].surfaces().keymaps.0.load_full();
+        keymaps.entries.first().map(|entry| entry.id)
+    });
+
+    for (pressed, other) in [(0, 1), (1, 0), (0, 1)] {
+        clients[pressed].port().run_keybind_callback(key, None);
+        let opened = clients[pressed].actions().recv_timeout(HANG_GUARD).unwrap();
+        assert!(matches!(
+            opened,
+            UiAction::Builtin {
+                action: BuiltinAction::Help,
+                ..
+            }
+        ));
+        settle(&clients[other]);
+        assert!(clients[other].actions().is_empty());
+    }
+}
+
+/// {for_phone} says whom the plugin acts for. Without that the client that the
+/// user is at gets it: here the laptop, which came first.
+#[test_case(true ; "of_the_client_that_asked")]
+#[test_case(false ; "of_the_active_client")]
+fn a_question_for_one_client_reaches_it_alone(for_phone: bool) {
+    let served = Served::new();
+    let (laptop, phone) = (served.connect(LAPTOP), served.connect(PHONE));
+    let (reply_tx, reply) = flume::bounded(1);
+    let action = UiAction::WinSaveView { reply_tx };
+    let action = match for_phone {
+        true => UiAction::For {
+            client: ClientId(1),
+            action: Box::new(action),
+        },
+        false => action,
+    };
+    served.host.send(action).unwrap();
+    let (asked, other) = match for_phone {
+        true => (&phone, &laptop),
+        false => (&laptop, &phone),
+    };
+    let question = asked.actions().recv_timeout(HANG_GUARD).unwrap();
+    assert!(matches!(question, UiAction::WinSaveView { .. }));
+    settle(other);
+    assert!(other.actions().is_empty());
+    assert!(reply.is_empty());
+
+    // Nobody else can answer it.
+    drop(question);
+    assert!(reply.recv_timeout(HANG_GUARD).is_err());
+}
+
+struct Window {
+    buf: Arc<SharedBuf>,
+    focus: bool,
+    events: flume::Sender<WinEvent>,
+    commands: flume::Receiver<WinCommand>,
+}
+
+fn next_window(frontend: &Frontend) -> Window {
+    let action = frontend.actions().recv_timeout(HANG_GUARD).unwrap();
+    let UiAction::OpenWin {
+        buf,
+        focus,
+        event_tx,
+        cmd_rx,
+        ..
+    } = action
+    else {
+        panic!("expected a window");
+    };
+    Window {
+        buf,
+        focus,
+        events: event_tx,
+        commands: cmd_rx,
+    }
+}
+
+fn line(text: &str) -> SnapshotLine {
+    SnapshotLine::plain(text.into())
+}
+
+fn wait_for_line(buf: &SharedBuf, text: &str) {
+    poll_until("the line", || {
+        (buf.read().last() == Some(&line(text))).then_some(())
+    });
+}
+
+#[test]
+fn every_client_draws_a_window_and_one_sizes_it() {
+    const SMALL: (u16, u16) = (40, 10);
+    const LARGE: (u16, u16) = (200, 50);
+    let served = Served::new();
+    let (laptop, phone) = (served.connect(LAPTOP), served.connect(PHONE));
+    let buf = Arc::new(SharedBuf::new());
+    buf.append(line("first"));
+    let (event_tx, events) = flume::unbounded();
+    let (commands, cmd_rx) = flume::unbounded();
+    let open = UiAction::OpenWin {
+        buf: Arc::clone(&buf),
+        config: FloatConfig::default(),
+        focus: true,
+        event_tx,
+        cmd_rx,
+    };
+    served.host.send(open).unwrap();
+    let (on_laptop, on_phone) = (next_window(&laptop), next_window(&phone));
+    assert!(on_laptop.focus && !on_phone.focus);
+    let resize = |window: &Window, (width, height)| {
+        let resize = WinEvent::Resize { width, height };
+        window.events.send(resize).unwrap();
+    };
+    let next_size = || match events.recv_timeout(HANG_GUARD) {
+        Ok(WinEvent::Resize { width, height }) => (width, height),
+        _ => panic!("expected a size"),
+    };
+
+    resize(&on_phone, SMALL);
+    settle(&phone);
+    resize(&on_laptop, LARGE);
+    assert_eq!(next_size(), LARGE, "only one client sizes the window");
+
+    buf.append(line("second"));
+    commands.send(WinCommand::SetCursor(2)).unwrap();
+    wait_for_line(&on_phone.buf, "second");
+    let tablet = served.connect("tablet");
+    let late = next_window(&tablet);
+    wait_for_line(&late.buf, "second");
+    assert!(matches!(
+        late.commands.recv_timeout(HANG_GUARD),
+        Ok(WinCommand::SetCursor(2))
+    ));
+
+    drop(tablet);
+    drop(laptop);
+    assert_eq!(next_size(), SMALL, "the next client takes over");
+    drop(phone);
+    assert!(events.recv_timeout(HANG_GUARD).is_err(), "nobody draws it");
+}
+
+#[test]
+fn notices_reach_every_client_as_notifications() {
+    let served = Served::new();
+    let mut raw = Raw::welcomed(&served.address());
+    let laptop = served.connect(LAPTOP);
+    served.notice(PROMPT.into());
+    assert_eq!(next_notice(&laptop), PROMPT);
+    let told = std::iter::from_fn(|| raw.next()).find(|message| message["method"] == UI_ACTION);
+    let told: Notification = Notification::new(UI_ACTION, &told.unwrap()["params"]).unwrap();
+    assert_eq!(told.params["text"], PROMPT);
+}

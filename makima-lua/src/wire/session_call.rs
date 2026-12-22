@@ -1,6 +1,7 @@
 //! What a frontend asks of a session, and who waits for the outcome.
 
 use std::collections::{HashMap, HashSet};
+use std::mem;
 
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::{AgentId, ImageSource, McpPromptRef};
@@ -10,11 +11,13 @@ use makima_protocol::command::{
     CommandNews, CommandOutcome, CommandRunParams, CompleteParams, CompletionUpdate,
     FrontendRequest,
 };
-use makima_protocol::input::{Admission, AdmissionOutcome, Admitted, CancelOutcome, Cancelled};
+use makima_protocol::input::{
+    Admission, AdmissionOutcome, Admitted, CancelOutcome, Cancelled, ShellNews, ShellNewsParams,
+};
 use makima_protocol::login::{LoginNews, LoginNewsParams, LoginParams};
 use makima_protocol::method::{
     ASIDE, ASIDE_CANCEL, COMMANDS_COMPLETE, COMMANDS_RUN, JOURNAL_REPLAY, LOGIN, PLAN_APPROVE,
-    TOOL_BUF_RESYNC,
+    SESSION_HOLD, SHELL_RUN, TOOL_BUF_RESYNC,
 };
 use makima_protocol::plan::{ApproveParams, Approved};
 use makima_protocol::rpc::{CodecError, Message, Request, RequestId, Response, RpcError};
@@ -225,6 +228,18 @@ pub(super) struct OpenCalls {
     approvals: HashMap<RequestId, u64>,
     commands: HashSet<RequestId>,
     replays: HashSet<RequestId>,
+    /// The commands of the user that run, by their own ids.
+    shells: HashSet<String>,
+    /// What the client said last. A lost connection does not change it.
+    pub(super) held: bool,
+}
+
+/// Calls that somebody hears of among the events. Whoever waits for another
+/// one learns of its end from its channel.
+pub(super) struct LostCalls {
+    pub(super) commands: usize,
+    pub(super) approvals: Vec<u64>,
+    pub(super) shells: HashSet<String>,
 }
 
 /// A call as it goes to the worker.
@@ -246,7 +261,14 @@ impl OpenCalls {
             expects,
         } = call;
         match expects {
-            Expects::Nothing => return Self::notification(method, &params),
+            Expects::Nothing => {
+                match method {
+                    SHELL_RUN => self.shells.extend(params["id"].as_str().map(str::to_owned)),
+                    SESSION_HOLD => self.held = params["held"] == true,
+                    _ => {}
+                }
+                return Self::notification(method, &params);
+            }
             Expects::Cancelled(agent, reply) => {
                 self.cancels.push((agent, reply));
                 return Self::notification(method, &params);
@@ -290,6 +312,28 @@ impl OpenCalls {
             line: Message::Request(Request::new(id, method, &params)?).encode()?,
             answered: true,
         })
+    }
+
+    /// Drops every call that waits.
+    pub(super) fn lose(&mut self) -> LostCalls {
+        let lost = mem::replace(
+            self,
+            Self {
+                held: self.held,
+                ..Self::default()
+            },
+        );
+        LostCalls {
+            commands: lost.commands.len(),
+            approvals: lost.approvals.into_values().collect(),
+            shells: lost.shells,
+        }
+    }
+
+    pub(super) fn shell(&mut self, news: &ShellNewsParams) {
+        if let ShellNews::Done { .. } = news.news {
+            self.shells.remove(&news.id);
+        }
     }
 
     fn notification(method: &str, params: &Value) -> Result<Outgoing, CodecError> {

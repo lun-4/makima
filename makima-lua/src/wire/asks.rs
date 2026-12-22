@@ -4,6 +4,7 @@
 mod broker;
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex};
 
 use futures_lite::future::or;
@@ -206,10 +207,17 @@ struct Hub {
     followed: Vec<AnswerRouter>,
     /// Closes with the last open ask.
     settled: Option<flume::Sender<()>>,
-    /// What commands ask of one client, with the outlet it went through.
-    frontend: HashMap<RequestId, (u64, FrontendReply)>,
+    /// What commands ask of one client.
+    frontend: HashMap<RequestId, FrontendAsk>,
     last_frontend: u64,
     last_outlet: u64,
+}
+
+struct FrontendAsk {
+    client: ClientId,
+    /// The outlet it went through.
+    outlet: u64,
+    reply: FrontendReply,
 }
 
 impl Hub {
@@ -253,6 +261,7 @@ impl Asks {
         drop(hub);
         AskOutlet {
             id,
+            client,
             asks: self.clone(),
             session_id: session_id.to_owned(),
             router,
@@ -335,7 +344,10 @@ impl Asks {
             return tracing::warn!("response to no request");
         };
         let mut hub = self.0.lock_unpoisoned();
-        if let Some((_, reply)) = hub.frontend.remove(&request) {
+        if let Entry::Occupied(asked) = hub.frontend.entry(request.clone())
+            && asked.get().client == client
+        {
+            let FrontendAsk { reply, .. } = asked.remove();
             let _ = reply.send(response.into_result().map_err(frontend_error));
             return;
         }
@@ -470,6 +482,7 @@ impl SessionAsks {
 pub(super) struct AskOutlet {
     /// Tells it apart from a later one of the same client.
     id: u64,
+    client: ClientId,
     asks: Asks,
     session_id: String,
     router: AnswerRouter,
@@ -498,7 +511,12 @@ impl AskOutlet {
         let mut hub = self.asks.0.lock_unpoisoned();
         hub.last_frontend += 1;
         let request = RequestId::Text(format!("{FRONTEND_REQUEST}{}", hub.last_frontend));
-        hub.frontend.insert(request.clone(), (self.id, reply));
+        let ask = FrontendAsk {
+            client: self.client,
+            outlet: self.id,
+            reply,
+        };
+        hub.frontend.insert(request.clone(), ask);
         request
     }
 }
@@ -506,7 +524,7 @@ impl AskOutlet {
 impl Drop for AskOutlet {
     fn drop(&mut self) {
         let mut hub = self.asks.0.lock_unpoisoned();
-        hub.frontend.retain(|_, (outlet, _)| *outlet != self.id);
+        hub.frontend.retain(|_, ask| ask.outlet != self.id);
     }
 }
 
@@ -537,6 +555,7 @@ pub enum AskedFor {
     Login,
 }
 
+#[derive(Debug, Clone)]
 pub enum AskAnswer {
     Permission(PermissionAnswer),
     /// The JSON object the `question` tool reads back.

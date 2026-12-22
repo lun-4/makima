@@ -2,17 +2,23 @@
 
 use std::sync::Arc;
 use std::thread;
+use std::time::Instant;
 
 use makima_agent::session::writer::StoredSession;
+use makima_config::project::GatedFile;
+use makima_domain::ModelId;
 use makima_domain::id::MakimaId;
 use makima_protocol::session::{
     CloseReason, OpenParams, OpenReason, OpenSession, OpenedSession, SessionEnd,
 };
+use makima_protocol::state::StateSetParams;
 use makima_providers::Message;
 use makima_storage::StateDir;
 use makima_storage::session_lock;
 use makima_storage::store::fault::FaultStore;
 use makima_storage::store::{StoreError, StoreStatus, install};
+use makima_storage::theme::read_theme_name;
+use makima_storage::trusted_folders::{CanonicalFolder, TrustedFolders};
 use test_case::test_case;
 
 use super::{HostEnd, Loopback, LuaPort, UNKNOWN_SESSION};
@@ -23,6 +29,9 @@ use crate::test_support::{HANG_GUARD, block_on_bounded, poll_until};
 const PROMPT: &str = "kept";
 const DRAFT: &str = "typed, not sent";
 const TITLE: &str = "another title";
+const LIMIT: usize = 100;
+const NOT_SAVED: &str = "not saved";
+const PICKS: [&str; 3] = ["first", "second", "third"];
 
 fn new_session() -> OpenParams {
     OpenParams {
@@ -302,4 +311,84 @@ fn shutdown_answers_once_everything_is_saved(wire: bool) {
     assert_eq!(saved.meta.input_draft.as_deref(), Some(DRAFT));
     assert!(is_free(&client.worker.storage, id));
     assert!(client.open(stored(id)).is_err());
+}
+
+fn push_history(entry: &str) -> StateSetParams {
+    StateSetParams::PushInputHistory {
+        entry: entry.into(),
+        limit: LIMIT,
+    }
+}
+
+/// What a client reads has all that it sent before, in that order, also when
+/// it never waited for it.
+#[test_case(false; "direct")]
+#[test_case(true; "wire")]
+fn state_is_stored_in_order_and_read_back(wire: bool) {
+    let client = Connected::over(wire);
+    let models = PICKS.map(|name| ModelId::new("provider", name));
+    let before = client.port.input_history(LIMIT);
+    for (name, model) in PICKS.into_iter().zip(&models) {
+        client.port.save_state(push_history(name), NOT_SAVED);
+        let model = model.clone();
+        let recent = StateSetParams::PushRecentModel { model };
+        client.port.save_state(recent, NOT_SAVED);
+        let theme = StateSetParams::Theme { name: name.into() };
+        client.port.save_state(theme, NOT_SAVED);
+    }
+
+    let entries = block_on_bounded(client.port.input_history(LIMIT)).unwrap();
+    let recents = block_on_bounded(client.port.recent_models()).unwrap();
+
+    assert!(block_on_bounded(before).unwrap().is_empty());
+    assert_eq!(entries, PICKS);
+    assert!(recents.iter().eq(models.iter().rev()));
+    assert!(client.port.settle_saves(Instant::now() + HANG_GUARD));
+    let theme = read_theme_name(&client.worker.storage);
+    assert_eq!(theme.as_deref(), PICKS.last().copied());
+}
+
+#[test_case(false; "direct")]
+#[test_case(true; "wire")]
+fn trust_is_stored_for_the_folder_that_was_shown(wire: bool) {
+    let client = Connected::over(wire);
+    let project = tempfile::tempdir().unwrap();
+    let folder = CanonicalFolder::resolve(project.path()).unwrap();
+    let trust = |folder: &str| StateSetParams::Trust {
+        folder: folder.into(),
+        files: vec![GatedFile::InitLua.file_name().into()],
+    };
+
+    let shown = folder.path().to_str().unwrap();
+    block_on_bounded(client.port.set_state(trust(shown))).unwrap();
+    let missing = folder.path().join("gone");
+    let refused = client.port.set_state(trust(missing.to_str().unwrap()));
+
+    assert!(block_on_bounded(refused).is_err());
+    let trusted = TrustedFolders::new(&client.worker.storage);
+    assert!(trusted.contains(&folder).unwrap());
+    assert_eq!(trusted.list().unwrap().len(), 1);
+}
+
+/// A store that refuses answers, so nobody waits for a save that never lands.
+#[test_case(false; "direct")]
+#[test_case(true; "wire")]
+fn refused_save_is_answered(wire: bool) {
+    let client = Connected::over(wire);
+    let storage = &client.worker.storage;
+    let fault = Arc::new(FaultStore::new(storage.store().unwrap()));
+    install(storage, fault.clone());
+    fault.fail_writes(Some(StoreError::Disconnected));
+
+    let refused = block_on_bounded(client.port.set_state(push_history(PROMPT)));
+    client.port.save_state(push_history(PROMPT), NOT_SAVED);
+
+    assert!(refused.is_err());
+    assert!(client.port.settle_saves(Instant::now() + HANG_GUARD));
+    fault.fail_writes(None);
+    assert!(
+        block_on_bounded(client.port.input_history(LIMIT))
+            .unwrap()
+            .is_empty()
+    );
 }

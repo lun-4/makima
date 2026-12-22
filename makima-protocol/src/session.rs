@@ -93,6 +93,9 @@ pub struct OpenedSession {
     pub root: AgentId,
     /// It has something to show.
     pub resumed: bool,
+    /// The file of the plan it works on does not exist.
+    #[serde(default)]
+    pub plan_missing: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }

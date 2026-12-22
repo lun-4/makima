@@ -85,7 +85,6 @@ fn startup_draws_and_quits_while_saved_model_is_preparing() {
                 sessions: StartupSessions::Resume(session.id),
                 focused: 0,
                 startup_warnings: Vec::new(),
-                storage: ctx.storage,
                 config: ctx.config,
                 ui_config: ctx.ui_config,
                 input_history_size: ctx.input_history_size,

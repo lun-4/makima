@@ -1,7 +1,9 @@
 //! Every `_makima/` method. "Request" expects a response, "notification" does
 //! not. Standard ACP methods keep their ACP names and are not listed.
 
-/// Client request, first on every connection: [`HelloParams`](crate::hello::HelloParams).
+/// Client request, first on every connection, answered with a
+/// [`HelloResult`](crate::hello::HelloResult):
+/// [`HelloParams`](crate::hello::HelloParams).
 pub const HELLO: &str = "_makima/hello";
 
 /// Client request without params, answered with `null` once the worker is done
@@ -15,6 +17,9 @@ pub const SUBSCRIBE: &str = "_makima/subscribe";
 /// Client notification that ends a subscription:
 /// [`SessionParams`](crate::subscribe::SessionParams).
 pub const UNSUBSCRIBE: &str = "_makima/unsubscribe";
+/// Worker notification that ends a subscription, because another client closed
+/// the session: [`SessionParams`](crate::subscribe::SessionParams).
+pub const UNSUBSCRIBED: &str = "_makima/unsubscribed";
 /// Client request, answered with an
 /// [`OpenedSession`](crate::session::OpenedSession):
 /// [`OpenParams`](crate::session::OpenParams). A session the worker has open
@@ -253,16 +258,28 @@ pub const REFERENCES_LIST: &str = "_makima/references/list";
 /// Client request: [`ExpandParams`](crate::reference::ExpandParams).
 pub const REFERENCES_EXPAND: &str = "_makima/references/expand";
 
-/// Client request: [`FilesListParams`](crate::files::FilesListParams).
+/// Client request for more of a walk, answered with a
+/// [`FilesList`](crate::files::FilesList):
+/// [`FilesListParams`](crate::files::FilesListParams).
 pub const FILES_LIST: &str = "_makima/files/list";
-/// Client request: [`FilesCompleteParams`](crate::files::FilesCompleteParams).
+/// Client notification that ends a walk:
+/// [`FilesCancel`](crate::files::FilesCancel).
+pub const FILES_CANCEL: &str = "_makima/files/cancel";
+/// Client request, answered with a
+/// [`FilesCompletion`](crate::files::FilesCompletion):
+/// [`FilesCompleteParams`](crate::files::FilesCompleteParams).
 pub const FILES_COMPLETE: &str = "_makima/files/complete";
+/// Client request, answered with a [`FilesExist`](crate::files::FilesExist):
+/// [`FilesExistParams`](crate::files::FilesExistParams).
+pub const FILES_EXIST: &str = "_makima/files/exist";
 /// Client request: [`AttachParams`](crate::files::AttachParams).
 pub const ATTACH: &str = "_makima/attach";
 
-/// Client request: [`StateGetParams`](crate::state::StateGetParams).
+/// Client request, answered with a [`StateValue`](crate::state::StateValue):
+/// [`StateGetParams`](crate::state::StateGetParams).
 pub const STATE_GET: &str = "_makima/state/get";
-/// Client request: [`StateSetParams`](crate::state::StateSetParams).
+/// Client request, answered with `null` once it is stored:
+/// [`StateSetParams`](crate::state::StateSetParams).
 pub const STATE_SET: &str = "_makima/state/set";
 
 /// Worker notification, for a new client and on every change:

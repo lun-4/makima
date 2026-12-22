@@ -306,7 +306,7 @@ impl RequestProbe {
     /// requests.
     pub fn try_recv_bar_click(&self) -> Option<u32> {
         self.0.try_iter().find_map(|request| match request {
-            Request::ClickRegion { id } => Some(id),
+            Request::ClickRegion { id, .. } => Some(id),
             _ => None,
         })
     }

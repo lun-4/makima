@@ -39,6 +39,7 @@ use tempfile::TempDir;
 use test_case::test_case;
 
 use super::input::{NOT_CONFIGURABLE, REWIND_OVER};
+use super::socket_tests::Cable;
 use super::*;
 use crate::test_support::{HANG_GUARD, hostless_handle};
 use crate::{
@@ -138,6 +139,13 @@ impl Fixture {
         } else {
             (LuaPort::direct(events), None)
         };
+        Self {
+            _loopback: loopback,
+            ..Self::on(&port, services)
+        }
+    }
+
+    fn on(port: &LuaPort, services: SessionServices) -> Self {
         let (entered_tx, entered) = flume::unbounded();
         let (release, released) = flume::unbounded();
         let backend = GatedBackend {
@@ -162,7 +170,7 @@ impl Fixture {
             stream,
             entered,
             release,
-            _loopback: loopback,
+            _loopback: None,
         }
     }
 
@@ -220,6 +228,7 @@ impl Fixture {
             SessionNews::Ask(_) => panic!("nobody asked anything"),
             SessionNews::Approval(_) => panic!("nobody approved anything"),
             SessionNews::Command(_) => panic!("nobody ran a command"),
+            SessionNews::Resumed => panic!("the connection was never lost"),
         }
     }
 
@@ -992,6 +1001,83 @@ impl Tool for Controlled {
     }
 }
 
+/// A tool of {root}, with what it hears and what makes it hear of facts.
+fn controlled_tool(root: &AgentRef) -> (flume::Receiver<&'static str>, impl Fn() + use<>) {
+    let (manager, root) = (root.manager(), root.id());
+    manager.enable_tool_attachments();
+    let (tell, heard) = flume::unbounded();
+    let tool = RegisteredTool {
+        tool: Arc::new(Controlled(tell)),
+        source: ToolSource::Lua {
+            plugin: Arc::from(TOOL),
+        },
+    };
+    let revision = MakimaId::generate();
+    let read_facts = move || {
+        let transition = manager
+            .begin_tool_transition(root, tool.clone(), &CancelToken::none())
+            .unwrap();
+        let active = Some((revision, revision));
+        manager
+            .finish_tool_transition(root, TOOL, &transition, active)
+            .unwrap();
+    };
+    (heard, read_facts)
+}
+
+/// Neither another client that holds nothing, nor a connection that was lost
+/// and is back, lets the tools of a session go on.
+#[test_case(true ; "while_another_client_looks")]
+#[test_case(false ; "after_a_lost_connection")]
+fn a_hold_counts_until_its_client_ends_it(another_looks: bool) {
+    let leased = Leased::new();
+    let (tx, _) = flume::unbounded();
+    let events = hostless_handle(tx.clone(), tx);
+    let sessions = SessionHost::default();
+    let (_host, actions) = flume::unbounded();
+    let end = HostEnd {
+        events: events.clone(),
+        ..HostEnd::from(actions)
+    };
+    let worker = ServedWorker::start(end.with_sessions(sessions.clone())).unwrap();
+    let address = worker.address();
+    let cable = Cable::to(address.port);
+    let holding = cable.connect(address, FIRST);
+    let other = Frontend::connect(address.clone(), SECOND).unwrap();
+    let port = holding.port().knowing(events, sessions);
+    let fixture = Fixture::on(&port, SessionServices::default());
+    leased.bind(&fixture);
+    let looking = another_looks.then(|| in_time(other.port().subscribe(SESSION.into())).unwrap());
+    let (heard, read_facts) = controlled_tool(&fixture.root);
+    let synced = || {
+        for client in looking.iter().chain([&fixture.client]) {
+            client.sync().recv_timeout(HANG_GUARD).unwrap();
+        }
+    };
+    let hears = |expected: ToolLifecycleTrigger| {
+        assert_eq!(heard.recv_timeout(HANG_GUARD), Ok(expected.as_str()));
+    };
+    read_facts();
+    fixture.client.hold(true);
+    synced();
+    fixture.prompt(FIRST, Some(0)).unwrap();
+    fixture.running(FIRST);
+    fixture.release.send(()).unwrap();
+    hears(ToolLifecycleTrigger::Facts);
+    read_facts();
+
+    if !another_looks {
+        cable.cut();
+        cable.plug_in();
+        let resumed = || in_time(fixture.client.next()).unwrap();
+        while !matches!(resumed(), SessionNews::Resumed) {}
+    }
+    synced();
+    assert!(heard.is_empty(), "the client holds the session");
+    fixture.client.hold(false);
+    hears(ToolLifecycleTrigger::Idle);
+}
+
 #[test_case(false; "direct")]
 #[test_case(true; "loopback")]
 fn a_tool_hears_that_the_root_is_idle_once_nothing_holds_it(wire: bool) {
@@ -1005,25 +1091,8 @@ fn a_tool_hears_that_the_root_is_idle_once_nothing_holds_it(wire: bool) {
         },
     );
     leased.bind(&fixture);
-    let (manager, root) = (fixture.root.manager(), fixture.root.id());
-    manager.enable_tool_attachments();
-    let (tell, heard) = flume::unbounded();
-    let tool = RegisteredTool {
-        tool: Arc::new(Controlled(tell)),
-        source: ToolSource::Lua {
-            plugin: Arc::from(TOOL),
-        },
-    };
-    let revision = MakimaId::generate();
-    let read_facts = || {
-        let transition = manager
-            .begin_tool_transition(root, tool.clone(), &CancelToken::none())
-            .unwrap();
-        let active = Some((revision, revision));
-        manager
-            .finish_tool_transition(root, TOOL, &transition, active)
-            .unwrap();
-    };
+    let (heard, read_facts) = controlled_tool(&fixture.root);
+    let root = fixture.root.id();
     let hears = |expected: &str| {
         fixture.drive_until(|| !heard.is_empty());
         assert_eq!(heard.try_recv(), Ok(expected));
@@ -1064,7 +1133,7 @@ impl Lines {
         sessions.serve(SESSION.into(), source);
         let end = HostEnd::from(actions).with_sessions(sessions);
         thread::spawn(move || {
-            smol::block_on(Worker::new(end, from_client, to_client).serve());
+            smol::block_on(Worker::with_lines(end, from_client, to_client).serve());
         });
         client
             .send(request(1, SUBSCRIBE, json!({ "session_id": SESSION })))

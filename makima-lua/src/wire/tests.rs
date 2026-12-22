@@ -7,7 +7,9 @@ use makima_agent::{SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle};
 use makima_protocol::buffer::{
     BufferDiff, BufferSnapshot, BufferUpdate, Line, Span, Splice, Style,
 };
-use makima_protocol::method::{WIN_COMMAND, WIN_OPEN, WIN_RESYNC, WIN_UPDATE};
+use makima_protocol::method::{
+    JOURNAL_START, SESSION_EVENT, WIN_COMMAND, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
+};
 use makima_protocol::window::{WindowCommandParams, WindowId, WindowOpen, WindowUpdate};
 use proptest::collection::vec;
 use proptest::prelude::{ProptestConfig, Strategy, prop_assert_eq, prop_oneof, proptest};
@@ -15,6 +17,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, from_value, json};
 use test_case::test_case;
 
+use super::link::raw;
 use super::*;
 use crate::runtime::Request;
 use crate::test_support::{HANG_GUARD, block_on_bounded, hostless_handle};
@@ -741,8 +744,14 @@ fn a_diff_that_does_not_fit_waits_for_a_fresh_snapshot(bad: BufferUpdate) {
     let (to_worker, from_client) = flume::unbounded();
     let (to_ui, ui) = flume::unbounded();
     let (_attached, detached) = flume::bounded(0);
+    let (worker, out) = raw(from_worker, to_worker);
+    let peer = Peer {
+        lines: worker,
+        out,
+        sent: None,
+    };
     thread::spawn(move || {
-        smol::block_on(Client::new(from_worker, to_worker, to_ui, detached).serve());
+        smol::block_on(Client::new(peer, None, to_ui, detached).serve());
     });
     let send = |method: &str, params: Value| {
         let line = encode_notification(method, &params).unwrap();
@@ -804,7 +813,7 @@ impl WorkerProbe {
         let (to_client, from_worker) = flume::unbounded();
         let (to_worker, from_client) = flume::unbounded();
         thread::spawn(move || {
-            smol::block_on(Worker::new(actions, from_client, to_client).serve());
+            smol::block_on(Worker::with_lines(actions, from_client, to_client).serve());
         });
         Self {
             from_worker,
@@ -875,4 +884,60 @@ fn only_changed_lines_are_sent() {
             }],
         })
     );
+}
+
+/// Lines of the subscription before may still be on their way when a session
+/// is subscribed to again.
+#[test]
+fn a_new_subscription_hears_nothing_of_the_one_before() {
+    const SESSION: &str = "session";
+    let (to_client, from_worker) = flume::unbounded();
+    let (to_worker, from_client) = flume::unbounded();
+    let (to_ui, _ui) = flume::unbounded();
+    let (_attached, detached) = flume::bounded(0);
+    let (worker, out) = raw(from_worker, to_worker);
+    let peer = Peer {
+        lines: worker,
+        out,
+        sent: None,
+    };
+    let (opened, port) = flume::bounded(1);
+    thread::spawn(move || {
+        let client = Client::new(peer, None, to_ui, detached);
+        assert!(opened.send(client.port()).is_ok());
+        smol::block_on(client.serve());
+    });
+    let port = port.recv_timeout(HANG_GUARD).unwrap();
+    let subscribing = {
+        let port = port.clone();
+        thread::spawn(move || block_on_bounded(port.subscribe(SESSION.into())))
+    };
+    let line: String = from_client.recv_timeout(HANG_GUARD).unwrap();
+    let Ok(Message::Request(request)) = Message::decode(&line) else {
+        panic!("expected a request: {line}");
+    };
+    let event = json!({ "session_id": SESSION, "event": { "type": "queue_settled" } });
+    let start = json!({ "session_id": SESSION, "after_ord": 0 });
+
+    for line in [
+        encode_notification(SESSION_EVENT, &event).unwrap(),
+        encode_notification(JOURNAL_START, &start).unwrap(),
+        encode_result(request.id, &json!({ "next_ord": 1 })).unwrap(),
+        encode_notification(SESSION_EVENT, &event).unwrap(),
+    ] {
+        to_client.send(line).unwrap();
+    }
+
+    let session = subscribing.join().unwrap().unwrap();
+    assert!(block_on_bounded(session.next()).is_some());
+    let synced = port.sync().unwrap();
+    let line: String = from_client.recv_timeout(HANG_GUARD).unwrap();
+    let Ok(Message::Request(request)) = Message::decode(&line) else {
+        panic!("expected a request: {line}");
+    };
+    to_client
+        .send(encode_result(request.id, &()).unwrap())
+        .unwrap();
+    synced.recv_timeout(HANG_GUARD).unwrap();
+    assert!(session.is_empty(), "only one of them was its own");
 }

@@ -26,7 +26,8 @@ impl UiSink for EventLoop<'_> {
 
     fn render(&mut self, action: UiAction) {
         match action {
-            UiAction::ToolWake { .. }
+            UiAction::For { .. }
+            | UiAction::ToolWake { .. }
             | UiAction::OpenEditor { .. }
             | UiAction::UsageFetch { .. }
             | UiAction::ProviderUsageAck(_) => tracing::error!("{WORKER_ACTION}"),

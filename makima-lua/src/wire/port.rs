@@ -13,8 +13,11 @@ use makima_agent::journal::SessionJournal;
 use makima_config::{ClockFormat, ToolOutputLines};
 use makima_domain::LockExt;
 use makima_protocol::ask::AnswerKey;
+use makima_protocol::files::FilesCancel;
 use makima_protocol::key::KeymapTarget;
 use makima_protocol::mcp::McpToggle;
+#[cfg(debug_assertions)]
+use makima_protocol::method::FILES_LIST;
 use makima_protocol::mode::ModeList;
 use makima_protocol::plan::PlanEditParams;
 use makima_protocol::splash::SplashShow;
@@ -27,6 +30,9 @@ use super::call::{BodyReceiver, BodySink, HostCall, HostRequest, RestoreBatch, T
 #[cfg(debug_assertions)]
 use super::call::{ClickedChats, HostBridge};
 use super::convert::wire_appearance;
+#[cfg(debug_assertions)]
+use super::files::FileWalks;
+use super::host::OpenSaves;
 use super::session::{SessionClient, Subscribing};
 use super::session_call::SessionCall;
 use super::splash::{SplashCall, SplashFeed};
@@ -60,6 +66,7 @@ pub struct LuaPort {
     shared: EventHandle,
     /// What the worker sent.
     modes: Arc<Published<ModeList>>,
+    pub(super) open_saves: OpenSaves,
     /// Where fixtures put the sessions they made themselves.
     #[cfg(debug_assertions)]
     sessions: SessionHost,
@@ -74,6 +81,7 @@ enum Route {
     Direct {
         bridge: Arc<Mutex<HostBridge>>,
         clicked: ClickedChats,
+        walks: Arc<Mutex<FileWalks>>,
     },
 }
 
@@ -118,6 +126,7 @@ impl CallInbox {
         LuaPort {
             route: Route::Wire(Arc::clone(&self.queue)),
             modes,
+            open_saves: OpenSaves::default(),
             #[cfg(debug_assertions)]
             shared: EventHandle::disconnected_for_test(),
             #[cfg(debug_assertions)]
@@ -194,16 +203,17 @@ impl LuaPort {
     pub fn direct_on(host: EventHandle, sessions: SessionHost) -> Self {
         let clicked = ClickedChats::default();
         let chats = clicked.clone();
-        let bridge = HostBridge::new(host.clone(), sessions.clone(), false, move |redrawn| {
-            chats.redrawn(redrawn);
-        });
+        let mut bridge = HostBridge::new(host.clone(), sessions.clone(), false);
+        bridge.redraw_for(move |redrawn| chats.redrawn(redrawn));
         Self {
             shared: host,
             sessions,
             modes: Arc::default(),
+            open_saves: OpenSaves::default(),
             route: Route::Direct {
                 bridge: Arc::new(Mutex::new(bridge)),
                 clicked,
+                walks: Arc::default(),
             },
         }
     }
@@ -233,16 +243,33 @@ impl LuaPort {
         match &self.route {
             Route::Wire(queue) => queue.send(message),
             #[cfg(debug_assertions)]
-            Route::Direct { bridge, clicked } => {
+            Route::Direct {
+                bridge,
+                clicked,
+                walks,
+            } => {
                 let mut bridge = bridge.lock_unpoisoned();
                 bridge.meet_sessions();
                 match message {
                     PortMessage::Click { click, sink } => {
                         clicked.clicked(click.body.agent, sink);
-                        bridge.perform(HostCall::ToolClick(click))
+                        bridge.perform(None, HostCall::ToolClick(click))
+                    }
+                    PortMessage::Call(HostCall::CancelWalk(FilesCancel { walk })) => {
+                        walks.lock_unpoisoned().cancel(walk);
+                        true
+                    }
+                    PortMessage::Request(HostRequest::Host {
+                        method: FILES_LIST,
+                        params,
+                        reply,
+                    }) => {
+                        walks.lock_unpoisoned().answer(params, reply);
+                        true
                     }
                     PortMessage::Call(call) => {
                         let performed = bridge.perform(
+                            None,
                             call.encode()
                                 .and_then(|line| HostCall::from_line(&line))
                                 .expect("a call survives the codec"),
@@ -305,6 +332,10 @@ impl LuaPort {
     /// first.
     pub fn refresh_models(&self, session_id: String) {
         self.call(HostCall::RefreshModels { session_id });
+    }
+
+    pub(super) fn cancel_walk(&self, walk: u64) {
+        self.call(HostCall::CancelWalk(FilesCancel { walk }));
     }
 
     pub(super) fn request_host(&self, request: HostRequest) {

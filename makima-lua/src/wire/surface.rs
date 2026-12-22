@@ -137,6 +137,9 @@ pub(super) trait Pushed: Send {
 
     /// The current snapshot as a message, or `None` when the client has it.
     fn next_message(&mut self) -> Result<Option<String>, CodecError>;
+
+    /// The same surface for another client, who has nothing of it yet.
+    fn for_client(&self) -> Box<dyn Pushed>;
 }
 
 struct Push<T> {
@@ -156,6 +159,10 @@ impl<T: Snapshot> Pushed for Push<T> {
             return Ok(None);
         }
         encode_notification(T::METHOD, &current.wire()).map(Some)
+    }
+
+    fn for_client(&self) -> Box<dyn Pushed> {
+        push(Arc::clone(&self.published))
     }
 }
 
@@ -189,6 +196,14 @@ impl Pushed for BarPush {
             ..current.as_ref().into()
         };
         encode_notification(BAR, &wire).map(Some)
+    }
+
+    fn for_client(&self) -> Box<dyn Pushed> {
+        Box::new(Self {
+            published: Arc::clone(&self.published),
+            provider_stale: Arc::clone(&self.provider_stale),
+            seen: None,
+        })
     }
 }
 
@@ -228,6 +243,14 @@ impl Pushed for MenuPush {
             .transpose()?;
         self.seen = Some((generation, menu));
         Ok(message)
+    }
+
+    fn for_client(&self) -> Box<dyn Pushed> {
+        Box::new(Self {
+            registry: self.registry.clone(),
+            changes: self.registry.subscribe(),
+            seen: None,
+        })
     }
 }
 
@@ -290,6 +313,10 @@ impl Pushed for ModePush {
         }
         let modes = self.seen.insert(modes);
         encode_notification(MODES_LIST, modes).map(Some)
+    }
+
+    fn for_client(&self) -> Box<dyn Pushed> {
+        Box::new(Self::new(self.host.clone()))
     }
 }
 
@@ -364,6 +391,14 @@ impl Pushed for McpPush {
         }
         let list = self.seen.insert(list);
         encode_notification(MCP_LIST, list).map(Some)
+    }
+
+    fn for_client(&self) -> Box<dyn Pushed> {
+        Box::new(Self {
+            servers: self.servers.clone(),
+            config_error: self.config_error.clone(),
+            seen: None,
+        })
     }
 }
 
@@ -443,7 +478,7 @@ pub(super) async fn any_changed(surfaces: &[Box<dyn Pushed>]) {
     select_all(surfaces.iter().map(|surface| surface.changed())).await;
 }
 
-/// Marks a toast renderer as attached for as long as a client is, so without
+/// Marks a toast renderer as attached for as long as any client is, so without
 /// one `makima.ui.toast` answers the no-UI error.
 pub(super) struct AttachedRenderer(ToastReader);
 

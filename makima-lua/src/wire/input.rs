@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -23,7 +23,7 @@ use makima_agent::{
     TurnOrigin, TurnProvenance,
 };
 use makima_commands::{CommandError, CommandOutcome as Outcome};
-use makima_domain::ModelId;
+use makima_domain::{LockExt, ModelId};
 use makima_protocol::acp::{
     CancelMeta, CancelParams, ContentBlock, PROMPT_REFUSED_CODE, PromptMeta, PromptParams,
     SESSION_CANCEL, SESSION_PROMPT,
@@ -86,6 +86,51 @@ const NO_COMMANDS: &str = "this session runs no commands";
 const NO_MODELS: &str = "this session has no models";
 pub(super) const REWIND_OVER: &str = "this rewind is not open any more";
 
+/// The sessions whose tools a client keeps from going on. Every client that
+/// follows a session has a [`SessionInput`] of its own, and one hold counts
+/// for all.
+#[derive(Clone, Default)]
+struct Holds(Arc<Mutex<Vec<String>>>);
+
+/// Dropping it lets the tools go on, unless another client holds them.
+struct Hold {
+    holds: Holds,
+    session_id: String,
+}
+
+impl Holds {
+    fn hold(&self, session_id: &str) -> Hold {
+        self.0.lock_unpoisoned().push(session_id.to_owned());
+        Hold {
+            holds: self.clone(),
+            session_id: session_id.to_owned(),
+        }
+    }
+
+    fn any(&self, session_id: &str) -> bool {
+        self.0
+            .lock_unpoisoned()
+            .iter()
+            .any(|held| held == session_id)
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut held = self.holds.0.lock_unpoisoned();
+        if let Some(index) = held.iter().position(|held| *held == self.session_id) {
+            held.swap_remove(index);
+        }
+    }
+}
+
+/// What the clients of one worker have in common.
+#[derive(Clone, Default)]
+pub(super) struct Shared {
+    pub(super) edits: PlanEdits,
+    holds: Holds,
+}
+
 pub(super) struct SessionInput {
     session_id: String,
     root: AgentRef,
@@ -99,8 +144,9 @@ pub(super) struct SessionInput {
     asks: AnswerRouter,
     /// What the client knows of the session as a whole.
     state: Option<SessionState>,
+    holds: Holds,
     /// The client has a reason of its own to keep tools from going on.
-    held: bool,
+    held: Option<Hold>,
     config: AgentConfig,
     control: Option<SessionControl>,
     /// Answers that come once something else ended.
@@ -167,8 +213,9 @@ impl SessionInput {
         session_id: String,
         root: AgentRef,
         services: SessionServices,
-        edits: PlanEdits,
+        shared: Shared,
     ) -> Self {
+        let Shared { edits, holds } = shared;
         let SessionServices {
             mailbox,
             config,
@@ -192,7 +239,8 @@ impl SessionInput {
             permissions,
             asks: answers,
             state: None,
-            held: false,
+            holds,
+            held: None,
             config,
             control,
             answers: FuturesUnordered::new(),
@@ -211,6 +259,10 @@ impl SessionInput {
             ended,
             shown_models: None,
         }
+    }
+
+    pub(super) fn hold(&mut self, held: bool) {
+        self.held = held.then(|| self.holds.hold(&self.session_id));
     }
 
     /// Cancel-safe.
@@ -545,7 +597,7 @@ impl SessionInput {
         let (manager, root) = (self.root.manager(), self.root.id());
         // The plugin session is retired once the session closes or loses its
         // lease.
-        let idle = !self.held
+        let idle = !self.holds.any(&self.session_id)
             && self.root_is_free()
             && !self.asks.has_pending()
             && manager.plugin_session().is_some();
@@ -944,7 +996,7 @@ impl SessionInput {
                     session_id: _,
                     held,
                 } = from_value(params)?;
-                self.held = held;
+                self.hold(held);
             }
             SESSION_DRAFT => {
                 let DraftParams {

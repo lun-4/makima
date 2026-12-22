@@ -119,6 +119,10 @@ const URL_SCHEMES: &[&str] = &["https://", "http://"];
 /// The live plugin host handle. The TUI calls `LuaPort` instead, whose calls
 /// cross the worker protocol.
 const HOST_HANDLE_TYPE: &str = "EventHandle";
+/// What reads the project from the disk.
+const PROJECT_FILE_TYPES: &[&str] = &["WalkBuilder", "PathDiscovery"];
+const WALK_CRATE: &str = "ignore";
+const UI_MANIFEST: &str = "makima-ui/Cargo.toml";
 /// What only a worker has of a session: its agents, its lease, its writer and
 /// what they run with. The TUI has the session's id and a `SessionClient`.
 const LIVE_SESSION_TYPES: &[&str] = &[
@@ -150,33 +154,27 @@ const LIVE_SESSION_TYPES: &[&str] = &[
     "ToolRegistry",
     "TrustedTarget",
 ];
-/// The channels between the two ends of the worker protocol, as (file, end,
-/// parameter of its `new`, type). They carry encoded lines.
-const WIRE_CHANNELS: &[(&str, &str, &str, &str)] = &[
+/// The channels between the two ends of the worker protocol, as (struct of
+/// `WIRE_LINK`, field, type). They carry encoded lines.
+const WIRE_CHANNELS: &[(&str, &str, &str)] = &[
+    ("Outbound", "lines", "flume::Sender<String>"),
+    ("Lines", "lines", "flume::Receiver<String>"),
+    ("Connection", "lines", "Lines"),
+    ("Connection", "out", "Outbound"),
+    ("Peer", "lines", "Lines"),
+    ("Peer", "out", "Outbound"),
+];
+const WIRE_LINK: &str = "makima-lua/src/wire/link.rs";
+/// The ends of the protocol, with the parameter of `new` through which each
+/// is connected.
+const WIRE_ENDS: &[(&str, &str, &str, &str)] = &[
     (
         "makima-lua/src/wire/worker.rs",
         "Worker",
-        "client",
-        "flume::Receiver<String>",
+        "connections",
+        "flume::Receiver<Connection>",
     ),
-    (
-        "makima-lua/src/wire/worker.rs",
-        "Worker",
-        "out",
-        "flume::Sender<String>",
-    ),
-    (
-        "makima-lua/src/wire/client.rs",
-        "Client",
-        "worker",
-        "flume::Receiver<String>",
-    ),
-    (
-        "makima-lua/src/wire/client.rs",
-        "Client",
-        "out",
-        "flume::Sender<String>",
-    ),
+    ("makima-lua/src/wire/client.rs", "Client", "worker", "Peer"),
 ];
 const PLUGIN_BUNDLE_CRATE: &str = "makima-plugins";
 const ROOT_MANIFEST: &str = "Cargo.toml";
@@ -549,21 +547,63 @@ fn makima_ui_holds_no_live_session() {
     );
 }
 
+/// The project is on the worker's disk, which may be another machine's.
+#[test]
+fn makima_ui_walks_no_project_files() {
+    for source in production_sources(&["makima-ui/src"]).expect(SOURCE_SCAN_ERROR) {
+        let walks = |name: &&String| PROJECT_FILE_TYPES.contains(&name.as_str());
+        assert_eq!(
+            source.identifiers.iter().find(walks),
+            None,
+            "{} looks for project files itself; ask through `LuaPort`",
+            source.path.display()
+        );
+    }
+    let manifest = fs::read_to_string(UI_MANIFEST).unwrap();
+    assert!(
+        !production_dependencies(&manifest).contains(&WALK_CRATE.to_owned()),
+        "makima-ui depends on {WALK_CRATE}, which only a worker needs"
+    );
+}
+
 /// Whatever crosses in one process has to cross between two as well.
 #[test]
 fn worker_and_client_exchange_only_encoded_lines() {
-    for (path, end, parameter, lines) in WIRE_CHANNELS {
+    let link = fs::read_to_string(WIRE_LINK).expect(SOURCE_SCAN_ERROR);
+    let tree = parse_tree(Path::new(WIRE_LINK), &link).expect(SOURCE_SCAN_ERROR);
+    for (owner, field, lines) in WIRE_CHANNELS {
+        assert_eq!(
+            struct_field(tree.root_node(), link.as_bytes(), owner, field).as_deref(),
+            Some(*lines),
+            "`{owner}::{field}` is a channel between worker and client; encode what it is to carry"
+        );
+    }
+    for (path, end, parameter, connection) in WIRE_ENDS {
         let text = fs::read_to_string(path).expect(SOURCE_SCAN_ERROR);
         let tree = parse_tree(Path::new(path), &text).expect(SOURCE_SCAN_ERROR);
         let mut parameters = BTreeMap::new();
         collect_constructor(tree.root_node(), text.as_bytes(), end, &mut parameters);
         assert_eq!(
             parameters.get(*parameter).map(String::as_str),
-            Some(*lines),
-            "`{parameter}` of `{end}::new` is a channel between worker and client; \
-             encode what it is to carry"
+            Some(*connection),
+            "`{end}::new` gets to the other end through `{parameter}` alone"
         );
     }
+}
+
+/// The type of `{owner}::{field}`.
+fn struct_field(node: Node<'_>, text: &[u8], owner: &str, field: &str) -> Option<String> {
+    let mut cursor = node.walk();
+    if node.kind() == "field_declaration" {
+        return (field_text(node, "name", text)? == field)
+            .then(|| field_text(node, "type", text))
+            .flatten();
+    }
+    if node.kind() == "struct_item" && field_text(node, "name", text)? != owner {
+        return None;
+    }
+    node.children(&mut cursor)
+        .find_map(|child| struct_field(child, text, owner, field))
 }
 
 /// The parameters of `{owner}::new`, by name.

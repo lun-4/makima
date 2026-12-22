@@ -3,7 +3,7 @@
 //! frontend's [`SessionClient`] rebuilds the projection and the events.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,7 +15,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use futures_lite::future::{or, pending};
 use makima_agent::actor::ActorEvent;
 use makima_agent::journal::{
-    Cursor, Head, JournalMessage, JournalReplica, JournalSubscription, ReplicaError,
+    Cursor, Head, JournalMessage, JournalReplica, JournalSubscription, Pace, ReplicaError,
     SessionJournalSnapshot, SubscribeError,
 };
 use makima_agent::manager::AgentIncarnation;
@@ -42,7 +42,7 @@ use makima_protocol::event::{
 use makima_protocol::hello::ClientId;
 use makima_protocol::input::{
     Admission, AgentLifecycle, BackgroundParams, BackgroundResult, CompactParams, DraftParams,
-    InputState, ShellCancel, ShellNewsParams, ShellParams, TitleParams, WakeParams,
+    InputState, ShellCancel, ShellNews, ShellNewsParams, ShellParams, TitleParams, WakeParams,
 };
 use makima_protocol::login::{LoginAnswer, LoginNews, LoginParams};
 use makima_protocol::method::{
@@ -94,10 +94,10 @@ use super::convert::event::{
 use super::convert::input::{wire_content, wire_incarnation};
 use super::convert::model::{model_capabilities, model_listing, wire_tier};
 use super::convert::wire_lines;
-use super::input::{Answer, InputWoken, SessionInput};
+use super::input::{Answer, InputWoken, SessionInput, Shared};
 use super::port::{CallQueue, PortMessage};
 use super::session_call::{
-    ApprovalNews, CommandEvent, OpenCalls, Outgoing, Prompt, Reply, SessionCall, Settled,
+    ApprovalNews, CommandEvent, LostCalls, OpenCalls, Outgoing, Prompt, Reply, SessionCall, Settled,
 };
 use super::shown::{ShownBuffer, advance};
 #[cfg(debug_assertions)]
@@ -105,13 +105,15 @@ use super::{LOOPBACK_CLIENT, LOOPBACK_NAME};
 use super::{encode_error, encode_result};
 use crate::WARM_TOOL_CAP;
 use crate::orchestration::ModelListing;
-use crate::plan_approval::PlanEdits;
 use crate::session_commands::SeatNews;
 use crate::tool_calls::SessionSource;
 
 /// Changes of a tool buffer within one interval travel as one diff.
 const UPDATE_INTERVAL: Duration = Duration::from_millis(16);
 const WORKER_GONE: &str = "the session worker is gone";
+/// What becomes of whatever the worker had not answered by then.
+const CONNECTION_LOST: &str =
+    "the connection to the session worker was lost, so this may have happened or not";
 /// The `t` of the record that keeps what the user typed so far.
 const DRAFT_RECORD: &str = "draft";
 
@@ -137,7 +139,9 @@ pub(super) struct FollowedSources {
     source: SessionSource,
     actor: Option<flume::Receiver<ActorEvent>>,
     asks: AskOutlet,
-    edits: PlanEdits,
+    shared: Shared,
+    /// The client holds the tools back from the start.
+    held: bool,
 }
 
 impl SessionSources {
@@ -162,7 +166,8 @@ impl SessionSources {
         hub: &Asks,
         client: ClientId,
         name: &str,
-        edits: PlanEdits,
+        shared: Shared,
+        held: bool,
     ) -> (FollowedSources, Option<SessionAsks>) {
         let Self {
             source,
@@ -173,7 +178,8 @@ impl SessionSources {
             source,
             actor,
             asks: hub.attach(client, name, session_id, asks.router()),
-            edits,
+            shared,
+            held,
         };
         (followed, hub.follow(session_id, asks))
     }
@@ -213,21 +219,24 @@ impl SessionStream {
         session_id: String,
         sources: FollowedSources,
         cursor: Option<Cursor>,
+        pace: &impl Pace,
         mut send: impl FnMut(String),
     ) -> Result<(Self, SubscribeResult), SubscribeError> {
         let FollowedSources {
             source,
             actor,
             asks,
-            edits,
+            shared,
+            held,
         } = sources;
         let SessionSource {
             root,
             events,
             services,
         } = source;
-        let (journal, result) = replay(&session_id, &root, cursor, &mut send).await?;
-        let mut input = SessionInput::new(session_id.clone(), root.clone(), services, edits);
+        let (journal, result) = replay(&session_id, &root, cursor, pace, &mut send).await?;
+        let mut input = SessionInput::new(session_id.clone(), root.clone(), services, shared);
+        input.hold(held);
         let mut states = VecDeque::new();
         if let Err(error) = input.push_changes(&mut states) {
             tracing::error!(%error, "an input state did not encode");
@@ -391,7 +400,10 @@ impl SessionStream {
             ready,
             ..
         } = self;
-        let replayed = replay(session_id, root, None, &mut |line| ready.push_back(line)).await;
+        let replayed = replay(session_id, root, None, &(), &mut |line| {
+            ready.push_back(line);
+        })
+        .await;
         self.ready.push_back(match replayed {
             Ok((journal, result)) => {
                 self.journal = journal;
@@ -656,13 +668,14 @@ async fn replay(
     session_id: &str,
     root: &AgentRef,
     cursor: Option<Cursor>,
+    pace: &impl Pace,
     send: &mut impl FnMut(String),
 ) -> Result<(JournalSubscription, SubscribeResult), SubscribeError> {
     let mut head = Head::default();
     let journal = root
         .manager()
         .journal()
-        .subscribe(cursor, |message| match message {
+        .subscribe(cursor, pace, |message| match message {
             JournalMessage::CaughtUp(caught_up) => head = caught_up,
             message => match encode_journal(session_id, message) {
                 Ok(Some(line)) => send(line),
@@ -938,6 +951,9 @@ pub enum SessionNews {
     Ask(AskNews),
     Approval(ApprovalNews),
     Command(CommandEvent),
+    /// The connection was lost and is back. The projection is complete, but
+    /// events in between were missed, so what was drawn from them is void.
+    Resumed,
 }
 
 /// Rebuilds one session from the lines about it.
@@ -953,11 +969,112 @@ pub(super) struct SessionReceiver {
     changed: flume::Sender<()>,
     subagents: HashMap<AgentId, SubagentInfo>,
     bufs: CallBufs<ShownBuffer>,
+    /// The worker's stream for this subscription began. What comes earlier is
+    /// of the one before.
+    started: bool,
+    /// The answers since the session last went on. One that was on its way
+    /// when the connection was lost is given again.
+    given: HashMap<AnswerKey, AskAnswer>,
+    /// Set from a lost connection until the session goes on.
+    parted: Option<Parted>,
+}
+
+/// What the client had when it lost the worker, and did not get again yet.
+#[derive(Default)]
+struct Parted {
+    asks: HashSet<AnswerKey>,
+    /// Given already, for when the worker asks again.
+    answers: HashMap<AnswerKey, AskAnswer>,
+    inputs: HashSet<AgentId>,
+    configs: HashSet<AgentId>,
 }
 
 impl SessionReceiver {
     pub(super) fn mirror(&self) -> Arc<Mirror> {
         Arc::clone(&self.mirror)
+    }
+
+    /// Whether this client keeps the session's tools from going on.
+    pub(super) fn is_held(&self) -> bool {
+        self.calls.held
+    }
+
+    pub(super) fn cursor(&self) -> Option<Cursor> {
+        self.mirror.replica.lock_unpoisoned().cursor()
+    }
+
+    /// Fails what the worker was to answer. What it asked stays, because it
+    /// asks again.
+    pub(super) fn disconnected(&mut self) {
+        let LostCalls {
+            commands,
+            approvals,
+            shells,
+        } = self.calls.lose();
+        for _ in 0..commands {
+            self.command(CommandEvent::Ran(Err(CONNECTION_LOST.into())));
+        }
+        for approval in approvals {
+            let _ = self.events.send(SessionNews::Approval(ApprovalNews {
+                approval,
+                result: Err(CONNECTION_LOST.into()),
+            }));
+        }
+        for id in shells {
+            let _ = self.shell.send(ShellNewsParams {
+                session_id: self.session_id.clone(),
+                id,
+                news: ShellNews::Done {
+                    output: CONNECTION_LOST.into(),
+                    is_error: true,
+                },
+            });
+        }
+        self.mirror.mending.store(false, Ordering::Release);
+        let parted = self.parted.get_or_insert_default();
+        parted.asks.extend(self.asks.drain().map(|(ask, _)| ask));
+        parted.asks.extend(self.given.keys());
+        parted.answers.extend(self.given.drain());
+        parted
+            .inputs
+            .extend(self.mirror.inputs.lock_unpoisoned().keys());
+        parted
+            .configs
+            .extend(self.mirror.configs.lock_unpoisoned().keys());
+    }
+
+    /// The answer to an ask that came again after the user answered it.
+    pub(super) fn early_answer(&mut self) -> Option<Result<String, CodecError>> {
+        let answers = &mut self.parted.as_mut()?.answers;
+        let ask = *answers.keys().find(|ask| self.asks.contains_key(ask))?;
+        let answer = answers.remove(&ask)?;
+        self.answer(ask, answer)
+    }
+
+    /// The worker sent all it has of the session again.
+    pub(super) fn resumed(&mut self) {
+        let Some(Parted {
+            asks,
+            answers,
+            inputs,
+            configs,
+        }) = self.parted.take()
+        else {
+            return;
+        };
+        self.mirror
+            .inputs
+            .lock_unpoisoned()
+            .retain(|agent, _| !inputs.contains(agent));
+        self.mirror
+            .configs
+            .lock_unpoisoned()
+            .retain(|agent, _| !configs.contains(agent));
+        for ask in asks.into_iter().filter(|ask| !answers.contains_key(ask)) {
+            self.tell(AskNews::Withdrawn(ask));
+        }
+        let _ = self.events.send(SessionNews::Resumed);
+        self.wake();
     }
 
     pub(super) fn open_call(
@@ -1048,7 +1165,10 @@ impl SessionReceiver {
         self.journal(JournalMessage::Saved { ord: saved.ord })
     }
 
-    fn input(&self, state: InputState) {
+    fn input(&mut self, state: InputState) {
+        if let Some(parted) = &mut self.parted {
+            parted.inputs.remove(&state.agent);
+        }
         let mut inputs = self.mirror.inputs.lock_unpoisoned();
         match state.lifecycle {
             AgentLifecycle::Removed => inputs.remove(&state.agent),
@@ -1063,12 +1183,15 @@ impl SessionReceiver {
         self.wake();
     }
 
-    fn config(&self, state: ConfigState) {
+    fn config(&mut self, state: ConfigState) {
         let ConfigState {
             session_id: _,
             agent,
             config,
         } = state;
+        if let Some(parted) = &mut self.parted {
+            parted.configs.remove(&agent);
+        }
         let mut configs = self.mirror.configs.lock_unpoisoned();
         match config {
             Some(config) => configs.insert(agent, Arc::new(config.into())),
@@ -1131,6 +1254,10 @@ impl SessionReceiver {
 
     /// The worker asks the user something.
     pub(super) fn asked(&mut self, request: Request) -> Result<(), RpcError> {
+        // The new stream asks again.
+        if !self.started {
+            return Ok(());
+        }
         let Request {
             id, method, params, ..
         } = request;
@@ -1145,7 +1272,10 @@ impl SessionReceiver {
         }
         let ask = asked(&method, params).map_err(|error| invalid(error.to_string()))?;
         self.asks.insert(ask.key, id);
-        self.tell(AskNews::Asked(Box::new(ask)));
+        let parted = self.parted.as_mut();
+        if !parted.is_some_and(|parted| parted.asks.remove(&ask.key)) {
+            self.tell(AskNews::Asked(Box::new(ask)));
+        }
         Ok(())
     }
 
@@ -1155,7 +1285,16 @@ impl SessionReceiver {
         ask: AnswerKey,
         answer: AskAnswer,
     ) -> Option<Result<String, CodecError>> {
-        self.asks.remove(&ask).map(|id| answer.encode(id))
+        if let Some(id) = self.asks.remove(&ask) {
+            self.given.insert(ask, answer.clone());
+            return Some(answer.encode(id));
+        }
+        if let Some(parted) = &mut self.parted
+            && parted.asks.contains(&ask)
+        {
+            parted.answers.insert(ask, answer);
+        }
+        None
     }
 
     /// Closes {ask} unless this client answered it itself.
@@ -1202,6 +1341,10 @@ impl SessionReceiver {
         method: &str,
         params: Value,
     ) -> Result<Option<SessionCall>, CodecError> {
+        self.started |= method == JOURNAL_START;
+        if !self.started {
+            return Ok(None);
+        }
         match method {
             JOURNAL_START => return Ok(self.start(from_value(params)?)),
             JOURNAL => return Ok(self.record(from_value(params)?)),
@@ -1225,7 +1368,9 @@ impl SessionReceiver {
             SESSION_ADMITTED => self.calls.admitted(from_value(params)?),
             SESSION_CANCELLED => self.calls.cancelled(from_value(params)?),
             SHELL_NEWS => {
-                let _ = self.shell.send(from_value(params)?);
+                let news: ShellNewsParams = from_value(params)?;
+                self.calls.shell(&news);
+                let _ = self.shell.send(news);
             }
             COMMANDS_NEWS => {
                 let CommandNewsParams {
@@ -1526,6 +1671,9 @@ fn ends(session_id: String) -> (SessionReceiver, Inbound) {
         changed: changed_tx,
         subagents: HashMap::new(),
         bufs: CallBufs::default(),
+        started: false,
+        given: HashMap::new(),
+        parted: None,
     };
     let inbound = Inbound {
         events,
@@ -1596,9 +1744,10 @@ impl SessionClient {
             hub,
             client,
             name,
-            PlanEdits::default(),
+            Shared::default(),
+            false,
         );
-        let (stream, head) = SessionStream::open(session_id.clone(), sources, None, |line| {
+        let (stream, head) = SessionStream::open(session_id.clone(), sources, None, &(), |line| {
             let message = Message::decode(&line).expect("a stored record is a message");
             deliver(&mut receiver, message).expect("a stored record decodes");
         })

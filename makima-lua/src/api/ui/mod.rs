@@ -24,7 +24,7 @@ use crate::api::agent::{LuaAgent, LuaAgentRef, focused_agent_ref, send_post};
 use crate::api::registry::PluginRegistry;
 use crate::api::util::command::{
     Anchor, Border, BuiltinAction, Dimension, FloatConfig, FloatConfigPatch, HintEntries,
-    HintWriter, Split, TitlePos, UiAction, WinCommand, WinEvent, ui_send,
+    HintWriter, Split, TitlePos, UiAction, WinCommand, WinEvent, for_acting_client, ui_send,
 };
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::lua_serde::{
@@ -633,7 +633,8 @@ fn action(
         )),
         None => None,
     };
-    try_pair!(ui_send(Some(&tx), UiAction::Builtin { action, anchor }));
+    let action = for_acting_client(lua, UiAction::Builtin { action, anchor });
+    try_pair!(ui_send(Some(&tx), action));
     Ok((Some(true), None))
 }
 
@@ -684,11 +685,14 @@ async fn open_editor(lua: Lua, #[ctx] tx: flume::Sender<UiAction>, path: String)
     }
     let (reply_tx, reply_rx) = flume::bounded::<i32>(1);
     if tx
-        .try_send(UiAction::OpenEditor {
-            target,
-            path: PathBuf::from(path),
-            reply_tx,
-        })
+        .try_send(for_acting_client(
+            &lua,
+            UiAction::OpenEditor {
+                target,
+                path: PathBuf::from(path),
+                reply_tx,
+            },
+        ))
         .is_err()
     {
         return Ok(-1);
@@ -754,12 +758,15 @@ async fn open_list_picker(
     }
     let (reply_tx, reply_rx) = flume::bounded::<PickerResult>(1);
     if tx
-        .try_send(UiAction::OpenListPicker {
-            id,
-            items: specs,
-            config,
-            reply_tx,
-        })
+        .try_send(for_acting_client(
+            &lua,
+            UiAction::OpenListPicker {
+                id,
+                items: specs,
+                config,
+                reply_tx,
+            },
+        ))
         .is_err()
     {
         if let Some(store) = lua.app_data_ref::<PickerCallbacks>() {
@@ -818,7 +825,7 @@ async fn open_list_picker(
 /// })
 #[lua_fn]
 fn open_win(
-    _lua: &Lua,
+    lua: &Lua,
     #[ctx] tx: flume::Sender<UiAction>,
     buf: mlua::AnyUserData,
     opts: WinOpts,
@@ -849,13 +856,16 @@ fn open_win(
     let (event_tx, event_rx) = flume::unbounded::<WinEvent>();
     let (cmd_tx, cmd_rx) = flume::unbounded::<WinCommand>();
 
-    let _ = tx.try_send(UiAction::OpenWin {
-        buf: buf_handle.buf.clone(),
-        config,
-        focus,
-        event_tx,
-        cmd_rx,
-    });
+    let _ = tx.try_send(for_acting_client(
+        lua,
+        UiAction::OpenWin {
+            buf: buf_handle.buf.clone(),
+            config,
+            focus,
+            event_tx,
+            cmd_rx,
+        },
+    ));
 
     Ok(WinHandle::new(event_rx, cmd_tx, est_w, est_h, visible))
 }

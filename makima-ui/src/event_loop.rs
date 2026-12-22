@@ -18,8 +18,6 @@ use makima_lua::{
     AskNews, BarReader, CommandMenuReader, HintReader, KeymapReader, LuaPort, McpReader,
     ShutdownResult, ToastEvent, ToastReader, UiAction,
 };
-use makima_storage::StateDir;
-use makima_storage::ordered_saves::OrderedSaves;
 use makima_storage::store::StoreStatus;
 use tracing::{info, warn};
 
@@ -69,7 +67,7 @@ use toast_timers::ToastTimers;
 use views::PublishedViews;
 use wake::{InternalEvent, Wake};
 
-/// How long the last input history and settings get to be saved.
+/// How long the worker gets to answer for the last input history and settings.
 const SAVE_TIMEOUT: Duration = Duration::from_secs(3);
 /// The worker keeps to its own limit, so this only guards against one that is
 /// stuck.
@@ -112,7 +110,6 @@ pub struct EventLoopParams {
     pub sessions: StartupSessions,
     pub focused: usize,
     pub startup_warnings: Vec<String>,
-    pub storage: StateDir,
     pub config: AgentConfig,
     pub ui_config: UiConfig,
     pub input_history_size: usize,
@@ -172,7 +169,6 @@ impl<'t> EventLoop<'t> {
             sessions,
             focused,
             mut startup_warnings,
-            storage,
             config,
             ui_config,
             input_history_size,
@@ -206,7 +202,8 @@ impl<'t> EventLoop<'t> {
             )),
         ));
         let ctx = TabCtx {
-            storage,
+            #[cfg(test)]
+            storage: host.ctx_for_test().storage.clone(),
             config,
             ui_config,
             input_history_size,
@@ -413,6 +410,7 @@ impl<'t> EventLoop<'t> {
             | Wake::Ask(index, _)
             | Wake::Approval(index, _)
             | Wake::Command(index, _)
+            | Wake::Resumed(index)
             | Wake::Actor(index, _)
             | Wake::Shell(index, _)
             | Wake::Changed(index) => {
@@ -435,6 +433,7 @@ impl<'t> EventLoop<'t> {
             // The loop reads the projection and the views before it draws.
             Wake::Changed(_) => {}
             Wake::Command(i, event) => self.handle_command(i, event),
+            Wake::Resumed(i) => self.sessions[i].app.redraw_session(),
             Wake::Internal(event) => self.handle_internal(event),
         }
         Ok(())
@@ -598,11 +597,10 @@ impl<'t> EventLoop<'t> {
         let mut tabs = Vec::with_capacity(self.sessions.len());
         for rt in &mut self.sessions {
             rt.app.refresh_session_projection();
-            rt.app.input_box.settle_history(deadline);
             tabs.push(rt.app.session_projection());
         }
-        if !OrderedSaves::flush_all(SAVE_TIMEOUT) {
-            warn!("settings and input history saves did not finish before shutdown");
+        if !self.ctx.lua_event_handle.settle_saves(deadline) {
+            warn!("theme, recent models and input history may not be saved");
         }
         info!(
             worker_ms,

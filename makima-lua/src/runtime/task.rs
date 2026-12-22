@@ -19,6 +19,7 @@ use makima_agent::{AgentRef, CurrentManagedTurn, MoveError, MovedBy, SharedBuf};
 use makima_commands::CommandInvocation;
 use makima_domain::LockExt;
 use makima_domain::id::{MakimaId, SessionRef};
+use makima_protocol::hello::ClientId;
 use makima_storage::checkpoint::CheckpointPublication;
 use mlua::{Function, Lua, RegistryKey};
 use serde::Serialize;
@@ -109,6 +110,9 @@ pub(crate) struct TaskCell {
     /// The agent a keymap or event callback was pinned to, so nested
     /// `run_command` calls address it rather than current focus.
     pub(crate) pinned_target: Option<TrustedTarget>,
+    /// The client whose key or click led to this task. It gets what the task
+    /// asks a frontend for.
+    pub(crate) client: Option<ClientId>,
 }
 
 impl TaskCell {
@@ -231,6 +235,7 @@ impl TaskCell {
             command_depth: 0,
             command_invocation: None,
             pinned_target: None,
+            client: None,
         }
     }
 
@@ -791,6 +796,12 @@ pub(crate) fn command_depth(lua: &Lua) -> u8 {
 pub(crate) fn pinned_target(lua: &Lua) -> Option<crate::orchestration::TrustedTarget> {
     lua.app_data_ref::<TaskHandle>()
         .and_then(|handle| lock_cell(&handle).pinned_target.clone())
+}
+
+/// The client whose key or click the running task goes back to.
+pub(crate) fn acting_client(lua: &Lua) -> Option<ClientId> {
+    lua.app_data_ref::<TaskHandle>()
+        .and_then(|handle| lock_cell(&handle).client)
 }
 
 pub(crate) fn command_invocation(lua: &Lua) -> Option<CommandTaskInvocation> {

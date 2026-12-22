@@ -2,7 +2,6 @@
 
 use std::fmt;
 
-use makima_domain::id::MakimaId;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
@@ -19,12 +18,29 @@ pub const WRONG_TOKEN_CODE: i64 = -32001;
 pub const UNSUPPORTED_PROTOCOL_VERSION_CODE: i64 = -32002;
 pub const HELLO_REQUIRED_CODE: i64 = -32003;
 
+/// A longer first line is not a hello. Until its hello is accepted a peer can
+/// make the worker keep no more than this.
+pub const MAX_HELLO_BYTES: usize = 4 << 10;
+
 const REDACTED_TOKEN: &str = "WorkerToken(..)";
 
 /// The per-worker secret. `Debug` hides it, so a logged hello leaks nothing.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct WorkerToken(pub String);
+
+/// Takes a time that depends only on the length, which is no secret.
+impl PartialEq for WorkerToken {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .bytes()
+                .zip(other.0.bytes())
+                .fold(0, |differs, (ours, theirs)| differs | (ours ^ theirs))
+                == 0
+    }
+}
 
 impl fmt::Debug for WorkerToken {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -49,7 +65,6 @@ pub struct HelloParams {
 pub struct HelloResult {
     pub protocol_version: u32,
     pub client: ClientId,
-    pub session_id: MakimaId,
 }
 
 /// Why a worker turns a connection away.
@@ -81,6 +96,7 @@ impl From<HelloRefusal> for RpcError {
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, from_str, from_value};
+    use test_case::test_case;
 
     use super::{HelloParams, WorkerToken};
     use crate::method::HELLO;
@@ -114,6 +130,17 @@ mod tests {
             panic!("a hello is a request");
         };
         assert_eq!(from_value::<HelloParams>(request.params).unwrap(), hello());
+    }
+
+    #[test_case(TOKEN, true ; "the_token")]
+    #[test_case("s3creT", false ; "another_end")]
+    #[test_case("S3cret", false ; "another_start")]
+    #[test_case("s3cre", false ; "a_prefix")]
+    #[test_case("s3cret!", false ; "longer")]
+    #[test_case("", false ; "empty")]
+    fn only_the_whole_token_matches(given: &str, matches: bool) {
+        let token = WorkerToken(TOKEN.into());
+        assert_eq!(token == WorkerToken(given.into()), matches);
     }
 
     #[test]

@@ -1,27 +1,39 @@
 //! What a client asks of the worker's session host.
 
+use std::convert::Infallible;
+use std::mem;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
 use futures::future::BoxFuture;
 use makima_domain::id::MakimaId;
+use makima_domain::{LockExt, ModelId};
 use makima_protocol::method::{
-    SESSION_CLOSE, SESSION_DELETE, SESSION_LIST, SESSION_OPEN, SESSION_RETITLE, SHUTDOWN,
+    FILES_COMPLETE, FILES_EXIST, SESSION_CLOSE, SESSION_DELETE, SESSION_LIST, SESSION_OPEN,
+    SESSION_RETITLE, SHUTDOWN, STATE_GET, STATE_SET,
 };
 use makima_protocol::rpc::{CodecError, RpcError};
 use makima_protocol::session::{
     CloseParams, CloseReason, DeleteParams, ListParams, OpenParams, OpenedSession, RetitleParams,
     SESSION_REFUSED_CODE, SessionRow, ShutdownResult,
 };
+use makima_protocol::state::{StateGetParams, StateSetParams, StateValue};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, from_value, to_value};
 
-use super::LuaPort;
 use super::call::HostRequest;
+use super::{LuaPort, files};
 use crate::session_host::{Refusal, SessionHost};
 
 const WORKER_GONE: &str = "the session worker is gone";
+const OTHER_STATE: &str = "the worker answered with another state than was asked for";
 
 pub(super) type HostReply = flume::Sender<Result<Value, Refusal>>;
 pub(super) type HostAnswer = BoxFuture<'static, Result<Value, RpcError>>;
+
+/// The saves that the worker has not answered yet. Each closes once it did.
+pub(super) type OpenSaves = Arc<Mutex<Vec<flume::Receiver<Infallible>>>>;
 
 fn value(result: impl Serialize) -> Result<Value, RpcError> {
     to_value(result).map_err(|error| RpcError::new(SESSION_REFUSED_CODE, error.to_string()))
@@ -67,13 +79,31 @@ pub(super) fn answer_host(
             let ended = host.shutdown(settled);
             Box::pin(async move { value(ended.await) })
         }
+        FILES_COMPLETE => {
+            let params = from_value(params)?;
+            let found = smol::unblock(move || files::complete(params));
+            Box::pin(async move { value(found.await) })
+        }
+        FILES_EXIST => {
+            let params = from_value(params)?;
+            let found = smol::unblock(move || files::exist(params));
+            Box::pin(async move { value(found.await) })
+        }
+        STATE_GET => {
+            let read = host.state_get(from_value(params)?);
+            Box::pin(async move { value(read.await?) })
+        }
+        STATE_SET => {
+            let stored = host.state_set(from_value(params)?);
+            Box::pin(async move { value(stored.await.map_err(refused)?) })
+        }
         _ => return Ok(None),
     }))
 }
 
 /// Every call is made at once; the future only waits for the answer.
 impl LuaPort {
-    fn ask_host<T: DeserializeOwned>(
+    pub(super) fn ask_host<T: DeserializeOwned>(
         &self,
         method: &'static str,
         params: Result<Value, serde_json::Error>,
@@ -141,5 +171,72 @@ impl LuaPort {
         &self,
     ) -> impl Future<Output = Result<ShutdownResult, Refusal>> + Send + 'static + use<> {
         self.ask_host(SHUTDOWN, to_value(()))
+    }
+
+    /// The newest {limit} prompts that were submitted, oldest first.
+    pub fn input_history(
+        &self,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<String>, Refusal>> + Send + 'static + use<> {
+        let read = self
+            .ask_host::<StateValue>(STATE_GET, to_value(StateGetParams::InputHistory { limit }));
+        async move {
+            match read.await? {
+                StateValue::InputHistory { entries } => Ok(entries),
+                StateValue::RecentModels { .. } => Err(OTHER_STATE.into()),
+            }
+        }
+    }
+
+    /// Newest first.
+    pub fn recent_models(
+        &self,
+    ) -> impl Future<Output = Result<Vec<ModelId>, Refusal>> + Send + 'static + use<> {
+        let read = self.ask_host::<StateValue>(STATE_GET, to_value(StateGetParams::RecentModels));
+        async move {
+            match read.await? {
+                StateValue::RecentModels { models } => Ok(models),
+                StateValue::InputHistory { .. } => Err(OTHER_STATE.into()),
+            }
+        }
+    }
+
+    /// Resolves once {params} is stored, after all that was sent before it.
+    pub fn set_state(
+        &self,
+        params: StateSetParams,
+    ) -> impl Future<Output = Result<(), Refusal>> + Send + 'static + use<> {
+        self.ask_host(STATE_SET, to_value(params))
+    }
+
+    /// Like [`Self::set_state`] when nobody waits for the answer. A refusal is
+    /// logged as {lost}.
+    pub fn save_state(&self, params: StateSetParams, lost: &'static str) {
+        let stored = self.set_state(params);
+        let (saving, saved) = flume::bounded::<Infallible>(0);
+        {
+            let mut open = self.open_saves.lock_unpoisoned();
+            open.retain(|save| !save.is_disconnected());
+            open.push(saved);
+        }
+        smol::spawn(async move {
+            if let Err(refusal) = stored.await {
+                tracing::warn!(error = refusal.message, "{lost}");
+            }
+            drop(saving);
+        })
+        .detach();
+    }
+
+    /// Blocks until the worker answered every [`Self::save_state`] made on this
+    /// port or a clone of it. False when {deadline} came first.
+    pub fn settle_saves(&self, deadline: Instant) -> bool {
+        let open = mem::take(&mut *self.open_saves.lock_unpoisoned());
+        open.iter().all(|save| {
+            matches!(
+                save.recv_deadline(deadline),
+                Err(flume::RecvTimeoutError::Disconnected)
+            )
+        })
     }
 }

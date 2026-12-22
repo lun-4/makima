@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, ErrorKind, Write};
 use std::mem;
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -465,8 +466,9 @@ impl<M, U, T> SessionRecord<M, U, T> {
 
 /// Brings the store's journal for `session` up to date before appending: a
 /// new session is published whole, and a v2 or v3 journal is replaced by its
-/// v4 rewrite of the loaded `session`. A current journal is never changed,
-/// which is why a new session never shows up half published.
+/// v4 rewrite of the loaded `session`. A current journal only gets the root
+/// that `session` was bound to since it was loaded, so a new session never
+/// shows up half published.
 pub fn initialize_session<M: Serialize, U: Serialize, T: Serialize>(
     store: &dyn Store,
     lease: &LeaseToken,
@@ -482,10 +484,16 @@ pub fn initialize_session<M: Serialize, U: Serialize, T: Serialize>(
     if let Some(head) = &head
         && head.log_version >= LOG_FORMAT_VERSION
     {
-        return Ok(AppendAck {
+        let ack = AppendAck {
             next_ord: head.next_ord,
             next_seq: head.next_seq,
-        });
+        };
+        let Some(root) = session.root_bound_since(head.next_seq) else {
+            return Ok(ack);
+        };
+        let mut bytes = Vec::new();
+        append_journal_records(&mut bytes, &[], slice::from_ref(root))?;
+        return Ok(store.append(lease, &id, head.next_ord, journal_records(&bytes)?)?);
     }
     let mut bytes = Vec::new();
     write_full_session(&mut bytes, session)?;
@@ -1691,6 +1699,25 @@ impl<M, U, T> Session<M, U, T> {
             .values()
             .find(|agent| agent.parent.is_none())
             .map(|agent| agent.id)
+    }
+
+    /// The root to bind a session to that may have none yet. What such a
+    /// session said is stored under an id that every load finds again.
+    pub fn root_or_new(&self) -> AgentId {
+        match self.root_agent_id() {
+            Some(root) => root,
+            None if self.context_events.is_empty() => AgentId::generate(),
+            None => self.message_agent(),
+        }
+    }
+
+    /// The record of the root, unless a journal at {next_seq} has it.
+    fn root_bound_since(&self, next_seq: u64) -> Option<&(u64, StoredAgentRecord)> {
+        let root = self.root_agent_id()?;
+        self.agent_revisions
+            .iter()
+            .find(|(_, agent)| agent.id == root)
+            .filter(|(seq, _)| *seq >= next_seq)
     }
 
     fn root_config(&self) -> Result<Option<StoredAgentConfig>, SessionError> {

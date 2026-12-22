@@ -1,5 +1,4 @@
-use std::sync::LazyLock;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use unicode_width::UnicodeWidthChar;
 
@@ -12,13 +11,12 @@ use crate::theme;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use makima_commands::{SlashClass, classify_input};
+use makima_lua::{LuaPort, StateSetParams};
 use makima_storage::input_history::InputHistory;
-use makima_storage::ordered_saves::OrderedSaves;
 use std::cell::{RefCell, RefMut};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::ops::Range;
-use std::path::Path;
 
 use makima_providers::ImageSource;
 
@@ -35,8 +33,7 @@ use crate::selection::LineBreaks;
 
 const CHEVRON: &str = super::CHEVRON;
 const NEWLINE_PAD: &str = "  ";
-/// Input history saves of every tab, in submission order.
-static HISTORY_SAVES: LazyLock<OrderedSaves> = LazyLock::new(OrderedSaves::default);
+const HISTORY_NOT_SAVED: &str = "input history entry not saved";
 const PREFIX_WIDTH: u16 = 2;
 const PLACEHOLDER_SUGGESTIONS: &[&str] = &[
     "research how something works",
@@ -89,6 +86,22 @@ impl Submission {
     }
 }
 
+/// Which files the text refers to exist. The worker is asked once per change
+/// of the text, not once per frame.
+#[derive(Default)]
+struct KnownFiles {
+    /// Generation and version of the buffer.
+    text: (u64, u64),
+    cwd: String,
+    exist: HashMap<String, bool>,
+}
+
+impl KnownFiles {
+    fn has(&self, path: &str) -> bool {
+        self.exist.get(path).copied().unwrap_or_default()
+    }
+}
+
 pub struct InputBox {
     pub(crate) buffer: TextBuffer,
     /// How the buffer's lines break into rows at the last width drawn. Every
@@ -97,6 +110,10 @@ pub struct InputBox {
     /// Labels of known `@`-completion items, used to highlight `@`-tokens in
     /// the input text.
     pub(crate) at_ref_labels: Vec<String>,
+    /// Has the files and stores the history. Without one the history stays in
+    /// memory and no file is known.
+    worker: Option<LuaPort>,
+    known_files: KnownFiles,
     history: InputHistory,
     /// The stored history while it loads off the UI thread.
     stored_history: Option<flume::Receiver<InputHistory>>,
@@ -240,6 +257,8 @@ impl InputBox {
             buffer: TextBuffer::new(String::new()),
             layout: RefCell::default(),
             at_ref_labels: Vec::new(),
+            worker: None,
+            known_files: KnownFiles::default(),
             history,
             stored_history: None,
             history_index: None,
@@ -351,8 +370,14 @@ impl InputBox {
     }
 
     pub(crate) fn record_and_discard(&mut self, entry: String) {
-        if let Some(save) = self.history.push(entry) {
-            HISTORY_SAVES.queue(move || save.save());
+        if let Some(entry) = self.history.push(entry)
+            && let Some(worker) = &self.worker
+        {
+            let limit = self.history.max_entries();
+            worker.save_state(
+                StateSetParams::PushInputHistory { entry, limit },
+                HISTORY_NOT_SAVED,
+            );
         }
         self.discard();
     }
@@ -564,6 +589,8 @@ impl InputBox {
             .take(usize::from(content_height))
             .collect::<Vec<Row>>();
 
+        self.look_up_files(cwd, &rows);
+
         let mut styled_lines: Vec<Line> = if self.buffer.is_empty()
             && self.pending_images.is_empty()
         {
@@ -605,7 +632,13 @@ impl InputBox {
                 let text = self.buffer.line(y);
                 let chars: Vec<char> = text.chars().collect();
                 let shell_spans = (y == 0).then(|| shell_highlight_spans(text)).flatten();
-                let at_spans = at_token_spans(text, cwd, &label_set, t.at_ref, t.at_ref_invalid);
+                let at_spans = at_token_spans(
+                    text,
+                    |path| self.known_files.has(path),
+                    &label_set,
+                    t.at_ref,
+                    t.at_ref_invalid,
+                );
                 let styled = merge_styled_spans(shell_spans.as_deref(), at_spans.as_deref());
                 styled_lines.extend(wrap_line(
                     &chars,
@@ -657,6 +690,33 @@ impl InputBox {
         };
     }
 
+    /// Asks the worker about the files that {rows} name and that it has not
+    /// been asked about since the text last changed.
+    fn look_up_files(&mut self, cwd: &str, rows: &[Row]) {
+        let Some(worker) = &self.worker else {
+            return;
+        };
+        let text = (self.buffer.generation(), self.buffer.version());
+        let known = &mut self.known_files;
+        if known.text != text || known.cwd != cwd {
+            *known = KnownFiles {
+                text,
+                cwd: cwd.to_owned(),
+                exist: HashMap::new(),
+            };
+        }
+        let unknown: Vec<String> = rows
+            .chunk_by(|a, b| a.line == b.line)
+            .flat_map(|line| makima_lua::parse_at_tokens(self.buffer.line(line[0].line)))
+            .filter(|token| token.prefix.is_empty() && !known.exist.contains_key(&token.value))
+            .map(|token| token.value)
+            .collect();
+        if !unknown.is_empty() {
+            let exist = worker.files_exist(cwd, unknown.clone());
+            known.exist.extend(unknown.into_iter().zip(exist));
+        }
+    }
+
     fn max_scroll(&self) -> u16 {
         self.last_total_lines
             .saturating_sub(self.last_content_height)
@@ -684,9 +744,10 @@ impl InputBox {
         self.stored_history = other.stored_history.take();
     }
 
-    /// Adopts the history `stored` delivers once it loads; until then
-    /// entries stay in memory.
-    pub(crate) fn load_history(&mut self, stored: flume::Receiver<InputHistory>) {
+    /// Has {worker} look up files and store what is submitted from now on, and
+    /// adopts the history `stored` delivers once it loads.
+    pub(crate) fn connect(&mut self, worker: LuaPort, stored: flume::Receiver<InputHistory>) {
+        self.worker = Some(worker);
         self.stored_history = Some(stored);
     }
 
@@ -701,18 +762,6 @@ impl InputBox {
         }
     }
 
-    /// Waits, until {deadline}, for a history still loading, so entries
-    /// submitted before it loaded are queued for the store before exit.
-    pub(crate) fn settle_history(&mut self, deadline: Instant) {
-        if let Some(loaded) = self
-            .stored_history
-            .as_ref()
-            .and_then(|stored| stored.recv_deadline(deadline).ok())
-        {
-            self.adopt_history(loaded);
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn wait_for_history(&mut self) {
         if let Some(stored) = &self.stored_history {
@@ -721,15 +770,13 @@ impl InputBox {
         }
     }
 
-    /// Entries submitted while the stored history loaded go after it and
-    /// are stored now.
+    /// Entries submitted while the stored history loaded go after it. The
+    /// worker has them already.
     fn adopt_history(&mut self, loaded: InputHistory) {
         self.stored_history = None;
         let early = mem::replace(&mut self.history, loaded);
         for entry in (0..early.len()).filter_map(|index| early.get(index)) {
-            if let Some(save) = self.history.push(entry.to_owned()) {
-                HISTORY_SAVES.queue(move || save.save());
-            }
+            self.history.push(entry.to_owned());
         }
         let shift = self.history.len().saturating_sub(early.len());
         self.history_index = self.history_index.map(|index| index + shift);
@@ -935,12 +982,12 @@ fn shell_highlight_spans(line: &str) -> Option<Vec<Span<'static>>> {
 /// Spans covering `line` where each `@`-token gets the known/unknown style
 /// and the gaps are raw. `None` when the line has no tokens. A tagged token is
 /// known when its `prefix:value` label (prefix lowercased, as the expander
-/// parser does) is in `labels`; a file reference (empty prefix) is known when
-/// its path exists relative to `cwd` (or absolute, or `~`-expanded). Styles
-/// are taken as arguments so the result is deterministic to test.
+/// parser does) is in `labels`, a file reference (empty prefix) when `is_file`
+/// says so. Styles are taken as arguments so the result is deterministic to
+/// test.
 fn at_token_spans(
     line: &str,
-    cwd: &str,
+    is_file: impl Fn(&str) -> bool,
     labels: &HashSet<&str>,
     known_style: Style,
     unknown_style: Style,
@@ -956,7 +1003,7 @@ fn at_token_spans(
             spans.push(Span::raw(line[last..token.range.start].to_string()));
         }
         let is_known = if token.prefix.is_empty() {
-            file_ref_exists(cwd, &token.value)
+            is_file(&token.value)
         } else {
             labels.contains(format!("{}:{}", token.prefix, token.value).as_str())
         };
@@ -971,30 +1018,6 @@ fn at_token_spans(
         spans.push(Span::raw(line[last..].to_string()));
     }
     Some(spans)
-}
-
-/// Whether a file reference's path resolves to an existing file or dir:
-/// relative to `cwd`, absolute, or `~`-expanded.
-fn file_ref_exists(cwd: &str, value: &str) -> bool {
-    let path = if value == "~" {
-        match makima_storage::paths::home() {
-            Some(home) => home,
-            None => return false,
-        }
-    } else if let Some(rest) = value.strip_prefix("~/") {
-        match makima_storage::paths::home() {
-            Some(home) => home.join(rest),
-            None => return false,
-        }
-    } else {
-        let path = Path::new(value);
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            Path::new(cwd).join(path)
-        }
-    };
-    path.is_file() || path.is_dir()
 }
 
 /// Combine two span views of the same line: `at` styles win where they cover
@@ -1131,33 +1154,79 @@ fn overlay_cursor(spans: Vec<Span<'static>>, cursor_char_pos: usize) -> Vec<Span
 mod tests {
     use super::*;
     use crate::components::scrollbar::SCROLLBAR_THUMB;
+    use makima_lua::test_support::EventHandleTestExt;
+    use makima_storage::{StateDir, input_history};
     use ratatui::layout::Rect;
     use ratatui::style::Color;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use test_case::test_case;
 
-    /// A prompt submitted before the stored history loaded is stored once
-    /// shutdown settles the history and flushes the saves.
+    const HISTORY_SIZE: usize = 100;
+    const HANG_GUARD: Duration = Duration::from_secs(30);
+
+    /// A port whose worker keeps its state in {dir}.
+    fn worker_on(dir: &StateDir) -> LuaPort {
+        let worker = LuaPort::disconnected_for_test();
+        worker.sessions_for_test().keep_state_for_test(dir.clone());
+        worker
+    }
+
+    /// Prompts submitted before the stored history loaded go after it, on
+    /// screen and in the store, and shutdown waits for them.
     #[test]
-    fn entry_submitted_before_the_history_loaded_is_stored_at_shutdown() {
-        const EARLY: &str = "submitted while the history loaded";
-        const HISTORY_SIZE: usize = 100;
-        const HANG_GUARD: Duration = Duration::from_secs(30);
+    fn entries_submitted_before_the_history_loaded_are_stored_in_order() {
+        const STORED: &str = "from an earlier run";
+        const EARLY: [&str; 2] = ["submitted while it loaded", "and another"];
         let tmp = tempfile::tempdir().unwrap();
-        let dir = makima_storage::StateDir::from_path(tmp.path().to_path_buf());
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        input_history::store(&dir, STORED, HISTORY_SIZE).unwrap();
+        let worker = worker_on(&dir);
+        let loading = worker.input_history(HISTORY_SIZE);
         let (stored_tx, stored) = flume::bounded(1);
-        let mut input = InputBox::new(InputHistory::default(), 5);
-        input.load_history(stored);
-        input.record_and_discard(EARLY.into());
+        let mut input = InputBox::new(InputHistory::new(Vec::new(), HISTORY_SIZE), 5);
+        input.connect(worker.clone(), stored);
+        for entry in EARLY {
+            input.record_and_discard(entry.into());
+        }
+        assert!(worker.settle_saves(Instant::now() + HANG_GUARD));
+
+        let loaded = smol::block_on(loading).unwrap();
         stored_tx
-            .send(InputHistory::load(&dir, HISTORY_SIZE))
+            .send(InputHistory::new(loaded, HISTORY_SIZE))
             .unwrap();
+        input.poll_history();
 
-        input.settle_history(Instant::now() + HANG_GUARD);
-        assert!(OrderedSaves::flush_all(HANG_GUARD));
+        let expected = [STORED, EARLY[0], EARLY[1]];
+        assert_eq!(input_history::read(&dir, HISTORY_SIZE), expected);
+        let shown: Vec<_> = (0..input.history.len())
+            .filter_map(|index| input.history.get(index))
+            .collect();
+        assert_eq!(shown, expected);
+    }
 
-        let reloaded = InputHistory::load(&dir, HISTORY_SIZE);
-        assert_eq!(reloaded.get(0), Some(EARLY));
+    /// A file that appears later is known after the next change of the text,
+    /// so a frame that shows the same text asks the worker nothing.
+    #[test]
+    fn files_are_looked_up_once_per_change_of_the_text() {
+        const FILE: &str = "probe.txt";
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().to_str().unwrap();
+        let mut input = InputBox::new(InputHistory::default(), 5);
+        let (_loading, stored) = flume::bounded(1);
+        input.connect(LuaPort::disconnected_for_test(), stored);
+        input.set_input(format!("read @{FILE}"));
+        let look_up = |input: &mut InputBox| {
+            let rows: Vec<Row> = input.layout(80).rows_from(&input.buffer, 0).collect();
+            input.look_up_files(cwd, &rows);
+            input.known_files.has(FILE)
+        };
+        assert!(!look_up(&mut input));
+        std::fs::write(tmp.path().join(FILE), b"x").unwrap();
+
+        assert!(!look_up(&mut input));
+        input.buffer.move_to_end();
+        input.buffer.push_char(' ');
+        assert!(look_up(&mut input));
     }
 
     #[test_case(false; "text_only")]
@@ -2267,12 +2336,17 @@ abcdef"
         names.iter().copied().collect()
     }
 
+    fn exists(cwd: &str, path: &str) -> bool {
+        LuaPort::disconnected_for_test().files_exist(cwd, vec![path.to_owned()]) == [true]
+    }
+
     #[test]
     fn at_token_spans_none_when_no_tokens() {
         let labels = labels_for(&["skill:committing"]);
         for line in ["hello world", "foo@bar", "@skill:"] {
             assert!(
-                at_token_spans(line, "", &labels, AT_KNOWN_STYLE, AT_UNKNOWN_STYLE).is_none(),
+                at_token_spans(line, |_| false, &labels, AT_KNOWN_STYLE, AT_UNKNOWN_STYLE)
+                    .is_none(),
                 "{line}"
             );
         }
@@ -2283,7 +2357,7 @@ abcdef"
         let labels = labels_for(&["skill:committing"]);
         let spans = at_token_spans(
             "use @skill:committing and @model:foo",
-            "",
+            |_| false,
             &labels,
             AT_KNOWN_STYLE,
             AT_UNKNOWN_STYLE,
@@ -2305,7 +2379,7 @@ abcdef"
         let labels = labels_for(&["skill:committing"]);
         let spans = at_token_spans(
             "@skill:committing now",
-            "",
+            |_| false,
             &labels,
             AT_KNOWN_STYLE,
             AT_UNKNOWN_STYLE,
@@ -2322,7 +2396,7 @@ abcdef"
         let labels = labels_for(&["skill:committing"]);
         let spans = at_token_spans(
             "@SKILL:committing",
-            "",
+            |_| false,
             &labels,
             AT_KNOWN_STYLE,
             AT_UNKNOWN_STYLE,
@@ -2339,10 +2413,11 @@ abcdef"
         let probe = tmp.path().join("probe.txt");
         std::fs::write(&probe, b"x").unwrap();
         let labels = labels_for(&[]);
+        let cwd = tmp.path().to_str().unwrap();
         let line = format!("read @{} and @nope/missing.rs", probe.display());
         let spans = at_token_spans(
             &line,
-            tmp.path().to_str().unwrap(),
+            |path| exists(cwd, path),
             &labels,
             AT_KNOWN_STYLE,
             AT_UNKNOWN_STYLE,
@@ -2360,7 +2435,7 @@ abcdef"
         let labels = labels_for(&["skill:release review"]);
         let spans = at_token_spans(
             "use @skill:\"release review\", next",
-            "",
+            |_| false,
             &labels,
             AT_KNOWN_STYLE,
             AT_UNKNOWN_STYLE,
@@ -2378,10 +2453,11 @@ abcdef"
     fn at_token_spans_resolve_quoted_file_value() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("release notes.md"), b"x").unwrap();
+        let cwd = tmp.path().to_str().unwrap();
         let labels = labels_for(&[]);
         let spans = at_token_spans(
             "read @\"release notes.md\".",
-            tmp.path().to_str().unwrap(),
+            |path| exists(cwd, path),
             &labels,
             AT_KNOWN_STYLE,
             AT_UNKNOWN_STYLE,
@@ -2399,7 +2475,7 @@ abcdef"
         let labels = labels_for(&["skill:committing"]);
         let spans = at_token_spans(
             "use @skill:committing, next",
-            "",
+            |_| false,
             &labels,
             AT_KNOWN_STYLE,
             AT_UNKNOWN_STYLE,
@@ -2409,21 +2485,6 @@ abcdef"
         assert_eq!(spans[1].content, "@skill:committing");
         assert_eq!(spans[1].style, AT_KNOWN_STYLE);
         assert_eq!(spans[2].content, ", next");
-    }
-
-    #[test]
-    fn file_ref_exists_resolution() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cwd = tmp.path();
-        std::fs::write(cwd.join("probe.txt"), b"x").unwrap();
-        std::fs::create_dir(cwd.join("sub")).unwrap();
-        let cwd_s = cwd.to_str().unwrap();
-        assert!(file_ref_exists(cwd_s, "probe.txt"));
-        assert!(file_ref_exists(cwd_s, "sub"));
-        assert!(!file_ref_exists(cwd_s, "missing.txt"));
-        assert!(file_ref_exists("", cwd.join("sub").to_str().unwrap()));
-        assert!(file_ref_exists("", "~/."));
-        assert!(!file_ref_exists("", "~/no-such-dir-xyz"));
     }
 
     #[test]

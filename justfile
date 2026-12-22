@@ -17,6 +17,11 @@ run *ARGS:
 test *ARGS:
     cargo nextest run --workspace {{ARGS}}
 
+# The worker protocol's tests again, with every in-process worker behind a real
+# socket.
+test-socket *ARGS:
+    MAKIMA_TEST_WIRE_SOCKET=1 cargo nextest run --workspace -E 'test(/wire::/) | (package(makima-ui) & test(/event_loop::/))' {{ARGS}}
+
 lint:
     cargo clippy --all --tests --benches -- -D warnings
 
@@ -50,4 +55,4 @@ bench *ARGS:
     cargo bench -p makima-lua {{ARGS}}
 
 # Full CI check (`test` covers `gen-docs-check` through makima-docgen's `committed_docs_match_sources`)
-ci: fmt-check lint pylint test machete
+ci: fmt-check lint pylint test test-socket machete

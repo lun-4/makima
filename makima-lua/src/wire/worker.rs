@@ -3,34 +3,41 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::future::pending;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
+use futures::future::select_all;
 use futures::stream::StreamExt;
-use makima_agent::journal::Cursor;
+use makima_agent::journal::{Cursor, Pace};
 use makima_agent::{AgentId, AgentRef, SharedBuf, SnapshotLine};
 use makima_domain::id::MakimaId;
+use makima_protocol::acp::{SESSION_CANCEL, SESSION_PROMPT};
 use makima_protocol::buffer::{BufferSnapshot, BufferUpdate};
+use makima_protocol::files::FilesCancel;
 use makima_protocol::frontend::WorkerNotice;
+use makima_protocol::hello::ClientId;
 use makima_protocol::method::{
-    PLAN_EDIT, SESSION_SYNC, SHUTDOWN, SPLASH_HIDE, SPLASH_SHOW, SPLASH_TAKEN, SUBSCRIBE,
-    TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
-    WORKER_NOTICE,
+    APPEARANCE, BAR_CLICK, CLOCK_FORMAT, COMMANDS_RUN, FILES_CANCEL, FILES_LIST, KEYMAP_PRESS,
+    PLAN_APPROVE, PLAN_EDIT, REWIND, SESSION_CLOSE, SESSION_COMPACT, SESSION_CONFIGURE,
+    SESSION_DELETE, SESSION_OPEN, SESSION_SYNC, SHELL_RUN, SHUTDOWN, SPLASH_HIDE, SPLASH_SHOW,
+    SPLASH_TAKEN, SUBSCRIBE, TOOL_CLICK, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE, UNSUBSCRIBED, VIEWS,
+    WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE, WORKER_NOTICE,
 };
 use makima_protocol::plan::PlanEditParams;
 use makima_protocol::rpc::{
     CodecError, INTERNAL_ERROR, INVALID_PARAMS, Message, NO_CLIENT_ATTACHED_CODE, Notification,
-    Request, RequestId, Response, RpcError,
+    PARSE_ERROR, Request, RequestId, Response, RpcError,
 };
 use makima_protocol::session::SessionReply;
 use makima_protocol::splash::{SplashHide, SplashShow};
 use makima_protocol::subscribe::{SessionParams, SubscribeParams};
 use makima_protocol::ui;
 use makima_protocol::window::{
-    WindowCommand, WindowCommandParams, WindowEvent, WindowEventParams, WindowId, WindowOpen,
+    Size, WindowCommand, WindowCommandParams, WindowEvent, WindowEventParams, WindowId, WindowOpen,
     WindowResync, WindowUpdate,
 };
 use serde::Serialize;
@@ -43,7 +50,12 @@ use thiserror::Error;
 use super::asks::Asks;
 use super::call::{HostBridge, HostCall, answer_request};
 use super::convert::{wire_lines, wire_picker};
+use super::files::FileWalks;
 use super::host::answer_host;
+use super::input::Shared;
+#[cfg(test)]
+use super::link::raw;
+use super::link::{Connection, Lines, Outbound};
 use super::session::{
     FollowedSources, SessionSources, SessionStream, is_session_call, named_session,
 };
@@ -51,16 +63,17 @@ use super::shown::advance;
 use super::splash::{SplashScreen, painted};
 use super::surface::{AttachedRenderer, Pushed, any_changed};
 use super::{
-    HostEnd, LOOPBACK_CLIENT, LOOPBACK_NAME, Tasks, UNKNOWN_SESSION, encode_error,
-    encode_notification, encode_result, next_done, unknown_method,
+    HostEnd, Tasks, UNKNOWN_SESSION, encode_error, encode_notification, encode_result, next_done,
+    unknown_method,
 };
-use crate::plan_approval::PlanEdits;
+#[cfg(test)]
+use super::{LOOPBACK_CLIENT, LOOPBACK_NAME};
 use crate::provider_usage::{UsageNews, UsageService};
 use crate::session_host::AGENT_SHUTDOWN_TIMEOUT;
 use crate::tool_wake::admit_tool_wake;
 use crate::{
-    FloatConfig, HostNotice, NoticeLevel, PickerResult, UiAction, UiReply, WinCommand, WinEvent,
-    WinView,
+    FloatConfig, HostNotice, NoticeLevel, PickerResult, ToastReader, UiAction, UiReply, WinCommand,
+    WinEvent, WinView,
 };
 
 /// Changes within one interval travel as one diff, so a plugin that appends
@@ -78,27 +91,67 @@ const NOT_FOLLOWED: &str = "the client does not follow this session";
 
 pub(super) struct Worker {
     actions: flume::Receiver<UiAction>,
-    client: flume::Receiver<String>,
-    out: Outbound,
+    /// `None` once no further client can come.
+    connections: Option<flume::Receiver<Connection>>,
+    /// The one served last is at the end.
+    clients: Vec<Attached>,
+    /// The client that the user did something in last, while there is one.
+    active: Option<ClientId>,
+    last_activity: u64,
     last_request: i64,
     last_window: u64,
-    pending: HashMap<RequestId, PendingReply>,
     windows: HashMap<WindowId, OpenWindow>,
-    feeds: Tasks<()>,
+    title: Option<String>,
+    feeds: Tasks<Fed>,
+    /// As no client has them yet.
     surfaces: Vec<Box<dyn Pushed>>,
-    next_push: Instant,
     bridge: HostBridge,
     usage: UsageService,
-    /// The streams of the subscribed sessions. Dropping one ends it.
-    sessions: HashMap<String, flume::Sender<Control>>,
-    splash: Option<SplashScreen>,
     edits: Tasks<EditNews>,
-    /// What an approval of an edited plan waits for.
-    plan_edits: PlanEdits,
+    shared: Shared,
     asks: Asks,
     /// One per session that was subscribed to, until its agents are gone.
     ask_feeds: Tasks<()>,
-    _renderer: AttachedRenderer,
+    toasts: ToastReader,
+    /// While there is a client.
+    renderer: Option<AttachedRenderer>,
+}
+
+/// One client, and what the worker does for it alone. Dropping it ends that.
+struct Attached {
+    id: ClientId,
+    name: String,
+    lines: Lines,
+    out: Outbound,
+    /// Counts up over all clients. 0 until the user did something here.
+    activity: u64,
+    surfaces: Vec<Box<dyn Pushed>>,
+    next_push: Instant,
+    pending: HashMap<RequestId, PendingReply>,
+    /// The streams of the subscribed sessions. Dropping one ends it.
+    sessions: HashMap<String, flume::Sender<Control>>,
+    splash: Option<SplashScreen>,
+    walks: FileWalks,
+    /// How the client shows things, by method. The host knows this of the
+    /// active client only.
+    shows: HashMap<&'static str, Notification>,
+}
+
+enum ClientWake {
+    Line(String),
+    Gone,
+    Painted,
+    SurfaceChanged,
+}
+
+/// What came of work next to the loop.
+enum Fed {
+    Done,
+    /// {by} closed the session, or deleted it.
+    Closed {
+        session_id: String,
+        by: ClientId,
+    },
 }
 
 /// Dropping one closes the channel its Lua caller waits on, which is how the
@@ -118,6 +171,8 @@ enum PendingReply {
 
 /// A file on its way through a client's editor.
 struct EditedFile {
+    /// Who asked for the editor, if a client did.
+    client: Option<ClientId>,
     session_id: Option<MakimaId>,
     agent: Option<AgentId>,
     path: PathBuf,
@@ -139,31 +194,131 @@ enum Control {
     Settle(flume::Sender<Infallible>),
 }
 
-/// Lives until the client reports the window closed. Dropping it ends the
-/// window's [`WindowFeed`].
+/// Lives until the client that sizes it reports the window closed. Dropping
+/// it ends the window's [`WindowFeed`].
 struct OpenWindow {
     events: flume::Sender<WinEvent>,
-    resync: flume::Sender<()>,
+    orders: flume::Sender<FeedOrder>,
+    sized_by: ClientId,
+    /// The clients that draw it, with the size each has for it.
+    shown: HashMap<ClientId, Option<Size>>,
+}
+
+enum FeedOrder {
+    Show(Viewer, ClientId, Option<Size>),
+    Hide(ClientId),
+    Resync(ClientId),
 }
 
 enum Wake {
     Action(UiAction),
-    Client(String),
-    Disconnected,
-    FeedEnded,
+    HostGone,
+    Attached(Connection),
+    NoMoreClients,
+    Client(usize, ClientWake),
+    Fed(Fed),
     Usage(UsageNews),
-    SurfaceChanged,
     BranchRead,
     Edit(EditNews),
     Notice(WorkerNotice),
 }
 
+impl Attached {
+    fn new(connection: Connection, surfaces: &[Box<dyn Pushed>]) -> Self {
+        let Connection {
+            id,
+            name,
+            lines,
+            out,
+        } = connection;
+        Self {
+            id,
+            name,
+            lines,
+            out,
+            activity: 0,
+            surfaces: surfaces
+                .iter()
+                .map(|surface| surface.for_client())
+                .collect(),
+            next_push: Instant::now(),
+            pending: HashMap::new(),
+            sessions: HashMap::new(),
+            splash: None,
+            walks: FileWalks::default(),
+            shows: HashMap::new(),
+        }
+    }
+
+    /// Cancel-safe.
+    async fn next(&mut self) -> ClientWake {
+        let Self {
+            lines,
+            out,
+            surfaces,
+            next_push,
+            splash,
+            ..
+        } = self;
+        or(
+            async {
+                lines
+                    .next()
+                    .await
+                    .map_or(ClientWake::Gone, ClientWake::Line)
+            },
+            or(
+                async {
+                    painted(splash).await;
+                    ClientWake::Painted
+                },
+                async {
+                    Timer::at(*next_push).await;
+                    out.room().await;
+                    any_changed(surfaces).await;
+                    ClientWake::SurfaceChanged
+                },
+            ),
+        )
+        .await
+    }
+
+    /// Sends every surface the client does not have as it is now.
+    fn push_surfaces(&mut self) -> Result<(), CodecError> {
+        for surface in &mut self.surfaces {
+            if let Some(line) = surface.next_message()? {
+                self.out.send(line);
+            }
+        }
+        Ok(())
+    }
+
+    fn request(
+        &mut self,
+        id: RequestId,
+        action: &ui::UiAction,
+        reply: PendingReply,
+    ) -> Result<(), CodecError> {
+        let request = Message::Request(Request::new(id.clone(), UI_ACTION, action)?).encode()?;
+        self.pending.insert(id, reply);
+        self.out.send(request);
+        Ok(())
+    }
+
+    fn refuse(&self, id: RequestId, error: RpcError) -> Result<(), CodecError> {
+        self.out.send(encode_error(id, error)?);
+        Ok(())
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        self.out.close();
+    }
+}
+
 impl Worker {
-    pub(super) fn new(
-        host: impl Into<HostEnd>,
-        client: flume::Receiver<String>,
-        out: flume::Sender<String>,
-    ) -> Self {
+    pub(super) fn new(host: impl Into<HostEnd>, connections: flume::Receiver<Connection>) -> Self {
         let HostEnd {
             actions,
             pushed,
@@ -173,77 +328,103 @@ impl Worker {
             provider_stale,
             own_theme,
         } = host.into();
-        let out = Outbound(out);
-        let redrawn = out.clone();
         Self {
             actions,
-            client,
-            out,
+            connections: Some(connections),
+            clients: Vec::new(),
+            active: None,
+            last_activity: 0,
             last_request: 0,
             last_window: 0,
-            pending: HashMap::new(),
             windows: HashMap::new(),
+            title: None,
             feeds: Tasks::new(),
             surfaces: pushed,
-            next_push: Instant::now(),
             usage: UsageService::new(events.clone(), provider_stale),
-            bridge: HostBridge::new(events, sessions, own_theme, move |body| {
-                if let Err(error) = redrawn.notify(TOOL_REDRAWN, &body) {
-                    tracing::error!(%error, id = body.id, "a redrawn body did not encode");
-                }
-            }),
-            sessions: HashMap::new(),
-            splash: None,
+            bridge: HostBridge::new(events, sessions, own_theme),
             edits: Tasks::new(),
-            plan_edits: PlanEdits::default(),
+            shared: Shared::default(),
             asks: Asks::default(),
             ask_feeds: Tasks::new(),
-            _renderer: AttachedRenderer::attach(toasts),
+            toasts,
+            renderer: None,
         }
     }
 
-    /// Serves the client until it or the host is gone, then nobody.
+    /// One client, whose lines a test reads and writes itself.
+    #[cfg(test)]
+    pub(super) fn with_lines(
+        host: impl Into<HostEnd>,
+        client: flume::Receiver<String>,
+        out: flume::Sender<String>,
+    ) -> Self {
+        let (lines, out) = raw(client, out);
+        let (connecting, connections) = flume::bounded(1);
+        let connection = Connection {
+            id: LOOPBACK_CLIENT,
+            name: LOOPBACK_NAME.to_owned(),
+            lines,
+            out,
+        };
+        assert!(connecting.send(connection).is_ok());
+        Self::new(host, connections)
+    }
+
+    /// Serves clients until none is left or the host is gone, then nobody.
     #[cfg(test)]
     pub(super) async fn serve(self) {
         self.converse().await.serve().await;
     }
 
-    /// Takes `self`, so all pending replies and windows are dropped on return.
+    /// Goes on without a client for as long as another one can come. Takes
+    /// `self`, so all pending replies and windows are dropped on return.
     pub(super) async fn converse(mut self) -> Alone {
-        loop {
-            let handled = match self.next_wake().await {
-                Wake::Action(action) => self.on_action(action).await,
-                Wake::Client(line) => self.on_line(&line),
-                Wake::Disconnected => break,
-                Wake::FeedEnded => Ok(()),
-                Wake::Usage(news) => {
-                    self.usage.handle(news);
-                    Ok(())
+        let mut last = Vec::new();
+        while !self.is_over() {
+            match self.next_wake().await {
+                Wake::Attached(connection) => self.attach(connection),
+                Wake::NoMoreClients => self.connections = None,
+                Wake::HostGone => break,
+                Wake::Client(index, wake) => {
+                    // The others get their turn first.
+                    let client = self.clients.remove(index);
+                    let id = client.id;
+                    self.clients.push(client);
+                    if !self.on_client(id, wake) {
+                        let streams = self.detach(id);
+                        // Otherwise they end here.
+                        if self.is_over() {
+                            last = streams;
+                        }
+                    }
                 }
-                Wake::BranchRead => {
-                    self.bridge.show_branches();
-                    Ok(())
+                Wake::Action(action) => {
+                    logged(self.on_action(None, action), "an action did not encode");
                 }
-                Wake::Edit(news) => self.on_edit(news),
-                Wake::Notice(notice) => self.out.notify(WORKER_NOTICE, &notice),
-                Wake::SurfaceChanged => {
-                    self.next_push = Instant::now() + UPDATE_INTERVAL;
-                    self.push_surfaces()
+                Wake::Fed(Fed::Done) => {}
+                Wake::Fed(Fed::Closed { session_id, by }) => self.end_followers(&session_id, by),
+                Wake::Usage(news) => self.usage.handle(news),
+                Wake::BranchRead => self.bridge.show_branches(),
+                Wake::Edit(news) => logged(self.on_edit(news), "an edit did not encode"),
+                Wake::Notice(notice) => {
+                    logged(
+                        self.tell_all(WORKER_NOTICE, &notice),
+                        "a notice did not encode",
+                    );
                 }
-            };
-            if let Err(error) = handled {
-                tracing::error!(%error, "worker protocol failed, dropping the client");
-                break;
             }
         }
-        self.end_sessions().await;
+        let left: Vec<ClientId> = self.clients.iter().map(|client| client.id).collect();
+        for id in left {
+            last.extend(self.detach(id));
+        }
+        self.end_sessions(last).await;
         // What the user edited is saved even if the client is gone by now.
         while let Some(news) = self.edits.next().await {
             if let EditNews::Saved(file, saved) = news {
                 self.finish_edit(file, saved);
             }
         }
-        self.asks.leave(LOOPBACK_CLIENT);
         Alone {
             actions: self.actions,
             usage: self.usage,
@@ -252,10 +433,14 @@ impl Worker {
         }
     }
 
-    /// Saves and releases the sessions of a client that went without asking
-    /// for it.
-    async fn end_sessions(&mut self) {
-        let streams = self.sessions.drain().map(|(_, stream)| stream).collect();
+    /// No client is left, and none can come.
+    fn is_over(&self) -> bool {
+        self.connections.is_none() && self.clients.is_empty()
+    }
+
+    /// Saves and releases the sessions of clients that went without asking for
+    /// it, once {streams} did what they were told before.
+    async fn end_sessions(&mut self, streams: Vec<flume::Sender<Control>>) {
         let ended = self.bridge.sessions.shutdown(settle(streams));
         or(
             async {
@@ -274,79 +459,203 @@ impl Worker {
         let sessions = self.bridge.sessions.clone();
         let Self {
             actions,
-            client,
+            connections,
+            clients,
             feeds,
             ask_feeds,
-            surfaces,
-            next_push,
             usage,
-            splash,
             edits,
             bridge,
             ..
         } = self;
         or(
-            async {
-                client
-                    .recv_async()
-                    .await
-                    .map_or(Wake::Disconnected, Wake::Client)
-            },
+            or(
+                async {
+                    match connections {
+                        Some(connections) => connections
+                            .recv_async()
+                            .await
+                            .map_or(Wake::NoMoreClients, Wake::Attached),
+                        None => pending().await,
+                    }
+                },
+                async {
+                    let (wake, index) = next_client(clients).await;
+                    Wake::Client(index, wake)
+                },
+            ),
             or(
                 async {
                     actions
                         .recv_async()
                         .await
-                        .map_or(Wake::Disconnected, Wake::Action)
+                        .map_or(Wake::HostGone, Wake::Action)
                 },
                 or(
+                    or(async { Wake::Fed(next_done(feeds).await) }, async {
+                        next_done(ask_feeds).await;
+                        Wake::Fed(Fed::Done)
+                    }),
                     or(
-                        async {
-                            or(next_done(feeds), or(next_done(ask_feeds), painted(splash))).await;
-                            Wake::FeedEnded
-                        },
+                        or(async { Wake::Usage(usage.next().await) }, async {
+                            Wake::Edit(next_done(edits).await)
+                        }),
                         or(
-                            or(async { Wake::Usage(usage.next().await) }, async {
-                                Wake::Edit(next_done(edits).await)
-                            }),
                             async {
                                 bridge.branch_read().await;
                                 Wake::BranchRead
                             },
+                            async { Wake::Notice(sessions.notice().await) },
                         ),
                     ),
-                    or(async { Wake::Notice(sessions.notice().await) }, async {
-                        Timer::at(*next_push).await;
-                        any_changed(surfaces).await;
-                        Wake::SurfaceChanged
-                    }),
                 ),
             ),
         )
         .await
     }
 
-    /// Sends every surface the client does not have as it is now.
-    pub(super) fn push_surfaces(&mut self) -> Result<(), CodecError> {
-        for surface in &mut self.surfaces {
-            if let Some(line) = surface.next_message()? {
-                self.out.send(line);
+    /// Shows a new client everything that is not about one session.
+    fn attach(&mut self, connection: Connection) {
+        let mut client = Attached::new(connection, &self.surfaces);
+        logged(client.push_surfaces(), "a surface did not encode");
+        if let Some(title) = self.title.clone() {
+            let title = ui::UiAction::SetWindowTitle { title };
+            logged(
+                client.out.notify(UI_ACTION, &title),
+                "a title did not encode",
+            );
+        }
+        for window in self.windows.values_mut() {
+            window.shown.insert(client.id, None);
+            let size = window.shown.get(&window.sized_by).copied().flatten();
+            let viewer = Viewer::of(&client);
+            let _ = window
+                .orders
+                .send(FeedOrder::Show(viewer, window.sized_by, size));
+        }
+        if self.renderer.is_none() {
+            self.renderer = Some(AttachedRenderer::attach(self.toasts.clone()));
+        }
+        self.active.get_or_insert(client.id);
+        self.clients.push(client);
+    }
+
+    /// {id} is gone, or broke the protocol. Whatever only it could answer
+    /// fails now. Hands out its streams, which end once they are dropped and
+    /// did what they were told before.
+    fn detach(&mut self, id: ClientId) -> Vec<flume::Sender<Control>> {
+        let Some(index) = self.clients.iter().position(|client| client.id == id) else {
+            return Vec::new();
+        };
+        let mut gone = self.clients.remove(index);
+        self.asks.leave(id);
+        if self.clients.is_empty() {
+            self.renderer = None;
+        }
+        if self.active == Some(id) {
+            let next = self.clients.iter().max_by_key(|client| client.activity);
+            self.active = next.map(|client| client.id);
+            self.show_as_active();
+        }
+        let windows: Vec<WindowId> = self.windows.keys().copied().collect();
+        for win in windows {
+            self.hide_window(win, id);
+        }
+        gone.sessions.drain().map(|(_, stream)| stream).collect()
+    }
+
+    fn client(&mut self, id: ClientId) -> Option<&mut Attached> {
+        self.clients.iter_mut().find(|client| client.id == id)
+    }
+
+    /// Who gets what only one client can answer: the one that asked for it,
+    /// or else the one that the user is at.
+    fn one_client(&mut self, asked_by: Option<ClientId>) -> Option<&mut Attached> {
+        let asked_by = asked_by.filter(|id| self.clients.iter().any(|client| client.id == *id));
+        let id = asked_by.or(self.active)?;
+        self.client(id)
+    }
+
+    /// The user did something in {id}.
+    fn mark_active(&mut self, id: ClientId) {
+        self.last_activity += 1;
+        let activity = self.last_activity;
+        if let Some(client) = self.client(id) {
+            client.activity = activity;
+        }
+        if self.active.replace(id) != Some(id) {
+            self.show_as_active();
+        }
+    }
+
+    /// Plugins see what the active client shows.
+    fn show_as_active(&mut self) {
+        let Some(active) = self.active else {
+            return;
+        };
+        let Some(client) = self.client(active) else {
+            return;
+        };
+        let shows: Vec<Notification> = client.shows.values().cloned().collect();
+        for shown in shows {
+            match HostCall::decode(shown) {
+                Ok(Some(call)) => self.perform(active, call),
+                Ok(None) => {}
+                Err(error) => tracing::error!(%error, "what a client shows did not decode twice"),
             }
+        }
+    }
+
+    /// False when the client is to be dropped.
+    fn on_client(&mut self, id: ClientId, wake: ClientWake) -> bool {
+        match wake {
+            ClientWake::Line(line) => self.on_line(id, &line),
+            ClientWake::Gone => false,
+            ClientWake::Painted => true,
+            ClientWake::SurfaceChanged => {
+                if let Some(client) = self.client(id) {
+                    client.next_push = Instant::now() + UPDATE_INTERVAL;
+                    logged(client.push_surfaces(), "a surface did not encode");
+                }
+                true
+            }
+        }
+    }
+
+    fn tell_all(&self, method: &str, params: &impl Serialize) -> Result<(), CodecError> {
+        let line = encode_notification(method, params)?;
+        for client in &self.clients {
+            client.out.send(line.clone());
         }
         Ok(())
     }
 
-    async fn on_action(&mut self, action: UiAction) -> Result<(), CodecError> {
-        let action = match serve_action(action, &mut self.usage) {
-            Some(action) => action,
-            None => return self.push_surfaces(),
-        };
+    fn act_everywhere(&self, action: &ui::UiAction) -> Result<(), CodecError> {
+        self.tell_all(UI_ACTION, action)
+    }
+
+    /// {asked_by} is the client that a plugin acts for.
+    fn on_action(
+        &mut self,
+        asked_by: Option<ClientId>,
+        action: UiAction,
+    ) -> Result<(), CodecError> {
+        if let UiAction::For { client, action } = action {
+            return self.on_action(Some(client), *action);
+        }
+        let action = serve_action(action, &mut self.usage);
         // An action can name what was published before it: a menu its bar
         // item.
-        self.push_surfaces()?;
+        for client in &mut self.clients {
+            client.push_surfaces()?;
+        }
+        let Some(action) = action else {
+            return Ok(());
+        };
         match action {
-            // `serve_action` took these.
-            UiAction::ToolWake { .. }
+            // Unwrapped above, or taken by `serve_action`.
+            UiAction::For { .. }
+            | UiAction::ToolWake { .. }
             | UiAction::UsageFetch { .. }
             | UiAction::ProviderUsageAck(_) => Ok(()),
             // Only a client makes these.
@@ -357,47 +666,52 @@ impl Worker {
                 focus,
                 event_tx,
                 cmd_rx,
-            } => self.open_window(buf, config, focus, event_tx, cmd_rx),
-            UiAction::Notice { text, level } => self.out.notify(
-                UI_ACTION,
-                &ui::UiAction::Notice {
-                    text,
-                    level: level.into(),
-                },
-            ),
-            UiAction::SetWindowTitle(title) => self
-                .out
-                .notify(UI_ACTION, &ui::UiAction::SetWindowTitle { title }),
-            UiAction::MessageLabelChanged(label) => self.out.notify(
-                UI_ACTION,
-                &ui::UiAction::MessageLabelChanged {
+            } => self.open_window(asked_by, buf, config, focus, event_tx, cmd_rx),
+            UiAction::Notice { text, level } => self.act_everywhere(&ui::UiAction::Notice {
+                text,
+                level: level.into(),
+            }),
+            UiAction::SetWindowTitle(title) => {
+                self.title = Some(title.clone());
+                self.act_everywhere(&ui::UiAction::SetWindowTitle { title })
+            }
+            UiAction::MessageLabelChanged(label) => {
+                self.act_everywhere(&ui::UiAction::MessageLabelChanged {
                     label: label.into(),
-                },
-            ),
-            UiAction::Builtin { action, anchor } => self.out.notify(
-                UI_ACTION,
-                &ui::UiAction::Builtin {
+                })
+            }
+            UiAction::Builtin { action, anchor } => {
+                let action = ui::UiAction::Builtin {
                     action: action.into(),
                     anchor,
-                },
-            ),
+                };
+                match self.one_client(asked_by) {
+                    Some(client) => client.out.notify(UI_ACTION, &action),
+                    None => Ok(()),
+                }
+            }
             UiAction::WinRestView { scroll_top } => self.request(
+                asked_by,
                 &ui::UiAction::WinRestView { scroll_top },
                 PendingReply::Acknowledged,
             ),
-            UiAction::WinSaveView { reply_tx } => {
-                self.request(&ui::UiAction::WinSaveView, PendingReply::View(reply_tx))
-            }
+            UiAction::WinSaveView { reply_tx } => self.request(
+                asked_by,
+                &ui::UiAction::WinSaveView,
+                PendingReply::View(reply_tx),
+            ),
             UiAction::OpenListPicker {
                 id,
                 items,
                 config,
                 reply_tx,
             } => self.request(
+                asked_by,
                 &ui::UiAction::OpenListPicker(wire_picker(id, items, config)),
                 PendingReply::Picker(reply_tx),
             ),
             UiAction::Session { req, reply_tx } => self.request(
+                asked_by,
                 &ui::UiAction::Session {
                     request: req.into(),
                 },
@@ -408,7 +722,9 @@ impl Worker {
                 path,
                 reply_tx,
             } => {
-                self.open_editor(target.as_ref(), &path, reply_tx);
+                if !self.clients.is_empty() {
+                    self.open_editor(asked_by, target.as_ref(), &path, reply_tx);
+                }
                 Ok(())
             }
         }
@@ -419,20 +735,33 @@ impl Worker {
         RequestId::Number(self.last_request)
     }
 
-    fn request(&mut self, action: &ui::UiAction, reply: PendingReply) -> Result<(), CodecError> {
+    /// Without a client {reply} is dropped, so its caller fails at once.
+    fn request(
+        &mut self,
+        asked_by: Option<ClientId>,
+        action: &ui::UiAction,
+        reply: PendingReply,
+    ) -> Result<(), CodecError> {
         let id = self.next_request();
-        let request = Message::Request(Request::new(id.clone(), UI_ACTION, action)?).encode()?;
-        self.pending.insert(id, reply);
-        self.out.send(request);
-        Ok(())
+        match self.one_client(asked_by) {
+            Some(client) => client.request(id, action, reply),
+            None => Ok(()),
+        }
     }
 
     /// Reads the file for a client to edit. {reply} gets the editor's exit
     /// code once the result is saved.
-    fn open_editor(&self, target: Option<&AgentRef>, path: &Path, reply: flume::Sender<i32>) {
+    fn open_editor(
+        &self,
+        client: Option<ClientId>,
+        target: Option<&AgentRef>,
+        path: &Path,
+        reply: flume::Sender<i32>,
+    ) {
         let absolute = worker_path(target, path);
         let found = absolute.is_some();
         let file = EditedFile {
+            client,
             session_id: target.and_then(|target| target.manager().journal().session_id()),
             agent: target.map(AgentRef::id),
             path: absolute.unwrap_or_else(|| path.to_owned()),
@@ -461,11 +790,12 @@ impl Worker {
                         .unwrap_or_default(),
                     content: content.clone(),
                 };
+                let asked_by = file.client;
                 let reply = PendingReply::Editor {
                     file,
                     sent: content,
                 };
-                self.request(&ui::UiAction::OpenEditor(request), reply)?;
+                self.request(asked_by, &ui::UiAction::OpenEditor(request), reply)?;
             }
             EditNews::Read(file, Err(error)) => self.finish_edit(file, Err(error.to_string())),
             EditNews::Saved(file, saved) => self.finish_edit(file, saved),
@@ -481,16 +811,16 @@ impl Worker {
         }));
     }
 
-    /// Has a client edit the plan of an agent, like a plugin would. The
+    /// Has {client} edit the plan of an agent, like a plugin would. The
     /// response tells that it is over, and a notice what went wrong.
-    fn edit_plan(&self, id: RequestId, params: PlanEditParams) {
+    fn edit_plan(&self, client: &Attached, id: RequestId, params: PlanEditParams) {
         let (reply, ended) = flume::bounded(1);
-        let editing = self.plan_edits.begin(params.agent);
+        let editing = self.shared.edits.begin(params.agent);
         match self.bridge.plan_of(&params) {
-            Some((target, path)) => self.open_editor(Some(&target), &path, reply),
+            Some((target, path)) => self.open_editor(Some(client.id), Some(&target), &path, reply),
             None => self.notify_error(Some(params.session_id), NO_PLAN.to_owned()),
         }
-        let out = self.out.clone();
+        let out = client.out.clone();
         self.feeds.push(Box::pin(async move {
             let _ = ended.recv_async().await;
             drop(editing);
@@ -498,6 +828,7 @@ impl Worker {
                 Ok(line) => out.send(line),
                 Err(error) => tracing::error!(%error, "the end of an edit did not encode"),
             }
+            Fed::Done
         }));
     }
 
@@ -518,14 +849,19 @@ impl Worker {
         );
     }
 
+    /// Every client draws the window, and {asked_by} sizes it.
     fn open_window(
         &mut self,
+        asked_by: Option<ClientId>,
         buf: Arc<SharedBuf>,
         config: FloatConfig,
         focus: bool,
         events: flume::Sender<WinEvent>,
         commands: flume::Receiver<WinCommand>,
     ) -> Result<(), CodecError> {
+        let Some(sized_by) = self.one_client(asked_by).map(|client| client.id) else {
+            return Ok(());
+        };
         self.last_window += 1;
         let win = WindowId(self.last_window);
         // Cleared first: a change from here on is sent again as a diff.
@@ -534,88 +870,217 @@ impl Worker {
             version: 0,
             lines: wire_lines(&[], &buf.read()),
         };
-        let open = WindowOpen {
+        let (orders, ordered) = flume::unbounded();
+        let mut feed = WindowFeed {
             win,
-            config: config.into(),
-            focus,
-            buffer: shown,
-            sized_by: LOOPBACK_CLIENT,
-            size: None,
+            buf,
+            config,
+            cursor: None,
+            shown,
+            next_update: Instant::now(),
+            commands,
+            orders: ordered,
+            viewers: Vec::new(),
         };
-        self.out.notify(WIN_OPEN, &open)?;
-        let (resync_tx, resync) = flume::unbounded();
+        for client in &self.clients {
+            let focus = focus && client.id == sized_by;
+            feed.show(Viewer::of(client), focus, sized_by, None)?;
+        }
+        let shown = self.clients.iter().map(|client| (client.id, None));
         self.windows.insert(
             win,
             OpenWindow {
                 events,
-                resync: resync_tx,
+                orders,
+                sized_by,
+                shown: shown.collect(),
             },
         );
-        let feed = WindowFeed {
-            win,
-            buf,
-            shown: open.buffer,
-            next_update: Instant::now(),
-            commands,
-            resync,
-            out: self.out.clone(),
-        };
         self.feeds.push(Box::pin(async move {
-            if let Err(error) = feed.run().await {
-                tracing::error!(%error, ?win, "window update did not encode");
-            }
+            logged(feed.run().await, "a window update did not encode");
+            Fed::Done
         }));
         Ok(())
     }
 
-    fn on_line(&mut self, line: &str) -> Result<(), CodecError> {
-        self.bridge.meet_sessions();
-        match Message::decode(line)? {
-            Message::Notification(notification) if is_session_call(&notification.method) => {
-                self.forward(Message::Notification(notification))?;
-            }
-            Message::Notification(notification) => {
-                self.on_notification(notification)?;
-            }
-            Message::Response(response) => self.on_response(response),
-            Message::Request(request) => match request.method.as_str() {
-                SUBSCRIBE => self.subscribe(request.id, from_value(request.params)?)?,
-                PLAN_EDIT => self.edit_plan(request.id, from_value(request.params)?),
-                method if is_session_call(method) => {
-                    self.forward(Message::Request(request))?;
-                }
-                _ => self.on_request(request)?,
-            },
+    /// {id} draws the window no more. Another client sizes it from then on,
+    /// and without one the window is closed.
+    fn hide_window(&mut self, win: WindowId, id: ClientId) {
+        let active = self.active;
+        let Some(window) = self.windows.get_mut(&win) else {
+            return;
+        };
+        if window.shown.remove(&id).is_none() {
+            return;
         }
-        Ok(())
+        let _ = window.orders.send(FeedOrder::Hide(id));
+        if window.sized_by != id {
+            return;
+        }
+        let next = active
+            .filter(|active| window.shown.contains_key(active))
+            .or_else(|| window.shown.keys().next().copied());
+        let Some(next) = next else {
+            self.windows.remove(&win);
+            return;
+        };
+        window.sized_by = next;
+        if let Some(size) = window.shown[&next] {
+            let _ = window.events.send(WindowEvent::Resize(size).into());
+            self.tell_size(win, next, size);
+        }
     }
 
-    fn on_request(&mut self, request: Request) -> Result<(), CodecError> {
+    fn tell_size(&self, win: WindowId, sized_by: ClientId, size: Size) {
+        let command = WindowCommand::SetSize { sized_by, size };
+        let params = WindowCommandParams { win, command };
+        logged(self.tell_all(WIN_COMMAND, &params), "a size did not encode");
+    }
+
+    fn on_window_event(&mut self, id: ClientId, win: WindowId, event: WindowEvent) {
+        let Some(window) = self.windows.get_mut(&win) else {
+            return;
+        };
+        let Some(shown) = window.shown.get_mut(&id) else {
+            return;
+        };
+        let sizes = window.sized_by == id;
+        match event {
+            WindowEvent::Resize(size) => {
+                *shown = Some(size);
+                if sizes {
+                    let _ = window.events.send(event.into());
+                    // One client alone knows its own size.
+                    if window.shown.len() > 1 {
+                        self.tell_size(win, id, size);
+                    }
+                }
+            }
+            WindowEvent::Close if sizes => {
+                let _ = window.events.send(event.into());
+                window.shown.remove(&id);
+                let viewers: Vec<ClientId> = window.shown.keys().copied().collect();
+                self.windows.remove(&win);
+                let command = WindowCommand::Close;
+                let params = WindowCommandParams { win, command };
+                for viewer in viewers {
+                    if let Some(client) = self.client(viewer) {
+                        let told = client.out.notify(WIN_COMMAND, &params);
+                        logged(told, "the end of a window did not encode");
+                    }
+                }
+            }
+            WindowEvent::Close => self.hide_window(win, id),
+            event => {
+                let _ = window.events.send(event.into());
+            }
+        }
+    }
+
+    /// False when {id} broke the protocol. A message that is one, but makes no
+    /// sense, is refused.
+    fn on_line(&mut self, id: ClientId, line: &str) -> bool {
+        self.bridge.meet_sessions();
+        let message = match Message::decode(line) {
+            Ok(message) => message,
+            Err(error) => {
+                tracing::warn!(%error, client = id.0, "a client broke the protocol, dropping it");
+                let error = RpcError::new(PARSE_ERROR, error.to_string());
+                let refusal = Message::Response(Response::error(None, error));
+                if let Some(client) = self.client(id) {
+                    match refusal.encode() {
+                        Ok(line) => client.out.send(line),
+                        Err(error) => tracing::error!(%error, "a refusal did not encode"),
+                    }
+                }
+                return false;
+            }
+        };
+        let (method, request) = match &message {
+            Message::Request(request) => (Some(&request.method), Some(request.id.clone())),
+            Message::Notification(notification) => (Some(&notification.method), None),
+            Message::Response(_) => (None, None),
+        };
+        if method.is_some_and(|method| is_user_action(method)) {
+            self.mark_active(id);
+        }
+        if let Err(error) = self.on_message(id, message) {
+            tracing::warn!(%error, client = id.0, "a message was not understood");
+            if let Some((client, request)) = self.client(id).zip(request) {
+                let error = RpcError::new(INVALID_PARAMS, error.to_string());
+                logged(client.refuse(request, error), "a refusal did not encode");
+            }
+        }
+        true
+    }
+
+    fn on_message(&mut self, id: ClientId, message: Message) -> Result<(), CodecError> {
+        match message {
+            Message::Notification(notification) if is_session_call(&notification.method) => {
+                self.forward(id, Message::Notification(notification))
+            }
+            Message::Notification(notification) => self.on_notification(id, notification),
+            Message::Response(response) => {
+                self.on_response(id, response);
+                Ok(())
+            }
+            Message::Request(request) => match request.method.as_str() {
+                SUBSCRIBE => self.subscribe(id, request.id, from_value(request.params)?),
+                PLAN_EDIT => {
+                    let params = from_value(request.params)?;
+                    if let Some(client) = self.clients.iter().find(|client| client.id == id) {
+                        self.edit_plan(client, request.id, params);
+                    }
+                    Ok(())
+                }
+                method if is_session_call(method) => self.forward(id, Message::Request(request)),
+                _ => self.on_request(id, request),
+            },
+        }
+    }
+
+    /// The streams of {session}, or of all sessions, of every client.
+    fn streams(&self, session: Option<&str>) -> Vec<flume::Sender<Control>> {
+        self.clients
+            .iter()
+            .flat_map(|client| &client.sessions)
+            .filter(|(id, _)| session.is_none_or(|session| *id == session))
+            .map(|(_, stream)| stream.clone())
+            .collect()
+    }
+
+    fn on_request(&mut self, by: ClientId, request: Request) -> Result<(), CodecError> {
         let (id, method) = (request.id.clone(), request.method.clone());
         let ends_all = method == SHUTDOWN;
-        let settled = if ends_all {
-            settle(self.sessions.values().cloned().collect())
+        let named = named_session(&request.params).map(str::to_owned);
+        let settled = settle(match (&named, ends_all) {
+            (_, true) => self.streams(None),
+            (Some(session), false) => self.streams(Some(session)),
+            (None, false) => Vec::new(),
+        });
+        let host = self.bridge.sessions.clone();
+        // It gets the last records of a session before it hears that all is
+        // over.
+        let last = if ends_all {
+            self.streams(None)
         } else {
-            let closing = named_session(&request.params);
-            settle(
-                closing
-                    .and_then(|id| self.sessions.get(id))
-                    .cloned()
-                    .into_iter()
-                    .collect(),
-            )
+            Vec::new()
         };
-        let host = &self.bridge.sessions;
-        if let Some(answer) = answer_host(host, &method, request.params.clone(), settled)? {
-            // Its client gets the last records of a session before it hears
-            // that all is over.
-            let last = ends_all.then(|| self.sessions.values().cloned().collect());
-            let out = self.out.clone();
+        let Some(client) = self.client(by) else {
+            return Ok(());
+        };
+        let out = client.out.clone();
+        if method == FILES_LIST {
+            let answer = client.walks.list(id, from_value(request.params)?);
+            self.feeds.push(Box::pin(answered(method, answer, out)));
+            return Ok(());
+        }
+        if let Some(answer) = answer_host(&host, &method, request.params.clone(), settled)? {
+            let closes = matches!(method.as_str(), SESSION_CLOSE | SESSION_DELETE);
             self.feeds.push(Box::pin(async move {
                 let answer = answer.await;
-                if let Some(last) = last {
-                    settle(last).await;
-                }
+                settle(last).await;
+                let closed = named.filter(|_| closes && answer.is_ok());
                 let line = match answer {
                     Ok(result) => encode_result(id, &result),
                     Err(error) => encode_error(id, error),
@@ -624,35 +1089,59 @@ impl Worker {
                     Ok(line) => out.send(line),
                     Err(error) => tracing::error!(%error, method, "answer did not encode"),
                 }
+                match closed {
+                    Some(session_id) => Fed::Closed { session_id, by },
+                    None => Fed::Done,
+                }
             }));
             return Ok(());
         }
-        let Some(answer) = answer_request(&self.bridge, request)? else {
-            let refusal = encode_error(id, unknown_method(&method))?;
-            self.out.send(refusal);
-            return Ok(());
-        };
-        let out = self.out.clone();
-        self.feeds.push(Box::pin(async move {
-            match answer.await {
-                Ok(line) => out.send(line),
-                Err(error) => tracing::error!(%error, method, "answer did not encode"),
-            }
-        }));
+        match answer_request(&self.bridge, request)? {
+            Some(answer) => self.feeds.push(Box::pin(answered(method, answer, out))),
+            None => out.send(encode_error(id, unknown_method(&method))?),
+        }
         Ok(())
     }
 
+    /// {by} closed the session, so nobody else follows it any more.
+    fn end_followers(&mut self, session_id: &str, by: ClientId) {
+        // Opened again meanwhile.
+        if self.bridge.sessions.source(session_id).is_some() {
+            return;
+        }
+        for client in self.clients.iter_mut().filter(|client| client.id != by) {
+            if client.sessions.remove(session_id).is_none() {
+                continue;
+            }
+            self.asks.detach(client.id, session_id);
+            let params = SessionParams {
+                session_id: session_id.to_owned(),
+            };
+            let told = client.out.notify(UNSUBSCRIBED, &params);
+            logged(told, "the end of a subscription did not encode");
+        }
+    }
+
     /// A session subscribed to again starts a new stream in place of the last.
-    fn subscribe(&mut self, id: RequestId, params: SubscribeParams) -> Result<(), CodecError> {
+    fn subscribe(
+        &mut self,
+        client: ClientId,
+        id: RequestId,
+        params: SubscribeParams,
+    ) -> Result<(), CodecError> {
         let SubscribeParams {
             session_id,
             after_ord,
             log_version,
+            held,
         } = params;
-        let Some(source) = self.bridge.sessions.source(&session_id) else {
-            let error = RpcError::new(INVALID_PARAMS, UNKNOWN_SESSION);
-            self.out.send(encode_error(id, error)?);
+        let source = self.bridge.sessions.source(&session_id);
+        let (asks, shared) = (self.asks.clone(), self.shared.clone());
+        let Some(client) = self.client(client) else {
             return Ok(());
+        };
+        let Some(source) = source else {
+            return client.refuse(id, RpcError::new(INVALID_PARAMS, UNKNOWN_SESSION));
         };
         let cursor = after_ord.map(|after_ord| Cursor {
             after_ord,
@@ -660,29 +1149,31 @@ impl Worker {
         });
         let (sources, asks) = SessionSources::new(source).follow(
             &session_id,
-            &self.asks,
-            LOOPBACK_CLIENT,
-            LOOPBACK_NAME,
-            self.plan_edits.clone(),
+            &asks,
+            client.id,
+            &client.name,
+            shared,
+            held,
         );
+        let (control, controls) = flume::unbounded();
+        client.sessions.insert(session_id.clone(), control);
+        let out = client.out.clone();
         if let Some(asks) = asks {
             self.ask_feeds.push(Box::pin(asks.run()));
         }
-        let (control, controls) = flume::unbounded();
-        self.sessions.insert(session_id.clone(), control);
-        let out = self.out.clone();
         self.feeds.push(Box::pin(async move {
             let shown = session_id.clone();
             if let Err(error) = follow(session_id, id, sources, cursor, controls, out).await {
                 tracing::error!(%error, session = %shown, "session stream did not encode");
             }
+            Fed::Done
         }));
         Ok(())
     }
 
     /// Hands {message} to the stream of its session, so that the outcome keeps
     /// its place among the events.
-    fn forward(&self, message: Message) -> Result<(), CodecError> {
+    fn forward(&mut self, client: ClientId, message: Message) -> Result<(), CodecError> {
         let (params, request) = match &message {
             Message::Request(request) => (
                 &request.params,
@@ -691,78 +1182,120 @@ impl Worker {
             Message::Notification(notification) => (&notification.params, None),
             Message::Response(_) => return Ok(()),
         };
-        let stream = named_session(params).and_then(|session| self.sessions.get(session));
+        let session = named_session(params).map(str::to_owned);
+        let Some(client) = self.client(client) else {
+            return Ok(());
+        };
+        let stream = session.and_then(|session| client.sessions.get(&session));
         if stream.is_some_and(|stream| stream.send(Control::Perform(message)).is_ok()) {
             return Ok(());
         }
-        let answer = match request {
+        match request {
             // A session nobody follows has nothing left to send.
-            Some((id, true)) => encode_result(id, &())?,
-            Some((id, false)) => encode_error(id, RpcError::new(INVALID_PARAMS, NOT_FOLLOWED))?,
-            None => return Ok(()),
-        };
-        self.out.send(answer);
+            Some((id, true)) => client.out.send(encode_result(id, &())?),
+            Some((id, false)) => {
+                client.refuse(id, RpcError::new(INVALID_PARAMS, NOT_FOLLOWED))?;
+            }
+            None => {}
+        }
         Ok(())
     }
 
-    fn on_notification(&mut self, notification: Notification) -> Result<(), CodecError> {
+    fn on_notification(
+        &mut self,
+        id: ClientId,
+        notification: Notification,
+    ) -> Result<(), CodecError> {
+        let host = self.bridge.host.clone();
+        let Some(client) = self.client(id) else {
+            return Ok(());
+        };
         match notification.method.as_str() {
             WIN_EVENT => {
                 let WindowEventParams { win, event } = from_value(notification.params)?;
-                let closed = event == WindowEvent::Close;
-                if let Some(window) = self.windows.get(&win) {
-                    let _ = window.events.send(event.into());
-                }
-                if closed {
-                    self.windows.remove(&win);
-                }
+                self.on_window_event(id, win, event);
             }
             WIN_RESYNC => {
                 let WindowResync { win } = from_value(notification.params)?;
                 if let Some(window) = self.windows.get(&win) {
-                    let _ = window.resync.send(());
+                    let _ = window.orders.send(FeedOrder::Resync(id));
                 }
             }
             SPLASH_SHOW => {
                 let show: SplashShow = from_value(notification.params)?;
-                let out = self.out.clone();
-                let host = self.bridge.host.clone();
-                self.splash = Some(SplashScreen::open(show, host, move |line| out.send(line)));
+                let out = client.out.clone();
+                client.splash = Some(SplashScreen::open(show, host, move |line| out.send(line)));
             }
             SPLASH_TAKEN => {
-                if let Some(splash) = &self.splash {
+                if let Some(splash) = &client.splash {
                     splash.taken(&from_value(notification.params)?);
                 }
             }
             SPLASH_HIDE => {
                 let SplashHide { show } = from_value(notification.params)?;
-                self.splash.take_if(|splash| splash.is(show));
+                client.splash.take_if(|splash| splash.is(show));
+            }
+            FILES_CANCEL => {
+                let FilesCancel { walk } = from_value(notification.params)?;
+                client.walks.cancel(walk);
             }
             UNSUBSCRIBE => {
                 let SessionParams { session_id } = from_value(notification.params)?;
-                self.sessions.remove(&session_id);
-                self.asks.detach(LOOPBACK_CLIENT, &session_id);
+                client.sessions.remove(&session_id);
+                self.asks.detach(id, &session_id);
             }
-            _ => {
-                if let Some(call) = HostCall::decode(notification)? {
-                    self.perform(call);
+            method => {
+                if let Some(shown) = SHOWN_METHODS.into_iter().find(|shown| *shown == method) {
+                    client.shows.insert(shown, notification.clone());
+                    if self.active != Some(id) {
+                        return Ok(());
+                    }
+                }
+                match HostCall::decode(notification)? {
+                    Some(HostCall::SessionClosed { session_id, .. })
+                        if self.is_followed_by_others(&session_id, id) => {}
+                    Some(call) => self.perform(id, call),
+                    None => {}
                 }
             }
         }
         Ok(())
     }
 
+    /// Plugins keep what they show of a session while anybody looks at it.
+    fn is_followed_by_others(&self, session_id: &str, id: ClientId) -> bool {
+        self.clients
+            .iter()
+            .any(|client| client.id != id && client.sessions.contains_key(session_id))
+    }
+
     /// A call may focus a session, or open the focused one again.
-    fn perform(&mut self, call: HostCall) {
-        self.bridge.perform(call);
+    fn perform(&mut self, client: ClientId, call: HostCall) {
+        if let HostCall::ToolClick(_) = call
+            && let Some(client) = self.client(client)
+        {
+            let out = client.out.clone();
+            self.bridge.redraw_for(move |body| {
+                let told = out.notify(TOOL_REDRAWN, &body);
+                logged(told, "a redrawn body did not encode");
+            });
+        }
+        // One client alone gets everything anyway.
+        let asked_by = (self.clients.len() > 1).then_some(client);
+        self.bridge.perform(asked_by, call);
         if let Some((session, root)) = self.bridge.focused() {
             self.usage.follow(session, root, self.bridge.providers());
         }
     }
 
-    fn on_response(&mut self, response: Response) {
-        let Some(reply) = response.id.as_ref().and_then(|id| self.pending.remove(id)) else {
-            return self.asks.respond(LOOPBACK_CLIENT, response);
+    fn on_response(&mut self, id: ClientId, response: Response) {
+        let request = response.id.as_ref();
+        let reply = self
+            .client(id)
+            .zip(request)
+            .and_then(|(client, request)| client.pending.remove(request));
+        let Some(reply) = reply else {
+            return self.asks.respond(id, response);
         };
         let refused = match reply {
             PendingReply::Acknowledged => response.into_result::<()>().err(),
@@ -809,6 +1342,57 @@ impl Worker {
     }
 }
 
+/// What a client shows, which plugins see of one client at a time.
+const SHOWN_METHODS: [&str; 3] = [APPEARANCE, CLOCK_FORMAT, VIEWS];
+
+/// Whether only something the user did makes a client send {method}.
+fn is_user_action(method: &str) -> bool {
+    matches!(
+        method,
+        SESSION_PROMPT
+            | SESSION_CANCEL
+            | SESSION_COMPACT
+            | SESSION_CONFIGURE
+            | SESSION_OPEN
+            | SHELL_RUN
+            | COMMANDS_RUN
+            | PLAN_APPROVE
+            | PLAN_EDIT
+            | REWIND
+            | KEYMAP_PRESS
+            | BAR_CLICK
+            | TOOL_CLICK
+    )
+}
+
+/// The first client that has something, polled in order, with its index.
+async fn next_client(clients: &mut [Attached]) -> (ClientWake, usize) {
+    if clients.is_empty() {
+        return pending().await;
+    }
+    let nexts = clients.iter_mut().map(|client| Box::pin(client.next()));
+    let (wake, index, _) = select_all(nexts).await;
+    (wake, index)
+}
+
+async fn answered(
+    method: String,
+    answer: impl Future<Output = Result<String, CodecError>>,
+    out: Outbound,
+) -> Fed {
+    match answer.await {
+        Ok(line) => out.send(line),
+        Err(error) => tracing::error!(%error, method, "answer did not encode"),
+    }
+    Fed::Done
+}
+
+fn logged(told: Result<(), CodecError>, failed: &str) {
+    if let Err(error) = told {
+        tracing::error!(%error, "{failed}");
+    }
+}
+
 /// Resolves once {streams} sent all that happened so far, and performed what
 /// they were told before.
 async fn settle(streams: Vec<flume::Sender<Control>>) {
@@ -842,8 +1426,11 @@ async fn follow(
     controls: flume::Receiver<Control>,
     out: Outbound,
 ) -> Result<(), CodecError> {
-    let opened = SessionStream::open(session_id, sources, cursor, |line| {
-        out.send(line);
+    let opened = SessionStream::open(session_id, sources, cursor, &out, |line| {
+        // Another stream took its place.
+        if !controls.is_disconnected() {
+            out.send(line);
+        }
     })
     .await;
     let mut stream = match opened {
@@ -859,6 +1446,7 @@ async fn follow(
     };
     loop {
         let woken = or(async { Err(controls.recv_async().await) }, async {
+            out.room().await;
             Ok(stream.next().await)
         })
         .await;
@@ -1014,33 +1602,97 @@ fn rescue(content: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Sends one window's buffer changes and commands. Ends once the window is
-/// closed from either side.
+/// A client on the receiving end of a [`WindowFeed`].
+struct Viewer {
+    id: ClientId,
+    out: Outbound,
+}
+
+impl Viewer {
+    fn of(client: &Attached) -> Self {
+        Self {
+            id: client.id,
+            out: client.out.clone(),
+        }
+    }
+}
+
+/// Sends one window's buffer changes and commands to the clients that draw
+/// it. Ends once the window is closed from either side.
 struct WindowFeed {
     win: WindowId,
     buf: Arc<SharedBuf>,
-    /// What the client has once it handled everything sent so far.
+    /// As the commands so far left it, for a client that comes later.
+    config: FloatConfig,
+    cursor: Option<usize>,
+    /// What every viewer has once it handled everything sent so far.
     shown: BufferSnapshot,
     next_update: Instant,
     commands: flume::Receiver<WinCommand>,
-    resync: flume::Receiver<()>,
-    out: Outbound,
+    orders: flume::Receiver<FeedOrder>,
+    viewers: Vec<Viewer>,
 }
 
 enum FeedWake {
     ClientClosed,
-    Resync,
-    Command(WindowCommand),
+    Order(FeedOrder),
+    Command(WinCommand),
     Changed(Arc<Vec<SnapshotLine>>),
 }
 
 impl WindowFeed {
+    /// Opens the window for {viewer} as it is now.
+    fn show(
+        &mut self,
+        viewer: Viewer,
+        focus: bool,
+        sized_by: ClientId,
+        size: Option<Size>,
+    ) -> Result<(), CodecError> {
+        let open = WindowOpen {
+            win: self.win,
+            config: self.config.clone().into(),
+            focus,
+            buffer: self.shown.clone(),
+            sized_by,
+            size,
+        };
+        viewer.out.notify(WIN_OPEN, &open)?;
+        if let Some(line) = self.cursor {
+            let command = WindowCommand::SetCursor { line };
+            let params = WindowCommandParams {
+                win: self.win,
+                command,
+            };
+            viewer.out.notify(WIN_COMMAND, &params)?;
+        }
+        self.viewers.push(viewer);
+        Ok(())
+    }
+
+    fn tell(&self, method: &str, params: &impl Serialize) -> Result<(), CodecError> {
+        let line = encode_notification(method, params)?;
+        for viewer in &self.viewers {
+            viewer.out.send(line.clone());
+        }
+        Ok(())
+    }
+
     async fn run(mut self) -> Result<(), CodecError> {
         loop {
             match self.next_wake().await {
                 FeedWake::ClientClosed => return Ok(()),
-                FeedWake::Resync => {
-                    self.send_update(BufferUpdate::Snapshot(self.shown.clone()))?;
+                FeedWake::Order(FeedOrder::Show(viewer, sized_by, size)) => {
+                    self.show(viewer, false, sized_by, size)?;
+                }
+                FeedWake::Order(FeedOrder::Hide(id)) => {
+                    self.viewers.retain(|viewer| viewer.id != id);
+                }
+                FeedWake::Order(FeedOrder::Resync(id)) => {
+                    let fresh = self.update(BufferUpdate::Snapshot(self.shown.clone()));
+                    for viewer in self.viewers.iter().filter(|viewer| viewer.id == id) {
+                        viewer.out.notify(WIN_UPDATE, &fresh)?;
+                    }
                 }
                 FeedWake::Command(command) => {
                     // Lua writes lines and then moves the cursor to one of
@@ -1048,14 +1700,16 @@ impl WindowFeed {
                     if let Some(lines) = self.buf.read_if_dirty() {
                         self.send_lines(&lines)?;
                     }
+                    match &command {
+                        WinCommand::SetConfig(patch) => self.config.apply_patch(patch.clone()),
+                        WinCommand::SetVisible(visible) => self.config.visible = *visible,
+                        WinCommand::SetCursor(line) => self.cursor = Some(*line),
+                        WinCommand::Close => {}
+                    }
+                    let command = WindowCommand::from(command);
                     let closed = command == WindowCommand::Close;
-                    self.out.notify(
-                        WIN_COMMAND,
-                        &WindowCommandParams {
-                            win: self.win,
-                            command,
-                        },
-                    )?;
+                    let win = self.win;
+                    self.tell(WIN_COMMAND, &WindowCommandParams { win, command })?;
                     if closed {
                         return Ok(());
                     }
@@ -1071,10 +1725,10 @@ impl WindowFeed {
     async fn next_wake(&self) -> FeedWake {
         or(
             async {
-                match self.resync.recv_async().await {
-                    Ok(()) => FeedWake::Resync,
-                    Err(_) => FeedWake::ClientClosed,
-                }
+                self.orders
+                    .recv_async()
+                    .await
+                    .map_or(FeedWake::ClientClosed, FeedWake::Order)
             },
             or(
                 async {
@@ -1082,7 +1736,7 @@ impl WindowFeed {
                         self.commands
                             .recv_async()
                             .await
-                            .map_or(WindowCommand::Close, Into::into),
+                            .unwrap_or(WinCommand::Close),
                     )
                 },
                 async {
@@ -1102,34 +1756,15 @@ impl WindowFeed {
 
     fn send_lines(&mut self, lines: &[SnapshotLine]) -> Result<(), CodecError> {
         match advance(&mut self.shown, lines) {
-            Some(change) => self.send_update(BufferUpdate::Diff(change)),
+            Some(change) => self.tell(WIN_UPDATE, &self.update(BufferUpdate::Diff(change))),
             None => Ok(()),
         }
     }
 
-    fn send_update(&self, update: BufferUpdate) -> Result<(), CodecError> {
-        self.out.notify(
-            WIN_UPDATE,
-            &WindowUpdate {
-                win: self.win,
-                update,
-            },
-        )
-    }
-}
-
-#[derive(Clone)]
-struct Outbound(flume::Sender<String>);
-
-impl Outbound {
-    fn notify(&self, method: &str, params: &impl Serialize) -> Result<(), CodecError> {
-        self.send(encode_notification(method, params)?);
-        Ok(())
-    }
-
-    /// A client that is gone shows up as a closed inbound channel, which is
-    /// where the worker reacts to it.
-    fn send(&self, line: String) {
-        let _ = self.0.send(line);
+    fn update(&self, update: BufferUpdate) -> WindowUpdate {
+        WindowUpdate {
+            win: self.win,
+            update,
+        }
     }
 }

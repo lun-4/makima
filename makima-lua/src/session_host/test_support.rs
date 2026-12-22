@@ -27,7 +27,7 @@ use super::lock::{
     SessionLockState, claim_lock, mark_runtime_lock_lost, release_lock_state,
     start_runtime_heartbeat_with, stop_runtime_after_recovery_failure,
 };
-use super::open::describe;
+use super::open::Shown;
 use super::pending::PendingProvider;
 use super::runtime::{
     PreparedSessionRuntime, ProviderSource, SessionRuntime, replace_same_session,
@@ -189,7 +189,7 @@ impl SessionHost {
             .map_err(|error| error.to_string())?;
         let old = replace_same_session(ctx, current, prepared)?;
         self.serve_runtime(current);
-        let opened = describe(current, Vec::new());
+        let opened = Shown::of(current).describe(Vec::new());
         drop(runtimes);
         self.retire_replaced(old, false);
         Ok(opened)

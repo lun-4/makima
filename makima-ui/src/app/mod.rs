@@ -22,8 +22,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::iter;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
@@ -87,7 +87,7 @@ use makima_agent::{
 #[cfg(test)]
 use makima_agent::{AgentActorHandle, AgentRef};
 use makima_commands::{CommandError, SlashClass, classify_input};
-use makima_config::project::{self, GatedFile, TrustQuestion};
+use makima_config::project::{GatedFile, TrustQuestion};
 use makima_config::{ToolKey, UiConfig};
 use makima_domain::ModelPolicy;
 use makima_domain::add_cost;
@@ -96,9 +96,9 @@ use makima_lua::{
     AgentLifecycle, AnswerKey, AskAnswer, AskNews, Asked, AskedFor, BarReader, BarSnapshot,
     BuiltinAction, CommandNews, CommandOutcome, CompletionCtx, FloatConfig, FrontendAnswer,
     FrontendRequest, HintReader, HintSnapshot, InputState, ItemSpec, KeymapReader, LuaPort,
-    PlanChange, PlanContent, RewindOffer, SessionClient, ShownConfig, Split, ToastEntry,
-    ToastEvent, ToastReader, ToastSnapshot, TurnStatus, WinCommand, WinEvent, WinView, activation,
-    normalize_key,
+    PlanChange, PlanContent, RewindOffer, SessionClient, ShownConfig, Split, StateSetParams,
+    ToastEntry, ToastEvent, ToastReader, ToastSnapshot, TurnStatus, WinCommand, WinEvent, WinView,
+    activation, normalize_key,
 };
 use makima_lua::{BodySink, McpReader};
 #[cfg(test)]
@@ -107,9 +107,9 @@ use makima_providers::{
     ContentBlock, Message, ModelId, ModelSelectionPatch, ModelSettingsPatch, ThinkingConfig,
     format_tokens,
 };
+#[cfg(test)]
 use makima_storage::StateDir;
 use makima_storage::input_history::InputHistory;
-use makima_storage::ordered_saves::OrderedSaves;
 use makima_storage::plans::PlanEntry;
 use makima_storage::session_state::StoredAgentLifecycle;
 use makima_storage::store::StoreStatus;
@@ -124,8 +124,7 @@ use ratatui::layout::{Position, Rect};
 const YOLO_ENABLED: &str = "YOLO mode enabled";
 const YOLO_DISABLED: &str = "YOLO mode disabled";
 const SUBAGENT_STREAMING_STATUS: Status = Status::Streaming;
-/// Every tab records into the one recent-models list, so they share the order.
-static RECENT_MODEL_SAVES: LazyLock<OrderedSaves> = LazyLock::new(OrderedSaves::default);
+const RECENT_NOT_SAVED: &str = "recent model not saved";
 const SUBAGENT_IDLE_STATUS: Status = Status::Idle;
 #[cfg(test)]
 use crate::chat::{COMPLETION_PREVIEW_CHARS, COMPLETION_TRUNCATED};
@@ -491,6 +490,8 @@ pub struct App {
     pub(super) submit_released: bool,
     pub(crate) pending_dirty: Dirty,
 
+    /// Where the worker keeps the state of its clients.
+    #[cfg(test)]
     pub(crate) storage: StateDir,
     pub(crate) trust_question: Option<TrustQuestion>,
     pub(crate) theme_provider: Arc<dyn ThemesProvider>,
@@ -502,7 +503,7 @@ pub struct App {
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
     /// The stored recent models while they load off the UI thread.
     stored_recents: Option<flume::Receiver<Vec<ModelId>>>,
-    /// A `/trust` grant while it is stored off the UI thread.
+    /// A `/trust` grant while the worker stores it.
     trust_grant: Option<flume::Receiver<Result<TrustQuestion, String>>>,
     #[cfg(test)]
     fixture_journal: Option<Arc<SessionJournal>>,
@@ -593,7 +594,7 @@ impl App {
         shown: Arc<ShownConfig>,
         agent_config: &AgentConfig,
         projection: Arc<SessionJournalSnapshot>,
-        storage: StateDir,
+        plan_missing: bool,
         mcp_reader: McpReader,
         keymap_reader: KeymapReader,
         hint_reader: HintReader,
@@ -608,19 +609,31 @@ impl App {
     ) -> color_eyre::Result<Self> {
         tool_display::init_assistant_label(&agent_config.identity_name);
         scrollbar::set_enabled(ui_config.scrollbar);
-        let mut state = SessionState::from_projection(projection)?;
+        let mut state = SessionState::from_projection(projection, plan_missing)?;
         state.adopt(&shown);
         let typewriter = ui_config.typewriter_ms_per_char;
-        let mut input_box = InputBox::new(InputHistory::default(), ui_config.max_input_lines);
+        let mut input_box = InputBox::new(
+            InputHistory::new(Vec::new(), input_history_size),
+            ui_config.max_input_lines,
+        );
         let (history_tx, stored_history) = flume::bounded(1);
         let (recents_tx, stored_recents) = flume::bounded(1);
-        let loading = storage.clone();
-        smol::unblock(move || {
-            let _ = history_tx.send(InputHistory::load(&loading, input_history_size));
-            let _ = recents_tx.send(makima_storage::model::read_recents(&loading));
+        let history = lua_event_handle.input_history(input_history_size);
+        let recents = lua_event_handle.recent_models();
+        smol::spawn(async move {
+            let entries = history.await.unwrap_or_else(|refusal| {
+                tracing::warn!(error = refusal.message, "input history starts empty");
+                Vec::new()
+            });
+            let _ = history_tx.send(InputHistory::new(entries, input_history_size));
+            let recents = recents.await.unwrap_or_else(|refusal| {
+                tracing::warn!(error = refusal.message, "recent models start over");
+                Vec::new()
+            });
+            let _ = recents_tx.send(recents);
         })
         .detach();
-        input_box.load_history(stored_history);
+        input_box.connect(lua_event_handle.clone(), stored_history);
         let models = ModelFacts::default();
         Ok(Self {
             chats: vec![Chat::new(
@@ -644,7 +657,7 @@ impl App {
             task_picker_original: None,
             background_calls: Vec::new(),
             lua_picker: LuaPicker::new(lua_event_handle.clone()),
-            theme_picker: ThemePicker::new(Arc::clone(&theme_provider)),
+            theme_picker: ThemePicker::new(Arc::clone(&theme_provider), lua_event_handle.clone()),
             model_picker: ModelPicker::new(models.clone()),
             model_picker_purpose: ModelPickerPurpose::Session,
             model_picker_target: None,
@@ -656,8 +669,8 @@ impl App {
             btw_modal: BtwModal::new(typewriter),
             float_mgr: FloatManager::new(),
             search_modal: SearchModal::new(),
-            file_picker: FilePickerModal::new(),
-            file_completion: FileCompletionMenu::new(),
+            file_picker: FilePickerModal::new(lua_event_handle.clone()),
+            file_completion: FileCompletionMenu::new(lua_event_handle.clone()),
             permission_prompt: PermissionPrompt::new(),
             question: None,
             plan_form: PlanForm::new(),
@@ -699,7 +712,8 @@ impl App {
             input_queue: VecDeque::new(),
             pending_bell: false,
             submit_released: false,
-            storage,
+            #[cfg(test)]
+            storage: lua_event_handle.sessions_for_test().state_for_test(),
             trust_question: None,
             theme_provider,
             models,
@@ -794,6 +808,9 @@ impl App {
         if let Some(writer) = session_writer {
             journal.bind_writer(writer).unwrap();
         }
+        lua_event_handle
+            .sessions_for_test()
+            .keep_state_for_test(storage);
         // Preparing runs on the UI thread, where a guarded test store refuses
         // every call.
         let ui = makima_agent::test_util::ForbidStoreCalls::on_this_thread();
@@ -801,7 +818,7 @@ impl App {
             Arc::new(ShownConfig::new(0, &config)),
             &AgentConfig::default(),
             journal.projection(),
-            storage,
+            SessionState::plan_missing(&journal.projection()),
             mcp_reader,
             keymap_reader,
             hint_reader,
@@ -1150,18 +1167,15 @@ impl App {
         self.focused_plan_path().is_some() && self.plan_form.is_visible()
     }
 
-    /// Puts `model` first in the picker now and stores it off the UI thread.
+    /// Puts `model` first in the picker now and has the worker store it.
     pub(crate) fn record_recent_model(&mut self, model: &ModelId) {
         let recents = iter::once(model.clone())
             .chain(self.model_picker.recents().iter().cloned())
             .collect();
         self.set_recents(recents);
-        let (storage, model) = (self.storage.clone(), model.clone());
-        RECENT_MODEL_SAVES.queue(move || {
-            if let Err(error) = makima_storage::model::push_recent(&storage, &model) {
-                tracing::warn!(%error, %model, "recent model not saved");
-            }
-        });
+        let model = model.clone();
+        self.lua_event_handle
+            .save_state(StateSetParams::PushRecentModel { model }, RECENT_NOT_SAVED);
     }
 
     /// Shows `recents`, newest first, without repeats or models the policy
@@ -2900,9 +2914,17 @@ impl App {
             return Vec::new();
         };
         let (granted, grant) = flume::bounded(1);
-        let storage = self.storage.clone();
-        smol::unblock(move || {
-            let _ = granted.send(project::grant(&storage, &question).map(|()| question));
+        let stored = self.lua_event_handle.set_state(StateSetParams::Trust {
+            folder: question.folder.path().to_string_lossy().into_owned(),
+            files: question
+                .present
+                .iter()
+                .map(|file| file.file_name().to_owned())
+                .collect(),
+        });
+        smol::spawn(async move {
+            let stored = stored.await.map_err(|refusal| refusal.message);
+            let _ = granted.send(stored.map(|()| question));
         })
         .detach();
         self.trust_grant = Some(grant);
@@ -3704,7 +3726,7 @@ impl App {
             FrontendRequest::SetTheme { name } => {
                 let applied = match self.theme_provider.install(&name) {
                     Ok(()) => {
-                        self.theme_provider.persist(&name);
+                        self.theme_provider.persist(&name, &self.lua_event_handle);
                         self.notify(Notice::info(format!("{THEME_APPLIED_PREFIX}: {name}")));
                         true
                     }

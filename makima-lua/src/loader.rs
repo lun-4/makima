@@ -12,6 +12,7 @@ use makima_agent::{AgentId, AgentManagerHandle, AgentRef, CancelToken};
 use makima_commands::CommandRegistry;
 use makima_config::{Config, GatedFile, PluginsConfig, ProjectConfig, RawConfig};
 use makima_domain::Timeouts;
+use makima_protocol::hello::ClientId;
 use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::checkpoint::CheckpointPublication;
 use serde_json::json;
@@ -847,7 +848,13 @@ impl EventHandle {
 
     /// Runs the `on_click` of the bar item with {id}.
     pub fn click_region(&self, id: u32) {
-        self.post(Request::ClickRegion { id });
+        self.click_region_for(None, id);
+    }
+
+    /// Like [`Self::click_region`]. What the plugin opens then is for
+    /// {client}.
+    pub(crate) fn click_region_for(&self, client: Option<ClientId>, id: u32) {
+        self.post(Request::ClickRegion { id, client });
     }
 
     /// Reports that toast {id} was dismissed or that its timer ran out.
@@ -1050,9 +1057,21 @@ impl EventHandle {
     /// Runs keymap callback {id} against the target the host captured when
     /// the key was pressed.
     pub fn run_keybind_callback(&self, id: u64, target: Option<TrustedTarget>) -> bool {
+        self.run_keybind_callback_for(None, id, target)
+    }
+
+    /// Like [`Self::run_keybind_callback`]. What the plugin opens then is for
+    /// {client}.
+    pub(crate) fn run_keybind_callback_for(
+        &self,
+        client: Option<ClientId>,
+        id: u64,
+        target: Option<TrustedTarget>,
+    ) -> bool {
         self.post(Request::RunKeybindCallback {
             id,
             target: target.map(Box::new),
+            client,
         })
     }
 

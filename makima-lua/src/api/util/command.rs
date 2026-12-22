@@ -7,6 +7,7 @@ use makima_agent::{AgentRef, SharedBuf};
 use makima_commands::{ArgumentValue, CommandArguments, ModelQuery, PositionalArgument};
 use makima_domain::id::MakimaId;
 use makima_protocol::frontend::WorkerNotice;
+use makima_protocol::hello::ClientId;
 use makima_protocol::session::StorageState;
 use mlua::{Lua, RegistryKey, Result as LuaResult, Value};
 use serde::Serialize;
@@ -16,6 +17,7 @@ use crate::api::top::NoticeLevel;
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::pair::{Pair, try_pair};
 use crate::published::Published;
+use crate::runtime::acting_client;
 
 pub(crate) use crate::ui_sink::NO_UI_ERR;
 
@@ -545,6 +547,12 @@ pub enum BuiltinAction {
 }
 
 pub enum UiAction {
+    /// {action} of a plugin that acts for one of several clients. Only a
+    /// worker sees it.
+    For {
+        client: ClientId,
+        action: Box<UiAction>,
+    },
     ToolWake {
         root: AgentRef,
         message: String,
@@ -614,6 +622,17 @@ pub enum UiAction {
     MessageLabelChanged(crate::api::ui::label::MessageLabel),
 }
 
+/// Has {action} reach the client that the running task acts for.
+pub(crate) fn for_acting_client(lua: &Lua, action: UiAction) -> UiAction {
+    match acting_client(lua) {
+        Some(client) => UiAction::For {
+            client,
+            action: Box::new(action),
+        },
+        None => action,
+    }
+}
+
 /// Hand an action to the UI event loop. A full or closed channel means the
 /// same thing as a missing sender: nobody is there to run it.
 pub(crate) fn ui_send(
@@ -644,6 +663,7 @@ pub(crate) async fn ui_json_roundtrip(
     tx: Option<&flume::Sender<UiAction>>,
     action: impl FnOnce(flume::Sender<UiReply>) -> UiAction,
 ) -> LuaResult<Pair<Value>> {
+    let action = |reply_tx| for_acting_client(lua, action(reply_tx));
     let reply = try_pair!(ui_roundtrip(tx, action).await);
     let value = try_pair!(reply);
     Ok((Some(json_to_lua(lua, &value)?), None))

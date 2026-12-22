@@ -44,6 +44,8 @@ use crate::theme::ThemesProvider;
 use std::time::SystemTime;
 
 pub(crate) const DONE_TEXT: &str = "Done!";
+/// The argument of the write tool that is the whole file.
+const CONTENT_ARGUMENT: &str = "content";
 pub(crate) const ERROR_TEXT: &str = "Error";
 pub(crate) const CANCELLED_TEXT: &str = "Cancelled";
 /// One notice per streak: a wedged model can spend twenty nudges, and twenty
@@ -115,6 +117,15 @@ pub struct Chat {
     started_at: Option<SystemTime>,
     turn: Option<TurnId>,
     compaction: Option<CompactionRow>,
+}
+
+/// The whole file that {done} wrote, `None` for a tool that changes a part.
+fn written_content(done: &ToolDoneEvent) -> Option<String> {
+    if &*done.tool != WRITE_TOOL_NAME {
+        return None;
+    }
+    let input = &done.run.as_ref()?.input;
+    input.get(CONTENT_ARGUMENT)?.as_str().map(str::to_owned)
 }
 
 impl Chat {
@@ -191,14 +202,10 @@ impl Chat {
             }
             AgentEvent::ToolDone(e) => {
                 let plan_write = plan_path.filter(|pp| e.wrote_to(pp));
-                let is_full_write = &*e.tool == WRITE_TOOL_NAME;
+                let content = plan_write.and_then(|_| written_content(&e));
                 self.messages_panel.tool_done(*e);
                 if let Some(pp) = plan_write {
-                    let content = if is_full_write {
-                        std::fs::read_to_string(pp).unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
+                    let content = content.unwrap_or_default();
                     self.messages_panel
                         .push(DisplayMessage::plan(content, pp.display().to_string()));
                 }
@@ -1165,12 +1172,14 @@ mod tests {
     use super::*;
     use crate::components::IMAGE_PLACEHOLDER;
     use crate::theme::InMemoryThemesProvider;
+    use makima_agent::ToolRun;
     use makima_agent::{
         AgentEvent, Post, PostLevel, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
     };
     use makima_config::UiConfig;
     use makima_lua::test_support::EventHandleTestExt;
     use makima_providers::ImageMediaType;
+    use serde_json::json;
     use test_case::test_case;
 
     const IMAGE_DATA: &str = "dGVzdA==";
@@ -1410,27 +1419,30 @@ mod tests {
 
     #[test]
     fn plan_write_renders_file_content() {
+        const PLAN: &str = "# My Plan\n\n- Step 1";
         let mut chat = Chat::new(
             "Main".into(),
             UiConfig::default(),
             makima_lua::LuaPort::disconnected_for_test(),
             Arc::new(InMemoryThemesProvider::bundled()),
         );
-        let dir = tempfile::tempdir().unwrap();
-        let plan_path = dir.path().join("plan.md");
-        std::fs::write(&plan_path, "# My Plan\n\n- Step 1").unwrap();
-        let plan_str = plan_path.to_str().unwrap();
+        // The file is the worker's, so there is none here.
+        let plan_path = Path::new("/plans/123.md");
+        chat.handle_event(tool_start("w1", "write"), Some(plan_path));
+        let (output, wp) = write_output("/plans/123.md");
+        let AgentEvent::ToolDone(mut done) = tool_done_with_written_path("w1", "write", output, wp)
+        else {
+            unreachable!();
+        };
+        done.run = Some(ToolRun {
+            input: Arc::new(json!({ "path": plan_path, "content": PLAN })),
+            duration: Duration::ZERO,
+        });
 
-        chat.handle_event(tool_start("w1", "write"), Some(plan_path.as_path()));
-        let (output, wp) = write_output(plan_str);
-        chat.handle_event(
-            tool_done_with_written_path("w1", "write", output, wp),
-            Some(plan_path.as_path()),
-        );
+        chat.handle_event(AgentEvent::ToolDone(done), Some(plan_path));
 
         assert!(chat.last_message_is_plan());
-        let last = chat.last_message_text();
-        assert!(last.contains("# My Plan"));
+        assert!(chat.last_message_text().contains(PLAN));
     }
 
     #[test]

@@ -69,6 +69,16 @@ pub enum SubscribeError {
     Truncated(String),
 }
 
+/// Holds a replay back while its reader is behind.
+pub trait Pace: Sync {
+    fn room(&self) -> impl Future<Output = ()> + Send;
+}
+
+/// A reader that is never behind.
+impl Pace for () {
+    async fn room(&self) {}
+}
+
 struct JournalFeed {
     journal: Arc<SessionJournal>,
     records: flume::Receiver<Arc<Record>>,
@@ -202,21 +212,23 @@ async fn wait_for(progress: EventListener, blocked: bool) -> Woken {
 }
 
 impl SessionJournal {
-    /// Sends the journal from {cursor} on, or whole, through {send}, and
-    /// returns what follows. Nothing is missed or sent twice in between.
+    /// Sends the journal from {cursor} on, or whole, through {send}, no
+    /// faster than {pace} allows, and returns what follows. Nothing is missed or sent twice in between.
     pub async fn subscribe(
         self: &Arc<Self>,
         cursor: Option<Cursor>,
+        pace: &impl Pace,
         mut send: impl FnMut(JournalMessage),
     ) -> Result<JournalSubscription, SubscribeError> {
         let (feed, start) = self.watch().await?;
         let FeedStart { snapshot, stored } = start;
         let persistent = stored.is_some();
         let head = match stored {
-            Some((writer, next_ord)) => replay(&writer, cursor, next_ord, &mut send).await?,
+            Some((writer, next_ord)) => replay(&writer, cursor, next_ord, pace, &mut send).await?,
             None => {
                 send(JournalMessage::Start { after_ord: None });
                 for record in full_records(&snapshot.to_session())? {
+                    pace.room().await;
                     send(JournalMessage::Stored {
                         ord: None,
                         record: record.payload,
@@ -325,6 +337,7 @@ async fn replay(
     writer: &SessionWriter,
     cursor: Option<Cursor>,
     next_ord: u64,
+    pace: &impl Pace,
     send: &mut impl FnMut(JournalMessage),
 ) -> Result<Head, SubscribeError> {
     let session = writer.session_id().to_string();
@@ -350,6 +363,7 @@ async fn replay(
                 break;
             }
             after = Some(record.ord);
+            pace.room().await;
             send(JournalMessage::Stored {
                 ord: Some(record.ord),
                 record: record.payload,

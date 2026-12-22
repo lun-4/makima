@@ -2713,6 +2713,7 @@ impl App {
                 session.answer_frontend(request, answer);
             }
             SessionNews::Agent(envelope) => actions.extend(self.update(Msg::Agent(envelope))),
+            SessionNews::Resumed => self.redraw_session(),
             SessionNews::Ask(news) => actions.extend(self.update(Msg::Ask(news))),
             SessionNews::Approval(news) => panic!("only the event loop approves plans: {news:?}"),
         }

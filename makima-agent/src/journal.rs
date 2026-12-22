@@ -50,7 +50,7 @@ use crate::{HistorySnapshot, Post, ToolOutput, TurnOutcome};
 mod feed;
 mod records;
 mod replica;
-pub use feed::{Cursor, Head, JournalMessage, JournalSubscription, SubscribeError};
+pub use feed::{Cursor, Head, JournalMessage, JournalSubscription, Pace, SubscribeError};
 pub use records::{JournalRecord, JournalRecords};
 pub use replica::{JournalReplica, ReplicaError};
 #[cfg(test)]

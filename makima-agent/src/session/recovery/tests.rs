@@ -962,3 +962,65 @@ fn fork_of_a_legacy_session_keeps_its_queued_prompts() {
     assert_eq!(held_root_queue(&seed), LEGACY_QUEUED);
     assert_eq!(source.legacy_queue(), LEGACY_QUEUED);
 }
+
+/// Logs of the current version exist without a root agent. The first open has
+/// to store the one it gives them, or the next open finds none of what the
+/// session did since.
+#[test]
+fn session_stored_without_a_root_keeps_the_one_it_is_given() {
+    const BEFORE: &str = "said without a root";
+    const AFTER: &str = "said since";
+    let directory = TempDir::new().unwrap();
+    let storage = StateDir::from_path(directory.path().to_path_buf());
+    let mut session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
+    session.push_message(Message::user(BEFORE.into()));
+    session.save(&storage).unwrap();
+    let id = session.id;
+    let startup = Model::from_id(ModelId::parse(STARTUP_MODEL).unwrap());
+    let providers = makima_providers::test_util::offline_ids(&["test", "startup"]);
+    let reopen = || {
+        let opening = open_session(
+            &storage,
+            SessionSource::Existing(id),
+            OpenModel {
+                startup: &startup,
+                explicit: false,
+                providers: &providers,
+                policy: &ModelPolicy::default(),
+            },
+            Some(CWD),
+        )
+        .unwrap();
+        smol::block_on(opening.recover(&storage, &ModeRegistry::builtin())).unwrap()
+    };
+    let said = |session: &StoredSession| -> Vec<Message> { session.messages().to_vec() };
+
+    let (writer, lease, recovered) = reopen();
+    let root = recovered.session().root_agent_id().unwrap();
+    let mut messages = said(recovered.session());
+    messages.push(Message::user(AFTER.into()));
+    recovered
+        .journal()
+        .commit(JournalCommit {
+            changes: vec![JournalChange {
+                agent: Some(root),
+                generation: 0,
+                change: StateChange::Config(stored_config(MODEL)),
+            }],
+            histories: [(root, HistorySnapshot::new(messages.clone()))].into(),
+            managed_histories: [root].into(),
+            ..Default::default()
+        })
+        .unwrap();
+    smol::block_on(writer.settle()).unwrap();
+    let stored = StoredSession::load(id, &storage).unwrap();
+    assert_eq!(stored.root_agent_id(), Some(root));
+    drop((writer, lease, recovered));
+
+    let (_writer, _lease, recovered) = reopen();
+    let session = recovered.session();
+    assert_eq!(session.root_agent_id(), Some(root));
+    assert_eq!(said(session), messages);
+    let config = &session.latest_state().unwrap().scopes[&Some(root)].config;
+    assert!(config.is_some());
+}

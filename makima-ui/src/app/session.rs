@@ -7,6 +7,7 @@ use crate::chat::{Chat, ToolHeadings, history_to_display_with_notes};
 use crate::components::DisplayRole;
 use crate::components::{Action, SessionReplacementKind};
 use crate::repaint::Dirty;
+use crate::text_buffer::TextBuffer;
 use makima_agent::actor::HistoryChange;
 #[cfg(test)]
 use makima_agent::journal::SessionJournal;
@@ -367,6 +368,23 @@ impl App {
         for warning in mem::take(&mut self.state.warnings) {
             self.notify(Notice::warn(warning));
         }
+    }
+
+    /// Draws every chat again from the projection, after events were missed.
+    /// What the user types and looks at stays.
+    pub(crate) fn redraw_session(&mut self) {
+        let shown = self.chats[self.active_chat].agent_id;
+        let typed = mem::replace(&mut self.input_box.buffer, TextBuffer::new(String::new()));
+        self.chats.truncate(1);
+        self.chat_index.clear();
+        self.agent_chat_index.clear();
+        self.active_chat = 0;
+        self.restore_display();
+        self.input_box.buffer = typed;
+        self.active_chat = shown
+            .and_then(|agent| self.agent_chat_index.get(&agent).copied())
+            .unwrap_or_default();
+        self.pending_dirty |= Dirty::YES;
     }
 
     pub(super) fn reset_session(&mut self) -> Vec<Action> {

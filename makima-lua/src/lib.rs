@@ -73,6 +73,7 @@ pub use makima_protocol::command::{
     CompletionItem, CompletionUpdate, FrontendAnswer, FrontendRequest,
 };
 pub use makima_protocol::config::{ConfigureChange, Configured, SaveDefaults};
+pub use makima_protocol::files::PathCandidate;
 pub use makima_protocol::frontend::WorkerNotice;
 pub use makima_protocol::input::{
     Admission, AgentLifecycle, InputState, ShellNews, ShellNewsParams, TurnStatus,
@@ -89,6 +90,7 @@ pub use makima_protocol::session::{
     SessionRow, SessionState, ShutdownResult, StorageState,
 };
 pub use makima_protocol::splash::FIELD_STYLE as SPLASH_FIELD_STYLE;
+pub use makima_protocol::state::StateSetParams;
 pub use makima_protocol::tool::ToolHeader;
 pub use plugin_permissions::{Permission, PluginPermissions};
 pub use runtime::{CommandArgumentContext, CommandArgumentLifecycle, RestoreItem, WARM_TOOL_CAP};
@@ -97,11 +99,12 @@ pub use splash::{
     VersionInfo,
 };
 pub use tool_calls::{SessionEnding, SessionServices, SessionSource, ToolBodyRequest};
+pub use wire::files::{FileFeed, WalkStatus};
 pub use wire::{
     ApprovalNews, AskAnswer, AskNews, Asked, AskedFor, BodySink, CapabilitiesAnswer, CommandEvent,
-    FrontendSession, HostEnd, LoginTalk, Loopback, LuaPort, McpReader, Prompt, RestoreBatch,
-    RewindOffer, SessionClient, SessionNews, ShownConfig, ShownModel, SplashFeed, Surfaces,
-    ToolClickRequest, activation, question,
+    Frontend, FrontendSession, HostEnd, LoginTalk, Loopback, LuaPort, McpReader, Prompt,
+    RestoreBatch, RewindOffer, ServedWorker, SessionClient, SessionNews, ShownConfig, ShownModel,
+    SplashFeed, Surfaces, ToolClickRequest, WorkerAddress, activation, question,
 };
 
 pub use api::completion::{

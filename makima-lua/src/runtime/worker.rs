@@ -787,11 +787,12 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             })
                             .detach();
                         }
-                        Request::ClickRegion { id } => {
+                        Request::ClickRegion { id, client } => {
                             if let Some((func, plugin)) = bar::click_callback(&rt.lua, id) {
                                 let owner = crate::orchestration::plugin_authority(&rt.lua, plugin.clone());
-                                let handle = TaskCell::new(CancelToken::none(), None, None)
-                                    .into_handle();
+                                let mut cell = TaskCell::new(CancelToken::none(), None, None);
+                                cell.client = client;
+                                let handle = cell.into_handle();
                                 let lua = rt.lua.clone();
                                 let g = Rc::clone(&gate);
                                 ex.spawn(async move {
@@ -966,7 +967,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             })
                             .detach();
                         }
-                        Request::RunKeybindCallback { id, target } => {
+                        Request::RunKeybindCallback { id, target, client } => {
                             let func = rt.lua.app_data_ref::<KeymapStore>().and_then(|store| {
                                 let plugin = store.snapshot_entries().into_iter().find(|entry| entry.id == id)?.plugin;
                                 let key = store.callback_for_id(id)?;
@@ -978,6 +979,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                 let lua = rt.lua.clone();
                                 ex.spawn(async move {
                                     let scope = TaskScope::detached(&lua);
+                                    lock_cell(scope.handle()).client = client;
                                     if let Ok(Some(target)) = &target {
                                         lock_cell(scope.handle()).pinned_target = Some(target.clone());
                                     }

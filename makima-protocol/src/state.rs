@@ -1,58 +1,46 @@
-//! Client state the worker persists: settings, input history, recent models.
+//! What the worker remembers for its clients: input history, recent models,
+//! the picked theme and trusted folders. Requests are performed in the order
+//! they were sent, so a client reads what it wrote.
 
 use makima_domain::ModelId;
 use serde::{Deserialize, Serialize};
 
-/// `value` is JSON text; absent stands for a key that is not set.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Setting {
-    pub key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value: Option<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StateGetParams {
-    Settings { keys: Vec<String> },
     InputHistory { limit: usize },
-    RecentModels { limit: usize },
+    RecentModels,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StateValue {
-    Settings {
-        settings: Vec<Setting>,
-    },
     /// Oldest first.
-    InputHistory {
-        entries: Vec<String>,
-    },
+    InputHistory { entries: Vec<String> },
     /// Newest first.
-    RecentModels {
-        models: Vec<ModelId>,
-    },
+    RecentModels { models: Vec<ModelId> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StateSetParams {
-    /// Writes only while every `expected` entry still holds.
-    Settings {
-        expected: Vec<Setting>,
-        writes: Vec<Setting>,
-    },
     PushInputHistory {
         entry: String,
+        /// How many entries are kept.
+        limit: usize,
     },
     PushRecentModel {
         model: ModelId,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StateSetResult {
-    /// False when an `expected` setting no longer held.
-    pub applied: bool,
+    /// The theme that the client starts with next time.
+    Theme {
+        name: String,
+    },
+    /// The user trusts `folder` with the kinds of gated `files` it was asked
+    /// about.
+    Trust {
+        /// Canonical, as it was shown.
+        folder: String,
+        files: Vec<String>,
+    },
 }

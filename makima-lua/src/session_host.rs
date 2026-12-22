@@ -11,6 +11,7 @@ mod pending;
 mod runtime;
 mod shutdown;
 mod startup;
+mod state;
 #[cfg(debug_assertions)]
 mod test_support;
 #[cfg(test)]
@@ -19,6 +20,8 @@ pub(crate) mod tests;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+#[cfg(debug_assertions)]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -43,6 +46,7 @@ use makima_providers::provider::{Provider, unconfigured};
 use makima_providers::{Model, ModelId, ProviderRegistry};
 use makima_storage::StateDir;
 use makima_storage::defaults::DefaultsStore;
+use makima_storage::ordered_saves::OrderedSaves;
 use makima_storage::session_lock::HEARTBEAT_INTERVAL;
 use makima_storage::sessions::StoredMode;
 use makima_storage::store::{Store, StoreStatus};
@@ -171,6 +175,10 @@ struct Shared {
     /// The sessions that wait for the provider of the startup model. `None`
     /// once it is prepared, or when none is.
     startup: Mutex<Option<Vec<Seeded>>>,
+    /// What clients read and write of the worker's state, in order.
+    state_work: OrderedSaves,
+    #[cfg(debug_assertions)]
+    fixture_state: OnceLock<StateDir>,
 }
 
 /// What a client can subscribe to.
@@ -336,6 +344,9 @@ impl SessionHost {
             tasks: Mutex::default(),
             shutting_down: Mutex::default(),
             startup: Mutex::default(),
+            state_work: OrderedSaves::default(),
+            #[cfg(debug_assertions)]
+            fixture_state: OnceLock::new(),
         }))
     }
 

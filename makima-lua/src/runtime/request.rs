@@ -30,6 +30,7 @@ use makima_commands::CommandInvocation;
 use makima_config::RawConfig;
 use makima_domain::Timeouts;
 use makima_domain::id::{MakimaId, SessionRef};
+use makima_protocol::hello::ClientId;
 use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::checkpoint::CheckpointPublication;
 #[cfg(debug_assertions)]
@@ -218,6 +219,7 @@ pub(crate) enum Request {
     },
     ClickRegion {
         id: u32,
+        client: Option<ClientId>,
     },
     /// The frontend dismissed toast {id}, or its timer ran out.
     ToastEvent {
@@ -242,6 +244,7 @@ pub(crate) enum Request {
     RunKeybindCallback {
         id: u64,
         target: Option<Box<crate::orchestration::TrustedTarget>>,
+        client: Option<ClientId>,
     },
     /// Host list-picker dialog event, reported by id because the mlua
     /// callbacks stay in Lua app-data and never cross the UI channel.

@@ -112,7 +112,7 @@ fn serve(end: HostEnd) -> (flume::Sender<String>, flume::Receiver<String>) {
     let (to_client, lines) = flume::unbounded();
     let (to_worker, from_client) = flume::unbounded();
     thread::spawn(move || {
-        smol::block_on(Worker::new(end, from_client, to_client).serve());
+        smol::block_on(Worker::with_lines(end, from_client, to_client).serve());
     });
     (to_worker, lines)
 }

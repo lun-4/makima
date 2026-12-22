@@ -1,17 +1,16 @@
 use tracing::warn;
 
-use crate::StateDir;
 use crate::store::settings;
+use crate::{StateDir, StorageError};
 
 pub(crate) const THEME_FILE: &str = "theme";
 
-pub fn persist_theme_name(dir: &StateDir, name: &str) {
-    let written = dir
-        .store()
-        .and_then(|store| settings::write_json(store.as_ref(), settings::THEME, name));
-    if let Err(error) = written {
-        warn!(%error, "failed to persist theme name");
-    }
+pub fn persist_theme_name(dir: &StateDir, name: &str) -> Result<(), StorageError> {
+    Ok(settings::write_json(
+        dir.store()?.as_ref(),
+        settings::THEME,
+        name,
+    )?)
 }
 
 pub fn read_theme_name(dir: &StateDir) -> Option<String> {
@@ -38,10 +37,10 @@ mod tests {
 
         assert!(read_theme_name(&dir).is_none());
 
-        persist_theme_name(&dir, "gruvbox");
+        persist_theme_name(&dir, "gruvbox").unwrap();
         assert_eq!(read_theme_name(&dir).as_deref(), Some("gruvbox"));
 
-        persist_theme_name(&dir, "  \n");
+        persist_theme_name(&dir, "  \n").unwrap();
         assert!(read_theme_name(&dir).is_none());
     }
 }

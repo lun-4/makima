@@ -232,7 +232,8 @@ fn posts_reach_the_host_in_order() {
         next(),
         Request::RunKeybindCallback {
             id: KEYMAP,
-            target: None
+            target: None,
+            client: None,
         }
     ));
 }
@@ -254,7 +255,8 @@ fn a_press_for_an_unknown_chat_has_no_target() {
             fixture.next(),
             Request::RunKeybindCallback {
                 id: KEYMAP,
-                target: None
+                target: None,
+                client: None,
             }
         ));
     }

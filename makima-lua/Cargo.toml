@@ -43,6 +43,7 @@ strum = { workspace = true }
 event-listener = { workspace = true }
 flume = { workspace = true }
 globset = { workspace = true }
+ignore = { workspace = true }
 futures = { workspace = true }
 futures-lite = { workspace = true }
 pin-project-lite = { workspace = true }

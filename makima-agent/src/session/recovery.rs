@@ -231,10 +231,7 @@ impl SessionOpening {
         continue_turns: bool,
     ) -> Result<(Arc<SessionWriter>, Arc<LockHeartbeat>, RecoveredSession), OpenSessionError> {
         let id = self.session.id;
-        let root = self
-            .session
-            .root_agent_id()
-            .unwrap_or_else(AgentId::generate);
+        let root = self.session.root_or_new();
         self.session.bind_root_id(root)?;
         adopt_legacy_queue(&mut self.session, root)?;
         if self.resumed

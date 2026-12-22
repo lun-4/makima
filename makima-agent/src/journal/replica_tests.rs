@@ -346,7 +346,7 @@ impl Subscriber {
         let mut replayed = 0;
         let replica = &mut self.replica;
         let live = journal
-            .subscribe(replica.cursor(), |message| {
+            .subscribe(replica.cursor(), &(), |message| {
                 replayed += usize::from(matches!(message, JournalMessage::Stored { .. }));
                 replica.receive(crossed(message)).unwrap();
             })
@@ -496,7 +496,7 @@ fn a_void_cursor_starts_over(spoil: fn(&mut super::Cursor)) {
         let mut starts = Vec::new();
         let _live = fixture
             .journal
-            .subscribe(Some(cursor), |message| {
+            .subscribe(Some(cursor), &(), |message| {
                 if let JournalMessage::Start { after_ord } = &message {
                     starts.push(*after_ord);
                 }

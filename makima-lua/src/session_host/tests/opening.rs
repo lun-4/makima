@@ -16,7 +16,7 @@ use makima_agent::tools::offload::{
 use makima_agent::{AgentId, AgentMode, ModeDef, ModeId, SessionMailbox, TurnId};
 use makima_config::{DEFAULT_COMPACTION_STRATEGY, ToolKey};
 use makima_domain::{LockExt, ThinkingConfig};
-use makima_protocol::session::SessionEnd;
+use makima_protocol::session::{OpenParams, OpenReason, OpenSession, SessionEnd};
 use makima_providers::model::FastSupport;
 use makima_providers::{ContentBlock, Message, ModelId, Role};
 use makima_storage::StorageError;
@@ -476,6 +476,53 @@ fn same_session_replacement_shares_the_offload_quota() {
     assert!(created.load(Ordering::SeqCst));
     release(old);
     release(runtime);
+}
+
+/// A session whose plan is gone before it opens works on none. While it is
+/// open the plan can go too, and the next client that finds it open hears so.
+#[test]
+fn opened_session_tells_whether_its_plan_file_is_missing() {
+    const PLAN: &str = "working-plan.md";
+    let fixture = Fixture::new();
+    let mut session = fixture.rooted(fixture.blank());
+    let root = session.root_agent_id().unwrap();
+    let plan = fixture.dir.path().join(PLAN);
+    fs::write(&plan, PROMPT).unwrap();
+    let mut config = root_config(&session);
+    config.mode =
+        ModeDef::default_for(ModeId::Plan).stored_snapshot(&AgentMode::Plan(plan.clone()));
+    push_root_config(&mut session, config);
+    let entry = PlanEntry {
+        path: plan.clone(),
+        written: false,
+        approved: None,
+        staged_model: None,
+        model_picked: false,
+    };
+    session.push_state(StoredStateRecord {
+        seq: session.next_state_seq(),
+        agent: None,
+        generation: 0,
+        change: StateChange::Plugin {
+            key: PLAN_STATE_KEY.into(),
+            version: PLAN_STATE_VERSION,
+            value: Some(serde_json::to_value(PlanSlot::from([(root, entry)])).unwrap()),
+        },
+    });
+    fixture.host.append_for_test(&session);
+    let open = || {
+        block_on_bounded(fixture.host.open(OpenParams {
+            session: OpenSession::Stored { id: session.id },
+            reason: OpenReason::Tab,
+            in_place_of: None,
+            beside: None,
+        }))
+        .unwrap()
+    };
+
+    assert!(!open().plan_missing);
+    fs::remove_file(plan).unwrap();
+    assert!(open().plan_missing);
 }
 
 #[test_case(false; "open")]

@@ -13,15 +13,17 @@ use makima_agent::EventSender;
 use makima_agent::{AgentEvent, AgentId, AgentRef};
 use makima_config::ClockFormat;
 use makima_domain::LockExt;
+use makima_protocol::files::FilesCancel;
 use makima_protocol::frontend::{
     Autocmd, ChatClosed, ClockFormatParams, LabelResult, SessionClosed, SessionRestored,
     VersionInfo,
 };
+use makima_protocol::hello::ClientId;
 use makima_protocol::key::{KeymapPress, KeymapTarget};
 use makima_protocol::mcp::McpToggle;
 use makima_protocol::method::{
-    APPEARANCE, AUTOCMD, BAR_CLICK, CHAT_CLOSED, CLOCK_FORMAT, KEYMAP_PRESS, MCP_TOGGLE,
-    MESSAGE_LABEL, MODELS_REFRESH, NOTIFY, PICKER_EVENT, PLAN_EDIT, REFERENCES_EXPAND,
+    APPEARANCE, AUTOCMD, BAR_CLICK, CHAT_CLOSED, CLOCK_FORMAT, FILES_CANCEL, KEYMAP_PRESS,
+    MCP_TOGGLE, MESSAGE_LABEL, MODELS_REFRESH, NOTIFY, PICKER_EVENT, PLAN_EDIT, REFERENCES_EXPAND,
     REFERENCES_LIST, SESSION_ACTIVATE, SESSION_CLOSED, SESSION_RESTORED, SYNC, TOAST_EVENT,
     TOOL_BODY, TOOL_CLICK, VERSION, VIEWS,
 };
@@ -115,6 +117,7 @@ pub(super) enum HostCall {
     RefreshModels {
         session_id: String,
     },
+    CancelWalk(FilesCancel),
 }
 
 /// A click on a tool call.
@@ -248,6 +251,18 @@ pub(super) enum HostRequest {
 }
 
 impl HostCall {
+    /// The method of a call that says how the client is from now on. The
+    /// last one of each counts.
+    pub(super) fn retained(&self) -> Option<&'static str> {
+        match self {
+            Self::Appearance(_) => Some(APPEARANCE),
+            Self::ClockFormat(_) => Some(CLOCK_FORMAT),
+            Self::Version { .. } => Some(VERSION),
+            Self::Views(_) => Some(VIEWS),
+            _ => None,
+        }
+    }
+
     pub(super) fn encode(self) -> Result<String, CodecError> {
         match self {
             Self::Notify { session_id, notice } => {
@@ -318,6 +333,7 @@ impl HostCall {
             Self::RefreshModels { session_id } => {
                 encode_notification(MODELS_REFRESH, &SessionParams { session_id })
             }
+            Self::CancelWalk(cancel) => encode_notification(FILES_CANCEL, &cancel),
         }
     }
 
@@ -445,12 +461,7 @@ pub(super) struct HostBridge {
 type OnRedrawn = Arc<dyn Fn(ToolRedrawn) + Send + Sync>;
 
 impl HostBridge {
-    pub(super) fn new(
-        host: EventHandle,
-        sessions: SessionHost,
-        own_theme: bool,
-        on_redrawn: impl Fn(ToolRedrawn) + Send + Sync + 'static,
-    ) -> Self {
+    pub(super) fn new(host: EventHandle, sessions: SessionHost, own_theme: bool) -> Self {
         Self {
             host,
             views: ViewPublisher::default(),
@@ -461,7 +472,7 @@ impl HostBridge {
             orchestration: None,
             providers: None,
             own_theme,
-            on_redrawn: Arc::new(on_redrawn),
+            on_redrawn: Arc::new(drop),
         }
     }
 
@@ -486,6 +497,11 @@ impl HostBridge {
                 body: body.into(),
             });
         })
+    }
+
+    /// Has the bodies that the next clicks draw again go to {on_redrawn}.
+    pub(super) fn redraw_for(&mut self, on_redrawn: impl Fn(ToolRedrawn) + Send + Sync + 'static) {
+        self.on_redrawn = Arc::new(on_redrawn);
     }
 
     fn click(&self, click: ToolClickRequest) {
@@ -620,8 +636,8 @@ impl HostBridge {
         Some((target, path))
     }
 
-    /// False when the host is gone.
-    pub(super) fn perform(&mut self, call: HostCall) -> bool {
+    /// Performs {call} of {client}. False when the host is gone.
+    pub(super) fn perform(&mut self, client: Option<ClientId>, call: HostCall) -> bool {
         self.meet_sessions();
         let host = &self.host;
         match call {
@@ -649,9 +665,9 @@ impl HostBridge {
             HostCall::Picker { id, event } => host.picker_event(id, event),
             HostCall::Keymap { id, target } => {
                 let target = target.and_then(|target| self.trusted(&target));
-                return host.run_keybind_callback(id, target);
+                return host.run_keybind_callback_for(client, id, target);
             }
-            HostCall::BarClick { handle } => host.click_region(handle),
+            HostCall::BarClick { handle } => host.click_region_for(client, handle),
             HostCall::Toast { id, event } => host.toast_event(id, event),
             HostCall::Views(sessions) => {
                 let dirs: HashSet<&str> = sessions
@@ -669,6 +685,9 @@ impl HostBridge {
                 if let Err(error) = self.sessions.refresh_models(&session_id) {
                     tracing::warn!(%error, session_id, "models were not looked for again");
                 }
+            }
+            HostCall::CancelWalk(FilesCancel { walk }) => {
+                tracing::warn!(walk, "only whoever serves the client has its file walks");
             }
         }
         !self.host.is_disconnected()
