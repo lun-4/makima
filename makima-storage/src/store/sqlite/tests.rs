@@ -470,9 +470,11 @@ fn staged_rows(store: &SqliteStore, session_id: &str) -> u64 {
     )
 }
 
-#[test_case(false, 1; "sweep_keeps_staged_rewrite_of_fresh_lease")]
-#[test_case(true, 0; "sweep_drops_staged_rewrite_without_lease")]
-fn sweep_staged_rewrite(released: bool, rows_left: u64) {
+#[test_case(false, Duration::ZERO, 1; "sweep_keeps_staged_rewrite_of_fresh_lease")]
+#[test_case(false, PAST_STALE, 1; "sweep_keeps_staged_rewrite_of_stale_lease")]
+#[test_case(false, PAST_ORPHANED, 0; "sweep_drops_staged_rewrite_of_orphaned_lease")]
+#[test_case(true, Duration::ZERO, 0; "sweep_drops_staged_rewrite_without_lease")]
+fn sweep_staged_rewrite(released: bool, age: Duration, rows_left: u64) {
     let dir = tempfile::tempdir().unwrap();
     let clock = ManualClock::default();
     let store = open(dir.path(), &clock);
@@ -480,6 +482,7 @@ fn sweep_staged_rewrite(released: bool, rows_left: u64) {
     if released {
         store.release(&lease).unwrap();
     }
+    clock.advance(age);
 
     let reopened = open(dir.path(), &clock);
 
@@ -515,15 +518,21 @@ fn delete_drops_staged_rewrite() {
     );
 }
 
-/// A fresh lease of a session that never published is not dropped, so
-/// listing needs no write lock: it still answers while another connection
-/// holds one.
-#[test]
-fn list_with_a_fresh_orphan_lease_takes_no_write_lock() {
+/// What a session that never published leaves is kept while its owner may
+/// come back, and a cleanup with nothing to drop needs no write lock: it is
+/// done while another connection holds one.
+#[test_case(|store| store.sweep(); "sweep")]
+#[test_case(|store| assert!(store.list(&ListFilter::default()).unwrap().is_empty()); "list")]
+fn cleanup_with_nothing_to_drop_takes_no_write_lock(clean_up: fn(&SqliteStore)) {
     let dir = tempfile::tempdir().unwrap();
-    let store = open(dir.path(), &ManualClock::default());
-    let orphan = MakimaId::generate().to_string();
-    store.claim(&orphan, PID, None).unwrap().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let unpublished = MakimaId::generate().to_string();
+    let lease = plugin_state_for(&store, &unpublished);
+    store
+        .publish_stage(&lease, &unpublished, 0, vec![msg(0, "staged")])
+        .unwrap();
+    clock.advance(PAST_STALE);
     static WAITED_FOR_WRITE: AtomicBool = AtomicBool::new(false);
     fn record_wait(_attempts: i32) -> bool {
         WAITED_FOR_WRITE.store(true, Ordering::SeqCst);
@@ -538,7 +547,7 @@ fn list_with_a_fresh_orphan_lease_takes_no_write_lock() {
     let busy = Transaction::new(&mut blocker, TransactionBehavior::Immediate).unwrap();
     busy.execute("DELETE FROM input_history", []).unwrap();
 
-    assert!(store.list(&ListFilter::default()).unwrap().is_empty());
+    clean_up(&store);
     busy.rollback().unwrap();
     assert!(!WAITED_FOR_WRITE.load(Ordering::SeqCst));
 }
@@ -897,7 +906,7 @@ fn orphaned_lease_of_unpublished_session_is_dropped(on_list: bool) {
     let clock = ManualClock::default();
     let store = open(dir.path(), &clock);
     let orphaned = MakimaId::generate().to_string();
-    store.claim(&orphaned, PID, None).unwrap().unwrap();
+    plugin_state_for(&store, &orphaned);
     clock.advance(PAST_ORPHANED);
     let fresh = MakimaId::generate().to_string();
     store.claim(&fresh, PID, None).unwrap().unwrap();
@@ -918,6 +927,8 @@ fn orphaned_lease_of_unpublished_session_is_dropped(on_list: bool) {
         )
     };
     assert_eq!((leases(&orphaned), leases(&fresh)), (0, 1));
+    let store = open(dir.path(), &clock);
+    assert_eq!(plugin_rows(&store, &orphaned), 0);
 }
 
 /// An owner that stalls past staleness before its first write, as on a
@@ -942,6 +953,7 @@ fn stalled_owner_still_publishes_after_another_store_cleans_up() {
         .publish_session(
             &lease,
             new_session(&id, LOG_FORMAT_VERSION),
+            1,
             vec![msg(1, "rest")],
         )
         .unwrap();
@@ -953,7 +965,6 @@ fn stalled_owner_still_publishes_after_another_store_cleans_up() {
 fn heartbeat_commits_between_vacuum_steps() {
     let dir = tempfile::tempdir().unwrap();
     let clock = ManualClock::default();
-            1,
     let store = open(dir.path(), &clock);
     let beating = open(dir.path(), &clock);
     let text = "x".repeat(WRITE_CHUNK_BYTES * 3 / 4);
