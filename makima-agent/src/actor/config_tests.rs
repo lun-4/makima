@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use makima_domain::id::MakimaId;
-use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
+use makima_providers::login::{AuthSpec, AuthState, AuthStatus, InteractionService};
 use makima_providers::model::ThinkingSupport;
 use makima_providers::provider::{self, BoxFuture};
 use makima_providers::{
@@ -1668,9 +1668,14 @@ impl ProviderBackend for EchoBackend {
 
     fn auth_status(
         &self,
-        _config: Value,
-    ) -> Option<BoxFuture<'static, Result<AuthStatus, AgentError>>> {
-        None
+        _config: Option<Value>,
+    ) -> BoxFuture<'static, Result<AuthStatus, AgentError>> {
+        Box::pin(async {
+            Ok(AuthStatus {
+                state: AuthState::Configured,
+                detail: None,
+            })
+        })
     }
 
     fn logout(&self) -> Option<BoxFuture<'static, Result<(), AgentError>>> {

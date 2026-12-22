@@ -103,6 +103,12 @@ pub enum AuthState {
 }
 
 impl AuthState {
+    /// Whether a provider in this state can serve a request, which decides
+    /// whether its models are listed.
+    pub fn is_usable(self) -> bool {
+        !matches!(self, Self::Missing | Self::Failed)
+    }
+
     pub fn label(self) -> Option<&'static str> {
         match self {
             Self::Saved => Some("saved"),

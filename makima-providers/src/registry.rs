@@ -3,22 +3,29 @@
 //! Resolution reads descriptors held here and never calls into a backend, so
 //! it stays cheap enough for the UI thread.
 
-use makima_domain::RwLockExt;
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::future::Future;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
+use futures::future::{FutureExt, Shared, join_all};
 use futures::stream::{FuturesUnordered, StreamExt};
-use makima_domain::{ModelId, ModelPolicy, ModelSelection};
+use makima_domain::{LockExt, ModelId, ModelPolicy, ModelSelection, RwLockExt};
 use serde::Deserialize;
 use serde_json::Value;
+use smol::{Task, Timer};
 use tracing::warn;
 
 use crate::error::AgentError;
-use crate::login::{AuthSpec, AuthStatus, InteractionService};
+use crate::login::{AuthSpec, AuthState, AuthStatus, InteractionService};
 use crate::model::{Model, ModelError, ModelInfo, ModelReport, ModelTier};
 use crate::model_tiers::ModelTiers;
 use crate::provider::{BoxFuture, ModelBatch, Provider};
+
+/// Above the 30 s Claude Code allows its own start.
+const AUTH_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+const AUTH_CHECK_TIMED_OUT: &str = "auth status check timed out";
 
 pub trait ProviderBackend: Send + Sync {
     /// Builds the provider for one model. The returned model may differ from
@@ -46,12 +53,12 @@ pub trait ProviderBackend: Send + Sync {
         ui: Arc<dyn InteractionService>,
     ) -> BoxFuture<'static, Result<Option<String>, AgentError>>;
 
-    /// `None` when the provider has no check of its own and its credentials
-    /// file decides.
+    /// Checks the credentials against {config}, or against the provider's
+    /// saved `providers.toml` section when `None`.
     fn auth_status(
         &self,
-        config: Value,
-    ) -> Option<BoxFuture<'static, Result<AuthStatus, AgentError>>>;
+        config: Option<Value>,
+    ) -> BoxFuture<'static, Result<AuthStatus, AgentError>>;
 
     /// `None` when deleting the credentials file is all a logout takes.
     fn logout(&self) -> Option<BoxFuture<'static, Result<(), AgentError>>>;
@@ -97,15 +104,129 @@ pub struct ProviderListing<'a> {
     pub docs: Option<&'a ProviderDocs>,
 }
 
+type PendingCheck = Shared<Task<AuthStatus>>;
+
+/// What the last auth check said, and the one running now.
+#[derive(Default)]
+struct AuthCheck {
+    /// False until a check says otherwise.
+    usable: bool,
+    /// Which checks may still record; [`Entry::accept`] retires older ones.
+    generation: u64,
+    /// `Some` exactly while a check that may record is running.
+    pending: Option<PendingCheck>,
+}
+
 pub struct Entry {
     pub display_name: Arc<str>,
-    pub backend: Arc<dyn ProviderBackend>,
     pub auth: AuthSpec,
+    backend: Arc<dyn ProviderBackend>,
     docs: Option<ProviderDocs>,
     models: RwLock<Arc<[ModelInfo]>>,
+    auth_check: Arc<Mutex<AuthCheck>>,
 }
 
 impl Entry {
+    /// See [`ProviderBackend::login`].
+    pub fn login(
+        &self,
+        method: String,
+        config: Value,
+        ui: Arc<dyn InteractionService>,
+    ) -> BoxFuture<'static, Result<Option<String>, AgentError>> {
+        self.backend.login(method, config, ui)
+    }
+
+    /// See [`ProviderBackend::logout`].
+    pub fn logout(&self) -> Option<BoxFuture<'static, Result<(), AgentError>>> {
+        self.backend.logout()
+    }
+
+    /// Checks a login against {config} without recording the answer: the
+    /// login may still be rolled back. [`Self::accept`] records it.
+    pub fn auth_status(&self, config: Value) -> BoxFuture<'static, Result<AuthStatus, AgentError>> {
+        self.backend.auth_status(Some(config))
+    }
+
+    /// Records the status of a login that is final. A check started before it
+    /// may have read the old credentials, so it no longer records.
+    pub fn accept(&self, status: &AuthStatus) {
+        let superseded = {
+            let mut check = self.auth_check.lock_unpoisoned();
+            check.generation += 1;
+            check.usable = status.state.is_usable();
+            check.pending.take()
+        };
+        drop(superseded);
+    }
+
+    /// The running auth check, or a new one. It runs and records on its own,
+    /// so a caller that gives up on it loses nothing.
+    fn check(&self, provider: &Arc<str>, timeout: Duration) -> PendingCheck {
+        let mut check = self.auth_check.lock_unpoisoned();
+        if let Some(pending) = &check.pending {
+            return pending.clone();
+        }
+        let backend = Arc::clone(&self.backend);
+        let provider = Arc::clone(provider);
+        let recorder = Arc::downgrade(&self.auth_check);
+        let generation = check.generation;
+        let pending = smol::spawn(async move {
+            let expired = async {
+                Timer::after(timeout).await;
+                Err(AgentError::Config {
+                    message: AUTH_CHECK_TIMED_OUT.into(),
+                })
+            };
+            let status = smol::future::or(backend.auth_status(None), expired)
+                .await
+                .unwrap_or_else(|error| {
+                    warn!(provider = %provider, %error, "auth status check failed");
+                    AuthStatus {
+                        state: AuthState::Failed,
+                        detail: Some(error.to_string()),
+                    }
+                });
+            if let Some(recorder) = recorder.upgrade() {
+                let finished = {
+                    let mut check = recorder.lock_unpoisoned();
+                    (check.generation == generation).then(|| {
+                        check.usable = status.state.is_usable();
+                        check.pending.take()
+                    })
+                };
+                drop(finished);
+            }
+            status
+        })
+        .shared();
+        check.pending = Some(pending.clone());
+        pending
+    }
+
+    fn is_usable(&self) -> bool {
+        self.auth_check.lock_unpoisoned().usable
+    }
+
+    /// Takes over the discovered models, or keeps the current ones and
+    /// returns why.
+    fn apply_discovery(
+        &self,
+        provider: &str,
+        discovered: Result<Vec<ModelInfo>, AgentError>,
+    ) -> Vec<String> {
+        match discovered {
+            Ok(models) => {
+                *self.models.write_unpoisoned() = models.into();
+                Vec::new()
+            }
+            Err(error) => {
+                warn!(%provider, %error, "model discovery failed");
+                vec![format!("{}: {error}", self.display_name)]
+            }
+        }
+    }
+
     /// Whether the provider serves any model, curated or discovered.
     pub fn offers_models(&self) -> bool {
         !self.models().is_empty() || self.backend.discover(false).is_some()
@@ -149,11 +270,20 @@ impl Entry {
 
 /// Providers in registration order, which is the order auto-detect, the
 /// login picker and the docs follow.
-#[derive(Default)]
+///
+/// It alone decides which models are offered: [`Self::listed_models`] is
+/// computed on every read, so a consumer keeps no list of its own.
 pub struct ProviderRegistry {
     entries: Vec<(Arc<str>, Entry)>,
     positions: HashMap<Arc<str>, usize>,
     tiers: ModelTiers,
+    auth_check_timeout: Duration,
+}
+
+impl Default for ProviderRegistry {
+    fn default() -> Self {
+        Self::new(Vec::new(), ModelTiers::default())
+    }
 }
 
 impl ProviderRegistry {
@@ -167,6 +297,7 @@ impl ProviderRegistry {
                     auth: provider.auth,
                     docs: provider.docs,
                     models: RwLock::new(provider.models.into()),
+                    auth_check: Arc::default(),
                 };
                 (provider.id, entry)
             })
@@ -180,6 +311,7 @@ impl ProviderRegistry {
             entries,
             positions,
             tiers,
+            auth_check_timeout: AUTH_CHECK_TIMEOUT,
         }
     }
 
@@ -246,26 +378,77 @@ impl ProviderRegistry {
     /// User overrides first, then the first descriptor declaring the tier
     /// that no override already gave to another tier.
     pub fn id_for_tier(&self, provider: &str, tier: ModelTier) -> Option<ModelId> {
+        self.tier_id(provider, tier, |_| true)
+    }
+
+    /// [`Self::id_for_tier`] among the models {policy} allows. Like it, this
+    /// ignores auth: it answers for one provider the caller already chose.
+    pub fn allowed_id_for_tier(
+        &self,
+        provider: &str,
+        tier: ModelTier,
+        policy: &ModelPolicy,
+    ) -> Option<ModelId> {
+        self.tier_id(provider, tier, |id| policy.allows(id))
+    }
+
+    fn tier_id(
+        &self,
+        provider: &str,
+        tier: ModelTier,
+        allows: impl Fn(&ModelId) -> bool,
+    ) -> Option<ModelId> {
         let (provider, entry) = self.get_key_value(provider)?;
         self.tiers
             .tier_override(tier)
-            .filter(|assigned| assigned.provider == *provider)
+            .filter(|assigned| assigned.provider == *provider && allows(assigned))
             .or_else(|| {
                 entry.tier_ids(provider, tier).into_iter().find(|id| {
-                    self.tiers
-                        .override_tiers(id)
-                        .iter()
-                        .all(|claimed| *claimed == tier)
+                    allows(id)
+                        && self
+                            .tiers
+                            .override_tiers(id)
+                            .iter()
+                            .all(|claimed| *claimed == tier)
                 })
             })
     }
 
-    pub fn id_for_tier_any(&self, tier: ModelTier) -> Option<ModelId> {
-        self.tiers.tier_override(tier).or_else(|| {
-            self.entries
-                .iter()
-                .find_map(|(provider, _)| self.id_for_tier(provider, tier))
-        })
+    /// The model for {tier} on any provider that can serve it now: the user's
+    /// override, then the first usable provider with one {policy} allows.
+    pub fn fallback_for_tier(&self, tier: ModelTier, policy: &ModelPolicy) -> Option<ModelId> {
+        self.tier_id_among(tier, policy, Entry::is_usable)
+    }
+
+    fn tier_id_among(
+        &self,
+        tier: ModelTier,
+        policy: &ModelPolicy,
+        eligible: impl Fn(&Entry) -> bool,
+    ) -> Option<ModelId> {
+        self.tiers
+            .tier_override(tier)
+            .filter(|id| policy.allows(id) && self.get(&id.provider).is_some_and(&eligible))
+            .or_else(|| {
+                self.entries()
+                    .filter(|(_, entry)| eligible(entry))
+                    .find_map(|(provider, _)| self.allowed_id_for_tier(provider, tier, policy))
+            })
+    }
+
+    /// A model for the login screen to start on while no provider is logged
+    /// in: a strong, else medium, else weak default, else any descriptor. It
+    /// ignores auth, so it must never stand for what the user can pick.
+    pub fn startup_placeholder(&self, policy: &ModelPolicy) -> Option<Model> {
+        [ModelTier::Strong, ModelTier::Medium, ModelTier::Weak]
+            .into_iter()
+            .find_map(|tier| self.tier_id_among(tier, policy, |_| true))
+            .or_else(|| {
+                self.entries()
+                    .flat_map(|(provider, entry)| entry.ids(provider))
+                    .find(|id| policy.allows(id))
+            })
+            .and_then(|id| self.model(&id).ok())
     }
 
     pub fn model_for_tier(
@@ -304,61 +487,85 @@ impl ProviderRegistry {
         entry.backend.prepare(model, info).await
     }
 
-    /// Models known without any network call.
-    pub fn offline_ids(&self, policy: &ModelPolicy) -> Vec<ModelId> {
+    /// The models the user can pick now: those {policy} allows, of providers
+    /// whose last auth check found them usable. A provider not checked yet
+    /// has none. Every model list comes from here.
+    pub fn listed_models(&self, policy: &ModelPolicy) -> Vec<ModelId> {
         self.entries()
+            .filter(|(_, entry)| entry.is_usable())
             .flat_map(|(provider, entry)| entry.ids(provider))
             .filter(|id| policy.allows(id))
             .collect()
     }
 
-    /// Every provider's discovery, each batch delivered as it arrives.
-    /// {refresh} asks providers to bypass caches.
-    pub async fn fetch_all(
+    /// Checks every provider's auth, joining the checks already running, and
+    /// returns the statuses in registration order. {on_landed} runs as each
+    /// lands. Dropping the future stops none of the checks.
+    pub fn check_auth<F>(
         &self,
-        policy: &ModelPolicy,
-        refresh: bool,
-        mut on_ready: impl FnMut(ModelBatch) + Send,
-    ) {
-        let discoveries = self
+        on_landed: F,
+    ) -> impl Future<Output = Vec<(Arc<str>, AuthStatus)>> + Send + use<F>
+    where
+        F: Fn() + Send + Sync,
+    {
+        let checks: Vec<_> = self
             .entries()
-            .filter_map(|(provider, entry)| {
-                let discovery = entry.backend.discover(refresh)?;
-                let provider = Arc::clone(provider);
-                Some(async move { (provider, discovery.await) })
-            })
-            .collect::<FuturesUnordered<_>>();
-        futures::pin_mut!(discoveries);
-        while let Some((provider, result)) = discoveries.next().await {
-            on_ready(self.apply_discovery(provider, result, policy));
+            .map(|(provider, entry)| (Arc::clone(provider), self.check(provider, entry)))
+            .collect();
+        async move {
+            join_all(checks.into_iter().map(async |(provider, check)| {
+                let status = check.await;
+                on_landed();
+                (provider, status)
+            }))
+            .await
         }
     }
 
-    fn apply_discovery(
-        &self,
-        provider: Arc<str>,
-        result: Result<Vec<ModelInfo>, AgentError>,
-        policy: &ModelPolicy,
-    ) -> ModelBatch {
-        let entry = &self.entries[self.positions[&provider]].1;
-        let warnings = match result {
-            Ok(models) => {
-                *entry.models.write_unpoisoned() = models.into();
-                Vec::new()
+    /// Waits for the auth checks running now and starts none; `None` when
+    /// there are none.
+    pub fn pending_checks(&self) -> Option<impl Future<Output = ()> + Send + use<>> {
+        let pending: Vec<_> = self
+            .entries()
+            .filter_map(|(_, entry)| entry.auth_check.lock_unpoisoned().pending.clone())
+            .collect();
+        (!pending.is_empty()).then(|| join_all(pending).map(drop))
+    }
+
+    fn check(&self, provider: &Arc<str>, entry: &Entry) -> PendingCheck {
+        entry.check(provider, self.auth_check_timeout)
+    }
+
+    /// Every provider's auth check and discovery, each landing reported as it
+    /// arrives, so neither waits for the other. {refresh} asks providers to
+    /// bypass caches.
+    pub async fn fetch_all(&self, refresh: bool, mut on_ready: impl FnMut(ModelBatch) + Send) {
+        let landings = FuturesUnordered::<BoxFuture<'_, ModelBatch>>::new();
+        for (provider, entry) in self.entries() {
+            let discovery = entry.backend.discover(refresh);
+            let answered = discovery.is_none();
+            let check = self.check(provider, entry);
+            landings.push(Box::pin(async move {
+                check.await;
+                ModelBatch {
+                    provider: Arc::clone(provider),
+                    answered,
+                    warnings: Vec::new(),
+                }
+            }));
+            if let Some(discovery) = discovery {
+                landings.push(Box::pin(async move {
+                    ModelBatch {
+                        provider: Arc::clone(provider),
+                        answered: true,
+                        warnings: entry.apply_discovery(provider, discovery.await),
+                    }
+                }));
             }
-            Err(error) => {
-                warn!(provider = %provider, error = %error, "model discovery failed");
-                vec![format!("{}: {error}", entry.display_name)]
-            }
-        };
-        ModelBatch {
-            models: entry
-                .ids(&provider)
-                .into_iter()
-                .filter(|id| policy.allows(id))
-                .collect(),
-            provider: Some(provider),
-            warnings,
+        }
+        futures::pin_mut!(landings);
+        while let Some(batch) = landings.next().await {
+            on_ready(batch);
         }
     }
 }
@@ -370,6 +577,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::test_util::{FakeAuth, unchecked_registry};
 
     const FAKE: &str = "fake-registered";
     const STRONG: &str = "strong";
@@ -382,10 +590,15 @@ mod tests {
     const DISCOVERY_FAILURE: &str = "listing failed";
     const REGISTERED_FIRST: &str = "zeta";
     const REGISTERED_SECOND: &str = "alpha";
+    const LOGGED_OUT: &str = "logged-out";
+    const NO_WEAK: &str = "no-weak";
+    const LOGGED_IN: &str = "logged-in";
+    const LAST: &str = "last";
 
     struct FakeBackend {
         discovered: Option<Result<Vec<ModelInfo>, String>>,
         prepared: AtomicBool,
+        auth: FakeAuth,
     }
 
     impl ProviderBackend for FakeBackend {
@@ -424,9 +637,9 @@ mod tests {
 
         fn auth_status(
             &self,
-            _config: Value,
-        ) -> Option<BoxFuture<'static, Result<AuthStatus, AgentError>>> {
-            None
+            _config: Option<Value>,
+        ) -> BoxFuture<'static, Result<AuthStatus, AgentError>> {
+            self.auth.check()
         }
 
         fn logout(&self) -> Option<BoxFuture<'static, Result<(), AgentError>>> {
@@ -461,6 +674,7 @@ mod tests {
         Arc::new(FakeBackend {
             discovered,
             prepared: AtomicBool::new(false),
+            auth: FakeAuth::new(AuthState::Configured),
         })
     }
 
@@ -503,7 +717,7 @@ mod tests {
             info(STRONG_SECOND, Some(ModelTier::Medium)),
         ];
         let (registry, _) = registry_with(FAKE, Some(Ok(discovered)));
-        smol::block_on(registry.fetch_all(&ModelPolicy::default(), false, |_| {}));
+        smol::block_on(registry.fetch_all(false, |_| {}));
         let model = registry.model(&ModelId::new(FAKE, model_id)).unwrap();
         assert_eq!((&*model.id.id, model.tier), (model_id, tier));
         assert_eq!(model.context_window, CONTEXT_WINDOW);
@@ -560,8 +774,9 @@ mod tests {
         );
         let ids: Vec<_> = registry.listings().map(|listing| listing.id).collect();
         assert_eq!(ids, [REGISTERED_FIRST, REGISTERED_SECOND]);
+        smol::block_on(registry.check_auth(|| {}));
         assert_eq!(
-            registry.id_for_tier_any(ModelTier::Strong),
+            registry.fallback_for_tier(ModelTier::Strong, &ModelPolicy::default()),
             Some(ModelId::new(REGISTERED_FIRST, STRONG_FIRST))
         );
         assert!(
@@ -596,25 +811,218 @@ mod tests {
         assert!(registry.display_name(FAKE).is_none());
     }
 
+    /// The provider of each listed model.
+    fn listed(registry: &ProviderRegistry) -> Vec<String> {
+        registry
+            .listed_models(&ModelPolicy::default())
+            .iter()
+            .map(|id| id.provider.to_string())
+            .collect()
+    }
+
+    fn one_model() -> Vec<ModelInfo> {
+        vec![info(WEAK, Some(ModelTier::Weak))]
+    }
+
+    /// {FAKE} with one model and {auth}, not yet checked.
+    fn unchecked(auth: &FakeAuth) -> ProviderRegistry {
+        unchecked_registry(
+            vec![(FAKE, auth.clone(), one_model())],
+            ModelTiers::default(),
+        )
+    }
+
+    #[test_case(Some(AuthState::Saved), true ; "saved")]
+    #[test_case(Some(AuthState::Env), true ; "env")]
+    #[test_case(Some(AuthState::Configured), true ; "configured")]
+    #[test_case(Some(AuthState::Missing), false ; "missing")]
+    #[test_case(Some(AuthState::Failed), false ; "failed")]
+    #[test_case(None, false ; "unchecked")]
+    fn listed_models_follow_auth_state(checked: Option<AuthState>, expected: bool) {
+        let registry = unchecked(&FakeAuth::new(checked.unwrap_or(AuthState::Configured)));
+        if checked.is_some() {
+            smol::block_on(registry.check_auth(|| {}));
+        }
+        assert_eq!(!listed(&registry).is_empty(), expected);
+    }
+
     #[test]
-    fn offline_ids_respect_policy() {
+    fn listed_models_respect_policy() {
         let (registry, _) = registry_with(FAKE, None);
+        smol::block_on(registry.check_auth(|| {}));
         let allowed = ModelId::new(FAKE, WEAK);
         assert_eq!(
-            registry.offline_ids(&policy(&[&allowed.to_string()])),
+            registry.listed_models(&policy(&[&allowed.to_string()])),
             vec![allowed]
         );
     }
 
     #[test]
+    fn auth_change_updates_the_listing() {
+        let auth = FakeAuth::new(AuthState::Missing);
+        let registry = unchecked(&auth);
+        for (state, expected) in [
+            (AuthState::Missing, vec![]),
+            (AuthState::Saved, vec![FAKE]),
+            (AuthState::Missing, vec![]),
+        ] {
+            auth.set(state);
+            smol::block_on(registry.fetch_all(false, |_| {}));
+            assert_eq!(listed(&registry), expected);
+        }
+    }
+
+    #[test]
+    fn slow_check_does_not_hold_back_discovery() {
+        let discovered = || Some(Ok(vec![info(DISCOVERED, None)]));
+        let (slow, quick) = (backend(discovered()), backend(discovered()));
+        let auth = slow.auth.clone();
+        auth.hold();
+        let registry = ProviderRegistry::new(
+            vec![
+                registered(REGISTERED_FIRST, slow),
+                registered(REGISTERED_SECOND, quick),
+            ],
+            ModelTiers::default(),
+        );
+        let mut answered = Vec::new();
+        let mut landed = 0;
+        smol::block_on(registry.fetch_all(false, |batch| {
+            landed += 1;
+            if batch.answered {
+                answered.push(batch.provider.to_string());
+            }
+            if landed == 3 {
+                assert_eq!(listed(&registry), [REGISTERED_SECOND]);
+                auth.release();
+            }
+        }));
+        answered.sort();
+        assert_eq!(answered, [REGISTERED_SECOND, REGISTERED_FIRST]);
+        assert_eq!(listed(&registry), [REGISTERED_FIRST, REGISTERED_SECOND]);
+    }
+
+    #[test]
+    fn callers_join_the_pending_check() {
+        let auth = FakeAuth::new(AuthState::Configured);
+        auth.hold();
+        let registry = unchecked(&auth);
+        let rounds = (registry.check_auth(|| {}), registry.check_auth(|| {}));
+        assert!(registry.pending_checks().is_some());
+        auth.release();
+        let (first, second) = smol::block_on(futures::future::join(rounds.0, rounds.1));
+        assert_eq!(first[0].1.state, second[0].1.state);
+        assert_eq!(auth.checks(), 1);
+        assert!(registry.pending_checks().is_none());
+        smol::block_on(registry.check_auth(|| {}));
+        assert_eq!(auth.checks(), 2);
+    }
+
+    #[test]
+    fn check_records_without_a_caller() {
+        let auth = FakeAuth::new(AuthState::Configured);
+        auth.hold();
+        let registry = unchecked(&auth);
+        drop(registry.check_auth(|| {}));
+        auth.release();
+        while listed(&registry).is_empty() {
+            std::thread::yield_now();
+        }
+        auth.set(AuthState::Missing);
+        smol::block_on(registry.check_auth(|| {}));
+        assert_eq!(auth.checks(), 2);
+        assert!(listed(&registry).is_empty());
+    }
+
+    #[test]
+    fn hung_check_becomes_failed() {
+        let auth = FakeAuth::new(AuthState::Configured);
+        auth.hold();
+        let mut registry = unchecked(&auth);
+        registry.auth_check_timeout = Duration::ZERO;
+        let statuses = smol::block_on(registry.check_auth(|| {}));
+        assert_eq!(statuses[0].1.state, AuthState::Failed);
+        assert_eq!(statuses[0].1.detail.as_deref(), Some(AUTH_CHECK_TIMED_OUT));
+
+        auth.release();
+        registry.auth_check_timeout = AUTH_CHECK_TIMEOUT;
+        smol::block_on(registry.check_auth(|| {}));
+        assert_eq!(auth.checks(), 2);
+        assert_eq!(listed(&registry), [FAKE]);
+    }
+
+    #[test_case(&[], &[], LOGGED_IN ; "first_provider_is_logged_out")]
+    #[test_case(&[(ModelTier::Weak, LOGGED_OUT)], &[], LOGGED_IN ; "override_on_a_logged_out_provider")]
+    #[test_case(&[(ModelTier::Weak, LAST)], &[], LAST ; "override_on_a_usable_provider")]
+    #[test_case(&[], &[LAST], LAST ; "policy_rules_out_the_first_usable")]
+    #[test_case(&[(ModelTier::Strong, LOGGED_IN)], &[], LAST ; "only_weak_model_assigned_to_strong")]
+    fn tier_fallback_skips_logged_out_providers(
+        assigned: &[(ModelTier, &str)],
+        allowed: &[&str],
+        expected: &str,
+    ) {
+        let usable = FakeAuth::new(AuthState::Configured);
+        let registry = unchecked_registry(
+            vec![
+                (LOGGED_OUT, FakeAuth::new(AuthState::Missing), one_model()),
+                (
+                    NO_WEAK,
+                    usable.clone(),
+                    vec![info(STRONG, Some(ModelTier::Strong))],
+                ),
+                (LOGGED_IN, usable.clone(), one_model()),
+                (LAST, usable, one_model()),
+            ],
+            ModelTiers::default(),
+        );
+        for (tier, provider) in assigned {
+            registry
+                .tiers()
+                .assign(ModelId::new(*provider, WEAK), *tier);
+        }
+        smol::block_on(registry.check_auth(|| {}));
+        let allowed: Vec<_> = allowed.iter().map(|id| format!("{id}/*")).collect();
+        let allowed: Vec<_> = allowed.iter().map(String::as_str).collect();
+        assert_eq!(
+            registry.fallback_for_tier(ModelTier::Weak, &policy(&allowed)),
+            Some(ModelId::new(expected, WEAK))
+        );
+    }
+
+    #[test_case(&[], STRONG_FIRST ; "strong_default")]
+    #[test_case(&["fake-registered/weak-only"], WEAK ; "weaker_tier_when_only_it_is_allowed")]
+    fn startup_placeholder_ignores_auth(allowed: &[&str], expected: &str) {
+        let (registry, backend) = registry_with(FAKE, None);
+        backend.auth.set(AuthState::Missing);
+        smol::block_on(registry.check_auth(|| {}));
+        assert!(listed(&registry).is_empty());
+        let placeholder = registry.startup_placeholder(&policy(allowed)).unwrap();
+        assert_eq!(placeholder.id, ModelId::new(FAKE, expected));
+    }
+
+    #[test]
+    fn startup_placeholder_falls_back_to_a_model_without_a_tier() {
+        let registry = unchecked_registry(
+            vec![(
+                FAKE,
+                FakeAuth::new(AuthState::Missing),
+                vec![info(DISCOVERED, None)],
+            )],
+            ModelTiers::default(),
+        );
+        let placeholder = registry.startup_placeholder(&ModelPolicy::default());
+        assert_eq!(placeholder.unwrap().id, ModelId::new(FAKE, DISCOVERED));
+    }
+
+    #[test]
     fn discovery_replaces_model_list() {
         let (registry, _) = registry_with(FAKE, Some(Ok(vec![info(DISCOVERED, None)])));
-        let mut batches = Vec::new();
-        smol::block_on(registry.fetch_all(&ModelPolicy::default(), false, |batch| {
-            batches.push(batch.models);
-        }));
+        smol::block_on(registry.fetch_all(false, |_| {}));
         let discovered = ModelId::new(FAKE, DISCOVERED);
-        assert_eq!(batches, vec![vec![discovered.clone()]]);
+        assert_eq!(
+            registry.listed_models(&ModelPolicy::default()),
+            vec![discovered.clone()]
+        );
         assert_eq!(registry.id_for_tier(FAKE, ModelTier::Strong), None);
         assert_eq!(
             registry.model(&discovered).unwrap().context_window,
@@ -626,9 +1034,7 @@ mod tests {
     fn failed_discovery_keeps_curated_list() {
         let (registry, _) = registry_with(FAKE, Some(Err(DISCOVERY_FAILURE.into())));
         let mut warnings = Vec::new();
-        smol::block_on(registry.fetch_all(&ModelPolicy::default(), false, |batch| {
-            warnings.extend(batch.warnings);
-        }));
+        smol::block_on(registry.fetch_all(false, |batch| warnings.extend(batch.warnings)));
         assert!(warnings[0].contains(DISCOVERY_FAILURE));
         assert!(registry.id_for_tier(FAKE, ModelTier::Strong).is_some());
     }

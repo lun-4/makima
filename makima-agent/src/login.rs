@@ -4,11 +4,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use futures::future::join_all;
 use makima_config::providers::ProvidersConfig;
 use makima_domain::ModelPolicy;
 use makima_providers::login::{
-    AuthState, AuthStatus, ChoiceOption, ConfigField, InteractionRequest, InteractionService,
+    AuthStatus, ChoiceOption, ConfigField, InteractionRequest, InteractionService,
 };
 use makima_providers::registry::{Entry, ProviderRegistry};
 use makima_providers::{AgentError, ModelId, ModelTier};
@@ -65,7 +64,7 @@ pub async fn drive_login(
     let name = match request.provider {
         Some(name) => name,
         None => {
-            let options = provider_options(registry, storage, providers_file).await;
+            let options = provider_options(registry).await;
             ui.interact(InteractionRequest::Choice {
                 prompt: PROVIDER_PROMPT.into(),
                 options,
@@ -111,7 +110,7 @@ pub async fn drive_login(
 
     let config = serde_json::to_value(&pending)?;
     let mut rollback = CredentialRollback::new(storage, id);
-    let model = checked_login(entry, id, storage, method, config, ui).await?;
+    let (model, status) = checked_login(entry, method, config, ui).await?;
     if !answers.is_empty() {
         let mut providers = ProvidersConfig::try_load_from(providers_file).map_err(config_error)?;
         providers.upsert(id.to_string(), pending);
@@ -136,6 +135,7 @@ pub async fn drive_login(
         }
     }
     rollback.disarm();
+    entry.accept(&status);
     Ok(LoginOutcome {
         provider: Arc::clone(id),
         display_name: Arc::clone(&entry.display_name),
@@ -143,11 +143,7 @@ pub async fn drive_login(
     })
 }
 
-async fn provider_options(
-    registry: &ProviderRegistry,
-    storage: &StateDir,
-    providers_file: &Path,
-) -> Vec<ChoiceOption> {
+async fn provider_options(registry: &ProviderRegistry) -> Vec<ChoiceOption> {
     let aliases = registry
         .entries()
         .flat_map(|(_, entry)| &entry.auth.aliases)
@@ -156,7 +152,7 @@ async fn provider_options(
             label: alias.label.clone(),
             ..ChoiceOption::default()
         });
-    auth_status(registry, storage, providers_file)
+    auth_status(registry)
         .await
         .into_iter()
         .map(|provider| ChoiceOption {
@@ -205,43 +201,23 @@ async fn ask_config(
     Ok(answers)
 }
 
+/// Logs in and returns the model to default to and the status verified
+/// against {config}, which is not saved yet.
 async fn checked_login(
     entry: &Entry,
-    id: &str,
-    storage: &StateDir,
     method: String,
     config: Value,
     ui: Arc<dyn InteractionService>,
-) -> Result<Option<String>, AgentError> {
-    let model = entry.backend.login(method, config.clone(), ui).await?;
-    let status = status_of(entry, id, storage, config).await?;
-    if matches!(status.state, AuthState::Missing | AuthState::Failed) {
+) -> Result<(Option<String>, AuthStatus), AgentError> {
+    let model = entry.login(method, config.clone(), ui).await?;
+    let status = entry.auth_status(config).await?;
+    if !status.state.is_usable() {
         return Err(config_error(format!(
             "{} {NO_CREDENTIALS_ERR}",
             entry.display_name
         )));
     }
-    Ok(model)
-}
-
-/// A provider without its own check counts as logged in while its
-/// credentials file exists.
-async fn status_of(
-    entry: &Entry,
-    id: &str,
-    storage: &StateDir,
-    config: Value,
-) -> Result<AuthStatus, AgentError> {
-    match entry.backend.auth_status(config) {
-        Some(status) => status.await,
-        None => Ok(AuthStatus {
-            state: match load_credentials(storage, id) {
-                Some(_) => AuthState::Saved,
-                None => AuthState::Missing,
-            },
-            detail: None,
-        }),
-    }
+    Ok((model, status))
 }
 
 struct CredentialRollback<'a> {
@@ -285,36 +261,19 @@ fn restore(storage: &StateDir, id: &str, snapshot: Option<Value>) {
 /// Every registered provider's status, in registration order with sectioned
 /// providers last. A failing check is reported as `Failed` and the listing
 /// continues.
-pub async fn auth_status(
-    registry: &ProviderRegistry,
-    storage: &StateDir,
-    providers_file: &Path,
-) -> Vec<ProviderStatus> {
-    let providers = ProvidersConfig::load_or_default_from(providers_file);
-    let mut statuses = join_all(registry.entries().map(|(id, entry)| {
-        let section = providers.get(id).cloned().unwrap_or_default();
-        async move {
-            let status = match serde_json::to_value(section) {
-                Ok(config) => status_of(entry, id, storage, config).await,
-                Err(error) => Err(error.into()),
-            }
-            .unwrap_or_else(|error| {
-                warn!(provider = %id, %error, "auth status check failed");
-                AuthStatus {
-                    state: AuthState::Failed,
-                    detail: Some(error.to_string()),
-                }
-            });
-            ProviderStatus {
-                id: Arc::clone(id),
-                display_name: Arc::clone(&entry.display_name),
-                section: entry.auth.section.clone(),
-                status,
-                offers_models: entry.offers_models(),
-            }
-        }
-    }))
-    .await;
+pub async fn auth_status(registry: &ProviderRegistry) -> Vec<ProviderStatus> {
+    let checked = registry.check_auth(|| {}).await;
+    let mut statuses: Vec<_> = registry
+        .entries()
+        .zip(checked)
+        .map(|((id, entry), (_, status))| ProviderStatus {
+            id: Arc::clone(id),
+            display_name: Arc::clone(&entry.display_name),
+            section: entry.auth.section.clone(),
+            status,
+            offers_models: entry.offers_models(),
+        })
+        .collect();
     statuses.sort_by_key(|status| status.section.is_some());
     statuses
 }
@@ -330,7 +289,7 @@ pub async fn logout(
     let Some((id, entry, _)) = registry.login_target(provider) else {
         return Ok(None);
     };
-    match entry.backend.logout() {
+    match entry.logout() {
         Some(logout) => logout.await?,
         None => {
             delete_credentials(storage, id).map_err(|error| config_error(error.to_string()))?;
@@ -357,7 +316,7 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use makima_providers::login::{AuthMethod, AuthSpec, LoginAlias};
+    use makima_providers::login::{AuthMethod, AuthSpec, AuthState, LoginAlias};
     use makima_providers::provider::BoxFuture;
     use makima_providers::{
         Model, ModelInfo, ModelTiers, PreparedProvider, ProviderBackend, RegisteredProvider,
@@ -432,6 +391,8 @@ mod tests {
         pending_after_write: bool,
         model: Option<&'static str>,
         method: Arc<Mutex<Option<String>>>,
+        /// Taken by the first check, which answers once it disconnects.
+        held_check: Arc<Mutex<Option<flume::Receiver<()>>>>,
     }
 
     impl FakeAuthBackend {
@@ -443,6 +404,7 @@ mod tests {
                 pending_after_write: false,
                 model: None,
                 method: Arc::default(),
+                held_check: Arc::default(),
             }
         }
     }
@@ -498,17 +460,25 @@ mod tests {
 
         fn auth_status(
             &self,
-            _config: Value,
-        ) -> Option<BoxFuture<'static, Result<AuthStatus, AgentError>>> {
-            let status = match self.status {
-                Status::CredentialsFile => return None,
-                Status::Missing => Ok(AuthStatus {
-                    state: AuthState::Missing,
-                    detail: None,
-                }),
-                Status::Fails => Err(config_error(STATUS_ERR)),
+            _config: Option<Value>,
+        ) -> BoxFuture<'static, Result<AuthStatus, AgentError>> {
+            let state = match self.status {
+                Status::CredentialsFile if load_credentials(&self.storage, PROVIDER).is_some() => {
+                    AuthState::Saved
+                }
+                Status::CredentialsFile | Status::Missing => AuthState::Missing,
+                Status::Fails => return Box::pin(async { Err(config_error(STATUS_ERR)) }),
             };
-            Some(Box::pin(async move { status }))
+            let held = self.held_check.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some(released) = held {
+                    let _ = released.recv_async().await;
+                }
+                Ok(AuthStatus {
+                    state,
+                    detail: None,
+                })
+            })
         }
 
         fn logout(&self) -> Option<BoxFuture<'static, Result<(), AgentError>>> {
@@ -861,6 +831,32 @@ mod tests {
     }
 
     #[test]
+    fn login_outranks_an_older_pending_check() {
+        let fixture = Fixture::new();
+        let (release, held) = flume::bounded(0);
+        let backend = FakeAuthBackend {
+            held_check: Arc::new(Mutex::new(Some(held))),
+            ..FakeAuthBackend::new(&fixture.storage, Status::CredentialsFile)
+        };
+        let held_check = Arc::clone(&backend.held_check);
+        let registry = fixture.registry(backend, &[KEY_METHOD]);
+        let older = registry.check_auth(|| {});
+        while held_check.lock().unwrap().is_some() {
+            std::thread::yield_now();
+        }
+
+        let ui = ScriptedInteraction::new(&[ANSWERED_URL, KEY]);
+        fixture.login(&registry, ui, Some(PROVIDER)).unwrap();
+        drop(release);
+
+        assert_eq!(smol::block_on(older)[0].1.state, AuthState::Missing);
+        assert_eq!(
+            registry.listed_models(&ModelPolicy::default()),
+            [ModelId::new(PROVIDER, STRONG_MODEL)]
+        );
+    }
+
+    #[test]
     fn auth_status_reports_failure_and_continues() {
         let fixture = Fixture::new();
         save_credentials(&fixture.storage, PROVIDER, &json!({ "api_key": OLD_KEY })).unwrap();
@@ -880,11 +876,7 @@ mod tests {
             ModelTiers::default(),
         );
 
-        let statuses = smol::block_on(auth_status(
-            &registry,
-            &fixture.storage,
-            &fixture.providers_file,
-        ));
+        let statuses = smol::block_on(auth_status(&registry));
 
         let states: Vec<_> = statuses
             .iter()

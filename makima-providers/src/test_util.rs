@@ -1,17 +1,76 @@
 //! Registry fakes for tests that need providers without plugins or network.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use flume::{Receiver, Sender};
+use makima_domain::LockExt;
 use serde_json::Value;
 
-use crate::login::{AuthSpec, AuthStatus, InteractionService};
+use crate::login::{AuthSpec, AuthState, AuthStatus, InteractionService};
 use crate::provider::{BoxFuture, unconfigured};
 use crate::{
     AgentError, Model, ModelInfo, ModelTiers, PreparedProvider, ProviderBackend, ProviderRegistry,
     RegisteredProvider,
 };
 
-struct OfflineBackend;
+/// What a fake provider's auth checks answer. Clones share it, so a test can
+/// log the provider in and out, or hold its checks back, under a registry.
+#[derive(Clone)]
+pub struct FakeAuth(Arc<FakeAuthState>);
+
+struct FakeAuthState {
+    state: Mutex<AuthState>,
+    gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    checks: AtomicUsize,
+}
+
+impl FakeAuth {
+    pub fn new(state: AuthState) -> Self {
+        Self(Arc::new(FakeAuthState {
+            state: Mutex::new(state),
+            gate: Mutex::default(),
+            checks: AtomicUsize::new(0),
+        }))
+    }
+
+    pub fn set(&self, state: AuthState) {
+        *self.0.state.lock_unpoisoned() = state;
+    }
+
+    /// Holds back every check started from now on, until [`Self::release`].
+    pub fn hold(&self) {
+        *self.0.gate.lock_unpoisoned() = Some(flume::bounded(0));
+    }
+
+    pub fn release(&self) {
+        *self.0.gate.lock_unpoisoned() = None;
+    }
+
+    /// How many checks have started.
+    pub fn checks(&self) -> usize {
+        self.0.checks.load(Ordering::SeqCst)
+    }
+
+    /// One check, which reads the state as it starts.
+    pub fn check(&self) -> BoxFuture<'static, Result<AuthStatus, AgentError>> {
+        self.0.checks.fetch_add(1, Ordering::SeqCst);
+        let state = *self.0.state.lock_unpoisoned();
+        let gate = self.0.gate.lock_unpoisoned();
+        let gate = gate.as_ref().map(|(_, released)| released.clone());
+        Box::pin(async move {
+            if let Some(released) = gate {
+                let _ = released.recv_async().await;
+            }
+            Ok(AuthStatus {
+                state,
+                detail: None,
+            })
+        })
+    }
+}
+
+struct OfflineBackend(FakeAuth);
 
 impl ProviderBackend for OfflineBackend {
     fn prepare(
@@ -45,9 +104,9 @@ impl ProviderBackend for OfflineBackend {
 
     fn auth_status(
         &self,
-        _config: Value,
-    ) -> Option<BoxFuture<'static, Result<AuthStatus, AgentError>>> {
-        None
+        _config: Option<Value>,
+    ) -> BoxFuture<'static, Result<AuthStatus, AgentError>> {
+        self.0.check()
     }
 
     fn logout(&self) -> Option<BoxFuture<'static, Result<(), AgentError>>> {
@@ -56,23 +115,56 @@ impl ProviderBackend for OfflineBackend {
 }
 
 /// A registry of {providers}, each an id with its curated models and the id
-/// as its display name. Any model id of a listed provider resolves; `prepare`
-/// hands out a provider that fails each request.
+/// as its display name. All are logged in and checked, so their models are
+/// listed. Any model id of a listed provider resolves; `prepare` hands out a
+/// provider that fails each request.
 pub fn offline_registry(providers: Vec<(&str, Vec<ModelInfo>)>) -> ProviderRegistry {
+    let configured = FakeAuth::new(AuthState::Configured);
+    let registry = unchecked_registry(
+        providers
+            .into_iter()
+            .map(|(id, models)| (id, configured.clone(), models))
+            .collect(),
+        ModelTiers::default(),
+    );
+    smol::block_on(registry.check_auth(|| {}));
+    registry
+}
+
+/// [`offline_registry`] with each provider's auth given, and not yet checked.
+pub fn unchecked_registry(
+    providers: Vec<(&str, FakeAuth, Vec<ModelInfo>)>,
+    tiers: ModelTiers,
+) -> ProviderRegistry {
     ProviderRegistry::new(
         providers
             .into_iter()
-            .map(|(id, models)| RegisteredProvider {
+            .map(|(id, auth, models)| RegisteredProvider {
                 id: id.into(),
                 display_name: id.into(),
                 models,
-                backend: Arc::new(OfflineBackend),
+                backend: Arc::new(OfflineBackend(auth)),
                 auth: AuthSpec::default(),
                 docs: None,
             })
             .collect(),
-        ModelTiers::default(),
+        tiers,
     )
+}
+
+/// [`offline_registry`] of {models}, each `provider/id` text. Providers are
+/// registered in the order they first appear.
+pub fn offline_models(models: &[&str]) -> ProviderRegistry {
+    let mut providers: Vec<(&str, Vec<ModelInfo>)> = Vec::new();
+    for model in models {
+        let (provider, id) = model.split_once('/').expect("provider/id text");
+        let info = ModelInfo::id_only(id.into());
+        match providers.iter_mut().find(|(known, _)| *known == provider) {
+            Some((_, models)) => models.push(info),
+            None => providers.push((provider, vec![info])),
+        }
+    }
+    offline_registry(providers)
 }
 
 /// [`offline_registry`] of {ids} without curated models.

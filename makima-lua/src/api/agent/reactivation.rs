@@ -81,8 +81,8 @@ pub(super) async fn prepare(
         let mut warnings = Vec::new();
         context
             .providers
-            .fetch_all(&context.model_policy, true, |batch| {
-                if batch.provider.as_deref() == Some(model.id.provider.as_ref()) {
+            .fetch_all(true, |batch| {
+                if batch.provider == model.id.provider {
                     warnings.extend(batch.warnings);
                 }
             })

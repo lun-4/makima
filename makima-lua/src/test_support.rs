@@ -21,8 +21,9 @@ use makima_commands::{
 };
 use makima_config::PluginsConfig;
 use makima_domain::LockExt;
-use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
+use makima_providers::login::{AuthSpec, AuthState, AuthStatus, InteractionService};
 use makima_providers::provider::{BoxFuture, unconfigured};
+use makima_providers::test_util::FakeAuth;
 use makima_providers::{
     AgentError, Model, ModelInfo, ModelTiers, PreparedProvider, ProviderBackend, ProviderRegistry,
     RegisteredProvider,
@@ -112,7 +113,10 @@ pub fn poll_until_within<T>(
 
 type SharedModels = Arc<Mutex<Vec<ModelInfo>>>;
 
-struct OfflineBackend(SharedModels);
+struct OfflineBackend {
+    models: SharedModels,
+    auth: FakeAuth,
+}
 
 impl ProviderBackend for OfflineBackend {
     fn prepare(
@@ -132,7 +136,7 @@ impl ProviderBackend for OfflineBackend {
         &self,
         _refresh: bool,
     ) -> Option<BoxFuture<'static, Result<Vec<ModelInfo>, AgentError>>> {
-        let models = self.0.lock().unwrap().clone();
+        let models = self.models.lock().unwrap().clone();
         Some(Box::pin(async move { Ok(models) }))
     }
 
@@ -147,9 +151,9 @@ impl ProviderBackend for OfflineBackend {
 
     fn auth_status(
         &self,
-        _config: Value,
-    ) -> Option<BoxFuture<'static, Result<AuthStatus, AgentError>>> {
-        None
+        _config: Option<Value>,
+    ) -> BoxFuture<'static, Result<AuthStatus, AgentError>> {
+        self.auth.check()
     }
 
     fn logout(&self) -> Option<BoxFuture<'static, Result<(), AgentError>>> {
@@ -160,15 +164,23 @@ impl ProviderBackend for OfflineBackend {
 /// A registry with the one provider {id}, for tests that need a provider
 /// without the network. Every model id resolves, with the metadata
 /// {models} holds; `prepare` hands out a provider that fails each
-/// request; and discovery reports what {models} holds by then.
+/// request; and discovery reports what {models} holds by then. The provider
+/// is logged in and checked, so its models are listed.
 pub fn offline_registry(id: &str, models: SharedModels) -> Arc<ProviderRegistry> {
+    let registry = unchecked_registry(id, models, FakeAuth::new(AuthState::Configured));
+    smol::block_on(registry.check_auth(|| {}));
+    registry
+}
+
+/// [`offline_registry`] with the provider's {auth}, not yet checked.
+pub fn unchecked_registry(id: &str, models: SharedModels, auth: FakeAuth) -> Arc<ProviderRegistry> {
     let listed = models.lock().unwrap().clone();
     Arc::new(ProviderRegistry::new(
         vec![RegisteredProvider {
             id: id.into(),
             display_name: id.into(),
             models: listed,
-            backend: Arc::new(OfflineBackend(models)),
+            backend: Arc::new(OfflineBackend { models, auth }),
             auth: AuthSpec::default(),
             docs: None,
         }],
