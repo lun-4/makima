@@ -213,25 +213,28 @@ fn session_model_preparer(
     }
 }
 
-fn resolve_model_from_ctx(ctx: &AgentContext, tier: Option<ModelTier>) -> Result<Model, String> {
-    let Some(requested) = tier else {
-        return Ok(Model::clone(&ctx.model));
+/// The model for {tier}, capped at the agent's own: the agent's provider
+/// first, which is in use whatever its auth check says, then any provider
+/// that is logged in, then the agent's own model.
+fn resolve_model_from_ctx(ctx: &AgentContext, tier: Option<ModelTier>) -> Model {
+    let own = || Model::clone(&ctx.model);
+    let Some(tier) = tier
+        .map(|requested| requested.capped_at(ctx.model.tier))
+        .filter(|tier| *tier != ctx.model.tier)
+    else {
+        return own();
     };
-    let effective = requested.capped_at(ctx.model.tier);
-    if effective == ctx.model.tier {
-        return Ok(Model::clone(&ctx.model));
-    }
-    let slug = &ctx.model.id.provider;
     ctx.providers
-        .id_for_tier(slug, effective)
-        .or_else(|| ctx.providers.id_for_tier_any(effective))
-        .filter(|id| ctx.model_policy.allows(id))
+        .allowed_id_for_tier(&ctx.model.id.provider, tier, &ctx.model_policy)
+        .or_else(|| ctx.providers.fallback_for_tier(tier, &ctx.model_policy))
         .and_then(|id| ctx.providers.model(&id).ok())
-        .map(Ok)
         .unwrap_or_else(|| {
-            ctx.providers
-                .model_for_tier(slug, effective, &ctx.model_policy)
-                .map_err(|e| e.to_string())
+            info!(
+                %tier,
+                model = %ctx.model.id,
+                "no logged-in provider has the tier, using the agent's own model"
+            );
+            own()
         })
 }
 
@@ -274,7 +277,9 @@ fn resolve_ctx<'a>(lua: &Lua, ctx: &'a LuaCtx) -> Result<&'a AgentContext, Strin
 /// @param ctx LuaCtx Agent context.
 /// @param opts table? Optional fields:
 ///   `tier` (string?) - target tier, one of `"weak"`, `"medium"`, `"strong"`.
-///     Clamped to the parent tier so you cannot escalate.
+///     Clamped to the parent tier so you cannot escalate. The agent's own
+///     provider is tried first, then the providers you are logged in to. When
+///     none has the tier, you get the agent's own model.
 ///   `model` (table|string?) - an exact model: any table carrying `provider`
 ///     and `id`, or its `"provider/model-id"` text. Takes precedence over `tier`.
 /// @return (table?, string?) The model on success, or `(nil, err)` on failure.
@@ -296,7 +301,7 @@ async fn resolve_model(
     };
     let model = match opts.model {
         Some(model) => try_pair!(allowed_model(agent, &model.0)),
-        None => try_pair!(resolve_model_from_ctx(agent, opts.tier)),
+        None => resolve_model_from_ctx(agent, opts.tier),
     };
     Ok((Some(to_lua(&lua, &model)?), None))
 }

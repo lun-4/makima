@@ -465,6 +465,111 @@ fn trusted_command_handler_resolves_weaker_model_tier() {
     });
 }
 
+const LOGGED_OUT: &str = "logged-out";
+const OWN: &str = "own";
+const LOGGED_IN: &str = "logged-in";
+const STRONG_ID: &str = "strong";
+const WEAK_ID: &str = "weak";
+
+fn tiered(id: &str, tier: ModelTier) -> ModelInfo {
+    ModelInfo {
+        tier: Some(tier),
+        ..ModelInfo::id_only(id.into())
+    }
+}
+
+/// Runs {assertions} in a trusted command whose agent is on {OWN}'s strong
+/// model. {OWN} comes between a logged-out provider and one with {other}'s
+/// auth, which both have a weak model.
+fn resolve_on_own_provider(own: Vec<ModelInfo>, other: AuthState, tiers: ModelTiers, lua: &str) {
+    let weak = || vec![tiered(WEAK_ID, ModelTier::Weak)];
+    let providers = Arc::new(unchecked_registry(
+        vec![
+            (LOGGED_OUT, FakeAuth::new(AuthState::Missing), weak()),
+            (OWN, FakeAuth::new(AuthState::Configured), own),
+            (LOGGED_IN, FakeAuth::new(other), weak()),
+        ],
+        tiers,
+    ));
+    smol::block_on(async {
+        providers.check_auth(|| {}).await;
+        let fixture = Fixture::start_with_options(
+            "subagent_tier",
+            FixtureOptions {
+                root_model: Some((providers, ModelId::new(OWN, STRONG_ID))),
+                ..Default::default()
+            },
+            "",
+        );
+        assert_eq!(
+            bounded_at("fixture setup completion", fixture.completed.recv_async())
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        fixture
+            ._host
+            .load_source(
+                "subagent_tier_command",
+                &format!(
+                    r#"
+            makima.api.register_command({{
+                name = "/subagent_tier", description = "resolve a tier", tui_only = false,
+                handler = function(_, ctx)
+                    local function resolved(opts)
+                        local model, err = makima.agent.resolve_model(ctx, opts)
+                        return model and model.provider .. "/" .. model.id, err
+                    end
+                    {lua}
+                end,
+            }})
+        "#
+                ),
+            )
+            .unwrap();
+        let result = run_command(&fixture._host.command_registry(), "/subagent_tier", 0, None)
+            .recv_timeout(HANG_GUARD)
+            .expect("trusted command never completed");
+        assert_eq!(result, Ok(()));
+        shutdown_manager(&fixture.manager).await;
+    });
+}
+
+#[test_case::test_case(false; "own_provider_has_no_weak_model")]
+#[test_case::test_case(true; "own_weak_model_is_assigned_to_strong")]
+fn subagent_tier_skips_a_logged_out_provider(reassigned: bool) {
+    let mut own = vec![tiered(STRONG_ID, ModelTier::Strong)];
+    let tiers = ModelTiers::default();
+    if reassigned {
+        own.push(tiered(WEAK_ID, ModelTier::Weak));
+        tiers.assign(ModelId::new(OWN, WEAK_ID), ModelTier::Strong);
+    }
+    resolve_on_own_provider(
+        own,
+        AuthState::Saved,
+        tiers,
+        &format!(
+            r#"assert(resolved({{ tier = "weak" }}) == "{LOGGED_IN}/{WEAK_ID}", resolved({{ tier = "weak" }}))"#
+        ),
+    );
+}
+
+#[test]
+fn subagent_tier_falls_back_to_the_parent_model() {
+    resolve_on_own_provider(
+        vec![tiered(STRONG_ID, ModelTier::Strong)],
+        AuthState::Failed,
+        ModelTiers::default(),
+        &format!(
+            r#"
+            assert(resolved({{ tier = "weak" }}) == "{OWN}/{STRONG_ID}", resolved({{ tier = "weak" }}))
+            local model, err = resolved({{ model = "unregistered/model" }})
+            assert(model == nil and err:find("unregistered", 1, true), tostring(err))
+            "#
+        ),
+    );
+}
+
 #[test]
 fn trusted_spawn_inherits_configuration_committed_in_same_invocation() {
     smol::block_on(async {
