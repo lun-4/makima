@@ -37,9 +37,11 @@ local THINKING_OFF = "[thinking: off]"
 local SESSION_TOTAL = "Σ"
 local PATH_SEPARATOR = " › "
 local ELLIPSIS = "…"
--- The columns of an agent's name in the breadcrumb: at most, and at least
--- for an ancestor and for the chat at its end.
-local MAX_NAME = 40
+-- The columns of an agent's name in the breadcrumb: at most, which is wider
+-- than most bars, where the longest names stop shortening together, and at
+-- least for an ancestor and for the chat at its end.
+local MAX_NAME = 300
+local LONG_NAME = 40
 local MIN_ANCESTOR = 4
 local MIN_CURRENT = 16
 local FAST = "[fast]"
@@ -150,12 +152,13 @@ local function cut(name, width)
   return makima.ui.truncate_text(name, width - 1).head:gsub("%s+$", "") .. ELLIPSIS
 end
 
--- The views from the main chat down to {id}, which {agents} holds by id.
+-- The agents from the main chat down to {id}, whose views {agents} holds by
+-- id.
 local function path_to(id, agents)
   local path = {}
   local agent = agents[id]
   while agent do
-    table.insert(path, 1, agent)
+    table.insert(path, 1, { agent = agent.agent, name = cut(agent.name, MAX_NAME) })
     agent = agent.parent and agents[agent.parent]
   end
   return path
@@ -189,7 +192,8 @@ end
 
 -- The path to the chat {session} has open. Previewing in the task switcher
 -- lights another segment and leaves the path alone, so no segment moves under
--- the pointer. In a narrow bar the longest ancestors shorten first, then they
+-- the pointer. In a narrow bar names over {LONG_NAME} columns shorten first,
+-- the longest ones together. Then the longest ancestors shorten, then they
 -- collapse from the second one on, and the open chat's name is cut last.
 function M.breadcrumb(session, agents)
   local path = path_to(session.active_agent, agents)
@@ -198,26 +202,29 @@ function M.breadcrumb(session, agents)
   end
   local shown = session.displayed_agent
   local last = #path
-  local longest = 0
+  local ancestor = 0
   for index = 1, last - 1 do
-    longest = math.max(longest, math.min(makima.ui.display_width(path[index].name), MAX_NAME))
+    ancestor = math.max(ancestor, makima.ui.display_width(path[index].name))
   end
+  local current = makima.ui.display_width(path[last].name)
   local shorter = {}
   local function add(...)
     shorter[#shorter + 1] = path_spans(path, shown, ...)
   end
-  for width = longest - 1, MIN_ANCESTOR, -1 do
-    add(width, MAX_NAME)
+  for width = math.max(ancestor, current) - 1, LONG_NAME, -1 do
+    add(width, width)
+  end
+  for width = math.min(ancestor, LONG_NAME) - 1, MIN_ANCESTOR, -1 do
+    add(width, LONG_NAME)
   end
   for to = 2, last - 1 do
-    add(MIN_ANCESTOR, MAX_NAME, 2, to)
+    add(MIN_ANCESTOR, LONG_NAME, 2, to)
   end
   local from = last > 1 and 1 or nil
   if from then
-    add(MIN_ANCESTOR, MAX_NAME, from, last - 1)
+    add(MIN_ANCESTOR, LONG_NAME, from, last - 1)
   end
-  local current = math.min(makima.ui.display_width(path[last].name), MAX_NAME)
-  for width = current - 1, MIN_CURRENT, -1 do
+  for width = math.min(current, LONG_NAME) - 1, MIN_CURRENT, -1 do
     add(MIN_ANCESTOR, width, from, last - 1)
   end
   local spec = item(M.BREADCRUMB, path_spans(path, shown, MAX_NAME, MAX_NAME))

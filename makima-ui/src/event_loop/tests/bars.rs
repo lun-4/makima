@@ -742,6 +742,47 @@ fn breadcrumb_shrinks_before_the_working_directory() {
     );
 }
 
+/// A name over `LONG_NAME` columns shows whole while the top bar has room, and
+/// is cut only as far as fills it.
+#[test]
+fn long_breadcrumb_name_is_cut_only_when_the_bar_is_full() {
+    const LONG_NAME: usize = 40;
+    const NAME_WIDTH: usize = 72;
+    let mut harness = RuntimeHarness::new();
+    load_builtins(&mut harness, &[BARS_PLUGIN]);
+    run_event_loop_with_host(
+        harness,
+        |harness| harness.runtime(harness.session()),
+        |event_loop, host| {
+            let child = spawn_child_chat(event_loop);
+            let app = &mut event_loop.sessions[0].app;
+            let chat = app.agent_chat_index[&child];
+            app.chats[chat].name = "n".repeat(NAME_WIDTH);
+            publish(event_loop, host);
+            let app = &mut event_loop.sessions[0].app;
+            let mut cuts = 0;
+            for width in (NARROWEST..=WIDE).rev() {
+                let (top, _) = shown_items(app, width, HEIGHT);
+                let path = top.iter().find(|(name, _)| name == BREADCRUMB);
+                let name = path.map_or(0, |(_, text)| {
+                    text.chars().filter(|letter| *letter == 'n').count()
+                });
+                if name >= NAME_WIDTH {
+                    continue;
+                }
+                assert_ne!(width, WIDE, "a wide bar shows the name whole");
+                if name < LONG_NAME {
+                    break;
+                }
+                let texts: usize = top.iter().map(|(_, text)| text.width()).sum();
+                assert_eq!(texts + top.len() - 1, usize::from(width), "{top:?}");
+                cuts += 1;
+            }
+            assert!(cuts > 0, "the name was cut at some width");
+        },
+    );
+}
+
 /// Every mode label is bold in its mode's colour, `[BASH]` included.
 #[test_case(BASH_INPUT, BASH_LABEL, |theme| theme.mode_bash ; "bash")]
 #[test_case("", BUILD_LABEL, |theme| theme.mode_build ; "build")]

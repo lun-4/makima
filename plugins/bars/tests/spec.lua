@@ -222,10 +222,27 @@ end)
 case("breadcrumb_cuts_by_display_width", function()
   local item = crumbs(family("研究する人研究する人", "x"), { active_agent = CHILD, displayed_agent = CHILD })
   eq(text(item.shorter[#item.shorter]), "… › 研究する人研究…")
-  item = crumbs(family(string.rep("n", 60), "x"), { active_agent = CHILD, displayed_agent = CHILD })
-  eq(text(item.content), "Main › " .. string.rep("n", 39) .. "…", "a runaway name has a limit")
   item = crumbs(family(string.rep("❤️", 30), "x"), { active_agent = CHILD, displayed_agent = CHILD })
-  eq(makima.ui.display_width(item.content[#item.content].text), 40, "an emoji counts as wide as it is drawn")
+  local first = item.shorter[1]
+  eq(makima.ui.display_width(first[#first].text), 59, "an emoji counts as wide as it is drawn")
+end)
+
+case("long_names_show_whole_and_shorten_together", function()
+  local child, grandchild = string.rep("c", 45), string.rep("g", 43)
+  local item = crumbs(family(child, grandchild), { active_agent = GRANDCHILD, displayed_agent = GRANDCHILD })
+  eq(text(item.content), "Main › " .. child .. " › " .. grandchild)
+  local function names(index)
+    local content = item.shorter[index]
+    return makima.ui.display_width(content[3].text) .. " " .. makima.ui.display_width(content[5].text)
+  end
+  local widths = {}
+  for index = 1, 7 do
+    widths[index] = names(index)
+  end
+  eq(table.concat(widths, ", "), "44 43, 43 43, 42 42, 41 41, 40 40, 39 40, 38 40")
+
+  item = crumbs(family(string.rep("n", 1000), "x"), { active_agent = CHILD, displayed_agent = CHILD })
+  eq(text(item.content), "Main › " .. string.rep("n", 299) .. "…", "a runaway name has a limit")
 end)
 
 case("active_count_covers_every_agent_of_the_session", function()
