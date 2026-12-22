@@ -117,6 +117,15 @@ struct AuthCheck {
     pending: Option<PendingCheck>,
 }
 
+impl AuthCheck {
+    /// Stops the running check from recording and hands it back, to be
+    /// dropped outside the lock.
+    fn retire(&mut self) -> Option<PendingCheck> {
+        self.generation += 1;
+        self.pending.take()
+    }
+}
+
 pub struct Entry {
     pub display_name: Arc<str>,
     pub auth: AuthSpec,
@@ -153,9 +162,8 @@ impl Entry {
     pub fn accept(&self, status: &AuthStatus) {
         let superseded = {
             let mut check = self.auth_check.lock_unpoisoned();
-            check.generation += 1;
             check.usable = status.state.is_usable();
-            check.pending.take()
+            check.retire()
         };
         drop(superseded);
     }
@@ -532,6 +540,16 @@ impl ProviderRegistry {
         (!pending.is_empty()).then(|| join_all(pending).map(drop))
     }
 
+    /// Checks {provider} again after its credentials were put back. A check
+    /// that ran meanwhile may have read the ones that are gone.
+    pub fn recheck_auth(&self, provider: &str) {
+        if let Some((provider, entry)) = self.get_key_value(provider) {
+            let superseded = entry.auth_check.lock_unpoisoned().retire();
+            drop(superseded);
+            drop(self.check(provider, entry));
+        }
+    }
+
     fn check(&self, provider: &Arc<str>, entry: &Entry) -> PendingCheck {
         entry.check(provider, self.auth_check_timeout)
     }
@@ -590,6 +608,8 @@ mod tests {
     const DISCOVERY_FAILURE: &str = "listing failed";
     const REGISTERED_FIRST: &str = "zeta";
     const REGISTERED_SECOND: &str = "alpha";
+    /// Two providers land a check and a discovery each, one check gated.
+    const UNGATED_LANDINGS: usize = 3;
     const LOGGED_OUT: &str = "logged-out";
     const NO_WEAK: &str = "no-weak";
     const LOGGED_IN: &str = "logged-in";
@@ -892,7 +912,7 @@ mod tests {
             if batch.answered {
                 answered.push(batch.provider.to_string());
             }
-            if landed == 3 {
+            if landed == UNGATED_LANDINGS {
                 assert_eq!(listed(&registry), [REGISTERED_SECOND]);
                 auth.release();
             }

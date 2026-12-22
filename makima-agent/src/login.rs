@@ -109,7 +109,7 @@ pub async fn drive_login(
     };
 
     let config = serde_json::to_value(&pending)?;
-    let mut rollback = CredentialRollback::new(storage, id);
+    let mut rollback = CredentialRollback::new(registry, storage, id);
     let (model, status) = checked_login(entry, method, config, ui).await?;
     if !answers.is_empty() {
         let mut providers = ProvidersConfig::try_load_from(providers_file).map_err(config_error)?;
@@ -221,14 +221,16 @@ async fn checked_login(
 }
 
 struct CredentialRollback<'a> {
+    registry: &'a ProviderRegistry,
     storage: &'a StateDir,
     id: &'a str,
     snapshot: Option<Option<Value>>,
 }
 
 impl<'a> CredentialRollback<'a> {
-    fn new(storage: &'a StateDir, id: &'a str) -> Self {
+    fn new(registry: &'a ProviderRegistry, storage: &'a StateDir, id: &'a str) -> Self {
         Self {
+            registry,
             storage,
             id,
             snapshot: Some(load_credentials(storage, id)),
@@ -244,6 +246,7 @@ impl Drop for CredentialRollback<'_> {
     fn drop(&mut self) {
         if let Some(snapshot) = self.snapshot.take() {
             restore(self.storage, self.id, snapshot);
+            self.registry.recheck_auth(self.id);
         }
     }
 }
@@ -802,6 +805,38 @@ mod tests {
             assert_eq!(fixture.saved_key(), Some(json!(OLD_KEY)));
             assert_eq!(fixture.saved_url(), None);
             assert_eq!(read_model(&fixture.storage), None);
+        });
+    }
+
+    #[test]
+    fn check_during_a_rolled_back_login_does_not_stay_recorded() {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            let backend = FakeAuthBackend {
+                pending_after_write: true,
+                ..FakeAuthBackend::new(&fixture.storage, Status::CredentialsFile)
+            };
+            let registry = fixture.registry(backend, &[KEY_METHOD]);
+            let policy = ModelPolicy::default();
+            let mut login = Box::pin(drive_login(
+                &registry,
+                ScriptedInteraction::new(&[ANSWERED_URL, KEY]),
+                &fixture.storage,
+                &fixture.providers_file,
+                &policy,
+                LoginRequest {
+                    provider: Some(PROVIDER.into()),
+                },
+            ));
+            assert!(futures::poll!(login.as_mut()).is_pending());
+            registry.check_auth(|| {}).await;
+            assert!(!registry.listed_models(&policy).is_empty());
+
+            drop(login);
+            if let Some(recheck) = registry.pending_checks() {
+                recheck.await;
+            }
+            assert!(registry.listed_models(&policy).is_empty());
         });
     }
 
