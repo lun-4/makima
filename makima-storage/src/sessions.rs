@@ -513,7 +513,7 @@ pub fn publish_new_session(
         store.publish_stage(lease, &head.id, staged, chunk)?;
         staged += len;
     }
-    store.publish_session(lease, head, last)
+    store.publish_session(lease, head, staged, last)
 }
 
 /// Stages the rewrite in calls of at most `WRITE_BATCH_BYTES` of payload,
@@ -2724,7 +2724,7 @@ where
                 store.delete_session(&id, Some(lease))?;
                 store.claim(&id, lease.pid, Some(lease))?;
             }
-            store.publish_session(lease, head, records).map(drop)
+            store.publish_session(lease, head, 0, records).map(drop)
         };
         match session_lock::held(dir, &self.id) {
             Some(lease) => replace(&lease)?,

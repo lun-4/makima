@@ -97,10 +97,11 @@ impl Store for GateStore {
         &self,
         lease: &LeaseToken,
         head: NewSession,
+        staged: u64,
         records: Vec<RecordIn>,
     ) -> Result<AppendAck, StoreError> {
         self.pass(GateCall::Publish(&records))?;
-        self.inner.publish_session(lease, head, records)
+        self.inner.publish_session(lease, head, staged, records)
     }
 
     fn append(

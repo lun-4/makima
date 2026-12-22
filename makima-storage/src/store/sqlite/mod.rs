@@ -589,6 +589,7 @@ impl SqliteStore {
 impl Drop for SqliteStore {
     fn drop(&mut self) {
         self.checkpointer.stop();
+        staged: u64,
         let conn = self.write.lock_unpoisoned();
         if let Err(error) = conn.execute_batch("PRAGMA optimize") {
             warn!(%error, "makima.db optimize on close failed");
@@ -605,7 +606,7 @@ impl Store for SqliteStore {
         records: Vec<RecordIn>,
     ) -> Result<AppendAck, StoreError> {
         let now = self.now();
-        self.write(|tx| journal::publish(tx, lease, &head, &records, now))
+        self.write(|tx| journal::publish(tx, lease, &head, staged, &records, now))
     }
 
     fn append(

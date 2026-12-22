@@ -1195,6 +1195,7 @@ fn first_writer_open_upgrades_v2_once() {
     forget(&dir, session.id).unwrap();
 }
 
+            0,
 #[test]
 fn appended_records_survive_close_and_reopen() {
     const FIRST: &str = "first";
