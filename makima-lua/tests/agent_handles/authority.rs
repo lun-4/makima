@@ -1,6 +1,25 @@
 use super::*;
+use makima_providers::login::AuthState;
+use makima_providers::test_util::{FakeAuth, offline_models, unchecked_registry};
+use makima_providers::{ModelInfo, ModelTier};
 
 const TOOLS_ONLY_MODE: &str = "pr5_tools_only";
+
+/// Resolves its targets but has no template for them, and so no models.
+struct Templateless(RegisteredOrchestrationTargets);
+
+impl OrchestrationServices for Templateless {
+    fn resolve_target(
+        &self,
+        invocation: Option<&CommandInvocation>,
+    ) -> Result<Option<TrustedTarget>, String> {
+        self.0.resolve_target(invocation)
+    }
+
+    fn validate_target(&self, target: &makima_agent::AgentRef) -> Result<(), String> {
+        self.0.validate_target(target)
+    }
+}
 
 #[test]
 fn trusted_model_catalog_filters_destination_policy_and_preserves_error_pair() {
@@ -22,7 +41,7 @@ fn trusted_model_catalog_filters_destination_policy_and_preserves_error_pair() {
                 name = "/pr7_catalog_error", tui_only = false,
                 handler = function(_, ctx)
                     local models, err = assert(ctx:agent()):available_models(ctx)
-                    assert(models == nil and err == "{MODEL_CATALOG_UNAVAILABLE}")
+                    assert(models == nil and err == "{TEMPLATE_UNAVAILABLE}")
                 end,
             }})
             makima.api.register_command({{
@@ -38,6 +57,10 @@ fn trusted_model_catalog_filters_destination_policy_and_preserves_error_pair() {
                 end,
             }})
         "#)).unwrap();
+        handle.install_orchestration_services(Arc::new(Templateless(
+            RegisteredOrchestrationTargets::new(vec![fixture.root_target.clone()]),
+        )));
+        fixture._host.wait_for_worker_barrier_for_test();
         assert_eq!(
             run_command(
                 &fixture._host.command_registry(),
@@ -54,15 +77,15 @@ fn trusted_model_catalog_filters_destination_policy_and_preserves_error_pair() {
             makima_domain::ModelPolicy::new(&["anthropic/*".into()], &[UPDATED_MODEL.into()])
                 .unwrap(),
         );
-        let mut services = RegisteredOrchestrationTargets::new(vec![TrustedTarget {
+        template.providers = Arc::new(offline_models(&[
+            UPDATED_MODEL,
+            FAST_MODEL,
+            "openai/gpt-4.1",
+        ]));
+        let services = RegisteredOrchestrationTargets::new(vec![TrustedTarget {
             target: fixture.manager.root().unwrap(),
             template,
         }]);
-        services.models = Ok(vec![
-            support::model_id(UPDATED_MODEL),
-            support::model_id(FAST_MODEL),
-            support::model_id("openai/gpt-4.1"),
-        ]);
         handle.install_orchestration_services(Arc::new(services));
         fixture._host.wait_for_worker_barrier_for_test();
         assert_eq!(

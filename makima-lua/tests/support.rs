@@ -755,8 +755,8 @@ impl RestartHost {
         let services = Arc::new_cyclic(|services| {
             let (child_config, child_completion) =
                 child_persistence("restart fixture", services.clone(), checkpoint);
-            let services = AgentOrchestration::new(Arc::default()).with_completion(Arc::new(
-                move |target, history| {
+            let services =
+                AgentOrchestration::default().with_completion(Arc::new(move |target, history| {
                     if target.id() != root_id {
                         return child_completion(target, history);
                     }
@@ -767,8 +767,7 @@ impl RestartHost {
                             .await
                             .map_err(|error| error.to_string())
                     })
-                },
-            ));
+                }));
             services.register_root(
                 root.clone(),
                 Some(Arc::new(move |target, publication| {
@@ -1025,10 +1024,7 @@ pub fn install_root(host: &PluginHost, root: AgentRef, template: ToolContext) ->
         template,
     };
     host.event_handle()
-        .install_orchestration_services(Arc::new(AgentOrchestration::bind_root(
-            Arc::default(),
-            target.clone(),
-        )));
+        .install_orchestration_services(Arc::new(AgentOrchestration::bind_root(target.clone())));
     host.wait_for_worker_barrier_for_test();
     target
 }

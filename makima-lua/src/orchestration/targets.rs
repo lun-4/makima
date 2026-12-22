@@ -1,4 +1,3 @@
-use arc_swap::ArcSwapOption;
 use makima_agent::actor::ActorIdentity;
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::manager::AgentIncarnation;
@@ -11,7 +10,7 @@ use makima_agent::{
 };
 use makima_commands::CommandInvocation;
 use makima_domain::LockExt;
-use makima_providers::{Message, Model, ModelId};
+use makima_providers::Message;
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::sessions::HistorySnapshot;
 use std::sync::{Arc, Mutex};
@@ -45,9 +44,9 @@ struct Targets {
     reactivator: Option<Arc<dyn AgentReactivator>>,
 }
 
+#[derive(Default)]
 pub struct AgentOrchestration {
     targets: Mutex<Targets>,
-    models: Arc<ArcSwapOption<Vec<ModelId>>>,
     completion: Option<TurnCompletion>,
 }
 
@@ -56,17 +55,9 @@ fn same_agent(left: &AgentRef, right: &AgentRef) -> bool {
 }
 
 impl AgentOrchestration {
-    pub fn new(models: Arc<ArcSwapOption<Vec<ModelId>>>) -> Self {
-        Self {
-            targets: Mutex::new(Targets::default()),
-            models,
-            completion: None,
-        }
-    }
-
-    pub fn bind_root(models: Arc<ArcSwapOption<Vec<ModelId>>>, root: TrustedTarget) -> Self {
+    pub fn bind_root(root: TrustedTarget) -> Self {
         let target = root.target.clone();
-        let services = Self::new(models);
+        let services = Self::default();
         services.register_root(root, None);
         services.select(Some(target));
         services
@@ -373,18 +364,5 @@ impl OrchestrationServices for AgentOrchestration {
             .find(|root| root.target.target.same_manager(target))
             .and_then(|root| root.commands.clone())
             .ok_or_else(|| NO_COMMAND_RUNNER.into())
-    }
-
-    fn available_models(&self, target: &AgentRef) -> Result<Vec<Model>, String> {
-        let template = self.template(target)?;
-        let models = self
-            .models
-            .load_full()
-            .ok_or("host model catalog is unavailable")?;
-        Ok(models
-            .iter()
-            .filter(|model| template.model_policy.allows(model))
-            .filter_map(|model| template.providers.model(model).ok())
-            .collect())
     }
 }

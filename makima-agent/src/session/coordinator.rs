@@ -1,6 +1,6 @@
 use makima_domain::LockExt;
 use makima_providers::PreparedProvider;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -2593,24 +2593,18 @@ async fn update_model_values(
         .iter()
         .find(|option| option.definition.id.as_ref() == MODEL_OPTION_ID)
         .ok_or_else(|| SessionOptionError::UnknownId(Arc::from(MODEL_OPTION_ID)))?;
-    let mut values = Vec::with_capacity(specs.len() + 1);
-    if !specs.iter().any(|spec| spec == &current.current_value) {
-        values.push(SessionOptionValue {
-            value: Arc::clone(&current.current_value),
-            name: Arc::clone(&current.current_value),
-        });
-    }
-    for spec in specs {
-        if !values
-            .iter()
-            .any(|value: &SessionOptionValue| value.value == spec)
-        {
-            values.push(SessionOptionValue {
-                name: Arc::clone(&spec),
-                value: spec,
-            });
-        }
-    }
+    let unlisted =
+        (!specs.contains(&current.current_value)).then(|| Arc::clone(&current.current_value));
+    let mut seen = HashSet::with_capacity(specs.len() + 1);
+    let values: Vec<_> = unlisted
+        .into_iter()
+        .chain(specs)
+        .filter(|spec| seen.insert(Arc::clone(spec)))
+        .map(|spec| SessionOptionValue {
+            name: Arc::clone(&spec),
+            value: spec,
+        })
+        .collect();
     let mut definition = current.definition.clone();
     definition.values = values.into();
     definition.initial_value = Arc::clone(&current.current_value);

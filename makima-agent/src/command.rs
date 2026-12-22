@@ -214,7 +214,7 @@ impl makima_commands::CommandHost for SessionCommandHost {
             HostRequest::Context(context) => {
                 let response = match context {
                     HostContextRequest::Models => HostContextResponse::Models(
-                        self.providers.offline_ids(read.model_policy()).into(),
+                        self.providers.listed_models(read.model_policy()).into(),
                     ),
                     HostContextRequest::ThemeNames => HostContextResponse::Unavailable,
                     HostContextRequest::WorkingDirectory => {
