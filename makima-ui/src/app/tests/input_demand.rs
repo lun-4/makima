@@ -3,6 +3,10 @@ use super::*;
 use makima_lua::BarScope;
 use test_case::test_case;
 
+const PROMPT_WIDTH: u16 = 80;
+/// The columns a prompt [`PROMPT_WIDTH`] wide leaves an agent's name beside its
+/// borders, indent and label.
+const NAME_ROOM: usize = PROMPT_WIDTH as usize - 2 - 2 - "agent ".len();
 const BOTTOM_BAR_HANDLE: u32 = 1;
 const BOTTOM_BAR_TEXT: &str = "BOTTOMBAR";
 
@@ -120,6 +124,23 @@ fn agent_name_never_hides_what_a_permission_asks(name: String) {
             "{label}: {rows:#?}"
         );
     }
+}
+
+/// The name takes its whole row and is cut only when it needs more.
+#[test_case(NAME_ROOM, NAME_ROOM ; "fits_exactly")]
+#[test_case(NAME_ROOM + 1, NAME_ROOM - 1 ; "one_column_too_long")]
+fn agent_name_is_cut_only_when_the_row_is_full(length: usize, shown: usize) {
+    let mut app = app_with_subagent();
+    app.chats[1].name = "n".repeat(length);
+    let mut demand = bash_perm_demand();
+    let agent = app.chats[1].agent_id.unwrap();
+    demand.perm.as_mut().unwrap().ask = AnswerRouter::default().register(agent).key();
+    assert!(!app.begin_input_demand(demand));
+
+    let rows = rendered_rows(&mut app, PROMPT_WIDTH, 24);
+    let cut = if shown < length { "…" } else { "" };
+    let expected = format!("agent {}{cut}", "n".repeat(shown));
+    assert!(rows.iter().any(|row| row.contains(&expected)), "{rows:#?}");
 }
 
 #[test]

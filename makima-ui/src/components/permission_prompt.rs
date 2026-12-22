@@ -21,9 +21,8 @@ use crate::theme;
 use crate::wrap::{Measure, index_at};
 
 const GUIDANCE_PREFIX: &str = "  guide ";
-/// The columns an agent's name takes at most. The model writes the name, and a
-/// long one would push the tool and scope out of view.
-const MAX_ASKER_WIDTH: usize = 40;
+const INDENT: &str = "  ";
+const ASKER_LABEL: &str = "agent ";
 
 const HINT_ALLOW_ROW: &[(&str, &str)] = &[
     ("y", "Allow"),
@@ -298,14 +297,10 @@ impl PermissionPrompt {
         let value_style = Style::new().fg(t.foreground);
 
         let mut lines = vec![Line::raw("")];
-        let asker = asker.map(|name| {
-            let name = truncate::one_line(name);
-            let name = truncate::ellipsize_end(&name, MAX_ASKER_WIDTH, truncate::ELLIPSIS);
-            ("agent ", name.into_owned())
-        });
+        let asker = asker.map(|name| (ASKER_LABEL, name.to_owned()));
         for (label, value) in asker.into_iter().chain([("tool  ", tool.to_string())]) {
             lines.push(Line::from(vec![
-                Span::raw("  "),
+                Span::raw(INDENT),
                 Span::styled(label, label_style),
                 Span::styled(value, value_style),
             ]));
@@ -313,7 +308,7 @@ impl PermissionPrompt {
         for (i, s) in scopes.iter().enumerate() {
             let label = if i == 0 { "scope " } else { "    + " };
             lines.push(Line::from(vec![
-                Span::raw("  "),
+                Span::raw(INDENT),
                 Span::styled(label, label_style),
                 Span::styled(s.clone(), value_style),
             ]));
@@ -323,7 +318,7 @@ impl PermissionPrompt {
             for (i, g) in allow_scopes.iter().enumerate() {
                 let label = if i == 0 { "allow " } else { "    + " };
                 lines.push(Line::from(vec![
-                    Span::raw("  "),
+                    Span::raw(INDENT),
                     Span::styled(label, label_style),
                     Span::styled(g.clone(), value_style),
                 ]));
@@ -434,7 +429,8 @@ impl PermissionPrompt {
         frame.render_widget(block, area);
         frame.render_widget(Block::default().style(Style::new().bg(t.background)), inner);
 
-        let body = self.body_lines(asker);
+        let asker = asker.map(|name| fit_asker(name, inner.width));
+        let body = self.body_lines(asker.as_deref());
         let guidance_start = {
             let mut measure = Measure::new(inner.width);
             let mut row = 0u16;
@@ -560,11 +556,20 @@ impl PermissionPrompt {
 
     pub fn height(&self, width: u16, asker: Option<&str>) -> u16 {
         let inner_width = width.saturating_sub(2);
-        let body_rows = Paragraph::new(self.body_lines(asker))
+        let asker = asker.map(|name| fit_asker(name, inner_width));
+        let body_rows = Paragraph::new(self.body_lines(asker.as_deref()))
             .wrap(Wrap { trim: false })
             .line_count(inner_width) as u16;
         body_rows + self.hint_rows().len() as u16 + 3
     }
+}
+
+/// {name} cut to what one row {width} columns wide has room for. The model
+/// writes the name, and one that wraps could push the tool and scope out of
+/// view.
+fn fit_asker(name: &str, width: u16) -> String {
+    let room = usize::from(width).saturating_sub(INDENT.len() + ASKER_LABEL.len());
+    truncate::ellipsize_end(&truncate::one_line(name), room, truncate::ELLIPSIS).into_owned()
 }
 
 fn render_hints(
