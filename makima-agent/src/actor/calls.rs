@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 
-use makima_domain::LockExt;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_storage::session_state::{
     StateChange, StoredCall, StoredCallOp, StoredCallResult, StoredCallStatus,

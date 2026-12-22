@@ -55,6 +55,7 @@ use crate::components::messages::labels::MessageLabels;
 use crate::components::model_picker::{ModelPicker, ModelPickerAction};
 use crate::components::permission_prompt::PermissionPrompt;
 use crate::components::plan_form::{PlanForm, PlanFormAction};
+use crate::components::question_form::{QuestionAction, QuestionForm};
 use crate::components::scrollbar;
 use crate::components::search_modal::{SearchAction, SearchModal};
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
@@ -74,17 +75,15 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind as CrosstermKeyEventKind, KeyModifiers, MouseEvent,
 };
 use makima_agent::actor::EffectiveAgentConfig;
-use makima_agent::permissions::PermissionManager;
 #[cfg(test)]
 use makima_agent::permissions::PermissionSnapshot;
+use makima_agent::permissions::{PermissionAnswer, PermissionManager};
 use makima_agent::rewind::RewindGuard;
-use makima_agent::session::{AnswerKey, AnswerRouter};
 use makima_agent::tools::ToolFilter;
 use makima_agent::{
-    ActorWorkKind, AgentConfig, AgentEvent, AgentId, AgentInput, AgentMode, AgentRef,
-    CompactionStatus, Envelope, GraphLifecycle, ImageMediaType, ImageSource, McpConfigErrors,
-    McpPromptRef, McpSnapshotReader, Post, SharedBuf, SharedMessages, SubagentInfo, ToolDoneEvent,
-    ToolOutput,
+    ActorWorkKind, AgentActorHandle, AgentConfig, AgentEvent, AgentId, AgentInput, AgentMode,
+    CompactionStatus, Envelope, ImageMediaType, ImageSource, McpConfigErrors, McpPromptRef,
+    McpSnapshotReader, Post, SharedBuf, SubagentInfo, ToolDoneEvent, ToolOutput,
 };
 #[cfg(test)]
 use makima_commands::CommandOutcome;
@@ -100,9 +99,10 @@ use makima_domain::add_cost;
 use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
 use makima_lua::orchestration::PinnedCommandTarget;
 use makima_lua::{
-    BarReader, BarSnapshot, BuiltinAction, CompletionCtx, FloatConfig, HintReader, HintSnapshot,
-    ItemSpec, KeymapReader, LuaPort, Split, ToastEntry, ToastEvent, ToastReader, ToastSnapshot,
-    WinCommand, WinEvent, WinView, normalize_key,
+    AgentLifecycle, AnswerKey, AskAnswer, AskNews, Asked, AskedFor, BarReader, BarSnapshot,
+    BuiltinAction, CompletionCtx, FloatConfig, HintReader, HintSnapshot, InputState, ItemSpec,
+    KeymapReader, LuaPort, SessionClient, Split, ToastEntry, ToastEvent, ToastReader,
+    ToastSnapshot, TurnStatus, WinCommand, WinEvent, WinView, normalize_key,
 };
 #[cfg(test)]
 use makima_providers::Model;
@@ -130,8 +130,9 @@ const SUBAGENT_IDLE_STATUS: Status = Status::Idle;
 #[cfg(test)]
 use crate::chat::{COMPLETION_PREVIEW_CHARS, COMPLETION_TRUNCATED};
 
+use queue::InputTarget;
 #[cfg(test)]
-pub(crate) use crate::agent::QueuedMessage;
+pub(crate) use queue::QueuedMessage;
 
 pub(crate) use mode::{Mode, PlanState, PlanTrigger};
 #[cfg(test)]
@@ -156,6 +157,7 @@ const FLASH_CANCEL: &str = "Press esc again to stop...";
 const FLASH_REWIND: &str = "Press esc again to rewind...";
 const ESC_HINT_KEY: &str = "esc_hint";
 pub(crate) const RUN_ERROR_KEY: &str = "run_error";
+const UNSHOWABLE_QUESTION: &str = "This question cannot be shown";
 const AUTH_EXPIRED_MSG: &str =
     "Token expired. Run `makima auth login` in another terminal, then press Enter to retry.";
 const FLASH_NO_AGENT_CHAT: &str = "Agent chat is unavailable";
@@ -361,6 +363,7 @@ pub enum Msg {
     Mouse(MouseEvent),
     Scroll { column: u16, row: u16, delta: i32 },
     Agent(Box<Envelope>),
+    Ask(AskNews),
 }
 
 /// The two input-demanding surfaces that can be deferred.
@@ -380,8 +383,13 @@ pub(crate) struct PermissionPayload {
     is_subagent: bool,
 }
 
+/// The form of the `question` tool, with what the user filled in so far.
+pub(crate) struct OpenQuestion {
+    ask: AnswerKey,
+    form: QuestionForm,
+}
+
 /// One entry in the input-arbitration queue. FIFO: only the head can activate.
-#[derive(Debug, Clone)]
 pub(crate) struct InputDemand {
     kind: InputKind,
     blocked_by_modal: bool,
@@ -389,6 +397,16 @@ pub(crate) struct InputDemand {
     /// idle timer. Auto-deferrals keep this `false`.
     hold_until_submit: bool,
     perm: Option<PermissionPayload>,
+    /// `None` when a plugin's own window asks.
+    question: Option<Box<OpenQuestion>>,
+}
+
+impl InputDemand {
+    /// `None` when a plugin's own window asks.
+    fn ask(&self) -> Option<AnswerKey> {
+        let question = self.question.as_ref().map(|question| question.ask);
+        self.perm.as_ref().map(|perm| perm.ask).or(question)
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -429,6 +447,8 @@ pub struct App {
     pub(super) file_picker: FilePickerModal,
     pub(super) file_completion: FileCompletionMenu,
     pub(super) permission_prompt: PermissionPrompt,
+    /// The form on screen. A deferred one waits in `input_queue`.
+    pub(super) question: Option<Box<OpenQuestion>>,
     pub(super) plan_form: PlanForm,
     plan_form_target: Option<AgentId>,
     plan_forms: HashMap<Option<AgentId>, (PlanForm, bool)>,
@@ -448,8 +468,9 @@ pub struct App {
     pub exit_request: ExitRequest,
     pub(crate) exit_on_done: bool,
     pub(crate) queue: MessageQueue,
-    pub answers: Option<AnswerRouter>,
     pub(crate) root_agent: Option<makima_agent::AgentRef>,
+    /// Knows the root's config, also after the root closed.
+    pub(crate) root_actor: Option<AgentActorHandle>,
     pending_auth: VecDeque<AnswerKey>,
     pub(crate) run_id: u64,
     /// The model the in-flight turn started on. A turn captures its provider
@@ -491,7 +512,10 @@ pub struct App {
     pub(crate) theme_provider: Arc<dyn ThemesProvider>,
     pub(crate) available_models: Arc<ArcSwapOption<Vec<ModelId>>>,
     model_picker_models: Arc<ArcSwapOption<Vec<ModelId>>>,
-    pub(crate) shared_history: Option<SharedMessages>,
+    /// Feeds the projection; a fixture without one reads its own journal.
+    pub(crate) session_client: Option<SessionClient>,
+    /// The draft on its way to the projection.
+    pub(super) sent_draft: Option<String>,
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
     /// The stored recent models while they load off the UI thread.
     stored_recents: Option<flume::Receiver<Vec<ModelId>>>,
@@ -499,6 +523,15 @@ pub struct App {
     trust_grant: Option<flume::Receiver<Result<TrustQuestion, String>>>,
     #[cfg(test)]
     fixture_journal: Option<Arc<SessionJournal>>,
+    /// Tells how agents stand in a fixture that has no `session_client`.
+    #[cfg(test)]
+    fixture_input: Option<SessionClient>,
+    /// Parent of the children a fixture spawns.
+    #[cfg(test)]
+    fixture_root: Option<makima_agent::AgentRef>,
+    /// Where the agents of a fixture ask.
+    #[cfg(test)]
+    fixture_asks: Option<tests::AskFixture>,
     /// Every notice raised, for tests to assert on.
     #[cfg(test)]
     notices: Vec<Notice>,
@@ -676,6 +709,7 @@ impl App {
             file_picker: FilePickerModal::new(),
             file_completion: FileCompletionMenu::new(),
             permission_prompt: PermissionPrompt::new(),
+            question: None,
             plan_form: PlanForm::new(),
             plan_form_target: None,
             plan_forms: HashMap::new(),
@@ -692,8 +726,8 @@ impl App {
             exit_request: ExitRequest::None,
             exit_on_done: false,
             queue: MessageQueue::default(),
-            answers: None,
             root_agent: None,
+            root_actor: None,
             pending_auth: VecDeque::new(),
             run_id: 0,
             run_model: None,
@@ -719,12 +753,19 @@ impl App {
             theme_provider,
             available_models,
             model_picker_models,
-            shared_history: None,
+            session_client: None,
+            sent_draft: None,
             image_paste_rx: vec![],
             stored_recents: Some(stored_recents),
             trust_grant: None,
             #[cfg(test)]
             fixture_journal: None,
+            #[cfg(test)]
+            fixture_input: None,
+            #[cfg(test)]
+            fixture_root: None,
+            #[cfg(test)]
+            fixture_asks: None,
             #[cfg(test)]
             notices: Vec::new(),
             message_labels: MessageLabels::new(lua_event_handle.clone()),
@@ -863,8 +904,9 @@ impl App {
 
     /// The root's committed config, or the seed before the root is bound.
     pub(crate) fn root_config(&self) -> Arc<makima_agent::EffectiveAgentConfig> {
-        self.queue
-            .root_config()
+        self.root_actor
+            .as_ref()
+            .and_then(AgentActorHandle::effective_config)
             .unwrap_or_else(|| Arc::clone(&self.seed_config))
     }
 
@@ -940,23 +982,25 @@ impl App {
         self.chat_streaming(self.active_chat)
     }
 
+    /// A queued prompt counts too: it was sent, and runs any moment.
     fn focused_can_cancel(&self) -> bool {
         self.focused_streaming()
-            || self.focused_compacting()
-            || self
-                .focused_input_target()
-                .is_some_and(|target| target.input_held())
+            || self.focused_input().is_some_and(|input| {
+                input.status != TurnStatus::Idle || input.held || !input.queue.is_empty()
+            })
     }
 
-    fn focused_compacting(&self) -> bool {
-        self.focused_input_target()
-            .and_then(|target| target.actor().ok())
-            .is_some_and(|actor| {
-                matches!(
-                    actor.snapshot().status,
-                    makima_agent::actor::ActorStatus::Compacting(_)
-                )
-            })
+    /// How the focused agent stands towards new input.
+    fn focused_input(&self) -> Option<Arc<InputState>> {
+        self.queue.input(self.selected_agent_id()?)
+    }
+
+    /// How {agent} stands. A fixture without a session has no say.
+    fn agent_input(&self, agent: AgentId) -> Option<Arc<InputState>> {
+        let client = self.session_client.as_ref();
+        #[cfg(test)]
+        let client = client.or(self.fixture_input.as_ref());
+        client?.input(agent)
     }
 
     fn status_for_chat(&self, chat_idx: usize) -> &Status {
@@ -1326,12 +1370,7 @@ impl App {
     pub(crate) fn sync_focused_queue(&mut self) {
         self.sync_focused_plan_form();
         let id = self.selected_agent_id();
-        let actor = self
-            .command_runtime
-            .target_agent(&self.command_target)
-            .filter(|target| Some(target.id()) == id)
-            .and_then(|target| target.actor().ok());
-        self.queue.select(id, !self.is_main_chat(), actor);
+        self.queue.select(id, !self.is_main_chat());
     }
 
     pub fn update(&mut self, msg: Msg) -> Vec<Action> {
@@ -1373,6 +1412,10 @@ impl App {
                 vec![]
             }
             Msg::Agent(envelope) => self.handle_agent_event(*envelope),
+            Msg::Ask(news) => {
+                self.handle_ask(news);
+                vec![]
+            }
         };
         self.sync_plan_form_target();
         // A modal-closing key or an answered permission yields the next demand
@@ -1389,9 +1432,9 @@ impl App {
         actions
     }
 
-    fn send_answer(&self, ask: AnswerKey, answer: String) {
-        if let Some(answers) = &self.answers {
-            let _ = answers.answer(ask, answer);
+    fn answer(&self, ask: AnswerKey, answer: AskAnswer) {
+        if let Some(session) = self.queue.session() {
+            session.answer(ask, answer);
         }
     }
 
@@ -1403,36 +1446,13 @@ impl App {
     }
 
     fn agent_closed(&self, id: AgentId) -> bool {
-        if let Some(root) = &self.root_agent {
-            let manager = root.manager();
-            if let Ok(node) = manager.node(id) {
-                return matches!(
-                    node.graph_lifecycle,
-                    GraphLifecycle::Closing
-                        | GraphLifecycle::Closed
-                        | GraphLifecycle::Retired
-                        | GraphLifecycle::Removed
-                );
-            }
-            if let Some(record) = manager.journal().agent(id) {
-                return record.lifecycle != StoredAgentLifecycle::Open;
-            }
+        if let Some(input) = self.agent_input(id) {
+            return input.lifecycle.is_over();
         }
         self.state
             .projection
-            .agent_revisions
-            .iter()
-            .rev()
-            .find_map(|(_, record)| (record.id == id).then_some(record))
+            .agent_record(id)
             .is_some_and(|record| record.lifecycle != StoredAgentLifecycle::Open)
-    }
-
-    fn focused_input_target(&self) -> Option<AgentRef> {
-        let id = self.selected_agent_id()?;
-        self.command_runtime
-            .target_agent(&self.command_target)
-            .filter(|target| target.id() == id)
-            .or_else(|| self.root_agent.as_ref()?.manager().lookup(id).ok())
     }
 
     pub(super) fn scroll_content_len(&self, owner: ScrollOwner) -> Option<u16> {
@@ -1466,6 +1486,10 @@ impl App {
                 .is_open()
                 .then(|| self.btw_modal.content_len()),
             ScrollOwner::Float(id) => self.float_mgr.content_len(id),
+            ScrollOwner::Question => self
+                .question
+                .as_ref()
+                .map(|question| question.form.content_len()),
         }
     }
 
@@ -1487,6 +1511,10 @@ impl App {
             ScrollOwner::Help => self.help_modal.scroll_line(),
             ScrollOwner::Btw => self.btw_modal.scroll_line(),
             ScrollOwner::Float(id) => self.float_mgr.scroll_line(id).unwrap_or(0),
+            ScrollOwner::Question => self
+                .question
+                .as_ref()
+                .map_or(0, |question| question.form.scroll_line()),
         }
     }
 
@@ -1509,14 +1537,32 @@ impl App {
             ScrollOwner::Help => self.help_modal.scroll_to_line(line),
             ScrollOwner::Btw => self.btw_modal.scroll_to_line(line),
             ScrollOwner::Float(id) => self.float_mgr.scroll_to_line(id, line),
+            ScrollOwner::Question => {
+                if let Some(question) = &mut self.question {
+                    question.form.scroll_to_line(line);
+                }
+            }
         }
     }
 
-    fn answer_permission(&mut self, answer: makima_agent::permissions::PermissionAnswer) {
-        if let Some(ask) = self.permission_prompt.answer_key().cloned() {
-            self.send_answer(ask, answer.encode());
+    fn answer_permission(&mut self, answer: PermissionAnswer) {
+        if let Some(ask) = self.permission_prompt.answer_key() {
+            self.answer(ask, AskAnswer::Permission(answer));
         }
         self.permission_prompt.close();
+    }
+
+    fn act_on_question(&mut self, act: impl FnOnce(&mut QuestionForm) -> QuestionAction) {
+        let answer = self
+            .question
+            .as_mut()
+            .and_then(|question| act(&mut question.form).into_answer());
+        if let Some(answer) = answer
+            && let Some(question) = self.question.take()
+        {
+            self.active_input = None;
+            self.answer(question.ask, AskAnswer::Answers(answer));
+        }
     }
 
     pub(super) fn dispatch_click(&mut self, target: ClickTarget, pos: Position) -> Vec<Action> {
@@ -1568,6 +1614,10 @@ impl App {
             }
             ClickTarget::PermissionGuidance => {
                 self.permission_prompt.click_guidance(pos);
+                vec![]
+            }
+            ClickTarget::Question => {
+                self.act_on_question(|form| form.click(pos));
                 vec![]
             }
             ClickTarget::CompletionRow { grid, index } => {
@@ -1867,6 +1917,11 @@ impl App {
             Surface::Help => self.help_modal.scroll(delta),
             Surface::Btw => self.btw_modal.scroll(delta),
             Surface::Float(id) => self.float_mgr.scroll_window(id, delta),
+            Surface::Question => {
+                if let Some(question) = &mut self.question {
+                    question.form.scroll(delta);
+                }
+            }
             _ => {}
         }
     }
@@ -2214,6 +2269,10 @@ impl App {
         }
         if self.btw_modal.is_open() {
             self.btw_modal.handle_key(key);
+            return Some(vec![]);
+        }
+        if self.form_active() {
+            self.act_on_question(|form| form.handle_key(key));
             return Some(vec![]);
         }
         if self.float_mgr.is_focused() && self.float_mgr.handle_key(key) {
@@ -2939,9 +2998,8 @@ impl App {
             .iter()
             .map(String::as_str)
             .eq([""])
-            && let Some(journal) = self.journal()
         {
-            journal.set_draft(None);
+            self.save_draft(String::new());
         }
     }
 
@@ -2950,7 +3008,7 @@ impl App {
         // panel re-promotes once the user has placed their message.
         self.submit_released = true;
         if let Some(ask) = self.pending_auth.pop_front() {
-            self.send_answer(ask, String::new());
+            self.answer(ask, AskAnswer::LoggedIn);
             self.accept_submission(&sub);
             return vec![];
         }
@@ -2978,14 +3036,12 @@ impl App {
                 self.notify(Notice::error(queue::NO_SUBAGENT_ERR));
                 return vec![];
             }
-            if let Some(target) = self.focused_input_target()
-                && target
-                    .snapshot()
-                    .is_ok_and(|node| node.graph_lifecycle == GraphLifecycle::Dormant)
+            if let Some(input) = self.focused_input()
+                && input.lifecycle == AgentLifecycle::Dormant
             {
                 self.input_wake_pending = true;
                 return vec![Action::WakeForInput {
-                    target,
+                    agent: input.agent,
                     submission: sub,
                 }];
             }
@@ -3033,24 +3089,24 @@ impl App {
     }
 
     fn handle_cancel(&mut self) -> Vec<Action> {
-        let Some(target) = self
-            .command_runtime
-            .target_agent(&self.command_target)
-            .filter(|target| Some(target.id()) == self.selected_agent_id())
-        else {
+        let target = self
+            .focused_input()
+            .filter(|input| input.lifecycle == AgentLifecycle::Live)
+            .map(|input| input.agent);
+        let (Some(target), Some(session)) = (target, self.queue.session().cloned()) else {
             self.notify(Notice::error(queue::NO_SUBAGENT_ERR));
             return Vec::new();
         };
-        let run_id = self.run_id;
-        let (_, fence) = match target.manager().local_cancel(target.id(), run_id) {
-            Ok(cut) => cut,
+        let fence = match session.cancel(target, self.run_id) {
+            Ok(fence) => fence,
             Err(error) => {
-                self.notify(Notice::error(error.to_string()));
+                self.notify(Notice::error(error));
                 return Vec::new();
             }
         };
-        self.clear_agent_auth(target.id());
-        self.shell.cancel_for(target.id());
+        for command in self.shell.running(target) {
+            session.cancel_shell(command);
+        }
         self.active_chat().flush();
         self.active_chat().cancel_in_progress();
         self.active_chat().retry_info = None;
@@ -3061,8 +3117,10 @@ impl App {
         self.run_id = fence;
         self.queue.fence_cancelled_presentations(fence);
         self.close_all_overlays();
-        self.input_queue.clear();
-        self.active_input = None;
+        // An ask goes once its agent gave it up. The children still wait for
+        // theirs.
+        self.input_queue.retain(|demand| demand.ask().is_some());
+        self.reconcile_active();
         self.main_chat()
             .push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
         self.status = Status::Idle;
@@ -3221,7 +3279,6 @@ impl App {
                 }
                 self.stamped_subagent_outcomes
                     .retain(|(agent_id, _)| *agent_id != subagent.agent_id);
-                self.cleanup_subagent_input(subagent.agent_id);
                 if let Some(&chat_idx) = self.agent_chat_index.get(&subagent.agent_id) {
                     self.chats[chat_idx].cancel_in_progress();
                     self.chats[chat_idx].retry_info = None;
@@ -3423,43 +3480,6 @@ impl App {
             return vec![];
         }
 
-        if let ChatEventResult::PermissionRequest { ask, tool, scopes } = result {
-            let demand = InputDemand {
-                kind: InputKind::Permission,
-                blocked_by_modal: self.has_blocking_modal(),
-                hold_until_submit: false,
-                perm: Some(PermissionPayload {
-                    ask,
-                    tool,
-                    scopes,
-                    is_subagent: subagent_agent_id.is_some(),
-                }),
-            };
-            let defer = self.begin_input_demand(demand);
-            if !defer && self.ui_config.bell.permission {
-                self.pending_bell = true;
-            }
-            return vec![];
-        }
-
-        if let ChatEventResult::AuthRequired { ask } = result {
-            if self.pending_auth.contains(&ask) {
-                return vec![];
-            }
-            self.pending_auth.push_back(ask);
-            self.chats[chat_idx].push(DisplayMessage::new(
-                DisplayRole::Error,
-                AUTH_EXPIRED_MSG.into(),
-            ));
-            if chat_idx != 0 {
-                self.main_chat().push(DisplayMessage::new(
-                    DisplayRole::Error,
-                    AUTH_EXPIRED_MSG.into(),
-                ));
-            }
-            return vec![];
-        }
-
         let mut actions = Vec::new();
         if chat_idx == 0 {
             match result {
@@ -3481,9 +3501,7 @@ impl App {
                         self.exit_request = ExitRequest::Error;
                     }
                 }
-                ChatEventResult::AuthRequired { .. }
-                | ChatEventResult::PermissionRequest { .. }
-                | ChatEventResult::QueueItemConsumed { .. } => unreachable!(),
+                ChatEventResult::QueueItemConsumed { .. } => unreachable!(),
                 ChatEventResult::ControlComplete => {
                     self.status = Status::Idle;
                 }
@@ -3505,6 +3523,105 @@ impl App {
         actions
     }
 
+    fn handle_ask(&mut self, news: AskNews) {
+        match news {
+            AskNews::Asked(asked) => self.show_ask(*asked),
+            AskNews::Answered(answered) => {
+                self.drop_ask(answered.ask);
+                self.notify(Notice::info(answered.to_string()));
+            }
+            AskNews::Withdrawn(ask) => self.drop_ask(ask),
+        }
+    }
+
+    /// It belongs to no run the user could have left behind: an agent waits
+    /// until it is answered.
+    fn show_ask(&mut self, asked: Asked) {
+        let Asked {
+            key: ask,
+            subagent,
+            question,
+        } = asked;
+        let is_subagent = subagent.is_some();
+        let chat = subagent
+            .as_ref()
+            .map_or(0, |subagent| self.resolve_or_create_chat(subagent));
+        self.chats[chat].retry_info = None;
+        match question {
+            AskedFor::Permission { tool, scopes } => {
+                let demand = InputDemand {
+                    kind: InputKind::Permission,
+                    blocked_by_modal: self.has_blocking_modal(),
+                    hold_until_submit: false,
+                    perm: Some(PermissionPayload {
+                        ask,
+                        tool,
+                        scopes,
+                        is_subagent,
+                    }),
+                    question: None,
+                };
+                let defer = self.begin_input_demand(demand);
+                if !defer && self.ui_config.bell.permission {
+                    self.pending_bell = true;
+                }
+            }
+            AskedFor::Answers(questions) => match QuestionForm::new(&questions) {
+                Ok(form) => {
+                    self.begin_question(Some(Box::new(OpenQuestion { ask, form })));
+                }
+                Err(error) => {
+                    self.notify(Notice::error(format!("{UNSHOWABLE_QUESTION}: {error}")));
+                    self.answer(ask, AskAnswer::Unshowable(error));
+                }
+            },
+            AskedFor::Login => {
+                self.pending_auth.push_back(ask);
+                let expired = || DisplayMessage::new(DisplayRole::Error, AUTH_EXPIRED_MSG.into());
+                self.chats[chat].push(expired());
+                if is_subagent {
+                    self.main_chat().push(expired());
+                }
+            }
+        }
+    }
+
+    /// Nobody waits for the user to answer {ask} any more.
+    fn drop_ask(&mut self, ask: AnswerKey) {
+        self.pending_auth.retain(|pending| *pending != ask);
+        self.input_queue.retain(|demand| demand.ask() != Some(ask));
+        if self.permission_prompt.answer_key() == Some(ask) {
+            self.permission_prompt.close();
+        }
+        // Cleared here, or a plugin's window that queues would pass for it.
+        if self
+            .question
+            .take_if(|question| question.ask == ask)
+            .is_some()
+        {
+            self.active_input = None;
+        }
+    }
+
+    /// Asks {question}, or what a plugin's own window asks. False when it had
+    /// to queue.
+    fn begin_question(&mut self, question: Option<Box<OpenQuestion>>) -> bool {
+        let defer = self.begin_input_demand(InputDemand {
+            kind: InputKind::Question,
+            blocked_by_modal: self.has_blocking_modal(),
+            hold_until_submit: false,
+            perm: None,
+            question,
+        });
+        if !defer {
+            self.transition_plan(PlanTrigger::InteractivePrompt);
+            if self.ui_config.bell.ask {
+                self.pending_bell = true;
+            }
+        }
+        !defer
+    }
+
     /// Shared `UiAction::OpenWin` path. Returns `true` when the window went
     /// active immediately, `false` when an input demand was queued. Non-input
     /// windows (tool output, panels, centered popups) always return `true`
@@ -3518,23 +3635,11 @@ impl App {
         cmd_rx: flume::Receiver<WinCommand>,
     ) -> bool {
         let is_input_demand = config.needs_input && config.split == Split::Below;
-        let defer = is_input_demand
-            && self.begin_input_demand(InputDemand {
-                kind: InputKind::Question,
-                blocked_by_modal: self.has_blocking_modal(),
-                hold_until_submit: false,
-                perm: None,
-            });
-        let open_focus = if is_input_demand { !defer } else { focus };
+        let active = !is_input_demand || self.begin_question(None);
+        let open_focus = if is_input_demand { active } else { focus };
         self.float_mgr
             .open(buf, config, open_focus, event_tx, cmd_rx);
-        if is_input_demand && !defer {
-            self.transition_plan(PlanTrigger::InteractivePrompt);
-            if self.ui_config.bell.ask {
-                self.pending_bell = true;
-            }
-        }
-        !defer
+        active
     }
 
     fn display_post(&mut self, subagent: Option<&SubagentInfo>, post: &Post) {
@@ -3548,21 +3653,23 @@ impl App {
     }
 
     fn resolve_or_create_chat(&mut self, subagent: &SubagentInfo) -> usize {
-        let name = || {
-            self.root_agent
-                .as_ref()
-                .and_then(|root| root.manager().journal().agent(subagent.agent_id))
-                .map_or_else(
-                    || subagent.name.clone(),
-                    |record| record.label.unwrap_or_else(|| record.id.to_string()),
-                )
-        };
+        let refreshed = self.refresh_session_projection();
+        self.pending_dirty |= Dirty::from(refreshed);
+        let record = self.state.projection.agent_record(subagent.agent_id);
+        let name = record.map_or_else(
+            || subagent.name.clone(),
+            |record| {
+                record
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| record.id.to_string())
+            },
+        );
         let id = &subagent.parent_tool_use_id;
         if let Some(&idx) = self.agent_chat_index.get(&subagent.agent_id) {
             if !self.observed_live_agents.insert(subagent.agent_id) {
                 return idx;
             }
-            let name = name();
             let chat = &mut self.chats[idx];
             chat.name = name;
             chat.model_id = subagent.model.clone();
@@ -3576,7 +3683,6 @@ impl App {
         self.chat_index.entry(id.clone()).or_insert(idx);
         self.agent_chat_index.insert(subagent.agent_id, idx);
         self.observed_live_agents.insert(subagent.agent_id);
-        let name = name();
         self.chats[0].update_tool_summary(id, &name);
         if let Some(ref model) = subagent.model {
             self.chats[0].update_tool_model(id, &model.to_string());
@@ -3907,14 +4013,8 @@ impl App {
                 })
             }),
         };
-        let actor = match admission.actor() {
-            Ok(actor) => actor,
-            Err(error) => {
-                self.notify(Notice::error(error));
-                return vec![];
-            }
-        };
-        if let Err(error) = self.admit_user_turn_on(&admission.target, actor, input, None) {
+        let target = InputTarget::Pinned(admission.incarnation());
+        if let Err(error) = self.admit_user_turn(target, input, None) {
             self.notify(Notice::error(error));
         }
         vec![]
@@ -3962,7 +4062,9 @@ impl App {
         ]
     }
 
-    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 13] {
+    /// What closes without a word. The permission prompt and the question form
+    /// do not: an agent waits for their answer.
+    fn closable_overlays(&mut self) -> [&mut dyn Overlay; 12] {
         [
             &mut self.help_modal,
             &mut self.btw_modal,
@@ -3976,7 +4078,6 @@ impl App {
             &mut self.model_picker,
             &mut self.login_picker,
             &mut self.mcp_picker,
-            &mut self.permission_prompt,
         ]
     }
 
@@ -4001,31 +4102,11 @@ impl App {
             Some(InputKind::Permission) if !self.permission_prompt.is_open() => {
                 self.active_input = None;
             }
-            Some(InputKind::Question) if !self.float_mgr.below_is_input() => {
+            Some(InputKind::Question) if !self.question_active() => {
                 self.active_input = None;
             }
             _ => {}
         }
-    }
-
-    fn clear_agent_auth(&mut self, agent_id: AgentId) {
-        self.pending_auth.retain(|ask| ask.agent_id() != agent_id);
-    }
-
-    fn cleanup_subagent_input(&mut self, agent_id: AgentId) {
-        self.input_queue.retain(|demand| {
-            demand
-                .perm
-                .as_ref()
-                .is_none_or(|perm| perm.ask.agent_id() != agent_id)
-        });
-        if self.permission_prompt.answer_key().map(AnswerKey::agent_id) == Some(agent_id) {
-            self.permission_prompt.close();
-        }
-        self.clear_agent_auth(agent_id);
-        self.reconcile_active();
-        let dirty = self.promote_deferred_if_ready();
-        self.pending_dirty |= dirty;
     }
 
     pub(crate) fn permission_active(&self) -> bool {
@@ -4033,7 +4114,19 @@ impl App {
     }
 
     pub(crate) fn question_active(&self) -> bool {
-        self.active_input == Some(InputKind::Question) && self.float_mgr.below_is_input()
+        self.form_active() || self.question_window_active()
+    }
+
+    /// The `question` tool's form has the keyboard.
+    pub(crate) fn form_active(&self) -> bool {
+        self.active_input == Some(InputKind::Question) && self.question.is_some()
+    }
+
+    /// A plugin's own below-split input window has the keyboard.
+    fn question_window_active(&self) -> bool {
+        self.active_input == Some(InputKind::Question)
+            && self.question.is_none()
+            && self.float_mgr.below_is_input()
     }
 
     pub(crate) fn any_input_active(&self) -> bool {
@@ -4049,14 +4142,15 @@ impl App {
 
     /// The single arbitration entry point. Returns `true` when the demand was
     /// queued (caller must not open/ring/transition); `false` when it went
-    /// active immediately. For a Permission the prompt is opened here on the
-    /// active path; for a Question the caller owns opening the float.
+    /// active immediately. The prompt and the form are opened here on the
+    /// active path; a plugin's window is opened by the caller.
     pub(crate) fn begin_input_demand(&mut self, demand: InputDemand) -> bool {
         if self.is_busy() || self.any_input_active() || !self.input_queue.is_empty() {
             self.input_queue.push_back(demand);
             return true;
         }
         self.active_input = Some(demand.kind);
+        self.question = demand.question;
         if let Some(perm) = demand.perm {
             self.permission_prompt
                 .open_request(perm.ask, perm.tool, perm.scopes, perm.is_subagent);
@@ -4075,13 +4169,13 @@ impl App {
         // A submit arms the release once, even for the auto-idle path; consume
         // it here so it cannot leak into later promotions.
         let released = std::mem::take(&mut self.submit_released);
-        while let Some((kind, blocked_by_modal, hold_until_submit)) = self
+        while let Some((is_ask, blocked_by_modal, hold_until_submit)) = self
             .input_queue
             .front()
-            .map(|d| (d.kind, d.blocked_by_modal, d.hold_until_submit))
+            .map(|d| (d.ask().is_some(), d.blocked_by_modal, d.hold_until_submit))
         {
-            // A queued Question whose float already closed is stale: drop it.
-            if kind == InputKind::Question && !self.float_mgr.below_is_input() {
+            // A queued window that already closed is stale: drop it.
+            if !is_ask && !self.float_mgr.below_is_input() {
                 self.input_queue.pop_front();
                 continue;
             }
@@ -4116,7 +4210,10 @@ impl App {
                 self.ui_config.bell.permission
             }
             InputKind::Question => {
-                self.float_mgr.focus_input_window();
+                self.question = d.question;
+                if self.question.is_none() {
+                    self.float_mgr.focus_input_window();
+                }
                 self.transition_plan(PlanTrigger::InteractivePrompt);
                 self.ui_config.bell.ask
             }
@@ -4159,6 +4256,7 @@ impl App {
                 blocked_by_modal: false,
                 hold_until_submit: true,
                 perm: Some(self.active_permission_payload()),
+                question: None,
             };
             self.permission_prompt.close();
             self.active_input = None;
@@ -4166,13 +4264,17 @@ impl App {
             return true;
         }
         if self.question_active() {
-            self.float_mgr.release_focus();
+            let question = self.question.take();
+            if question.is_none() {
+                self.float_mgr.release_focus();
+            }
             self.active_input = None;
             self.input_queue.push_back(InputDemand {
                 kind: InputKind::Question,
                 blocked_by_modal: false,
                 hold_until_submit: true,
                 perm: None,
+                question,
             });
             return true;
         }
@@ -4190,7 +4292,7 @@ impl App {
                 is_subagent,
                 ..
             } => PermissionPayload {
-                ask: ask.clone(),
+                ask: *ask,
                 tool: tool.clone(),
                 scopes: scopes.clone(),
                 is_subagent: *is_subagent,
@@ -4206,7 +4308,7 @@ impl App {
 
     /// A below-split input window that is *not* the active surface (queued).
     pub(crate) fn below_input_hidden(&self) -> bool {
-        self.float_mgr.below_is_input() && !self.question_active()
+        self.float_mgr.below_is_input() && !self.question_window_active()
     }
 
     /// A manually deferred (Alt+M) input demand is waiting in the queue.
@@ -4215,7 +4317,7 @@ impl App {
     }
 
     pub fn any_overlay_open(&self) -> bool {
-        self.overlays().iter().any(|o| o.is_open())
+        self.form_active() || self.overlays().iter().any(|o| o.is_open())
     }
 
     /// Derived fresh every time rather than snapshotted on open: output can
@@ -4236,7 +4338,7 @@ impl App {
     }
 
     pub fn has_modal_overlay(&self) -> bool {
-        self.overlays().iter().any(|o| o.is_open() && o.is_modal())
+        self.form_active() || self.overlays().iter().any(|o| o.is_open() && o.is_modal())
     }
 
     pub fn close_all_overlays(&mut self) {
@@ -4244,7 +4346,9 @@ impl App {
         self.close_model_picker();
         self.close_command_palette();
         self.file_completion.close();
-        self.overlays_mut().iter_mut().for_each(|o| o.close());
+        self.closable_overlays()
+            .iter_mut()
+            .for_each(|overlay| overlay.close());
     }
 
     pub(crate) fn reconcile_bar(&mut self) -> Dirty {
@@ -4322,14 +4426,11 @@ impl App {
 
     fn sync_message_labels(&mut self) -> Dirty {
         let arrived = self.message_labels.poll();
-        let projection = self.journal().map_or_else(
-            || Arc::clone(&self.state.projection),
-            |journal| journal.projection(),
-        );
-        self.message_labels.observe(&projection);
-        let root = projection.root_agent_id();
+        let refreshed = self.refresh_session_projection();
+        self.message_labels.observe(&self.state.projection);
+        let root = self.state.projection.root_agent_id();
         let labels = &mut self.message_labels;
-        Dirty::from(arrived)
+        Dirty::from(arrived || refreshed)
             | Dirty::any(
                 self.chats
                     .iter_mut()
@@ -4397,6 +4498,12 @@ impl App {
             return;
         }
         if self.help_modal.is_open() || self.btw_modal.is_open() {
+            return;
+        }
+        if self.form_active() {
+            if let Some(question) = &mut self.question {
+                question.form.handle_paste(text);
+            }
             return;
         }
         if self.float_mgr.is_focused() {
@@ -4552,7 +4659,6 @@ impl App {
         self.state.plan = PlanState::None;
         self.main_chat().push(DisplayMessage::plan(content, path));
         self.main_chat().show_user_message(prompt, vec![]);
-        self.queue.set_run_id(run_id);
         self.record_run_start(run_id);
     }
 }

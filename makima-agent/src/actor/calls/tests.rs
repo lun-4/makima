@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_lite::future;
-use makima_domain::LockExt;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_providers::provider::BoxFuture;
 use makima_providers::{

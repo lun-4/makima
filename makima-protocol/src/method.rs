@@ -9,17 +9,65 @@ pub const HELLO: &str = "_makima/hello";
 pub const SYNC: &str = "_makima/sync";
 
 /// Client request: [`SubscribeParams`](crate::subscribe::SubscribeParams).
+/// Sent again in a subscription, only the journal is replayed.
 pub const SUBSCRIBE: &str = "_makima/subscribe";
+/// Client notification that ends a subscription:
+/// [`SessionParams`](crate::subscribe::SessionParams).
+pub const UNSUBSCRIBE: &str = "_makima/unsubscribe";
+/// Worker notification: [`JournalStart`](crate::subscribe::JournalStart).
+pub const JOURNAL_START: &str = "_makima/journal/start";
 /// Worker notification: [`JournalEvent`](crate::subscribe::JournalEvent).
 pub const JOURNAL: &str = "_makima/journal";
+/// Worker notification: [`JournalSaved`](crate::subscribe::JournalSaved).
+pub const JOURNAL_SAVED: &str = "_makima/journal/saved";
+/// Worker notification: [`SessionEventParams`](crate::event::SessionEventParams).
+pub const SESSION_EVENT: &str = "_makima/session/event";
+/// Worker notification: [`RootNewsParams`](crate::event::RootNewsParams).
+pub const SESSION_ROOT: &str = "_makima/session/root";
+/// Client request, answered with `null` once the client got all that happened
+/// in the session before it: [`SessionParams`](crate::subscribe::SessionParams).
+pub const SESSION_SYNC: &str = "_makima/session/sync";
 
-/// Client request: [`QueueListParams`](crate::queue::QueueListParams).
+/// Worker notification: [`InputState`](crate::input::InputState).
+pub const SESSION_INPUT: &str = "_makima/session/input";
+/// Worker notification: [`Admitted`](crate::input::Admitted).
+pub const SESSION_ADMITTED: &str = "_makima/session/admitted";
+/// Worker notification: [`Cancelled`](crate::input::Cancelled).
+pub const SESSION_CANCELLED: &str = "_makima/session/cancelled";
+/// Client request, answered with `null` once the compaction is queued:
+/// [`CompactParams`](crate::input::CompactParams).
+pub const SESSION_COMPACT: &str = "_makima/session/compact";
+/// Client request that moves a running tool call to the background:
+/// [`BackgroundParams`](crate::input::BackgroundParams).
+pub const SESSION_BACKGROUND: &str = "_makima/session/background";
+/// Client request, answered with `null` once the agent takes input:
+/// [`WakeParams`](crate::input::WakeParams).
+pub const SESSION_WAKE: &str = "_makima/session/wake";
+/// Client notification that runs a command of the user:
+/// [`ShellParams`](crate::input::ShellParams).
+pub const SHELL_RUN: &str = "_makima/session/shell/run";
+/// Client notification: [`ShellCancel`](crate::input::ShellCancel).
+pub const SHELL_CANCEL: &str = "_makima/session/shell/cancel";
+/// Worker notification: [`ShellNewsParams`](crate::input::ShellNewsParams).
+pub const SHELL_NEWS: &str = "_makima/session/shell/news";
+/// Client notification: [`DraftParams`](crate::input::DraftParams).
+pub const SESSION_DRAFT: &str = "_makima/session/draft";
+/// Client notification: [`TitleParams`](crate::input::TitleParams).
+pub const SESSION_TITLE: &str = "_makima/session/title";
+
+/// Client request, answered with a [`QueueList`](crate::queue::QueueList):
+/// [`QueueListParams`](crate::queue::QueueListParams).
 pub const QUEUE_LIST: &str = "_makima/queue/list";
-/// Client request: [`QueueRemoveParams`](crate::queue::QueueRemoveParams).
+/// Client request, answered with a
+/// [`QueueRemoveResult`](crate::queue::QueueRemoveResult):
+/// [`QueueRemoveParams`](crate::queue::QueueRemoveParams).
 pub const QUEUE_REMOVE: &str = "_makima/queue/remove";
 
 /// Worker notification: [`ToolBufUpdate`](crate::tool::ToolBufUpdate).
 pub const TOOL_BUF: &str = "_makima/tool/buf";
+/// Client notification, when a diff did not fit:
+/// [`ToolBufResync`](crate::tool::ToolBufResync).
+pub const TOOL_BUF_RESYNC: &str = "_makima/tool/buf/resync";
 /// Client request: [`ToolBodyParams`](crate::tool::ToolBodyParams).
 pub const TOOL_BODY: &str = "_makima/tool/body";
 /// Client notification: [`ToolClick`](crate::tool::ToolClick).
@@ -31,10 +79,18 @@ pub const TOOL_REDRAWN: &str = "_makima/tool/redrawn";
 /// change: [`Appearance`](crate::tool::Appearance).
 pub const APPEARANCE: &str = "_makima/appearance";
 
-/// Worker request to every client: [`QuestionParams`](crate::ask::QuestionParams).
+/// Worker request to every client, answered with a
+/// [`QuestionResult`](crate::ask::QuestionResult):
+/// [`QuestionParams`](crate::ask::QuestionParams).
 pub const QUESTION: &str = "_makima/question";
+/// Worker request to every client, answered with `null` once the login was
+/// renewed: [`AuthRequiredParams`](crate::ask::AuthRequiredParams).
+pub const AUTH_REQUIRED: &str = "_makima/auth/required";
 /// Worker notification to the clients that lost the race: [`Answered`](crate::ask::Answered).
 pub const ANSWERED: &str = "_makima/answered";
+/// Worker notification to the clients that show an ask the session took back:
+/// [`Withdrawn`](crate::ask::Withdrawn).
+pub const ASK_WITHDRAWN: &str = "_makima/ask/withdrawn";
 
 /// Worker notification: [`WindowOpen`](crate::window::WindowOpen).
 pub const WIN_OPEN: &str = "_makima/ui/win/open";

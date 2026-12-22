@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use makima_agent::EffectiveAgentConfig;
-use makima_agent::actor::ActorStatus;
 use makima_lua::{
-    AgentStatus, AgentView, InputPrefix, ModeView, RetryView, SessionView, StorageView,
+    AgentLifecycle, AgentStatus, AgentView, InputPrefix, ModeView, RetryView, SessionView,
+    StorageView, TurnStatus,
 };
 use makima_storage::store::StoreStatus;
 
@@ -146,16 +146,17 @@ impl App {
     }
 
     pub(super) fn chat_streaming(&self, index: usize) -> bool {
-        if let Some(actor) = self.chats[index]
+        let live = self.chats[index]
             .agent_id
-            .and_then(|id| self.root_agent.as_ref()?.manager().actor(id).ok())
-        {
-            return matches!(
-                actor.status(),
-                ActorStatus::Running(_) | ActorStatus::Compacting(_)
-            );
+            .and_then(|id| self.agent_input(id))
+            .filter(|input| input.lifecycle == AgentLifecycle::Live);
+        match live {
+            Some(input) => match input.status {
+                TurnStatus::Running | TurnStatus::Compacting => true,
+                TurnStatus::Idle => false,
+            },
+            None => *self.status_for_chat(index) == Status::Streaming,
         }
-        *self.status_for_chat(index) == Status::Streaming
     }
 
     fn fill_mode(&self, index: usize, config: Option<&EffectiveAgentConfig>, view: &mut ModeView) {

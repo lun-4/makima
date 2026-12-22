@@ -1050,7 +1050,7 @@ fn submit_standalone_model_expands_in_place_no_action() {
     // No ChangeModel: the `@model` path no longer switches the session model.
     assert!(matches!(
         app.submit_prompt(queued_msg("@model:ollama/glm-5 fix the bug")),
-        SubmitOutcome::Started(actions) if actions.is_empty()
+        SubmitOutcome::Started
     ));
     assert_eq!(root_submissions(&app), ["<model:ollama/glm-5> fix the bug"]);
 }

@@ -32,7 +32,9 @@ use makima_domain::Timeouts;
 use makima_domain::id::MakimaId;
 use makima_lua::orchestration::{AgentOrchestration, Discovery, ModelCatalog};
 use makima_lua::ui_sink::UiSink;
-use makima_lua::{BarReader, HintReader, KeymapReader, LuaPort, ToastEvent, ToastReader, UiAction};
+use makima_lua::{
+    AskNews, BarReader, HintReader, KeymapReader, LuaPort, ToastEvent, ToastReader, UiAction,
+};
 use makima_providers::provider::Provider;
 use makima_providers::{Model, ProviderRegistry};
 use makima_storage::StateDir;
@@ -629,7 +631,11 @@ impl<'t> EventLoop<'t> {
 
     fn handle_wake(&mut self, wake: Wake) -> Result<()> {
         match &wake {
-            Wake::Agent(index, _) | Wake::Actor(index, _) | Wake::Shell(index, _) => {
+            Wake::Agent(index, _)
+            | Wake::Ask(index, _)
+            | Wake::Actor(index, _)
+            | Wake::Shell(index, _)
+            | Wake::Changed(index) => {
                 if let Some(runtime) = self.sessions.get_mut(*index) {
                     runtime.view_dirty = true;
                 }
@@ -642,11 +648,14 @@ impl<'t> EventLoop<'t> {
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
             Wake::Ui(action) => self.render(action),
             Wake::Agent(i, envelope) => self.handle_agent(i, envelope),
+            Wake::Ask(i, news) => self.handle_ask(i, news),
             Wake::Actor(i, event) => {
                 self.handle_actor_settlement(i, &event);
                 self.sessions[i].app.handle_actor_event(event)
             }
             Wake::Shell(i, event) => self.sessions[i].app.handle_shell_event(event),
+            // The loop reads the projection and the views before it draws.
+            Wake::Changed(_) => {}
             Wake::Warn(warning) => self.focused_app().notify(Notice::warn(warning)),
             Wake::Command(command) => self.handle_command(command),
             Wake::ProviderChanged => {
@@ -799,9 +808,7 @@ impl<'t> EventLoop<'t> {
                 approvals.push((i, step));
             }
             let mut runtime_dirty = rt.app.sync_writer_warning();
-            while let Ok(commit) = rt.config_commits.try_recv() {
-                runtime_dirty |= Dirty::from(rt.project_config(&commit));
-            }
+            runtime_dirty |= Dirty::from(rt.follow_config());
             let (session_dirty, actions) = tick_session(&mut rt.app, i == self.focused, now);
             runtime_dirty |= session_dirty;
             rt.view_dirty |= runtime_dirty == Dirty::YES;
@@ -824,7 +831,8 @@ impl<'t> EventLoop<'t> {
     /// The actor settled: publish the one identity-bearing queue-settled
     /// notification on the same guaranteed agent channel every other frontend
     /// event uses. The actor already checked emptiness and ticket drain under
-    /// its own lock, so this never races a concurrent push.
+    /// its own lock, so this never races a concurrent push. Work the worker
+    /// started since, such as a mailbox run, settles later in its place.
     fn handle_actor_settlement(&mut self, idx: usize, event: &ActorEvent) {
         let ActorEvent::Idle {
             settled: Some(identity),
@@ -834,6 +842,9 @@ impl<'t> EventLoop<'t> {
             return;
         };
         let rt = &mut self.sessions[idx];
+        if !rt.root_is_free() {
+            return;
+        }
         let _ =
             makima_agent::EventSender::with_identity(rt.handles.agent_tx.clone(), Some(*identity))
                 .send(AgentEvent::QueueSettled);
@@ -872,6 +883,14 @@ impl<'t> EventLoop<'t> {
         }
     }
 
+    fn handle_ask(&mut self, idx: usize, news: AskNews) {
+        let actions = self.sessions[idx].app.update(Msg::Ask(news));
+        self.dispatch(idx, actions);
+        if self.sessions[idx].app.take_pending_bell() {
+            terminal::ring_bell();
+        }
+    }
+
     fn drain_channels(&mut self) -> Result<Dirty> {
         let mut dirty = Dirty::NO;
         // Leftovers beyond the budget are picked up right after the next draw.
@@ -886,7 +905,6 @@ impl<'t> EventLoop<'t> {
         }
 
         self.emit_focus_change();
-        dirty |= self.start_mailbox_runs();
         for runtime in &self.sessions {
             let (manager, id) = runtime.handles.manager_and_root();
             let idle = runtime.quiescent() && runtime.app.exit_request == ExitRequest::None;
@@ -922,29 +940,6 @@ impl<'t> EventLoop<'t> {
             ));
         }
         Ok(dirty)
-    }
-
-    fn start_mailbox_runs(&mut self) -> Dirty {
-        let ready: Vec<_> = self
-            .sessions
-            .iter()
-            .enumerate()
-            .filter_map(|(index, runtime)| {
-                if !runtime.quiescent() {
-                    return None;
-                }
-                let preamble = runtime.handles.claim_mailbox_wake();
-                (!preamble.is_empty()).then_some((index, preamble))
-            })
-            .collect();
-
-        let dirty = Dirty::from(!ready.is_empty());
-        for (index, preamble) in ready {
-            self.sessions[index].view_dirty = true;
-            let actions = self.sessions[index].app.start_mailbox_run(preamble);
-            self.dispatch(index, actions);
-        }
-        dirty
     }
 
     /// The slot the status line, usage panel, and new-session default are
@@ -1082,11 +1077,24 @@ impl<'t> EventLoop<'t> {
             coordinators.push(coordinator);
             // `app` drops at the end of this iteration, closing the
             // channels the agent loop waits on, so `join_all` can finish.
-            tabs.push(handles.manager_and_root().0.journal());
+            tabs.push((handles.events.clone(), app.session_projection()));
             agent_tasks.push(handles.suspend());
         }
         let save_sessions_ms = lap();
         crate::agent::join_all(agent_tasks, AGENT_SHUTDOWN_TIMEOUT);
+        for (client, projection) in &mut tabs {
+            let synced = smol::block_on(bounded_session_op(
+                async {
+                    let _ = client.sync().recv_async().await;
+                    Ok(())
+                },
+                AGENT_SHUTDOWN_TIMEOUT,
+            ));
+            if let Err(error) = synced {
+                warn!(%error, id = %projection.id, "the last records of a session did not arrive");
+            }
+            client.refresh(projection);
+        }
         let retirement_deadline = Instant::now() + RETIREMENT_TIMEOUT;
         self.settle_openings(retirement_deadline);
         let mut unsaved = self.join_retiring(retirement_deadline);
@@ -1120,7 +1128,7 @@ impl<'t> EventLoop<'t> {
         );
         ShutdownReport {
             exit,
-            tabs: tabs.iter().map(|journal| journal.projection()).collect(),
+            tabs: tabs.into_iter().map(|(_, projection)| projection).collect(),
             focused: self.focused,
             unsaved,
             deleted: deleted_sessions,

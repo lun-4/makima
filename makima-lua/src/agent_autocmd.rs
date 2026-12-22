@@ -181,9 +181,7 @@ struct Merge {
 impl Merge {
     fn push_tool(&mut self, tools: &ToolEvents, envelope: Envelope) {
         let journal = tools.root.manager().journal();
-        tools
-            .log
-            .record(&envelope.event, &journal.projection().tool_outputs);
+        tools.log.record(&envelope.event, &journal.projection());
         if !fires(&envelope.event) {
             return;
         }

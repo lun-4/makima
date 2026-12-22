@@ -23,6 +23,7 @@ pub(crate) mod model_picker;
 pub(crate) mod permission_prompt;
 pub(crate) mod plan_form;
 pub(crate) mod progress_bar;
+pub(crate) mod question_form;
 pub mod queue_panel;
 pub(crate) mod scrollbar;
 pub(crate) mod search_modal;
@@ -39,9 +40,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{KeyEvent, KeyModifiers};
-use makima_agent::{
-    AgentId, AgentInput, AgentRef, BufferSnapshot, PostLevel, ToolInput, ToolOutput,
-};
+use makima_agent::{AgentId, BufferSnapshot, PostLevel, ToolInput, ToolOutput};
 use makima_domain::id::MakimaId;
 use makima_lua::orchestration::PinnedCommandTarget;
 use makima_providers::{ImageSource, ModelId, ModelSelectionPatch, ModelTier};
@@ -127,11 +126,10 @@ pub struct SessionReplacementRequest {
 }
 
 pub enum Action {
-    SendMessage(Box<AgentInput>),
     RunKeybind(u64),
     ManualExit,
     WakeForInput {
-        target: AgentRef,
+        agent: AgentId,
         submission: Submission,
     },
     ShellCommand {

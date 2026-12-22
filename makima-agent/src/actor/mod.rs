@@ -142,8 +142,31 @@ pub struct SubmissionPresentation {
     /// When set, admission uses it verbatim instead of allocating one, because
     /// the app has already drawn (or will draw) the bubble under that id.
     pub id: Option<u64>,
+    /// The last presentation a frontend showed that shows no run now. Unless
+    /// held input or a compaction goes first, the submission starts a run
+    /// there: it gets a later presentation, or that of the turn it joins.
+    pub after: Option<u64>,
+    /// With `after`, only as far as the submission starts a run.
     pub already_displayed: bool,
     pub mcp_startup_notice: Option<usize>,
+}
+
+/// What became of a submission.
+pub struct Admission {
+    pub ticket: TurnTicket,
+    /// The open turn's it joined, or the new turn's.
+    pub presentation: u64,
+    /// See [`SubmissionPresentation::after`].
+    pub starting: bool,
+}
+
+/// How an actor stands towards new input.
+pub struct ActorInput {
+    pub status: ActorStatus,
+    pub held: bool,
+    pub compaction_pending: bool,
+    pub presentation: u64,
+    pub queue: Vec<PendingQueueEntry>,
 }
 
 #[derive(Clone)]
@@ -202,6 +225,7 @@ use crate::agent::isolated_turn::{IsolatedPrompt, IsolatedSnapshot, IsolatedTurn
 use crate::agent::request_inputs::{RequestAssembler, RequestAssembly, RequestInputs};
 use crate::agent::{TurnAdmissionSnapshot, resolve_prompt_inputs};
 use crate::context::ContextPolicy;
+use crate::input_watch::WatchedMutex;
 use crate::journal::{JournalChange, JournalCommit, JournalIncarnation, SessionJournal};
 use crate::manager::WorkReservation;
 use crate::state::StateAccess;
@@ -270,7 +294,7 @@ pub(crate) struct ActorInner {
     pub(crate) identity: ActorIdentity,
     #[cfg(debug_assertions)]
     pub(crate) checkpoints: Checkpoints<ActorCheckpoint>,
-    pub(crate) state: Mutex<ActorState>,
+    pub(crate) state: WatchedMutex<ActorState>,
     pub(crate) policy_changed: Event,
     /// Notified each time the runner has run out of work.
     pub(crate) drained: Event,
@@ -1402,7 +1426,14 @@ impl AgentActorHandle {
             identity: ActorIdentity::default(),
             #[cfg(debug_assertions)]
             checkpoints: Checkpoints::default(),
-            state: Mutex::new(ActorState::idle(initial_config)),
+            state: WatchedMutex::agent(
+                ActorState::idle(initial_config),
+                agent_id,
+                managed_admission
+                    .as_ref()
+                    .and_then(|managed| managed.manager.upgrade())
+                    .map(|manager| Arc::clone(&manager.inputs)),
+            ),
             policy_changed: Event::new(),
             drained: Event::new(),
             config_waiters: Mutex::default(),
@@ -1754,7 +1785,31 @@ impl AgentActorHandle {
     }
 
     pub fn pending_queue(&self) -> Vec<PendingQueueEntry> {
+        self.queue_of(&self.inner.state.lock_unpoisoned())
+    }
+
+    pub fn input(&self) -> ActorInput {
         let state = self.inner.state.lock_unpoisoned();
+        ActorInput {
+            status: state.status,
+            held: state.input_held,
+            compaction_pending: state.compaction_pending(&self.inner.queue),
+            presentation: state.presentation,
+            queue: self.queue_of(&state),
+        }
+    }
+
+    /// Whether a run started now would go first: nothing runs, waits, is held
+    /// or reserves the actor.
+    pub fn is_free(&self) -> bool {
+        let state = self.inner.state.lock_unpoisoned();
+        state.lifecycle == ActorLifecycle::Open
+            && !state.input_held
+            && state.idle.is_none()
+            && !state.has_pending_work(&self.inner.queue)
+    }
+
+    fn queue_of(&self, state: &ActorState) -> Vec<PendingQueueEntry> {
         let messages = |turn_id| {
             state
                 .instructions
@@ -1881,12 +1936,10 @@ impl AgentActorHandle {
     /// Whether a standalone compaction runs, waits for a permit, or is
     /// queued: input submitted now waits behind it.
     pub fn compaction_pending(&self) -> bool {
-        let state = self.inner.state.lock_unpoisoned();
-        matches!(state.status, ActorStatus::Compacting(_))
-            || state
-                .operations
-                .iter()
-                .any(|operation| matches!(operation, ActorOperation::Compact { .. }))
+        self.inner
+            .state
+            .lock_unpoisoned()
+            .compaction_pending(&self.inner.queue)
     }
 
     pub fn remove_submission(&self, id: SubmissionId) -> Option<PendingSubmission> {
@@ -2085,8 +2138,8 @@ impl AgentActorHandle {
         correlation: String,
         options: TurnAdmissionOptions,
     ) -> Result<TurnTicket, ActorError> {
-        self.submit_presented(input, event_sender, correlation, options)
-            .map(|(ticket, _)| ticket)
+        self.admit(input, event_sender, correlation, options)
+            .map(|admission| admission.ticket)
     }
 
     /// `submit`, also returning the presentation the input landed under: the
@@ -2098,6 +2151,18 @@ impl AgentActorHandle {
         correlation: String,
         options: TurnAdmissionOptions,
     ) -> Result<(TurnTicket, u64), ActorError> {
+        self.admit(input, event_sender, correlation, options)
+            .map(|admission| (admission.ticket, admission.presentation))
+    }
+
+    /// `submit`, also returning how the input is presented.
+    pub fn admit(
+        &self,
+        input: AgentInput,
+        event_sender: Option<EventSender>,
+        correlation: String,
+        options: TurnAdmissionOptions,
+    ) -> Result<Admission, ActorError> {
         match options.when {
             SubmitWhen::Join | SubmitWhen::Existing => {
                 self.join_or_admit(input, event_sender, correlation, options)
@@ -2114,7 +2179,7 @@ impl AgentActorHandle {
         event_sender: Option<EventSender>,
         correlation: String,
         options: TurnAdmissionOptions,
-    ) -> Result<(TurnTicket, u64), ActorError> {
+    ) -> Result<Admission, ActorError> {
         let bytes = submission_bytes(&input)?;
         let batchable = crate::batchable(&input);
         if bytes > MAX_PENDING_INSTRUCTION_BYTES {
@@ -2259,7 +2324,12 @@ impl AgentActorHandle {
                 {
                     processing.correlations.push(correlation.clone());
                 }
-                let presentation = state.pending_submission(target, &input, options.presentation);
+                let starting = state.starts_run(&self.inner.queue, options.presentation);
+                let presentation = state.pending_submission(
+                    target,
+                    &input,
+                    options.presentation.settled(starting),
+                );
                 let inbox = state
                     .instructions
                     .get_mut(&target)
@@ -2274,7 +2344,11 @@ impl AgentActorHandle {
                     provenance: options.provenance,
                     bytes,
                 });
-                return Ok((inbox.ticket.clone(), inbox.presentation));
+                return Ok(Admission {
+                    ticket: inbox.ticket.clone(),
+                    presentation: inbox.presentation,
+                    starting,
+                });
             }
             if matches!(options.when, SubmitWhen::Existing) {
                 return Err(ActorError::Busy);
@@ -2287,13 +2361,15 @@ impl AgentActorHandle {
             let ticket = TurnTicket::new(turn_id, self.inner.identity.clone())
                 .with_provenance(options.provenance);
             let reason = state.cancelled_correlations.get(&correlation).copied();
+            let starting = state.starts_run(&self.inner.queue, options.presentation);
+            let shown = options.presentation.settled(starting);
             let bytes =
                 self.inner
                     .admit_input(&mut state, ticket.clone(), &mut input, reason.is_none())?;
             state.turn_work.insert(turn_id, work);
             state.next_operation_id = state.next_operation_id.wrapping_add(1);
             let id = state.next_operation_id;
-            let presentation_id = state.adopt_presentation(options.presentation.id);
+            let presentation_id = state.present(shown, starting);
             let identity = ActorWorkIdentity::new(
                 self.inner.agent_id,
                 ActorWorkKind::Turn {
@@ -2307,7 +2383,7 @@ impl AgentActorHandle {
             inbox.submit_operation = Some(id);
             inbox.operation = id;
             inbox.batchable = batchable;
-            inbox.initial = Some(state.pending_submission(turn_id, &input, options.presentation));
+            inbox.initial = Some(state.pending_submission(turn_id, &input, shown));
             state.delivery_suspended = false;
             state.instructions.insert(turn_id, inbox);
             let work = ActorOperation::Turn {
@@ -2327,7 +2403,11 @@ impl AgentActorHandle {
                 state.operations.push_back(work);
                 drive_operations(&self.inner, &mut state);
             }
-            return Ok((ticket, presentation_id));
+            return Ok(Admission {
+                ticket,
+                presentation: presentation_id,
+                starting,
+            });
         }
     }
 
@@ -2337,7 +2417,7 @@ impl AgentActorHandle {
         event_sender: Option<EventSender>,
         correlation: String,
         options: TurnAdmissionOptions,
-    ) -> Result<(TurnTicket, u64), ActorError> {
+    ) -> Result<Admission, ActorError> {
         let mut state = self.inner.state.lock_unpoisoned();
         if state.lifecycle != ActorLifecycle::Open {
             return Err(lifecycle_error(state.lifecycle));
@@ -2366,6 +2446,8 @@ impl AgentActorHandle {
         let ticket = TurnTicket::new(turn_id, self.inner.identity.clone())
             .with_provenance(options.provenance);
         let reason = state.cancelled_correlations.get(&correlation).copied();
+        let starting = state.starts_run(&self.inner.queue, options.presentation);
+        let shown = options.presentation.settled(starting);
         let bytes =
             self.inner
                 .admit_input(&mut state, ticket.clone(), &mut input, reason.is_none())?;
@@ -2373,7 +2455,7 @@ impl AgentActorHandle {
         state.delivery_suspended = false;
         state.next_operation_id = state.next_operation_id.wrapping_add(1);
         let after = state.next_operation_id;
-        let presentation_id = state.adopt_presentation(options.presentation.id);
+        let presentation_id = state.present(shown, starting);
         state.instructions.insert(
             turn_id,
             inbox::InstructionInbox::new(ticket.clone(), presentation_id),
@@ -2386,7 +2468,7 @@ impl AgentActorHandle {
             },
             presentation_id,
         );
-        let presentation = state.pending_submission(turn_id, &input, options.presentation);
+        let presentation = state.pending_submission(turn_id, &input, shown);
         if let Some(inbox) = state.instructions.get_mut(&turn_id) {
             inbox.initial = Some(presentation);
             inbox.drained.push((ticket.provenance().clone(), bytes));
@@ -2408,7 +2490,11 @@ impl AgentActorHandle {
             state.operations.push_back(work);
             drive_operations(&self.inner, &mut state);
         }
-        Ok((ticket, presentation_id))
+        Ok(Admission {
+            ticket,
+            presentation: presentation_id,
+            starting,
+        })
     }
 
     /// Installs a policy snapshot for subsequent admissions.

@@ -169,6 +169,24 @@ pub enum Message {
     Response(Response),
 }
 
+#[derive(Serialize)]
+struct BorrowedNotification<'a, P> {
+    jsonrpc: JsonRpc,
+    method: &'a str,
+    params: &'a P,
+}
+
+/// A notification as one line, without building its JSON tree first.
+pub fn encode_notification(method: &str, params: &impl Serialize) -> Result<String, CodecError> {
+    let mut line = serde_json::to_string(&BorrowedNotification {
+        jsonrpc: JsonRpc,
+        method,
+        params,
+    })?;
+    line.push(LINE_END);
+    Ok(line)
+}
+
 impl Message {
     /// The message as one line, line end included.
     pub fn encode(&self) -> Result<String, CodecError> {

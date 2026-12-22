@@ -3956,6 +3956,7 @@ dependencies = [
  "makima-providers",
  "makima-storage",
  "open",
+ "proptest",
  "rustix 1.1.4",
  "serde",
  "serde-saphyr",

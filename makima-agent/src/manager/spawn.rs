@@ -12,6 +12,7 @@ use super::{
     SpawnPublicationGuard, TemporaryUsage,
 };
 use crate::actor::{CompactionHandle, ManagedTurnAdmission};
+use crate::input_watch::WatchedGuard;
 use crate::journal::{JournalChange, JournalCommit, JournalError};
 use crate::{ActorBackend, ActorLifecycle, AgentActorHandle, AgentId, SharedMessages};
 use event_listener::Event;
@@ -22,7 +23,7 @@ use makima_storage::session_state::{StateChange, StoredAgentLifecycle, StoredAge
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
@@ -600,7 +601,7 @@ impl AgentManagerHandle {
         &self,
         current: &CurrentManagedTurn,
         child_id: AgentId,
-    ) -> Result<MutexGuard<'_, GraphState>, ManagerError> {
+    ) -> Result<WatchedGuard<'_, GraphState>, ManagerError> {
         self.validate_manager(current)?;
         let graph = self.lock_graph();
         if graph
@@ -1031,7 +1032,7 @@ impl AgentManagerHandle {
 
     pub(super) fn finish_spawn(
         &self,
-        mut graph: MutexGuard<'_, GraphState>,
+        mut graph: WatchedGuard<'_, GraphState>,
         agent_id: AgentId,
         reservation: u64,
         actor: &AgentActorHandle,

@@ -4,33 +4,37 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::{fs, io};
 
-use makima_agent::{AgentRef, SharedBuf, SnapshotLine};
-use makima_protocol::buffer::{
-    ApplyError, BufferDiff, BufferSnapshot, BufferUpdate, Splice, splice,
-};
+use makima_agent::AgentRef;
 use makima_protocol::method::{
-    BAR, HINTS, KEYMAPS, TOAST, TOOL_REDRAWN, UI_ACTION, WIN_COMMAND, WIN_EVENT, WIN_OPEN,
-    WIN_RESYNC, WIN_UPDATE,
+    BAR, HINTS, KEYMAPS, SESSION_SYNC, SUBSCRIBE, TOAST, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE,
+    WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
 };
-use makima_protocol::rpc::{CodecError, Message, Notification, Request, RequestId, RpcError};
+use makima_protocol::rpc::{
+    CodecError, Message, Notification, Request, RequestId, Response, RpcError,
+};
 use makima_protocol::session::{SESSION_REFUSED_CODE, SessionReply};
+use makima_protocol::subscribe::{SessionParams, SubscribeParams};
 use makima_protocol::window::{
     WindowCommandParams, WindowEvent, WindowEventParams, WindowId, WindowOpen, WindowResync,
     WindowUpdate,
 };
 use makima_protocol::{key, status, ui};
 use serde::Serialize;
-use serde_json::from_value;
+use serde_json::{Value, from_value};
 use smol::future::or;
 use tempfile::TempDir;
 
+use super::asks::is_ask;
 use super::call::{ClickedChats, HostCall, PendingAnswer};
-use super::convert::{list_picker, snapshot_line, win_command, wire_event};
+use super::convert::{list_picker, win_command, wire_event};
 use super::port::{CallInbox, LuaPort, PortMessage};
+use super::session::{SessionReceiver, Subscribing, is_session_method, named_session};
+use super::session_call::{Outgoing, SessionCall};
+use super::shown::ShownBuffer;
 use super::surface::Surfaces;
+use super::views::Attached;
 use super::{
     ClientPacket, Packet, Tasks, encode_error, encode_notification, encode_result, next_done,
     unknown_method,
@@ -52,22 +56,15 @@ pub(super) struct Client {
     clicked: ClickedChats,
     last_request: i64,
     pending: HashMap<RequestId, PendingAnswer>,
+    /// By session id, with the number of the subscription that feeds it.
+    sessions: HashMap<String, (u64, SessionReceiver)>,
+    /// The session that each of its open requests is about.
+    session_requests: HashMap<RequestId, String>,
 }
 
 struct ShownWindow {
-    buf: Arc<SharedBuf>,
-    /// The version `buf` shows, `None` while a fresh snapshot is on its way.
-    version: Option<u64>,
+    shown: ShownBuffer,
     commands: flume::Sender<WinCommand>,
-    previous: Option<Previous>,
-}
-
-/// The lines shown before the current ones, and what turned them into those.
-/// Once the UI has moved on to the current lines, the next diff edits these
-/// instead of copying a whole buffer.
-struct Previous {
-    lines: Arc<Vec<SnapshotLine>>,
-    splices: Vec<Splice>,
 }
 
 enum TaskDone {
@@ -103,6 +100,8 @@ impl Client {
             clicked: ClickedChats::default(),
             last_request: 0,
             pending: HashMap::new(),
+            sessions: HashMap::new(),
+            session_requests: HashMap::new(),
         }
     }
 
@@ -212,14 +211,149 @@ impl Client {
                 let _ = self.out.send(HostCall::ToolClick(click).into_packet()?);
             }
             PortMessage::Request(request) => {
-                self.last_request += 1;
-                let id = RequestId::Number(self.last_request);
+                let id = self.next_request();
                 let (line, answer) = request.encode(id.clone())?;
                 self.pending.insert(id, answer);
                 self.send(line);
             }
+            PortMessage::Subscribe(subscribing) => self.subscribe(*subscribing)?,
+            PortMessage::SyncSession { session_id, reply } => {
+                let id = self.next_request();
+                let request =
+                    Request::new(id.clone(), SESSION_SYNC, &SessionParams { session_id })?;
+                self.pending.insert(id, PendingAnswer::Sync(reply));
+                self.send(Message::Request(request).encode()?);
+            }
+            PortMessage::Session {
+                session_id,
+                subscription,
+                call,
+            } => {
+                let current = self.sessions.get(&session_id);
+                if current.is_some_and(|(current, _)| *current == subscription) {
+                    self.call_session(&session_id, call)?;
+                }
+            }
+            PortMessage::Answer {
+                session_id,
+                subscription,
+                ask,
+                answer,
+            } => {
+                let current = self.sessions.get_mut(&session_id);
+                if let Some((current, receiver)) = current
+                    && *current == subscription
+                    && let Some(line) = receiver.answer(ask, answer)
+                {
+                    self.send(line?);
+                }
+            }
+            PortMessage::Unsubscribe {
+                session_id,
+                subscription,
+            } => {
+                if self
+                    .sessions
+                    .get(&session_id)
+                    .is_some_and(|(current, _)| *current == subscription)
+                {
+                    self.sessions.remove(&session_id);
+                    self.session_requests
+                        .retain(|_, session| *session != session_id);
+                    self.send(encode_notification(
+                        UNSUBSCRIBE,
+                        &SessionParams { session_id },
+                    )?);
+                }
+            }
         }
         Ok(())
+    }
+
+    fn next_request(&mut self) -> RequestId {
+        self.last_request += 1;
+        RequestId::Number(self.last_request)
+    }
+
+    fn subscribe(&mut self, subscribing: Subscribing) -> Result<(), CodecError> {
+        let Subscribing {
+            session_id,
+            subscription,
+            sources,
+            receiver,
+            reply,
+        } = subscribing;
+        let id = self.next_request();
+        let params = SubscribeParams {
+            session_id: session_id.clone(),
+            after_ord: None,
+            log_version: None,
+        };
+        let line = Message::Request(Request::new(id.clone(), SUBSCRIBE, &params)?).encode()?;
+        self.pending
+            .insert(id, PendingAnswer::Subscribed(receiver.mirror(), reply));
+        self.sessions.insert(session_id, (subscription, receiver));
+        let _ = self.out.send(ClientPacket::Line {
+            line,
+            attached: Some(Attached::Streams(Box::new(sources))),
+        });
+        Ok(())
+    }
+
+    fn on_session_notification(&mut self, method: &str, params: Value) -> Result<(), CodecError> {
+        let Some((session, (_, receiver))) = params["session_id"]
+            .as_str()
+            .and_then(|session| Some((session.to_owned(), self.sessions.get_mut(session)?)))
+        else {
+            return Ok(());
+        };
+        match receiver.on_notification(method, params)? {
+            Some(call) => self.call_session(&session, call),
+            None => Ok(()),
+        }
+    }
+
+    fn call_session(&mut self, session: &str, call: SessionCall) -> Result<(), CodecError> {
+        let id = self.next_request();
+        let Some((_, receiver)) = self.sessions.get_mut(session) else {
+            return Ok(());
+        };
+        let Outgoing { line, answered } = receiver.open_call(id.clone(), call)?;
+        if answered {
+            self.session_requests.insert(id, session.to_owned());
+        }
+        self.send(line);
+        Ok(())
+    }
+
+    /// An ask that this client cannot show waits for another one.
+    fn on_ask(&mut self, request: Request) -> Result<(), CodecError> {
+        let id = request.id.clone();
+        let session = named_session(&request.params).map(str::to_owned);
+        let asked = match session.and_then(|session| self.sessions.get_mut(&session)) {
+            Some((_, receiver)) => receiver.asked(request),
+            None => Err(RpcError::no_client_attached()),
+        };
+        if let Err(error) = asked {
+            tracing::warn!(%error, "an ask is not shown");
+            self.send(encode_error(id, error)?);
+        }
+        Ok(())
+    }
+
+    fn on_response(&mut self, response: Response) {
+        let Some(id) = &response.id else {
+            return tracing::warn!("response to no request");
+        };
+        if let Some(session) = self.session_requests.remove(id) {
+            if let Some((_, receiver)) = self.sessions.get_mut(&session) {
+                receiver.on_response(response);
+            }
+        } else if let Some(answer) = self.pending.remove(id) {
+            answer.resolve(response);
+        } else {
+            tracing::warn!(?id, "response to no open request");
+        }
     }
 
     /// The frontend may report how it ended right before it goes, and plugins
@@ -235,10 +369,7 @@ impl Client {
             Message::Notification(notification) => self.on_notification(notification),
             Message::Request(request) => self.on_request(request).await,
             Message::Response(response) => {
-                match response.id.as_ref().and_then(|id| self.pending.remove(id)) {
-                    Some(answer) => answer.resolve(response),
-                    None => tracing::warn!(id = ?response.id, "response to no open request"),
-                }
+                self.on_response(response);
                 Ok(())
             }
         }
@@ -297,12 +428,18 @@ impl Client {
                     tracing::warn!(?action, "action needs a request to answer");
                 }
             },
+            session if is_session_method(session) => {
+                return self.on_session_notification(session, params);
+            }
             _ => tracing::warn!(%method, "unknown worker notification"),
         }
         Ok(())
     }
 
     async fn on_request(&mut self, request: Request) -> Result<(), CodecError> {
+        if is_ask(&request.method) {
+            return self.on_ask(request);
+        }
         let Request {
             id, method, params, ..
         } = request;
@@ -428,17 +565,11 @@ impl Client {
             sized_by: _,
             size: _,
         } = open;
-        let buf = Arc::new(SharedBuf::new());
+        let shown = ShownBuffer::new(&buffer);
+        let buf = shown.lines();
         let (event_tx, events) = flume::unbounded();
         let (commands, cmd_rx) = flume::unbounded();
-        let mut window = ShownWindow {
-            buf: Arc::clone(&buf),
-            version: None,
-            commands,
-            previous: None,
-        };
-        window.reset(&buffer);
-        self.windows.insert(win, window);
+        self.windows.insert(win, ShownWindow { shown, commands });
         self.show(UiAction::OpenWin {
             buf,
             config: config.into(),
@@ -455,64 +586,11 @@ impl Client {
         let Some(window) = self.windows.get_mut(&win) else {
             return Ok(());
         };
-        match update {
-            BufferUpdate::Snapshot(snapshot) => window.reset(&snapshot),
-            BufferUpdate::Diff(diff) => {
-                if let Err(error) = window.apply(diff) {
-                    tracing::warn!(%error, ?win, "asking for a fresh snapshot");
-                    window.version = None;
-                    let resync = encode_notification(WIN_RESYNC, &WindowResync { win })?;
-                    self.send(resync);
-                }
-            }
+        if let Err(error) = window.shown.update(update) {
+            tracing::warn!(%error, ?win, "asking for a fresh snapshot");
+            let resync = encode_notification(WIN_RESYNC, &WindowResync { win })?;
+            self.send(resync);
         }
-        Ok(())
-    }
-}
-
-impl ShownWindow {
-    fn reset(&mut self, snapshot: &BufferSnapshot) {
-        self.buf.set_lines(
-            snapshot
-                .lines
-                .iter()
-                .map(|line| snapshot_line(line))
-                .collect(),
-        );
-        self.previous = None;
-        self.version = Some(snapshot.version);
-    }
-
-    /// Ignores the diff while a snapshot is on its way: it was sent before
-    /// the worker heard of the problem, and the snapshot includes it.
-    fn apply(&mut self, diff: BufferDiff) -> Result<(), ApplyError> {
-        let Some(current) = self.version else {
-            return Ok(());
-        };
-        let BufferDiff {
-            base,
-            version,
-            splices,
-        } = diff;
-        if base != current {
-            return Err(ApplyError::WrongBase { base, current });
-        }
-        let shown = self.buf.read();
-        let reused = self.previous.take().and_then(|previous| {
-            let mut lines = Arc::try_unwrap(previous.lines).ok()?;
-            splice(&mut lines, &previous.splices, |line| snapshot_line(line)).ok()?;
-            Some(lines)
-        });
-        let mut lines = reused.unwrap_or_else(|| shown.as_ref().clone());
-        splice(&mut lines, &splices, |line| snapshot_line(line))?;
-        // Converting most lines a second time costs more than one copy.
-        let inserted: usize = splices.iter().map(|splice| splice.insert.len()).sum();
-        self.previous = (inserted < lines.len() / 2).then_some(Previous {
-            lines: shown,
-            splices,
-        });
-        self.buf.set_lines(lines);
-        self.version = Some(version);
         Ok(())
     }
 }
@@ -573,86 +651,5 @@ impl EditorCopy {
             .inspect_err(|error| tracing::error!(%error, "edited copy is unreadable"))
             .ok()
             .filter(|content| *content != self.original)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use makima_protocol::buffer::{Line, diff};
-    use proptest::collection::vec;
-    use proptest::prelude::{any, prop_assert_eq, proptest};
-
-    use super::*;
-    use crate::wire::convert::wire_lines;
-
-    fn lines(rows: &[u8]) -> Vec<SnapshotLine> {
-        rows.iter()
-            .map(|row| SnapshotLine::plain(row.to_string()))
-            .collect()
-    }
-
-    /// A shown window and the worker's idea of it.
-    struct Fixture {
-        window: ShownWindow,
-        sent: BufferSnapshot,
-    }
-
-    impl Fixture {
-        fn new(rows: &[u8]) -> Self {
-            let sent = BufferSnapshot {
-                version: 0,
-                lines: wire_lines(&[], &lines(rows)),
-            };
-            let mut window = ShownWindow {
-                buf: Arc::new(SharedBuf::new()),
-                version: None,
-                commands: flume::unbounded().0,
-                previous: None,
-            };
-            window.reset(&sent);
-            Self { window, sent }
-        }
-
-        fn show(&mut self, rows: &[u8]) {
-            let known: &[Arc<Line>] = &self.sent.lines;
-            let next = BufferSnapshot {
-                version: self.sent.version + 1,
-                lines: wire_lines(known, &lines(rows)),
-            };
-            self.window.apply(diff(&self.sent, &next)).unwrap();
-            self.sent = next;
-        }
-    }
-
-    proptest! {
-        /// The UI may take the new lines after any update or keep drawing
-        /// older ones, which must not change under it.
-        #[test]
-        fn diffs_never_touch_the_lines_the_ui_draws(
-            updates in vec((vec(0..4u8, 0..8), any::<bool>()), 0..12),
-        ) {
-            let mut fixture = Fixture::new(&[1, 2]);
-            let mut drawn = fixture.window.buf.read();
-            let mut drawn_rows = vec![1, 2];
-            for (rows, ui_reads) in updates {
-                fixture.show(&rows);
-                prop_assert_eq!(fixture.window.buf.read(), Arc::new(lines(&rows)));
-                prop_assert_eq!(drawn.as_ref(), &lines(&drawn_rows));
-                if ui_reads {
-                    drawn = fixture.window.buf.read();
-                    drawn_rows = rows;
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_ui_that_keeps_up_costs_no_copy() {
-        let mut fixture = Fixture::new(&[1, 2, 3, 4]);
-        fixture.show(&[1, 0, 3, 4]);
-        let untouched = fixture.window.buf.read()[0].spans.as_ptr();
-        fixture.show(&[1, 5, 3, 4]);
-        fixture.show(&[1, 6, 3, 4]);
-        assert_eq!(fixture.window.buf.read()[0].spans.as_ptr(), untouched);
     }
 }

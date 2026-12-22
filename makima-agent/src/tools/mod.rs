@@ -518,14 +518,13 @@ where
     }
 }
 
-/// How the `question` tool gathers user input. The interactive makima TUI
-/// renders its own form; an ACP host renders an elicitation form; anything
-/// else must fail gracefully instead of blocking on a UI that is not there.
+/// How the `question` tool gathers user input. The TUI and an ACP host draw a
+/// form for `AgentEvent::Question`; anything else must fail gracefully instead
+/// of blocking on a UI that is not there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QuestionMode {
-    #[default]
-    Tui,
     Elicitation,
+    #[default]
     Headless,
 }
 

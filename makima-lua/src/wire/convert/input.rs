@@ -1,0 +1,220 @@
+//! Prompts, queues and the input state of agents.
+
+use std::sync::Arc;
+
+use makima_agent::actor::{ActorInput, TurnOrigin};
+use makima_agent::manager::{AgentIncarnation, AgentInputState};
+use makima_agent::{
+    ActorStatus, AgentId, AgentInput, DoneReason, GraphLifecycle, ImageMediaType, ImageSource,
+    McpPromptRef, PendingQueueEntry, PendingSubmission, SubmissionId, SubmitWhen, TurnOutcome,
+};
+use makima_protocol::acp::{
+    ContentBlock, McpPrompt, PromptMeta, PromptOrigin, PromptParams, PromptResult, PromptWhen,
+    StopReason,
+};
+use makima_protocol::input::{AgentLifecycle, Incarnation, InputState, TurnStatus};
+use makima_protocol::queue::{QueueEntry, QueueEntryId, QueueEntryKind};
+use makima_protocol::rpc::{INTERNAL_ERROR, RpcError};
+
+use crate::wire::Prompt;
+
+pub(in crate::wire) fn wire_lifecycle(lifecycle: GraphLifecycle) -> AgentLifecycle {
+    match lifecycle {
+        GraphLifecycle::Reserved => AgentLifecycle::Reserved,
+        GraphLifecycle::Dormant => AgentLifecycle::Dormant,
+        GraphLifecycle::Live => AgentLifecycle::Live,
+        GraphLifecycle::Closing => AgentLifecycle::Closing,
+        GraphLifecycle::Closed => AgentLifecycle::Closed,
+        GraphLifecycle::Retired => AgentLifecycle::Retired,
+        GraphLifecycle::Removed => AgentLifecycle::Removed,
+    }
+}
+
+/// `None` for an agent that left the graph.
+pub(in crate::wire) fn wire_input(
+    session_id: &str,
+    agent: AgentId,
+    state: Option<AgentInputState>,
+) -> InputState {
+    let AgentInputState { lifecycle, actor } = state.unwrap_or(AgentInputState {
+        lifecycle: GraphLifecycle::Removed,
+        actor: None,
+    });
+    let ActorInput {
+        status,
+        held,
+        compaction_pending,
+        presentation,
+        queue,
+    } = actor.unwrap_or(ActorInput {
+        status: ActorStatus::Idle,
+        held: false,
+        compaction_pending: false,
+        presentation: 0,
+        queue: Vec::new(),
+    });
+    InputState {
+        session_id: session_id.to_owned(),
+        agent,
+        lifecycle: wire_lifecycle(lifecycle),
+        status: match status {
+            ActorStatus::Idle => TurnStatus::Idle,
+            ActorStatus::Running(_) => TurnStatus::Running,
+            ActorStatus::Compacting(_) => TurnStatus::Compacting,
+        },
+        held,
+        compaction_pending,
+        presentation,
+        queue: queue.into_iter().map(wire_entry).collect(),
+    }
+}
+
+pub(in crate::wire) fn wire_entry(entry: PendingQueueEntry) -> QueueEntry {
+    match entry {
+        PendingQueueEntry::Message(message) => wire_message(message),
+        PendingQueueEntry::Compact {
+            operation_id,
+            run_id: _,
+            instructions,
+        } => QueueEntry {
+            id: QueueEntryId::Operation(operation_id),
+            kind: QueueEntryKind::Compact { instructions },
+        },
+    }
+}
+
+pub(in crate::wire) fn wire_message(message: PendingSubmission) -> QueueEntry {
+    let SubmissionId(id) = message.id;
+    QueueEntry {
+        id: QueueEntryId::Submission(id),
+        kind: QueueEntryKind::Message {
+            turn_id: message.turn_id,
+            text: message.text,
+            already_displayed: message.already_displayed,
+        },
+    }
+}
+
+pub(in crate::wire) fn wire_incarnation(incarnation: AgentIncarnation) -> Incarnation {
+    let AgentIncarnation {
+        agent_id: _,
+        manager_generation,
+        reservation,
+    } = incarnation;
+    Incarnation {
+        generation: manager_generation,
+        reservation,
+    }
+}
+
+pub(in crate::wire) fn agent_incarnation(
+    agent_id: AgentId,
+    incarnation: Incarnation,
+) -> AgentIncarnation {
+    let Incarnation {
+        generation,
+        reservation,
+    } = incarnation;
+    AgentIncarnation {
+        agent_id,
+        manager_generation: generation,
+        reservation,
+    }
+}
+
+pub(in crate::wire) fn wire_prompt(session_id: String, prompt: Prompt) -> PromptParams {
+    let Prompt {
+        agent,
+        incarnation,
+        text,
+        images,
+        mcp_prompt,
+        when,
+        shown,
+        draws,
+    } = prompt;
+    let text = (!text.is_empty()).then_some(ContentBlock::Text { text });
+    let images = images.into_iter().map(|image| ContentBlock::Image {
+        data: image.data.as_ref().to_owned(),
+        mime_type: image.media_type.mime().to_owned(),
+    });
+    PromptParams {
+        session_id,
+        prompt: text.into_iter().chain(images).collect(),
+        meta: PromptMeta {
+            agent: Some(agent),
+            incarnation: incarnation.map(wire_incarnation),
+            when,
+            origin: PromptOrigin::User,
+            shown,
+            draws,
+            mcp_prompt: mcp_prompt.map(|prompt| {
+                let McpPromptRef {
+                    qualified_name,
+                    arguments,
+                } = *prompt;
+                McpPrompt {
+                    name: qualified_name,
+                    arguments,
+                }
+            }),
+        },
+    }
+}
+
+pub(in crate::wire) fn agent_input(
+    blocks: Vec<ContentBlock>,
+    mcp_prompt: Option<McpPrompt>,
+) -> Result<AgentInput, String> {
+    let mut message = String::new();
+    let mut images = Vec::new();
+    for block in blocks {
+        match block {
+            ContentBlock::Text { text } => message.push_str(&text),
+            ContentBlock::Image { data, mime_type } => {
+                let media_type = ImageMediaType::from_mime(&mime_type)
+                    .ok_or_else(|| format!("unsupported image type {mime_type}"))?;
+                images.push(ImageSource::new(media_type, Arc::from(data)));
+            }
+        }
+    }
+    let mut input = AgentInput::new(message, images);
+    input.prompt = mcp_prompt.map(|prompt| {
+        let McpPrompt { name, arguments } = prompt;
+        Box::new(McpPromptRef {
+            qualified_name: name,
+            arguments,
+        })
+    });
+    Ok(input)
+}
+
+pub(in crate::wire) fn submit_when(when: PromptWhen) -> SubmitWhen {
+    match when {
+        PromptWhen::Join => SubmitWhen::Join,
+        PromptWhen::Queue => SubmitWhen::Queue,
+        PromptWhen::Idle => SubmitWhen::Idle,
+    }
+}
+
+pub(in crate::wire) fn turn_origin(origin: PromptOrigin) -> TurnOrigin {
+    match origin {
+        PromptOrigin::User => TurnOrigin::User,
+        PromptOrigin::Internal => TurnOrigin::Internal,
+    }
+}
+
+pub(in crate::wire) fn prompt_result(outcome: TurnOutcome) -> Result<PromptResult, RpcError> {
+    let stop_reason = match outcome {
+        TurnOutcome::Completed { reason, .. } => match reason {
+            DoneReason::EndTurn | DoneReason::Compact => StopReason::EndTurn,
+            DoneReason::MaxTokens => StopReason::MaxTokens,
+            DoneReason::MaxTurns => StopReason::MaxTurnRequests,
+        },
+        TurnOutcome::Cancelled { .. } => StopReason::Cancelled,
+        TurnOutcome::Failed { failure, .. } => {
+            return Err(RpcError::new(INTERNAL_ERROR, failure.user_message));
+        }
+    };
+    Ok(PromptResult { stop_reason })
+}

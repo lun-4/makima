@@ -78,6 +78,22 @@ impl App {
     }
 
     pub(crate) fn refresh_session_projection(&mut self) -> bool {
+        let Some(client) = &self.session_client else {
+            return self.refresh_from_fixture();
+        };
+        self.message_labels.release();
+        let changed = client.refresh(&mut self.state.projection);
+        self.message_labels.hold(&self.state.projection);
+        changed
+    }
+
+    #[cfg(not(test))]
+    fn refresh_from_fixture(&mut self) -> bool {
+        false
+    }
+
+    #[cfg(test)]
+    fn refresh_from_fixture(&mut self) -> bool {
         let Some(journal) = self.journal() else {
             return false;
         };
@@ -109,12 +125,33 @@ impl App {
             return;
         }
         let lines = self.input_box.buffer.lines();
-        let draft = self.state.projection.draft().unwrap_or("");
-        if !draft.split('\n').eq(lines.iter().map(String::as_str))
-            && let Some(journal) = self.journal()
-        {
+        let typed = |draft: &str| draft.split('\n').eq(lines.iter().map(String::as_str));
+        if typed(self.state.projection.draft().unwrap_or("")) {
+            self.sent_draft = None;
+        } else if !self.sent_draft.as_deref().is_some_and(typed) {
             let draft = lines.join("\n");
-            journal.set_draft((!draft.is_empty()).then_some(draft));
+            self.save_draft(draft);
+        }
+    }
+
+    pub(super) fn save_draft(&mut self, draft: String) {
+        let saved = (!draft.is_empty()).then(|| draft.clone());
+        match &self.session_client {
+            Some(client) => {
+                client.set_draft(saved);
+                self.sent_draft = Some(draft);
+            }
+            None => self.save_fixture_draft(saved),
+        }
+    }
+
+    #[cfg(not(test))]
+    fn save_fixture_draft(&self, _: Option<String>) {}
+
+    #[cfg(test)]
+    fn save_fixture_draft(&self, draft: Option<String>) {
+        if let Some(journal) = self.journal() {
+            journal.set_draft(draft);
         }
     }
 
@@ -127,8 +164,8 @@ impl App {
     }
 
     pub(crate) fn set_title(&mut self, title: String) {
-        if let Some(journal) = self.journal() {
-            journal.set_title(title);
+        if let Some(client) = &self.session_client {
+            client.set_title(title);
             self.refresh_session_projection();
         }
     }
@@ -384,7 +421,7 @@ impl App {
         let ids = projection
             .histories
             .get(&change.agent_id)
-            .filter(|history| history.epoch == change.epoch)
+            .filter(|history| *history.messages == *change.messages)
             .map_or(&[][..], |history| history.ids.as_slice());
         let (display, bodies) = history_to_display_with_notes(
             &change.messages,
@@ -559,7 +596,7 @@ mod tests {
     fn persisting_draft_does_not_change_live_config_or_permissions() {
         let mut app = super::super::tests::test_app();
         app.state.plan = super::super::mode::PlanState::Drafting(TRANSCRIPT.into());
-        let actor = app.queue.root_actor().unwrap();
+        let actor = app.root_actor.clone().unwrap();
         smol::block_on(
             actor
                 .reserve_prepared_operation(None)

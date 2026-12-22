@@ -54,13 +54,22 @@ pub use bundle::Bundle;
 pub use docs::{DocKind, FnDoc, ModuleDoc, ParamDoc, api_docs};
 pub use error::{PluginError, SessionOptionMutationError};
 pub use loader::{EventHandle, PluginHost};
+pub use makima_protocol::acp::PromptWhen;
+pub use makima_protocol::ask::{AnswerKey, Answered};
+pub use makima_protocol::input::{
+    Admission, AgentLifecycle, InputState, ShellNews, ShellNewsParams, TurnStatus,
+};
+pub use makima_protocol::queue::{QueueEntry, QueueEntryId, QueueEntryKind};
 pub use plugin_permissions::{Permission, PluginPermissions};
 pub use runtime::{CommandArgumentContext, CommandArgumentLifecycle, RestoreItem, WARM_TOOL_CAP};
 pub use splash::{
     SPLASH_PULL_TIMEOUT, SplashFrame, SplashPull, SplashRow, SplashStyle, VersionInfo,
 };
-pub use tool_calls::{SessionSource, ToolBodyRequest};
-pub use wire::{FrontendSession, Loopback, LuaPort, RestoreBatch, Surfaces, ToolClickRequest};
+pub use tool_calls::{SessionServices, SessionSource, ToolBodyRequest};
+pub use wire::{
+    AskAnswer, AskNews, Asked, AskedFor, FrontendSession, Loopback, LuaPort, Prompt, RestoreBatch,
+    SessionClient, SessionNews, Surfaces, ToolClickRequest,
+};
 
 pub use api::completion::{
     ActiveAtToken, AtToken, AtTokenStatus, CompletionCtx, ItemSpec, active_at_token,

@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use makima_domain::LockExt;
-
 use super::{
     ActorError, ActorInner, ActorLifecycle, AgentActorHandle, PendingSubmission, lifecycle_error,
 };

@@ -130,7 +130,7 @@ ukai-net = { path = "ukai-net" }
 ukai-protocol = { path = "ukai-protocol" }
 ukai-transfer = { path = "ukai-transfer" }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 bs58 = "0.5"
 uuid = { version = "1", default-features = false, features = ["std", "v7"] }
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }

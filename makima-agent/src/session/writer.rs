@@ -74,6 +74,7 @@ pub struct WriterError {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppendAck {
+    pub next_ord: u64,
     pub next_seq: u64,
 }
 
@@ -134,6 +135,7 @@ pub type Record = SessionRecord<Message, TokenUsage, ToolOutput>;
 
 struct WriterHandle {
     session_id: MakimaId,
+    store: Arc<dyn Store>,
     tx: flume::Sender<Request>,
     status: Arc<Mutex<WriterStatus>>,
     journals: Arc<Mutex<Vec<Weak<SessionJournal>>>>,
@@ -220,6 +222,7 @@ impl SessionWriter {
 
     fn spawn(stall_after: Duration, initial_backoff: Duration, target: Target) -> Self {
         let session_id = target.session.id;
+        let store = target.store;
         let (tx, rx) = flume::unbounded();
         let status = Arc::new(Mutex::new(WriterStatus::default()));
         let journals = Arc::new(Mutex::new(Vec::new()));
@@ -227,7 +230,7 @@ impl SessionWriter {
             session_id,
             stall_after,
             initial_backoff,
-            store: Arc::clone(&target.store),
+            store: Arc::clone(&store),
             state: target.state,
             rx,
             status: Arc::clone(&status),
@@ -240,6 +243,7 @@ impl SessionWriter {
         thread::spawn(move || smol::block_on(actor.run(target.session)));
         Self(Arc::new(WriterHandle {
             session_id,
+            store,
             tx,
             status,
             journals,
@@ -281,7 +285,13 @@ impl SessionWriter {
     /// once the writer gave up or closed. Unlike a drain, a failed write that
     /// is still being retried does not answer it.
     pub async fn settle(&self) -> Result<(), WriterError> {
-        self.enqueue(Payload::Settle, None).await.map(drop)
+        self.mark().await.map(drop)
+    }
+
+    /// A [`settle`](Self::settle) queued at once, which answers the ord of the
+    /// first record queued after it.
+    pub(crate) fn mark(&self) -> Receipt {
+        self.enqueue(Payload::Settle, None)
     }
 
     #[cfg(debug_assertions)]
@@ -329,6 +339,10 @@ impl SessionWriter {
             .iter()
             .filter_map(Weak::upgrade)
             .collect()
+    }
+
+    pub(crate) fn store(&self) -> Arc<dyn Store> {
+        Arc::clone(&self.0.store)
     }
 
     pub fn status(&self) -> WriterStatus {
@@ -561,6 +575,7 @@ impl Actor {
         status.unsaved_records = 0;
         drop(status);
         let _ = close.reply.send(Ok(AppendAck {
+            next_ord: self.next_ord,
             next_seq: self.next_seq,
         }));
         true
@@ -651,6 +666,7 @@ impl Actor {
         } = self.pending.pop_front()?;
         if let Payload::Settle = payload {
             let _ = reply.send(Ok(AppendAck {
+                next_ord: self.next_ord,
                 next_seq: self.next_seq,
             }));
             return None;
@@ -905,6 +921,7 @@ impl Actor {
         update_journals(&self.journals, None);
         for reply in batch.replies {
             let _ = reply.send(Ok(AppendAck {
+                next_ord: self.next_ord,
                 next_seq: self.next_seq,
             }));
         }

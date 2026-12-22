@@ -7,6 +7,8 @@ use makima_domain::id::{AgentId, MakimaId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::event::Subagent;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AnswerKey {
     pub agent_id: AgentId,
@@ -15,7 +17,11 @@ pub struct AnswerKey {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuestionParams {
+    pub session_id: String,
     pub ask: AnswerKey,
+    /// Absent when the root agent asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<Box<Subagent>>,
     /// Tool call id.
     pub id: String,
     /// The `question` tool's own JSON, passed through.
@@ -24,13 +30,25 @@ pub struct QuestionParams {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuestionResult {
-    /// The JSON the `question` tool reads back, passed through.
+    /// The JSON object the `question` tool reads back, passed through.
     pub answer: Value,
+}
+
+/// The provider refused the login of an agent, which waits until the user
+/// renewed it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuthRequiredParams {
+    pub session_id: String,
+    pub ask: AnswerKey,
+    /// Absent when the root agent asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<Box<Subagent>>,
 }
 
 /// Tells the other clients who answered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answered {
+    pub session_id: String,
     pub ask: AnswerKey,
     /// The name that client gave in its hello.
     pub client: String,
@@ -42,16 +60,27 @@ impl fmt::Display for Answered {
     }
 }
 
-/// Sent in the `_meta` of an ACP permission request, whose own fields cannot
-/// carry the answer key or the scopes.
+/// The session no longer waits for an answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Withdrawn {
+    pub session_id: String,
+    pub ask: AnswerKey,
+}
+
+/// Sent in the `_meta` of an ACP permission request, whose own fields cannot
+/// carry it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PermissionMeta {
     pub ask: AnswerKey,
+    pub tool: String,
     pub scopes: Vec<String>,
+    /// Absent when the root agent asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<Box<Subagent>>,
 }
 
 /// Sent in the `_meta` of an ACP permission response, whose option ids cannot
-/// carry the guidance text.
+/// tell every answer apart.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PermissionAnswer {

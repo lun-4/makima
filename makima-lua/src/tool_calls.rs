@@ -4,8 +4,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use makima_agent::session::{SessionEventPump, SessionSubscription};
-use makima_agent::{AgentEvent, AgentId, AgentRef, ToolOutput};
+use makima_agent::journal::{SessionJournal, SessionJournalSnapshot};
+use makima_agent::session::{AnswerRouter, SessionEventPump, SessionSubscription};
+use makima_agent::{
+    AgentConfig, AgentEvent, AgentId, AgentRef, HistorySnapshot, SessionMailbox, ToolOutput,
+};
 use makima_config::ToolOutputLines;
 use makima_domain::LockExt;
 use makima_providers::{ContentBlock, Message, Role};
@@ -17,6 +20,18 @@ use crate::RestoreItem;
 pub struct SessionSource {
     pub(crate) root: AgentRef,
     pub(crate) events: SessionSubscription,
+    pub(crate) services: SessionServices,
+}
+
+/// What a session's input and its asks need besides its agents.
+#[derive(Clone, Default)]
+pub struct SessionServices {
+    /// Without one, no `makima.session.notify` wakes the root.
+    pub mailbox: Option<SessionMailbox>,
+    /// How the user's shell commands run.
+    pub config: AgentConfig,
+    /// Where the answers to permission requests and questions go.
+    pub answers: AnswerRouter,
 }
 
 impl SessionSource {
@@ -25,19 +40,43 @@ impl SessionSource {
         Self {
             root,
             events: events.subscribe(),
+            services: SessionServices::default(),
+        }
+    }
+
+    pub fn with_services(self, services: SessionServices) -> Self {
+        Self { services, ..self }
+    }
+
+    /// A second reader of the same session, from the same point on.
+    pub(crate) fn again(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            events: self.events.again(),
+            services: self.services.clone(),
         }
     }
 }
 
-/// The calls a session made while it was open. The journal drops a call from
-/// its history once that is compacted, but the transcript still shows it.
+/// The finished and running calls that the journal cannot name: a running
+/// turn is not in its history yet, and a compaction takes calls out that the
+/// transcript still shows.
 #[derive(Clone, Default)]
-pub(crate) struct ToolCallLog(Arc<Mutex<HashMap<String, LoggedCall>>>);
+pub(crate) struct ToolCallLog(Arc<Mutex<LoggedCalls>>);
+
+#[derive(Default)]
+struct LoggedCalls {
+    calls: HashMap<String, LoggedCall>,
+    /// The histories that compactions replaced since the last look.
+    compacted: Option<flume::Receiver<HistorySnapshot>>,
+}
 
 struct LoggedCall {
     tool: Arc<str>,
     input: Arc<Value>,
     done: Option<LoggedResult>,
+    /// Never comes back into the history.
+    compacted: bool,
 }
 
 struct LoggedResult {
@@ -46,42 +85,118 @@ struct LoggedResult {
     is_error: bool,
 }
 
-type StoredOutputs = HashMap<String, Arc<ToolOutput>>;
-
 impl ToolCallLog {
-    pub(crate) fn record(&self, event: &AgentEvent, stored: &StoredOutputs) {
+    fn of(journal: &SessionJournal) -> Self {
+        Self(Arc::new(Mutex::new(LoggedCalls {
+            calls: HashMap::new(),
+            compacted: Some(journal.watch_compactions()),
+        })))
+    }
+
+    pub(crate) fn record(&self, event: &AgentEvent, journal: &SessionJournalSnapshot) {
+        let mut log = self.0.lock_unpoisoned();
+        log.keep_compacted(journal);
         match event {
             AgentEvent::ToolStart(start) => {
                 if let Some(input) = &start.raw_input {
-                    self.0.lock_unpoisoned().insert(
+                    log.calls.insert(
                         start.id.clone(),
                         LoggedCall {
                             tool: Arc::clone(&start.tool),
                             input: Arc::new(input.clone()),
                             done: None,
+                            compacted: false,
                         },
                     );
                 }
             }
             AgentEvent::ToolDone(done) => {
-                if let Some(call) = self.0.lock_unpoisoned().get_mut(&done.id) {
+                if let Some(call) = log.calls.get_mut(&done.id) {
+                    let stored = journal.tool_outputs.contains_key(&done.id);
                     call.done = Some(LoggedResult {
-                        output: (!stored.contains_key(&done.id)).then(|| done.output.clone()),
+                        output: (!stored).then(|| done.output.clone()),
                         is_error: done.is_error,
                     });
                 }
             }
-            _ => {}
+            AgentEvent::ToolResultsSubmitted { .. } | AgentEvent::TurnOutcome(_) => {}
+            _ => return,
         }
+        log.calls
+            .retain(|id, call| call.compacted || saved_call(journal, None, id).is_none());
     }
 
-    fn find(&self, id: &str, stored: &StoredOutputs) -> Option<FinishedCall> {
-        let calls = self.0.lock_unpoisoned();
-        let LoggedCall { tool, input, done } = calls.get(id)?;
+    fn find(&self, id: &str, journal: &SessionJournalSnapshot) -> Option<FinishedCall> {
+        let mut log = self.0.lock_unpoisoned();
+        log.keep_compacted(journal);
+        let LoggedCall {
+            tool, input, done, ..
+        } = log.calls.get(id)?;
         let LoggedResult { output, is_error } = done.as_ref()?;
-        let output = output.as_ref().or(stored.get(id).map(Arc::as_ref))?;
-        FinishedCall::new(tool, input, output, *is_error)
+        let stored = journal.tool_outputs.get(id).map(Arc::as_ref);
+        FinishedCall::new(tool, input, output.as_ref().or(stored)?, *is_error)
     }
+}
+
+impl LoggedCalls {
+    fn keep_compacted(&mut self, journal: &SessionJournalSnapshot) {
+        let Some(compacted) = &self.compacted else {
+            return;
+        };
+        for history in compacted.try_iter() {
+            for (id, tool, input) in tool_uses(&history.messages) {
+                if saved_call(journal, None, id).is_some() {
+                    continue;
+                }
+                let Some((is_error, text)) = tool_result(&history.messages, id) else {
+                    continue;
+                };
+                let stored = journal.tool_outputs.contains_key(id);
+                self.calls.insert(
+                    id.to_owned(),
+                    LoggedCall {
+                        tool: Arc::from(tool),
+                        input: Arc::new(input.clone()),
+                        done: Some(LoggedResult {
+                            output: (!stored).then(|| ToolOutput::Plain(text.to_owned().into())),
+                            is_error,
+                        }),
+                        compacted: true,
+                    },
+                );
+            }
+        }
+    }
+}
+
+struct SavedCall<'a> {
+    tool: &'a str,
+    input: &'a Value,
+    is_error: bool,
+    text: &'a str,
+}
+
+/// The call {id} with its result in {journal}'s histories, {agent}'s first.
+fn saved_call<'a>(
+    journal: &'a SessionJournalSnapshot,
+    agent: Option<AgentId>,
+    id: &str,
+) -> Option<SavedCall<'a>> {
+    agent
+        .and_then(|agent| journal.histories.get(&agent))
+        .into_iter()
+        .chain(journal.root_history())
+        .chain(journal.histories.values())
+        .find_map(|history| {
+            let (_, tool, input) = tool_uses(&history.messages).find(|(used, ..)| *used == id)?;
+            let (is_error, text) = tool_result(&history.messages, id)?;
+            Some(SavedCall {
+                tool,
+                input,
+                is_error,
+                text,
+            })
+        })
 }
 
 struct FinishedCall {
@@ -128,42 +243,41 @@ impl OpenSession {
     }
 
     fn find(&self, agent: Option<AgentId>, id: &str) -> Option<FinishedCall> {
-        let projection = self.root.manager().journal().projection();
-        if let Some(call) = self.log.find(id, &projection.tool_outputs) {
+        let journal = self.root.manager().journal().projection();
+        if let Some(call) = self.log.find(id, &journal) {
             return Some(call);
         }
-        let stored = projection.tool_outputs.get(id).map(Arc::as_ref);
-        let of_agent = agent.and_then(|agent| projection.histories.get(&agent));
-        of_agent
-            .into_iter()
-            .chain(projection.root_history())
-            .find_map(|history| {
-                let (tool, input) = tool_use(&history.messages, id)?;
-                let (is_error, text) = tool_result(&history.messages, id).unwrap_or_default();
-                let tool = Arc::from(tool);
-                match stored {
-                    Some(output) => FinishedCall::new(&tool, input, output, is_error),
-                    None => Some(FinishedCall {
-                        tool,
-                        input: input.clone(),
-                        output: text.to_owned(),
-                        state: None,
-                        is_error,
-                    }),
-                }
-            })
+        let SavedCall {
+            tool,
+            input,
+            is_error,
+            text,
+        } = saved_call(&journal, agent, id)?;
+        let tool = Arc::from(tool);
+        match journal.tool_outputs.get(id) {
+            Some(output) => FinishedCall::new(&tool, input, output, is_error),
+            None => Some(FinishedCall {
+                tool,
+                input: input.clone(),
+                output: text.to_owned(),
+                state: None,
+                is_error,
+            }),
+        }
     }
 }
 
-fn tool_use<'a>(messages: &'a [Message], wanted: &str) -> Option<(&'a str, &'a Value)> {
+/// Every call in {messages}, newest first, as its id, tool and input.
+fn tool_uses(messages: &[Message]) -> impl Iterator<Item = (&str, &str, &Value)> {
     messages
         .iter()
+        .rev()
         .filter(|message| matches!(message.role, Role::Assistant))
         .flat_map(|message| &message.content)
-        .find_map(|block| match block {
+        .filter_map(|block| match block {
             ContentBlock::ToolUse {
                 id, name, input, ..
-            } if id.as_str() == wanted => Some((name.as_str(), input)),
+            } => Some((id.as_str(), name.as_str(), input)),
             _ => None,
         })
 }
@@ -171,6 +285,7 @@ fn tool_use<'a>(messages: &'a [Message], wanted: &str) -> Option<(&'a str, &'a V
 fn tool_result<'a>(messages: &'a [Message], wanted: &str) -> Option<(bool, &'a str)> {
     messages
         .iter()
+        .rev()
         .filter(|message| matches!(message.role, Role::User) && !message.is_observation())
         .flat_map(|message| &message.content)
         .find_map(|block| match block {
@@ -213,7 +328,7 @@ impl ToolCalls {
             return None;
         }
         self.close(&id);
-        let log = ToolCallLog::default();
+        let log = ToolCallLog::of(&root.manager().journal());
         self.sessions.push(OpenSession {
             id,
             root: root.clone(),
@@ -252,7 +367,13 @@ impl ToolCalls {
             .filter(|session| agent.is_none_or(|agent| session.has(agent)))
             .find_map(|session| Some((session.find(*agent, id)?, Some(&session.root))));
         #[cfg(debug_assertions)]
-        let found = found.or_else(|| Some((self.loose.find(id, &StoredOutputs::new())?, None)));
+        let found = found.or_else(|| {
+            Some((
+                self.loose
+                    .find(id, &SessionJournal::default().projection())?,
+                None,
+            ))
+        });
         let (call, root) = found?;
         Some(RestoreItem {
             tool: call.tool,
@@ -274,6 +395,9 @@ impl ToolCalls {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use makima_agent::journal::JournalCommit;
     use makima_agent::test_util::MockBackend;
     use makima_agent::{AgentLimits, AgentManagerHandle, ToolDoneEvent, ToolStartEvent};
     use serde_json::json;
@@ -375,28 +499,70 @@ mod tests {
     #[test]
     fn a_call_outside_the_history_is_found_once_it_finished() {
         let (calls, log, root) = opened(Vec::new());
-        let stored = StoredOutputs::new();
-        log.record(&start(), &stored);
+        let journal = calls.sessions[0].root.manager().journal().projection();
+        log.record(&start(), &journal);
         assert!(
             calls.restore_item(&request(None)).is_none(),
             "still running"
         );
-        log.record(&done(ToolOutput::Plain(RESTORE_OUTPUT.into())), &stored);
+        log.record(&done(ToolOutput::Plain(RESTORE_OUTPUT.into())), &journal);
         assert_restores(calls.restore_item(&request(None)).unwrap(), &root);
+    }
+
+    fn commit(root: &AgentRef, messages: Vec<Message>, compacted: bool) {
+        let history = HistorySnapshot {
+            compacted,
+            ..HistorySnapshot::new(messages)
+        };
+        root.manager()
+            .journal()
+            .commit(JournalCommit {
+                histories: BTreeMap::from([(root.id(), history)]),
+                ..JournalCommit::default()
+            })
+            .unwrap();
+    }
+
+    /// The journal holds the same input, so the log lets go of its copy until
+    /// a compaction takes the call out of the history.
+    #[test]
+    fn an_input_is_kept_only_while_the_journal_lacks_it() {
+        let (calls, log, root) = opened(Vec::new());
+        let journal = root.manager().journal();
+        let settled = AgentEvent::ToolResultsSubmitted {
+            message: Box::default(),
+        };
+        let held = || log.0.lock_unpoisoned().calls.contains_key(CALL);
+
+        log.record(&start(), &journal.projection());
+        let output = ToolOutput::Plain(RESTORE_OUTPUT.into());
+        log.record(&done(output), &journal.projection());
+        assert!(held(), "the running turn is not saved yet");
+
+        commit(&root, history(), false);
+        log.record(&settled, &journal.projection());
+        assert!(!held(), "the journal has the call");
+        assert_restores(calls.restore_item(&request(None)).unwrap(), &root);
+
+        commit(&root, vec![Message::user("summary".into())], true);
+        assert_restores(calls.restore_item(&request(None)).unwrap(), &root);
+        assert!(held(), "the compaction dropped the call");
+        log.record(&settled, &journal.projection());
+        assert!(held(), "nothing else has it any more");
     }
 
     #[test]
     fn a_structured_output_has_no_plugin_body() {
         let (calls, log, _) = opened(Vec::new());
-        let stored = StoredOutputs::new();
-        log.record(&start(), &stored);
+        let journal = calls.sessions[0].root.manager().journal().projection();
+        log.record(&start(), &journal);
         let diff = ToolOutput::Diff {
             path: "/src/main.rs".into(),
             before: String::new(),
             after: String::new(),
             summary: String::new(),
         };
-        log.record(&done(diff), &stored);
+        log.record(&done(diff), &journal);
         assert!(calls.restore_item(&request(None)).is_none());
     }
 

@@ -20,13 +20,12 @@ use crate::markdown::truncate_output;
 use crate::selection::Selection;
 #[cfg(test)]
 use crate::update::LatestVersion;
-use makima_agent::session::AnswerKey;
 use makima_agent::tools::{ToolInvocation, ToolRegistry, WRITE_TOOL_NAME};
 use makima_agent::{
     AgentEvent, AgentId, BufferSnapshot, CompactionStatus, Post, PostLevel, ToolDoneEvent,
     ToolOutput, ToolStartEvent, TurnId,
 };
-use makima_config::{ToolKey, ToolOutputLines, UiConfig};
+use makima_config::{ToolOutputLines, UiConfig};
 use makima_domain::id::MakimaId;
 use makima_lua::{RestoreBatch, WinView};
 use makima_providers::{
@@ -92,14 +91,6 @@ pub enum ChatEventResult {
         already_displayed: bool,
     },
     Error(String),
-    PermissionRequest {
-        ask: AnswerKey,
-        tool: ToolKey,
-        scopes: Vec<String>,
-    },
-    AuthRequired {
-        ask: AnswerKey,
-    },
 }
 
 pub struct Chat {
@@ -278,15 +269,10 @@ impl Chat {
                 self.messages_panel.flush();
                 return ChatEventResult::Error(message);
             }
-            AgentEvent::PermissionRequest {
-                ask, tool, scopes, ..
-            } => {
-                return ChatEventResult::PermissionRequest { ask, tool, scopes };
-            }
-            AgentEvent::Question { .. } => {}
-            AgentEvent::AuthRequired { ask } => {
-                return ChatEventResult::AuthRequired { ask };
-            }
+            // The app asks the user itself.
+            AgentEvent::PermissionRequest { .. }
+            | AgentEvent::Question { .. }
+            | AgentEvent::AuthRequired { .. } => {}
             AgentEvent::ToolSnapshot {
                 id,
                 snapshot,

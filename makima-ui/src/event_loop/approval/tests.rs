@@ -14,7 +14,6 @@ use makima_agent::actor::{
 };
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::journal::{JournalChange, JournalCommit};
-use makima_agent::session::SessionEvent;
 use makima_agent::session::options::SessionOptionError;
 use makima_agent::test_util::poll_until;
 use makima_agent::tools::ToolRegistry;
@@ -24,7 +23,7 @@ use makima_domain::{
     Effort, ModelId, ModelSelectionPatch, ModelSettingsPatch,
     ThinkingConfig as DomainThinkingConfig,
 };
-use makima_lua::PluginHost;
+use makima_lua::{PluginHost, SessionNews};
 use makima_providers::model::FastSupport;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::test_util::offline_ids;
@@ -954,10 +953,10 @@ fn managed_child_approval(
             shutdown_manager(&manager);
             return;
         }
-        while let Some(SessionEvent::Agent(envelope)) =
+        while let Some(SessionNews::Agent(envelope)) =
             event_loop.sessions[index].handles.events.try_next()
         {
-            event_loop.handle_agent(index, Box::new(envelope));
+            event_loop.handle_agent(index, envelope);
         }
         let (checkpoint_release, checkpoint_gate) = flume::bounded(1);
         let (checkpoint_entered, checkpoint_entry) = flume::bounded(1);
@@ -1123,7 +1122,7 @@ fn managed_child_approval(
             assert!(event_loop.sessions[index].pending_approval.is_some());
             assert!(requests.is_empty());
             assert!(matches!(child.snapshot().status, ActorStatus::Idle));
-            while let Some(SessionEvent::Agent(envelope)) =
+            while let Some(SessionNews::Agent(envelope)) =
                 event_loop.sessions[index].handles.events.try_next()
             {
                 assert!(!matches!(
@@ -1132,7 +1131,7 @@ fn managed_child_approval(
                         | makima_agent::AgentEvent::TurnComplete(_)
                         | makima_agent::AgentEvent::ToolStart(_)
                 ));
-                event_loop.handle_agent(index, Box::new(envelope));
+                event_loop.handle_agent(index, envelope);
             }
             assert!(requests.is_empty());
         }

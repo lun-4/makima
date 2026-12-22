@@ -339,7 +339,7 @@ fn same_id_replacement_serializes_in_flight_offload_put() {
     const OUTGOING: &str = "a";
     const INCOMING: &str = "b";
     let harness = RuntimeHarness::new();
-    let mut session = harness.session();
+    let session = harness.session();
     let (entered_tx, entered_rx) = flume::unbounded();
     let (release_tx, release_rx) = flume::unbounded();
     let created = Arc::new(AtomicBool::new(false));
@@ -351,7 +351,7 @@ fn same_id_replacement_serializes_in_flight_offload_put() {
     let prepared = harness
         .ctx()
         .prepare_runtime_with_options(
-            session.clone(),
+            session,
             None,
             PrepareOptions {
                 offload: Some(Arc::clone(&store)),
@@ -362,7 +362,6 @@ fn same_id_replacement_serializes_in_flight_offload_put() {
         .unwrap();
     let mut runtime = prepared.activate(&harness.ctx().model_slot, None).unwrap();
     runtime.activate_deferred();
-    session.model = runtime.app.root_config().model.id.clone();
     let outgoing = std::thread::spawn({
         let store = Arc::clone(runtime.handles.offload.as_ref().unwrap());
         move || store.put(OUTGOING)
@@ -370,7 +369,7 @@ fn same_id_replacement_serializes_in_flight_offload_put() {
     entered_rx.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
     let replacement = harness
         .ctx()
-        .prepare_replacement_runtime(session, None, &runtime)
+        .prepare_replacement_runtime(current_seed(&runtime), None, &runtime)
         .unwrap();
     let old = replace_and_activate(&mut runtime, replacement, &harness.ctx().model_slot).unwrap();
     assert!(Arc::ptr_eq(
@@ -1419,10 +1418,14 @@ fn replacement_preserves_unsaved_input_history(reset: bool) {
 
     let harness = RuntimeHarness::new();
     let session = harness.session();
-    let mut runtime = harness.runtime(session.clone());
+    let mut runtime = harness.runtime(session);
     runtime.app.input_box.set_input(PROMPT.into());
     assert_eq!(runtime.app.input_box.submit().unwrap().text, PROMPT);
-    let replacement = if reset { harness.session() } else { session };
+    let replacement = if reset {
+        harness.session()
+    } else {
+        current_seed(&runtime)
+    };
     let prepared = harness
         .ctx()
         .prepare_replacement_runtime(replacement, None, &runtime)
@@ -1832,9 +1835,12 @@ fn same_id_replacement_rejects_in_flight_lease() {
     ));
     ensure_replacement_lock_available(&runtime, id).unwrap();
 
+    let (manager, _) = runtime.handles.manager_and_root();
+    manager.journal().set_draft(session.meta.input_draft);
+    let seed = current_seed(&runtime);
     let prepared = harness
         .ctx()
-        .prepare_replacement_runtime(session, None, &runtime)
+        .prepare_replacement_runtime(seed, None, &runtime)
         .unwrap();
     let old = replace_and_activate(&mut runtime, prepared, &harness.ctx().model_slot).unwrap();
     assert_eq!(runtime.id(), id);

@@ -936,7 +936,8 @@ fn non_empty(messages: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-fn decode_log_record(mut record: serde_json::Value) -> serde_json::Value {
+/// Undoes what the session writer changes in a record to store it.
+pub fn decode_log_record(mut record: serde_json::Value) -> serde_json::Value {
     let is_agent = record["t"] == "agent";
     if let Some(object) = record.as_object_mut() {
         if is_agent {
@@ -1047,6 +1048,45 @@ where
     U: DeserializeOwned + Default,
     T: DeserializeOwned,
 {
+    let records = lines.map(|line| (!line.is_empty()).then(|| serde_json::from_slice(line)));
+    load_parsed(records, display_path)
+}
+
+/// Loads a session from its records, already parsed, in journal order.
+pub fn load_values<M, U, T>(
+    records: impl IntoIterator<Item = serde_json::Value>,
+    display_path: &str,
+) -> Result<Session<M, U, T>, SessionError>
+where
+    M: DeserializeOwned,
+    U: DeserializeOwned + Default,
+    T: DeserializeOwned,
+{
+    load_parsed(
+        records.into_iter().map(|record| Some(Ok(record))),
+        display_path,
+    )
+}
+
+/// The records a new journal of {session} would hold.
+pub fn full_records<M: Serialize, U: Serialize, T: Serialize>(
+    session: &Session<M, U, T>,
+) -> Result<Vec<RecordIn>, SessionError> {
+    let mut bytes = Vec::new();
+    write_full_session(&mut bytes, session)?;
+    journal_records(&bytes)
+}
+
+/// `None` stands for an empty line.
+fn load_parsed<M, U, T>(
+    lines: impl Iterator<Item = Option<serde_json::Result<serde_json::Value>>>,
+    display_path: &str,
+) -> Result<Session<M, U, T>, SessionError>
+where
+    M: DeserializeOwned,
+    U: DeserializeOwned + Default,
+    T: DeserializeOwned,
+{
     let mut line_count = 0usize;
 
     let mut id: Option<MakimaId> = None;
@@ -1084,11 +1124,12 @@ where
     let mut history_epochs = BTreeMap::new();
     for line in lines {
         line_count += 1;
-        if line.is_empty() {
+        let Some(mut physical) = line else {
             continue;
-        }
+        };
         if id.is_none()
-            && let Ok(header) = serde_json::from_slice::<HeaderCompatibility>(line)
+            && let Ok(value) = &physical
+            && let Ok(header) = HeaderCompatibility::deserialize(value)
             && header.t == "header"
         {
             if !READABLE_LOG_FORMAT_VERSIONS.contains(&header.v) {
@@ -1103,7 +1144,6 @@ where
                 });
             }
         }
-        let mut physical = serde_json::from_slice::<serde_json::Value>(line);
         let unreadable = |reason| SessionError::UnreadableRecord {
             path: display_path.to_owned(),
             line: line_count,

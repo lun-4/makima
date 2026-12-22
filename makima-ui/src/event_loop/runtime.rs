@@ -8,13 +8,16 @@ use color_eyre::Result;
 use color_eyre::eyre::eyre;
 
 use arc_swap::ArcSwap;
-use makima_agent::actor::{ActorEvent, ActorIdentity, ConfigCommit, ToolLifecycleTrigger};
+use makima_agent::actor::{ActorIdentity, ConfigCommit, ToolLifecycleTrigger};
 use makima_agent::session::coordinator::{SessionCoordinatorError, SessionCoordinatorHandle};
 use makima_agent::session::{PreparedSession, SessionPersistence};
 use makima_agent::{AgentRef, CancelToken, CancelTrigger, McpHandle};
 use makima_domain::StoredThinking;
 use makima_domain::id::MakimaId;
-use makima_lua::UiReply;
+use makima_lua::{
+    AgentLifecycle, InputState, Prompt, PromptWhen, SessionServices, SessionSource, TurnStatus,
+    UiReply,
+};
 use makima_providers::PreparedProvider;
 use makima_storage::StorageError;
 use makima_storage::plugin_session::PluginSession;
@@ -23,11 +26,7 @@ use makima_storage::sessions::SessionError;
 use makima_storage::store::StoreError;
 use tracing::warn;
 
-use crate::agent::{
-    ProviderSlot, RuntimeChannels,
-    shared_queue::{QueueItem, QueueSender},
-};
-use crate::app::shell::ShellEvent;
+use crate::agent::{ProviderSlot, RuntimeChannels};
 use crate::app::{App, Msg, Notice, PreparedApp, SubmitOutcome};
 use crate::app::{EMPTY_PROMPT_ERR, REPLACEMENT_IN_PROGRESS};
 use crate::components::{Action, SessionReplacementKind};
@@ -118,6 +117,12 @@ impl Drop for CoordinatorRetirement {
     }
 }
 
+/// Config commits held back until the projection has the records they wrote.
+struct ConfigSync {
+    commits: usize,
+    synced: flume::Receiver<()>,
+}
+
 pub(super) struct SessionRuntime {
     pub(super) generation: u64,
     pub(super) lifetime_cancel: CancelToken,
@@ -126,14 +131,13 @@ pub(super) struct SessionRuntime {
     /// The last root commit the app followed, so the next one can tell what
     /// changed.
     pub(super) projected_config: Option<ConfigCommit>,
+    config_sync: Option<ConfigSync>,
     pub(super) app: App,
     pub(super) handles: RuntimeChannels,
     pub(super) model_slot: Arc<ProviderSlot>,
     pub(super) coordinator: SessionCoordinatorHandle,
     pub(super) checkpoint: SessionPersistence,
     pub(super) _coordinator_retirement: CoordinatorRetirement,
-    pub(super) shell_tx: flume::Sender<ShellEvent>,
-    pub(super) shell_rx: flume::Receiver<ShellEvent>,
     pub(super) last_status: SessionStatus,
     pub(super) notifications: RunNotificationState,
     pub(super) session_lock: Option<SessionLockState>,
@@ -171,8 +175,6 @@ pub(super) struct PreparedSessionRuntime {
     pub(super) lease: Option<ClaimedSessionLock>,
     pub(super) model_slot: Arc<ProviderSlot>,
     pub(super) config_commits: flume::Receiver<ConfigCommit>,
-    pub(super) actor_rx: flume::Receiver<ActorEvent>,
-    pub(super) queue: QueueSender,
     pub(super) cwd: Arc<ArcSwap<PathBuf>>,
     pub(super) mcp_handle: Option<McpHandle>,
     pub(super) provider: Option<PreparedProvider>,
@@ -221,12 +223,29 @@ impl PreparedSessionRuntime {
         let prepared = self.prepared;
         let created = !prepared.session().was_existing();
         let probe = guard.clone();
+        let port = self.app.app.lua_event_handle.clone();
         let published = smol::block_on(async move {
             validate_publication_guard(probe).await?;
-            prepared.publish().await.map_err(|error| error.to_string())
+            let session = prepared
+                .publish()
+                .await
+                .map_err(|error| error.to_string())?;
+            let client = port
+                .open_session(
+                    session.session_id.id().to_string(),
+                    SessionSource::new(session.root().clone(), &session.events).with_services(
+                        SessionServices {
+                            mailbox: Some(session.mailbox().clone()),
+                            config: session.template().config.clone(),
+                            answers: session.answers.clone(),
+                        },
+                    ),
+                )
+                .await?;
+            Ok::<_, String>((session, client))
         });
-        let session = match published {
-            Ok(session) => session,
+        let (session, client) = match published {
+            Ok(published) => published,
             Err(error) => {
                 // A session created here that failed to publish, as during
                 // a store outage, must not land empty once the store is back.
@@ -240,13 +259,7 @@ impl PreparedSessionRuntime {
             startup_model_slot.install(provider.model, provider.provider);
         }
         let coordinator = session.coordinator.clone();
-        let handles = RuntimeChannels::new(
-            session,
-            self.actor_rx,
-            self.queue,
-            self.cwd,
-            self.mcp_handle,
-        );
+        let handles = RuntimeChannels::new(session, client, self.cwd, self.mcp_handle);
         let mut app = self.app.activate();
         if let Some(binding) = PluginSession::new(app.state.projection.id, guard) {
             handles.manager_and_root().0.bind_plugin_session(binding);
@@ -255,21 +268,19 @@ impl PreparedSessionRuntime {
         app.refresh_session_projection();
         app.coordinator = Some(coordinator.clone());
         let (lifetime_trigger, lifetime_cancel) = CancelToken::new();
-        let (shell_tx, shell_rx) = flume::unbounded();
         Ok(SessionRuntime {
             generation: NEXT_RUNTIME_GENERATION.fetch_add(1, Ordering::Relaxed),
             lifetime_cancel,
             lifetime_trigger: Some(lifetime_trigger),
             config_commits: self.config_commits,
             projected_config: None,
+            config_sync: None,
             app,
             handles,
             model_slot: self.model_slot,
             _coordinator_retirement: CoordinatorRetirement(coordinator.clone()),
             coordinator,
             checkpoint,
-            shell_tx,
-            shell_rx,
             last_status: SessionStatus::Idle,
             notifications: RunNotificationState::default(),
             session_lock,
@@ -406,7 +417,9 @@ impl SessionRuntime {
     /// switch): agents suspended and writer drained before the lock goes.
     pub(super) fn park(mut self) -> impl Future<Output = ()> + Send + 'static {
         self.cancel_background_work();
+        let draft_saved = self.handles.events.sync();
         async move {
+            let _ = draft_saved.recv_async().await;
             let session_lock = self.session_lock.take();
             self.handles.suspend().await;
             if let Err(error) = bounded_session_op(
@@ -429,21 +442,36 @@ impl SessionRuntime {
         }
     }
 
-    /// The agent the user has selected, dormant or live.
-    pub(super) fn selected_graph_agent(&self) -> Option<AgentRef> {
-        let (manager, _) = self.handles.manager_and_root();
-        manager.lookup(self.app.selected_agent_id()?).ok()
-    }
-
     pub(super) fn selected_live_agent(&self) -> Option<AgentRef> {
-        self.selected_graph_agent()
-            .filter(|target| target.validate_live().is_ok())
+        let (manager, _) = self.handles.manager_and_root();
+        let selected = manager.lookup(self.app.selected_agent_id()?).ok()?;
+        selected.validate_live().is_ok().then_some(selected)
     }
 
     pub(super) fn cancel_background_work(&mut self) {
         if let Some(trigger) = self.lifetime_trigger.take() {
             trigger.cancel();
         }
+    }
+
+    /// Follows the config commits whose records reached the projection.
+    pub(super) fn follow_config(&mut self) -> bool {
+        if self.config_sync.is_none() && !self.config_commits.is_empty() {
+            self.config_sync = Some(ConfigSync {
+                commits: self.config_commits.len(),
+                synced: self.handles.events.sync(),
+            });
+        }
+        let Some(sync) = self
+            .config_sync
+            .take_if(|sync| sync.synced.try_recv() != Err(flume::TryRecvError::Empty))
+        else {
+            return false;
+        };
+        let commits: Vec<_> = self.config_commits.try_iter().take(sync.commits).collect();
+        commits.iter().fold(false, |changed, commit| {
+            self.project_config(commit) | changed
+        })
     }
 
     pub(super) fn project_config(&mut self, commit: &ConfigCommit) -> bool {
@@ -496,22 +524,24 @@ impl SessionRuntime {
             return Err(EMPTY_PROMPT_ERR.to_owned());
         }
         let text = self.app.lua_event_handle.expand_references(&text)?;
-        self.config().ok_or(NOT_LIVE_ERR)?;
-        let (manager, root) = self.handles.manager_and_root();
-        let actor = manager.actor(root).map_err(|error| error.to_string())?;
-        let snapshot = actor.snapshot();
-        let starting =
-            snapshot.active_turn.is_none() && snapshot.queued == 0 && !actor.input_held();
-        let input = makima_agent::AgentInput::new(text, Vec::new());
-        if let Err(error) = self.handles.queue.try_push(QueueItem {
-            input,
-            displayed: None,
-        }) {
-            return Err(error.to_string());
-        }
+        let root = self
+            .root_input()
+            .filter(|input| input.lifecycle == AgentLifecycle::Live)
+            .ok_or(NOT_LIVE_ERR)?;
+        // The run is drawn from its events, like any this client did not type.
+        self.handles.events.prompt(Prompt {
+            agent: root.agent,
+            incarnation: None,
+            text,
+            images: Vec::new(),
+            mcp_prompt: None,
+            when: PromptWhen::Join,
+            shown: None,
+            draws: false,
+        })?;
         self.reset_run_notifications();
-        Ok(if starting {
-            SubmitOutcome::Started(Vec::new())
+        Ok(if takes_input_now(&root) {
+            SubmitOutcome::Started
         } else {
             SubmitOutcome::Queued
         })
@@ -549,18 +579,36 @@ impl SessionRuntime {
         self.notifications.reset();
     }
 
-    /// A mailbox wake waits until the actor is idle and input is not held.
+    /// The root as the worker described it last.
+    fn root_input(&self) -> Option<Arc<InputState>> {
+        let handles = &self.handles;
+        handles.events.input(handles.session.root().id())
+    }
+
+    pub(super) fn selected_input(&self) -> Option<Arc<InputState>> {
+        self.handles.events.input(self.app.selected_agent_id()?)
+    }
+
+    pub(super) fn queue_is_empty(&self) -> bool {
+        self.root_input().is_none_or(|input| input.queue.is_empty())
+    }
+
+    /// Whether the root has nothing to do and would take input at once.
+    pub(super) fn root_is_free(&self) -> bool {
+        self.root_input()
+            .is_none_or(|input| takes_input_now(&input))
+    }
+
     pub(super) fn quiescent(&self) -> bool {
         !self.lock_lost
             && !self.app.restore_in_progress
             && SessionStatus::of(&self.app) == SessionStatus::Idle
-            && self.handles.queue.is_empty()
-            && !self
-                .app
-                .root_agent
-                .as_ref()
-                .is_some_and(AgentRef::input_held)
+            && self.root_is_free()
     }
+}
+
+fn takes_input_now(input: &InputState) -> bool {
+    input.status == TurnStatus::Idle && input.queue.is_empty() && !input.held
 }
 
 pub(super) fn drain_session_tool_lifecycles<'a>(

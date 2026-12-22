@@ -2291,7 +2291,7 @@ impl BackendFixture {
             subagent_cancels: Arc::default(),
             registry: Arc::clone(ToolRegistry::global()),
             audience: ToolAudience::MAIN,
-            question_mode: QuestionMode::Tui,
+            question_mode: QuestionMode::Elicitation,
             interactive_reauth: true,
             model_policy: Arc::default(),
             providers: Arc::default(),

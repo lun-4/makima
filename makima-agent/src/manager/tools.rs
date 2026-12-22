@@ -29,6 +29,8 @@ impl AgentManagerHandle {
         if let Some(old) = old {
             old.retire();
         }
+        // A wake of the session may have waited for this.
+        self.0.inputs.mark_graph();
     }
 
     pub fn plugin_session(&self) -> Option<PluginSession> {

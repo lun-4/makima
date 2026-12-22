@@ -38,11 +38,11 @@ pub(crate) use work::{WorkAdmission, WorkLedger, WorkReservation};
 
 pub use manager_error::{ManagerError, ReactivationError, SubmitError, WakeError};
 pub use types::{
-    AgentIncarnation, AgentLimits, AgentMetadata, AgentNodeSnapshot, AgentRef, AgentResidency,
-    CurrentManagedTurn, GraphLifecycle, ManagedCompactionWait, ManagedPromptWait, ManagedWait,
-    PromptWaitError, ReactivationInput, ResidentAgent, ResidentInitialization, ResidentInitializer,
-    RetainedTurn, ShutdownReport, SpawnPublication, SpawnRestoration, SubmitOptions,
-    TurnPermitLease, UsageLedger,
+    AgentIncarnation, AgentInputState, AgentLimits, AgentMetadata, AgentNodeSnapshot, AgentRef,
+    AgentResidency, CurrentManagedTurn, GraphLifecycle, ManagedCompactionWait, ManagedPromptWait,
+    ManagedWait, PromptWaitError, ReactivationInput, ResidentAgent, ResidentInitialization,
+    ResidentInitializer, RetainedTurn, ShutdownReport, SpawnPublication, SpawnRestoration,
+    SubmitOptions, TurnPermitLease, UsageLedger,
 };
 
 use makima_domain::LockExt;
@@ -51,7 +51,7 @@ use std::future::Future;
 use std::io::{self, Error as IoError, ErrorKind};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -63,6 +63,7 @@ use tracing::warn;
 use crate::actor::delivery::{ChildDelivery, DeliveryRejection, admit_delivery_bound};
 use crate::actor::{ActorIdleGuard, ToolFact, TranscriptRequest, TranscriptSnapshot};
 use crate::agent::request_inputs::{ForkSeed, RequestBaseline, RequestInputs};
+use crate::input_watch::{InputWatch, InputWatchers, WatchedGuard, WatchedMutex};
 use crate::journal::{JournalIncarnation, SessionJournal};
 use crate::tools::ToolActivation;
 use crate::tools::offload::OffloadStore;
@@ -455,7 +456,8 @@ pub(crate) struct ManagerInner {
     tool_attachments: AtomicBool,
     plugin_session: Mutex<Option<PluginSession>>,
     limits: AgentLimits,
-    graph: Mutex<GraphState>,
+    graph: WatchedMutex<GraphState>,
+    pub(crate) inputs: Arc<InputWatchers>,
     pub(crate) journal: Arc<SessionJournal>,
     pub(crate) work: Arc<WorkLedger>,
     restored_delivery_work: DeliveryWork,
@@ -506,6 +508,7 @@ impl AgentManagerHandle {
         {
             return Err(ManagerError::InvalidLimits);
         }
+        let inputs = Arc::new(InputWatchers::default());
         Ok(AgentManagerHandle(Arc::new(ManagerInner {
             generation: NEXT_MANAGER_GENERATION.fetch_add(1, Ordering::Relaxed),
             tool_attachments: AtomicBool::new(false),
@@ -522,15 +525,19 @@ impl AgentManagerHandle {
             journal,
             watchers: Mutex::new(WatcherRegistry::default()),
             next_watcher: AtomicU64::new(1),
-            graph: Mutex::new(GraphState {
-                root_id: None,
-                nodes: HashMap::new(),
-                active_turns: HashMap::new(),
-                revision: 0,
-                next_reservation: 1,
-                shutting_down: false,
-                observers: Vec::new(),
-            }),
+            graph: WatchedMutex::graph(
+                GraphState {
+                    root_id: None,
+                    nodes: HashMap::new(),
+                    active_turns: HashMap::new(),
+                    revision: 0,
+                    next_reservation: 1,
+                    shutting_down: false,
+                    observers: Vec::new(),
+                },
+                Arc::clone(&inputs),
+            ),
+            inputs,
             shutdown: AtomicBool::new(false),
             shutdown_started: Event::new(),
             reaped: Event::new(),
@@ -1357,6 +1364,34 @@ impl AgentManagerHandle {
         Ok(node.snapshot())
     }
 
+    /// Tells which agents to look at again with [`Self::input_state`].
+    pub fn watch_inputs(&self) -> InputWatch {
+        self.0.inputs.watch()
+    }
+
+    /// Every agent of the graph, temporary ones included.
+    pub fn lifecycles(&self) -> HashMap<AgentId, GraphLifecycle> {
+        self.lock_graph()
+            .nodes
+            .iter()
+            .map(|(id, node)| (*id, node.lifecycle))
+            .collect()
+    }
+
+    /// `None` once the agent left the graph.
+    pub fn input_state(&self, agent_id: AgentId) -> Option<AgentInputState> {
+        let (lifecycle, actor) = {
+            let graph = self.lock_graph();
+            let node = graph.nodes.get(&agent_id)?;
+            let live = node.lifecycle == GraphLifecycle::Live && !node.detach_pending;
+            (node.lifecycle, node.actor.clone().filter(|_| live))
+        };
+        Some(AgentInputState {
+            lifecycle,
+            actor: actor.map(|actor| actor.input()),
+        })
+    }
+
     pub fn snapshot(&self) -> Vec<AgentNodeSnapshot> {
         let nodes = {
             let graph = self.lock_graph();
@@ -1405,7 +1440,7 @@ impl AgentManagerHandle {
         value
     }
 
-    fn lock_graph(&self) -> MutexGuard<'_, GraphState> {
+    fn lock_graph(&self) -> WatchedGuard<'_, GraphState> {
         self.0.graph.lock_unpoisoned()
     }
 }

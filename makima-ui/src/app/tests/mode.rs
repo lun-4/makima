@@ -187,7 +187,7 @@ fn model_footer_enter_does_not_answer_active_permission_confirmation() {
     app.run_builtin(BuiltinAction::ModelPicker);
     let answer = register_root_answer(&mut app);
     app.permission_prompt.open_request(
-        answer.key(),
+        shown_key(&answer),
         makima_config::ToolKey::native(PERM_TOOL),
         vec![PERM_SCOPE.into()],
         false,

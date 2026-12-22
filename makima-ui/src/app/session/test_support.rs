@@ -10,7 +10,7 @@ use crate::AppSession;
 use crate::app::session_state::SessionState;
 use crate::app::{App, Notice, Status};
 use crate::chat::Chat;
-use crate::components::{Action, SessionReplacementKind, SessionReplacementRequest};
+use crate::components::{Action, Overlay, SessionReplacementKind, SessionReplacementRequest};
 
 impl App {
     pub(crate) fn reset_ui_chrome(&mut self) {
@@ -33,8 +33,15 @@ impl App {
         self.agent_chat_index.clear();
         self.status = Status::Idle;
         self.clear_exit_request();
-        self.queue.clear_root_user_work();
+        if let Some(root) = &self.root_actor {
+            root.clear_user_work();
+        }
+        self.queue.unfocus_root();
         self.close_all_overlays();
+        self.permission_prompt.close();
+        self.question = None;
+        self.input_queue.clear();
+        self.active_input = None;
         self.pending_auth.clear();
         self.notices.clear();
         self.task_picker_original = None;
@@ -109,7 +116,7 @@ impl App {
         }
         self.reset_ui_chrome();
         self.restore_display();
-        self.shared_history = None;
+        self.session_client = None;
     }
 
     /// Applies an already-loaded session, for callers that loaded it

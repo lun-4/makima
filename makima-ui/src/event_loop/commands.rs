@@ -171,15 +171,11 @@ impl EventLoop<'_> {
             HostRequest::Builtin(BuiltinOperation::Compact(instructions)) => Some(
                 pinned
                     .and_then(|pinned| {
-                        self.target_actor(index, ConfigTarget::Pinned(pinned))
+                        self.sessions[index]
+                            .handles
+                            .events
+                            .compact(pinned.incarnation(), instructions)
                             .map_err(producer)
-                    })
-                    .and_then(|actor| {
-                        let run_id = actor.reserve_presentation(actor.presentation_id());
-                        actor
-                            .push_compact(run_id, instructions)
-                            .map(drop)
-                            .map_err(|error| producer(error.to_string()))
                     })
                     .map(|()| HostResponse::Completed),
             ),
@@ -330,7 +326,11 @@ impl EventLoop<'_> {
             SessionRequest::Messages { id, last } => Some(
                 self.position(id)
                     .map(|idx| {
-                        messages_json(&self.sessions[idx].handles.history.load().messages, last)
+                        let projection = self.sessions[idx].app.session_projection();
+                        let messages = projection
+                            .root_history()
+                            .map_or(&[][..], |history| history.messages.as_slice());
+                        messages_json(messages, last)
                     })
                     .ok_or_else(|| NOT_LIVE_ERR.into()),
             ),

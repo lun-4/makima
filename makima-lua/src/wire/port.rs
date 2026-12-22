@@ -2,26 +2,31 @@
 //! protocol in the order it was made, except for what [`InProcessCall`]
 //! names, which keeps its place among the others.
 
-#[cfg(debug_assertions)]
-use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(debug_assertions)]
 use makima_agent::AgentEvent;
 use makima_agent::agent::PromptSlotSource;
+#[cfg(debug_assertions)]
+use makima_agent::journal::SessionJournal;
 use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::tools::ToolRegistry;
 use makima_agent::{AgentId, EventSender, ModeRegistry};
 use makima_config::{ClockFormat, ToolOutputLines};
 use makima_domain::LockExt;
+use makima_protocol::ask::AnswerKey;
 use serde_json::Value;
 
+use super::asks::AskAnswer;
 use super::call::{
     BodyReceiver, HostCall, HostRequest, InProcessCall, RestoreBatch, ToolClickRequest,
 };
 #[cfg(debug_assertions)]
 use super::call::{ClickedChats, HostBridge};
 use super::convert::wire_appearance;
+use super::session::{SessionClient, Subscribing};
+use super::session_call::SessionCall;
 use super::views::FrontendSession;
 use crate::orchestration::{OrchestrationServices, TrustedTarget};
 use crate::runtime::SplashFrameRequest;
@@ -30,6 +35,8 @@ use crate::{
     CompletionCtx, EventHandle, HostNotice, ItemSpec, MessageLabel, MessageLabelContext,
     PickerEvent, SplashFrame, ToastEvent,
 };
+
+static NEXT_SUBSCRIPTION: AtomicU64 = AtomicU64::new(1);
 
 /// The frontend's end of a plugin host. Calls return at once; the three that
 /// answer a value say how they wait for it.
@@ -55,10 +62,10 @@ enum Route {
 
 /// The one sender of a client's calls. The client takes it out when it ends,
 /// so no call can be left behind in a queue nobody reads.
-struct CallQueue(Mutex<Option<flume::Sender<PortMessage>>>);
+pub(super) struct CallQueue(Mutex<Option<flume::Sender<PortMessage>>>);
 
 impl CallQueue {
-    fn send(&self, message: PortMessage) -> bool {
+    pub(super) fn send(&self, message: PortMessage) -> bool {
         self.0
             .lock_unpoisoned()
             .as_ref()
@@ -122,6 +129,26 @@ pub(super) enum PortMessage {
         event_tx: EventSender,
     },
     Request(HostRequest),
+    Subscribe(Box<Subscribing>),
+    SyncSession {
+        session_id: String,
+        reply: flume::Sender<()>,
+    },
+    Session {
+        session_id: String,
+        subscription: u64,
+        call: SessionCall,
+    },
+    Answer {
+        session_id: String,
+        subscription: u64,
+        ask: AnswerKey,
+        answer: AskAnswer,
+    },
+    Unsubscribe {
+        session_id: String,
+        subscription: u64,
+    },
 }
 
 impl LuaPort {
@@ -144,7 +171,8 @@ impl LuaPort {
     pub fn log_tool_event_for_test(&self, event: &AgentEvent) {
         if let Route::Direct { bridge, .. } = &self.route {
             let bridge = bridge.lock_unpoisoned();
-            bridge.calls.loose.record(event, &HashMap::new());
+            let journal = SessionJournal::default().projection();
+            bridge.calls.loose.record(event, &journal);
         }
     }
 
@@ -171,6 +199,13 @@ impl LuaPort {
                             .expect("a call survives the codec"),
                     ),
                     PortMessage::Request(request) => request.ask(&bridge),
+                    PortMessage::Subscribe(_)
+                    | PortMessage::SyncSession { .. }
+                    | PortMessage::Session { .. }
+                    | PortMessage::Answer { .. }
+                    | PortMessage::Unsubscribe { .. } => {
+                        unreachable!("a direct session has no port messages")
+                    }
                 }
             }
         }
@@ -374,6 +409,26 @@ impl LuaPort {
             session_id,
             source: Some(Box::new(source)),
         });
+    }
+
+    /// Tells the host of a session and follows it. Resolves once the client
+    /// has all of its journal.
+    pub async fn open_session(
+        &self,
+        session_id: String,
+        source: SessionSource,
+    ) -> Result<SessionClient, String> {
+        let followed = source.again();
+        self.session_opened(session_id.clone(), source);
+        match &self.route {
+            Route::Wire(queue) => {
+                let subscription = NEXT_SUBSCRIPTION.fetch_add(1, Ordering::Relaxed);
+                SessionClient::over_wire(Arc::clone(queue), session_id, subscription, followed)
+                    .await
+            }
+            #[cfg(debug_assertions)]
+            Route::Direct { .. } => SessionClient::direct(session_id, followed).await,
+        }
     }
 
     /// Lets plugins resume what an opened session had saved.

@@ -172,10 +172,11 @@ impl EventLoop<'_> {
         };
         let mut selected = None;
         for rt in &mut self.sessions {
+            let queue_empty = rt.queue_is_empty();
             let candidate = rt.notifications.reconcile(
                 rt.app.attention(),
                 rt.last_status,
-                rt.handles.queue.is_empty(),
+                queue_empty,
                 self.terminal_focused,
             );
             selected = select_notification(selected, candidate);

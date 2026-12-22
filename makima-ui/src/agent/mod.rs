@@ -1,6 +1,7 @@
 pub(crate) mod pending;
 #[cfg(test)]
 mod runtime_tests;
+#[cfg(test)]
 pub(crate) mod shared_queue;
 
 use makima_providers::PreparedProvider;
@@ -11,15 +12,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, Guard};
-use makima_agent::actor::{ActorEvent, ActorIdentity};
+#[cfg(test)]
+use makima_agent::SharedMessages;
+use makima_agent::actor::ActorIdentity;
+use makima_agent::session::SessionHandle;
 use makima_agent::session::coordinator::ModelPreparer;
-use makima_agent::session::{SessionHandle, SessionSubscription};
 use makima_agent::tools::{ToolContext, offload::OffloadStore};
-use makima_agent::{
-    AgentManagerHandle, CancelScope, Envelope, McpCommand, McpHandle, SharedMessages,
-};
+use makima_agent::{AgentManagerHandle, CancelScope, Envelope, McpCommand, McpHandle};
 use makima_domain::id::SessionRef;
-use makima_lua::SessionSource;
+use makima_lua::SessionClient;
 use makima_lua::provider_usage::{
     ProviderAuthGeneration, ProviderIdentity, ProviderInstanceGeneration,
 };
@@ -33,8 +34,8 @@ use tracing::{info, warn};
 use crate::app::App;
 
 use self::pending::PendingProvider;
-use self::shared_queue::QueueSender;
-pub(crate) use self::shared_queue::QueuedMessage;
+#[cfg(test)]
+use self::shared_queue::{QueueSender, actor_queue};
 
 /// How long agents get to stop when a session closes or the UI exits.
 pub(crate) const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -244,10 +245,12 @@ pub(crate) struct SystemPromptOverride {
 
 pub(crate) struct RuntimeChannels {
     pub(crate) session: SessionHandle,
-    pub(crate) events: SessionSubscription,
-    pub(crate) actor_rx: flume::Receiver<ActorEvent>,
+    /// All the UI reads of the session: its projection and its events.
+    pub(crate) events: SessionClient,
     pub(crate) agent_tx: flume::Sender<Envelope>,
+    #[cfg(test)]
     pub(crate) history: SharedMessages,
+    #[cfg(test)]
     pub(crate) queue: QueueSender,
     pub(crate) offload: Option<Arc<OffloadStore>>,
     pub(crate) orchestration_template: ToolContext,
@@ -258,20 +261,22 @@ pub(crate) struct RuntimeChannels {
 impl RuntimeChannels {
     pub(crate) fn new(
         session: SessionHandle,
-        actor_rx: flume::Receiver<ActorEvent>,
-        queue: QueueSender,
+        events: SessionClient,
         cwd: Arc<ArcSwap<PathBuf>>,
         mcp_handle: Option<McpHandle>,
     ) -> Self {
         Self {
-            events: session.events.subscribe(),
+            events,
             agent_tx: session.agent_sender(),
+            #[cfg(test)]
             history: session.shared_history(),
             offload: session.offload(),
             orchestration_template: session.template().clone(),
+            #[cfg(test)]
+            queue: actor_queue(Arc::new(
+                session.root().actor().expect("live runtime actor"),
+            )),
             session,
-            actor_rx,
-            queue,
             cwd,
             mcp_handle,
         }
@@ -314,13 +319,9 @@ impl RuntimeChannels {
         app.chats[0].agent_id = Some(root_id);
         app.agent_chat_index.insert(root_id, 0);
         app.root_agent = Some(self.session.root().clone());
-        app.lua_event_handle.session_opened(
-            self.session.session_id.id().to_string(),
-            SessionSource::new(self.session.root().clone(), &self.session.events),
-        );
-        app.answers = Some(self.session.answers.clone());
-        app.shared_history = Some(Arc::clone(&self.history));
-        app.queue.set_shared(self.queue.clone());
+        app.root_actor = self.session.root().actor().ok();
+        app.session_client = Some(self.events.clone());
+        app.queue.set_session(self.events.clone(), root_id);
         let restore_tx = makima_agent::EventSender::with_identity(
             self.agent_tx.clone(),
             Some(makima_agent::ActorWorkIdentity::new(
@@ -340,10 +341,6 @@ impl RuntimeChannels {
         if let Some(ref h) = self.mcp_handle {
             h.send(cmd);
         }
-    }
-
-    pub(crate) fn claim_mailbox_wake(&self) -> Vec<Message> {
-        self.session.mailbox().claim_wake()
     }
 
     pub(crate) fn is_finished(&self) -> bool {

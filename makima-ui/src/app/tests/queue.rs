@@ -34,8 +34,12 @@ fn starting_submit_follows_the_turn_it_folds_into() {
     assert_ne!(app.status, Status::Streaming);
     let typed = app.build_agent_input(&message(FOLDED_TEXT));
     assert!(
-        app.admit_user_turn(&root, typed, Some(FOLDED_TEXT.into()))
-            .unwrap()
+        app.admit_user_turn(
+            InputTarget::Agent(root.id()),
+            typed,
+            Some(FOLDED_TEXT.into())
+        )
+        .unwrap()
     );
     assert_eq!(app.run_id, host);
 }
@@ -58,12 +62,12 @@ fn prompt_queued_behind_compaction_keeps_its_failure_visible() {
     let agent_id = root.id();
     let actor = root.actor().unwrap();
     let mut app = app_with_root(root.clone());
-    app.root_agent = Some(root.clone());
+    follow_agents(&mut app);
     let run_id = actor.reserve_presentation(app.run_id);
     actor.push_compact(run_id, None).unwrap();
     started.recv_timeout(SETTLE_TIMEOUT).unwrap();
     app.admit_user_turn(
-        &root,
+        InputTarget::Agent(root.id()),
         AgentInput::new(QUEUED_PROMPT.into(), Vec::new()),
         Some(QUEUED_PROMPT.into()),
     )

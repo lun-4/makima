@@ -1,0 +1,368 @@
+//! Hands each record to its watchers in the order the journal installs it.
+//!
+//! That order can differ from the stored one: a title set while an agent
+//! revision waits for its write is stored after it but installed before it.
+//! So live records carry no ord, and [`JournalMessage::Saved`] tells how far
+//! the records sent so far are saved.
+
+use std::future::pending;
+use std::sync::Arc;
+
+use event_listener::EventListener;
+use futures_lite::future::{block_on, or, poll_once};
+use makima_storage::sessions::{SessionError, full_records};
+use makima_storage::store::{RecordPage, StoreError, WRITE_BATCH_BYTES};
+use serde_json::Value;
+use thiserror::Error;
+
+use super::{JournalSessionRecord, JournalState, SessionJournal, SessionJournalSnapshot};
+use crate::session::writer::{AppendAck, Receipt, Record, SessionWriter, WriterError};
+
+/// What a subscriber gets: a replay from `Start` to `CaughtUp`, then live
+/// records. The worker sends stored records as the JSON text they are stored
+/// as; a client gets JSON values.
+#[derive(Debug, Clone)]
+pub enum JournalMessage<S = String, L = Arc<Record>> {
+    /// The replay goes on after this ord. `None` starts over: whatever the
+    /// subscriber has is void, also in the middle of a replay.
+    Start {
+        after_ord: Option<u64>,
+    },
+    /// Without an ord there is no store to resume from.
+    Stored {
+        ord: Option<u64>,
+        record: S,
+    },
+    CaughtUp(Head),
+    Live(L),
+    /// Everything up to this ord was sent, and is saved.
+    Saved {
+        ord: u64,
+    },
+}
+
+/// Where a replay ended. Both are `None` without a store.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Head {
+    pub log_version: Option<u32>,
+    /// The ord the first live record gets.
+    pub next_ord: Option<u64>,
+}
+
+/// What a returning subscriber has already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cursor {
+    pub after_ord: u64,
+    /// Another version means the journal was rewritten since.
+    pub log_version: Option<u32>,
+}
+
+#[derive(Debug, Error)]
+pub enum SubscribeError {
+    #[error(transparent)]
+    Writer(#[from] WriterError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Session(#[from] SessionError),
+    #[error("the journal of session {0} ends before its head")]
+    Truncated(String),
+}
+
+struct JournalFeed {
+    journal: Arc<SessionJournal>,
+    records: flume::Receiver<Arc<Record>>,
+}
+
+/// Where the records of a feed begin.
+struct FeedStart {
+    snapshot: Arc<SessionJournalSnapshot>,
+    /// With the ord of the first live record. Every record before it is
+    /// saved.
+    stored: Option<(SessionWriter, u64)>,
+}
+
+impl JournalFeed {
+    /// Answers the ord after the last saved record once all records installed
+    /// before this call are saved. `None` while an atomic write is under way:
+    /// its record may be stored already without being installed.
+    fn mark(&self) -> Option<Receipt> {
+        let _publication = self.journal.try_publication_read()?;
+        let state = self.journal.lock();
+        if SessionJournal::revision_pending(&state) {
+            return None;
+        }
+        state.writer.as_ref().map(SessionWriter::mark)
+    }
+
+    /// Pends for good once the journal is gone.
+    async fn next(&self) -> Arc<Record> {
+        match self.records.recv_async().await {
+            Ok(record) => record,
+            Err(_) => pending().await,
+        }
+    }
+}
+
+/// The live part of a subscription. Dropping it ends the feed.
+pub struct JournalSubscription {
+    feed: JournalFeed,
+    persistent: bool,
+    /// Records were sent that no mark covers yet.
+    unmarked: bool,
+    saving: Option<Receipt>,
+    /// Held back until every record installed before its mark was sent.
+    saved: Option<u64>,
+}
+
+enum Woken {
+    Record(Arc<Record>),
+    Marked(Result<AppendAck, WriterError>),
+    Progress,
+}
+
+impl JournalSubscription {
+    /// The next message that is ready without waiting.
+    pub fn try_next(&mut self) -> Option<JournalMessage> {
+        if let Some(message) = self.take_ready() {
+            return Some(message);
+        }
+        self.start_marking();
+        let ack = block_on(poll_once(self.saving.as_mut()?))?;
+        self.marked(ack);
+        self.take_ready()
+    }
+
+    /// Pends for good once the journal is gone. Cancel-safe.
+    pub async fn next(&mut self) -> JournalMessage {
+        loop {
+            if let Some(message) = self.take_ready() {
+                return message;
+            }
+            let progress = self.feed.journal.listen_for_progress();
+            self.start_marking();
+            let blocked = self.unmarked && self.saving.is_none();
+            let Self { feed, saving, .. } = self;
+            let woken = or(
+                async { Woken::Record(feed.next().await) },
+                or(
+                    async {
+                        match saving {
+                            Some(saving) => Woken::Marked(saving.await),
+                            None => pending().await,
+                        }
+                    },
+                    wait_for(progress, blocked),
+                ),
+            )
+            .await;
+            match woken {
+                Woken::Record(record) => return self.live(record),
+                Woken::Marked(ack) => self.marked(ack),
+                Woken::Progress => {}
+            }
+        }
+    }
+
+    fn take_ready(&mut self) -> Option<JournalMessage> {
+        if let Ok(record) = self.feed.records.try_recv() {
+            return Some(self.live(record));
+        }
+        self.saved.take().map(|ord| JournalMessage::Saved { ord })
+    }
+
+    fn live(&mut self, record: Arc<Record>) -> JournalMessage {
+        self.unmarked = self.persistent;
+        JournalMessage::Live(record)
+    }
+
+    fn start_marking(&mut self) {
+        if self.unmarked && self.saving.is_none() {
+            self.saving = self.feed.mark();
+            self.unmarked = self.saving.is_none();
+        }
+    }
+
+    /// A writer that gave up saves nothing more, so the cursor stays.
+    fn marked(&mut self, ack: Result<AppendAck, WriterError>) {
+        self.saving = None;
+        match ack {
+            Ok(ack) => self.saved = ack.next_ord.checked_sub(1),
+            Err(error) => tracing::debug!(%error, "journal records are not saved"),
+        }
+    }
+}
+
+async fn wait_for(progress: EventListener, blocked: bool) -> Woken {
+    if !blocked {
+        return pending().await;
+    }
+    progress.await;
+    Woken::Progress
+}
+
+impl SessionJournal {
+    /// Sends the journal from {cursor} on, or whole, through {send}, and
+    /// returns what follows. Nothing is missed or sent twice in between.
+    pub async fn subscribe(
+        self: &Arc<Self>,
+        cursor: Option<Cursor>,
+        mut send: impl FnMut(JournalMessage),
+    ) -> Result<JournalSubscription, SubscribeError> {
+        let (feed, start) = self.watch().await?;
+        let FeedStart { snapshot, stored } = start;
+        let persistent = stored.is_some();
+        let head = match stored {
+            Some((writer, next_ord)) => replay(&writer, cursor, next_ord, &mut send).await?,
+            None => {
+                send(JournalMessage::Start { after_ord: None });
+                for record in full_records(&snapshot.to_session())? {
+                    send(JournalMessage::Stored {
+                        ord: None,
+                        record: record.payload,
+                    });
+                }
+                Head::default()
+            }
+        };
+        send(JournalMessage::CaughtUp(head));
+        Ok(JournalSubscription {
+            feed,
+            persistent,
+            unmarked: false,
+            saving: None,
+            saved: None,
+        })
+    }
+
+    async fn watch(self: &Arc<Self>) -> Result<(JournalFeed, FeedStart), WriterError> {
+        let publication = self.publication_read().await;
+        let (records, snapshot, marked) = loop {
+            let progress = self.listen_for_progress();
+            {
+                let mut state = self.lock();
+                if !Self::revision_pending(&state) {
+                    Self::emit_unwritten(&mut state);
+                    let (feed, records) = flume::unbounded();
+                    state.feeds.push(feed);
+                    let marked = state.writer.clone().map(|writer| {
+                        let mark = writer.mark();
+                        (writer, mark)
+                    });
+                    break (records, Arc::clone(&state.ready), marked);
+                }
+            }
+            progress.await;
+        };
+        drop(publication);
+        let stored = match marked {
+            Some((writer, mark)) => Some((writer, mark.await?.next_ord)),
+            None => None,
+        };
+        let feed = JournalFeed {
+            journal: Arc::clone(self),
+            records,
+        };
+        Ok((feed, FeedStart { snapshot, stored }))
+    }
+
+    /// Whether an agent revision waits for its write. Other entries without
+    /// reserved changes exist only while the publication lane is held.
+    fn revision_pending(state: &JournalState) -> bool {
+        state.staged.iter().any(|entry| {
+            entry
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.count == 0)
+        })
+    }
+
+    /// Queues {record} for the writer. A nonpersistent journal keeps none, so
+    /// only its feeds get it.
+    pub(super) fn push_record(&self, state: &mut JournalState, record: JournalSessionRecord) {
+        if self.persistent {
+            state.unwritten.push(record);
+            Self::emit_unwritten(state);
+        } else if !state.feeds.is_empty() {
+            Self::feed(state, record);
+        }
+    }
+
+    pub(super) fn feed_unwritten(state: &mut JournalState) {
+        if state.feeds.is_empty() {
+            return;
+        }
+        let captured = state.captured_unwritten.min(state.unwritten.len());
+        let records = state.unwritten[captured..].to_vec();
+        for record in records {
+            Self::feed(state, record);
+        }
+    }
+
+    /// The writer took a fork before the journal installs it, so it never
+    /// passes through the unwritten records.
+    pub(super) fn feed_fork(state: &mut JournalState, event: &Value) {
+        if state.feeds.is_empty() {
+            return;
+        }
+        match serde_json::from_value(event.clone()) {
+            Ok(record) => Self::feed(state, record),
+            Err(error) => tracing::error!(%error, "a fork did not reach the journal feeds"),
+        }
+    }
+
+    fn feed(state: &mut JournalState, record: JournalSessionRecord) {
+        let record = Arc::new(record);
+        state
+            .feeds
+            .retain(|feed| feed.send(Arc::clone(&record)).is_ok());
+    }
+}
+
+/// Sends the stored records from {cursor} to {next_ord}. Starts over when the
+/// journal was rewritten, or never held what {cursor} names.
+async fn replay(
+    writer: &SessionWriter,
+    cursor: Option<Cursor>,
+    next_ord: u64,
+    send: &mut impl FnMut(JournalMessage),
+) -> Result<Head, SubscribeError> {
+    let session = writer.session_id().to_string();
+    let mut version = cursor.and_then(|cursor| cursor.log_version);
+    let mut after = cursor
+        .map(|cursor| cursor.after_ord)
+        .filter(|after| *after < next_ord);
+    send(JournalMessage::Start { after_ord: after });
+    loop {
+        let (store, id) = (writer.store(), session.clone());
+        let page: RecordPage =
+            smol::unblock(move || store.records(&id, after, WRITE_BATCH_BYTES)).await?;
+        let rewritten = version.is_some_and(|version| version != page.log_version);
+        version = Some(page.log_version);
+        if rewritten && after.is_some() {
+            after = None;
+            send(JournalMessage::Start { after_ord: None });
+            continue;
+        }
+        let before = after;
+        for record in page.records {
+            if record.ord >= next_ord {
+                break;
+            }
+            after = Some(record.ord);
+            send(JournalMessage::Stored {
+                ord: Some(record.ord),
+                record: record.payload,
+            });
+        }
+        if after.map_or(0, |after| after + 1) >= next_ord {
+            return Ok(Head {
+                log_version: version,
+                next_ord: Some(next_ord),
+            });
+        }
+        if after == before {
+            return Err(SubscribeError::Truncated(session));
+        }
+    }
+}

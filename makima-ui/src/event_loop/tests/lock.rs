@@ -610,11 +610,11 @@ fn same_id_replacement_transfers_the_exact_lock_without_io() {
     let harness = RuntimeHarness::new();
     let session = harness.session();
     let id = session.id;
-    let mut runtime = harness.runtime(session.clone());
+    let mut runtime = harness.runtime(session);
     let owner_before = session_lock::held(&harness.ctx().storage, &id).unwrap();
     let prepared = harness
         .ctx()
-        .prepare_replacement_runtime(session, None, &runtime)
+        .prepare_replacement_runtime(current_seed(&runtime), None, &runtime)
         .unwrap();
 
     let old = replace_and_activate(&mut runtime, prepared, &harness.ctx().model_slot).unwrap();

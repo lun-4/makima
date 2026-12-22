@@ -26,16 +26,16 @@ use futures_lite::future::or;
 use makima_agent::McpConfigErrors;
 use makima_agent::actor::{ConfigChange, ConfigCommit};
 use makima_agent::config_change::ConfigChangeError;
+use makima_agent::session::SessionPersistence;
 use makima_agent::session::coordinator::{SessionCoordinatorHandle, publication_claim};
 use makima_agent::session::options::{
     DISABLED_VALUE, ENABLED_VALUE, FAST_OPTION_ID, WORKFLOW_OPTION_ID,
 };
-use makima_agent::session::{SessionEvent, SessionPersistence};
 use makima_agent::test_util::{ForbidStoreCalls, GateCall, GateStore, poll_until};
 use makima_commands::{BuiltinOperation, CommandError, HostResponse};
 use makima_lua::orchestration::{PinnedCommandTarget, TrustedTarget};
 use makima_lua::session_snapshot::{STATUS_IDLE, STATUS_WORKING};
-use makima_lua::{SessionRequest, UiReply};
+use makima_lua::{SessionNews, SessionRequest, UiReply};
 use makima_providers::{Message, ModelId, PreparedProvider};
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::session_lock::SessionPublicationGuard;
@@ -65,6 +65,8 @@ mod notify;
 mod runtime;
 mod sessions;
 mod storage;
+#[cfg(target_os = "linux")]
+mod streaming_perf;
 mod targets;
 mod turns;
 mod views;
@@ -139,10 +141,7 @@ impl EventLoop<'_> {
     pub(in crate::event_loop) fn submit_text(&mut self, idx: usize, text: String) -> UiReply {
         self.sync_orchestration();
         match self.sessions[idx].submit_text(text)? {
-            SubmitOutcome::Started(actions) => {
-                self.dispatch(idx, actions);
-                Ok(json!("started"))
-            }
+            SubmitOutcome::Started => Ok(json!("started")),
             SubmitOutcome::Queued => Ok(json!("queued")),
             SubmitOutcome::Rejected(error) => Err(error),
         }
@@ -157,6 +156,12 @@ fn replace_and_activate(
     let old = replace_session_runtime(current, prepared, model_slot)?;
     current.activate_deferred();
     Ok(old)
+}
+
+/// The session as {runtime} has it now. A seed from before it opened would
+/// number its records again and leave a log that no longer loads.
+fn current_seed(runtime: &SessionRuntime) -> AppSession {
+    runtime.handles.events.projection().unwrap().to_session()
 }
 
 /// A preparer for tests, from a blocking one over the resolved model,
@@ -384,12 +389,8 @@ pub(super) fn pump_until(
             event_loop.handle_internal(event);
         }
         for index in 0..event_loop.sessions.len() {
-            while let Some(SessionEvent::Agent(envelope)) =
-                event_loop.sessions[index].handles.events.try_next()
-            {
-                event_loop
-                    .handle_wake(Wake::Agent(index, Box::new(envelope)))
-                    .unwrap();
+            while let Some(news) = event_loop.sessions[index].handles.events.try_next() {
+                event_loop.handle_wake(Wake::session(index, news)).unwrap();
             }
         }
         let _ = event_loop.tick();

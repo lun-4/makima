@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::agent::QueuedMessage;
+use super::queue::QueuedMessage;
 use crate::theme;
 use makima_agent::{AgentInput, AgentMode, ModeDef, ModeId, ModeRegistry};
 use ratatui::style::{Color, Style};

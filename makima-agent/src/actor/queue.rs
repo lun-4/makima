@@ -124,6 +124,13 @@ impl ActorQueue {
         }
     }
 
+    pub(super) fn has_compact(&self) -> bool {
+        self.items
+            .lock_unpoisoned()
+            .iter()
+            .any(|work| matches!(work, ActorWork::Compact { .. }))
+    }
+
     pub(super) fn compact_journal_id(&self, operation_id: u64) -> Option<MakimaId> {
         self.items
             .lock_unpoisoned()

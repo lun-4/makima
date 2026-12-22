@@ -1,4 +1,3 @@
-use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
 use std::collections::BTreeMap;
 use std::io;

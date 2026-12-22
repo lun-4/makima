@@ -10,6 +10,7 @@ use test_case::test_case;
 use super::super::lifecycle::{LOAD_FOCUS_ACTION, LOAD_PLANNING_ACTION};
 use super::super::runtime::disconnected_flash;
 use crate::model_id;
+use makima_agent::journal::JournalCommit;
 
 #[test_case(false; "session_picker")]
 #[test_case(true; "back_to_planning")]
@@ -1056,19 +1057,28 @@ fn messages_request_reads_the_session_it_names() {
             event_loop.ctx.model_slot.load().model.id.clone(),
             &event_loop.ctx.workspace_cwd,
         );
+        session.bind_root_id(AgentId::generate()).unwrap();
         session.save(&event_loop.ctx.storage).unwrap();
         let runtime = event_loop.ctx.spawn_active_runtime(session).unwrap();
         let background = event_loop.push_runtime(runtime);
         assert_ne!(background, event_loop.focused);
         let runtime = &event_loop.sessions[background];
         let id = runtime.id();
-        runtime
-            .handles
-            .history
-            .store(Arc::new(HistorySnapshot::new(vec![
-                Message::user(FIRST.into()),
-                Message::user(SECOND.into()),
-            ])));
+        let (manager, root) = runtime.handles.manager_and_root();
+        let history = HistorySnapshot::new(vec![
+            Message::user(FIRST.into()),
+            Message::user(SECOND.into()),
+        ]);
+        manager
+            .journal()
+            .commit(JournalCommit {
+                histories: [(root, history)].into(),
+                ..Default::default()
+            })
+            .unwrap();
+        event_loop.sessions[background]
+            .app
+            .refresh_session_projection();
         let (reply_tx, reply_rx) = flume::bounded(2);
         event_loop.handle_session_request(
             SessionRequest::Messages { id, last: Some(1) },

@@ -17,10 +17,23 @@ pub enum ToolPart {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolBufUpdate {
+    pub session_id: String,
     /// Tool call id.
     pub id: String,
+    /// Whose call it is, absent for the root agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentId>,
     pub part: ToolPart,
     pub update: BufferUpdate,
+}
+
+/// Asks for a snapshot of the buffer a [`ToolBufUpdate`] did not fit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolBufResync {
+    pub session_id: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -5,13 +5,24 @@
 //! [`Loopback`] runs both in one process, over the real JSON line codec.
 
 #[cfg(test)]
+mod ask_tests;
+mod asks;
+#[cfg(test)]
 mod body_tests;
 mod call;
 mod client;
 mod convert;
+mod input;
+#[cfg(test)]
+mod input_tests;
 mod port;
 #[cfg(test)]
 mod port_tests;
+mod session;
+mod session_call;
+#[cfg(test)]
+mod session_tests;
+mod shown;
 mod surface;
 #[cfg(test)]
 mod surface_tests;
@@ -34,16 +45,20 @@ use futures::future::LocalBoxFuture;
 use futures::join;
 use futures::stream::{FuturesUnordered, StreamExt};
 use makima_agent::AgentRef;
+use makima_protocol::hello::ClientId;
 use makima_protocol::rpc::{
-    CodecError, METHOD_NOT_FOUND, Message, Notification, RequestId, Response, RpcError,
+    CodecError, METHOD_NOT_FOUND, Message, RequestId, Response, RpcError, encode_notification,
 };
 use serde::Serialize;
 
 use crate::{EventHandle, PluginHost, ToastReader, UiAction};
+pub use asks::{AskAnswer, AskNews, Asked, AskedFor};
 use call::InProcessCall;
 pub use call::{RestoreBatch, ToolClickRequest};
 use client::Client;
 pub use port::LuaPort;
+pub use session::{SessionClient, SessionNews};
+pub use session_call::Prompt;
 pub use surface::Surfaces;
 use surface::{Pushed, pushed};
 use views::Attached;
@@ -51,6 +66,9 @@ pub use views::FrontendSession;
 use worker::Worker;
 
 const THREAD_NAME: &str = "ui-wire";
+const LOOPBACK_CLIENT: ClientId = ClientId(0);
+/// What other clients call the one in this process.
+const LOOPBACK_NAME: &str = "tui";
 /// Bounds the wait for a worker that is still writing an edited file.
 const DETACH_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -218,10 +236,6 @@ async fn next_done<T>(tasks: &mut Tasks<T>) -> T {
         Some(done) => done,
         None => pending().await,
     }
-}
-
-fn encode_notification(method: &str, params: &impl Serialize) -> Result<String, CodecError> {
-    Message::Notification(Notification::new(method, params)?).encode()
 }
 
 fn encode_result(id: RequestId, result: &impl Serialize) -> Result<String, CodecError> {

@@ -10,6 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::convert::{session_view, wire_agent_view, wire_session_view};
+use super::session::SessionSources;
 use crate::orchestration::TrustedTarget;
 use crate::provider_usage::UsageSource;
 use crate::tool_calls::SessionSource;
@@ -39,6 +40,8 @@ pub(super) enum Attached {
     ViewSources(Vec<ViewSource>),
     /// The agents and the event stream of a session being opened.
     Session(Box<SessionSource>),
+    /// What a session being subscribed to is read from.
+    Streams(Box<SessionSources>),
 }
 
 /// What the worker knows about a session by itself once agents run in it.

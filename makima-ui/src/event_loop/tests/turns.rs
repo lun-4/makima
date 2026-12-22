@@ -4,6 +4,8 @@ use crate::model_id;
 use makima_agent::SessionMailbox;
 use makima_agent::SubmitWhen;
 use makima_agent::TurnAdmissionOptions;
+use makima_agent::session::SessionEvent;
+use makima_lua::Loopback;
 use makima_lua::tool_wake::admit_tool_wake;
 use makima_providers::PreparedProvider;
 use ratatui::style::Color;
@@ -194,14 +196,12 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                     let wake = smol::block_on(or(
                         async {
                             match handles.events.next().await {
-                                Some(SessionEvent::Agent(envelope)) => {
-                                    Wake::Agent(0, Box::new(envelope))
-                                }
+                                Some(news) => Wake::session(0, news),
                                 None => pending().await,
                             }
                         },
                         or(
-                            async { Wake::Actor(0, handles.actor_rx.recv_async().await.unwrap()) },
+                            async { Wake::Actor(0, handles.events.next_actor().await.unwrap()) },
                             async {
                                 smol::Timer::at(deadline).await;
                                 panic!("root did not settle");
@@ -536,8 +536,12 @@ fn actor_queue_settlement_flows_through_the_session_pump(waiting: bool) {
         event_loop.input = InputReader::from_receiver(input_rx);
         let (actor_tx, actor_rx) = flume::unbounded();
         let runtime = &mut event_loop.sessions[0];
-        runtime.handles.actor_rx = actor_rx;
+        runtime
+            .handles
+            .events
+            .replace_actor_events_for_test(actor_rx);
         while runtime.handles.events.try_next().is_some() {}
+        while runtime.handles.events.take_changed() {}
         let observer = runtime.handles.session.events.subscribe();
         let (_, root) = runtime.handles.manager_and_root();
         let identity = ActorWorkIdentity::new(
@@ -1200,7 +1204,7 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
             let mut switched = None;
             let mut completed = None;
             let events = &event_loop.sessions[0].handles.events;
-            while let Some(SessionEvent::Agent(envelope)) = events.try_next() {
+            while let Some(SessionNews::Agent(envelope)) = events.try_next() {
                 match envelope.event {
                     AgentEvent::ModelSwitched {
                         model,
@@ -1218,4 +1222,213 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
             assert_eq!(completed.cost, Some(FALLBACK_COST));
         },
     );
+}
+
+/// A runtime on a provider that answers when told, behind the port the TUI
+/// uses or behind the one of the fixtures.
+fn with_gated_provider(
+    wire: bool,
+    test: impl FnOnce(&mut EventLoop<'_>, &flume::Receiver<GoalRequest>),
+) {
+    let (requests_tx, requests) = flume::unbounded();
+    let mut loopback = None;
+    with_event_loop_runtime(
+        |harness| {
+            if wire {
+                let running = Loopback::spawn(&harness._host).unwrap();
+                harness.ctx.as_mut().unwrap().lua_event_handle = running.port();
+                loopback = Some(running);
+            }
+            let provider = PreparedProvider {
+                model: crate::components::test_model(),
+                provider: Arc::new(GoalProvider(requests_tx)),
+            };
+            harness
+                .ctx()
+                .spawn_runtime_with_provider(harness.session(), Some(provider))
+                .unwrap()
+        },
+        |event_loop| test(event_loop, &requests),
+    );
+    drop(loopback);
+}
+
+fn mentions(request: &GoalRequest, text: &str) -> bool {
+    serde_json::to_string(&request.messages)
+        .unwrap()
+        .contains(text)
+}
+
+const TOLD: &str = "the build failed";
+const TYPED: &str = "look at the logs";
+
+#[test_case(false; "direct")]
+#[test_case(true; "loopback")]
+fn a_notification_runs_the_root_once_it_is_free(wire: bool) {
+    with_gated_provider(wire, |event_loop, requests| {
+        let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
+        let actor = manager.actor(root).unwrap();
+        let session = event_loop.sessions[0].id();
+        let shown = event_loop.sessions[0].app.run_id;
+        let guard = actor.prepare_idle().unwrap();
+        SessionMailbox::notify(session, TOLD.into(), true).unwrap();
+        let _ = event_loop.sessions[0].handles.events.sync().recv();
+        assert!(actor.latest_ticket().is_none(), "something holds the root");
+        drop(guard);
+        pump_until(event_loop, |_| !requests.is_empty());
+        let request = requests.recv().unwrap();
+        assert!(mentions(&request, TOLD));
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[0].app.status == Status::Streaming
+        });
+        let app = &event_loop.sessions[0].app;
+        assert!(app.run_id > shown);
+        assert_eq!(app.chats[0].message_count(), 0, "nobody typed it");
+        request.finish.send(()).unwrap();
+        pump_until(event_loop, |event_loop| event_loop.sessions[0].quiescent());
+        assert!(requests.is_empty());
+    });
+}
+
+#[test_case(false; "direct")]
+#[test_case(true; "loopback")]
+fn a_typed_prompt_goes_before_a_notification(wire: bool) {
+    with_gated_provider(wire, |event_loop, requests| {
+        let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
+        let actor = manager.actor(root).unwrap();
+        let guard = actor.prepare_idle().unwrap();
+        event_loop.handle_input(Event::Paste(TYPED.into()));
+        event_loop.handle_input(Event::Key(crate::components::key(KeyCode::Enter)));
+        let app = &event_loop.sessions[0].app;
+        assert_eq!(app.status, Status::Streaming);
+        assert_eq!(app.chats[0].last_message_text(), TYPED);
+        SessionMailbox::notify(event_loop.sessions[0].id(), TOLD.into(), true).unwrap();
+        let _ = event_loop.sessions[0].handles.events.sync().recv();
+        let first = actor.latest_ticket().unwrap().turn_id();
+        drop(guard);
+        let request = requests.recv_timeout(PUMP_TIMEOUT).unwrap();
+        assert!(mentions(&request, TYPED));
+        assert_eq!(actor.snapshot().active_turn, Some(first));
+        request.finish.send(()).unwrap();
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[0].quiescent() || !requests.is_empty()
+        });
+    });
+}
+
+#[test]
+fn a_prompt_after_escape_runs_over_the_loopback() {
+    with_gated_provider(true, |event_loop, requests| {
+        let submit = |event_loop: &mut EventLoop<'_>, text: &str| {
+            event_loop.handle_input(Event::Paste(text.into()));
+            event_loop.handle_input(Event::Key(crate::components::key(KeyCode::Enter)));
+        };
+        submit(event_loop, TOLD);
+        let _cancelled = requests.recv_timeout(PUMP_TIMEOUT).unwrap();
+        let first = event_loop.sessions[0].app.run_id;
+        for _ in 0..2 {
+            event_loop.handle_input(Event::Key(crate::components::key(KeyCode::Esc)));
+        }
+        assert_eq!(event_loop.sessions[0].app.status, Status::Idle);
+        submit(event_loop, TYPED);
+        let app = &event_loop.sessions[0].app;
+        assert!(app.run_id > first);
+        assert_eq!(app.chats[0].last_message_text(), TYPED);
+        let request = requests.recv_timeout(PUMP_TIMEOUT).unwrap();
+        assert!(mentions(&request, TYPED));
+        request.finish.send(()).unwrap();
+        pump_until(event_loop, |event_loop| event_loop.sessions[0].quiescent());
+        assert_eq!(event_loop.sessions[0].app.status, Status::Idle);
+    });
+}
+/// Runs the loop's wakes as [`EventLoop::run`] does, until {done} holds.
+fn run_until(event_loop: &mut EventLoop<'_>, mut done: impl FnMut(&EventLoop<'_>) -> bool) {
+    let deadline = Instant::now() + PUMP_TIMEOUT;
+    while !done(event_loop) {
+        assert!(Instant::now() < deadline, "event processing timed out");
+        match event_loop.next_wake(Duration::ZERO) {
+            // The harness has no terminal.
+            Some(Wake::InputGone) | None => std::thread::yield_now(),
+            Some(wake) => event_loop.handle_wake(wake).unwrap(),
+        }
+        let _ = event_loop.tick();
+    }
+}
+
+fn exits(event_loop: &EventLoop<'_>) -> bool {
+    let runtime = &event_loop.sessions[0];
+    runtime.app.exit_request != ExitRequest::None && !runtime.notifications.waiting_for_drain()
+}
+
+/// The run that a plugin's message starts after the prompt belongs to it.
+#[test_case(false; "direct")]
+#[test_case(true; "loopback")]
+fn exit_on_done_waits_for_the_run_that_the_worker_starts(wire: bool) {
+    with_gated_provider(wire, |event_loop, requests| {
+        event_loop.sessions[0].app.exit_on_done = true;
+        event_loop.handle_input(Event::Paste(TYPED.into()));
+        event_loop.handle_input(Event::Key(crate::components::key(KeyCode::Enter)));
+        let first = requests.recv_timeout(PUMP_TIMEOUT).unwrap();
+        SessionMailbox::notify(event_loop.sessions[0].id(), TOLD.into(), true).unwrap();
+        first.finish.send(()).unwrap();
+        run_until(event_loop, |event_loop| {
+            assert!(!exits(event_loop), "the message was not read yet");
+            !requests.is_empty()
+        });
+        let second = requests.recv().unwrap();
+        assert!(mentions(&second, TOLD));
+        second.finish.send(()).unwrap();
+        run_until(event_loop, exits);
+        assert_eq!(
+            event_loop.sessions[0].app.exit_request,
+            ExitRequest::Success
+        );
+    });
+}
+
+/// Asking shows on the tab whose agent waits, and only there.
+#[test_case(false; "direct")]
+#[test_case(true; "loopback")]
+fn a_background_tab_keeps_its_question_until_it_is_focused(wire: bool) {
+    with_gated_provider(wire, |event_loop, _| {
+        let session = AppSession::new(
+            event_loop.ctx.model_slot.load().model.id.clone(),
+            &event_loop.ctx.workspace_cwd,
+        );
+        let tab = event_loop.ctx.spawn_active_runtime(session).unwrap();
+        let (root, answers) = (
+            tab.handles.session.root().id(),
+            &tab.handles.session.answers,
+        );
+        let pending = answers.register(root);
+        let questions = json!([{ "question": "Which?", "options": [{ "label": "a" }] }]);
+        tab.handles
+            .agent_tx
+            .send(Envelope {
+                event: AgentEvent::Question {
+                    id: "question-1".into(),
+                    ask: pending.key(),
+                    questions,
+                },
+                subagent: None,
+                identity: None,
+            })
+            .unwrap();
+        event_loop.sessions.push(tab);
+        run_until(event_loop, |event_loop| {
+            event_loop.sessions[1].app.question_active()
+        });
+        let status = |index: usize| SessionStatus::of(&event_loop.sessions[index].app);
+        assert!(status(0) == SessionStatus::Idle);
+        assert!(status(1) == SessionStatus::NeedsInput);
+
+        let enter = || Event::Key(crate::components::key(KeyCode::Enter));
+        event_loop.handle_input(enter());
+        assert!(pending.is_empty(), "another tab has the keyboard");
+        event_loop.set_focused(1);
+        event_loop.handle_input(enter());
+        run_until(event_loop, |_| !pending.is_empty());
+        let answer: serde_json::Value = serde_json::from_str(&pending.try_recv().unwrap()).unwrap();
+        assert_eq!(answer, json!({ "answers": [["a"]] }));
+    });
 }

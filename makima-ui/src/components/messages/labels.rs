@@ -4,12 +4,14 @@
 //! until the reply lands.
 
 use std::collections::HashMap;
+use std::mem;
 use std::sync::Arc;
 
 use flume::TryRecvError;
 use makima_agent::AgentId;
 use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::message_labels::MessageGenerations;
+use makima_domain::id::MakimaId;
 use makima_domain::{ModelSelection, ModelSettings};
 use makima_lua::{LuaPort, MessageLabel, MessageLabelAgent, MessageLabelContext};
 use makima_providers::ModelReport;
@@ -26,6 +28,8 @@ struct PendingLabel {
 pub(crate) struct MessageLabels {
     lua: LuaPort,
     projection: Option<Arc<SessionJournalSnapshot>>,
+    /// The session and revision that `generations` are of.
+    observed: Option<(MakimaId, u64)>,
     generations: MessageGenerations,
     /// `None` keeps the default: no policy, or it errored or returned nil.
     resolved: HashMap<LabelKey, Option<Arc<str>>>,
@@ -39,6 +43,7 @@ impl MessageLabels {
         Self {
             lua,
             projection: None,
+            observed: None,
             generations: MessageGenerations::default(),
             resolved: HashMap::new(),
             pending: Vec::new(),
@@ -61,16 +66,23 @@ impl MessageLabels {
     /// Re-projects message generations when the journal moved since the
     /// last look.
     pub(crate) fn observe(&mut self, projection: &Arc<SessionJournalSnapshot>) {
-        if self
-            .projection
-            .as_ref()
-            .is_some_and(|seen| seen.id == projection.id && seen.revision == projection.revision)
-        {
+        self.hold(projection);
+        let moved = Some((projection.id, projection.revision));
+        if mem::replace(&mut self.observed, moved) == moved {
             return;
         }
         self.generations = MessageGenerations::project(projection);
-        self.projection = Some(Arc::clone(projection));
         self.version += 1;
+    }
+
+    /// Lets go of the projection, so that whoever holds it can change it in
+    /// place, until [`Self::hold`].
+    pub(crate) fn release(&mut self) {
+        self.projection = None;
+    }
+
+    pub(crate) fn hold(&mut self, projection: &Arc<SessionJournalSnapshot>) {
+        self.projection = Some(Arc::clone(projection));
     }
 
     /// Takes every reply that arrived; true when one did.

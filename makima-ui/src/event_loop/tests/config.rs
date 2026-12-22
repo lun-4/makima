@@ -3,6 +3,7 @@ use crate::BUNDLE;
 use crate::model_id;
 use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use makima_providers::PreparedProvider;
+use makima_storage::session_state::StateChange;
 use test_case::test_case;
 
 fn spawn_root_workflow_toggle(
@@ -1356,7 +1357,7 @@ fn replacement_preserves_outgoing_yolo(startup_yolo: bool, current_yolo: bool, r
         harness.ctx().permissions.toggle_yolo();
     }
     let session = harness.session();
-    let mut runtime = harness.runtime(session.clone());
+    let mut runtime = harness.runtime(session);
     if runtime.app.permissions.is_yolo() != current_yolo {
         runtime.app.permissions.toggle_yolo();
     }
@@ -1365,8 +1366,20 @@ fn replacement_preserves_outgoing_yolo(startup_yolo: bool, current_yolo: bool, r
         &["outgoing".into()],
         &PermissionAnswer::AllowSession,
     );
-    let mut replacement = if reset { harness.session() } else { session };
+    let mut replacement = if reset {
+        harness.session()
+    } else {
+        current_seed(&runtime)
+    };
     replacement.model = runtime.app.root_config().model.id.clone();
+    // Rules in the state would win over the ones in the meta record.
+    let state = replacement.state().to_vec();
+    replacement.replace_state(
+        state
+            .into_iter()
+            .filter(|record| !matches!(record.change, StateChange::Rules { .. }))
+            .collect(),
+    );
     replacement.meta.session_rules = vec![makima_storage::sessions::StoredRule {
         tool: "bash".into(),
         scope: Some("target".into()),

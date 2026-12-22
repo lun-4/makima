@@ -28,7 +28,7 @@ use makima_storage::StateDir;
 
 use crate::AppSession;
 use crate::agent::pending::PendingProvider;
-use crate::agent::{ProviderSlot, SystemPromptOverride, shared_queue::actor_queue};
+use crate::agent::{ProviderSlot, SystemPromptOverride};
 use crate::app::{App, session_has_content};
 use crate::command_runtime::CommandRuntime;
 use crate::model_capabilities::ModelCapabilityCache;
@@ -286,7 +286,6 @@ impl SpawnCtx {
         let root = prepared.session().root();
         let actor = root.actor()?;
         let config_commits = actor.subscribe_config_commits();
-        let actor_rx = actor.subscribe_events();
         let config = actor
             .effective_config()
             .ok_or_else(|| eyre!(NOT_LIVE_ERR))?;
@@ -300,7 +299,6 @@ impl SpawnCtx {
             });
         model_slot.project(config.model.clone(), Arc::clone(&config.provider));
         cwd.store(Arc::new(config.context.cwd().to_path_buf()));
-        let queue = actor_queue(Arc::new(actor));
         let mut app = App::prepare(
             (*config).clone(),
             &self.config,
@@ -339,8 +337,6 @@ impl SpawnCtx {
             prepared,
             model_slot,
             config_commits,
-            actor_rx,
-            queue,
             cwd,
             mcp_handle: self.mcp_handle.clone(),
             provider,

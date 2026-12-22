@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
-use makima_agent::{AgentId, CancelTrigger, ToolDoneEvent, ToolInput, ToolOutput, ToolStartEvent};
+use makima_agent::{AgentId, ToolDoneEvent, ToolInput, ToolOutput, ToolStartEvent};
+use makima_lua::{ShellNews, ShellNewsParams};
 
 use super::App;
 
@@ -52,9 +53,26 @@ pub(crate) enum ShellEvent {
     },
 }
 
+impl From<ShellNewsParams> for ShellEvent {
+    fn from(params: ShellNewsParams) -> Self {
+        let ShellNewsParams {
+            session_id: _,
+            id,
+            news,
+        } = params;
+        match news {
+            ShellNews::Output { content } => Self::Output { id, content },
+            ShellNews::Done { output, is_error } => Self::Done {
+                id,
+                output,
+                is_error,
+            },
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ShellState {
-    cancel_triggers: HashMap<String, CancelTrigger>,
     targets: HashMap<String, AgentId>,
     id_counter: u64,
     active_ids: HashSet<String>,
@@ -76,25 +94,15 @@ impl ShellState {
     pub fn release_id(&mut self, id: &str) {
         self.active_ids.remove(id);
         self.targets.remove(id);
-        self.cancel_triggers.remove(id);
     }
 
-    pub fn add_trigger_for(&mut self, id: String, trigger: CancelTrigger) {
-        self.cancel_triggers.insert(id, trigger);
-    }
-
-    pub fn cancel_for(&mut self, target: AgentId) {
-        let ids: Vec<_> = self
-            .targets
+    /// The commands that run for {target}.
+    pub fn running(&self, target: AgentId) -> Vec<String> {
+        self.targets
             .iter()
             .filter(|(_, owner)| **owner == target)
             .map(|(id, _)| id.clone())
-            .collect();
-        for id in ids {
-            if let Some(trigger) = self.cancel_triggers.remove(&id) {
-                trigger.cancel();
-            }
-        }
+            .collect()
     }
 }
 

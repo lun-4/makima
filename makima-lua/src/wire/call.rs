@@ -27,6 +27,7 @@ use makima_protocol::rpc::{
     RequestId, Response, RpcError,
 };
 use makima_protocol::status::{BarClick, ToastEventParams};
+use makima_protocol::subscribe::SubscribeResult;
 use makima_protocol::tool::{Appearance, ToolBody, ToolBodyParams, ToolClick, ToolRedrawn};
 use makima_protocol::ui::PickerEventParams;
 use serde::Serialize;
@@ -36,6 +37,7 @@ use super::convert::{
     appearance, click_row, click_rows, click_target, click_targets, clock_format, host_notice,
     label_request, wire_clock_format, wire_label, wire_notice,
 };
+use super::session::Mirror;
 use super::views::{Attached, FrontendSession, ViewPublisher, decode_views, encode_views};
 use super::{ClientPacket, encode_error, encode_notification, encode_result};
 use crate::agent_autocmd::ToolEvents;
@@ -327,7 +329,12 @@ impl HostCall {
                     session_id,
                     source: match attached {
                         Some(Attached::Session(source)) => Some(source),
-                        Some(Attached::KeymapTarget(_) | Attached::ViewSources(_)) | None => None,
+                        Some(
+                            Attached::KeymapTarget(_)
+                            | Attached::ViewSources(_)
+                            | Attached::Streams(_),
+                        )
+                        | None => None,
                     },
                 }
             }
@@ -381,7 +388,10 @@ impl HostCall {
                     id,
                     target: match attached {
                         Some(Attached::KeymapTarget(target)) => Some(target),
-                        Some(Attached::ViewSources(_) | Attached::Session(_)) | None => None,
+                        Some(
+                            Attached::ViewSources(_) | Attached::Session(_) | Attached::Streams(_),
+                        )
+                        | None => None,
                     },
                 }
             }
@@ -400,7 +410,10 @@ impl HostCall {
                 from_value(params)?,
                 match attached {
                     Some(Attached::ViewSources(sources)) => sources,
-                    Some(Attached::KeymapTarget(_) | Attached::Session(_)) | None => Vec::new(),
+                    Some(
+                        Attached::KeymapTarget(_) | Attached::Session(_) | Attached::Streams(_),
+                    )
+                    | None => Vec::new(),
                 },
             )),
             _ => {
@@ -502,7 +515,11 @@ impl HostBridge {
             HostCall::Notify { session_id, notice } => host.notify(session_id, notice),
             HostCall::SessionOpened { session_id, source } => {
                 if let Some(source) = source {
-                    let SessionSource { root, events } = *source;
+                    let SessionSource {
+                        root,
+                        events,
+                        services: _,
+                    } = *source;
                     if let Some(log) = self.calls.open(session_id, &root) {
                         host.observe_session(ToolEvents { root, events, log });
                     }
@@ -617,6 +634,7 @@ pub(super) enum PendingAnswer {
     Completions(flume::Sender<Vec<ItemSpec>>),
     Expansion(flume::Sender<Result<String, String>>),
     Label(flume::Sender<Option<String>>),
+    Subscribed(Arc<Mirror>, flume::Sender<Result<(), String>>),
 }
 
 impl PendingAnswer {
@@ -656,6 +674,14 @@ impl PendingAnswer {
                 .into_result::<LabelResult>()
                 .map(|result| reply.send(result.label).ok())
                 .err(),
+            Self::Subscribed(mirror, reply) => {
+                let subscribed = response
+                    .into_result::<SubscribeResult>()
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| mirror.caught_up(result).map_err(|error| error.to_string()));
+                let _ = reply.send(subscribed);
+                None
+            }
         };
         if let Some(error) = failed {
             tracing::debug!(%error, "the host did not answer");

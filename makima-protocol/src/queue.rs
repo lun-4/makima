@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueListParams {
+    pub session_id: String,
     pub agent: AgentId,
 }
 
@@ -33,6 +34,9 @@ pub enum QueueEntryKind {
     Message {
         turn_id: TurnId,
         text: String,
+        /// The client that sent it drew it already.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        already_displayed: bool,
     },
     Compact {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -42,6 +46,7 @@ pub enum QueueEntryKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueRemoveParams {
+    pub session_id: String,
     pub agent: AgentId,
     pub id: QueueEntryId,
 }

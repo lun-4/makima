@@ -23,6 +23,7 @@ pub enum ScrollOwner {
     Help,
     Btw,
     Float(u32),
+    Question,
 }
 
 /// The palette's three selection domains plus the file completion grid.
@@ -40,6 +41,7 @@ pub enum Surface {
     Help,
     Btw,
     Permission,
+    Question,
     Float(u32),
     Menu,
     Plan,
@@ -59,15 +61,29 @@ pub enum ClickTarget {
     Toast(u32),
     ToastClose(u32),
     MenuRow(u16),
-    PickerRow { picker: PickerId, index: usize },
-    PermissionHint { row: u16, cell: u16 },
+    PickerRow {
+        picker: PickerId,
+        index: usize,
+    },
+    PermissionHint {
+        row: u16,
+        cell: u16,
+    },
     PermissionGuidance,
+    /// Anywhere on the question form, which finds out what is there.
+    Question,
     PlanRow(u16),
     QueueRow(usize),
-    CompletionRow { grid: CompletionGrid, index: usize },
+    CompletionRow {
+        grid: CompletionGrid,
+        index: usize,
+    },
     WindowContent(u32),
     WindowChrome(u32),
-    WindowFooter { id: u32, index: usize },
+    WindowFooter {
+        id: u32,
+        index: usize,
+    },
     Scrollbar(ScrollOwner),
 }
 

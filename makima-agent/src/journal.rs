@@ -47,8 +47,14 @@ use crate::test_util::Checkpoints;
 use crate::tools::offload::OffloadStore;
 use crate::{HistorySnapshot, Post, ToolOutput, TurnOutcome};
 
+mod feed;
 mod records;
+mod replica;
+pub use feed::{Cursor, Head, JournalMessage, JournalSubscription, SubscribeError};
 pub use records::{JournalRecord, JournalRecords};
+pub use replica::{JournalReplica, ReplicaError};
+#[cfg(test)]
+mod replica_tests;
 
 const CONVERSION_RETRY_DELAYS: [Duration; 2] =
     [Duration::from_millis(100), Duration::from_millis(200)];
@@ -211,9 +217,12 @@ pub struct SessionUsage {
 
 impl SessionUsage {
     fn from_session(session: &StoredSession) -> Self {
-        let by_model = session.usage_by_model().clone();
+        Self::new(session.token_usage, session.usage_by_model().clone())
+    }
+
+    fn new(tokens: TokenUsage, by_model: HashMap<ModelId, StoredTokenUsage>) -> Self {
         Self {
-            tokens: session.token_usage,
+            tokens,
             cost: by_model
                 .values()
                 .filter_map(|usage| usage.cost)
@@ -391,6 +400,14 @@ impl SessionJournalSnapshot {
                 }),
                 _ => None,
             })
+    }
+
+    /// The newest record of {agent}.
+    pub fn agent_record(&self, agent: AgentId) -> Option<&StoredAgentRecord> {
+        self.agent_revisions
+            .iter()
+            .rev()
+            .find_map(|(_, record)| (record.id == agent).then_some(record))
     }
 
     pub(crate) fn latest_agent(&self, agent: AgentId) -> Option<StoredAgentRecord> {
@@ -593,6 +610,8 @@ pub(crate) struct JournalState {
     unwritten: Vec<JournalSessionRecord>,
     emitted_histories: BTreeMap<AgentId, EmittedHistory>,
     captured_unwritten: usize,
+    compaction_watchers: Vec<flume::Sender<HistorySnapshot>>,
+    feeds: Vec<flume::Sender<Arc<JournalSessionRecord>>>,
 }
 
 /// An owned publication lane, acquired before reading runtime state that the
@@ -772,6 +791,7 @@ impl JournalPrepared {
             state.plugin_state.reservations.remove(&address);
         }
         if let Some((agent, event)) = &self.fork {
+            SessionJournal::feed_fork(state, event);
             let history = &self.commit.histories[agent];
             let snapshot = Arc::make_mut(&mut state.ready);
             Arc::make_mut(&mut snapshot.context_events).push(event.clone());
@@ -881,6 +901,8 @@ impl Default for SessionJournal {
                 unwritten: Vec::new(),
                 emitted_histories: BTreeMap::new(),
                 captured_unwritten: 0,
+                compaction_watchers: Vec::new(),
+                feeds: Vec::new(),
             }),
             writer_error: Mutex::default(),
             conversion_changed: Event::new(),
@@ -1225,10 +1247,7 @@ impl SessionJournal {
         let snapshot = Arc::make_mut(&mut state.ready);
         snapshot.update_draft(draft.as_deref());
         snapshot.updated_at = now_epoch();
-        if self.persistent {
-            state.unwritten.push(SessionRecord::Draft { text: draft });
-            Self::emit_unwritten(&mut state);
-        }
+        self.push_record(&mut state, SessionRecord::Draft { text: draft });
     }
 
     pub fn usage(&self) -> SessionUsage {
@@ -1247,14 +1266,11 @@ impl SessionJournal {
         usage.tokens += tokens;
         add_cost(&mut usage.cost, cost);
         *usage.by_model.entry(model.clone()).or_default() += tokens.billed(cost);
-        if self.persistent {
-            let record = SessionRecord::Usage {
-                token_usage: usage.tokens,
-                usage_by_model: usage.by_model.clone(),
-            };
-            state.unwritten.push(record);
-            Self::emit_unwritten(&mut state);
-        }
+        let record = SessionRecord::Usage {
+            token_usage: usage.tokens,
+            usage_by_model: usage.by_model.clone(),
+        };
+        self.push_record(&mut state, record);
     }
 
     pub(crate) fn record_tool_output(&self, id: &str, output: &ToolOutput) {
@@ -1265,13 +1281,13 @@ impl SessionJournal {
         let snapshot = Arc::make_mut(&mut state.ready);
         snapshot.updated_at = now_epoch();
         Arc::make_mut(&mut snapshot.tool_outputs).insert(id.to_owned(), Arc::new(output.clone()));
-        if self.persistent {
-            state.unwritten.push(SessionRecord::Out {
+        self.push_record(
+            &mut state,
+            SessionRecord::Out {
                 id: id.to_owned(),
                 d: output.clone(),
-            });
-            Self::emit_unwritten(&mut state);
-        }
+            },
+        );
     }
 
     pub fn record_post(&self, target: AgentId, post: Post) {
@@ -1293,10 +1309,14 @@ impl SessionJournal {
         let snapshot = Arc::make_mut(&mut state.ready);
         snapshot.updated_at = now_epoch();
         Arc::make_mut(&mut snapshot.posts).push(stored.clone());
-        if self.persistent {
-            state.unwritten.push(SessionRecord::Post { d: stored });
-            Self::emit_unwritten(&mut state);
-        }
+        self.push_record(&mut state, SessionRecord::Post { d: stored });
+    }
+
+    /// Receives each history a compaction replaces from now on.
+    pub fn watch_compactions(&self) -> flume::Receiver<HistorySnapshot> {
+        let (watcher, dropped) = flume::unbounded();
+        self.lock().compaction_watchers.push(watcher);
+        dropped
     }
 
     pub fn projection(&self) -> Arc<SessionJournalSnapshot> {
@@ -2823,6 +2843,7 @@ impl SessionJournal {
     }
 
     fn capture_unwritten(state: &mut JournalState) {
+        Self::feed_unwritten(state);
         for record in &state.unwritten[state.captured_unwritten.min(state.unwritten.len())..] {
             let records = match record {
                 SessionRecord::Group { records } => records.as_slice(),
@@ -2927,6 +2948,13 @@ impl SessionJournal {
                     d: message.clone(),
                 }));
             } else {
+                if history.compacted
+                    && let Some(dropped) = state.ready.histories.get(&agent)
+                {
+                    state
+                        .compaction_watchers
+                        .retain(|watcher| watcher.send(dropped.clone()).is_ok());
+                }
                 records.push(SessionRecord::Compaction {
                     agent,
                     messages: history.messages.as_ref().clone(),

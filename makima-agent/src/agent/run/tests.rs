@@ -1408,7 +1408,7 @@ fn test_params(provider: Arc<dyn Provider>) -> AgentParams {
         subagent_cancels: Arc::new(crate::cancel::CancelMap::new()),
         registry: Arc::new(crate::tools::ToolRegistry::new()),
         audience: ToolAudience::MAIN,
-        question_mode: crate::tools::QuestionMode::Tui,
+        question_mode: crate::tools::QuestionMode::Elicitation,
         interactive_reauth: true,
         model_policy: Arc::new(ModelPolicy::default()),
         providers: Arc::default(),

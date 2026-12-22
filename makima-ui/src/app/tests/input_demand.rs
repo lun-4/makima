@@ -275,7 +275,7 @@ fn bell_deferred_until_idle_promotion() {
     let mut app = streaming_app();
     app.last_input = Some(Instant::now());
     let answer = register_root_answer(&mut app);
-    let actions = app.update(agent_msg(permission_request_event(answer.key())));
+    let actions = ask(&mut app, permission_request_event(answer.key()), None);
     assert!(
         actions.iter().all(|a| !matches!(a, Action::Bell)),
         "no Action::Bell on arrival while deferred"
@@ -299,7 +299,7 @@ fn bell_deferred_until_modal_close_promotion() {
     app.status = Status::Streaming;
     app.run_id = 1;
     let answer = register_root_answer(&mut app);
-    let actions = app.update(agent_msg(permission_request_event(answer.key())));
+    let actions = ask(&mut app, permission_request_event(answer.key()), None);
     assert!(
         actions.iter().all(|a| !matches!(a, Action::Bell)),
         "no Action::Bell on arrival behind a modal"

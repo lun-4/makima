@@ -8,8 +8,8 @@ use futures_lite::future::or;
 use makima_storage::session_state::{StoredAgentConfig, StoredAgentRecord, StoredAgentSpec};
 
 use crate::actor::{
-    CompactionHandle, EffectiveAgentConfig, TranscriptRequest, TranscriptSnapshot,
-    TurnAdmissionOptions,
+    ActorInput, Admission, CompactionHandle, EffectiveAgentConfig, TranscriptRequest,
+    TranscriptSnapshot, TurnAdmissionOptions,
 };
 use crate::agent::compaction::CompactionOutcome;
 use crate::state::StateAccess;
@@ -181,6 +181,13 @@ pub struct AgentNodeSnapshot {
     pub metadata: AgentMetadata,
 }
 
+/// How an agent stands towards new input.
+pub struct AgentInputState {
+    pub lifecycle: GraphLifecycle,
+    /// `None` for an agent without a live actor.
+    pub actor: Option<ActorInput>,
+}
+
 #[derive(Clone, Default)]
 pub struct SubmitOptions {
     pub admission: TurnAdmissionOptions,
@@ -266,8 +273,18 @@ impl AgentRef {
         input: AgentInput,
         options: SubmitOptions,
     ) -> Result<(TurnTicket, u64), SubmitError> {
+        self.admit(input, options)
+            .map(|admission| (admission.ticket, admission.presentation))
+    }
+
+    /// `submit`, also returning whether the input starts a run.
+    pub fn admit(
+        &self,
+        input: AgentInput,
+        options: SubmitOptions,
+    ) -> Result<Admission, SubmitError> {
         let actor = self.manager.resident_actor(self.agent_id)?;
-        Ok(actor.submit_presented(
+        Ok(actor.admit(
             input,
             options.presentation,
             options.correlation,

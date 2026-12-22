@@ -31,7 +31,7 @@ use makima_agent::permissions::{PermissionAnswer, PermissionManager};
 use makima_agent::rewind::{RewindTarget, RewindTargetId};
 use makima_agent::session::recovery::{OpenModel, SessionSource, open_session};
 use makima_agent::session::writer::SessionWriter;
-use makima_agent::session::{AnswerKey, AnswerRouter, PendingAnswer};
+use makima_agent::session::{AnswerRouter, PendingAnswer, SessionEventPump};
 use makima_agent::test_util::{ForbidStoreCalls, GateStore, poll_until};
 use makima_agent::tools::{
     TASK_SPAWN_TOOL_NAME, ToolAudience, ToolRegistry, cli_tool_ctx, local_tool,
@@ -50,7 +50,8 @@ use makima_lua::test_support::EventHandleTestExt;
 use makima_lua::test_support::{HintWriterHandle, hint_writer_pair};
 use makima_lua::{
     AgentStatus, AgentView, BarReader, BuiltinAction, CommandArgumentItem, HintReader,
-    KeymapReader, NoticeLevel, SessionView, ToastReader,
+    KeymapReader, NoticeLevel, SessionClient, SessionNews, SessionServices, SessionView,
+    ToastReader,
 };
 use makima_providers::PreparedProvider;
 use makima_providers::model::FastSupport;
@@ -578,7 +579,7 @@ fn root_config() -> EffectiveAgentConfig {
 }
 
 fn root_actor(app: &App) -> makima_agent::actor::AgentActorHandle {
-    app.queue.root_actor().unwrap().clone()
+    app.root_actor.clone().unwrap()
 }
 
 fn root_submissions(app: &App) -> Vec<String> {
@@ -665,10 +666,18 @@ fn commit_model(actor: &makima_agent::actor::AgentActorHandle, model: Model) {
 }
 
 pub(crate) fn bind_root(app: &mut App, root: AgentRef) {
-    app.queue
-        .set_shared(crate::agent::shared_queue::actor_queue(Arc::new(
-            root.actor().unwrap(),
-        )));
+    let (stream, raw) = flume::unbounded();
+    let router = AnswerRouter::default();
+    let source = makima_lua::SessionSource::new(root.clone(), &SessionEventPump::new(raw))
+        .with_services(SessionServices {
+            answers: router.clone(),
+            ..Default::default()
+        });
+    let client = smol::block_on(SessionClient::direct(root.id().to_string(), source)).unwrap();
+    app.queue.set_session(client, root.id());
+    app.root_actor = root.actor().ok();
+    app.fixture_root = Some(root.clone());
+    app.fixture_asks = Some(AskFixture { router, stream });
     app.chats[0].agent_id = Some(root.id());
     bind_actor_target(app, root);
     app.sync_focused_queue();
@@ -1931,7 +1940,6 @@ fn bind_history_actor(app: &mut App, messages: Vec<Message>) -> AgentRef {
     ))
     .unwrap();
     app.chats[0].agent_id = Some(target.id());
-    app.shared_history = Some(shared);
     app.edit_session_fixture(|session| session.replace_messages(messages));
     bind_actor_target(app, target.clone());
     target
@@ -1945,11 +1953,52 @@ fn auth_retry_type_then_enter(app: &mut App) -> Vec<Action> {
     type_and_submit(app, "ignored")
 }
 
+/// Where an agent waits for an answer, and the stream on which it asks.
+pub(crate) struct AskFixture {
+    router: AnswerRouter,
+    stream: flume::Sender<Envelope>,
+}
+
+fn register_answer(app: &App, agent: AgentId) -> PendingAnswer {
+    app.fixture_asks.as_ref().unwrap().router.register(agent)
+}
+
 fn register_root_answer(app: &mut App) -> PendingAnswer {
-    let root = app.chats[0].agent_id.unwrap_or_else(AgentId::generate);
-    app.answers
-        .get_or_insert_with(AnswerRouter::default)
-        .register(root)
+    register_answer(app, app.chats[0].agent_id.unwrap())
+}
+
+fn shown_key(pending: &PendingAnswer) -> AnswerKey {
+    let key = pending.key();
+    AnswerKey {
+        agent_id: key.agent_id(),
+        ask_id: key.ask_id(),
+    }
+}
+
+/// Lets the agent ask, over the session that the app follows.
+fn ask(app: &mut App, event: AgentEvent, subagent: Option<SubagentInfo>) -> Vec<Action> {
+    let asks = app.fixture_asks.as_ref().unwrap();
+    asks.stream
+        .send(Envelope {
+            event,
+            subagent,
+            identity: None,
+        })
+        .unwrap();
+    deliver_news(app)
+}
+
+/// Hands the app what its session has for it.
+fn deliver_news(app: &mut App) -> Vec<Action> {
+    let session = app.queue.session().cloned().unwrap();
+    let mut actions = Vec::new();
+    while let Some(news) = session.try_next() {
+        actions.extend(app.update(match news {
+            SessionNews::Agent(envelope) => Msg::Agent(envelope),
+            SessionNews::Ask(news) => Msg::Ask(news),
+        }));
+    }
+    actions
 }
 
 fn streaming_app_with_history() -> App {
@@ -2614,17 +2663,12 @@ fn spawn_input_child_under(
         },
         mode,
     );
-    let root = parent.unwrap_or_else(|| {
-        let manager = AgentManagerHandle::new(Default::default()).unwrap();
-        let (unused_tx, _) = flume::unbounded();
-        smol::block_on(manager.create_root_with_config(
-            Some(config.clone()),
-            Vec::new(),
-            None,
-            |_| Ok::<_, String>(Box::new(FocusedInputBackend(unused_tx)) as Box<dyn ActorBackend>),
-        ))
-        .unwrap()
-    });
+    if app.fixture_root.is_none() {
+        bind_root(app, parked_root());
+    }
+    let root = parent
+        .or_else(|| app.fixture_root.clone())
+        .expect("a bound root");
     let manager = root.manager();
     let (tx, rx) = flume::unbounded();
     let target =
@@ -2674,16 +2718,29 @@ fn received_input(rx: &flume::Receiver<AgentInput>) -> AgentInput {
     })
 }
 
+fn focused_target(app: &App) -> AgentRef {
+    app.command_runtime
+        .target_agent(&app.command_target)
+        .filter(|target| Some(target.id()) == app.selected_agent_id())
+        .unwrap()
+}
+
+/// From now on the agents say how they stand, as in a running session.
+fn follow_agents(app: &mut App) {
+    app.root_agent = app.fixture_root.clone();
+    app.fixture_input = app.queue.session().cloned();
+}
+
 fn close_input_child(app: &mut App, info: &SubagentInfo) {
-    let target = app.focused_input_target().unwrap();
+    let target = focused_target(app);
     assert_eq!(target.id(), info.agent_id);
-    app.root_agent = Some(target.manager().root().unwrap());
+    follow_agents(app);
     target.close_subtree().unwrap();
 }
 
 const BELL_TOOL_NAME: &str = "bash";
 
-fn permission_request_event(ask: AnswerKey) -> AgentEvent {
+fn permission_request_event(ask: makima_agent::session::AnswerKey) -> AgentEvent {
     AgentEvent::PermissionRequest {
         id: "perm-1".into(),
         ask,
@@ -2702,11 +2759,12 @@ fn bash_perm_demand() -> InputDemand {
         blocked_by_modal: false,
         hold_until_submit: false,
         perm: Some(PermissionPayload {
-            ask: AnswerRouter::default().register(AgentId::generate()).key(),
+            ask: shown_key(&AnswerRouter::default().register(AgentId::generate())),
             tool: makima_config::ToolKey::native(PERM_TOOL),
             scopes: vec![PERM_SCOPE.into()],
             is_subagent: false,
         }),
+        question: None,
     }
 }
 
@@ -2788,6 +2846,7 @@ mod input_demand;
 mod mode;
 mod mouse;
 mod plan_form;
+mod question;
 mod queue;
 mod rewind;
 mod session;

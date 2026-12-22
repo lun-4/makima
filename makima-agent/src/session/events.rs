@@ -15,9 +15,14 @@ pub enum SessionEvent {
 
 type Observer = Box<dyn FnMut(&Envelope) + Send>;
 
+struct Subscriber {
+    tx: Sender<SessionEvent>,
+    asks_only: bool,
+}
+
 struct PumpState {
     observer: Option<Observer>,
-    subscribers: Option<Vec<Sender<SessionEvent>>>,
+    subscribers: Option<Vec<Subscriber>>,
 }
 
 impl PumpState {
@@ -33,13 +38,19 @@ impl PumpState {
             observe(&envelope);
         }
         let closed = matches!(envelope.event, AgentEvent::StreamClosed);
-        subscribers.retain(|tx| !tx.is_disconnected());
-        if let Some((last, others)) = subscribers.split_last() {
-            let event = SessionEvent::Agent(envelope);
-            for tx in others {
-                let _ = tx.send(event.clone());
+        let is_ask = envelope.ask().is_some();
+        subscribers.retain(|subscriber| !subscriber.tx.is_disconnected());
+        let mut takers = subscribers
+            .iter()
+            .filter(|subscriber| is_ask || !subscriber.asks_only)
+            .peekable();
+        let event = SessionEvent::Agent(envelope);
+        while let Some(taker) = takers.next() {
+            if takers.peek().is_none() {
+                let _ = taker.tx.send(event);
+                break;
             }
-            let _ = last.send(event);
+            let _ = taker.tx.send(event.clone());
         }
         if closed {
             self.subscribers = None;
@@ -70,9 +81,13 @@ impl SessionEventPump {
     }
 
     pub fn subscribe(self: &Arc<Self>) -> SessionSubscription {
+        self.add_subscriber(false)
+    }
+
+    fn add_subscriber(self: &Arc<Self>, asks_only: bool) -> SessionSubscription {
         let (tx, rx) = flume::unbounded();
         if let Some(subscribers) = &mut self.state.lock_unpoisoned().subscribers {
-            subscribers.push(tx);
+            subscribers.push(Subscriber { tx, asks_only });
         }
         SessionSubscription {
             pump: Arc::clone(self),
@@ -87,6 +102,17 @@ pub struct SessionSubscription {
 }
 
 impl SessionSubscription {
+    /// A new subscriber of the same session, for events from now on.
+    pub fn again(&self) -> Self {
+        self.pump.subscribe()
+    }
+
+    /// A new subscriber of the same session, for nothing but the asks from now
+    /// on.
+    pub fn asks(&self) -> Self {
+        self.pump.add_subscriber(true)
+    }
+
     /// Checks both the subscriber backlog and events that have not been published yet.
     pub fn is_empty(&self) -> bool {
         let state = self.pump.state.lock_unpoisoned();
@@ -95,33 +121,43 @@ impl SessionSubscription {
 
     pub fn try_next(&self) -> Option<SessionEvent> {
         let mut state = self.pump.state.lock_unpoisoned();
-        if let Ok(event) = self.rx.try_recv() {
-            return Some(event);
+        loop {
+            if let Ok(event) = self.rx.try_recv() {
+                return Some(event);
+            }
+            state.subscribers.as_ref()?;
+            match self.pump.raw.try_recv() {
+                Ok(envelope) => state.publish(Some(envelope)),
+                Err(flume::TryRecvError::Disconnected) => state.publish(None),
+                Err(flume::TryRecvError::Empty) => return None,
+            }
         }
-        state.subscribers.as_ref()?;
-        match self.pump.raw.try_recv() {
-            Ok(envelope) => state.publish(Some(envelope)),
-            Err(flume::TryRecvError::Disconnected) => state.publish(None),
-            Err(flume::TryRecvError::Empty) => return None,
-        }
-        self.rx.try_recv().ok()
     }
 
     pub async fn next(&self) -> Option<SessionEvent> {
-        let mut raw = pin!(self.pump.raw.recv_async());
         let mut output = pin!(self.rx.recv_async());
-        poll_fn(|cx| {
-            let mut state = self.pump.state.lock_unpoisoned();
-            if let Poll::Ready(event) = output.as_mut().poll(cx) {
-                return Poll::Ready(event.ok());
+        loop {
+            let mut raw = pin!(self.pump.raw.recv_async());
+            let published = poll_fn(|cx| {
+                let mut state = self.pump.state.lock_unpoisoned();
+                if let Poll::Ready(event) = output.as_mut().poll(cx) {
+                    return Poll::Ready(Some(event.ok()));
+                }
+                if let Poll::Ready(event) = raw.as_mut().poll(cx) {
+                    state.publish(event.ok());
+                    return match output.as_mut().poll(cx) {
+                        Poll::Ready(event) => Poll::Ready(Some(event.ok())),
+                        // It was for the other subscribers only.
+                        Poll::Pending => Poll::Ready(None),
+                    };
+                }
+                Poll::Pending
+            })
+            .await;
+            if let Some(event) = published {
+                return event;
             }
-            if let Poll::Ready(event) = raw.as_mut().poll(cx) {
-                state.publish(event.ok());
-                return output.as_mut().poll(cx).map(Result::ok);
-            }
-            Poll::Pending
-        })
-        .await
+        }
     }
 }
 
@@ -130,9 +166,39 @@ mod tests {
     use futures_lite::future::poll_once;
 
     use super::{SessionEvent, SessionEventPump};
-    use crate::{AgentEvent, event_stream};
+    use crate::session::AnswerRouter;
+    use crate::{AgentEvent, AgentId, event_stream};
 
     const TEXT: [&str; 2] = ["first", "second"];
+
+    #[test]
+    fn an_asks_subscriber_drives_the_others_and_gets_only_asks() {
+        smol::block_on(async {
+            let (guard, raw) = event_stream();
+            let pump = SessionEventPump::new(raw.into_receiver());
+            let all = pump.subscribe();
+            let asks = all.asks();
+            let mut waiting = Box::pin(asks.next());
+            assert!(poll_once(&mut waiting).await.is_none());
+            let ask = AnswerRouter::default().register(AgentId::generate()).key();
+            for event in [
+                AgentEvent::Nudge,
+                AgentEvent::AuthRequired { ask: ask.clone() },
+                AgentEvent::Nudge,
+            ] {
+                guard.sender().send(event).unwrap();
+            }
+            let Some(SessionEvent::Agent(asked)) = waiting.await else {
+                panic!("expected the ask");
+            };
+            assert_eq!(asked.ask(), Some(&ask));
+            assert!(asks.try_next().is_none());
+            for expected in [None, Some(&ask), None] {
+                let SessionEvent::Agent(event) = all.try_next().unwrap();
+                assert_eq!(event.ask(), expected);
+            }
+        });
+    }
 
     #[test]
     fn observes_before_ordered_fanout() {

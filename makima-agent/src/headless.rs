@@ -168,7 +168,7 @@ impl FrontendProfile {
 
     pub fn tui(tool_output_lines: ToolOutputLines, init_cancel: CancelToken) -> Self {
         Self {
-            question_mode: QuestionMode::Tui,
+            question_mode: QuestionMode::Elicitation,
             interactive_reauth: true,
             tool_output_lines,
             hold_input_after_failure: true,

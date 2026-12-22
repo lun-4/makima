@@ -1969,7 +1969,7 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
                             }
                         }
                         if closed {
-                            app.root_agent = Some(target.manager().root().unwrap());
+                            follow_agents(&mut app);
                             target.close_subtree().unwrap();
                         }
                         let rows = rendered_rows(&mut app, width, height);
@@ -2058,16 +2058,22 @@ fn viewed_agent_cancel_is_local() {
     let child_count = app.chats[1].message_count();
     let agent_id = app.chats[1].agent_id.unwrap();
     let root = register_root_answer(&mut app);
-    let router = app.answers.as_ref().unwrap();
-    let child = router.register(agent_id);
-    let other_child_ask = router.register(agent_id);
-    app.pending_auth
-        .extend([child.key(), root.key(), other_child_ask.key()]);
+    let child = register_answer(&app, agent_id);
+    let other_child_ask = register_answer(&app, agent_id);
+    for pending in [&child, &root, &other_child_ask] {
+        ask(
+            &mut app,
+            AgentEvent::AuthRequired { ask: pending.key() },
+            None,
+        );
+    }
 
     app.handle_cancel();
+    drop((child, other_child_ask));
+    deliver_news(&mut app);
 
     assert_eq!(app.pending_auth.len(), 1);
-    assert_eq!(app.pending_auth.front(), Some(&root.key()));
+    assert_eq!(app.pending_auth.front(), Some(&shown_key(&root)));
     assert_eq!(app.chats[1].message_count(), child_count);
     assert!(!app.chats[1].is_finished());
     assert!(app.observed_live_agents.contains(&agent_id));

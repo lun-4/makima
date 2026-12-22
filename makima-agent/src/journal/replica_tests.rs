@@ -1,0 +1,585 @@
+//! A replica fed by records alone must equal the live projection, however it
+//! is attached.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use makima_domain::ModelId;
+use makima_domain::conversation::ConversationState;
+use makima_domain::id::{AgentId, MakimaId};
+use makima_providers::{Message, TokenUsage};
+use makima_storage::StateDir;
+use makima_storage::session_state::{
+    StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredModeSnapshot, StoredOptions,
+};
+use makima_storage::sessions::{context_entries, next_epoch};
+use makima_storage::store::StoreError;
+use makima_storage::test_util::test_record;
+use proptest::collection::vec;
+use proptest::prelude::{Just, ProptestConfig, Strategy, any, prop_oneof, proptest};
+use serde_json::Value;
+use tempfile::TempDir;
+use test_case::test_case;
+
+use super::{
+    JournalChange, JournalCommit, JournalMessage, JournalReplica, JournalSubscription,
+    SessionJournal, SessionJournalSnapshot,
+};
+use crate::message_labels::MessageGenerations;
+use crate::session::writer::{Record, SessionWriter, StoredSession};
+use crate::test_util::{GateCall, GateStore};
+use crate::{HistorySnapshot, Post, ToolOutput};
+
+const CASES: u32 = 48;
+const CHILDREN: usize = 2;
+const MODEL: &str = "test/model";
+const PLUGIN_SLOT: &str = "replica/slot";
+const REFUSED: &str = "refused";
+const OTHER_VERSION: u32 = 1;
+
+#[derive(Debug, Clone)]
+enum Op {
+    Message {
+        agent: usize,
+        count: usize,
+    },
+    Compact {
+        agent: usize,
+    },
+    Fork {
+        agent: usize,
+        keep: usize,
+    },
+    /// A title set while the revision waits for its write is installed first.
+    Revise {
+        agent: usize,
+        title: Option<u8>,
+    },
+    Title(u8),
+    Draft(Option<u8>),
+    Output(u8),
+    Post {
+        agent: usize,
+    },
+    Usage(u32),
+    Config(u8),
+    Plugin(u8),
+}
+
+fn op() -> impl Strategy<Value = Op> {
+    let agent = 0..=CHILDREN;
+    prop_oneof![
+        4 => (agent.clone(), 1..4usize).prop_map(|(agent, count)| Op::Message { agent, count }),
+        1 => agent.clone().prop_map(|agent| Op::Compact { agent }),
+        1 => (agent.clone(), 0..4usize).prop_map(|(agent, keep)| Op::Fork { agent, keep }),
+        2 => (agent.clone(), any::<Option<u8>>()).prop_map(|(agent, title)| Op::Revise { agent, title }),
+        1 => any::<u8>().prop_map(Op::Title),
+        1 => any::<Option<u8>>().prop_map(Op::Draft),
+        1 => any::<u8>().prop_map(Op::Output),
+        1 => agent.prop_map(|agent| Op::Post { agent }),
+        1 => any::<u32>().prop_map(Op::Usage),
+        1 => any::<u8>().prop_map(Op::Config),
+        1 => any::<u8>().prop_map(Op::Plugin),
+    ]
+}
+
+struct Fixture {
+    journal: Arc<SessionJournal>,
+    writer: Option<SessionWriter>,
+    /// The root first.
+    agents: Vec<AgentId>,
+    histories: BTreeMap<AgentId, HistorySnapshot>,
+    _dir: Option<TempDir>,
+}
+
+impl Fixture {
+    fn new(persistent: bool) -> Self {
+        let agents: Vec<_> = (0..=CHILDREN).map(|_| AgentId::generate()).collect();
+        let mut session = StoredSession::new(ModelId::parse(MODEL).unwrap(), "/seed");
+        session.bind_root_id(agents[0]).unwrap();
+        let journal = SessionJournal::from_session(&session).unwrap();
+        let mut fixture = Self {
+            journal: Arc::default(),
+            writer: None,
+            histories: agents
+                .iter()
+                .map(|agent| (*agent, HistorySnapshot::default()))
+                .collect(),
+            agents,
+            _dir: None,
+        };
+        if persistent {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = StateDir::from_path(dir.path().to_path_buf());
+            let writer = SessionWriter::open_session(&storage, &session).unwrap();
+            journal.bind_writer(writer.clone()).unwrap();
+            fixture.writer = Some(writer);
+            fixture._dir = Some(dir);
+            fixture.journal = Arc::new(journal);
+        } else {
+            fixture.journal = Arc::new(journal.into_nonpersistent());
+        }
+        let root = fixture.agents[0];
+        fixture
+            .histories
+            .insert(root, fixture.journal.projection().histories[&root].clone());
+        fixture
+    }
+
+    fn commit(&self, commit: JournalCommit) {
+        self.journal.commit(commit).unwrap();
+    }
+
+    fn commit_history(&self, agent: AgentId) {
+        self.commit(JournalCommit {
+            histories: [(agent, self.histories[&agent].clone())].into(),
+            managed_histories: [agent].into(),
+            ..Default::default()
+        });
+    }
+
+    fn change(&self, change: StateChange) {
+        self.commit(JournalCommit {
+            changes: vec![JournalChange {
+                agent: Some(self.agents[0]),
+                generation: 1,
+                change,
+            }],
+            ..Default::default()
+        });
+    }
+
+    fn known(&self, agent: usize) -> Option<AgentId> {
+        let id = self.agents[agent];
+        self.journal.agent(id).map(|_| id)
+    }
+
+    async fn run(&mut self, op: Op) {
+        match op {
+            Op::Message { agent, count } => {
+                let Some(agent) = self.known(agent) else {
+                    return;
+                };
+                let history = self.histories.get_mut(&agent).unwrap();
+                for index in 0..count {
+                    let id = MakimaId::generate();
+                    Arc::make_mut(&mut history.ids).push(id);
+                    Arc::make_mut(&mut history.messages)
+                        .push(Message::user(format!("message {index}")));
+                }
+                self.commit_history(agent);
+            }
+            Op::Compact { agent } => {
+                let Some(agent) = self.known(agent) else {
+                    return;
+                };
+                let covered = self.histories[&agent].ids.last().copied();
+                let summary = HistorySnapshot {
+                    compacted: true,
+                    covered,
+                    ..HistorySnapshot::new(vec![Message::user("summary".into())])
+                };
+                self.histories.insert(agent, summary);
+                self.commit_history(agent);
+            }
+            Op::Fork { agent, keep } => {
+                if let Some(agent) = self.known(agent) {
+                    self.fork(agent, keep, true).await;
+                }
+            }
+            Op::Revise { agent, title } => self.revise(agent, title).await,
+            Op::Title(title) => self.journal.set_title(format!("title {title}")),
+            Op::Draft(draft) => self
+                .journal
+                .set_draft(draft.map(|draft| format!("draft {draft}"))),
+            Op::Output(id) => self.journal.record_tool_output(
+                &id.to_string(),
+                &ToolOutput::Plain("done".to_owned().into()),
+            ),
+            Op::Post { agent } => self.journal.record_post(
+                self.agents[agent],
+                Post {
+                    text: "post".into(),
+                    level: Default::default(),
+                    agent: None,
+                },
+            ),
+            Op::Usage(input) => self.journal.record_usage(
+                &ModelId::parse(MODEL).unwrap(),
+                TokenUsage {
+                    input,
+                    ..Default::default()
+                },
+                Some(0.5),
+            ),
+            Op::Config(number) => self.change(StateChange::Config(StoredAgentConfig {
+                cwd: format!("/cwd/{number}"),
+                model: ModelId::new("test", format!("model-{number}")),
+                thinking: None,
+                fast: number % 2 == 0,
+                workflow: false,
+                compaction: None,
+                mode: StoredModeSnapshot {
+                    id: "build".into(),
+                    label: "Build".into(),
+                    system_prompt: None,
+                    restrict_write_to: None,
+                    tools: None,
+                },
+                options: StoredOptions::default(),
+            })),
+            Op::Plugin(value) => self.change(StateChange::Plugin {
+                key: PLUGIN_SLOT.into(),
+                version: 1,
+                value: Some(value.into()),
+            }),
+        }
+    }
+
+    /// The steps of [`RewindGuard::commit`](crate::rewind::RewindGuard).
+    async fn fork(&mut self, agent: AgentId, keep: usize, lands: bool) {
+        let conversation = ConversationState::fresh(None);
+        let ids = &self.histories[&agent].ids;
+        let target = keep.checked_sub(1).and_then(|last| ids.get(last)).copied();
+        let record = Record::Fork {
+            agent,
+            target,
+            note_id: MakimaId::generate(),
+            note: "rewound".into(),
+            conversation: conversation.clone(),
+            input_draft: Some("again".into()),
+            cleared_turns: Vec::new(),
+        };
+        let event = serde_json::to_value(&record).unwrap();
+        let mut events = self.journal.projection().context_events().to_vec();
+        events.push(event.clone());
+        let (ids, messages) =
+            super::replica::forked(context_entries(&events, agent).unwrap()).unwrap();
+        let history = HistorySnapshot {
+            epoch: next_epoch(),
+            compacted: false,
+            conversation: Some(conversation),
+            messages: Arc::new(messages),
+            ids: Arc::new(ids),
+            covered: None,
+            retained: Arc::default(),
+        };
+        let prepared = self
+            .journal
+            .prepare(JournalCommit {
+                histories: [(agent, history.clone())].into(),
+                managed_histories: [agent].into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        if let Some(writer) = &self.writer {
+            let saved = writer.append_fork(record).await;
+            assert_eq!(saved.is_ok(), lands);
+        }
+        if lands {
+            prepared.install_fork(agent, event).unwrap();
+            self.histories.insert(agent, history);
+        }
+    }
+
+    async fn revise(&mut self, agent: usize, title: Option<u8>) {
+        let id = self.agents[agent];
+        let mut record = self
+            .journal
+            .agent(id)
+            .unwrap_or_else(|| test_record(id, Some(self.agents[0])));
+        if agent != 0 {
+            record.transcript_key = format!("child-{agent}");
+            record.lifecycle = StoredAgentLifecycle::Open;
+        }
+        record.usage.input += 1;
+        let begun = self
+            .journal
+            .begin_agent_revision(JournalCommit {
+                agents: vec![record],
+                ..Default::default()
+            })
+            .unwrap();
+        if let Some(title) = title {
+            self.journal.set_title(format!("title {title}"));
+        }
+        if let Some((revision, receipt)) = begun {
+            let ack = receipt.await;
+            let _ = self.journal.finish_agent_revision(revision, ack);
+        }
+    }
+}
+
+struct Subscriber {
+    replica: JournalReplica,
+    live: Option<JournalSubscription>,
+    shown: Arc<SessionJournalSnapshot>,
+}
+
+fn crossed(message: JournalMessage) -> JournalMessage<Value, Value> {
+    match message {
+        JournalMessage::Start { after_ord } => JournalMessage::Start { after_ord },
+        JournalMessage::Stored { ord, record } => JournalMessage::Stored {
+            ord,
+            record: serde_json::from_str(&record).unwrap(),
+        },
+        JournalMessage::CaughtUp(head) => JournalMessage::CaughtUp(head),
+        JournalMessage::Live(record) => {
+            JournalMessage::Live(serde_json::to_value(&*record).unwrap())
+        }
+        JournalMessage::Saved { ord } => JournalMessage::Saved { ord },
+    }
+}
+
+impl Subscriber {
+    fn new() -> Self {
+        Self {
+            replica: JournalReplica::default(),
+            live: None,
+            shown: SessionJournal::default().projection(),
+        }
+    }
+
+    /// Returns how many stored records were sent again.
+    async fn attach(&mut self, journal: &Arc<SessionJournal>) -> usize {
+        let mut replayed = 0;
+        let replica = &mut self.replica;
+        let live = journal
+            .subscribe(replica.cursor(), |message| {
+                replayed += usize::from(matches!(message, JournalMessage::Stored { .. }));
+                replica.receive(crossed(message)).unwrap();
+            })
+            .await
+            .unwrap();
+        self.live = Some(live);
+        replayed
+    }
+
+    fn drain(&mut self) {
+        let Some(live) = &mut self.live else { return };
+        while let Some(message) = live.try_next() {
+            self.replica.receive(crossed(message)).unwrap();
+        }
+    }
+
+    async fn until_saved(&mut self) {
+        self.drain();
+        while self.replica.cursor().is_none() {
+            let message = self.live.as_mut().unwrap().next().await;
+            self.replica.receive(crossed(message)).unwrap();
+        }
+    }
+
+    fn assert_shows(&mut self, journal: &SessionJournal) {
+        self.drain();
+        self.replica.refresh(&mut self.shown).unwrap();
+        assert_same(&journal.projection(), &self.shown);
+    }
+}
+
+fn assert_same(live: &SessionJournalSnapshot, replica: &SessionJournalSnapshot) {
+    assert_eq!(live.id, replica.id);
+    assert_eq!(live.title(), replica.title());
+    assert_eq!(live.cwd(), replica.cwd());
+    assert_eq!(live.model(), replica.model());
+    assert_eq!(live.parent(), replica.parent());
+    assert_eq!(live.root_agent_id(), replica.root_agent_id());
+    assert_eq!(live.draft(), replica.draft());
+    assert_eq!(live.usage(), replica.usage());
+    assert_eq!(live.posts, replica.posts);
+    assert_eq!(live.state, replica.state);
+    assert_eq!(live.agent_revisions, replica.agent_revisions);
+    assert_eq!(live.fold().unwrap(), replica.fold().unwrap());
+    assert_eq!(
+        serde_json::to_value(&*live.tool_outputs).unwrap(),
+        serde_json::to_value(&*replica.tool_outputs).unwrap()
+    );
+    let empty = HistorySnapshot::default();
+    for record in live.fold().unwrap().agents.keys() {
+        let [live, replica] =
+            [live, replica].map(|side| side.histories.get(record).unwrap_or(&empty));
+        assert_eq!(live.ids, replica.ids);
+        assert_eq!(live.messages, replica.messages);
+        assert_eq!(live.compacted, replica.compacted);
+        assert_eq!(live.conversation, replica.conversation);
+    }
+    for agent in live.histories.keys() {
+        assert_eq!(
+            context_entries(live.context_events(), *agent).unwrap(),
+            context_entries(replica.context_events(), *agent).unwrap()
+        );
+        let [live, replica] = [live, replica].map(|side| {
+            let labels = MessageGenerations::project(side);
+            side.histories
+                .get(agent)
+                .into_iter()
+                .flat_map(|history| history.ids.iter())
+                .map(|id| labels.generation(*agent, *id))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(live, replica);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(CASES))]
+
+    #[test]
+    fn every_replica_ends_like_the_journal(
+        persistent in prop_oneof![3 => Just(true), 1 => Just(false)],
+        ops in vec((op(), any::<bool>(), any::<bool>()), 1..24),
+        late in 0..24usize,
+    ) {
+        smol::block_on(async {
+            let mut fixture = Fixture::new(persistent);
+            let [mut first, mut second, mut returning] = [(); 3].map(|()| Subscriber::new());
+            first.attach(&fixture.journal).await;
+            for (index, (op, toggles, saved)) in ops.into_iter().enumerate() {
+                if index == late {
+                    second.attach(&fixture.journal).await;
+                }
+                fixture.run(op).await;
+                first.assert_shows(&fixture.journal);
+                if !toggles {
+                    continue;
+                }
+                if returning.live.is_none() {
+                    returning.attach(&fixture.journal).await;
+                    returning.assert_shows(&fixture.journal);
+                } else {
+                    if saved && persistent {
+                        returning.until_saved().await;
+                    }
+                    returning.live = None;
+                }
+            }
+            for subscriber in [&mut second, &mut returning] {
+                if subscriber.live.is_none() {
+                    subscriber.attach(&fixture.journal).await;
+                }
+                subscriber.assert_shows(&fixture.journal);
+            }
+        });
+    }
+}
+
+#[test]
+fn a_saved_cursor_replays_only_what_it_missed() {
+    smol::block_on(async {
+        let mut fixture = Fixture::new(true);
+        let mut subscriber = Subscriber::new();
+        subscriber.attach(&fixture.journal).await;
+        fixture.run(Op::Title(1)).await;
+        subscriber.until_saved().await;
+        subscriber.live = None;
+        for title in [2, 3] {
+            fixture.run(Op::Title(title)).await;
+        }
+        assert_eq!(subscriber.attach(&fixture.journal).await, 2);
+        subscriber.assert_shows(&fixture.journal);
+    });
+}
+
+#[test_case(|cursor| cursor.log_version = Some(OTHER_VERSION) ; "rewritten_journal")]
+#[test_case(|cursor| cursor.after_ord = u64::MAX - 1 ; "ord_beyond_the_head")]
+fn a_void_cursor_starts_over(spoil: fn(&mut super::Cursor)) {
+    smol::block_on(async {
+        let mut fixture = Fixture::new(true);
+        let mut subscriber = Subscriber::new();
+        subscriber.attach(&fixture.journal).await;
+        fixture.run(Op::Title(1)).await;
+        subscriber.until_saved().await;
+        let mut cursor = subscriber.replica.cursor().unwrap();
+        spoil(&mut cursor);
+        let mut fresh = JournalReplica::default();
+        let mut starts = Vec::new();
+        let _live = fixture
+            .journal
+            .subscribe(Some(cursor), |message| {
+                if let JournalMessage::Start { after_ord } = &message {
+                    starts.push(*after_ord);
+                }
+                fresh.receive(crossed(message)).unwrap();
+            })
+            .await
+            .unwrap();
+        assert_eq!(starts.last(), Some(&None));
+        assert_same(&fixture.journal.projection(), &fresh.projection().unwrap());
+    });
+}
+
+/// Fails every atomic write, and holds the others back once told to.
+struct Gated {
+    fixture: Fixture,
+    refuse: flume::Sender<()>,
+    hold: Option<flume::Sender<()>>,
+}
+
+fn gated() -> Gated {
+    let mut fixture = Fixture::new(true);
+    let writer = fixture.writer.take().unwrap();
+    let (refuse, refusals) = flume::unbounded::<()>();
+    let (hold, held) = flume::bounded::<()>(0);
+    let store = GateStore::new(writer.store(), move |call| {
+        let GateCall::Append(_) = call else {
+            return Ok(());
+        };
+        if refusals.try_recv().is_ok() {
+            return Err(StoreError::Io(REFUSED.into()));
+        }
+        let _ = held.recv();
+        Ok(())
+    });
+    let session = fixture.journal.projection().to_session();
+    let writer = SessionWriter::with_store(Arc::new(store), &session);
+    fixture.journal.replace_writer_for_test(writer.clone());
+    fixture.writer = Some(writer);
+    Gated {
+        fixture,
+        refuse,
+        hold: Some(hold),
+    }
+}
+
+#[test]
+fn an_unsaved_tail_is_not_a_cursor() {
+    smol::block_on(async {
+        let mut gated = gated();
+        let mut subscriber = Subscriber::new();
+        subscriber.attach(&gated.fixture.journal).await;
+        assert!(subscriber.replica.cursor().is_some());
+        gated.fixture.run(Op::Title(1)).await;
+        subscriber.drain();
+        assert!(
+            subscriber.replica.cursor().is_none(),
+            "nothing is saved yet"
+        );
+        drop(gated.hold.take());
+        subscriber.live = None;
+        assert!(
+            subscriber.attach(&gated.fixture.journal).await > 1,
+            "from the start"
+        );
+        subscriber.assert_shows(&gated.fixture.journal);
+    });
+}
+
+#[test]
+fn a_failed_fork_reaches_nobody() {
+    smol::block_on(async {
+        let mut gated = gated();
+        drop(gated.hold.take());
+        let mut subscriber = Subscriber::new();
+        subscriber.attach(&gated.fixture.journal).await;
+        let root = gated.fixture.agents[0];
+        gated.fixture.run(Op::Message { agent: 0, count: 2 }).await;
+        subscriber.until_saved().await;
+        gated.refuse.send(()).unwrap();
+        gated.fixture.fork(root, 1, false).await;
+        subscriber.assert_shows(&gated.fixture.journal);
+        gated.fixture.fork(root, 1, true).await;
+        subscriber.assert_shows(&gated.fixture.journal);
+        subscriber.until_saved().await;
+    });
+}

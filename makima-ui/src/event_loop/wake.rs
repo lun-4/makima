@@ -7,14 +7,13 @@ use color_eyre::Result;
 
 use crossterm::event::Event;
 use futures_lite::future::or;
-use makima_agent::AgentId;
 use makima_agent::actor::{ActorEvent, ActorIdentity};
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::rewind::RewindOutcome;
-use makima_agent::session::SessionEvent;
+use makima_agent::{AgentId, Envelope};
 use makima_domain::id::MakimaId;
 use makima_lua::provider_usage::ProviderIdentity;
-use makima_lua::{UiAction, UiReply};
+use makima_lua::{AskNews, SessionNews, UiAction, UiReply};
 use makima_providers::provider::BoxFuture;
 use makima_providers::{Model, ModelId, PreparedProvider};
 use makima_storage::defaults::SavedDefaults;
@@ -140,13 +139,25 @@ pub(super) enum Wake {
     Input(Event),
     InputGone,
     Ui(UiAction),
-    Agent(usize, Box<makima_agent::Envelope>),
+    Agent(usize, Box<Envelope>),
+    Ask(usize, AskNews),
     Actor(usize, ActorEvent),
     Shell(usize, ShellEvent),
+    /// Something the session shows changed without an event.
+    Changed(usize),
     Warn(String),
     Command(CommandEvent),
     ProviderChanged,
     Internal(InternalEvent),
+}
+
+impl Wake {
+    pub(super) fn session(index: usize, news: SessionNews) -> Self {
+        match news {
+            SessionNews::Agent(envelope) => Self::Agent(index, envelope),
+            SessionNews::Ask(news) => Self::Ask(index, news),
+        }
+    }
 }
 
 /// The loop-wide channels, in the order a wake rotates through them.
@@ -177,10 +188,11 @@ pub(super) enum SessionSource {
     Agent,
     Actor,
     Shell,
+    Changed,
 }
 
 impl SessionSource {
-    const ALL: [Self; 3] = [Self::Agent, Self::Actor, Self::Shell];
+    const ALL: [Self; 4] = [Self::Agent, Self::Actor, Self::Shell, Self::Changed];
 }
 
 #[derive(Clone, Copy)]
@@ -253,15 +265,19 @@ impl EventLoop<'_> {
                         .handles
                         .events
                         .try_next()
-                        .map(|SessionEvent::Agent(envelope)| Wake::Agent(i, Box::new(envelope))),
+                        .map(|news| Wake::session(i, news)),
                     SessionSource::Actor => rt
                         .handles
-                        .actor_rx
-                        .try_recv()
-                        .ok()
+                        .events
+                        .try_next_actor()
                         .map(|ev| Wake::Actor(i, ev)),
-                    SessionSource::Shell => {
-                        rt.shell_rx.try_recv().ok().map(|ev| Wake::Shell(i, ev))
+                    SessionSource::Shell => rt
+                        .handles
+                        .events
+                        .try_next_shell()
+                        .map(|news| Wake::Shell(i, news.into())),
+                    SessionSource::Changed => {
+                        rt.handles.events.take_changed().then_some(Wake::Changed(i))
                     }
                 }
             }
@@ -306,22 +322,35 @@ impl EventLoop<'_> {
                         let events = &self.sessions[i].handles.events;
                         Box::pin(async move {
                             match events.next().await {
-                                Some(SessionEvent::Agent(envelope)) => {
-                                    Wake::Agent(i, Box::new(envelope))
-                                }
+                                Some(news) => Wake::session(i, news),
                                 None => pending().await,
                             }
                         })
                     }
                     Source::Session(i, SessionSource::Actor) => {
-                        Box::pin(recv(&self.sessions[i].handles.actor_rx, move |ev| {
-                            Wake::Actor(i, ev)
-                        }))
+                        let events = &self.sessions[i].handles.events;
+                        Box::pin(async move {
+                            match events.next_actor().await {
+                                Some(event) => Wake::Actor(i, event),
+                                None => pending().await,
+                            }
+                        })
                     }
                     Source::Session(i, SessionSource::Shell) => {
-                        Box::pin(recv(&self.sessions[i].shell_rx, move |ev| {
-                            Wake::Shell(i, ev)
-                        }))
+                        let events = &self.sessions[i].handles.events;
+                        Box::pin(async move {
+                            match events.next_shell().await {
+                                Some(news) => Wake::Shell(i, news.into()),
+                                None => pending().await,
+                            }
+                        })
+                    }
+                    Source::Session(i, SessionSource::Changed) => {
+                        let events = &self.sessions[i].handles.events;
+                        Box::pin(async move {
+                            events.changed().await;
+                            Wake::Changed(i)
+                        })
                     }
                 }
             })

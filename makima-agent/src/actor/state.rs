@@ -5,7 +5,7 @@ use super::cut::ActiveCancel;
 use super::idle::IdleReservation;
 use super::inbox::{PendingSubmission, SubmissionId};
 use super::limits::{MAX_PENDING_INSTRUCTION_BYTES, MAX_PENDING_INSTRUCTIONS};
-use super::queue::QueueProjection;
+use super::queue::{ActorQueue, QueueProjection};
 use super::tickets::{CompactionHandle, TurnOrigin, TurnTicket};
 use super::tool_lifecycle::ToolMailbox;
 use super::types::{ActorLifecycle, ActorStatus, EffectiveAgentConfig};
@@ -148,6 +148,14 @@ impl ActorOperation {
                 Some(QueueProjection::Compact(instructions.clone()))
             }
         }
+    }
+}
+
+impl SubmissionPresentation {
+    /// With what a frontend shows of its own settled.
+    pub(super) fn settled(mut self, starting: bool) -> Self {
+        self.already_displayed &= starting || self.after.is_none();
+        self
     }
 }
 
@@ -306,6 +314,35 @@ impl ActorState {
                 displayed
             }
             None => self.reserve_presentation(0),
+        }
+    }
+
+    /// Whether {presentation} is of a frontend that shows no run, and nothing
+    /// goes before the submission.
+    pub(super) fn starts_run(
+        &self,
+        queue: &ActorQueue,
+        presentation: SubmissionPresentation,
+    ) -> bool {
+        presentation.after.is_some() && !self.input_held && !self.compaction_pending(queue)
+    }
+
+    pub(super) fn compaction_pending(&self, queue: &ActorQueue) -> bool {
+        matches!(self.status, ActorStatus::Compacting(_))
+            || self.processing.as_ref().is_some_and(|work| work.compact)
+            || self
+                .operations
+                .iter()
+                .any(|operation| matches!(operation, ActorOperation::Compact { .. }))
+            || queue.has_compact()
+    }
+
+    /// The presentation of a new turn. One that starts a run gets a later one
+    /// than the frontend showed last.
+    pub(super) fn present(&mut self, shown: SubmissionPresentation, starting: bool) -> u64 {
+        match shown.after.filter(|_| starting) {
+            Some(after) => self.reserve_presentation(after),
+            None => self.adopt_presentation(shown.id),
         }
     }
 

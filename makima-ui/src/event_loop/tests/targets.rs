@@ -856,7 +856,7 @@ fn tasks_selection_routes_keyboard_submission_through_child_actor() {
         drop(child_guard);
         let deadline = Instant::now() + SESSION_OP_TIMEOUT;
         loop {
-            let SessionEvent::Agent(envelope) = smol::block_on(bounded_session_op(
+            let news = smol::block_on(bounded_session_op(
                 async {
                     event_loop.sessions[0]
                         .handles
@@ -870,6 +870,9 @@ fn tasks_selection_routes_keyboard_submission_through_child_actor() {
                 deadline.saturating_duration_since(Instant::now()),
             ))
             .expect("child input must reach the session event stream");
+            let SessionNews::Agent(envelope) = news else {
+                panic!("nobody asked anything");
+            };
             let consumed = matches!(
                 &envelope.event,
                 AgentEvent::QueueItemConsumed { text, .. } if text == INPUT
@@ -877,7 +880,7 @@ fn tasks_selection_routes_keyboard_submission_through_child_actor() {
             if consumed {
                 assert_eq!(envelope.subagent.as_ref().unwrap().agent_id, child);
             }
-            event_loop.handle_agent(0, Box::new(envelope));
+            event_loop.handle_agent(0, envelope);
             if consumed {
                 break;
             }

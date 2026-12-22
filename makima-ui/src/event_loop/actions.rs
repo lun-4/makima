@@ -6,10 +6,10 @@ use color_eyre::Result;
 use makima_agent::AgentId;
 use makima_agent::actor::ActorIdentity;
 use makima_agent::rewind::RewindOutcome;
-use makima_agent::{AgentRef, CancelToken, GraphLifecycle, McpCommand};
+use makima_agent::{AgentRef, McpCommand};
+use makima_lua::AgentLifecycle;
 use makima_lua::orchestration::{OrchestrationServices, PinnedCommandTarget, TrustedTarget};
 
-use crate::agent::shared_queue::QueueItem;
 use crate::app::shell::ShellEvent;
 use crate::app::{Notice, RESTORE_IN_PROGRESS};
 use crate::command_runtime::CLOSED_TARGET_ERR;
@@ -162,40 +162,29 @@ impl EventLoop<'_> {
         }
         self.sync_orchestration();
         match action {
-            Action::SendMessage(input) => {
-                let rt = &mut self.sessions[idx];
-                rt.reset_run_notifications();
-                let run_id = rt.app.run_id;
-                rt.handles.queue.push_mailbox(QueueItem {
-                    input: *input,
-                    displayed: Some(run_id),
-                });
-            }
             Action::CancelAgent => {
                 self.sessions[idx].notifications.reset();
             }
             Action::MoveToBackground { agent } => {
-                let (manager, _) = self.sessions[idx].handles.manager_and_root();
-                let notice = match manager.move_latest_call(agent) {
+                let moved = self.sessions[idx].handles.events.move_to_background(agent);
+                let notice = match moved {
                     Ok(id) => Notice::info(format!("{MOVED_BACKGROUND_PREFIX}{id}")),
-                    Err(error) => Notice::error(error.to_string()),
+                    Err(error) => Notice::error(error),
                 };
                 self.sessions[idx].app.notify(notice);
             }
-            Action::WakeForInput { target, submission } => {
-                self.wake_agent(idx, target, WakeOperation::Input(submission));
+            Action::WakeForInput { agent, submission } => {
+                self.wake_agent(idx, agent, WakeOperation::Input(submission));
             }
             Action::BeginRewind => {
-                let target = self.sessions[idx].selected_graph_agent();
-                if let Some(target) = target.as_ref()
-                    && target
-                        .snapshot()
-                        .is_ok_and(|node| node.graph_lifecycle == GraphLifecycle::Dormant)
+                let selected = self.sessions[idx].selected_input();
+                if let Some(input) = selected
+                    && input.lifecycle == AgentLifecycle::Dormant
                 {
-                    self.wake_agent(idx, target.clone(), WakeOperation::Rewind);
+                    self.wake_agent(idx, input.agent, WakeOperation::Rewind);
                     return;
                 }
-                let target = target.filter(|target| target.validate_live().is_ok());
+                let target = self.sessions[idx].selected_live_agent();
                 let rt = &mut self.sessions[idx];
                 let result = target
                     .ok_or_else(|| CLOSED_TARGET_ERR.to_owned())
@@ -219,12 +208,14 @@ impl EventLoop<'_> {
                 };
                 let runtime = rt.handles.identity();
                 let agent = guard.agent_id();
+                let events = rt.handles.events.clone();
                 let tx = self.internal_tx.clone();
                 smol::spawn(async move {
                     let result = guard
                         .commit(target)
                         .await
                         .map_err(|error| error.to_string());
+                    let _ = events.sync().recv_async().await;
                     let _ = tx.send(InternalEvent::RewindCommitted {
                         runtime,
                         agent,
@@ -316,43 +307,22 @@ impl EventLoop<'_> {
                 command,
                 visible,
             } => {
-                let Some(target) = self.sessions[idx].selected_live_agent() else {
-                    self.sessions[idx]
-                        .app
-                        .notify(Notice::error(CLOSED_TARGET_ERR));
+                let rt = &mut self.sessions[idx];
+                let Some(target) = rt
+                    .selected_input()
+                    .filter(|input| input.lifecycle == AgentLifecycle::Live)
+                    .map(|input| input.agent)
+                else {
+                    rt.app.notify(Notice::error(CLOSED_TARGET_ERR));
                     return;
                 };
-                let rt = &mut self.sessions[idx];
-                let id = rt.app.shell.reserve_for(target.id());
+                let id = rt.app.shell.reserve_for(target);
                 rt.app.accept_shell_command(&submission, &command, visible);
-                let (trigger, cancel) = CancelToken::new();
-                rt.app.shell.add_trigger_for(id.clone(), trigger);
-                let tx = rt.shell_tx.clone();
-                let config = self.ctx.config.clone();
-                smol::spawn(async move {
-                    let _ = tx.send(ShellEvent::Start {
-                        id: id.clone(),
-                        command: command.clone(),
-                    });
-                    let result = target
-                        .run_shell(&command, visible, &config, &cancel, |content| {
-                            let _ = tx.send(ShellEvent::Output {
-                                id: id.clone(),
-                                content: content.into(),
-                            });
-                        })
-                        .await;
-                    let (output, is_error) = match result {
-                        Ok(result) => (result.output, result.is_error),
-                        Err(error) => (error.to_string(), true),
-                    };
-                    let _ = tx.send(ShellEvent::Done {
-                        id,
-                        output,
-                        is_error,
-                    });
-                })
-                .detach();
+                rt.app.handle_shell_event(ShellEvent::Start {
+                    id: id.clone(),
+                    command: command.clone(),
+                });
+                rt.handles.events.run_shell(target, id, command, visible);
             }
             Action::OpenEditor(path) => {
                 self.open_editor(idx, &path);
@@ -407,14 +377,16 @@ impl EventLoop<'_> {
         }
     }
 
-    pub(super) fn wake_agent(&self, idx: usize, target: AgentRef, operation: WakeOperation) {
-        let runtime = self.sessions[idx].handles.identity();
+    pub(super) fn wake_agent(&self, idx: usize, agent: AgentId, operation: WakeOperation) {
+        let handles = &self.sessions[idx].handles;
+        let runtime = handles.identity();
+        let woken = handles.events.wake(agent);
         let tx = self.internal_tx.clone();
         smol::spawn(async move {
-            let result = target.wake().await.map_err(|error| error.to_string());
+            let result = woken.await;
             let _ = tx.send(InternalEvent::AgentWoken {
                 runtime,
-                agent: target.id(),
+                agent,
                 operation,
                 result,
             });

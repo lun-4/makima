@@ -38,7 +38,10 @@ macro_rules! mirror_struct {
 }
 
 mod action;
+pub(super) mod ask;
 mod call;
+pub(super) mod event;
+pub(super) mod input;
 mod key;
 mod line;
 mod surface;

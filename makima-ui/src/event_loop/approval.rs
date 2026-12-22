@@ -278,6 +278,7 @@ impl EventLoop<'_> {
         let session = runtime.id();
         let identity = runtime.handles.identity();
         let internal_tx = self.internal_tx.clone();
+        let events = runtime.handles.events.clone();
         smol::spawn(async move {
             let PreparedPlanApproval {
                 target,
@@ -358,6 +359,7 @@ impl EventLoop<'_> {
                         }
                     }
                 };
+            let _ = events.sync().recv_async().await;
             let _ = internal_tx.send(InternalEvent::PlanApprovalReady {
                 session,
                 runtime: identity,
@@ -488,11 +490,13 @@ impl EventLoop<'_> {
         let session = runtime.id();
         let runtime_identity = runtime.handles.identity();
         let internal_tx = self.internal_tx.clone();
+        let events = runtime.handles.events.clone();
         smol::spawn(async move {
             let result = cancel
                 .race(bounded_session_op(step, SESSION_OP_TIMEOUT))
                 .await
                 .unwrap_or_else(|_| Err(APPROVAL_CANCELLED.into()));
+            let _ = events.sync().recv_async().await;
             let _ = internal_tx.send(InternalEvent::PlanApprovalReady {
                 session,
                 runtime: runtime_identity,

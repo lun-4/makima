@@ -879,7 +879,7 @@ fn admitted_prompt_inputs_survive_cwd_change() {
         let (mut backend, config, _events, requests) = tui_backend(profile, options);
         let template = backend.template(&config);
         assert_eq!(template.cwd, Path::new(ADMITTED_CWD));
-        assert_eq!(template.question_mode, QuestionMode::Tui);
+        assert_eq!(template.question_mode, QuestionMode::Elicitation);
         assert_eq!(template.tool_output_lines, lines);
         assert!(template.interactive_reauth);
         assert!(backend.hold_input_after_failure());

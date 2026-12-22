@@ -960,8 +960,8 @@ pub enum AgentEvent {
         tool: ToolKey,
         scopes: Vec<String>,
     },
-    /// The `question` tool needs structured input from the user through the
-    /// host (e.g. an ACP elicitation form) instead of the makima TUI.
+    /// The `question` tool needs structured input from the user, who sees a form
+    /// in the TUI or an ACP host.
     Question {
         id: String,
         ask: AnswerKey,
@@ -1563,6 +1563,16 @@ impl Envelope {
     /// work at all.
     pub fn presentation(&self) -> Option<u64> {
         self.identity.map(|identity| identity.presentation_id)
+    }
+
+    /// The ask that waits for somebody to answer this event.
+    pub fn ask(&self) -> Option<&AnswerKey> {
+        match &self.event {
+            AgentEvent::PermissionRequest { ask, .. }
+            | AgentEvent::Question { ask, .. }
+            | AgentEvent::AuthRequired { ask } => Some(ask),
+            _ => None,
+        }
     }
 }
 

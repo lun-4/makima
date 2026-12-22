@@ -7,7 +7,6 @@ mod config_tests;
 
 use crate::SubmitWhen;
 use crate::test_util::HANG_GUARD;
-use makima_domain::LockExt;
 use makima_domain::ModelId;
 use makima_providers::PreparedProvider;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};

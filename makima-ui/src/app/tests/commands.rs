@@ -1342,7 +1342,7 @@ fn slash_noncommand_is_rejected_with_notice() {
         app.last_notice()
             .is_some_and(|text| text.contains("unknown command"))
     );
-    assert!(!actions.iter().any(|a| matches!(a, Action::SendMessage(..))));
+    assert!(root_submissions(&app).is_empty());
 }
 
 #[test_case("//lmao", "/lmao" ; "escaped literal strips one slash")]

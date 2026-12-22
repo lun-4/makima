@@ -26,7 +26,7 @@ use tracing::warn;
 
 use crate::AppSession;
 use crate::agent::ProviderSlot;
-use crate::app::{Notice, REPLACEMENT_IN_PROGRESS, SubmitOutcome};
+use crate::app::{Notice, REPLACEMENT_IN_PROGRESS};
 use crate::components::{SessionReplacementKind, SessionReplacementRequest};
 
 use super::runtime::install_runtime;
@@ -673,11 +673,7 @@ impl EventLoop<'_> {
             let runtime = &mut self.sessions[idx];
             runtime.app.input_box.set_input(String::new());
             runtime.app.persist_input();
-            match runtime.submit_text(message)? {
-                SubmitOutcome::Started(actions) => self.dispatch(idx, actions),
-                SubmitOutcome::Queued => {}
-                SubmitOutcome::Rejected(error) => return Err(error),
-            }
+            runtime.submit_text(message)?;
             let model = self.sessions[idx].app.root_config().model.id.clone();
             self.sessions[idx].app.record_recent_model(&model);
         }
@@ -702,16 +698,10 @@ impl EventLoop<'_> {
     /// not reached the session yet.
     pub(super) fn blank_and_idle(&self, idx: usize) -> bool {
         let session = &self.sessions[idx];
-        let (manager, root) = session.handles.manager_and_root();
-        let actor_idle = manager.actor(root).is_ok_and(|actor| {
-            let snapshot = actor.snapshot();
-            snapshot.status == makima_agent::actor::ActorStatus::Idle && snapshot.queued == 0
-        });
         session.quiescent()
-            && actor_idle
             && !session.app.replacement_pending
             && !session.app.has_content()
-            && manager.journal().snapshot().posts.is_empty()
+            && session.app.state.projection.posts.is_empty()
             && session.app.input_box.buffer.value().is_empty()
     }
 
@@ -778,7 +768,7 @@ impl EventLoop<'_> {
             app.persist_input();
         }
         let ended_conversation = replaced_session
-            .then(|| handles.history.load().conversation.clone())
+            .then(|| app.state.projection.root_history()?.conversation.clone())
             .flatten()
             .filter(|conversation| conversation.sent.is_some())
             .map(|conversation| {
@@ -788,9 +778,11 @@ impl EventLoop<'_> {
                 )
             });
         drop(app);
+        let draft_saved = handles.events.sync();
         let shutdown = handles.suspend();
         async move {
             shutdown.await;
+            let _ = draft_saved.recv_async().await;
             if !lock_lost
                 && session_lock.is_some()
                 && let Err(error) = bounded_session_op(

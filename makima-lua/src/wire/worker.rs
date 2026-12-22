@@ -7,16 +7,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use makima_agent::journal::Cursor;
 use makima_agent::{AgentRef, SharedBuf, SnapshotLine};
-use makima_protocol::buffer::{BufferSnapshot, BufferUpdate, diff};
-use makima_protocol::hello::ClientId;
+use makima_protocol::buffer::{BufferSnapshot, BufferUpdate};
 use makima_protocol::method::{
-    TOOL_REDRAWN, UI_ACTION, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
+    SESSION_SYNC, SUBSCRIBE, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE, WIN_COMMAND, WIN_EVENT,
+    WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
 };
 use makima_protocol::rpc::{
-    CodecError, Message, NO_CLIENT_ATTACHED_CODE, Notification, Request, RequestId, Response,
+    CodecError, INTERNAL_ERROR, INVALID_PARAMS, Message, NO_CLIENT_ATTACHED_CODE, Notification,
+    Request, RequestId, Response, RpcError,
 };
 use makima_protocol::session::SessionReply;
+use makima_protocol::subscribe::{SessionParams, SubscribeParams};
 use makima_protocol::ui;
 use makima_protocol::window::{
     WindowCommand, WindowCommandParams, WindowEvent, WindowEventParams, WindowId, WindowKind,
@@ -27,13 +30,18 @@ use serde_json::from_value;
 use smol::Timer;
 use smol::future::or;
 
+use super::asks::Asks;
 use super::call::{HostBridge, HostCall, answer_request};
 use super::convert::{wire_lines, wire_picker};
+use super::session::{
+    FollowedSources, SessionSources, SessionStream, is_session_call, named_session,
+};
+use super::shown::advance;
 use super::surface::{AttachedRenderer, Pushed, any_changed};
 use super::views::Attached;
 use super::{
-    ClientPacket, HostEnd, Packet, Tasks, encode_error, encode_notification, next_done,
-    unknown_method,
+    ClientPacket, HostEnd, LOOPBACK_CLIENT, LOOPBACK_NAME, Packet, Tasks, encode_error,
+    encode_notification, encode_result, next_done, unknown_method,
 };
 use crate::provider_usage::{Fetched, UsageService};
 use crate::tool_wake::admit_tool_wake;
@@ -45,8 +53,8 @@ use crate::{FloatConfig, PickerResult, UiAction, UiReply, WinCommand, WinEvent, 
 const UPDATE_INTERVAL: Duration = Duration::from_millis(16);
 /// A larger file is not read into a message.
 const EDITOR_CONTENT_LIMIT: u64 = 8 * 1024 * 1024;
-const LOOPBACK_CLIENT: ClientId = ClientId(0);
 const EDITOR_FAILED: i32 = -1;
+const NOT_FOLLOWED: &str = "the client does not follow this session";
 
 pub(super) struct Worker {
     actions: flume::Receiver<UiAction>,
@@ -61,6 +69,11 @@ pub(super) struct Worker {
     next_push: Instant,
     bridge: HostBridge,
     usage: UsageService,
+    /// The streams of the subscribed sessions. Dropping one ends it.
+    sessions: HashMap<String, flume::Sender<Message>>,
+    asks: Asks,
+    /// One per session that was subscribed to, until its agents are gone.
+    ask_feeds: Tasks<()>,
     _renderer: AttachedRenderer,
 }
 
@@ -127,6 +140,9 @@ impl Worker {
                     tracing::error!(%error, id = body.id, "a redrawn body did not encode");
                 }
             }),
+            sessions: HashMap::new(),
+            asks: Asks::default(),
+            ask_feeds: Tasks::new(),
             _renderer: AttachedRenderer::attach(toasts),
         }
     }
@@ -159,9 +175,12 @@ impl Worker {
                 break;
             }
         }
+        self.asks.leave(LOOPBACK_CLIENT);
         Alone {
             actions: self.actions,
             usage: self.usage,
+            asks: self.asks,
+            ask_feeds: self.ask_feeds,
         }
     }
 
@@ -170,6 +189,7 @@ impl Worker {
             actions,
             client,
             feeds,
+            ask_feeds,
             surfaces,
             next_push,
             usage,
@@ -192,7 +212,7 @@ impl Worker {
                 or(
                     or(
                         async {
-                            next_done(feeds).await;
+                            or(next_done(feeds), next_done(ask_feeds)).await;
                             Wake::FeedEnded
                         },
                         async { Wake::UsageFetched(usage.next_fetched().await) },
@@ -414,11 +434,22 @@ impl Worker {
 
     async fn on_line(&mut self, line: &str, attached: Option<Attached>) -> Result<(), CodecError> {
         match Message::decode(line)? {
+            Message::Notification(notification) if is_session_call(&notification.method) => {
+                self.forward(Message::Notification(notification))?;
+            }
             Message::Notification(notification) => {
                 self.on_notification(notification, attached)?;
             }
             Message::Response(response) => self.on_response(response).await,
-            Message::Request(request) => self.on_request(request)?,
+            Message::Request(request) => match (request.method.as_str(), attached) {
+                (SUBSCRIBE, Some(Attached::Streams(sources))) => {
+                    self.subscribe(request.id, from_value(request.params)?, *sources);
+                }
+                (method, _) if is_session_call(method) => {
+                    self.forward(Message::Request(request))?;
+                }
+                _ => self.on_request(request)?,
+            },
         }
         Ok(())
     }
@@ -437,6 +468,58 @@ impl Worker {
                 Err(error) => tracing::error!(%error, method, "answer did not encode"),
             }
         }));
+        Ok(())
+    }
+
+    /// A session subscribed to again starts a new stream in place of the last.
+    fn subscribe(&mut self, id: RequestId, params: SubscribeParams, sources: SessionSources) {
+        let SubscribeParams {
+            session_id,
+            after_ord,
+            log_version,
+        } = params;
+        let cursor = after_ord.map(|after_ord| Cursor {
+            after_ord,
+            log_version,
+        });
+        let (sources, asks) =
+            sources.follow(&session_id, &self.asks, LOOPBACK_CLIENT, LOOPBACK_NAME);
+        if let Some(asks) = asks {
+            self.ask_feeds.push(Box::pin(asks.run()));
+        }
+        let (control, controls) = flume::unbounded();
+        self.sessions.insert(session_id.clone(), control);
+        let out = self.out.clone();
+        self.feeds.push(Box::pin(async move {
+            let shown = session_id.clone();
+            if let Err(error) = follow(session_id, id, sources, cursor, controls, out).await {
+                tracing::error!(%error, session = %shown, "session stream did not encode");
+            }
+        }));
+    }
+
+    /// Hands {message} to the stream of its session, so that the outcome keeps
+    /// its place among the events.
+    fn forward(&self, message: Message) -> Result<(), CodecError> {
+        let (params, request) = match &message {
+            Message::Request(request) => (
+                &request.params,
+                Some((request.id.clone(), request.method == SESSION_SYNC)),
+            ),
+            Message::Notification(notification) => (&notification.params, None),
+            Message::Response(_) => return Ok(()),
+        };
+        let stream = named_session(params).and_then(|session| self.sessions.get(session));
+        if stream.is_some_and(|stream| stream.send(message).is_ok()) {
+            return Ok(());
+        }
+        let answer = match request {
+            // A session nobody follows has nothing left to send.
+            Some((id, true)) => encode_result(id, &())?,
+            Some((id, false)) => encode_error(id, RpcError::new(INVALID_PARAMS, NOT_FOLLOWED))?,
+            None => return Ok(()),
+        };
+        self.out.send(Packet::Line(answer));
         Ok(())
     }
 
@@ -461,6 +544,11 @@ impl Worker {
                 if let Some(window) = self.windows.get(&win) {
                     let _ = window.resync.send(());
                 }
+            }
+            UNSUBSCRIBE => {
+                let SessionParams { session_id } = from_value(notification.params)?;
+                self.sessions.remove(&session_id);
+                self.asks.detach(LOOPBACK_CLIENT, &session_id);
             }
             _ => {
                 if let Some(call) = HostCall::decode(notification, attached)? {
@@ -487,8 +575,7 @@ impl Worker {
 
     async fn on_response(&mut self, response: Response) {
         let Some(reply) = response.id.as_ref().and_then(|id| self.pending.remove(id)) else {
-            tracing::warn!(id = ?response.id, "response to no open request");
-            return;
+            return self.asks.respond(LOOPBACK_CLIENT, response);
         };
         let refused = match reply {
             PendingReply::Acknowledged => response.into_result::<()>().err(),
@@ -530,6 +617,43 @@ impl Worker {
     }
 }
 
+/// Sends one session until its {controls} are gone.
+async fn follow(
+    session_id: String,
+    request: RequestId,
+    sources: FollowedSources,
+    cursor: Option<Cursor>,
+    controls: flume::Receiver<Message>,
+    out: Outbound,
+) -> Result<(), CodecError> {
+    let opened = SessionStream::open(session_id, sources, cursor, |line| {
+        out.send(Packet::Line(line));
+    })
+    .await;
+    let mut stream = match opened {
+        Ok((stream, result)) => {
+            out.send(Packet::Line(encode_result(request, &result)?));
+            stream
+        }
+        Err(error) => {
+            let error = RpcError::new(INTERNAL_ERROR, error.to_string());
+            out.send(Packet::Line(encode_error(request, error)?));
+            return Ok(());
+        }
+    };
+    loop {
+        let woken = or(async { Err(controls.recv_async().await) }, async {
+            Ok(stream.next().await)
+        })
+        .await;
+        match woken {
+            Ok(line) => out.send(Packet::Line(line?)),
+            Err(Ok(message)) => stream.on_message(message).await?,
+            Err(Err(_)) => return Ok(()),
+        }
+    }
+}
+
 /// Carries out an action that needs no client, and hands any other back.
 fn serve_action(action: UiAction, usage: &mut UsageService) -> Option<UiAction> {
     match action {
@@ -549,27 +673,62 @@ fn serve_action(action: UiAction, usage: &mut UsageService) -> Option<UiAction> 
 }
 
 /// A worker whose client is gone. An action that needs one is dropped as it
-/// comes, so its caller fails at once.
+/// comes, so its caller fails at once. An ask waits for the next client.
 pub(super) struct Alone {
     actions: flume::Receiver<UiAction>,
     usage: UsageService,
+    asks: Asks,
+    ask_feeds: Tasks<()>,
+}
+
+enum AloneWake {
+    Action(UiAction),
+    HostGone,
+    UsageFetched(Fetched),
+    AskFeedEnded,
 }
 
 impl Alone {
-    /// Serves until the host is gone.
-    pub(super) async fn serve(mut self) {
+    /// Serves until the host is gone and no agent waits for an answer.
+    pub(super) async fn serve(self) {
+        let Self {
+            actions,
+            mut usage,
+            asks,
+            mut ask_feeds,
+        } = self;
         loop {
-            let wake = or(async { Ok(self.actions.recv_async().await) }, async {
-                Err(self.usage.next_fetched().await)
-            })
+            let action = async {
+                actions
+                    .recv_async()
+                    .await
+                    .map_or(AloneWake::HostGone, AloneWake::Action)
+            };
+            let wake = or(
+                action,
+                or(
+                    async { AloneWake::UsageFetched(usage.next_fetched().await) },
+                    async {
+                        next_done(&mut ask_feeds).await;
+                        AloneWake::AskFeedEnded
+                    },
+                ),
+            )
             .await;
             match wake {
-                Ok(Ok(action)) => drop(serve_action(action, &mut self.usage)),
-                Ok(Err(_)) => break,
-                Err(fetched) => self.usage.complete(fetched),
+                AloneWake::Action(action) => drop(serve_action(action, &mut usage)),
+                AloneWake::HostGone => break,
+                AloneWake::UsageFetched(fetched) => usage.complete(fetched),
+                AloneWake::AskFeedEnded => {}
             }
         }
-        self.usage.shutdown();
+        usage.shutdown();
+        or(asks.settled(), async {
+            loop {
+                next_done(&mut ask_feeds).await;
+            }
+        })
+        .await;
     }
 }
 
@@ -696,16 +855,10 @@ impl WindowFeed {
     }
 
     fn send_lines(&mut self, lines: &[SnapshotLine]) -> Result<(), CodecError> {
-        let next = BufferSnapshot {
-            version: self.shown.version + 1,
-            lines: wire_lines(&self.shown.lines, lines),
-        };
-        let change = diff(&self.shown, &next);
-        if change.splices.is_empty() {
-            return Ok(());
+        match advance(&mut self.shown, lines) {
+            Some(change) => self.send_update(BufferUpdate::Diff(change)),
+            None => Ok(()),
         }
-        self.shown = next;
-        self.send_update(BufferUpdate::Diff(change))
     }
 
     fn send_update(&self, update: BufferUpdate) -> Result<(), CodecError> {
