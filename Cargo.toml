@@ -28,6 +28,8 @@ makima-storage = { workspace = true }
 makima-store-remote = { workspace = true }
 makima-lua = { workspace = true }
 makima-plugins = { workspace = true }
+ukai-daemon = { workspace = true }
+ukai-protocol = { workspace = true }
 clap = { workspace = true }
 color-eyre = { workspace = true }
 crossterm = { workspace = true }
@@ -78,8 +80,10 @@ members = [
   "makima-config-macro",
   "makima-lua-macro",
   "makima-ui",
+  "ukai-daemon",
   "ukai-directory",
   "ukai-lua",
+  "ukai-protocol",
 ]
 resolver = "3"
 
@@ -117,6 +121,9 @@ makima-highlight = { path = "makima-highlight" }
 makima-markdown = { path = "makima-markdown" }
 makima-match = { path = "makima-match" }
 makima-plugins = { path = "makima-plugins" }
+ukai-daemon = { path = "ukai-daemon" }
+ukai-directory = { path = "ukai-directory" }
+ukai-protocol = { path = "ukai-protocol" }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 bs58 = "0.5"

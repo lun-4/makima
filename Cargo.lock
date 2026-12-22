@@ -3199,6 +3199,8 @@ dependencies = [
  "tracing-subscriber",
  "tree-sitter",
  "tree-sitter-rust",
+ "ukai-daemon",
+ "ukai-protocol",
  "uuid",
 ]
 
@@ -7149,6 +7151,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "ukai-daemon"
+version = "0.7.0"
+dependencies = [
+ "ed25519-dalek",
+ "flume 0.11.1",
+ "futures-lite",
+ "makima-protocol",
+ "makima-storage",
+ "makima-store-remote",
+ "serde",
+ "serde_json",
+ "smol",
+ "tempfile",
+ "test-case",
+ "thiserror 2.0.20",
+ "tracing",
+ "ukai-directory",
+ "ukai-protocol",
+]
+
+[[package]]
 name = "ukai-directory"
 version = "0.7.0"
 dependencies = [
@@ -7171,6 +7194,14 @@ dependencies = [
  "serde_json",
  "smol",
  "test-case",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "ukai-protocol"
+version = "0.7.0"
+dependencies = [
+ "serde",
  "thiserror 2.0.20",
 ]
 

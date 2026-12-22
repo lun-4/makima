@@ -181,6 +181,13 @@ impl SqliteStore {
         Self::open_with_clock(root, system_clock())
     }
 
+    /// Marks the file as migrated by a newer makima.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pretend_newer_schema(&self) -> Result<(), StoreError> {
+        let conn = self.write.lock_unpoisoned();
+        Ok(conn.pragma_update(None, "user_version", supported_schema() + 1)?)
+    }
+
     /// Opens or creates `makima.db` under `root`, brings it to this build's
     /// schema, and finishes what interrupted imports and deletes left behind.
     pub fn open_with_clock(root: &Path, clock: Clock) -> Result<Self, StoreError> {

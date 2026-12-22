@@ -45,9 +45,9 @@ const SERVER_LOCK_POLL: Duration = Duration::from_millis(50);
 const SIZE_UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
 const SIZE_STEP: f64 = 1024.0;
 #[cfg(unix)]
-const SHUTDOWN_SIGNALS: [Signal; 2] = [Signal::Int, Signal::Term];
+pub(super) const SHUTDOWN_SIGNALS: [Signal; 2] = [Signal::Int, Signal::Term];
 #[cfg(windows)]
-const SHUTDOWN_SIGNALS: [Signal; 1] = [Signal::Int];
+pub(super) const SHUTDOWN_SIGNALS: [Signal; 1] = [Signal::Int];
 
 /// A server that imported, bound and announced itself; [`Serving::run`]
 /// serves it. Holds the server lock until dropped, and removes the server
@@ -151,6 +151,10 @@ pub fn prepare_serve(
 }
 
 impl Serving {
+    pub fn store(&self) -> Arc<SqliteStore> {
+        Arc::clone(&self.store)
+    }
+
     /// Serves until `shutdown` resolves, then removes the server file.
     pub fn run(self, shutdown: impl Future<Output = ()>) -> Result<()> {
         Ok(serve_blocking(

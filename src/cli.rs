@@ -330,10 +330,60 @@ pub enum Command {
         #[command(subcommand)]
         action: TrustAction,
     },
+    /// Run this machine's ukai daemon
+    Daemon {
+        /// Address the session store listens on
+        #[arg(long, default_value = DEFAULT_LISTEN)]
+        listen: SocketAddr,
+        /// The ws:// url clients connect to, when it differs from the listen address (required to listen on 0.0.0.0 or ::)
+        #[arg(long, value_name = "WS_URL", value_parser = parse_advertise)]
+        advertise: Option<String>,
+    },
+    /// Talk to this machine's ukai daemon
+    Ukai {
+        #[command(subcommand)]
+        action: UkaiAction,
+    },
     /// Manage the session store (makima.db)
     Storage {
         #[command(subcommand)]
         action: StorageAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum UkaiAction {
+    /// Manage the projects your machines share
+    Project {
+        #[command(subcommand)]
+        action: ProjectAction,
+    },
+    /// List your machines
+    Nodes,
+}
+
+#[derive(Subcommand)]
+pub enum ProjectAction {
+    /// Make a folder of this machine a project
+    Add {
+        /// Defaults to the current directory
+        path: Option<PathBuf>,
+        /// Defaults to the folder's name
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// List projects with their primary and copies
+    List,
+    /// Forget a project; its folders stay
+    Remove {
+        /// Project ID
+        project: String,
+    },
+    /// Point a project at its primary folder after you moved it
+    Relocate {
+        /// Project ID
+        project: String,
+        path: PathBuf,
     },
 }
 

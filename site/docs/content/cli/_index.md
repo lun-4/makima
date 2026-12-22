@@ -142,6 +142,21 @@ makima storage serve [--listen ADDR] [--advertise URL]
 
 `export` prints the session's records one JSON line each, header first, in the format older session files used. `prune-archive` shows the size of `sessions/archive/` and asks before it deletes it; `--yes` skips the question. `serve` shares the state dir's `makima.db` with makimas in VMs: it listens on `--listen` (default `127.0.0.1:7744`), writes `storage-server.json` for them to find, and runs until Ctrl-C. Listening on every interface needs `--advertise` with the `ws://` URL clients dial. See [Storage](/docs/storage/).
 
+### `makima daemon` and `makima ukai`
+
+```bash
+makima daemon [--listen ADDR] [--advertise URL]
+makima ukai nodes
+makima ukai project add [PATH] [--name NAME]
+makima ukai project list
+makima ukai project relocate <ID> <PATH>
+makima ukai project remove <ID>
+```
+
+`daemon` runs ukai's daemon in the foreground until Ctrl-C, so keep it alive with your own supervisor. It also serves `makima.db` as `makima storage serve` does, with the same flags, and the two cannot run together. A plain makima never needs it.
+
+`ukai` talks to the daemon of this machine. A project is a folder your machines share: `add` records one (the current directory by default), `relocate` follows a folder you moved, and `remove` forgets the record and leaves every folder alone.
+
 ### `makima mcp`
 
 ```bash

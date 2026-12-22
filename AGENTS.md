@@ -62,6 +62,13 @@ Rust workspace, key crates in root dir:
 - makima-plugins: embeds ./plugins (minus `tests/` dirs and READMEs) as `PLUGINS`. Only the binaries (`makima`, `makima-docgen`) depend on it, and other crates only as a dev-dependency, so a plugin edit recompiles just this crate and the binaries; `src/architecture_tests.rs` keeps makima-lua off it
 - makima-match: shared fuzzy matching (nucleo): `fuzzy_match`/`fuzzy_resolve` used by command-argument resolution and the `makima.match` Lua API
 - makima-acp: ACP ndjson stdio server
+- makima-protocol: serde types of the worker protocol (`_makima/*`), between a frontend and the process that runs its agents. The TUI uses it in process through `makima-lua/src/wire*`
+- luau-host: creates sandboxed Luau VMs with a memory limit and a watchdog, for makima-lua and ukai-lua
+- luau-check: Luau's strict type checker, linked against mlua's Luau (see its README before bumping mlua)
+- cordis-graph, cordis-runtime: the plugin lifecycle of ukai, with no Lua and no I/O. The runtime hands out steps and the host reports back. After a change to the graph, run its model test with many seeds
+- ukai-lua: runs typed Luau plugins on cordis-runtime (`luau/plugin.luau` is what plugins import)
+- ukai-directory: the signed, mergeable record of nodes, projects and revocations
+- ukai-protocol, ukai-daemon: `makima daemon`, which serves `makima.db` to its workers and answers ukai clients on loopback. Its own state is `ukai.db` (`UkaiStore` in makima-storage)
 
 Invariant: no `Drop` reachable from Lua touches the VM. Luau can free a coroutine, userdata, or closure capture inside a GC sweep, where any `Lua` call aborts the process: a silent SIGSEGV on macOS. Such types hold no `Lua`; they park work in a Lua-free queue (`JobStore`'s released receivers, `DepthGuard`'s `Arc<Mutex>`) and the next safe point applies it. Run Lua callbacks through `Function::call_async`, never `Thread::into_async` (clippy enforces it): an abandoned coroutine future would otherwise be dropped by the collector.
 
