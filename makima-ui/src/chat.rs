@@ -283,6 +283,7 @@ impl Chat {
             AgentEvent::AuthRequired { ask } => {
                 return ChatEventResult::AuthRequired { ask };
             }
+            AgentEvent::ToolBodyCleared { call } => self.messages_panel.clear_tool_body(&call.id),
             AgentEvent::ToolSnapshot {
                 call,
                 snapshot,

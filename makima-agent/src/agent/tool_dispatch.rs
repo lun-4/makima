@@ -4,6 +4,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
+use std::mem;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,6 +23,7 @@ use crate::tools::hook::{
     Authority, HOOK_FAILED_REJECTION, HookCall, HookStage, OUTPUT_IS_ERROR, OUTPUT_TEXT,
     OUTPUT_TRAILER, PreToolCall, PreToolVerdict, Verdict,
 };
+use crate::tools::hook_output;
 use crate::tools::offload::{OutputLimitOptions, OutputLimits, PreviewShape};
 use crate::tools::registry::{InstalledHook, RegisteredTool, ToolExecResult, ToolInvocation};
 use crate::tools::{
@@ -41,6 +43,8 @@ const BACKGROUND_RECEIPT: &str =
 pub(crate) const USER_BACKGROUND_RECEIPT: &str = "The user moved this call to the background. Its result will arrive as a message when it finishes.";
 const DOOM_LOOP_THRESHOLD: usize = 3;
 const UNKNOWN_TOOL_PREFIX: &str = "unknown tool";
+/// Starts the error for a hook whose `output` is not one, before its slot.
+const BAD_HOOK_OUTPUT: &str = "invalid output from hook";
 const UNAVAILABLE_TOOL_PREFIX: &str = "tool not available for this agent";
 const MCP_PERM_SCOPE_MAX_BYTES: usize = 200;
 
@@ -49,7 +53,6 @@ const SOURCE_LOCAL: &str = "local";
 const SOURCE_MCP: &str = "mcp";
 
 const ERROR_CANCELLED: &str = "cancelled";
-const UNFILTERABLE_LIMITED_OUTPUT: &str = "output limits with an output hook require filterable text without instructions, structured state, image, or diff";
 
 /// The window a chain gets when the call carries no deadline of its own.
 /// Generous, because a layer may shell out before it decides, but a layer that
@@ -256,15 +259,8 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
         authority: hook.authority,
     });
     let mut pending = finalization.and_then(|metadata| metadata.limits);
-    if pending.is_some()
-        && (done.output.instructions().is_some() || done.output.filterable_text_mut().is_none())
-    {
-        pending = None;
-        done.output = ToolOutput::Plain(UNFILTERABLE_LIMITED_OUTPUT.into());
-        done.is_error = true;
-    }
     if let Some(opts) = pending.as_mut()
-        && let Some(text) = done.output.filterable_text_mut()
+        && let Some(text) = done.output.text_mut()
     {
         opts.prepare_for_output_hook(text);
     }
@@ -280,17 +276,17 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
     };
     if !denied
         && let Some(mut opts) = pending
-        && let Some(text) = done.output.filterable_text_mut()
+        && let Some(text) = done.output.text_mut()
     {
         opts.recover_filtered_trailer(text);
         if ctx.output_mode == ToolOutputMode::Full {
-            *text = opts.apply_trailer(std::mem::take(text));
+            *text = opts.apply_trailer(mem::take(text));
         } else {
             let deadline = match (deadline, opts.deadline) {
                 (Some(left), Some(right)) => Some(left.min(right)),
                 (left, right) => left.or(right),
             };
-            let apply = opts.apply(std::mem::take(text), ctx.offload.clone());
+            let apply = opts.apply(mem::take(text), ctx.offload.clone());
             match finalize_output(apply, deadline, ctx).await {
                 Ok(limited) => *text = limited,
                 Err(reason) => {
@@ -430,72 +426,68 @@ impl<'a> Hook<'a> {
             .await
     }
 
-    /// Rewrites the finished event in place. Text and error flag move together,
-    /// so a hook that cannot reach the text cannot flip the flag either.
+    /// Makes the finished event what the hook left of it. Returns whether that
+    /// is an error in place of the output, which has nothing to limit or save.
     async fn filter_output(
         &self,
         done: &mut ToolDoneEvent,
         deadline: Option<Instant>,
-        mut limits: Option<&mut OutputLimitOptions>,
+        limits: Option<&mut OutputLimitOptions>,
     ) -> bool {
         if !self.installed.wraps(self.tool, HookStage::Output) {
             return false;
         }
-        let was_error = done.is_error;
-        let Some(text) = done.output.filterable_text_mut() else {
-            debug!(
+        let trailer = limits.as_ref().and_then(|opts| opts.trailer.as_deref());
+        let given = hook_output::describe(&done.output, done.is_error, trailer);
+        let on_cancel = Verdict::Denied(ERROR_CANCELLED.to_owned());
+        let verdict = self
+            .fire(HookStage::Output, given.clone(), on_cancel, deadline)
+            .await;
+        let (answer, denied) = match verdict {
+            Verdict::Unchanged => return false,
+            // Nothing left to stop, so the reason becomes what the model reads.
+            Verdict::Denied(reason) => {
+                (json!({ OUTPUT_TEXT: reason, OUTPUT_IS_ERROR: true }), true)
+            }
+            Verdict::Replaced(answer) => (answer, false),
+        };
+        let Some(text) = answer[OUTPUT_TEXT].as_str().map(str::to_owned) else {
+            warn!(
                 tool = %self.tool,
-                "output hook skipped: this output renders from fields, not prose"
+                field = OUTPUT_TEXT,
+                "output hook replaced the output without a text field, leaving it alone"
             );
             return false;
         };
-        let mut value = json!({ OUTPUT_TEXT: &*text, OUTPUT_IS_ERROR: was_error });
-        if let Some(trailer) = limits.as_ref().and_then(|opts| opts.trailer.as_deref()) {
-            value[OUTPUT_TRAILER] = Value::String(trailer.to_owned());
+        if let Some(opts) = limits {
+            opts.trailer = answer[OUTPUT_TRAILER].as_str().map(str::to_owned);
         }
-        let (rewritten, is_error, denied) = match self
-            .fire(
-                HookStage::Output,
-                value,
-                Verdict::Denied(ERROR_CANCELLED.to_owned()),
-                deadline,
-            )
-            .await
-        {
-            Verdict::Unchanged => return false,
-            // Nothing left to stop, so the reason becomes what the model reads.
-            Verdict::Denied(reason) => (reason, true, true),
-            Verdict::Replaced(value) => match value.get(OUTPUT_TEXT).and_then(Value::as_str) {
-                Some(replaced) => {
-                    if let Some(opts) = limits.as_mut() {
-                        opts.trailer = value
-                            .get(OUTPUT_TRAILER)
-                            .and_then(Value::as_str)
-                            .map(str::to_owned);
-                    }
-                    (
-                        replaced.to_owned(),
-                        value
-                            .get(OUTPUT_IS_ERROR)
-                            .and_then(Value::as_bool)
-                            .unwrap_or(was_error),
-                        false,
-                    )
-                }
-                None => {
-                    warn!(
-                        tool = %self.tool,
-                        field = OUTPUT_TEXT,
-                        "output hook replaced the output without a text field, leaving it alone"
-                    );
-                    return false;
-                }
-            },
-        };
-        *text = rewritten;
-        done.is_error = is_error;
+        if let Some(is_error) = answer[OUTPUT_IS_ERROR].as_bool() {
+            done.is_error = is_error;
+        }
+        // Where the call wrote is a fact, whatever the hook makes of the diff.
+        if done.written_path.is_none() {
+            done.written_path = done.output.written_path().map(str::to_owned);
+        }
+        // What the tool drew came before the hook.
+        if let Some(call) = &self.ctx.call {
+            call.feed().clear_body();
+        }
         debug!(tool = %self.tool, "output hook rewrote the output");
-        denied
+        let output = mem::replace(&mut done.output, ToolOutput::Plain(String::new().into()));
+        match hook_output::rewrite(output, text, &given, answer) {
+            Ok(output) => {
+                done.output = output;
+                denied
+            }
+            Err(error) => {
+                let reason = format!("{BAD_HOOK_OUTPUT} tool.{}.output: {error}", self.tool);
+                warn!(tool = %self.tool, %error, "output hook left an output that does not parse");
+                done.output = ToolOutput::Plain(reason.into());
+                done.is_error = true;
+                true
+            }
+        }
     }
 
     /// Cancellation outranks a hook: nobody is left to read the verdict, so

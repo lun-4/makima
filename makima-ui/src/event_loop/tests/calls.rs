@@ -30,6 +30,16 @@ const TOOLS: &str = r#"
     end
     tool("pass", function() return "passed" end)
     tool("fail", function() return { llm_output = "no luck", is_error = true } end)
+    tool("draw", function()
+        local body = makima.ui.buf()
+        body:line("drew hunter2")
+        return {
+            llm_output = "said hunter2",
+            body = body,
+            state = { lines = { "hunter2" } },
+            instructions = { { path = "AGENTS.md", content = "be nice" } },
+        }
+    end)
     tool("park", function()
         makima.async.await(1, function(done) release = done end)
         return "let go"
@@ -110,7 +120,7 @@ fn says(text: &str) -> StreamResponse {
 
 /// A batch of {tools}, called {id}.
 fn batches(id: &str, tools: &[&str]) -> StreamResponse {
-    let calls: Vec<_> = tools
+    let calls = tools
         .iter()
         .map(|tool| {
             let parameters = match *tool {
@@ -120,6 +130,10 @@ fn batches(id: &str, tools: &[&str]) -> StreamResponse {
             json!({ "tool": tool, "parameters": parameters })
         })
         .collect();
+    batch_of(id, calls)
+}
+
+fn batch_of(id: &str, calls: serde_json::Value) -> StreamResponse {
     let input = json!({ "tool_calls": calls });
     reply(
         ContentBlock::tool_use(id, BATCH, input),
@@ -130,18 +144,20 @@ fn batches(id: &str, tools: &[&str]) -> StreamResponse {
 /// The real plugins, for more than one run of a session.
 struct Plugins {
     host: PluginHost,
+    fs: Arc<InMemoryFs>,
     provider: Arc<Scripted>,
 }
 
 impl Plugins {
     fn load(provider: Arc<Scripted>) -> Self {
         let answers = Arc::clone(&provider) as Arc<dyn Provider>;
+        let fs = Arc::new(InMemoryFs::new());
         let mut host = PluginHost::with_session_provider_preparer(
             BUNDLE,
             Arc::clone(ToolRegistry::global()),
             makima_commands::CommandRegistry::new(),
             false,
-            Arc::new(InMemoryFs::new()),
+            Arc::clone(&fs) as Arc<_>,
             None,
             Some(Arc::new(move |model| Ok((model, Arc::clone(&answers))))),
             makima_lua::ui_sink::HostUi::Frontend,
@@ -149,12 +165,12 @@ impl Plugins {
         .unwrap();
         host.load_builtins(&makima_config::PluginsConfig {
             enabled: true,
-            names: vec![BATCH.into(), "task".into()],
+            names: [BATCH, "task", "read", "edit"].map(str::to_owned).into(),
             opts: Default::default(),
         })
         .unwrap();
         host.load_source("calls_test", TOOLS).unwrap();
-        Self { host, provider }
+        Self { host, fs, provider }
     }
 
     /// Runs {test} on {session}, and returns what a restart finds on disk.
@@ -186,8 +202,15 @@ impl Plugins {
         harness.restart(runtime)
     }
 
+    /// Waits for the end of the turn, if there is one, and for what the plugins
+    /// draw after it.
     fn settle(&self, event_loop: &mut EventLoop<'_>) {
-        pump_until(event_loop, |event_loop| event_loop.sessions[0].quiescent());
+        pump_until(event_loop, |event_loop| {
+            let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
+            let ticket = manager.actor(root).unwrap().latest_ticket();
+            ticket.is_none_or(|ticket| ticket.peek_result().is_some())
+                && event_loop.sessions[0].quiescent()
+        });
         self.host.drain_tasks_for_test();
         pump_until(event_loop, |_| true);
     }
@@ -368,4 +391,63 @@ fn a_transcript_built_again_keeps_the_calls_that_run() {
             "batch ok\n  pass ok passed\n  park ok let go\n"
         );
     });
+}
+
+/// A secret that a hook takes out of what the tools said is not in what the
+/// model reads, what the session saves or what the transcript shows, whatever
+/// shape it had there.
+#[test]
+fn what_an_output_hook_takes_out_is_gone_everywhere() {
+    const SECRET: &str = "hunter2";
+    const HOOKS: &str = r#"
+        for _, name in ipairs({ "read", "edit", "draw", "batch" }) do
+            makima.api.set_slot("tool." .. name .. ".output", function(prev, out, ctx)
+                out.text = "[" .. name .. "] " .. out.text:gsub("hunter2", "[gone]")
+                return prev(out, ctx)
+            end)
+        end
+    "#;
+    let harness = RuntimeHarness::new();
+    let session = harness.session();
+    let id = session.id;
+    let path = std::path::Path::new(&session.cwd).join("notes.txt");
+    let calls = json!([
+        { "tool": "read", "parameters": { "path": path, "offset": 1, "limit": 0 } },
+        { "tool": "edit", "parameters": { "path": path, "old_string": "old", "new_string": "new" } },
+        { "tool": "draw", "parameters": {} },
+    ]);
+    let provider = Scripted::new([batch_of("t1", calls), says(ANSWER)], []);
+    let plugins = Plugins::load(Arc::clone(&provider));
+    let content = format!("password {SECRET}\nold\n");
+    plugins.fs.seed(&path, content.into_bytes());
+    plugins.host.load_source("redact", HOOKS).unwrap();
+    let check = |event_loop: &mut EventLoop<'_>| {
+        let shown = screen(event_loop);
+        assert!(!shown.contains(SECRET), "{shown}");
+        for text in ["password [gone]", "said [gone]"] {
+            assert!(shown.contains(text), "no {text:?} in {shown}");
+        }
+        let saved = &event_loop.sessions[0].app.state.projection.calls;
+        assert_eq!(saved.len(), 4);
+        for (id, call) in saved.iter() {
+            let output = serde_json::to_string(call.output().unwrap()).unwrap();
+            assert!(!output.contains(SECRET), "{id}: {output}");
+        }
+    };
+    let harness = plugins.run(harness, session, |event_loop| {
+        plugins.prompt(event_loop);
+        plugins.settle(event_loop);
+        event_loop.sessions[0].app.refresh_session_projection();
+        check(event_loop);
+    });
+    let session = AppSession::load(id, &harness.ctx().storage).unwrap();
+    plugins.run(harness, session, |event_loop| {
+        plugins.settle(event_loop);
+        check(event_loop);
+    });
+    let requests = provider.requests.lock().unwrap();
+    let told = requests.last().unwrap();
+    assert!(!told.contains(SECRET), "{told}");
+    assert!(told.contains("[batch]"), "{told}");
+    assert!(told.contains("be nice"), "instructions stay: {told}");
 }

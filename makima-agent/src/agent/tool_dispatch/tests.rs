@@ -32,6 +32,7 @@ use crate::permissions::{
 use crate::session::writer::{Record, SessionWriter, StoredSession};
 use crate::session::{AnswerKey, AnswerRouter};
 use crate::template::Vars;
+use crate::tools::hook::OUTPUT_FIELDS;
 use crate::tools::offload::{OFFLOAD_FOOTER_PREFIX, OffloadBackend, OffloadStore};
 use crate::tools::registry::{ToolRegistry, ToolSource};
 use crate::tools::schema::{JsonPath, ToolInputErrorKind};
@@ -1141,20 +1142,42 @@ fn the_output_stage_decides_what_the_model_reads(
     });
 }
 
-/// An output the UI renders from fields carries no prose to lend, and
-/// editing it would desync the fields from the text.
+/// A diff that the hook left out is gone, but not the fact that the call wrote
+/// the file.
 #[test]
-fn a_rendered_output_skips_the_output_stage() {
+fn a_diff_passes_the_output_stage() {
     smol::block_on(async {
-        let (ctx, hook) = plain_hooked_ctx(RecordingHook::answering(deny_the_output));
+        let (ctx, hook) = plain_hooked_ctx(RecordingHook::answering(replace_the_output));
         let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_DIFF_COMMAND)).await;
 
-        assert!(!done.is_error);
-        assert_eq!(done.output.as_text(), HOOK_DIFF_SUMMARY);
-        assert_eq!(
-            hook.stages(),
-            vec![(HookStage::Input, Authority::Unbounded)]
-        );
+        let given = hook.at(HookStage::Output).unwrap().value;
+        assert_eq!(given[OUTPUT_TEXT], HOOK_DIFF_SUMMARY);
+        assert_eq!(given[OUTPUT_FIELDS]["type"], "diff");
+        assert_eq!(given[OUTPUT_FIELDS]["path"], HOOK_DIFF_PATH);
+        assert!(matches!(&done.output, ToolOutput::Plain(text) if text.text == HOOK_OUTPUT_TEXT));
+        assert_eq!(done.written_path.as_deref(), Some(HOOK_DIFF_PATH));
+    });
+}
+
+fn break_the_diff(stage: HookStage, value: &Value) -> Verdict {
+    match stage {
+        HookStage::Input => Verdict::Unchanged,
+        HookStage::Output => Verdict::Replaced(json!({
+            OUTPUT_TEXT: value[OUTPUT_TEXT], OUTPUT_FIELDS: { "type": "diff" },
+        })),
+    }
+}
+
+#[test]
+fn a_hook_that_breaks_a_diff_is_named_in_the_error() {
+    smol::block_on(async {
+        let (ctx, _hook) = plain_hooked_ctx(RecordingHook::answering(break_the_diff));
+        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_DIFF_COMMAND)).await;
+
+        assert!(done.is_error);
+        let error = done.output.as_text();
+        let named = format!("{BAD_HOOK_OUTPUT} tool.{HOOK_TOOL_NAME}.output: ");
+        assert!(error.starts_with(&named), "{error}");
     });
 }
 

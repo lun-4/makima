@@ -529,6 +529,13 @@ impl MessagesPanel {
         self.store_snapshot(tool_id, snapshot, SnapshotPart::Body, theme_gen);
     }
 
+    /// The call shows its plain output from here on.
+    pub fn clear_tool_body(&mut self, tool_id: &str) {
+        self.live_bufs.remove(tool_id);
+        self.stop_watching(tool_id);
+        self.update_tool(tool_id, |msg| msg.render_snapshot = None);
+    }
+
     pub fn tool_header_snapshot(
         &mut self,
         tool_id: &str,

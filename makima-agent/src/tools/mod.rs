@@ -10,6 +10,7 @@ pub mod file_locks;
 mod file_tracker;
 pub mod grep;
 pub mod hook;
+pub(crate) mod hook_output;
 pub mod interpreter_bridge;
 mod names;
 pub mod offload;

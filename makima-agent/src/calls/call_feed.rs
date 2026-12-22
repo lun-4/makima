@@ -138,6 +138,9 @@ pub struct CallFeed {
     /// its own.
     events: Option<EventSender>,
     view: Mutex<CallView>,
+    /// Set for good. A tool can still draw after it returned, to add colors, but
+    /// it would draw what it returned and not what a hook made of that.
+    body_cleared: Mutex<bool>,
 }
 
 /// What announces {call}. The model's own calls are announced while its reply
@@ -155,6 +158,7 @@ impl CallFeed {
             call,
             events,
             view: Mutex::new(view),
+            body_cleared: Mutex::new(false),
         }
     }
 
@@ -223,6 +227,10 @@ impl CallFeed {
     }
 
     pub fn show_body(&self, body: Arc<SharedBuf>) {
+        let cleared = self.body_cleared.lock_unpoisoned();
+        if *cleared {
+            return;
+        }
         self.change(|view| view.body = Some(Arc::clone(&body)));
         self.send(
             "live_buf",
@@ -235,12 +243,29 @@ impl CallFeed {
 
     /// {theme_gen} names the theme that colored the {snapshot}.
     pub fn show_snapshot(&self, snapshot: BufferSnapshot, theme_gen: Option<u64>) {
+        let cleared = self.body_cleared.lock_unpoisoned();
+        if *cleared {
+            return;
+        }
         self.send(
             "body_snapshot",
             AgentEvent::ToolSnapshot {
                 call: self.call.clone(),
                 snapshot,
                 theme_gen,
+            },
+        );
+    }
+
+    /// What the tool drew does not show the output anymore.
+    pub(crate) fn clear_body(&self) {
+        let mut cleared = self.body_cleared.lock_unpoisoned();
+        *cleared = true;
+        self.change(|view| view.body = None);
+        self.send(
+            "body_cleared",
+            AgentEvent::ToolBodyCleared {
+                call: self.call.clone(),
             },
         );
     }

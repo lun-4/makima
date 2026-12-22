@@ -73,7 +73,7 @@ fn layer_delegation<'a>(
 }
 
 /// Fires a host-owned chain and reads back the one contract every host slot
-/// shares: a table replaces the value, `nil` leaves it alone, and
+/// shares: a table replaces the value, `nil` leaves it as it stands, and
 /// `nil, reason` stops the call with a reason the model reads.
 ///
 /// Every failure is a pass-through: a layer is never a precondition for the call.
@@ -97,7 +97,7 @@ pub(super) async fn run_hook(
         _ => return Verdict::Unchanged,
     };
     let allow_layer = layer_delegation(plugins, authority, slot);
-    let chain = run_host_chain(lua, slot, args, &allow_layer);
+    let chain = run_host_chain(lua, slot, &value, args, &allow_layer);
     let returned = match run_awaited(lua, gate, cancel, deadline, chain).await {
         Ok(Ok(Some(values))) => values,
         Ok(Ok(None)) => return Verdict::Unchanged,

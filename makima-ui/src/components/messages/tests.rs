@@ -2110,6 +2110,26 @@ fn cancel_in_progress_retires_live_buf_to_watched() {
     assert_eq!(probe.try_recv(), None);
 }
 
+/// A hook can take a secret out of an output that its tool has drawn already.
+#[test]
+fn a_cleared_body_gives_way_to_the_output() {
+    const DRAWN: &str = "key=secret";
+    let mut panel = panel_with_tools(&[("t1", BASH_TOOL_NAME)]);
+    let buf = Arc::new(makima_agent::SharedBuf::new());
+    buf.set_lines(vec![snap_line(DRAWN)]);
+    panel.register_live_buf("t1".into(), Arc::clone(&buf));
+    assert_eq!(panel.poll_live_bufs(), Dirty::YES);
+    assert!(buffer_text(&render(&mut panel, 80, 10)).contains(DRAWN));
+
+    buf.set_lines(vec![snap_line(DRAWN)]);
+    panel.clear_tool_body("t1");
+    panel.tool_done(done("t1"));
+    assert_eq!(panel.poll_live_bufs(), Dirty::NO);
+    let shown = buffer_text(&render(&mut panel, 80, 10));
+    assert!(!shown.contains(DRAWN), "{shown}");
+    assert!(shown.contains("output"), "{shown}");
+}
+
 /// A restore reply supersedes the old live view: the buf must stop
 /// being watched so its stale content can't overwrite the fresh
 /// snapshot, and later clicks must go through restore.
