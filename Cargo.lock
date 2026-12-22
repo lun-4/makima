@@ -3047,6 +3047,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "luau-host"
+version = "0.7.0"
+dependencies = [
+ "mlua",
+ "test-case",
+ "thiserror 2.0.20",
+ "tracing",
+]
+
+[[package]]
 name = "luau0-src"
 version = "0.18.3+luau709"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3316,6 +3326,7 @@ dependencies = [
  "jiff 0.2.35",
  "jsonschema",
  "keyring",
+ "luau-host",
  "makima-agent",
  "makima-commands",
  "makima-config",

@@ -56,7 +56,6 @@ pub use self::restore::RestoreItem;
 pub(crate) use self::restore::{ClickFallback, RestoreReply, send_render_event};
 
 pub const COMMAND_HANDLER_UNAVAILABLE: &str = "command handler is unavailable";
-const INTERRUPT_DEADLINE_MSG: &str = "plugin interrupted: deadline exceeded";
 static NEXT_COMMAND_GENERATION: AtomicU64 = AtomicU64::new(1);
 const DISPATCH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub(crate) const CANCELLED_MSG: &str = "cancelled";
@@ -70,10 +69,6 @@ pub const WARM_TOOL_CAP: usize = 32;
 pub(crate) fn next_command_generation() -> u64 {
     NEXT_COMMAND_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
-/// How long a doomed task may run without yielding before the watchdog
-/// kills it. Cleanup runs with the interrupt already armed; every yield
-/// renews the budget, while a loop that never yields dies within one grace.
-pub(crate) const KILL_GRACE: Duration = Duration::from_millis(500);
 pub(crate) const ASYNC_RUN_DEFAULT_DEADLINE: Duration = Duration::from_secs(60);
 /// Upper bound for `makima.timer.set` seconds values: `f64::MAX` seconds
 /// would panic in `Duration::from_secs_f64`.

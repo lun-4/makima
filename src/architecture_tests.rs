@@ -118,7 +118,7 @@ const NON_PROVIDER_HOST_VALUES: &[&str] = &[
 const URL_SCHEMES: &[&str] = &["https://", "http://"];
 const PLUGIN_BUNDLE_CRATE: &str = "makima-plugins";
 const ROOT_MANIFEST: &str = "Cargo.toml";
-const SHARED_CORDIS_CRATES: &[&str] = &["cordis-graph", "luau-check"];
+const SHARED_CORDIS_CRATES: &[&str] = &["cordis-graph", "luau-check", "luau-host"];
 const PROTOCOL_MANIFEST: &str = "makima-protocol/Cargo.toml";
 const DOMAIN_CRATE: &str = "makima-domain";
 const WORKSPACE_CRATE_PREFIX: &str = "makima-";
@@ -370,11 +370,6 @@ const TABLE_SITES: &[(&str, &str, &str)] = &[
         "makima-lua/src/runtime/plugins.rs",
         "LuaRuntime::create_require_fn",
         "`require` module cache",
-    ),
-    (
-        "makima-lua/src/runtime/plugins.rs",
-        "LuaRuntime::new",
-        "VM globals setup",
     ),
     (
         "makima-lua/src/splash.rs",

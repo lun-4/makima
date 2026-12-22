@@ -2,8 +2,7 @@ use super::async_task::{BufsClaim, PendingAsyncTask, SpawnQueue, TaskCall, until
 use super::gate::{ActiveMutationTask, GateGuard, InflightGate, MUTATION_TASK, covered};
 use super::tool_call::strip_traceback;
 use super::{
-    ASYNC_RUN_DEFAULT_DEADLINE, CANCELLED_MSG, DISPATCH_POLL_INTERVAL, HANDLER_TIMEOUT_MSG,
-    KILL_GRACE, LiveCtx,
+    ASYNC_RUN_DEFAULT_DEADLINE, CANCELLED_MSG, DISPATCH_POLL_INTERVAL, HANDLER_TIMEOUT_MSG, LiveCtx,
 };
 use crate::api::autocmd::{self, EventData};
 use crate::api::r#fn::{JobOwner, JobStore, deliver_job_event};
@@ -13,6 +12,7 @@ use crate::api::util::command::ArgumentValues;
 use crate::api::util::lua_serde::into_lua_serde;
 use crate::orchestration::TrustedTarget;
 use event_listener::Event;
+use luau_host::KILL_GRACE;
 use makima_agent::cancel::{CancelToken, CancelTrigger, PublicationRegistration};
 use makima_agent::tools::{Deadline, ToolLive};
 use makima_agent::{AgentRef, CurrentManagedTurn, MoveError, MovedBy, SharedBuf};

@@ -32,6 +32,7 @@ serde-saphyr = { workspace = true, features = ["deserialize", "serialize"] }
 serde-value = { workspace = true }
 serde_path_to_error = { workspace = true }
 keyring = { workspace = true }
+luau-host = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }

@@ -16,7 +16,7 @@ use super::tool_call::{
     compute_header, compute_mutable_path, run_describe, run_tool_call, run_tool_start,
     strip_traceback,
 };
-use super::{COMMAND_HANDLER_UNAVAILABLE, DISPATCH_POLL_INTERVAL, INTERRUPT_DEADLINE_MSG};
+use super::{COMMAND_HANDLER_UNAVAILABLE, DISPATCH_POLL_INTERVAL};
 use crate::agent_errors::AgentApiError;
 use crate::api::r#fn::deliver_job_event;
 use crate::api::fs::FsBackend;
@@ -39,6 +39,7 @@ use crate::bundle::Bundle;
 use crate::error::PluginError;
 use crate::splash::SplashPull;
 use futures::future::BoxFuture;
+use luau_host::INTERRUPT_DEADLINE_MSG;
 use makima_agent::cancel::{CancelMap, CancelToken};
 use makima_agent::permissions::PluginRuleStore;
 use makima_agent::tools::ToolRegistry;

@@ -1,0 +1,15 @@
+[package]
+name = "luau-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "A sandboxed Luau VM with a memory limit and a watchdog"
+license = "MIT"
+
+[dependencies]
+mlua = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+test-case = { workspace = true }

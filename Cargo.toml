@@ -58,6 +58,7 @@ members = [
   "cordis-graph",
   "cordis-runtime",
   "luau-check",
+  "luau-host",
   "makima-acp",
   "makima-domain",
   "makima-agent",
@@ -93,6 +94,7 @@ rust-version = "1.98"
 
 [workspace.dependencies]
 cordis-graph = { path = "cordis-graph" }
+luau-host = { path = "luau-host" }
 cordis-runtime = { path = "cordis-runtime" }
 makima-agent = { path = "makima-agent" }
 makima-domain = { path = "makima-domain" }

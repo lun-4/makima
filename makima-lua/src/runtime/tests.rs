@@ -12,7 +12,6 @@ use super::gate::{
     validate_fs_mutation,
 };
 use super::hooks::run_pre_tool_call_hook;
-use super::modules::install_compiler;
 use super::plugins::{PluginMap, PluginOwner, ToolKeys};
 use super::request::Request;
 use super::restore::RestoreReply;
@@ -22,11 +21,9 @@ use super::task::{
     enqueue_async_task, job_task_id, lock_cell, register_cancel_hook, register_defer_close,
     with_jobs, with_task_bufs,
 };
-use super::test_util::reply_from_lua;
+use super::test_util::{Watchdog, reply_from_lua, store_interrupt};
 use super::tool_call::{compute_mutable_path, dispatch_async, run_tool_call};
-use super::watchdog::{
-    INTERRUPT_CANCELLED_MSG, INTERRUPT_SHUTDOWN_MSG, Watchdog, store_interrupt, watchdog_interrupt,
-};
+use super::watchdog::INTERRUPT_CANCELLED_MSG;
 use super::worker::{SpawnConfig, spawn, splash_frame};
 use super::*;
 use crate::agent_errors::AgentApiError;
@@ -43,6 +40,10 @@ use crate::splash::SplashPull;
 use crate::test_support::block_on_bounded;
 use futures_lite::future::{pending, poll_once};
 use include_dir::Dir;
+use luau_host::{
+    INTERRUPT_DEADLINE_MSG, INTERRUPT_SHUTDOWN_MSG, KILL_GRACE, install_compiler,
+    watchdog_interrupt,
+};
 use makima_agent::cancel::{CancelToken, CancelTrigger};
 use makima_agent::tools::hook::{HOOK_FAILED_REJECTION, PreToolVerdict};
 use makima_agent::tools::{Deadline, ToolRegistry};

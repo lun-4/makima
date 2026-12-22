@@ -3,14 +3,14 @@ use super::commands::{
     CommandArgumentLifecycleRequest, CommandArgumentRequest, CommandPublisher,
     command_registrations, replace_command_producer,
 };
-use super::modules::{BundledModules, CodegenQueue, ModuleLoader, install_compiler, queue_codegen};
+use super::modules::{BundledModules, CodegenQueue, ModuleLoader, queue_codegen};
 use super::request::{Request, RequestLanes, RequestTx};
 use super::task::{
     LiveTasks, PermissionScopesContext, TaskCell, TaskScope, WarmTools, run_callback, run_detached,
     validate_plugin_effect, with_jobs,
 };
 use super::tool_call::{plugin_fn, run_describe};
-use super::watchdog::Watchdog;
+use super::watchdog::interrupt_reason;
 use super::{HintContent, HostId, LoadResult, PromptHintCallbacks};
 use crate::api::autocmd::AutocmdStore;
 use crate::api::r#fn::{JobOwner, JobStore};
@@ -49,6 +49,7 @@ use crate::error::PluginError;
 use crate::loader::GLOBAL_INIT_OWNER;
 use crate::orchestration::TrustedTarget;
 use crate::plugin_permissions::{PluginPermissions, load_plugin_permissions};
+use luau_host::{HostConfig, InterruptCheck, LuauHost, Watchdog};
 use makima_agent::cancel::CancelToken;
 use makima_agent::permissions::PluginRuleStore;
 use makima_agent::prompt::{PromptId, PromptSource, ResolvedSlots};
@@ -199,28 +200,20 @@ impl LuaRuntime {
             command_argument_lifecycle,
             ..
         } = lanes;
-        let lua = Lua::new();
-        let compiler = install_compiler(&lua, jit);
-        lua.set_memory_limit(LUA_MEMORY_LIMIT)
-            .map_err(|e| PluginError::Lua {
-                plugin: "<init>".to_owned(),
-                source: e,
-            })?;
-        let watchdog = Watchdog::spawn(&lua, Arc::clone(&shutdown));
-
-        let globals = lua.globals();
-        for name in &["require", "io", "package"] {
-            globals
-                .set(*name, LuaValue::Nil)
-                .map_err(|e| PluginError::Lua {
-                    plugin: "<init>".to_owned(),
-                    source: e,
-                })?;
-        }
-        drop(globals);
-        lua.sandbox(true).map_err(|e| PluginError::Lua {
+        let LuauHost {
+            lua,
+            compiler,
+            watchdog,
+        } = LuauHost::new(HostConfig {
+            jit,
+            memory_limit: LUA_MEMORY_LIMIT,
+            shutdown: Arc::clone(&shutdown),
+            interrupt_check: InterruptCheck::new(interrupt_reason),
+            explicit_type_instantiation: false,
+        })
+        .map_err(|error| PluginError::Lua {
             plugin: "<init>".to_owned(),
-            source: e,
+            source: error.into(),
         })?;
 
         lua.set_app_data(RequestTx(tx.clone()));
