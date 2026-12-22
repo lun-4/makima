@@ -88,6 +88,9 @@ fn git(folder: &Path, arguments: &[&str]) -> String {
             "commit.gpgsign=false",
             "-c",
             "protocol.file.allow=always",
+            // It runs detached and changes the repository after the command.
+            "-c",
+            "maintenance.auto=false",
         ])
         .args(arguments)
         .current_dir(folder)
@@ -256,6 +259,22 @@ fn submodules_and_nested_repositories_bring_their_own_history() {
         git(&copy.join(repository), &["fsck", "--strict"]);
         git(&copy.join(repository), &["log", "-1"]);
     }
+}
+
+#[test]
+fn locks_that_git_holds_are_not_copied() {
+    const LOCKS: [&str; 2] = [".git/index.lock", ".git/objects/maintenance.lock"];
+    let desk = Desk::new();
+    desk.write(&[("Cargo.lock", "not a lock of git")]);
+    desk.repository("");
+    desk.write(&LOCKS.map(|lock| (lock, "")));
+    let mut expected = tree(&desk.app());
+    for lock in LOCKS {
+        assert!(expected.remove(lock).is_some(), "{lock}");
+    }
+    let copy = desk.copy();
+    assert_eq!(tree(&copy), expected);
+    git(&copy, &["commit", "-qm", "second", "--allow-empty"]);
 }
 
 #[test]

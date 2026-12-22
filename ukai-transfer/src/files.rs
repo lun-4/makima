@@ -18,6 +18,8 @@ const GIT_DIR: &str = ".git";
 const GIT_HEAD: &str = "HEAD";
 const JJ_DIR: &str = ".jj";
 const JJ_REPO: &str = "repo";
+/// Git allows no ref with this ending, so in history it is always a lock.
+const LOCK_EXTENSION: &str = "lock";
 /// The daemon may not start a program that the repository's own config names.
 const NO_FSMONITOR: [&str; 2] = ["-c", "core.fsmonitor=false"];
 const LIST_FILES: [&str; 5] = [
@@ -316,14 +318,19 @@ impl Lister<'_> {
     }
 }
 
-/// Adds `path` and everything below it, ignored or not.
+/// Adds the history at `path`, ignored or not. Locks stay behind: whoever holds
+/// one releases it here and never in the copy, where git would wait for it.
 fn list_whole(root: &Path, path: &Path, listing: &mut Listing) -> Result<(), SendError> {
     let full = root.join(path);
     let Some(found) = look(&full)? else {
         return Ok(());
     };
+    let is_dir = found.kind == Kind::Dir;
+    if !is_dir && path.extension().is_some_and(|end| end == LOCK_EXTENSION) {
+        return Ok(());
+    }
     listing.insert(path.to_owned(), found);
-    if found.kind != Kind::Dir {
+    if !is_dir {
         return Ok(());
     }
     let entries = match fs::read_dir(&full) {
