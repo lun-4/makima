@@ -8994,7 +8994,7 @@ closes.
   - `bar` (`string`) "top" or "bottom".
   - `side` (`string`) "left" or "right".
   - `order` (`integer`) where it sits among the items on its side, which run left to right in ascending order.
-  - `content` (`string|table`) plain text, or a list of spans. A span is `{text, style?}`, `{spinner = true, style?}`, `{countdown_to = unix_ms, style?}` (seconds left) or `{elapsed_since = unix_ms, style?}` (time passed). A style is a theme name or a `#rrggbb` color. The keyed form also takes `bold`, `dim` and an `id`, and writes text as `{text = "...", id = "..."}`. Once a span has an id, only the spans with one are clickable.
+  - `content` (`string|table`) plain text, or a list of spans. A span is `{text, style?}`, `{spinner = true, style?}`, `{countdown_to = unix_ms, style?}` (seconds left) or `{elapsed_since = unix_ms, style?}` (time passed). A style is a theme name or a `#rrggbb` color. The keyed form also takes `bold`, `dim` and an `id`, and writes text as `{text = "...", id = "..."}`. Once a span has an id, only the spans with one are clickable. Control characters show as spaces.
   - `shorter` (`table?`) a list of contents to show instead when `content` is too wide. The first one that fits wins, so put the ones you prefer first.
   - `style` (`string?`) the style of spans that name none.
   - `priority` (`integer`) higher keeps its room longer when the bar is narrow. Default 0.

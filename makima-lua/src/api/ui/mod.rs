@@ -15,6 +15,7 @@ use mlua::{FromLua, Function, Lua, Result as LuaResult, Table, UserDataRef, Valu
 use serde::de::{self, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use strum::VariantNames;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use makima_agent::types::InlineStyle;
 use makima_agent::{POST_LEVELS, Post, PostLevel, SnapshotLine, SnapshotSpan, SpanStyle};
@@ -518,7 +519,6 @@ fn tty_size() -> Option<(u16, u16)> {
 /// local w = makima.ui.display_width("hello")
 #[lua_fn]
 fn display_width(_lua: &Lua, text: String) -> LuaResult<usize> {
-    use unicode_width::UnicodeWidthStr;
     Ok(text.width())
 }
 
@@ -532,24 +532,35 @@ fn display_width(_lua: &Lua, text: String) -> LuaResult<usize> {
 /// -- t.head == "hello", t.tail == " world"
 #[lua_fn]
 fn truncate_text(lua: &Lua, text: String, max_width: usize) -> LuaResult<LuaValue> {
-    use unicode_width::UnicodeWidthChar;
-    let mut width = 0;
-    let mut idx = 0;
-    for (i, c) in text.char_indices() {
-        let w = UnicodeWidthChar::width(c).unwrap_or(0);
-        if width + w > max_width {
-            break;
-        }
-        width += w;
-        idx = i + c.len_utf8();
-    }
+    let head = text_head(&text, max_width);
     to_lua(
         lua,
         &TruncatedText {
-            head: &text[..idx],
-            tail: &text[idx..],
+            head,
+            tail: &text[head.len()..],
         },
     )
+}
+
+/// Longest prefix of `s` that fits in `max_width` display columns. Char
+/// widths can add up to less than the string's width (an emoji with a
+/// presentation selector), so the cut is measured as a string too.
+pub fn text_head(s: &str, max_width: usize) -> &str {
+    let mut width = 0;
+    let mut head = s;
+    for (index, ch) in s.char_indices() {
+        width += ch.width().unwrap_or(0);
+        if width > max_width {
+            head = &s[..index];
+            break;
+        }
+    }
+    while head.width() > max_width
+        && let Some((last, _)) = head.char_indices().next_back()
+    {
+        head = &head[..last];
+    }
+    head
 }
 
 /// Sets the terminal emulator's window title. Pass an empty string to

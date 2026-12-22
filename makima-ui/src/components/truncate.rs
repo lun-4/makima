@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+pub(crate) use makima_lua::text_head as head;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(crate) const ELLIPSIS: &str = "…";
@@ -7,27 +8,6 @@ pub(crate) const ELLIPSIS: &str = "…";
 /// `s` on one line, each run of whitespace a single space.
 pub(crate) fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Longest prefix of `s` that fits in `max_width` display columns. Char
-/// widths can add up to less than the string's width (an emoji with a
-/// presentation selector), so the cut is measured as a string too.
-pub(crate) fn head(s: &str, max_width: usize) -> &str {
-    let mut width = 0;
-    let mut head = s;
-    for (index, ch) in s.char_indices() {
-        width += ch.width().unwrap_or(0);
-        if width > max_width {
-            head = &s[..index];
-            break;
-        }
-    }
-    while head.width() > max_width
-        && let Some((last, _)) = head.char_indices().next_back()
-    {
-        head = &head[..last];
-    }
-    head
 }
 
 /// Longest suffix of `s` that fits in `max_width` display columns, measured

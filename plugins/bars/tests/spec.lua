@@ -224,6 +224,8 @@ case("breadcrumb_cuts_by_display_width", function()
   eq(text(item.shorter[#item.shorter]), "… › 研究する人研究…")
   item = crumbs(family(string.rep("n", 60), "x"), { active_agent = CHILD, displayed_agent = CHILD })
   eq(text(item.content), "Main › " .. string.rep("n", 39) .. "…", "a runaway name has a limit")
+  item = crumbs(family(string.rep("❤️", 30), "x"), { active_agent = CHILD, displayed_agent = CHILD })
+  eq(makima.ui.display_width(item.content[#item.content].text), 40, "an emoji counts as wide as it is drawn")
 end)
 
 case("active_count_covers_every_agent_of_the_session", function()

@@ -533,7 +533,7 @@ impl<'de> Visitor<'de> for ContentVisitor {
 
     fn visit_str<E>(self, text: &str) -> Result<Vec<BarSpan>, E> {
         Ok(vec![BarSpan {
-            kind: BarSpanKind::Text(text.to_owned()),
+            kind: one_line_text(text),
             style: SpanStyle::Default,
             bold: false,
             dim: false,
@@ -558,6 +558,12 @@ impl<'de> Visitor<'de> for ContentVisitor {
     }
 }
 
+/// {text} with a space for each control character, which takes a column when
+/// measured but none when drawn.
+fn one_line_text(text: &str) -> BarSpanKind {
+    BarSpanKind::Text(text.replace(char::is_control, " "))
+}
+
 /// A span as Lua writes it. Its style stays `Default` when absent, so the
 /// item's style can fill it in.
 struct RawSpan(BarSpan);
@@ -578,12 +584,12 @@ impl<'de> Visitor<'de> for SpanVisitor {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<BarSpan, A::Error> {
-        let text = seq
+        let text: String = seq
             .next_element()?
             .ok_or_else(|| de::Error::invalid_length(0, &self))?;
         let style = seq.next_element::<Option<LuaStyle>>()?.flatten();
         Ok(BarSpan {
-            kind: BarSpanKind::Text(text),
+            kind: one_line_text(&text),
             style: style.map_or(SpanStyle::Default, |LuaStyle(style)| style),
             bold: false,
             dim: false,
@@ -599,7 +605,7 @@ impl<'de> Visitor<'de> for SpanVisitor {
             span.countdown_to,
             span.elapsed_since,
         ) {
-            (Some(text), false, None, None) => BarSpanKind::Text(text),
+            (Some(text), false, None, None) => one_line_text(&text),
             (None, true, None, None) => BarSpanKind::Spinner,
             (None, false, Some(unix_ms), None) => BarSpanKind::CountdownTo(unix_ms),
             (None, false, None, Some(unix_ms)) => BarSpanKind::ElapsedSince(unix_ms),
@@ -823,7 +829,7 @@ fn apply(lua: &Lua, plugin: &Arc<str>, changes: Vec<Change<Function>>) -> LuaRes
 ///   - bar (string): "top" or "bottom".
 ///   - side (string): "left" or "right".
 ///   - order (integer): where it sits among the items on its side, which run left to right in ascending order.
-///   - content (string|table): plain text, or a list of spans. A span is `{text, style?}`, `{spinner = true, style?}`, `{countdown_to = unix_ms, style?}` (seconds left) or `{elapsed_since = unix_ms, style?}` (time passed). A style is a theme name or a `#rrggbb` color. The keyed form also takes `bold`, `dim` and an `id`, and writes text as `{text = "...", id = "..."}`. Once a span has an id, only the spans with one are clickable.
+///   - content (string|table): plain text, or a list of spans. A span is `{text, style?}`, `{spinner = true, style?}`, `{countdown_to = unix_ms, style?}` (seconds left) or `{elapsed_since = unix_ms, style?}` (time passed). A style is a theme name or a `#rrggbb` color. The keyed form also takes `bold`, `dim` and an `id`, and writes text as `{text = "...", id = "..."}`. Once a span has an id, only the spans with one are clickable. Control characters show as spaces.
 ///   - shorter (table?): a list of contents to show instead when `content` is too wide. The first one that fits wins, so put the ones you prefer first.
 ///   - style (string?): the style of spans that name none.
 ///   - priority (integer): higher keeps its room longer when the bar is narrow. Default 0.

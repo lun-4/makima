@@ -292,6 +292,23 @@ fn bar_set_accepts_every_field() {
     assert!(entry.clickable);
 }
 
+/// A control character takes a column when measured but none when drawn, so
+/// none reaches the bar.
+#[test_case(r#""a\nb""# ; "plain")]
+#[test_case(r#"{ { "a\nb" } }"# ; "positional_span")]
+#[test_case(r#"{ { text = "a\nb" } }"# ; "keyed_span")]
+fn control_characters_show_as_spaces(content: &str) {
+    let (lua, reader) = bare_lua(&[OWNER]);
+    let source = format!(
+        r#"return {OWNER}.bar.set("{ITEM_ID}", {{
+            bar = "top", side = "left", order = 1, content = {content},
+        }})"#
+    );
+    assert_eq!(call(&lua, &source), (Some(true), None));
+    let shown = &reader.load_full().items[0].item.content[0].kind;
+    assert_eq!(*shown, BarSpanKind::Text("a b".into()));
+}
+
 #[test_case(r#"{ side = "right", order = 1, content = "x" }"#, MISSING_BAR_ERR ; "missing_field")]
 #[test_case(r#"{ bar = "middle", side = "right", order = 1, content = "x" }"#, BAD_BAR_ERR ; "bad_variant")]
 #[test_case(r#"{ bar = "top", side = "right", order = 1, content = "x", truncate = "middle" }"#, BAD_TRUNCATE_ERR ; "bad_truncate")]
