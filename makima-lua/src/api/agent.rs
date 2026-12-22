@@ -644,8 +644,8 @@ async fn permission_prompt(
     // Clone the ToolContext and drop the ctx borrow before awaiting: the
     // prompt wait must not hold the LuaCtx userdata's shared lock, or a
     // cancel hook firing meanwhile would deadlock on `ctx:finish`. A plain
-    // clone (not `for_child`) keeps the call, so
-    // the TUI/ACP binds the prompt to the outer tool call.
+    // clone (not `for_child`) keeps the call, so the TUI/ACP binds the prompt
+    // to it.
     let tctx: ToolContext = (**agent).clone();
     drop(ctx);
     let tool_key = ToolKey::native(&tool);
@@ -663,15 +663,7 @@ async fn permission_prompt(
         })
         .min(&tctx.deadline);
     let result = deadline
-        .paused_while(tctx.permissions.enforce(
-            &tool_key,
-            &perm_scopes,
-            &tctx.event_tx,
-            tctx.answer_scope(),
-            tctx.call_id().unwrap_or_default(),
-            &tctx.cancel,
-            tctx.restrict_write_to().as_deref(),
-        ))
+        .paused_while(tctx.permissions.enforce(&tool_key, &perm_scopes, &tctx))
         .await;
     try_pair!(invocation.validate(&lua));
     match result {

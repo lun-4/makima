@@ -181,9 +181,13 @@ impl CallScope {
         self.caller.as_ref()?.parent.upgrade()
     }
 
-    /// The outermost call around a nested one, while that still runs.
-    pub fn root(&self) -> Option<Arc<Self>> {
-        self.caller.as_ref()?.root.upgrade()
+    /// The outermost call around this one, which can be itself, while that still
+    /// runs.
+    pub fn root(self: &Arc<Self>) -> Option<Arc<Self>> {
+        match &self.caller {
+            Some(caller) => caller.root.upgrade(),
+            None => Some(Arc::clone(self)),
+        }
     }
 
     pub(crate) fn key(&self) -> MakimaId {
@@ -494,7 +498,7 @@ mod tests {
         let run = CancelToken::none();
         let scope = CallScope::nested(None, TOOL.into(), String::new(), &run);
         assert_eq!(scope.origin(), CallOrigin::Plugin);
-        assert!(scope.root().is_none());
+        assert!(scope.parent().is_none());
     }
 
     #[test]

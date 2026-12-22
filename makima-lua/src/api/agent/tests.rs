@@ -3,10 +3,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_lite::future::poll_once;
 use makima_agent::actor::ActorLifecycle;
+use makima_agent::calls::MovedBy;
 use makima_agent::cancel::CancelToken;
-use makima_agent::permissions::{PermissionAnswer, PermissionManager};
+use makima_agent::permissions::{PermissionAnswer, PermissionError, PermissionManager};
 use makima_agent::session::AnswerRouter;
-use makima_agent::tools::test_support::stub_ctx;
+use makima_agent::tools::test_support::{stub_call, stub_ctx};
 use makima_agent::{
     AgentId, AgentParams, DoneReason, TurnCompleteEvent, TurnId, TurnOutcome, TurnResult,
     TurnTicket,
@@ -56,6 +57,7 @@ use std::time::{Duration, Instant};
 use crate::test_support::{HANG_GUARD, block_on_bounded, bounded};
 /// Never reached in a test, so only `ctx:set_deadline` narrows it.
 const PROMPT_CALL_BUDGET: Duration = Duration::from_secs(600);
+const PROMPT_CALL: &str = "probe";
 const PROMPT_PROBE: &str = r#"
         return function()
             assert(ctx:set_deadline(1))
@@ -63,8 +65,9 @@ const PROMPT_PROBE: &str = r#"
         end
     "#;
 
-#[test]
-fn set_deadline_is_paused_by_permission_prompt() {
+#[test_case::test_case(false; "answered")]
+#[test_case::test_case(true; "withdrawn_by_a_move")]
+fn set_deadline_is_paused_by_permission_prompt(moves: bool) {
     let lua = Lua::new();
     let (event_tx, events) = flume::unbounded();
     let answers = AnswerRouter::default();
@@ -78,6 +81,9 @@ fn set_deadline_is_paused_by_permission_prompt() {
     tctx.event_tx = EventSender::new(event_tx);
     tctx.answers = Some(answers.clone());
     tctx.execution_agent_id = Some(AgentId::generate());
+    let outermost = stub_call(PROMPT_CALL);
+    tctx.call = Some(Arc::clone(&outermost));
+    tctx.call = Some(tool_dispatch::nested_call(&tctx, PROMPT_CALL, &json!({})));
     tctx.deadline = Deadline::after(PROMPT_CALL_BUDGET);
     let mut cell = TaskCell::new(CancelToken::none(), None, None);
     *cell.deadline.get_mut() = tctx.deadline.clone();
@@ -107,10 +113,16 @@ fn set_deadline_is_paused_by_permission_prompt() {
         assert!(task_deadline.instant() < tctx.deadline.instant());
         assert!(task_deadline.is_paused());
 
-        answers
-            .answer(ask, PermissionAnswer::AllowOnce.encode())
-            .unwrap();
-        assert_eq!(call.await.unwrap(), (Some(true), None));
+        let expected = if moves {
+            outermost.move_home(MovedBy::User).unwrap();
+            (None, Some(PermissionError::Moved.to_string()))
+        } else {
+            answers
+                .answer(ask, PermissionAnswer::AllowOnce.encode())
+                .unwrap();
+            (Some(true), None)
+        };
+        assert_eq!(call.await.unwrap(), expected);
         assert!(!task_deadline.is_paused());
     });
 }

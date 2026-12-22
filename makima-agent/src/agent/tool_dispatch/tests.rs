@@ -20,12 +20,14 @@ use test_case::test_case;
 use super::*;
 use crate::AgentMode;
 use crate::agent::history::History;
-use crate::calls::{CallHome, CallOrigin};
+use crate::calls::CallOrigin;
 use crate::cancel::CancelToken;
 use crate::journal::SessionJournal;
 use crate::mcp::test_support::{stub_session, stub_session_with_result};
 use crate::mcp::tool_names;
-use crate::permissions::{PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager};
+use crate::permissions::{
+    PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionError, PermissionManager,
+};
 use crate::session::writer::{Record, SessionWriter, StoredSession};
 use crate::session::{AnswerKey, AnswerRouter};
 use crate::template::Vars;
@@ -2792,37 +2794,80 @@ fn time_on_a_permission_prompt_does_not_spend_the_deadline(ctx: ToolContext, too
     });
 }
 
-#[test]
-fn withdrawn_prompt_resumes_the_deadline() {
-    smol::block_on(async {
-        let (mut ctx, _answers, events) = prompt_answering_ctx(probe_ctx(prompting_ctx()));
-        let (_run_trigger, run) = CancelToken::new();
-        let scope = Arc::new(CallScope::new(
-            TEST_ID.into(),
-            Arc::from(DEADLINE_PROBE_NAME),
-            "prompt".into(),
-            None,
-            &run,
-            None,
-        ));
-        ctx.call = Some(Arc::clone(&scope));
-        let input = json!({});
-        let mut call = Box::pin(dispatch(&ctx, DEADLINE_PROBE_NAME, &input));
+/// The model's call that runs in {ctx}, or that a call of a tool in {ctx} is
+/// nested under, two levels deep.
+fn call_in(ctx: &mut ToolContext, nested: bool) -> Arc<CallScope> {
+    let outermost = stub_call(TEST_ID);
+    let mut call = Arc::clone(&outermost);
+    if nested {
+        for _ in 0..2 {
+            ctx.call = Some(call);
+            call = nested_call(ctx, DEADLINE_PROBE_NAME, &json!({}));
+        }
+    }
+    ctx.call = Some(call);
+    outermost
+}
 
-        open_prompt(&mut call, &events).await;
+fn mcp_probe_ctx() -> ToolContext {
+    let mcp = stub_session_with_result(&[(PROBE_QUALIFIED, "")], HOOK_OUTPUT_TEXT);
+    with_mcp(prompting_ctx(), &mcp)
+}
+
+#[test_case(probe_ctx(prompting_ctx()), DEADLINE_PROBE_NAME, false ; "native")]
+#[test_case(probe_ctx(prompting_ctx()), DEADLINE_PROBE_NAME, true ; "nested_native")]
+#[test_case(mcp_probe_ctx(), PROBE_WIRE, false ; "mcp")]
+#[test_case(mcp_probe_ctx(), PROBE_WIRE, true ; "nested_mcp")]
+fn a_move_withdraws_the_open_prompts_of_its_tree(ctx: ToolContext, tool: &str, nested: bool) {
+    smol::block_on(async {
+        let (mut ctx, answers, events) = prompt_answering_ctx(ctx);
+        let outermost = call_in(&mut ctx, nested);
+        let input = json!({});
+        let mut call = Box::pin(dispatch(&ctx, tool, &input));
+        let ask = open_prompt(&mut call, &events).await;
         assert!(ctx.deadline.is_paused());
-        scope
-            .move_to(CallHome {
-                id: TEST_ID.into(),
-                tool: Arc::from(DEADLINE_PROBE_NAME),
-                summary: "prompt".into(),
-                moved_by: MovedBy::User,
-            })
-            .unwrap();
+
+        outermost.move_home(MovedBy::User).unwrap();
         let done = call.await;
 
-        assert!(done.output.as_text().contains(MOVED_PERMISSION_ERR));
+        assert!(done.is_error);
+        assert_eq!(
+            done.output.as_text(),
+            PermissionError::Moved.to_string().as_str()
+        );
         assert!(!ctx.deadline.is_paused());
+        assert!(
+            answers
+                .answer(ask, PermissionAnswer::AllowOnce.encode())
+                .is_err()
+        );
+    });
+}
+
+#[test_case(probe_ctx(prompting_ctx()), DEADLINE_PROBE_NAME, false ; "native")]
+#[test_case(probe_ctx(prompting_ctx()), DEADLINE_PROBE_NAME, true ; "nested_native")]
+#[test_case(mcp_probe_ctx(), PROBE_WIRE, false ; "mcp")]
+#[test_case(mcp_probe_ctx(), PROBE_WIRE, true ; "nested_mcp")]
+fn in_a_moved_tree_only_a_call_that_needs_a_prompt_is_refused(
+    ctx: ToolContext,
+    tool: &str,
+    nested: bool,
+) {
+    smol::block_on(async {
+        let (mut ctx, _answers, events) = prompt_answering_ctx(ctx);
+        let outermost = call_in(&mut ctx, nested);
+        outermost.move_home(MovedBy::Tool).unwrap();
+
+        let refused = dispatch(&ctx, tool, &json!({})).await;
+        assert_eq!(
+            refused.output.as_text(),
+            PermissionError::Moved.to_string().as_str()
+        );
+        assert_no_permission_request(&events);
+
+        ctx.permissions.set_yolo(true);
+        let allowed = dispatch(&ctx, tool, &json!({})).await;
+        assert!(!allowed.is_error, "got: {}", allowed.output.as_text());
     });
 }
 
@@ -3973,117 +4018,6 @@ const BACKGROUND_NEVER_DONE: &str = "background result never landed";
 const SLOW_TOOL: &str = "slow";
 const SLOW_OUTPUT: &str = "slow done";
 const SLOW_ID: &str = "call_slow";
-
-#[test]
-fn a_call_moved_before_its_permission_check_asks_nobody() {
-    smol::block_on(async {
-        let permissions = Arc::new(PermissionManager::new(
-            PermissionsConfig::default(),
-            PathBuf::from(TEST_ROOT),
-            makima_config::ProjectConfig::discover(Path::new(TEST_ROOT)),
-            Arc::default(),
-        ));
-        let (tx, rx) = flume::unbounded::<crate::Envelope>();
-        let mut ctx = stub_ctx_with_permissions(&AgentMode::Build, permissions);
-        ctx.event_tx = crate::EventSender::new(tx);
-        ctx.answers = Some(AnswerRouter::default());
-        ctx.execution_agent_id = Some(AgentId::generate());
-        let (mut ctx, _hook) = hooked_with(ctx, Some(Permission::Run), RecordingHook::default());
-        let (_run_trigger, run) = CancelToken::new();
-        let scope = Arc::new(CallScope::new(
-            TEST_ID.into(),
-            Arc::from(HOOK_TOOL_NAME),
-            "prompt".into(),
-            None,
-            &run,
-            None,
-        ));
-        scope
-            .move_to(CallHome {
-                id: TEST_ID.into(),
-                tool: Arc::from(HOOK_TOOL_NAME),
-                summary: "prompt".into(),
-                moved_by: MovedBy::User,
-            })
-            .unwrap();
-        ctx.call = Some(scope);
-        pin(&mut ctx);
-
-        let done = dispatch_pinned(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
-        assert!(done.is_error);
-        assert!(done.output.as_text().contains(MOVED_PERMISSION_ERR));
-        assert_no_permission_request(&rx);
-    });
-}
-
-#[test]
-fn a_move_withdraws_the_permission_prompt() {
-    smol::block_on(async {
-        let permissions = Arc::new(PermissionManager::new(
-            PermissionsConfig::default(),
-            PathBuf::from(TEST_ROOT),
-            makima_config::ProjectConfig::discover(Path::new(TEST_ROOT)),
-            Arc::default(),
-        ));
-        let (tx, rx) = flume::unbounded::<crate::Envelope>();
-        let answers = AnswerRouter::default();
-        let mut ctx = stub_ctx_with_permissions(&AgentMode::Build, permissions);
-        ctx.event_tx = crate::EventSender::new(tx);
-        ctx.answers = Some(answers.clone());
-        ctx.execution_agent_id = Some(AgentId::generate());
-        let (mut ctx, _hook) = hooked_with(ctx, Some(Permission::Run), RecordingHook::default());
-        let (_run_trigger, run) = CancelToken::new();
-        let scope = Arc::new(CallScope::new(
-            TEST_ID.into(),
-            Arc::from(HOOK_TOOL_NAME),
-            "prompt".into(),
-            None,
-            &run,
-            None,
-        ));
-        ctx.call = Some(Arc::clone(&scope));
-        pin(&mut ctx);
-
-        let dispatch = smol::spawn(async move {
-            dispatch_pinned(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await
-        });
-        let prompt = async {
-            while let Ok(envelope) = rx.recv_async().await {
-                if let AgentEvent::PermissionRequest { ask, .. } = envelope.event {
-                    return Some(ask);
-                }
-            }
-            None
-        };
-        let ask = futures_lite::future::or(prompt, async {
-            smol::Timer::after(HANG_GUARD).await;
-            None
-        })
-        .await
-        .expect("the call must reach the prompt before the move");
-
-        scope
-            .move_to(CallHome {
-                id: TEST_ID.into(),
-                tool: Arc::from(HOOK_TOOL_NAME),
-                summary: "prompt".into(),
-                moved_by: MovedBy::User,
-            })
-            .unwrap();
-        let done = dispatch.await;
-        assert!(done.is_error);
-        assert!(
-            done.output.as_text().contains(MOVED_PERMISSION_ERR),
-            "{}",
-            done.output.as_text()
-        );
-        assert!(
-            answers
-                .answer(ask, PermissionAnswer::AllowOnce.encode())
-                .is_err()
-        );
-    });
-}
 
 #[test]
 fn a_moved_call_returns_a_receipt_and_saves_its_output() {

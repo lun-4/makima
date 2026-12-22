@@ -35,7 +35,6 @@ use makima_domain::id::SessionRef;
 use makima_providers::StreamResponse;
 use makima_storage::session_state::{StoredCallResult, StoredCallStatus};
 
-const MOVED_PERMISSION_ERR: &str = "tool moved to the background before permission was answered";
 const BACKGROUND_RECEIPT: &str =
     "Running in the background. Its result will arrive as a message when it finishes.";
 pub(crate) const USER_BACKGROUND_RECEIPT: &str = "The user moved this call to the background. Its result will arrive as a message when it finishes.";
@@ -937,7 +936,7 @@ async fn run_native_tool(
 
     invocation.start(ctx).await;
 
-    if let Err(e) = enforce_permission(invocation.as_ref(), name, ctx, &id).await {
+    if let Err(e) = enforce_permission(invocation.as_ref(), name, ctx).await {
         return done_error(e);
     }
     let locked = match mutable_path {
@@ -1183,15 +1182,11 @@ async fn enforce_permission(
     inv: &dyn ToolInvocation,
     name: &str,
     ctx: &ToolContext,
-    id: &str,
 ) -> Result<(), String> {
     if name.contains('.') {
         return Err(format!(
             "enforce_permission called with dotted name: {name}"
         ));
-    }
-    if ctx.call.as_ref().is_some_and(|call| call.is_moved()) {
-        return Err(MOVED_PERMISSION_ERR.into());
     }
     if let Some(scopes) = inv.permission_scopes(ctx.session_id.as_ref()).await {
         let scopes = if is_file_write_tool(name) {
@@ -1206,31 +1201,13 @@ async fn enforce_permission(
         } else {
             scopes
         };
-        let tool_key = ToolKey::native(name);
-        let (withdraw_trigger, ask_cancel) = ctx.cancel.child();
-        let decision = ctx.deadline.paused_while(async {
-            ctx.permissions
-                .enforce(
-                    &tool_key,
-                    &scopes,
-                    &ctx.event_tx,
-                    ctx.answer_scope(),
-                    id,
-                    &ask_cancel,
-                    ctx.restrict_write_to().as_deref(),
-                )
-                .await
-                .map_err(|e| e.to_string())
-        });
-        let withdrawn = async {
-            match &ctx.call {
-                Some(call) => call.moved().await,
-                None => std::future::pending().await,
-            }
-            withdraw_trigger.cancel();
-            Err(MOVED_PERMISSION_ERR.to_string())
-        };
-        futures_lite::future::or(decision, withdrawn).await?;
+        ctx.deadline
+            .paused_while(
+                ctx.permissions
+                    .enforce(&ToolKey::native(name), &scopes, ctx),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -1262,34 +1239,11 @@ async fn execute_mcp_tool(
     let perm_scope = truncate_scope(&input.to_string(), MCP_PERM_SCOPE_MAX_BYTES);
     let perm_scopes = crate::tools::PermissionScopes::single(perm_scope);
 
-    if ctx.call.as_ref().is_some_and(|call| call.is_moved()) {
-        return done(MOVED_PERMISSION_ERR.into(), true);
-    }
-    let (withdraw_trigger, ask_cancel) = ctx.cancel.child();
-    let decision = ctx.deadline.paused_while(async {
-        ctx.permissions
-            .enforce(
-                &perm_tool,
-                &perm_scopes,
-                &ctx.event_tx,
-                ctx.answer_scope(),
-                id,
-                &ask_cancel,
-                ctx.mode.plan_path(),
-            )
-            .await
-            .map_err(|e| e.to_string())
-    });
-    let withdrawn = async {
-        match &ctx.call {
-            Some(call) => call.moved().await,
-            None => std::future::pending().await,
-        }
-        withdraw_trigger.cancel();
-        Err(MOVED_PERMISSION_ERR.to_string())
-    };
-    if let Err(e) = futures_lite::future::or(decision, withdrawn).await {
-        return done(e, true);
+    let decision =
+        ctx.deadline
+            .paused_while(ctx.permissions.enforce(&perm_tool, &perm_scopes, ctx));
+    if let Err(error) = decision.await {
+        return done(error.to_string(), true);
     }
     if let Some(reason) = ctx.tool_abort.get() {
         return done(reason.clone(), true);
