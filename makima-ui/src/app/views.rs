@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use makima_lua::{
-    AgentLifecycle, AgentStatus, AgentView, InputPrefix, ModeView, RetryView, SessionClient,
-    SessionView, ShownConfig, StorageView, TurnStatus,
+    AgentLifecycle, AgentStatus, AgentView, DaemonStatus, DaemonView, Handover, InputPrefix,
+    ModeView, RetryView, SessionClient, SessionView, ShownConfig, StorageView, TurnStatus,
 };
 use makima_storage::store::StoreStatus;
 
@@ -117,6 +117,17 @@ impl App {
             StoreStatus::Disconnected { since_ms } => (false, Some(since_ms)),
         };
         set_opt_text(refusal, self.storage_refusal.as_deref());
+        view.daemon = match &self.handover {
+            Handover::None => None,
+            Handover::Pending { waiting_for } => Some(DaemonView {
+                status: DaemonStatus::Pending,
+                waiting_for: waiting_for.clone(),
+            }),
+            Handover::Done => Some(DaemonView {
+                status: DaemonStatus::Attached,
+                waiting_for: Vec::new(),
+            }),
+        };
         set_opt_text(
             &mut view.save_error,
             shared

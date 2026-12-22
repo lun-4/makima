@@ -24,13 +24,13 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 use ukai_daemon::{
-    Address, BAD_SECRET, Client, ClientError, Daemon, DaemonFile, NO_DAEMON, NOT_ENROLLED,
-    NativeSpawner, Network, Options, REVOKED, Relay, StartError, TICKET_LIFETIME, WorkerOptions,
-    find,
+    Address, BAD_SECRET, Client, ClientError, Daemon, DaemonFile, NOT_ENROLLED, NativeSpawner,
+    Network, NoDaemon, Options, REVOKED, Relay, StartError, TICKET_LIFETIME, WorkerOptions, find,
 };
 use ukai_net::Net;
 use ukai_protocol::{Event, Hello, NodeInfo, PROTOCOL_VERSION, ProjectInfo, Refusal, Request};
 
+const ELSEWHERE: &str = "elsewhere";
 const CLIENT: &str = "test";
 const VERSION: &str = "1.2.3";
 const NEVER: Duration = Duration::from_secs(3600);
@@ -178,7 +178,7 @@ fn a_client_finds_the_daemon_and_sees_its_node() {
     assert!(nodes[0].this && nodes[0].online && !nodes[0].name.is_empty());
     drop(client);
     running.stop();
-    assert_eq!(find(&machine.state()).unwrap(), None);
+    assert!(matches!(find(&machine.state()), Err(NoDaemon::None)));
 }
 
 #[test_case(Some("guess"), PROTOCOL_VERSION, &Refusal::WrongToken ; "wrong_token")]
@@ -186,7 +186,7 @@ fn a_client_finds_the_daemon_and_sees_its_node() {
 fn a_bad_hello_is_refused(token: Option<&str>, protocol_version: u32, refusal: &Refusal) {
     let machine = Machine::new();
     let running = machine.start().unwrap();
-    let file = find(&machine.state()).unwrap().unwrap();
+    let file = find(&machine.state()).unwrap();
     let hello = Hello {
         protocol_version,
         token: token.map_or(file.token, str::to_owned),
@@ -200,24 +200,25 @@ fn a_bad_hello_is_refused(token: Option<&str>, protocol_version: u32, refusal: &
 #[test]
 fn a_file_left_by_a_dead_daemon_or_another_machine_is_no_daemon() {
     let machine = Machine::new();
-    let refused = |machine: &Machine| {
-        let error = Client::connect(&machine.state(), CLIENT).err().unwrap();
-        assert_eq!(error.to_string(), NO_DAEMON);
+    let refused = |machine: &Machine| match Client::connect(&machine.state(), CLIENT) {
+        Err(ClientError::NoDaemon(reason)) => reason,
+        Err(error) => panic!("{error}"),
+        Ok(_) => panic!("there is no daemon"),
     };
-    refused(&machine);
+    assert!(matches!(refused(&machine), NoDaemon::None));
     let running = machine.start().unwrap();
     let path = machine.state().path().join("daemon.json");
     let left_behind = fs::read(&path).unwrap();
     let mut foreign: DaemonFile = serde_json::from_slice(&left_behind).unwrap();
     foreign.host_id = HostId {
-        hostname: "elsewhere".to_owned(),
+        hostname: ELSEWHERE.to_owned(),
         ..foreign.host_id
     };
     fs::write(&path, serde_json::to_vec(&foreign).unwrap()).unwrap();
-    refused(&machine);
+    assert!(matches!(refused(&machine), NoDaemon::OtherHost(host) if host == ELSEWHERE));
     running.stop();
     fs::write(&path, left_behind).unwrap();
-    refused(&machine);
+    assert!(matches!(refused(&machine), NoDaemon::Stale));
 }
 
 #[test]
@@ -228,14 +229,14 @@ fn a_second_daemon_is_refused_and_a_restarted_one_keeps_node_token_and_projects(
     let mut client = machine.client();
     let project = add(&mut client, &machine.folder("app")).unwrap();
     let node = client.welcome.node.clone();
-    let token = find(&machine.state()).unwrap().unwrap().token;
+    let token = find(&machine.state()).unwrap().token;
     drop(client);
     running.stop();
 
     let running = machine.start().unwrap();
     let mut client = machine.client();
     assert_eq!(client.welcome.node, node);
-    assert_eq!(find(&machine.state()).unwrap().unwrap().token, token);
+    assert_eq!(find(&machine.state()).unwrap().token, token);
     assert_eq!(projects(&mut client), [project]);
     drop(client);
     running.stop();

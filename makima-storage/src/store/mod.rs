@@ -19,6 +19,7 @@ mod registry;
 pub mod settings;
 pub mod sqlite;
 pub mod summary;
+mod swap;
 
 use std::path::Path;
 
@@ -33,6 +34,7 @@ pub(crate) use registry::key as root_key;
 pub use registry::uninstall;
 pub use registry::{install, local};
 pub use sqlite::{OwnedSession, SqliteStore, UkaiStore};
+pub use swap::{StoreHold, SwapStore};
 
 pub const LOAD_PAGE_BYTES: usize = 4 << 20;
 /// A journal is rewritten at most once (to v4), so a second restart of a

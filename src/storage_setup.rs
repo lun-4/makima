@@ -420,9 +420,9 @@ fn open_remote(
         ),
         None => eyre!(error),
     })?;
-    let remote: Arc<dyn Store> = Arc::new(remote);
-    log_status_transitions(Arc::clone(&remote), url.to_owned());
-    store::install(dir, remote);
+    store::install(dir, Arc::new(remote));
+    // Not the store itself, which `/rc` swaps for the daemon's.
+    log_status_transitions(dir.store()?, url.to_owned());
     let pending = pending_logs(dir);
     Ok(StoreSetup {
         warnings: (pending > 0)
@@ -475,6 +475,7 @@ fn log_status_transitions(store: Arc<dyn Store>, url: String) {
 pub(crate) mod tests {
     use std::net::TcpListener;
     use std::thread::{self, JoinHandle};
+    use std::time::Duration;
 
     use clap::Parser;
     use makima_domain::id::MakimaId;
@@ -628,7 +629,9 @@ pub(crate) mod tests {
 
         assert!(Arc::ptr_eq(&lazy, &dir.store().unwrap()));
         let local: Arc<dyn Store> = store::local(&dir).unwrap();
-        assert!(Arc::ptr_eq(&lazy, &local));
+        let swap = dir.swap_store().unwrap();
+        let hold = swap.hold(Duration::ZERO).unwrap();
+        assert!(Arc::ptr_eq(&hold.store(), &local));
     }
 
     #[test]

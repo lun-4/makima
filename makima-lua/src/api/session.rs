@@ -17,7 +17,7 @@ use serde::Deserialize;
 use crate::agent_errors::AgentApiError;
 use crate::api::env::host_state_dir;
 use crate::api::ui::view::FrontendViewStore;
-use crate::api::util::command::{SessionRequest, UiAction, ui_json_roundtrip};
+use crate::api::util::command::{SessionRequest, UiAction, ui_json_roundtrip, ui_roundtrip};
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::lua_serde::{error_text, from_lua, from_lua_serde, to_lua};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
@@ -431,6 +431,25 @@ async fn confirm_default_thinking(lua: Lua, settings: Value) -> LuaResult<Pair<V
     Ok((Some(settings_value(&lua, thinking)?), None))
 }
 
+/// Hands the session to the ukai daemon of this machine, so that it goes on
+/// when makima exits. That happens at the first moment without a tool call
+/// under way, background calls included, and the session's `daemon` view is
+/// "pending" until then. Called again meanwhile, it calls the handover off. A
+/// notice tells how it went.
+///
+/// @return (boolean|nil, string|nil) `true` once it is under way or called off, or nil and an error, for example when the daemon has the session already.
+/// @example
+/// local ok, err = makima.session.hand_over()
+#[lua_fn]
+async fn hand_over(lua: Lua, #[ctx] tx: Option<flume::Sender<UiAction>>) -> LuaResult<Pair<bool>> {
+    try_pair!(crate::runtime::validate_plugin_effect(&lua));
+    let toggled = ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::ToggleHandover {
+        reply_tx,
+    });
+    try_pair!(try_pair!(toggled.await));
+    Ok((Some(true), None))
+}
+
 fn thinking_setting(settings: Value) -> Result<ThinkingConfig, String> {
     from_lua::<ModelSettingsPatch>(settings)
         .map_err(|error| error_text(&error))?
@@ -475,7 +494,7 @@ lua_table! {
     /// changes one session takes it explicitly; `ctx:session_id()` names the
     /// invocation's session.
     "makima.session" => pub(crate) fn create_session_table(tx: Option<flume::Sender<UiAction>>),
-    DOCS [list(tx), list_all(tx), live(tx), read(tx), messages(tx), focus(tx), delete(tx), new(tx), notify(tx), set_title(tx), set_default_thinking, confirm_default_thinking, saves_defaults]
+    DOCS [list(tx), list_all(tx), live(tx), read(tx), messages(tx), focus(tx), delete(tx), new(tx), notify(tx), set_title(tx), hand_over(tx), set_default_thinking, confirm_default_thinking, saves_defaults]
 }
 
 #[cfg(test)]

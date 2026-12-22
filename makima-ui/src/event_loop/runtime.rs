@@ -90,6 +90,7 @@ pub(super) fn install_runtime(
             .app
             .storage_refusal
             .clone_from(&current.app.storage_refusal);
+        runtime.app.handover.clone_from(&current.app.handover);
         runtime.window_title.clone_from(&current.window_title);
     }
     runtime

@@ -73,6 +73,21 @@ pub struct StorageView {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum DaemonStatus {
+    Pending,
+    Attached,
+}
+
+/// Absent for a session that no daemon has to do with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonView {
+    pub status: DaemonStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_for: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum InputPrefix {
     Bash,
 }
@@ -91,6 +106,8 @@ pub struct SessionView {
     pub yolo: bool,
     pub restricted: bool,
     pub storage: StorageView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon: Option<DaemonView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_error: Option<String>,
     pub cwd: String,

@@ -106,17 +106,22 @@ fn folder(state: &State, path: &Path) -> Result<String, ProjectError> {
     if !path.is_dir() {
         return Err(ProjectError::NotAFolder(path));
     }
-    let here = place(state.node, &path.to_string_lossy());
-    let taken = projects(&state.directory()).into_iter().find(|project| {
-        project.primary == here || project.copies.iter().any(|copy| copy.place == here)
-    });
-    match taken {
+    let path = path.to_string_lossy().into_owned();
+    match at(state, &path) {
         Some(project) => Err(ProjectError::AlreadyAdded {
-            path: here.path,
+            path,
             name: project.name,
         }),
-        None => Ok(here.path),
+        None => Ok(path),
     }
+}
+
+/// The project that has a folder of this machine as its primary or a copy.
+pub(crate) fn at(state: &State, path: &str) -> Option<ProjectInfo> {
+    let here = place(state.node, path);
+    projects(&state.directory()).into_iter().find(|project| {
+        project.primary == here || project.copies.iter().any(|copy| copy.place == here)
+    })
 }
 
 fn project_key(id: &str) -> Key {

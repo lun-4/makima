@@ -140,6 +140,27 @@ pub struct CloseParams {
     pub reason: CloseReason,
 }
 
+/// The client is done with the session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Closed {
+    /// It goes on, because a daemon runs the worker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
+}
+
+/// Whether a daemon runs the worker, or is about to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Handover {
+    /// The worker goes with whoever launched it.
+    #[default]
+    None,
+    /// The daemon takes over once nothing here is under way any more.
+    Pending { waiting_for: Vec<String> },
+    /// The worker goes with the daemon.
+    Done,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeleteParams {
     pub session_id: MakimaId,
@@ -175,6 +196,9 @@ pub struct ShutdownResult {
     pub unsaved: Vec<String>,
     /// Sessions that another process deleted while they were open here.
     pub deleted: Vec<MakimaId>,
+    /// Nothing ended, because a daemon runs the worker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
 }
 
 /// How the worker reaches its store.

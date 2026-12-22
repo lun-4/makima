@@ -1,6 +1,8 @@
 //! The ukai protocol: JSON-RPC 2.0, one message per line. A client says hello, then sends requests,
 //! and the daemon sends [`Event`]s in between.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -11,6 +13,9 @@ pub const REFUSED_CODE: i64 = -32001;
 pub const FAILED_CODE: i64 = -32000;
 /// The primary is offline, but another copy may serve as the source.
 pub const PRIMARY_OFFLINE_CODE: i64 = -32002;
+/// The daemon does not have the session, and never will from this request. After
+/// any other failure of an adoption it may.
+pub const NOT_ADOPTED_CODE: i64 = -32003;
 /// Clients ask the user before they start a bigger copy.
 pub const CONFIRM_ABOVE_BYTES: u64 = 1 << 30;
 
@@ -78,6 +83,53 @@ requests! {
     },
     "_ukai/transfer/plan" => PlanCopy { project: String, to: String, from: Option<String> },
     "_ukai/transfer/start" => StartCopy { project: String, to: String, from: Option<String> },
+    // Whether the daemon would take a session over, answered with [`Takeover`].
+    "_ukai/threads/offer" => OfferThread { session: String },
+    "_ukai/threads/adopt" => AdoptThread { thread: Box<OfferedThread> },
+}
+
+/// Where a worker that the daemon takes over saves from then on.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Takeover {
+    pub store_url: String,
+    pub store_token: String,
+}
+
+/// A session with the worker that runs it.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct OfferedThread {
+    pub session: String,
+    pub cwd: String,
+    /// The worker's process.
+    pub pid: u32,
+    /// Where it takes clients that know the token.
+    pub port: u16,
+    pub token: String,
+    /// The right to write the session, which the store has under the daemon's
+    /// connection by now.
+    pub lease_token: String,
+    pub lease_pid: u32,
+}
+
+/// Leaves the secrets out.
+impl fmt::Debug for Takeover {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut shown = formatter.debug_struct("Takeover");
+        shown
+            .field("store_url", &self.store_url)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Leaves the secrets out.
+impl fmt::Debug for OfferedThread {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut shown = formatter.debug_struct("OfferedThread");
+        shown
+            .field("session", &self.session)
+            .field("pid", &self.pid);
+        shown.finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

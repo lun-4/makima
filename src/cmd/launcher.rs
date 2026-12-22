@@ -5,6 +5,7 @@ use std::convert::Infallible;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,6 +63,8 @@ struct Process {
     pid: u32,
     /// Its end tells the worker to leave.
     stdin: Mutex<Option<ChildStdin>>,
+    /// Set once a daemon has the worker.
+    released: AtomicBool,
     kill: flume::Sender<()>,
     /// Closes once the process is over and `status` is there.
     gone: flume::Receiver<Infallible>,
@@ -313,6 +316,7 @@ impl Process {
         let process = Arc::new(Self {
             pid: child.id(),
             stdin: Mutex::default(),
+            released: AtomicBool::new(false),
             kill,
             gone,
             status: Mutex::default(),
@@ -360,8 +364,15 @@ impl WorkerProcess for Process {
         self.status.lock_unpoisoned().clone()
     }
 
+    fn release(&self) {
+        self.released.store(true, Ordering::Release);
+    }
+
     fn end(&self, deadline: Instant) -> bool {
         self.stdin.lock_unpoisoned().take();
+        if self.released.load(Ordering::Acquire) {
+            return true;
+        }
         if self.gone.recv_deadline(deadline) == Err(flume::RecvTimeoutError::Disconnected) {
             return true;
         }

@@ -79,7 +79,7 @@ impl Connected {
     }
 
     fn close(&self, id: MakimaId, reason: CloseReason) -> Result<(), Refusal> {
-        block_on_bounded(self.port.close_session(id, reason))
+        block_on_bounded(self.port.close_session(id, reason)).map(drop)
     }
 
     fn subscribe(&self, id: MakimaId) -> Result<super::SessionClient, String> {

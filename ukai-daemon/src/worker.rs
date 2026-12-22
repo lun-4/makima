@@ -18,18 +18,19 @@ use std::{
     time::Duration,
 };
 
+use event_listener::Event;
 use futures_lite::{
     AsyncBufReadExt, AsyncWriteExt, FutureExt, StreamExt,
     io::{AsyncRead, BufReader},
 };
 use makima_protocol::{
     acp::{ContentBlock, PromptMeta, PromptParams, SESSION_PROMPT},
-    hello::{HelloParams, HelloResult, PROTOCOL_VERSION, WorkerToken},
-    input::{AdmissionOutcome, Admitted, InputState, TurnStatus},
+    hello::{ClientId, ClientsParams, HelloParams, HelloResult, PROTOCOL_VERSION, WorkerToken},
+    input::{AdmissionOutcome, Admitted, InputState},
     launch::{Launched, Listening},
     method::{
-        HELLO, SESSION_ACTIVATE, SESSION_ADMITTED, SESSION_INPUT, SESSION_OPEN, SESSION_STATE,
-        SESSION_SYNC, SHUTDOWN, SUBSCRIBE,
+        CLIENTS, HELLO, SESSION_ACTIVATE, SESSION_ADMITTED, SESSION_INPUT, SESSION_OPEN,
+        SESSION_STATE, SESSION_SYNC, SHUTDOWN, SUBSCRIBE,
     },
     rpc::{CodecError, Message, Notification, Request, RequestId, RpcError, encode_notification},
     session::{OpenParams, OpenedSession, SessionState, ShutdownResult},
@@ -44,11 +45,18 @@ use smol::{
 };
 use thiserror::Error;
 
-use crate::{activity::Activity, launch::LaunchSpec, process::detach};
+use crate::{
+    activity::{Activity, is_work},
+    launch::LaunchSpec,
+    process::{Stranger, detach},
+};
 
 /// The variable that a worker reads the token of the store from.
 const STORE_TOKEN_ENV: &str = "MAKIMA_STORAGE_TOKEN";
 const START_TIMEOUT: Duration = Duration::from_secs(60);
+/// Shorter than an adopted worker waits for the daemon's answer.
+const ADOPT_TIMEOUT: Duration = Duration::from_secs(5);
+const ENDED: &str = "it ended";
 /// A worker gives its own agents, writers and plugins less than this to end.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 const KILL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -83,8 +91,9 @@ pub(crate) struct Worker {
     pub(crate) pid: u32,
     pub(crate) needs_login: bool,
     listening: Listening,
-    /// The worker takes its end for ours, until it knows its owner.
-    _stdin: ChildStdin,
+    /// The worker takes its end for ours, until it knows its owner. `None` for one that a makima
+    /// started.
+    _stdin: Option<ChildStdin>,
     kill: flume::Sender<()>,
     /// Closes once the process is over and `status` is there.
     gone: flume::Receiver<Infallible>,
@@ -107,6 +116,7 @@ struct Waiting {
     /// Dropping it ends the connection.
     lines: Mutex<Option<flume::Sender<String>>>,
     over: AtomicBool,
+    ended: Event,
     answers: Mutex<HashMap<RequestId, flume::Sender<Answer>>>,
     admissions: Mutex<HashMap<RequestId, flume::Sender<AdmissionOutcome>>>,
 }
@@ -143,20 +153,49 @@ impl Worker {
                 ));
             }
         };
-        let stream = within(START_TIMEOUT, dial(&listening, DAEMON_NAME, true)).await?;
+        let (stream, _) = within(START_TIMEOUT, dial(&listening, DAEMON_NAME, true)).await?;
         tracing::info!(pid, port = listening.port, "session worker started");
         let (kill, gone, status) = watch(child, pid, Arc::clone(&activity));
         Ok(Self {
             pid,
             needs_login: listening.needs_login,
             listening,
-            _stdin: stdin,
+            _stdin: Some(stdin),
             kill,
             gone,
             status,
             stopping: AtomicBool::new(false),
             control: Control::over(stream, activity),
         })
+    }
+
+    /// Connects to a worker that a makima started, as its owner from now on.
+    pub(crate) async fn adopt(
+        pid: u32,
+        listening: Listening,
+        activity: Arc<Activity>,
+    ) -> Result<Self, WorkerError> {
+        let process = Stranger::find(pid)?;
+        let (stream, _) = within(ADOPT_TIMEOUT, dial(&listening, DAEMON_NAME, true)).await?;
+        let control = Control::over(stream, Arc::clone(&activity));
+        let waiting = Arc::clone(&control.waiting);
+        let (kill, gone, status) = watch_stranger(process, pid, waiting, activity);
+        Ok(Self {
+            pid,
+            needs_login: listening.needs_login,
+            listening,
+            _stdin: None,
+            kill,
+            gone,
+            status,
+            stopping: AtomicBool::new(false),
+            control,
+        })
+    }
+
+    /// Ends the daemon's connection. A worker that is ours leaves then.
+    pub(crate) fn hang_up(&self) {
+        self.control.waiting.hang_up();
     }
 
     pub(crate) fn is_running(&self) -> bool {
@@ -219,8 +258,13 @@ impl Worker {
     }
 
     /// Opens a connection of its own for a client.
-    pub(crate) async fn connect(&self, client: &str) -> Result<Channel, WorkerError> {
-        let stream = within(START_TIMEOUT, dial(&self.listening, client, false)).await?;
+    pub(crate) async fn connect(
+        &self,
+        client: &str,
+        activity: &Activity,
+    ) -> Result<Channel, WorkerError> {
+        let (stream, id) = within(START_TIMEOUT, dial(&self.listening, client, false)).await?;
+        activity.connected(id);
         Ok(Channel::over(stream))
     }
 
@@ -354,8 +398,48 @@ fn watch(mut child: Child, pid: u32, activity: Arc<Activity>) -> Watched {
     (kill, gone, status)
 }
 
-/// A connection after the hello.
-async fn dial(listening: &Listening, client: &str, owner: bool) -> Result<Socket, WorkerError> {
+/// The same for a process that is no child of ours. How it ended is not known.
+fn watch_stranger(
+    process: Stranger,
+    pid: u32,
+    connection: Arc<Waiting>,
+    activity: Arc<Activity>,
+) -> Watched {
+    let (kill, killed) = flume::bounded(1);
+    let (going, gone) = flume::bounded(0);
+    let status = Arc::new(Mutex::new(None));
+    let known = Arc::clone(&status);
+    smol::spawn(async move {
+        let over = async {
+            if cfg!(not(unix)) {
+                connection.ended().await;
+            }
+            process.ended().await;
+        };
+        let killing = async {
+            if killed.recv_async().await.is_ok()
+                && let Err(error) = process.kill()
+            {
+                tracing::warn!(pid, %error, "a session worker was not killed");
+            }
+            pending().await
+        };
+        over.or(killing).await;
+        tracing::info!(pid, "adopted session worker exited");
+        *lock(&known) = Some(ENDED.to_owned());
+        drop(going);
+        activity.worker_ended();
+    })
+    .detach();
+    (kill, gone, status)
+}
+
+/// A connection after the hello, with the name that the worker has for it.
+async fn dial(
+    listening: &Listening,
+    client: &str,
+    owner: bool,
+) -> Result<(Socket, ClientId), WorkerError> {
     let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, listening.port)).await?;
     stream.set_nodelay(true)?;
     let mut socket = Socket {
@@ -379,8 +463,8 @@ async fn dial(listening: &Listening, client: &str, owner: bool) -> Result<Socket
     let Message::Response(response) = Message::decode(&answer)? else {
         return Err(WorkerError::Gone);
     };
-    let HelloResult { .. } = response.into_result()?;
-    Ok(socket)
+    let HelloResult { client, .. } = response.into_result()?;
+    Ok((socket, client))
 }
 
 struct Socket {
@@ -515,12 +599,23 @@ impl Waiting {
         Ok(answer)
     }
 
+    async fn ended(&self) {
+        loop {
+            let ended = self.ended.listen();
+            if self.over.load(Ordering::Acquire) {
+                return;
+            }
+            ended.await;
+        }
+    }
+
     fn hang_up(&self) {
         lock(&self.lines).take();
     }
 
     fn end(&self) {
         self.over.store(true, Ordering::Release);
+        self.ended.notify(usize::MAX);
         lock(&self.answers).clear();
         lock(&self.admissions).clear();
     }
@@ -530,9 +625,11 @@ impl Waiting {
             Message::Notification(Notification { method, params, .. }) => match method.as_str() {
                 SESSION_INPUT => {
                     let input: InputState = serde_json::from_value(params)?;
-                    let queued = !input.held && !input.queue.is_empty();
-                    let works = input.status != TurnStatus::Idle || queued;
-                    activity.agent(input.agent, works && !input.lifecycle.is_over());
+                    activity.agent(input.agent, is_work(&input));
+                }
+                CLIENTS => {
+                    let ClientsParams { clients } = serde_json::from_value(params)?;
+                    activity.clients(clients);
                 }
                 SESSION_ADMITTED => {
                     let admitted: Admitted = serde_json::from_value(params)?;

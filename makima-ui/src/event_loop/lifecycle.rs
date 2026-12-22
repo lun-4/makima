@@ -3,7 +3,8 @@ use std::sync::Arc;
 use makima_domain::id::MakimaId;
 use makima_lua::session_host::Refusal;
 use makima_lua::{
-    CloseReason, OpenParams, OpenReason, OpenSession, SessionRequest, SessionRow, UiReply,
+    CloseReason, Closed, Handover, OpenParams, OpenReason, OpenSession, SessionRequest, SessionRow,
+    UiReply,
 };
 use makima_providers::ModelId;
 use serde_json::json;
@@ -130,8 +131,12 @@ impl EventLoop<'_> {
         let (id, worker) = (runtime.id(), runtime.ctx.worker.clone());
         let closed = runtime.app.lua_event_handle.close_session(id, reason);
         smol::spawn(async move {
-            if let Err(error) = closed.await {
-                warn!(%id, ?reason, error = error.message, "a session did not close cleanly");
+            match closed.await {
+                Ok(Closed { kept: true }) => worker.release(),
+                Ok(Closed { kept: false }) => {}
+                Err(error) => {
+                    warn!(%id, ?reason, error = error.message, "a session did not close cleanly");
+                }
             }
             drop(worker);
         })
@@ -149,7 +154,7 @@ impl EventLoop<'_> {
         let worker = runtime.ctx.worker.clone();
         smol::spawn(async move {
             let error = match closed.await {
-                Ok(()) => error,
+                Ok(_) => error,
                 Err(cleanup) => format!("{error}; new-session cleanup failed: {}", cleanup.message),
             };
             let _ = reply.send(Err(error));
@@ -210,6 +215,7 @@ impl EventLoop<'_> {
             rt.app
                 .storage_refusal
                 .clone_from(&beside.app.storage_refusal);
+            rt.app.handover.clone_from(&beside.app.handover);
         }
         rt.activate_deferred();
         self.sessions.push(rt);
@@ -252,7 +258,7 @@ impl EventLoop<'_> {
 
     /// Opens a session at {target}, unless a tab has it by now or it is being
     /// opened already.
-    pub(super) fn open_at(&mut self, target: RuntimeTarget, params: OpenParams) {
+    pub(super) fn open_at(&mut self, target: RuntimeTarget, mut params: OpenParams) {
         let session = match &params.session {
             OpenSession::New { .. } => None,
             OpenSession::Stored { id } | OpenSession::Linked { id } => Some(*id),
@@ -287,6 +293,12 @@ impl EventLoop<'_> {
             } if !restarts => self.runtime_position(*runtime),
             _ => None,
         };
+        // A daemon runs its worker for one session alone. Another one starts
+        // from nothing that is only there.
+        let in_place = in_place.filter(|idx| self.sessions[*idx].app.handover != Handover::Done);
+        if in_place.is_none() && !restarts && params.in_place_of.take().is_some() {
+            params.reason = OpenReason::Tab;
+        }
         let worker = match in_place {
             Some(idx) => OpenIn::Tab(Box::new(self.sessions[idx].ctx.clone())),
             None => OpenIn::NewWorker(self.focused_model()),

@@ -96,6 +96,21 @@ pub struct StorageView {
     pub refusal: Option<String>,
 }
 
+/// Whether a daemon runs the session, or is about to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DaemonStatus {
+    Pending,
+    Attached,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DaemonView {
+    pub status: DaemonStatus,
+    /// What still runs before the daemon can take over.
+    pub waiting_for: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InputPrefix {
@@ -115,6 +130,8 @@ pub struct SessionView {
     pub yolo: bool,
     pub restricted: bool,
     pub storage: StorageView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daemon: Option<DaemonView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub save_error: Option<String>,
     pub cwd: String,
@@ -240,7 +257,7 @@ fn agent_views(lua: &Lua, session_id: Option<String>) -> LuaResult<Pair<Vec<Agen
 /// frontend shows them.
 ///
 /// @param session_id string? The session. Omit for the focused one.
-/// @return (table|nil, string|nil) The view, or nil and an error without an interactive UI or for an unknown session. It has `session_id`, `focused`, `title`, `displayed_agent?` (the agent whose chat is on screen, including a task picker preview), `active_agent?`, `yolo`, `restricted`, `storage` (`{ connected, since_ms?, refusal? }`), `save_error?`, `cwd`, `branch?`, `total_cost?`, `chat_count`, `running_tasks`, `tasks_key`, `input_prefix?` ("bash" while the input starts with `!`), `restoring` and `closed`.
+/// @return (table|nil, string|nil) The view, or nil and an error without an interactive UI or for an unknown session. It has `session_id`, `focused`, `title`, `displayed_agent?` (the agent whose chat is on screen, including a task picker preview), `active_agent?`, `yolo`, `restricted`, `storage` (`{ connected, since_ms?, refusal? }`), `daemon?` (`{ status, waiting_for }` once `/rc` was used: `status` is "pending" while the ukai daemon waits to take the session over, with the calls it waits for in `waiting_for`, and "attached" once it runs the session), `save_error?`, `cwd`, `branch?`, `total_cost?`, `chat_count`, `running_tasks`, `tasks_key`, `input_prefix?` ("bash" while the input starts with `!`), `restoring` and `closed`.
 /// @example
 /// local session = makima.ui.session_view()
 /// if session and session.branch then

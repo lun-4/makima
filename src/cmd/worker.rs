@@ -7,8 +7,7 @@ use std::env;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -22,13 +21,17 @@ use makima_agent::permissions::PermissionManager;
 use makima_agent::tools::ToolRegistry;
 use makima_config::project::{TrustAnswer, TrustQuestion};
 use makima_domain::LockExt;
-use makima_lua::session_host::{HostParams, SHUTDOWN_LIMIT, SessionHost, SystemPromptOverride};
-use makima_lua::{HostEnd, Leaving, ServedWorker};
+use makima_lua::session_host::{
+    Adoption, Custody, DaemonDoor, DaemonLink, HostParams, NotAdopted, SHUTDOWN_LIMIT, SessionHost,
+    Successor, SystemPromptOverride,
+};
+use makima_lua::{HostEnd, Leaving, ServedWorker, WorkerAddress};
 use makima_protocol::launch::Listening;
 use makima_providers::ModelId;
 use makima_storage::StateDir;
 use makima_storage::store::{Store, StoreStatus};
 use tracing::{error, info, warn};
+use ukai_daemon::{AdoptError, Offer, Offered};
 
 use super::handshake::{FromWorker, Ready, TrustReply};
 use super::stack::{Startup, build_startup_stack, initial_workspace};
@@ -44,6 +47,7 @@ const SIGNAL_THREAD: &str = "signal-watch";
 const STORE_THREAD: &str = "store-watch";
 const LAUNCHER_GONE: &str = "whoever launched the worker is gone";
 const STORE_GONE: &str = "the daemon's store is gone";
+const NOT_LISTENING: &str = "the session worker is still starting";
 
 /// How a worker was launched.
 pub(super) struct Launch {
@@ -60,8 +64,7 @@ pub(super) struct Launch {
 struct LauncherEnd {
     lines: flume::Receiver<String>,
     leaving: LeaveNow,
-    /// A daemon has the worker by now.
-    owned: Arc<AtomicBool>,
+    custody: Arc<Custody>,
 }
 
 /// Has the worker save and release its sessions once it serves them. Before
@@ -84,6 +87,18 @@ impl LeaveNow {
             process::exit(1);
         }
         *phase = Phase::Leaving;
+    }
+
+    /// The same for a caller that the end waits for.
+    fn leave_off_thread(&self, why: &'static str) {
+        let leaving = self.clone();
+        let started = thread::Builder::new()
+            .name(STORE_THREAD.into())
+            .spawn(move || leaving.leave_in_time(why));
+        if let Err(error) = started {
+            error!(%error, why, "cannot leave in order");
+            process::exit(1);
+        }
     }
 
     /// Leaves, or ends the process if that takes too long. {why} is logged.
@@ -110,8 +125,8 @@ impl LauncherEnd {
         let leaving = LeaveNow(Arc::new(Mutex::new(Phase::Starting)));
         let (told, lines) = flume::unbounded();
         let leave = leaving.clone();
-        let owned = Arc::<AtomicBool>::default();
-        let has_owner = Arc::clone(&owned);
+        let custody = Arc::<Custody>::default();
+        let kept = Arc::clone(&custody);
         thread::Builder::new()
             .name(LAUNCHER_THREAD.into())
             .spawn(move || {
@@ -120,7 +135,8 @@ impl LauncherEnd {
                     let _ = told.send(line);
                 }
                 drop(told);
-                if has_owner.load(Ordering::Acquire) {
+                // Also waits for a daemon that is about to take the worker.
+                if smol::block_on(kept.stays()) {
                     return info!("{LAUNCHER_GONE}, staying with the daemon");
                 }
                 leave.leave_in_time(LAUNCHER_GONE);
@@ -128,7 +144,7 @@ impl LauncherEnd {
         Ok(Self {
             lines,
             leaving,
-            owned,
+            custody,
         })
     }
 
@@ -147,6 +163,42 @@ impl LauncherEnd {
         })?;
         let line = self.lines.recv().map_err(|_| eyre!(LAUNCHER_GONE))?;
         Ok(serde_json::from_str::<TrustReply>(&line)?.answer)
+    }
+}
+
+/// The way to the daemon, for `/rc`.
+struct Door {
+    state: StateDir,
+    /// Known once the worker listens, which is before any client is there.
+    address: OnceLock<WorkerAddress>,
+}
+
+struct Taker(Offered);
+
+impl DaemonDoor for Door {
+    fn knock(&self, session: &str) -> Result<Box<dyn Successor>, String> {
+        let address = self.address.get().ok_or(NOT_LISTENING)?;
+        let offer = Offer {
+            state: self.state.clone(),
+            port: address.port,
+            token: address.token.0.clone(),
+        };
+        let offered = offer.make(session).map_err(|error| error.to_string())?;
+        Ok(Box::new(Taker(offered)))
+    }
+}
+
+impl Successor for Taker {
+    fn store(&self) -> Arc<dyn Store> {
+        Arc::clone(self.0.store()) as Arc<dyn Store>
+    }
+
+    fn adopt(&self, adoption: &Adoption) -> Result<(), NotAdopted> {
+        let adopted = self.0.adopt(&adoption.lease, &adoption.cwd);
+        adopted.map_err(|error| match error {
+            AdoptError::Refused(reason) => NotAdopted::Refused(reason),
+            AdoptError::Unknown(reason) => NotAdopted::Unknown(reason),
+        })
     }
 }
 
@@ -214,7 +266,7 @@ fn serve(cli: &Cli, launch: Launch, launcher: &LauncherEnd) -> Result<()> {
         model: stack.model,
         needs_login: stack.needs_login,
         explicit_model: cli.model.is_some(),
-        storage,
+        storage: storage.clone(),
         config: config.agent.clone(),
         tool_output_lines: config.ui.tool_output_lines,
         permissions: Arc::new(PermissionManager::new(
@@ -234,6 +286,21 @@ fn serve(cli: &Cli, launch: Launch, launcher: &LauncherEnd) -> Result<()> {
             append_text: cli.append_system_prompt.clone(),
         },
     });
+    let door = Arc::new(Door {
+        state: storage,
+        address: OnceLock::new(),
+    });
+    let (leaving, leaving_with) = (launcher.leaving.clone(), launcher.leaving.clone());
+    sessions.link_daemon(DaemonLink {
+        custody: Arc::clone(&launcher.custody),
+        door: Arc::clone(&door) as Arc<dyn DaemonDoor>,
+        leave: Box::new(move |why| leaving.leave_off_thread(why)),
+        leave_with: Box::new(move |store| {
+            if let Err(error) = leave_with_store(store, leaving_with.clone()) {
+                error!(%error, "the end of the daemon will not be noticed at once");
+            }
+        }),
+    });
     let end = HostEnd::from(&stack.plugin_host)
         .with_sessions(sessions)
         .for_other_processes();
@@ -242,12 +309,13 @@ fn serve(cli: &Cli, launch: Launch, launcher: &LauncherEnd) -> Result<()> {
         Leaving {
             alone_for: ALONE_FOR,
             now: launcher.leaving.serving(),
-            owned: Arc::clone(&launcher.owned),
+            custody: Arc::clone(&launcher.custody),
         },
     )
     .context("listen for the client")?;
     leave_on_signal(launcher.leaving.clone());
     let address = served.address();
+    let _ = door.address.set(address.clone());
     let told = launcher.tell(&FromWorker::Ready(Box::new(Ready {
         listening: Listening {
             port: address.port,

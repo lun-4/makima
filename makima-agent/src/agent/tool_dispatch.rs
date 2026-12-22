@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tracing::{debug, error, warn};
 
 use crate::actor::ActorHistory;
-use crate::calls::{CallGuard, CallScope, MovedBy};
+use crate::calls::{CallGuard, CallScope, MovedBy, ToolPass};
 use crate::mcp::{McpSession, TOOL_SEARCH_TOOL_NAME, UNKNOWN_MCP};
 use crate::tools::hook::{
     Authority, HOOK_FAILED_REJECTION, HookCall, HookStage, OUTPUT_IS_ERROR, OUTPUT_TEXT,
@@ -1450,12 +1450,20 @@ async fn execute_tool_calls(
             .ok()?;
         Some((actor, turn.turn_id()))
     });
+    // Kept until the results are in the history, and by a call that moves to
+    // the background until its agent has the result.
+    let passes = pass_gate(&runnable, ctx, cancel_reason).await;
+    if passes.len() < runnable.len() && cancel_reason.is_some_and(ReasonedCancelToken::is_suspended)
+    {
+        return Err(AgentError::Cancelled);
+    }
     let (move_tx, move_rx) = flume::unbounded::<String>();
     let (result_tx, result_rx) = flume::unbounded::<ToolDoneEvent>();
     let mut pending: HashMap<String, smol::Task<()>> = HashMap::new();
     let mut scopes: HashMap<String, Arc<CallScope>> = HashMap::new();
 
-    for (id, name, input, repeated) in runnable {
+    for (index, (id, name, input, repeated)) in runnable.into_iter().enumerate() {
+        let pass = passes.get(index).cloned();
         let tool_name: Arc<str> = Arc::from(name.as_str());
         let scope = Arc::new(CallScope::new(
             id.clone(),
@@ -1484,6 +1492,7 @@ async fn execute_tool_calls(
         let cancel_reason = cancel_reason.cloned();
         let journal = journal.clone();
         let task = smol::spawn(async move {
+            let _pass = pass;
             let _guard = guard;
             let run_id = task_scope.id().to_owned();
             let outcome = AssertUnwindSafe(async {
@@ -1661,6 +1670,37 @@ async fn execute_tool_calls(
         return Err(AgentError::Cancelled);
     }
     Ok(())
+}
+
+/// Waits until {calls} may start. Fewer passes than calls mean that the turn
+/// was cancelled meanwhile.
+async fn pass_gate(
+    calls: &[(String, String, Value, bool)],
+    ctx: &ToolContext,
+    cancel_reason: Option<&ReasonedCancelToken>,
+) -> Vec<ToolPass> {
+    let mut passes = Vec::with_capacity(calls.len());
+    let Some(turn) = &ctx.managed_turn else {
+        return passes;
+    };
+    let manager = turn.manager();
+    let passing = async {
+        for (_, name, input, _) in calls {
+            let summary = call_summary(&ctx.registry, name, input);
+            let what = format!("{name}: {}", summary.lines().next().unwrap_or_default());
+            passes.push(manager.tool_gate().pass(what).await);
+        }
+    };
+    let cancelled = async {
+        match cancel_reason {
+            Some(cancel) => {
+                futures_lite::future::or(ctx.cancel.cancelled(), cancel.suspended()).await;
+            }
+            None => ctx.cancel.cancelled().await,
+        }
+    };
+    futures_lite::future::or(passing, cancelled).await;
+    passes
 }
 
 fn call_summary(

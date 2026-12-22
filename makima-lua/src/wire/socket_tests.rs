@@ -1037,7 +1037,7 @@ fn a_worker_that_is_left_alone_releases_its_sessions() {
     let sessions = Sessions::leaving(Leaving {
         alone_for: SHORT,
         now,
-        owned: Arc::default(),
+        custody: Arc::default(),
     });
     let laptop = sessions.served.connect(LAPTOP);
     let id = sessions.open(&laptop);
@@ -1054,7 +1054,7 @@ fn a_worker_whose_launcher_is_gone_leaves_its_clients() {
     let sessions = Sessions::leaving(Leaving {
         alone_for: HANG_GUARD,
         now,
-        owned: Arc::default(),
+        custody: Arc::default(),
     });
     let laptop = sessions.served.connect(LAPTOP);
     let id = sessions.open(&laptop);
@@ -1071,7 +1071,7 @@ fn a_worker_whose_sessions_were_ended_waits_for_nobody() {
     let sessions = Sessions::leaving(Leaving {
         alone_for: HANG_GUARD * 2,
         now,
-        owned: Arc::default(),
+        custody: Arc::default(),
     });
     let laptop = sessions.served.connect(LAPTOP);
     block_on_bounded(laptop.port().shutdown()).unwrap();
@@ -1086,18 +1086,18 @@ fn a_worker_whose_sessions_were_ended_waits_for_nobody() {
 #[test]
 fn a_worker_goes_with_its_owner() {
     let (_alive, now) = flume::bounded(0);
-    let owned = Arc::<AtomicBool>::default();
+    let custody = Arc::<Custody>::default();
     let sessions = Sessions::leaving(Leaving {
         alone_for: HANG_GUARD * 2,
         now,
-        owned: Arc::clone(&owned),
+        custody: Arc::clone(&custody),
     });
     let laptop = sessions.served.connect(LAPTOP);
     let id = sessions.open(&laptop);
-    assert!(!owned.load(Ordering::Acquire));
+    assert!(!custody.is_daemons());
     let owner = Raw::owner(&sessions.served.address());
     poll_until("the worker has an owner", || {
-        owned.load(Ordering::Acquire).then_some(())
+        custody.is_daemons().then_some(())
     });
 
     drop(owner);

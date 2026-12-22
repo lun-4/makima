@@ -48,9 +48,9 @@ pub use api::ui::toast::{
     ToastEntry, ToastEvent, ToastReader, ToastScope, ToastSnapshot, ToastSpec,
 };
 pub use api::ui::view::{
-    AGENT_VIEW_CHANGED, AgentStatus, AgentView, AgentViewEntry, ContextView, FrontendViewStore,
-    InputPrefix, ModeView, ModelView, RetryView, SESSION_VIEW_CHANGED, SessionView, StorageView,
-    ViewSnapshot,
+    AGENT_VIEW_CHANGED, AgentStatus, AgentView, AgentViewEntry, ContextView, DaemonStatus,
+    DaemonView, FrontendViewStore, InputPrefix, ModeView, ModelView, RetryView,
+    SESSION_VIEW_CHANGED, SessionView, StorageView, ViewSnapshot,
 };
 pub use api::util::command::{
     Anchor, Axis, Border, BuiltinAction, CommandArgumentItem, Dimension, Edge, FloatConfig,
@@ -86,8 +86,8 @@ pub use makima_protocol::plan::{ApproveParams, Approved, Implementation, PlanCha
 pub use makima_protocol::queue::{QueueEntry, QueueEntryId, QueueEntryKind};
 pub use makima_protocol::rewind::{RewindResult, RewindTarget};
 pub use makima_protocol::session::{
-    CloseReason, Interrupted, OpenParams, OpenReason, OpenSession, OpenedSession, SessionEnd,
-    SessionRow, SessionState, ShutdownResult, StorageState,
+    CloseReason, Closed, Handover, Interrupted, OpenParams, OpenReason, OpenSession, OpenedSession,
+    SessionEnd, SessionRow, SessionState, ShutdownResult, StorageState,
 };
 pub use makima_protocol::splash::FIELD_STYLE as SPLASH_FIELD_STYLE;
 pub use makima_protocol::state::StateSetParams;

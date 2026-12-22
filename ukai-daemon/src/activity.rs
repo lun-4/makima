@@ -8,6 +8,10 @@ use std::{
 
 use event_listener::Event;
 use makima_domain::id::AgentId;
+use makima_protocol::{
+    hello::ClientId,
+    input::{InputState, TurnStatus},
+};
 
 use crate::state::Now;
 
@@ -20,15 +24,33 @@ pub(crate) struct Activity {
     changed: Arc<Event>,
 }
 
+/// Whether calls in the background keep a worker. The plan (S3) names only turns, so one that has
+/// nothing but those leaves in the end.
+const BACKGROUND_CALLS_ARE_WORK: bool = false;
+
+/// What keeps a worker that nobody is attached to.
+pub(crate) fn is_work(input: &InputState) -> bool {
+    let queued = !input.held && !input.queue.is_empty();
+    let calls = BACKGROUND_CALLS_ARE_WORK && input.background_calls > 0;
+    (input.status != TurnStatus::Idle || queued || calls) && !input.lifecycle.is_over()
+}
+
 struct Doing {
     working: HashSet<AgentId>,
     attached: usize,
+    /// The connections that the daemon made to the worker itself.
+    ours: HashSet<ClientId>,
+    /// Everybody who is connected to the worker, as it says.
+    clients: Vec<ClientId>,
     idle_since_ms: u64,
 }
 
 impl Doing {
+    /// A makima that handed its session over is connected to the worker without the daemon.
     fn is_idle(&self) -> bool {
-        self.working.is_empty() && self.attached == 0
+        self.working.is_empty()
+            && self.attached == 0
+            && self.clients.iter().all(|client| self.ours.contains(client))
     }
 }
 
@@ -37,6 +59,8 @@ impl Activity {
         let doing = Doing {
             working: HashSet::new(),
             attached: 0,
+            ours: HashSet::new(),
+            clients: Vec::new(),
             idle_since_ms: now(),
         };
         Self {
@@ -72,7 +96,22 @@ impl Activity {
     }
 
     pub(crate) fn worker_ended(&self) {
-        self.change(|doing| doing.working.clear());
+        self.change(|doing| {
+            doing.working.clear();
+            // The next worker counts from the start again.
+            doing.clients.clear();
+            doing.ours.clear();
+        });
+    }
+
+    pub(crate) fn connected(&self, client: ClientId) {
+        self.change(|doing| {
+            doing.ours.insert(client);
+        });
+    }
+
+    pub(crate) fn clients(&self, clients: Vec<ClientId>) {
+        self.change(|doing| doing.clients = clients);
     }
 
     /// The thread was just used, so the time starts over.
@@ -144,5 +183,22 @@ mod tests {
         assert!(activity.idle_for(LIMIT));
         activity.touch();
         assert!(!activity.idle_for(LIMIT));
+    }
+
+    #[test]
+    fn a_client_that_came_without_the_daemon_counts() {
+        let clock = Arc::new(AtomicU64::new(0));
+        let now = Arc::clone(&clock);
+        let now: Now = Arc::new(move || now.load(Ordering::Relaxed));
+        let activity = Activity::new(now, Arc::default());
+        let (tui, phone) = (ClientId(0), ClientId(7));
+        activity.connected(phone);
+        activity.clients(vec![tui, phone]);
+        clock.fetch_add(1000, Ordering::Relaxed);
+        assert!(!activity.idle_for(LIMIT));
+        activity.clients(vec![phone]);
+        assert!(!activity.idle_for(LIMIT), "the time starts now");
+        clock.fetch_add(100, Ordering::Relaxed);
+        assert!(activity.idle_for(LIMIT));
     }
 }

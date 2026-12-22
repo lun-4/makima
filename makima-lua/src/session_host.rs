@@ -5,6 +5,8 @@
 //! task of its own, so whoever serves the clients never waits for it.
 
 mod close;
+mod custody;
+mod handover;
 mod lock;
 mod open;
 mod pending;
@@ -20,7 +22,6 @@ pub(crate) mod tests;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-#[cfg(debug_assertions)]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -58,6 +59,11 @@ use crate::plan_approval::LinkedSessions;
 use crate::provider_usage::ProviderSlot;
 use crate::published::Published;
 use crate::tool_calls::SessionSource;
+pub use custody::Custody;
+pub use handover::{
+    Adoption, CALLED_OFF, DAEMON_LEFT, DAEMONS_ALREADY, DaemonDoor, DaemonLink, HANDED_OVER,
+    NOT_HANDED_OVER, NOT_HERE, NotAdopted, SHARED_WORKER, Successor, TOO_LATE,
+};
 #[cfg(debug_assertions)]
 pub use lock::release_lock_state;
 pub use lock::{LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR};
@@ -177,6 +183,8 @@ struct Shared {
     startup: Mutex<Option<Vec<Seeded>>>,
     /// What clients read and write of the worker's state, in order.
     state_work: OrderedSaves,
+    /// `None` for a worker that no daemon can take over.
+    daemon: OnceLock<DaemonLink>,
     #[cfg(debug_assertions)]
     fixture_state: OnceLock<StateDir>,
 }
@@ -345,6 +353,7 @@ impl SessionHost {
             shutting_down: Mutex::default(),
             startup: Mutex::default(),
             state_work: OrderedSaves::default(),
+            daemon: OnceLock::new(),
             #[cfg(debug_assertions)]
             fixture_state: OnceLock::new(),
         }))

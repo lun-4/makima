@@ -12,7 +12,7 @@ use makima_agent::AgentEvent;
 use makima_agent::journal::SessionJournalSnapshot;
 use makima_domain::id::MakimaId;
 use makima_lua::session_host::{SHUTDOWN_LIMIT, session_has_content};
-use makima_lua::{AskNews, ShutdownResult, ToastEvent};
+use makima_lua::{AskNews, Handover, ShutdownResult, ToastEvent};
 use makima_storage::ordered_saves::OrderedSaves;
 use tracing::{info, warn};
 
@@ -70,6 +70,8 @@ const WORKER_SHUTDOWN_TIMEOUT: Duration = SHUTDOWN_LIMIT.saturating_add(Duration
 const WORKER_STUCK: &str = "the session worker did not finish in time";
 const NOT_LIVE_ERR: &str = "session not live";
 const NO_TABS_ERR: &str = "event loop needs at least one session";
+const DAEMON_KEEPS_WORKER: &str =
+    "the ukai daemon runs a session of this makima; close that tab before you reload";
 const RELOAD_FAILED: &str = "Reload failed, so everything goes on as it was";
 const LAUNCH_PANICKED: &str = "starting the session worker failed unexpectedly";
 
@@ -84,6 +86,10 @@ pub(crate) struct ShutdownReport {
     pub unsaved: Vec<String>,
     /// Sessions deleted in another makima while open here.
     pub deleted: Vec<MakimaId>,
+    /// The titles of the sessions that go on with a daemon.
+    pub kept: Vec<String>,
+    /// The focused one is among them.
+    pub focused_kept: bool,
 }
 
 impl ShutdownReport {
@@ -92,7 +98,7 @@ impl ShutdownReport {
     pub fn resumable(&self) -> Option<(MakimaId, String)> {
         self.tabs
             .get(self.focused)
-            .filter(|session| session_has_content(session))
+            .filter(|session| !self.focused_kept && session_has_content(session))
             .filter(|session| !self.deleted.contains(&session.id))
             .map(|session| (session.id, session.title().to_owned()))
     }
@@ -394,6 +400,13 @@ impl<'t> EventLoop<'t> {
     /// not load leaves the running ones alone. False when one did not start,
     /// which {asked}, the tab that is to reload, tells the user.
     fn start_reload(&mut self, asked: usize) -> bool {
+        let mut tabs = self.sessions.iter();
+        if tabs.any(|tab| tab.app.handover == Handover::Done && !tab.worker_lost) {
+            let app = &mut self.sessions[asked].app;
+            app.clear_exit_request();
+            app.notify(Notice::error(DAEMON_KEEPS_WORKER));
+            return false;
+        }
         let started: Result<Vec<_>, String> = thread::scope(|scope| {
             let starting: Vec<_> = self
                 .sessions
@@ -657,16 +670,25 @@ impl<'t> EventLoop<'t> {
                 ctx.worker.end_by(Instant::now());
                 ShutdownResult {
                     unsaved: vec![format!("{title:?} may not be saved: {error}")],
-                    deleted: Vec::new(),
+                    ..ShutdownResult::default()
                 }
             })
         })));
         let mut unsaved = Vec::new();
         let mut deleted = Vec::new();
-        for result in ended {
+        let mut kept = Vec::new();
+        for (result, (title, ctx)) in ended.into_iter().zip(&workers) {
             unsaved.extend(result.unsaved);
             deleted.extend(result.deleted);
+            if result.kept {
+                ctx.worker.release();
+                kept.push(title.clone());
+            }
         }
+        let focused = &self.sessions[self.focused].ctx.worker;
+        let focused_kept = workers
+            .iter()
+            .any(|(title, ctx)| ctx.worker.is_same(focused) && kept.contains(title));
         let worker_ms = started.elapsed().as_millis() as u64;
         let deadline = Instant::now() + SAVE_TIMEOUT;
         let mut tabs = Vec::with_capacity(self.sessions.len());
@@ -694,6 +716,8 @@ impl<'t> EventLoop<'t> {
             reloaded: self.reloaded,
             unsaved,
             deleted,
+            kept,
+            focused_kept,
         }
     }
 }

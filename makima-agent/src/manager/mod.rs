@@ -63,6 +63,7 @@ use tracing::warn;
 use crate::actor::delivery::{ChildDelivery, DeliveryRejection, admit_delivery_bound};
 use crate::actor::{ActorIdleGuard, ToolFact, TranscriptRequest, TranscriptSnapshot};
 use crate::agent::request_inputs::{ForkSeed, RequestBaseline, RequestInputs};
+use crate::calls::ToolGate;
 use crate::input_watch::{InputWatch, InputWatchers, WatchedGuard, WatchedMutex};
 use crate::journal::{JournalIncarnation, SessionJournal};
 use crate::tools::ToolActivation;
@@ -466,6 +467,7 @@ pub(crate) struct ManagerInner {
     activation_completion: Arc<RwLock<()>>,
     cleanup_tasks: Mutex<Vec<RetainedTask>>,
     tool_completions: Mutex<Vec<(AgentId, RetainedTask)>>,
+    tool_gate: Arc<ToolGate>,
     limiter: Arc<Semaphore>,
     watchers: Mutex<WatcherRegistry>,
     next_watcher: AtomicU64,
@@ -522,6 +524,7 @@ impl AgentManagerHandle {
             activation_completion: Arc::new(RwLock::new(())),
             cleanup_tasks: Mutex::new(Vec::new()),
             tool_completions: Mutex::new(Vec::new()),
+            tool_gate: Arc::default(),
             journal,
             watchers: Mutex::new(WatcherRegistry::default()),
             next_watcher: AtomicU64::new(1),

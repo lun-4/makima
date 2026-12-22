@@ -19,21 +19,27 @@ use event_listener::{Event, EventListener};
 use futures_lite::FutureExt;
 use makima_domain::{ModelId, id::MakimaId};
 use makima_protocol::{
+    hello::WorkerToken,
+    launch::Listening,
     method::MODELS_CATALOG,
     model::ModelEntry,
     session::{OpenParams, OpenReason, OpenSession, OpenedSession, SessionLease},
 };
 use makima_storage::{
+    halt::halt_at,
+    paths::canonicalize_clean,
     sessions::{OFFLOAD_DIR, SESSIONS_DIR},
     store::{LeaseToken, OwnedSession},
 };
 use makima_store_remote::Endpoint;
 use smol::{Timer, lock::Mutex as AsyncMutex};
 use thiserror::Error;
+use ukai_protocol::{OfferedThread, Takeover};
 
 use crate::{
     activity::{Activity, Attached},
     launch::{LaunchRequest, Spawner, SpecError, check},
+    projects,
     state::{State, StateError},
     worker::{Channel, Worker, WorkerError},
 };
@@ -58,6 +64,8 @@ pub enum ThreadError {
     MissingFolder(PathBuf),
     #[error("{SHUTTING_DOWN}")]
     ShuttingDown,
+    #[error("the ukai daemon runs this session already")]
+    RunsAlready,
     #[error("the providers of {0} did not list their models in time")]
     ModelsTimeout(String),
     #[error("the spawner failed: {0}")]
@@ -68,6 +76,16 @@ pub enum ThreadError {
     Worker(#[from] WorkerError),
     #[error(transparent)]
     State(#[from] StateError),
+}
+
+/// Why the daemon did not take a session over.
+#[derive(Debug, Error)]
+pub(crate) enum AdoptionError {
+    /// It knows nothing of the session.
+    #[error(transparent)]
+    Refused(ThreadError),
+    #[error("the session may be the daemon's, but that was not recorded: {0}")]
+    Unrecorded(StateError),
 }
 
 /// How the daemon starts its workers.
@@ -162,7 +180,7 @@ struct Thread {
     /// Why the last worker did not start.
     failure: Mutex<Option<String>>,
     /// Held while a worker starts, stops or takes a message, so none stops under a message.
-    gate: AsyncMutex<()>,
+    gate: Arc<AsyncMutex<()>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -176,7 +194,7 @@ impl Thread {
             activity,
             worker: Mutex::default(),
             failure: Mutex::default(),
-            gate: AsyncMutex::default(),
+            gate: Arc::default(),
         }
     }
 
@@ -349,9 +367,126 @@ impl Threads {
         let _gate = thread.gate.lock().await;
         let worker = self.ensure(&thread).await?;
         Ok(Attachment {
-            channel: worker.connect(client).await?,
+            channel: worker.connect(client, &thread.activity).await?,
             _attached: attached,
         })
+    }
+
+    /// Where a worker that the daemon would take over saves from then on.
+    pub(crate) fn offer(&self, session_id: &str) -> Result<Takeover, ThreadError> {
+        let running = self
+            .find(session_id)
+            .is_ok_and(|thread| thread.running().is_some());
+        if running {
+            return Err(ThreadError::RunsAlready);
+        }
+        if self.0.closing.load(Ordering::Acquire) {
+            return Err(ThreadError::ShuttingDown);
+        }
+        let Endpoint { url, token } = &self.0.workers.store;
+        Ok(Takeover {
+            store_url: url.clone(),
+            store_token: token.clone(),
+        })
+    }
+
+    /// Takes a session over with the worker that a makima runs it in. After
+    /// [`AdoptionError::Refused`] it never was ours. After any other end the worker leaves, unless
+    /// it hears that this went well.
+    pub(crate) async fn adopt(&self, offered: OfferedThread) -> Result<(), AdoptionError> {
+        halt_at("adopting");
+        let OfferedThread {
+            session,
+            cwd,
+            pid,
+            port,
+            token,
+            lease_token,
+            lease_pid,
+        } = offered;
+        let folder = canonicalize_clean(Path::new(&cwd));
+        let project = projects::at(&self.0.state, &folder.to_string_lossy());
+        let project = project.map(|project| project.id);
+        let owned = OwnedSession {
+            session_id: session.clone(),
+            project,
+            cwd,
+            lease: None,
+        };
+        let (thread, is_new) = {
+            let mut threads = lock(&self.0.threads);
+            match threads.get(&session) {
+                Some(thread) => (Arc::clone(thread), false),
+                None => {
+                    let thread = Arc::new(Thread::new(owned.clone(), self.activity()));
+                    threads.insert(session.clone(), Arc::clone(&thread));
+                    (thread, true)
+                }
+            }
+        };
+        let forget = || {
+            if is_new {
+                lock(&self.0.threads).remove(&session);
+            }
+        };
+        let gate = thread.gate.lock_arc().await;
+        // `shut_down` waits for the gate of every thread that is known when it begins.
+        if self.0.closing.load(Ordering::Acquire) {
+            forget();
+            return Err(AdoptionError::Refused(ThreadError::ShuttingDown));
+        }
+        if thread.running().is_some() {
+            return Err(AdoptionError::Refused(ThreadError::RunsAlready));
+        }
+        let listening = Listening {
+            port,
+            token: WorkerToken(token),
+            needs_login: false,
+        };
+        let activity = Arc::clone(&thread.activity);
+        let worker = match Worker::adopt(pid, listening, activity).await {
+            Ok(worker) => Arc::new(worker),
+            Err(error) => {
+                forget();
+                return Err(AdoptionError::Refused(error.into()));
+            }
+        };
+        halt_at("connected");
+        let owned = OwnedSession {
+            lease: Some(LeaseToken {
+                session_id: session.clone(),
+                token: lease_token,
+                pid: lease_pid,
+            }),
+            ..owned
+        };
+        // On disk before the worker hears that it is ours, so that a daemon that dies finds it.
+        if let Err(error) = self.store(owned.clone()).await {
+            worker.hang_up();
+            forget();
+            return Err(AdoptionError::Unrecorded(error));
+        }
+        halt_at("stored");
+        *lock(&thread.owned) = owned;
+        *lock(&thread.failure) = None;
+        *lock(&thread.worker) = Some(Arc::clone(&worker));
+        thread.activity.touch();
+        self.0.changed.notify(usize::MAX);
+        let threads = self.clone();
+        // The worker answers nothing about the session before it hears of this, so the rest comes
+        // after the answer. Nobody stops or uses the thread meanwhile.
+        smol::spawn(async move {
+            let _gate = gate;
+            let Err(error) = worker.follow(&session).await else {
+                return;
+            };
+            tracing::warn!(%error, session, "an adopted worker left, continuing in another one");
+            if let Err(error) = threads.ensure(&thread).await {
+                tracing::error!(%error, session, "a thread was not continued");
+            }
+        })
+        .detach();
+        Ok(())
     }
 
     /// The models of this machine's providers, listed again when `refresh` asks for it or the last

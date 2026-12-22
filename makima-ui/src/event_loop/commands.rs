@@ -1,7 +1,7 @@
 use makima_commands::CommandError;
 use makima_domain::id::{MakimaId, MakimaIdParseError};
 use makima_lua::session_snapshot::{SessionSnapshot, messages_json, session_usage};
-use makima_lua::{CommandEvent, SessionRequest, UiReply};
+use makima_lua::{CommandEvent, Handover, SessionRequest, UiReply};
 use makima_providers::ImageSource;
 use serde_json::json;
 
@@ -9,6 +9,8 @@ use crate::app::App;
 use crate::components::Status;
 
 use super::{EventLoop, InternalEvent, LOCK_LOST_ERR, NOT_LIVE_ERR, NewTab, SessionStatus};
+
+const DAEMONS_SESSION: &str = "the ukai daemon runs this session, so it is not deleted";
 
 pub(super) fn live_session_row(app: &App, focused: bool) -> serde_json::Value {
     let projection = app.session_projection();
@@ -94,6 +96,11 @@ impl EventLoop<'_> {
                     Ok(id) => id,
                     Err(error) => return Some(Err(error)),
                 };
+                let open = self.position(id).map(|open| &self.sessions[open]);
+                if open.is_some_and(|open| open.app.handover == Handover::Done && !open.worker_lost)
+                {
+                    return Some(Err(DAEMONS_SESSION.into()));
+                }
                 if self
                     .position(id)
                     .is_some_and(|i| i == self.focused && self.sessions.len() == 1)

@@ -42,6 +42,7 @@ pub fn remove(folder: &Path, id: &str) -> io::Result<()> {
 /// A new folder in `root` that only its owner can look into.
 pub(crate) fn create_incoming(root: &Path, id: &str) -> io::Result<PathBuf> {
     let folder = root.join(format!("{INCOMING}{id}"));
+    #[cfg_attr(not(unix), expect(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {

@@ -26,6 +26,7 @@ use makima_storage::sessions::{SessionError, SessionSummary};
 use makima_storage::store::{LeaseToken, StoreError, StoreStatus};
 use makima_storage::{StateDir, StorageError};
 
+use super::handover::TOO_LATE;
 use super::lock::SessionLockState;
 use super::pending::PendingProvider;
 use super::runtime::{
@@ -251,6 +252,8 @@ impl SessionHost {
         let mut tasks = self.0.tasks.lock_unpoisoned();
         if tasks.shut_down {
             let _ = reply.send(Err(SHUTTING_DOWN.into()));
+        } else if self.custody().is_some_and(|custody| custody.is_deciding()) {
+            let _ = reply.send(Err(TOO_LATE.into()));
         } else {
             tasks.openings.retain(|task| !task.is_finished());
             tasks.openings.push(smol::unblock(move || {

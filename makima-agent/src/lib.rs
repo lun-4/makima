@@ -34,7 +34,7 @@ pub use agent::{
 };
 pub use calls::{
     CallGuard, CallHome, CallScope, ChildGuard, MailboxError, MoveError, MovedBy,
-    PreparedSessionMailbox, SessionMailbox,
+    PreparedSessionMailbox, SessionMailbox, ToolGate, ToolHold,
 };
 pub use cancel::{
     CancelMap, CancelScope, CancelToken, CancelTrigger, ReasonedCancelToken, ReasonedCancelTrigger,

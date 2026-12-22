@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use makima_agent::AgentId;
 use makima_agent::actor::HistoryChange;
 use makima_lua::plan_approval::APPROVAL_CHANGED;
-use makima_lua::{ApprovalNews, Approved, Implementation, PlanContent};
+use makima_lua::{ApprovalNews, Approved, Handover, Implementation, PlanContent};
 use makima_providers::{Message, ModelSelectionPatch};
 
 use super::{EventLoop, InternalEvent, SessionRuntime};
@@ -12,6 +12,8 @@ use crate::components::{DisplayMessage, SessionReplacementKind};
 
 #[cfg(test)]
 mod tests;
+
+const DAEMON_IMPLEMENTS_HERE: &str = "The ukai daemon runs this session, so the plan is implemented in it. Approve it without a cleared context.";
 
 /// Kept until the worker says what came of the approval, also once the user
 /// cancelled it: that can come too late.
@@ -78,6 +80,11 @@ impl SessionRuntime {
             .is_some_and(|config| config.plan_path() != Some(path.as_path()))
         {
             return self.refuse_plan_approval(Some(target), APPROVAL_CHANGED.into());
+        }
+        // That one would start in this worker, which the daemon runs for this
+        // session alone.
+        if clear_context && target == self.handles.root && self.app.handover == Handover::Done {
+            return self.refuse_plan_approval(Some(target), DAEMON_IMPLEMENTS_HERE.into());
         }
         self.app.plan_approval_pending = true;
         let approval = self.handles.events.approve_plan(

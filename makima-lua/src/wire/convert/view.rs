@@ -4,17 +4,19 @@ use makima_agent::AgentId;
 use makima_protocol::view;
 
 use crate::{
-    AgentStatus, AgentView, ContextView, InputPrefix, ModeView, ModelView, RetryView, SessionView,
-    StorageView,
+    AgentStatus, AgentView, ContextView, DaemonStatus, DaemonView, InputPrefix, ModeView,
+    ModelView, RetryView, SessionView, StorageView,
 };
 
 mirror_enum!(AgentStatus, view::AgentStatus { Idle, Streaming });
+mirror_enum!(DaemonStatus, view::DaemonStatus { Pending, Attached });
 mirror_enum!(InputPrefix, view::InputPrefix { Bash });
 mirror_struct!(ModelView, view::ModelView { id, switch_queued; into });
 mirror_struct!(ModeView, view::ModeView { id, label; into });
 mirror_struct!(ContextView, view::ContextView { size, window; into });
 mirror_struct!(RetryView, view::RetryView { message, attempt, deadline_ms; into });
 mirror_struct!(StorageView, view::StorageView { connected, since_ms, refusal; into });
+mirror_struct!(DaemonView, view::DaemonView { waiting_for; into status });
 
 /// `None` for a view that names no agent.
 pub(in crate::wire) fn wire_agent_view(view: AgentView) -> Option<view::AgentView> {
@@ -112,6 +114,7 @@ pub(in crate::wire) fn wire_session_view(view: SessionView) -> view::SessionView
         yolo,
         restricted,
         storage,
+        daemon,
         save_error,
         cwd,
         branch: _,
@@ -133,6 +136,7 @@ pub(in crate::wire) fn wire_session_view(view: SessionView) -> view::SessionView
         yolo,
         restricted,
         storage: storage.into(),
+        daemon: daemon.map(Into::into),
         save_error,
         cwd,
         total_cost,
@@ -155,6 +159,7 @@ pub(in crate::wire) fn session_view(view: view::SessionView) -> SessionView {
         yolo,
         restricted,
         storage,
+        daemon,
         save_error,
         cwd,
         total_cost,
@@ -174,6 +179,7 @@ pub(in crate::wire) fn session_view(view: view::SessionView) -> SessionView {
         yolo,
         restricted,
         storage: storage.into(),
+        daemon: daemon.map(Into::into),
         save_error,
         cwd,
         branch: None,

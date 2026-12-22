@@ -32,6 +32,8 @@ pub trait WorkerProcess: Send + Sync {
     /// Lets go of the worker, which saves and exits. Blocks until it did, or
     /// until {deadline} had it killed. False when it was killed.
     fn end(&self, deadline: Instant) -> bool;
+    /// The worker goes with a daemon now, so {end} leaves it alone.
+    fn release(&self);
 }
 
 /// A worker that a client is connected to.
@@ -113,6 +115,13 @@ impl WorkerLink {
         let generation = makima_highlight::theme_generation();
         if self.appearance.lock_unpoisoned().replace(generation) != Some(generation) {
             port.set_appearance(ui_config.tool_output_lines);
+        }
+    }
+
+    /// See [`WorkerProcess::release`].
+    pub(crate) fn release(&self) {
+        if let Some(attached) = &self.attached {
+            attached.process.release();
         }
     }
 

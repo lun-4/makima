@@ -5,6 +5,7 @@ mod activity;
 mod client;
 mod copies;
 mod discovery;
+mod handover;
 mod launch;
 mod mesh;
 mod process;
@@ -17,7 +18,8 @@ mod worker;
 pub use self::{
     client::{Client, ClientError},
     copies::{CopyError, LOST_CONTACT},
-    discovery::{DaemonFile, NO_DAEMON, find},
+    discovery::{DaemonFile, NO_DAEMON, NoDaemon, find},
+    handover::{AdoptError, HandoverError, Offer, Offered},
     launch::{
         LaunchRequest, LaunchSpec, MAKIMA_LAUNCHER, Mount, NativeSpawner, NetworkAccess, Spawner,
         SpecError,

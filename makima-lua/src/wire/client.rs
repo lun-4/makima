@@ -10,9 +10,9 @@ use std::{fs, io};
 
 use makima_agent::journal::Cursor;
 use makima_protocol::method::{
-    BAR, COMMANDS_LIST, HINTS, KEYMAPS, MCP_LIST, MODES_LIST, SESSION_SYNC, SPLASH_UPDATE, STORAGE,
-    SUBSCRIBE, SYNC, TOAST, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE, UNSUBSCRIBED, WIN_COMMAND,
-    WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE, WORKER_NOTICE,
+    BAR, COMMANDS_LIST, HANDOVER, HINTS, KEYMAPS, MCP_LIST, MODES_LIST, SESSION_SYNC,
+    SPLASH_UPDATE, STORAGE, SUBSCRIBE, SYNC, TOAST, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE,
+    UNSUBSCRIBED, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE, WORKER_NOTICE,
 };
 use makima_protocol::mode::ModeList;
 use makima_protocol::rpc::{
@@ -600,6 +600,7 @@ impl Client {
             MODES_LIST => self.modes.store(from_value(params)?),
             MCP_LIST => self.surfaces.mcp.0.store(from_value(params)?),
             STORAGE => self.show(UiAction::Storage(from_value(params)?)),
+            HANDOVER => self.show(UiAction::Handover(from_value(params)?)),
             WORKER_NOTICE => self.show(UiAction::WorkerNotice(from_value(params)?)),
             COMMANDS_LIST => {
                 if let MenuSource::Sent(commands) = &self.surfaces.commands.0 {

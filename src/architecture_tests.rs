@@ -195,6 +195,19 @@ const STORAGE_SOURCE: &str = "makima-storage/src";
 const STORE_REMOTE_CRATE: &str = "makima-store-remote";
 const SQLITE_CRATE: &str = "rusqlite";
 const WEBSOCKET_CRATES: &[&str] = &["async-tungstenite", "tungstenite"];
+/// Stores that are always the same one.
+const RAW_STORES: &[&str] = &["SqliteStore", "RemoteStore"];
+const RAW_STORE_OWNERS: &[&str] = &[
+    STORAGE_SOURCE,
+    "makima-store-remote/src",
+    // Only in debug builds.
+    "makima-agent/src/test_util",
+    "src/storage_setup.rs",
+    "src/cmd/storage.rs",
+    "ukai-daemon/src/handover.rs",
+];
+const STORE_SWAP: &str = "swap_store";
+const STORE_SWAPPERS: &[&str] = &[STORAGE_SOURCE, "makima-lua/src/session_host/handover.rs"];
 const STORE_DB_FILE: &str = "makima.db";
 const TABLE_SCAN_ROOTS: &[&str] = &["makima-lua/src", "makima-lua-macro/src"];
 const TABLE_TYPES: &[&str] = &["Table", "LuaTable"];
@@ -946,6 +959,32 @@ fn only_makima_storage_depends_on_rusqlite() {
 #[test]
 fn only_makima_store_remote_depends_on_websocket() {
     assert_only_owner_depends_on(STORE_REMOTE_CRATE, WEBSOCKET_CRATES);
+}
+
+/// Everybody else gets the swappable store of a state directory, so that `/rc`
+/// can move a whole process to another store. A store kept beside it would go
+/// on writing where the session is no longer saved.
+#[test]
+fn only_a_setup_holds_a_store_that_cannot_be_swapped() {
+    let roots = workspace_source_roots();
+    let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
+    let mut found = Vec::new();
+    for source in production_sources(&roots).expect(SOURCE_SCAN_ERROR) {
+        let path = source.path.strip_prefix(".").unwrap_or(&source.path);
+        let mut named = source.identifiers.iter();
+        let allowed = |files: &[&str]| files.iter().any(|file| path.starts_with(file));
+        if let Some(name) = named.find(|name| {
+            RAW_STORES.contains(&name.as_str()) && !allowed(RAW_STORE_OWNERS)
+                || *name == STORE_SWAP && !allowed(STORE_SWAPPERS)
+        }) {
+            found.push(format!("{}: {name}", path.display()));
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "reach the store through `StateDir::store()`:\n{}",
+        found.join("\n")
+    );
 }
 
 /// SQLite locking does not hold across a shared mount, so `makima.db` is

@@ -1,5 +1,5 @@
 use makima_lua::ui_sink::UiSink;
-use makima_lua::{NoticeLevel, StorageState, UiAction, WorkerNotice};
+use makima_lua::{Handover, NoticeLevel, StorageState, UiAction, WorkerNotice};
 use makima_storage::store::StoreStatus;
 
 use crate::app::Notice;
@@ -44,9 +44,11 @@ impl UiSink for Tab<'_, '_> {
             | UiAction::ToolWake { .. }
             | UiAction::OpenEditor { .. }
             | UiAction::UsageFetch { .. }
+            | UiAction::ToggleHandover { .. }
             | UiAction::ProviderUsageAck(_) => tracing::error!("{WORKER_ACTION}"),
             UiAction::Notice { text, level } => self.notify(text, level),
             UiAction::Storage(state) => event_loop.follow_storage(idx, state),
+            UiAction::Handover(state) => event_loop.follow_handover(idx, &state),
             UiAction::WorkerNotice(WorkerNotice {
                 session_id,
                 level,
@@ -151,6 +153,18 @@ impl EventLoop<'_> {
 
     /// The store of a tab's worker went away or came back, or turns the worker
     /// away.
+    fn follow_handover(&mut self, idx: usize, state: &Handover) {
+        let worker = self.sessions[idx].ctx.worker.clone();
+        if *state == Handover::Done {
+            worker.release();
+        }
+        for runtime in &mut self.sessions {
+            if runtime.ctx.worker.is_same(&worker) {
+                runtime.app.handover.clone_from(state);
+            }
+        }
+    }
+
     fn follow_storage(&mut self, idx: usize, state: StorageState) {
         let StorageState {
             disconnected_since_ms,

@@ -14,8 +14,8 @@ use makima_protocol::method::{
 };
 use makima_protocol::rpc::{CodecError, RpcError};
 use makima_protocol::session::{
-    CloseParams, CloseReason, DeleteParams, ListParams, OpenParams, OpenedSession, RetitleParams,
-    SESSION_REFUSED_CODE, SessionRow, ShutdownResult,
+    CloseParams, CloseReason, Closed, DeleteParams, ListParams, OpenParams, OpenSession,
+    OpenedSession, RetitleParams, SESSION_REFUSED_CODE, SessionRow, ShutdownResult,
 };
 use makima_protocol::state::{StateGetParams, StateSetParams, StateValue};
 use serde::Serialize;
@@ -28,6 +28,8 @@ use super::{LuaPort, files};
 use crate::session_host::{Refusal, SessionHost};
 
 const WORKER_GONE: &str = "the session worker is gone";
+const DAEMONS_SESSION: &str = "the ukai daemon runs this session, so it is not deleted";
+const DAEMONS_WORKER: &str = "the ukai daemon runs this worker for one session alone";
 const OTHER_STATE: &str = "the worker answered with another state than was asked for";
 
 pub(super) type HostReply = flume::Sender<Result<Value, Refusal>>;
@@ -61,7 +63,10 @@ pub(super) fn answer_host(
         SESSION_CLOSE => {
             let CloseParams { session_id, reason } = from_value(params)?;
             let closed = host.close(session_id, reason, settled);
-            Box::pin(async move { value(closed.await.map_err(refused)?) })
+            Box::pin(async move {
+                closed.await.map_err(refused)?;
+                value(Closed::default())
+            })
         }
         SESSION_DELETE => {
             let DeleteParams { session_id } = from_value(params)?;
@@ -106,6 +111,34 @@ pub(super) fn answer_host(
     }))
 }
 
+/// What a client hears that wants {method} of sessions that a daemon runs. They
+/// go on without it. `None` for what it may do there too.
+pub(super) fn answer_guest(
+    host: &SessionHost,
+    method: &str,
+    params: &Value,
+) -> Option<Result<Value, RpcError>> {
+    match method {
+        SESSION_CLOSE => Some(value(Closed { kept: true })),
+        SHUTDOWN => Some(value(ShutdownResult {
+            kept: true,
+            ..ShutdownResult::default()
+        })),
+        SESSION_DELETE => Some(Err(refused(DAEMONS_SESSION))),
+        SESSION_OPEN => {
+            let params = from_value::<OpenParams>(params.clone()).ok()?;
+            let is_open = match params.session {
+                OpenSession::Stored { id } => {
+                    params.in_place_of.is_none() && host.source(&id.to_string()).is_some()
+                }
+                OpenSession::New { .. } | OpenSession::Linked { .. } => false,
+            };
+            (!is_open).then(|| Err(refused(DAEMONS_WORKER)))
+        }
+        _ => None,
+    }
+}
+
 /// Every call is made at once; the future only waits for the answer.
 impl LuaPort {
     pub(super) fn ask_host<T: DeserializeOwned>(
@@ -136,12 +169,12 @@ impl LuaPort {
     }
 
     /// Resolves once the session is saved and released, which goes on whether
-    /// or not anybody waits for it.
+    /// or not anybody waits for it. A daemon keeps a session that it runs.
     pub fn close_session(
         &self,
         session_id: MakimaId,
         reason: CloseReason,
-    ) -> impl Future<Output = Result<(), Refusal>> + Send + 'static + use<> {
+    ) -> impl Future<Output = Result<Closed, Refusal>> + Send + 'static + use<> {
         self.ask_host(SESSION_CLOSE, to_value(CloseParams { session_id, reason }))
     }
 

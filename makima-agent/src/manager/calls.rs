@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
+use event_listener::EventListener;
 use makima_storage::session_state::StoredCall;
 
 use super::AgentManagerHandle;
-use crate::calls::{CallScope, MoveError, MovedBy};
+use crate::calls::{CallScope, MoveError, MovedBy, ToolGate, ToolHold};
 use crate::{AgentActorHandle, AgentId};
 
 impl AgentManagerHandle {
@@ -40,6 +41,29 @@ impl AgentManagerHandle {
                 running.join(", ")
             )
         })
+    }
+
+    pub(crate) fn tool_gate(&self) -> &Arc<ToolGate> {
+        &self.0.tool_gate
+    }
+
+    /// Notified when [`Self::hold_tools`] may find something else.
+    pub fn tools_changed(&self) -> EventListener {
+        self.tool_gate().changed()
+    }
+
+    /// Stops new tool calls of every agent, once none is under way and no tool
+    /// of a cancelled call still runs. A call in the background is under way
+    /// until its agent has the result. Otherwise says what is.
+    pub fn hold_tools(&self) -> Result<ToolHold, Vec<String>> {
+        let gate = self.tool_gate();
+        let Some(hold) = gate.try_hold() else {
+            return Err(gate.under_way());
+        };
+        match self.tool_completions_finished(None) {
+            true => Ok(hold),
+            false => Err(Vec::new()),
+        }
     }
 
     /// The background calls that did not end yet, in the order they started.

@@ -3,7 +3,7 @@
 
 use std::convert::Infallible;
 
-use makima_lua::{Frontend, Leaving, ServedWorker};
+use makima_lua::{Frontend, Handover, Leaving, ServedWorker};
 use test_case::test_case;
 
 use super::views::spawn_child_chat;
@@ -70,6 +70,40 @@ fn a_replaced_session_stays_in_its_worker() {
     });
 }
 
+/// It runs that session alone, and goes on with it.
+#[test]
+fn a_daemon_keeps_the_worker_of_a_replaced_session() {
+    with_event_loop(|event_loop| {
+        let workers = count_workers(event_loop);
+        event_loop.sessions[0].app.handover = Handover::Done;
+        let before = event_loop.sessions[0].id();
+
+        event_loop.request_replacement(0, SessionReplacementKind::Reset);
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[0].id() != before
+        });
+
+        assert_eq!(workers.len(), 1);
+    });
+}
+
+#[test]
+fn a_session_of_a_daemon_is_neither_reloaded_nor_deleted() {
+    with_event_loop(|event_loop| {
+        let workers = count_workers(event_loop);
+        event_loop.sessions[0].app.handover = Handover::Done;
+        event_loop.sessions[0].app.exit_request = ExitRequest::Reload;
+        let id = event_loop.sessions[0].id().to_string();
+
+        assert!(!event_loop.start_reload(0));
+        assert!(ask(event_loop, SessionRequest::Delete { id }).is_err());
+
+        assert_eq!(event_loop.sessions[0].app.exit_request, ExitRequest::None);
+        assert_eq!(event_loop.sessions.len(), 1);
+        assert!(workers.is_empty());
+    });
+}
+
 #[test]
 fn a_tab_whose_worker_does_not_start_is_refused() {
     with_event_loop(|event_loop| {
@@ -127,6 +161,8 @@ impl WorkerProcess for Killed {
     fn end(&self, _: Instant) -> bool {
         true
     }
+
+    fn release(&self) {}
 }
 
 fn post(manager: &makima_agent::AgentManagerHandle, root: AgentId) {
@@ -147,7 +183,7 @@ fn with_lost_worker(exit_on_done: bool, test: impl FnOnce(&mut EventLoop<'_>)) {
     let leaving = Leaving {
         alone_for: HANG_GUARD,
         now,
-        owned: Arc::default(),
+        custody: Arc::default(),
     };
     let served = ServedWorker::start_until(end, leaving).unwrap();
     let (running, gone) = flume::bounded(0);

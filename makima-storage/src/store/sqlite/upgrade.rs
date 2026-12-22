@@ -3,7 +3,7 @@
 //! A full copy is never made, since a database can be larger than what is free.
 
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -134,6 +134,8 @@ fn remove_snapshots(database: &Path) {
 
 #[cfg(target_os = "linux")]
 fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
+    use std::fs::{File, OpenOptions};
+
     let source = File::open(from)?;
     let copy = OpenOptions::new().write(true).create_new(true).open(to)?;
     copy.set_permissions(source.metadata()?.permissions())?;
@@ -142,7 +144,10 @@ fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
 
 #[cfg(target_os = "macos")]
 fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
+    use std::fs::File;
+
     use rustix::fs::{CWD, CloneFlags, fclonefileat};
+
     Ok(fclonefileat(
         &File::open(from)?,
         CWD,

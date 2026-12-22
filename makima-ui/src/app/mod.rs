@@ -95,10 +95,10 @@ use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
 use makima_lua::{
     AgentLifecycle, AnswerKey, AskAnswer, AskNews, Asked, AskedFor, BarReader, BarSnapshot,
     BuiltinAction, CommandNews, CommandOutcome, CompletionCtx, FloatConfig, FrontendAnswer,
-    FrontendRequest, HintReader, HintSnapshot, InputState, ItemSpec, KeymapReader, LuaPort,
-    PlanChange, PlanContent, RewindOffer, SessionClient, ShownConfig, Split, StateSetParams,
-    ToastEntry, ToastEvent, ToastReader, ToastSnapshot, TurnStatus, WinCommand, WinEvent, WinView,
-    activation, normalize_key,
+    FrontendRequest, Handover, HintReader, HintSnapshot, InputState, ItemSpec, KeymapReader,
+    LuaPort, PlanChange, PlanContent, RewindOffer, SessionClient, ShownConfig, Split,
+    StateSetParams, ToastEntry, ToastEvent, ToastReader, ToastSnapshot, TurnStatus, WinCommand,
+    WinEvent, WinView, activation, normalize_key,
 };
 use makima_lua::{BodySink, McpReader};
 #[cfg(test)]
@@ -146,6 +146,7 @@ const CANCEL_MSG: &str = "Cancelled.";
 const EXIT_COMMAND: &str = "exit";
 const WORKER_LOST_MSG: &str = "The worker of this session is gone";
 const RESTART_HINT: &str = "Press Enter to go on with the session in a new one";
+pub(crate) const DAEMON_LOST_MSG: &str = "The ukai daemon stopped, and this session with it. It goes on there once `makima daemon` runs again. Without the daemon:";
 pub(crate) const COMPACTION_FAILED: &str = "Compaction failed";
 const FLASH_COPIED: &str = "Copied selection";
 /// Presentation reserved for re-bake replies. They belong to no agent run, so
@@ -442,6 +443,7 @@ pub struct App {
     saved_plan: Option<SavedPlan>,
     pub(crate) storage_status: StoreStatus,
     pub(crate) storage_refusal: Option<String>,
+    pub(crate) handover: Handover,
     pub(super) menu: Menu,
     pub status: Status,
     pub(crate) state: session_state::SessionState,
@@ -684,6 +686,7 @@ impl App {
             saved_plan: None,
             storage_status: StoreStatus::Connected,
             storage_refusal: None,
+            handover: Handover::None,
             menu: Menu::default(),
             status: Status::Idle,
             session_key: state.projection.id.to_string(),
@@ -3001,7 +3004,12 @@ impl App {
         self.plan_approval_pending = false;
         self.restore_in_progress = false;
         self.status = Status::Idle;
-        let text = format!("{WORKER_LOST_MSG}: {reason}. {RESTART_HINT}");
+        let text = match self.handover {
+            Handover::Done => format!("{DAEMON_LOST_MSG} {RESTART_HINT}"),
+            Handover::None | Handover::Pending { .. } => {
+                format!("{WORKER_LOST_MSG}: {reason}. {RESTART_HINT}")
+            }
+        };
         for chat in &mut self.chats {
             chat.flush();
             chat.push(DisplayMessage::new(DisplayRole::Error, text.clone()));

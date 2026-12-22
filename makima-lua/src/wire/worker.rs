@@ -7,7 +7,6 @@ use std::future::pending;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
@@ -20,13 +19,14 @@ use makima_protocol::acp::{SESSION_CANCEL, SESSION_PROMPT};
 use makima_protocol::buffer::{BufferSnapshot, BufferUpdate};
 use makima_protocol::files::FilesCancel;
 use makima_protocol::frontend::WorkerNotice;
-use makima_protocol::hello::ClientId;
+use makima_protocol::hello::{ClientId, ClientsParams};
 use makima_protocol::method::{
-    APPEARANCE, BAR_CLICK, CLOCK_FORMAT, COMMANDS_RUN, FILES_CANCEL, FILES_LIST, KEYMAP_PRESS,
-    PLAN_APPROVE, PLAN_EDIT, REWIND, SESSION_CLOSE, SESSION_COMPACT, SESSION_CONFIGURE,
-    SESSION_DELETE, SESSION_OPEN, SESSION_SYNC, SHELL_RUN, SHUTDOWN, SPLASH_HIDE, SPLASH_SHOW,
-    SPLASH_TAKEN, SUBSCRIBE, TOOL_CLICK, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE, UNSUBSCRIBED, VIEWS,
-    WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE, WORKER_NOTICE,
+    APPEARANCE, BAR_CLICK, CLIENTS, CLOCK_FORMAT, COMMANDS_RUN, FILES_CANCEL, FILES_LIST,
+    KEYMAP_PRESS, PLAN_APPROVE, PLAN_EDIT, REWIND, SESSION_CLOSE, SESSION_COMPACT,
+    SESSION_CONFIGURE, SESSION_DELETE, SESSION_OPEN, SESSION_SYNC, SHELL_RUN, SHUTDOWN,
+    SPLASH_HIDE, SPLASH_SHOW, SPLASH_TAKEN, SUBSCRIBE, TOOL_CLICK, TOOL_REDRAWN, UI_ACTION,
+    UNSUBSCRIBE, UNSUBSCRIBED, VIEWS, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
+    WORKER_NOTICE,
 };
 use makima_protocol::plan::PlanEditParams;
 use makima_protocol::rpc::{
@@ -42,7 +42,7 @@ use makima_protocol::window::{
     WindowResync, WindowUpdate,
 };
 use serde::Serialize;
-use serde_json::from_value;
+use serde_json::{Value, from_value};
 use smol::Timer;
 use smol::future::or;
 use tempfile::NamedTempFile;
@@ -52,7 +52,7 @@ use super::asks::Asks;
 use super::call::{HostBridge, HostCall, answer_request};
 use super::convert::{wire_lines, wire_picker};
 use super::files::FileWalks;
-use super::host::answer_host;
+use super::host::{answer_guest, answer_host};
 use super::input::Shared;
 #[cfg(test)]
 use super::link::raw;
@@ -411,11 +411,12 @@ impl Worker {
                     self.clients.push(client);
                     if !self.on_client(id, wake) {
                         let streams = self.detach(id);
+                        let leaves = owner && self.goes_with_owner();
                         // Otherwise they end here.
-                        if owner || self.is_over() {
+                        if leaves || self.is_over() {
                             last = streams;
                         }
-                        if owner {
+                        if leaves {
                             tracing::info!("the owner is gone, leaving");
                             break;
                         }
@@ -566,9 +567,10 @@ impl Worker {
     fn attach(&mut self, connection: Connection) {
         if connection.owner {
             if let Some(leaving) = &self.leaving {
-                leaving.owned.store(true, Ordering::Release);
+                leaving.custody.owner_came();
             }
-            return self.clients.push(Attached::new(connection, &[]));
+            self.clients.push(Attached::new(connection, &[]));
+            return self.tell_owner();
         }
         let mut client = Attached::new(connection, &self.surfaces);
         logged(client.push_surfaces(), "a surface did not encode");
@@ -592,6 +594,23 @@ impl Worker {
         }
         self.active.get_or_insert(client.id);
         self.clients.push(client);
+        self.tell_owner();
+    }
+
+    /// The owner lets a worker without clients go after a while.
+    fn tell_owner(&self) {
+        let clients = self.frontends().map(|client| client.id).collect();
+        let clients = ClientsParams { clients };
+        for owner in self.clients.iter().filter(|client| client.owner) {
+            let told = owner.out.notify(CLIENTS, &clients);
+            logged(told, "the clients did not encode");
+        }
+    }
+
+    /// Whether the worker goes with the owner that just left.
+    fn goes_with_owner(&self) -> bool {
+        let leaving = self.leaving.as_ref();
+        leaving.is_none_or(|leaving| leaving.custody.owner_left())
     }
 
     /// {id} is gone, or broke the protocol. Whatever only it could answer
@@ -602,6 +621,7 @@ impl Worker {
             return Vec::new();
         };
         let mut gone = self.clients.remove(index);
+        self.tell_owner();
         self.asks.leave(id);
         if self.frontends().next().is_none() {
             self.renderer = None;
@@ -722,7 +742,14 @@ impl Worker {
             | UiAction::UsageFetch { .. }
             | UiAction::ProviderUsageAck(_) => Ok(()),
             // Only a client makes these.
-            UiAction::EditCopy { .. } | UiAction::Storage(_) | UiAction::WorkerNotice(_) => Ok(()),
+            UiAction::EditCopy { .. }
+            | UiAction::Storage(_)
+            | UiAction::Handover(_)
+            | UiAction::WorkerNotice(_) => Ok(()),
+            UiAction::ToggleHandover { reply_tx } => {
+                let _ = reply_tx.send(self.bridge.sessions.toggle_handover());
+                Ok(())
+            }
             UiAction::OpenWin {
                 buf,
                 config,
@@ -1129,10 +1156,41 @@ impl Worker {
         } else {
             Vec::new()
         };
+        // Set when the worker is a daemon's, or may be one's in a moment.
+        let guest_of = self
+            .leaving
+            .as_ref()
+            .map(|leaving| &leaving.custody)
+            .filter(|custody| match method.as_str() {
+                SHUTDOWN | SESSION_CLOSE | SESSION_DELETE => !custody.call_off(),
+                SESSION_OPEN => custody.is_daemons(),
+                _ => false,
+            })
+            .map(Arc::clone);
         let Some(client) = self.client(by) else {
             return Ok(());
         };
         let out = client.out.clone();
+        if let Some(custody) = guest_of.filter(|_| !client.owner) {
+            self.feeds.push(Box::pin(async move {
+                let refused = match custody.stays().await {
+                    true => answer_guest(&host, &method, &request.params),
+                    false => None,
+                };
+                let answer = match refused {
+                    Some(answer) => answer,
+                    None => match answer_host(&host, &method, request.params, settled) {
+                        Ok(Some(answer)) => answer.await,
+                        Ok(None) => Err(unknown_method(&method)),
+                        Err(error) => Err(RpcError::new(INVALID_PARAMS, error.to_string())),
+                    },
+                };
+                settle(last).await;
+                send_answer(&out, id, &method, answer);
+                Fed::Done
+            }));
+            return Ok(());
+        }
         if method == FILES_LIST {
             let answer = client.walks.list(id, from_value(request.params)?);
             self.feeds.push(Box::pin(answered(method, answer, out)));
@@ -1144,14 +1202,7 @@ impl Worker {
                 let answer = answer.await;
                 settle(last).await;
                 let closed = named.filter(|_| closes && answer.is_ok());
-                let line = match answer {
-                    Ok(result) => encode_result(id, &result),
-                    Err(error) => encode_error(id, error),
-                };
-                match line {
-                    Ok(line) => out.send(line),
-                    Err(error) => tracing::error!(%error, method, "answer did not encode"),
-                }
+                send_answer(&out, id, &method, answer);
                 match closed {
                     Some(session_id) => Fed::Closed { session_id, by },
                     None => Fed::Done,
@@ -1435,6 +1486,17 @@ async fn next_client(clients: &mut [Attached]) -> (ClientWake, usize) {
     let nexts = clients.iter_mut().map(|client| Box::pin(client.next()));
     let (wake, index, _) = select_all(nexts).await;
     (wake, index)
+}
+
+fn send_answer(out: &Outbound, id: RequestId, method: &str, answer: Result<Value, RpcError>) {
+    let line = match answer {
+        Ok(result) => encode_result(id, &result),
+        Err(error) => encode_error(id, error),
+    };
+    match line {
+        Ok(line) => out.send(line),
+        Err(error) => tracing::error!(%error, method, "answer did not encode"),
+    }
 }
 
 async fn answered(

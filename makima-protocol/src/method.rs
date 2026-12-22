@@ -28,8 +28,8 @@ pub const SESSION_OPEN: &str = "_makima/session/open";
 /// Client notification that lets the agents of an opened session run, once the
 /// client shows it: [`SessionParams`](crate::subscribe::SessionParams).
 pub const SESSION_ACTIVATE: &str = "_makima/session/activate";
-/// Client request, answered with `null` once the session is saved and
-/// released: [`CloseParams`](crate::session::CloseParams).
+/// Client request, answered with [`Closed`](crate::session::Closed) once the
+/// session is saved and released: [`CloseParams`](crate::session::CloseParams).
 pub const SESSION_CLOSE: &str = "_makima/session/close";
 /// Client request, answered with `null` once the session is gone, open or not:
 /// [`DeleteParams`](crate::session::DeleteParams).
@@ -48,6 +48,12 @@ pub const SHUTDOWN: &str = "_makima/shutdown";
 /// Worker notification, for a new client and on every change:
 /// [`StorageState`](crate::session::StorageState).
 pub const STORAGE: &str = "_makima/storage";
+/// Worker notification, for a new client and on every change:
+/// [`Handover`](crate::session::Handover).
+pub const HANDOVER: &str = "_makima/handover";
+/// Worker notification to its owner, on every change:
+/// [`ClientsParams`](crate::hello::ClientsParams).
+pub const CLIENTS: &str = "_makima/clients";
 /// Worker notification: [`WorkerNotice`](crate::frontend::WorkerNotice).
 pub const WORKER_NOTICE: &str = "_makima/notice";
 

@@ -102,6 +102,9 @@ impl SessionHost {
     }
 
     fn shutdown_blocking(&self) -> ShutdownResult {
+        if let Some(custody) = self.custody() {
+            custody.call_off();
+        }
         let _shutting_down = self.0.shutting_down.lock_unpoisoned();
         let HostTasks {
             openings, retiring, ..
@@ -194,7 +197,11 @@ impl SessionHost {
             total_ms = started.elapsed().as_millis() as u64,
             "session shutdown phases"
         );
-        ShutdownResult { unsaved, deleted }
+        ShutdownResult {
+            unsaved,
+            deleted,
+            kept: false,
+        }
     }
 
     /// Every session, those that no client ran apart.

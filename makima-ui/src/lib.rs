@@ -65,6 +65,8 @@ pub(crate) fn model_id(text: &str) -> ModelId {
     ModelId::parse(text).expect("test model id is provider/model")
 }
 
+pub const KEPT_BY_DAEMON: &str = "The ukai daemon goes on with this session";
+
 pub use event_loop::{EventLoopParams, Reloaded, StartupSessions};
 
 pub enum RunOutcome {
@@ -85,6 +87,9 @@ pub fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Result<Ru
     };
     for notice in &report.unsaved {
         eprintln!("Warning: {notice}");
+    }
+    for title in &report.kept {
+        eprintln!("{KEPT_BY_DAEMON}: {title}");
     }
     Ok(match report.exit {
         components::ExitRequest::Reload => RunOutcome::Reload(report.reloaded),

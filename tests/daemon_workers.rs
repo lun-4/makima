@@ -7,6 +7,11 @@
 //! Linux only: the tests look at the workers in `/proc`.
 #![cfg(target_os = "linux")]
 
+#[path = "daemon_workers/rc.rs"]
+mod rc;
+#[path = "support/terminal.rs"]
+mod terminal;
+
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -59,6 +64,7 @@ const STORE_TOKEN: &str = "the token of the store";
 const FIRST_PORT: u16 = 20_000;
 const PORTS: u16 = 12_000;
 const STARTED: &str = "thread started: ";
+const READY: &str = "the daemon is ready";
 const HANG_GUARD: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(10);
 const OFTEN: Duration = Duration::from_millis(5);
@@ -94,13 +100,25 @@ impl Turn {
     }
 
     fn call(self, tool: &str, arguments: &Value) {
-        let call = json!({ "tool_calls": [{
-            "index": 0,
-            "id": "call_1",
-            "type": "function",
-            "function": { "name": tool, "arguments": arguments.to_string() },
-        }] });
-        self.end(&chunk(call, None), "tool_calls");
+        self.call_all(&[(tool, arguments)]);
+    }
+
+    fn call_all(self, calls: &[(&str, &Value)]) {
+        static NEXT_CALL: AtomicU64 = AtomicU64::new(1);
+        let calls: Vec<Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(index, (tool, arguments))| {
+                json!({
+                    "index": index,
+                    "id": format!("call_{}", NEXT_CALL.fetch_add(1, Ordering::Relaxed)),
+                    "type": "function",
+                    "function": { "name": tool, "arguments": arguments.to_string() },
+                })
+            })
+            .collect();
+        let calls = json!({ "tool_calls": calls });
+        self.end(&chunk(calls, None), "tool_calls");
     }
 
     fn end(self, body: &str, reason: &str) {
@@ -194,6 +212,12 @@ impl Place {
             .map(|next| FIRST_PORT + (first + next) % PORTS)
             .find(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok());
         Self(root, port.unwrap())
+    }
+
+    /// That of the test which started this process.
+    fn from_env() -> Self {
+        let port = env::var(PORT_ENV).unwrap().parse().unwrap();
+        Self(env::var_os(HOME_ENV).unwrap().into(), port)
     }
 
     fn state(&self) -> StateDir {
@@ -469,28 +493,35 @@ impl Host {
 
     fn attach(&self, session: &str) -> Client {
         let attachment = smol::block_on(self.threads.attach(session, PHONE)).unwrap();
-        let client = Client { attachment };
+        let client = Client {
+            to_worker: attachment.to_worker().clone(),
+            from_worker: attachment.from_worker().clone(),
+            _attachment: Some(attachment),
+        };
         client.send(json!({ "id": 1, "method": SUBSCRIBE, "params": { "session_id": session } }));
         client
     }
 }
 
-/// A client on the worker protocol, as the daemon lets it through.
+/// A client on the worker protocol.
 struct Client {
-    attachment: Attachment,
+    to_worker: flume::Sender<String>,
+    from_worker: flume::Receiver<String>,
+    /// For one that the daemon lets through.
+    _attachment: Option<Attachment>,
 }
 
 impl Client {
     fn send(&self, mut message: Value) {
         message["jsonrpc"] = "2.0".into();
         let line = format!("{message}\n");
-        self.attachment.to_worker().send(line).unwrap();
+        self.to_worker.send(line).unwrap();
     }
 
     fn wait_for(&self, what: &str, mut check: impl FnMut(&Value) -> bool) -> Value {
         let deadline = Instant::now() + HANG_GUARD;
         loop {
-            let line = self.attachment.from_worker().recv_deadline(deadline);
+            let line = self.from_worker.recv_deadline(deadline);
             let line = line.unwrap_or_else(|error| panic!("waiting for {what}: {error}"));
             let message: Value = serde_json::from_str(&line).unwrap();
             if check(&message) {
@@ -505,6 +536,10 @@ impl Client {
 
     fn answer(&self, request: &Value, result: Value) {
         self.send(json!({ "id": request["id"], "result": result }));
+    }
+
+    fn answer_to(&self, id: i64) -> Value {
+        self.wait_for("an answer", |message| message["id"] == id)
     }
 
     /// Waits for a stored or live record that has `text`.
@@ -589,12 +624,20 @@ impl Doomed {
     }
 }
 
+/// Runs in a process of its own. It starts no thread.
+#[test]
+#[ignore = "started by other tests"]
+fn daemon_alone() {
+    let _host = Host::start(&Place::from_env());
+    println!("{READY}");
+    std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+}
+
 /// Runs in a process of its own, for [`Doomed`].
 #[test]
 #[ignore = "started by other tests"]
 fn daemon_process() {
-    let port = env::var(PORT_ENV).unwrap().parse().unwrap();
-    let place = Place(env::var_os(HOME_ENV).unwrap().into(), port);
+    let place = Place::from_env();
     let host = Host::start(&place);
     let session = host.try_thread(&place).unwrap();
     host.prompt(&session, PROMPT);

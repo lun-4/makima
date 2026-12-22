@@ -5,15 +5,15 @@
 //! Linux only: the tests find the workers of a TUI in `/proc`.
 #![cfg(target_os = "linux")]
 
-use std::fs::{self, File};
+#[path = "support/terminal.rs"]
+mod terminal;
+
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::fd::{FromRawFd, OwnedFd};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{io, thread};
 
@@ -23,6 +23,7 @@ use makima_storage::StateDir;
 use makima_storage::session_lock::{self, STALE_AFTER};
 use serde_json::Value;
 use tempfile::TempDir;
+use terminal::{Tui, is_worker, wait_for};
 use test_case::test_case;
 
 const APP_DIR: &str = makima_storage::paths::APP_NAME;
@@ -35,10 +36,10 @@ const LOG_FILE: &str = "makima.log";
 const PROMPT: &str = "never finish";
 const ENTER: &[u8] = b"\r";
 const PROMPT_MARK: &str = "❯";
+const WORKER_GONE: &str = "The worker of this session is gone";
 const NOT_SAVED: &str = "may not be saved";
 const INTERRUPT: &[u8] = b"\x03";
 const HANG_GUARD: Duration = Duration::from_secs(60);
-const POLL: Duration = Duration::from_millis(10);
 const BROKEN_INIT: &str = "error('init is broken')";
 const BROKEN_INIT_REASON: &str = "init is broken";
 const SSE_START: &str = concat!(
@@ -204,144 +205,10 @@ impl Home {
     }
 }
 
-fn wait_for<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + HANG_GUARD;
-    loop {
-        if let Some(found) = check() {
-            return found;
-        }
-        assert!(Instant::now() < deadline, "still waiting for {what}");
-        thread::sleep(POLL);
-    }
-}
-
-/// A TUI in a terminal of its own.
-struct Tui {
-    child: Child,
-    /// Closing it hangs the terminal up.
-    terminal: Option<File>,
-    screen: Arc<Mutex<Vec<u8>>>,
-}
-
-impl Tui {
-    fn open(home: &Home, args: &[&str]) -> Self {
-        let (terminal, inside) = open_terminal();
-        let stdio = || Stdio::from(inside.try_clone().unwrap());
-        let mut command = home.command();
-        command
-            .args(args)
-            .stdin(stdio())
-            .stdout(stdio())
-            .stderr(stdio());
-        // SAFETY: both calls are async-signal-safe.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let child = command.spawn().unwrap();
-        let screen = Arc::new(Mutex::new(Vec::new()));
-        let mut output = terminal.try_clone().unwrap();
-        let shown = Arc::clone(&screen);
-        thread::spawn(move || {
-            let mut chunk = [0; 4096];
-            while let Ok(read @ 1..) = output.read(&mut chunk) {
-                shown.lock().unwrap().extend_from_slice(&chunk[..read]);
-            }
-        });
-        Self {
-            child,
-            terminal: Some(terminal),
-            screen,
-        }
-    }
-
-    /// The processes that this one started and that still run.
-    fn workers(&self) -> Vec<u32> {
-        let tasks = format!("/proc/{}/task", self.child.id());
-        let tasks = fs::read_dir(tasks).into_iter().flatten().flatten();
-        tasks
-            .filter_map(|task| fs::read_to_string(task.path().join("children")).ok())
-            .flat_map(|children| {
-                let pids = children.split_whitespace().map(|pid| pid.parse().unwrap());
-                pids.collect::<Vec<_>>()
-            })
-            .filter(|pid| is_worker(*pid))
-            .collect()
-    }
-
-    fn worker(&self) -> u32 {
-        wait_for("one worker", || match *self.workers() {
-            [worker] => Some(worker),
-            _ => None,
-        })
-    }
-
-    fn type_keys(&mut self, keys: &[u8]) {
-        self.terminal.as_mut().unwrap().write_all(keys).unwrap();
-    }
-
-    /// The cells are drawn one by one, so only a word is sure to be in one
-    /// piece.
-    fn wait_for_word(&self, word: &str) {
-        wait_for(word, || {
-            let screen = self.screen.lock().unwrap();
-            let mut windows = screen.windows(word.len());
-            windows.any(|shown| shown == word.as_bytes()).then_some(())
-        });
-    }
-
-    fn wait(mut self) -> ExitStatus {
-        wait_for("the TUI to exit", || self.child.try_wait().unwrap())
-    }
-}
-
-impl Drop for Tui {
-    fn drop(&mut self) {
-        if thread::panicking() {
-            let screen = self.screen.lock().unwrap();
-            eprintln!("the terminal got:\n{}", screen.escape_ascii());
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn open_terminal() -> (File, File) {
-    let (mut outside, mut inside) = (-1, -1);
-    let size = libc::winsize {
-        ws_row: 40,
-        ws_col: 120,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    // SAFETY: the pointers are valid for the call, and both descriptors are
-    // new and owned by nobody else.
-    unsafe {
-        let opened = libc::openpty(
-            &mut outside,
-            &mut inside,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            &size,
-        );
-        assert_eq!(opened, 0, "{}", io::Error::last_os_error());
-        for end in [outside, inside] {
-            libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
-        (
-            OwnedFd::from_raw_fd(outside).into(),
-            OwnedFd::from_raw_fd(inside).into(),
-        )
-    }
-}
-
-fn is_worker(pid: u32) -> bool {
-    let command = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    command.split(|byte| *byte == 0).any(|arg| arg == b"worker")
+fn open_tui(home: &Home, args: &[&str]) -> Tui {
+    let mut command = home.command();
+    command.args(args);
+    Tui::open(command)
 }
 
 fn kill(pid: u32, signal: i32) {
@@ -370,7 +237,7 @@ enum End {
 #[test_case(End::TuiIsKilled; "tui is killed")]
 fn worker_goes_with_its_tui(end: End) {
     let home = Home::new();
-    let mut tui = Tui::open(&home, &["--prompt", PROMPT]);
+    let mut tui = open_tui(&home, &["--prompt", PROMPT]);
     let turn = home.provider.next_turn();
     let worker = tui.worker();
     let session = home.session();
@@ -401,7 +268,7 @@ fn worker_goes_with_its_tui(end: End) {
 #[test]
 fn terminated_worker_releases_its_session() {
     let home = Home::new();
-    let tui = Tui::open(&home, &["--prompt", PROMPT]);
+    let tui = open_tui(&home, &["--prompt", PROMPT]);
     let turn = home.provider.next_turn();
     let worker = tui.worker();
     let session = home.session();
@@ -411,7 +278,7 @@ fn terminated_worker_releases_its_session() {
     assert_cancelled(&turn);
     wait_for("the worker to exit", || (!is_worker(worker)).then_some(()));
     assert!(home.is_free(session), "the session is still leased");
-    tui.wait_for_word("worker");
+    tui.wait_for_text(WORKER_GONE);
 }
 
 /// The tab of a worker that crashed says so and goes on in a new worker, which
@@ -419,7 +286,7 @@ fn terminated_worker_releases_its_session() {
 #[test]
 fn crashed_worker_is_replaced_on_request() {
     let home = Home::new();
-    let mut tui = Tui::open(&home, &["--prompt", PROMPT]);
+    let mut tui = open_tui(&home, &["--prompt", PROMPT]);
     let turn = home.provider.next_turn();
     let worker = tui.worker();
 
@@ -437,7 +304,7 @@ fn crashed_worker_is_replaced_on_request() {
 #[test]
 fn quitting_leaves_no_worker() {
     let home = Home::new();
-    let mut tui = Tui::open(&home, &[]);
+    let mut tui = open_tui(&home, &[]);
     let worker = tui.worker();
     // Before that an interrupt is a signal, and after the TUI quit it is one
     // again.
@@ -452,7 +319,7 @@ fn quitting_leaves_no_worker() {
 #[test]
 fn stuck_worker_is_killed_when_the_tui_quits() {
     let home = Home::new();
-    let mut tui = Tui::open(&home, &[]);
+    let mut tui = open_tui(&home, &[]);
     let worker = tui.worker();
     tui.wait_for_word(PROMPT_MARK);
     kill(worker, libc::SIGSTOP);
@@ -467,7 +334,7 @@ fn stuck_worker_is_killed_when_the_tui_quits() {
 fn broken_config_is_reported_by_the_tui() {
     let home = Home::new();
     home.break_config();
-    let tui = Tui::open(&home, &[]);
+    let tui = open_tui(&home, &[]);
     tui.wait_for_word(BROKEN_INIT_REASON);
     assert!(!tui.wait().success());
 }

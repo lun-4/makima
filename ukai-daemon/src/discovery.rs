@@ -8,6 +8,7 @@ use makima_storage::{
 };
 use makima_store_remote::{discovery::HostId, protocol::generate_token};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 const DAEMON_FILE: &str = "daemon.json";
 const TOKEN_FILE: &str = "daemon.token";
@@ -81,21 +82,33 @@ pub(crate) fn token(dir: &StateDir) -> Result<String, StorageError> {
     Ok(token)
 }
 
-/// The daemon of this machine, or `None` when the file is missing, was left by a dead daemon, or
-/// was written by another machine that shares the state directory.
-pub fn find(dir: &StateDir) -> io::Result<Option<DaemonFile>> {
+/// Why there is no daemon to talk to.
+#[derive(Debug, Error)]
+pub enum NoDaemon {
+    #[error("{NO_DAEMON}")]
+    None,
+    #[error("the ukai daemon of this machine is gone; start it again with `makima daemon`")]
+    Stale,
+    #[error("the ukai daemon of this state directory runs on {0}, and not on this machine")]
+    OtherHost(String),
+    #[error("cannot look for the ukai daemon: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// The daemon of this machine.
+pub fn find(dir: &StateDir) -> Result<DaemonFile, NoDaemon> {
     let text = match fs::read(dir.path().join(DAEMON_FILE)) {
         Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(NoDaemon::None),
+        Err(error) => return Err(error.into()),
     };
-    let file: DaemonFile = serde_json::from_slice(&text)?;
+    let file: DaemonFile = serde_json::from_slice(&text).map_err(io::Error::from)?;
     if file.host_id.hostname != HostId::current()?.hostname {
-        return Ok(None);
+        return Err(NoDaemon::OtherHost(file.host_id.hostname));
     }
     let running = matches!(
         Lock::acquire(&dir.path().join(LOCK_FILE)),
         Err(LockError::Held { .. })
     );
-    Ok(running.then_some(file))
+    running.then_some(file).ok_or(NoDaemon::Stale)
 }

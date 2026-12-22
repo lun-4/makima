@@ -51,12 +51,14 @@ pub(in crate::wire) fn wire_input(
         compaction_pending,
         presentation,
         queue,
+        background_calls,
     } = actor.unwrap_or(ActorInput {
         status: ActorStatus::Idle,
         held: false,
         compaction_pending: false,
         presentation: 0,
         queue: Vec::new(),
+        background_calls: 0,
     });
     InputState {
         session_id: session_id.to_owned(),
@@ -72,6 +74,7 @@ pub(in crate::wire) fn wire_input(
         compaction_pending,
         presentation,
         queue: queue.into_iter().map(wire_entry).collect(),
+        background_calls,
     }
 }
 

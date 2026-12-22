@@ -167,6 +167,8 @@ pub struct ActorInput {
     pub compaction_pending: bool,
     pub presentation: u64,
     pub queue: Vec<PendingQueueEntry>,
+    /// Calls that the model knows to run in the background.
+    pub background_calls: usize,
 }
 
 #[derive(Clone)]
@@ -1796,6 +1798,7 @@ impl AgentActorHandle {
             compaction_pending: state.compaction_pending(&self.inner.queue),
             presentation: state.presentation,
             queue: self.queue_of(&state),
+            background_calls: state.calls.iter().filter(|call| call.receipted).count(),
         }
     }
 

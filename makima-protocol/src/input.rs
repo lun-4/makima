@@ -29,6 +29,9 @@ pub struct InputState {
     /// In the order they run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queue: Vec<QueueEntry>,
+    /// How many tool calls run in the background.
+    #[serde(default)]
+    pub background_calls: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

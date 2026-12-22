@@ -5728,6 +5728,28 @@ local _, err = makima.session.set_title({ id = id, title = "refactor" })
 
 ---
 
+### `makima.session.hand_over()` {#makima-session-hand_over}
+
+```lua
+makima.session.hand_over()
+```
+
+Hands the session to the ukai daemon of this machine, so that it goes on
+when makima exits. That happens at the first moment without a tool call
+under way, background calls included, and the session's `daemon` view is
+"pending" until then. Called again meanwhile, it calls the handover off. A
+notice tells how it went.
+
+**Returns:** (`boolean|nil`, `string|nil`) `true` once it is under way or called off, or nil and an error, for example when the daemon has the session already.
+
+**Example:**
+
+```lua
+local ok, err = makima.session.hand_over()
+```
+
+---
+
 ### `makima.session.set_default_thinking()` {#makima-session-set_default_thinking}
 
 ```lua
@@ -8127,7 +8149,7 @@ frontend shows them.
 
 - `{session_id?}` (`string?`) The session. Omit for the focused one.
 
-**Returns:** (`table|nil`, `string|nil`) The view, or nil and an error without an interactive UI or for an unknown session. It has `session_id`, `focused`, `title`, `displayed_agent?` (the agent whose chat is on screen, including a task picker preview), `active_agent?`, `yolo`, `restricted`, `storage` (`{ connected, since_ms?, refusal? }`), `save_error?`, `cwd`, `branch?`, `total_cost?`, `chat_count`, `running_tasks`, `tasks_key`, `input_prefix?` ("bash" while the input starts with `!`), `restoring` and `closed`.
+**Returns:** (`table|nil`, `string|nil`) The view, or nil and an error without an interactive UI or for an unknown session. It has `session_id`, `focused`, `title`, `displayed_agent?` (the agent whose chat is on screen, including a task picker preview), `active_agent?`, `yolo`, `restricted`, `storage` (`{ connected, since_ms?, refusal? }`), `daemon?` (`{ status, waiting_for }` once `/rc` was used: `status` is "pending" while the ukai daemon waits to take the session over, with the calls it waits for in `waiting_for`, and "attached" once it runs the session), `save_error?`, `cwd`, `branch?`, `total_cost?`, `chat_count`, `running_tasks`, `tasks_key`, `input_prefix?` ("bash" while the input starts with `!`), `restoring` and `closed`.
 
 **Example:**
 

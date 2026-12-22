@@ -160,6 +160,30 @@ makima ukai project remove-copy <ID> --on <NODE>
 
 `daemon` runs ukai's daemon in the foreground until Ctrl-C, so keep it alive with your own supervisor. It also serves `makima.db` as `makima storage serve` does, with the same flags, and the two cannot run together. A plain makima never needs it.
 
+#### Hand a session to the daemon with `/rc`
+
+You started a long task and want your terminal back. Type `/rc` in the makima TUI, with a daemon running on the same machine, and the daemon takes the session over. Nothing restarts: the same process goes on with the turn, and only its owner changes. The top bar shows `[daemon]`, and from then on you can quit makima or lose the terminal, and the session keeps working.
+
+The switch waits for the first moment without a tool call under way, in the session and in all its subagents. Until then everything runs as usual, and the top bar shows what `/rc` waits for:
+
+```
+[to daemon, after bash: cargo test and 1 more]
+```
+
+A call that waits for your approval counts, so answer it. A call in the background counts too, because the daemon could not bring it back if the switch went wrong. A dev server in the background never ends by itself: stop it first. Type `/rc` again to call the switch off.
+
+What to know once the daemon has the session:
+
+- Once you quit, nobody can answer its questions and approvals: it waits. Allow what it needs before you leave.
+- To get it back, open it with `makima -c <ID>`. That works once the daemon let go of it, which is after 15 minutes without work and without anybody watching, or when you stop the daemon.
+- While the daemon has it, no other makima can open or delete it, and `/reload` asks you to close its tab first. `/new` in its tab leaves it to the daemon and starts a fresh session.
+- If the daemon stops, the session stops with it, and goes on when the daemon starts again. A tool call that was cut off is reported to the model as interrupted.
+- When the daemon starts a session again, it does so with its own environment. API keys that only your shell has are missing there, so save them with `makima auth login`, or start the daemon with them.
+
+If the daemon goes away before it has the session, the session stays with your makima, and a notice says so.
+
+#### Machines and projects
+
 To join two machines, run `enroll --print-ticket` on one and `enroll <TICKET>` on the other, with a daemon running on both. A ticket works once and for 10 minutes. Machines connect directly where they can and through [iroh](https://www.iroh.computer/) relays where they cannot; the traffic is encrypted end to end either way. `--relay` picks your own relay, and `--no-discovery` keeps this machine's address out of iroh's public lookup.
 
 Every enrolled machine is fully trusted. `revoke` shuts one out for good, for example a stolen laptop. It lists the machines the revoked one had let in, which go with it unless you `--keep` them, and the ones it had revoked, which stay out unless you `--decline` that.

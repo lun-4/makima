@@ -544,7 +544,7 @@ mod tests {
                     },
                 )
             });
-            eventually(|| find(&state).unwrap());
+            eventually(|| find(&state).ok());
             check(&state);
             stop.close();
             daemon.join().unwrap().unwrap();

@@ -69,7 +69,7 @@ use makima_protocol::rpc::{
 };
 use serde::Serialize;
 
-use crate::session_host::{SHUTDOWN_LIMIT, SessionHost};
+use crate::session_host::{Custody, SHUTDOWN_LIMIT, SessionHost};
 use crate::{CommandMenuReader, EventHandle, PluginHost, ToastReader, UiAction};
 pub use asks::{AskAnswer, AskNews, Asked, AskedFor};
 pub use call::{BodySink, RestoreBatch, ToolClickRequest};
@@ -165,9 +165,8 @@ pub struct Leaving {
     pub alone_for: Duration,
     /// Closes when it is to go at once.
     pub now: flume::Receiver<Infallible>,
-    /// Set once an owner attached. The worker goes with that one then, and
-    /// whoever launched it may leave.
-    pub owned: Arc<AtomicBool>,
+    /// Whether it goes with a daemon instead, once one connected as its owner.
+    pub custody: Arc<Custody>,
 }
 
 impl From<&PluginHost> for HostEnd {

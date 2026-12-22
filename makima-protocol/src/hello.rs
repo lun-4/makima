@@ -72,6 +72,12 @@ pub struct HelloResult {
     pub client: ClientId,
 }
 
+/// Who is connected to a worker besides its owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientsParams {
+    pub clients: Vec<ClientId>,
+}
+
 /// Why a worker turns a connection away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum HelloRefusal {

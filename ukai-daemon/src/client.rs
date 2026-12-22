@@ -14,14 +14,14 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use ukai_protocol::{Event, HELLO, Hello, PROTOCOL_VERSION, Request, Welcome};
 
-use crate::discovery::{DaemonFile, NO_DAEMON, find};
+use crate::discovery::{DaemonFile, NoDaemon, find};
 
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error)]
 pub enum ClientError {
-    #[error("{NO_DAEMON}")]
-    NoDaemon,
+    #[error(transparent)]
+    NoDaemon(#[from] NoDaemon),
     #[error("{0}")]
     Daemon(#[from] RpcError),
     #[error("the daemon closed the connection")]
@@ -45,7 +45,7 @@ pub struct Client {
 impl Client {
     /// Finds this machine's daemon and says hello.
     pub fn connect(dir: &StateDir, name: &str) -> Result<Self, ClientError> {
-        let DaemonFile { port, token, .. } = find(dir)?.ok_or(ClientError::NoDaemon)?;
+        let DaemonFile { port, token, .. } = find(dir)?;
         let hello = Hello {
             protocol_version: PROTOCOL_VERSION,
             token,
@@ -78,10 +78,34 @@ impl Client {
         Ok(self.writer.set_read_timeout(None)?)
     }
 
+    /// How long the daemon may take for an answer from here on.
+    pub(crate) fn wait_at_most(&self, limit: Duration) -> io::Result<()> {
+        self.writer.set_read_timeout(Some(limit))
+    }
+
+    /// False once the daemon hung up, so that nothing sent now reaches it.
+    pub(crate) fn is_connected(&self) -> bool {
+        if self.writer.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let read = self.writer.peek(&mut [0]);
+        let blocks = self.writer.set_nonblocking(false).is_ok();
+        let open = match read {
+            Ok(bytes) => bytes > 0,
+            Err(error) => error.kind() == io::ErrorKind::WouldBlock,
+        };
+        open && blocks
+    }
+
     pub fn request<T: DeserializeOwned>(&mut self, request: &Request) -> Result<T, ClientError> {
+        let id = self.send_request(request)?;
+        self.answer(&id)
+    }
+
+    pub(crate) fn send_request(&mut self, request: &Request) -> Result<RequestId, ClientError> {
         let mut wire = serde_json::to_value(request)?;
         let method = wire["method"].as_str().unwrap_or_default().to_owned();
-        self.exchange(&method, wire["params"].take())
+        self.send(&method, wire["params"].take())
     }
 
     fn exchange<T: DeserializeOwned>(
@@ -89,15 +113,22 @@ impl Client {
         method: &str,
         params: Value,
     ) -> Result<T, ClientError> {
+        let id = self.send(method, params)?;
+        self.answer(&id)
+    }
+
+    fn send(&mut self, method: &str, params: Value) -> Result<RequestId, ClientError> {
         self.last_id += 1;
         let id = RequestId::Number(self.last_id);
         let request = Message::Request(RpcRequest::new(id.clone(), method, &params)?);
         self.writer.write_all(request.encode()?.as_bytes())?;
+        Ok(id)
+    }
+
+    pub(crate) fn answer<T: DeserializeOwned>(&mut self, id: &RequestId) -> Result<T, ClientError> {
         loop {
             match self.read()? {
-                Message::Response(response)
-                    if response.id.as_ref().is_none_or(|got| *got == id) =>
-                {
+                Message::Response(response) if response.id.as_ref().is_none_or(|got| got == id) => {
                     return Ok(response.into_result()?);
                 }
                 message => self.keep_event(message)?,

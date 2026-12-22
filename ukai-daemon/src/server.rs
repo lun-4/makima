@@ -33,8 +33,8 @@ use smol::{
 use thiserror::Error;
 use ukai_net::{Address, Net, NetError, Relay};
 use ukai_protocol::{
-    EVENT, Event, FAILED_CODE, HELLO, Hello, PROTOCOL_VERSION, REFUSED_CODE, Refusal, Request,
-    Welcome,
+    EVENT, Event, FAILED_CODE, HELLO, Hello, NOT_ADOPTED_CODE, PROTOCOL_VERSION, REFUSED_CODE,
+    Refusal, Request, Welcome,
 };
 
 use crate::{
@@ -43,7 +43,7 @@ use crate::{
     mesh::{Mesh, MeshError},
     projects::{self, ProjectError},
     state::{Now, State, StateError},
-    threads::{Threads, WorkerOptions},
+    threads::{AdoptionError, ThreadError, Threads, WorkerOptions},
 };
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -109,12 +109,19 @@ enum RequestError {
     Mesh(#[from] MeshError),
     #[error(transparent)]
     Copy(#[from] CopyError),
+    #[error(transparent)]
+    Thread(#[from] ThreadError),
+    #[error(transparent)]
+    Adoption(#[from] AdoptionError),
 }
 
 impl From<RequestError> for RpcError {
     fn from(error: RequestError) -> Self {
         match error {
             RequestError::Copy(error) => error.into(),
+            RequestError::Adoption(AdoptionError::Refused(error)) => {
+                Self::new(NOT_ADOPTED_CODE, error.to_string())
+            }
             error => Self::new(FAILED_CODE, error.to_string()),
         }
     }
@@ -135,6 +142,7 @@ struct Shared {
     mesh: Arc<Mesh>,
     copies: Arc<Copies>,
     clients: Arc<Clients>,
+    threads: Threads,
     token: Arc<str>,
     makima_version: Arc<str>,
 }
@@ -253,6 +261,7 @@ impl Daemon {
                 mesh,
                 copies,
                 clients,
+                threads: threads.clone(),
                 token: token.into(),
                 makima_version: makima_version.into(),
             },
@@ -479,6 +488,7 @@ fn perform(request: Request, shared: &Shared) -> Result<Value, RequestError> {
         state,
         mesh,
         copies,
+        threads,
         ..
     } = shared;
     let value = match request {
@@ -490,6 +500,11 @@ fn perform(request: Request, shared: &Shared) -> Result<Value, RequestError> {
         }
         Request::StartCopy { project, to, from } => {
             return Ok(json!(copies.copy(&project, &to, from)?));
+        }
+        Request::OfferThread { session } => return Ok(json!(threads.offer(&session)?)),
+        Request::AdoptThread { thread } => {
+            smol::block_on(threads.adopt(*thread))?;
+            return Ok(Value::Null);
         }
         Request::RemoveCopy {
             project,
