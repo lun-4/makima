@@ -11,12 +11,13 @@ use makima_agent::{AgentRef, SharedBuf, SnapshotLine};
 use makima_protocol::buffer::{BufferSnapshot, BufferUpdate, diff};
 use makima_protocol::hello::ClientId;
 use makima_protocol::method::{
-    UI_ACTION, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
+    BAR_CLICK, TOAST_EVENT, UI_ACTION, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
 };
 use makima_protocol::rpc::{
     CodecError, Message, NO_CLIENT_ATTACHED_CODE, Notification, Request, RequestId, Response,
 };
 use makima_protocol::session::SessionReply;
+use makima_protocol::status::{BarClick, ToastEventParams};
 use makima_protocol::ui;
 use makima_protocol::window::{
     WindowCommand, WindowCommandParams, WindowEvent, WindowEventParams, WindowId, WindowKind,
@@ -28,13 +29,17 @@ use smol::Timer;
 use smol::future::or;
 
 use super::convert::{wire_lines, wire_picker};
+use super::surface::{AttachedRenderer, Pushed, SurfaceEvent, any_changed};
 use super::{
-    InProcess, Packet, Tasks, encode_error, encode_notification, next_done, unknown_method,
+    HostEnd, InProcess, Packet, Tasks, encode_error, encode_notification, next_done, unknown_method,
 };
-use crate::{FloatConfig, PickerResult, UiAction, UiReply, WinCommand, WinEvent, WinView};
+use crate::{
+    EventHandle, FloatConfig, PickerResult, UiAction, UiReply, WinCommand, WinEvent, WinView,
+};
 
 /// Changes within one interval travel as one diff, so a plugin that appends
-/// line by line does not send one message per line.
+/// line by line does not send one message per line. Surfaces keep to the same
+/// pace.
 const UPDATE_INTERVAL: Duration = Duration::from_millis(16);
 /// A larger file is not read into a message.
 const EDITOR_CONTENT_LIMIT: u64 = 8 * 1024 * 1024;
@@ -50,6 +55,10 @@ pub(super) struct Worker {
     pending: HashMap<RequestId, PendingReply>,
     windows: HashMap<WindowId, OpenWindow>,
     feeds: Tasks<()>,
+    surfaces: Vec<Box<dyn Pushed>>,
+    next_push: Instant,
+    events: EventHandle,
+    _renderer: AttachedRenderer,
 }
 
 /// Dropping one closes the channel its Lua caller waits on, which is how the
@@ -78,14 +87,21 @@ enum Wake {
     Client(String),
     Disconnected,
     FeedEnded,
+    SurfaceChanged,
 }
 
 impl Worker {
     pub(super) fn new(
-        actions: flume::Receiver<UiAction>,
+        host: impl Into<HostEnd>,
         client: flume::Receiver<String>,
         out: flume::Sender<Packet>,
     ) -> Self {
+        let HostEnd {
+            actions,
+            pushed,
+            toasts,
+            events,
+        } = host.into();
         Self {
             actions,
             client,
@@ -95,6 +111,10 @@ impl Worker {
             pending: HashMap::new(),
             windows: HashMap::new(),
             feeds: Tasks::new(),
+            surfaces: pushed,
+            next_push: Instant::now(),
+            events,
+            _renderer: AttachedRenderer::attach(toasts),
         }
     }
 
@@ -113,6 +133,10 @@ impl Worker {
                 Wake::Client(line) => self.on_line(&line).await,
                 Wake::Disconnected => break,
                 Wake::FeedEnded => Ok(()),
+                Wake::SurfaceChanged => {
+                    self.next_push = Instant::now() + UPDATE_INTERVAL;
+                    self.push_surfaces()
+                }
             };
             if let Err(error) = handled {
                 tracing::error!(%error, "worker protocol failed, dropping the client");
@@ -127,6 +151,8 @@ impl Worker {
             actions,
             client,
             feeds,
+            surfaces,
+            next_push,
             ..
         } = self;
         or(
@@ -143,16 +169,36 @@ impl Worker {
                         .await
                         .map_or(Wake::Disconnected, Wake::Action)
                 },
-                async {
-                    next_done(feeds).await;
-                    Wake::FeedEnded
-                },
+                or(
+                    async {
+                        next_done(feeds).await;
+                        Wake::FeedEnded
+                    },
+                    async {
+                        Timer::at(*next_push).await;
+                        any_changed(surfaces).await;
+                        Wake::SurfaceChanged
+                    },
+                ),
             ),
         )
         .await
     }
 
+    /// Sends every surface the client does not have as it is now.
+    pub(super) fn push_surfaces(&mut self) -> Result<(), CodecError> {
+        for surface in &mut self.surfaces {
+            if let Some(line) = surface.next_message()? {
+                self.out.send(Packet::Line(line));
+            }
+        }
+        Ok(())
+    }
+
     async fn on_action(&mut self, action: UiAction) -> Result<(), CodecError> {
+        // An action can name what was published before it: a menu its bar
+        // item, a `ProviderUsageAck` the bars' generation.
+        self.push_surfaces()?;
         match action {
             action @ (UiAction::ToolWake { .. }
             | UiAction::UsageFetch { .. }
@@ -362,6 +408,17 @@ impl Worker {
                 if let Some(window) = self.windows.get(&win) {
                     let _ = window.resync.send(());
                 }
+            }
+            BAR_CLICK => {
+                let BarClick { handle } = from_value(params)?;
+                self.events.report(SurfaceEvent::BarClick { handle });
+            }
+            TOAST_EVENT => {
+                let ToastEventParams { id, event } = from_value(params)?;
+                self.events.report(SurfaceEvent::Toast {
+                    id,
+                    event: event.into(),
+                });
             }
             _ => tracing::warn!(%method, "unknown client notification"),
         }

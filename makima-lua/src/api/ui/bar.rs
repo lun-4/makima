@@ -7,7 +7,6 @@ use std::fmt;
 use std::mem;
 use std::sync::Arc;
 
-use arc_swap::ArcSwap;
 use makima_agent::{AgentId, SpanStyle};
 use makima_lua_macro::{lua_fn, lua_table};
 use mlua::{FromLua, Function, Lua, RegistryKey, Result as LuaResult, Value as LuaValue};
@@ -24,6 +23,7 @@ use crate::api::util::lua_serde::{
     error_text, from_lua, from_lua_data, reject_unknown_callbacks, table_expected,
 };
 use crate::api::util::pair::{Pair, err_pair, try_pair};
+use crate::published::Published;
 use crate::runtime::committed_plugin_generation;
 
 pub(crate) const ON_CLICK_TYPE_ERR: &str = "on_click: expected a function";
@@ -137,7 +137,7 @@ pub struct BarSnapshot {
 
 /// The frontend's end of the bar items.
 #[derive(Clone)]
-pub struct BarReader(Arc<ArcSwap<BarSnapshot>>);
+pub struct BarReader(pub(crate) Arc<Published<BarSnapshot>>);
 
 impl BarReader {
     pub fn empty() -> Self {
@@ -152,11 +152,11 @@ impl BarReader {
 }
 
 /// Publishing end of the bar items, owned by the Lua thread.
-pub(crate) struct BarWriter(Arc<ArcSwap<BarSnapshot>>);
+pub(crate) struct BarWriter(Arc<Published<BarSnapshot>>);
 
 impl BarWriter {
     pub(crate) fn new() -> (Self, BarReader) {
-        let snapshot = Arc::new(ArcSwap::from_pointee(BarSnapshot::default()));
+        let snapshot = Arc::<Published<_>>::default();
         (Self(Arc::clone(&snapshot)), BarReader(snapshot))
     }
 
@@ -166,7 +166,7 @@ impl BarWriter {
 
     pub(crate) fn publish(&self, items: Vec<Arc<BarEntry>>) {
         let generation = self.generation() + 1;
-        self.0.store(Arc::new(BarSnapshot { items, generation }));
+        self.0.store(BarSnapshot { items, generation });
     }
 }
 

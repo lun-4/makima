@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
 use makima_agent::SnapshotLine;
 use makima_lua_macro::{lua_class, lua_fn};
 use mlua::{FromLua, Function, Lua, RegistryKey, Result as LuaResult, Value as LuaValue};
@@ -19,6 +18,7 @@ use crate::api::util::command::NO_UI_ERR;
 use crate::api::util::lua_serde::{from_lua_data, reject_unknown_callbacks, table_expected};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::orchestration::plugin_authority;
+use crate::published::Published;
 use crate::runtime::{
     committed_plugin_generation, current_plugin, enqueue_close_callback, loading_plugin,
     loading_plugin_generation, validate_plugin_effect,
@@ -85,7 +85,7 @@ pub enum ToastEvent {
 /// The frontend's end of the open toasts.
 #[derive(Clone)]
 pub struct ToastReader {
-    snapshot: Arc<ArcSwap<ToastSnapshot>>,
+    pub(crate) snapshot: Arc<Published<ToastSnapshot>>,
     attached: Arc<AtomicBool>,
 }
 
@@ -103,18 +103,22 @@ impl ToastReader {
     pub(crate) fn attach(&self) {
         self.attached.store(true, Ordering::Release);
     }
+
+    pub(crate) fn detach(&self) {
+        self.attached.store(false, Ordering::Release);
+    }
 }
 
 /// Publishing end of the toasts, owned by the Lua thread. Until a frontend
 /// attaches, nothing would show a toast, so `makima.ui.toast` refuses.
 pub(crate) struct ToastWriter {
-    snapshot: Arc<ArcSwap<ToastSnapshot>>,
+    snapshot: Arc<Published<ToastSnapshot>>,
     attached: Arc<AtomicBool>,
 }
 
 impl ToastWriter {
     pub(crate) fn new() -> (Self, ToastReader) {
-        let snapshot = Arc::new(ArcSwap::from_pointee(ToastSnapshot::default()));
+        let snapshot = Arc::<Published<_>>::default();
         let attached = Arc::new(AtomicBool::new(false));
         let reader = ToastReader {
             snapshot: Arc::clone(&snapshot),
@@ -125,10 +129,10 @@ impl ToastWriter {
 
     pub(crate) fn publish(&self, entries: Vec<Arc<ToastEntry>>) {
         let generation = self.snapshot.load().generation + 1;
-        self.snapshot.store(Arc::new(ToastSnapshot {
+        self.snapshot.store(ToastSnapshot {
             entries,
             generation,
-        }));
+        });
     }
 }
 

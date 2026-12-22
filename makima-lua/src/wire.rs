@@ -1,10 +1,14 @@
 //! The UI bridge over the worker protocol. The [`Worker`] turns each
-//! [`UiAction`] into protocol messages and the [`Client`] rebuilds an
-//! equivalent one from them, so a frontend cannot tell the two apart.
+//! [`UiAction`] and each changed surface into protocol messages, and the
+//! [`Client`] rebuilds equivalent actions and readers from them, so a
+//! frontend cannot tell the two apart.
 //! [`Loopback`] runs both in one process, over the real JSON line codec.
 
 mod client;
 mod convert;
+mod surface;
+#[cfg(test)]
+mod surface_tests;
 #[cfg(test)]
 mod tests;
 mod worker;
@@ -23,8 +27,11 @@ use makima_protocol::rpc::{
 };
 use serde::Serialize;
 
-use crate::UiAction;
+use crate::{EventHandle, PluginHost, ToastReader, UiAction};
 use client::Client;
+pub(crate) use surface::SurfaceEvent;
+pub use surface::Surfaces;
+use surface::{Pushed, pushed};
 use worker::Worker;
 
 const THREAD_NAME: &str = "ui-wire";
@@ -55,29 +62,78 @@ enum InProcess {
     },
 }
 
-/// Runs a host's UI actions through the worker protocol inside this process.
+/// A host as the worker serves it.
+pub struct HostEnd {
+    actions: flume::Receiver<UiAction>,
+    pushed: Vec<Box<dyn Pushed>>,
+    toasts: ToastReader,
+    events: EventHandle,
+}
+
+impl HostEnd {
+    fn new(actions: flume::Receiver<UiAction>, surfaces: &Surfaces, events: EventHandle) -> Self {
+        Self {
+            actions,
+            pushed: pushed(surfaces),
+            toasts: surfaces.toasts.clone(),
+            events,
+        }
+    }
+}
+
+impl From<&PluginHost> for HostEnd {
+    fn from(host: &PluginHost) -> Self {
+        let surfaces = Surfaces {
+            keymaps: host.keymap_reader(),
+            hints: host.hint_reader(),
+            bars: host.bar_reader(),
+            toasts: host.attach_toast_renderer(),
+        };
+        Self::new(host.ui_action_rx(), &surfaces, host.event_handle())
+    }
+}
+
+/// Runs a host's UI through the worker protocol inside this process.
 /// Dropping it disconnects the client, which fails every open request with
 /// `NO_UI_ERR`, and every later one at once.
+///
+/// Each loopback has readers of its own, so nothing of an earlier host can
+/// show up in them.
 pub struct Loopback {
     actions: flume::Receiver<UiAction>,
+    surfaces: Surfaces,
+    surface_events: flume::Sender<SurfaceEvent>,
     _attached: flume::Sender<Infallible>,
 }
 
 impl Loopback {
-    pub fn spawn(host: flume::Receiver<UiAction>) -> io::Result<Self> {
+    /// Returns once the client has every surface as it is now, so the first
+    /// frame already shows them.
+    pub fn spawn(host: impl Into<HostEnd>) -> io::Result<Self> {
+        let host = host.into();
         let (to_client, from_worker) = flume::unbounded();
         let (to_worker, from_client) = flume::unbounded();
         let (to_ui, actions) = flume::unbounded();
         let (attached, detached) = flume::bounded(0);
+        let (caught_up, ready) = flume::bounded(1);
         thread::Builder::new()
             .name(THREAD_NAME.into())
             .spawn(move || {
-                let worker = Worker::new(host, from_client, to_client);
-                let client = Client::new(from_worker, to_worker, to_ui, detached);
-                smol::block_on(async { join!(worker.serve(), client.serve()) });
+                let mut worker = Worker::new(host, from_client, to_client);
+                let mut client = Client::new(from_worker, to_worker, to_ui, detached);
+                smol::block_on(async {
+                    if let Err(error) = greet(&mut worker, &mut client).await {
+                        tracing::error!(%error, "first snapshots did not cross");
+                    }
+                    let _ = caught_up.send((client.surfaces(), client.surface_events()));
+                    join!(worker.serve(), client.serve())
+                });
             })?;
+        let (surfaces, surface_events) = ready.recv().map_err(io::Error::other)?;
         Ok(Self {
             actions,
+            surfaces,
+            surface_events,
             _attached: attached,
         })
     }
@@ -85,6 +141,24 @@ impl Loopback {
     pub fn actions(&self) -> flume::Receiver<UiAction> {
         self.actions.clone()
     }
+
+    pub fn surfaces(&self) -> Surfaces {
+        self.surfaces.clone()
+    }
+
+    /// {host} for this frontend: bar clicks and toast events travel as
+    /// protocol messages, everything else still goes to the host directly.
+    pub fn event_handle(&self, host: EventHandle) -> EventHandle {
+        EventHandle {
+            surface_events: Some(self.surface_events.clone()),
+            ..host
+        }
+    }
+}
+
+async fn greet(worker: &mut Worker, client: &mut Client) -> Result<(), CodecError> {
+    worker.push_surfaces()?;
+    client.catch_up().await
 }
 
 /// The next finished task, or never while there is none.

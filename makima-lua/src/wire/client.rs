@@ -7,24 +7,28 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{fs, io};
 
-use makima_agent::{AgentRef, SharedBuf};
-use makima_protocol::buffer::{ApplyError, BufferDiff, BufferSnapshot, BufferUpdate, splice};
+use makima_agent::{AgentRef, SharedBuf, SnapshotLine};
+use makima_protocol::buffer::{
+    ApplyError, BufferDiff, BufferSnapshot, BufferUpdate, Splice, splice,
+};
 use makima_protocol::method::{
-    UI_ACTION, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
+    BAR, BAR_CLICK, HINTS, KEYMAPS, TOAST, TOAST_EVENT, UI_ACTION, WIN_COMMAND, WIN_EVENT,
+    WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
 };
 use makima_protocol::rpc::{CodecError, Message, Notification, Request, RequestId, RpcError};
 use makima_protocol::session::{SESSION_REFUSED_CODE, SessionReply};
-use makima_protocol::ui;
 use makima_protocol::window::{
     WindowCommandParams, WindowEvent, WindowEventParams, WindowId, WindowOpen, WindowResync,
     WindowUpdate,
 };
+use makima_protocol::{key, status, ui};
 use serde::Serialize;
 use serde_json::from_value;
 use smol::future::or;
 use tempfile::TempDir;
 
 use super::convert::{list_picker, snapshot_line, win_command, wire_event};
+use super::surface::{SurfaceEvent, Surfaces};
 use super::{
     InProcess, Packet, Tasks, encode_error, encode_notification, encode_result, next_done,
     unknown_method,
@@ -40,6 +44,9 @@ pub(super) struct Client {
     windows: HashMap<WindowId, ShownWindow>,
     editor_targets: HashMap<RequestId, (Option<AgentRef>, PathBuf)>,
     tasks: Tasks<TaskDone>,
+    /// What the UI reads, which this client alone writes.
+    surfaces: Surfaces,
+    surface_events: (flume::Sender<SurfaceEvent>, flume::Receiver<SurfaceEvent>),
 }
 
 struct ShownWindow {
@@ -47,6 +54,15 @@ struct ShownWindow {
     /// The version `buf` shows, `None` while a fresh snapshot is on its way.
     version: Option<u64>,
     commands: flume::Sender<WinCommand>,
+    previous: Option<Previous>,
+}
+
+/// The lines shown before the current ones, and what turned them into those.
+/// Once the UI has moved on to the current lines, the next diff edits these
+/// instead of copying a whole buffer.
+struct Previous {
+    lines: Arc<Vec<SnapshotLine>>,
+    splices: Vec<Splice>,
 }
 
 enum TaskDone {
@@ -57,6 +73,7 @@ enum TaskDone {
 enum Wake {
     Packet(Packet),
     Task(TaskDone),
+    Surface(SurfaceEvent),
     Disconnected,
 }
 
@@ -75,17 +92,32 @@ impl Client {
             windows: HashMap::new(),
             editor_targets: HashMap::new(),
             tasks: Tasks::new(),
+            surfaces: Surfaces::empty(),
+            surface_events: flume::unbounded(),
         }
+    }
+
+    pub(super) fn surfaces(&self) -> Surfaces {
+        self.surfaces.clone()
+    }
+
+    pub(super) fn surface_events(&self) -> flume::Sender<SurfaceEvent> {
+        self.surface_events.0.clone()
+    }
+
+    /// Handles what the worker has sent so far, without waiting for more.
+    pub(super) async fn catch_up(&mut self) -> Result<(), CodecError> {
+        while let Ok(packet) = self.worker.try_recv() {
+            self.on_packet(packet).await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn serve(mut self) {
         loop {
             let handled = match self.next_wake().await {
-                Wake::Packet(Packet::Line(line)) => self.on_line(&line).await,
-                Wake::Packet(Packet::InProcess(packet)) => {
-                    self.on_in_process(packet);
-                    Ok(())
-                }
+                Wake::Packet(packet) => self.on_packet(packet).await,
+                Wake::Surface(event) => self.on_surface_event(event),
                 Wake::Task(TaskDone::Answered(line)) => line.map(|line| self.send(line)),
                 Wake::Task(TaskDone::WindowClosed(win)) => {
                     self.windows.remove(&win);
@@ -105,6 +137,7 @@ impl Client {
             worker,
             detached,
             tasks,
+            surface_events: (_, surface_events),
             ..
         } = self;
         or(
@@ -121,7 +154,12 @@ impl Client {
                         .await
                         .map_or(Wake::Disconnected, Wake::Packet)
                 },
-                async { Wake::Task(next_done(tasks).await) },
+                or(async { Wake::Task(next_done(tasks).await) }, async {
+                    surface_events
+                        .recv_async()
+                        .await
+                        .map_or(Wake::Disconnected, Wake::Surface)
+                }),
             ),
         )
         .await
@@ -136,6 +174,32 @@ impl Client {
     /// which answers its request.
     fn show(&self, action: UiAction) {
         let _ = self.ui.send(action);
+    }
+
+    async fn on_packet(&mut self, packet: Packet) -> Result<(), CodecError> {
+        match packet {
+            Packet::Line(line) => self.on_line(&line).await,
+            Packet::InProcess(packet) => {
+                self.on_in_process(packet);
+                Ok(())
+            }
+        }
+    }
+
+    fn on_surface_event(&self, event: SurfaceEvent) -> Result<(), CodecError> {
+        self.send(match event {
+            SurfaceEvent::BarClick { handle } => {
+                encode_notification(BAR_CLICK, &status::BarClick { handle })?
+            }
+            SurfaceEvent::Toast { id, event } => encode_notification(
+                TOAST_EVENT,
+                &status::ToastEventParams {
+                    id,
+                    event: event.into(),
+                },
+            )?,
+        });
+        Ok(())
     }
 
     fn on_in_process(&mut self, packet: InProcess) {
@@ -165,6 +229,22 @@ impl Client {
     fn on_notification(&mut self, notification: Notification) -> Result<(), CodecError> {
         let Notification { method, params, .. } = notification;
         match method.as_str() {
+            BAR => {
+                let bars: status::BarSnapshot = from_value(params)?;
+                self.surfaces.bars.0.store(bars.into());
+            }
+            TOAST => {
+                let toasts: status::ToastSnapshot = from_value(params)?;
+                self.surfaces.toasts.snapshot.store(toasts.into());
+            }
+            KEYMAPS => {
+                let keymaps: key::KeymapSnapshot = from_value(params)?;
+                self.surfaces.keymaps.0.store(keymaps.into());
+            }
+            HINTS => {
+                let hints: status::HintSnapshot = from_value(params)?;
+                self.surfaces.hints.0.store(hints.into());
+            }
             WIN_OPEN => self.open_window(from_value(params)?),
             WIN_UPDATE => self.update_window(from_value(params)?)?,
             WIN_COMMAND => {
@@ -336,6 +416,7 @@ impl Client {
             buf: Arc::clone(&buf),
             version: None,
             commands,
+            previous: None,
         };
         window.reset(&buffer);
         self.windows.insert(win, window);
@@ -358,7 +439,7 @@ impl Client {
         match update {
             BufferUpdate::Snapshot(snapshot) => window.reset(&snapshot),
             BufferUpdate::Diff(diff) => {
-                if let Err(error) = window.apply(&diff) {
+                if let Err(error) = window.apply(diff) {
                     tracing::warn!(%error, ?win, "asking for a fresh snapshot");
                     window.version = None;
                     let resync = encode_notification(WIN_RESYNC, &WindowResync { win })?;
@@ -372,26 +453,47 @@ impl Client {
 
 impl ShownWindow {
     fn reset(&mut self, snapshot: &BufferSnapshot) {
-        self.buf
-            .set_lines(snapshot.lines.iter().map(snapshot_line).collect());
+        self.buf.set_lines(
+            snapshot
+                .lines
+                .iter()
+                .map(|line| snapshot_line(line))
+                .collect(),
+        );
+        self.previous = None;
         self.version = Some(snapshot.version);
     }
 
     /// Ignores the diff while a snapshot is on its way: it was sent before
     /// the worker heard of the problem, and the snapshot includes it.
-    fn apply(&mut self, diff: &BufferDiff) -> Result<(), ApplyError> {
+    fn apply(&mut self, diff: BufferDiff) -> Result<(), ApplyError> {
         let Some(current) = self.version else {
             return Ok(());
         };
-        if diff.base != current {
-            return Err(ApplyError::WrongBase {
-                base: diff.base,
-                current,
-            });
+        let BufferDiff {
+            base,
+            version,
+            splices,
+        } = diff;
+        if base != current {
+            return Err(ApplyError::WrongBase { base, current });
         }
-        self.buf
-            .set_lines(splice(&self.buf.read(), &diff.splices, snapshot_line)?);
-        self.version = Some(diff.version);
+        let shown = self.buf.read();
+        let reused = self.previous.take().and_then(|previous| {
+            let mut lines = Arc::try_unwrap(previous.lines).ok()?;
+            splice(&mut lines, &previous.splices, |line| snapshot_line(line)).ok()?;
+            Some(lines)
+        });
+        let mut lines = reused.unwrap_or_else(|| shown.as_ref().clone());
+        splice(&mut lines, &splices, |line| snapshot_line(line))?;
+        // Converting most lines a second time costs more than one copy.
+        let inserted: usize = splices.iter().map(|splice| splice.insert.len()).sum();
+        self.previous = (inserted < lines.len() / 2).then_some(Previous {
+            lines: shown,
+            splices,
+        });
+        self.buf.set_lines(lines);
+        self.version = Some(version);
         Ok(())
     }
 }
@@ -452,5 +554,86 @@ impl EditorCopy {
             .inspect_err(|error| tracing::error!(%error, "edited copy is unreadable"))
             .ok()
             .filter(|content| *content != self.original)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use makima_protocol::buffer::{Line, diff};
+    use proptest::collection::vec;
+    use proptest::prelude::{any, prop_assert_eq, proptest};
+
+    use super::*;
+    use crate::wire::convert::wire_lines;
+
+    fn lines(rows: &[u8]) -> Vec<SnapshotLine> {
+        rows.iter()
+            .map(|row| SnapshotLine::plain(row.to_string()))
+            .collect()
+    }
+
+    /// A shown window and the worker's idea of it.
+    struct Fixture {
+        window: ShownWindow,
+        sent: BufferSnapshot,
+    }
+
+    impl Fixture {
+        fn new(rows: &[u8]) -> Self {
+            let sent = BufferSnapshot {
+                version: 0,
+                lines: wire_lines(&[], &lines(rows)),
+            };
+            let mut window = ShownWindow {
+                buf: Arc::new(SharedBuf::new()),
+                version: None,
+                commands: flume::unbounded().0,
+                previous: None,
+            };
+            window.reset(&sent);
+            Self { window, sent }
+        }
+
+        fn show(&mut self, rows: &[u8]) {
+            let known: &[Arc<Line>] = &self.sent.lines;
+            let next = BufferSnapshot {
+                version: self.sent.version + 1,
+                lines: wire_lines(known, &lines(rows)),
+            };
+            self.window.apply(diff(&self.sent, &next)).unwrap();
+            self.sent = next;
+        }
+    }
+
+    proptest! {
+        /// The UI may take the new lines after any update or keep drawing
+        /// older ones, which must not change under it.
+        #[test]
+        fn diffs_never_touch_the_lines_the_ui_draws(
+            updates in vec((vec(0..4u8, 0..8), any::<bool>()), 0..12),
+        ) {
+            let mut fixture = Fixture::new(&[1, 2]);
+            let mut drawn = fixture.window.buf.read();
+            let mut drawn_rows = vec![1, 2];
+            for (rows, ui_reads) in updates {
+                fixture.show(&rows);
+                prop_assert_eq!(fixture.window.buf.read(), Arc::new(lines(&rows)));
+                prop_assert_eq!(drawn.as_ref(), &lines(&drawn_rows));
+                if ui_reads {
+                    drawn = fixture.window.buf.read();
+                    drawn_rows = rows;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_ui_that_keeps_up_costs_no_copy() {
+        let mut fixture = Fixture::new(&[1, 2, 3, 4]);
+        fixture.show(&[1, 0, 3, 4]);
+        let untouched = fixture.window.buf.read()[0].spans.as_ptr();
+        fixture.show(&[1, 5, 3, 4]);
+        fixture.show(&[1, 6, 3, 4]);
+        assert_eq!(fixture.window.buf.read()[0].spans.as_ptr(), untouched);
     }
 }

@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use arc_swap::ArcSwap;
 use makima_agent::{AgentRef, SharedBuf};
 use makima_commands::{ArgumentValue, CommandArguments, ModelQuery, PositionalArgument};
 use makima_domain::id::MakimaId;
@@ -14,6 +13,7 @@ use strum::{EnumString, VariantNames};
 use crate::api::top::NoticeLevel;
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::pair::{Pair, try_pair};
+use crate::published::Published;
 
 pub(crate) use crate::ui_sink::NO_UI_ERR;
 
@@ -65,11 +65,11 @@ pub struct HintSnapshot {
 }
 
 #[derive(Clone)]
-pub struct HintReader(Arc<ArcSwap<HintSnapshot>>);
+pub struct HintReader(pub(crate) Arc<Published<HintSnapshot>>);
 
 impl HintReader {
     pub fn empty() -> Self {
-        Self(Arc::new(ArcSwap::from_pointee(HintSnapshot::default())))
+        Self(Arc::default())
     }
 
     /// Full `Arc` rather than a `Guard`: the UI keeps the last one alive to
@@ -81,13 +81,13 @@ impl HintReader {
 
 /// Publishing end of a plugin's status hints, owned by the Lua thread.
 pub(crate) struct HintWriter {
-    store: Arc<ArcSwap<HintSnapshot>>,
+    store: Arc<Published<HintSnapshot>>,
     generation: AtomicU64,
 }
 
 impl HintWriter {
     pub fn new() -> (Self, HintReader) {
-        let inner = Arc::new(ArcSwap::from_pointee(HintSnapshot::default()));
+        let inner = Arc::<Published<_>>::default();
         (
             Self {
                 store: Arc::clone(&inner),
@@ -99,10 +99,10 @@ impl HintWriter {
 
     pub fn publish(&self, entries: HintEntries) {
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        self.store.store(Arc::new(HintSnapshot {
+        self.store.store(HintSnapshot {
             entries,
             generation,
-        }));
+        });
     }
 }
 

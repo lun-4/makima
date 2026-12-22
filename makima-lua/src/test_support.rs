@@ -676,6 +676,7 @@ pub(crate) fn hostless_handle(
         tools: Arc::new(ToolRegistry::new()),
         session_options: SessionOptionCatalog::default(),
         views: FrontendViewStore::default(),
+        surface_events: None,
         command_generations: Arc::default(),
     }
 }

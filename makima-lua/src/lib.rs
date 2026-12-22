@@ -15,6 +15,7 @@ mod login_ui;
 pub mod orchestration;
 pub(crate) mod plugin_permissions;
 mod provider;
+mod published;
 mod runtime;
 pub mod session_snapshot;
 mod splash;
@@ -54,7 +55,7 @@ pub use runtime::{CommandArgumentContext, CommandArgumentLifecycle, RestoreItem,
 pub use splash::{
     SPLASH_PULL_TIMEOUT, SplashFrame, SplashPull, SplashRow, SplashStyle, VersionInfo,
 };
-pub use wire::Loopback;
+pub use wire::{Loopback, Surfaces};
 
 pub use api::completion::{
     ActiveAtToken, AtToken, AtTokenStatus, CompletionCtx, ItemSpec, active_at_token,

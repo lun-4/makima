@@ -404,8 +404,9 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     let mut warnings = startup_warnings;
     let mut teardown = Teardown::default();
     loop {
-        let ui_wire = Loopback::spawn(stack.plugin_host.ui_action_rx())
+        let ui_wire = Loopback::spawn(&stack.plugin_host)
             .context("start the UI's worker protocol loopback")?;
+        let surfaces = ui_wire.surfaces();
         let outcome = makima_ui::run(
             makima_ui::EventLoopParams {
                 cwd: cwd.clone(),
@@ -430,12 +431,12 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                 exit_on_done: cli.exit_on_done,
                 command_registry: stack.plugin_host.command_registry(),
                 session_picker,
-                keymap_reader: stack.plugin_host.keymap_reader(),
-                hint_reader: stack.plugin_host.hint_reader(),
-                bar_reader: stack.plugin_host.bar_reader(),
-                toast_reader: stack.plugin_host.attach_toast_renderer(),
+                keymap_reader: surfaces.keymaps,
+                hint_reader: surfaces.hints,
+                bar_reader: surfaces.bars,
+                toast_reader: surfaces.toasts,
                 ui_action_rx: ui_wire.actions(),
-                lua_event_handle: stack.plugin_host.event_handle(),
+                lua_event_handle: ui_wire.event_handle(stack.plugin_host.event_handle()),
                 model_policy: Arc::new(stack.config.provider.model_policy.clone()),
                 providers: Arc::clone(&stack.providers),
                 session_defaults: stack.config.session_defaults,

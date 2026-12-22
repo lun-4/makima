@@ -155,36 +155,35 @@ pub fn apply(old: &BufferSnapshot, diff: &BufferDiff) -> Result<BufferSnapshot, 
             current: old.version,
         });
     }
+    let mut lines = old.lines.clone();
+    splice(&mut lines, &diff.splices, Arc::clone)?;
     Ok(BufferSnapshot {
         version: diff.version,
-        lines: splice(&old.lines, &diff.splices, Arc::clone)?,
+        lines,
     })
 }
 
-/// {old} with {splices} applied, for a client that keeps its lines in a type
-/// of its own. {convert} runs on the inserted lines only.
-pub fn splice<T: Clone>(
-    old: &[T],
+/// Applies {splices} to {lines} in place, for a client that keeps its lines
+/// in a type of its own. {convert} runs on the inserted lines only. On an
+/// error, {lines} are as they were.
+pub fn splice<T>(
+    lines: &mut Vec<T>,
     splices: &[Splice],
     convert: impl Fn(&Arc<Line>) -> T,
-) -> Result<Vec<T>, ApplyError> {
-    let mut lines = Vec::with_capacity(old.len());
-    let mut copied = 0;
-    for splice in splices {
-        let bad_splice = ApplyError::BadSplice {
-            start: splice.start,
-        };
-        let kept = old.get(copied..splice.start).ok_or(bad_splice)?;
-        copied = splice
-            .start
-            .checked_add(splice.delete)
-            .filter(|end| *end <= old.len())
-            .ok_or(bad_splice)?;
-        lines.extend_from_slice(kept);
-        lines.extend(splice.insert.iter().map(&convert));
+) -> Result<(), ApplyError> {
+    let mut checked = 0;
+    for Splice { start, delete, .. } in splices {
+        checked = start
+            .checked_add(*delete)
+            .filter(|end| *start >= checked && *end <= lines.len())
+            .ok_or(ApplyError::BadSplice { start: *start })?;
     }
-    lines.extend_from_slice(&old[copied..]);
-    Ok(lines)
+    // Backwards, so the base line numbers of the splices left stay right.
+    for splice in splices.iter().rev() {
+        let replaced = splice.start..splice.start + splice.delete;
+        lines.splice(replaced, splice.insert.iter().map(&convert));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
