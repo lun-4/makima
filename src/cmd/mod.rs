@@ -317,8 +317,15 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
         Some(Command::Worker {
             beside_model,
             ask_trust,
+            owned,
         }) => {
-            worker::run(&cli, startup_cwd()?, beside_model.as_ref(), ask_trust)?;
+            let launch = worker::Launch {
+                cwd: startup_cwd()?,
+                beside: beside_model,
+                asks_trust: ask_trust,
+                owned,
+            };
+            worker::run(&cli, launch)?;
         }
         None => {
             tui::run(cli, startup_cwd()?)?;

@@ -43,6 +43,7 @@ use crate::{
     mesh::{Mesh, MeshError},
     projects::{self, ProjectError},
     state::{Now, State, StateError},
+    threads::{Threads, WorkerOptions},
 };
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -67,6 +68,7 @@ pub struct Options {
     pub store: Arc<dyn Store>,
     pub migration_poll: Duration,
     pub network: Network,
+    pub workers: WorkerOptions,
     pub now: Now,
 }
 
@@ -120,6 +122,7 @@ impl From<RequestError> for RpcError {
 
 pub struct Daemon {
     shared: Shared,
+    threads: Threads,
     listener: std::net::TcpListener,
     store: Arc<dyn Store>,
     migration_poll: Duration,
@@ -194,6 +197,7 @@ impl Daemon {
             store,
             migration_poll,
             network,
+            workers,
             now,
         } = options;
         let mut announcement = Announcement::lock(&state).map_err(|error| match error {
@@ -209,6 +213,7 @@ impl Daemon {
             &host_id.hostname,
             now,
         )?);
+        let threads = Threads::load(Arc::clone(&node), workers)?;
         let net = Net::start(ukai_net::Options {
             secret: node.secret(),
             relay: network.relay,
@@ -251,6 +256,7 @@ impl Daemon {
                 token: token.into(),
                 makima_version: makima_version.into(),
             },
+            threads,
             listener,
             store,
             migration_poll,
@@ -269,13 +275,20 @@ impl Daemon {
         self.shared.mesh.learn(address);
     }
 
+    /// The threads of this machine. They need [`Self::run`].
+    #[must_use]
+    pub fn threads(&self) -> Threads {
+        self.threads.clone()
+    }
+
     /// This machine's node id.
     #[must_use]
     pub fn node(&self) -> String {
         self.shared.state.node.to_string()
     }
 
-    /// Serves until `shutdown` resolves. The daemon's file goes away with it.
+    /// Serves until `shutdown` resolves, then stops every worker. The store that the workers use
+    /// has to outlive this. The daemon's file goes away with it.
     pub fn run(&self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
         let listener = TcpListener::try_from(self.listener.try_clone()?)?;
         let executor = LocalExecutor::new();
@@ -311,10 +324,12 @@ impl Daemon {
                     .or(self.shared.mesh.run())
                     .or(answer_nodes)
                     .or(self.watch_migrations())
+                    .or(self.threads.run())
                     .or(shutdown),
             ),
         );
         drop(executor);
+        smol::block_on(self.threads.shut_down());
         self.shared.mesh.close();
         self.shared.copies.settle(SETTLE_TIMEOUT);
         Ok(())

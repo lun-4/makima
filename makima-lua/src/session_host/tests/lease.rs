@@ -645,6 +645,7 @@ fn shutdown_closes_a_session_still_opening() {
         reason: OpenReason::Tab,
         in_place_of: None,
         beside: None,
+        previous: None,
     });
     let opening = entered.recv_timeout(HANG_GUARD).unwrap();
     claim.send(()).unwrap();

@@ -1297,6 +1297,10 @@ pub(crate) fn spawn_session_runner(
         .clone()
         .unwrap_or_else(|| SessionRef::from(MakimaId::generate()));
     let mailbox = mailbox.unwrap_or_else(|| SessionMailbox::new(session_ref.id()));
+    let file_write_locks = file_write_locks.unwrap_or_else(|| {
+        let state_dir = params.state_dir.as_deref();
+        Arc::new(state_dir.map_or_else(FileWriteLocks::new, FileWriteLocks::across))
+    });
     let limits = AgentLimits {
         max_concurrent_agent_turns: params.config.max_concurrent_agent_turns.max(1),
         max_agent_depth: params.config.max_agent_depth,
@@ -1562,7 +1566,7 @@ pub(crate) fn spawn_session_runner(
                         interactive_reauth: false,
                         model_policy: params.model_policy,
                         providers: params.providers,
-                        file_write_locks: file_write_locks.unwrap_or_default(),
+                        file_write_locks,
                         offload,
                         managed_turn: None,
                     },

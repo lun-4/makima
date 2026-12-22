@@ -1021,6 +1021,7 @@ fn turn_submitted_at_startup_completes_on_prepared_provider() {
             reason: OpenReason::Startup,
             in_place_of: None,
             beside: None,
+            previous: None,
         }));
         let Ok(runtime) = opened else {
             panic!("the session opens before its provider is ready");

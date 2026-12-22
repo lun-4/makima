@@ -457,6 +457,7 @@ pub(super) fn stored(id: MakimaId) -> OpenParams {
         reason: OpenReason::Tab,
         in_place_of: None,
         beside: None,
+        previous: None,
     }
 }
 

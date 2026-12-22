@@ -1,11 +1,13 @@
-//! `makima worker`: runs the sessions of one tab for the client that launched
-//! it, and ends with that client.
+//! `makima worker`: runs the sessions of one tab, or one thread of a daemon, for
+//! whoever launched it. It ends with that TUI, or with the daemon that it
+//! belongs to.
 
 use std::convert::Infallible;
 use std::env;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -22,14 +24,16 @@ use makima_config::project::{TrustAnswer, TrustQuestion};
 use makima_domain::LockExt;
 use makima_lua::session_host::{HostParams, SHUTDOWN_LIMIT, SessionHost, SystemPromptOverride};
 use makima_lua::{HostEnd, Leaving, ServedWorker};
+use makima_protocol::launch::Listening;
 use makima_providers::ModelId;
 use makima_storage::StateDir;
+use makima_storage::store::{Store, StoreStatus};
 use tracing::{error, info, warn};
 
 use super::handshake::{FromWorker, Ready, TrustReply};
 use super::stack::{Startup, build_startup_stack, initial_workspace};
 use crate::cli::Cli;
-use crate::storage_setup::open_store;
+use crate::storage_setup::{open_owned_store, open_store};
 
 /// Longer than a client tries to get back after it lost the connection.
 const ALONE_FOR: Duration = Duration::from_secs(10);
@@ -37,12 +41,27 @@ const ALONE_FOR: Duration = Duration::from_secs(10);
 const EXIT_LIMIT: Duration = SHUTDOWN_LIMIT.saturating_add(Duration::from_secs(3));
 const LAUNCHER_THREAD: &str = "launcher-watch";
 const SIGNAL_THREAD: &str = "signal-watch";
+const STORE_THREAD: &str = "store-watch";
 const LAUNCHER_GONE: &str = "whoever launched the worker is gone";
+const STORE_GONE: &str = "the daemon's store is gone";
+
+/// How a worker was launched.
+pub(super) struct Launch {
+    pub(super) cwd: PathBuf,
+    /// What a blank session starts on without a saved model.
+    pub(super) beside: Option<ModelId>,
+    /// Whoever launched it can answer the trust question.
+    pub(super) asks_trust: bool,
+    /// By a daemon, whose store it uses.
+    pub(super) owned: bool,
+}
 
 /// Whoever launched this process, on the other end of stdin and stdout.
 struct LauncherEnd {
     lines: flume::Receiver<String>,
     leaving: LeaveNow,
+    /// A daemon has the worker by now.
+    owned: Arc<AtomicBool>,
 }
 
 /// Has the worker save and release its sessions once it serves them. Before
@@ -67,6 +86,15 @@ impl LeaveNow {
         *phase = Phase::Leaving;
     }
 
+    /// Leaves, or ends the process if that takes too long. {why} is logged.
+    fn leave_in_time(&self, why: &str) {
+        info!("{why}, leaving");
+        self.leave();
+        thread::sleep(EXIT_LIMIT);
+        error!("the worker is stuck, giving up its sessions");
+        process::exit(1);
+    }
+
     /// The receiver closes when the worker is to leave.
     fn serving(&self) -> flume::Receiver<Infallible> {
         let (leaving, left) = flume::bounded(0);
@@ -82,6 +110,8 @@ impl LauncherEnd {
         let leaving = LeaveNow(Arc::new(Mutex::new(Phase::Starting)));
         let (told, lines) = flume::unbounded();
         let leave = leaving.clone();
+        let owned = Arc::<AtomicBool>::default();
+        let has_owner = Arc::clone(&owned);
         thread::Builder::new()
             .name(LAUNCHER_THREAD.into())
             .spawn(move || {
@@ -90,13 +120,16 @@ impl LauncherEnd {
                     let _ = told.send(line);
                 }
                 drop(told);
-                info!("{LAUNCHER_GONE}, leaving");
-                leave.leave();
-                thread::sleep(EXIT_LIMIT);
-                error!("the worker is stuck, giving up its sessions");
-                process::exit(1);
+                if has_owner.load(Ordering::Acquire) {
+                    return info!("{LAUNCHER_GONE}, staying with the daemon");
+                }
+                leave.leave_in_time(LAUNCHER_GONE);
             })?;
-        Ok(Self { lines, leaving })
+        Ok(Self {
+            lines,
+            leaving,
+            owned,
+        })
     }
 
     fn tell(&self, message: &FromWorker) -> Result<()> {
@@ -117,14 +150,9 @@ impl LauncherEnd {
     }
 }
 
-pub(super) fn run(
-    cli: &Cli,
-    launch_cwd: PathBuf,
-    beside: Option<&ModelId>,
-    asks: bool,
-) -> Result<()> {
+pub(super) fn run(cli: &Cli, launch: Launch) -> Result<()> {
     let launcher = LauncherEnd::watch().context("watch the launcher")?;
-    if let Err(error) = serve(cli, launch_cwd, beside, asks, &launcher) {
+    if let Err(error) = serve(cli, launch, &launcher) {
         // Said once: the launcher tells the user.
         launcher.tell(&FromWorker::Failed((&error).into()))?;
         process::exit(1);
@@ -132,16 +160,22 @@ pub(super) fn run(
     Ok(())
 }
 
-fn serve(
-    cli: &Cli,
-    launch_cwd: PathBuf,
-    beside: Option<&ModelId>,
-    asks: bool,
-    launcher: &LauncherEnd,
-) -> Result<()> {
+fn serve(cli: &Cli, launch: Launch, launcher: &LauncherEnd) -> Result<()> {
+    let Launch {
+        cwd: launch_cwd,
+        beside,
+        asks_trust,
+        owned,
+    } = launch;
     let storage = StateDir::resolve().context("resolve data directory")?;
-    // Whoever launched this opened the same store, and told its warnings.
-    open_store(&cli.storage_selection()?, &storage, &mut io::sink())?;
+    let selection = cli.storage_selection()?;
+    if owned {
+        let store = open_owned_store(&selection, &storage)?;
+        leave_with_store(store, launcher.leaving.clone()).context("watch the store")?;
+    } else {
+        // Whoever launched this opened the same store, and told its warnings.
+        open_store(&selection, &storage, &mut io::sink())?;
+    }
     let (cwd, resumed) = initial_workspace(cli, launch_cwd.clone(), &storage)?;
     if cwd != launch_cwd {
         env::set_current_dir(&cwd)
@@ -149,8 +183,8 @@ fn serve(
     }
     let tiers = model_tiers::load(&storage);
     let mut unasked = None;
-    let startup = build_startup_stack(cli, &cwd, &storage, &tiers, beside, |question| {
-        asks.then(|| {
+    let startup = build_startup_stack(cli, &cwd, &storage, &tiers, beside.as_ref(), |question| {
+        asks_trust.then(|| {
             launcher.ask_trust(question).unwrap_or_else(|error| {
                 unasked = Some(error);
                 TrustAnswer::NotNow
@@ -208,14 +242,18 @@ fn serve(
         Leaving {
             alone_for: ALONE_FOR,
             now: launcher.leaving.serving(),
+            owned: Arc::clone(&launcher.owned),
         },
     )
     .context("listen for the client")?;
     leave_on_signal(launcher.leaving.clone());
     let address = served.address();
     let told = launcher.tell(&FromWorker::Ready(Box::new(Ready {
-        port: address.port,
-        token: address.token.clone(),
+        listening: Listening {
+            port: address.port,
+            token: address.token.clone(),
+            needs_login: stack.needs_login,
+        },
         cwd,
         resumed,
         agent: config.agent,
@@ -223,7 +261,6 @@ fn serve(
         storage: config.storage,
         allowed_models: config.provider.allowed_models,
         excluded_models: config.provider.excluded_models,
-        needs_login: stack.needs_login,
         trust_question: trust.state.question().cloned(),
         notice,
         warnings,
@@ -235,6 +272,27 @@ fn serve(
     forget_launcher_output();
     served.wait();
     info!("every session is released, exiting");
+    Ok(())
+}
+
+/// Nothing is saved any more once {store} is gone, and it never comes back:
+/// whoever restarts the daemon continues the sessions in other workers. Notices
+/// also when the thread that serves the clients is stuck.
+fn leave_with_store(store: Arc<dyn Store>, leaving: LeaveNow) -> io::Result<()> {
+    thread::Builder::new()
+        .name(STORE_THREAD.into())
+        .spawn(move || {
+            smol::block_on(async {
+                loop {
+                    let changed = store.subscribe_status();
+                    if matches!(store.status(), StoreStatus::Disconnected { .. }) {
+                        return;
+                    }
+                    changed.await;
+                }
+            });
+            leaving.leave_in_time(STORE_GONE);
+        })?;
     Ok(())
 }
 

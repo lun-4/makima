@@ -1,0 +1,622 @@
+//! The threads of this machine: sessions that run in workers of the daemon.
+//!
+//! Each has at most one worker. The one that is there is used, and otherwise the next message or
+//! client starts one, which continues from the journal. `_ukai/threads/*` will be a thin layer on
+//! [`Threads`].
+
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use event_listener::{Event, EventListener};
+use futures_lite::FutureExt;
+use makima_domain::{ModelId, id::MakimaId};
+use makima_protocol::{
+    method::MODELS_CATALOG,
+    model::ModelEntry,
+    session::{OpenParams, OpenReason, OpenSession, OpenedSession, SessionLease},
+};
+use makima_storage::{
+    sessions::{OFFLOAD_DIR, SESSIONS_DIR},
+    store::{LeaseToken, OwnedSession},
+};
+use makima_store_remote::Endpoint;
+use smol::{Timer, lock::Mutex as AsyncMutex};
+use thiserror::Error;
+
+use crate::{
+    activity::{Activity, Attached},
+    launch::{LaunchRequest, Spawner, SpecError, check},
+    state::{State, StateError},
+    worker::{Channel, Worker, WorkerError},
+};
+
+/// How long a worker stays without a client and without work.
+pub const IDLE_LIMIT: Duration = Duration::from_secs(15 * 60);
+/// How long a list of models is good for.
+pub const MODELS_LIFETIME: Duration = Duration::from_secs(60 * 60);
+const SHUTDOWN_LIMIT: Duration = Duration::from_secs(40);
+/// Some providers take their time to list what they have.
+const MODELS_TIMEOUT: Duration = Duration::from_secs(60);
+pub const NO_PROVIDER: &str = "no provider configured on";
+pub const SHUTTING_DOWN: &str = "the daemon is shutting down";
+
+#[derive(Debug, Error)]
+pub enum ThreadError {
+    #[error("no thread {0}")]
+    Unknown(String),
+    #[error("{NO_PROVIDER} {0}")]
+    NoProvider(String),
+    #[error("{} is missing, and the thread works there", .0.display())]
+    MissingFolder(PathBuf),
+    #[error("{SHUTTING_DOWN}")]
+    ShuttingDown,
+    #[error("the providers of {0} did not list their models in time")]
+    ModelsTimeout(String),
+    #[error("the spawner failed: {0}")]
+    Spawner(String),
+    #[error(transparent)]
+    Spec(#[from] SpecError),
+    #[error(transparent)]
+    Worker(#[from] WorkerError),
+    #[error(transparent)]
+    State(#[from] StateError),
+}
+
+/// How the daemon starts its workers.
+pub struct WorkerOptions {
+    /// The makima program.
+    pub program: PathBuf,
+    /// The store of the sessions, which the daemon serves.
+    pub store: Endpoint,
+    /// makima's state directory.
+    pub state: PathBuf,
+    /// What every worker needs besides its project and its session's files.
+    pub paths: Vec<PathBuf>,
+    pub allowed_launchers: Vec<String>,
+    pub spawner: Arc<dyn Spawner>,
+    /// How often idle workers are looked for.
+    pub idle_poll: Duration,
+}
+
+pub struct NewThread {
+    /// `None` for a scratch thread.
+    pub project: Option<String>,
+    pub cwd: PathBuf,
+    /// `None` for the saved default of this machine.
+    pub model: Option<ModelId>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThreadInfo {
+    pub session_id: String,
+    pub project: Option<String>,
+    pub cwd: String,
+    pub state: ThreadState,
+    /// How many clients follow it.
+    pub attached: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ThreadState {
+    /// The next message or client starts a worker.
+    Resting,
+    Running {
+        pid: u32,
+        /// An agent runs a turn, or waits for the user in one.
+        working: bool,
+    },
+    /// Like `Resting`, but not as it should be.
+    Failed { reason: String },
+}
+
+/// A client's connection to a thread, which speaks the worker protocol after the hello. Lines keep
+/// their ends. Dropping it disconnects the client.
+pub struct Attachment {
+    channel: Channel,
+    _attached: Attached,
+}
+
+impl Attachment {
+    /// Ends when the worker does.
+    #[must_use]
+    pub fn from_worker(&self) -> &flume::Receiver<String> {
+        &self.channel.from_worker
+    }
+
+    #[must_use]
+    pub fn to_worker(&self) -> &flume::Sender<String> {
+        &self.channel.to_worker
+    }
+}
+
+/// Clones share the threads.
+#[derive(Clone)]
+pub struct Threads(Arc<Inner>);
+
+struct Inner {
+    state: Arc<State>,
+    workers: WorkerOptions,
+    threads: Mutex<BTreeMap<String, Arc<Thread>>>,
+    changed: Arc<Event>,
+    closing: AtomicBool,
+    models: AsyncMutex<Option<Models>>,
+}
+
+struct Models {
+    entries: Vec<ModelEntry>,
+    listed_ms: u64,
+}
+
+struct Thread {
+    owned: Mutex<OwnedSession>,
+    activity: Arc<Activity>,
+    worker: Mutex<Option<Arc<Worker>>>,
+    /// Why the last worker did not start.
+    failure: Mutex<Option<String>>,
+    /// Held while a worker starts, stops or takes a message, so none stops under a message.
+    gate: AsyncMutex<()>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Thread {
+    fn new(owned: OwnedSession, activity: Arc<Activity>) -> Self {
+        Self {
+            owned: Mutex::new(owned),
+            activity,
+            worker: Mutex::default(),
+            failure: Mutex::default(),
+            gate: AsyncMutex::default(),
+        }
+    }
+
+    fn running(&self) -> Option<Arc<Worker>> {
+        lock(&self.worker)
+            .clone()
+            .filter(|worker| worker.is_running())
+    }
+
+    fn session_id(&self) -> String {
+        lock(&self.owned).session_id.clone()
+    }
+
+    fn info(&self) -> ThreadInfo {
+        let OwnedSession {
+            session_id,
+            project,
+            cwd,
+            lease: _,
+        } = lock(&self.owned).clone();
+        let worker = lock(&self.worker).clone();
+        let failed = |reason| ThreadState::Failed { reason };
+        // A worker that the daemon stops is there until its end is recorded.
+        let state = match worker {
+            Some(worker) => worker.crash().map_or_else(
+                || ThreadState::Running {
+                    pid: worker.pid,
+                    working: self.activity.is_working(),
+                },
+                failed,
+            ),
+            None => lock(&self.failure)
+                .clone()
+                .map_or(ThreadState::Resting, failed),
+        };
+        ThreadInfo {
+            session_id,
+            project,
+            cwd,
+            state,
+            attached: self.activity.attached(),
+        }
+    }
+}
+
+impl Threads {
+    /// Blocks on the disk.
+    pub(crate) fn load(state: Arc<State>, workers: WorkerOptions) -> Result<Self, StateError> {
+        let changed = Arc::<Event>::default();
+        let threads = state.owned_sessions()?.into_iter().map(|owned| {
+            let activity = Activity::new(Arc::clone(&state.now), Arc::clone(&changed));
+            let id = owned.session_id.clone();
+            (id, Arc::new(Thread::new(owned, Arc::new(activity))))
+        });
+        let threads = Mutex::new(threads.collect());
+        Ok(Self(Arc::new(Inner {
+            state,
+            workers,
+            threads,
+            changed,
+            closing: AtomicBool::new(false),
+            models: AsyncMutex::default(),
+        })))
+    }
+
+    /// Notified whenever [`Self::list`] may say something else.
+    #[must_use]
+    pub fn changed(&self) -> EventListener {
+        self.0.changed.listen()
+    }
+
+    #[must_use]
+    pub fn list(&self) -> Vec<ThreadInfo> {
+        self.all().iter().map(|thread| thread.info()).collect()
+    }
+
+    fn all(&self) -> Vec<Arc<Thread>> {
+        lock(&self.0.threads).values().cloned().collect()
+    }
+
+    fn find(&self, session_id: &str) -> Result<Arc<Thread>, ThreadError> {
+        lock(&self.0.threads)
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| ThreadError::Unknown(session_id.to_owned()))
+    }
+
+    fn machine(&self) -> String {
+        self.0.state.name.clone()
+    }
+
+    /// Starts a thread, with a worker that waits for the first message. Returns its session id.
+    pub async fn start(&self, new: NewThread) -> Result<String, ThreadError> {
+        let NewThread {
+            project,
+            cwd,
+            model,
+        } = new;
+        let activity = self.activity();
+        let worker = self.launch(&cwd, None, Arc::clone(&activity)).await?;
+        let started = self.open_new(&worker, model).await;
+        let (session_id, lease) = match started {
+            Ok(OpenedSession {
+                session_id, lease, ..
+            }) => (session_id.to_string(), lease),
+            Err(error) => {
+                worker.stop().await;
+                return Err(error);
+            }
+        };
+        let owned = OwnedSession {
+            lease: lease.map(|lease| token(&session_id, lease)),
+            session_id: session_id.clone(),
+            project,
+            cwd: cwd.to_string_lossy().into_owned(),
+        };
+        // On disk before anything runs, so that a daemon that dies finds it again.
+        self.store(owned.clone()).await?;
+        let worker = Arc::new(worker);
+        let thread = Arc::new(Thread::new(owned, activity));
+        *lock(&thread.worker) = Some(Arc::clone(&worker));
+        let _gate = thread.gate.lock().await;
+        lock(&self.0.threads).insert(session_id.clone(), Arc::clone(&thread));
+        self.0.changed.notify(usize::MAX);
+        if self.0.closing.load(Ordering::Acquire) {
+            // `shut_down` did not see the thread.
+            worker.stop().await;
+            return Err(ThreadError::ShuttingDown);
+        }
+        worker.follow(&session_id).await?;
+        Ok(session_id)
+    }
+
+    async fn open_new(
+        &self,
+        worker: &Worker,
+        model: Option<ModelId>,
+    ) -> Result<OpenedSession, ThreadError> {
+        if worker.needs_login {
+            return Err(ThreadError::NoProvider(self.machine()));
+        }
+        let reason = match model {
+            Some(_) => OpenReason::Tab,
+            None => OpenReason::Startup,
+        };
+        let params = OpenParams {
+            session: OpenSession::New { model },
+            reason,
+            in_place_of: None,
+            beside: None,
+            previous: None,
+        };
+        Ok(worker.open(&params).await?)
+    }
+
+    /// Returns once the message is with the agent.
+    pub async fn prompt(&self, session_id: &str, text: String) -> Result<(), ThreadError> {
+        let thread = self.find(session_id)?;
+        let _gate = thread.gate.lock().await;
+        let worker = self.ensure(&thread).await?;
+        thread.activity.touch();
+        Ok(worker.prompt(session_id, text).await?)
+    }
+
+    /// Connects a client, which the others know as `client`, to a thread.
+    pub async fn attach(&self, session_id: &str, client: &str) -> Result<Attachment, ThreadError> {
+        let thread = self.find(session_id)?;
+        // First, so that the worker does not leave meanwhile.
+        let attached = thread.activity.attach();
+        let _gate = thread.gate.lock().await;
+        let worker = self.ensure(&thread).await?;
+        Ok(Attachment {
+            channel: worker.connect(client).await?,
+            _attached: attached,
+        })
+    }
+
+    /// The models of this machine's providers, listed again when `refresh` asks for it or the last
+    /// time is an hour ago.
+    pub async fn models(&self, refresh: bool) -> Result<Vec<ModelEntry>, ThreadError> {
+        let mut models = self.0.models.lock().await;
+        let now = (self.0.state.now)();
+        if let Some(known) = models.as_ref().filter(|_| !refresh)
+            && u128::from(now.saturating_sub(known.listed_ms)) < MODELS_LIFETIME.as_millis()
+        {
+            return Ok(known.entries.clone());
+        }
+        let listed = self.list_models().await;
+        match (listed, models.as_ref()) {
+            (Err(error), Some(known)) if !refresh => {
+                tracing::warn!(%error, "models not listed again, going on with the old list");
+                Ok(known.entries.clone())
+            }
+            (listed, _) => {
+                let entries = listed?;
+                *models = Some(Models {
+                    entries: entries.clone(),
+                    listed_ms: now,
+                });
+                Ok(entries)
+            }
+        }
+    }
+
+    /// Asks a worker that is there for nothing else.
+    async fn list_models(&self) -> Result<Vec<ModelEntry>, ThreadError> {
+        let cwd = &self.0.workers.state;
+        let worker = self.launch(cwd, None, self.activity()).await?;
+        let listed = if worker.needs_login {
+            Err(ThreadError::NoProvider(self.machine()))
+        } else {
+            let asked = async { Ok(worker.request(MODELS_CATALOG, &()).await?) };
+            asked
+                .or(async {
+                    Timer::after(MODELS_TIMEOUT).await;
+                    Err(ThreadError::ModelsTimeout(self.machine()))
+                })
+                .await
+        };
+        worker.stop().await;
+        listed
+    }
+
+    fn activity(&self) -> Arc<Activity> {
+        let now = Arc::clone(&self.0.state.now);
+        Arc::new(Activity::new(now, Arc::clone(&self.0.changed)))
+    }
+
+    /// Starts a worker in `cwd`, for a stored session or a new one.
+    async fn launch(
+        &self,
+        cwd: &Path,
+        session_id: Option<&str>,
+        activity: Arc<Activity>,
+    ) -> Result<Worker, ThreadError> {
+        if self.0.closing.load(Ordering::Acquire) {
+            return Err(ThreadError::ShuttingDown);
+        }
+        if !cwd.is_dir() {
+            return Err(ThreadError::MissingFolder(cwd.to_owned()));
+        }
+        let workers = &self.0.workers;
+        let request = launch_request(workers, cwd, session_id);
+        let spec = workers
+            .spawner
+            .spec(&request)
+            .map_err(ThreadError::Spawner)?;
+        check(&spec, &request, &workers.allowed_launchers)?;
+        Ok(Worker::launch(&spec, &workers.store.token, activity).await?)
+    }
+
+    /// The thread's worker, started if there is none. The caller holds the gate.
+    async fn ensure(&self, thread: &Thread) -> Result<Arc<Worker>, ThreadError> {
+        if let Some(worker) = thread.running() {
+            return Ok(worker);
+        }
+        // One that lost its connection may still be on its way out.
+        let last = lock(&thread.worker).take();
+        if let Some(last) = last {
+            last.stop().await;
+        }
+        let resumed = self.resume(thread).await;
+        *lock(&thread.failure) = resumed.as_ref().err().map(ToString::to_string);
+        self.0.changed.notify(usize::MAX);
+        resumed
+    }
+
+    async fn resume(&self, thread: &Thread) -> Result<Arc<Worker>, ThreadError> {
+        let mut owned = lock(&thread.owned).clone();
+        let session_id = owned.session_id.clone();
+        let unknown = || ThreadError::Unknown(session_id.clone());
+        let id: MakimaId = session_id.parse().map_err(|_| unknown())?;
+        let activity = Arc::clone(&thread.activity);
+        let worker = self
+            .launch(Path::new(&owned.cwd), Some(&session_id), activity)
+            .await?;
+        let opened = async {
+            if worker.needs_login {
+                return Err(ThreadError::NoProvider(self.machine()));
+            }
+            let previous = owned.lease.take().map(|lease| SessionLease {
+                token: lease.token,
+                pid: lease.pid,
+            });
+            let params = OpenParams {
+                session: OpenSession::Stored { id },
+                reason: OpenReason::Restart,
+                in_place_of: None,
+                beside: None,
+                previous,
+            };
+            let opened = worker.open(&params).await?;
+            owned.lease = opened.lease.map(|lease| token(&session_id, lease));
+            self.store(owned.clone()).await?;
+            *lock(&thread.owned) = owned;
+            thread.activity.touch();
+            Ok(worker.follow(&session_id).await?)
+        };
+        if let Err(error) = opened.await {
+            worker.stop().await;
+            return Err(error);
+        }
+        let worker = Arc::new(worker);
+        *lock(&thread.worker) = Some(Arc::clone(&worker));
+        Ok(worker)
+    }
+
+    async fn store(&self, owned: OwnedSession) -> Result<(), StateError> {
+        let state = Arc::clone(&self.0.state);
+        smol::unblock(move || state.own_session(&owned)).await
+    }
+
+    /// Forgets the lease: no worker has the session, and none is to continue it by itself.
+    async fn rest(&self, thread: &Thread) {
+        let owned = OwnedSession {
+            lease: None,
+            ..lock(&thread.owned).clone()
+        };
+        lock(&thread.owned).lease = None;
+        if let Err(error) = self.store(owned).await {
+            tracing::error!(%error, "the end of a worker is not recorded");
+        }
+    }
+
+    /// Continues what a daemon before this one left, then stops workers that nobody needs.
+    pub(crate) async fn run(&self) {
+        for thread in self.all() {
+            if lock(&thread.owned).lease.is_none() {
+                continue;
+            }
+            let threads = self.clone();
+            smol::spawn(async move {
+                let _gate = thread.gate.lock().await;
+                let Err(error) = threads.ensure(&thread).await else {
+                    return;
+                };
+                let session = thread.session_id();
+                tracing::error!(%error, session, "a thread was not continued");
+                // Another makima has it, so it is no longer ours to continue.
+                if matches!(error, ThreadError::Worker(WorkerError::Refused(_))) {
+                    threads.rest(&thread).await;
+                }
+            })
+            .detach();
+        }
+        loop {
+            Timer::after(self.0.workers.idle_poll).await;
+            for thread in self.all() {
+                if thread.activity.idle_for(IDLE_LIMIT) && thread.running().is_some() {
+                    self.retire(&thread).await;
+                }
+            }
+        }
+    }
+
+    /// Stops the thread's worker, unless somebody turned up meanwhile.
+    async fn retire(&self, thread: &Thread) {
+        // Whoever has the gate needs the worker.
+        let Some(_gate) = thread.gate.try_lock() else {
+            return;
+        };
+        let Some(worker) = thread.running() else {
+            return;
+        };
+        let session = thread.session_id();
+        // What the worker began in the meantime is on its way here.
+        if worker.settle(&session).await.is_err() || !thread.activity.idle_for(IDLE_LIMIT) {
+            return;
+        }
+        tracing::info!(
+            session,
+            pid = worker.pid,
+            "nobody needs the worker, stopping it"
+        );
+        worker.stop().await;
+        self.rest(thread).await;
+        lock(&thread.worker).take();
+        self.0.changed.notify(usize::MAX);
+    }
+
+    /// Stops every worker. Those with a turn under way go on with it when the daemon is back.
+    pub(crate) async fn shut_down(&self) {
+        self.0.closing.store(true, Ordering::Release);
+        let stops: Vec<_> = self
+            .all()
+            .into_iter()
+            .map(|thread| {
+                let threads = self.clone();
+                smol::spawn(async move {
+                    let _gate = thread.gate.lock().await;
+                    let Some(worker) = thread.running() else {
+                        return;
+                    };
+                    let working = thread.activity.is_working();
+                    worker.stop().await;
+                    if !working {
+                        threads.rest(&thread).await;
+                    }
+                    lock(&thread.worker).take();
+                })
+            })
+            .collect();
+        let stopped = async {
+            for stop in stops {
+                stop.await;
+            }
+        };
+        // Workers that are left over leave with this process.
+        stopped
+            .or(async {
+                Timer::after(SHUTDOWN_LIMIT).await;
+                tracing::error!("session workers did not stop in time");
+            })
+            .await;
+    }
+}
+
+fn token(session_id: &str, lease: SessionLease) -> LeaseToken {
+    LeaseToken {
+        session_id: session_id.to_owned(),
+        token: lease.token,
+        pid: lease.pid,
+    }
+}
+
+fn launch_request(workers: &WorkerOptions, cwd: &Path, session_id: Option<&str>) -> LaunchRequest {
+    let store = format!("--storage-server={}", workers.store.url);
+    let argv = [workers.program.as_os_str(), store.as_ref()]
+        .into_iter()
+        .chain(["worker", "--owned"].map(OsStr::new))
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+    let offload = workers.state.join(SESSIONS_DIR).join(OFFLOAD_DIR);
+    // A new session gets its id from the worker.
+    let offload = session_id.map_or_else(|| offload.clone(), |id| offload.join(id));
+    let mut paths = workers.paths.clone();
+    paths.extend([cwd.to_owned(), offload]);
+    LaunchRequest {
+        argv,
+        cwd: cwd.to_owned(),
+        paths,
+    }
+}

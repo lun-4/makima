@@ -7,6 +7,7 @@ use std::future::pending;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
@@ -125,6 +126,8 @@ pub(super) struct Worker {
 struct Attached {
     id: ClientId,
     name: String,
+    /// See [`HelloParams::owner`](makima_protocol::hello::HelloParams).
+    owner: bool,
     lines: Lines,
     out: Outbound,
     /// Counts up over all clients. 0 until the user did something here.
@@ -234,12 +237,14 @@ impl Attached {
         let Connection {
             id,
             name,
+            owner,
             lines,
             out,
         } = connection;
         Self {
             id,
             name,
+            owner,
             lines,
             out,
             activity: 0,
@@ -376,6 +381,7 @@ impl Worker {
         let connection = Connection {
             id: LOOPBACK_CLIENT,
             name: LOOPBACK_NAME.to_owned(),
+            owner: false,
             lines,
             out,
         };
@@ -401,13 +407,17 @@ impl Worker {
                 Wake::Client(index, wake) => {
                     // The others get their turn first.
                     let client = self.clients.remove(index);
-                    let id = client.id;
+                    let (id, owner) = (client.id, client.owner);
                     self.clients.push(client);
                     if !self.on_client(id, wake) {
                         let streams = self.detach(id);
                         // Otherwise they end here.
-                        if self.is_over() {
+                        if owner || self.is_over() {
                             last = streams;
+                        }
+                        if owner {
+                            tracing::info!("the owner is gone, leaving");
+                            break;
                         }
                     }
                 }
@@ -554,6 +564,12 @@ impl Worker {
 
     /// Shows a new client everything that is not about one session.
     fn attach(&mut self, connection: Connection) {
+        if connection.owner {
+            if let Some(leaving) = &self.leaving {
+                leaving.owned.store(true, Ordering::Release);
+            }
+            return self.clients.push(Attached::new(connection, &[]));
+        }
         let mut client = Attached::new(connection, &self.surfaces);
         logged(client.push_surfaces(), "a surface did not encode");
         if let Some(title) = self.title.clone() {
@@ -587,12 +603,12 @@ impl Worker {
         };
         let mut gone = self.clients.remove(index);
         self.asks.leave(id);
-        if self.clients.is_empty() {
+        if self.frontends().next().is_none() {
             self.renderer = None;
-            self.alone_since = Instant::now();
         }
+        self.alone_since = Instant::now();
         if self.active == Some(id) {
-            let next = self.clients.iter().max_by_key(|client| client.activity);
+            let next = self.frontends().max_by_key(|client| client.activity);
             self.active = next.map(|client| client.id);
             self.show_as_active();
         }
@@ -607,16 +623,24 @@ impl Worker {
         self.clients.iter_mut().find(|client| client.id == id)
     }
 
+    /// The clients that somebody may sit at.
+    fn frontends(&self) -> impl Iterator<Item = &Attached> {
+        self.clients.iter().filter(|client| !client.owner)
+    }
+
     /// Who gets what only one client can answer: the one that asked for it,
     /// or else the one that the user is at.
     fn one_client(&mut self, asked_by: Option<ClientId>) -> Option<&mut Attached> {
-        let asked_by = asked_by.filter(|id| self.clients.iter().any(|client| client.id == *id));
+        let asked_by = asked_by.filter(|id| self.frontends().any(|client| client.id == *id));
         let id = asked_by.or(self.active)?;
         self.client(id)
     }
 
     /// The user did something in {id}.
     fn mark_active(&mut self, id: ClientId) {
+        if !self.frontends().any(|client| client.id == id) {
+            return;
+        }
         self.last_activity += 1;
         let activity = self.last_activity;
         if let Some(client) = self.client(id) {
@@ -761,7 +785,7 @@ impl Worker {
                 path,
                 reply_tx,
             } => {
-                if !self.clients.is_empty() {
+                if self.frontends().next().is_some() {
                     self.open_editor(asked_by, target.as_ref(), &path, reply_tx);
                 }
                 Ok(())
@@ -921,18 +945,18 @@ impl Worker {
             orders: ordered,
             viewers: Vec::new(),
         };
-        for client in &self.clients {
+        for client in self.frontends() {
             let focus = focus && client.id == sized_by;
             feed.show(Viewer::of(client), focus, sized_by, None)?;
         }
-        let shown = self.clients.iter().map(|client| (client.id, None));
+        let shown = self.frontends().map(|client| (client.id, None)).collect();
         self.windows.insert(
             win,
             OpenWindow {
                 events,
                 orders,
                 sized_by,
-                shown: shown.collect(),
+                shown,
             },
         );
         self.feeds.push(Box::pin(async move {
@@ -1303,8 +1327,7 @@ impl Worker {
 
     /// Plugins keep what they show of a session while anybody looks at it.
     fn is_followed_by_others(&self, session_id: &str, id: ClientId) -> bool {
-        self.clients
-            .iter()
+        self.frontends()
             .any(|client| client.id != id && client.sessions.contains_key(session_id))
     }
 

@@ -512,6 +512,7 @@ fn new_session_inherits_focused_model_and_provider() {
         reason: OpenReason::Tab,
         in_place_of: None,
         beside: Some(focused.id()),
+        previous: None,
     }));
     let Ok(runtime) = opened else {
         panic!("the session opens");
@@ -1018,6 +1019,7 @@ fn deferred_blank_tab_replacement_keeps_a_tab_that_gained_a_draft() {
             reason: OpenReason::Tab,
             in_place_of: Some(current_id),
             beside: None,
+            previous: None,
         };
         event_loop.open_at(target, params);
         started.recv_timeout(HANG_GUARD).unwrap();

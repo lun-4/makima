@@ -1,0 +1,567 @@
+//! One worker process and the daemon's connection to it.
+//!
+//! The daemon is the worker's owner: the worker leaves once this connection ends. It follows the
+//! worker's session to know whether an agent works, and never answers what the agents ask, so that
+//! waits for a client.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    convert::Infallible,
+    future::{Future, pending},
+    io,
+    net::Ipv4Addr,
+    process::Stdio,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicI64, Ordering},
+    },
+    time::Duration,
+};
+
+use futures_lite::{
+    AsyncBufReadExt, AsyncWriteExt, FutureExt, StreamExt,
+    io::{AsyncRead, BufReader},
+};
+use makima_protocol::{
+    acp::{ContentBlock, PromptMeta, PromptParams, SESSION_PROMPT},
+    hello::{HelloParams, HelloResult, PROTOCOL_VERSION, WorkerToken},
+    input::{AdmissionOutcome, Admitted, InputState, TurnStatus},
+    launch::{Launched, Listening},
+    method::{
+        HELLO, SESSION_ACTIVATE, SESSION_ADMITTED, SESSION_INPUT, SESSION_OPEN, SESSION_STATE,
+        SESSION_SYNC, SHUTDOWN, SUBSCRIBE,
+    },
+    rpc::{CodecError, Message, Notification, Request, RequestId, RpcError, encode_notification},
+    session::{OpenParams, OpenedSession, SessionState, ShutdownResult},
+    subscribe::{SessionParams, SubscribeParams, SubscribeResult},
+};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use smol::{
+    Timer,
+    net::TcpStream,
+    process::{Child, ChildStdin, Command},
+};
+use thiserror::Error;
+
+use crate::{activity::Activity, launch::LaunchSpec, process::detach};
+
+/// The variable that a worker reads the token of the store from.
+const STORE_TOKEN_ENV: &str = "MAKIMA_STORAGE_TOKEN";
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+/// A worker gives its own agents, writers and plugins less than this to end.
+const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
+const KILL_TIMEOUT: Duration = Duration::from_secs(2);
+const DAEMON_NAME: &str = "daemon";
+/// Of what a worker prints, for the error when it does not start.
+const KEPT_LINES: usize = 20;
+/// Lines on their way to a client that does not read. Past that the worker waits, and drops the
+/// client in the end.
+const READ_AHEAD: usize = 64;
+
+#[derive(Debug, Error)]
+pub enum WorkerError {
+    #[error("the session worker did not start: {0}")]
+    NotStarted(String),
+    #[error("the session worker is gone")]
+    Gone,
+    #[error("the prompt was not taken: {0}")]
+    PromptRefused(String),
+    #[error("{0}")]
+    Refused(#[from] RpcError),
+    #[error(transparent)]
+    Codec(#[from] CodecError),
+    #[error("cannot reach the session worker: {0}")]
+    Io(#[from] io::Error),
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) struct Worker {
+    pub(crate) pid: u32,
+    pub(crate) needs_login: bool,
+    listening: Listening,
+    /// The worker takes its end for ours, until it knows its owner.
+    _stdin: ChildStdin,
+    kill: flume::Sender<()>,
+    /// Closes once the process is over and `status` is there.
+    gone: flume::Receiver<Infallible>,
+    status: Arc<Mutex<Option<String>>>,
+    /// The daemon ended it, so its end is no news.
+    stopping: AtomicBool,
+    control: Control,
+}
+
+type Answer = Result<Value, RpcError>;
+
+struct Control {
+    last_request: AtomicI64,
+    waiting: Arc<Waiting>,
+}
+
+/// Who waits for a line of the worker. Emptied when the connection ends, which tells them.
+#[derive(Default)]
+struct Waiting {
+    /// Dropping it ends the connection.
+    lines: Mutex<Option<flume::Sender<String>>>,
+    over: AtomicBool,
+    answers: Mutex<HashMap<RequestId, flume::Sender<Answer>>>,
+    admissions: Mutex<HashMap<RequestId, flume::Sender<AdmissionOutcome>>>,
+}
+
+impl Worker {
+    /// Starts a process and connects to it. What it is doing goes to `activity`.
+    pub(crate) async fn launch(
+        spec: &LaunchSpec,
+        store_token: &str,
+        activity: Arc<Activity>,
+    ) -> Result<Self, WorkerError> {
+        let not_started = |error: String| WorkerError::NotStarted(error);
+        let mut child = command(spec, store_token)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| not_started(format!("{}: {error}", spec.argv[0])))?;
+        let pid = child.id();
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            return Err(not_started("it has no pipes".to_owned()));
+        };
+        let printed = Arc::new(Mutex::new(VecDeque::new()));
+        smol::spawn(keep_last_lines(stderr, pid, Arc::clone(&printed))).detach();
+        let listening = match within(START_TIMEOUT, listening(stdout)).await {
+            Ok(listening) => listening,
+            Err(error) => {
+                let printed = Vec::from(lock(&printed).clone()).join("\n");
+                return Err(not_started(
+                    [error.to_string(), printed].join("\n").trim().to_owned(),
+                ));
+            }
+        };
+        let stream = within(START_TIMEOUT, dial(&listening, DAEMON_NAME, true)).await?;
+        tracing::info!(pid, port = listening.port, "session worker started");
+        let (kill, gone, status) = watch(child, pid, Arc::clone(&activity));
+        Ok(Self {
+            pid,
+            needs_login: listening.needs_login,
+            listening,
+            _stdin: stdin,
+            kill,
+            gone,
+            status,
+            stopping: AtomicBool::new(false),
+            control: Control::over(stream, activity),
+        })
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        lock(&self.status).is_none() && !self.control.waiting.over.load(Ordering::Acquire)
+    }
+
+    /// How the process ended by itself. `None` while it is there, or the daemon sees to its end.
+    pub(crate) fn crash(&self) -> Option<String> {
+        lock(&self.status)
+            .clone()
+            .filter(|_| !self.stopping.load(Ordering::Acquire))
+    }
+
+    /// Resolves once the process is over.
+    pub(crate) async fn ended(&self) {
+        let _ = self.gone.recv_async().await;
+    }
+
+    pub(crate) async fn open(&self, params: &OpenParams) -> Result<OpenedSession, WorkerError> {
+        self.control.request(SESSION_OPEN, params).await
+    }
+
+    /// Follows the session, and lets its agents run.
+    pub(crate) async fn follow(&self, session_id: &str) -> Result<(), WorkerError> {
+        let subscribe = SubscribeParams {
+            session_id: session_id.to_owned(),
+            after_ord: None,
+            log_version: None,
+            held: false,
+        };
+        let _: SubscribeResult = self.control.request(SUBSCRIBE, &subscribe).await?;
+        self.control.notify(SESSION_ACTIVATE, &named(session_id))?;
+        self.settle(session_id).await
+    }
+
+    /// Returns once everything that happened in the session so far is known here.
+    pub(crate) async fn settle(&self, session_id: &str) -> Result<(), WorkerError> {
+        self.control.request(SESSION_SYNC, &named(session_id)).await
+    }
+
+    /// Returns once an agent has the prompt.
+    pub(crate) async fn prompt(&self, session_id: &str, text: String) -> Result<(), WorkerError> {
+        let params = PromptParams {
+            session_id: session_id.to_owned(),
+            prompt: vec![ContentBlock::Text { text }],
+            meta: PromptMeta::default(),
+        };
+        match self.control.prompt(&params).await? {
+            AdmissionOutcome::Admitted(_) => self.settle(session_id).await,
+            AdmissionOutcome::Refused(reason) => Err(WorkerError::PromptRefused(reason)),
+        }
+    }
+
+    pub(crate) async fn request<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &impl Serialize,
+    ) -> Result<T, WorkerError> {
+        self.control.request(method, params).await
+    }
+
+    /// Opens a connection of its own for a client.
+    pub(crate) async fn connect(&self, client: &str) -> Result<Channel, WorkerError> {
+        let stream = within(START_TIMEOUT, dial(&self.listening, client, false)).await?;
+        Ok(Channel::over(stream))
+    }
+
+    /// Has the worker save its sessions and exit, and kills it when it does not.
+    pub(crate) async fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+        let saved = within(EXIT_TIMEOUT, async {
+            self.control.request::<ShutdownResult>(SHUTDOWN, &()).await
+        });
+        match saved.await {
+            Ok(ShutdownResult { unsaved, .. }) => {
+                for notice in unsaved {
+                    tracing::error!(pid = self.pid, notice, "a session worker lost records");
+                }
+            }
+            Err(error) => tracing::warn!(pid = self.pid, %error, "session worker not saved"),
+        }
+        self.control.waiting.hang_up();
+        let over = async {
+            self.ended().await;
+            true
+        };
+        if over.or(after(EXIT_TIMEOUT)).await {
+            return;
+        }
+        tracing::error!(pid = self.pid, "a session worker was stuck and is killed");
+        let _ = self.kill.try_send(());
+        self.ended()
+            .or(async {
+                after(KILL_TIMEOUT).await;
+            })
+            .await;
+    }
+}
+
+async fn after(limit: Duration) -> bool {
+    Timer::after(limit).await;
+    false
+}
+
+async fn within<T, E: From<io::Error>>(
+    limit: Duration,
+    work: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    work.or(async {
+        Timer::after(limit).await;
+        Err(io::Error::from(io::ErrorKind::TimedOut).into())
+    })
+    .await
+}
+
+fn named(session_id: &str) -> SessionParams {
+    SessionParams {
+        session_id: session_id.to_owned(),
+    }
+}
+
+fn command(spec: &LaunchSpec, store_token: &str) -> Command {
+    let mut command = std::process::Command::new(&spec.argv[0]);
+    command
+        .args(&spec.argv[1..])
+        .envs(&spec.env)
+        .env(STORE_TOKEN_ENV, store_token)
+        .current_dir(&spec.cwd);
+    detach(&mut command);
+    command.into()
+}
+
+/// Waits until the worker tells where it listens.
+async fn listening(stdout: impl AsyncRead + Unpin) -> io::Result<Listening> {
+    let mut lines = BufReader::new(stdout).lines();
+    while let Some(line) = lines.next().await {
+        match serde_json::from_str(&line?) {
+            Ok(Launched::Ready(listening)) => return Ok(listening),
+            Ok(Launched::Failed { chain }) => return Err(io::Error::other(chain.join(": "))),
+            // A plugin may print while it loads.
+            Ok(Launched::Other) | Err(_) => {}
+        }
+    }
+    Err(io::Error::other("it ended before it was ready"))
+}
+
+async fn keep_last_lines(
+    output: impl AsyncRead + Unpin,
+    pid: u32,
+    kept: Arc<Mutex<VecDeque<String>>>,
+) {
+    let mut lines = BufReader::new(output).lines();
+    while let Some(Ok(line)) = lines.next().await {
+        tracing::warn!(pid, line, "a session worker printed");
+        let mut kept = lock(&kept);
+        if kept.len() == KEPT_LINES {
+            kept.pop_front();
+        }
+        kept.push_back(line);
+    }
+}
+
+type Watched = (
+    flume::Sender<()>,
+    flume::Receiver<Infallible>,
+    Arc<Mutex<Option<String>>>,
+);
+
+/// Waits for the end of the process in a task of its own.
+fn watch(mut child: Child, pid: u32, activity: Arc<Activity>) -> Watched {
+    let (kill, killed) = flume::bounded(1);
+    let (going, gone) = flume::bounded(0);
+    let status = Arc::new(Mutex::new(None));
+    let known = Arc::clone(&status);
+    smol::spawn(async move {
+        let over = child.status();
+        let killing = async {
+            if killed.recv_async().await.is_ok()
+                && let Err(error) = child.kill()
+            {
+                tracing::warn!(pid, %error, "a session worker was not killed");
+            }
+            pending().await
+        };
+        let ended = over
+            .or(killing)
+            .await
+            .map_or_else(|error| error.to_string(), |status| status.to_string());
+        tracing::info!(pid, status = ended, "session worker exited");
+        *lock(&known) = Some(ended);
+        drop(going);
+        activity.worker_ended();
+    })
+    .detach();
+    (kill, gone, status)
+}
+
+/// A connection after the hello.
+async fn dial(listening: &Listening, client: &str, owner: bool) -> Result<Socket, WorkerError> {
+    let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, listening.port)).await?;
+    stream.set_nodelay(true)?;
+    let mut socket = Socket {
+        reader: BufReader::new(stream.clone()),
+        writer: stream,
+    };
+    let hello = HelloParams {
+        protocol_version: PROTOCOL_VERSION,
+        token: WorkerToken(listening.token.0.clone()),
+        client: client.to_owned(),
+        owner,
+    };
+    let id = RequestId::Number(0);
+    let request = Request::new(id, HELLO, &hello).map_err(CodecError::from)?;
+    let line = Message::Request(request).encode()?;
+    socket.writer.write_all(line.as_bytes()).await?;
+    let mut answer = String::new();
+    if socket.reader.read_line(&mut answer).await? == 0 {
+        return Err(WorkerError::Gone);
+    }
+    let Message::Response(response) = Message::decode(&answer)? else {
+        return Err(WorkerError::Gone);
+    };
+    let HelloResult { .. } = response.into_result()?;
+    Ok(socket)
+}
+
+struct Socket {
+    reader: BufReader<TcpStream>,
+    writer: TcpStream,
+}
+
+/// The lines of one connection both ways. It ends when `to_worker` is dropped, and `from_worker`
+/// ends with it.
+pub(crate) struct Channel {
+    pub(crate) from_worker: flume::Receiver<String>,
+    pub(crate) to_worker: flume::Sender<String>,
+}
+
+impl Channel {
+    fn over(socket: Socket) -> Self {
+        let Socket {
+            mut reader,
+            mut writer,
+        } = socket;
+        let (read, from_worker) = flume::bounded(READ_AHEAD);
+        let (to_worker, lines) = flume::unbounded::<String>();
+        let reading = async move {
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line).await {
+                    Ok(1..) if line.ends_with('\n') => {}
+                    _ => return,
+                }
+                if read.send_async(line).await.is_err() {
+                    return pending().await;
+                }
+            }
+        };
+        let writing = async move {
+            while let Ok(line) = lines.recv_async().await {
+                if writer.write_all(line.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+            let _ = writer.close().await;
+        };
+        smol::spawn(reading.or(writing)).detach();
+        Self {
+            from_worker,
+            to_worker,
+        }
+    }
+}
+
+impl Control {
+    fn over(socket: Socket, activity: Arc<Activity>) -> Self {
+        let Channel {
+            from_worker,
+            to_worker,
+        } = Channel::over(socket);
+        let waiting = Arc::new(Waiting {
+            lines: Mutex::new(Some(to_worker)),
+            ..Waiting::default()
+        });
+        let known = Arc::clone(&waiting);
+        smol::spawn(async move {
+            while let Ok(line) = from_worker.recv_async().await {
+                if let Err(error) = known.on_line(&line, &activity) {
+                    tracing::warn!(%error, "a line of a session worker was not understood");
+                }
+            }
+            known.end();
+            activity.worker_ended();
+        })
+        .detach();
+        Self {
+            last_request: AtomicI64::new(0),
+            waiting,
+        }
+    }
+
+    fn send(&self, line: String) -> Result<(), WorkerError> {
+        let lines = lock(&self.waiting.lines);
+        let lines = lines.as_ref().ok_or(WorkerError::Gone)?;
+        lines.send(line).map_err(|_| WorkerError::Gone)
+    }
+
+    fn notify(&self, method: &str, params: &impl Serialize) -> Result<(), WorkerError> {
+        self.send(encode_notification(method, params)?)
+    }
+
+    fn encode(
+        &self,
+        method: &str,
+        params: &impl Serialize,
+    ) -> Result<(RequestId, String), WorkerError> {
+        let id = RequestId::Number(self.last_request.fetch_add(1, Ordering::Relaxed) + 1);
+        let request = Request::new(id.clone(), method, params).map_err(CodecError::from)?;
+        Ok((id, Message::Request(request).encode()?))
+    }
+
+    async fn request<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &impl Serialize,
+    ) -> Result<T, WorkerError> {
+        let (id, line) = self.encode(method, params)?;
+        let answer = self.waiting.wait_for(&self.waiting.answers, id)?;
+        self.send(line)?;
+        let value = answer.recv_async().await.map_err(|_| WorkerError::Gone)??;
+        Ok(serde_json::from_value(value).map_err(CodecError::from)?)
+    }
+
+    /// The answer to a prompt comes at the end of its turn, so nobody waits for that.
+    async fn prompt(&self, params: &PromptParams) -> Result<AdmissionOutcome, WorkerError> {
+        let (id, line) = self.encode(SESSION_PROMPT, params)?;
+        let admitted = self.waiting.wait_for(&self.waiting.admissions, id)?;
+        self.send(line)?;
+        admitted.recv_async().await.map_err(|_| WorkerError::Gone)
+    }
+}
+
+impl Waiting {
+    fn wait_for<T>(
+        &self,
+        waiting: &Mutex<HashMap<RequestId, flume::Sender<T>>>,
+        id: RequestId,
+    ) -> Result<flume::Receiver<T>, WorkerError> {
+        let (reply, answer) = flume::bounded(1);
+        let mut waiting = lock(waiting);
+        // Under the lock: `end` empties the map after it said so.
+        if self.over.load(Ordering::Acquire) {
+            return Err(WorkerError::Gone);
+        }
+        waiting.insert(id, reply);
+        Ok(answer)
+    }
+
+    fn hang_up(&self) {
+        lock(&self.lines).take();
+    }
+
+    fn end(&self) {
+        self.over.store(true, Ordering::Release);
+        lock(&self.answers).clear();
+        lock(&self.admissions).clear();
+    }
+
+    fn on_line(&self, line: &str, activity: &Activity) -> Result<(), CodecError> {
+        match Message::decode(line)? {
+            Message::Notification(Notification { method, params, .. }) => match method.as_str() {
+                SESSION_INPUT => {
+                    let input: InputState = serde_json::from_value(params)?;
+                    let queued = !input.held && !input.queue.is_empty();
+                    let works = input.status != TurnStatus::Idle || queued;
+                    activity.agent(input.agent, works && !input.lifecycle.is_over());
+                }
+                SESSION_ADMITTED => {
+                    let admitted: Admitted = serde_json::from_value(params)?;
+                    if let Some(reply) = lock(&self.admissions).remove(&admitted.request) {
+                        let _ = reply.send(admitted.outcome);
+                    }
+                }
+                SESSION_STATE => {
+                    let state: SessionState = serde_json::from_value(params)?;
+                    if let Some(end) = state.ended {
+                        tracing::warn!(session = state.session_id, ?end, "a thread was stopped");
+                        // The worker saves nothing any more, so it goes.
+                        self.hang_up();
+                    }
+                }
+                _ => {}
+            },
+            Message::Response(response) => {
+                let reply = response
+                    .id
+                    .as_ref()
+                    .and_then(|id| lock(&self.answers).remove(id));
+                if let Some(reply) = reply {
+                    let _ = reply.send(response.into_result());
+                }
+            }
+            // Agents ask every client. The daemon is none that could answer.
+            Message::Request(_) => {}
+        }
+        Ok(())
+    }
+}

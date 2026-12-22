@@ -90,6 +90,12 @@ struct Door {
     finished: flume::Receiver<Infallible>,
 }
 
+/// What a client said of itself.
+struct Admitted {
+    name: String,
+    owner: bool,
+}
+
 #[derive(Debug, Error)]
 pub(super) enum DialError {
     /// Trying again would change nothing.
@@ -187,21 +193,22 @@ impl Door {
             let _ = stream.set_nodelay(true);
             self.greet(&mut reader, &mut writer, id).await
         });
-        let name = match greeting.await {
-            Ok(Some(name)) => name,
+        let Admitted { name, owner } = match greeting.await {
+            Ok(Some(admitted)) => admitted,
             Ok(None) => return hang_up(writer, reader, self.limits.linger).await,
             Err(error) => {
                 return tracing::debug!(%error, client = id.0, "client left before its hello");
             }
         };
         drop(slot);
-        tracing::info!(client = id.0, name, "client connected");
+        tracing::info!(client = id.0, name, owner, "client connected");
         let limits = self.limits;
         let (lines, out, carrying) = carry(reader, writer, limits);
         let unclaimed = out.clone();
         let connection = Connection {
             id,
             name,
+            owner,
             lines,
             out,
         };
@@ -224,7 +231,7 @@ impl Door {
         reader: &mut (impl AsyncBufRead + Unpin),
         writer: &mut (impl AsyncWrite + Unpin),
         id: ClientId,
-    ) -> io::Result<Option<String>> {
+    ) -> io::Result<Option<Admitted>> {
         let hello = match read_frame(reader, MAX_HELLO_BYTES).await {
             Ok(Some(line)) => self.admit(&line),
             Ok(None) => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -233,13 +240,13 @@ impl Door {
                 Err((None, HelloRefusal::HelloRequired))
             }
         };
-        let (answer, name) = match hello {
-            Ok((request, name)) => {
+        let (answer, admitted) = match hello {
+            Ok((request, admitted)) => {
                 let result = HelloResult {
                     protocol_version: PROTOCOL_VERSION,
                     client: id,
                 };
-                (encode_result(request, &result), Some(name))
+                (encode_result(request, &result), Some(admitted))
             }
             Err((request, refusal)) => {
                 // Never what it sent: that can be a token.
@@ -251,11 +258,14 @@ impl Door {
         let answer = answer.map_err(io::Error::other)?;
         writer.write_all(answer.as_bytes()).await?;
         writer.flush().await?;
-        Ok(name)
+        Ok(admitted)
     }
 
-    /// The request to answer and the client's name.
-    fn admit(&self, line: &str) -> Result<(RequestId, String), (Option<RequestId>, HelloRefusal)> {
+    /// The request to answer and who made it.
+    fn admit(
+        &self,
+        line: &str,
+    ) -> Result<(RequestId, Admitted), (Option<RequestId>, HelloRefusal)> {
         let Ok(Message::Request(request)) = Message::decode(line) else {
             return Err((None, HelloRefusal::HelloRequired));
         };
@@ -273,7 +283,11 @@ impl Door {
         if hello.protocol_version != PROTOCOL_VERSION {
             return Err((Some(id), HelloRefusal::UnsupportedProtocolVersion));
         }
-        Ok((id, hello.client))
+        let admitted = Admitted {
+            name: hello.client,
+            owner: hello.owner,
+        };
+        Ok((id, admitted))
     }
 }
 
@@ -312,6 +326,7 @@ impl Dialer {
             protocol_version: PROTOCOL_VERSION,
             token: self.address.token.clone(),
             client: self.name.clone(),
+            owner: false,
         };
         let request = Request::new(HELLO_ID, HELLO, &hello).map_err(CodecError::from)?;
         let line = Message::Request(request).encode()?;

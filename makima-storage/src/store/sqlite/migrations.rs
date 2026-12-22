@@ -1,17 +1,40 @@
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use super::connection::prepare_file;
+use super::upgrade::{Disk, check_space, snapshot};
 use crate::store::StoreError;
 
-pub(super) type Migration = fn(&Transaction) -> rusqlite::Result<()>;
+type Change = fn(&Transaction) -> rusqlite::Result<()>;
+
+pub(super) struct Migration {
+    pub(super) run: Change,
+    /// The table that is written anew, which can take as much disk space again.
+    pub(super) rewrites: Option<&'static str>,
+}
+
+impl Migration {
+    pub(super) const fn new(run: Change) -> Self {
+        Self {
+            run,
+            rewrites: None,
+        }
+    }
+
+    pub(super) const fn rewriting(table: &'static str, run: Change) -> Self {
+        Self {
+            run,
+            rewrites: Some(table),
+        }
+    }
+}
 
 /// `MIGRATIONS[i]` moves `user_version` from `i` to `i + 1`.
 pub(super) const MIGRATIONS: &[Migration] = &[
-    initial_schema,
-    rewriting_phase,
-    imported_logs,
-    deleted_sessions,
-    deleted_by,
+    Migration::new(initial_schema),
+    Migration::rewriting("sessions", rewriting_phase),
+    Migration::new(imported_logs),
+    Migration::new(deleted_sessions),
+    Migration::new(deleted_by),
 ];
 
 const INITIAL_SCHEMA: &str = "
@@ -187,6 +210,14 @@ fn refuse_newer(found: u32, supported: u32) -> Result<(), StoreError> {
 /// Brings the file to this build's schema. A file from a newer makima is
 /// refused before anything in it changes.
 pub(super) fn migrate(conn: &mut Connection, migrations: &[Migration]) -> Result<(), StoreError> {
+    migrate_on(conn, migrations, &Disk::REAL)
+}
+
+pub(super) fn migrate_on(
+    conn: &mut Connection,
+    migrations: &[Migration],
+    disk: &Disk,
+) -> Result<(), StoreError> {
     let supported = version_after(migrations);
     let current = user_version(conn)?;
     refuse_newer(current, supported)?;
@@ -197,18 +228,28 @@ pub(super) fn migrate(conn: &mut Connection, migrations: &[Migration]) -> Result
         prepare_file(conn)?;
     }
     conn.pragma_update(None, "foreign_keys", false)?;
-    let migrated = run_migrations(conn, migrations);
+    let migrated = run_migrations(conn, migrations, disk);
     conn.pragma_update(None, "foreign_keys", true)?;
     migrated
 }
 
-fn run_migrations(conn: &mut Connection, migrations: &[Migration]) -> Result<(), StoreError> {
+fn run_migrations(
+    conn: &mut Connection,
+    migrations: &[Migration],
+    disk: &Disk,
+) -> Result<(), StoreError> {
     let supported = version_after(migrations);
     let tx = Transaction::new(conn, TransactionBehavior::Immediate)?;
     let found = user_version(&tx)?;
     refuse_newer(found, supported)?;
-    for migration in &migrations[found as usize..] {
-        migration(&tx)?;
+    let pending = &migrations[found as usize..];
+    // Nobody else writes from here on, so the file is as the snapshot has it.
+    if found > 0 && !pending.is_empty() {
+        check_space(&tx, pending, disk)?;
+        snapshot(&tx, found, disk);
+    }
+    for migration in pending {
+        (migration.run)(&tx)?;
     }
     tx.pragma_update(None, "user_version", supported)?;
     Ok(tx.commit()?)
@@ -296,7 +337,7 @@ mod tests {
         prepare_file(&conn).unwrap();
         let tx = Transaction::new(&mut conn, TransactionBehavior::Immediate).unwrap();
         for migration in &MIGRATIONS[..version as usize] {
-            migration(&tx).unwrap();
+            (migration.run)(&tx).unwrap();
         }
         tx.execute_batch(rows).unwrap();
         tx.pragma_update(None, "user_version", version).unwrap();

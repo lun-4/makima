@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+
 /// Held for as long as the operation runs. Dropping it releases the lock.
 #[derive(Debug)]
 pub struct Lock {
@@ -124,6 +126,67 @@ impl Lock {
     }
 }
 
+/// Locks on things that other programs replace or delete, so that the lock
+/// cannot be on the thing itself. Each key has a small file in one directory,
+/// for as long as somebody holds its lock.
+#[derive(Debug, Clone)]
+pub struct KeyedLocks {
+    dir: PathBuf,
+}
+
+/// Dropping it releases the key.
+#[derive(Debug)]
+pub struct KeyLock {
+    lock: Lock,
+    path: PathBuf,
+}
+
+impl KeyedLocks {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    /// Takes the lock of {key} without waiting. Blocks on the disk.
+    pub fn acquire(&self, key: &Path) -> Result<KeyLock, LockError> {
+        let name = Sha256::digest(key.as_os_str().as_encoded_bytes());
+        let path = self.dir.join(format!("{name:x}"));
+        loop {
+            let lock = Lock::acquire(&path)?;
+            // Whoever had the lock before may have deleted this file since.
+            if is_at(&lock._file, &path) {
+                return Ok(KeyLock { lock, path });
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_at(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), fs::metadata(path)) {
+        (Ok(ours), Ok(there)) => (ours.dev(), ours.ino()) == (there.dev(), there.ino()),
+        _ => false,
+    }
+}
+
+/// Lock files stay where they are: an open file cannot be replaced.
+#[cfg(not(unix))]
+fn is_at(_file: &File, _path: &Path) -> bool {
+    true
+}
+
+impl Drop for KeyLock {
+    fn drop(&mut self) {
+        // While the lock is ours, so that nobody else has this file.
+        #[cfg(unix)]
+        let _ = fs::remove_file(&self.path);
+        // A child that was just forked still has the file open.
+        if let Err(error) = self.lock._file.unlock() {
+            tracing::warn!(%error, path = %self.path.display(), "lock not released before its file closes");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
@@ -204,6 +267,20 @@ mod tests {
 
         fs::write(&path, "left by an earlier process").unwrap();
         Lock::acquire(&path).expect("file existence does not mean the lock is held");
+    }
+
+    #[test]
+    fn keys_are_locked_apart_and_leave_no_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let locks = KeyedLocks::new(dir.path().join("keys"));
+        let first = locks.acquire(Path::new("/a")).unwrap();
+        let second = locks.acquire(Path::new("/b")).unwrap();
+        let error = locks.acquire(Path::new("/a")).expect_err("held");
+        assert!(matches!(error, LockError::Held { .. }), "got: {error}");
+        drop((first, second));
+        locks.acquire(Path::new("/a")).unwrap();
+        #[cfg(unix)]
+        assert_eq!(fs::read_dir(dir.path().join("keys")).unwrap().count(), 0);
     }
 
     #[test]

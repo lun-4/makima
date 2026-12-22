@@ -1,0 +1,175 @@
+//! What a worker is started with, and the checks before it is.
+//!
+//! A spawner turns a request into a spec, for example to put the worker into a sandbox. The checks
+//! catch mistakes in what it says. They prove nothing about what its launcher does.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+use makima_storage::paths::normalize_path;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// How the setting names makima itself, wherever its program is.
+pub const MAKIMA_LAUNCHER: &str = "makima";
+
+/// What a worker needs to run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LaunchRequest {
+    /// Runs the worker without a sandbox. The program comes first.
+    pub argv: Vec<String>,
+    pub cwd: PathBuf,
+    /// Everything it reads or writes, apart from the store.
+    pub paths: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LaunchSpec {
+    pub argv: Vec<String>,
+    /// On top of the daemon's own environment.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    pub cwd: PathBuf,
+    pub mounts: Vec<Mount>,
+    pub network: NetworkAccess,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Mount {
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkAccess {
+    Host,
+    None,
+}
+
+#[derive(Debug, Error, Eq, PartialEq)]
+pub enum SpecError {
+    #[error("the spawner names no program to start")]
+    Empty,
+    #[error("the spawner wants to start '{0}', which `allowed_launchers` does not list")]
+    Launcher(String),
+    #[error("the spawner leaves out {}, which the worker needs", .0.display())]
+    Mount(PathBuf),
+    #[error("the spawner gives the worker no network, which it needs for the daemon and the model")]
+    Network,
+}
+
+pub trait Spawner: Send + Sync {
+    /// The error is for the user.
+    fn spec(&self, request: &LaunchRequest) -> Result<LaunchSpec, String>;
+}
+
+/// Starts workers as they are, without a sandbox.
+pub struct NativeSpawner;
+
+impl Spawner for NativeSpawner {
+    fn spec(&self, request: &LaunchRequest) -> Result<LaunchSpec, String> {
+        let LaunchRequest { argv, cwd, paths } = request.clone();
+        Ok(LaunchSpec {
+            argv,
+            env: BTreeMap::new(),
+            cwd,
+            mounts: paths.into_iter().map(|path| Mount { path }).collect(),
+            network: NetworkAccess::Host,
+        })
+    }
+}
+
+/// Refuses a spec that a worker cannot run with, or whose launcher is not in `allowed`.
+pub(crate) fn check(
+    spec: &LaunchSpec,
+    request: &LaunchRequest,
+    allowed: &[String],
+) -> Result<(), SpecError> {
+    let program = spec.argv.first().ok_or(SpecError::Empty)?;
+    let launcher = if request.argv.first() == Some(program) {
+        MAKIMA_LAUNCHER.into()
+    } else {
+        Path::new(program)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+    };
+    if !allowed.iter().any(|allowed| *allowed == launcher) {
+        return Err(SpecError::Launcher(program.clone()));
+    }
+    let mounts: Vec<PathBuf> = spec
+        .mounts
+        .iter()
+        .map(|mount| normalize_path(&mount.path))
+        .collect();
+    let missing = request.paths.iter().find(|path| {
+        let path = normalize_path(path);
+        !mounts.iter().any(|mount| path.starts_with(mount))
+    });
+    if let Some(path) = missing {
+        return Err(SpecError::Mount(path.clone()));
+    }
+    match spec.network {
+        NetworkAccess::Host => Ok(()),
+        NetworkAccess::None => Err(SpecError::Network),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    fn request() -> LaunchRequest {
+        LaunchRequest {
+            argv: vec!["/opt/makima/bin/makima".to_owned(), "worker".to_owned()],
+            cwd: "/home/me/app".into(),
+            paths: vec!["/home/me/app".into(), "/home/me/.config/makima".into()],
+        }
+    }
+
+    fn allowed() -> Vec<String> {
+        vec![MAKIMA_LAUNCHER.to_owned(), "bwrap".to_owned()]
+    }
+
+    fn checked(change: impl FnOnce(&mut LaunchSpec)) -> Result<(), SpecError> {
+        let request = request();
+        let mut spec = NativeSpawner.spec(&request).unwrap();
+        change(&mut spec);
+        check(&spec, &request, &allowed())
+    }
+
+    fn mount(path: &str) -> Mount {
+        Mount { path: path.into() }
+    }
+
+    #[test_case(|_| {} ; "native")]
+    #[test_case(|spec| spec.argv.insert(0, "bwrap".to_owned()) ; "listed_launcher")]
+    #[test_case(|spec| spec.argv.insert(0, "/usr/bin/bwrap".to_owned()) ; "listed_launcher_by_path")]
+    #[test_case(|spec| spec.mounts = vec![mount("/home/me")] ; "parent_folder")]
+    fn a_spec_that_covers_everything_passes(change: fn(&mut LaunchSpec)) {
+        assert_eq!(checked(change), Ok(()));
+    }
+
+    #[test_case(|spec| spec.argv.clear(), SpecError::Empty ; "nothing")]
+    #[test_case(|spec| spec.argv.insert(0, "docker".to_owned()), SpecError::Launcher("docker".to_owned()) ; "unknown_launcher")]
+    #[test_case(|spec| spec.argv[0] = "/tmp/makima2".to_owned(), SpecError::Launcher("/tmp/makima2".to_owned()) ; "another_program")]
+    #[test_case(|spec| drop(spec.mounts.pop()), SpecError::Mount("/home/me/.config/makima".into()) ; "missing_mount")]
+    #[test_case(|spec| spec.mounts = vec![mount("/home/me/a"), mount("/home/me/.config")], SpecError::Mount("/home/me/app".into()) ; "same_prefix_of_a_name")]
+    #[test_case(|spec| spec.mounts = vec![mount("/home/me/x/../../you")], SpecError::Mount("/home/me/app".into()) ; "mount_that_leads_elsewhere")]
+    #[test_case(|spec| spec.network = NetworkAccess::None, SpecError::Network ; "no_network")]
+    fn a_spec_that_cannot_work_is_refused(change: fn(&mut LaunchSpec), why: SpecError) {
+        assert_eq!(checked(change), Err(why));
+    }
+
+    #[test]
+    fn makima_itself_has_to_be_allowed_too() {
+        let request = request();
+        let spec = NativeSpawner.spec(&request).unwrap();
+        let refused = check(&spec, &request, &["bwrap".to_owned()]);
+        assert_eq!(refused, Err(SpecError::Launcher(request.argv[0].clone())));
+    }
+}

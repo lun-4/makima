@@ -59,6 +59,11 @@ pub struct HelloParams {
     pub token: WorkerToken,
     /// What other clients call this one, as in "answered on phone".
     pub client: String,
+    /// The daemon that the worker belongs to. From here on the worker goes
+    /// with this client, not with whoever launched it. It only watches: nobody
+    /// sits at it, so nothing is drawn there and no plugin asks it anything.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +116,7 @@ mod tests {
             protocol_version: 1,
             token: WorkerToken(TOKEN.into()),
             client: "tui".into(),
+            owner: false,
         }
     }
 

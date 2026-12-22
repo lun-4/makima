@@ -14,6 +14,7 @@ pub mod frontend;
 pub mod hello;
 pub mod input;
 pub mod key;
+pub mod launch;
 pub mod login;
 pub mod mcp;
 pub mod method;

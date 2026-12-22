@@ -29,7 +29,7 @@ use makima_storage::{
     session_state::StoredTurnOutcome, session_state::StoredTurnProvenance,
     session_state::StoredTurnResult, session_state::StoredTurnStatus, sessions::HistorySnapshot,
     sessions::Session, sessions::SessionError, sessions::SessionRecord, sessions::next_epoch,
-    store::StoreError,
+    store::LeaseToken, store::StoreError,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -107,20 +107,23 @@ pub fn open_session(
     model: OpenModel<'_>,
     resume_cwd: Option<&str>,
 ) -> Result<SessionOpening, OpenSessionError> {
-    claim_source(storage, source, resume_cwd)?.into_opening(model)
+    claim_source(storage, source, resume_cwd, None)?.into_opening(model)
 }
 
-/// Claims the session's lease and loads it. Blocks on the store.
+/// Claims the session's lease and loads it. Whoever takes over from the owner
+/// of {previous} need not wait for that lease to lapse. Blocks on the store.
 pub fn claim_source(
     storage: &StateDir,
     source: SessionSource,
     resume_cwd: Option<&str>,
+    previous: Option<&LeaseToken>,
 ) -> Result<ClaimedSource, OpenSessionError> {
     let id = match &source {
         SessionSource::Existing(id) => *id,
         SessionSource::New(seed) | SessionSource::ExistingOrNew(seed) => seed.id,
     };
-    let lease = session_lock::claim(storage, &id)?.ok_or(OpenSessionError::Busy(id))?;
+    let lease =
+        session_lock::claim_after(storage, &id, previous)?.ok_or(OpenSessionError::Busy(id))?;
     let (session, resumed) = match (source, StoredSession::load(id, storage)) {
         (SessionSource::New(_), Ok(_)) => return Err(OpenSessionError::Exists(id)),
         (_, Ok(session)) => {

@@ -70,7 +70,7 @@ Rust workspace, key crates in root dir:
 - ukai-directory: the signed, mergeable record of nodes, projects and revocations
 - ukai-net: links and raw byte streams between nodes over iroh. tokio stays in here; the rest of ukai sees flume channels and blocking readers and writers
 - ukai-transfer: copies a project folder over any `Read`/`Write`: the file set git would keep, tar and zstd, a commit marker, and an incoming folder that moves into place last. No network or daemon types
-- ukai-protocol, ukai-daemon: `makima daemon`, which serves `makima.db` to its workers and answers ukai clients on loopback. Its own state is `ukai.db` (`UkaiStore` in makima-storage)
+- ukai-protocol, ukai-daemon: `makima daemon`, which serves `makima.db` to its workers and answers ukai clients on loopback. Its own state is `ukai.db` (`UkaiStore` in makima-storage). `threads.rs` runs one `makima worker --owned` per thread, checks its launch spec (`launch.rs`), connects as its owner (`worker.rs`), continues what an earlier daemon left, and stops idle workers. An owned worker uses only the daemon's store, never reconnects to it, and leaves with the daemon
 
 Invariant: no `Drop` reachable from Lua touches the VM. Luau can free a coroutine, userdata, or closure capture inside a GC sweep, where any `Lua` call aborts the process: a silent SIGSEGV on macOS. Such types hold no `Lua`; they park work in a Lua-free queue (`JobStore`'s released receivers, `DepthGuard`'s `Arc<Mutex>`) and the next safe point applies it. Run Lua callbacks through `Function::call_async`, never `Thread::into_async` (clippy enforces it): an abandoned coroutine future would otherwise be dropped by the collector.
 

@@ -541,6 +541,7 @@ fn worker_leaves_with_its_launcher(connected: bool) {
             reason: OpenReason::Startup,
             in_place_of: None,
             beside: None,
+            previous: None,
         });
         (smol::block_on(opened).unwrap().session_id, frontend)
     });

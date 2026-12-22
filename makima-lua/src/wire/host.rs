@@ -9,8 +9,8 @@ use futures::future::BoxFuture;
 use makima_domain::id::MakimaId;
 use makima_domain::{LockExt, ModelId};
 use makima_protocol::method::{
-    FILES_COMPLETE, FILES_EXIST, SESSION_CLOSE, SESSION_DELETE, SESSION_LIST, SESSION_OPEN,
-    SESSION_RETITLE, SHUTDOWN, STATE_GET, STATE_SET,
+    FILES_COMPLETE, FILES_EXIST, MODELS_CATALOG, SESSION_CLOSE, SESSION_DELETE, SESSION_LIST,
+    SESSION_OPEN, SESSION_RETITLE, SHUTDOWN, STATE_GET, STATE_SET,
 };
 use makima_protocol::rpc::{CodecError, RpcError};
 use makima_protocol::session::{
@@ -23,6 +23,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, from_value, to_value};
 
 use super::call::HostRequest;
+use super::convert::model::wire_models;
 use super::{LuaPort, files};
 use crate::session_host::{Refusal, SessionHost};
 
@@ -74,6 +75,10 @@ pub(super) fn answer_host(
         SESSION_RETITLE => {
             let titled = host.retitle(from_value(params)?);
             Box::pin(async move { value(titled.await?) })
+        }
+        MODELS_CATALOG => {
+            let listed = host.list_models();
+            Box::pin(async move { value(wire_models(String::new(), listed.await?).models) })
         }
         SHUTDOWN => {
             let ended = host.shutdown(settled);

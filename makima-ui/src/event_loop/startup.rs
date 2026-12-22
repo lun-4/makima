@@ -99,6 +99,7 @@ pub(super) fn open_runtimes(
                 reason,
                 in_place_of: None,
                 beside: None,
+                previous: None,
             }))
         })
         .collect();

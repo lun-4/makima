@@ -19,13 +19,14 @@ use makima_storage::{
     StateDir,
     store::{SqliteStore, Store},
 };
-use makima_store_remote::discovery::HostId;
+use makima_store_remote::{Endpoint, discovery::HostId};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 use ukai_daemon::{
-    Address, BAD_SECRET, Client, ClientError, Daemon, DaemonFile, NO_DAEMON, NOT_ENROLLED, Network,
-    Options, REVOKED, Relay, StartError, TICKET_LIFETIME, find,
+    Address, BAD_SECRET, Client, ClientError, Daemon, DaemonFile, NO_DAEMON, NOT_ENROLLED,
+    NativeSpawner, Network, Options, REVOKED, Relay, StartError, TICKET_LIFETIME, WorkerOptions,
+    find,
 };
 use ukai_net::Net;
 use ukai_protocol::{Event, Hello, NodeInfo, PROTOCOL_VERSION, ProjectInfo, Refusal, Request};
@@ -97,6 +98,7 @@ impl Machine {
                 bind: Some((Ipv4Addr::LOCALHOST, 0).into()),
                 redial: OFTEN,
             },
+            workers: self.no_workers(),
             now: {
                 let clock = Arc::clone(&self.clock);
                 Arc::new(move || clock.fetch_add(1, Ordering::Relaxed))
@@ -121,6 +123,22 @@ impl Machine {
             stop,
             thread,
         })
+    }
+
+    /// For tests that start no thread.
+    fn no_workers(&self) -> WorkerOptions {
+        WorkerOptions {
+            program: "makima".into(),
+            store: Endpoint {
+                url: String::new(),
+                token: String::new(),
+            },
+            state: self.state().path().to_owned(),
+            paths: Vec::new(),
+            allowed_launchers: Vec::new(),
+            spawner: Arc::new(NativeSpawner),
+            idle_poll: NEVER,
+        }
     }
 
     fn client(&self) -> Client {
@@ -280,6 +298,31 @@ fn a_newer_schema_warns_clients_attached_now_and_later() {
             Event::RestartNeeded { .. }
         ));
     }
+    running.stop();
+}
+
+/// Another makima has the file open too, and this daemon runs already.
+#[test]
+fn migration_detect() {
+    let machine = Machine::new();
+    let store = Arc::new(SqliteStore::open(machine.state().path()).unwrap());
+    let running = machine
+        .start_with(Arc::clone(&store) as Arc<_>, Duration::from_millis(1))
+        .unwrap();
+    let mut early = machine.client();
+    assert_eq!(nodes(&mut early).len(), 1);
+
+    let newer = SqliteStore::open(machine.state().path()).unwrap();
+    newer.pretend_newer_schema().unwrap();
+
+    let warned = |client: &mut Client| {
+        let event = client.next_event().unwrap();
+        assert!(matches!(event, Event::RestartNeeded { .. }), "{event:?}");
+    };
+    warned(&mut early);
+    let mut late = machine.client();
+    warned(&mut late);
+    drop((early, late));
     running.stop();
 }
 

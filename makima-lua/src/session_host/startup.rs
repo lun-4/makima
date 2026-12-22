@@ -10,9 +10,11 @@ use makima_domain::id::MakimaId;
 use makima_protocol::ui::NoticeLevel;
 use makima_providers::provider::Provider;
 use makima_providers::{Model, ModelId, PreparedProvider};
+use tracing::warn;
 
 use super::pending::PendingProvider;
-use super::{HostCtx, NOT_LIVE_ERR, SESSION_OP_TIMEOUT, SessionHost};
+use super::{HostCtx, NOT_LIVE_ERR, Refusal, SESSION_OP_TIMEOUT, SessionHost};
+use crate::orchestration::ModelListing;
 use crate::session_control::{prepare_config_change, reserve_config_change};
 
 const STARTUP_FALLBACK_NOT_ADOPTED: &str =
@@ -280,6 +282,27 @@ impl SessionHost {
             }
         });
         self.0.tasks.lock_unpoisoned().model_discovery = discovery;
+    }
+
+    /// Every model there is, once each provider said which it has.
+    pub(crate) fn list_models(
+        &self,
+    ) -> impl Future<Output = Result<ModelListing, Refusal>> + Send + 'static + use<> {
+        let listing = self.ctx().map(|ctx| {
+            let policy = Arc::clone(&ctx.model_policy);
+            let told = |warnings: Vec<String>| {
+                for warning in warnings {
+                    warn!(warning, "a provider did not list its models");
+                }
+            };
+            let discovery = ctx.catalog.discover(policy, String::new(), told);
+            (ctx.catalog.clone(), discovery)
+        });
+        async move {
+            let (catalog, discovery) = listing?;
+            discovery.finished().await;
+            Ok(catalog.describe(Vec::new()))
+        }
     }
 
     pub(crate) fn refresh_models(&self, session: &str) -> Result<(), String> {

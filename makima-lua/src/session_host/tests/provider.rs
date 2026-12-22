@@ -50,6 +50,7 @@ fn open_stored(fixture: &Fixture, session: &StoredSession, reason: OpenReason) {
         reason,
         in_place_of: None,
         beside: None,
+        previous: None,
     });
     block_on_bounded(opened).unwrap();
 }

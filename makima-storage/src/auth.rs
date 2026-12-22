@@ -10,7 +10,7 @@ use tracing::debug;
 use crate::lock::{Lock, LockError};
 use crate::{StateDir, StorageError, atomic_write_owner_only};
 
-const AUTH_DIR: &str = "auth";
+pub const AUTH_DIR: &str = "auth";
 /// The dir under `auth/` that holds plugin stores, apart from provider files.
 pub const PLUGIN_STORES_DIR: &str = "plugins";
 const REFRESH_BUFFER_SECS: u64 = 60;

@@ -202,6 +202,7 @@ impl TabCtx {
             resumed: _,
             plan_missing,
             warnings,
+            lease: _,
         } = opened;
         let projection = client.projection()?;
         let config = client.config(root).ok_or_else(|| eyre!(NO_CONFIG_ERR))?;

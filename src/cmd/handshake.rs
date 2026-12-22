@@ -1,7 +1,7 @@
-//! What a worker and whoever launched it say to each other over the worker's
+//! What a worker and the TUI that launched it say to each other over the worker's
 //! stdin and stdout, one JSON message per line, until the worker listens.
 //! Afterwards stdin stays open: its end tells the worker that its launcher is
-//! gone.
+//! gone. A daemon reads the same lines as [`makima_protocol::launch::Launched`].
 
 use std::path::PathBuf;
 
@@ -10,7 +10,7 @@ use color_eyre::eyre::eyre;
 use makima_config::project::{TrustAnswer, TrustQuestion};
 use makima_config::{AgentConfig, StorageConfig, UiConfig};
 use makima_domain::id::MakimaId;
-use makima_protocol::hello::WorkerToken;
+use makima_protocol::launch::Listening;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -27,8 +27,8 @@ pub(super) enum FromWorker {
 /// The worker listens, and has read the configuration.
 #[derive(Serialize, Deserialize)]
 pub(super) struct Ready {
-    pub(super) port: u16,
-    pub(super) token: WorkerToken,
+    #[serde(flatten)]
+    pub(super) listening: Listening,
     /// That of the session to resume, if there is one.
     pub(super) cwd: PathBuf,
     pub(super) resumed: Option<MakimaId>,
@@ -37,7 +37,6 @@ pub(super) struct Ready {
     pub(super) storage: StorageConfig,
     pub(super) allowed_models: Vec<String>,
     pub(super) excluded_models: Vec<String>,
-    pub(super) needs_login: bool,
     pub(super) trust_question: Option<TrustQuestion>,
     pub(super) notice: Option<String>,
     pub(super) warnings: Vec<String>,

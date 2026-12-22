@@ -10,6 +10,7 @@ mod journal;
 mod migrations;
 mod state;
 mod ukai;
+mod upgrade;
 
 use std::fs;
 use std::io::ErrorKind;

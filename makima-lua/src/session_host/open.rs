@@ -16,16 +16,17 @@ use makima_domain::{LockExt, ModelId, StoredThinking};
 use makima_protocol::rpc::RpcError;
 use makima_protocol::session::{
     CloseReason, ListParams, OpenParams, OpenReason, OpenSession, OpenedSession, RetitleParams,
-    SESSION_REFUSED_CODE, STORE_DISCONNECTED_CODE, SessionRow,
+    SESSION_REFUSED_CODE, STORE_DISCONNECTED_CODE, SessionLease, SessionRow,
 };
 use makima_providers::PreparedProvider;
 use makima_providers::provider::Provider;
 use makima_storage::defaults::DefaultsStore;
 use makima_storage::session_lock::{self, ResumeBlock, STALE_AFTER};
 use makima_storage::sessions::{SessionError, SessionSummary};
-use makima_storage::store::{StoreError, StoreStatus};
+use makima_storage::store::{LeaseToken, StoreError, StoreStatus};
 use makima_storage::{StateDir, StorageError};
 
+use super::lock::SessionLockState;
 use super::pending::PendingProvider;
 use super::runtime::{
     PreparedSessionRuntime, ProviderSource, SessionRuntime, publish_claimed, replace_same_session,
@@ -154,11 +155,21 @@ fn load_failure(storage: &StateDir, reason: OpenReason, error: OpenSessionError)
     }
 }
 
-/// Blocks while a worker that died still has {id} on paper. One that lives
-/// renews its lease meanwhile, so opening the session is refused after this.
-fn await_stale_lease(storage: &StateDir, id: MakimaId) -> Result<(), Refusal> {
+/// Blocks while a worker that died still has {id} on paper, unless that is
+/// {previous}, which can be taken over. One that lives renews its lease
+/// meanwhile, so opening the session is refused after this.
+fn await_stale_lease(
+    storage: &StateDir,
+    id: MakimaId,
+    previous: Option<&LeaseToken>,
+) -> Result<(), Refusal> {
     let deadline = Instant::now() + STALE_AFTER + LEASE_POLL;
-    while session_lock::open_elsewhere(storage, &id).map_err(|error| error.to_string())?
+    let held = session_lock::held(storage, &id);
+    let store = storage.store().map_err(|error| error.to_string())?;
+    let (id, own) = (id.to_string(), previous.or(held.as_ref()));
+    while store
+        .open_elsewhere(&id, own)
+        .map_err(|error| error.to_string())?
         && Instant::now() < deadline
     {
         thread::sleep(LEASE_POLL);
@@ -267,13 +278,21 @@ impl SessionHost {
             reason,
             in_place_of,
             beside,
+            previous,
         } = params;
         match session {
             OpenSession::New { .. } if reason == OpenReason::Reset => {
                 self.open_reset(ctx, in_place_of.ok_or(NOT_LIVE_ERR)?)
             }
             OpenSession::New { model } => self.open_new(ctx, model, reason, beside),
-            OpenSession::Stored { id } => self.open_stored(ctx, id, reason, in_place_of),
+            OpenSession::Stored { id } => {
+                let previous = previous.map(|SessionLease { token, pid }| LeaseToken {
+                    session_id: id.to_string(),
+                    token,
+                    pid,
+                });
+                self.open_stored(ctx, id, reason, in_place_of, previous)
+            }
             OpenSession::Linked { id } => self.open_linked(ctx, id, in_place_of),
         }
     }
@@ -288,7 +307,7 @@ impl SessionHost {
         let failed = |error: String| open_failure(&ctx.storage, NEW_TAB_ACTION, error);
         if reason == OpenReason::Startup {
             let (seed, provider) = seed_from_slot(&ctx.model_slot, &ctx.workspace_cwd);
-            return self.open_pending(ctx, SessionSource::New(seed), Some(provider), reason);
+            return self.open_pending(ctx, SessionSource::New(seed), Some(provider), reason, None);
         }
         let wanted = model.or_else(|| DefaultsStore::shared(&ctx.storage).current().model);
         let (seed, provider, warning) = self.blank_seed(ctx, wanted, beside);
@@ -357,6 +376,7 @@ impl SessionHost {
         source: SessionSource,
         supplied: Option<PreparedProvider>,
         reason: OpenReason,
+        previous: Option<LeaseToken>,
     ) -> Result<OpenedSession, Refusal> {
         let pending = Arc::new(PendingProvider::default());
         let provider = ProviderSource {
@@ -364,7 +384,10 @@ impl SessionHost {
             pending: Some(Arc::clone(&pending)),
         };
         let options = if matches!(reason, OpenReason::Reload | OpenReason::Restart) {
-            PrepareOptions::default()
+            PrepareOptions {
+                previous,
+                ..Default::default()
+            }
         } else {
             ctx.expecting_cwd()
         };
@@ -382,6 +405,7 @@ impl SessionHost {
         id: MakimaId,
         reason: OpenReason,
         in_place_of: Option<MakimaId>,
+        previous: Option<LeaseToken>,
     ) -> Result<OpenedSession, Refusal> {
         let _opening = self.begin_opening(id)?;
         if in_place_of == Some(id) {
@@ -393,13 +417,13 @@ impl SessionHost {
         }
         let source = SessionSource::Existing(id);
         if reason == OpenReason::Restart {
-            await_stale_lease(&ctx.storage, id)?;
+            await_stale_lease(&ctx.storage, id, previous.as_ref())?;
         }
         if matches!(
             reason,
             OpenReason::Startup | OpenReason::Reload | OpenReason::Restart
         ) {
-            return self.open_pending(ctx, source, None, reason);
+            return self.open_pending(ctx, source, None, reason, previous);
         }
         let options = PrepareOptions {
             permission_base: self.permissions_of(in_place_of),
@@ -613,6 +637,8 @@ pub(super) struct Shown {
     session_id: MakimaId,
     root: AgentId,
     projection: Arc<SessionJournalSnapshot>,
+    /// `None` while it is being renewed.
+    lease: Option<SessionLease>,
 }
 
 impl Shown {
@@ -621,6 +647,14 @@ impl Shown {
             session_id: runtime.id(),
             root: runtime.session.root().id(),
             projection: runtime.projection(),
+            lease: runtime
+                .session_lock
+                .as_ref()
+                .and_then(SessionLockState::publication_guard)
+                .map(|guard| SessionLease {
+                    token: guard.lease().token.clone(),
+                    pid: guard.lease().pid,
+                }),
         }
     }
 
@@ -630,6 +664,7 @@ impl Shown {
             session_id,
             root,
             projection,
+            lease,
         } = self;
         OpenedSession {
             session_id,
@@ -637,6 +672,7 @@ impl Shown {
             resumed: super::session_has_content(&projection),
             plan_missing: plan_missing(&projection),
             warnings,
+            lease,
         }
     }
 }

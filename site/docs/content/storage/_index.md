@@ -17,7 +17,7 @@ Makima keeps your sessions and its own small settings in one SQLite database, `m
 | which makima holds which session open (leases) | `plans/`: plan files from plan mode |
 | last model, recent models, model-tier overrides | `sessions/offload/<id>/`: tool output too big for the context |
 | theme, preferences, input history | `projects/<id>/memories/`: memory notes |
-| trusted and rejected folders, plugin session state | |
+| trusted and rejected folders, plugin session state | `write-locks/`: which file a makima is editing right now, empty when none is |
 
 A session is an append-only log: makima only adds records to it, and removes them when you delete the session. Two makimas can never write the same session, because a session belongs to the makima that holds its lease.
 
@@ -38,6 +38,14 @@ migrated 797, 0 failed (see warnings)
 - The upgrade goes one way. An older makima no longer sees the sessions that were imported, so update every makima that shares this state dir.
 
 When two makimas start at the same moment, the second one prints `waiting for another makima to finish migrating...` and then finds nothing left to do.
+
+## When the database format changes
+
+A new makima may need another layout inside `makima.db`. It changes that on its first start, and looks after your data first:
+
+- If a big table has to be written anew and the disk is too full for it, makima refuses to start, says how much space it needs, and leaves the database as it was.
+- On file systems that can share blocks between files (btrfs, XFS, APFS), makima first keeps a snapshot next to the database, `makima.db.schema-<N>`, with `<N>` the old layout version, plus a `-wal` file if there was one. It takes almost no space at first, and more as the database moves on. The next upgrade replaces it, and you can delete it yourself at any time.
+- On other file systems there is no snapshot, and the upgrade goes on without one. Makima does not make a full copy, because your database may be bigger than the space you have left.
 
 ## Export a session
 

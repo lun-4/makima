@@ -6,7 +6,7 @@ use std::{
 };
 
 use ed25519_dalek::SigningKey;
-use makima_storage::store::{StoreError, UkaiStore};
+use makima_storage::store::{OwnedSession, StoreError, UkaiStore};
 use thiserror::Error;
 use ukai_directory::{Body, Choices, Directory, EntryError, Key, Node, NodeId, SignedEntry};
 
@@ -118,6 +118,15 @@ impl State {
         self.forget_revoked_devices(&directory)?;
         let _ = self.write_out.send(signed);
         Ok(())
+    }
+
+    pub(crate) fn owned_sessions(&self) -> Result<Vec<OwnedSession>, StateError> {
+        Ok(self.store.owned_sessions()?)
+    }
+
+    /// Records a session as the daemon's, or its new lease.
+    pub(crate) fn own_session(&self, session: &OwnedSession) -> Result<(), StateError> {
+        Ok(self.store.own_session(session)?)
     }
 
     fn keep(&self, entries: &[SignedEntry]) -> Result<(), StateError> {

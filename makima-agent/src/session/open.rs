@@ -17,6 +17,7 @@ use makima_storage::session_lock::{ClaimedSessionLock, LockHeartbeat, SessionPub
 use makima_storage::session_state::StateChange;
 use makima_storage::session_state::{StoredOptions, StoredScopeState};
 use makima_storage::sessions::Prefs;
+use makima_storage::store::LeaseToken;
 use smol::Task;
 use tracing::warn;
 
@@ -300,6 +301,8 @@ pub struct PrepareOptions {
     pub project_config: Option<ConfigProjector>,
     pub offload: Option<Arc<OffloadStore>>,
     pub startup: Option<PreparedProvider>,
+    /// The lease to take over, of a session that a dead process had open.
+    pub previous: Option<LeaseToken>,
 }
 
 pub struct SessionReuse {
@@ -477,6 +480,7 @@ pub async fn prepare(
         project_config,
         mut offload,
         startup,
+        previous,
     } = settings;
     let mut warnings = Vec::new();
     let mut was_existing = false;
@@ -529,7 +533,7 @@ pub async fn prepare(
             let claiming = (storage.clone(), expected_cwd.map(str::to_owned));
             let opening = smol::unblock(move || {
                 let (storage, expected_cwd) = claiming;
-                claim_source(&storage, source, expected_cwd.as_deref())
+                claim_source(&storage, source, expected_cwd.as_deref(), previous.as_ref())
             })
             .await?
             .into_opening(OpenModel {

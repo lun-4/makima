@@ -8640,11 +8640,14 @@ name = "ukai-daemon"
 version = "0.7.0"
 dependencies = [
  "ed25519-dalek",
+ "event-listener",
  "flume 0.11.1",
  "futures-lite",
+ "makima-domain",
  "makima-protocol",
  "makima-storage",
  "makima-store-remote",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "smol",

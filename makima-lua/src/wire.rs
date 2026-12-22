@@ -165,6 +165,9 @@ pub struct Leaving {
     pub alone_for: Duration,
     /// Closes when it is to go at once.
     pub now: flume::Receiver<Infallible>,
+    /// Set once an owner attached. The worker goes with that one then, and
+    /// whoever launched it may leave.
+    pub owned: Arc<AtomicBool>,
 }
 
 impl From<&PluginHost> for HostEnd {

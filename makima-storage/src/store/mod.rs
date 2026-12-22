@@ -38,6 +38,7 @@ pub const LOAD_PAGE_BYTES: usize = 4 << 20;
 /// A journal is rewritten at most once (to v4), so a second restart of a
 /// load means something keeps changing it.
 const LOAD_ATTEMPTS: usize = 3;
+const MIB: u64 = 1 << 20;
 /// Payload bytes one journal write call carries at most, so a remote request
 /// stays far below its message cap even when JSON escaping doubles it.
 pub const WRITE_BATCH_BYTES: usize = 8 << 20;
@@ -169,6 +170,16 @@ pub enum StoreError {
         "makima.db was upgraded by a newer makima (schema {found}, this build supports {supported}); update makima"
     )]
     SchemaTooNew { found: u32, supported: u32 },
+    #[error(
+        "{path} has to be upgraded, which needs about {} MiB of free disk space, and {} MiB are free; nothing was changed. Free some space and start makima again",
+        needed.div_ceil(MIB),
+        free / MIB
+    )]
+    NoSpace {
+        path: String,
+        needed: u64,
+        free: u64,
+    },
     #[error("session {session_id} lease is held by another makima")]
     LeaseLost { session_id: String },
     #[error("{}", crate::session_lock::OPEN_ELSEWHERE_MSG)]

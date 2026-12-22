@@ -16,7 +16,7 @@ use super::migrations::{Migration, migrate};
 use crate::store::{LeaseToken, StoreError};
 
 pub const UKAI_DB_FILE: &str = "ukai.db";
-const MIGRATIONS: &[Migration] = &[initial_schema];
+const MIGRATIONS: &[Migration] = &[Migration::new(initial_schema)];
 const NODE_KEY: &str = "node_key";
 const NODE_KEY_BYTES: usize = 32;
 

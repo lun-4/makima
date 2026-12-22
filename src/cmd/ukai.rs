@@ -12,17 +12,22 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 use futures_lite::StreamExt;
 use jiff::{Timestamp, tz::TimeZone};
+use makima_storage::auth::AUTH_DIR;
+use makima_storage::plans::PLANS_DIR;
 use makima_storage::{StateDir, paths};
 use serde_json::Value;
 use smol::channel;
 use tracing::error;
-use ukai_daemon::{Client, ClientError, Daemon, Network, Options, Relay, now_ms};
+use ukai_daemon::{
+    Client, ClientError, Daemon, MAKIMA_LAUNCHER, NativeSpawner, Network, Options, Relay,
+    WorkerOptions, now_ms,
+};
 use ukai_protocol::{
     CONFIRM_ABOVE_BYTES, CopyInfo, CopyPlan, Event, NodeInfo, PRIMARY_OFFLINE_CODE, Place,
     ProjectInfo, Request, RevocationImpact, TransferState,
 };
 
-use super::storage::{SHUTDOWN_SIGNALS, format_size, is_yes, prepare_serve};
+use super::storage::{SHUTDOWN_SIGNALS, Serving, format_size, is_yes, prepare_serve};
 use super::subcmd::print_lines;
 use crate::cli::{DaemonAction, ProjectAction, UkaiAction};
 
@@ -51,6 +56,9 @@ const REDIAL: Duration = Duration::from_secs(30);
 const CLIENT_NAME: &str = "makima ukai";
 const APP_DIR: &str = "ukai";
 const MIGRATION_POLL: Duration = Duration::from_secs(30);
+const IDLE_POLL: Duration = Duration::from_secs(30);
+/// Where a program built by Nix has everything it runs on.
+const NIX_STORE: &str = "/nix/store";
 const UNKNOWN_NODE: &str = "unknown machine";
 
 /// ukai's own state, next to makima's.
@@ -93,6 +101,38 @@ pub fn daemon(
     Ok(())
 }
 
+/// Workers run this very program, also after an update replaced its file, and also behind a
+/// launcher.
+fn worker_options(state: &StateDir, serving: &Serving) -> Result<WorkerOptions> {
+    let binary = std::env::current_exe().context("find the makima program")?;
+    let running = PathBuf::from(format!("/proc/{}/exe", std::process::id()));
+    let runs_on = match binary.starts_with(NIX_STORE) {
+        true => PathBuf::from(NIX_STORE),
+        false => binary.clone(),
+    };
+    let dirs = [
+        paths::config_dir(),
+        paths::data_dir(),
+        paths::cache_dir(),
+        paths::logs_dir(),
+    ];
+    let mut needed = vec![
+        runs_on,
+        state.path().join(AUTH_DIR),
+        state.path().join(PLANS_DIR),
+    ];
+    needed.extend(dirs.into_iter().flatten());
+    Ok(WorkerOptions {
+        program: if running.exists() { running } else { binary },
+        store: serving.endpoint(),
+        state: state.path().to_owned(),
+        paths: needed,
+        allowed_launchers: vec![MAKIMA_LAUNCHER.to_owned()],
+        spawner: Arc::new(NativeSpawner),
+        idle_poll: IDLE_POLL,
+    })
+}
+
 fn run_daemon(
     state: &StateDir,
     listen: SocketAddr,
@@ -110,6 +150,7 @@ fn run_daemon(
         store: serving.store() as Arc<_>,
         migration_poll: MIGRATION_POLL,
         network,
+        workers: worker_options(state, &serving)?,
         now: Arc::new(now_ms),
     })?;
     eprintln!("{DAEMON_READY_MSG} {}", daemon.node());

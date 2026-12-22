@@ -86,6 +86,17 @@ pub struct OpenParams {
     /// The session the user looks at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beside: Option<MakimaId>,
+    /// The lease that an earlier worker of the same daemon had on a stored
+    /// session. It is taken over at once, though it looks alive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<SessionLease>,
+}
+
+/// The right to write a session, as the store knows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLease {
+    pub token: String,
+    pub pid: u32,
 }
 
 /// The session is open, but no agent of it runs before
@@ -101,6 +112,9 @@ pub struct OpenedSession {
     pub plan_missing: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// For a session that was open before, it can be missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<SessionLease>,
 }
 
 /// The store is out of reach; the message says what could not be done.

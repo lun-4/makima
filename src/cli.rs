@@ -476,6 +476,9 @@ pub enum Command {
         /// Whoever started this can answer the folder trust question
         #[arg(long)]
         ask_trust: bool,
+        /// A daemon runs this worker, on the store that it serves
+        #[arg(long)]
+        owned: bool,
     },
 }
 

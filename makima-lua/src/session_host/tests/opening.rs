@@ -516,6 +516,7 @@ fn opened_session_tells_whether_its_plan_file_is_missing() {
             reason: OpenReason::Tab,
             in_place_of: None,
             beside: None,
+            previous: None,
         }))
         .unwrap()
     };

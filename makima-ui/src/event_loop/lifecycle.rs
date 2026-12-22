@@ -85,6 +85,7 @@ impl SessionReplacementKind {
             reason,
             in_place_of: (*self != Self::Restarted).then_some(current),
             beside: None,
+            previous: None,
         }
     }
 
@@ -164,6 +165,7 @@ impl EventLoop<'_> {
             reason: OpenReason::Tab,
             in_place_of: None,
             beside: Some(self.sessions[self.focused].id()),
+            previous: None,
         };
         let worker = OpenIn::NewWorker(self.focused_model());
         self.open_off_loop(worker, params, Opening::NewTab(tab));
@@ -558,6 +560,7 @@ impl EventLoop<'_> {
             reason: OpenReason::Tab,
             in_place_of: taken,
             beside: None,
+            previous: None,
         };
         self.open_at(target, params);
     }

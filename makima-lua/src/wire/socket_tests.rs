@@ -117,6 +117,20 @@ impl Raw {
         raw
     }
 
+    /// The daemon that the worker belongs to.
+    fn owner(address: &WorkerAddress) -> Self {
+        let mut raw = Self::dial(address.port);
+        let hello = json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "token": address.token,
+            "client": "daemon",
+            "owner": true,
+        });
+        raw.request(0, HELLO, hello);
+        raw.answer(0);
+        raw
+    }
+
     fn send(&mut self, bytes: &[u8]) {
         self.stream.write_all(bytes).unwrap();
         self.stream.write_all(b"\n").unwrap();
@@ -621,6 +635,7 @@ fn new_session() -> OpenParams {
         reason: OpenReason::Tab,
         in_place_of: None,
         beside: None,
+        previous: None,
     }
 }
 
@@ -1022,6 +1037,7 @@ fn a_worker_that_is_left_alone_releases_its_sessions() {
     let sessions = Sessions::leaving(Leaving {
         alone_for: SHORT,
         now,
+        owned: Arc::default(),
     });
     let laptop = sessions.served.connect(LAPTOP);
     let id = sessions.open(&laptop);
@@ -1038,6 +1054,7 @@ fn a_worker_whose_launcher_is_gone_leaves_its_clients() {
     let sessions = Sessions::leaving(Leaving {
         alone_for: HANG_GUARD,
         now,
+        owned: Arc::default(),
     });
     let laptop = sessions.served.connect(LAPTOP);
     let id = sessions.open(&laptop);
@@ -1054,6 +1071,7 @@ fn a_worker_whose_sessions_were_ended_waits_for_nobody() {
     let sessions = Sessions::leaving(Leaving {
         alone_for: HANG_GUARD * 2,
         now,
+        owned: Arc::default(),
     });
     let laptop = sessions.served.connect(LAPTOP);
     block_on_bounded(laptop.port().shutdown()).unwrap();
@@ -1061,6 +1079,56 @@ fn a_worker_whose_sessions_were_ended_waits_for_nobody() {
     drop(laptop);
 
     sessions.assert_ended();
+}
+
+/// Another client does not keep it, and it does not wait for the owner to come
+/// back.
+#[test]
+fn a_worker_goes_with_its_owner() {
+    let (_alive, now) = flume::bounded(0);
+    let owned = Arc::<AtomicBool>::default();
+    let sessions = Sessions::leaving(Leaving {
+        alone_for: HANG_GUARD * 2,
+        now,
+        owned: Arc::clone(&owned),
+    });
+    let laptop = sessions.served.connect(LAPTOP);
+    let id = sessions.open(&laptop);
+    assert!(!owned.load(Ordering::Acquire));
+    let owner = Raw::owner(&sessions.served.address());
+    poll_until("the worker has an owner", || {
+        owned.load(Ordering::Acquire).then_some(())
+    });
+
+    drop(owner);
+
+    sessions.assert_ended();
+    assert!(sessions.is_free(id));
+}
+
+/// It would wait for good, since nobody sits at the owner.
+#[test]
+fn a_plugin_that_needs_a_client_gets_no_answer_from_the_owner() {
+    let served = Served::new();
+    let mut owner = Raw::owner(&served.address());
+    owner.request(1, SYNC, Value::Null);
+    owner.answer(1);
+    let ask = || {
+        let (reply_tx, reply) = flume::bounded(1);
+        served
+            .host
+            .send(UiAction::WinSaveView { reply_tx })
+            .unwrap();
+        reply
+    };
+    assert_eq!(
+        ask().recv_timeout(HANG_GUARD).err(),
+        Some(flume::RecvTimeoutError::Disconnected)
+    );
+    let laptop = served.connect(LAPTOP);
+    let _reply = ask();
+    let asked = laptop.actions().recv_timeout(HANG_GUARD).unwrap();
+    assert!(matches!(asked, UiAction::WinSaveView { .. }));
 }
 
 /// The process is over, so the client does not spend seconds on calling it.

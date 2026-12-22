@@ -19,16 +19,19 @@ use makima_domain::id::MakimaId;
 use makima_domain::{LockExt, ModelPolicy};
 use makima_lua::session_host::SHUTDOWN_LIMIT;
 use makima_lua::{Frontend, WorkerAddress};
+use makima_protocol::launch::Listening;
 use makima_providers::ModelId;
 use makima_ui::{Launcher, TabWorker, WorkerProcess, WorkerSetup};
 use smol::process::{Child, ChildStdin, ChildStdout, Command};
 use tracing::{error, info, warn};
+use ukai_daemon::detach;
 
 use super::handshake::{FromWorker, Ready, TrustReply};
 use crate::cli::Cli;
 
 /// What other clients of a worker call the TUI.
 const CLIENT_NAME: &str = "tui";
+#[cfg(unix)]
 const PROGRAM_NAME: &str = "makima";
 /// How long a worker may go without a word before it listens. A question to
 /// the user does not count.
@@ -117,6 +120,8 @@ impl ProcessLauncher {
         command
             .args(&self.cli_args)
             .current_dir(&*self.cwd.lock_unpoisoned());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::arg0(&mut command, PROGRAM_NAME);
         detach(&mut command);
         command
     }
@@ -185,31 +190,6 @@ impl Launcher for ProcessLauncher {
     }
 }
 
-/// A terminal that closes, or an interrupt in it, does not reach the worker.
-fn detach(command: &mut StdCommand) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.arg0(PROGRAM_NAME);
-        // SAFETY: `setsid` is async-signal-safe.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-    }
-}
-
 /// This very program, also after an update replaced its file.
 pub(super) fn own_program() -> Result<PathBuf> {
     const RUNNING: &str = "/proc/self/exe";
@@ -273,14 +253,17 @@ async fn greet(
 
 fn attach(ready: Ready, process: Arc<Process>) -> Result<TabWorker> {
     let Ready {
-        port,
-        token,
+        listening:
+            Listening {
+                port,
+                token,
+                needs_login,
+            },
         agent,
         ui,
         storage,
         allowed_models,
         excluded_models,
-        needs_login,
         trust_question,
         notice,
         warnings,

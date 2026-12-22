@@ -25,6 +25,8 @@ pub(super) struct Connection {
     pub(super) id: ClientId,
     /// What the other clients call it.
     pub(super) name: String,
+    /// The worker goes with it, and shows it nothing.
+    pub(super) owner: bool,
     /// End when the client is gone.
     pub(super) lines: Lines,
     pub(super) out: Outbound,
@@ -209,6 +211,7 @@ pub(super) fn in_process(id: ClientId, name: &str) -> (Connection, Peer) {
     let connection = Connection {
         id,
         name: name.to_owned(),
+        owner: false,
         lines: from_client,
         out: to_client,
     };

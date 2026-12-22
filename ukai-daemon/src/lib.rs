@@ -1,21 +1,36 @@
-//! `makima daemon`: one per machine. It owns the directory of nodes and projects and answers ukai
-//! clients on loopback.
+//! `makima daemon`: one per machine. It owns the directory of nodes and projects, runs the threads
+//! of this machine in workers of its own, and answers ukai clients on loopback.
 
+mod activity;
 mod client;
 mod copies;
 mod discovery;
+mod launch;
 mod mesh;
+mod process;
 mod projects;
 mod server;
 mod state;
+mod threads;
+mod worker;
 
 pub use self::{
     client::{Client, ClientError},
     copies::{CopyError, LOST_CONTACT},
     discovery::{DaemonFile, NO_DAEMON, find},
+    launch::{
+        LaunchRequest, LaunchSpec, MAKIMA_LAUNCHER, Mount, NativeSpawner, NetworkAccess, Spawner,
+        SpecError,
+    },
     mesh::{BAD_SECRET, MeshError, NOT_ENROLLED, REVOKED, TICKET_LIFETIME},
+    process::detach,
     projects::ProjectError,
     server::{Daemon, Network, Options, StartError},
     state::{Now, now_ms},
+    threads::{
+        Attachment, IDLE_LIMIT, MODELS_LIFETIME, NO_PROVIDER, NewThread, SHUTTING_DOWN,
+        ThreadError, ThreadInfo, ThreadState, Threads, WorkerOptions,
+    },
+    worker::WorkerError,
 };
 pub use ukai_net::{Address, Relay};

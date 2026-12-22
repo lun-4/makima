@@ -91,6 +91,11 @@ impl Discovery {
         }
     }
 
+    /// Waits until every provider has answered.
+    pub async fn finished(self) {
+        self._task.await;
+    }
+
     /// Waits until the active provider's models are applied or every
     /// provider has answered, but no longer than {bound}.
     pub async fn wait_active(&self, bound: Duration) {

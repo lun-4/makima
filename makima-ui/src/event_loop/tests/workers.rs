@@ -147,6 +147,7 @@ fn with_lost_worker(exit_on_done: bool, test: impl FnOnce(&mut EventLoop<'_>)) {
     let leaving = Leaving {
         alone_for: HANG_GUARD,
         now,
+        owned: Arc::default(),
     };
     let served = ServedWorker::start_until(end, leaving).unwrap();
     let (running, gone) = flume::bounded(0);
@@ -159,6 +160,7 @@ fn with_lost_worker(exit_on_done: bool, test: impl FnOnce(&mut EventLoop<'_>)) {
         reason: OpenReason::Startup,
         in_place_of: None,
         beside: None,
+        previous: None,
     }))
     .map_err(|refusal| refusal.message)
     .unwrap();

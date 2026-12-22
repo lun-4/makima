@@ -3,7 +3,7 @@
 use std::fs;
 use std::future::Future;
 use std::io::{self, BufRead, BufWriter, ErrorKind, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
 use std::process;
 use std::sync::Arc;
@@ -20,7 +20,7 @@ use makima_storage::store::netfs::{UNKNOWN_MOUNT_WARNING, probe};
 use makima_storage::store::{self, LOAD_PAGE_BYTES, SqliteStore, StoreError};
 use makima_store_remote::discovery::{self, DiscoveryFile, HostId, SERVER_LOCK_FILE};
 use makima_store_remote::protocol::{PROTOCOL_VERSION, STORE_PATH};
-use makima_store_remote::serve_blocking;
+use makima_store_remote::{Endpoint, serve_blocking};
 use tracing::warn;
 
 use super::subcmd::print_lines;
@@ -55,6 +55,8 @@ pub(super) const SHUTDOWN_SIGNALS: [Signal; 1] = [Signal::Int];
 pub struct Serving {
     store: Arc<SqliteStore>,
     listener: TcpListener,
+    /// What processes on this machine reach it by, whatever others are told.
+    local_url: String,
     token: String,
     _file: ServerFile,
     _lock: Lock,
@@ -124,10 +126,12 @@ pub fn prepare_serve(
     let store = store::local(dir)?;
     write_warnings(&import(&store, dir, report)?, report)?;
     let listener = TcpListener::bind(listen).with_context(|| format!("listen on {listen}"))?;
-    let url = match advertise {
-        Some(url) => url,
-        None => format!("ws://{}{STORE_PATH}", listener.local_addr()?),
-    };
+    let mut local = listener.local_addr()?;
+    if local.ip().is_unspecified() {
+        local.set_ip(Ipv4Addr::LOCALHOST.into());
+    }
+    let local_url = format!("ws://{local}{STORE_PATH}");
+    let url = advertise.unwrap_or_else(|| local_url.clone());
     let token = discovery::server_token(dir)?;
     let file = ServerFile(dir.clone());
     discovery::write(
@@ -144,6 +148,7 @@ pub fn prepare_serve(
     Ok(Serving {
         store,
         listener,
+        local_url,
         token,
         _file: file,
         _lock: lock,
@@ -153,6 +158,13 @@ pub fn prepare_serve(
 impl Serving {
     pub fn store(&self) -> Arc<SqliteStore> {
         Arc::clone(&self.store)
+    }
+
+    pub fn endpoint(&self) -> Endpoint {
+        Endpoint {
+            url: self.local_url.clone(),
+            token: self.token.clone(),
+        }
     }
 
     /// Serves until `shutdown` resolves, then removes the server file.

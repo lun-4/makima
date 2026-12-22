@@ -314,6 +314,10 @@ pub const MODES_LIST: &str = "_makima/modes/list";
 /// Worker notification, for a new client and whenever what is known of the
 /// models changed: [`ModelList`](crate::model::ModelList).
 pub const MODELS_LIST: &str = "_makima/session/models";
+/// Client request without params, answered with every
+/// [`ModelEntry`](crate::model::ModelEntry) once all providers were asked. It
+/// needs no session.
+pub const MODELS_CATALOG: &str = "_makima/models/catalog";
 /// Client request, answered with
 /// [`ModelCapabilities`](crate::model::ModelCapabilities). It can take a while,
 /// because the provider may have to log in first:

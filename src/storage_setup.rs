@@ -50,6 +50,8 @@ pub const OFF_FOREIGN_ERR: &str =
 pub const OFF_FOREIGN_HINT: &str =
     "if that server is gone for good, delete storage-server.json from the state dir";
 pub const NO_TOKEN_ERR: &str = "no token for the storage server: set MAKIMA_STORAGE_TOKEN";
+pub const OWNED_WITHOUT_URL_ERR: &str =
+    "a worker of a daemon needs the url of its store in --storage-server";
 pub const UNREADABLE_DISCOVERY_ERR: &str = "cannot read the storage server file";
 pub const UNREADABLE_DISCOVERY_LOCAL: &str = "so this makima uses the local makima.db; if a storage server on another machine shares this state dir, make the file readable or pass --storage-server";
 pub const UNREACHABLE_HINT: &str =
@@ -178,6 +180,19 @@ pub fn open_store(
         .with_context(|| format!("create {}", state_dir.path().display()))?;
     let host = Host::detect(state_dir)?;
     open_store_on(selection, state_dir, &host, report)
+}
+
+/// The store that the daemon of a worker serves. It is not looked for again once
+/// the connection is lost: a worker that got back to it would write to sessions
+/// that other workers continue by then.
+pub fn open_owned_store(selection: &StorageServer, state_dir: &StateDir) -> Result<Arc<dyn Store>> {
+    let StorageServer::Url(url) = selection else {
+        bail!(OWNED_WITHOUT_URL_ERR);
+    };
+    let token = env::var(STORAGE_TOKEN_ENV).map_err(|_| eyre!(NO_TOKEN_ERR))?;
+    let store: Arc<dyn Store> = Arc::new(RemoteStore::connect_once(url, &token)?);
+    store::install(state_dir, Arc::clone(&store));
+    Ok(store)
 }
 
 /// [`open_store`] for entry points without a startup warnings view: its

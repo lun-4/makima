@@ -290,7 +290,7 @@ impl SessionHost {
             linked: LinkedSessions::default(),
             explicit_model,
             workspace_cwd: cwd.to_string_lossy().into_owned(),
-            file_write_locks: Arc::new(FileWriteLocks::new()),
+            file_write_locks: Arc::new(FileWriteLocks::across(storage.path())),
             prepare_provider,
             providers,
             storage: storage.clone(),
