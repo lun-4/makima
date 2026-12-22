@@ -7,6 +7,8 @@
 //! Linux only: the tests look at the workers in `/proc`.
 #![cfg(target_os = "linux")]
 
+#[path = "daemon_workers/fleet.rs"]
+mod fleet;
 #[path = "daemon_workers/plugins.rs"]
 mod plugins;
 #[path = "daemon_workers/rc.rs"]
@@ -22,7 +24,7 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{self, Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -65,11 +67,14 @@ const STORE_TOKEN: &str = "the token of the store";
 /// Below the ports that the system hands out.
 const FIRST_PORT: u16 = 20_000;
 const PORTS: u16 = 12_000;
+const HOMES_PER_TEST: u16 = 8;
 const STARTED: &str = "thread started: ";
 const READY: &str = "the daemon is ready";
 const HANG_GUARD: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(10);
 const OFTEN: Duration = Duration::from_millis(5);
+/// A dial to a node that is gone hangs for 15 seconds, so more of them would pile up.
+const REDIAL: Duration = Duration::from_millis(100);
 const NEVER: Duration = Duration::from_secs(3600);
 
 fn chunk(delta: Value, finish: Option<&str>) -> String {
@@ -209,7 +214,11 @@ struct Place(PathBuf, u16);
 
 impl Place {
     fn new(root: PathBuf) -> Self {
-        let first = (process::id() % u32::from(PORTS)) as u16;
+        static HOMES: AtomicU16 = AtomicU16::new(0);
+        // A test may have several homes, and tests that run beside it have the next process ids.
+        let home = HOMES.fetch_add(1, Ordering::Relaxed);
+        let first =
+            (process::id() % u32::from(PORTS / HOMES_PER_TEST)) as u16 * HOMES_PER_TEST + home;
         let port = (0..PORTS)
             .map(|next| FIRST_PORT + (first + next) % PORTS)
             .find(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok());
@@ -354,6 +363,7 @@ impl Spawner for InPlace {
 
 /// A daemon with the store that it serves.
 struct Host {
+    daemon: Arc<Daemon>,
     threads: Threads,
     clock: Arc<AtomicU64>,
     stop: flume::Sender<()>,
@@ -376,6 +386,7 @@ impl Host {
         let daemon = Daemon::start(Options {
             ukai: place.ukai(),
             projects: place.0.join("projects"),
+            scratch: place.0.join("scratch"),
             makima_version: "test".to_owned(),
             store: Arc::clone(&store) as Arc<dyn Store>,
             migration_poll: NEVER,
@@ -383,7 +394,7 @@ impl Host {
                 relay: Relay::Off,
                 discovery: false,
                 bind: Some((Ipv4Addr::LOCALHOST, 0).into()),
-                redial: NEVER,
+                redial: REDIAL,
             },
             workers: WorkerOptions {
                 program: PROGRAM.into(),
@@ -405,7 +416,9 @@ impl Host {
             state,
         })
         .unwrap();
+        let daemon = Arc::new(daemon);
         let threads = daemon.threads();
+        let runs = Arc::clone(&daemon);
         let (stop, stopped) = flume::bounded(0);
         let running = thread::spawn(move || {
             thread::scope(|scope| {
@@ -419,11 +432,12 @@ impl Host {
                 let stopped = async move {
                     let _ = stopped.recv_async().await;
                 };
-                daemon.run(stopped).unwrap();
+                runs.run(stopped).unwrap();
                 drop(end);
             });
         });
         Self {
+            daemon,
             threads,
             clock,
             stop,
@@ -491,6 +505,13 @@ impl Host {
             let changed = changed.wait_deadline(deadline);
             assert!(changed.is_some(), "waiting for {what}, it is {state:?}");
         }
+    }
+
+    /// After a restart nothing else tells that the daemon knows of the turn yet.
+    fn wait_working(&self, session: &str) {
+        self.wait_for(session, "the turn to go on", |state| {
+            matches!(state, ThreadState::Running { working: true, .. })
+        });
     }
 
     fn wait_idle(&self, session: &str) {
@@ -884,6 +905,7 @@ fn daemon_recovery() {
     let taken_over = home.place.lease(&session).unwrap();
     assert_eq!(taken_over.token, lease.token);
     assert_ne!(taken_over.pid, lease.pid);
+    host.wait_working(&session);
     again.finish(ANSWER);
     host.wait_idle(&session);
     // From here on only the old worker could write.
@@ -926,9 +948,7 @@ fn daemon_recovery_asks_a_pending_question_again() {
     doomed.kill();
 
     let host = Host::start(&home.place);
-    host.wait_for(&session, "the turn to go on", |state| {
-        matches!(state, ThreadState::Running { working: true, .. })
-    });
+    host.wait_working(&session);
     let phone = host.attach(&session);
     let asked = phone.wait_for_request(QUESTION);
     assert!(

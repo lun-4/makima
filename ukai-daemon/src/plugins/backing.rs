@@ -3,7 +3,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    path::PathBuf,
     sync::Arc,
 };
 
@@ -17,28 +16,29 @@ use ukai_plugins::{
     },
     outline,
 };
-use ukai_protocol::{NodeInfo, ProjectInfo};
+use ukai_protocol::{NodeInfo, ProjectInfo, StartedThread, ThreadInfo};
 
 use super::{json, parsed};
 use crate::{
     copies::Copies,
+    fleet::Fleet,
     launch::{LaunchRequest, Spawner},
     mesh::Mesh,
     projects,
     server::Clients,
     state::State,
-    threads::{self, ThreadInfo, ThreadState, Threads},
+    threads::{ThreadError, ThreadState, Threads},
 };
 
 pub(super) const THREADS: &str = "threads";
+const WORKERS: &str = "workers";
 pub(super) const DIRECTORY: &str = "directory";
 pub(super) const NODES: &str = "nodes";
 pub(super) const WARNINGS: &str = "warnings";
 pub(super) const POLICIES: &str = "policies";
 pub(super) const COMMANDS: &str = "commands";
 
-pub const NOT_REMOTE: &str = "ukai cannot use the threads and models of other machines yet";
-pub const NO_PUSH: &str = "ukai cannot push notifications to clients yet";
+const OFFLINE: &str = "it is offline";
 
 /// What the contracts reach.
 #[derive(Clone)]
@@ -48,6 +48,7 @@ pub(crate) struct Backing {
     pub(crate) copies: Arc<Copies>,
     pub(crate) clients: Arc<Clients>,
     pub(crate) threads: Threads,
+    pub(crate) fleet: Arc<Fleet>,
     /// What the entry `spawner` does unless the user replaced it.
     pub(crate) spawner: Arc<dyn Spawner>,
 }
@@ -96,13 +97,10 @@ impl Backing {
                 },
             )],
             "notify" => vec![
-                (
-                    "push",
-                    NativeMethod::sync(|_, arguments| {
-                        argument::<Push>(arguments, 0)?;
-                        Err(NO_PUSH.to_owned())
-                    }),
-                ),
+                ("push", {
+                    let backing = self.clone();
+                    NativeMethod::sync(move |_, arguments| backing.push(argument(arguments, 0)?))
+                }),
                 ("subscribe", listen(WARNINGS)),
             ],
             "models" => self.models(),
@@ -123,8 +121,11 @@ impl Backing {
         let (listed, stopped) = (self.clone(), self.clone());
         let list = NativeMethod::sync(move |caller, _| {
             let threads = listed.threads.list().into_iter();
+            let mine = |project: &Option<String>| {
+                permits(caller, PROJECTS, project.as_deref().unwrap_or_default())
+            };
             let workers = threads.filter_map(|info| match info.state {
-                ThreadState::Running { pid, working } if may_see(caller, &info) => Some(Worker {
+                ThreadState::Running { pid, working } if mine(&info.project) => Some(Worker {
                     thread: info.session_id,
                     pid: pid.into(),
                     working,
@@ -137,8 +138,8 @@ impl Backing {
             let backing = stopped.clone();
             async move {
                 let thread: String = argument(arguments, 0)?;
-                backing.check_thread(&caller, &thread)?;
                 let threads = backing.threads.clone();
+                backing.check_thread(&caller, &thread, WORKERS)?;
                 finished(async move { threads.end_worker(&thread).await }).await
             }
         });
@@ -152,8 +153,12 @@ impl Backing {
             let backing = started.clone();
             async move {
                 let new = backing.new_thread(&caller, argument(arguments, 0)?)?;
-                let threads = backing.threads.clone();
-                finished(async move { threads.start(new).await }).await
+                let fleet = Arc::clone(&backing.fleet);
+                finished(async move {
+                    let started = fleet.start(new).await.map_err(|error| error.message);
+                    started.map(|started| started.thread)
+                })
+                .await
             }
         });
         let prompt = asynchronous(move |caller, arguments| {
@@ -161,9 +166,13 @@ impl Backing {
             async move {
                 let thread: String = argument(arguments.clone(), 0)?;
                 let text: String = argument(arguments, 1)?;
-                backing.check_thread(&caller, &thread)?;
-                let threads = backing.threads.clone();
-                finished(async move { threads.prompt(&thread, text).await }).await
+                let machine = backing.check_thread(&caller, &thread, THREADS)?;
+                let fleet = Arc::clone(&backing.fleet);
+                finished(async move {
+                    let prompted = fleet.prompt(&machine, thread, text).await;
+                    prompted.map_err(|error| error.message)
+                })
+                .await
             }
         });
         vec![
@@ -229,18 +238,20 @@ impl Backing {
             let backing = backing.clone();
             async move {
                 let query: ModelsQuery = argument(arguments, 0)?;
-                backing.check_machine(&caller, query.machine.as_deref(), "models")?;
-                let threads = backing.threads.clone();
+                let machine = query.machine.unwrap_or_else(|| backing.here());
+                check(&caller, MACHINES, &machine)?;
+                let fleet = Arc::clone(&backing.fleet);
                 let refresh = query.refresh.unwrap_or_default();
-                let models = finished(async move {
-                    let models = threads.models(refresh).await?.into_iter();
-                    let models = models.map(|entry| Model {
-                        id: entry.model.to_string(),
-                        name: entry.provider_name,
+                finished(async move {
+                    let models = fleet.models(&machine, refresh).await;
+                    let models = models.map_err(|error| error.message)?.into_iter();
+                    let models = models.map(|model| Model {
+                        id: model.id,
+                        name: model.provider,
                     });
-                    Ok::<_, threads::ThreadError>(models.collect::<Vec<_>>())
-                });
-                models.await
+                    Ok::<_, String>(models.collect::<Vec<_>>())
+                })
+                .await
             }
         });
         vec![("list", list)]
@@ -250,89 +261,96 @@ impl Backing {
         self.state.node.to_string()
     }
 
-    /// Whether `caller` may use this machine's part of a contract, which is all there is so far.
-    fn check_machine(
+    /// The machine of a thread, if the composition lets `caller` use it.
+    fn check_thread(
         &self,
         caller: &Caller,
-        machine: Option<&str>,
+        thread: &str,
         contract: &str,
-    ) -> Result<(), String> {
-        let here = self.here();
-        let machine = machine.unwrap_or(&here);
-        check(caller, MACHINES, machine)?;
-        if machine == here {
-            return Ok(());
+    ) -> Result<String, String> {
+        let known = self.info(thread);
+        let known = known.ok_or_else(|| ThreadError::Unknown(thread.to_owned()).to_string())?;
+        if contract == THREADS {
+            check(caller, MACHINES, &known.machine)?;
         }
-        let node = self.mesh.node(machine).map_err(|error| error.to_string())?;
-        self.mesh
-            .check_contract(node, contract)
-            .map_err(|error| error.to_string())?;
-        Err(NOT_REMOTE.to_owned())
-    }
-
-    fn check_thread(&self, caller: &Caller, thread: &str) -> Result<(), String> {
-        check(caller, MACHINES, &self.here())?;
-        let known = self
-            .info(thread)
-            .ok_or_else(|| threads::ThreadError::Unknown(thread.to_owned()).to_string())?;
         check(
             caller,
             PROJECTS,
             known.project.as_deref().unwrap_or_default(),
-        )
+        )?;
+        Ok(known.machine)
     }
 
-    fn new_thread(&self, caller: &Caller, new: NewThread) -> Result<threads::NewThread, String> {
+    fn new_thread(
+        &self,
+        caller: &Caller,
+        new: NewThread,
+    ) -> Result<ukai_protocol::NewThread, String> {
         let NewThread {
             machine,
             project,
             cwd,
             model,
         } = new;
-        self.check_machine(caller, machine.as_deref(), THREADS)?;
+        let machine = machine.unwrap_or_else(|| self.here());
+        check(caller, MACHINES, &machine)?;
         check(caller, PROJECTS, project.as_deref().unwrap_or_default())?;
-        let cwd = match (cwd, &project) {
-            (Some(cwd), _) => PathBuf::from(cwd),
-            (None, Some(project)) => {
-                let folder = projects::folder_here(&self.state, project);
-                folder.map_err(|error| error.to_string())?.into()
-            }
-            (None, None) => return Err("a thread needs a `project` or a `cwd`".to_owned()),
-        };
-        let model = model.map(|model| model.parse()).transpose();
-        Ok(threads::NewThread {
+        Ok(ukai_protocol::NewThread {
+            machine: Some(machine),
             project,
             cwd,
-            model: model.map_err(|error| format!("`model`: {error}"))?,
+            model,
+            ..ukai_protocol::NewThread::default()
         })
     }
 
     fn list_threads(&self, caller: &Caller) -> ThreadList {
-        let here = self.here();
-        let others = self.mesh.nodes().into_iter().filter(|node| !node.this);
-        let threads = self.threads.list().into_iter();
+        let away = self.mesh.nodes().into_iter().filter(|node| !node.online);
+        let seen = |thread: &ThreadInfo| {
+            let project = thread.project.as_deref().unwrap_or_default();
+            thread.online
+                && permits(caller, MACHINES, &thread.machine)
+                && permits(caller, PROJECTS, project)
+        };
         ThreadList {
-            threads: threads
-                .filter(|info| permits(caller, MACHINES, &here) && may_see(caller, info))
-                .map(|info| thread(info, &here))
+            threads: self
+                .fleet
+                .known()
+                .into_iter()
+                .filter(seen)
+                .map(thread_of)
                 .collect(),
-            missing: others
+            missing: away
                 .filter(|node| permits(caller, MACHINES, &node.id))
                 .map(|node| Missing {
                     machine: node.id,
-                    reason: NOT_REMOTE.to_owned(),
+                    reason: OFFLINE.to_owned(),
                 })
                 .collect(),
         }
     }
 
-    fn info(&self, session: &str) -> Option<ThreadInfo> {
-        let threads = self.threads.list().into_iter();
-        threads.into_iter().find(|info| info.session_id == session)
+    fn info(&self, thread: &str) -> Option<ThreadInfo> {
+        let mut threads = self.fleet.known().into_iter();
+        threads.find(|info| info.id == thread)
     }
 
-    pub(super) fn thread(&self, session: &str) -> Option<Thread> {
-        self.info(session).map(|info| thread(info, &self.here()))
+    fn push(&self, push: Push) -> Result<Json, String> {
+        let Push {
+            title,
+            body,
+            thread,
+        } = push;
+        let known = thread.and_then(|thread| self.info(&thread));
+        self.clients.push(ukai_protocol::Push {
+            title,
+            body,
+            thread: known.map(|thread| StartedThread {
+                machine: thread.machine,
+                thread: thread.id,
+            }),
+        });
+        Ok(Json::Null)
     }
 
     pub(super) fn online(&self) -> BTreeSet<String> {
@@ -407,29 +425,24 @@ fn check(caller: &Caller, dimension: &str, value: &str) -> Result<(), String> {
     ))
 }
 
-fn may_see(caller: &Caller, info: &ThreadInfo) -> bool {
-    permits(
-        caller,
-        PROJECTS,
-        info.project.as_deref().unwrap_or_default(),
-    )
-}
-
-fn thread(info: ThreadInfo, machine: &str) -> Thread {
+/// A thread as plugins see it.
+pub(crate) fn thread_of(info: ThreadInfo) -> Thread {
+    use ukai_protocol::ThreadState as State;
     let (state, reason) = match info.state {
-        ThreadState::Resting => (Shown::Resting, None),
-        ThreadState::Running { working: true, .. } => (Shown::Working, None),
-        ThreadState::Running { .. } => (Shown::Idle, None),
-        ThreadState::Failed { reason } => (Shown::Failed, Some(reason)),
+        State::Copying { .. } => (Shown::Copying, None),
+        State::Resting => (Shown::Resting, None),
+        State::Idle => (Shown::Idle, None),
+        State::Working | State::Waiting { .. } => (Shown::Working, None),
+        State::Failed { reason } => (Shown::Failed, Some(reason)),
     };
     Thread {
-        id: info.session_id,
-        machine: machine.to_owned(),
+        id: info.id,
+        machine: info.machine,
         project: info.project,
         cwd: info.cwd,
         state,
         reason,
-        attached: info.attached as u64,
+        attached: info.attached,
     }
 }
 

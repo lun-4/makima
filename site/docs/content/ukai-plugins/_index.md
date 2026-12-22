@@ -203,7 +203,12 @@ Two things to know about replacing `spawner` and `transfer-policy`:
 - If your spawner fails the first time it starts, the one before it goes on, and that may be the one without a sandbox. `makima ukai plugins` shows it. Look there after you change a spawner.
 - Copies wait for you while an entry that requires `ukai/transfer` does not run, since nobody knows what it would have refused. Disable the entry to copy without it.
 
-## What does not work yet
+## Other machines
 
-- Threads and models of other machines. `threads:list` names those machines under `missing`, and starting a thread or listing models there raises an error.
-- Pushes. `notify:push` raises an error, and `notifications` shows it as its diagnostic after the first finished turn that nobody watched.
+`threads` and `models` reach every machine you enrolled. Three things to plan for:
+
+- `threads:list` answers with what this daemon last heard. A machine it has not heard from since it started is under `missing`.
+- Starting a thread on a machine that is offline, or listing its models, raises an error.
+- When a link comes back, you hear of the questions and approvals that came up in between, and of the threads that finished. You hear only of where a thread stands now: if it went from one approval to another during the outage, you do not hear of the second.
+
+`notify:push` goes to every client of this daemon. If there is none, the newest push of each thread waits for the next one, up to 50 in all, and a daemon that stops forgets them.

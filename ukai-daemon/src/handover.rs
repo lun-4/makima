@@ -13,10 +13,7 @@ use serde_json::Value;
 use thiserror::Error;
 use ukai_protocol::{NOT_ADOPTED_CODE, OfferedThread, Request, Takeover};
 
-use crate::{
-    client::{Client, ClientError},
-    discovery::{NO_DAEMON, find},
-};
+use ukai_client::{Client, ClientError, NO_DAEMON, find};
 
 const CLIENT_NAME: &str = "makima worker";
 /// The daemon only writes one row meanwhile, and says hello to the worker.

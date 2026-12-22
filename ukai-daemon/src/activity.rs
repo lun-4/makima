@@ -13,6 +13,7 @@ use makima_protocol::{
     input::{InputState, TurnStatus},
 };
 use ukai_plugins::contracts::Happening;
+use ukai_protocol::Ask;
 
 use crate::state::Now;
 
@@ -49,6 +50,8 @@ struct Doing {
     /// Everybody who is connected to the worker, as it says.
     clients: Vec<ClientId>,
     idle_since_ms: u64,
+    /// What agents wait for the user with, by the key of the ask.
+    asks: Vec<(String, Ask)>,
 }
 
 impl Doing {
@@ -68,6 +71,7 @@ impl Activity {
             ours: HashSet::new(),
             clients: Vec::new(),
             idle_since_ms: now(),
+            asks: Vec::new(),
         };
         Self {
             now,
@@ -118,6 +122,9 @@ impl Activity {
                 doing.working.insert(agent);
             } else {
                 finished = doing.working.remove(&agent) && doing.working.is_empty();
+                if doing.working.is_empty() {
+                    doing.asks.clear();
+                }
             }
         });
         if finished {
@@ -128,6 +135,7 @@ impl Activity {
     pub(crate) fn worker_ended(&self) {
         self.change(|doing| {
             doing.working.clear();
+            doing.asks.clear();
             // The next worker counts from the start again.
             doing.clients.clear();
             doing.ours.clear();
@@ -156,6 +164,33 @@ impl Activity {
 
     pub(crate) fn is_working(&self) -> bool {
         !self.doing().working.is_empty()
+    }
+
+    /// An agent asks the user something. A worker that is asked again to tell says it again.
+    pub(crate) fn asked(&self, key: String, ask: Ask) {
+        let mut is_new = false;
+        self.change(|doing| {
+            is_new = doing.asks.iter().all(|(known, _)| *known != key);
+            if is_new {
+                doing.asks.push((key, ask));
+            }
+        });
+        if is_new {
+            self.happened(match ask {
+                Ask::Permission => Happening::Permission,
+                Ask::Question => Happening::Question,
+            });
+        }
+    }
+
+    /// Somebody answered, or nobody has to any more.
+    pub(crate) fn settled(&self, key: &str) {
+        self.change(|doing| doing.asks.retain(|(known, _)| known != key));
+    }
+
+    /// What the oldest open ask is about.
+    pub(crate) fn waiting(&self) -> Option<Ask> {
+        self.doing().asks.first().map(|(_, ask)| *ask)
     }
 
     pub(crate) fn attached(&self) -> usize {

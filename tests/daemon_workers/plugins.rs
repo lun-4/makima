@@ -1,8 +1,8 @@
 //! Spawners of the user, and what they cannot do to threads that run.
 
 use serde::de::DeserializeOwned;
-use ukai_daemon::{Client as Ukai, ClientError, NO_PUSH};
-use ukai_protocol::{EntryInfo, EntryState, PluginsInfo, ProjectInfo, Request};
+use ukai_daemon::{Client as Ukai, ClientError};
+use ukai_protocol::{EntryInfo, EntryState, Event, PluginsInfo, ProjectInfo, Request};
 
 use super::*;
 
@@ -285,22 +285,20 @@ fn a_daemon_that_starts_with_a_broken_composition_starts_no_worker() {
     host.stop();
 }
 
-/// Clients cannot be told yet, and the entry that tries says so.
 #[test]
-fn a_finished_turn_without_a_client_shows_that_pushes_do_not_work_yet() {
+fn a_finished_turn_without_a_client_is_pushed() {
     let home = Home::new();
     let host = Host::start(&home.place);
     let mut cli = Cli::new(&home);
     let (session, turn) = host.asking(&home);
     turn.finish(ANSWER);
-    host.wait_idle(&session);
-    poll_until("the failed push", || {
-        let notifications = cli.entry("notifications");
-        notifications
-            .diagnostic
-            .is_some_and(|why| why.contains(NO_PUSH))
-    });
-    assert_eq!(cli.entry("notifications").state, EntryState::Active);
+    let push = loop {
+        if let Event::Push(push) = cli.0.next_event().unwrap() {
+            break push;
+        }
+    };
+    assert_eq!(push.thread.unwrap().thread, session);
+    assert_eq!(cli.entry("notifications").diagnostic, None);
     host.stop();
 }
 
@@ -419,5 +417,40 @@ fn a_plugin_operates_threads_within_its_narrowing() {
     );
     poll_until("the narrowing", || operate("models").is_err());
     assert!(operate("models").unwrap_err().contains(NARROWED));
+    host.stop();
+}
+
+#[test]
+fn reload_plugins_watch_reloads_what_changed() {
+    let home = home();
+    let marked = |mark: &str| replaced(&format!("mark = '{mark}'"), "");
+    compose(&home, &marked("one"));
+    let host = Host::start(&home.place);
+    let mut command = home.command();
+    command.args(["ukai", "reload-plugins", "--watch"]);
+    let mut watch = command.stdout(Stdio::piped()).spawn().unwrap();
+    let mut lines = BufReader::new(watch.stdout.take().unwrap()).lines();
+    let mut wait_for = |text: &str| {
+        let found = lines
+            .by_ref()
+            .map(Result::unwrap)
+            .find(|line| line.contains(text));
+        found.unwrap_or_else(|| panic!("it ended before it said {text}"))
+    };
+    wait_for("reloaded");
+    assert_eq!(mark(&host, &host.thread(&home)).as_deref(), Some("one"));
+
+    let louder = SPAWNER.replace(
+        "(settings.mark or 'plugin')",
+        "(settings.mark or '') .. '-new'",
+    );
+    write(&home, "ukai/marking.luau", &louder);
+    wait_for("reloaded");
+    assert_eq!(mark(&host, &host.thread(&home)).as_deref(), Some("one-new"));
+    write(&home, "ukai/marking.luau", "return {");
+    wait_for("marking");
+    assert_eq!(mark(&host, &host.thread(&home)).as_deref(), Some("one-new"));
+    watch.kill().unwrap();
+    watch.wait().unwrap();
     host.stop();
 }

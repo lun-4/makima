@@ -44,6 +44,10 @@ pub enum OpenSession {
         /// session in [`OpenParams::beside`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<ModelId>,
+        /// What the session is to be called, for a client that has talked about
+        /// it before it was there.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<MakimaId>,
     },
     Stored {
         id: MakimaId,

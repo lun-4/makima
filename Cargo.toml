@@ -29,6 +29,7 @@ makima-store-remote = { workspace = true }
 makima-lua = { workspace = true }
 makima-plugins = { workspace = true }
 makima-protocol = { workspace = true }
+ukai-client = { workspace = true }
 ukai-daemon = { workspace = true }
 ukai-plugins = { workspace = true }
 ukai-protocol = { workspace = true }
@@ -83,6 +84,7 @@ members = [
   "makima-config-macro",
   "makima-lua-macro",
   "makima-ui",
+  "ukai-client",
   "ukai-daemon",
   "ukai-directory",
   "ukai-lua",
@@ -127,6 +129,7 @@ makima-highlight = { path = "makima-highlight" }
 makima-markdown = { path = "makima-markdown" }
 makima-match = { path = "makima-match" }
 makima-plugins = { path = "makima-plugins" }
+ukai-client = { path = "ukai-client" }
 ukai-daemon = { path = "ukai-daemon" }
 ukai-directory = { path = "ukai-directory" }
 ukai-lua = { path = "ukai-lua" }
@@ -139,7 +142,9 @@ serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 bs58 = "0.5"
 uuid = { version = "1", default-features = false, features = ["std", "v7"] }
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
-crossterm = { version = "0.29", features = ["osc52"] }
+# `use-dev-tty` polls the terminal by level. The default reader drops keys or a resize when both come
+# at once, and the keys stay unread until the next one is pressed.
+crossterm = { version = "0.29", features = ["osc52", "use-dev-tty"] }
 color-eyre = { version = "0.6", default-features = false, features = ["track-caller"] }
 termini = "1"
 thiserror = "2"

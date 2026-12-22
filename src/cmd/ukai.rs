@@ -25,13 +25,14 @@ use ukai_daemon::{
 };
 use ukai_plugins::{Sources, check_config};
 use ukai_protocol::{
-    CopyInfo, CopyPlan, EntryInfo, EntryState, Event, NodeInfo, PRIMARY_OFFLINE_CODE, Place,
-    PluginsInfo, ProjectInfo, Request, RevocationImpact, TransferState,
+    CONFIRM_CODE, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, Message, ModelInfo, NewThread,
+    NodeInfo, PRIMARY_OFFLINE_CODE, Place, PluginsInfo, ProjectInfo, Request, RevocationImpact,
+    Route, StartedThread, ThreadInfo, ThreadState, TransferState,
 };
 
 use super::storage::{SHUTDOWN_SIGNALS, Serving, format_size, is_yes, prepare_serve};
 use super::subcmd::print_lines;
-use crate::cli::{DaemonAction, ProjectAction, UkaiAction};
+use crate::cli::{DaemonAction, ProjectAction, ThreadAction, UkaiAction};
 
 pub const DAEMON_READY_MSG: &str = "ukai daemon ready, node";
 pub const DAEMON_STOPPED_MSG: &str = "ukai daemon stopped";
@@ -51,6 +52,9 @@ pub const COPY_REMOVED_MSG: &str = "removed the copy";
 pub const COPY_KEPT_ERR: &str = "nothing was removed";
 pub const RELOADED_MSG: &str = "reloaded";
 pub const RELEASED_MSG: &str = "released";
+pub const NO_THREADS_MSG: &str = "no threads yet; start one with `makima ukai thread start`";
+pub const DELETE_THREAD_PROMPT: &str = "delete it for good? [y/N] ";
+pub const THREAD_KEPT_ERR: &str = "the thread stays";
 pub const CHECKED_MSG: &str = "no problems in";
 pub const PROBLEMS_ERR: &str = "problems found:";
 const NOT_APPLIED: &str =
@@ -58,11 +62,12 @@ const NOT_APPLIED: &str =
 /// How often `reload-plugins --watch` looks at the files.
 const WATCH_POLL: Duration = Duration::from_millis(300);
 const PROJECTS_DIR: &str = "projects";
+const SCRATCH_DIR: &str = "scratch";
 const DATE_FORMAT: &str = "%Y-%m-%d %H:%M";
 /// Progress is printed once per this many percent.
 const PERCENT_STEP: u64 = 10;
 const RELAY_OFF: &str = "off";
-const REDIAL: Duration = Duration::from_secs(30);
+const REDIAL: Duration = Duration::from_secs(10);
 const CLIENT_NAME: &str = "makima ukai";
 const APP_DIR: &str = "ukai";
 const MIGRATION_POLL: Duration = Duration::from_secs(30);
@@ -163,6 +168,7 @@ fn run_daemon(
     let daemon = Daemon::start(Options {
         state: state.clone(),
         ukai: ukai_dir(state),
+        scratch: folders.projects.with_file_name(SCRATCH_DIR),
         projects: folders.projects,
         makima_version: env!("CARGO_PKG_VERSION").to_owned(),
         store: serving.store() as Arc<_>,
@@ -203,6 +209,17 @@ pub fn run(
     let mut client = Client::connect(state, CLIENT_NAME)?;
     match action {
         UkaiAction::Check => {}
+        UkaiAction::Thread { action } => threads(&mut client, action, input, out)?,
+        UkaiAction::Models { on, refresh } => {
+            // The providers may take their time.
+            client.wait_forever()?;
+            let list = Request::ListModels {
+                machine: on,
+                refresh,
+            };
+            let models: Vec<ModelInfo> = client.request(&list)?;
+            print_lines(&mut out, models.iter().map(|model| model.id.clone()))?;
+        }
         UkaiAction::Plugins => plugins(&mut client, out)?,
         UkaiAction::ForceRelease { entry } => {
             client.wait_forever()?;
@@ -226,6 +243,150 @@ pub fn run(
         UkaiAction::Project { action } => project(&mut client, action, input, out)?,
     }
     Ok(())
+}
+
+fn threads(
+    client: &mut Client,
+    action: ThreadAction,
+    input: &mut dyn BufRead,
+    mut out: &mut dyn Write,
+) -> Result<()> {
+    // Starting a worker, or planning a copy, may take longer than an answer usually does.
+    client.wait_forever()?;
+    match action {
+        ThreadAction::List => {
+            let threads: Vec<ThreadInfo> = client.request(&Request::ListThreads {})?;
+            let nodes: Vec<NodeInfo> = client.request(&Request::ListNodes {})?;
+            if threads.is_empty() {
+                writeln!(out, "{NO_THREADS_MSG}")?;
+            }
+            print_lines(
+                &mut out,
+                threads.iter().map(|info| thread_line(info, &nodes)),
+            )?;
+        }
+        ThreadAction::Start {
+            message,
+            project,
+            on,
+            model,
+            from,
+            yes,
+        } => {
+            let message = Box::new(Message {
+                text: message,
+                project,
+                machine_chosen: on.is_some(),
+                machine: on,
+            });
+            let route: Route = client.request(&Request::RouteMessage { message })?;
+            if let Some(warning) = route.warning {
+                writeln!(out, "warning: {warning}")?;
+            }
+            let new = NewThread {
+                machine: Some(route.machine),
+                project: route.project,
+                model,
+                prompt: Some(route.text),
+                from,
+                confirmed: yes,
+                cwd: None,
+            };
+            let started = start_thread(client, new, input, out)?;
+            writeln!(out, "started {} on {}", started.thread, started.machine)?;
+        }
+        ThreadAction::Send {
+            thread,
+            message: text,
+        } => {
+            let machine = machine_of(client, &thread)?.machine;
+            client.request::<Value>(&Request::PromptThread {
+                machine,
+                thread,
+                text,
+            })?;
+        }
+        ThreadAction::Stop { thread } => {
+            let machine = machine_of(client, &thread)?.machine;
+            client.request::<Value>(&Request::StopThread { machine, thread })?;
+        }
+        ThreadAction::Delete { thread } => {
+            let known = machine_of(client, &thread)?;
+            let nodes: Vec<NodeInfo> = client.request(&Request::ListNodes {})?;
+            writeln!(out, "{}", thread_line(&known, &nodes))?;
+            if !confirm(DELETE_THREAD_PROMPT, input, out)? {
+                bail!(THREAD_KEPT_ERR);
+            }
+            let machine = known.machine;
+            client.request::<Value>(&Request::DeleteThread { machine, thread })?;
+        }
+    }
+    Ok(())
+}
+
+/// Starts a thread, and asks the user about the copy that it may need.
+fn start_thread(
+    client: &mut Client,
+    mut new: NewThread,
+    input: &mut dyn BufRead,
+    mut out: &mut dyn Write,
+) -> Result<StartedThread> {
+    loop {
+        let thread = Box::new(new.clone());
+        let error = match client.request(&Request::StartThread { thread }) {
+            Err(ClientError::Daemon(error)) => error,
+            started => return Ok(started?),
+        };
+        let data = error.data.clone().unwrap_or_default();
+        let nodes: Vec<NodeInfo> = client.request(&Request::ListNodes {})?;
+        if error.code == PRIMARY_OFFLINE_CODE {
+            let copies: Vec<CopyInfo> = serde_json::from_value(data)?;
+            if !copies.is_empty() {
+                writeln!(out, "{PICK_SOURCE_MSG}")?;
+            }
+            let lines = copies
+                .iter()
+                .map(|copy| format!("  {}  {}", copy.place.machine, copy_line(copy, &nodes)));
+            print_lines(&mut out, lines)?;
+        }
+        if error.code != CONFIRM_CODE {
+            bail!(error);
+        }
+        let plan: CopyPlan = serde_json::from_value(error.data.unwrap_or_default())?;
+        let to = new.machine.clone().unwrap_or_default();
+        print_lines(&mut out, plan_lines(&plan, &to, &nodes))?;
+        writeln!(out, "{}", plan.confirm.unwrap_or_default())?;
+        if !confirm(COPY_PROMPT, input, out)? {
+            bail!(NOT_COPIED_ERR);
+        }
+        new.confirmed = true;
+    }
+}
+
+fn machine_of(client: &mut Client, thread: &str) -> Result<ThreadInfo> {
+    let threads: Vec<ThreadInfo> = client.request(&Request::ListThreads {})?;
+    let mut threads = threads.into_iter();
+    match threads.find(|known| known.id == thread) {
+        Some(known) => Ok(known),
+        None => bail!("no thread {thread}"),
+    }
+}
+
+fn thread_line(thread: &ThreadInfo, nodes: &[NodeInfo]) -> String {
+    let state = match &thread.state {
+        _ if !thread.online => "offline".to_owned(),
+        ThreadState::Copying { bytes, total } => {
+            let percent = (bytes * 100).checked_div(*total).unwrap_or(0).min(100);
+            format!("copying {percent}%")
+        }
+        ThreadState::Resting => "resting".to_owned(),
+        ThreadState::Idle => "idle".to_owned(),
+        ThreadState::Working => "working".to_owned(),
+        ThreadState::Waiting { .. } => "waits for you".to_owned(),
+        ThreadState::Failed { reason } => format!("failed: {reason}"),
+    };
+    let on = name_of(&thread.machine, nodes);
+    format!("{}  {on}  {state}  {}", thread.id, thread.title)
 }
 
 /// Everything that can be wrong with the user's plugins without running them.
@@ -892,6 +1053,7 @@ mod tests {
             name: "app".to_owned(),
             primary: copy_info("desk", false).place,
             copies,
+            missing: Vec::new(),
         };
         let projects = [
             project(

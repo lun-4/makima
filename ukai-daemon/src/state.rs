@@ -129,6 +129,21 @@ impl State {
         Ok(self.store.own_session(session)?)
     }
 
+    pub(crate) fn disown_session(&self, session_id: &str) -> Result<(), StateError> {
+        Ok(self.store.disown_session(session_id)?)
+    }
+
+    /// Lets a device say hello without being a node on the network.
+    pub(crate) fn add_device_token(&self, token: &str, node: NodeId) -> Result<(), StateError> {
+        Ok(self.store.add_device_token(token, &node.to_string())?)
+    }
+
+    /// The node that a device token was given to.
+    pub(crate) fn device_of(&self, token: &str) -> Result<Option<NodeId>, StateError> {
+        let device = self.store.device_of(token)?;
+        Ok(device.and_then(|node| NodeId::try_from(node).ok()))
+    }
+
     fn keep(&self, entries: &[SignedEntry]) -> Result<(), StateError> {
         if entries.is_empty() {
             return Ok(());

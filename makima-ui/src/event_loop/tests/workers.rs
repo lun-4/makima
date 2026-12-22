@@ -192,7 +192,10 @@ fn with_lost_worker(exit_on_done: bool, test: impl FnOnce(&mut EventLoop<'_>)) {
     ctx.lua_event_handle = port.knowing(harness._host.event_handle(), ctx.host.clone());
     ctx.worker = WorkerLink::new(frontend, Arc::new(Killed));
     let runtime = *smol::block_on(harness.ctx().open(OpenParams {
-        session: OpenSession::New { model: None },
+        session: OpenSession::New {
+            model: None,
+            id: None,
+        },
         reason: OpenReason::Startup,
         in_place_of: None,
         beside: None,

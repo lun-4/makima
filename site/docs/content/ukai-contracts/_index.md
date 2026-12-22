@@ -123,8 +123,8 @@ The threads of your machines.
 `narrow` can limit: `methods`, `projects`, `machines`.
 
 ```luau
--- `failed` rests too, but not as it should.
-export type ThreadState = 'resting' | 'idle' | 'working' | 'failed'
+-- `copying` waits for the project. `failed` rests, but not as it should.
+export type ThreadState = 'copying' | 'resting' | 'idle' | 'working' | 'failed'
 
 export type Thread = {
   read id: string,
@@ -168,6 +168,7 @@ export type ThreadEvent = {
 }
 
 export type Service = {
+  -- Threads of machines that are offline are not in it.
   read list: (Service) -> ThreadList,
   -- Returns the thread's id.
   read start: (Service, thread: NewThread) -> string,
@@ -212,15 +213,11 @@ export type Project = {
   read copies: { Copy },
 }
 
-export type DirectoryEvent = {
-  read projects: { Project },
-}
-
 export type Service = {
   read nodes: (Service) -> { Node },
   read projects: (Service) -> { Project },
-  -- Calls `handler` with every project after something changed.
-  read subscribe: (Service, owner: plugin.Owner, handler: (DirectoryEvent) -> ()) -> (),
+  -- Calls `handler` after something changed.
+  read subscribe: (Service, owner: plugin.Owner, handler: () -> ()) -> (),
 }
 ```
 
@@ -351,7 +348,7 @@ export type Warning = {
 }
 
 export type Service = {
-  -- Raises an error while no client can take it.
+  -- Without a client, the newest one per thread waits for the next that connects.
   read push: (Service, push: Push) -> (),
   -- Calls `handler` with warnings of the daemon, such as that it has to be restarted.
   read subscribe: (Service, owner: plugin.Owner, handler: (Warning) -> ()) -> (),

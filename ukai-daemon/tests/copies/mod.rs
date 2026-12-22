@@ -370,14 +370,18 @@ impl Puppet {
         }
     }
 
-    /// Waits to be asked for the project.
+    /// Waits to be asked for the project. A daemon also asks about threads, which it has none of.
     fn asked(&self) -> ByteWriter {
-        let stream = self.streams.recv_timeout(PATIENCE).unwrap();
-        let mut line = String::new();
-        BufReader::new(stream.reader).read_line(&mut line).unwrap();
-        let ask: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(ask, json!({ "type": "send", "project": PUPPET_PROJECT }));
-        stream.writer
+        loop {
+            let stream = self.streams.recv_timeout(PATIENCE).unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.reader).read_line(&mut line).unwrap();
+            let ask: Value = serde_json::from_str(&line).unwrap();
+            if ask != json!({ "type": "watch" }) {
+                assert_eq!(ask, json!({ "type": "send", "project": PUPPET_PROJECT }));
+                return stream.writer;
+            }
+        }
     }
 }
 

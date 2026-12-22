@@ -1,5 +1,11 @@
 //! The ukai protocol: JSON-RPC 2.0, one message per line. A client says hello, then sends requests,
 //! and the daemon sends [`Event`]s in between.
+//!
+//! A connection on which [`Request::OpenThread`] was answered is a channel to that thread from then
+//! on: lines of the worker protocol both ways, after the worker's hello, and nothing else. It ends
+//! with the connection. A client opens a connection for each thread that it follows.
+
+pub mod mentions;
 
 use std::fmt;
 
@@ -11,8 +17,11 @@ pub const HELLO: &str = "_ukai/hello";
 pub const EVENT: &str = "_ukai/event";
 pub const REFUSED_CODE: i64 = -32001;
 pub const FAILED_CODE: i64 = -32000;
-/// The primary is offline, but another copy may serve as the source.
+/// The primary is offline, but another copy may serve as the source. For a thread, the error's data
+/// is the list of [`CopyInfo`]s to choose from.
 pub const PRIMARY_OFFLINE_CODE: i64 = -32002;
+/// The copy that a thread needs has to be confirmed. The error's data is its [`CopyPlan`].
+pub const CONFIRM_CODE: i64 = -32004;
 /// The daemon does not have the session, and never will from this request. After
 /// any other failure of an adoption it may.
 pub const NOT_ADOPTED_CODE: i64 = -32003;
@@ -81,6 +90,24 @@ requests! {
     },
     "_ukai/transfer/plan" => PlanCopy { project: String, to: String, from: Option<String> },
     "_ukai/transfer/start" => StartCopy { project: String, to: String, from: Option<String> },
+    // Of every machine.
+    "_ukai/threads/list" => ListThreads {},
+    // Answered with a [`StartedThread`], also while its project is still being copied.
+    "_ukai/threads/start" => StartThread { thread: Box<NewThread> },
+    // Answered once an agent has the text, or it waits for the thread's copy.
+    "_ukai/threads/prompt" => PromptThread { machine: String, thread: String, text: String },
+    // Ends the worker. The next prompt or client starts another one.
+    "_ukai/threads/stop" => StopThread { machine: String, thread: String },
+    // Deletes the thread with everything that was said in it.
+    "_ukai/threads/delete" => DeleteThread { machine: String, thread: String },
+    // Reads a thread without a worker, also when its folder is gone. Answered with [`Records`].
+    "_ukai/threads/read" => ReadThread { machine: String, thread: String, after_ord: Option<u64> },
+    // What a message says about where it goes. Answered with a [`Route`].
+    "_ukai/threads/route" => RouteMessage { message: Box<Message> },
+    // Makes the connection a channel, see above.
+    "_ukai/thread/open" => OpenThread { machine: String, thread: String },
+    // Of this machine without `machine`. Answered with [`ModelInfo`]s.
+    "_ukai/models/list" => ListModels { machine: Option<String>, refresh: bool },
     // Whether the daemon would take a session over, answered with [`Takeover`].
     "_ukai/threads/offer" => OfferThread { session: String },
     "_ukai/threads/adopt" => AdoptThread { thread: Box<OfferedThread> },
@@ -161,6 +188,157 @@ pub struct ProjectInfo {
     pub name: String,
     pub primary: Place,
     pub copies: Vec<CopyInfo>,
+    /// Machines on which the folder is gone, as far as they are online. A copy there can be made
+    /// again, and a primary relocated.
+    #[serde(default)]
+    pub missing: Vec<String>,
+}
+
+/// A thread to start.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct NewThread {
+    /// Without one, `routing` decides.
+    pub machine: Option<String>,
+    /// A thread without a project works in a new folder of its own.
+    pub project: Option<String>,
+    /// Another folder than the project's.
+    pub cwd: Option<String>,
+    /// As in `provider/model`. The machine's saved default when absent.
+    pub model: Option<String>,
+    /// The first message.
+    pub prompt: Option<String>,
+    /// The machine to copy the project from, if it is to be copied. The primary when absent.
+    pub from: Option<String>,
+    /// The user agreed to the copy that [`CONFIRM_CODE`] told of.
+    pub confirmed: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StartedThread {
+    pub machine: String,
+    pub thread: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ThreadInfo {
+    /// Also the id of its session.
+    pub id: String,
+    pub machine: String,
+    pub project: Option<String>,
+    pub cwd: String,
+    pub title: String,
+    /// In seconds since 1970.
+    pub updated_at: u64,
+    pub state: ThreadState,
+    /// How many clients follow it.
+    pub attached: u64,
+    /// Whether its machine is. The rest is as last heard otherwise.
+    pub online: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ThreadState {
+    /// Its project is on the way. Messages wait for that.
+    Copying {
+        bytes: u64,
+        total: u64,
+    },
+    /// The next message or client starts a worker.
+    Resting,
+    Idle,
+    Working,
+    /// An agent asks for permission, or something else.
+    Waiting {
+        on: Ask,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ask {
+    Permission,
+    Question,
+}
+
+/// A part of what a thread's journal has stored.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Records {
+    /// Every record with its ord, as JSON.
+    pub records: Vec<(u64, String)>,
+    /// Whether there are more after the last one.
+    pub more: bool,
+}
+
+/// A message as it is written, with what the user chose for it so far.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Message {
+    pub text: String,
+    pub project: Option<String>,
+    pub machine: Option<String>,
+    /// The user picked the machine, so another project does not change it.
+    pub machine_chosen: bool,
+}
+
+/// Where a message goes. The text has no `@project:` and `@node:` any more.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Route {
+    pub text: String,
+    pub project: Option<String>,
+    pub machine: String,
+    pub machine_chosen: bool,
+    /// Something the user should know about the choice.
+    pub warning: Option<String>,
+    pub machines: Vec<MachineChoice>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MachineChoice {
+    pub machine: String,
+    pub name: String,
+    pub place: Placement,
+}
+
+/// What running a thread of the project on a machine takes.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Placement {
+    Primary,
+    HasCopy,
+    /// [`Request::PlanCopy`] says how big.
+    WillCopy,
+    /// There is no project to place.
+    Scratch,
+    Offline,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ModelInfo {
+    /// As in `provider/model`.
+    pub id: String,
+    pub provider: String,
+}
+
+/// The answer to an enrollment.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Enrolled {
+    /// Lets this device say hello to the daemon that made the ticket without being a node. It is
+    /// told once, and ends when the node is revoked.
+    pub device_token: Option<String>,
+}
+
+/// Something for the user, also on a phone.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Push {
+    pub title: String,
+    pub body: Option<String>,
+    /// What it is about.
+    pub thread: Option<StartedThread>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -262,6 +440,10 @@ pub enum Event {
     DirectoryChanged,
     /// A newer makima migrated `makima.db` under the daemon.
     RestartNeeded { message: String },
+    /// Threads came, went or changed: list them again.
+    ThreadsChanged,
+    /// Sent to a client that connects later if there was none.
+    Push(Push),
     /// Entries started, stopped or failed: list them again.
     PluginsChanged,
     /// News of a copy. `id` is what starting it answered.

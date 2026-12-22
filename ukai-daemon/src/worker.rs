@@ -29,8 +29,8 @@ use makima_protocol::{
     input::{AdmissionOutcome, Admitted, InputState},
     launch::{Launched, Listening},
     method::{
-        CLIENTS, HELLO, QUESTION, SESSION_ACTIVATE, SESSION_ADMITTED, SESSION_INPUT, SESSION_OPEN,
-        SESSION_STATE, SESSION_SYNC, SHUTDOWN, SUBSCRIBE,
+        ANSWERED, ASK_WITHDRAWN, CLIENTS, HELLO, QUESTION, SESSION_ACTIVATE, SESSION_ADMITTED,
+        SESSION_INPUT, SESSION_OPEN, SESSION_STATE, SESSION_SYNC, SHUTDOWN, SUBSCRIBE,
     },
     rpc::{CodecError, Message, Notification, Request, RequestId, RpcError, encode_notification},
     session::{OpenParams, OpenedSession, SessionState, ShutdownResult},
@@ -44,7 +44,7 @@ use smol::{
     process::{Child, ChildStdin, Command},
 };
 use thiserror::Error;
-use ukai_plugins::contracts::Happening;
+use ukai_protocol::Ask;
 
 use crate::{
     activity::{Activity, is_work},
@@ -263,10 +263,10 @@ impl Worker {
         &self,
         client: &str,
         activity: &Activity,
-    ) -> Result<Channel, WorkerError> {
+    ) -> Result<Socket, WorkerError> {
         let (stream, id) = within(START_TIMEOUT, dial(&self.listening, client, false)).await?;
         activity.connected(id);
-        Ok(Channel::over(stream))
+        Ok(stream)
     }
 
     /// Has the worker save its sessions and exit, and kills it when it does not.
@@ -468,9 +468,17 @@ async fn dial(
     Ok((socket, client))
 }
 
-struct Socket {
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
+pub(crate) struct Socket {
+    pub(crate) reader: BufReader<TcpStream>,
+    pub(crate) writer: TcpStream,
+}
+
+/// Names an ask of an agent: whoever asks, and which of its asks. ACP keeps it in `_meta`.
+fn key_of(params: &Value) -> Option<String> {
+    let ask = params
+        .get("ask")
+        .or_else(|| params.get("_meta")?.get("ask"));
+    ask.map(ToString::to_string)
 }
 
 /// The lines of one connection both ways. It ends when `to_worker` is dropped, and `from_worker`
@@ -481,7 +489,7 @@ pub(crate) struct Channel {
 }
 
 impl Channel {
-    fn over(socket: Socket) -> Self {
+    pub(crate) fn over(socket: Socket) -> Self {
         let Socket {
             mut reader,
             mut writer,
@@ -632,6 +640,11 @@ impl Waiting {
                     let ClientsParams { clients } = serde_json::from_value(params)?;
                     activity.clients(clients);
                 }
+                ANSWERED | ASK_WITHDRAWN => {
+                    if let Some(key) = key_of(&params) {
+                        activity.settled(&key);
+                    }
+                }
                 SESSION_ADMITTED => {
                     let admitted: Admitted = serde_json::from_value(params)?;
                     if let Some(reply) = lock(&self.admissions).remove(&admitted.request) {
@@ -658,11 +671,16 @@ impl Waiting {
                 }
             }
             // Agents ask every client. The daemon is none that could answer.
-            Message::Request(Request { method, .. }) => match method.as_str() {
-                SESSION_REQUEST_PERMISSION => activity.happened(Happening::Permission),
-                QUESTION => activity.happened(Happening::Question),
-                _ => {}
-            },
+            Message::Request(Request { method, params, .. }) => {
+                let ask = match method.as_str() {
+                    SESSION_REQUEST_PERMISSION => Some(Ask::Permission),
+                    QUESTION => Some(Ask::Question),
+                    _ => None,
+                };
+                if let Some((ask, key)) = ask.zip(key_of(&params)) {
+                    activity.asked(key, ask);
+                }
+            }
         }
         Ok(())
     }

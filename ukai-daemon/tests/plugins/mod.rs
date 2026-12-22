@@ -361,8 +361,8 @@ fn pending_deadlines() {
 #[test]
 fn lua_deadline() {
     let mut machine = Machine::with_counter();
-    machine.limits.slice = Duration::from_millis(100);
-    machine.limits.work = Duration::from_millis(500);
+    // Loading an entry has to fit in a slice too, however busy the machine is.
+    machine.limits.work = machine.limits.slice * 3;
     let hanging = COUNTER.replace("calls += 1", "calls += 1 while arguments == 'spin' do end while arguments == 'wait' do coroutine.yield() end");
     machine.plugin("hanging", &hanging);
     let entries =
@@ -370,6 +370,13 @@ fn lua_deadline() {
     let grants = "grants = { one = { 'ukai/commands', 'ukai/directory' }, stuck = { 'ukai/commands', 'ukai/directory' } }";
     machine.compose(&added(&entries, grants));
     let (up, mut client) = machine.up();
+    let stuck = state(&mut client, "stuck");
+    assert_eq!(
+        stuck,
+        EntryState::Active,
+        "{}",
+        diagnostic(&mut client, "stuck")
+    );
     let spinning = run(&mut client, "stuck", "spin").unwrap_err().to_string();
     assert!(spinning.contains("deadline"), "{spinning}");
     let waiting = run(&mut client, "stuck", "wait").unwrap_err().to_string();
@@ -389,4 +396,25 @@ fn lua_deadline() {
     );
     drop(client);
     up.stop();
+}
+
+/// The bundled `notifications` passes on what the daemon warns about.
+#[test]
+fn a_migration_is_pushed() {
+    let machine = Machine::new();
+    let store = Arc::new(SqliteStore::open(machine.state().path()).unwrap());
+    let running = machine
+        .start_with(Arc::clone(&store) as Arc<_>, Duration::from_millis(1))
+        .unwrap();
+    let mut client = machine.client();
+    let newer = SqliteStore::open(machine.state().path()).unwrap();
+    newer.pretend_newer_schema().unwrap();
+    let push = loop {
+        if let Event::Push(push) = client.next_event().unwrap() {
+            break push;
+        }
+    };
+    assert!(push.title.contains("restart the daemon"), "{}", push.title);
+    drop(client);
+    running.stop();
 }

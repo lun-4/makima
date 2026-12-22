@@ -34,15 +34,17 @@ use makima_storage::{
 use makima_store_remote::Endpoint;
 use smol::{Timer, lock::Mutex as AsyncMutex};
 use thiserror::Error;
-use ukai_protocol::{OfferedThread, Takeover};
+use ukai_plugins::contracts::Happening;
+use ukai_protocol::{Ask, OfferedThread, Takeover};
 
 use crate::{
     activity::{Activity, Attached},
+    channel::{Incoming, Outgoing, Pipe},
     launch::{LaunchRequest, Spawner, SpecError, check},
-    plugins::{News, Plugins},
+    plugins::Plugins,
     projects,
     state::{State, StateError},
-    worker::{Channel, Worker, WorkerError},
+    worker::{Channel, Socket, Worker, WorkerError},
 };
 
 /// How long a worker stays without a client and without work.
@@ -123,6 +125,8 @@ pub struct ThreadInfo {
     pub state: ThreadState,
     /// How many clients follow it.
     pub attached: usize,
+    /// What an agent waits for the user with.
+    pub waiting: Option<Ask>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -166,11 +170,15 @@ struct Inner {
     state: Arc<State>,
     workers: WorkerOptions,
     plugins: Plugins,
+    happened: Happened,
     threads: Mutex<BTreeMap<String, Arc<Thread>>>,
     changed: Arc<Event>,
     closing: AtomicBool,
     models: AsyncMutex<Option<Models>>,
 }
+
+/// Session and what happened in it.
+type Happened = flume::Sender<(String, Happening)>;
 
 struct Models {
     entries: Vec<ModelEntry>,
@@ -241,6 +249,7 @@ impl Thread {
             cwd,
             state,
             attached: self.activity.attached(),
+            waiting: self.activity.waiting(),
         }
     }
 }
@@ -251,10 +260,11 @@ impl Threads {
         state: Arc<State>,
         workers: WorkerOptions,
         plugins: Plugins,
+        happened: Happened,
     ) -> Result<Self, StateError> {
         let changed = Arc::<Event>::default();
         let threads = state.owned_sessions()?.into_iter().map(|owned| {
-            let activity = activity(&state, &changed, &plugins);
+            let activity = activity(&state, &changed, &happened);
             let id = owned.session_id.clone();
             (id, Arc::new(Thread::new(owned, Arc::new(activity))))
         });
@@ -263,6 +273,7 @@ impl Threads {
             state,
             workers,
             plugins,
+            happened,
             threads,
             changed,
             closing: AtomicBool::new(false),
@@ -274,6 +285,14 @@ impl Threads {
     #[must_use]
     pub fn changed(&self) -> EventListener {
         self.0.changed.listen()
+    }
+
+    pub(crate) fn changes(&self) -> Arc<Event> {
+        Arc::clone(&self.0.changed)
+    }
+
+    pub(crate) fn check_known(&self, session_id: &str) -> Result<(), ThreadError> {
+        self.find(session_id).map(drop)
     }
 
     #[must_use]
@@ -298,6 +317,15 @@ impl Threads {
 
     /// Starts a thread, with a worker that waits for the first message. Returns its session id.
     pub async fn start(&self, new: NewThread) -> Result<String, ThreadError> {
+        self.start_as(MakimaId::generate(), new).await
+    }
+
+    /// As [`Self::start`], under an id that others know already.
+    pub(crate) async fn start_as(
+        &self,
+        id: MakimaId,
+        new: NewThread,
+    ) -> Result<String, ThreadError> {
         let NewThread {
             project,
             cwd,
@@ -307,7 +335,7 @@ impl Threads {
         let worker = self
             .launch(&cwd, None, project.as_deref(), Arc::clone(&activity))
             .await?;
-        let started = self.open_new(&worker, model).await;
+        let started = self.open_new(&worker, id, model).await;
         let (session_id, lease) = match started {
             Ok(OpenedSession {
                 session_id, lease, ..
@@ -343,6 +371,7 @@ impl Threads {
     async fn open_new(
         &self,
         worker: &Worker,
+        id: MakimaId,
         model: Option<ModelId>,
     ) -> Result<OpenedSession, ThreadError> {
         if worker.needs_login {
@@ -353,7 +382,10 @@ impl Threads {
             None => OpenReason::Startup,
         };
         let params = OpenParams {
-            session: OpenSession::New { model },
+            session: OpenSession::New {
+                model,
+                id: Some(id),
+            },
             reason,
             in_place_of: None,
             beside: None,
@@ -373,15 +405,35 @@ impl Threads {
 
     /// Connects a client, which the others know as `client`, to a thread.
     pub async fn attach(&self, session_id: &str, client: &str) -> Result<Attachment, ThreadError> {
+        let (socket, attached) = self.connect(session_id, client).await?;
+        Ok(Attachment {
+            channel: Channel::over(socket),
+            _attached: attached,
+        })
+    }
+
+    /// As [`Self::attach`], to pass on as it is.
+    pub(crate) async fn open(&self, session_id: &str, client: &str) -> Result<Pipe, ThreadError> {
+        let (Socket { reader, writer }, attached) = self.connect(session_id, client).await?;
+        Ok(Pipe {
+            incoming: Incoming::Socket(reader),
+            outgoing: Outgoing::Socket(writer),
+            attached: Some(attached),
+        })
+    }
+
+    async fn connect(
+        &self,
+        session_id: &str,
+        client: &str,
+    ) -> Result<(Socket, Attached), ThreadError> {
         let thread = self.find(session_id)?;
         // First, so that the worker does not leave meanwhile.
         let attached = thread.activity.attach();
         let _gate = thread.gate.lock().await;
         let worker = self.ensure(&thread).await?;
-        Ok(Attachment {
-            channel: worker.connect(client, &thread.activity).await?,
-            _attached: attached,
-        })
+        let socket = worker.connect(client, &thread.activity).await?;
+        Ok((socket, attached))
     }
 
     /// Where a worker that the daemon would take over saves from then on.
@@ -551,10 +603,25 @@ impl Threads {
         let Inner {
             state,
             changed,
-            plugins,
+            happened,
             ..
         } = &*self.0;
-        Arc::new(activity(state, changed, plugins))
+        Arc::new(activity(state, changed, happened))
+    }
+
+    /// Ends the worker of a thread and lets go of its session, which somebody else deletes.
+    pub(crate) async fn forget(&self, session_id: &str) -> Result<(), ThreadError> {
+        let thread = self.find(session_id)?;
+        let _gate = thread.gate.lock().await;
+        if let Some(worker) = thread.running() {
+            worker.stop().await;
+        }
+        let (state, id) = (Arc::clone(&self.0.state), session_id.to_owned());
+        smol::unblock(move || state.disown_session(&id)).await?;
+        lock(&thread.worker).take();
+        lock(&self.0.threads).remove(session_id);
+        self.0.changed.notify(usize::MAX);
+        Ok(())
     }
 
     /// Ends the worker of a thread. The next message starts another one.
@@ -774,14 +841,11 @@ fn token(session_id: &str, lease: SessionLease) -> LeaseToken {
     }
 }
 
-/// Tells plugins what the agents of its thread do.
-fn activity(state: &State, changed: &Arc<Event>, plugins: &Plugins) -> Activity {
-    let plugins = plugins.clone();
+/// Passes on what the agents of its thread do.
+fn activity(state: &State, changed: &Arc<Event>, happened: &Happened) -> Activity {
+    let happened = happened.clone();
     Activity::new(Arc::clone(&state.now), Arc::clone(changed)).telling(move |session, kind| {
-        plugins.tell(News::Thread {
-            session: session.to_owned(),
-            kind,
-        });
+        let _ = happened.send((session.to_owned(), kind));
     })
 }
 

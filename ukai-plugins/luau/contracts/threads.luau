@@ -4,8 +4,8 @@
 
 local plugin = require '@ukai-plugin'
 
--- `failed` rests too, but not as it should.
-export type ThreadState = 'resting' | 'idle' | 'working' | 'failed'
+-- `copying` waits for the project. `failed` rests, but not as it should.
+export type ThreadState = 'copying' | 'resting' | 'idle' | 'working' | 'failed'
 
 export type Thread = {
   read id: string,
@@ -49,6 +49,7 @@ export type ThreadEvent = {
 }
 
 export type Service = {
+  -- Threads of machines that are offline are not in it.
   read list: (Service) -> ThreadList,
   -- Returns the thread's id.
   read start: (Service, thread: NewThread) -> string,

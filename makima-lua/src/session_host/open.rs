@@ -287,7 +287,7 @@ impl SessionHost {
             OpenSession::New { .. } if reason == OpenReason::Reset => {
                 self.open_reset(ctx, in_place_of.ok_or(NOT_LIVE_ERR)?)
             }
-            OpenSession::New { model } => self.open_new(ctx, model, reason, beside),
+            OpenSession::New { model, id } => self.open_new(ctx, model, id, reason, beside),
             OpenSession::Stored { id } => {
                 let previous = previous.map(|SessionLease { token, pid }| LeaseToken {
                     session_id: id.to_string(),
@@ -304,16 +304,19 @@ impl SessionHost {
         &self,
         ctx: &HostCtx,
         model: Option<ModelId>,
+        id: Option<MakimaId>,
         reason: OpenReason,
         beside: Option<MakimaId>,
     ) -> Result<OpenedSession, Refusal> {
         let failed = |error: String| open_failure(&ctx.storage, NEW_TAB_ACTION, error);
         if reason == OpenReason::Startup {
-            let (seed, provider) = seed_from_slot(&ctx.model_slot, &ctx.workspace_cwd);
+            let (mut seed, provider) = seed_from_slot(&ctx.model_slot, &ctx.workspace_cwd);
+            seed.id = id.unwrap_or(seed.id);
             return self.open_pending(ctx, SessionSource::New(seed), Some(provider), reason, None);
         }
         let wanted = model.or_else(|| DefaultsStore::shared(&ctx.storage).current().model);
-        let (seed, provider, warning) = self.blank_seed(ctx, wanted, beside);
+        let (mut seed, provider, warning) = self.blank_seed(ctx, wanted, beside);
+        seed.id = id.unwrap_or(seed.id);
         let prepared = ctx
             .prepare_runtime(
                 SessionSource::New(seed),

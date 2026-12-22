@@ -100,6 +100,21 @@ impl Tui {
         });
     }
 
+    /// Forgets what was drawn before. The TUI draws everything anew.
+    pub fn resize(&self, columns: u16) {
+        self.screen.lock().unwrap().clear();
+        let size = size(columns);
+        // SAFETY: the descriptor is open, and the size outlives the call.
+        let resized = unsafe {
+            libc::ioctl(
+                self.terminal.as_ref().unwrap().as_raw_fd(),
+                libc::TIOCSWINSZ,
+                &size,
+            )
+        };
+        assert_eq!(resized, 0, "{}", io::Error::last_os_error());
+    }
+
     /// Waits for text of one style in one line, which the TUI draws in one piece
     /// when it draws everything anew. That it does for a new size.
     pub fn wait_for_text(&self, text: &str) {
@@ -110,17 +125,7 @@ impl Tui {
             } else {
                 COLUMNS
             };
-            self.screen.lock().unwrap().clear();
-            let size = size(columns);
-            // SAFETY: the descriptor is open, and the size outlives the call.
-            let resized = unsafe {
-                libc::ioctl(
-                    self.terminal.as_ref().unwrap().as_raw_fd(),
-                    libc::TIOCSWINSZ,
-                    &size,
-                )
-            };
-            assert_eq!(resized, 0, "{}", io::Error::last_os_error());
+            self.resize(columns);
             thread::sleep(REDRAW);
             let screen = self.screen.lock().unwrap();
             let mut windows = screen.windows(text.len());

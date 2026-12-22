@@ -404,7 +404,10 @@ fn worker_leaves_with_its_launcher(connected: bool) {
     let client = connected.then(|| {
         let frontend = Frontend::connect(address, "test", None).unwrap();
         let opened = frontend.port().open_session(OpenParams {
-            session: OpenSession::New { model: None },
+            session: OpenSession::New {
+                model: None,
+                id: None,
+            },
             reason: OpenReason::Startup,
             in_place_of: None,
             beside: None,

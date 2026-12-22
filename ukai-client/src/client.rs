@@ -1,4 +1,4 @@
-//! A blocking client for command line tools and tests.
+//! A blocking connection for requests and events.
 
 use std::{
     collections::VecDeque,
@@ -79,12 +79,12 @@ impl Client {
     }
 
     /// How long the daemon may take for an answer from here on.
-    pub(crate) fn wait_at_most(&self, limit: Duration) -> io::Result<()> {
+    pub fn wait_at_most(&self, limit: Duration) -> io::Result<()> {
         self.writer.set_read_timeout(Some(limit))
     }
 
     /// False once the daemon hung up, so that nothing sent now reaches it.
-    pub(crate) fn is_connected(&self) -> bool {
+    pub fn is_connected(&self) -> bool {
         if self.writer.set_nonblocking(true).is_err() {
             return false;
         }
@@ -102,7 +102,8 @@ impl Client {
         self.answer(&id)
     }
 
-    pub(crate) fn send_request(&mut self, request: &Request) -> Result<RequestId, ClientError> {
+    /// Sends a request whose answer [`Self::answer`] waits for.
+    pub fn send_request(&mut self, request: &Request) -> Result<RequestId, ClientError> {
         let mut wire = serde_json::to_value(request)?;
         let method = wire["method"].as_str().unwrap_or_default().to_owned();
         self.send(&method, wire["params"].take())
@@ -125,7 +126,8 @@ impl Client {
         Ok(id)
     }
 
-    pub(crate) fn answer<T: DeserializeOwned>(&mut self, id: &RequestId) -> Result<T, ClientError> {
+    /// Waits for an answer, and keeps the events before it.
+    pub fn answer<T: DeserializeOwned>(&mut self, id: &RequestId) -> Result<T, ClientError> {
         loop {
             match self.read()? {
                 Message::Response(response) if response.id.as_ref().is_none_or(|got| got == id) => {
@@ -134,6 +136,21 @@ impl Client {
                 message => self.keep_event(message)?,
             }
         }
+    }
+
+    /// Makes this connection a channel to a thread. What the thread sent already is in the reader.
+    pub fn open(
+        mut self,
+        machine: &str,
+        thread: &str,
+    ) -> Result<(BufReader<TcpStream>, TcpStream), ClientError> {
+        // A worker may have to start first.
+        self.wait_forever()?;
+        self.request::<Value>(&Request::OpenThread {
+            machine: machine.to_owned(),
+            thread: thread.to_owned(),
+        })?;
+        Ok((self.reader, self.writer))
     }
 
     /// Waits for the next event.

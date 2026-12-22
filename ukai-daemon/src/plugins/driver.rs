@@ -19,7 +19,7 @@ use serde_json::{Value as Json, json};
 use smol::Timer;
 use ukai_lua::{Handler, Host, Options, Package};
 use ukai_plugins::{
-    COMPOSITION_FILE, GUARD, SPAWNER, Sources, allowed_launchers,
+    COMPOSITION_FILE, GUARD, Sources, allowed_launchers,
     contracts::{MACHINES, NodeEvent, PROJECTS, ThreadEvent, Warning, named},
     fail_safe, recompose,
 };
@@ -213,20 +213,25 @@ impl Driver {
 
     fn answer(&mut self, command: Command) {
         match command {
-            Command::Spec { ref project, .. }
-                if self.host.is_moving()
-                    && !self.host.is_served(&spawner(), project.as_deref()) =>
+            Command::Call {
+                contract,
+                ref project,
+                ..
+            } if self.host.is_moving()
+                && !self.host.is_served(&key(contract), project.as_deref()) =>
             {
                 self.waiting.push(command);
             }
-            Command::Spec {
+            Command::Call {
+                contract,
+                method,
                 project,
-                request,
+                argument,
                 reply,
             } => {
                 let host = &self.host;
-                let spec = host.call(&spawner(), project.as_deref(), "spec", &request);
-                let call = async move { spec.await.map_err(|error| error.to_string()) };
+                let called = host.call(&key(contract), project.as_deref(), method, &argument);
+                let call = async move { called.await.map_err(|error| error.to_string()) };
                 self.reply_with(self.options.limits.call, call.boxed_local(), reply);
             }
             Command::Govern { .. } | Command::Run { .. } if self.host.is_moving() => {
@@ -415,10 +420,8 @@ impl Driver {
                     }
                 }
             }
-            News::Thread { session, kind } => {
-                let Some(thread) = self.backing.thread(&session) else {
-                    return;
-                };
+            News::Thread { thread, kind } => {
+                let thread = *thread;
                 let project = thread.project.clone().unwrap_or_default();
                 let machine = thread.machine.clone();
                 let about = [(PROJECTS, project.as_str()), (MACHINES, machine.as_str())];
@@ -512,8 +515,8 @@ impl Driver {
     }
 }
 
-fn spawner() -> ContractKey {
-    ContractKey::new(format!("{}{SPAWNER}", GUARD.contracts), 1)
+fn key(contract: &str) -> ContractKey {
+    ContractKey::new(format!("{}{contract}", GUARD.contracts), 1)
 }
 
 fn read(path: &Path) -> Result<Option<String>, String> {

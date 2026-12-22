@@ -508,7 +508,10 @@ fn new_session_inherits_focused_model_and_provider() {
         )
         .unwrap();
     let opened = smol::block_on(harness.ctx().open(OpenParams {
-        session: OpenSession::New { model: None },
+        session: OpenSession::New {
+            model: None,
+            id: None,
+        },
         reason: OpenReason::Tab,
         in_place_of: None,
         beside: Some(focused.id()),

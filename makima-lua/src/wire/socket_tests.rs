@@ -631,7 +631,10 @@ impl Sessions {
 
 fn new_session() -> OpenParams {
     OpenParams {
-        session: OpenSession::New { model: None },
+        session: OpenSession::New {
+            model: None,
+            id: None,
+        },
         reason: OpenReason::Tab,
         in_place_of: None,
         beside: None,

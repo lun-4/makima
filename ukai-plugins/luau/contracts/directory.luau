@@ -31,15 +31,11 @@ export type Project = {
   read copies: { Copy },
 }
 
-export type DirectoryEvent = {
-  read projects: { Project },
-}
-
 export type Service = {
   read nodes: (Service) -> { Node },
   read projects: (Service) -> { Project },
-  -- Calls `handler` with every project after something changed.
-  read subscribe: (Service, owner: plugin.Owner, handler: (DirectoryEvent) -> ()) -> (),
+  -- Calls `handler` after something changed.
+  read subscribe: (Service, owner: plugin.Owner, handler: () -> ()) -> (),
 }
 
 return plugin.contract<<Service>> { name = 'ukai/directory', version = 1 }

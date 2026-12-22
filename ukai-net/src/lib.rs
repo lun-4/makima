@@ -8,7 +8,7 @@ use std::{io, net::SocketAddr, time::Duration};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey,
     address_lookup::memory::MemoryLookup,
-    endpoint::{Connection, RecvStream, SendStream, presets},
+    endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, VarInt, presets},
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -30,6 +30,8 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const DONE: u32 = 0;
+/// A link that is silent for so long is gone. A node says something every 5 seconds.
+const SILENCE_LIMIT_MS: u32 = 15_000;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum Relay {
@@ -184,7 +186,11 @@ async fn bind(options: Options, known: MemoryLookup) -> Result<Endpoint, NetErro
             RelayMode::custom([parsed])
         }
     };
+    let transport = QuicTransportConfig::builder()
+        .max_idle_timeout(Some(VarInt::from_u32(SILENCE_LIMIT_MS).into()))
+        .build();
     let mut builder = Endpoint::builder(presets::N0)
+        .transport_config(transport)
         .secret_key(SecretKey::from_bytes(&secret))
         .alpns(vec![ALPN.to_vec()])
         .relay_mode(relay);

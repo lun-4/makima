@@ -17,13 +17,15 @@ use futures_lite::FutureExt;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value as Json;
 use smol::Timer;
-use ukai_plugins::contracts::{Decision, Happening, Receiving, Request, Sending, Spec, Verdict};
+use ukai_plugins::SPAWNER;
+use ukai_plugins::contracts::{
+    Decision, Defaults, Happening, Receiving, Request, Sending, Spec, Thread, Verdict, Where,
+};
 use ukai_protocol::{CommandInfo, PluginsInfo};
 
 use crate::launch::{LaunchRequest, LaunchSpec};
 
-pub(crate) use self::backing::Backing;
-pub use self::backing::{NO_PUSH, NOT_REMOTE};
+pub(crate) use self::backing::{Backing, thread_of};
 
 const THREAD_NAME: &str = "ukai-plugins";
 pub const PLUGINS_GONE: &str = "the plugin host does not run any more";
@@ -91,13 +93,19 @@ type Reply<T> = flume::Sender<Result<T, String>>;
 pub(crate) enum News {
     Directory,
     Warning(String),
-    Thread { session: String, kind: Happening },
+    Thread {
+        thread: Box<Thread>,
+        kind: Happening,
+    },
 }
 
 enum Command {
-    Spec {
+    /// Of what serves the contract for the project's threads.
+    Call {
+        contract: &'static str,
+        method: &'static str,
         project: Option<String>,
-        request: Json,
+        argument: Json,
         reply: Reply<Json>,
     },
     Govern {
@@ -197,13 +205,33 @@ impl Plugins {
         let project = request.project.clone();
         let request = json(&Request::from(request))?;
         let spec = self
-            .ask(|reply| Command::Spec {
+            .ask(|reply| Command::Call {
+                contract: SPAWNER,
+                method: "spec",
                 project,
-                request,
+                argument: request,
                 reply,
             })
             .await??;
         Ok(parsed::<Spec>(spec, "the spec")?.into())
+    }
+
+    /// Where a client suggests to run a thread of `project`.
+    pub(crate) async fn defaults(&self, project: Option<String>) -> Result<Defaults, String> {
+        let place = Where {
+            project: project.clone(),
+        };
+        let argument = json(&place)?;
+        let defaults = self
+            .ask(|reply| Command::Call {
+                contract: "routing",
+                method: "defaults",
+                project,
+                argument,
+                reply,
+            })
+            .await??;
+        parsed(defaults, "the answer of `routing`")
     }
 
     /// Programs that may start workers, as the composition says now.

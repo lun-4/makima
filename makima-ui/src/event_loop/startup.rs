@@ -91,9 +91,13 @@ pub(super) fn open_runtimes(
     let opening: Vec<_> = tabs
         .into_iter()
         .map(|(id, ctx)| {
-            let session = id.map_or(OpenSession::New { model: None }, |id| OpenSession::Stored {
-                id,
-            });
+            let session = id.map_or(
+                OpenSession::New {
+                    model: None,
+                    id: None,
+                },
+                |id| OpenSession::Stored { id },
+            );
             smol::spawn(ctx.open(OpenParams {
                 session,
                 reason,

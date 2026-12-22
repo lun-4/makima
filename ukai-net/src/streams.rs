@@ -11,6 +11,7 @@ const CHUNK_BYTES: usize = 64 << 10;
 const QUEUED_CHUNKS: usize = 16;
 const QUEUED_STREAMS: usize = 16;
 const ABANDONED: u32 = 1;
+const CUT: u32 = 2;
 
 /// Opens and takes streams on a link that is up.
 #[derive(Clone, Debug)]
@@ -41,6 +42,11 @@ impl Streams {
             let _ = reply.send(opened);
         });
         answer
+    }
+
+    /// Ends the link and all of its streams at once, with whatever is still on its way.
+    pub fn cut(&self) {
+        self.connection.close(CUT.into(), &[]);
     }
 
     /// The streams the peer opens. They wait unread until this is called, so call it only once the
@@ -97,6 +103,28 @@ pub struct ByteReader {
     _open: flume::Sender<()>,
 }
 
+impl ByteReader {
+    /// As reading, without blocking. `None` is the end.
+    pub async fn next_chunk(&mut self) -> io::Result<Option<Vec<u8>>> {
+        if self.taken < self.current.len() {
+            let left = self.current.split_off(self.taken);
+            self.taken = self.current.len();
+            return Ok(Some(left));
+        }
+        if self.ended {
+            return Ok(None);
+        }
+        match self.chunks.recv_async().await {
+            Ok(chunk) => {
+                let chunk = chunk?;
+                self.ended = chunk.is_none();
+                Ok(chunk)
+            }
+            Err(_) => Err(io::ErrorKind::ConnectionAborted.into()),
+        }
+    }
+}
+
 impl Read for ByteReader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         while self.taken == self.current.len() {
@@ -134,6 +162,12 @@ impl ByteWriter {
         self.chunks
             .send(chunk)
             .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+
+    /// As writing, without blocking. Waits while the peer is behind.
+    pub async fn send_chunk(&self, chunk: Vec<u8>) -> io::Result<()> {
+        let sent = self.chunks.send_async(Some(chunk)).await;
+        sent.map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
 
     /// Tells the peer that everything was written.

@@ -38,6 +38,8 @@ const CLIENT: &str = "test";
 const VERSION: &str = "1.2.3";
 const NEVER: Duration = Duration::from_secs(3600);
 const OFTEN: Duration = Duration::from_millis(50);
+/// A dial to a node that is gone hangs for 15 seconds, so more of them would pile up.
+const REDIAL: Duration = Duration::from_millis(100);
 
 struct Machine {
     root: TempDir,
@@ -97,6 +99,7 @@ impl Machine {
             state: self.state(),
             ukai: self.root.path().join("ukai"),
             projects: self.projects(),
+            scratch: self.root.path().join("scratch"),
             makima_version: VERSION.to_owned(),
             store,
             migration_poll,
@@ -104,7 +107,7 @@ impl Machine {
                 relay: Relay::Off,
                 discovery: false,
                 bind: Some((Ipv4Addr::LOCALHOST, 0).into()),
-                redial: OFTEN,
+                redial: REDIAL,
             },
             workers: self.no_workers(),
             plugins: PluginOptions {

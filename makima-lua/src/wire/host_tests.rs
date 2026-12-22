@@ -34,7 +34,10 @@ const PICKS: [&str; 3] = ["first", "second", "third"];
 
 fn new_session() -> OpenParams {
     OpenParams {
-        session: OpenSession::New { model: None },
+        session: OpenSession::New {
+            model: None,
+            id: None,
+        },
         reason: OpenReason::Tab,
         in_place_of: None,
         beside: None,

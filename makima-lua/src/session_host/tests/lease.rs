@@ -641,7 +641,10 @@ fn shutdown_closes_a_session_still_opening() {
     let fixture = Fixture::new();
     let (entered, claim) = hold_next_claim(&fixture.storage);
     let _opened = fixture.host.open(OpenParams {
-        session: OpenSession::New { model: None },
+        session: OpenSession::New {
+            model: None,
+            id: None,
+        },
         reason: OpenReason::Tab,
         in_place_of: None,
         beside: None,

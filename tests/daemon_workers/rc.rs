@@ -757,3 +757,19 @@ fn daemon_death_shows_in_the_makima_that_handed_over() {
     poll_until("the worker to leave", || !is_running(worker));
     tui.wait_for_text(DAEMON_LOST);
 }
+
+/// The terminal reader once left keys unread that came with a resize, until the next key.
+#[test]
+fn keys_that_come_with_a_resize_arrive() {
+    const ROUNDS: usize = 26;
+    let home = Home::new();
+    let mut tui = open_tui(&home, &[]);
+    tui.wait_for_word(PROMPT_MARK);
+    let mut typed = String::new();
+    for (round, key) in ('a'..='z').take(ROUNDS).enumerate() {
+        tui.resize(if round % 2 == 0 { 117 } else { 118 });
+        tui.type_keys(key.to_string().as_bytes());
+        typed.push(key);
+        tui.wait_for_text(&typed);
+    }
+}

@@ -83,8 +83,8 @@ shared! {
 }
 
 shared! {
-    /// `failed` rests too, but not as it should.
-    pub enum ThreadState { Resting = "resting", Idle = "idle", Working = "working", Failed = "failed" }
+    /// `copying` waits for the project. `failed` rests, but not as it should.
+    pub enum ThreadState { Copying = "copying", Resting = "resting", Idle = "idle", Working = "working", Failed = "failed" }
 }
 
 shared! {
@@ -133,10 +133,6 @@ shared! {
 
 shared! {
     pub struct NodeEvent { node: Node }
-}
-
-shared! {
-    pub struct DirectoryEvent { projects: List<Project> }
 }
 
 shared! {
@@ -310,6 +306,11 @@ fn owner(_: &mut Types) -> String {
     "plugin.Owner".to_owned()
 }
 
+/// A function that only hears that something happened.
+fn signal(_: &mut Types) -> String {
+    "() -> ()".to_owned()
+}
+
 /// A function that gets a `T` and answers nothing.
 fn listener<T: LuauType>(types: &mut Types) -> String {
     format!("({}) -> ()", T::luau(types))
@@ -387,6 +388,7 @@ pub fn all() -> Vec<Contract> {
             &["The threads of your machines."],
             &[PROJECTS, MACHINES],
             methods! {
+                /// Threads of machines that are offline are not in it.
                 list() -> ThreadList;
                 /// Returns the thread's id.
                 start(thread: of::<NewThread>) -> String;
@@ -403,8 +405,8 @@ pub fn all() -> Vec<Contract> {
             methods! {
                 nodes() -> List<Node>;
                 projects() -> List<Project>;
-                /// Calls `handler` with every project after something changed.
-                subscribe(owner: owner, handler: listener::<DirectoryEvent>) -> ();
+                /// Calls `handler` after something changed.
+                subscribe(owner: owner, handler: signal) -> ();
             },
         ),
         here(
@@ -441,7 +443,7 @@ pub fn all() -> Vec<Contract> {
             &["Tells the user something, also on a phone."],
             &[],
             methods! {
-                /// Raises an error while no client can take it.
+                /// Without a client, the newest one per thread waits for the next that connects.
                 push(push: of::<Push>) -> ();
                 /// Calls `handler` with warnings of the daemon, such as that it has to be restarted.
                 subscribe(owner: owner, handler: listener::<Warning>) -> ();

@@ -6,7 +6,7 @@ use std::fmt;
 use std::fmt::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use event_listener::{Event, EventListener};
@@ -1118,6 +1118,14 @@ impl SharedBuf {
         Arc::clone(&guard)
     }
 
+    /// The lines, unless they are those that {seen} points to. Unlike
+    /// `read_if_dirty`, which tells one reader once, this is for any number of
+    /// readers, who each remember what they saw. A write moves the lines.
+    pub fn read_since(&self, seen: &Weak<Vec<SnapshotLine>>) -> Option<Arc<Vec<SnapshotLine>>> {
+        let lines = self.read();
+        (Arc::as_ptr(&lines) != seen.as_ptr()).then_some(lines)
+    }
+
     pub fn read_if_dirty(&self) -> Option<Arc<Vec<SnapshotLine>>> {
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return None;
@@ -2191,6 +2199,23 @@ mod tests {
                 style: SpanStyle::Default,
             }],
         }
+    }
+
+    #[test]
+    fn every_reader_sees_every_change_of_a_shared_buf() {
+        let buf = SharedBuf::new();
+        let mut readers = [Weak::new(), Weak::new()];
+        for text in ["one", "two", "three"] {
+            buf.append(line(text));
+            for seen in &mut readers {
+                let lines = buf.read_since(seen).expect("a change for each");
+                *seen = Arc::downgrade(&lines);
+                drop(lines);
+                assert!(buf.read_since(seen).is_none(), "seen already");
+            }
+        }
+        buf.set_lines(vec![line("three")]);
+        assert!(readers.iter().all(|seen| buf.read_since(seen).is_some()));
     }
 
     #[test]

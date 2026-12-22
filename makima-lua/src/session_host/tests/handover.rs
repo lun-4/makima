@@ -147,7 +147,10 @@ fn no_session_opens_while_it_is_decided_whose_the_worker_is() {
     assert!(matches!(custody.ask(), Asking::Asked(_)) && custody.begin());
     let open = || {
         block_on_bounded(fixture.host.open(OpenParams {
-            session: OpenSession::New { model: None },
+            session: OpenSession::New {
+                model: None,
+                id: None,
+            },
             reason: OpenReason::Startup,
             in_place_of: None,
             beside: None,

@@ -72,13 +72,23 @@ impl SessionReplacementKind {
     fn open(&self, runtime: &SessionRuntime) -> OpenParams {
         let current = runtime.id();
         let (session, reason) = match self {
-            Self::Reset => (OpenSession::New { model: None }, OpenReason::Reset),
+            Self::Reset => (
+                OpenSession::New {
+                    model: None,
+                    id: None,
+                },
+                OpenReason::Reset,
+            ),
             Self::Linked { id, .. } => (OpenSession::Linked { id: *id }, OpenReason::Tab),
             Self::Planning { id } => (OpenSession::Stored { id: *id }, OpenReason::Planning),
             // A blank session was never stored.
-            Self::Restarted if !runtime.app.has_content() => {
-                (OpenSession::New { model: None }, OpenReason::Startup)
-            }
+            Self::Restarted if !runtime.app.has_content() => (
+                OpenSession::New {
+                    model: None,
+                    id: None,
+                },
+                OpenReason::Startup,
+            ),
             Self::Restarted => (OpenSession::Stored { id: current }, OpenReason::Restart),
         };
         OpenParams {
@@ -166,7 +176,10 @@ impl EventLoop<'_> {
     /// Opens a blank tab on the saved default model, or else the focused tab's.
     pub(super) fn open_new_tab(&mut self, tab: NewTab) {
         let params = OpenParams {
-            session: OpenSession::New { model: None },
+            session: OpenSession::New {
+                model: None,
+                id: None,
+            },
             reason: OpenReason::Tab,
             in_place_of: None,
             beside: Some(self.sessions[self.focused].id()),

@@ -2,9 +2,11 @@
 //! of this machine in workers of its own, and answers ukai clients on loopback.
 
 mod activity;
-mod client;
+mod asks;
+mod channel;
 mod copies;
 mod discovery;
+mod fleet;
 mod handover;
 mod launch;
 mod mesh;
@@ -12,20 +14,17 @@ mod plugins;
 mod process;
 mod projects;
 mod server;
+mod starting;
 mod state;
 mod threads;
 mod worker;
 
 pub use self::{
-    client::{Client, ClientError},
     copies::{CopyError, LOST_CONTACT},
-    discovery::{DaemonFile, NO_DAEMON, NoDaemon, find},
     handover::{AdoptError, HandoverError, Offer, Offered},
     launch::{LaunchRequest, LaunchSpec, Mount, NativeSpawner, NetworkAccess, Spawner, SpecError},
     mesh::{BAD_SECRET, MeshError, NOT_ENROLLED, REVOKED, TICKET_LIFETIME},
-    plugins::{
-        Clock, NO_PUSH, NOT_REMOTE, PLUGINS_GONE, PLUGINS_STUCK, PluginLimits, PluginOptions,
-    },
+    plugins::{Clock, PLUGINS_GONE, PLUGINS_STUCK, PluginLimits, PluginOptions},
     process::detach,
     projects::ProjectError,
     server::{Daemon, Network, Options, StartError},
@@ -36,4 +35,6 @@ pub use self::{
     },
     worker::WorkerError,
 };
+pub use starting::{STILL_COPYING, TOO_MANY_PROMPTS};
+pub use ukai_client::{Client, ClientError, DaemonFile, NO_DAEMON, NoDaemon, find};
 pub use ukai_net::{Address, Relay};

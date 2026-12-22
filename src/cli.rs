@@ -520,6 +520,20 @@ pub enum UkaiAction {
     },
     /// List your machines
     Nodes,
+    /// Start and use threads on any of your machines
+    Thread {
+        #[command(subcommand)]
+        action: ThreadAction,
+    },
+    /// List the models that a machine's providers offer
+    Models {
+        /// The machine, this one by default
+        #[arg(long, value_name = "NODE")]
+        on: Option<String>,
+        /// Ask the providers again instead of using a list that is up to an hour old
+        #[arg(long)]
+        refresh: bool,
+    },
     /// List the entries of the daemon's composition, with what is wrong with them
     Plugins,
     /// Check ukai.luau and your plugins without running them; needs no daemon
@@ -535,6 +549,37 @@ pub enum UkaiAction {
         #[arg(long)]
         watch: bool,
     },
+}
+
+#[derive(Subcommand)]
+pub enum ThreadAction {
+    /// List the threads of all your machines
+    List,
+    /// Start a thread. `@project:<NAME>` and `@node:<NAME>` in the message choose where
+    Start {
+        message: String,
+        /// Its id; without one the thread gets an empty folder of its own
+        #[arg(long, value_name = "ID")]
+        project: Option<String>,
+        /// The machine, the project's primary by default
+        #[arg(long, value_name = "NODE")]
+        on: Option<String>,
+        /// As in provider/model
+        #[arg(long)]
+        model: Option<String>,
+        /// Copy the project from this machine when its primary is offline
+        #[arg(long, value_name = "NODE")]
+        from: Option<String>,
+        /// Do not ask before a big copy
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Send a message to a thread
+    Send { thread: String, message: String },
+    /// End the worker of a thread; the next message starts another one
+    Stop { thread: String },
+    /// Delete a thread and everything said in it
+    Delete { thread: String },
 }
 
 #[derive(Subcommand)]

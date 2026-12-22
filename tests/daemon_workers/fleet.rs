@@ -1,0 +1,1194 @@
+//! Threads on other machines: several daemons with stores, workers and providers of their own, which
+//! reach each other over real links.
+
+use std::path::Path;
+
+use makima_protocol::method::{ANSWERED, COMMANDS_LIST, FILES_COMPLETE, JOURNAL_SAVED};
+use makima_protocol::rpc::Message as Rpc;
+use makima_protocol::rpc::RequestId;
+use serde::de::DeserializeOwned;
+use ukai_client::{Client as Ukai, ClientError, LocalDoor, News, Thread, answer_session};
+use ukai_protocol::{
+    Ask, CONFIRM_CODE, CopyInfo, CopyPlan, Enrolled, Event, Hello, Message, ModelInfo,
+    NewThread as New, NodeInfo, PRIMARY_OFFLINE_CODE, PROTOCOL_VERSION as UKAI_VERSION, Placement,
+    ProjectInfo, Push, Records, Refusal, Request, Route, StartedThread, ThreadInfo as Info,
+    ThreadState as State,
+};
+
+use super::*;
+
+const TABLET: &str = "tablet";
+const QUESTION_TEXT: &str = "Which one?";
+
+/// A machine with a daemon and a client of it.
+struct Machine {
+    home: Home,
+    host: Host,
+    cli: Ukai,
+    node: String,
+}
+
+impl Machine {
+    fn new() -> Self {
+        Self::with(Home::new())
+    }
+
+    fn with(home: Home) -> Self {
+        let host = Host::start(&home.place);
+        let cli = connect(&home.place, "test");
+        let node = host.daemon.node();
+        Self {
+            home,
+            host,
+            cli,
+            node,
+        }
+    }
+
+    fn ask<T: DeserializeOwned>(&mut self, request: &Request) -> T {
+        self.cli.request(request).unwrap()
+    }
+
+    fn try_ask<T: DeserializeOwned>(&mut self, request: &Request) -> Result<T, ClientError> {
+        self.cli.request(request)
+    }
+
+    fn threads(&mut self) -> Vec<Info> {
+        self.ask(&Request::ListThreads {})
+    }
+
+    fn thread(&mut self, id: &str) -> Option<Info> {
+        self.threads().into_iter().find(|thread| thread.id == id)
+    }
+
+    /// Asks again on every event.
+    fn wait_for<T>(&mut self, what: &str, mut check: impl FnMut(&mut Self) -> Option<T>) -> T {
+        let deadline = Instant::now() + HANG_GUARD;
+        loop {
+            if let Some(found) = check(self) {
+                return found;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "waiting for {what}: {:#?}",
+                self.threads()
+            );
+            thread::sleep(POLL);
+        }
+    }
+
+    fn wait_state(&mut self, id: &str, what: &str, check: impl Fn(&Info) -> bool) -> Info {
+        self.wait_for(what, |machine| machine.thread(id).filter(&check))
+    }
+
+    fn start(&mut self, new: New) -> Result<StartedThread, ClientError> {
+        let thread = Box::new(new);
+        self.try_ask(&Request::StartThread { thread })
+    }
+
+    /// Follows a thread through this machine's daemon.
+    fn follow(&self, machine: &str, thread: &str, client: &str) -> Follower {
+        let door = LocalDoor {
+            state: self.home.place.state(),
+            client: client.to_owned(),
+            machine: machine.to_owned(),
+            thread: thread.to_owned(),
+        };
+        Follower {
+            thread: Thread::follow(thread, door).unwrap(),
+            records: Vec::new(),
+            saved: None,
+            resumed: None,
+        }
+    }
+
+    fn projects(&mut self) -> Vec<ProjectInfo> {
+        self.ask(&Request::ListProjects {})
+    }
+
+    /// Makes the home's folder a project with one file.
+    fn add_project(&mut self, name: &str) -> ProjectInfo {
+        let folder = self.home.place.project();
+        fs::write(folder.join("file"), "from the primary").unwrap();
+        self.ask(&Request::AddProject {
+            path: folder.to_string_lossy().into_owned(),
+            name: Some(name.to_owned()),
+        })
+    }
+
+    fn compose(&self, text: &str) {
+        fs::write(self.home.place.config().join("ukai.luau"), text).unwrap();
+    }
+
+    fn stop(self) {
+        drop(self.cli);
+        self.host.stop();
+    }
+}
+
+fn connect(place: &Place, name: &str) -> Ukai {
+    let mut client = Ukai::connect(&place.state(), name).unwrap();
+    client.wait_forever().unwrap();
+    client
+}
+
+/// `newcomer` joins `issuer`, and both see each other.
+fn join(issuer: &mut Machine, newcomer: &mut Machine) -> Enrolled {
+    let ticket: String = issuer.ask(&Request::CreateTicket {});
+    let enrolled = newcomer.ask(&Request::Enroll { ticket });
+    let (issuer_node, newcomer_node) = (issuer.node.clone(), newcomer.node.clone());
+    issuer.wait_for("the newcomer", |one| {
+        online(one, &newcomer_node).then_some(())
+    });
+    newcomer.wait_for("the issuer", |one| online(one, &issuer_node).then_some(()));
+    enrolled
+}
+
+fn online(machine: &mut Machine, node: &str) -> bool {
+    let nodes: Vec<NodeInfo> = machine.ask(&Request::ListNodes {});
+    nodes.iter().any(|other| other.id == node && other.online)
+}
+
+fn pair() -> (Machine, Machine) {
+    let (mut desk, mut laptop) = (Machine::new(), Machine::new());
+    join(&mut desk, &mut laptop);
+    (desk, laptop)
+}
+
+fn on(machine: &str) -> New {
+    New {
+        machine: Some(machine.to_owned()),
+        ..New::default()
+    }
+}
+
+/// A client library's view of a thread, with the journal as the client has it.
+struct Follower {
+    thread: Thread,
+    records: Vec<Value>,
+    /// The last record that is known to be stored.
+    saved: Option<u64>,
+    /// Where the last replay went on.
+    resumed: Option<u64>,
+}
+
+impl Follower {
+    fn next(&mut self, what: &str) -> News {
+        let news = self.thread.news().recv_timeout(HANG_GUARD);
+        let news = news.unwrap_or_else(|error| panic!("waiting for {what}: {error}"));
+        match &news {
+            News::Record(record) => self.records.push(record.clone()),
+            News::Rewind { after_ord } => {
+                self.resumed = *after_ord;
+                if after_ord.is_none() {
+                    self.records.clear();
+                }
+            }
+            News::Message(Rpc::Notification(told)) if told.method == JOURNAL_SAVED => {
+                self.saved = told.params["ord"].as_u64();
+            }
+            _ => {}
+        }
+        news
+    }
+
+    fn wait_ready(&mut self) {
+        while !matches!(self.next("the channel"), News::Ready) {}
+    }
+
+    fn wait_lost(&mut self) {
+        while !matches!(self.next("the link to break"), News::Lost { .. }) {}
+    }
+
+    /// Waits for a notification other than a record that has `text`.
+    fn wait_text(&mut self, text: &str) {
+        loop {
+            if let News::Message(Rpc::Notification(told)) = self.next(text)
+                && told.params.to_string().contains(text)
+            {
+                return;
+            }
+        }
+    }
+
+    /// The next request or notification with this method.
+    fn wait_method(&mut self, wanted: &str) -> (Option<RequestId>, Value) {
+        loop {
+            match self.next(wanted) {
+                News::Message(Rpc::Request(request)) if request.method == wanted => {
+                    return (Some(request.id), request.params);
+                }
+                News::Message(Rpc::Notification(told)) if told.method == wanted => {
+                    return (None, told.params);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn wait_answer(&mut self, id: &RequestId) -> Value {
+        loop {
+            if let News::Message(Rpc::Response(response)) = self.next("an answer")
+                && response.id.as_ref() == Some(id)
+            {
+                return response.into_result().unwrap();
+            }
+        }
+    }
+
+    fn wait_record(&mut self, text: &str) {
+        while self.count(text) == 0 {
+            self.next(text);
+        }
+    }
+
+    fn count(&self, text: &str) -> usize {
+        let with = self.records.iter();
+        with.filter(|record| record.to_string().contains(text))
+            .count()
+    }
+
+    /// Goes through what came without waiting for more.
+    fn drain(&mut self) {
+        while !self.thread.news().is_empty() {
+            self.next("what is there");
+        }
+    }
+}
+
+fn allow(params: &Value) -> Value {
+    let option = &params["options"][0]["optionId"];
+    json!({ "outcome": { "outcome": "selected", "optionId": option } })
+}
+
+#[test]
+fn pm_tui_remote() {
+    let (mut desk, mut laptop) = pair();
+    let mut new = on(&desk.node);
+    new.prompt = Some(PROMPT.to_owned());
+    let started = laptop.start(new).unwrap();
+    assert_eq!(started.machine, desk.node);
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains(PROMPT));
+
+    let id = started.thread.clone();
+    let seen = laptop.wait_state(&id, "the working thread", |thread| {
+        thread.state == State::Working
+    });
+    assert!(seen.online && seen.machine == desk.node && seen.project.is_none());
+    assert!(Path::new(&seen.cwd).starts_with(desk.home.place.0.join("scratch")));
+    let mut follower = laptop.follow(&desk.node, &id, PHONE);
+    follower.wait_record(PROMPT);
+    turn.finish(ANSWER);
+    follower.wait_record(ANSWER);
+    laptop.wait_state(&id, "the end of the turn", |thread| {
+        thread.state == State::Idle
+    });
+    assert_eq!(laptop.thread(&id).unwrap().attached, 1);
+
+    laptop.ask::<Value>(&Request::PromptThread {
+        machine: desk.node.clone(),
+        thread: id.clone(),
+        text: "and now?".to_owned(),
+    });
+    desk.home.provider.next_turn().finish("later");
+    follower.wait_record("later");
+    drop(follower);
+    laptop.wait_state(&id, "the client to leave", |thread| thread.attached == 0);
+
+    laptop.ask::<Value>(&Request::StopThread {
+        machine: desk.node.clone(),
+        thread: id.clone(),
+    });
+    laptop.wait_state(&id, "the worker to leave", |thread| {
+        thread.state == State::Resting
+    });
+    let read: Records = laptop.ask(&Request::ReadThread {
+        machine: desk.node.clone(),
+        thread: id.clone(),
+        after_ord: None,
+    });
+    assert!(
+        read.records
+            .iter()
+            .any(|(_, record)| record.contains(ANSWER))
+    );
+    laptop.ask::<Value>(&Request::DeleteThread {
+        machine: desk.node.clone(),
+        thread: id.clone(),
+    });
+    laptop.wait_for("the thread to go", |laptop| {
+        laptop.thread(&id).is_none().then_some(())
+    });
+    assert!(desk.threads().is_empty());
+    desk.stop();
+    laptop.stop();
+}
+
+#[test]
+fn copy_and_run() {
+    let (mut desk, mut laptop) = pair();
+    let project = desk.add_project("app");
+    laptop.wait_for("the project", |laptop| {
+        (!laptop.projects().is_empty()).then_some(())
+    });
+    let laptop_node = laptop.node.clone();
+    let new = |prompt: &str| New {
+        machine: Some(laptop_node.clone()),
+        project: Some(project.id.clone()),
+        prompt: Some(prompt.to_owned()),
+        ..New::default()
+    };
+    // One from each machine, at the same time.
+    let (first, second) = (new("task-first"), new("task-second"));
+    let mut other = connect(&laptop.home.place, TABLET);
+    let started = thread::scope(|scope| {
+        let first = scope.spawn(|| desk.start(first).unwrap());
+        let thread = Box::new(second);
+        let second: StartedThread = other.request(&Request::StartThread { thread }).unwrap();
+        [first.join().unwrap(), second]
+    });
+    for started in &started {
+        assert_eq!(started.machine, laptop.node);
+        assert!(
+            laptop.thread(&started.thread).is_some(),
+            "it is there at once"
+        );
+    }
+    let turns = [
+        laptop.home.provider.next_turn(),
+        laptop.home.provider.next_turn(),
+    ];
+    for prompt in ["task-first", "task-second"] {
+        assert_eq!(
+            turns
+                .iter()
+                .filter(|turn| turn.request.contains(prompt))
+                .count(),
+            1
+        );
+    }
+    for turn in turns {
+        turn.finish(ANSWER);
+    }
+    let copies = laptop.projects().remove(0).copies;
+    let [copy] = copies.as_slice() else {
+        panic!("{copies:?}");
+    };
+    assert_eq!(
+        (&copy.place.machine, &copy.from),
+        (&laptop.node, &desk.node)
+    );
+    let copied = fs::read_to_string(Path::new(&copy.place.path).join("file")).unwrap();
+    assert_eq!(copied, "from the primary");
+    assert_eq!(
+        fs::read_dir(laptop.home.place.0.join("projects"))
+            .unwrap()
+            .count(),
+        1
+    );
+    for started in &started {
+        let thread = laptop.wait_state(&started.thread, "the thread to work", |thread| {
+            thread.state == State::Idle
+        });
+        assert_eq!(thread.cwd, copy.place.path);
+        assert_eq!(thread.project.as_ref(), Some(&project.id));
+    }
+
+    // The copy is used as it is, and the primary on its own machine.
+    fs::write(Path::new(&copy.place.path).join("file"), "changed").unwrap();
+    desk.start(new("task-third")).unwrap();
+    laptop.home.provider.next_turn().finish(ANSWER);
+    let kept = fs::read_to_string(Path::new(&copy.place.path).join("file")).unwrap();
+    assert_eq!(kept, "changed");
+    let mut at_primary = new("task-fourth");
+    at_primary.machine = None;
+    let started = laptop.start(at_primary).unwrap();
+    assert_eq!(started.machine, desk.node, "routing prefers the primary");
+    desk.home.provider.next_turn().finish(ANSWER);
+    let thread = desk.thread(&started.thread).unwrap();
+    assert_eq!(Path::new(&thread.cwd), desk.home.place.project());
+    desk.stop();
+    laptop.stop();
+}
+
+#[test]
+fn transfer_guards() {
+    let (mut desk, mut laptop) = pair();
+    let mut tablet = Machine::new();
+    join(&mut desk, &mut tablet);
+    let mut bare = Machine::with(Home::without_provider());
+    join(&mut desk, &mut bare);
+    let project = desk.add_project("app");
+    let new = |machine: &Machine| New {
+        machine: Some(machine.node.clone()),
+        project: Some(project.id.clone()),
+        prompt: Some(PROMPT.to_owned()),
+        ..New::default()
+    };
+    for machine in [&mut laptop, &mut tablet, &mut bare] {
+        machine.wait_for("the project", |machine| {
+            (!machine.projects().is_empty()).then_some(())
+        });
+    }
+    let refused = desk.start(new(&bare)).unwrap_err().to_string();
+    assert!(refused.starts_with(NO_PROVIDER), "{refused}");
+    assert!(
+        bare.projects()[0].copies.is_empty(),
+        "nothing was copied for that"
+    );
+
+    laptop.compose("return { configure = { ['transfer-policy'] = { confirm_above_bytes = 1 } } }");
+    laptop.ask::<Value>(&Request::ReloadPlugins {});
+    let Err(ClientError::Daemon(asked)) = desk.start(new(&laptop)) else {
+        panic!("nobody was asked");
+    };
+    assert_eq!(asked.code, CONFIRM_CODE);
+    let plan: CopyPlan = serde_json::from_value(asked.data.unwrap()).unwrap();
+    assert_eq!((plan.files, &plan.from), (1, &desk.node));
+    assert!(plan.confirm.is_some() && laptop.threads().is_empty());
+    let mut confirmed = new(&laptop);
+    confirmed.confirmed = true;
+    desk.start(confirmed).unwrap();
+    laptop.home.provider.next_turn().finish(ANSWER);
+
+    tablet.wait_for("the copy", |tablet| {
+        (!tablet.projects()[0].copies.is_empty()).then_some(())
+    });
+    let desk_node = desk.node.clone();
+    desk.stop();
+    tablet.wait_for("the desk to leave", |tablet| {
+        (!online(tablet, &desk_node)).then_some(())
+    });
+    let Err(ClientError::Daemon(offline)) = tablet.start(new(&tablet)) else {
+        panic!("the primary is offline");
+    };
+    assert_eq!(offline.code, PRIMARY_OFFLINE_CODE);
+    let copies: Vec<CopyInfo> = serde_json::from_value(offline.data.unwrap()).unwrap();
+    assert_eq!(copies[0].place.machine, laptop.node);
+    let (tablet_node, laptop_node) = (tablet.node.clone(), laptop.node.clone());
+    // Nobody looks up addresses in tests.
+    tablet.host.daemon.learn(laptop.host.daemon.address());
+    tablet.wait_for("the other copy's machine", |tablet| {
+        online(tablet, &laptop_node).then_some(())
+    });
+    let mut from_copy = new(&tablet);
+    from_copy.from = Some(laptop_node.clone());
+    tablet.start(from_copy).unwrap();
+    tablet.home.provider.next_turn().finish(ANSWER);
+    let copies = tablet.projects().remove(0).copies;
+    assert!(
+        copies
+            .iter()
+            .any(|copy| copy.place.machine == tablet_node && copy.from == laptop_node)
+    );
+    for machine in [laptop, tablet, bare] {
+        machine.stop();
+    }
+}
+
+#[test]
+fn project_lifecycle() {
+    let (mut desk, mut laptop) = pair();
+    let project = desk.add_project("app");
+    let id = project.id.clone();
+    laptop.wait_for("the project", |laptop| {
+        (!laptop.projects().is_empty()).then_some(())
+    });
+    let new = New {
+        machine: Some(laptop.node.clone()),
+        project: Some(id.clone()),
+        prompt: Some(PROMPT.to_owned()),
+        ..New::default()
+    };
+    let started = desk.start(new.clone()).unwrap();
+    laptop.home.provider.next_turn().finish(ANSWER);
+    laptop.wait_state(&started.thread, "the turn to end", |thread| {
+        thread.state == State::Idle
+    });
+    laptop.ask::<Value>(&Request::StopThread {
+        machine: laptop.node.clone(),
+        thread: started.thread.clone(),
+    });
+    let copy = laptop.projects()[0].copies[0].place.path.clone();
+    fs::remove_dir_all(&copy).unwrap();
+
+    let laptop_node = laptop.node.clone();
+    desk.wait_for("the missing copy", |desk| {
+        (desk.projects()[0].missing == [laptop_node.clone()]).then_some(())
+    });
+    let prompt = Request::PromptThread {
+        machine: laptop.node.clone(),
+        thread: started.thread.clone(),
+        text: "still there?".to_owned(),
+    };
+    let refused = desk.try_ask::<Value>(&prompt).unwrap_err().to_string();
+    assert!(refused.contains(&copy), "{refused}");
+    let read: Records = desk.ask(&Request::ReadThread {
+        machine: laptop.node.clone(),
+        thread: started.thread.clone(),
+        after_ord: None,
+    });
+    assert!(
+        read.records
+            .iter()
+            .any(|(_, record)| record.contains(ANSWER))
+    );
+    // Copied again, into the same place, so that the thread works again.
+    desk.start(new).unwrap();
+    laptop.home.provider.next_turn().finish(ANSWER);
+    desk.ask::<Value>(&prompt);
+    laptop.home.provider.next_turn().finish(ANSWER);
+
+    let moved = desk.home.place.0.join("moved");
+    fs::rename(desk.home.place.project(), &moved).unwrap();
+    fs::create_dir_all(desk.home.place.0.join("elsewhere")).unwrap();
+    let desk_node = desk.node.clone();
+    laptop.wait_for("the missing primary", |laptop| {
+        laptop.projects()[0]
+            .missing
+            .contains(&desk_node)
+            .then_some(())
+    });
+    let on_desk = New {
+        project: Some(id.clone()),
+        ..on(&desk.node)
+    };
+    let refused = laptop.start(on_desk.clone()).unwrap_err().to_string();
+    assert!(refused.contains("Relocate"), "{refused}");
+    let relocated: ProjectInfo = laptop.ask(&Request::RelocatePrimary {
+        project: id.clone(),
+        path: moved.to_string_lossy().into_owned(),
+    });
+    assert_eq!(Path::new(&relocated.primary.path), moved);
+    laptop.start(on_desk).unwrap();
+
+    let promoted: ProjectInfo = desk.ask(&Request::MakePrimary {
+        project: id.clone(),
+        machine: laptop.node.clone(),
+    });
+    assert_eq!(promoted.primary.path, copy);
+    laptop.wait_for("the new primary", |laptop| {
+        (laptop.projects()[0].primary.path == copy).then_some(())
+    });
+    laptop.ask::<Value>(&Request::RemoveCopy {
+        project: id.clone(),
+        machine: desk.node.clone(),
+        path: moved.to_string_lossy().into_owned(),
+    });
+    assert!(moved.join("file").exists(), "the user added that folder");
+    desk.wait_for("the copy to go", |desk| {
+        desk.projects()[0].copies.is_empty().then_some(())
+    });
+    desk.ask::<Value>(&Request::RemoveProject { project: id });
+    assert!(Path::new(&copy).is_dir());
+    desk.stop();
+    laptop.stop();
+}
+
+#[test]
+fn routing() {
+    let (mut desk, mut laptop) = pair();
+    let project = desk.add_project("my app");
+    laptop.wait_for("the project", |laptop| {
+        (!laptop.projects().is_empty()).then_some(())
+    });
+    let route = |machine: &mut Machine, message: Message| -> Result<Route, ClientError> {
+        let message = Box::new(message);
+        machine.try_ask(&Request::RouteMessage { message })
+    };
+    let text = |text: &str| Message {
+        text: text.to_owned(),
+        ..Message::default()
+    };
+    let plain = route(&mut laptop, text("hello")).unwrap();
+    assert_eq!((plain.project, plain.machine), (None, laptop.node.clone()));
+
+    let of_project = route(&mut laptop, text("@project:\"my app\" fix it")).unwrap();
+    assert_eq!(of_project.text, "fix it");
+    assert_eq!(of_project.project.as_ref(), Some(&project.id));
+    assert_eq!(of_project.machine, desk.node, "the primary");
+    assert!(!of_project.machine_chosen && of_project.warning.is_none());
+    let nodes = (desk.node.clone(), laptop.node.clone());
+    let places = |route: &Route| {
+        let place = |node: &str| {
+            let choice = route.machines.iter().find(|choice| choice.machine == node);
+            choice.unwrap().place
+        };
+        (place(&nodes.0), place(&nodes.1))
+    };
+    assert_eq!(
+        places(&of_project),
+        (Placement::Primary, Placement::WillCopy)
+    );
+
+    let mention = format!("@node:{} @project:{} go", laptop.node, project.id);
+    let chosen = route(&mut laptop, text(&mention)).unwrap();
+    assert_eq!((&chosen.text[..], &chosen.machine), ("go", &laptop.node));
+    assert!(chosen.machine_chosen);
+    // The user picked the machine before the project.
+    let kept = Message {
+        machine: Some(laptop.node.clone()),
+        machine_chosen: true,
+        ..text("@project:\"my app\" x")
+    };
+    assert_eq!(route(&mut laptop, kept).unwrap().machine, laptop.node);
+    let unknown = route(&mut laptop, text("@project:nothing x")).unwrap_err();
+    assert!(unknown.to_string().contains("'nothing'"));
+
+    let desk_node = desk.node.clone();
+    let on_desk = mention.replace(&laptop.node, &desk_node);
+    desk.host.daemon.set_reachable(false);
+    laptop.wait_for("the desk to leave", |laptop| {
+        (!online(laptop, &desk_node)).then_some(())
+    });
+    let offline = route(&mut laptop, text(&on_desk)).unwrap();
+    assert!(offline.warning.is_none(), "it was chosen");
+    let suggested = route(&mut laptop, text("@project:\"my app\" x")).unwrap();
+    assert!(suggested.warning.unwrap().contains("offline"));
+    assert_eq!(places(&offline).0, Placement::Offline);
+    desk.stop();
+    laptop.stop();
+}
+
+#[test]
+fn models_of_another_machine() {
+    let (desk, mut laptop) = pair();
+    let list = |machine: &str| Request::ListModels {
+        machine: Some(machine.to_owned()),
+        refresh: false,
+    };
+    let models: Vec<ModelInfo> = laptop.ask(&list(&desk.node));
+    assert!(models.iter().any(|model| model.id == "mock/slow"));
+    assert!(laptop.threads().is_empty());
+    let nobody = laptop.try_ask::<Value>(&list("nobody")).unwrap_err();
+    assert!(nobody.to_string().contains("nobody"));
+    desk.stop();
+    laptop.stop();
+}
+
+/// A question or a permission reaches clients of both machines, and is waited for without any.
+#[test]
+fn fan_out() {
+    let (mut desk, mut laptop) = pair();
+    let mut new = on(&desk.node);
+    new.prompt = Some(PROMPT.to_owned());
+    let id = laptop.start(new).unwrap().thread;
+    desk.home
+        .provider
+        .next_turn()
+        .call("bash", &json!({ "command": "true" }));
+    laptop.wait_state(&id, "the permission", |thread| {
+        thread.state
+            == State::Waiting {
+                on: Ask::Permission,
+            }
+    });
+    // Nobody follows the thread, so the clients of both machines are pushed to.
+    for machine in [&mut desk, &mut laptop] {
+        let Push { title, thread, .. } = next_push(&mut machine.cli);
+        assert!(title.contains("permission"), "{title}");
+        assert_eq!(thread.unwrap().thread, id);
+    }
+
+    let mut near = desk.follow(&desk.node, &id, "desk");
+    let mut far = laptop.follow(&desk.node, &id, PHONE);
+    let (_, _) = near.wait_method(PERMISSION);
+    let (asked, params) = far.wait_method(PERMISSION);
+    far.thread.answer(asked.unwrap(), &allow(&params)).unwrap();
+    let (_, answered) = near.wait_method(ANSWERED);
+    assert_eq!(answered["client"], PHONE);
+    let turn = desk.home.provider.next_turn();
+    laptop.wait_state(&id, "the turn to go on", |thread| {
+        thread.state == State::Working
+    });
+
+    let question = a_question();
+    turn.call("question", &question);
+    let (asked, _) = near.wait_method(QUESTION);
+    far.wait_method(QUESTION);
+    laptop.wait_state(&id, "the question", |thread| {
+        thread.state == State::Waiting { on: Ask::Question }
+    });
+    let answer = json!({ "answer": { "answers": [["left"]] } });
+    near.thread.answer(asked.unwrap(), &answer).unwrap();
+    let (_, answered) = far.wait_method(ANSWERED);
+    assert_eq!(answered["client"], "desk");
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains("left"));
+    turn.finish(ANSWER);
+    desk.stop();
+    laptop.stop();
+}
+
+fn a_question() -> Value {
+    json!({ "questions": [{
+        "question": QUESTION_TEXT,
+        "header": "Pick",
+        "options": [
+            { "label": "left", "description": "the left one" },
+            { "label": "right", "description": "the right one" },
+        ],
+    }] })
+}
+
+fn next_push(client: &mut Ukai) -> Push {
+    loop {
+        if let Event::Push(push) = client.next_event().unwrap() {
+            return push;
+        }
+    }
+}
+
+/// The newest push of a thread waits for the next client.
+#[test]
+fn a_push_waits_for_a_client() {
+    let home = Home::new();
+    let host = Host::start(&home.place);
+    let (session, turn) = host.asking(&home);
+    turn.finish(ANSWER);
+    host.wait_idle(&session);
+    host.prompt(&session, PROMPT);
+    let turn = home.provider.next_turn();
+    turn.call("bash", &json!({ "command": "true" }));
+    host.wait_for(&session, "the permission", |state| {
+        matches!(state, ThreadState::Running { working: true, .. })
+    });
+    let mut client = connect(&home.place, PHONE);
+    // The one about the end of the first turn may still be there.
+    let push = loop {
+        let push = next_push(&mut client);
+        if push.title.contains("permission") {
+            break push;
+        }
+    };
+    assert_eq!(push.thread.unwrap().thread, session);
+    host.stop();
+}
+
+const COUNTER: &str = "
+local plugin = require '@ukai-plugin'
+local commands = require '@ukai-contracts/commands'
+local directory = require '@ukai-contracts/directory'
+local nodes = require '@ukai-contracts/nodes'
+local notify = require '@ukai-contracts/notify'
+local threads = require '@ukai-contracts/threads'
+return plugin.consumer<<unknown>> {
+  name = 'counter',
+  requires = { commands, directory, nodes, notify, threads },
+  init = function(context)
+    local calls, heard = 0, {}
+    local function hear(what)
+      table.insert(heard, what)
+    end
+    context:require(directory):subscribe(context.owner, function() hear 'directory' end)
+    context:require(nodes):subscribe(context.owner, function(event)
+      hear((event.node.online and 'online ' or 'offline ') .. event.node.id)
+    end)
+    context:require(threads):subscribe(context.owner, function(event)
+      hear(event.kind .. ' ' .. event.thread.machine)
+    end)
+    context:require(notify):subscribe(context.owner, function(warning) hear(warning.text) end)
+    context:require(commands):register(context.owner, {
+      name = 'count', description = 'Counts its calls',
+      run = function()
+        calls += 1
+        return calls .. ' ' .. table.concat(heard, ', ')
+      end,
+    })
+  end,
+}";
+const COUNTED: &str = "return {
+  add = { { id = 'counter', package = 'counter' } },
+  grants = { counter = {
+    'ukai/commands', 'ukai/directory', 'ukai/nodes', 'ukai/notify', 'ukai/threads',
+  } },
+}";
+
+fn with_counter() -> Machine {
+    let home = Home::new();
+    fs::create_dir_all(home.place.config().join("ukai")).unwrap();
+    fs::write(home.place.config().join("ukai/counter.luau"), COUNTER).unwrap();
+    fs::write(home.place.config().join("ukai.luau"), COUNTED).unwrap();
+    Machine::with(home)
+}
+
+/// How often the plugin was asked since it started, and what it heard.
+fn count(machine: &mut Machine) -> (usize, String) {
+    let shown: String = machine.ask(&Request::RunCommand {
+        name: "count".to_owned(),
+        arguments: String::new(),
+    });
+    let (calls, heard) = shown.split_once(' ').unwrap();
+    (calls.parse().unwrap(), heard.to_owned())
+}
+
+/// A link that breaks in the middle of a turn, twice, loses nothing and restarts no plugin.
+#[test]
+fn offline_replay() {
+    let (mut desk, mut laptop) = (Machine::new(), with_counter());
+    join(&mut desk, &mut laptop);
+    let mut new = on(&desk.node);
+    new.prompt = Some(PROMPT.to_owned());
+    let id = laptop.start(new).unwrap().thread;
+    let mut turn = desk.home.provider.next_turn();
+    let mut follower = laptop.follow(&desk.node, &id, PHONE);
+    follower.wait_ready();
+    let mut asked = 0;
+    for round in ["one", "two"] {
+        let (before, _) = count(&mut laptop);
+        assert_eq!(before, asked + 1);
+        desk.host.daemon.set_reachable(false);
+        follower.wait_lost();
+        let grey = laptop.wait_state(&id, "the thread to grey out", |thread| !thread.online);
+        assert_eq!(grey.machine, desk.node);
+        let refused = laptop.try_ask::<Value>(&Request::PromptThread {
+            machine: desk.node.clone(),
+            thread: id.clone(),
+            text: PROMPT.to_owned(),
+        });
+        assert!(refused.unwrap_err().to_string().contains("offline"));
+
+        // The turn goes on without the link.
+        turn.finish(&format!("said in {round}"));
+        desk.host.wait_idle(&id);
+        desk.host.prompt(&id, &format!("asked in {round}"));
+        turn = desk.home.provider.next_turn();
+
+        desk.host.daemon.set_reachable(true);
+        follower.wait_ready();
+        laptop.wait_state(&id, "the thread to come back", |thread| thread.online);
+        for text in [format!("said in {round}"), format!("asked in {round}")] {
+            follower.wait_record(&text);
+        }
+        asked = count(&mut laptop).0;
+        assert_eq!(asked, before + 1, "the plugin was started again");
+    }
+    turn.finish("the end");
+    follower.wait_record("the end");
+    follower.drain();
+    let mut fresh = laptop.follow(&desk.node, &id, TABLET);
+    fresh.wait_ready();
+    fresh.drain();
+    while follower.records.len() < fresh.records.len() {
+        follower.next("the last records");
+    }
+    // The writer numbers a record when it stores it, so a live one has no number yet.
+    let said = |follower: &Follower| -> Vec<Value> {
+        let mut records = follower.records.clone();
+        for record in &mut records {
+            record.as_object_mut().unwrap().remove("seq");
+        }
+        records
+    };
+    assert_eq!(said(&follower), said(&fresh));
+    for text in [
+        PROMPT,
+        "said in one",
+        "asked in one",
+        "said in two",
+        "asked in two",
+        "the end",
+    ] {
+        assert!(fresh.count(text) > 0, "{text}");
+        assert_eq!(follower.count(text), fresh.count(text), "{text}");
+    }
+
+    let finished = format!("finished {}", desk.node);
+    laptop.wait_for("the news of the last turn", |laptop| {
+        count(laptop).1.contains(&finished).then_some(())
+    });
+    // Once everything is stored, a replay goes on where it was cut off.
+    desk.host.wait_idle(&id);
+    while follower.saved != Some(follower.records.len() as u64 - 1) {
+        follower.next("the journal to be stored");
+    }
+    desk.host.daemon.set_reachable(false);
+    follower.wait_lost();
+    desk.host.daemon.set_reachable(true);
+    follower.wait_ready();
+    assert_eq!(follower.resumed, follower.saved);
+    follower.drain();
+    // The last turn may have ended for one of them only.
+    while fresh.records.len() < follower.records.len() {
+        fresh.next("the records that the other client has");
+    }
+    while follower.records.len() < fresh.records.len() {
+        follower.next("the records that the other client has");
+    }
+    assert_eq!(said(&follower), said(&fresh));
+
+    let (_, heard) = count(&mut laptop);
+    for wanted in [
+        "directory".to_owned(),
+        format!("online {}", desk.node),
+        format!("offline {}", desk.node),
+    ] {
+        assert!(heard.contains(&wanted), "{wanted}: {heard}");
+    }
+    desk.stop();
+    laptop.stop();
+}
+
+#[test]
+fn plugins_hear_of_permissions_and_questions_elsewhere() {
+    let (mut desk, mut laptop) = (Machine::new(), with_counter());
+    join(&mut desk, &mut laptop);
+    let mut new = on(&desk.node);
+    new.prompt = Some(PROMPT.to_owned());
+    laptop.start(new).unwrap();
+    let turn = desk.home.provider.next_turn();
+    let desk_node = desk.node.clone();
+    let mut heard = |kind: &str| {
+        let wanted = format!("{kind} {desk_node}");
+        laptop.wait_for(kind, |laptop| {
+            count(laptop).1.contains(&wanted).then_some(())
+        });
+    };
+    turn.call("bash", &json!({ "command": "true" }));
+    heard("permission");
+    let id = desk.threads()[0].id.clone();
+    let mut near = desk.follow(&desk.node, &id, "desk");
+    let (asked, params) = near.wait_method(PERMISSION);
+
+    // The question begins while nobody can tell the laptop.
+    desk.host.daemon.set_reachable(false);
+    near.thread.answer(asked.unwrap(), &allow(&params)).unwrap();
+    let turn = desk.home.provider.next_turn();
+    turn.call("question", &a_question());
+    desk.wait_state(&id, "the question", |thread| {
+        thread.state == State::Waiting { on: Ask::Question }
+    });
+    desk.host.daemon.set_reachable(true);
+    heard("question");
+    drop(near);
+    desk.stop();
+    laptop.stop();
+}
+
+/// Revoking a machine, or the token of a device, ends what it has open at once.
+#[test]
+fn revoke_ends_open_channels() {
+    let (mut desk, mut laptop) = (Machine::new(), Machine::new());
+    let token = join(&mut desk, &mut laptop).device_token.unwrap();
+    let mut new = on(&desk.node);
+    new.prompt = Some(PROMPT.to_owned());
+    let id = desk.start(new).unwrap().thread;
+    let turn = desk.home.provider.next_turn();
+    let mut far = laptop.follow(&desk.node, &id, PHONE);
+    far.wait_ready();
+    let port = ukai_client::find(&desk.home.place.state()).unwrap().port;
+    let hello = Hello {
+        protocol_version: UKAI_VERSION,
+        token,
+        client: TABLET.to_owned(),
+    };
+    let mut device = Ukai::connect_with(port, &hello).unwrap();
+    assert_eq!(
+        device
+            .request::<Vec<Info>>(&Request::ListThreads {})
+            .unwrap()
+            .len(),
+        1
+    );
+    desk.wait_state(&id, "the client", |thread| thread.attached == 1);
+
+    desk.ask::<Value>(&Request::RevokeNode {
+        node: laptop.node.clone(),
+        keep_nodes: Vec::new(),
+        decline_revocations: Vec::new(),
+    });
+    let revoked = Instant::now();
+    far.wait_lost();
+    desk.wait_state(&id, "the channel to end", |thread| thread.attached == 0);
+    assert!(
+        revoked.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        revoked.elapsed()
+    );
+    let over = loop {
+        if let Err(over) = device.next_event() {
+            break over;
+        }
+    };
+    assert!(matches!(over, ClientError::Closed), "{over}");
+    let again = Ukai::connect_with(port, &hello).err().unwrap().to_string();
+    assert!(again.contains(&Refusal::WrongToken.to_string()), "{again}");
+    let refused = laptop.try_ask::<Value>(&Request::PromptThread {
+        machine: desk.node.clone(),
+        thread: id.clone(),
+        text: PROMPT.to_owned(),
+    });
+    assert!(refused.is_err());
+    turn.finish(ANSWER);
+    desk.host.wait_idle(&id);
+    desk.stop();
+    laptop.stop();
+}
+
+/// Somebody who opens a channel and never reads it holds up nobody else.
+#[test]
+fn a_client_that_does_not_read_stalls_only_itself() {
+    let (desk, mut laptop) = pair();
+    desk.home.set_init(YOLO);
+    let mut new = on(&desk.node);
+    new.prompt = Some(PROMPT.to_owned());
+    let id = laptop.start(new).unwrap().thread;
+    let turn = desk.home.provider.next_turn();
+    let stuck = connect(&laptop.home.place, "stuck");
+    let (_reader, mut writer) = stuck.open(&desk.node, &id).unwrap();
+    let subscribe =
+        json!({ "jsonrpc": "2.0", "id": 1, "method": SUBSCRIBE, "params": { "session_id": id } });
+    writer
+        .write_all(format!("{subscribe}\n").as_bytes())
+        .unwrap();
+    let mut follower = laptop.follow(&desk.node, &id, PHONE);
+    follower.wait_ready();
+    let big = "x".repeat(4 << 20);
+    turn.finish(&format!("{big} one"));
+    follower.wait_record(" one");
+    for round in ["two", "three", "four"] {
+        follower.thread.prompt(round).unwrap();
+        desk.home
+            .provider
+            .next_turn()
+            .finish(&format!("{big} {round}"));
+        follower.wait_record(&format!("x {round}"));
+    }
+    assert_eq!(laptop.threads().len(), 1);
+    desk.stop();
+    laptop.stop();
+}
+
+/// Parts of the worker's screen that a client without one can follow, through two daemons.
+#[test]
+fn ui_bridge() {
+    let (desk, mut laptop) = pair();
+    desk.home.set_init(YOLO);
+    let mut new = on(&desk.node);
+    new.prompt = Some(PROMPT.to_owned());
+    let started = laptop.start(new).unwrap();
+    let turn = desk.home.provider.next_turn();
+    let mut client = laptop.follow(&desk.node, &started.thread, PHONE);
+    let (_, commands) = client.wait_method(COMMANDS_LIST);
+    assert!(commands.to_string().contains("/compact"));
+    let command = "echo live one; until [ -e go ]; do sleep 0.01; done; \
+                   echo live two; until [ -e end ]; do sleep 0.01; done";
+    turn.call("bash", &json!({ "command": command }));
+    let info = laptop.thread(&started.thread).unwrap();
+    // The first lines come with the buffer, and the others as what changed in it.
+    client.wait_text("live one\"");
+    fs::write(Path::new(&info.cwd).join("go"), "").unwrap();
+    client.wait_text("live two");
+    fs::write(Path::new(&info.cwd).join("end"), "").unwrap();
+    desk.home.provider.next_turn().finish(ANSWER);
+    client.wait_record(ANSWER);
+
+    let complete = json!({ "dir": info.cwd, "query": "go" });
+    let asked = client.thread.request(FILES_COMPLETE, &complete).unwrap();
+    assert_eq!(client.wait_answer(&asked)["candidates"][0]["path"], "go");
+
+    // What a plugin wants to know about other threads, the daemon knows.
+    let request = makima_protocol::session::SessionRequest::ListAll;
+    let mut asking = connect(&laptop.home.place, PHONE);
+    let rows = answer_session(&mut asking, &info, &request)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows[0]["id"], info.id);
+    let prompt = Some("from a plugin".to_owned());
+    let request = makima_protocol::session::SessionRequest::New {
+        prompt,
+        focus: false,
+    };
+    answer_session(&mut asking, &info, &request).unwrap();
+    assert!(
+        desk.home
+            .provider
+            .next_turn()
+            .request
+            .contains("from a plugin")
+    );
+    desk.stop();
+    laptop.stop();
+}
+
+/// The copy goes on without the thread, which does not come back with it.
+#[test]
+fn a_thread_deleted_during_its_copy_never_starts() {
+    let (mut desk, mut laptop) = pair();
+    let project = desk.add_project("app");
+    // Most of the time the copy is still on its way when the thread goes.
+    let big = fs::File::create(desk.home.place.project().join("big")).unwrap();
+    big.set_len(256 << 20).unwrap();
+    laptop.wait_for("the project", |laptop| {
+        (!laptop.projects().is_empty()).then_some(())
+    });
+    let laptop_node = laptop.node.clone();
+    let new = |prompt: &str| New {
+        project: Some(project.id.clone()),
+        prompt: Some(prompt.to_owned()),
+        ..on(&laptop_node)
+    };
+    let started = laptop.start(new("deleted")).unwrap();
+    laptop.wait_for("the thread to go", |laptop| {
+        let deleted = laptop.try_ask::<Value>(&Request::DeleteThread {
+            machine: started.machine.clone(),
+            thread: started.thread.clone(),
+        });
+        deleted.ok()
+    });
+    laptop.wait_for("the copy", |laptop| {
+        (!laptop.projects()[0].copies.is_empty()).then_some(())
+    });
+    let kept = laptop.start(new("kept")).unwrap();
+    let turn = laptop.home.provider.next_turn();
+    assert!(turn.request.contains("kept"));
+    turn.finish(ANSWER);
+    let threads = laptop.threads();
+    let ids: Vec<&str> = threads.iter().map(|thread| thread.id.as_str()).collect();
+    assert_eq!(ids, [kept.thread.as_str()]);
+    desk.stop();
+    laptop.stop();
+}
+
+/// A copy that fails leaves the thread failed. The next message tries again.
+#[test]
+fn a_thread_whose_copy_failed_tries_again_with_the_next_message() {
+    let (mut desk, mut laptop) = pair();
+    let project = desk.add_project("app");
+    laptop.wait_for("the project", |laptop| {
+        (!laptop.projects().is_empty()).then_some(())
+    });
+    let root = laptop.home.place.0.join("projects");
+    fs::create_dir_all(root.parent().unwrap()).unwrap();
+    // Nothing can be unpacked into a file.
+    let _ = fs::remove_dir_all(&root);
+    fs::write(&root, "").unwrap();
+    let new = New {
+        project: Some(project.id),
+        prompt: Some("first".to_owned()),
+        ..on(&laptop.node)
+    };
+    let started = laptop.start(new).unwrap();
+    laptop.wait_state(&started.thread, "the copy to fail", |thread| {
+        matches!(thread.state, State::Failed { .. })
+    });
+    fs::remove_file(&root).unwrap();
+    laptop.ask::<Value>(&Request::PromptThread {
+        machine: laptop.node.clone(),
+        thread: started.thread.clone(),
+        text: "second".to_owned(),
+    });
+    let turn = laptop.home.provider.next_turn();
+    assert!(turn.request.contains("first"));
+    // It may have come in time for the first request.
+    let together = turn.request.contains("second");
+    turn.finish(ANSWER);
+    if !together {
+        let turn = laptop.home.provider.next_turn();
+        assert!(turn.request.contains("second"));
+        turn.finish(ANSWER);
+    }
+    desk.stop();
+    laptop.stop();
+}

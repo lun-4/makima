@@ -2,7 +2,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -14,7 +17,7 @@ use thiserror::Error;
 use ukai_directory::{Body, Choices, Digest, Key, Node, NodeId, SignedEntry};
 use ukai_net::{Address, ByteStream, Link, Net, NetError, Streams};
 use ukai_plugins::contracts::{Version, crossing};
-use ukai_protocol::{Event, NodeInfo, RevocationImpact};
+use ukai_protocol::{Enrolled, Event, NodeInfo, RevocationImpact};
 
 use crate::{
     server::Clients,
@@ -105,7 +108,11 @@ enum Peer {
         #[serde(default)]
         contracts: Contracts,
     },
-    Welcome,
+    Welcome {
+        /// For a newcomer, whose ticket this used up.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_token: Option<String>,
+    },
     Refused {
         reason: String,
     },
@@ -149,7 +156,7 @@ struct Connected {
 pub(crate) struct Arrival {
     link: Link,
     secret: Option<String>,
-    report: Option<flume::Sender<Result<(), MeshError>>>,
+    report: Option<flume::Sender<Result<Enrolled, MeshError>>>,
 }
 
 pub(crate) struct Mesh {
@@ -162,7 +169,11 @@ pub(crate) struct Mesh {
     arrivals: (flume::Sender<Arrival>, flume::Receiver<Arrival>),
     /// Streams that welcomed nodes opened.
     asks: (flume::Sender<ByteStream>, flume::Receiver<ByteStream>),
+    /// Nodes that a link was just made to.
+    joined: (flume::Sender<NodeId>, flume::Receiver<NodeId>),
     redial: Duration,
+    /// See [`Self::set_reachable`].
+    unreachable: AtomicBool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -186,7 +197,20 @@ impl Mesh {
             tickets: Mutex::default(),
             arrivals: flume::unbounded(),
             asks: flume::unbounded(),
+            joined: flume::unbounded(),
             redial,
+            unreachable: AtomicBool::new(false),
+        }
+    }
+
+    /// Behaves as if the network was gone, until it is back.
+    pub(crate) fn set_reachable(&self, reachable: bool) {
+        let mut connected = lock(&self.connected);
+        self.unreachable.store(!reachable, Ordering::Release);
+        if !reachable {
+            for link in connected.drain(..) {
+                link.streams.cut();
+            }
         }
     }
 
@@ -201,6 +225,11 @@ impl Mesh {
     /// Streams that other nodes open once they are welcome.
     pub(crate) fn asks(&self) -> flume::Receiver<ByteStream> {
         self.asks.1.clone()
+    }
+
+    /// Nodes that came online.
+    pub(crate) fn joined(&self) -> flume::Receiver<NodeId> {
+        self.joined.1.clone()
     }
 
     /// Ends every link and stream, for good.
@@ -310,6 +339,9 @@ impl Mesh {
     }
 
     fn redial_missing(&self) {
+        if self.unreachable.load(Ordering::Acquire) {
+            return;
+        }
         let missing: Vec<NodeId> = self
             .nodes()
             .into_iter()
@@ -338,6 +370,9 @@ impl Mesh {
             secret,
             report,
         } = arrival;
+        if self.unreachable.load(Ordering::Acquire) {
+            return link.streams.cut();
+        }
         let node = NodeId::from_bytes(link.peer);
         let greeted = self.greet(node, &link, secret).or(async {
             Timer::after(HANDSHAKE_TIMEOUT).await;
@@ -349,20 +384,27 @@ impl Mesh {
         }
         let (open, closed) = flume::bounded(0);
         let (greeted, contracts) = match greeted {
-            Ok(contracts) => (Ok(()), Some(contracts)),
+            Ok((contracts, enrolled)) => (Ok(enrolled), Some(contracts)),
             Err(error) => (Err(error), None),
         };
         let welcome = contracts.is_some();
         if let Some(contracts) = contracts {
-            lock(&self.connected).push(Connected {
+            let mut connected = lock(&self.connected);
+            // It may have been cut off while it was greeted.
+            if self.unreachable.load(Ordering::Acquire) {
+                return link.streams.cut();
+            }
+            connected.push(Connected {
                 node,
                 outgoing: link.outgoing.clone(),
                 streams: link.streams.clone(),
                 contracts,
                 _open: open,
             });
+            drop(connected);
             let digest = self.state.directory().digest();
             send(&link.outgoing, &Peer::Digest { digest });
+            let _ = self.joined.0.send(node);
             self.clients.broadcast(&Event::DirectoryChanged);
         }
         if let Some(report) = report {
@@ -394,6 +436,10 @@ impl Mesh {
         };
         hear.or(take_streams).await;
         lock(&self.connected).retain(|other| !other.outgoing.same_channel(&link.outgoing));
+        // Dropping the link would first wait until the node has read everything.
+        if self.state.directory().is_revoked(node) {
+            link.streams.cut();
+        }
         self.clients.broadcast(&Event::DirectoryChanged);
     }
 
@@ -403,7 +449,7 @@ impl Mesh {
         node: NodeId,
         link: &Link,
         secret: Option<String>,
-    ) -> Result<Contracts, MeshError> {
+    ) -> Result<(Contracts, Enrolled), MeshError> {
         let enrolling = secret.is_some();
         send(
             &link.outgoing,
@@ -426,6 +472,7 @@ impl Mesh {
         if version != PEER_PROTOCOL_VERSION {
             return Err(MeshError::Version);
         }
+        let newcomer = secret.is_some();
         if let Err(reason) = self.admit(node, name, secret, enrolling).await? {
             let refused = Peer::Refused {
                 reason: reason.to_owned(),
@@ -433,9 +480,17 @@ impl Mesh {
             send(&link.outgoing, &refused);
             return Err(MeshError::Refused(reason.to_owned()));
         }
-        send(&link.outgoing, &Peer::Welcome);
+        let device_token = if newcomer {
+            let (state, token) = (Arc::clone(&self.state), generate_token());
+            let given = token.clone();
+            smol::unblock(move || state.add_device_token(&given, node)).await?;
+            Some(token)
+        } else {
+            None
+        };
+        send(&link.outgoing, &Peer::Welcome { device_token });
         match receive(&link.incoming).await? {
-            Peer::Welcome => Ok(contracts),
+            Peer::Welcome { device_token } => Ok((contracts, Enrolled { device_token })),
             Peer::Refused { reason } => Err(MeshError::Refused(reason)),
             Peer::Hello { .. } | Peer::Digest { .. } | Peer::Entries { .. } => {
                 Err(MeshError::Version)
@@ -503,7 +558,7 @@ impl Mesh {
                 }
                 true
             }
-            Peer::Hello { .. } | Peer::Welcome | Peer::Refused { .. } => false,
+            Peer::Hello { .. } | Peer::Welcome { .. } | Peer::Refused { .. } => false,
         }
     }
 
@@ -515,11 +570,13 @@ impl Mesh {
         let directory = self.state.directory();
         lock(&self.connected).retain(|link| {
             if directory.is_revoked(link.node) {
+                link.streams.cut();
                 return false;
             }
             from.is_some_and(|from| from.same_channel(&link.outgoing))
                 || send(&link.outgoing, &message)
         });
+        self.clients.cut_revoked(&directory);
     }
 
     pub(crate) fn create_ticket(&self) -> Result<String, MeshError> {
@@ -538,7 +595,7 @@ impl Mesh {
     }
 
     /// Joins the mesh of the node that made the ticket. Blocks until it answered.
-    pub(crate) fn enroll(&self, ticket: &str) -> Result<(), MeshError> {
+    pub(crate) fn enroll(&self, ticket: &str) -> Result<Enrolled, MeshError> {
         let Ticket {
             address,
             secret,

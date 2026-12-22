@@ -6,7 +6,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
@@ -837,27 +837,26 @@ struct ToolBufs {
 struct ToolBuf {
     buf: Arc<SharedBuf>,
     shown: BufferSnapshot,
-    /// Lines a change wait took out of `buf`'s dirty flag.
-    taken: Arc<Mutex<Option<Arc<Vec<SnapshotLine>>>>>,
+    /// The lines that `shown` is of. Other clients follow the same buffer.
+    seen: Weak<Vec<SnapshotLine>>,
     /// Tells it apart from an earlier buffer of the same call.
     generation: u64,
 }
 
 impl ToolBuf {
     fn take_change(&mut self) -> Option<BufferUpdate> {
-        let taken = self.taken.lock_unpoisoned().take();
-        let lines = self.buf.read_if_dirty().or(taken)?;
+        let lines = self.buf.read_since(&self.seen)?;
+        self.seen = Arc::downgrade(&lines);
         advance(&mut self.shown, &lines).map(BufferUpdate::Diff)
     }
 }
 
 impl ToolBufs {
     fn follow(&mut self, key: BufKey, buf: Arc<SharedBuf>) -> BufferSnapshot {
-        // Cleared first: a change from here on is sent again as a diff.
-        buf.read_if_dirty();
+        let lines = buf.read();
         let shown = BufferSnapshot {
             version: 0,
-            lines: wire_lines(&[], &buf.read()),
+            lines: wire_lines(&[], &lines),
         };
         self.last_generation += 1;
         self.calls.follow(
@@ -865,7 +864,7 @@ impl ToolBufs {
             ToolBuf {
                 buf,
                 shown: shown.clone(),
-                taken: Arc::default(),
+                seen: Arc::downgrade(&lines),
                 generation: self.last_generation,
             },
         );
@@ -876,7 +875,7 @@ impl ToolBufs {
     fn watch(&mut self, key: &BufKey, from: Instant) {
         let Some(ToolBuf {
             buf,
-            taken,
+            seen,
             generation,
             ..
         }) = self.calls.get(key)
@@ -885,7 +884,7 @@ impl ToolBufs {
         };
         let (key, generation) = (key.clone(), *generation);
         // Weak, so a buffer nobody follows any more is let go of.
-        let (buf, taken) = (Arc::downgrade(buf), Arc::clone(taken));
+        let (buf, seen) = (Arc::downgrade(buf), Weak::clone(seen));
         self.changed.push(Box::pin(async move {
             if from > Instant::now() {
                 Timer::at(from).await;
@@ -895,8 +894,7 @@ impl ToolBufs {
                     return (key, generation);
                 };
                 let changed = live.changed();
-                if let Some(lines) = live.read_if_dirty() {
-                    *taken.lock_unpoisoned() = Some(lines);
+                if live.read_since(&seen).is_some() {
                     return (key, generation);
                 }
                 drop(live);

@@ -1299,6 +1299,7 @@ dependencies = [
  "bitflags 2.13.1",
  "crossterm_winapi",
  "derive_more",
+ "filedescriptor",
  "mio",
  "parking_lot",
  "rustix 1.1.4",
@@ -3897,6 +3898,7 @@ dependencies = [
  "tracing-subscriber",
  "tree-sitter",
  "tree-sitter-rust",
+ "ukai-client",
  "ukai-daemon",
  "ukai-plugins",
  "ukai-protocol",
@@ -8638,6 +8640,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ukai-client"
+version = "0.7.0"
+dependencies = [
+ "flume 0.11.1",
+ "makima-protocol",
+ "makima-storage",
+ "makima-store-remote",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "ukai-protocol",
+]
+
+[[package]]
 name = "ukai-daemon"
 version = "0.7.0"
 dependencies = [
@@ -8659,6 +8675,7 @@ dependencies = [
  "test-case",
  "thiserror 2.0.20",
  "tracing",
+ "ukai-client",
  "ukai-directory",
  "ukai-lua",
  "ukai-net",
@@ -8726,6 +8743,7 @@ name = "ukai-protocol"
 version = "0.7.0"
 dependencies = [
  "serde",
+ "test-case",
  "thiserror 2.0.20",
 ]
 

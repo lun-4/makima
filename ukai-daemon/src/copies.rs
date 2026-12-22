@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs,
-    io::{self, BufRead, BufReader, BufWriter, Read, Write},
+    io::{self, BufRead, BufWriter, Write},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread,
@@ -17,15 +17,15 @@ use std::{
 use makima_protocol::rpc::RpcError;
 use makima_storage::paths::canonicalize_clean;
 use makima_store_remote::protocol::generate_token;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use ukai_directory::{Body, Copy, NodeId, Project};
-use ukai_net::{ByteReader, ByteStream, ByteWriter};
+use ukai_net::{ByteStream, ByteWriter};
 use ukai_plugins::contracts::{Decision, Receiving, Sending};
 use ukai_protocol::{CopyPlan, Event, FAILED_CODE, PRIMARY_OFFLINE_CODE, TransferState};
 use ukai_transfer::{Incoming, Plan, ReceiveError, SendError, Source, is_worktree};
 
 use crate::{
+    asks::{Ask, PeerError, Peers, read_answer, read_line, write_answer, write_line},
     mesh::{Mesh, MeshError},
     plugins::Plugins,
     projects::{self, ProjectError},
@@ -34,9 +34,8 @@ use crate::{
 };
 
 const GIT: &str = "git";
-const TRANSFER: &str = "transfer";
+
 const TRANSFER_ID_CHARS: usize = 16;
-const MAX_LINE_BYTES: u64 = 1 << 20;
 const BUFFER_BYTES: usize = 64 << 10;
 /// Progress is told this often over a whole copy, and never for less than `MIN_STEP_BYTES`.
 const PROGRESS_STEPS: u64 = 100;
@@ -79,6 +78,16 @@ pub enum CopyError {
     Receive(#[from] ReceiveError),
 }
 
+impl From<PeerError> for CopyError {
+    fn from(error: PeerError) -> Self {
+        match error {
+            PeerError::Mesh(error) => error.into(),
+            PeerError::Stream(error) => error.into(),
+            PeerError::Refused(error) => Self::Peer(error),
+        }
+    }
+}
+
 impl From<CopyError> for RpcError {
     fn from(error: CopyError) -> Self {
         match error {
@@ -87,28 +96,6 @@ impl From<CopyError> for RpcError {
             error => Self::new(FAILED_CODE, error.to_string()),
         }
     }
-}
-
-/// The first line of a stream between nodes. Answers are lines too, except for `Send`.
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Ask {
-    /// To the target: what would a copy be like?
-    Plan {
-        project: String,
-        from: Option<String>,
-    },
-    /// To the target: make a copy. Answered with its id, then with every [`TransferState`].
-    Copy {
-        project: String,
-        from: Option<String>,
-    },
-    /// To the machine that has a copy.
-    Remove { project: String, path: String },
-    /// To the source: what would you send?
-    Measure { project: String },
-    /// To the source: answered with the project as `ukai-transfer` streams it.
-    Send { project: String },
 }
 
 enum Activity {
@@ -124,6 +111,7 @@ pub(crate) struct Copies {
     state: Arc<State>,
     clients: Arc<Clients>,
     mesh: Arc<Mesh>,
+    peers: Peers,
     plugins: Plugins,
     root: PathBuf,
     /// What happens to this machine's copies right now, by project.
@@ -148,6 +136,7 @@ impl Copies {
         Self {
             state,
             clients,
+            peers: Peers(Arc::clone(&mesh)),
             mesh,
             plugins,
             root,
@@ -155,6 +144,12 @@ impl Copies {
             settled: Condvar::new(),
             relayed: Mutex::default(),
         }
+    }
+
+    /// Whether a copy of the project is on its way to this machine.
+    pub(crate) fn is_copying(&self, project: &str) -> bool {
+        let active = lock(&self.active);
+        matches!(active.get(project), Some(Activity::Copying { .. }))
     }
 
     /// Waits until nothing is copied or removed any more.
@@ -175,7 +170,7 @@ impl Copies {
             return self.plan_here(project, from);
         }
         let project = project.to_owned();
-        self.ask(target, &Ask::Plan { project, from })
+        Ok(self.peers.ask(target, &Ask::Plan { project, from })?)
     }
 
     /// Starts a copy, or joins the one that runs, and returns its id. The rest is told in events.
@@ -193,7 +188,7 @@ impl Copies {
             project: project.to_owned(),
             from,
         };
-        let mut news = self.open(target, &ask)?;
+        let mut news = self.peers.listen(target, &ask)?;
         let id: String = read_answer(&mut news)?;
         if lock(&self.relayed).insert(id.clone()) {
             let copies = Arc::clone(self);
@@ -214,26 +209,14 @@ impl Copies {
             return self.remove_here(project, &path);
         }
         let project = project.to_owned();
-        self.ask(machine, &Ask::Remove { project, path })
+        Ok(self.peers.ask(machine, &Ask::Remove { project, path })?)
     }
 
-    fn open(&self, node: NodeId, ask: &Ask) -> Result<BufReader<ByteReader>, CopyError> {
-        self.mesh.check_contract(node, TRANSFER)?;
-        let ByteStream { reader, mut writer } = self.mesh.open(node)?;
-        write_line(&mut writer, ask)?;
-        writer.finish()?;
-        Ok(BufReader::with_capacity(BUFFER_BYTES, reader))
-    }
-
-    fn ask<T: DeserializeOwned>(&self, node: NodeId, ask: &Ask) -> Result<T, CopyError> {
-        read_answer(&mut self.open(node, ask)?)
-    }
-
-    /// Answers another node. Blocks until everything was said.
-    pub(crate) fn answer(self: &Arc<Self>, stream: ByteStream) {
+    /// Answers another node about copies. Blocks until everything was said.
+    pub(crate) fn answer(self: &Arc<Self>, ask: Ask, stream: ByteStream) {
         let mut writer = BufWriter::with_capacity(BUFFER_BYTES, stream.writer);
-        let answered = read_line(&mut BufReader::new(stream.reader))
-            .and_then(|ask| self.answer_with(ask, &mut writer))
+        let answered = self
+            .answer_with(ask, &mut writer)
             .and_then(|()| writer.into_inner().map_err(io::IntoInnerError::into_error))
             .and_then(ByteWriter::finish);
         if let Err(error) = answered {
@@ -251,6 +234,22 @@ impl Copies {
                 write_answer(out, self.start(&project, from, Some(watcher)))?;
                 news.iter().try_for_each(|state| write_line(out, &state))
             }
+            Ask::Relocate { project, path } => {
+                let moved = projects::relocate(&self.state, &project, Path::new(&path));
+                if moved.is_ok() {
+                    self.clients.broadcast(&Event::DirectoryChanged);
+                }
+                write_answer(out, moved.map_err(CopyError::from))
+            }
+            // Whoever reads the stream answers the rest itself.
+            Ask::Watch
+            | Ask::Start { .. }
+            | Ask::Prompt { .. }
+            | Ask::Stop { .. }
+            | Ask::Delete { .. }
+            | Ask::Read { .. }
+            | Ask::Models { .. }
+            | Ask::Open { .. } => Ok(()),
             Ask::Send { project } => {
                 match self.source(&project) {
                     Ok(source) => source.send(out),
@@ -332,12 +331,16 @@ impl Copies {
         Ok(self.source(project)?.plan()?)
     }
 
-    fn plan_here(&self, project: &str, from: Option<String>) -> Result<CopyPlan, CopyError> {
+    pub(crate) fn plan_here(
+        &self,
+        project: &str,
+        from: Option<String>,
+    ) -> Result<CopyPlan, CopyError> {
         let route = self.route(project, from)?;
         let ask = Ask::Measure {
             project: project.to_owned(),
         };
-        let plan: Plan = self.ask(route.source, &ask)?;
+        let plan: Plan = self.peers.ask(route.source, &ask)?;
         let (name, decision) = self.decide(project, &route, Some(&plan))?;
         Ok(CopyPlan {
             from: route.source.to_string(),
@@ -412,7 +415,7 @@ impl Copies {
         })
     }
 
-    fn start(
+    pub(crate) fn start(
         self: &Arc<Self>,
         project: &str,
         from: Option<String>,
@@ -474,7 +477,7 @@ impl Copies {
         let ask = Ask::Send {
             project: project.to_owned(),
         };
-        let mut stream = self.open(route.source, &ask)?;
+        let mut stream = self.peers.listen(route.source, &ask)?;
         let mut told = None;
         let incoming = Incoming::receive(&mut stream, &self.root, id, |bytes, total| {
             let step = (total / PROGRESS_STEPS).max(MIN_STEP_BYTES);
@@ -549,28 +552,4 @@ impl Copies {
 struct Route {
     source: NodeId,
     project: Project,
-}
-
-fn write_line(out: &mut impl Write, message: &impl Serialize) -> io::Result<()> {
-    let mut line = serde_json::to_vec(message)?;
-    line.push(b'\n');
-    out.write_all(&line)?;
-    out.flush()
-}
-
-fn write_answer(out: &mut impl Write, answer: Result<impl Serialize, CopyError>) -> io::Result<()> {
-    write_line(out, &answer.map_err(RpcError::from))
-}
-
-fn read_line<T: DeserializeOwned>(input: &mut impl BufRead) -> io::Result<T> {
-    let mut line = String::new();
-    input.take(MAX_LINE_BYTES).read_line(&mut line)?;
-    if line.is_empty() {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
-    Ok(serde_json::from_str(&line)?)
-}
-
-fn read_answer<T: DeserializeOwned>(input: &mut impl BufRead) -> Result<T, CopyError> {
-    read_line::<Result<T, RpcError>>(input)?.map_err(CopyError::Peer)
 }
