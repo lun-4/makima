@@ -6,6 +6,56 @@ use tree_sitter::{Node, Parser, Tree};
 
 const FRONTEND_ROOTS: &[&str] = &["makima-ui/src", "makima-acp/src", "src"];
 const SOURCE_SCAN_ERROR: &str = "failed to scan production Rust sources";
+const MODEL_LIST_CRATES: &[&str] = &["makima-lua/src", "makima-agent/src"];
+/// What reads models or picks one without asking whether the provider is
+/// logged in, or could hold a copy of the list, and the only files that may
+/// use it, with why.
+const MODEL_LIST_SITES: &[(&str, &[(&str, &str)])] = &[
+    (
+        "listings",
+        &[(
+            "makima-lua/src/api/agent/reactivation.rs",
+            "looks up the descriptor of a saved child's own model",
+        )],
+    ),
+    (
+        "fetch_all",
+        &[
+            (
+                "makima-lua/src/orchestration/catalog.rs",
+                "refreshes the registry for every frontend",
+            ),
+            (
+                "makima-lua/src/api/agent/reactivation.rs",
+                "refreshes the registry for a saved child's own model",
+            ),
+            (
+                "src/cmd/subcmd.rs",
+                "refreshes the registry for `makima models`",
+            ),
+        ],
+    ),
+    (
+        "startup_placeholder",
+        &[(
+            "src/cmd/tui.rs",
+            "the login screen needs a model before any login",
+        )],
+    ),
+    (
+        "ArcSwapOption<Vec<ModelId>>",
+        &[
+            (
+                "makima-ui/src/app/mod.rs",
+                "the picker's projection for the target it was opened on",
+            ),
+            (
+                "makima-ui/src/components/model_picker.rs",
+                "the picker's projection for the target it was opened on",
+            ),
+        ],
+    ),
+];
 const FORBIDDEN_FRONTEND_CALLS: &[&str] = &["create_producer", "register_commands"];
 const FORBIDDEN_FRONTEND_IDENTIFIERS: &[&str] = &[
     "BUILTIN_COMMANDS",
@@ -465,6 +515,30 @@ fn acp_is_command_agnostic_proxy() {
     }
 }
 
+/// Every model list comes from `ProviderRegistry::listed_models`, so none can
+/// show a provider that is logged out.
+#[test]
+fn model_lists_come_from_the_registry() {
+    let sources =
+        production_sources(&[FRONTEND_ROOTS, MODEL_LIST_CRATES].concat()).expect(SOURCE_SCAN_ERROR);
+    for (name, sites) in MODEL_LIST_SITES {
+        let mut used: Vec<_> = sources
+            .iter()
+            .filter(|source| {
+                [&source.identifiers, &source.members, &source.generic_types]
+                    .into_iter()
+                    .flatten()
+                    .any(|found| found == name)
+            })
+            .map(|source| source.path.to_string_lossy().into_owned())
+            .collect();
+        used.sort_unstable();
+        let mut allowed: Vec<_> = sites.iter().map(|(path, _)| *path).collect();
+        allowed.sort_unstable();
+        assert_eq!(used, allowed, "`{name}` belongs in the listed files only");
+    }
+}
+
 /// Every host a bundled provider module names, less the shared ones.
 fn provider_hosts() -> Vec<String> {
     let mut hosts = Vec::new();
@@ -697,6 +771,10 @@ struct Source {
     identifiers: Vec<String>,
     calls: Vec<String>,
     strings: Vec<String>,
+    /// Names after a dot: methods and fields.
+    members: Vec<String>,
+    /// Types with arguments, without whitespace.
+    generic_types: Vec<String>,
 }
 
 fn production_sources(roots: &[&str]) -> Result<Vec<Source>, String> {
@@ -766,6 +844,8 @@ fn parse_source_text(path: PathBuf, text: &str) -> Result<Source, String> {
         identifiers: Vec::new(),
         calls: Vec::new(),
         strings: Vec::new(),
+        members: Vec::new(),
+        generic_types: Vec::new(),
     };
     collect(tree.root_node(), text.as_bytes(), false, &mut source);
     Ok(source)
@@ -787,6 +867,18 @@ fn collect(node: Node<'_>, text: &[u8], in_test: bool, source: &mut Source) {
                 && let Some(name) = terminal_identifier(function, text)
             {
                 source.calls.push(name);
+            }
+        }
+        "field_identifier" => {
+            if let Ok(member) = node.utf8_text(text) {
+                source.members.push(member.to_owned());
+            }
+        }
+        "generic_type" => {
+            if let Ok(generic) = node.utf8_text(text) {
+                source
+                    .generic_types
+                    .push(generic.split_whitespace().collect());
             }
         }
         "string_literal" | "raw_string_literal" => {
@@ -1150,6 +1242,14 @@ fn source_scan_filters_only_test_attributes(source: &str, collected: bool) {
         source.strings.contains(&"provider/model".to_owned()),
         collected
     );
+}
+
+#[test]
+fn source_scan_collects_members_and_generic_types() {
+    let source = "fn f(list: Arc<Swap<Vec<\n Id>>>) { a.b.listed(|| c()); }";
+    let source = parse_source_text(PathBuf::from("attestation.rs"), source).unwrap();
+    assert_eq!(source.members, ["b", "listed"]);
+    assert!(source.generic_types.contains(&"Swap<Vec<Id>>".to_owned()));
 }
 
 #[test]
