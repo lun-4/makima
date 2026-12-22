@@ -4203,11 +4203,11 @@ fn partial_messages_stream_only_the_root_agent() {
     assert_eq!(partial[3]["delta"]["thinking"], SDK_ROOT_RESPONSE);
     assert_eq!(
         types(&complete),
-        ["control_request", "assistant", "assistant"]
+        ["tool_call", "control_request", "assistant", "assistant"]
     );
-    assert_eq!(complete[0]["request"]["input"], tool_input);
-    assert_eq!(complete[1]["parent_tool_use_id"], SDK_PARENT_TOOL_USE);
-    assert!(complete[2]["parent_tool_use_id"].is_null());
+    assert_eq!(complete[1]["request"]["input"], tool_input);
+    assert_eq!(complete[2]["parent_tool_use_id"], SDK_PARENT_TOOL_USE);
+    assert!(complete[3]["parent_tool_use_id"].is_null());
 }
 
 #[test]

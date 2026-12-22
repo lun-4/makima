@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use makima_agent::calls::{CallScope, CallView};
+use makima_agent::calls::{CallScope, CallView, saved_end};
 use makima_agent::tools::{ToolInvocation, ToolRegistry};
 use makima_agent::{AgentRef, ToolOutput};
 use makima_config::ToolOutputLines;
@@ -14,12 +14,6 @@ use serde_json::Value;
 
 use crate::components::tool_display::append_annotation;
 use crate::components::{DisplayMessage, DisplayRole, ToolRole, ToolStatus};
-
-/// What a call shows that a crash or a kill cut off.
-pub(crate) const INTERRUPTED_TEXT: &str = "interrupted";
-/// What a call shows whose text was past the limit on what a session saves.
-pub(crate) const NOT_SAVED_TEXT: &str =
-    "not saved, the calls here were past agent.max_nested_output_bytes";
 
 /// The calls that run, by id. They come before the saved ones, which do not know
 /// yet how they end.
@@ -71,17 +65,9 @@ impl CallRows<'_> {
     /// The row of a call the model made, with those of the calls under it.
     pub fn of_history(self, call: ToolUse<'_>) -> DisplayMessage {
         let saved = self.saved.get(call.id);
-        let end = saved.and_then(|call| call.end.as_ref());
-        let progress = match (self.running.get(call.id), call.result) {
-            (Some(running), _) => Progress::Running(running),
-            (None, Some((is_error, text))) => {
-                let told = || CallEnd::of(Arc::new(ToolOutput::Plain(text.into())));
-                Progress::Ended(CallEnd {
-                    is_error,
-                    ..end.cloned().unwrap_or_else(told)
-                })
-            }
-            (None, None) => Progress::Ended(end.cloned().unwrap_or_else(interrupted)),
+        let progress = match self.running.get(call.id) {
+            Some(running) => Progress::Running(running),
+            None => Progress::Ended(saved_end(saved, call.result)),
         };
         let role = saved.and_then(|call| call.start.as_ref()?.children);
         let mut row = row(call.id, call.tool, Some(call.input), None, progress);
@@ -120,25 +106,13 @@ impl CallRows<'_> {
             .unwrap_or(&unknown);
         let progress = match &scope {
             Some(scope) => Progress::Running(scope),
-            None => Progress::Ended(
-                saved
-                    .and_then(|call| call.end.clone())
-                    .unwrap_or_else(interrupted),
-            ),
+            None => Progress::Ended(saved_end(saved, None)),
         };
         let input = start.input.as_ref();
         let mut row = row(id, &start.tool, input, Some(&start.summary), progress);
         row.children = row.children.or(start.children);
         row.calls = self.under(id, scope.as_ref());
         row
-    }
-}
-
-fn interrupted() -> CallEnd<Arc<ToolOutput>> {
-    CallEnd {
-        is_error: true,
-        cut_short: true,
-        ..CallEnd::of(Arc::new(ToolOutput::Plain(INTERRUPTED_TEXT.into())))
     }
 }
 
@@ -164,16 +138,13 @@ fn row(
     };
     let call: Option<Box<dyn ToolInvocation>> =
         input.and_then(|input| registry.get(tool).and_then(|entry| entry.try_parse(input)));
-    let output = end
-        .output
-        .unwrap_or_else(|| Arc::new(ToolOutput::Plain(NOT_SAVED_TEXT.into())));
-    let mut annotation = end.annotation.or_else(|| output.annotation());
+    let mut annotation = end.annotation.or_else(|| end.output.as_ref()?.annotation());
     if let Some(start) = call.as_deref().and_then(|call| call.start_annotation()) {
         append_annotation(&mut annotation, &start);
     }
     DisplayMessage {
         tool_raw_input: input.cloned().map(Arc::new),
-        tool_output: Some(output),
+        tool_output: end.output,
         annotation,
         turn_usage: end.usage,
         cut_short: end.cut_short,

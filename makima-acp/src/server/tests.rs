@@ -567,7 +567,7 @@ async fn managed_test_session(
         false,
         handle.answers.clone(),
         coordinator.read(),
-        None,
+        CallUpdates::default(),
         PUMP_TRUSTED,
         None,
     );
@@ -2734,7 +2734,7 @@ fn cancel_during_permission_allows_the_next_prompt() {
             false,
             session.answers().clone(),
             session.coordinator().read(),
-            makima_storage::paths::home(),
+            CallUpdates::new(makima_storage::paths::home()),
             PUMP_TRUSTED,
             None,
         )
@@ -3176,7 +3176,7 @@ fn primary_completion_with_reusable_subagent_activity_survives_cancellation_stre
                 false,
                 session.answers().clone(),
                 session.coordinator().read(),
-                makima_storage::paths::home(),
+                CallUpdates::new(makima_storage::paths::home()),
                 PUMP_TRUSTED,
                 None,
             )
@@ -3311,7 +3311,7 @@ fn cancel_during_completed_turn_checkpoint_does_not_cancel_next_prompt() {
             false,
             session.answers().clone(),
             session.coordinator().read(),
-            None,
+            CallUpdates::default(),
             PUMP_TRUSTED,
             None,
         )
@@ -3483,7 +3483,7 @@ fn finished_pump_forwards_queued_events() {
         true,
         AnswerRouter::default(),
         coordinator.read(),
-        makima_storage::paths::home(),
+        CallUpdates::new(makima_storage::paths::home()),
         PUMP_TRUSTED,
         None,
     );
@@ -3594,7 +3594,7 @@ fn attach_parked_event_pump(srv: &mut Server) {
         true,
         session.answers().clone(),
         session.coordinator().read(),
-        None,
+        CallUpdates::default(),
         PUMP_TRUSTED,
         None,
     );
@@ -3924,7 +3924,7 @@ fn late_checkpoint_error_cannot_terminate_next_prompt() {
             true,
             AnswerRouter::default(),
             coordinator.read(),
-            makima_storage::paths::home(),
+            CallUpdates::new(makima_storage::paths::home()),
             PUMP_TRUSTED,
             None,
         )
@@ -4024,7 +4024,7 @@ fn standalone_compaction_settlement_ends_waiting_prompt(
             true,
             AnswerRouter::default(),
             coordinator.read(),
-            makima_storage::paths::home(),
+            CallUpdates::new(makima_storage::paths::home()),
             PUMP_TRUSTED,
             None,
         )
@@ -4158,7 +4158,7 @@ fn queued_prompt_takes_over_when_the_turn_ahead_ends() {
             false,
             AnswerRouter::default(),
             coordinator.read(),
-            None,
+            CallUpdates::default(),
             PUMP_TRUSTED,
             None,
         )
@@ -4215,7 +4215,7 @@ fn event_pump_projects_tool_permission_lifecycle_in_wire_order() {
         true,
         answers,
         coordinator.read(),
-        makima_storage::paths::home(),
+        CallUpdates::new(makima_storage::paths::home()),
         PUMP_TRUSTED,
         None,
     )
@@ -4307,7 +4307,7 @@ fn event_pump_reports_standalone_compaction_usage(
         false,
         AnswerRouter::default(),
         coordinator.read(),
-        None,
+        CallUpdates::default(),
         PUMP_TRUSTED,
         None,
     )
@@ -4375,7 +4375,7 @@ fn standalone_compaction_usage_uses_the_current_model_window() {
         false,
         AnswerRouter::default(),
         session.coordinator().read(),
-        None,
+        CallUpdates::default(),
         PUMP_TRUSTED,
         None,
     )
@@ -4435,7 +4435,7 @@ fn event_pump_includes_subagent_cost_in_next_root_usage_update() {
         false,
         AnswerRouter::default(),
         coordinator.read(),
-        None,
+        CallUpdates::default(),
         PUMP_TRUSTED,
         Some(INITIAL_COST),
     )
@@ -4567,7 +4567,7 @@ fn event_pump_emits_thinking_separator() {
         true,
         AnswerRouter::default(),
         coordinator.read(),
-        makima_storage::paths::home(),
+        CallUpdates::new(makima_storage::paths::home()),
         PUMP_TRUSTED,
         None,
     );
@@ -5730,7 +5730,7 @@ fn completed_then_cancelled_session_can_be_replaced_and_prompted() {
             false,
             old.answers().clone(),
             old.coordinator().read(),
-            None,
+            CallUpdates::default(),
             PUMP_TRUSTED,
             None,
         )
@@ -6961,7 +6961,7 @@ fn permission_request_carries_file_context_and_diff() {
             false,
             session.answers().clone(),
             session.coordinator().read(),
-            None,
+            CallUpdates::default(),
             PUMP_TRUSTED,
             None,
         )

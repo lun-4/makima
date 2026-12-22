@@ -2,7 +2,7 @@
 
 use crate::elicitation;
 use crate::permissions;
-use crate::translate;
+use crate::translate::{self, CallUpdates};
 use agent_client_protocol_schema::AgentRequest;
 use agent_client_protocol_schema::AgentResponse;
 use agent_client_protocol_schema::Error as AcpError;
@@ -18,7 +18,6 @@ use makima_agent::ActorWorkKind;
 use makima_agent::CompactionStatus;
 use makima_agent::TurnFailureKind;
 use makima_agent::TurnOutcome;
-use makima_agent::calls::CallRef;
 use makima_agent::session::AnswerRouter;
 use makima_agent::session::SessionEvent;
 use makima_agent::session::SessionEventPump;
@@ -27,7 +26,6 @@ use makima_agent::types::AgentEvent;
 use makima_domain::LockExt;
 use makima_domain::id::SessionRef;
 use serde_json::Value;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -46,7 +44,7 @@ pub(super) fn start_event_pump(
     elicitation: bool,
     answers: AnswerRouter,
     session: makima_agent::session::coordinator::SessionReadHandle,
-    home: Option<PathBuf>,
+    mut calls: CallUpdates,
     project_trusted: bool,
     initial_cost: Option<f64>,
 ) -> EventPump {
@@ -100,13 +98,6 @@ pub(super) fn start_event_pump(
                 _ => {}
             }
             let is_root = subagent.is_none();
-            let asks = matches!(
-                &event,
-                AgentEvent::PermissionRequest { .. } | AgentEvent::Question { .. }
-            );
-            if !asks && event.call().is_some_and(CallRef::is_nested) {
-                continue;
-            }
             if !is_root && !matches!(&event, AgentEvent::PermissionRequest { .. }) {
                 if let AgentEvent::Question { ask, .. } = event {
                     let _ = answers.answer(ask, elicitation::DISMISSED.into());
@@ -118,16 +109,13 @@ pub(super) fn start_event_pump(
                 AgentEvent::TextDelta { text } => translate::text_delta(&text),
                 AgentEvent::ThinkingDelta { text } => translate::thinking_delta(&text),
                 AgentEvent::ThinkingBlockEnd => translate::thinking_block_end(),
-                AgentEvent::ToolPending { call, name } => translate::tool_pending(&call.id, &name),
-                AgentEvent::ToolStart(event) => {
-                    translate::tool_start(&event, session.cwd().as_deref(), home.as_deref())
-                }
-                AgentEvent::ToolExecutionStart { call } => {
-                    translate::tool_execution_start(&call.id)
-                }
-                AgentEvent::ToolDone(event) => {
-                    translate::tool_done(&event, session.cwd().as_deref(), home.as_deref())
-                }
+                AgentEvent::ToolPending { call, name } => calls.pending(&call, &name),
+                AgentEvent::ToolStart(event) => calls.start(&event, session.cwd().as_deref()),
+                AgentEvent::ToolExecutionStart { call } => match calls.execution_start(&call) {
+                    Some(update) => update,
+                    None => continue,
+                },
+                AgentEvent::ToolDone(event) => calls.done(&event, session.cwd().as_deref()),
                 AgentEvent::TurnComplete(event) => translate::usage_update(&event, cost_total),
                 AgentEvent::PermissionRequest {
                     call,
@@ -141,12 +129,12 @@ pub(super) fn start_event_pump(
                         AgentRequest::RequestPermissionRequest(RequestPermissionRequest::new(
                             sid.clone(),
                             translate::permission_request(
-                                &call.id,
+                                &call,
                                 format!("{tool}: {}", scopes.join(", ")),
                                 &called,
                                 (!input.is_null()).then_some(&input),
                                 session.cwd().as_deref(),
-                                home.as_deref(),
+                                calls.home(),
                             ),
                             permissions::permission_options(project_trusted),
                         ));

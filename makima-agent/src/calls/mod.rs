@@ -8,6 +8,7 @@ mod call_saver;
 mod call_scope;
 mod child_guard;
 mod mailbox;
+mod saved_end;
 
 pub use call_feed::{Answers, CallFeed, CallRef, CallStatus, CallView};
 pub(crate) use call_feed::{StartedCall, pending};
@@ -18,3 +19,4 @@ pub use call_scope::{
 };
 pub use child_guard::ChildGuard;
 pub use mailbox::{MailboxError, PreparedSessionMailbox, SessionMailbox};
+pub use saved_end::{INTERRUPTED_TEXT, NOT_SAVED_TEXT, saved_end};

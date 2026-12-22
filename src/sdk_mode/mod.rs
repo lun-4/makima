@@ -19,6 +19,7 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 use flume::{Receiver, Sender};
 use makima_agent::agent::isolated_turn::collect_answer;
+use makima_agent::calls::CallRef;
 use makima_agent::cancel::{CancelScope, CancelToken, CancelTrigger, SessionCancellation};
 #[cfg(test)]
 use makima_agent::command::CustomCommand;
@@ -40,6 +41,7 @@ use makima_agent::session::{
     AnswerKey, AnswerRouter, Durability, FrontendServices, OpenRequest, PrepareOptions, ResetSeed,
     SessionEvent, SessionHandle, SessionSubscription, prepare,
 };
+use makima_agent::tools::ToolRegistry;
 use makima_agent::turn_result::{TurnEnd, TurnResult, add_event_cost};
 use makima_agent::{
     AgentEvent, AgentInput, AgentManagerHandle, AgentMode, Envelope, ModeId, ToolOutput, TurnId,
@@ -78,8 +80,8 @@ use wire::{
     ControlResponseInner, ControlResponsePayload, InboundControlCancelRequest,
     InboundControlRequest, InboundControlRequestType, InboundControlResponse, InboundMessage,
     InboundMessageType, InboundUser, ResultPayload, StreamEventPayload, StreamSynth, SystemPayload,
-    UserMessage, UserPayload, WireInner, WireMessage, content_images, content_text,
-    makima_to_claude_tool_name, map_tool_names_in_content, wire_uuid,
+    ToolCallPayload, ToolCallStatus, UserMessage, UserPayload, WireInner, WireMessage,
+    content_images, content_text, makima_to_claude_tool_name, map_tool_names_in_content, wire_uuid,
 };
 
 const WORK_ACTIVE: &str = "a command is already running";
@@ -1884,6 +1886,9 @@ impl EventPump {
             &envelope.event,
         );
 
+        if let Some(call) = tool_call(&envelope.event, parent_tool_use_id.as_deref()) {
+            self.writer.emit(WireInner::ToolCall(call))?;
+        }
         match &envelope.event {
             AgentEvent::TextDelta { text } => {
                 if stream_partial {
@@ -2034,6 +2039,44 @@ impl EventPump {
         }
         Ok(())
     }
+}
+
+/// What {event} says of a call. {parent_tool_use_id} is the call that spawned
+/// the agent it belongs to.
+fn tool_call(event: &AgentEvent, parent_tool_use_id: Option<&str>) -> Option<ToolCallPayload> {
+    let of = |call: &CallRef, tool: &str, status| ToolCallPayload {
+        id: call.id.clone(),
+        parent_id: call.parent.clone(),
+        tool: tool.to_owned(),
+        kind: ToolRegistry::global()
+            .get(tool)
+            .and_then(|entry| entry.tool.tool_kind().map(str::to_owned)),
+        status,
+        input: None,
+        output: None,
+        duration_ms: None,
+        parent_tool_use_id: parent_tool_use_id.map(str::to_owned),
+    };
+    Some(match event {
+        AgentEvent::ToolPending { call, name } => of(call, name, ToolCallStatus::Pending),
+        AgentEvent::ToolStart(start) => ToolCallPayload {
+            input: start.raw_input.clone(),
+            ..of(&start.call, &start.tool, ToolCallStatus::Started)
+        },
+        AgentEvent::ToolDone(done) => {
+            let status = if done.is_error {
+                ToolCallStatus::Failed
+            } else {
+                ToolCallStatus::Completed
+            };
+            ToolCallPayload {
+                output: Some(done.output.as_text()),
+                duration_ms: done.run.as_ref().map(|run| run.duration.as_millis()),
+                ..of(&done.call, &done.tool, status)
+            }
+        }
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
