@@ -131,8 +131,15 @@ local function family(child, grandchild)
   )
 end
 
+-- The breadcrumb's items: the ancestors', nil in the main chat, and the open
+-- chat's.
 local function crumbs(agents, fields)
   return bars.breadcrumb(session_view(fields), agents)
+end
+
+-- What the two items show side by side in full.
+local function path_text(ancestors, current)
+  return (ancestors and text(ancestors.content) .. " " or "") .. text(current.content)
 end
 
 -- The id of the one lit segment of {content}, or nil.
@@ -148,101 +155,106 @@ local function lit(content)
   return found
 end
 
+local function ids(content)
+  local found = {}
+  for _, span in ipairs(content) do
+    found[#found + 1] = span.id or "-"
+  end
+  return table.concat(found, " ")
+end
+
+local function shorter_texts(item)
+  local shown = {}
+  for _, content in ipairs(item.shorter) do
+    shown[#shown + 1] = text(content)
+  end
+  return table.concat(shown, "\n")
+end
+
 case("breadcrumb_runs_from_main_to_the_open_chat", function()
   local agents = family("research", "grep callers")
-  local item = crumbs(agents, { active_agent = GRANDCHILD, displayed_agent = GRANDCHILD })
-  eq(text(item.content), "Main › research › grep callers")
-  local ids = {}
-  for _, span in ipairs(item.content) do
-    ids[#ids + 1] = span.id or "-"
-  end
-  eq(table.concat(ids, " "), "a1 - a2 - a3", "each agent is a segment of its own, and chevrons are not")
-  eq(lit(item.content), GRANDCHILD)
-  eq(text(crumbs(agents, { active_agent = CHILD, displayed_agent = CHILD }).content), "Main › research")
+  local ancestors, current = crumbs(agents, { active_agent = GRANDCHILD, displayed_agent = GRANDCHILD })
+  eq(path_text(ancestors, current), "Main › research › grep callers")
+  eq(ids(ancestors.content), "a1 - a2 -", "each agent is a segment of its own, and chevrons are not")
+  eq(ids(current.content), "a3")
+  eq(lit(ancestors.content), nil)
+  eq(lit(current.content), GRANDCHILD)
+  eq(path_text(crumbs(agents, { active_agent = CHILD, displayed_agent = CHILD })), "Main › research")
 end)
 
 case("breadcrumb_of_the_main_chat_alone_is_quiet", function()
-  local item = crumbs(family("research", "grep callers"))
-  eq(text(item.content), "Main")
-  eq(lit(item.content), nil)
-  eq(item.content[1].style, "status_dim")
-  eq(item.shorter, nil)
+  local ancestors, current = crumbs(family("research", "grep callers"))
+  eq(ancestors, nil)
+  eq(text(current.content), "Main")
+  eq(lit(current.content), nil)
+  eq(current.content[1].style, "status_dim")
+  eq(#current.shorter, 0)
 end)
 
 case("previewing_lights_another_segment_of_the_same_path", function()
   local agents = family("research", "grep callers")
   agents.other = agent_view({ agent = "other", name = "other", subagent = true, parent = MAIN })
   local function preview(shown)
-    local item = crumbs(agents, { active_agent = GRANDCHILD, displayed_agent = shown })
-    eq(text(item.content), "Main › research › grep callers")
-    return lit(item.content)
+    local ancestors, current = crumbs(agents, { active_agent = GRANDCHILD, displayed_agent = shown })
+    eq(path_text(ancestors, current), "Main › research › grep callers")
+    eq(lit(current.content), nil)
+    return lit(ancestors.content)
   end
   eq(preview(MAIN), MAIN)
   eq(preview(CHILD), CHILD)
   eq(preview("other"), nil, "a chat off the path lights nothing")
 end)
 
-case("breadcrumb_shortens_ancestors_then_collapses_then_cuts_the_open_chat", function()
+case("ancestors_shorten_then_collapse", function()
   local agents = family("research", "grep every caller")
-  local item = crumbs(agents, { active_agent = GRANDCHILD, displayed_agent = GRANDCHILD })
-  local shown = {}
-  for _, content in ipairs(item.shorter) do
-    shown[#shown + 1] = text(content)
-    eq(content[#content].id, GRANDCHILD, "the open chat keeps its segment")
-    eq(lit(content), GRANDCHILD)
-  end
+  local ancestors, current = crumbs(agents, { active_agent = GRANDCHILD, displayed_agent = GRANDCHILD })
   eq(
-    table.concat(shown, "\n"),
+    shorter_texts(ancestors),
     table.concat({
-      "Main › resear… › grep every caller",
-      "Main › resea… › grep every caller",
-      "Main › rese… › grep every caller",
-      "Main › res… › grep every caller",
-      "Main › … › grep every caller",
-      "… › grep every caller",
-      "… › grep every call…",
+      "Main › resear… ›",
+      "Main › resea… ›",
+      "Main › rese… ›",
+      "Main › res… ›",
+      "Main › … ›",
+      "… ›",
     }, "\n")
   )
+  eq(shorter_texts(current), "grep every call…")
+  eq(ids(current.shorter[1]), GRANDCHILD)
+  eq(lit(current.shorter[1]), GRANDCHILD)
+end)
+
+case("the_path_gives_way_between_the_folder_and_the_branch", function()
+  local agents = family("research", "grep callers")
+  local items = bars.session_items(session_view({ active_agent = GRANDCHILD }), agents, HOME)
+  local order = { "folder", "ancestors", "branch", "current" }
+  for index = 2, #order do
+    local first, second = order[index - 1], order[index]
+    eq(items[first].priority < items[second].priority, true, first .. " before " .. second)
+  end
 end)
 
 case("a_collapsed_mark_stands_for_the_nearest_hidden_ancestor", function()
   local agents = family("research", "grep callers")
   local function mark(shown)
-    local shorter = crumbs(agents, { active_agent = GRANDCHILD, displayed_agent = shown }).shorter
-    for _, content in ipairs(shorter) do
-      if content[1].text == "…" then
-        return content
-      end
-    end
+    local ancestors = crumbs(agents, { active_agent = GRANDCHILD, displayed_agent = shown })
+    return ancestors.shorter[#ancestors.shorter]
   end
-  eq(mark(GRANDCHILD)[1].id, CHILD)
+  eq(ids(mark(GRANDCHILD)), "a2 -")
   eq(lit(mark(MAIN)), CHILD, "the mark lights for any chat it hides")
 end)
 
 case("breadcrumb_cuts_by_display_width", function()
-  local item = crumbs(family("研究する人研究する人", "x"), { active_agent = CHILD, displayed_agent = CHILD })
-  eq(text(item.shorter[#item.shorter]), "… › 研究する人研究…")
-  item = crumbs(family(string.rep("❤️", 30), "x"), { active_agent = CHILD, displayed_agent = CHILD })
-  local first = item.shorter[1]
-  eq(makima.ui.display_width(first[#first].text), 59, "an emoji counts as wide as it is drawn")
-end)
-
-case("long_names_show_whole_and_shorten_together", function()
-  local child, grandchild = string.rep("c", 45), string.rep("g", 43)
-  local item = crumbs(family(child, grandchild), { active_agent = GRANDCHILD, displayed_agent = GRANDCHILD })
-  eq(text(item.content), "Main › " .. child .. " › " .. grandchild)
-  local function names(index)
-    local content = item.shorter[index]
-    return makima.ui.display_width(content[3].text) .. " " .. makima.ui.display_width(content[5].text)
+  local function open(name)
+    local _, current = crumbs(family(name, "x"), { active_agent = CHILD, displayed_agent = CHILD })
+    return current
   end
-  local widths = {}
-  for index = 1, 7 do
-    widths[index] = names(index)
-  end
-  eq(table.concat(widths, ", "), "44 43, 43 43, 42 42, 41 41, 40 40, 39 40, 38 40")
-
-  item = crumbs(family(string.rep("n", 1000), "x"), { active_agent = CHILD, displayed_agent = CHILD })
-  eq(text(item.content), "Main › " .. string.rep("n", 299) .. "…", "a runaway name has a limit")
+  local wide = open("研究する人研究する人")
+  eq(text(wide.shorter[#wide.shorter]), "研究する人研究…")
+  local emoji = open(string.rep("❤️", 30)).shorter[1]
+  eq(makima.ui.display_width(text(emoji)), 59, "an emoji counts as wide as it is drawn")
+  eq(text(open(string.rep("n", 72)).content), string.rep("n", 72), "a long name shows whole")
+  eq(text(open(string.rep("n", 1000)).content), string.rep("n", 299) .. "…", "a runaway name has a limit")
 end)
 
 case("active_count_covers_every_agent_of_the_session", function()
@@ -259,10 +271,14 @@ case("active_count_covers_every_agent_of_the_session", function()
   eq(count(main).style, "spinner", "the same colour as the bottom bar's spinner")
 end)
 
-case("cwd_collapses_home_and_names_the_branch", function()
-  eq(bars.cwd_label(HOME .. "/projects/makima", "main", HOME), "~/projects/makima:main")
-  eq(bars.cwd_label("/srv/makima", nil, HOME), "/srv/makima")
-  eq(bars.cwd_label(HOME, nil, nil), HOME)
+case("folder_collapses_home_and_joins_the_branch", function()
+  eq(bars.folder_label(HOME .. "/projects/makima", HOME), "~/projects/makima")
+  eq(bars.folder_label("/srv/makima", HOME), "/srv/makima")
+  eq(bars.folder_label(HOME, nil), HOME)
+  local items = bars.session_items(session_view({ branch = false }), by_id(agent_view()), HOME)
+  eq(items.branch, nil)
+  eq(items.folder.joined, nil)
+  eq(text(items.folder.content), "~/projects/makima", "no colon without a branch")
 end)
 
 -- The items of a quiet chat, in the new layout. Idle, it shows no spinner.
@@ -272,9 +288,10 @@ local DEFAULT_ITEMS = {
   context = { "bottom", "left", 40, 40, nil, nil, nil, "12.0k/200.0k (6%)" },
   cost = { "bottom", "left", 50, 35, nil, nil, nil, "$0.250" },
   mode = { "bottom", "right", 80, 80, nil, nil, nil, "build" },
-  breadcrumb = { "top", "left", 10, 70, nil, nil, nil, "Main" },
+  current = { "top", "left", 15, 70, nil, nil, nil, "Main" },
   permission = { "top", "right", 50, 80, nil, nil, true, "[normal]" },
-  cwd = { "top", "right", 60, 60, "start", 8, nil, "~/projects/makima:main" },
+  folder = { "top", "right", 60, 55, "start", 8, nil, "~/projects/makima:" },
+  branch = { "top", "right", 61, 60, "end", 8, nil, "main" },
 }
 
 local function check_items(built, expected)
@@ -415,7 +432,7 @@ case("seeds_from_view_lists", function()
   local batch = batches[1]
   eq(batch[MAIN .. "/model"].scope.agent, MAIN_REF)
   eq(batch[SESSION .. "/permission"].scope.session, SESSION)
-  eq(text(batch[SESSION .. "/breadcrumb"].content), "Main")
+  eq(text(batch[SESSION .. "/current"].content), "Main")
 end)
 
 case("each_view_event_publishes_one_batch", function()
@@ -423,18 +440,18 @@ case("each_view_event_publishes_one_batch", function()
   eq(#batches, 0, "nothing to seed without a UI")
   autocmds.SessionViewChanged({ data = session_view() })
   eq(#batches, 1)
-  eq(batches[1][SESSION .. "/breadcrumb"], nil, "the breadcrumb waits for the active chat's view")
+  eq(batches[1][SESSION .. "/current"], nil, "the breadcrumb waits for the active chat's view")
   autocmds.AgentViewChanged({ data = agent_view(), agent = handle(MAIN_REF) })
   eq(#batches, 2)
   eq(batches[2][MAIN .. "/mode"].content, "build")
-  eq(text(batches[2][SESSION .. "/breadcrumb"].content), "Main")
+  eq(text(batches[2][SESSION .. "/current"].content), "Main")
   local child = { agent = CHILD, name = "reviewer", subagent = true, parent = MAIN }
   autocmds.AgentViewChanged({ data = agent_view(child), agent = handle(CHILD_REF) })
   eq(#batches, 3)
   eq(batches[3][CHILD .. "/model"].scope.agent, CHILD_REF)
   child.cost = 9
   autocmds.AgentViewChanged({ data = agent_view(child), agent = handle(CHILD_REF) })
-  eq(batches[4][SESSION .. "/breadcrumb"], nil, "what the top bar does not show leaves it alone")
+  eq(batches[4][SESSION .. "/current"], nil, "what the top bar does not show leaves it alone")
   child.status = "streaming"
   autocmds.AgentViewChanged({ data = agent_view(child), agent = handle(CHILD_REF) })
   eq(text(batches[5][SESSION .. "/active"].content), "1<spinner>", "another chat counts too")
@@ -443,15 +460,19 @@ case("each_view_event_publishes_one_batch", function()
   eq(batches[6][SESSION .. "/active"], false)
 end)
 
+local function shown_path(batch)
+  return path_text(batch[SESSION .. "/ancestors"], batch[SESSION .. "/current"])
+end
+
 case("renaming_an_ancestor_redraws_the_breadcrumb", function()
   local child = { agent = CHILD, name = "reviewer", subagent = true, parent = MAIN }
   setup({ session_view({ active_agent = CHILD, displayed_agent = CHILD }) }, {
     { view = agent_view(), agent = MAIN_REF },
     { view = agent_view(child), agent = CHILD_REF },
   })
-  eq(text(batches[1][SESSION .. "/breadcrumb"].content), "Main › reviewer")
+  eq(shown_path(batches[1]), "Main › reviewer")
   autocmds.AgentViewChanged({ data = agent_view({ name = "Root" }), agent = handle(MAIN_REF) })
-  eq(text(batches[2][SESSION .. "/breadcrumb"].content), "Root › reviewer")
+  eq(shown_path(batches[2]), "Root › reviewer")
 end)
 
 case("a_parent_that_arrives_late_extends_the_breadcrumb", function()
@@ -460,10 +481,10 @@ case("a_parent_that_arrives_late_extends_the_breadcrumb", function()
     { view = agent_view(), agent = MAIN_REF },
     { view = agent_view(child), agent = CHILD_REF },
   })
-  eq(text(batches[1][SESSION .. "/breadcrumb"].content), "reviewer")
+  eq(shown_path(batches[1]), "reviewer")
   child.parent = MAIN
   autocmds.AgentViewChanged({ data = agent_view(child), agent = handle(CHILD_REF) })
-  eq(text(batches[2][SESSION .. "/breadcrumb"].content), "Main › reviewer")
+  eq(shown_path(batches[2]), "Main › reviewer")
 end)
 
 case("a_breadcrumb_click_switches_and_the_open_chat_toggles_the_switcher", function()
@@ -472,12 +493,13 @@ case("a_breadcrumb_click_switches_and_the_open_chat_toggles_the_switcher", funct
     { view = agent_view(), agent = MAIN_REF },
     { view = agent_view(child), agent = CHILD_REF },
   })
-  local breadcrumb = batches[1][SESSION .. "/breadcrumb"]
-  eq(breadcrumb.over_tasks, true)
-  breadcrumb.on_click(MAIN)
+  local ancestors, current = batches[1][SESSION .. "/ancestors"], batches[1][SESSION .. "/current"]
+  eq(ancestors.over_tasks, true)
+  eq(current.over_tasks, true)
+  ancestors.on_click(MAIN)
   eq(actions[1][1], "focus_agent")
   eq(actions[1][3], MAIN_REF)
-  breadcrumb.on_click(CHILD)
+  current.on_click(CHILD)
   eq(actions[2][1], "tasks")
   eq(#actions, 2)
 end)
@@ -522,7 +544,7 @@ case("clicks_run_the_item_action_anchored_to_it", function()
   local main = agent_view({ thinking_supported = true, status = "streaming" })
   setup({ session_view() }, { { view = main, agent = MAIN_REF } })
   local batch = batches[1]
-  batch[SESSION .. "/breadcrumb"] = nil
+  batch[SESSION .. "/current"] = nil
   local expected = {
     [MAIN .. "/mode"] = "mode_menu",
     [MAIN .. "/model"] = "model_picker",

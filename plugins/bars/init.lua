@@ -52,7 +52,7 @@ local function stage(batch, owner, built, scope)
     local action = items.ACTIONS[name]
     if action then
       item.on_click = click(id, action)
-    elseif name == items.BREADCRUMB then
+    elseif items.BREADCRUMB[name] then
       item.on_click = click_segment(id, owner)
     end
     batch[id] = item

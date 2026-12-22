@@ -114,11 +114,11 @@ pub struct BarItem {
     pub shorter: Vec<Vec<BarSpan>>,
     /// Higher keeps its room longer when the bar is too narrow.
     pub priority: i64,
-    /// When the item shrinks, if not at its `priority`.
-    pub shrink_priority: Option<i64>,
     /// `None` shows the item whole or not at all.
     pub truncate: Option<BarTruncate>,
     pub min_width: u16,
+    /// Leaves no space before the next item on its side.
+    pub joined: bool,
     pub pinned: bool,
     /// Keeps its clicks while the task switcher is open.
     pub over_tasks: bool,
@@ -654,10 +654,11 @@ struct BarItemFields {
     style: Option<LuaStyle>,
     #[serde(default)]
     priority: i64,
-    shrink_priority: Option<i64>,
     truncate: Option<BarTruncate>,
     #[serde(default)]
     min_width: u16,
+    #[serde(default)]
+    joined: bool,
     #[serde(default)]
     pinned: bool,
     #[serde(default)]
@@ -686,9 +687,9 @@ impl BarItemFields {
             content,
             shorter,
             priority: self.priority,
-            shrink_priority: self.shrink_priority,
             truncate: self.truncate,
             min_width: self.min_width,
+            joined: self.joined,
             pinned: self.pinned,
             over_tasks: self.over_tasks,
             scope,
@@ -833,9 +834,9 @@ fn apply(lua: &Lua, plugin: &Arc<str>, changes: Vec<Change<Function>>) -> LuaRes
 ///   - shorter (table?): a list of contents to show instead when `content` is too wide. The first one that fits wins, so put the ones you prefer first.
 ///   - style (string?): the style of spans that name none.
 ///   - priority (integer): higher keeps its room longer when the bar is narrow. Default 0.
-///   - shrink_priority (integer?): the priority at which an item with `shorter` or `truncate` shrinks, when that should come before it hides. Default `priority`.
 ///   - truncate (string?): "start" keeps the tail, "end" keeps the head. Absent shows the item whole or not at all.
 ///   - min_width (integer): the narrowest a truncated item gets before it hides. Default 0.
+///   - joined (boolean): leave no space between this item and the next one on its side. Default false.
 ///   - pinned (boolean): a top item that moves to the bottom bar when the top bar has no room. Default false.
 ///   - over_tasks (boolean): keep it clickable while the task switcher is open. Default false.
 ///   - scope (string|table): "global" (default) shows it everywhere, `{ session = id }` only while that session is focused, `{ agent = AgentRef }` only while that agent's chat is on screen.

@@ -26,6 +26,8 @@ const NARROWEST: u16 = 10;
 const GIT_DIR: &str = ".git";
 const HEAD_FILE: &str = "HEAD";
 const BRANCH: &str = "golden";
+/// Wider than the `min_width` of its bar item.
+const LONG_BRANCH: &str = "philpax.452-task-breadcrumb";
 const PROMPT_LINE: &str = "bill this turn\n";
 /// Taller than the chat, so it scrolls and auto-scroll can pause.
 const PROMPT_LINES: usize = 3 * HEIGHT as usize;
@@ -110,8 +112,7 @@ const RETRY_MESSAGE: &str = "rate limited";
 const RETRY_ATTEMPT: u32 = 2;
 /// Long past, so the countdown reads `0s` however long the test runs.
 const RETRY_DEADLINE_MS: u64 = 0;
-const BREADCRUMB: &str = "breadcrumb";
-const CWD: &str = "cwd";
+const CURRENT: &str = "current";
 const CLOSE_PROBE_PLUGIN: &str = "close_probe";
 const CLOSE_PROBE_ITEM: &str = "closed";
 /// Shows an item once the host has handled an `AgentClosed`.
@@ -150,11 +151,13 @@ const BOTTOM_GIVE_WAY: [&[&str]; 9] = [
     &["model"],
     &["mode"],
 ];
-const TOP_GIVE_WAY: [&[&str]; 5] = [
+const TOP_GIVE_WAY: [&[&str]; 7] = [
     &["total_cost"],
     &["storage", "save_error"],
-    &["cwd"],
-    &["breadcrumb"],
+    &["folder"],
+    &["ancestors"],
+    &["branch"],
+    &[CURRENT],
     &["restricted", "permission"],
 ];
 const SPINNER: &str = "spinner";
@@ -163,10 +166,17 @@ const PERMISSION: &str = "permission";
 const NEVER_CUT: [&str; 2] = [MODE, PERMISSION];
 /// Items that shrink from the start, keeping their tail and at least
 /// [`MIN_TAIL_WIDTH`] columns.
-const TAIL_KEEPERS: [&str; 2] = ["model", "cwd"];
+const TAIL_KEEPERS: [&str; 2] = ["model", "folder"];
 const MIN_TAIL_WIDTH: usize = 8;
 /// The items the sweep sees cut: every one that truncates.
-const TRUNCATED: [&str; 5] = ["usage", "retry", "save_error", "model", "cwd"];
+const TRUNCATED: [&str; 5] = ["usage", "retry", "save_error", "model", "folder"];
+
+/// Puts {harness}'s working directory on {branch}.
+fn check_out(harness: &RuntimeHarness, branch: &str) {
+    let git = harness._temp_dir.path().join(GIT_DIR);
+    fs::create_dir_all(&git).unwrap();
+    fs::write(git.join(HEAD_FILE), format!("ref: refs/heads/{branch}\n")).unwrap();
+}
 
 /// A runtime billing {INPUT_TOKENS} a turn, in a working directory on branch
 /// {BRANCH}.
@@ -174,9 +184,7 @@ fn full_order_runtime(
     harness: &mut RuntimeHarness,
     requests: flume::Sender<ModelId>,
 ) -> SessionRuntime {
-    let git = harness._temp_dir.path().join(GIT_DIR);
-    fs::create_dir_all(&git).unwrap();
-    fs::write(git.join(HEAD_FILE), format!("ref: refs/heads/{BRANCH}\n")).unwrap();
+    check_out(harness, BRANCH);
     harness
         .ctx()
         .spawn_runtime_with_provider(
@@ -706,53 +714,20 @@ fn breadcrumb_segments_switch_chats() {
     );
 }
 
-/// As the bar narrows, a nested path gives up columns before the working
-/// directory does.
+/// As the bar narrows, what matters least goes first: the folder, the
+/// ancestors, the branch, then the open chat's name, which is only ever cut in
+/// a full bar.
 #[test]
-fn breadcrumb_shrinks_before_the_working_directory() {
-    let mut harness = RuntimeHarness::new();
-    load_builtins(&mut harness, &[BARS_PLUGIN]);
-    run_event_loop_with_host(
-        harness,
-        |harness| harness.runtime(harness.session()),
-        |event_loop, host| {
-            spawn_child_chat(event_loop);
-            publish(event_loop, host);
-            let app = &mut event_loop.sessions[0].app;
-            let mut texts = |width| {
-                let (top, _) = shown_items(app, width, HEIGHT);
-                [BREADCRUMB, CWD].map(|item| {
-                    let shown = top.iter().find(|(name, _)| name == item);
-                    shown.map(|(_, text)| text.clone())
-                })
-            };
-            let [path, cwd] = texts(WIDE);
-            assert!(path.is_some() && cwd.is_some());
-
-            let [narrow_path, narrow_cwd] = (NARROWEST..WIDE)
-                .rev()
-                .map(&mut texts)
-                .find(|shown| *shown != [path.clone(), cwd.clone()])
-                .expect("something gives way");
-
-            assert!(narrow_path.is_some());
-            assert_ne!(narrow_path, path);
-            assert_eq!(narrow_cwd, cwd);
-        },
-    );
-}
-
-/// A name over `LONG_NAME` columns shows whole while the top bar has room, and
-/// is cut only as far as fills it.
-#[test]
-fn long_breadcrumb_name_is_cut_only_when_the_bar_is_full() {
-    const LONG_NAME: usize = 40;
+fn nested_path_gives_way_in_order() {
     const NAME_WIDTH: usize = 72;
     let mut harness = RuntimeHarness::new();
     load_builtins(&mut harness, &[BARS_PLUGIN]);
     run_event_loop_with_host(
         harness,
-        |harness| harness.runtime(harness.session()),
+        |harness| {
+            check_out(harness, LONG_BRANCH);
+            harness.runtime(harness.session())
+        },
         |event_loop, host| {
             let child = spawn_child_chat(event_loop);
             let app = &mut event_loop.sessions[0].app;
@@ -760,25 +735,27 @@ fn long_breadcrumb_name_is_cut_only_when_the_bar_is_full() {
             app.chats[chat].name = "n".repeat(NAME_WIDTH);
             publish(event_loop, host);
             let app = &mut event_loop.sessions[0].app;
-            let mut cuts = 0;
-            for width in (NARROWEST..=WIDE).rev() {
+            let (top, _) = shown_items(app, WIDE, HEIGHT);
+            assert_eq!(
+                names(&top),
+                ["ancestors", CURRENT, PERMISSION, "folder", "branch"]
+            );
+            let full: BTreeMap<_, _> = top.into_iter().collect();
+            let mut cut = BTreeSet::new();
+            for width in (NARROWEST..WIDE).rev() {
                 let (top, _) = shown_items(app, width, HEIGHT);
-                let path = top.iter().find(|(name, _)| name == BREADCRUMB);
-                let name = path.map_or(0, |(_, text)| {
-                    text.chars().filter(|letter| *letter == 'n').count()
-                });
-                if name >= NAME_WIDTH {
-                    continue;
+                let cut_here = check_give_way(&TOP_GIVE_WAY, &full, &top, width);
+                if cut_here.iter().any(|name| name == CURRENT) {
+                    let texts: usize = top.iter().map(|(_, text)| text.width()).sum();
+                    let gaps = top.len() - 1;
+                    assert_eq!(texts + gaps, usize::from(width), "{top:?}");
                 }
-                assert_ne!(width, WIDE, "a wide bar shows the name whole");
-                if name < LONG_NAME {
-                    break;
-                }
-                let texts: usize = top.iter().map(|(_, text)| text.width()).sum();
-                assert_eq!(texts + top.len() - 1, usize::from(width), "{top:?}");
-                cuts += 1;
+                cut.extend(cut_here);
             }
-            assert!(cuts > 0, "the name was cut at some width");
+            assert_eq!(
+                cut,
+                BTreeSet::from(["folder", "ancestors", "branch", CURRENT].map(str::to_owned))
+            );
         },
     );
 }

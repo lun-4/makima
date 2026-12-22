@@ -170,13 +170,14 @@ impl Placed<'_> {
             .map(|mode| Shrunk::Cut(mode, target.max(usize::from(item.min_width))))
     }
 
-    /// The priority the item gives way at next.
-    fn rank(&self) -> i64 {
+    /// The columns between the item and {next}, which the line shows after it.
+    fn gap(&self, next: &Placed) -> usize {
         let item = &self.entry.item;
-        let shrinks = item.truncate.is_some() || !item.shorter.is_empty();
-        item.shrink_priority
-            .filter(|_| shrinks && self.shrunk.is_none())
-            .unwrap_or(item.priority)
+        if item.joined && item.side == next.entry.item.side {
+            0
+        } else {
+            GAP
+        }
     }
 }
 
@@ -199,13 +200,12 @@ impl Drawn {
 /// items join the bottom bar as the outermost items of their side.
 ///
 /// Each side runs in ascending `order`, then plugin and id. Both sides sit
-/// flush with their edge, items sit one space apart, and spare width widens
-/// the gap between the sides. A line too wide
-/// gives way one item at a time, lowest priority first and, among equals, the
-/// one nearest the gap: a `truncate` item shrinks toward its `min_width`, one
+/// flush with their edge, items sit one space apart unless `joined`, and
+/// spare width widens the gap between the sides. A line too wide gives way
+/// one item at a time, lowest priority first and, among equals, the one
+/// nearest the gap: a `truncate` item shrinks toward its `min_width`, one
 /// with `shorter` contents takes the first that fits, and any item that still
-/// leaves the line too wide hides. A `shrink_priority` moves the shrinking
-/// ahead of that.
+/// leaves the line too wide hides.
 pub(crate) fn layout_bar<'a>(
     items: impl IntoIterator<Item = &'a BarEntry>,
     row: BarRow,
@@ -248,12 +248,12 @@ fn line_order(a: &BarEntry, b: &BarEntry, row: BarRow) -> Ordering {
 }
 
 fn line_width(slots: &[Placed]) -> usize {
-    slots
-        .iter()
-        .filter(|slot| slot.shown)
-        .map(|slot| GAP + slot.width)
-        .sum::<usize>()
-        .saturating_sub(GAP)
+    let mut shown = slots.iter().filter(|slot| slot.shown).peekable();
+    let mut width = 0;
+    while let Some(slot) = shown.next() {
+        width += slot.width + shown.peek().map_or(0, |next| slot.gap(next));
+    }
+    width
 }
 
 /// How many of the sorted {slots} sit on the left side.
@@ -276,7 +276,7 @@ fn fit(slots: &mut [Placed], width: usize, clock: &Clock) {
     while line_width(slots) > width {
         let Some(next) = (0..slots.len())
             .filter(|&index| slots[index].shown)
-            .min_by_key(|&index| (slots[index].rank(), gap_distance(index)))
+            .min_by_key(|&index| (slots[index].entry.item.priority, gap_distance(index)))
         else {
             return;
         };
@@ -295,16 +295,18 @@ fn fit(slots: &mut [Placed], width: usize, clock: &Clock) {
 fn place(slots: &mut [Placed], width: u16) {
     let lefts = left_count(slots);
     let (left, right) = slots.split_at_mut(lefts);
-    let mut x = 0;
-    for slot in left {
-        slot.x = x as u16;
-        x += slot.width + GAP;
-    }
-    let mut end = usize::from(width);
-    for slot in right.iter_mut().rev() {
-        end = end.saturating_sub(slot.width);
-        slot.x = end as u16;
-        end = end.saturating_sub(GAP);
+    let right_start = usize::from(width).saturating_sub(line_width(right));
+    place_from(left, 0);
+    place_from(right, right_start);
+}
+
+fn place_from(slots: &mut [Placed], mut x: usize) {
+    for index in 0..slots.len() {
+        slots[index].x = x as u16;
+        let gap = slots
+            .get(index + 1)
+            .map_or(0, |next| slots[index].gap(next));
+        x += slots[index].width + gap;
     }
 }
 
@@ -597,9 +599,9 @@ mod tests {
                 content: vec![text(content)],
                 shorter: Vec::new(),
                 priority: 0,
-                shrink_priority: None,
                 truncate: None,
                 min_width: 0,
+                joined: false,
                 pinned: false,
                 over_tasks: false,
                 scope: BarScope::Global,
@@ -825,14 +827,29 @@ mod tests {
         assert_eq!(line(&[path()], width), expected);
     }
 
-    #[test_case(None, "ab > cdef     " ; "by_default_the_lower_priority_hides_first")]
-    #[test_case(Some(5), "a > cdef [cwd]" ; "ahead_of_it_the_path_shrinks")]
-    fn shrink_priority_moves_only_the_shrinking(shrink_priority: Option<i64>, expected: &str) {
-        let path = with(ranked(path(), 20), |entry| {
-            entry.item.shrink_priority = shrink_priority;
-        });
-        let items = [path, ranked(left("[cwd]", 2), 10)];
-        assert_eq!(line(&items, 14), expected);
+    /// `dir:` and `branch` read as one label until the first one hides, and
+    /// the space before the next item stays.
+    #[test_case(BarSide::Left, 14, "dir:branch x  " ; "left")]
+    #[test_case(BarSide::Right, 14, "  dir:branch x" ; "right")]
+    #[test_case(BarSide::Left, 11, "..:branch x" ; "cut")]
+    #[test_case(BarSide::Right, 9, " branch x" ; "hidden")]
+    fn joined_item_leaves_no_space_before_the_next(side: BarSide, width: u16, expected: &str) {
+        let dir = truncated(item("dir", side, 1, "dir:"), BarTruncate::Start, 3);
+        let items = [
+            with(dir, |entry| entry.item.joined = true),
+            ranked(item("branch", side, 2, "branch"), 1),
+            ranked(item("x", side, 3, "x"), 1),
+        ];
+        assert_eq!(line(&items, width), expected);
+    }
+
+    /// The two sides never touch, so a line without room for the space between
+    /// them loses an item.
+    #[test_case(3, "a b" ; "room_for_the_gap")]
+    #[test_case(2, " b" ; "no_room_for_the_gap")]
+    fn joined_item_at_the_end_of_its_side_keeps_the_gap(width: u16, expected: &str) {
+        let joined = with(left("a", 1), |entry| entry.item.joined = true);
+        assert_eq!(line(&[joined, right("b", 1)], width), expected);
     }
 
     #[test_case(9, &[(0, 2, "ab"), (5, 4, "cdef")] ; "whole")]

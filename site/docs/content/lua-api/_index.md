@@ -8998,9 +8998,9 @@ closes.
   - `shorter` (`table?`) a list of contents to show instead when `content` is too wide. The first one that fits wins, so put the ones you prefer first.
   - `style` (`string?`) the style of spans that name none.
   - `priority` (`integer`) higher keeps its room longer when the bar is narrow. Default 0.
-  - `shrink_priority` (`integer?`) the priority at which an item with `shorter` or `truncate` shrinks, when that should come before it hides. Default `priority`.
   - `truncate` (`string?`) "start" keeps the tail, "end" keeps the head. Absent shows the item whole or not at all.
   - `min_width` (`integer`) the narrowest a truncated item gets before it hides. Default 0.
+  - `joined` (`boolean`) leave no space between this item and the next one on its side. Default false.
   - `pinned` (`boolean`) a top item that moves to the bottom bar when the top bar has no room. Default false.
   - `over_tasks` (`boolean`) keep it clickable while the task switcher is open. Default false.
   - `scope` (`string|table`) "global" (default) shows it everywhere, `{ session = id }` only while that session is focused, `{ agent = AgentRef }` only while that agent's chat is on screen.
