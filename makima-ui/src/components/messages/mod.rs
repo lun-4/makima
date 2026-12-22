@@ -1,6 +1,7 @@
 pub(crate) mod labels;
 mod mark;
 mod render;
+mod rows;
 mod segment;
 mod selection;
 #[cfg(test)]
@@ -8,6 +9,8 @@ mod tests;
 
 use self::mark::{GUTTER, Marks, content_area};
 use self::render::{Decor, RenderCursor};
+use self::rows::Row;
+pub(crate) use self::segment::RowName;
 use self::segment::{Segment, SegmentCache};
 
 use self::labels::MessageLabels;
@@ -35,6 +38,7 @@ use makima_storage::version;
 use ratatui_image::picker::Picker;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
@@ -101,10 +105,10 @@ pub struct MessagesPanel {
     image_generation: u64,
     provider: Arc<dyn ThemesProvider>,
     theme_generation: u64,
-    highlight_segment: Option<usize>,
+    highlight_row: Option<RowName>,
     idle_splash: Splash,
     accent: ColorTransition,
-    expanded_tools: HashMap<String, SectionFlags>,
+    expanded_rows: HashMap<RowName, SectionFlags>,
     /// Calls the user already moved, so their running row drops the hint.
     backgrounded_tools: HashSet<String>,
     /// Per-tool log of post-completion click rows, replayed on restore.
@@ -194,10 +198,10 @@ impl MessagesPanel {
             image_generation: terminal_image::generation(),
             provider,
             theme_generation,
-            highlight_segment: None,
+            highlight_row: None,
             idle_splash: Splash::new(ui_config.splash_animation),
             accent: ColorTransition::new(theme::current().mode_build),
-            expanded_tools: HashMap::new(),
+            expanded_rows: HashMap::new(),
             backgrounded_tools: HashSet::new(),
             lua_clicks: HashMap::new(),
             live_bufs: HashMap::new(),
@@ -298,24 +302,10 @@ impl MessagesPanel {
             }
         }
         for index in changed {
-            self.refresh_message_segment(index);
+            self.redraw(&RowName::Message(index));
             dirty = Dirty::YES;
         }
         dirty
-    }
-
-    fn refresh_message_segment(&mut self, msg_idx: usize) {
-        if matches!(self.messages[msg_idx].role, DisplayRole::Thinking) {
-            return self.rebuild_thinking_segment(msg_idx, self.viewport_width);
-        }
-        if let Some(seg_idx) = self
-            .cache
-            .segments()
-            .iter()
-            .position(|s| s.msg_index == Some(msg_idx) && s.tool_id.is_none())
-        {
-            self.reflow_text_segment(seg_idx, self.viewport_width);
-        }
     }
 
     pub fn load_messages(&mut self, mut msgs: Vec<DisplayMessage>) {
@@ -326,13 +316,13 @@ impl MessagesPanel {
         }
         self.messages = msgs;
         self.cache.clear();
-        self.expanded_tools.clear();
+        self.expanded_rows.clear();
         self.backgrounded_tools.clear();
         self.lua_clicks.clear();
         self.live_bufs.clear();
         self.watched_bufs.clear();
         self.rebake_requested.clear();
-        self.highlight_segment = None;
+        self.highlight_row = None;
         self.thinking_collapsed = self.default_thinking_collapsed;
         self.label_sync = None;
     }
@@ -388,7 +378,7 @@ impl MessagesPanel {
         match known {
             Some(index) => {
                 self.messages[index] = msg;
-                self.rebuild_tool_segment(&id);
+                self.redraw_call(&id);
             }
             None => self.messages.push(msg),
         }
@@ -405,7 +395,7 @@ impl MessagesPanel {
             msg.tool_output = event.output.map(Arc::new);
             msg.annotation = event.annotation;
             msg.render_header = event.render_header;
-            self.rebuild_tool_segment(&event.call.id);
+            self.redraw_call(&event.call.id);
             return;
         }
         self.flush();
@@ -427,31 +417,25 @@ impl MessagesPanel {
     }
 
     pub fn tool_output(&mut self, tool_id: &str, content: &str) {
-        let Some(msg) = self
-            .messages
-            .iter_mut()
-            .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))
-        else {
+        let output_lines = self.tool_output_lines;
+        let Some(msg) = self.find_tool_msg_mut(tool_id) else {
             return;
         };
         let tool_name = msg.role.tool_name().unwrap_or("");
         truncate_to_header(&mut msg.text);
-        let truncated = truncate_output(content, self.tool_output_lines.get(tool_name));
+        let truncated = truncate_output(content, output_lines.get(tool_name));
         msg.truncated_lines = truncated.skipped;
         msg.text.push('\n');
         msg.text.push_str(&truncated.kept);
         msg.live_output = Some(content.to_owned());
-        self.rebuild_tool_segment(tool_id);
+        self.redraw_call(tool_id);
     }
 
     pub fn tool_done(&mut self, event: ToolDoneEvent) {
         let had_live_buf = self.retire_live_buf(&event.call.id);
         self.backgrounded_tools.remove(&event.call.id);
-        let Some(msg) = self
-            .messages
-            .iter_mut()
-            .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == event.call.id))
-        else {
+        let output_lines = self.tool_output_lines;
+        let Some(msg) = self.find_tool_msg_mut(&event.call.id) else {
             return;
         };
         if let DisplayRole::Tool(t) = &mut msg.role {
@@ -485,7 +469,7 @@ impl MessagesPanel {
                         "live buf had no snapshot at tool_done; falling back to llm_output"
                     );
                 }
-                let tr = truncate_output(&text.text, self.tool_output_lines.get(&event.tool));
+                let tr = truncate_output(&text.text, output_lines.get(&event.tool));
                 msg.truncated_lines = tr.skipped;
                 if !tr.kept.is_empty() {
                     msg.text = format!("{}\n{}", msg.text, tr.kept);
@@ -498,12 +482,12 @@ impl MessagesPanel {
         }
         msg.tool_output = Some(Arc::new(event.output));
         msg.live_output = None;
-        self.rebuild_tool_segment(&event.call.id);
+        self.redraw_call(&event.call.id);
     }
 
     pub fn mark_backgrounded(&mut self, tool_id: &str) {
         self.backgrounded_tools.insert(tool_id.to_owned());
-        self.rebuild_tool_segment(tool_id);
+        self.redraw_call(tool_id);
     }
 
     pub fn update_tool_summary(&mut self, tool_id: &str, summary: &str) {
@@ -542,7 +526,7 @@ impl MessagesPanel {
             return;
         };
         msg.agent_link = Some(link);
-        self.rebuild_tool_segment(tool_id);
+        self.redraw_call(tool_id);
     }
 
     /// A subagent stamps its own cumulative usage on the task header, and that
@@ -563,40 +547,12 @@ impl MessagesPanel {
         self.update_tool(tool_id, |msg| msg.turn_usage = Some(usage));
     }
 
-    fn upsert_instruction_segment(
-        &mut self,
-        parent_id: &str,
-        blocks: &[InstructionBlock],
-        parent_idx: usize,
-    ) {
-        if blocks.is_empty() {
-            return;
-        }
-        let inst_id = segment::instruction_id(parent_id);
-        let exp = self
-            .expanded_tools
-            .get(&inst_id)
-            .copied()
-            .unwrap_or_default();
-        let tl = build_instructions_lines(blocks, self.viewport_width, exp.output);
-
-        if let Some(seg_idx) = self.cache.find_by_tool_id(&inst_id) {
-            let seg = self.cache.get_mut(seg_idx).unwrap();
-            seg.update_with_reuse(tl, &self.hl_worker, self.provider.generation());
-        } else {
-            let mut seg = Segment::with_tool(inst_id);
-            seg.apply_highlight(tl, &self.hl_worker, self.provider.generation());
-            self.cache.insert(parent_idx + 1, Segment::spacer());
-            self.cache.insert(parent_idx + 2, seg);
-        }
-    }
-
     fn update_tool(&mut self, tool_id: &str, update_msg: impl FnOnce(&mut DisplayMessage)) {
         let Some(msg) = self.find_tool_msg_mut(tool_id) else {
             return;
         };
         update_msg(msg);
-        self.rebuild_tool_segment(tool_id);
+        self.redraw_call(tool_id);
     }
 
     pub fn stream_reset(&mut self) {
@@ -647,7 +603,7 @@ impl MessagesPanel {
             // so retire their live bufs here: keeps them clickable via
             // the warm path and stops them being polled forever.
             self.retire_live_buf(id);
-            self.rebuild_tool_segment(id);
+            self.redraw_call(id);
         }
     }
 
@@ -661,28 +617,18 @@ impl MessagesPanel {
     }
 
     #[cfg(test)]
-    pub fn toggle_expansion(&mut self, tool_id: &str) -> bool {
-        let Some(seg) = self
-            .cache
-            .segments()
-            .iter()
-            .find(|s| s.tool_id.as_deref() == Some(tool_id))
-        else {
+    pub fn toggle_expansion(&mut self, row: &RowName) -> bool {
+        let Some(seg) = self.cache.find(row).and_then(|index| self.cache.get(index)) else {
             return false;
         };
-        let exp = self
-            .expanded_tools
-            .get(tool_id)
-            .copied()
-            .unwrap_or_default();
+        let exp = self.expansion(row);
         if !seg.truncation.any() && !exp.any() {
             return false;
         }
-        let tool_id = tool_id.to_owned();
-        let entry = self.expanded_tools.entry(tool_id.clone()).or_default();
+        let entry = self.expanded_rows.entry(row.clone()).or_default();
         entry.script = !entry.script;
         entry.output = !entry.output;
-        self.rebuild_expanded_tool(&tool_id);
+        self.redraw(row);
         true
     }
 
@@ -781,27 +727,18 @@ impl MessagesPanel {
         self.auto_scroll = true;
     }
 
-    pub fn scroll_to_segment(&mut self, segment_index: usize) {
-        let width = self.viewport_width;
-        if let Some(msg_idx) = self.cache.get(segment_index).and_then(|seg| seg.msg_index)
-            && let Some(msg) = self.messages.get_mut(msg_idx)
+    pub fn scroll_to_row(&mut self, row: &RowName) {
+        if let RowName::Message(index) = row
+            && let Some(msg) = self.messages.get_mut(*index)
             && msg.result_preview.is_some()
             && !msg.result_expanded
         {
             msg.result_expanded = true;
-            let lines = build_message_lines(msg, width);
-            if let Some(seg) = self.cache.get_mut(segment_index) {
-                seg.set_message_lines(lines, width);
-            }
+            self.redraw(row);
         }
-        let offset = self
-            .cache
-            .segments()
-            .iter()
-            .take(segment_index)
-            .map(|s| s.height(width))
-            .sum();
-        self.set_scroll_top(offset);
+        if let Some(index) = self.cache.find(row) {
+            self.set_scroll_top(self.cache.top_of(index, self.viewport_width));
+        }
     }
 
     pub fn restore_scroll(&mut self, scroll_top: u32, auto_scroll: bool) {
@@ -809,8 +746,8 @@ impl MessagesPanel {
         self.auto_scroll = auto_scroll;
     }
 
-    pub fn set_highlight_segment(&mut self, idx: Option<usize>) {
-        self.highlight_segment = idx;
+    pub fn set_highlight_row(&mut self, row: Option<RowName>) {
+        self.highlight_row = row;
     }
 
     pub fn half_page(&self) -> i32 {
@@ -828,45 +765,56 @@ impl MessagesPanel {
             .saturating_add(row.saturating_sub(area.y).into())
     }
 
-    pub fn message_at_row(&self, row: u16, area: Rect) -> Option<&DisplayMessage> {
+    /// The segment drawn at screen row {row}, and the document row it starts on.
+    fn segment_at(&self, row: u16, area: Rect) -> Option<(usize, &Segment, u32)> {
         if row < area.y || row >= area.bottom() {
             return None;
         }
-        let doc_row = self.doc_row(row, area);
-        let (_, segment, _) = self.cache.segment_at_row(doc_row, self.viewport_width)?;
-        self.messages.get(segment.msg_index?)
+        self.cache
+            .segment_at_row(self.doc_row(row, area), self.viewport_width)
+    }
+
+    pub fn message_at_row(&self, row: u16, area: Rect) -> Option<&DisplayMessage> {
+        let (_, segment, _) = self.segment_at(row, area)?;
+        self.row_message(segment.name.as_ref()?)
+            .filter(|msg| !matches!(msg.role, DisplayRole::Tool(_)))
     }
 
     pub fn result_navigation_at(&self, row: u16, area: Rect) -> Option<AgentId> {
-        if row < area.y || row >= area.bottom() {
-            return None;
-        }
-        let doc_row = self.doc_row(row, area);
-        let (_, segment, start) = self.cache.segment_at_row(doc_row, self.viewport_width)?;
-        let message = self.messages.get(segment.msg_index?)?;
-        let agent = message.result_agent?;
-        let line = segment.source_line_at(doc_row - start, self.viewport_width)?;
+        let (_, segment, start) = self.segment_at(row, area)?;
+        let agent = self.row_message(segment.name.as_ref()?)?.result_agent?;
+        let line = segment.source_line_at(self.doc_row(row, area) - start, self.viewport_width)?;
         (line + 1 == segment.lines().len()).then_some(agent)
     }
 
     /// A post links from any row; a tool links only from its header row, so
     /// body clicks still expand and collapse it.
     pub fn agent_link_at(&self, row: u16, area: Rect) -> Option<AgentId> {
-        if row < area.y || row >= area.bottom() {
-            return None;
+        let (_, segment, start) = self.segment_at(row, area)?;
+        let name = segment.name.as_ref()?;
+        match name {
+            RowName::Message(_) => {}
+            RowName::Call(_) => {
+                let row = self.doc_row(row, area) - start;
+                if segment.source_line_at(row, self.viewport_width) != Some(0) {
+                    return None;
+                }
+            }
+            RowName::Instructions(_) => return None,
         }
-        let doc_row = self.doc_row(row, area);
-        let (_, segment, start) = self.cache.segment_at_row(doc_row, self.viewport_width)?;
-        let Some(tool_id) = segment.tool_id.as_deref() else {
-            return self.messages.get(segment.msg_index?)?.agent_link;
-        };
-        if segment.source_line_at(doc_row - start, self.viewport_width) != Some(0) {
-            return None;
+        self.row_message(name)?.agent_link
+    }
+
+    /// The message that {row} draws all or a part of.
+    fn row_message(&self, row: &RowName) -> Option<&DisplayMessage> {
+        match row {
+            RowName::Message(index) => self.messages.get(*index),
+            RowName::Call(id) | RowName::Instructions(id) => self.find_call(id),
         }
-        self.messages
-            .iter()
-            .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))?
-            .agent_link
+    }
+
+    fn expansion(&self, row: &RowName) -> SectionFlags {
+        self.expanded_rows.get(row).copied().unwrap_or_default()
     }
 
     pub fn handle_click(&mut self, row: u16, area: Rect) -> bool {
@@ -875,9 +823,8 @@ impl MessagesPanel {
         }
         let doc_row = self.doc_row(row, area);
         let width = self.viewport_width;
-        // Both fallbacks toggle thinking: a row past the cached segments
-        // belongs to the still-streaming indicator, and a segment without a
-        // tool_id is a finished message's text.
+        // A row past the cached segments belongs to the still-streaming
+        // indicator.
         let Some((seg_idx, seg, seg_start)) = self.cache.segment_at_row(doc_row, width) else {
             return self.try_toggle_collapsed_thinking(doc_row, width);
         };
@@ -885,40 +832,13 @@ impl MessagesPanel {
         if !seg.images.is_empty() && rel >= seg.text_height(width) {
             return false;
         }
-        let Some(tool_id) = seg.tool_id.as_deref() else {
-            let msg_idx = seg.msg_index;
-            if let Some(idx) = msg_idx
-                && let Some(msg) = self.messages.get_mut(idx)
-                && msg.result_preview.is_some()
-            {
-                let old_height = seg.height(width);
-                let expanding = !msg.result_expanded;
-                msg.result_expanded = expanding;
-                let lines = build_message_lines(msg, width);
-                let anchor = self.cache.anchor_at(self.scroll_top, width);
-                let Some(seg) = self.cache.get_mut(seg_idx) else {
-                    return false;
-                };
-                seg.set_message_lines(lines, width);
-                let new_height = seg.height(width);
-                if let Some((anchor_idx, rel)) = anchor
-                    && anchor_idx == seg_idx
-                    && !expanding
-                    && rel > 0
-                {
-                    self.scroll_top = seg_start;
-                }
-                let total = self
-                    .last_total_lines
-                    .saturating_sub(old_height)
-                    .saturating_add(new_height);
-                let max_scroll = total.saturating_sub(u32::from(self.viewport_height));
-                if self.scroll_top < max_scroll && (new_height > old_height || !expanding) {
-                    self.auto_scroll = false;
-                }
-                return true;
-            }
-            return self.try_toggle_cached_thinking(msg_idx, width, seg_start);
+        let Some(name) = seg.name.clone() else {
+            return false;
+        };
+        let tool_id = match &name {
+            RowName::Message(index) => return self.click_message(*index, seg_idx, seg_start),
+            RowName::Instructions(_) => return self.toggle_truncation(&name, seg_idx),
+            RowName::Call(id) => id.as_str(),
         };
 
         if self.has_snapshot(tool_id) {
@@ -957,51 +877,61 @@ impl MessagesPanel {
             return true;
         }
 
-        let exp = self
-            .expanded_tools
-            .get(tool_id)
-            .copied()
-            .unwrap_or_default();
-        if !seg.truncation.any() && !exp.any() {
+        self.toggle_truncation(&name, seg_idx)
+    }
+
+    /// Opens what {row} had no room for, or closes it again.
+    fn toggle_truncation(&mut self, row: &RowName, seg_idx: usize) -> bool {
+        let Some(truncation) = self.cache.get(seg_idx).map(|seg| seg.truncation) else {
+            return false;
+        };
+        if !truncation.any() && !self.expansion(row).any() {
             return false;
         }
-        let tool_id = tool_id.to_owned();
-        let truncation = seg.truncation;
-
-        let entry = self.expanded_tools.entry(tool_id.clone()).or_default();
+        let entry = self.expanded_rows.entry(row.clone()).or_default();
         if truncation.output || entry.output {
             entry.output = !entry.output;
         } else if truncation.script || entry.script {
             entry.script = !entry.script;
         }
-        self.rebuild_expanded_tool(&tool_id);
+        self.redraw(row);
+        true
+    }
+
+    /// Toggles a finished message's hidden text: the rest of a result, or
+    /// thinking.
+    fn click_message(&mut self, index: usize, seg_idx: usize, seg_start: u32) -> bool {
+        let width = self.viewport_width;
+        let Some(msg) = self.messages.get_mut(index) else {
+            return false;
+        };
+        if msg.result_preview.is_none() {
+            return self.try_toggle_cached_thinking(index, seg_start);
+        }
+        let expanding = !msg.result_expanded;
+        msg.result_expanded = expanding;
+        let height = |cache: &SegmentCache| cache.get(seg_idx).map_or(0, |seg| seg.height(width));
+        let old_height = height(&self.cache);
+        self.redraw(&RowName::Message(index));
+        let new_height = height(&self.cache);
+        let old_end = seg_start.saturating_add(old_height);
+        if !expanding && self.scroll_top > seg_start && self.scroll_top < old_end {
+            self.scroll_top = seg_start;
+        }
+        let total = self
+            .last_total_lines
+            .saturating_sub(old_height)
+            .saturating_add(new_height);
+        let max_scroll = total.saturating_sub(u32::from(self.viewport_height));
+        if self.scroll_top < max_scroll && (new_height > old_height || !expanding) {
+            self.auto_scroll = false;
+        }
         true
     }
 
     #[cfg(test)]
     pub fn toggle_expansion_at(&mut self, row: u16, area: Rect) -> bool {
         self.handle_click(row, area)
-    }
-
-    fn rebuild_expanded_tool(&mut self, tool_id: &str) {
-        if segment::is_instruction_segment(tool_id) {
-            if let Some(parent_id) = segment::instruction_parent(tool_id)
-                && let Some(parent_idx) = self.cache.find_by_tool_id(parent_id)
-                && let Some(blocks) = self.get_instructions_for_tool(parent_id)
-            {
-                self.upsert_instruction_segment(parent_id, &blocks, parent_idx);
-            }
-        } else {
-            self.rebuild_tool_segment(tool_id);
-        }
-    }
-
-    fn get_instructions_for_tool(&self, tool_id: &str) -> Option<Vec<InstructionBlock>> {
-        let msg = self
-            .messages
-            .iter()
-            .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))?;
-        msg.tool_output.as_deref()?.owned_instructions()
     }
 
     /// Drains the highlight worker, every live tool buffer and the finished
@@ -1313,25 +1243,34 @@ impl MessagesPanel {
                 break;
             }
             let h = seg.text_height(width);
-            let highlight = self.highlight_segment == Some(i);
+            let highlight = self.highlight_row.is_some() && self.highlight_row == seg.name;
             let (mark, style) = if let Some(status) = seg.status {
                 (Some(marks.tool(status)), Some(theme::current().tool_bg))
-            } else if let Some(msg) = seg.msg_index.and_then(|idx| self.messages.get(idx)) {
+            } else if let Some(RowName::Message(index)) = seg.name {
+                let msg = &self.messages[index];
                 let is_user = msg.role == DisplayRole::User;
                 let style = is_user.then(|| theme::current().user_bg);
                 (marks.message(msg), style)
             } else {
-                (None, None)
+                // The blank rows inside a call belong to its block.
+                (None, (seg.indent > 0).then(|| theme::current().tool_bg))
             };
             let decor = Decor {
                 mark,
                 child_labels: &seg.child_labels,
                 style,
                 highlight,
+                indent: seg.indent,
             };
             cursor.render(seg.lines(), h, decor, frame);
             for image in &mut seg.images {
-                cursor.render_image(image, self.image_picker.as_ref(), images_visible, frame);
+                cursor.render_image(
+                    image,
+                    self.image_picker.as_ref(),
+                    images_visible,
+                    seg.indent,
+                    frame,
+                );
             }
             last_drawn = i;
         }
@@ -1447,42 +1386,23 @@ impl MessagesPanel {
             .collect()
     }
 
-    /// Built on demand rather than retained: a plain-text copy of the whole
-    /// transcript, sitting beside the rendered one, was the second largest
-    /// thing the panel held. Entry `i` must describe segment `i`, because
-    /// `SearchAction::Select` feeds the index straight back to
-    /// [`Self::scroll_to_segment`].
-    pub fn segment_search_texts(&self) -> Vec<String> {
-        let by_tool: HashMap<&str, &DisplayMessage> = self
-            .messages
-            .iter()
-            .filter_map(|m| match &m.role {
-                DisplayRole::Tool(t) => Some((t.id.as_str(), m)),
-                _ => None,
-            })
-            .collect();
-        let tool_text = |id: &str| match segment::instruction_parent(id) {
-            Some(parent) => by_tool
-                .get(parent)
-                .and_then(|m| m.tool_output.as_deref())
-                .and_then(ToolOutput::instructions)
-                .map(instructions_search_text),
-            None => by_tool.get(id).map(|m| search_text_for(m)),
-        };
-        self.cache
-            .segments()
-            .iter()
-            .map(|seg| {
-                match seg.tool_id.as_deref() {
-                    Some(id) => tool_text(id),
-                    None => seg
-                        .msg_index
-                        .and_then(|i| self.messages.get(i))
-                        .map(message_search_text),
-                }
-                .unwrap_or_default()
-            })
-            .collect()
+    /// What `/` searches, by the row it belongs to. Built on demand rather than
+    /// retained: a plain-text copy of the whole transcript, sitting beside the
+    /// rendered one, was the second largest thing the panel held.
+    pub fn search_texts(&self) -> Vec<(RowName, String)> {
+        let mut texts = Vec::new();
+        for (index, msg) in self.messages.iter().enumerate() {
+            let DisplayRole::Tool(tool) = &msg.role else {
+                texts.push((RowName::Message(index), message_search_text(msg)));
+                continue;
+            };
+            texts.push((RowName::Call(tool.id.clone()), search_text_for(msg)));
+            if let Some(blocks) = loaded_instructions(msg) {
+                let row = RowName::Instructions(tool.id.clone());
+                texts.push((row, instructions_search_text(blocks)));
+            }
+        }
+        texts
     }
 
     pub fn extract_selection_text(&self, sel: &Selection, msg_area: Rect) -> String {
@@ -1496,14 +1416,9 @@ impl MessagesPanel {
     }
 
     fn tool_in_progress(&self, tool_id: &str) -> bool {
-        self.messages
-            .iter()
-            .rev()
-            .find_map(|m| match &m.role {
-                DisplayRole::Tool(t) if t.id == tool_id => Some(t.status),
-                _ => None,
-            })
-            .is_some_and(|s| s == ToolStatus::InProgress)
+        self.find_call(tool_id)
+            .and_then(|msg| msg.role.tool_status())
+            .is_some_and(|status| status == ToolStatus::InProgress)
     }
 
     fn watching(&self, tool_id: &str) -> bool {
@@ -1539,19 +1454,13 @@ impl MessagesPanel {
     }
 
     fn has_snapshot(&self, tool_id: &str) -> bool {
-        self.messages
-            .iter()
-            .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))
-            .is_some_and(|m| m.render_snapshot.is_some())
+        self.find_call(tool_id)
+            .is_some_and(|msg| msg.render_snapshot.is_some())
     }
 
     fn lua_restore_item(&self, tool_id: &str) -> Option<makima_lua::RestoreItem> {
-        let msg = self
-            .messages
-            .iter()
-            .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))?;
         crate::chat::restore_item_for(
-            msg,
+            self.find_call(tool_id)?,
             self.tool_output_lines,
             self.theme_generation,
             self.restore_target.clone(),
@@ -1612,10 +1521,7 @@ impl MessagesPanel {
     }
 
     fn current_snapshot_gen(&self, tool_id: &str) -> Option<u64> {
-        self.messages
-            .iter()
-            .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))
-            .map(|m| m.snapshot_theme_gen)
+        self.find_call(tool_id).map(|msg| msg.snapshot_theme_gen)
     }
 
     fn store_snapshot(
@@ -1645,7 +1551,7 @@ impl MessagesPanel {
                 SnapshotPart::Body => msg.render_snapshot = Some(snapshot),
             }
             msg.snapshot_theme_gen = applied_gen;
-            self.rebuild_tool_segment(tool_id);
+            self.redraw_call(tool_id);
         } else {
             warn!(
                 tool_id,
@@ -1654,16 +1560,22 @@ impl MessagesPanel {
         }
     }
 
+    fn find_call(&self, id: &str) -> Option<&DisplayMessage> {
+        self.messages
+            .iter()
+            .rfind(|msg| msg.role.tool_id() == Some(id))
+    }
+
     fn find_tool_msg_mut(&mut self, tool_id: &str) -> Option<&mut DisplayMessage> {
         self.messages
             .iter_mut()
-            .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))
+            .rfind(|msg| msg.role.tool_id() == Some(tool_id))
     }
 
-    fn rctx(&self) -> RenderCtx<'_> {
+    fn rctx(&self, width: u16) -> RenderCtx<'_> {
         RenderCtx {
             started_at: self.started_at,
-            width: self.viewport_width,
+            width,
             tool_output_lines: &self.tool_output_lines,
         }
     }
@@ -1809,57 +1721,17 @@ impl MessagesPanel {
         self.auto_scroll = false;
     }
 
-    fn try_toggle_cached_thinking(
-        &mut self,
-        msg_idx: Option<usize>,
-        width: u16,
-        start: u32,
-    ) -> bool {
-        let Some(idx) = msg_idx else { return false };
-        let Some(msg) = self.messages.get_mut(idx) else {
+    fn try_toggle_cached_thinking(&mut self, index: usize, start: u32) -> bool {
+        let Some(msg) = self.messages.get_mut(index) else {
             return false;
         };
         if !matches!(msg.role, DisplayRole::Thinking) {
             return false;
         }
         msg.thinking_collapsed = !msg.thinking_collapsed;
-        self.rebuild_thinking_segment(idx, width);
+        self.redraw(&RowName::Message(index));
         self.anchor_thinking_click(start);
         true
-    }
-
-    fn rebuild_thinking_segment(&mut self, msg_idx: usize, width: u16) {
-        let Some((text, collapsed, prefix)) = self.messages.get(msg_idx).map(|m| {
-            (
-                m.text.clone(),
-                m.thinking_collapsed,
-                m.label.clone().unwrap_or_else(|| thinking_style().prefix),
-            )
-        }) else {
-            return;
-        };
-        let lines = if collapsed {
-            self.build_cached_thinking_indicator(&text, &prefix, width)
-        } else {
-            let style = thinking_style();
-            text_to_lines(
-                &text,
-                &prefix,
-                style.text_style,
-                style.prefix_style,
-                width,
-                None,
-            )
-        };
-        let seg_idx = self
-            .cache
-            .segments()
-            .iter()
-            .position(|s| s.msg_index == Some(msg_idx) && s.tool_id.is_none());
-        let Some(seg_idx) = seg_idx else { return };
-        if let Some(seg) = self.cache.get_mut(seg_idx) {
-            seg.set_message_lines(lines, width);
-        }
     }
 
     fn update_spinners(&mut self) {
@@ -1888,41 +1760,135 @@ impl MessagesPanel {
         dirty
     }
 
-    fn rebuild_tool_segment(&mut self, tool_id: &str) {
-        let Some(msg) = self
+    /// Draws the rows of the call {id} again, which can be more or fewer rows
+    /// than before.
+    fn redraw_call(&mut self, id: &str) {
+        let Some(owner) = self
             .messages
             .iter()
-            .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))
+            .rposition(|msg| msg.role.tool_id() == Some(id))
         else {
             return;
         };
-        let DisplayRole::Tool(t) = &msg.role else {
-            unreachable!()
-        };
-        let status = t.status;
-        let Some(seg_idx) = self.cache.find_by_tool_id(tool_id) else {
+        self.lay_out(owner);
+        self.redraw(&RowName::Call(id.to_owned()));
+        self.redraw(&RowName::Instructions(id.to_owned()));
+    }
+
+    /// Makes the rows of message {owner} the ones it needs, and draws those that
+    /// are new. The rows that stay keep their place on screen.
+    fn lay_out(&mut self, owner: usize) {
+        if owner >= self.cache.msg_count() {
+            return;
+        }
+        let rows = rows::of_message(&self.messages[owner], owner);
+        let range = self.cache.rows_of(owner);
+        let drawn = &self.cache.segments()[range.clone()];
+        if drawn
+            .iter()
+            .map(|seg| &seg.name)
+            .eq(rows.iter().map(|row| &row.name))
+        {
+            return;
+        }
+        let width = self.viewport_width;
+        let anchor = (!self.auto_scroll)
+            .then(|| self.cache.anchor_at(self.scroll_top, width))
+            .flatten();
+        self.put_rows(owner, range, rows);
+        if let Some(anchor) = anchor
+            && let Some(offset) = self.cache.anchor_offset(&anchor, width)
+        {
+            self.scroll_top = offset;
+        }
+    }
+
+    fn put_rows(&mut self, owner: usize, range: Range<usize>, rows: Vec<Row>) {
+        let first = range.start;
+        let mut known: HashMap<RowName, Segment> = self
+            .cache
+            .take(range)
+            .into_iter()
+            .filter_map(|seg| Some((seg.name.clone()?, seg)))
+            .collect();
+        let mut new = Vec::new();
+        let segments = rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let mut seg = match row.name {
+                    None => Segment::spacer(owner),
+                    Some(name) => known.remove(&name).unwrap_or_else(|| {
+                        new.push(first + index);
+                        Segment::new(name, owner)
+                    }),
+                };
+                seg.indent = row.indent;
+                seg
+            })
+            .collect();
+        self.cache.insert_all(first, segments);
+        for index in new {
+            self.redraw_at(index);
+        }
+    }
+
+    fn redraw(&mut self, row: &RowName) {
+        if let Some(index) = self.cache.find(row) {
+            self.redraw_at(index);
+        }
+    }
+
+    /// Lays out the row at {index} from what it shows, for the current width and
+    /// theme.
+    fn redraw_at(&mut self, index: usize) {
+        let Some(seg) = self.cache.get_mut(index) else {
             return;
         };
-
-        let exp = self
-            .expanded_tools
-            .get(tool_id)
-            .copied()
-            .unwrap_or_default();
-        let rctx = self.rctx();
-        let tl = self.build_tool_segment_lines(msg, status, &rctx, exp);
-
-        let instructions = msg
-            .tool_output
-            .as_deref()
-            .and_then(|o| o.owned_instructions());
-
-        let seg = self.cache.get_mut(seg_idx).unwrap();
-        seg.update_with_reuse(tl, &self.hl_worker, self.provider.generation());
-        seg.set_images(message_images(msg));
-
-        if let Some(blocks) = instructions {
-            self.upsert_instruction_segment(tool_id, &blocks, seg_idx);
+        // Clear up front so a row that has nothing to draw from anymore costs one
+        // frame of old-width lines instead of retrying forever.
+        seg.stale = false;
+        let Some(name) = seg.name.clone() else {
+            return;
+        };
+        let width = seg.text_width(self.viewport_width);
+        let Some(msg) = self.row_message(&name) else {
+            return;
+        };
+        let theme_gen = self.provider.generation();
+        match &name {
+            RowName::Message(_) => {
+                let lines = if matches!(msg.role, DisplayRole::Thinking) && msg.thinking_collapsed {
+                    let prefix = message_prefix(msg, &thinking_style()).to_owned();
+                    self.build_cached_thinking_indicator(&msg.text, &prefix, width)
+                } else {
+                    build_message_lines(msg, width)
+                };
+                let images: Vec<_> = message_images(msg).collect();
+                if let Some(seg) = self.cache.get_mut(index) {
+                    seg.set_message_lines(lines, width);
+                    seg.set_images(images.into_iter());
+                }
+            }
+            RowName::Call(_) => {
+                let status = msg.role.tool_status().unwrap_or(ToolStatus::Error);
+                let exp = self.expansion(&name);
+                let lines = self.build_tool_segment_lines(msg, status, &self.rctx(width), exp);
+                let images: Vec<_> = message_images(msg).collect();
+                if let Some(seg) = self.cache.get_mut(index) {
+                    seg.update_with_reuse(lines, &self.hl_worker, theme_gen);
+                    seg.set_images(images.into_iter());
+                }
+            }
+            RowName::Instructions(_) => {
+                let Some(blocks) = loaded_instructions(msg) else {
+                    return;
+                };
+                let lines = build_instructions_lines(blocks, width, self.expansion(&name).output);
+                if let Some(seg) = self.cache.get_mut(index) {
+                    seg.update_with_reuse(lines, &self.hl_worker, theme_gen);
+                }
+            }
         }
     }
 
@@ -1930,47 +1896,10 @@ impl MessagesPanel {
         if !self.cache.needs_rebuild(self.messages.len()) {
             return;
         }
-        for i in self.cache.msg_count()..self.messages.len() {
-            let msg = &self.messages[i];
-
-            if let DisplayRole::Tool(t) = &msg.role {
-                let exp = self.expanded_tools.get(&t.id).copied().unwrap_or_default();
-                let status = t.status;
-                let tl = self.build_tool_segment_lines(msg, status, &self.rctx(), exp);
-                let id = t.id.clone();
-                self.cache.push_spacer_if_needed();
-                let mut seg = Segment::with_tool(id.clone());
-                seg.apply_highlight(tl, &self.hl_worker, self.provider.generation());
-                seg.set_images(message_images(msg));
-                self.cache.push(seg);
-
-                let blocks = msg
-                    .tool_output
-                    .as_deref()
-                    .and_then(|o| o.owned_instructions());
-                if let Some(blocks) = blocks {
-                    let last_idx = self.cache.len().saturating_sub(1);
-                    self.upsert_instruction_segment(&id, &blocks, last_idx);
-                }
-            } else {
-                if matches!(&msg.role, DisplayRole::Thinking) && msg.thinking_collapsed {
-                    let text = msg.text.clone();
-                    let prefix = message_prefix(msg, &thinking_style()).to_owned();
-                    let lines =
-                        self.build_cached_thinking_indicator(&text, &prefix, self.viewport_width);
-                    self.cache.push_spacer_if_needed();
-                    let mut seg = Segment::with_lines(lines, Some(i));
-                    seg.layout_width = self.viewport_width;
-                    self.cache.push(seg);
-                    continue;
-                }
-                let lines = build_message_lines(msg, self.viewport_width);
-                self.cache.push_spacer_if_needed();
-                let mut seg = Segment::with_lines(lines, Some(i));
-                seg.layout_width = self.viewport_width;
-                seg.set_images(message_images(msg));
-                self.cache.push(seg);
-            }
+        for owner in self.cache.msg_count()..self.messages.len() {
+            let end = self.cache.len();
+            let rows = rows::of_message(&self.messages[owner], owner);
+            self.put_rows(owner, end..end, rows);
         }
         self.cache.mark_built(self.messages.len());
     }
@@ -2019,11 +1948,16 @@ impl MessagesPanel {
         // segment, so the downward window has to clear those before it starts
         // covering the viewport; counting from the segment's start instead
         // leaves stale segments on screen whenever `rel` exceeds the margin.
-        let (start, above, below) = match anchor {
-            Some((i, rel)) => (i, margin, below.saturating_add(rel)),
+        let start = anchor
+            .as_ref()
+            .and_then(|anchor| Some((self.cache.find(&anchor.row)?, anchor.offset)));
+        let (start, above, below) = match start {
+            Some((index, offset)) => {
+                let rel = u32::try_from(offset).unwrap_or(0);
+                (index, margin, below.saturating_add(rel))
+            }
             None => (self.cache.len().saturating_sub(1), below, below),
         };
-        let len_before = self.cache.len();
 
         let mut acc = 0;
         let mut i = start;
@@ -2038,74 +1972,28 @@ impl MessagesPanel {
             acc += self.reflowed_height(i, width);
         }
 
-        // A rebuild can insert a missing instruction segment, which shifts the
-        // anchor index. Rare enough to just skip the pin for one frame.
         if let Some(anchor) = anchor
-            && self.cache.len() == len_before
+            && let Some(offset) = self.cache.anchor_offset(&anchor, width)
         {
-            self.scroll_top = self.cache.anchor_offset(anchor, width);
+            self.scroll_top = offset;
         }
     }
 
-    /// Reflows `seg_idx` if it is stale, then reports the height it draws at.
-    fn reflowed_height(&mut self, seg_idx: usize, width: u16) -> u32 {
-        // A tool segment and its instruction segment both map back to the
-        // same parent, and one `rebuild_tool_segment` clears both flags.
-        // Re-check so the parent is not rebuilt twice.
-        if self.cache.get(seg_idx).is_some_and(|s| s.stale) {
-            self.reflow_segment(seg_idx, width);
+    /// Reflows the row at `index` if it is stale, then reports the height it
+    /// draws at.
+    fn reflowed_height(&mut self, index: usize, width: u16) -> u32 {
+        if self.cache.get(index).is_some_and(|seg| seg.stale) {
+            self.redraw_at(index);
         }
-        self.cache.get(seg_idx).map_or(0, |s| s.height(width))
+        self.cache.get(index).map_or(0, |seg| seg.height(width))
     }
+}
 
-    fn reflow_segment(&mut self, seg_idx: usize, width: u16) {
-        // Clear up front so a reflow that bails early (message gone, empty
-        // instructions) costs one frame of old-width lines instead of
-        // retrying forever.
-        let Some(seg) = self.cache.get_mut(seg_idx) else {
-            return;
-        };
-        seg.stale = false;
-        let (tool_id, msg_idx) = (seg.tool_id.clone(), seg.msg_index);
-
-        if let Some(tid) = tool_id {
-            let parent = segment::instruction_parent(&tid)
-                .map(str::to_string)
-                .unwrap_or(tid);
-            self.rebuild_tool_segment(&parent);
-            return;
-        }
-
-        let Some(msg_idx) = msg_idx else {
-            return;
-        };
-
-        let collapsed = self
-            .messages
-            .get(msg_idx)
-            .is_some_and(|m| matches!(m.role, DisplayRole::Thinking) && m.thinking_collapsed);
-        if collapsed {
-            // Geometry is width-independent, but `width_changed` also fires on
-            // theme changes; rebuild so spans pick up the new palette.
-            self.rebuild_thinking_segment(msg_idx, width);
-        } else {
-            self.reflow_text_segment(seg_idx, width);
-        }
-    }
-
-    fn reflow_text_segment(&mut self, seg_idx: usize, width: u16) {
-        let Some(msg_idx) = self.cache.get(seg_idx).and_then(|s| s.msg_index) else {
-            return;
-        };
-        let Some(msg) = self.messages.get(msg_idx) else {
-            return;
-        };
-        let lines = build_message_lines(msg, width);
-        let Some(seg) = self.cache.get_mut(seg_idx) else {
-            return;
-        };
-        seg.set_message_lines(lines, width);
-    }
+fn loaded_instructions(msg: &DisplayMessage) -> Option<&[InstructionBlock]> {
+    msg.tool_output
+        .as_deref()?
+        .instructions()
+        .filter(|blocks| !blocks.is_empty())
 }
 
 fn message_style(role: &DisplayRole) -> RoleStyle {

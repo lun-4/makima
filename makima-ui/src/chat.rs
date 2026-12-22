@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use crate::app::COMPACTION_FAILED;
 use crate::components::keybindings::key;
+use crate::components::messages::RowName;
 use crate::components::messages::labels::MessageLabels;
 use crate::components::messages::{COMPACTION_TOOL, MessagesPanel, PromptProgress};
 use crate::components::tool_display::append_annotation;
@@ -379,16 +380,16 @@ impl Chat {
         self.messages_panel.enable_auto_scroll();
     }
 
-    pub fn scroll_to_segment(&mut self, segment_index: usize) {
-        self.messages_panel.scroll_to_segment(segment_index);
+    pub fn scroll_to_row(&mut self, row: &RowName) {
+        self.messages_panel.scroll_to_row(row);
     }
 
     pub fn restore_scroll(&mut self, scroll_top: u32, auto_scroll: bool) {
         self.messages_panel.restore_scroll(scroll_top, auto_scroll);
     }
 
-    pub fn set_highlight_segment(&mut self, idx: Option<usize>) {
-        self.messages_panel.set_highlight_segment(idx);
+    pub fn set_highlight_row(&mut self, row: Option<RowName>) {
+        self.messages_panel.set_highlight_row(row);
     }
 
     pub fn set_accent(&mut self, color: Color) {
@@ -477,8 +478,8 @@ impl Chat {
         self.messages_panel.scroll_to_line(line);
     }
 
-    pub fn segment_search_texts(&self) -> Vec<String> {
-        self.messages_panel.segment_search_texts()
+    pub fn search_texts(&self) -> Vec<(RowName, String)> {
+        self.messages_panel.search_texts()
     }
 
     pub fn extract_selection_text(&self, sel: &Selection, msg_area: Rect) -> String {

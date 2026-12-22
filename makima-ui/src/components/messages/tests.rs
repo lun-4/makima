@@ -1,4 +1,3 @@
-use super::segment;
 use super::*;
 use crate::BUNDLE;
 use crate::components::scrollbar::SCROLLBAR_THUMB;
@@ -576,12 +575,20 @@ fn scrollbar_visibility(line_count: usize, expected: bool) {
     assert_eq!(has_scrollbar_thumb(&terminal), expected);
 }
 
+fn call_row(id: &str) -> RowName {
+    RowName::Call(id.to_owned())
+}
+
+fn instructions_row(id: &str) -> RowName {
+    RowName::Instructions(id.to_owned())
+}
+
 fn seg_text(panel: &MessagesPanel, tool_id: &str) -> String {
     panel
         .cache
         .segments()
         .iter()
-        .find(|s| s.tool_id.as_deref() == Some(tool_id))
+        .find(|s| s.name == Some(call_row(tool_id)))
         .unwrap()
         .lines()
         .iter()
@@ -606,7 +613,7 @@ fn has_seg(panel: &MessagesPanel, tool_id: &str) -> bool {
         .cache
         .segments()
         .iter()
-        .any(|s| s.tool_id.as_deref() == Some(tool_id))
+        .any(|s| s.name == Some(call_row(tool_id)))
 }
 
 #[test]
@@ -937,13 +944,9 @@ fn selection_freezes_viewport_during_auto_scroll() {
 }
 
 fn seg_search(panel: &MessagesPanel, tool_id: &str) -> String {
-    let idx = panel
-        .cache
-        .segments()
-        .iter()
-        .position(|s| s.tool_id.as_deref() == Some(tool_id))
-        .unwrap();
-    panel.segment_search_texts()[idx].clone()
+    let row = call_row(tool_id);
+    let mut texts = panel.search_texts().into_iter();
+    texts.find(|(name, _)| *name == row).unwrap().1
 }
 
 #[test]
@@ -1035,10 +1038,19 @@ fn search_text_includes_role_prefix() {
     panel.push(DisplayMessage::new(DisplayRole::Assistant, md.into()));
     panel.push(DisplayMessage::new(DisplayRole::Thinking, "hmm".into()));
     rebuild(&mut panel);
-    let texts = panel.segment_search_texts();
-    assert_eq!(texts[0], format!("{}hello", user_style().prefix));
-    assert_eq!(texts[2], format!("{}{md}", assistant_style().prefix));
-    assert_eq!(texts[4], format!("{}hmm", thinking_style().prefix));
+    let texts: Vec<_> = panel
+        .search_texts()
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            format!("{}hello", user_style().prefix),
+            format!("{}{md}", assistant_style().prefix),
+            format!("{}hmm", thinking_style().prefix),
+        ]
+    );
 }
 
 #[test_case(&["short", &"x".repeat(200)], 80, 4 ; "long_line_wraps")]
@@ -1573,17 +1585,14 @@ fn result_search_finds_hidden_text_and_navigation_expands() {
     let mut panel = panel_with_msgs(&[], 80, 24);
     panel.push(notice);
     render(&mut panel, 80, 24);
-    let index = panel
-        .segment_search_texts()
-        .iter()
-        .position(|text| text.contains(TAIL))
-        .unwrap();
+    let texts = panel.search_texts();
+    let (row, _) = texts.iter().find(|(_, text)| text.contains(TAIL)).unwrap();
     assert!(!panel.messages[0].result_expanded);
     assert!(!msg_seg_text(&panel, 0).contains(TAIL));
-    panel.scroll_to_segment(index);
+    panel.scroll_to_row(row);
     assert!(panel.messages[0].result_expanded);
     assert!(msg_seg_text(&panel, 0).contains(TAIL));
-    panel.scroll_to_segment(index);
+    panel.scroll_to_row(row);
     assert!(panel.messages[0].result_expanded);
 }
 
@@ -1759,9 +1768,9 @@ fn read_code_with_instructions(blocks: Vec<InstructionBlock>) -> ToolOutput {
     }
 }
 
-fn prev_segment_is_spacer(panel: &MessagesPanel, tool_id: &str) -> bool {
-    let idx = panel.cache.find_by_tool_id(tool_id).unwrap();
-    panel.cache.get(idx - 1).unwrap().tool_id.is_none()
+fn prev_segment_is_spacer(panel: &MessagesPanel, row: &RowName) -> bool {
+    let idx = panel.cache.find(row).unwrap();
+    panel.cache.get(idx - 1).unwrap().name.is_none()
 }
 
 #[test]
@@ -1785,19 +1794,12 @@ fn instruction_segment_has_spacer_before_it() {
     });
     rebuild(&mut panel);
 
-    let inst_id = segment::instruction_id("t1");
-    assert!(prev_segment_is_spacer(&panel, &inst_id));
+    assert!(prev_segment_is_spacer(&panel, &instructions_row("t1")));
 }
 
-fn seg_line_count(panel: &MessagesPanel, tool_id: &str) -> usize {
-    panel
-        .cache
-        .segments()
-        .iter()
-        .find(|s| s.tool_id.as_deref() == Some(tool_id))
-        .unwrap()
-        .lines()
-        .len()
+fn seg_line_count(panel: &MessagesPanel, row: &RowName) -> usize {
+    let index = panel.cache.find(row).unwrap();
+    panel.cache.get(index).unwrap().lines().len()
 }
 
 #[test]
@@ -1825,7 +1827,7 @@ fn toggle_instruction_segment_expands_and_collapses() {
     });
     rebuild(&mut panel);
 
-    let inst_id = segment::instruction_id("t1");
+    let inst_id = instructions_row("t1");
     let collapsed = seg_line_count(&panel, &inst_id);
 
     panel.toggle_expansion(&inst_id);
@@ -2799,7 +2801,7 @@ fn expanding_thinking_keeps_clicked_block_visible(live: bool) {
 #[test]
 fn stale_height_keeps_the_old_width_but_drawn_height_does_not() {
     let long_line = Line::from("x".repeat(80));
-    let mut seg = Segment::with_lines(vec![long_line.clone()], None);
+    let mut seg = Segment::drawn(None, vec![long_line.clone()]);
 
     let h_wide = seg.height(80);
     assert_eq!(h_wide, 1, "80 chars at width 80 fits on one line");
@@ -2888,7 +2890,7 @@ fn resize_reflows_only_viewport_segments() {
     // Bottom segments (near the auto-scrolled viewport) are reflowed
     let bottom_fresh = segs
         .iter()
-        .filter(|s| s.msg_index.is_some())
+        .filter(|s| s.name.is_some())
         .rev()
         .take(5)
         .all(|s| !s.stale);
@@ -2900,7 +2902,7 @@ fn resize_reflows_only_viewport_segments() {
     // Top segments (far above the viewport) remain width-stale
     let top_stale = segs
         .iter()
-        .filter(|s| s.msg_index.is_some())
+        .filter(|s| s.name.is_some())
         .take(5)
         .all(|s| s.stale);
     assert!(
@@ -2914,7 +2916,7 @@ fn msg_seg_text(panel: &MessagesPanel, msg_idx: usize) -> String {
         .cache
         .segments()
         .iter()
-        .find(|s| s.msg_index == Some(msg_idx) && s.tool_id.is_none())
+        .find(|s| s.name == Some(RowName::Message(msg_idx)))
         .unwrap()
         .lines()
         .iter()
@@ -3140,7 +3142,7 @@ fn anchored_resize_keeps_the_topmost_visible_segment() {
         .anchor_at(panel.scroll_top(), 39)
         .expect("scroll_top still lands inside a segment after the resize");
     assert_eq!(
-        after.0, before.0,
+        after.row, before.row,
         "narrowing must not slide the anchored topmost segment off the viewport"
     );
     assert!(
@@ -3156,7 +3158,7 @@ fn code_span_styles(panel: &MessagesPanel, tool_id: &str) -> Vec<(String, Style)
         .cache
         .segments()
         .iter()
-        .find(|s| s.tool_id.as_deref() == Some(tool_id))
+        .find(|s| s.name == Some(call_row(tool_id)))
         .unwrap()
         .lines()
         .iter()

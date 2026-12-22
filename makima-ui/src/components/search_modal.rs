@@ -5,6 +5,7 @@ use crate::components::Overlay;
 use crate::components::coherent_completion::Published;
 use crate::components::keybindings::key;
 use crate::components::list_view::{ListViewport, SearchLine, match_row, no_matches_line};
+use crate::components::messages::RowName;
 use crate::components::modal::{Modal, ModalSize};
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
 use crate::text_buffer::TextBuffer;
@@ -22,7 +23,7 @@ const SEARCH_ROW: u16 = 1;
 const SEARCH_PREFIX: &str = "/ ";
 
 struct SearchMatch {
-    segment_index: usize,
+    row: RowName,
     score: u16,
     display_indices: Vec<u32>,
     display_line: String,
@@ -31,7 +32,7 @@ struct SearchMatch {
 pub enum SearchAction {
     Consumed,
     Navigate,
-    Select(usize),
+    Select(RowName),
     Close(Option<(u32, bool)>),
 }
 
@@ -102,7 +103,7 @@ impl SearchModal {
             KeyCode::Esc => SearchAction::Close(self.saved_scroll.take()),
             KeyCode::Enter => {
                 if let Some(m) = self.matches().get(self.viewport.selected) {
-                    SearchAction::Select(m.segment_index)
+                    SearchAction::Select(m.row.clone())
                 } else {
                     SearchAction::Close(self.saved_scroll.take())
                 }
@@ -133,7 +134,7 @@ impl SearchModal {
 
     /// `corpus` is called only once there is something to match, so an empty
     /// query never pays to materialize the transcript.
-    pub fn update_matches(&mut self, corpus: impl FnOnce() -> Vec<String>) {
+    pub fn update_matches(&mut self, corpus: impl FnOnce() -> Vec<(RowName, String)>) {
         let query = self.search.value();
         let matches = if query.trim().is_empty() {
             Vec::new()
@@ -144,11 +145,7 @@ impl SearchModal {
         self.viewport.reset();
     }
 
-    fn build_matches<S: AsRef<str>>(
-        &mut self,
-        query: &str,
-        segment_texts: &[S],
-    ) -> Vec<SearchMatch> {
+    fn build_matches(&mut self, query: &str, corpus: &[(RowName, String)]) -> Vec<SearchMatch> {
         if query.trim().is_empty() {
             return Vec::new();
         }
@@ -165,8 +162,7 @@ impl SearchModal {
 
         let mut buf = Vec::new();
         let mut indices = Vec::new();
-        for (idx, item) in segment_texts.iter().enumerate() {
-            let text = item.as_ref();
+        for (row, text) in corpus {
             if text.is_empty() {
                 continue;
             }
@@ -176,7 +172,7 @@ impl SearchModal {
             if let Some(score) = atom.indices(haystack, &mut self.matcher, &mut indices) {
                 let (display_line, display_indices) = pick_display_line(text, &indices);
                 matches.push(SearchMatch {
-                    segment_index: idx,
+                    row: row.clone(),
                     score,
                     display_indices,
                     display_line,
@@ -188,10 +184,8 @@ impl SearchModal {
         matches
     }
 
-    pub fn current_segment_index(&self) -> Option<usize> {
-        self.matches()
-            .get(self.viewport.selected)
-            .map(|m| m.segment_index)
+    pub fn current_row(&self) -> Option<&RowName> {
+        self.matches().get(self.viewport.selected).map(|m| &m.row)
     }
 
     pub fn scroll(&mut self, delta: i32) {
@@ -374,8 +368,8 @@ mod tests {
         let query = "item".to_string();
         modal.search = TextBuffer::new(query.clone());
         let matches = (0..count)
-            .map(|segment_index| SearchMatch {
-                segment_index,
+            .map(|index| SearchMatch {
+                row: RowName::Message(index),
                 score: 0,
                 display_indices: Vec::new(),
                 display_line: String::new(),
@@ -441,7 +435,8 @@ mod tests {
         let mut modal = SearchModal::new();
         modal.open(0, true);
         modal.search = TextBuffer::new(query.into());
-        modal.update_matches(|| texts.iter().map(|t| (*t).to_owned()).collect());
+        let row = |(index, text): (usize, &&str)| (RowName::Message(index), (*text).to_owned());
+        modal.update_matches(|| texts.iter().enumerate().map(row).collect());
         modal
     }
 
@@ -455,9 +450,9 @@ mod tests {
                 .iter()
                 .all(|m| !m.display_indices.is_empty())
         );
-        let seg: Vec<usize> = modal.matches().iter().map(|m| m.segment_index).collect();
-        assert!(seg.contains(&0));
-        assert!(seg.contains(&2));
+        let rows: Vec<_> = modal.matches().iter().map(|m| &m.row).collect();
+        assert!(rows.contains(&&RowName::Message(0)));
+        assert!(rows.contains(&&RowName::Message(2)));
     }
 
     #[test]
@@ -489,10 +484,10 @@ mod tests {
     fn enter_selects_current_match() {
         let mut modal = modal_with_query("hello", &["hello world", "foo bar", "say hello"]);
         modal.handle_key(key_event(KeyCode::Down));
-        let expected_seg = modal.matches()[1].segment_index;
+        let expected = modal.matches()[1].row.clone();
 
         match modal.handle_key(key_event(KeyCode::Enter)) {
-            SearchAction::Select(idx) => assert_eq!(idx, expected_seg),
+            SearchAction::Select(row) => assert_eq!(row, expected),
             other => panic!("expected Select, got {:?}", std::mem::discriminant(&other)),
         }
     }
@@ -535,6 +530,6 @@ mod tests {
     fn search_role_prefix_matches(query: &str, texts: &[&str], expected_idx: usize) {
         let modal = modal_with_query(query, texts);
         assert_eq!(modal.matches().len(), 1);
-        assert_eq!(modal.matches()[0].segment_index, expected_idx);
+        assert_eq!(modal.matches()[0].row, RowName::Message(expected_idx));
     }
 }

@@ -1654,15 +1654,15 @@ impl App {
                             &mut self.chats[self.active_chat],
                         );
                     }
-                    SearchAction::Select(idx) => {
+                    SearchAction::Select(row) => {
                         let chat = &mut self.chats[self.active_chat];
-                        chat.scroll_to_segment(idx);
-                        chat.set_highlight_segment(None);
+                        chat.scroll_to_row(&row);
+                        chat.set_highlight_row(None);
                         self.search_modal.close();
                     }
                     SearchAction::Close(saved) => {
                         let chat = &mut self.chats[self.active_chat];
-                        chat.set_highlight_segment(None);
+                        chat.set_highlight_row(None);
                         if let Some((top, auto)) = saved {
                             chat.restore_scroll(top, auto);
                         }
@@ -4254,8 +4254,7 @@ impl App {
     /// copy is cheaper than the match pass that follows it over the same bytes.
     fn refresh_search_matches(&mut self) {
         let chat = &mut self.chats[self.active_chat];
-        self.search_modal
-            .update_matches(|| chat.segment_search_texts());
+        self.search_modal.update_matches(|| chat.search_texts());
         sync_search_highlight(&self.search_modal, chat);
     }
 
@@ -4596,8 +4595,7 @@ fn is_streaming_stop_key(key: KeyEvent) -> bool {
 }
 
 fn sync_search_highlight(modal: &SearchModal, chat: &mut Chat) {
-    let idx = modal.current_segment_index();
-    if let Some(i) = idx {
-        chat.scroll_to_segment(i);
+    if let Some(row) = modal.current_row() {
+        chat.scroll_to_row(row);
     }
 }

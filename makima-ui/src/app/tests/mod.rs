@@ -11,6 +11,7 @@ use crate::components::command::ParsedCommand;
 use crate::components::file_completion::DIRECTORY_SUFFIX;
 use crate::components::file_picker::EMPTY_DIR_MSG;
 use crate::components::keybindings::{KeybindContext, key as kb};
+use crate::components::messages::RowName;
 use crate::components::{Action, ExitRequest, TEST_MODEL_PROVIDER, buffer_text, key, test_model};
 use crate::model_capabilities::test_support::seeded;
 use crate::repaint::expect::{OWED, QUIET};
@@ -1491,10 +1492,10 @@ fn scrollbar_mouse_frame(app: &mut App, kind: MouseEventKind, x: u16, y: u16) {
     assert!(app.pending_click.is_none());
 }
 
-fn scrollbar_selection(app: &App) -> (Option<usize>, Option<usize>, usize, usize) {
+fn scrollbar_selection(app: &App) -> (Option<usize>, Option<RowName>, usize, usize) {
     (
         app.task_picker.selected_index(),
-        app.search_modal.current_segment_index(),
+        app.search_modal.current_row().cloned(),
         app.input_box.buffer.cursor_byte_offset(),
         app.active_chat,
     )

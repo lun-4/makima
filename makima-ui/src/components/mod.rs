@@ -413,6 +413,20 @@ impl DisplayRole {
             _ => None,
         }
     }
+
+    pub fn tool_id(&self) -> Option<&str> {
+        match self {
+            DisplayRole::Tool(t) => Some(&t.id),
+            _ => None,
+        }
+    }
+
+    pub fn tool_status(&self) -> Option<ToolStatus> {
+        match self {
+            DisplayRole::Tool(t) => Some(t.status),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

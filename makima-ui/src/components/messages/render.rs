@@ -30,6 +30,16 @@ pub(super) struct Decor<'a> {
     pub child_labels: &'a [(usize, usize)],
     pub style: Option<Style>,
     pub highlight: bool,
+    /// Columns the segment starts right of the viewport's edge.
+    pub indent: u16,
+}
+
+fn indented(viewport: Rect, indent: u16) -> Rect {
+    Rect {
+        x: viewport.x.saturating_add(indent),
+        width: viewport.width.saturating_sub(indent),
+        ..viewport
+    }
 }
 
 impl RenderCursor {
@@ -54,30 +64,36 @@ impl RenderCursor {
         image: &mut InlineImage,
         picker: Option<&Picker>,
         visible: bool,
+        indent: u16,
         frame: &mut Frame,
     ) {
         if self.past_bottom() {
             return;
         }
+        let viewport = indented(self.viewport, indent);
         // Ask for the pixels before measuring: an image with no fallback row is
         // zero rows tall until its protocol lands, and the check below reads
         // zero rows as scrolled past, so it would never get around to asking.
         if let Some(picker) = picker.filter(|_| visible) {
-            image.prepare(picker, self.viewport.width);
+            image.prepare(picker, viewport.width);
         }
         let height = image.height();
         if self.skip >= u32::from(height) {
             self.skip -= u32::from(height);
             return;
         }
-        let Some(protocol) = image.protocol(self.viewport.width) else {
+        let Some(protocol) = image.protocol(viewport.width) else {
             let fallback = image.fallback().map(Line::from);
-            self.render(fallback.as_slice(), height.into(), Decor::default(), frame);
+            let decor = Decor {
+                indent,
+                ..Decor::default()
+            };
+            self.render(fallback.as_slice(), height.into(), decor, frame);
             return;
         };
         let skip = self.skip as u16;
         let visible_rows = (height - skip).min(self.bottom.saturating_sub(self.y));
-        let area = Rect::new(self.viewport.x, self.y, self.viewport.width, visible_rows);
+        let area = Rect::new(viewport.x, self.y, viewport.width, visible_rows);
         if let SlicedProtocol::Sliced(rows) = protocol {
             // Not `SlicedImage::new`: upstream renders `.skip(skip).take(len - drop)`
             // rows into `area`, which is `skip` rows too many when an image is
@@ -114,13 +130,19 @@ impl RenderCursor {
             return;
         }
         let visible_h = (h - self.skip).min(u32::from(self.bottom - self.y)) as u16;
-        let seg_area = Rect::new(self.viewport.x, self.y, self.viewport.width, visible_h);
+        let viewport = indented(self.viewport, decor.indent);
+        let seg_area = Rect::new(viewport.x, self.y, viewport.width, visible_h);
         let gutter = Rect {
-            x: self.viewport.x.saturating_sub(GUTTER),
+            x: viewport.x.saturating_sub(GUTTER),
             width: GUTTER,
             ..seg_area
         };
-        let mut walk = RowWalk::new(lines, self.skip, self.viewport.width);
+        let left_of_text = Rect {
+            x: self.viewport.x.saturating_sub(GUTTER),
+            width: GUTTER + decor.indent,
+            ..seg_area
+        };
+        let mut walk = RowWalk::new(lines, self.skip, viewport.width);
         let first_line = walk.line().unwrap_or(lines.len());
         let (mut lines, clipped) = walk
             .next_chunk_covering(self.skip..self.skip + u32::from(visible_h))
@@ -131,7 +153,7 @@ impl RenderCursor {
         if decor.highlight {
             base = base.add_modifier(Modifier::REVERSED);
         }
-        frame.buffer_mut().set_style(gutter, base);
+        frame.buffer_mut().set_style(left_of_text, base);
         if let Some(mark) = decor.mark {
             if first_line == 0
                 && let Some(line) = lines.first_mut()
@@ -215,6 +237,7 @@ mod tests {
                     &mut image,
                     Some(&picker),
                     true,
+                    0,
                     frame,
                 );
             })?
@@ -223,7 +246,7 @@ mod tests {
         let mut cursor = RenderCursor::new(TOP_SKIP.into(), VIEWPORT);
         terminal.draw(|frame| {
             let before = frame.buffer_mut().clone();
-            cursor.render_image(&mut image, Some(&picker), true, frame);
+            cursor.render_image(&mut image, Some(&picker), true, 0, frame);
             let after = frame.buffer_mut();
             for y in before.area.y..before.area.bottom() {
                 for x in before.area.x..before.area.right() {
