@@ -59,6 +59,7 @@ use crate::components::scrollbar;
 use crate::components::search_modal::{SearchAction, SearchModal};
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
 use crate::components::tool_display;
+use crate::components::truncate;
 use crate::components::{
     Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, RetryInfo, Status, is_ctrl,
 };
@@ -257,7 +258,7 @@ impl Notification {
 }
 
 fn notification_preview(text: &str) -> Option<String> {
-    let preview: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let preview = truncate::one_line(text);
     (!preview.is_empty()).then(|| preview.chars().take(NOTIFICATION_PREVIEW_CHARS).collect())
 }
 

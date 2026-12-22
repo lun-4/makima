@@ -15,11 +15,15 @@ use crate::click::{ClickTarget, HitTarget};
 use crate::components::Overlay;
 use crate::components::is_ctrl;
 use crate::components::keybindings::key;
+use crate::components::truncate;
 use crate::text_buffer::TextBuffer;
 use crate::theme;
 use crate::wrap::{Measure, index_at};
 
 const GUIDANCE_PREFIX: &str = "  guide ";
+/// The columns an agent's name takes at most. The model writes the name, and a
+/// long one would push the tool and scope out of view.
+const MAX_ASKER_WIDTH: usize = 40;
 
 const HINT_ALLOW_ROW: &[(&str, &str)] = &[
     ("y", "Allow"),
@@ -294,7 +298,11 @@ impl PermissionPrompt {
         let value_style = Style::new().fg(t.foreground);
 
         let mut lines = vec![Line::raw("")];
-        let asker = asker.map(|name| ("agent ", name.to_owned()));
+        let asker = asker.map(|name| {
+            let name = truncate::one_line(name);
+            let name = truncate::ellipsize_end(&name, MAX_ASKER_WIDTH, truncate::ELLIPSIS);
+            ("agent ", name.into_owned())
+        });
         for (label, value) in asker.into_iter().chain([("tool  ", tool.to_string())]) {
             lines.push(Line::from(vec![
                 Span::raw("  "),

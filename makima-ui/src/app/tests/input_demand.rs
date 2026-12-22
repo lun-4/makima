@@ -100,6 +100,28 @@ fn permission_names_an_asker_from_another_chat(viewed: usize, asker: usize) {
     assert_eq!(named, expected);
 }
 
+/// The model writes an agent's name, so no name may hide what is asked.
+#[test_case("word ".repeat(1_000) ; "long")]
+#[test_case("line\n".repeat(1_000) ; "many_lines")]
+fn agent_name_never_hides_what_a_permission_asks(name: String) {
+    let mut app = app_with_subagent();
+    app.chats[1].name = name;
+    let mut demand = bash_perm_demand();
+    let agent = app.chats[1].agent_id.unwrap();
+    demand.perm.as_mut().unwrap().ask = AnswerRouter::default().register(agent).key();
+    assert!(!app.begin_input_demand(demand));
+
+    let rows = rendered_rows(&mut app, 80, 24);
+    for label in ["agent ", "tool ", "scope "] {
+        let labelled = |row: &&String| row.trim_matches(['│', ' ']).starts_with(label);
+        assert_eq!(
+            rows.iter().filter(labelled).count(),
+            1,
+            "{label}: {rows:#?}"
+        );
+    }
+}
+
 #[test]
 fn permission_drawn_on_top_of_model_picker() {
     let mut app = app_with_tall_model_picker();

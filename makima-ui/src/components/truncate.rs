@@ -4,6 +4,11 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(crate) const ELLIPSIS: &str = "…";
 
+/// `s` on one line, each run of whitespace a single space.
+pub(crate) fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Longest prefix of `s` that fits in `max_width` display columns. Char
 /// widths can add up to less than the string's width (an emoji with a
 /// presentation selector), so the cut is measured as a string too.

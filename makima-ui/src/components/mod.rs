@@ -32,7 +32,7 @@ pub(crate) mod theme_picker;
 pub(crate) mod thinking;
 pub(crate) mod toasts;
 pub(crate) mod tool_display;
-mod truncate;
+pub(crate) mod truncate;
 
 use std::path::PathBuf;
 use std::sync::Arc;
