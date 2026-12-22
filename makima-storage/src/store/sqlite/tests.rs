@@ -34,6 +34,7 @@ const CHECKPOINT_WAIT: Duration = Duration::from_secs(10);
 const SYNCHRONOUS_NORMAL: i64 = 1;
 const SYNCHRONOUS_FULL: i64 = 2;
 const PAST_STALE: Duration = Duration::from_secs(STALE_AFTER.as_secs() + 1);
+const PAST_ORPHANED: Duration = Duration::from_secs(ORPHANED_AFTER.as_secs() + 1);
 const NESTED_DIR: &str = "a/b";
 const KEPT_FILE: &str = "file";
 const ONE_ROW: ChunkLimits = ChunkLimits {
@@ -81,16 +82,21 @@ fn published_as(
 ) -> (String, LeaseToken) {
     let id = MakimaId::generate().to_string();
     let lease = store.claim(&id, PID, None).unwrap().unwrap();
-    let head = NewSession {
-        id: id.clone(),
+    store
+        .publish_session(&lease, new_session(&id, log_version), records)
+        .unwrap();
+    (id, lease)
+}
+
+fn new_session(id: &str, log_version: u32) -> NewSession {
+    NewSession {
+        id: id.to_owned(),
         cwd: CwdKey::new(CWD),
         parent_id: None,
         model: "{}".to_owned(),
         log_version,
         created_at: 1,
-    };
-    store.publish_session(&lease, head, records).unwrap();
-    (id, lease)
+    }
 }
 
 fn set_phase(store: &SqliteStore, session_id: &str, phase: &str, at: SystemTime) {
@@ -370,7 +376,7 @@ fn sweep_keeps_leases_beaten_while_it_works() {
     let lease = plugin_state_for(&beating, &unpublished);
     let hook_clock = clock.clone();
     *store.chunk_hook.lock_unpoisoned() = Some(Box::new(move || {
-        hook_clock.advance(PAST_STALE);
+        hook_clock.advance(PAST_ORPHANED);
         assert_eq!(beating.heartbeat(&lease).unwrap(), LockBeat::Held);
     }));
 
@@ -886,13 +892,13 @@ fn failing_abandoned_rewrite_leaves_listing_and_claims_working() {
 
 #[test_case(false; "on_open")]
 #[test_case(true; "on_list")]
-fn stale_lease_of_unpublished_session_is_dropped(on_list: bool) {
+fn orphaned_lease_of_unpublished_session_is_dropped(on_list: bool) {
     let dir = tempfile::tempdir().unwrap();
     let clock = ManualClock::default();
     let store = open(dir.path(), &clock);
-    let stale = MakimaId::generate().to_string();
-    store.claim(&stale, PID, None).unwrap().unwrap();
-    clock.advance(PAST_STALE);
+    let orphaned = MakimaId::generate().to_string();
+    store.claim(&orphaned, PID, None).unwrap().unwrap();
+    clock.advance(PAST_ORPHANED);
     let fresh = MakimaId::generate().to_string();
     store.claim(&fresh, PID, None).unwrap().unwrap();
 
@@ -911,7 +917,36 @@ fn stale_lease_of_unpublished_session_is_dropped(on_list: bool) {
             id,
         )
     };
-    assert_eq!((leases(&stale), leases(&fresh)), (0, 1));
+    assert_eq!((leases(&orphaned), leases(&fresh)), (0, 1));
+}
+
+/// An owner that stalls past staleness before its first write, as on a
+/// suspended laptop, keeps its lease and all it wrote while nobody takes the
+/// session over, whatever other makimas open or list meanwhile.
+#[test]
+fn stalled_owner_still_publishes_after_another_store_cleans_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let id = MakimaId::generate().to_string();
+    let lease = plugin_state_for(&store, &id);
+    store
+        .publish_stage(&lease, &id, 0, vec![msg(0, "staged")])
+        .unwrap();
+    clock.advance(PAST_STALE);
+
+    let other = open(dir.path(), &clock);
+    other.list(&ListFilter::default()).unwrap();
+
+    let ack = store
+        .publish_session(
+            &lease,
+            new_session(&id, LOG_FORMAT_VERSION),
+            vec![msg(1, "rest")],
+        )
+        .unwrap();
+    assert_eq!(ack.next_ord, 2);
+    assert_eq!(plugin_rows(&store, &id), 1);
 }
 
 #[test]
