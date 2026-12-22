@@ -520,9 +520,6 @@ pub struct App {
     hints: Watch<HintSnapshot>,
     pub(super) bar_reader: BarReader,
     pub(crate) bar: Watch<BarSnapshot>,
-    /// Hides `provider_scoped` bar items until plugins have caught up with a
-    /// provider change.
-    pub(crate) suppress_provider_items: Arc<AtomicBool>,
     pub(super) toast_reader: ToastReader,
     toasts: Watch<ToastSnapshot>,
     pub(crate) restore_event_tx: Option<makima_agent::EventSender>,
@@ -742,7 +739,6 @@ impl App {
             lua_event_handle,
             hints: Watch::seeded(hint_reader.load_full()),
             bar: Watch::seeded(bar_reader.load_full()),
-            suppress_provider_items: Arc::new(AtomicBool::new(false)),
             keymap_reader,
             hint_reader,
             bar_reader,
@@ -3294,10 +3290,6 @@ impl App {
             return vec![];
         }
 
-        if let Some(root) = &self.root_agent {
-            self.lua_event_handle.dispatch_envelope(root, &envelope);
-        }
-
         let subagent_id = envelope
             .subagent
             .as_ref()
@@ -3600,11 +3592,7 @@ impl App {
         chat.opts = subagent.opts;
         chat.subagent_id = Some(id.clone());
         chat.agent_id = Some(subagent.agent_id);
-        chat.set_restore_target(
-            self.root_agent
-                .as_ref()
-                .map(|root| root.manager().reference(subagent.agent_id)),
-        );
+        chat.set_restore_agent(chat.agent_id);
         chat.parent_agent_id = subagent.parent_agent_id;
         chat.set_started_at_now();
         self.chats.push(chat);
@@ -4259,12 +4247,8 @@ impl App {
         self.overlays_mut().iter_mut().for_each(|o| o.close());
     }
 
-    /// Every poller that feeds the screen, in one place and never in `view`;
-    /// see [`crate::repaint`] for why.
-    pub(crate) fn reconcile_bar(&mut self) -> (u64, Dirty) {
-        let snapshot = self.bar_reader.load_full();
-        let dirty = self.bar.poll(Arc::clone(&snapshot));
-        (snapshot.generation, dirty)
+    pub(crate) fn reconcile_bar(&mut self) -> Dirty {
+        self.bar.poll(self.bar_reader.load_full())
     }
 
     /// What the clock moves in the bar items the last frame placed. An item
@@ -4310,7 +4294,7 @@ impl App {
             | self.mcp_picker.refresh()
             | self.model_picker.refresh()
             | self.hints.poll(self.hint_reader.load_full())
-            | self.bar.poll(self.bar_reader.load_full())
+            | self.reconcile_bar()
             | self.toasts.poll(self.toast_reader.load_full())
             | self.tick_file_picker()
             | self.tick_file_completion()

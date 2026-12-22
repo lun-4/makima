@@ -15,10 +15,13 @@ mod login_ui;
 pub mod orchestration;
 pub(crate) mod plugin_permissions;
 mod provider;
+pub mod provider_usage;
 mod published;
 mod runtime;
 pub mod session_snapshot;
 mod splash;
+mod tool_calls;
+pub mod tool_wake;
 pub mod ui_sink;
 mod wire;
 
@@ -56,7 +59,8 @@ pub use runtime::{CommandArgumentContext, CommandArgumentLifecycle, RestoreItem,
 pub use splash::{
     SPLASH_PULL_TIMEOUT, SplashFrame, SplashPull, SplashRow, SplashStyle, VersionInfo,
 };
-pub use wire::{FrontendSession, Loopback, LuaPort, Surfaces};
+pub use tool_calls::{SessionSource, ToolBodyRequest};
+pub use wire::{FrontendSession, Loopback, LuaPort, RestoreBatch, Surfaces, ToolClickRequest};
 
 pub use api::completion::{
     ActiveAtToken, AtToken, AtTokenStatus, CompletionCtx, ItemSpec, active_at_token,

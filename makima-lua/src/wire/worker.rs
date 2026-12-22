@@ -11,7 +11,7 @@ use makima_agent::{AgentRef, SharedBuf, SnapshotLine};
 use makima_protocol::buffer::{BufferSnapshot, BufferUpdate, diff};
 use makima_protocol::hello::ClientId;
 use makima_protocol::method::{
-    UI_ACTION, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
+    TOOL_REDRAWN, UI_ACTION, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
 };
 use makima_protocol::rpc::{
     CodecError, Message, NO_CLIENT_ATTACHED_CODE, Notification, Request, RequestId, Response,
@@ -32,9 +32,11 @@ use super::convert::{wire_lines, wire_picker};
 use super::surface::{AttachedRenderer, Pushed, any_changed};
 use super::views::Attached;
 use super::{
-    ClientPacket, HostEnd, InProcess, Packet, Tasks, encode_error, encode_notification, next_done,
+    ClientPacket, HostEnd, Packet, Tasks, encode_error, encode_notification, next_done,
     unknown_method,
 };
+use crate::provider_usage::{Fetched, UsageService};
+use crate::tool_wake::admit_tool_wake;
 use crate::{FloatConfig, PickerResult, UiAction, UiReply, WinCommand, WinEvent, WinView};
 
 /// Changes within one interval travel as one diff, so a plugin that appends
@@ -58,6 +60,7 @@ pub(super) struct Worker {
     surfaces: Vec<Box<dyn Pushed>>,
     next_push: Instant,
     bridge: HostBridge,
+    usage: UsageService,
     _renderer: AttachedRenderer,
 }
 
@@ -87,6 +90,7 @@ enum Wake {
     Client(ClientPacket),
     Disconnected,
     FeedEnded,
+    UsageFetched(Fetched),
     SurfaceChanged,
 }
 
@@ -101,11 +105,15 @@ impl Worker {
             pushed,
             toasts,
             events,
+            provider_stale,
+            own_theme,
         } = host.into();
+        let out = Outbound(out);
+        let redrawn = out.clone();
         Self {
             actions,
             client,
-            out: Outbound(out),
+            out,
             last_request: 0,
             last_window: 0,
             pending: HashMap::new(),
@@ -113,7 +121,12 @@ impl Worker {
             feeds: Tasks::new(),
             surfaces: pushed,
             next_push: Instant::now(),
-            bridge: HostBridge::new(events),
+            usage: UsageService::new(events.clone(), provider_stale),
+            bridge: HostBridge::new(events, own_theme, move |body| {
+                if let Err(error) = redrawn.notify(TOOL_REDRAWN, &body) {
+                    tracing::error!(%error, id = body.id, "a redrawn body did not encode");
+                }
+            }),
             _renderer: AttachedRenderer::attach(toasts),
         }
     }
@@ -121,17 +134,21 @@ impl Worker {
     /// Serves the client until it or the host is gone, then nobody.
     #[cfg(test)]
     pub(super) async fn serve(self) {
-        decline(self.converse().await).await;
+        self.converse().await.serve().await;
     }
 
     /// Takes `self`, so all pending replies and windows are dropped on return.
-    pub(super) async fn converse(mut self) -> flume::Receiver<UiAction> {
+    pub(super) async fn converse(mut self) -> Alone {
         loop {
             let handled = match self.next_wake().await {
                 Wake::Action(action) => self.on_action(action).await,
                 Wake::Client(packet) => self.on_packet(packet).await,
                 Wake::Disconnected => break,
                 Wake::FeedEnded => Ok(()),
+                Wake::UsageFetched(fetched) => {
+                    self.usage.complete(fetched);
+                    Ok(())
+                }
                 Wake::SurfaceChanged => {
                     self.next_push = Instant::now() + UPDATE_INTERVAL;
                     self.push_surfaces()
@@ -142,7 +159,10 @@ impl Worker {
                 break;
             }
         }
-        self.actions
+        Alone {
+            actions: self.actions,
+            usage: self.usage,
+        }
     }
 
     async fn next_wake(&mut self) -> Wake {
@@ -152,6 +172,7 @@ impl Worker {
             feeds,
             surfaces,
             next_push,
+            usage,
             ..
         } = self;
         or(
@@ -169,10 +190,13 @@ impl Worker {
                         .map_or(Wake::Disconnected, Wake::Action)
                 },
                 or(
-                    async {
-                        next_done(feeds).await;
-                        Wake::FeedEnded
-                    },
+                    or(
+                        async {
+                            next_done(feeds).await;
+                            Wake::FeedEnded
+                        },
+                        async { Wake::UsageFetched(usage.next_fetched().await) },
+                    ),
                     async {
                         Timer::at(*next_push).await;
                         any_changed(surfaces).await;
@@ -195,17 +219,18 @@ impl Worker {
     }
 
     async fn on_action(&mut self, action: UiAction) -> Result<(), CodecError> {
+        let action = match serve_action(action, &mut self.usage) {
+            Some(action) => action,
+            None => return self.push_surfaces(),
+        };
         // An action can name what was published before it: a menu its bar
-        // item, a `ProviderUsageAck` the bars' generation.
+        // item.
         self.push_surfaces()?;
         match action {
-            action @ (UiAction::ToolWake { .. }
+            // `serve_action` took these.
+            UiAction::ToolWake { .. }
             | UiAction::UsageFetch { .. }
-            | UiAction::ProviderUsageAck(_)) => {
-                self.out
-                    .send(Packet::InProcess(InProcess::WorkerInternal(action)));
-                Ok(())
-            }
+            | UiAction::ProviderUsageAck(_) => Ok(()),
             UiAction::OpenWin {
                 buf,
                 config,
@@ -311,11 +336,11 @@ impl Worker {
             content,
         };
         let id = self.next_request();
-        self.out.send(Packet::InProcess(InProcess::EditorTarget {
+        self.out.send(Packet::EditorTarget {
             request: id.clone(),
             target,
             path,
-        }));
+        });
         self.request_as(
             id,
             &ui::UiAction::OpenEditor(request),
@@ -400,7 +425,7 @@ impl Worker {
 
     fn on_request(&mut self, request: Request) -> Result<(), CodecError> {
         let (id, method) = (request.id.clone(), request.method.clone());
-        let Some(answer) = answer_request(&self.bridge.host, request)? else {
+        let Some(answer) = answer_request(&self.bridge, request)? else {
             let refusal = encode_error(id, unknown_method(&method))?;
             self.out.send(Packet::Line(refusal));
             return Ok(());
@@ -439,11 +464,25 @@ impl Worker {
             }
             _ => {
                 if let Some(call) = HostCall::decode(notification, attached)? {
-                    self.bridge.perform(call);
+                    self.perform(call);
                 }
             }
         }
         Ok(())
+    }
+
+    fn perform(&mut self, call: HostCall) {
+        let focused = match &call {
+            HostCall::Views(sessions) => sessions
+                .iter()
+                .find(|session| session.view.focused)
+                .map(|session| (session.view.session_id.clone(), session.provider.clone())),
+            _ => None,
+        };
+        self.bridge.perform(call);
+        if let Some((session, provider)) = focused {
+            self.usage.follow(&session, provider);
+        }
     }
 
     async fn on_response(&mut self, response: Response) {
@@ -491,10 +530,47 @@ impl Worker {
     }
 }
 
-/// Without a client, every action is dropped as it comes, so its caller fails
-/// at once.
-pub(super) async fn decline(actions: flume::Receiver<UiAction>) {
-    while actions.recv_async().await.is_ok() {}
+/// Carries out an action that needs no client, and hands any other back.
+fn serve_action(action: UiAction, usage: &mut UsageService) -> Option<UiAction> {
+    match action {
+        UiAction::ToolWake {
+            root,
+            message,
+            fence,
+            after,
+            plugin,
+            generation,
+        } => admit_tool_wake(&root, message, fence, after, &plugin, generation),
+        UiAction::UsageFetch { force, reply_tx } => usage.fetch(force, reply_tx),
+        UiAction::ProviderUsageAck(ack) => usage.acknowledge(ack),
+        action => return Some(action),
+    }
+    None
+}
+
+/// A worker whose client is gone. An action that needs one is dropped as it
+/// comes, so its caller fails at once.
+pub(super) struct Alone {
+    actions: flume::Receiver<UiAction>,
+    usage: UsageService,
+}
+
+impl Alone {
+    /// Serves until the host is gone.
+    pub(super) async fn serve(mut self) {
+        loop {
+            let wake = or(async { Ok(self.actions.recv_async().await) }, async {
+                Err(self.usage.next_fetched().await)
+            })
+            .await;
+            match wake {
+                Ok(Ok(action)) => drop(serve_action(action, &mut self.usage)),
+                Ok(Err(_)) => break,
+                Err(fetched) => self.usage.complete(fetched),
+            }
+        }
+        self.usage.shutdown();
+    }
 }
 
 /// Where the agent that asked would find {path}, like the TUI resolves it.

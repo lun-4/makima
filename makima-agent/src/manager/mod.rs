@@ -205,6 +205,13 @@ impl GraphEvents {
         let manager = AgentManagerHandle(self.manager.upgrade()?);
         Some((manager.reference(agent_id), event))
     }
+
+    /// The next event already emitted.
+    pub fn try_recv(&self) -> Option<(AgentRef, ActorEvent)> {
+        let (agent_id, event) = self.events.try_recv().ok()?;
+        let manager = AgentManagerHandle(self.manager.upgrade()?);
+        Some((manager.reference(agent_id), event))
+    }
 }
 
 impl AgentManagerHandle {

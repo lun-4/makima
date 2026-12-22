@@ -268,6 +268,12 @@ impl BarWriterHandle {
     pub fn publish(&self, items: Vec<BarEntry>) {
         self.0.publish(items.into_iter().map(Arc::new).collect());
     }
+
+    /// Like the worker while plugins catch up with a provider change.
+    pub fn publish_stale(&self, items: Vec<BarEntry>) {
+        self.0
+            .publish_stale(items.into_iter().map(Arc::new).collect());
+    }
 }
 
 pub fn bar_writer_pair() -> (BarWriterHandle, BarReader) {

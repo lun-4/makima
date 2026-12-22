@@ -1,23 +1,28 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use makima_agent::session::SessionEventPump;
 use makima_agent::test_util::MockBackend;
 use makima_agent::tools::ToolRegistry;
-use makima_agent::{AgentId, AgentLimits, AgentManagerHandle, AgentRef};
+use makima_agent::{AgentId, AgentLimits, AgentManagerHandle, AgentRef, Envelope, EventSender};
 use makima_config::ClockFormat;
 use makima_domain::{ModelId, ModelSelection, ModelSettings};
 use makima_providers::ModelReport;
+use makima_providers::provider::unconfigured;
 use serde_json::{Value, json};
 use test_case::test_case;
 
 use super::*;
 use crate::bundle::BUNDLE;
+use crate::provider_usage::{
+    ProviderAuthGeneration, ProviderIdentity, ProviderInstanceGeneration, UsageSource,
+};
 use crate::runtime::Request;
 use crate::test_support::{HANG_GUARD, hostless_handle, poll_until};
 use crate::{
     AGENT_VIEW_CHANGED, AgentView, CompletionCtx, HostNotice, ItemSpec, MessageLabel,
     MessageLabelAgent, MessageLabelContext, NoticeLevel, PickerEvent, RetryView,
-    SESSION_VIEW_CHANGED, SessionView,
+    SESSION_VIEW_CHANGED, SessionSource, SessionView, ToolBodyRequest,
 };
 
 const SESSION: &str = "session";
@@ -102,18 +107,45 @@ fn root() -> (AgentManagerHandle, AgentRef) {
     (manager, root)
 }
 
+fn body(clicks: Vec<usize>) -> ToolBodyRequest {
+    ToolBodyRequest {
+        id: TOOL.into(),
+        agent: None,
+        clicks,
+        theme: 0,
+    }
+}
+
+fn click(row: usize, clicks: Vec<usize>) -> ToolClickRequest {
+    ToolClickRequest {
+        row,
+        body: body(clicks),
+        detached: false,
+    }
+}
+
+/// Opens a session whose stream the returned sender feeds.
+fn open(port: &LuaPort, root: &AgentRef) -> flume::Sender<Envelope> {
+    let (stream, raw) = flume::unbounded();
+    let events = SessionEventPump::new(raw);
+    port.session_opened(SESSION.into(), SessionSource::new(root.clone(), &events));
+    stream
+}
+
 #[test]
 fn posts_reach_the_host_in_order() {
     let fixture = Fixture::new();
     let port = &fixture.port;
     let (sent, agent) = (notice(), AgentId::generate());
-    let (manager, _) = root();
+    let (manager, root) = root();
     port.notify(SESSION.into(), sent.clone());
     port.session_closed(SESSION.into(), vec![agent]);
     port.chat_closed(agent);
-    port.request_click(TOOL.into(), 0);
-    port.request_click(TOOL.into(), 3);
-    port.observe_agents(&manager);
+    let (stream, _received) = flume::unbounded();
+    for row in [0, 3] {
+        port.click_tool(click(row, Vec::new()), EventSender::new(stream.clone()));
+    }
+    open(port, &root);
     port.fire_autocmd(EVENT, json!({ "n": 1, "nested": [null, COST] }));
     port.set_version("1.0", Some("1.1"));
     port.set_clock_format(ClockFormat::Hour12);
@@ -135,7 +167,9 @@ fn posts_reach_the_host_in_order() {
             matches!(next(), Request::ClickTool { tool_use_id, row, fallback: None } if tool_use_id == TOOL && row == clicked)
         );
     }
-    assert!(matches!(next(), Request::ObserveAgents(seen) if seen.same_manager(&manager)));
+    assert!(
+        matches!(next(), Request::ObserveAgents { manager: seen, .. } if seen.same_manager(&manager))
+    );
     assert_eq!(
         fixture.next_autocmd(),
         (
@@ -333,10 +367,14 @@ fn calls_fail_at_once_after_the_host_went() {
     );
     assert!(port.request_splash_frame(1, 1, 0.0, 0.0).is_none());
     let restoring = Arc::new(AtomicBool::new(true));
-    port.send_restore_complete(Arc::clone(&restoring));
+    port.request_tool_body(
+        body(Vec::new()),
+        EventSender::new(flume::unbounded().0),
+        Some(RestoreBatch::new(Arc::clone(&restoring))),
+    );
     assert!(
-        restoring.load(Ordering::Relaxed),
-        "nobody restored anything"
+        !restoring.load(Ordering::Relaxed),
+        "a request that nobody takes is over"
     );
 }
 
@@ -368,6 +406,15 @@ fn session(title: &str, manager: &AgentManagerHandle, agents: &[AgentId]) -> Fro
             })
             .collect(),
         manager: manager.clone(),
+        provider: UsageSource {
+            provider: unconfigured(),
+            identity: ProviderIdentity::new(
+                ProviderInstanceGeneration(0),
+                ProviderAuthGeneration(0),
+            ),
+            model: ModelId::new(LABEL, LABEL),
+            display_name: LABEL.into(),
+        },
         runtime: 0,
     }
 }

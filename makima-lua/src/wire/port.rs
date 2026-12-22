@@ -2,26 +2,33 @@
 //! protocol in the order it was made, except for what [`InProcessCall`]
 //! names, which keeps its place among the others.
 
-use std::sync::atomic::AtomicBool;
+#[cfg(debug_assertions)]
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+#[cfg(debug_assertions)]
+use makima_agent::AgentEvent;
 use makima_agent::agent::PromptSlotSource;
 use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::tools::ToolRegistry;
-use makima_agent::{AgentId, AgentManagerHandle, AgentRef, Envelope, EventSender, ModeRegistry};
-use makima_config::ClockFormat;
+use makima_agent::{AgentId, EventSender, ModeRegistry};
+use makima_config::{ClockFormat, ToolOutputLines};
 use makima_domain::LockExt;
 use serde_json::Value;
 
-use super::call::{HostBridge, HostCall, HostRequest, InProcessCall};
+use super::call::{
+    BodyReceiver, HostCall, HostRequest, InProcessCall, RestoreBatch, ToolClickRequest,
+};
+#[cfg(debug_assertions)]
+use super::call::{ClickedChats, HostBridge};
+use super::convert::wire_appearance;
 use super::views::FrontendSession;
-use crate::agent_autocmd::agent_event;
 use crate::orchestration::{OrchestrationServices, TrustedTarget};
 use crate::runtime::SplashFrameRequest;
+use crate::tool_calls::{SessionSource, ToolBodyRequest};
 use crate::{
     CompletionCtx, EventHandle, HostNotice, ItemSpec, MessageLabel, MessageLabelContext,
-    PickerEvent, ProviderUsageInvalidation, ProviderUsageSnapshot, RestoreItem, SplashFrame,
-    ToastEvent,
+    PickerEvent, SplashFrame, ToastEvent,
 };
 
 /// The frontend's end of a plugin host. Calls return at once; the three that
@@ -40,7 +47,10 @@ enum Route {
     /// Performs each call on the calling thread, for tests that look at the
     /// host right after it. Calls still pass the codec.
     #[cfg(debug_assertions)]
-    Direct(Arc<Mutex<HostBridge>>),
+    Direct {
+        bridge: Arc<Mutex<HostBridge>>,
+        clicked: ClickedChats,
+    },
 }
 
 /// The one sender of a client's calls. The client takes it out when it ends,
@@ -107,15 +117,34 @@ impl Drop for CallInbox {
 
 pub(super) enum PortMessage {
     Call(HostCall),
+    Click {
+        click: ToolClickRequest,
+        event_tx: EventSender,
+    },
     Request(HostRequest),
 }
 
 impl LuaPort {
     #[cfg(debug_assertions)]
     pub(crate) fn direct(host: EventHandle) -> Self {
+        let clicked = ClickedChats::default();
+        let chats = clicked.clone();
+        let bridge = HostBridge::new(host.clone(), false, move |redrawn| chats.redrawn(redrawn));
         Self {
-            shared: host.clone(),
-            route: Route::Direct(Arc::new(Mutex::new(HostBridge::new(host)))),
+            shared: host,
+            route: Route::Direct {
+                bridge: Arc::new(Mutex::new(bridge)),
+                clicked,
+            },
+        }
+    }
+
+    /// Makes the host know a tool call that no session of it made.
+    #[cfg(debug_assertions)]
+    pub fn log_tool_event_for_test(&self, event: &AgentEvent) {
+        if let Route::Direct { bridge, .. } = &self.route {
+            let bridge = bridge.lock_unpoisoned();
+            bridge.calls.loose.record(event, &HashMap::new());
         }
     }
 
@@ -129,15 +158,19 @@ impl LuaPort {
         match &self.route {
             Route::Wire(queue) => queue.send(message),
             #[cfg(debug_assertions)]
-            Route::Direct(bridge) => {
+            Route::Direct { bridge, clicked } => {
                 let mut bridge = bridge.lock_unpoisoned();
                 match message {
+                    PortMessage::Click { click, event_tx } => {
+                        clicked.clicked(click.body.agent, event_tx);
+                        bridge.perform(HostCall::ToolClick(click))
+                    }
                     PortMessage::Call(call) => bridge.perform(
                         call.into_packet()
                             .and_then(HostCall::from_packet)
                             .expect("a call survives the codec"),
                     ),
-                    PortMessage::Request(request) => request.ask(&bridge.host),
+                    PortMessage::Request(request) => request.ask(&bridge),
                 }
             }
         }
@@ -186,7 +219,7 @@ impl LuaPort {
         match &self.route {
             Route::Wire(queue) => queue.is_closed(),
             #[cfg(debug_assertions)]
-            Route::Direct(bridge) => bridge.lock_unpoisoned().host.is_disconnected(),
+            Route::Direct { bridge, .. } => bridge.lock_unpoisoned().host.is_disconnected(),
         }
     }
 
@@ -203,12 +236,6 @@ impl LuaPort {
     /// See [`EventHandle::chat_closed`].
     pub fn chat_closed(&self, agent: AgentId) {
         self.call(HostCall::ChatClosed { agent });
-    }
-
-    /// `row` is the 1-based line in the tool's live buffer, 0 for clicks
-    /// outside it (header line etc.).
-    pub fn request_click(&self, tool_use_id: String, row: usize) {
-        self.call(HostCall::ToolClick { tool_use_id, row });
     }
 
     pub fn fire_autocmd(&self, event: &str, data: Value) {
@@ -260,6 +287,12 @@ impl LuaPort {
         self.call(HostCall::Views(sessions));
     }
 
+    /// Answers once the host has every call made so far, or closes when it is
+    /// gone.
+    pub fn sync(&self) -> Option<flume::Receiver<()>> {
+        self.request(|reply| HostRequest::Sync { reply })
+    }
+
     /// `@`-completion candidates from every registered source; empty when no
     /// host is connected. Blocks until the host answers or is gone.
     pub fn collect_completion_items(&self, ctx: &CompletionCtx) -> Vec<ItemSpec> {
@@ -296,61 +329,60 @@ impl LuaPort {
         })
     }
 
-    pub fn request_restore(&self, item: RestoreItem, event_tx: EventSender) {
-        self.call_in_process(InProcessCall::Restore { item, event_tx });
-    }
-
-    /// See [`EventHandle::request_click_with_fallback`].
-    pub fn request_click_with_fallback(
+    /// Asks for the body of a finished tool call. It arrives on {event_tx}
+    /// as snapshot events. {batch} hears when the request is over, with or
+    /// without a body.
+    pub fn request_tool_body(
         &self,
-        tool_use_id: String,
-        row: usize,
-        item: RestoreItem,
+        request: ToolBodyRequest,
         event_tx: EventSender,
+        batch: Option<Arc<RestoreBatch>>,
     ) {
-        self.call_in_process(InProcessCall::ClickOrRestore {
-            tool_use_id,
-            row,
-            item,
+        let receiver = BodyReceiver {
+            id: request.id.clone(),
+            theme: request.theme,
             event_tx,
-        });
+            batch,
+        };
+        self.send(PortMessage::Request(HostRequest::Body {
+            request,
+            receiver,
+        }));
     }
 
-    /// Clears {flag} once every restore item queued so far has finished.
-    pub fn send_restore_complete(&self, flag: Arc<AtomicBool>) {
-        self.call_in_process(InProcessCall::RestoreComplete(flag));
+    /// Clicks a tool call. When its own buffer cannot show what the click
+    /// did, a fresh body arrives on {event_tx}.
+    pub fn click_tool(&self, click: ToolClickRequest, event_tx: EventSender) {
+        self.send(PortMessage::Click { click, event_tx });
     }
 
-    pub fn notify_state_restored(&self, target: AgentRef) {
-        self.call_in_process(InProcessCall::StateRestored(target));
-    }
-
-    /// Fires the autocmd for one envelope the frontend read from {root}'s
-    /// graph.
-    pub fn dispatch_envelope(&self, root: &AgentRef, envelope: &Envelope) {
-        if let Some((event, agent, data)) = agent_event(root, envelope) {
-            self.call_in_process(InProcessCall::AgentAutocmd { event, agent, data });
+    /// How the frontend draws tools: the theme it has installed for this
+    /// process, and {output_lines}.
+    pub fn set_appearance(&self, output_lines: ToolOutputLines) {
+        match wire_appearance(&makima_highlight::current_theme(), output_lines) {
+            Ok(appearance) => {
+                self.call(HostCall::Appearance(Box::new(appearance)));
+            }
+            Err(error) => tracing::warn!(%error, "the appearance does not encode"),
         }
     }
 
-    /// Fires the lifecycle autocmds of every agent in {manager}'s graph.
-    pub fn observe_agents(&self, manager: &AgentManagerHandle) {
-        self.call_in_process(InProcessCall::ObserveAgents(manager.clone()));
+    /// Tells the host of a session before its first turn runs. The host
+    /// fires the autocmds of its agents and finds its tool calls from then on.
+    pub fn session_opened(&self, session_id: String, source: SessionSource) {
+        self.call(HostCall::SessionOpened {
+            session_id,
+            source: Some(Box::new(source)),
+        });
+    }
+
+    /// Lets plugins resume what an opened session had saved.
+    pub fn session_restored(&self, session_id: String) {
+        self.call(HostCall::SessionRestored { session_id });
     }
 
     pub fn install_orchestration_services(&self, services: Arc<dyn OrchestrationServices>) {
         self.call_in_process(InProcessCall::InstallOrchestration(services));
-    }
-
-    pub fn provider_usage_changed(
-        &self,
-        snapshot: ProviderUsageSnapshot,
-        invalidation: Option<ProviderUsageInvalidation>,
-    ) -> bool {
-        self.call_in_process(InProcessCall::ProviderUsage {
-            snapshot,
-            invalidation,
-        })
     }
 
     /// See [`EventHandle::request_splash_frame`].

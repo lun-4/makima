@@ -24,6 +24,18 @@ pub struct ClientNotice {
     pub timeout_ms: Option<u64>,
 }
 
+/// The client opened a session. Sent before its first turn runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionOpened {
+    pub session_id: String,
+}
+
+/// The client shows what a session had saved, so its plugins may resume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRestored {
+    pub session_id: String,
+}
+
 /// The client closed a session and the chats of its agents.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionClosed {

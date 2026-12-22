@@ -1,5 +1,3 @@
-use std::sync::atomic::Ordering;
-
 use crate::click::{ClickTarget, HitTarget, PickerId, ScrollOwner, Surface};
 use crate::components::Overlay;
 use crate::components::bar::{self, BarRows};
@@ -244,7 +242,7 @@ impl App {
         bar::Viewer {
             session: &self.session_key,
             agent: self.chats[render_chat].agent_id,
-            suppress_provider: self.suppress_provider_items.load(Ordering::Acquire),
+            suppress_provider: self.bar.get().is_some_and(|bar| bar.provider_stale),
         }
     }
 

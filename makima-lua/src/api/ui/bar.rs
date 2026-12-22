@@ -133,6 +133,9 @@ pub struct BarEntry {
 pub struct BarSnapshot {
     pub items: Vec<Arc<BarEntry>>,
     pub generation: u64,
+    /// The provider changed, and provider-scoped items may still show the
+    /// last one. They keep their row but are not drawn.
+    pub provider_stale: bool,
 }
 
 /// The frontend's end of the bar items.
@@ -166,7 +169,20 @@ impl BarWriter {
 
     pub(crate) fn publish(&self, items: Vec<Arc<BarEntry>>) {
         let generation = self.generation() + 1;
-        self.0.store(BarSnapshot { items, generation });
+        self.0.store(BarSnapshot {
+            items,
+            generation,
+            provider_stale: false,
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn publish_stale(&self, items: Vec<Arc<BarEntry>>) {
+        self.0.store(BarSnapshot {
+            items,
+            generation: self.generation() + 1,
+            provider_stale: true,
+        });
     }
 }
 

@@ -16,6 +16,7 @@ use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::checkpoint::CheckpointPublication;
 use serde_json::json;
 
+use crate::agent_autocmd::ToolEvents;
 use crate::api::completion::{CompletionCtx, ItemSpec};
 use crate::api::fs::{FsBackend, RealFs};
 use crate::api::keymap::KeymapReader;
@@ -37,7 +38,7 @@ use crate::plugin_permissions::{PluginPermissions, load_plugin_permissions};
 use crate::runtime::{
     self, ClickFallback, CommandArgumentContext, CommandArgumentLifecycle,
     CommandArgumentLifecycleRequest, CommandArgumentRequest, Lane, LuaThread, Request,
-    RequestLanes, RestoreItem, SplashFrameRequest,
+    RequestLanes, RestoreItem, RestoreReply, RestoreSink, SplashFrameRequest,
 };
 use crate::splash::{SPLASH_PULL_TIMEOUT, SplashFrame, SplashPull};
 use crate::ui_sink::HostUi;
@@ -836,7 +837,12 @@ impl EventHandle {
     }
 
     pub fn request_restore(&self, item: RestoreItem, event_tx: makima_agent::EventSender) {
-        self.post(Request::RestoreToolAsync { item, event_tx });
+        let sink = RestoreReply::emit_on(&item, event_tx);
+        self.restore_into(item, sink);
+    }
+
+    pub(crate) fn restore_into(&self, item: RestoreItem, sink: RestoreSink) {
+        self.post(Request::RestoreToolAsync { item, sink });
     }
 
     /// Runs the `on_click` of the bar item with {id}.
@@ -890,10 +896,21 @@ impl EventHandle {
         item: RestoreItem,
         event_tx: makima_agent::EventSender,
     ) {
+        let sink = RestoreReply::emit_on(&item, event_tx);
+        self.click_or_restore(tool_use_id, row, item, sink);
+    }
+
+    pub(crate) fn click_or_restore(
+        &self,
+        tool_use_id: String,
+        row: usize,
+        item: RestoreItem,
+        sink: RestoreSink,
+    ) {
         self.post(Request::ClickTool {
             tool_use_id,
             row,
-            fallback: Some(Box::new(ClickFallback { item, event_tx })),
+            fallback: Some(Box::new(ClickFallback { item, sink })),
         });
     }
 
@@ -929,7 +946,19 @@ impl EventHandle {
 
     /// Fires the lifecycle autocmds of every agent in {manager}'s graph.
     pub fn observe_agents(&self, manager: &AgentManagerHandle) {
-        self.post(Request::ObserveAgents(manager.clone()));
+        self.post(Request::ObserveAgents {
+            manager: manager.clone(),
+            tools: None,
+        });
+    }
+
+    /// Like [`Self::observe_agents`], with the tool and compaction events of
+    /// the session's own stream in their place among the others.
+    pub(crate) fn observe_session(&self, tools: ToolEvents) {
+        self.post(Request::ObserveAgents {
+            manager: tools.root.manager(),
+            tools: Some(tools),
+        });
     }
 
     /// Asks {label}'s policy for the label of {ctx} without waiting for the

@@ -1,18 +1,15 @@
-use makima_agent::SubmitWhen;
-use makima_agent::actor::TurnAdmissionOptions;
-use makima_agent::{AgentInput, TurnOrigin, TurnProvenance};
 use makima_lua::ui_sink::UiSink;
 use makima_lua::{NoticeLevel, UiAction};
 
 use crate::app::Notice;
 use crate::command_runtime::CLOSED_TARGET_ERR;
-use crate::components::ExitRequest;
 
 use crate::terminal;
 
 use super::EventLoop;
 
 const UNHANDLED_NOTICE: &str = "unhandled notice";
+const WORKER_ACTION: &str = "an action the worker handles reached the frontend";
 
 impl UiSink for EventLoop<'_> {
     /// The TUI shows notices only through a `makima.notify` handler, so one
@@ -28,49 +25,9 @@ impl UiSink for EventLoop<'_> {
 
     fn render(&mut self, action: UiAction) {
         match action {
-            UiAction::ToolWake {
-                root,
-                message,
-                fence,
-                after,
-                plugin,
-                generation,
-            } => {
-                // The regular mailbox is consulted before plugin continuations.
-                let _ = self.start_mailbox_runs();
-                if let Some(rt) = self.sessions.iter().find(|rt| {
-                    let (manager, id) = rt.handles.manager_and_root();
-                    root.id() == id && manager.same_manager(&root.manager())
-                }) && rt.quiescent()
-                    && !rt.lock_lost
-                    && rt.app.exit_request == ExitRequest::None
-                    && let Ok(actor) = root.manager().actor(root.id())
-                {
-                    let _ = actor.submit(
-                        AgentInput {
-                            message,
-                            images: Vec::new(),
-                            preamble: Vec::new(),
-                            prompt: None,
-                        },
-                        None,
-                        String::new(),
-                        TurnAdmissionOptions {
-                            when: SubmitWhen::After {
-                                turn: after,
-                                tool_fence: Some(fence),
-                            },
-                            provenance: TurnProvenance {
-                                origin: TurnOrigin::Plugin,
-                                plugin: Some(plugin.to_string()),
-                                plugin_generation: Some(generation),
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
+            UiAction::ToolWake { .. }
+            | UiAction::UsageFetch { .. }
+            | UiAction::ProviderUsageAck(_) => tracing::error!("{WORKER_ACTION}"),
             UiAction::Notice { text, level } => self.notify(text, level),
             UiAction::MessageLabelChanged(label) => {
                 for session in &mut self.sessions {
@@ -127,12 +84,6 @@ impl UiSink for EventLoop<'_> {
             }
             UiAction::Session { req, reply_tx } => {
                 self.handle_session_request(req, reply_tx);
-            }
-            UiAction::ProviderUsageAck(ack) => {
-                self.handle_provider_usage_ack(ack);
-            }
-            UiAction::UsageFetch { force, reply_tx } => {
-                self.request_provider_usage(force, reply_tx);
             }
             UiAction::WinSaveView { reply_tx } => {
                 let _ = reply_tx.send(self.focused_app().win_view());

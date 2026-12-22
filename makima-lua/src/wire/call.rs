@@ -1,48 +1,54 @@
 //! The calls behind a frontend's port: their protocol messages, and how the
 //! worker performs them on the live host.
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use futures::future::LocalBoxFuture;
-use makima_agent::{AgentId, AgentManagerHandle, AgentRef, EventSender};
+use makima_agent::{AgentId, EventSender};
 use makima_config::ClockFormat;
+use makima_domain::LockExt;
 use makima_protocol::frontend::{
-    Autocmd, ChatClosed, ClockFormatParams, LabelResult, SessionClosed, VersionInfo,
+    Autocmd, ChatClosed, ClockFormatParams, LabelResult, SessionClosed, SessionOpened,
+    SessionRestored, VersionInfo,
 };
 use makima_protocol::key::KeymapPress;
 use makima_protocol::method::{
-    AUTOCMD, BAR_CLICK, CHAT_CLOSED, CLOCK_FORMAT, KEYMAP_PRESS, MESSAGE_LABEL, NOTIFY,
-    PICKER_EVENT, REFERENCES_EXPAND, REFERENCES_LIST, SESSION_CLOSED, TOAST_EVENT, TOOL_CLICK,
-    VERSION, VIEWS,
+    APPEARANCE, AUTOCMD, BAR_CLICK, CHAT_CLOSED, CLOCK_FORMAT, KEYMAP_PRESS, MESSAGE_LABEL, NOTIFY,
+    PICKER_EVENT, REFERENCES_EXPAND, REFERENCES_LIST, SESSION_CLOSED, SESSION_OPENED,
+    SESSION_RESTORED, SYNC, TOAST_EVENT, TOOL_BODY, TOOL_CLICK, VERSION, VIEWS,
 };
 use makima_protocol::reference::{
     EXPANSION_REFUSED_CODE, ExpandParams, Expansion, ReferenceList, ReferenceListParams,
 };
 use makima_protocol::rpc::{
-    CodecError, INTERNAL_ERROR, Message, Notification, Request as RpcRequest, RequestId, Response,
-    RpcError,
+    CodecError, INTERNAL_ERROR, INVALID_PARAMS, Message, Notification, Request as RpcRequest,
+    RequestId, Response, RpcError,
 };
 use makima_protocol::status::{BarClick, ToastEventParams};
-use makima_protocol::tool::ToolClick;
+use makima_protocol::tool::{Appearance, ToolBody, ToolBodyParams, ToolClick, ToolRedrawn};
 use makima_protocol::ui::PickerEventParams;
 use serde::Serialize;
 use serde_json::{Value, from_value};
 
 use super::convert::{
-    click_row, click_target, clock_format, host_notice, label_request, wire_clock_format,
-    wire_label, wire_notice,
+    appearance, click_row, click_rows, click_target, click_targets, clock_format, host_notice,
+    label_request, wire_clock_format, wire_label, wire_notice,
 };
 use super::views::{Attached, FrontendSession, ViewPublisher, decode_views, encode_views};
 use super::{ClientPacket, encode_error, encode_notification, encode_result};
+use crate::agent_autocmd::ToolEvents;
 use crate::orchestration::{OrchestrationServices, TrustedTarget};
-use crate::runtime::{Request, SplashFrameRequest};
+use crate::runtime::{Request, RestoreReply, RestoreSink, SplashFrameRequest};
+use crate::tool_calls::{SessionSource, ToolBodyRequest, ToolCalls};
 use crate::{
     CompletionCtx, EventHandle, HostNotice, ItemSpec, MessageLabel, MessageLabelContext,
-    PickerEvent, ProviderUsageInvalidation, ProviderUsageSnapshot, RestoreItem, ToastEvent,
+    PickerEvent, ToastEvent,
 };
 
 const HOST_STOPPED: &str = "the plugin host stopped";
+const UNKNOWN_CALL: &str = "no finished tool call with this id has a body to draw";
 
 /// A call without an answer.
 pub(super) enum HostCall {
@@ -57,10 +63,15 @@ pub(super) enum HostCall {
     ChatClosed {
         agent: AgentId,
     },
-    ToolClick {
-        tool_use_id: String,
-        row: usize,
+    SessionOpened {
+        session_id: String,
+        source: Option<Box<SessionSource>>,
     },
+    SessionRestored {
+        session_id: String,
+    },
+    Appearance(Box<Appearance>),
+    ToolClick(ToolClickRequest),
     Autocmd {
         event: String,
         data: Value,
@@ -92,36 +103,88 @@ pub(super) enum HostCall {
 /// Calls that still skip the protocol, because they carry live objects of
 /// this process. This has to be empty before worker and client can split.
 pub(super) enum InProcessCall {
-    Restore {
-        item: RestoreItem,
-        event_tx: EventSender,
-    },
-    ClickOrRestore {
-        tool_use_id: String,
-        row: usize,
-        item: RestoreItem,
-        event_tx: EventSender,
-    },
-    RestoreComplete(Arc<AtomicBool>),
-    StateRestored(AgentRef),
-    /// What a tool call of a live agent did.
-    AgentAutocmd {
-        event: &'static str,
-        agent: AgentRef,
-        data: Value,
-    },
-    ObserveAgents(AgentManagerHandle),
     InstallOrchestration(Arc<dyn OrchestrationServices>),
-    /// Belongs inside the worker, next to `ProviderUsageAck`.
-    ProviderUsage {
-        snapshot: ProviderUsageSnapshot,
-        invalidation: Option<ProviderUsageInvalidation>,
-    },
     SplashFrame(SplashFrameRequest),
+}
+
+/// A click on a tool call.
+pub struct ToolClickRequest {
+    /// Row 0 is the header. Without a finished body to draw again, `clicks`
+    /// is empty.
+    pub row: usize,
+    pub body: ToolBodyRequest,
+    /// Nobody follows the call's own buffer any more, so only a fresh body
+    /// can show what the click did.
+    pub detached: bool,
+}
+
+/// Clears its flag once the last request that holds it is done, answered or
+/// not.
+pub struct RestoreBatch(Arc<AtomicBool>);
+
+impl RestoreBatch {
+    pub fn new(restoring: Arc<AtomicBool>) -> Arc<Self> {
+        Arc::new(Self(restoring))
+    }
+}
+
+impl Drop for RestoreBatch {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Where the body of a call goes, as [`AgentEvent::ToolSnapshot`] and
+/// [`AgentEvent::ToolHeaderSnapshot`].
+///
+/// [`AgentEvent::ToolSnapshot`]: makima_agent::AgentEvent::ToolSnapshot
+/// [`AgentEvent::ToolHeaderSnapshot`]: makima_agent::AgentEvent::ToolHeaderSnapshot
+pub(super) struct BodyReceiver {
+    pub(super) id: String,
+    pub(super) theme: u64,
+    pub(super) event_tx: EventSender,
+    pub(super) batch: Option<Arc<RestoreBatch>>,
+}
+
+impl BodyReceiver {
+    pub(super) fn receive(self, reply: RestoreReply) {
+        reply.emit(&self.id, Some(self.theme), &self.event_tx);
+        drop(self.batch);
+    }
+}
+
+/// Where the bodies go that clicks drew again: one stream per chat, the one
+/// its last click named.
+#[derive(Clone, Default)]
+pub(super) struct ClickedChats(Arc<Mutex<HashMap<Option<AgentId>, EventSender>>>);
+
+impl ClickedChats {
+    pub(super) fn clicked(&self, agent: Option<AgentId>, event_tx: EventSender) {
+        self.0.lock_unpoisoned().insert(agent, event_tx);
+    }
+
+    pub(super) fn redrawn(&self, redrawn: ToolRedrawn) {
+        let ToolRedrawn {
+            id,
+            agent,
+            theme,
+            body,
+        } = redrawn;
+        if let Some(event_tx) = self.0.lock_unpoisoned().get(&agent) {
+            RestoreReply::from(body).emit(&id, Some(theme), event_tx);
+        }
+    }
 }
 
 /// A call with an answer. Dropping `reply` is how it fails.
 pub(super) enum HostRequest {
+    Sync {
+        reply: flume::Sender<()>,
+    },
+    Body {
+        request: ToolBodyRequest,
+        receiver: BodyReceiver,
+    },
     Completions {
         ctx: CompletionCtx,
         reply: flume::Sender<Vec<ItemSpec>>,
@@ -147,11 +210,35 @@ impl HostCall {
                 encode_notification(SESSION_CLOSED, &SessionClosed { session_id, agents })?
             }
             Self::ChatClosed { agent } => encode_notification(CHAT_CLOSED, &ChatClosed { agent })?,
-            Self::ToolClick { tool_use_id, row } => encode_notification(
+            Self::SessionOpened { session_id, source } => {
+                return Ok(ClientPacket::Line {
+                    line: encode_notification(SESSION_OPENED, &SessionOpened { session_id })?,
+                    attached: source.map(Attached::Session),
+                });
+            }
+            Self::SessionRestored { session_id } => {
+                encode_notification(SESSION_RESTORED, &SessionRestored { session_id })?
+            }
+            Self::Appearance(appearance) => encode_notification(APPEARANCE, &appearance)?,
+            Self::ToolClick(ToolClickRequest {
+                row,
+                body:
+                    ToolBodyRequest {
+                        id,
+                        agent,
+                        clicks,
+                        theme,
+                    },
+                detached,
+            }) => encode_notification(
                 TOOL_CLICK,
                 &ToolClick {
-                    id: tool_use_id,
+                    id,
                     target: click_target(row),
+                    agent,
+                    clicks: click_targets(clicks),
+                    detached,
+                    theme,
                 },
             )?,
             Self::Autocmd { event, data } => {
@@ -234,12 +321,40 @@ impl HostCall {
                 let ChatClosed { agent } = from_value(params)?;
                 Self::ChatClosed { agent }
             }
-            TOOL_CLICK => {
-                let ToolClick { id, target } = from_value(params)?;
-                Self::ToolClick {
-                    tool_use_id: id,
-                    row: click_row(target),
+            SESSION_OPENED => {
+                let SessionOpened { session_id } = from_value(params)?;
+                Self::SessionOpened {
+                    session_id,
+                    source: match attached {
+                        Some(Attached::Session(source)) => Some(source),
+                        Some(Attached::KeymapTarget(_) | Attached::ViewSources(_)) | None => None,
+                    },
                 }
+            }
+            SESSION_RESTORED => {
+                let SessionRestored { session_id } = from_value(params)?;
+                Self::SessionRestored { session_id }
+            }
+            APPEARANCE => Self::Appearance(from_value(params)?),
+            TOOL_CLICK => {
+                let ToolClick {
+                    id,
+                    target,
+                    agent,
+                    clicks,
+                    detached,
+                    theme,
+                } = from_value(params)?;
+                Self::ToolClick(ToolClickRequest {
+                    row: click_row(target),
+                    body: ToolBodyRequest {
+                        id,
+                        agent,
+                        clicks: click_rows(clicks),
+                        theme,
+                    },
+                    detached,
+                })
             }
             AUTOCMD => {
                 let Autocmd { event, data } = from_value(params)?;
@@ -266,7 +381,7 @@ impl HostCall {
                     id,
                     target: match attached {
                         Some(Attached::KeymapTarget(target)) => Some(target),
-                        Some(Attached::ViewSources(_)) | None => None,
+                        Some(Attached::ViewSources(_) | Attached::Session(_)) | None => None,
                     },
                 }
             }
@@ -285,7 +400,7 @@ impl HostCall {
                 from_value(params)?,
                 match attached {
                     Some(Attached::ViewSources(sources)) => sources,
-                    Some(Attached::KeymapTarget(_)) | None => Vec::new(),
+                    Some(Attached::KeymapTarget(_) | Attached::Session(_)) | None => Vec::new(),
                 },
             )),
             _ => {
@@ -300,13 +415,83 @@ impl HostCall {
 pub(super) struct HostBridge {
     pub(super) host: EventHandle,
     views: ViewPublisher,
+    pub(super) calls: ToolCalls,
+    /// Whether this process has a theme of its own. Inside the client's
+    /// process the client has set it already, and may be a theme ahead.
+    own_theme: bool,
+    on_redrawn: OnRedrawn,
 }
 
+/// Takes the bodies that clicks drew again.
+type OnRedrawn = Arc<dyn Fn(ToolRedrawn) + Send + Sync>;
+
 impl HostBridge {
-    pub(super) fn new(host: EventHandle) -> Self {
+    pub(super) fn new(
+        host: EventHandle,
+        own_theme: bool,
+        on_redrawn: impl Fn(ToolRedrawn) + Send + Sync + 'static,
+    ) -> Self {
         Self {
             host,
             views: ViewPublisher::default(),
+            calls: ToolCalls::default(),
+            own_theme,
+            on_redrawn: Arc::new(on_redrawn),
+        }
+    }
+
+    /// Draws the body of {request} into {sink}, or drops that when there is
+    /// no such finished call.
+    pub(super) fn draw_body(&self, request: &ToolBodyRequest, sink: RestoreSink) -> bool {
+        let Some(item) = self.calls.restore_item(request) else {
+            return false;
+        };
+        self.host.restore_into(item, sink);
+        true
+    }
+
+    fn redraw(&self, request: &ToolBodyRequest) -> RestoreSink {
+        let on_redrawn = Arc::clone(&self.on_redrawn);
+        let (id, agent, theme) = (request.id.clone(), request.agent, request.theme);
+        Box::new(move |body| {
+            on_redrawn(ToolRedrawn {
+                id,
+                agent,
+                theme,
+                body: body.into(),
+            });
+        })
+    }
+
+    fn click(&self, click: ToolClickRequest) {
+        let ToolClickRequest {
+            row,
+            body,
+            detached,
+        } = click;
+        let finished = !body.clicks.is_empty();
+        if finished && detached {
+            self.draw_body(&body, self.redraw(&body));
+            return;
+        }
+        match finished.then(|| self.calls.restore_item(&body)).flatten() {
+            Some(item) => {
+                let sink = self.redraw(&body);
+                self.host.click_or_restore(body.id, row, item, sink);
+            }
+            None => self.host.request_click(body.id, row),
+        }
+    }
+
+    fn set_appearance(&mut self, wire: Appearance) {
+        match appearance(wire) {
+            Ok((theme, output_lines)) => {
+                self.calls.set_output_lines(output_lines);
+                if self.own_theme {
+                    makima_highlight::set_theme(theme);
+                }
+            }
+            Err(error) => tracing::warn!(%error, "the client's appearance does not decode"),
         }
     }
 
@@ -315,11 +500,29 @@ impl HostBridge {
         let host = &self.host;
         match call {
             HostCall::Notify { session_id, notice } => host.notify(session_id, notice),
+            HostCall::SessionOpened { session_id, source } => {
+                if let Some(source) = source {
+                    let SessionSource { root, events } = *source;
+                    if let Some(log) = self.calls.open(session_id, &root) {
+                        host.observe_session(ToolEvents { root, events, log });
+                    }
+                }
+            }
+            HostCall::SessionRestored { session_id } => {
+                if let Some(root) = self.calls.root(&session_id) {
+                    host.notify_state_restored(root.clone());
+                }
+            }
             HostCall::SessionClosed { session_id, agents } => {
+                self.calls.close(&session_id);
                 host.session_closed(session_id, agents);
             }
             HostCall::ChatClosed { agent } => host.chat_closed(agent),
-            HostCall::ToolClick { tool_use_id, row } => host.request_click(tool_use_id, row),
+            HostCall::Appearance(appearance) => {
+                self.set_appearance(*appearance);
+                return !self.host.is_disconnected();
+            }
+            HostCall::ToolClick(click) => self.click(click),
             HostCall::Autocmd { event, data } => host.fire_autocmd(&event, data),
             HostCall::Version { current, latest } => {
                 host.set_version(&current, latest.as_deref());
@@ -340,34 +543,22 @@ impl HostBridge {
 
 fn perform_in_process(host: &EventHandle, call: InProcessCall) -> bool {
     match call {
-        InProcessCall::Restore { item, event_tx } => host.request_restore(item, event_tx),
-        InProcessCall::ClickOrRestore {
-            tool_use_id,
-            row,
-            item,
-            event_tx,
-        } => host.request_click_with_fallback(tool_use_id, row, item, event_tx),
-        InProcessCall::RestoreComplete(flag) => host.send_restore_complete(flag),
-        InProcessCall::StateRestored(target) => host.notify_state_restored(target),
-        InProcessCall::AgentAutocmd { event, agent, data } => {
-            host.fire_agent_autocmd(event, agent, data);
-        }
-        InProcessCall::ObserveAgents(manager) => host.observe_agents(&manager),
         InProcessCall::InstallOrchestration(services) => {
             host.install_orchestration_services(services);
         }
-        InProcessCall::ProviderUsage {
-            snapshot,
-            invalidation,
-        } => return host.provider_usage_changed(snapshot, invalidation),
         InProcessCall::SplashFrame(request) => return host.submit_splash_frame(request),
     }
     !host.is_disconnected()
 }
 
 impl HostRequest {
-    pub(super) fn ask(self, host: &EventHandle) -> bool {
+    pub(super) fn ask(self, bridge: &HostBridge) -> bool {
+        let host = &bridge.host;
         host.post(match self {
+            Self::Sync { reply } => return reply.send(()).is_ok(),
+            Self::Body { request, receiver } => {
+                return bridge.draw_body(&request, Box::new(|reply| receiver.receive(reply)));
+            }
             Self::Completions { ctx, reply } => Request::CollectCompletionItems { ctx, reply },
             Self::Expand { text, reply } => Request::ExpandReferences { text, reply },
             Self::Label { label, ctx, reply } => Request::MessageLabel { label, ctx, reply },
@@ -377,6 +568,24 @@ impl HostRequest {
     /// The request as a message, and what its response goes to.
     pub(super) fn encode(self, id: RequestId) -> Result<(String, PendingAnswer), CodecError> {
         Ok(match self {
+            Self::Sync { reply } => (encode_request(id, SYNC, &())?, PendingAnswer::Sync(reply)),
+            Self::Body { request, receiver } => {
+                let ToolBodyRequest {
+                    id: call,
+                    agent,
+                    clicks,
+                    theme: _,
+                } = request;
+                let params = ToolBodyParams {
+                    id: call,
+                    agent,
+                    clicks: click_targets(clicks),
+                };
+                (
+                    encode_request(id, TOOL_BODY, &params)?,
+                    PendingAnswer::Body(receiver),
+                )
+            }
             Self::Completions { ctx, reply } => (
                 encode_request(id, REFERENCES_LIST, &ReferenceListParams::from(ctx))?,
                 PendingAnswer::Completions(reply),
@@ -403,6 +612,8 @@ fn encode_request(
 
 /// The caller a response goes to. Dropping it fails the caller at once.
 pub(super) enum PendingAnswer {
+    Sync(flume::Sender<()>),
+    Body(BodyReceiver),
     Completions(flume::Sender<Vec<ItemSpec>>),
     Expansion(flume::Sender<Result<String, String>>),
     Label(flume::Sender<Option<String>>),
@@ -411,6 +622,17 @@ pub(super) enum PendingAnswer {
 impl PendingAnswer {
     pub(super) fn resolve(self, response: Response) {
         let failed = match self {
+            Self::Sync(reply) => response
+                .into_result::<()>()
+                .map(|()| reply.send(()).ok())
+                .err(),
+            Self::Body(receiver) => response
+                .into_result::<ToolBody>()
+                .map(|body| {
+                    receiver.receive(body.into());
+                    Some(())
+                })
+                .err(),
             Self::Completions(reply) => response
                 .into_result::<ReferenceList>()
                 .map(|list| {
@@ -441,16 +663,39 @@ impl PendingAnswer {
     }
 }
 
-/// Asks {host} what {request} wants to know. The future ends with the
+/// Asks {bridge}'s host what {request} wants to know. The future ends with the
 /// encoded response. `None` for an unknown method.
 pub(super) fn answer_request(
-    host: &EventHandle,
+    bridge: &HostBridge,
     request: RpcRequest,
 ) -> Result<Option<LocalBoxFuture<'static, Result<String, CodecError>>>, CodecError> {
     let RpcRequest {
         id, method, params, ..
     } = request;
     Ok(Some(match method.as_str() {
+        SYNC => Box::pin(async move { encode_result(id, &()) }),
+        TOOL_BODY => {
+            let ToolBodyParams {
+                id: call,
+                agent,
+                clicks,
+            } = from_value(params)?;
+            let request = ToolBodyRequest {
+                id: call,
+                agent,
+                clicks: click_rows(clicks),
+                theme: 0,
+            };
+            let (reply, answer) = flume::bounded(1);
+            let sink: RestoreSink = Box::new(move |body| {
+                let _ = reply.send(body);
+            });
+            if !bridge.draw_body(&request, sink) {
+                let error = RpcError::new(INVALID_PARAMS, UNKNOWN_CALL);
+                return Ok(Some(Box::pin(async move { encode_error(id, error) })));
+            }
+            respond(id, answer, |body| Ok(ToolBody::from(body)))
+        }
         REFERENCES_LIST => {
             let params: ReferenceListParams = from_value(params)?;
             let (reply, answer) = flume::bounded(1);
@@ -458,7 +703,7 @@ pub(super) fn answer_request(
                 ctx: params.into(),
                 reply,
             }
-            .ask(host);
+            .ask(bridge);
             respond(id, answer, |items: Vec<ItemSpec>| {
                 Ok(ReferenceList {
                     items: items.into_iter().map(Into::into).collect(),
@@ -468,7 +713,7 @@ pub(super) fn answer_request(
         REFERENCES_EXPAND => {
             let ExpandParams { text } = from_value(params)?;
             let (reply, answer) = flume::bounded(1);
-            HostRequest::Expand { text, reply }.ask(host);
+            HostRequest::Expand { text, reply }.ask(bridge);
             respond(id, answer, |expanded: Result<String, String>| {
                 expanded
                     .map(|text| Expansion { text })
@@ -483,7 +728,7 @@ pub(super) fn answer_request(
                 ctx: Box::new(ctx),
                 reply,
             }
-            .ask(host);
+            .ask(bridge);
             respond(id, answer, |label| Ok(LabelResult { label }))
         }
         _ => return Ok(None),

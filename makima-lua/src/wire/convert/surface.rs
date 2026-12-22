@@ -21,23 +21,33 @@ mirror_enum!(BarTruncate, status::BarTruncate { Start, End });
 
 impl From<&BarSnapshot> for status::BarSnapshot {
     fn from(snapshot: &BarSnapshot) -> Self {
-        let BarSnapshot { items, generation } = snapshot;
+        let BarSnapshot {
+            items,
+            generation,
+            provider_stale,
+        } = snapshot;
         Self {
             items: items.iter().map(|entry| entry.as_ref().into()).collect(),
             generation: *generation,
+            provider_stale: *provider_stale,
         }
     }
 }
 
 impl From<status::BarSnapshot> for BarSnapshot {
     fn from(snapshot: status::BarSnapshot) -> Self {
-        let status::BarSnapshot { items, generation } = snapshot;
+        let status::BarSnapshot {
+            items,
+            generation,
+            provider_stale,
+        } = snapshot;
         Self {
             items: items
                 .into_iter()
                 .map(|entry| Arc::new(entry.into()))
                 .collect(),
             generation,
+            provider_stale,
         }
     }
 }

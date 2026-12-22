@@ -1,11 +1,18 @@
 //! What the frontend tells the host, and what it asks.
 
-use makima_config::ClockFormat;
-use makima_domain::ModelSelection;
-use makima_protocol::tool::ToolClickTarget;
-use makima_protocol::{frontend, reference, ui};
-use makima_providers::ModelReport;
+use std::sync::Arc;
 
+use makima_agent::BufferSnapshot;
+use makima_config::{ClockFormat, ToolOutputLines};
+use makima_domain::ModelSelection;
+use makima_highlight::HighlightTheme;
+use makima_protocol::tool::{Appearance, ToolBody, ToolClickTarget};
+use makima_protocol::{buffer, frontend, reference, ui};
+use makima_providers::ModelReport;
+use serde_json::{from_value, to_value};
+
+use super::line::{snapshot_line, wire_lines};
+use crate::runtime::RestoreReply;
 use crate::{
     CompletionCtx, HostNotice, ItemSpec, MessageLabel, MessageLabelAgent, MessageLabelContext,
     PickerEvent,
@@ -106,6 +113,85 @@ pub(in crate::wire) fn click_row(target: ToolClickTarget) -> usize {
         ToolClickTarget::Header => 0,
         ToolClickTarget::Body(line) => line,
     }
+}
+
+pub(in crate::wire) fn click_targets(rows: Vec<usize>) -> Vec<ToolClickTarget> {
+    rows.into_iter().map(click_target).collect()
+}
+
+pub(in crate::wire) fn click_rows(targets: Vec<ToolClickTarget>) -> Vec<usize> {
+    targets.into_iter().map(click_row).collect()
+}
+
+fn wire_buffer(snapshot: &BufferSnapshot) -> buffer::BufferSnapshot {
+    buffer::BufferSnapshot {
+        version: 0,
+        lines: wire_lines(&[], &snapshot.lines),
+    }
+}
+
+fn buffer_snapshot(snapshot: &buffer::BufferSnapshot) -> BufferSnapshot {
+    let lines = snapshot.lines.iter().map(|line| snapshot_line(line));
+    BufferSnapshot::from_arc(Arc::new(lines.collect()))
+}
+
+impl From<RestoreReply> for ToolBody {
+    fn from(reply: RestoreReply) -> Self {
+        let RestoreReply {
+            body,
+            header,
+            agent,
+        } = reply;
+        Self {
+            body: body.as_ref().map(wire_buffer),
+            header: header.as_ref().map(wire_buffer),
+            agent,
+        }
+    }
+}
+
+impl From<ToolBody> for RestoreReply {
+    fn from(body: ToolBody) -> Self {
+        let ToolBody {
+            body,
+            header,
+            agent,
+        } = body;
+        Self {
+            body: body.as_ref().map(buffer_snapshot),
+            header: header.as_ref().map(buffer_snapshot),
+            agent,
+        }
+    }
+}
+
+pub(in crate::wire) fn wire_appearance(
+    theme: &HighlightTheme,
+    output_lines: ToolOutputLines,
+) -> serde_json::Result<Appearance> {
+    Ok(Appearance {
+        syntax: to_value(theme.syntax())?,
+        colors: theme
+            .colors()
+            .iter()
+            .map(|(name, color)| (name.clone(), *color))
+            .collect(),
+        output_lines: from_value(to_value(output_lines)?)?,
+    })
+}
+
+pub(in crate::wire) fn appearance(
+    appearance: Appearance,
+) -> serde_json::Result<(HighlightTheme, ToolOutputLines)> {
+    let Appearance {
+        syntax,
+        colors,
+        output_lines,
+    } = appearance;
+    Ok((
+        HighlightTheme::new(from_value(syntax)?, colors),
+        from_value(to_value(output_lines)?)?,
+    ))
 }
 
 /// Carries the plain selection: the host resolves it itself.

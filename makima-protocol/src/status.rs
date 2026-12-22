@@ -86,6 +86,10 @@ pub struct BarEntry {
 pub struct BarSnapshot {
     pub items: Vec<BarEntry>,
     pub generation: u64,
+    /// Provider-scoped items may still show the previous provider: keep their
+    /// row, but do not draw them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provider_stale: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -2,7 +2,6 @@ use makima_domain::LockExt;
 use std::future::Future;
 use std::iter;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use color_eyre::{Report, Result};
@@ -271,11 +270,6 @@ impl EventLoop<'_> {
     pub(super) fn push_runtime(&mut self, mut rt: SessionRuntime) -> usize {
         rt.app.storage_status = self.storage.0;
         rt.app.storage_refusal.clone_from(&self.storage.1);
-        if self.pending_status_invalidation.is_some() {
-            rt.app
-                .suppress_provider_items
-                .store(true, Ordering::Release);
-        }
         self.sessions.push(rt);
         let idx = self.sessions.len() - 1;
         self.sync_orchestration();

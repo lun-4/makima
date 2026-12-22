@@ -1,8 +1,10 @@
 use super::*;
 use crate::BUNDLE;
 use crate::model_id;
+use makima_agent::SessionMailbox;
 use makima_agent::SubmitWhen;
 use makima_agent::TurnAdmissionOptions;
+use makima_lua::tool_wake::admit_tool_wake;
 use makima_providers::PreparedProvider;
 use ratatui::style::Color;
 use test_case::test_case;
@@ -237,6 +239,28 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                 smol::block_on(entry.tool.reconcile(root.clone(), got)).unwrap();
             };
 
+            let admit = |wake: &UiAction| {
+                let UiAction::ToolWake {
+                    root,
+                    message,
+                    fence,
+                    after,
+                    plugin,
+                    generation,
+                } = wake
+                else {
+                    panic!("not a tool wake");
+                };
+                admit_tool_wake(
+                    root,
+                    message.clone(),
+                    fence.clone(),
+                    *after,
+                    plugin,
+                    *generation,
+                );
+            };
+
             // Hold admission before the first provider request to observe zero.
             let gate = actor.prepare_idle().unwrap();
             command(event_loop, format!("/goal {OBJECTIVE}"));
@@ -312,7 +336,16 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
             } else {
                 None
             };
-            event_loop.render(wake);
+            let session = manager.journal().session_id().unwrap();
+            SessionMailbox::notify(session, OBJECTIVE.into(), true).unwrap();
+            admit(&wake);
+            assert_eq!(
+                actor.latest_ticket().unwrap().turn_id(),
+                turn,
+                "a waking notification goes first"
+            );
+            SessionMailbox::open(session).unwrap().drain();
+            admit(&wake);
             let continuation = request();
             assert!(
                 continuation
@@ -347,7 +380,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                         .iter()
                         .any(|tool| tool["name"] == "goal")
                 );
-                event_loop.render(stale_wake);
+                admit(&stale_wake);
                 let delivery_turn = actor.snapshot().active_turn.unwrap();
                 delivery.finish.send(()).unwrap();
                 settle(event_loop, delivery_turn);
@@ -362,7 +395,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                     "started"
                 );
                 let ordinary = request();
-                event_loop.render(stale_wake);
+                admit(&stale_wake);
                 assert_eq!(
                     ordinary
                         .messages
@@ -381,6 +414,116 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
             badge(event_loop, "");
             assert!(requests.is_empty());
             host.unload("goal").unwrap();
+        },
+    );
+}
+
+/// Calls {ORDERED_TOOL}, then answers.
+struct ToolCallProvider;
+
+impl Provider for ToolCallProvider {
+    fn stream_message<'a>(
+        &'a self,
+        _model: &'a Model,
+        messages: &'a [Message],
+        _system: &'a str,
+        _tools: &'a serde_json::Value,
+        _event_tx: &'a flume::Sender<makima_providers::ProviderEvent>,
+        _opts: makima_providers::ModelSettings,
+        _session_id: Option<&'a SessionRef>,
+        _invocation: &'a Invocation,
+        _delivery: RequestDelivery,
+    ) -> makima_providers::provider::BoxFuture<
+        'a,
+        Result<makima_providers::StreamResponse, makima_providers::AgentError>,
+    > {
+        let called = messages
+            .iter()
+            .any(|message| matches!(message.role, makima_providers::Role::Assistant));
+        let (block, reason) = if called {
+            let text = makima_providers::ContentBlock::Text {
+                text: "done".into(),
+            };
+            (text, makima_providers::StopReason::EndTurn)
+        } else {
+            let call = makima_providers::ContentBlock::tool_use(
+                ORDERED_CALL,
+                ORDERED_TOOL,
+                serde_json::json!({}),
+            );
+            (call, makima_providers::StopReason::ToolUse)
+        };
+        Box::pin(async move {
+            Ok(makima_providers::StreamResponse {
+                message: Message {
+                    role: makima_providers::Role::Assistant,
+                    content: vec![block],
+                    ..Default::default()
+                },
+                usage: TokenUsage::default(),
+                stop_reason: Some(reason),
+            })
+        })
+    }
+}
+
+const ORDERED_CALL: &str = "ordered-call";
+const ORDERED_TOOL: &str = "ordered_probe";
+
+/// The event loop reads none of the session's events here: the host hears of
+/// them by itself, in the order of the journal.
+#[test]
+fn tool_autocmds_follow_the_journal_without_the_event_loop() {
+    const EVENTS: [&str; 4] = ["TurnStart", "ToolStart", "ToolDone", "TurnEnd"];
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    host.load_source(
+        "ordered",
+        r#"
+        for _, name in { "TurnStart", "ToolStart", "ToolDone", "TurnEnd" } do
+            makima.api.create_autocmd(name, { callback = function() makima.notify(name) end })
+        end
+        makima.api.register_tool({
+            name = "ordered_probe", description = "does nothing",
+            schema = { type = "object", properties = {} },
+            audiences = { "main" },
+            handler = function() return "ok" end,
+        })
+        "#,
+    )
+    .unwrap();
+    let actions = host.ui_action_rx();
+    with_event_loop_runtime(
+        |harness| {
+            let session = harness.session();
+            let ctx = harness.ctx.as_mut().unwrap();
+            ctx.lua_event_handle = host.event_handle().into();
+            ctx.spawn_runtime_with_provider(
+                session,
+                Some(PreparedProvider {
+                    model: crate::components::test_model(),
+                    provider: Arc::new(ToolCallProvider),
+                }),
+            )
+            .unwrap()
+        },
+        |event_loop| {
+            let (manager, _) = event_loop.sessions[0].handles.manager_and_root();
+            event_loop.sessions[0].activate_deferred();
+            event_loop.submit_text(0, "go".into()).unwrap();
+            for expected in EVENTS {
+                let fired = loop {
+                    if let UiAction::Notice { text, .. } =
+                        actions.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap()
+                    {
+                        break text;
+                    }
+                };
+                assert_eq!(fired, expected);
+                if fired == "ToolDone" {
+                    let journaled = manager.journal().projection();
+                    assert!(journaled.tool_outputs.contains_key(ORDERED_CALL));
+                }
+            }
         },
     );
 }

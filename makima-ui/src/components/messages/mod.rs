@@ -20,6 +20,7 @@ use super::{
     apply_scroll_delta, code_view::SectionFlags,
 };
 use crate::animation::spinner_str;
+use crate::chat::has_plugin_body;
 use crate::components::keybindings::key;
 use crate::markdown::{hr_line, plain_lines, text_to_lines, truncate_output};
 use crate::render_worker::RenderWorker;
@@ -41,10 +42,12 @@ use std::time::Instant;
 use super::scrollbar::{ScrollbarHit, render_vertical_scrollbar};
 use super::streaming_content::StreamingContent;
 use makima_agent::{
-    AgentId, AgentRef, BufferSnapshot, EventSender, ImageSource, InstructionBlock, NO_FILES_FOUND,
-    SharedBuf, ToolDoneEvent, ToolOutput, ToolStartEvent,
+    AgentId, BufferSnapshot, EventSender, ImageSource, InstructionBlock, NO_FILES_FOUND, SharedBuf,
+    ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
-use makima_lua::{LuaPort, MessageLabel, WARM_TOOL_CAP, WinView};
+use makima_lua::{
+    LuaPort, MessageLabel, RestoreBatch, ToolBodyRequest, ToolClickRequest, WARM_TOOL_CAP, WinView,
+};
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -107,15 +110,15 @@ pub struct MessagesPanel {
     /// Per-tool log of post-completion click rows, replayed on restore.
     lua_clicks: HashMap<String, Vec<usize>>,
     live_bufs: HashMap<String, Arc<SharedBuf>>,
-    /// Bufs of finished tools we keep polling so runtime-side warm
-    /// clicks stay visible. Purely local: every finished-tool click
-    /// carries a restore fallback, so we never track the runtime's
-    /// warm cache.
+    /// Bufs of finished tools we keep polling so clicks on the host's warm
+    /// copy stay visible. Purely local: the host falls back to a fresh body,
+    /// so we never track what it keeps warm.
     watched_bufs: VecDeque<(String, Arc<SharedBuf>)>,
     tool_output_lines: ToolOutputLines,
     lua_event_handle: LuaPort,
     restore_event_tx: Option<EventSender>,
-    restore_target: Option<AgentRef>,
+    /// Whose chat this is, for the host to find its tool calls.
+    restore_agent: Option<AgentId>,
     copy_markdown: bool,
     thinking_lines: i64,
     default_thinking_collapsed: bool,
@@ -200,7 +203,7 @@ impl MessagesPanel {
             tool_output_lines: ui_config.tool_output_lines,
             lua_event_handle,
             restore_event_tx: None,
-            restore_target: None,
+            restore_agent: None,
             copy_markdown: ui_config.copy_markdown,
             thinking_lines: ui_config.thinking_lines,
             default_thinking_collapsed: ui_config.thinking_lines != -1,
@@ -226,8 +229,8 @@ impl MessagesPanel {
         self.restore_event_tx = event_tx;
     }
 
-    pub(crate) fn set_restore_target(&mut self, target: Option<AgentRef>) {
-        self.restore_target = target;
+    pub(crate) fn set_restore_agent(&mut self, agent: Option<AgentId>) {
+        self.restore_agent = agent;
     }
 
     pub fn push(&mut self, mut msg: DisplayMessage) {
@@ -911,8 +914,16 @@ impl MessagesPanel {
             let rel = u16::try_from(doc_row - seg_start).unwrap_or(u16::MAX);
             let buf_row = seg.source_line_at(rel, width).map_or(0, |l| seg.buf_row(l));
             if self.tool_in_progress(tool_id) {
-                self.lua_event_handle
-                    .request_click(tool_id.to_owned(), buf_row);
+                if let Some(tx) = self.restore_event_tx.clone() {
+                    self.lua_event_handle.click_tool(
+                        ToolClickRequest {
+                            row: buf_row,
+                            body: self.body_request(tool_id, Vec::new(), self.theme_generation),
+                            detached: false,
+                        },
+                        tx,
+                    );
+                }
                 return true;
             }
             // Recorded even when the warm path serves the click: theme
@@ -921,25 +932,28 @@ impl MessagesPanel {
                 .entry(tool_id.to_owned())
                 .or_default()
                 .push(buf_row);
-            let item = self.lua_restore_item(tool_id).map(|mut item| {
-                item.clicks = self.lua_clicks[tool_id].clone();
-                item
-            });
+            let clicks = self.lua_clicks[tool_id].clone();
             let Some(tx) = self.restore_event_tx.clone() else {
                 return true;
             };
-            let eh = &self.lua_event_handle;
-            // Watching the buf means a runtime-side warm click would be
-            // visible here, so try the fast path; the fallback item lets
-            // the runtime degrade to restore+replay if its cache is cold.
-            // Without the buf only a fresh restore can show the result.
-            match (self.watching(tool_id), item) {
-                (true, Some(item)) => {
-                    eh.request_click_with_fallback(tool_id.to_owned(), buf_row, item, tx);
-                }
-                (true, None) => eh.request_click(tool_id.to_owned(), buf_row),
-                (false, Some(item)) => eh.request_restore(item, tx),
-                (false, None) => {}
+            let restorable = self.has_plugin_body(tool_id);
+            // Watching the buf means a click on the runtime's warm copy would
+            // be visible here. Without it only a fresh body can show the
+            // result.
+            let detached = !self.watching(tool_id);
+            if restorable || !detached {
+                self.lua_event_handle.click_tool(
+                    ToolClickRequest {
+                        row: buf_row,
+                        body: self.body_request(
+                            tool_id,
+                            if restorable { clicks } else { Vec::new() },
+                            self.theme_generation,
+                        ),
+                        detached,
+                    },
+                    tx,
+                );
             }
             return true;
         }
@@ -1504,17 +1518,35 @@ impl MessagesPanel {
             .is_some_and(|m| m.render_snapshot.is_some())
     }
 
-    fn lua_restore_item(&self, tool_id: &str) -> Option<makima_lua::RestoreItem> {
-        let msg = self
-            .messages
+    fn has_plugin_body(&self, tool_id: &str) -> bool {
+        self.messages
             .iter()
-            .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))?;
-        crate::chat::restore_item_for(
-            msg,
-            self.tool_output_lines,
-            self.theme_generation,
-            self.restore_target.clone(),
-        )
+            .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))
+            .is_some_and(has_plugin_body)
+    }
+
+    fn body_request(&self, tool_id: &str, clicks: Vec<usize>, theme: u64) -> ToolBodyRequest {
+        ToolBodyRequest {
+            id: tool_id.to_owned(),
+            agent: self.restore_agent,
+            clicks,
+            theme,
+        }
+    }
+
+    /// Asks for the bodies of {calls} of a transcript just loaded.
+    pub(crate) fn request_bodies(&self, calls: Vec<String>, batch: Option<&Arc<RestoreBatch>>) {
+        let Some(tx) = &self.restore_event_tx else {
+            return;
+        };
+        let theme = self.provider.generation();
+        for id in calls {
+            self.lua_event_handle.request_tool_body(
+                self.body_request(&id, Vec::new(), theme),
+                tx.clone(),
+                batch.cloned(),
+            );
+        }
     }
 
     /// Re-restores every snapshot still painted with old-theme colors.
@@ -1523,26 +1555,25 @@ impl MessagesPanel {
         let Some(tx) = self.restore_event_tx.clone() else {
             return;
         };
-        let eh = &self.lua_event_handle;
         self.rebake_requested.retain(|_, g| *g >= current_gen);
-        let tol = self.tool_output_lines;
         let mut requested = Vec::new();
         for msg in &self.messages {
             let DisplayRole::Tool(role) = &msg.role else {
                 continue;
             };
-            if !self.should_request_rebake(
-                &role.id,
-                msg.snapshot_is_stale(current_gen),
-                current_gen,
-            ) {
-                continue;
-            }
-            if let Some(mut item) =
-                crate::chat::restore_item_for(msg, tol, current_gen, self.restore_target.clone())
+            if has_plugin_body(msg)
+                && self.should_request_rebake(
+                    &role.id,
+                    msg.snapshot_is_stale(current_gen),
+                    current_gen,
+                )
             {
-                item.clicks = self.lua_clicks.get(&role.id).cloned().unwrap_or_default();
-                eh.request_restore(item, tx.clone());
+                let clicks = self.lua_clicks.get(&role.id).cloned().unwrap_or_default();
+                self.lua_event_handle.request_tool_body(
+                    self.body_request(&role.id, clicks, current_gen),
+                    tx.clone(),
+                    None,
+                );
                 requested.push(role.id.clone());
             }
         }

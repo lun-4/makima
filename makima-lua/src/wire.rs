@@ -4,6 +4,8 @@
 //! frontend cannot tell the two apart.
 //! [`Loopback`] runs both in one process, over the real JSON line codec.
 
+#[cfg(test)]
+mod body_tests;
 mod call;
 mod client;
 mod convert;
@@ -15,12 +17,16 @@ mod surface;
 mod surface_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod usage_tests;
 mod views;
 mod worker;
 
 use std::convert::Infallible;
 use std::future::pending;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use std::{io, thread};
 
@@ -35,6 +41,7 @@ use serde::Serialize;
 
 use crate::{EventHandle, PluginHost, ToastReader, UiAction};
 use call::InProcessCall;
+pub use call::{RestoreBatch, ToolClickRequest};
 use client::Client;
 pub use port::LuaPort;
 pub use surface::Surfaces;
@@ -54,7 +61,15 @@ type Tasks<T> = FuturesUnordered<LocalBoxFuture<'static, T>>;
 enum Packet {
     /// One encoded protocol message.
     Line(String),
-    InProcess(InProcess),
+    /// Lets the client edit the worker's own file in place. Without it the
+    /// client edits a temporary copy of the content in the request. It is all
+    /// the worker sends that still skips the protocol, and has to go before
+    /// the two can split.
+    EditorTarget {
+        request: RequestId,
+        target: Option<AgentRef>,
+        path: PathBuf,
+    },
 }
 
 /// What a client hands its worker.
@@ -76,37 +91,28 @@ impl From<String> for ClientPacket {
     }
 }
 
-/// Everything the worker sends that still skips the protocol because the two share a
-/// process. It shares the channel with the encoded messages, so nothing
-/// overtakes. This has to be empty before the two can split.
-enum InProcess {
-    /// `ToolWake`, `UsageFetch` and `ProviderUsageAck`. They belong inside the
-    /// worker, but the TUI's event loop still handles them.
-    WorkerInternal(UiAction),
-    /// Lets the client edit the worker's own file in place. Without it the
-    /// client edits a temporary copy of the content in the request.
-    EditorTarget {
-        request: RequestId,
-        target: Option<AgentRef>,
-        path: PathBuf,
-    },
-}
-
 /// A host as the worker serves it.
 pub struct HostEnd {
     actions: flume::Receiver<UiAction>,
     pushed: Vec<Box<dyn Pushed>>,
     toasts: ToastReader,
     events: EventHandle,
+    /// Shared with the bars in `pushed`.
+    provider_stale: Arc<AtomicBool>,
+    /// Whether the client lives in another process, and with it its theme.
+    own_theme: bool,
 }
 
 impl HostEnd {
     fn new(actions: flume::Receiver<UiAction>, surfaces: &Surfaces, events: EventHandle) -> Self {
+        let provider_stale = Arc::default();
         Self {
             actions,
-            pushed: pushed(surfaces),
+            pushed: pushed(surfaces, &provider_stale),
             toasts: surfaces.toasts.clone(),
             events,
+            provider_stale,
+            own_theme: false,
         }
     }
 }
@@ -171,9 +177,9 @@ impl Loopback {
                     }
                     let _ = caught_up.send((client.surfaces(), client.port(shared)));
                     let worker = async {
-                        let actions = worker.converse().await;
+                        let alone = worker.converse().await;
                         drop(serving);
-                        worker::decline(actions).await;
+                        alone.serve().await;
                     };
                     join!(worker, client.serve())
                 });

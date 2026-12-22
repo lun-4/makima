@@ -3,7 +3,7 @@ use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use crate::chat::{Chat, history_to_display_with_notes, history_to_display_with_target};
+use crate::chat::{Chat, history_to_display_with_notes};
 use crate::components::DisplayRole;
 use crate::components::{Action, SessionReplacementKind, SessionReplacementRequest};
 use crate::repaint::Dirty;
@@ -11,6 +11,7 @@ use makima_agent::actor::HistoryChange;
 use makima_agent::journal::{SessionJournal, SessionJournalSnapshot};
 use makima_agent::{AgentId, AgentRef, HistorySnapshot, ModeId};
 use makima_domain::id::MakimaId;
+use makima_lua::RestoreBatch;
 use makima_providers::estimate_message_tokens;
 use makima_storage::session_state::StoredAgentLifecycle;
 use makima_storage::sessions::{ContextEntry, StoredMode, StoredPost, context_entries};
@@ -166,17 +167,16 @@ impl App {
             return;
         };
         let notes = self.fork_notes(Some(id));
-        let (display, items) = history_to_display_with_notes(
+        let (display, bodies) = history_to_display_with_notes(
             &history.messages,
             &self.state.projection.tool_outputs,
             &self.ui_config.tool_output_lines,
             &posts_for(&self.state.projection.posts, Some(id)),
-            Some(agent),
             (&history.ids, &notes),
         );
         self.chats[index].load_messages(display);
         self.chats[index].retry_info = None;
-        self.fire_restore_items(items);
+        self.request_bodies(index, bodies, None);
     }
 
     pub(crate) fn finish_root_rewind(&mut self, draft: String) {
@@ -184,16 +184,15 @@ impl App {
         self.queue.unfocus_root();
         let notes = self.root_fork_notes();
         let (messages, ids) = history_display_parts(self.state.projection.root_history());
-        let (display, items) = history_to_display_with_notes(
+        let (display, bodies) = history_to_display_with_notes(
             messages,
             &self.state.projection.tool_outputs,
             &self.ui_config.tool_output_lines,
             &posts_for(&self.state.projection.posts, None),
-            self.root_agent.clone(),
             (ids, &notes),
         );
         self.chats[0].load_messages(display);
-        self.fire_restore_items(items);
+        self.request_bodies(0, bodies, None);
         self.finish_rewind_input(draft);
     }
 
@@ -206,8 +205,8 @@ impl App {
 
     pub(crate) fn restore_display(&mut self) {
         self.refresh_session_projection();
-        let restoring = Arc::new(AtomicBool::new(true));
-        self.restoring = restoring.clone();
+        self.restoring = Arc::new(AtomicBool::new(true));
+        let batch = RestoreBatch::new(Arc::clone(&self.restoring));
 
         let view = self.state.projection.fold().unwrap_or_else(|error| {
             tracing::warn!(%error, "could not fold restored child configuration");
@@ -291,32 +290,22 @@ impl App {
         }
 
         for chat in &mut self.chats {
-            let target = chat.agent_id.and_then(|id| {
-                self.root_agent
-                    .as_ref()
-                    .map(|root| root.manager().reference(id))
-            });
-            chat.set_restore_target(target);
+            chat.set_restore_agent(chat.agent_id);
         }
 
         let projection = self.session_projection();
         let posts = &projection.posts;
         let notes = self.root_fork_notes();
         let (messages, ids) = history_display_parts(self.state.projection.root_history());
-        let (display, items) = history_to_display_with_notes(
+        let (display, bodies) = history_to_display_with_notes(
             messages,
             &self.state.projection.tool_outputs,
             &self.ui_config.tool_output_lines,
             &posts_for(posts, None),
-            self.chats[0].agent_id.and_then(|id| {
-                self.root_agent
-                    .as_ref()
-                    .map(|root| root.manager().reference(id))
-            }),
             (ids, &notes),
         );
         self.chats[0].load_messages(display);
-        self.fire_restore_items(items);
+        self.request_bodies(0, bodies, Some(&batch));
 
         for index in 1..self.chats.len() {
             let history = self.chats[index]
@@ -324,20 +313,15 @@ impl App {
                 .and_then(|id| self.state.projection.histories.get(&id));
             let (messages, ids) = history_display_parts(history);
             let notes = self.fork_notes(self.chats[index].agent_id);
-            let (display, items) = history_to_display_with_notes(
+            let (display, bodies) = history_to_display_with_notes(
                 messages,
                 &self.state.projection.tool_outputs,
                 &self.ui_config.tool_output_lines,
                 &posts_for(posts, self.chats[index].agent_id),
-                self.chats[index].agent_id.and_then(|id| {
-                    self.root_agent
-                        .as_ref()
-                        .map(|root| root.manager().reference(id))
-                }),
                 (ids, &notes),
             );
             self.chats[index].load_messages(display);
-            self.fire_restore_items(items);
+            self.request_bodies(index, bodies, Some(&batch));
             let status = self.chats[index]
                 .agent_id
                 .and_then(|id| view.agents.get(&id))
@@ -348,25 +332,11 @@ impl App {
                 });
             self.chats[index].mark_finished(DisplayRole::Done, status);
         }
-
-        let eh = &self.lua_event_handle;
-        if eh.is_disconnected() {
-            self.restoring
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-        } else {
-            eh.send_restore_complete(restoring);
-        }
     }
 
-    fn fire_restore_items(&self, items: Vec<makima_lua::RestoreItem>) {
-        let Some(tx) = &self.restore_event_tx else {
-            return;
-        };
-        let eh = &self.lua_event_handle;
-        let theme_gen = self.theme_provider.generation();
-        for mut item in items {
-            item.theme_gen = Some(theme_gen);
-            eh.request_restore(item, tx.clone());
+    fn request_bodies(&self, chat: usize, calls: Vec<String>, batch: Option<&Arc<RestoreBatch>>) {
+        if !self.lua_event_handle.is_disconnected() {
+            self.chats[chat].request_bodies(calls, batch);
         }
     }
 
@@ -410,27 +380,22 @@ impl App {
             .saturating_sub(previous_tokens)
             .saturating_add(estimate_message_tokens(&change.messages));
         self.refresh_session_projection();
-        let target = self
-            .root_agent
-            .as_ref()
-            .map(|root| root.manager().reference(change.agent_id));
         let projection = self.session_projection();
         let ids = projection
             .histories
             .get(&change.agent_id)
             .filter(|history| history.epoch == change.epoch)
             .map_or(&[][..], |history| history.ids.as_slice());
-        let (display, items) = history_to_display_with_target(
+        let (display, bodies) = history_to_display_with_notes(
             &change.messages,
             &projection.tool_outputs,
             &self.ui_config.tool_output_lines,
             &posts_for(&projection.posts, (index != 0).then_some(change.agent_id)),
-            target,
-            ids,
+            (ids, &HashMap::new()),
         );
         self.chats[index].load_messages(display);
         self.chats[index].context_size = context_size;
-        self.fire_restore_items(items);
+        self.request_bodies(index, bodies, None);
         self.refresh_at_ref_labels(&draft);
         self.input_box.set_input(draft);
         self.input_box.buffer.move_to_end();

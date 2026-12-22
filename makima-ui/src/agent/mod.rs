@@ -19,6 +19,10 @@ use makima_agent::{
     AgentManagerHandle, CancelScope, Envelope, McpCommand, McpHandle, SharedMessages,
 };
 use makima_domain::id::SessionRef;
+use makima_lua::SessionSource;
+use makima_lua::provider_usage::{
+    ProviderAuthGeneration, ProviderIdentity, ProviderInstanceGeneration,
+};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
     AgentError, ConversationEnd, Invocation, Message, Model, ModelSettings, ProviderEvent,
@@ -27,7 +31,6 @@ use makima_providers::{
 use tracing::{info, warn};
 
 use crate::app::App;
-use crate::provider_usage::{ProviderAuthGeneration, ProviderIdentity, ProviderInstanceGeneration};
 
 use self::pending::PendingProvider;
 use self::shared_queue::QueueSender;
@@ -36,8 +39,8 @@ pub(crate) use self::shared_queue::QueuedMessage;
 /// How long agents get to stop when a session closes or the UI exits.
 pub(crate) const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// A slot's provider was installed or re-authenticated; the usage
-/// coordinator reads the new identity from the slot it watches.
+/// A slot's provider was installed or re-authenticated; the next views carry
+/// its new identity to the host.
 pub(crate) struct ProviderChanged;
 
 pub(crate) struct TrackedProvider {
@@ -142,7 +145,7 @@ pub(crate) struct ProviderSnapshot {
     pub(crate) provider: Arc<TrackedProvider>,
 }
 
-/// Process-wide: every session owns a slot, but they all report into one
+/// Process-wide: every session owns a slot, but the host follows them with one
 /// usage coordinator, which compares identities across slots it does not own.
 /// A per-slot counter would hand two sessions the same instance generation.
 static NEXT_PROVIDER_INSTANCE: AtomicU64 = AtomicU64::new(0);
@@ -307,11 +310,14 @@ impl RuntimeChannels {
     }
 
     pub(crate) fn apply_to_app(&self, app: &mut App) {
-        let (manager, root_id) = self.manager_and_root();
+        let root_id = self.session.root().id();
         app.chats[0].agent_id = Some(root_id);
         app.agent_chat_index.insert(root_id, 0);
         app.root_agent = Some(self.session.root().clone());
-        app.lua_event_handle.observe_agents(&manager);
+        app.lua_event_handle.session_opened(
+            self.session.session_id.id().to_string(),
+            SessionSource::new(self.session.root().clone(), &self.session.events),
+        );
         app.answers = Some(self.session.answers.clone());
         app.shared_history = Some(Arc::clone(&self.history));
         app.queue.set_shared(self.queue.clone());
@@ -326,7 +332,7 @@ impl RuntimeChannels {
         app.restore_event_tx = Some(restore_tx.clone());
         for chat in &mut app.chats {
             chat.set_restore_channel(Some(restore_tx.clone()));
-            chat.set_restore_target(chat.agent_id.map(|id| manager.reference(id)));
+            chat.set_restore_agent(chat.agent_id);
         }
     }
 

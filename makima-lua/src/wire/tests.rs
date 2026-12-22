@@ -420,7 +420,7 @@ fn view_reply_reaches_lua() {
     );
 }
 
-/// Worker-internal actions skip the codec, but still wait their turn.
+/// The worker keeps its own actions: the client sees the ones around them.
 #[test]
 fn actions_without_a_reply_arrive_in_order() {
     const ACK: ProviderUsageAck = ProviderUsageAck {
@@ -448,7 +448,6 @@ fn actions_without_a_reply_arrive_in_order() {
     assert!(
         matches!(next(), UiAction::Notice { text, level: NoticeLevel::Warn } if text == NOTICE)
     );
-    assert!(matches!(next(), UiAction::ProviderUsageAck(ack) if ack == ACK));
     assert!(matches!(next(), UiAction::SetWindowTitle(title) if title == TITLE));
     assert!(matches!(
         next(),

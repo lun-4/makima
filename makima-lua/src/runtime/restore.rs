@@ -47,9 +47,12 @@ pub struct RestoreItem {
     pub state_target: Option<makima_agent::AgentRef>,
 }
 
+/// Takes the reply. Dropped without a call when there is none.
+pub(crate) type RestoreSink = Box<dyn FnOnce(RestoreReply) + Send>;
+
 pub(crate) struct ClickFallback {
     pub item: RestoreItem,
-    pub event_tx: makima_agent::EventSender,
+    pub sink: RestoreSink,
 }
 
 pub(crate) struct RestoreReply {
@@ -105,6 +108,12 @@ pub(crate) fn send_render_event(
 }
 
 impl RestoreReply {
+    /// Emits the reply to {item} on {event_tx}.
+    pub(crate) fn emit_on(item: &RestoreItem, event_tx: makima_agent::EventSender) -> RestoreSink {
+        let (id, theme_gen) = (item.tool_use_id.clone(), item.theme_gen);
+        Box::new(move |reply| reply.emit(&id, theme_gen, &event_tx))
+    }
+
     pub(crate) fn emit(
         self,
         tool_use_id: &str,
@@ -305,7 +314,7 @@ pub(super) fn spawn_restore(
     restores: &Rc<RestoreTracker>,
     rt: &LuaRuntime,
     item: RestoreItem,
-    event_tx: makima_agent::EventSender,
+    sink: RestoreSink,
 ) {
     rt.evict_warm(&item.tool_use_id);
     let tracker = restores.track();
@@ -317,8 +326,6 @@ pub(super) fn spawn_restore(
         // Acquired before the timeout race starts, so the per-item deadline
         // measures the item's own run, not time queued behind the whole batch.
         let slot = Some(g.acquire().await);
-        let id = item.tool_use_id.clone();
-        let theme_gen = item.theme_gen;
         let tool = Arc::clone(&item.tool);
         let res = covered(
             slot,
@@ -330,7 +337,7 @@ pub(super) fn spawn_restore(
         )
         .await;
         if let Some(reply) = res {
-            reply.emit(&id, theme_gen, &event_tx);
+            sink(reply);
         }
     })
     .detach();

@@ -1,8 +1,9 @@
 use super::commands::{
     CommandArgumentLifecycleRequest, CommandArgumentRequest, lifecycle_superseded,
 };
-use super::restore::{ClickFallback, RestoreItem};
+use super::restore::{ClickFallback, RestoreItem, RestoreSink};
 use super::{HookRun, LiveCtx, LoadResult, PreToolHookRun};
+use crate::agent_autocmd::ToolEvents;
 use crate::api::completion::{CompletionCtx, ItemSpec};
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
 use crate::api::tool::ToolCallReply;
@@ -186,7 +187,7 @@ pub(crate) enum Request {
     Shutdown,
     RestoreToolAsync {
         item: RestoreItem,
-        event_tx: makima_agent::EventSender,
+        sink: RestoreSink,
     },
     /// Runs {on_idle} once every restore item queued before it has finished.
     RestoreComplete {
@@ -197,7 +198,10 @@ pub(crate) enum Request {
         data: Value,
         agent: Option<makima_agent::AgentRef>,
     },
-    ObserveAgents(makima_agent::AgentManagerHandle),
+    ObserveAgents {
+        manager: makima_agent::AgentManagerHandle,
+        tools: Option<ToolEvents>,
+    },
     SplashFrame(CoalescedWork<SplashFrameRequest>),
     SetVersion {
         current: String,

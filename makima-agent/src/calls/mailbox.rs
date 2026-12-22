@@ -76,6 +76,11 @@ impl SessionMailbox {
         state.pending.drain(..).collect()
     }
 
+    /// Whether a pending message asks for a run of its own.
+    pub fn wakes(&self) -> bool {
+        self.state.lock_unpoisoned().wake
+    }
+
     pub fn session_id(&self) -> MakimaId {
         self.session_id
     }

@@ -32,10 +32,7 @@ use makima_domain::Timeouts;
 use makima_domain::id::MakimaId;
 use makima_lua::orchestration::{AgentOrchestration, Discovery, ModelCatalog};
 use makima_lua::ui_sink::UiSink;
-use makima_lua::{
-    BarReader, HintReader, KeymapReader, LuaPort, ProviderUsageInvalidation, ProviderUsageReply,
-    ToastEvent, ToastReader, UiAction,
-};
+use makima_lua::{BarReader, HintReader, KeymapReader, LuaPort, ToastEvent, ToastReader, UiAction};
 use makima_providers::provider::Provider;
 use makima_providers::{Model, ProviderRegistry};
 use makima_storage::StateDir;
@@ -56,7 +53,6 @@ use crate::components::input::Submission;
 use crate::components::{Action, ExitRequest};
 use crate::input::InputReader;
 use crate::model_capabilities::ModelCapabilityCache;
-use crate::provider_usage::{ProviderUsageCoordinator, ProviderUsageInput};
 use crate::repaint::{Dirty, IDLE_POLL};
 
 use crate::terminal;
@@ -83,7 +79,6 @@ mod startup;
 mod tests;
 mod toast_timers;
 mod ui_actions;
-mod usage;
 mod views;
 mod wake;
 
@@ -277,9 +272,6 @@ pub(crate) struct EventLoop<'t> {
     ui_action_rx: flume::Receiver<UiAction>,
     command_rx: flume::Receiver<CommandEvent>,
     provider_change_rx: flume::Receiver<ProviderChanged>,
-    provider_usage: ProviderUsageCoordinator<flume::Sender<ProviderUsageReply>>,
-    next_status_invalidation: u64,
-    pending_status_invalidation: Option<ProviderUsageInvalidation>,
     internal_tx: flume::Sender<InternalEvent>,
     internal_rx: flume::Receiver<InternalEvent>,
     model_discovery: Discovery,
@@ -297,6 +289,8 @@ pub(crate) struct EventLoop<'t> {
     opening_sessions: HashMap<MakimaId, Vec<RuntimeTarget>>,
     toast_timers: ToastTimers,
     views: PublishedViews,
+    /// The theme generation the host has.
+    appearance: Option<u64>,
 }
 
 impl<'t> EventLoop<'t> {
@@ -355,7 +349,6 @@ impl<'t> EventLoop<'t> {
             None => makima_providers::provider::unconfigured(),
         };
         let (model_slot, provider_change_rx) = ProviderSlot::new(model.clone(), provider);
-        let initial_provider = model_slot.load().provider.identity();
         let (internal_tx, internal_rx) = flume::unbounded();
         let (warn_tx, warn_rx) = flume::unbounded::<String>();
         DefaultsStore::shared(&storage).report_failures_to({
@@ -472,9 +465,6 @@ impl<'t> EventLoop<'t> {
             ui_action_rx,
             command_rx,
             provider_change_rx,
-            provider_usage: ProviderUsageCoordinator::new(initial_provider),
-            next_status_invalidation: 0,
-            pending_status_invalidation: None,
             internal_tx,
             internal_rx,
             next_wake_source: 0,
@@ -486,7 +476,10 @@ impl<'t> EventLoop<'t> {
             opening_sessions: HashMap::new(),
             toast_timers: ToastTimers::default(),
             views: PublishedViews::default(),
+            appearance: None,
         };
+        event_loop.ctx.command_runtime.hold_commands();
+        event_loop.publish_appearance();
         event_loop.sync_orchestration();
         for runtime in &mut event_loop.sessions {
             runtime.activate_deferred();
@@ -604,8 +597,21 @@ impl<'t> EventLoop<'t> {
     /// spinner, a countdown) redraws what the views already describe.
     fn settle_frame(&mut self, changed: bool, motion: bool) -> bool {
         self.sessions[self.focused].view_dirty |= changed;
+        self.publish_appearance();
         self.publish_views();
+        self.ctx.command_runtime.release(&self.ctx.lua_event_handle);
         changed || motion
+    }
+
+    /// The host draws finished tool bodies in our colours, so it hears of a
+    /// new theme before the frame that asks for them.
+    fn publish_appearance(&mut self) {
+        let generation = makima_highlight::theme_generation();
+        if self.appearance.replace(generation) != Some(generation) {
+            self.ctx
+                .lua_event_handle
+                .set_appearance(self.ctx.ui_config.tool_output_lines);
+        }
     }
 
     /// Runs the timers of the toasts the focused session drew, so a toast
@@ -643,7 +649,10 @@ impl<'t> EventLoop<'t> {
             Wake::Shell(i, event) => self.sessions[i].app.handle_shell_event(event),
             Wake::Warn(warning) => self.focused_app().notify(Notice::warn(warning)),
             Wake::Command(command) => self.handle_command(command),
-            Wake::ProviderChanged => self.handle_provider_change(),
+            Wake::ProviderChanged => {
+                self.ctx.model_capabilities.clear();
+                self.mark_views_dirty();
+            }
             Wake::Internal(event) => self.handle_internal(event),
         }
         Ok(())
@@ -738,11 +747,6 @@ impl<'t> EventLoop<'t> {
                     self.handle_session_op(session, kind, result);
                 }
             }
-            InternalEvent::ProviderUsageFetched {
-                fetch_id,
-                provider,
-                result,
-            } => self.complete_provider_usage_fetch(fetch_id, provider, result),
             InternalEvent::SessionHeartbeat(runtime_generation) => {
                 let Some(idx) = self
                     .sessions
@@ -1022,7 +1026,6 @@ impl<'t> EventLoop<'t> {
     fn shutdown(mut self) -> ShutdownReport {
         self.startup_prepares.clear();
         self.model_discovery = Discovery::idle();
-        self.drive_provider_usage(ProviderUsageInput::Shutdown);
         let started = Instant::now();
         let mut phase_start = started;
         let mut lap = || {

@@ -12,7 +12,8 @@ use makima_protocol::buffer::{
     ApplyError, BufferDiff, BufferSnapshot, BufferUpdate, Splice, splice,
 };
 use makima_protocol::method::{
-    BAR, HINTS, KEYMAPS, TOAST, UI_ACTION, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
+    BAR, HINTS, KEYMAPS, TOAST, TOOL_REDRAWN, UI_ACTION, WIN_COMMAND, WIN_EVENT, WIN_OPEN,
+    WIN_RESYNC, WIN_UPDATE,
 };
 use makima_protocol::rpc::{CodecError, Message, Notification, Request, RequestId, RpcError};
 use makima_protocol::session::{SESSION_REFUSED_CODE, SessionReply};
@@ -26,13 +27,13 @@ use serde_json::from_value;
 use smol::future::or;
 use tempfile::TempDir;
 
-use super::call::PendingAnswer;
+use super::call::{ClickedChats, HostCall, PendingAnswer};
 use super::convert::{list_picker, snapshot_line, win_command, wire_event};
 use super::port::{CallInbox, LuaPort, PortMessage};
 use super::surface::Surfaces;
 use super::{
-    ClientPacket, InProcess, Packet, Tasks, encode_error, encode_notification, encode_result,
-    next_done, unknown_method,
+    ClientPacket, Packet, Tasks, encode_error, encode_notification, encode_result, next_done,
+    unknown_method,
 };
 use crate::{EventHandle, UiAction, WinCommand, WinEvent};
 
@@ -48,6 +49,7 @@ pub(super) struct Client {
     /// What the UI reads, which this client alone writes.
     surfaces: Surfaces,
     calls: CallInbox,
+    clicked: ClickedChats,
     last_request: i64,
     pending: HashMap<RequestId, PendingAnswer>,
 }
@@ -98,6 +100,7 @@ impl Client {
             tasks: Tasks::new(),
             surfaces: Surfaces::empty(),
             calls: CallInbox::new(),
+            clicked: ClickedChats::default(),
             last_request: 0,
             pending: HashMap::new(),
         }
@@ -188,8 +191,12 @@ impl Client {
     async fn on_packet(&mut self, packet: Packet) -> Result<(), CodecError> {
         match packet {
             Packet::Line(line) => self.on_line(&line).await,
-            Packet::InProcess(packet) => {
-                self.on_in_process(packet);
+            Packet::EditorTarget {
+                request,
+                target,
+                path,
+            } => {
+                self.editor_targets.insert(request, (target, path));
                 Ok(())
             }
         }
@@ -199,6 +206,10 @@ impl Client {
         match message {
             PortMessage::Call(call) => {
                 let _ = self.out.send(call.into_packet()?);
+            }
+            PortMessage::Click { click, event_tx } => {
+                self.clicked.clicked(click.body.agent, event_tx);
+                let _ = self.out.send(HostCall::ToolClick(click).into_packet()?);
             }
             PortMessage::Request(request) => {
                 self.last_request += 1;
@@ -217,19 +228,6 @@ impl Client {
         let last: Vec<PortMessage> = self.calls.close().collect();
         last.into_iter()
             .try_for_each(|message| self.on_port_message(message))
-    }
-
-    fn on_in_process(&mut self, packet: InProcess) {
-        match packet {
-            InProcess::WorkerInternal(action) => self.show(action),
-            InProcess::EditorTarget {
-                request,
-                target,
-                path,
-            } => {
-                self.editor_targets.insert(request, (target, path));
-            }
-        }
     }
 
     async fn on_line(&mut self, line: &str) -> Result<(), CodecError> {
@@ -265,6 +263,7 @@ impl Client {
                 let hints: status::HintSnapshot = from_value(params)?;
                 self.surfaces.hints.0.store(hints.into());
             }
+            TOOL_REDRAWN => self.clicked.redrawn(from_value(params)?),
             WIN_OPEN => self.open_window(from_value(params)?),
             WIN_UPDATE => self.update_window(from_value(params)?)?,
             WIN_COMMAND => {

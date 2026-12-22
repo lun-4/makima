@@ -13,6 +13,7 @@ use makima_agent::config_change::ConfigChangeError;
 use makima_agent::rewind::RewindOutcome;
 use makima_agent::session::SessionEvent;
 use makima_domain::id::MakimaId;
+use makima_lua::provider_usage::ProviderIdentity;
 use makima_lua::{UiAction, UiReply};
 use makima_providers::provider::BoxFuture;
 use makima_providers::{Model, ModelId, PreparedProvider};
@@ -26,7 +27,6 @@ use crate::agent::pending::PendingProvider;
 use crate::app::shell::ShellEvent;
 use crate::command_runtime::CommandEvent;
 use crate::components::SessionReplacementRequest;
-use crate::provider_usage::{ProviderIdentity, ProviderUsageFetchId, ProviderUsageFetchResult};
 
 use super::runtime::StoreFailure;
 use super::{
@@ -60,11 +60,6 @@ pub(super) enum InternalEvent {
         model: Model,
     },
     ModelCapabilitiesResolved,
-    ProviderUsageFetched {
-        fetch_id: ProviderUsageFetchId,
-        provider: ProviderIdentity,
-        result: ProviderUsageFetchResult,
-    },
     /// A coordinator operation dispatched off the event-loop thread has
     /// finished. See [`SessionOpKind`] for why they cannot run inline.
     SessionOp {

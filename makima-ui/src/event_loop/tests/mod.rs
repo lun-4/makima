@@ -67,7 +67,6 @@ mod sessions;
 mod storage;
 mod targets;
 mod turns;
-mod usage;
 mod views;
 use futures_lite::future::poll_once;
 use makima_agent::actor::{
@@ -507,7 +506,6 @@ fn event_loop_on<'t>(
     terminal: &'t mut DefaultTerminal,
 ) -> EventLoop<'t> {
     let ctx = harness.ctx.take().unwrap();
-    let initial_provider = ctx.model_slot.load().provider.identity();
     let (internal_tx, internal_rx) = flume::unbounded();
     let (warn_tx, warn_rx) = flume::unbounded();
     EventLoop {
@@ -534,9 +532,6 @@ fn event_loop_on<'t>(
         ui_action_rx: flume::unbounded().1,
         command_rx: flume::unbounded().1,
         provider_change_rx: flume::unbounded().1,
-        provider_usage: ProviderUsageCoordinator::new(initial_provider),
-        next_status_invalidation: 0,
-        pending_status_invalidation: None,
         internal_tx,
         internal_rx,
         model_discovery: Discovery::idle(),
@@ -547,6 +542,7 @@ fn event_loop_on<'t>(
         opening_sessions: HashMap::new(),
         toast_timers: ToastTimers::default(),
         views: PublishedViews::default(),
+        appearance: None,
     }
 }
 

@@ -11,6 +11,8 @@ use serde_json::Value;
 
 use super::convert::{session_view, wire_agent_view, wire_session_view};
 use crate::orchestration::TrustedTarget;
+use crate::provider_usage::UsageSource;
+use crate::tool_calls::SessionSource;
 use crate::{
     AGENT_VIEW_CHANGED, AgentView, AgentViewEntry, EventHandle, SESSION_VIEW_CHANGED, SessionView,
     ViewSnapshot,
@@ -23,6 +25,7 @@ pub struct FrontendSession {
     pub agents: Vec<Arc<AgentView>>,
     /// Knows the live agents behind the ids.
     pub manager: AgentManagerHandle,
+    pub provider: UsageSource,
     /// Another number means that another runtime took the session over.
     pub runtime: u64,
 }
@@ -34,11 +37,14 @@ pub(super) enum Attached {
     KeymapTarget(Box<TrustedTarget>),
     /// One per session of the views, in their order.
     ViewSources(Vec<ViewSource>),
+    /// The agents and the event stream of a session being opened.
+    Session(Box<SessionSource>),
 }
 
 /// What the worker knows about a session by itself once agents run in it.
 pub(super) struct ViewSource {
     manager: AgentManagerHandle,
+    provider: UsageSource,
     runtime: u64,
     branch: Option<String>,
 }
@@ -52,6 +58,7 @@ pub(super) fn encode_views(
         view,
         agents,
         manager,
+        provider,
         runtime,
     } in sessions
     {
@@ -64,6 +71,7 @@ pub(super) fn encode_views(
         );
         sources.push(ViewSource {
             manager,
+            provider,
             runtime,
             branch,
         });
@@ -87,6 +95,7 @@ pub(super) fn decode_views(
                 view,
                 ViewSource {
                     manager,
+                    provider,
                     runtime,
                     branch,
                 },
@@ -97,6 +106,7 @@ pub(super) fn decode_views(
                     .collect(),
                 view: Arc::new(session_view(view, branch)),
                 manager,
+                provider,
                 runtime,
             },
         )
@@ -176,6 +186,7 @@ impl PublishedSession {
             view,
             agents: shown,
             manager,
+            provider: _,
             runtime,
         } = next;
         if previous

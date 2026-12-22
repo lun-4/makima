@@ -520,7 +520,7 @@ impl SessionRuntime {
     pub(super) fn activate_deferred(&mut self) {
         if std::mem::take(&mut self.restore_pending) {
             self.app.restore_resumed_session();
-            let (manager, root) = self.handles.manager_and_root();
+            let (manager, _) = self.handles.manager_and_root();
             let turns = manager
                 .pending_continuation_count()
                 .inspect_err(|error| warn!(%error, "continuing turns could not be counted"))
@@ -536,7 +536,7 @@ impl SessionRuntime {
             }
             self.app
                 .lua_event_handle
-                .notify_state_restored(manager.reference(root));
+                .session_restored(self.handles.session.session_id.id().to_string());
         }
         self.handles.release_runner();
     }

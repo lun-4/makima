@@ -47,8 +47,8 @@ mod window;
 
 pub(super) use action::{list_picker, wire_picker};
 pub(super) use call::{
-    click_row, click_target, clock_format, host_notice, label_request, wire_clock_format,
-    wire_label, wire_notice,
+    appearance, click_row, click_rows, click_target, click_targets, clock_format, host_notice,
+    label_request, wire_appearance, wire_clock_format, wire_label, wire_notice,
 };
 pub(super) use line::{snapshot_line, wire_lines};
 pub(super) use view::{session_view, wire_agent_view, wire_session_view};

@@ -10,13 +10,13 @@ use makima_agent::session::coordinator::ModelPreparer;
 use makima_domain::ModelPolicy;
 use makima_domain::id::MakimaId;
 use makima_lua::orchestration::{Discovery, ModelCatalog};
+use makima_lua::provider_usage::ProviderIdentity;
 use makima_providers::provider::Provider;
 use makima_providers::{Model, ModelId, ModelTier};
 
 use crate::agent::pending::PendingProvider;
 use crate::app::Notice;
 use crate::command_runtime::CLOSED_TARGET_ERR;
-use crate::provider_usage::ProviderIdentity;
 
 use super::{
     ConfigTarget, DefaultsSave, EventLoop, InternalEvent, SESSION_OP_TIMEOUT, SessionOpKind,

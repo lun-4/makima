@@ -7,11 +7,17 @@ use std::sync::atomic::Ordering;
 
 use makima_agent::{AgentId, AgentManagerHandle};
 use makima_domain::id::MakimaId;
+use makima_lua::provider_usage::UsageSource;
 use makima_lua::{AgentView, FrontendSession, SessionView};
+use makima_providers::ProviderRegistry;
+use makima_providers::provider::Provider;
 
 use super::EventLoop;
 use super::runtime::SessionRuntime;
+use crate::agent::ProviderSlot;
 use crate::app::App;
+
+const UNKNOWN_PROVIDER: &str = "Unknown";
 
 /// The views last published, one entry per session.
 #[derive(Default)]
@@ -30,6 +36,7 @@ struct PublishedSession {
     /// The runtime {manager} belongs to.
     generation: u64,
     manager: AgentManagerHandle,
+    provider: UsageSource,
     view: Arc<SessionView>,
     scratch: SessionView,
     agents: Vec<PublishedAgent>,
@@ -89,7 +96,8 @@ impl EventLoop<'_> {
         let mut changed = !closed.is_empty();
         for (index, runtime) in sessions.iter_mut().enumerate() {
             if mem::take(&mut runtime.view_dirty) {
-                changed |= views.update(runtime, index == self.focused);
+                let provider = usage_source(&runtime.model_slot, &self.ctx.providers);
+                changed |= views.update(runtime, provider, index == self.focused);
             }
         }
         if changed {
@@ -113,11 +121,28 @@ impl EventLoop<'_> {
     }
 }
 
+fn usage_source(slot: &ProviderSlot, providers: &ProviderRegistry) -> UsageSource {
+    let current = slot.load();
+    UsageSource {
+        provider: Arc::clone(&current.provider) as Arc<dyn Provider>,
+        identity: current.provider.identity(),
+        model: current.model.id.clone(),
+        display_name: providers
+            .display_name(&current.model.id.provider)
+            .unwrap_or_else(|| UNKNOWN_PROVIDER.into()),
+    }
+}
+
 impl PublishedViews {
     /// Compares {runtime}'s views with the published ones and keeps those
     /// that changed. True when anything did. A view seen for the first time
     /// starts from an empty one, so it always counts as changed.
-    fn update(&mut self, runtime: &mut SessionRuntime, focused: bool) -> bool {
+    fn update(
+        &mut self,
+        runtime: &mut SessionRuntime,
+        provider: UsageSource,
+        focused: bool,
+    ) -> bool {
         let moved = runtime.app.follow_cwd();
         runtime.app.pending_dirty |= moved;
         let app = &runtime.app;
@@ -133,6 +158,7 @@ impl PublishedViews {
                     id: runtime.id(),
                     generation: runtime.generation,
                     manager: manager.clone(),
+                    provider: provider.clone(),
                     view: Arc::default(),
                     scratch: SessionView::default(),
                     agents: Vec::new(),
@@ -146,6 +172,8 @@ impl PublishedViews {
         // the same ids, so the host has to resolve them again.
         let mut changed =
             mem::replace(&mut published.generation, runtime.generation) != runtime.generation;
+        changed |= published.provider.identity != provider.identity;
+        published.provider = provider;
         if *published.view != published.scratch {
             published.view = Arc::new(published.scratch.clone());
             changed = true;
@@ -202,6 +230,7 @@ impl PublishedViews {
                     .map(|agent| Arc::clone(&agent.view))
                     .collect(),
                 manager: published.manager.clone(),
+                provider: published.provider.clone(),
                 runtime: published.generation,
             })
             .collect()

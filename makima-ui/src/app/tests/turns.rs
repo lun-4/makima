@@ -461,41 +461,6 @@ fn submit_prompt_rejects(mk: fn() -> App, text: &str, expected: &str) {
     }
 }
 
-#[test]
-fn tool_lifecycle_events_name_the_tool() {
-    let mut app = streaming_app();
-    let (handle, probe) = makima_lua::test_support::probed_port();
-    app.lua_event_handle = handle;
-    let manager = AgentManagerHandle::new(makima_agent::AgentLimits::default()).unwrap();
-    app.root_agent = Some(manager.reference(AgentId::generate()));
-
-    app.update(agent_msg(tool_start("tool-1", "bash")));
-
-    let (event, data) = probe.try_recv_autocmd().expect("ToolStart fired");
-    assert_eq!(event, "ToolStart");
-    assert_eq!(data["tool_id"], "tool-1");
-    assert_eq!(data["tool"], "bash");
-
-    app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: "tool-1".into(),
-        tool: "bash".into(),
-        output: ToolOutput::Plain("done".into()),
-        is_error: false,
-        annotation: None,
-        written_path: None,
-        run: None,
-    }))));
-
-    let (event, data) = probe.try_recv_autocmd().expect("ToolDone fired");
-    assert_eq!(event, "ToolDone");
-    assert_eq!(data["tool_id"], "tool-1");
-    assert_eq!(data["tool"], "bash");
-
-    app.run_id += 1;
-    app.update(agent_msg_with_run_id(tool_start("stale", "read"), 1));
-    assert!(probe.try_recv_autocmd().is_none());
-}
-
 #[test_case(open_tasks_picker as fn(&mut App) ; "task_picker")]
 #[test_case(open_help                         ; "help_modal")]
 #[test_case(open_search                       ; "search_modal")]

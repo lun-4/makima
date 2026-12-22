@@ -78,12 +78,27 @@ fn finish_with_live_buf(
     panel.register_live_buf(id.into(), Arc::clone(&buf));
     let mut ev = start(id, BASH_TOOL_NAME);
     ev.raw_input = Some(serde_json::json!({ "command": "true" }));
-    panel.tool_start(ev);
-    panel.tool_done(ToolDoneEvent {
-        is_error,
-        ..done(id)
-    });
+    finish(
+        panel,
+        ev,
+        ToolDoneEvent {
+            is_error,
+            ..done(id)
+        },
+    );
     buf
+}
+
+/// Runs a call that the host hears of too, so it can draw the body again.
+fn finish(panel: &mut MessagesPanel, start: ToolStartEvent, done: ToolDoneEvent) {
+    for event in [
+        AgentEvent::ToolStart(Box::new(start.clone())),
+        AgentEvent::ToolDone(Box::new(done.clone())),
+    ] {
+        panel.lua_event_handle.log_tool_event_for_test(&event);
+    }
+    panel.tool_start(start);
+    panel.tool_done(done);
 }
 
 #[test]
@@ -2019,13 +2034,12 @@ fn tool_done_without_live_buf_is_not_watched_and_click_restores() {
     panel.set_restore_channel(Some(EventSender::new(tx)));
     let mut ev = start("t1", BASH_TOOL_NAME);
     ev.raw_input = Some(serde_json::json!({ "command": "true" }));
-    panel.tool_start(ev);
+    finish(&mut panel, ev, done("t1"));
     panel.tool_snapshot(
         "t1",
         BufferSnapshot::from_arc(Arc::new(vec![snap_line("body")])),
         None,
     );
-    panel.tool_done(done("t1"));
     assert!(!panel.watching("t1"));
 
     render(&mut panel, 80, 24);

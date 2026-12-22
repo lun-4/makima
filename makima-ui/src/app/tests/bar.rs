@@ -247,12 +247,12 @@ fn spinner_claims_cadence_only_when_visible() {
 
     let mut provider_scoped = spinner(BarScope::Global);
     provider_scoped.item.provider_scoped = true;
-    writer.publish(vec![provider_scoped]);
+    writer.publish_stale(vec![provider_scoped.clone()]);
     assert_eq!(app.tick(), Dirty::YES, "{OWED}");
-    app.suppress_provider_items.store(true, Ordering::Release);
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
     assert_eq!(app.cadence(), Cadence::IDLE, "a suppressed spinner");
-    app.suppress_provider_items.store(false, Ordering::Release);
+    writer.publish(vec![provider_scoped]);
+    assert_eq!(app.tick(), Dirty::YES, "{OWED}");
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
     assert_eq!(app.cadence(), Cadence::SPINNER);
 }

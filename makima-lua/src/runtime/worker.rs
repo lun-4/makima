@@ -732,8 +732,8 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             })
                             .detach();
                         }
-                        Request::RestoreToolAsync { item, event_tx } => {
-                            spawn_restore(&ex, &gate, &restores, &rt, item, event_tx);
+                        Request::RestoreToolAsync { item, sink } => {
+                            spawn_restore(&ex, &gate, &restores, &rt, item, sink);
                         }
                         Request::RestoreComplete { on_idle } => {
                             restores.complete(on_idle);
@@ -765,7 +765,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                 // either way the fallback restore serves it.
                                 if let Some(fb) = fallback {
                                     spawn_restore(
-                                        &ex, &gate, &restores, &rt, fb.item, fb.event_tx,
+                                        &ex, &gate, &restores, &rt, fb.item, fb.sink,
                                     );
                                 } else {
                                     tracing::debug!(tool_use_id, "unhandled click ignored");
@@ -821,8 +821,8 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                         Request::ChatClosed { agent } => {
                             bar::drop_chat(&rt.lua, agent);
                         }
-                        Request::ObserveAgents(manager) => {
-                            crate::agent_autocmd::observe(&rt.lua, &manager);
+                        Request::ObserveAgents { manager, tools } => {
+                            crate::agent_autocmd::observe(&rt.lua, &manager, tools);
                             if let Ok(root) = manager.root() {
                                 crate::api::state::observe(&rt.lua, &manager.journal(), &root);
                             }

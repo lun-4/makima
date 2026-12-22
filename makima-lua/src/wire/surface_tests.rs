@@ -21,8 +21,7 @@ use crate::test_support::{
 use crate::ui_sink::NO_UI_ERR;
 use crate::{
     BarEntry, BarItem, BarRow, BarScope, BarSide, BarSpan, BarSpanKind, BarTruncate, HintReader,
-    KeymapEntry, NoticeLevel, ProviderUsageAck, ProviderUsageInvalidation, ToastEntry, ToastEvent,
-    ToastScope, ToastSpec,
+    KeymapEntry, NoticeLevel, ToastEntry, ToastEvent, ToastScope, ToastSpec,
 };
 
 const PLUGIN: &str = "owner";
@@ -54,6 +53,8 @@ impl From<flume::Receiver<UiAction>> for HostEnd {
             pushed: Vec::new(),
             toasts: ToastReader::empty(),
             events: probed_event_handle().0,
+            provider_stale: Arc::default(),
+            own_theme: false,
         }
     }
 }
@@ -342,10 +343,9 @@ fn only_a_changed_surface_is_sent(method: &str) {
     assert_eq!(next_method(&from_worker), UI_ACTION);
 }
 
-/// The TUI hides provider items until its bars reach the generation an
-/// acknowledgement names, and looks only once.
+/// A menu opens at the bar item it names.
 #[test]
-fn bars_arrive_before_the_acknowledgement_that_names_them() {
+fn bars_arrive_before_the_action_that_follows_them() {
     let host = Host::new();
     let loopback = host.attach();
     let (shown, actions) = (loopback.surfaces(), loopback.actions());
@@ -353,10 +353,10 @@ fn bars_arrive_before_the_acknowledgement_that_names_them() {
         host.bars.publish(Vec::new());
         let bar_generation = host.readers.bars.load_full().generation;
         host.actions
-            .send(UiAction::ProviderUsageAck(ProviderUsageAck {
-                invalidation: ProviderUsageInvalidation(1),
-                bar_generation,
-            }))
+            .send(UiAction::Notice {
+                text: NEW.into(),
+                level: NoticeLevel::Info,
+            })
             .unwrap();
         actions.recv_timeout(HANG_GUARD).unwrap();
         assert_eq!(shown.bars.load_full().generation, bar_generation);

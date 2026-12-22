@@ -4,6 +4,10 @@
 /// Client request, first on every connection: [`HelloParams`](crate::hello::HelloParams).
 pub const HELLO: &str = "_makima/hello";
 
+/// Client request without params, answered with `null` once the worker is done
+/// with every message sent before it.
+pub const SYNC: &str = "_makima/sync";
+
 /// Client request: [`SubscribeParams`](crate::subscribe::SubscribeParams).
 pub const SUBSCRIBE: &str = "_makima/subscribe";
 /// Worker notification: [`JournalEvent`](crate::subscribe::JournalEvent).
@@ -20,6 +24,12 @@ pub const TOOL_BUF: &str = "_makima/tool/buf";
 pub const TOOL_BODY: &str = "_makima/tool/body";
 /// Client notification: [`ToolClick`](crate::tool::ToolClick).
 pub const TOOL_CLICK: &str = "_makima/tool/click";
+/// Worker notification, when a click drew a finished body again:
+/// [`ToolRedrawn`](crate::tool::ToolRedrawn).
+pub const TOOL_REDRAWN: &str = "_makima/tool/redrawn";
+/// Client notification, before the first request for a body and on every
+/// change: [`Appearance`](crate::tool::Appearance).
+pub const APPEARANCE: &str = "_makima/appearance";
 
 /// Worker request to every client: [`QuestionParams`](crate::ask::QuestionParams).
 pub const QUESTION: &str = "_makima/question";
@@ -60,6 +70,11 @@ pub const HINTS: &str = "_makima/ui/hints";
 pub const VIEWS: &str = "_makima/ui/views";
 /// Client notification: [`ClientNotice`](crate::frontend::ClientNotice).
 pub const NOTIFY: &str = "_makima/ui/notify";
+/// Client notification: [`SessionOpened`](crate::frontend::SessionOpened).
+pub const SESSION_OPENED: &str = "_makima/ui/session/opened";
+/// Client notification, once an opened session shows what it had saved:
+/// [`SessionRestored`](crate::frontend::SessionRestored).
+pub const SESSION_RESTORED: &str = "_makima/ui/session/restored";
 /// Client notification: [`SessionClosed`](crate::frontend::SessionClosed).
 pub const SESSION_CLOSED: &str = "_makima/ui/session/closed";
 /// Client notification: [`ChatClosed`](crate::frontend::ChatClosed).

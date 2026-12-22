@@ -23,12 +23,12 @@ use crate::update::LatestVersion;
 use makima_agent::session::AnswerKey;
 use makima_agent::tools::{ToolInvocation, ToolRegistry, WRITE_TOOL_NAME};
 use makima_agent::{
-    AgentEvent, AgentId, AgentRef, BufferSnapshot, CompactionStatus, Post, PostLevel,
-    ToolDoneEvent, ToolOutput, ToolStartEvent, TurnId,
+    AgentEvent, AgentId, BufferSnapshot, CompactionStatus, Post, PostLevel, ToolDoneEvent,
+    ToolOutput, ToolStartEvent, TurnId,
 };
 use makima_config::{ToolKey, ToolOutputLines, UiConfig};
 use makima_domain::id::MakimaId;
-use makima_lua::WinView;
+use makima_lua::{RestoreBatch, WinView};
 use makima_providers::{
     ContentBlock, ImageSource, Message, ModelId, ObservationSource, Role, format_tokens,
 };
@@ -170,8 +170,12 @@ impl Chat {
         self.messages_panel.set_restore_channel(event_tx);
     }
 
-    pub(crate) fn set_restore_target(&mut self, target: Option<AgentRef>) {
-        self.messages_panel.set_restore_target(target);
+    pub(crate) fn set_restore_agent(&mut self, agent: Option<AgentId>) {
+        self.messages_panel.set_restore_agent(agent);
+    }
+
+    pub(crate) fn request_bodies(&self, calls: Vec<String>, batch: Option<&Arc<RestoreBatch>>) {
+        self.messages_panel.request_bodies(calls, batch);
     }
 
     pub fn handle_event(&mut self, event: AgentEvent, plan_path: Option<&Path>) -> ChatEventResult {
@@ -784,40 +788,28 @@ pub fn history_to_display(
     tool_outputs: &HashMap<String, Arc<ToolOutput>>,
     tool_output_lines: &ToolOutputLines,
     posts: &[&StoredPost],
-) -> (Vec<DisplayMessage>, Vec<makima_lua::RestoreItem>) {
-    history_to_display_with_target(messages, tool_outputs, tool_output_lines, posts, None, &[])
-}
-
-pub(crate) fn history_to_display_with_target(
-    messages: &[Message],
-    tool_outputs: &HashMap<String, Arc<ToolOutput>>,
-    tool_output_lines: &ToolOutputLines,
-    posts: &[&StoredPost],
-    state_target: Option<AgentRef>,
-    message_ids: &[MakimaId],
-) -> (Vec<DisplayMessage>, Vec<makima_lua::RestoreItem>) {
+) -> (Vec<DisplayMessage>, Vec<String>) {
     history_to_display_with_notes(
         messages,
         tool_outputs,
         tool_output_lines,
         posts,
-        state_target,
-        (message_ids, &HashMap::new()),
+        (&[], &HashMap::new()),
     )
 }
 
+/// The transcript, and the calls whose bodies plugins draw.
 pub(crate) fn history_to_display_with_notes(
     messages: &[Message],
     tool_outputs: &HashMap<String, Arc<ToolOutput>>,
     tool_output_lines: &ToolOutputLines,
     posts: &[&StoredPost],
-    state_target: Option<AgentRef>,
     context: (&[MakimaId], &HashMap<MakimaId, String>),
-) -> (Vec<DisplayMessage>, Vec<makima_lua::RestoreItem>) {
+) -> (Vec<DisplayMessage>, Vec<String>) {
     let (message_ids, fork_notes) = context;
     let results = build_tool_results_map(messages);
     let mut display = Vec::new();
-    let mut restore_items: Vec<makima_lua::RestoreItem> = Vec::new();
+    let mut bodies = Vec::new();
     let mut turn = 0;
     for (boundary, msg) in messages.iter().enumerate() {
         push_posts_at(&mut display, posts, boundary, message_ids);
@@ -911,11 +903,6 @@ pub(crate) fn history_to_display_with_notes(
                             {
                                 append_annotation(&mut annotation, &ta);
                             }
-                            let output = stored
-                                .map(|o| o.as_text())
-                                .or_else(|| result_text.map(str::to_owned))
-                                .unwrap_or_default();
-                            let state = stored.and_then(|o| o.state().cloned());
                             // Structured outputs (e.g. Diff) render natively
                             // in Rust with full fidelity; a Lua restore
                             // snapshot would replace that with a poorer text
@@ -923,18 +910,7 @@ pub(crate) fn history_to_display_with_notes(
                             let rust_rendered =
                                 stored.is_some_and(|o| o.structured_display_text().is_some());
                             if !rust_rendered {
-                                restore_items.push(makima_lua::RestoreItem {
-                                    tool: Arc::from(static_name),
-                                    tool_use_id: id.clone(),
-                                    output,
-                                    input: input.clone(),
-                                    is_error: status == ToolStatus::Error,
-                                    tool_output_lines: *tool_output_lines,
-                                    theme_gen: None,
-                                    clicks: Vec::new(),
-                                    state,
-                                    state_target: state_target.clone(),
-                                });
+                                bodies.push(id.clone());
                             }
                             display.push(DisplayMessage {
                                 role: DisplayRole::Tool(Box::new(ToolRole {
@@ -972,7 +948,7 @@ pub(crate) fn history_to_display_with_notes(
         }
     }
     push_posts_at(&mut display, posts, messages.len(), message_ids);
-    (display, restore_items)
+    (display, bodies)
 }
 
 fn child_result_notice(message: &Message) -> Option<DisplayMessage> {
@@ -1078,36 +1054,15 @@ fn post_message(post: &Post) -> DisplayMessage {
     }
 }
 
-/// `ToolResult` is gone after session load, so we rebuild from
-/// whatever the `DisplayMessage` kept.
-pub(crate) fn restore_item_for(
-    msg: &DisplayMessage,
-    tool_output_lines: makima_config::ToolOutputLines,
-    theme_gen: u64,
-    state_target: Option<AgentRef>,
-) -> Option<makima_lua::RestoreItem> {
-    let DisplayRole::Tool(role) = &msg.role else {
-        return None;
-    };
-    let input = msg.tool_raw_input.as_deref()?;
-    let stored = msg.tool_output.as_deref()?;
-    if stored.structured_display_text().is_some() {
-        return None;
-    }
-    let output = stored.as_text();
-    let state = stored.state().cloned();
-    Some(makima_lua::RestoreItem {
-        tool: role.name.clone(),
-        tool_use_id: role.id.clone(),
-        output,
-        input: input.clone(),
-        is_error: role.status == ToolStatus::Error,
-        tool_output_lines,
-        theme_gen: Some(theme_gen),
-        clicks: Vec::new(),
-        state,
-        state_target,
-    })
+/// Whether a plugin draws the body of {msg}. Structured outputs (e.g. Diff)
+/// are drawn here.
+pub(crate) fn has_plugin_body(msg: &DisplayMessage) -> bool {
+    matches!(msg.role, DisplayRole::Tool(_))
+        && msg.tool_raw_input.is_some()
+        && msg
+            .tool_output
+            .as_ref()
+            .is_some_and(|output| output.structured_display_text().is_none())
 }
 
 /// Mirrors the live `tool_done` path so restored sessions
@@ -1219,7 +1174,6 @@ mod tests {
             &HashMap::new(),
             &ToolOutputLines::default(),
             &[],
-            None,
             (&[first, note], &notes),
         );
         assert_eq!(display.len(), 3);
@@ -1547,13 +1501,12 @@ mod tests {
                 agent: Some(agent_id.to_string()),
             },
         };
-        let display = history_to_display_with_target(
+        let display = history_to_display_with_notes(
             &msgs,
             &empty_outputs(),
             &ToolOutputLines::default(),
             &[&post],
-            None,
-            &message_ids,
+            (&message_ids, &HashMap::new()),
         )
         .0;
         if after_message > message_ids.len() {
@@ -1598,13 +1551,12 @@ mod tests {
             observation,
             Message::user(REPLY_TEXT.into()),
         ];
-        let display = history_to_display_with_target(
+        let display = history_to_display_with_notes(
             &messages,
             &empty_outputs(),
             &ToolOutputLines::default(),
             &[&post],
-            None,
-            &[post.after_message.unwrap()],
+            (&[post.after_message.unwrap()], &HashMap::new()),
         )
         .0;
         assert_eq!(display.len(), 4);
@@ -1935,63 +1887,12 @@ mod tests {
         msg
     }
 
-    const RESTORE_THEME_GEN: u64 = 7;
-
-    #[test]
-    fn history_and_rebake_restore_items_keep_explicit_agent_target() {
-        let manager = makima_agent::AgentManagerHandle::new(Default::default()).unwrap();
-        let agent = AgentId::generate();
-        let target = manager.reference(agent);
-        let messages = tool_use_pair(
-            "bash",
-            serde_json::json!({"command": "echo"}),
-            RESTORE_OUTPUT,
-            false,
-        );
-        let (_, items) = history_to_display_with_target(
-            &messages,
-            &empty_outputs(),
-            &ToolOutputLines::default(),
-            &[],
-            Some(target.clone()),
-            &[],
-        );
-        let captured = items[0].state_target.as_ref().unwrap();
-        assert_eq!(captured.id(), agent);
-        assert!(captured.same_manager(&target));
-        let message = tool_msg_with_input("bash");
-        let rebaked = restore_item_for(
-            &message,
-            ToolOutputLines::default(),
-            RESTORE_THEME_GEN,
-            Some(target.clone()),
-        )
-        .unwrap();
-        let captured = rebaked.state_target.unwrap();
-        assert_eq!(captured.id(), agent);
-        assert!(captured.same_manager(&target));
-    }
-
-    #[test]
-    fn restore_item_for_round_trips_fields() {
-        let msg = tool_msg_with_input("bash");
-        let item = restore_item_for(&msg, ToolOutputLines::default(), RESTORE_THEME_GEN, None)
-            .expect("tool message with input and output must produce a RestoreItem");
-        assert_eq!(&*item.tool, "bash");
-        assert_eq!(item.tool_use_id, "t1");
-        assert!(!item.is_error);
-        assert_eq!(item.output, RESTORE_OUTPUT);
-        assert_eq!(item.theme_gen, Some(RESTORE_THEME_GEN));
-        assert_eq!(item.input, serde_json::json!({ "q": "bash" }));
-    }
-
     #[test]
     fn restore_item_for_skips_structured_outputs_rust_renders() {
         let mut msg = tool_msg_with_input("edit");
+        assert!(has_plugin_body(&msg));
         msg.tool_output = Some(Arc::new(edit_output("/src/main.rs")));
-        assert!(
-            restore_item_for(&msg, ToolOutputLines::default(), RESTORE_THEME_GEN, None).is_none()
-        );
+        assert!(!has_plugin_body(&msg));
     }
 
     #[test]
@@ -2013,18 +1914,16 @@ mod tests {
 
     #[test]
     fn restore_item_for_returns_none_when_data_missing() {
-        let tol = ToolOutputLines::default();
-
         let plain = DisplayMessage::new(DisplayRole::Assistant, "hi".into());
-        assert!(restore_item_for(&plain, tol, RESTORE_THEME_GEN, None).is_none());
+        assert!(!has_plugin_body(&plain));
 
         let mut no_input = tool_msg_with_input("bash");
         no_input.tool_raw_input = None;
-        assert!(restore_item_for(&no_input, tol, RESTORE_THEME_GEN, None).is_none());
+        assert!(!has_plugin_body(&no_input));
 
         let mut no_output = tool_msg_with_input("bash");
         no_output.tool_output = None;
-        assert!(restore_item_for(&no_output, tol, RESTORE_THEME_GEN, None).is_none());
+        assert!(!has_plugin_body(&no_output));
     }
 
     #[test]

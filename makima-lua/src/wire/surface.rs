@@ -2,6 +2,7 @@
 
 use std::future::pending;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::future::{LocalBoxFuture, select_all};
 use makima_protocol::method::{BAR, HINTS, KEYMAPS, TOAST};
@@ -84,21 +85,6 @@ impl Snapshot for ToastSnapshot {
     }
 }
 
-impl Snapshot for BarSnapshot {
-    const METHOD: &'static str = BAR;
-    type Wire = status::BarSnapshot;
-
-    /// Counts the generation: a `ProviderUsageAck` names one, and the client
-    /// hides provider items until its bars have reached it.
-    fn covers(&self, next: &Self) -> bool {
-        self == next
-    }
-
-    fn wire(&self) -> Self::Wire {
-        self.into()
-    }
-}
-
 /// The worker's side of one surface.
 pub(super) trait Pushed: Send {
     /// Resolves once something was published that [`Self::next_message`] has
@@ -116,20 +102,7 @@ struct Push<T> {
 
 impl<T: Snapshot> Pushed for Push<T> {
     fn changed(&self) -> LocalBoxFuture<'_, ()> {
-        Box::pin(async {
-            loop {
-                let changed = self.published.changed();
-                let current = self.published.load_full();
-                if !self
-                    .seen
-                    .as_ref()
-                    .is_some_and(|seen| Arc::ptr_eq(seen, &current))
-                {
-                    return;
-                }
-                changed.await;
-            }
-        })
+        Box::pin(changed_since(&self.published, self.seen.as_ref()))
     }
 
     fn next_message(&mut self) -> Result<Option<String>, CodecError> {
@@ -142,6 +115,51 @@ impl<T: Snapshot> Pushed for Push<T> {
     }
 }
 
+/// The bars, marked while their provider-scoped items may show the previous
+/// provider.
+struct BarPush {
+    published: Arc<Published<BarSnapshot>>,
+    provider_stale: Arc<AtomicBool>,
+    seen: Option<(Arc<BarSnapshot>, bool)>,
+}
+
+impl Pushed for BarPush {
+    fn changed(&self) -> LocalBoxFuture<'_, ()> {
+        Box::pin(changed_since(
+            &self.published,
+            self.seen.as_ref().map(|(seen, _)| seen),
+        ))
+    }
+
+    fn next_message(&mut self) -> Result<Option<String>, CodecError> {
+        let current = self.published.load_full();
+        let stale = self.provider_stale.load(Ordering::Acquire);
+        let seen = self.seen.replace((Arc::clone(&current), stale));
+        if seen.is_some_and(|(seen, was_stale)| {
+            was_stale == stale && (Arc::ptr_eq(&seen, &current) || seen == current)
+        }) {
+            return Ok(None);
+        }
+        let wire = status::BarSnapshot {
+            provider_stale: stale,
+            ..current.as_ref().into()
+        };
+        encode_notification(BAR, &wire).map(Some)
+    }
+}
+
+/// Resolves once {published} holds another value than {seen}.
+async fn changed_since<T>(published: &Published<T>, seen: Option<&Arc<T>>) {
+    loop {
+        let changed = published.changed();
+        let current = published.load_full();
+        if !seen.is_some_and(|seen| Arc::ptr_eq(seen, &current)) {
+            return;
+        }
+        changed.await;
+    }
+}
+
 fn push<T: Snapshot>(published: Arc<Published<T>>) -> Box<dyn Pushed> {
     Box::new(Push {
         published,
@@ -149,8 +167,12 @@ fn push<T: Snapshot>(published: Arc<Published<T>>) -> Box<dyn Pushed> {
     })
 }
 
-/// Every surface of {surfaces}, none of them sent yet.
-pub(super) fn pushed(surfaces: &Surfaces) -> Vec<Box<dyn Pushed>> {
+/// Every surface of {surfaces}, none of them sent yet. The bars go out as
+/// stale while {provider_stale} is set.
+pub(super) fn pushed(
+    surfaces: &Surfaces,
+    provider_stale: &Arc<AtomicBool>,
+) -> Vec<Box<dyn Pushed>> {
     let Surfaces {
         keymaps,
         hints,
@@ -160,7 +182,11 @@ pub(super) fn pushed(surfaces: &Surfaces) -> Vec<Box<dyn Pushed>> {
     vec![
         push(Arc::clone(&keymaps.0)),
         push(Arc::clone(&hints.0)),
-        push(Arc::clone(&bars.0)),
+        Box::new(BarPush {
+            published: Arc::clone(&bars.0),
+            provider_stale: Arc::clone(provider_stale),
+            seen: None,
+        }),
         push(Arc::clone(&toasts.snapshot)),
     ]
 }

@@ -1,4 +1,5 @@
 use makima_domain::LockExt;
+use makima_lua::LuaPort;
 use makima_lua::orchestration::{self, CommandRunner, PinnedCommandTarget, TrustedTarget};
 #[cfg(test)]
 use std::time::Duration;
@@ -116,7 +117,14 @@ pub(crate) struct CommandRuntime {
     pub(crate) path_completion: Arc<PathArgSource>,
     pub(crate) model_completion: Arc<ModelArgSource>,
     _standard_commands: StandardCommands,
+    /// The commands since the last [`Self::release`]. `None` runs each at
+    /// once, for fixtures without an event loop.
+    held: Mutex<Option<Vec<flume::Sender<HostSync>>>>,
 }
+
+/// Answers once the host is done with the calls before it. `None` without a
+/// host.
+type HostSync = Option<flume::Receiver<()>>;
 
 impl CommandRuntime {
     #[cfg(test)]
@@ -166,9 +174,42 @@ impl CommandRuntime {
                 model_completion,
                 theme_completion,
                 _standard_commands: standard_commands,
+                held: Mutex::default(),
             },
             event_rx,
         )
+    }
+
+    /// From now on a command waits for [`Self::release`].
+    pub(crate) fn hold_commands(&self) {
+        self.held.lock_unpoisoned().get_or_insert_default();
+    }
+
+    /// Runs the held commands once the host has what {port} was told so far.
+    /// They reach the host on their own way, so without this one could read
+    /// views from before the key press that ran it.
+    pub(crate) fn release(&self, port: &LuaPort) {
+        if let Some(held) = self.held.lock_unpoisoned().as_mut() {
+            for command in held.drain(..) {
+                let _ = command.send(port.sync());
+            }
+        }
+    }
+
+    /// Resolves when a command dispatched now may run.
+    fn turn(&self) -> impl Future<Output = ()> + Send + 'static {
+        let released = self.held.lock_unpoisoned().as_mut().map(|held| {
+            let (release, released) = flume::bounded(1);
+            held.push(release);
+            released
+        });
+        async move {
+            if let Some(released) = released
+                && let Ok(Some(synced)) = released.recv_async().await
+            {
+                let _ = synced.recv_async().await;
+            }
+        }
     }
 
     pub(crate) fn sync_admissions(
@@ -285,7 +326,9 @@ impl CommandRuntime {
         future: CommandFuture<makima_commands::InputDispatch>,
     ) {
         let tx = self.event_tx.clone();
+        let turn = self.turn();
         smol::spawn(async move {
+            turn.await;
             let makima_commands::InputDispatch::Dispatched(outcome) = future.await else {
                 return;
             };
@@ -307,7 +350,9 @@ impl CommandRuntime {
         future: CommandFuture<CommandOutcome>,
     ) {
         let tx = self.event_tx.clone();
+        let turn = self.turn();
         smol::spawn(async move {
+            turn.await;
             let outcome = future.await;
             let _ = tx
                 .send_async(CommandEvent::Outcome {
@@ -349,13 +394,21 @@ mod tests {
         CommandRuntime, HashMap, ModelArgSource, PinnedCommandTarget, ThemeArgSource,
         TrustedTarget, command,
     };
+    use crate::BUNDLE;
     use arc_swap::ArcSwapOption;
     use makima_agent::CompactionOutcome;
     use makima_agent::actor::ActorHistory;
+    use makima_agent::tools::ToolRegistry;
     use makima_agent::{
         ActorBackend, AgentInput, AgentManagerHandle, BackendResult, TurnContext, WorkKind,
     };
-    use makima_lua::orchestration;
+    use makima_lua::provider_usage::{
+        ProviderAuthGeneration, ProviderIdentity, ProviderInstanceGeneration, UsageSource,
+    };
+    use makima_lua::ui_sink::HostUi;
+    use makima_lua::{FrontendSession, Loopback, PluginHost, SessionView, orchestration};
+    use makima_providers::ModelId;
+    use makima_providers::provider::unconfigured;
     use std::{future::Future, pin::Pin, time::Duration};
     use test_case::test_case;
 
@@ -363,6 +416,7 @@ mod tests {
     const HANG_GUARD: Duration = Duration::from_secs(30);
     const COMMAND: &str = "/user:pinned";
     const CONTENT: &str = "captured command";
+    const TITLED: &str = "titled";
 
     struct IdleBackend;
 
@@ -390,7 +444,7 @@ mod tests {
     }
 
     fn pinned_runtime() -> CommandRuntime {
-        CommandRuntime::new_for_test(
+        runtime_with(
             &[command::CustomCommand {
                 name: "pinned".into(),
                 description: CONTENT.into(),
@@ -400,6 +454,16 @@ mod tests {
                 argument_hint: None,
             }],
             CommandRegistry::new(),
+        )
+    }
+
+    fn runtime_with(
+        commands: &[command::CustomCommand],
+        registry: CommandRegistry,
+    ) -> CommandRuntime {
+        CommandRuntime::new_for_test(
+            commands,
+            registry,
             Arc::new(ModelArgSource::new(
                 Arc::new(ArcSwapOption::empty()),
                 crate::model_capabilities::test_support::seeded(&[], &[]),
@@ -408,6 +472,74 @@ mod tests {
                 crate::theme::InMemoryThemesProvider::bundled(),
             ))),
         )
+    }
+
+    fn titled(manager: &AgentManagerHandle, title: &str) -> Vec<FrontendSession> {
+        vec![FrontendSession {
+            view: Arc::new(SessionView {
+                session_id: TITLED.into(),
+                focused: true,
+                title: title.into(),
+                ..SessionView::default()
+            }),
+            agents: Vec::new(),
+            manager: manager.clone(),
+            provider: UsageSource {
+                provider: unconfigured(),
+                identity: ProviderIdentity::new(
+                    ProviderInstanceGeneration(0),
+                    ProviderAuthGeneration(0),
+                ),
+                model: ModelId::new(TITLED, TITLED),
+                display_name: TITLED.into(),
+            },
+            runtime: 0,
+        }]
+    }
+
+    /// The views go out after the update that ran the command, and through
+    /// another queue than the command.
+    #[test]
+    fn a_command_sees_the_views_of_the_update_that_ran_it() {
+        const BEFORE: &str = "before";
+        const AFTER: &str = "after";
+        const SOURCE: &str = r#"
+            makima.api.register_command({
+              name = "/title", description = "shows the title", tui_only = false,
+              handler = function()
+                makima.ui.set_status_hint({ { "title", makima.ui.session_view().title } })
+              end,
+            })
+        "#;
+        let registry = CommandRegistry::new();
+        let host = PluginHost::with_command_registry(
+            BUNDLE,
+            Arc::new(ToolRegistry::new()),
+            registry.clone(),
+            false,
+            HostUi::Frontend,
+        )
+        .unwrap();
+        host.load_source(TITLED, SOURCE).unwrap();
+        let loopback = Loopback::spawn(&host).unwrap();
+        let port = loopback.port();
+        let runtime = runtime_with(&[], registry);
+        runtime.hold_commands();
+        let target = runtime.bind_target();
+        let manager = AgentManagerHandle::new(Default::default()).unwrap();
+        port.publish_views(titled(&manager, BEFORE));
+        port.sync().unwrap().recv_timeout(HANG_GUARD).unwrap();
+
+        runtime.dispatch_input(&target, "/title".into());
+        port.publish_views(titled(&manager, AFTER));
+        runtime.release(&port);
+
+        let Some(CommandEvent::Outcome { outcome, .. }) = runtime.recv_timeout_for_test(HANG_GUARD)
+        else {
+            panic!("the command reports its outcome");
+        };
+        assert!(matches!(outcome, CommandOutcome::Completed), "{outcome:?}");
+        assert_eq!(host.hint_reader().load_full().entries[0].1[0].1, AFTER);
     }
 
     #[test_case(false; "live_target")]
