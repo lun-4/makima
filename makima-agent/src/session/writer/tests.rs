@@ -1,6 +1,6 @@
 use super::{
-    ABANDONED, CLOSED, DELETED, INITIAL_BACKOFF, MAX_INITIALIZE_ATTEMPTS, OUTCOME_UNKNOWN, Record,
-    STALLED, SessionWriter, StoredSession, Target, WriterStatus, forget,
+    ABANDONED, CLOSED, DELETED, INITIAL_BACKOFF, MAX_INITIALIZE_ATTEMPTS, OUTCOME_UNKNOWN,
+    PANICKED, Record, STALLED, SessionWriter, StoredSession, Target, WriterStatus, forget,
 };
 use crate::ToolOutput;
 use crate::journal::{JournalChange, JournalCommit, SessionJournal};
@@ -990,9 +990,12 @@ fn atomic_outcome_is_read_from_the_records_it_wrote(committed: bool) {
 fn request_after_a_close_is_refused_before_the_actor_is_gone() {
     smol::block_on(async {
         let tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(SqliteStore::open(tmp.path()).unwrap());
-        let (writer, mut actor) =
-            SessionWriter::unstarted(HANG_GUARD, INITIAL_BACKOFF, store, None, session().id);
+        let target = Target {
+            store: Arc::new(SqliteStore::open(tmp.path()).unwrap()),
+            state: None,
+            session: session(),
+        };
+        let (writer, mut actor) = SessionWriter::unstarted(HANG_GUARD, INITIAL_BACKOFF, &target);
         let closed = writer.close();
         assert!(!actor.receive().await);
         closed.await.unwrap();
@@ -1002,6 +1005,40 @@ fn request_after_a_close_is_refused_before_the_actor_is_gone() {
         let error = refused.expect("answered at once").unwrap_err();
         assert!(error.message.contains(CLOSED), "{error:?}");
         assert_eq!(writer.status().unsaved_records, 0);
+    });
+}
+
+/// A store call that panics takes the actor down with it. What was queued
+/// behind the call is answered, and the writer reports why it stopped.
+#[test]
+fn requests_queued_behind_a_panicking_store_call_are_answered() {
+    smol::block_on(async {
+        const NEVER_ANSWERED: &str = "a request behind the panic was never answered";
+        let tmp = tempfile::tempdir().unwrap();
+        let (entered, entering) = flume::bounded(1);
+        let (release, released) = flume::bounded::<()>(1);
+        let (writer, _store) = gated_writer(tmp.path(), &session(), move |call| {
+            if let GateCall::Append(_) = call {
+                entered.send(()).unwrap();
+                released.recv().unwrap();
+                panic!("{INJECTED}");
+            }
+            Ok(())
+        });
+        let writing = writer.append(vec![output("writing")]);
+        entering.recv_async().await.unwrap();
+        let queued = writer.append(vec![output("queued")]);
+        release.send(()).unwrap();
+
+        for receipt in [writing, queued, writer.close()] {
+            let answer = or(receipt, async {
+                smol::Timer::after(HANG_GUARD).await;
+                panic!("{NEVER_ANSWERED}")
+            });
+            assert!(answer.await.unwrap_err().message.contains(CLOSED));
+        }
+        let error = writer.status().error.expect("the stop is reported");
+        assert!(error.message.contains(PANICKED), "{error:?}");
     });
 }
 
@@ -1272,6 +1309,7 @@ fn publish_legacy(dir: &StateDir, session: &mut StoredSession) {
                 log_version: LEGACY_VERSION,
                 created_at: session.created_at,
             },
+            0,
             records,
         )
         .unwrap();
@@ -1309,7 +1347,6 @@ fn first_writer_open_upgrades_v2_once() {
     forget(&dir, session.id).unwrap();
 }
 
-            0,
 #[test]
 fn appended_records_survive_close_and_reopen() {
     const FIRST: &str = "first";
