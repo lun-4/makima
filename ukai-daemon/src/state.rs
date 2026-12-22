@@ -1,14 +1,14 @@
 //! This node's identity and its directory, kept in `ukai.db`.
 
 use std::{
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use ed25519_dalek::SigningKey;
 use makima_storage::store::{StoreError, UkaiStore};
 use thiserror::Error;
-use ukai_directory::{Body, Directory, EntryError, Key, Node, NodeId, SignedEntry};
+use ukai_directory::{Body, Choices, Directory, EntryError, Key, Node, NodeId, SignedEntry};
 
 #[derive(Debug, Error)]
 pub enum StateError {
@@ -20,16 +20,24 @@ pub enum StateError {
     Encode(#[from] serde_json::Error),
 }
 
-/// Every method blocks on the disk.
+/// Milliseconds since the epoch.
+pub type Now = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// Every method that writes blocks on the disk.
 pub(crate) struct State {
     store: UkaiStore,
     key: SigningKey,
     pub(crate) node: NodeId,
+    pub(crate) name: String,
+    pub(crate) now: Now,
     directory: Mutex<Directory>,
+    /// What this node wrote, for the mesh to spread.
+    pub(crate) written: flume::Receiver<Vec<SignedEntry>>,
+    write_out: flume::Sender<Vec<SignedEntry>>,
 }
 
 impl State {
-    pub(crate) fn load(store: UkaiStore, name: &str) -> Result<Self, StateError> {
+    pub(crate) fn load(store: UkaiStore, name: &str, now: Now) -> Result<Self, StateError> {
         let key = SigningKey::from_bytes(&store.node_key()?);
         let node = NodeId::of(&key);
         let mut directory = Directory::default();
@@ -41,11 +49,16 @@ impl State {
                 tracing::error!(%error, "stored directory entry ignored");
             }
         }
+        let (write_out, written) = flume::unbounded();
         let state = Self {
             store,
             key,
             node,
+            name: name.to_owned(),
+            now,
             directory: Mutex::new(directory),
+            written,
+            write_out,
         };
         if state.directory().get(&Key::Node { node }).is_none() {
             let entry = Node {
@@ -63,24 +76,79 @@ impl State {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Signs and stores entries together. They count from the moment they are on disk.
+    /// This node's secret key, which is also its network identity.
+    pub(crate) fn secret(&self) -> [u8; 32] {
+        self.key.to_bytes()
+    }
+
+    /// Signs and stores entries together.
     pub(crate) fn write(&self, entries: Vec<(Key, Body)>) -> Result<(), StateError> {
         let mut directory = self.directory();
-        let mut rows = Vec::with_capacity(entries.len());
-        for (key, body) in entries {
-            let row_key = serde_json::to_string(&key)?;
-            let signed = directory.write(key, body, &self.key, now_ms())?;
-            rows.push((
-                row_key,
-                self.node.to_string(),
-                serde_json::to_string(&signed)?,
-            ));
+        let now = (self.now)();
+        let signed = entries
+            .into_iter()
+            .map(|(key, body)| directory.write(key, body, &self.key, now))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.keep(&signed)?;
+        let _ = self.write_out.send(signed);
+        Ok(())
+    }
+
+    /// Takes entries from a peer and returns the ones that were news. A forged one is dropped and
+    /// the others still count.
+    pub(crate) fn accept(&self, entries: Vec<SignedEntry>) -> Result<Vec<SignedEntry>, StateError> {
+        let mut directory = self.directory();
+        let mut news = Vec::new();
+        for entry in entries {
+            match directory.accept(entry.clone()) {
+                Ok(true) => news.push(entry),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(%error, "directory entry from a peer refused"),
+            }
         }
+        self.keep(&news)?;
+        self.forget_revoked_devices(&directory)?;
+        Ok(news)
+    }
+
+    pub(crate) fn revoke(&self, node: NodeId, choices: &Choices) -> Result<(), StateError> {
+        let mut directory = self.directory();
+        let signed = directory.revoke(node, choices, &self.key, (self.now)())?;
+        self.keep(&signed)?;
+        self.forget_revoked_devices(&directory)?;
+        let _ = self.write_out.send(signed);
+        Ok(())
+    }
+
+    fn keep(&self, entries: &[SignedEntry]) -> Result<(), StateError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let rows = entries
+            .iter()
+            .map(|signed| {
+                let entry = signed.verify()?;
+                Ok((
+                    serde_json::to_string(&entry.key)?,
+                    entry.author.to_string(),
+                    serde_json::to_string(signed)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, StateError>>()?;
         Ok(self.store.put_entries(&rows)?)
+    }
+
+    fn forget_revoked_devices(&self, directory: &Directory) -> Result<(), StateError> {
+        for node in directory.revoked() {
+            self.store.revoke_device_tokens(&node.to_string())?;
+        }
+        Ok(())
     }
 }
 
-pub(crate) fn now_ms() -> u64 {
+/// The system clock.
+#[must_use]
+pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64)

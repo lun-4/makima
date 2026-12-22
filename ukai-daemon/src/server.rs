@@ -31,6 +31,7 @@ use smol::{
     net::{TcpListener, TcpStream},
 };
 use thiserror::Error;
+use ukai_net::{Address, Net, NetError, Relay};
 use ukai_protocol::{
     EVENT, Event, FAILED_CODE, HELLO, Hello, PROTOCOL_VERSION, REFUSED_CODE, Refusal, Request,
     Welcome,
@@ -38,8 +39,9 @@ use ukai_protocol::{
 
 use crate::{
     discovery::{Announcement, DaemonFile, token},
+    mesh::{Mesh, MeshError},
     projects::{self, ProjectError},
-    state::{State, StateError},
+    state::{Now, State, StateError},
 };
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -59,6 +61,19 @@ pub struct Options {
     /// `makima.db`, watched for migrations by newer makimas.
     pub store: Arc<dyn Store>,
     pub migration_poll: Duration,
+    pub network: Network,
+    pub now: Now,
+}
+
+#[derive(Clone, Debug)]
+pub struct Network {
+    pub relay: Relay,
+    /// Publishes this node's address and looks others up by id.
+    pub discovery: bool,
+    /// Every interface when `None`.
+    pub bind: Option<SocketAddr>,
+    /// How often nodes that are away are dialed again.
+    pub redial: Duration,
 }
 
 #[derive(Debug, Error)]
@@ -74,7 +89,17 @@ pub enum StartError {
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error(transparent)]
+    Net(#[from] NetError),
+    #[error(transparent)]
     Io(#[from] io::Error),
+}
+
+#[derive(Debug, Error)]
+enum RequestError {
+    #[error(transparent)]
+    Project(#[from] ProjectError),
+    #[error(transparent)]
+    Mesh(#[from] MeshError),
 }
 
 pub struct Daemon {
@@ -88,13 +113,14 @@ pub struct Daemon {
 #[derive(Clone)]
 struct Shared {
     state: Arc<State>,
+    mesh: Arc<Mesh>,
     clients: Arc<Clients>,
     token: Arc<str>,
     makima_version: Arc<str>,
 }
 
 #[derive(Default)]
-struct Clients {
+pub(crate) struct Clients {
     outboxes: Mutex<Vec<flume::Sender<String>>>,
     /// Told to every client that attaches from now on.
     standing: Mutex<Option<Event>>,
@@ -109,7 +135,7 @@ impl Clients {
         outboxes.push(outbox.clone());
     }
 
-    fn broadcast(&self, event: &Event) {
+    pub(crate) fn broadcast(&self, event: &Event) {
         lock(&self.outboxes).retain(|outbox| send_event(outbox, event));
     }
 
@@ -149,13 +175,32 @@ impl Daemon {
             makima_version,
             store,
             migration_poll,
+            network,
+            now,
         } = options;
         let mut announcement = Announcement::lock(&state).map_err(|error| match error {
             LockError::Held { .. } => StartError::AlreadyRunning,
             error => StartError::Lock(error),
         })?;
         let host_id = HostId::current()?;
-        let node = State::load(UkaiStore::open(&ukai)?, &host_id.hostname)?;
+        let node = Arc::new(State::load(
+            UkaiStore::open(&ukai)?,
+            &host_id.hostname,
+            now,
+        )?);
+        let net = Net::start(ukai_net::Options {
+            secret: node.secret(),
+            relay: network.relay,
+            discovery: network.discovery,
+            bind: network.bind,
+        })?;
+        let clients = Arc::<Clients>::default();
+        let mesh = Arc::new(Mesh::new(
+            Arc::clone(&node),
+            Arc::clone(&clients),
+            net,
+            network.redial,
+        ));
         let listener = std::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
         let token = token(&state)?;
         announcement.publish(
@@ -172,8 +217,9 @@ impl Daemon {
         )?;
         Ok(Self {
             shared: Shared {
-                state: Arc::new(node),
-                clients: Arc::default(),
+                state: node,
+                mesh,
+                clients,
                 token: token.into(),
                 makima_version: makima_version.into(),
             },
@@ -184,6 +230,17 @@ impl Daemon {
         })
     }
 
+    /// Where other nodes reach this one.
+    #[must_use]
+    pub fn address(&self) -> Address {
+        self.shared.mesh.address()
+    }
+
+    /// Remembers where a node is, for networks without discovery.
+    pub fn learn(&self, address: Address) {
+        self.shared.mesh.learn(address);
+    }
+
     /// This machine's node id.
     #[must_use]
     pub fn node(&self) -> String {
@@ -191,7 +248,7 @@ impl Daemon {
     }
 
     /// Serves until `shutdown` resolves. The daemon's file goes away with it.
-    pub fn run(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
+    pub fn run(&self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
         let listener = TcpListener::try_from(self.listener.try_clone()?)?;
         let executor = LocalExecutor::new();
         let accept = async {
@@ -214,7 +271,14 @@ impl Daemon {
                 }
             }
         };
-        smol::block_on(executor.run(accept.or(self.watch_migrations()).or(shutdown)));
+        smol::block_on(
+            executor.run(
+                accept
+                    .or(self.shared.mesh.run())
+                    .or(self.watch_migrations())
+                    .or(shutdown),
+            ),
+        );
         Ok(())
     }
 
@@ -359,10 +423,18 @@ fn answer(line: &str, shared: &Shared) -> Option<String> {
     Some(respond(Some(request.id), result))
 }
 
-fn perform(request: Request, shared: &Shared) -> Result<Value, ProjectError> {
-    let state = &shared.state;
+fn perform(request: Request, shared: &Shared) -> Result<Value, RequestError> {
+    let Shared { state, mesh, .. } = shared;
     let value = match request {
-        Request::ListNodes {} => return Ok(json!(projects::nodes(state))),
+        Request::ListNodes {} => return Ok(json!(mesh.nodes())),
+        Request::CreateTicket {} => return Ok(json!(mesh.create_ticket()?)),
+        Request::RevocationImpactOf { node } => return Ok(json!(mesh.impact(&node)?)),
+        Request::Enroll { ticket } => value(mesh.enroll(&ticket)?),
+        Request::RevokeNode {
+            node,
+            keep_nodes,
+            decline_revocations,
+        } => value(mesh.revoke(&node, &keep_nodes, &decline_revocations)?),
         Request::ListProjects {} => return Ok(json!(projects::list(state))),
         Request::AddProject { path, name } => value(projects::add(state, Path::new(&path), name)?),
         Request::RemoveProject { project } => value(projects::remove(state, &project)?),

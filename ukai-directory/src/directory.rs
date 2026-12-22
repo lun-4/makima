@@ -142,6 +142,10 @@ impl Directory {
         self.revoked.contains(&node)
     }
 
+    pub fn revoked(&self) -> impl Iterator<Item = NodeId> {
+        self.revoked.iter().copied()
+    }
+
     #[must_use]
     pub fn digest(&self) -> Digest {
         self.held

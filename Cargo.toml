@@ -83,6 +83,7 @@ members = [
   "ukai-daemon",
   "ukai-directory",
   "ukai-lua",
+  "ukai-net",
   "ukai-protocol",
 ]
 resolver = "3"
@@ -123,6 +124,7 @@ makima-match = { path = "makima-match" }
 makima-plugins = { path = "makima-plugins" }
 ukai-daemon = { path = "ukai-daemon" }
 ukai-directory = { path = "ukai-directory" }
+ukai-net = { path = "ukai-net" }
 ukai-protocol = { path = "ukai-protocol" }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
@@ -137,7 +139,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "json"] }
 clap = { version = "4", features = ["derive"] }
 sha2 = { version = "0.10", default-features = false }
-ed25519-dalek = "2"
+ed25519-dalek = "3"
+# Exact: nodes of one mesh must speak the same wire protocol.
+iroh = "=1.7.0"
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "time"] }
 hmac = { version = "0.12", default-features = false }
 base64 = "0.22"
 url = "2"

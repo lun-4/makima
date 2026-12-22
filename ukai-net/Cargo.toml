@@ -1,0 +1,15 @@
+[package]
+name = "ukai-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Links between ukai nodes over iroh"
+license.workspace = true
+
+[dependencies]
+flume = { workspace = true }
+iroh = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

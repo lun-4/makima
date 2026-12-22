@@ -6,9 +6,9 @@ use makima_storage::paths::canonicalize_clean;
 use makima_store_remote::protocol::generate_token;
 use thiserror::Error;
 use ukai_directory::{Body, Copy, Directory, Key, Location, NodeId, Project};
-use ukai_protocol::{CopyInfo, NodeInfo, Place, ProjectInfo};
+use ukai_protocol::{CopyInfo, Place, ProjectInfo};
 
-use crate::state::{State, StateError, now_ms};
+use crate::state::{State, StateError};
 
 const PROJECT_PREFIX: &str = "prj_";
 const PROJECT_ID_CHARS: usize = 12;
@@ -27,22 +27,6 @@ pub enum ProjectError {
     PrimaryElsewhere(String),
     #[error(transparent)]
     State(#[from] StateError),
-}
-
-pub(crate) fn nodes(state: &State) -> Vec<NodeInfo> {
-    state
-        .directory()
-        .live()
-        .filter_map(|(key, body)| match (key, body) {
-            (Key::Node { node }, Body::Node(entry)) => Some(NodeInfo {
-                id: node.to_string(),
-                name: entry.name.clone(),
-                online: *node == state.node,
-                this: *node == state.node,
-            }),
-            _ => None,
-        })
-        .collect()
 }
 
 pub(crate) fn list(state: &State) -> Vec<ProjectInfo> {
@@ -190,7 +174,7 @@ pub(crate) fn make_primary(
     };
     let former = Copy {
         path: project.primary.path.clone(),
-        copied_at_ms: now_ms(),
+        copied_at_ms: (state.now)(),
         from: target,
         created_by_ukai: project.primary_created_by_ukai,
     };
@@ -244,7 +228,7 @@ mod tests {
     fn a_folder_the_user_added_never_becomes_ukais_by_swapping() {
         let root = tempfile::tempdir().unwrap();
         let store = UkaiStore::open(&root.path().join("ukai")).unwrap();
-        let state = State::load(store, "desk").unwrap();
+        let state = State::load(store, "desk", std::sync::Arc::new(|| 1)).unwrap();
         let folder = root.path().join("app");
         std::fs::create_dir(&folder).unwrap();
         let project = add(&state, &folder, None).unwrap();

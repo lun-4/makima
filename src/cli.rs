@@ -338,6 +338,14 @@ pub enum Command {
         /// The ws:// url clients connect to, when it differs from the listen address (required to listen on 0.0.0.0 or ::)
         #[arg(long, value_name = "WS_URL", value_parser = parse_advertise)]
         advertise: Option<String>,
+        /// Reach other machines through your own iroh relay, or `off` for direct connections only
+        #[arg(long, value_name = "URL|off")]
+        relay: Option<String>,
+        /// Do not publish this machine's address or look others up by id
+        #[arg(long)]
+        no_discovery: bool,
+        #[command(subcommand)]
+        action: Option<DaemonAction>,
     },
     /// Talk to this machine's ukai daemon
     Ukai {
@@ -348,6 +356,35 @@ pub enum Command {
     Storage {
         #[command(subcommand)]
         action: StorageAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum DaemonAction {
+    /// Join the machines of whoever printed the ticket
+    Enroll {
+        #[arg(
+            required_unless_present = "print_ticket",
+            conflicts_with = "print_ticket"
+        )]
+        ticket: Option<String>,
+        /// Print a ticket for another machine; it works once, for 10 minutes
+        #[arg(long)]
+        print_ticket: bool,
+    },
+    /// Shut a machine out for good, for example a stolen one
+    Revoke {
+        /// Node ID, as `makima ukai nodes` prints it
+        node: String,
+        /// Keep a machine that the revoked one had introduced
+        #[arg(long, value_name = "NODE")]
+        keep: Vec<String>,
+        /// Undo a revocation that the revoked machine had made
+        #[arg(long, value_name = "NODE")]
+        decline: Vec<String>,
+        /// Skip the confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 

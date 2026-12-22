@@ -214,7 +214,7 @@ pub fn prune_archive(
         out.flush()?;
         let mut answer = String::new();
         input.read_line(&mut answer)?;
-        if !YES_ANSWERS.contains(&answer.trim().to_lowercase().as_str()) {
+        if !is_yes(&answer) {
             writeln!(out, "{PRUNE_DECLINED_MSG}")?;
             return Ok(());
         }
@@ -222,6 +222,10 @@ pub fn prune_archive(
     fs::remove_dir_all(&archive).with_context(|| format!("delete {}", archive.display()))?;
     writeln!(out, "{PRUNED_MSG} {}", format_size(size))?;
     Ok(())
+}
+
+pub(super) fn is_yes(answer: &str) -> bool {
+    YES_ANSWERS.contains(&answer.trim().to_lowercase().as_str())
 }
 
 /// Bytes under `path`, without following symlinks.

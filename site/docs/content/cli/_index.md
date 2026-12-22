@@ -145,7 +145,10 @@ makima storage serve [--listen ADDR] [--advertise URL]
 ### `makima daemon` and `makima ukai`
 
 ```bash
-makima daemon [--listen ADDR] [--advertise URL]
+makima daemon [--listen ADDR] [--advertise URL] [--relay URL|off] [--no-discovery]
+makima daemon enroll --print-ticket
+makima daemon enroll <TICKET>
+makima daemon revoke <NODE> [--keep NODE]... [--decline NODE]... [--yes]
 makima ukai nodes
 makima ukai project add [PATH] [--name NAME]
 makima ukai project list
@@ -154,6 +157,10 @@ makima ukai project remove <ID>
 ```
 
 `daemon` runs ukai's daemon in the foreground until Ctrl-C, so keep it alive with your own supervisor. It also serves `makima.db` as `makima storage serve` does, with the same flags, and the two cannot run together. A plain makima never needs it.
+
+To join two machines, run `enroll --print-ticket` on one and `enroll <TICKET>` on the other, with a daemon running on both. A ticket works once and for 10 minutes. Machines connect directly where they can and through [iroh](https://www.iroh.computer/) relays where they cannot; the traffic is encrypted end to end either way. `--relay` picks your own relay, and `--no-discovery` keeps this machine's address out of iroh's public lookup.
+
+Every enrolled machine is fully trusted. `revoke` shuts one out for good, for example a stolen laptop. It lists the machines the revoked one had let in, which go with it unless you `--keep` them, and the ones it had revoked, which stay out unless you `--decline` that.
 
 `ukai` talks to the daemon of this machine. A project is a folder your machines share: `add` records one (the current directory by default), `relocate` follows a folder you moved, and `remove` forgets the record and leaves every folder alone.
 

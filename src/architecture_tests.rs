@@ -125,6 +125,8 @@ const SHARED_CORDIS_CRATES: &[&str] = &["cordis-graph", "luau-check", "luau-host
 const CORDIS_CRATES: &[&str] = &["cordis-graph", "cordis-runtime"];
 const LUA_CRATES: &[&str] = &["mlua", "luau-host", "luau-check", "makima-lua"];
 const MAKIMA_LUA_MANIFEST: &str = "makima-lua/Cargo.toml";
+const TOKIO_CRATES: &[&str] = &["tokio", "iroh"];
+const NET_CRATE: &str = "ukai-net";
 const UKAI_CRATE_PREFIX: &str = "ukai-";
 const PROTOCOL_MANIFEST: &str = "makima-protocol/Cargo.toml";
 const DOMAIN_CRATE: &str = "makima-domain";
@@ -635,6 +637,30 @@ fn shared_cordis_crates_depend_on_no_workspace_crate() {
             assert!(
                 !workspace.contains(&format!("\n{dependency} = {{ path =")),
                 "{name} depends on the workspace crate {dependency}"
+            );
+        }
+    }
+}
+
+/// iroh needs tokio and everything else runs on smol, so both stay behind ukai-net's channels.
+#[test]
+fn only_ukai_net_depends_on_tokio() {
+    for entry in fs::read_dir(".").unwrap() {
+        let manifest = entry.unwrap().path().join("Cargo.toml");
+        let Ok(text) = fs::read_to_string(&manifest) else {
+            continue;
+        };
+        if manifest
+            .parent()
+            .is_some_and(|dir| dir.ends_with(NET_CRATE))
+        {
+            continue;
+        }
+        for dependency in production_dependencies(&text) {
+            assert!(
+                !TOKIO_CRATES.contains(&dependency.as_str()),
+                "{} depends on {dependency}",
+                manifest.display()
             );
         }
     }

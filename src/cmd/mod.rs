@@ -6,7 +6,6 @@ mod ukai;
 
 use std::env;
 use std::io;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use color_eyre::Result;
@@ -235,9 +234,34 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             cli.automode |= automode;
             acp::run(&cli, startup_cwd()?, model, trust_mode)?;
         }
-        Some(Command::Daemon { listen, advertise }) => {
+        Some(Command::Daemon {
+            action: Some(action),
+            ..
+        }) => {
             let storage = StateDir::resolve().context("resolve state directory")?;
-            daemon_command(listen, advertise, &cli, &storage)?;
+            ukai::membership(
+                action,
+                &storage,
+                &mut io::stdin().lock(),
+                &mut io::stdout().lock(),
+            )?;
+        }
+        Some(Command::Daemon {
+            listen,
+            advertise,
+            relay,
+            no_discovery,
+            action: None,
+        }) => {
+            let storage = StateDir::resolve().context("resolve state directory")?;
+            let config = subcmd::global_config(&startup_cwd()?, cli.no_plugins, cli.no_jit)?;
+            logging::init(&config.storage);
+            ukai::daemon(
+                &storage,
+                listen,
+                advertise,
+                ukai::network(relay, no_discovery),
+            )?;
         }
         Some(Command::Ukai { action }) => {
             let storage = StateDir::resolve().context("resolve state directory")?;
@@ -293,17 +317,6 @@ fn select_store(cli: &Cli) -> Result<StateDir> {
     let storage = StateDir::resolve().context("resolve data directory")?;
     open_store_or_warn(&cli.storage_selection()?, &storage)?;
     Ok(storage)
-}
-
-fn daemon_command(
-    listen: SocketAddr,
-    advertise: Option<String>,
-    cli: &Cli,
-    storage: &StateDir,
-) -> Result<()> {
-    let config = subcmd::global_config(&startup_cwd()?, cli.no_plugins, cli.no_jit)?;
-    logging::init(&config.storage);
-    ukai::daemon(storage, listen, advertise)
 }
 
 fn storage_command(action: StorageAction, cli: &Cli, storage: &StateDir) -> Result<()> {

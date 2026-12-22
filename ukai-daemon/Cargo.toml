@@ -19,6 +19,7 @@ smol = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 ukai-directory = { workspace = true }
+ukai-net = { workspace = true }
 ukai-protocol = { workspace = true }
 
 [dev-dependencies]

@@ -1,0 +1,502 @@
+//! Links to other nodes: who may connect, enrollment, and keeping directories the same.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+
+use futures_lite::FutureExt;
+use makima_store_remote::protocol::generate_token;
+use serde::{Deserialize, Serialize};
+use smol::{LocalExecutor, Timer};
+use thiserror::Error;
+use ukai_directory::{Body, Choices, Digest, Key, Node, NodeId, SignedEntry};
+use ukai_net::{Address, Link, Net, NetError};
+use ukai_protocol::{Event, NodeInfo, RevocationImpact};
+
+use crate::{
+    server::Clients,
+    state::{State, StateError},
+};
+
+const PEER_PROTOCOL_VERSION: u32 = 1;
+pub const TICKET_LIFETIME: Duration = Duration::from_secs(600);
+const TICKET_PREFIX: &str = "ukai1";
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+
+pub const REVOKED: &str = "this node was revoked";
+pub const NOT_ENROLLED: &str = "this node is not enrolled here";
+pub const BAD_SECRET: &str = "the enrollment ticket was used or has expired";
+
+#[derive(Debug, Error)]
+pub enum MeshError {
+    #[error("that is not an enrollment ticket")]
+    BadTicket,
+    #[error("{BAD_SECRET}")]
+    Expired,
+    #[error("a node cannot enroll with itself")]
+    OwnTicket,
+    #[error("the other node refused: {0}")]
+    Refused(String),
+    #[error("the other node speaks another version of ukai; update one of them")]
+    Version,
+    #[error("the other node went away")]
+    Closed,
+    #[error("no node {0}")]
+    UnknownNode(String),
+    #[error(transparent)]
+    Net(#[from] NetError),
+    #[error(transparent)]
+    State(#[from] StateError),
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Ticket {
+    address: Address,
+    secret: String,
+    expires_ms: u64,
+}
+
+impl Ticket {
+    fn encode(&self) -> Result<String, StateError> {
+        let bytes = serde_json::to_vec(self)?;
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        Ok(format!("{TICKET_PREFIX}{hex}"))
+    }
+
+    fn decode(text: &str) -> Option<Self> {
+        let hex = text.trim().strip_prefix(TICKET_PREFIX)?;
+        if !hex.is_ascii() || hex.len() % 2 != 0 {
+            return None;
+        }
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).ok())
+            .collect::<Option<_>>()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+}
+
+/// What nodes say to each other. Each side says hello, then welcomes or refuses the other. Nothing
+/// about the directory is said before both were welcomed.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Peer {
+    Hello {
+        version: u32,
+        name: String,
+        /// Proves that the newcomer holds a ticket of the other node.
+        secret: Option<String>,
+    },
+    Welcome,
+    Refused {
+        reason: String,
+    },
+    /// What the sender has, answered with the entries it lacks.
+    Digest {
+        digest: Digest,
+    },
+    Entries {
+        entries: Vec<SignedEntry>,
+    },
+}
+
+type Outgoing = flume::Sender<String>;
+
+fn send(link: &Outgoing, message: &Peer) -> bool {
+    match serde_json::to_string(message) {
+        Ok(line) => link.try_send(line + "\n").is_ok(),
+        Err(error) => {
+            tracing::error!(%error, "peer message not encoded");
+            false
+        }
+    }
+}
+
+async fn receive(link: &flume::Receiver<String>) -> Result<Peer, MeshError> {
+    let line = link.recv_async().await.map_err(|_| MeshError::Closed)?;
+    serde_json::from_str(&line).map_err(|_| MeshError::Version)
+}
+
+struct Connected {
+    node: NodeId,
+    outgoing: Outgoing,
+    /// Dropped with this record, which ends the link at once.
+    _open: flume::Sender<()>,
+}
+
+/// A link that is still to be greeted. Links of an enrollment report back.
+pub(crate) struct Arrival {
+    link: Link,
+    secret: Option<String>,
+    report: Option<flume::Sender<Result<(), MeshError>>>,
+}
+
+pub(crate) struct Mesh {
+    state: Arc<State>,
+    clients: Arc<Clients>,
+    net: Net,
+    connected: Mutex<Vec<Connected>>,
+    /// Secrets of unused tickets and when they expire.
+    tickets: Mutex<BTreeMap<String, u64>>,
+    arrivals: (flume::Sender<Arrival>, flume::Receiver<Arrival>),
+    redial: Duration,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Mesh {
+    pub(crate) fn new(
+        state: Arc<State>,
+        clients: Arc<Clients>,
+        net: Net,
+        redial: Duration,
+    ) -> Self {
+        Self {
+            state,
+            clients,
+            net,
+            connected: Mutex::default(),
+            tickets: Mutex::default(),
+            arrivals: flume::unbounded(),
+            redial,
+        }
+    }
+
+    pub(crate) fn address(&self) -> Address {
+        self.net.address()
+    }
+
+    pub(crate) fn learn(&self, address: Address) {
+        self.net.learn(address);
+    }
+
+    pub(crate) fn nodes(&self) -> Vec<NodeInfo> {
+        let online: BTreeSet<NodeId> = lock(&self.connected).iter().map(|link| link.node).collect();
+        self.state
+            .directory()
+            .live()
+            .filter_map(|(key, body)| match (key, body) {
+                (Key::Node { node }, Body::Node(entry)) => Some(NodeInfo {
+                    id: node.to_string(),
+                    name: entry.name.clone(),
+                    online: *node == self.state.node || online.contains(node),
+                    this: *node == self.state.node,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Serves links, redials nodes that are away, and spreads what this node writes.
+    pub(crate) async fn run(&self) {
+        let executor = LocalExecutor::new();
+        let accept = async {
+            while let Ok(link) = self.net.links().recv_async().await {
+                let _ = self.arrivals.0.send(Arrival {
+                    link,
+                    secret: None,
+                    report: None,
+                });
+            }
+        };
+        let greet = async {
+            while let Ok(arrival) = self.arrivals.1.recv_async().await {
+                executor.spawn(self.serve(arrival)).detach();
+            }
+        };
+        let spread = async {
+            while let Ok(entries) = self.state.written.recv_async().await {
+                self.spread(&entries, None);
+            }
+        };
+        let redial = async {
+            loop {
+                self.redial_missing();
+                Timer::after(self.redial).await;
+            }
+        };
+        let all = async {
+            futures_lite::future::zip(
+                futures_lite::future::zip(accept, greet),
+                futures_lite::future::zip(spread, redial),
+            )
+            .await;
+        };
+        executor.run(all).await;
+    }
+
+    fn redial_missing(&self) {
+        let missing: Vec<NodeId> = self
+            .nodes()
+            .into_iter()
+            .filter(|node| !node.online)
+            .filter_map(|node| NodeId::try_from(node.id).ok())
+            .collect();
+        for node in missing {
+            let dialed = self.net.dial(*node.as_bytes());
+            let arrivals = self.arrivals.0.clone();
+            smol::spawn(async move {
+                if let Ok(Ok(link)) = dialed.recv_async().await {
+                    let _ = arrivals.send(Arrival {
+                        link,
+                        secret: None,
+                        report: None,
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    async fn serve(&self, arrival: Arrival) {
+        let Arrival {
+            link,
+            secret,
+            report,
+        } = arrival;
+        let node = NodeId::from_bytes(link.peer);
+        let greeted = self.greet(node, &link, secret).or(async {
+            Timer::after(HANDSHAKE_TIMEOUT).await;
+            Err(MeshError::Closed)
+        });
+        let greeted = greeted.await;
+        if let Err(error) = &greeted {
+            tracing::info!(%node, %error, "link refused");
+        }
+        let welcome = greeted.is_ok();
+        let (open, closed) = flume::bounded(0);
+        if welcome {
+            lock(&self.connected).push(Connected {
+                node,
+                outgoing: link.outgoing.clone(),
+                _open: open,
+            });
+            let digest = self.state.directory().digest();
+            send(&link.outgoing, &Peer::Digest { digest });
+            self.clients.broadcast(&Event::DirectoryChanged);
+        }
+        if let Some(report) = report {
+            let _ = report.send(greeted);
+        }
+        if !welcome {
+            return;
+        }
+        let next = || {
+            let forgotten = async {
+                let _ = closed.recv_async().await;
+                Err(MeshError::Closed)
+            };
+            forgotten.or(receive(&link.incoming))
+        };
+        while let Ok(message) = next().await {
+            if !self.hear(message, &link.outgoing).await {
+                break;
+            }
+        }
+        lock(&self.connected).retain(|other| !other.outgoing.same_channel(&link.outgoing));
+        self.clients.broadcast(&Event::DirectoryChanged);
+    }
+
+    /// Ends well once both sides welcomed each other.
+    async fn greet(
+        &self,
+        node: NodeId,
+        link: &Link,
+        secret: Option<String>,
+    ) -> Result<(), MeshError> {
+        let enrolling = secret.is_some();
+        send(
+            &link.outgoing,
+            &Peer::Hello {
+                version: PEER_PROTOCOL_VERSION,
+                name: self.state.name.clone(),
+                secret,
+            },
+        );
+        let Peer::Hello {
+            version,
+            name,
+            secret,
+        } = receive(&link.incoming).await?
+        else {
+            return Err(MeshError::Version);
+        };
+        if version != PEER_PROTOCOL_VERSION {
+            return Err(MeshError::Version);
+        }
+        if let Err(reason) = self.admit(node, name, secret, enrolling).await? {
+            let refused = Peer::Refused {
+                reason: reason.to_owned(),
+            };
+            send(&link.outgoing, &refused);
+            return Err(MeshError::Refused(reason.to_owned()));
+        }
+        send(&link.outgoing, &Peer::Welcome);
+        match receive(&link.incoming).await? {
+            Peer::Welcome => Ok(()),
+            Peer::Refused { reason } => Err(MeshError::Refused(reason)),
+            Peer::Hello { .. } | Peer::Digest { .. } | Peer::Entries { .. } => {
+                Err(MeshError::Version)
+            }
+        }
+    }
+
+    /// Lets a node in, or says why not. The inner error is what the other node is told.
+    async fn admit(
+        &self,
+        node: NodeId,
+        name: String,
+        secret: Option<String>,
+        enrolling: bool,
+    ) -> Result<Result<(), &'static str>, StateError> {
+        let (revoked, trusted) = {
+            let directory = self.state.directory();
+            (directory.is_revoked(node), directory.trusts(node))
+        };
+        if revoked {
+            return Ok(Err(REVOKED));
+        }
+        if let Some(secret) = secret {
+            let expires = lock(&self.tickets).remove(&secret);
+            if expires.is_none_or(|expires| expires <= (self.state.now)()) {
+                return Ok(Err(BAD_SECRET));
+            }
+            if !trusted {
+                let entry = Node {
+                    name,
+                    introduced_by: self.state.node,
+                };
+                let state = Arc::clone(&self.state);
+                smol::unblock(move || state.write(vec![(Key::Node { node }, Body::Node(entry))]))
+                    .await?;
+            }
+            return Ok(Ok(()));
+        }
+        // The ticket named this node, so the newcomer trusts it before knowing its entry.
+        Ok(if trusted || enrolling {
+            Ok(())
+        } else {
+            Err(NOT_ENROLLED)
+        })
+    }
+
+    async fn hear(&self, message: Peer, from: &Outgoing) -> bool {
+        match message {
+            Peer::Digest { digest } => {
+                let entries = self.state.directory().newer_than(&digest);
+                send(from, &Peer::Entries { entries })
+            }
+            Peer::Entries { entries } => {
+                let state = Arc::clone(&self.state);
+                let news = match smol::unblock(move || state.accept(entries)).await {
+                    Ok(news) => news,
+                    Err(error) => {
+                        tracing::error!(%error, "directory entries not stored");
+                        return false;
+                    }
+                };
+                if !news.is_empty() {
+                    self.spread(&news, Some(from));
+                    self.clients.broadcast(&Event::DirectoryChanged);
+                }
+                true
+            }
+            Peer::Hello { .. } | Peer::Welcome | Peer::Refused { .. } => false,
+        }
+    }
+
+    /// Passes entries on, then drops the links of nodes they revoked.
+    fn spread(&self, entries: &[SignedEntry], from: Option<&Outgoing>) {
+        let message = Peer::Entries {
+            entries: entries.to_vec(),
+        };
+        let directory = self.state.directory();
+        lock(&self.connected).retain(|link| {
+            if directory.is_revoked(link.node) {
+                return false;
+            }
+            from.is_some_and(|from| from.same_channel(&link.outgoing))
+                || send(&link.outgoing, &message)
+        });
+    }
+
+    pub(crate) fn create_ticket(&self) -> Result<String, MeshError> {
+        let now = (self.state.now)();
+        let expires_ms = now + TICKET_LIFETIME.as_millis() as u64;
+        let secret = generate_token();
+        let mut tickets = lock(&self.tickets);
+        tickets.retain(|_, expires| *expires > now);
+        tickets.insert(secret.clone(), expires_ms);
+        Ok(Ticket {
+            address: self.address(),
+            secret,
+            expires_ms,
+        }
+        .encode()?)
+    }
+
+    /// Joins the mesh of the node that made the ticket. Blocks until it answered.
+    pub(crate) fn enroll(&self, ticket: &str) -> Result<(), MeshError> {
+        let Ticket {
+            address,
+            secret,
+            expires_ms,
+        } = Ticket::decode(ticket).ok_or(MeshError::BadTicket)?;
+        if expires_ms <= (self.state.now)() {
+            return Err(MeshError::Expired);
+        }
+        let node = address.node();
+        if node == *self.state.node.as_bytes() {
+            return Err(MeshError::OwnTicket);
+        }
+        self.net.learn(address);
+        let link = self
+            .net
+            .dial(node)
+            .recv()
+            .map_err(|_| NetError::Stopped)??;
+        let (report, reported) = flume::bounded(1);
+        let _ = self.arrivals.0.send(Arrival {
+            link,
+            secret: Some(secret),
+            report: Some(report),
+        });
+        reported.recv().map_err(|_| MeshError::Closed)?
+    }
+
+    fn node(&self, id: &str) -> Result<NodeId, MeshError> {
+        NodeId::try_from(id.to_owned()).map_err(|_| MeshError::UnknownNode(id.to_owned()))
+    }
+
+    pub(crate) fn impact(&self, id: &str) -> Result<RevocationImpact, MeshError> {
+        let node = self.node(id)?;
+        let directory = self.state.directory();
+        let impact = directory.impact(node, self.state.node);
+        let ids = |nodes: Vec<NodeId>| nodes.iter().map(ToString::to_string).collect();
+        Ok(RevocationImpact {
+            introduced: ids(impact.introduced),
+            revoked: ids(impact.revoked),
+        })
+    }
+
+    pub(crate) fn revoke(
+        &self,
+        id: &str,
+        keep_nodes: &[String],
+        decline_revocations: &[String],
+    ) -> Result<(), MeshError> {
+        let node = self.node(id)?;
+        let ids = |ids: &[String]| ids.iter().map(|id| self.node(id)).collect::<Result<_, _>>();
+        let choices = Choices {
+            keep_nodes: ids(keep_nodes)?,
+            decline_revocations: ids(decline_revocations)?,
+        };
+        Ok(self.state.revoke(node, &choices)?)
+    }
+}

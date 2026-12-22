@@ -2,8 +2,12 @@
 
 use std::{
     fs,
+    net::Ipv4Addr,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -13,28 +17,36 @@ use makima_storage::{
     store::{SqliteStore, Store},
 };
 use makima_store_remote::discovery::HostId;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
-use ukai_daemon::{Client, ClientError, Daemon, DaemonFile, NO_DAEMON, Options, StartError, find};
+use ukai_daemon::{
+    Address, BAD_SECRET, Client, ClientError, Daemon, DaemonFile, NO_DAEMON, NOT_ENROLLED, Network,
+    Options, REVOKED, Relay, StartError, TICKET_LIFETIME, find,
+};
+use ukai_net::Net;
 use ukai_protocol::{Event, Hello, NodeInfo, PROTOCOL_VERSION, ProjectInfo, Refusal, Request};
 
 const CLIENT: &str = "test";
 const VERSION: &str = "1.2.3";
 const NEVER: Duration = Duration::from_secs(3600);
+const OFTEN: Duration = Duration::from_millis(50);
 
 struct Machine {
     root: TempDir,
+    clock: Arc<AtomicU64>,
 }
 
 struct Running {
+    address: Address,
+    learn: flume::Sender<Address>,
     stop: flume::Sender<()>,
     thread: JoinHandle<()>,
 }
 
 impl Running {
     fn stop(self) {
-        drop(self.stop);
+        drop((self.stop, self.learn));
         self.thread.join().unwrap();
     }
 }
@@ -43,6 +55,7 @@ impl Machine {
     fn new() -> Self {
         Self {
             root: tempfile::tempdir().unwrap(),
+            clock: Arc::new(AtomicU64::new(1_000_000)),
         }
     }
 
@@ -53,6 +66,10 @@ impl Machine {
     fn start(&self) -> Result<Running, StartError> {
         let store = SqliteStore::open(self.state().path()).unwrap();
         self.start_with(Arc::new(store), NEVER)
+    }
+
+    fn up(&self) -> (Running, Client) {
+        (self.start().unwrap(), self.client())
     }
 
     fn start_with(
@@ -66,16 +83,36 @@ impl Machine {
             makima_version: VERSION.to_owned(),
             store,
             migration_poll,
+            network: Network {
+                relay: Relay::Off,
+                discovery: false,
+                bind: Some((Ipv4Addr::LOCALHOST, 0).into()),
+                redial: OFTEN,
+            },
+            now: {
+                let clock = Arc::clone(&self.clock);
+                Arc::new(move || clock.fetch_add(1, Ordering::Relaxed))
+            },
         })?;
+        let address = daemon.address();
+        let (learn, learned) = flume::unbounded();
         let (stop, stopped) = flume::bounded::<()>(0);
         let thread = thread::spawn(move || {
-            daemon
-                .run(async move {
-                    let _ = stopped.recv_async().await;
-                })
-                .unwrap();
+            thread::scope(|scope| {
+                scope.spawn(|| learned.iter().for_each(|address| daemon.learn(address)));
+                daemon
+                    .run(async move {
+                        let _ = stopped.recv_async().await;
+                    })
+                    .unwrap();
+            });
         });
-        Ok(Running { stop, thread })
+        Ok(Running {
+            address,
+            learn,
+            stop,
+            thread,
+        })
     }
 
     fn client(&self) -> Client {
@@ -251,4 +288,186 @@ fn a_malformed_or_unknown_request_leaves_the_connection_open() {
     assert!(projects(&mut client).is_empty());
     drop(client);
     running.stop();
+}
+
+fn nodes(client: &mut Client) -> Vec<NodeInfo> {
+    client.request(&Request::ListNodes {}).unwrap()
+}
+
+/// Waits until `check` holds, looking again whenever the directory changes.
+fn wait_until(client: &mut Client, check: impl Fn(&mut Client) -> bool) {
+    while !check(client) {
+        client.next_event().unwrap();
+    }
+}
+
+fn sees_online(client: &mut Client, other: &str, online: bool) -> bool {
+    nodes(client)
+        .iter()
+        .any(|node| node.id == other && node.online == online)
+}
+
+fn ticket(client: &mut Client) -> String {
+    client.request(&Request::CreateTicket {}).unwrap()
+}
+
+fn enroll(client: &mut Client, ticket: &str) -> Result<Value, ClientError> {
+    client.request(&Request::Enroll {
+        ticket: ticket.to_owned(),
+    })
+}
+
+/// `newcomer` joins with a ticket of `issuer`, and both see each other.
+fn join(issuer: &mut Client, newcomer: &mut Client) {
+    enroll(newcomer, &ticket(issuer)).unwrap();
+    let (issuer_id, newcomer_id) = (issuer.welcome.node.clone(), newcomer.welcome.node.clone());
+    wait_until(issuer, |client| sees_online(client, &newcomer_id, true));
+    wait_until(newcomer, |client| sees_online(client, &issuer_id, true));
+}
+
+fn revoke(client: &mut Client, node: &str) {
+    client
+        .request::<Value>(&Request::RevokeNode {
+            node: node.to_owned(),
+            keep_nodes: Vec::new(),
+            decline_revocations: Vec::new(),
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_ticket_enrolls_one_node_and_projects_spread() {
+    let (desk, laptop, tablet) = (Machine::new(), Machine::new(), Machine::new());
+    let (desk_up, mut at_desk) = desk.up();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    let (tablet_up, mut at_tablet) = tablet.up();
+    let project = add(&mut at_desk, &desk.folder("before")).unwrap();
+    let used = ticket(&mut at_desk);
+    enroll(&mut at_laptop, &used).unwrap();
+    wait_until(&mut at_laptop, |client| {
+        projects(client) == [project.clone()]
+    });
+    let second = add(&mut at_laptop, &laptop.folder("after")).unwrap();
+    wait_until(&mut at_desk, |client| projects(client).contains(&second));
+
+    let refused = |client: &mut Client, ticket: &str| {
+        let error = enroll(client, ticket).unwrap_err().to_string();
+        assert!(error.contains(BAD_SECRET), "{error}");
+    };
+    refused(&mut at_tablet, &used);
+    let late = ticket(&mut at_desk);
+    let lifetime = TICKET_LIFETIME.as_millis() as u64;
+    desk.clock.fetch_add(lifetime, Ordering::Relaxed);
+    refused(&mut at_tablet, &late);
+    tablet.clock.fetch_add(lifetime * 3, Ordering::Relaxed);
+    let fresh = ticket(&mut at_desk);
+    refused(&mut at_tablet, &fresh);
+    assert!(enroll(&mut at_tablet, "ukai1nonsense").is_err());
+    assert!(
+        enroll(&mut at_desk, &fresh).is_err(),
+        "enrolled with itself"
+    );
+    drop((at_desk, at_laptop, at_tablet));
+    for running in [desk_up, laptop_up, tablet_up] {
+        running.stop();
+    }
+}
+
+#[test]
+fn a_stranger_learns_nothing() {
+    let machine = Machine::new();
+    let (running, mut client) = machine.up();
+    add(&mut client, &machine.folder("secret")).unwrap();
+    let stranger = Net::start(ukai_net::Options {
+        secret: [9; 32],
+        relay: Relay::Off,
+        discovery: false,
+        bind: Some((Ipv4Addr::LOCALHOST, 0).into()),
+    })
+    .unwrap();
+    stranger.learn(running.address.clone());
+    let link = stranger
+        .dial(running.address.node())
+        .recv()
+        .unwrap()
+        .unwrap();
+    for line in [
+        json!({ "type": "hello", "version": 1, "name": "x", "secret": null }),
+        json!({ "type": "welcome" }),
+        json!({ "type": "digest", "digest": [] }),
+    ] {
+        link.outgoing.send(format!("{line}\n")).unwrap();
+    }
+    let heard: Vec<Value> = link
+        .incoming
+        .iter()
+        .map(|line| serde_json::from_str(&line).unwrap())
+        .collect();
+    let kinds: Vec<&str> = heard
+        .iter()
+        .map(|message| message["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["hello", "refused"]);
+    assert_eq!(heard[1]["reason"], NOT_ENROLLED);
+    assert_eq!(nodes(&mut client).len(), 1);
+    drop((link, stranger, client));
+    running.stop();
+}
+
+#[test]
+fn nodes_that_share_a_member_find_each_other() {
+    let (phone, desk, laptop) = (Machine::new(), Machine::new(), Machine::new());
+    let (phone_up, mut at_phone) = phone.up();
+    let (desk_up, mut at_desk) = desk.up();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    join(&mut at_phone, &mut at_desk);
+    join(&mut at_phone, &mut at_laptop);
+    let project = add(&mut at_desk, &desk.folder("app")).unwrap();
+    wait_until(&mut at_laptop, |client| {
+        projects(client) == [project.clone()]
+    });
+    desk_up.learn.send(laptop_up.address.clone()).unwrap();
+    let laptop_id = at_laptop.welcome.node.clone();
+    wait_until(&mut at_desk, |client| sees_online(client, &laptop_id, true));
+    drop(at_phone);
+    phone_up.stop();
+    let phone_gone = |client: &mut Client| nodes(client).iter().any(|node| !node.online);
+    wait_until(&mut at_desk, phone_gone);
+    assert_eq!(nodes(&mut at_desk).len(), 3, "an offline node stays listed");
+    drop((at_desk, at_laptop));
+    desk_up.stop();
+    laptop_up.stop();
+}
+
+#[test]
+fn a_revoked_node_is_cut_off_also_by_a_daemon_that_was_away() {
+    let (desk, laptop, phone) = (Machine::new(), Machine::new(), Machine::new());
+    let (desk_up, mut at_desk) = desk.up();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    let (phone_up, mut at_phone) = phone.up();
+    join(&mut at_desk, &mut at_laptop);
+    join(&mut at_desk, &mut at_phone);
+    let (desk_id, phone_id) = (at_desk.welcome.node.clone(), at_phone.welcome.node.clone());
+    wait_until(&mut at_laptop, |client| nodes(client).len() == 3);
+    drop(at_laptop);
+    laptop_up.stop();
+
+    revoke(&mut at_desk, &phone_id);
+    assert!(nodes(&mut at_desk).iter().all(|node| node.id != phone_id));
+    wait_until(&mut at_phone, |client| sees_online(client, &desk_id, false));
+    let refused = enroll(&mut at_phone, &ticket(&mut at_desk)).unwrap_err();
+    assert!(refused.to_string().contains(REVOKED), "{refused}");
+
+    let (laptop_up, mut at_laptop) = laptop.up();
+    assert!(nodes(&mut at_laptop).iter().any(|node| node.id == phone_id));
+    laptop_up.learn.send(desk_up.address.clone()).unwrap();
+    wait_until(&mut at_laptop, |client| {
+        nodes(client).iter().all(|node| node.id != phone_id)
+    });
+    let refused = enroll(&mut at_phone, &ticket(&mut at_laptop)).unwrap_err();
+    assert!(refused.to_string().contains(REVOKED), "{refused}");
+    drop((at_desk, at_laptop, at_phone));
+    for running in [desk_up, laptop_up, phone_up] {
+        running.stop();
+    }
 }

@@ -53,6 +53,14 @@ macro_rules! requests {
 
 requests! {
     "_ukai/nodes/list" => ListNodes {},
+    "_ukai/nodes/ticket" => CreateTicket {},
+    "_ukai/nodes/enroll" => Enroll { ticket: String },
+    "_ukai/nodes/impact" => RevocationImpactOf { node: String },
+    "_ukai/nodes/revoke" => RevokeNode {
+        node: String,
+        keep_nodes: Vec<String>,
+        decline_revocations: Vec<String>,
+    },
     "_ukai/projects/list" => ListProjects {},
     "_ukai/projects/add" => AddProject { path: String, name: Option<String> },
     "_ukai/projects/remove" => RemoveProject { project: String },
@@ -67,6 +75,15 @@ pub struct NodeInfo {
     pub online: bool,
     /// The daemon that answers.
     pub this: bool,
+}
+
+/// What revoking a node takes with it unless the user decides otherwise.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RevocationImpact {
+    /// Nodes it introduced. They are revoked too unless kept.
+    pub introduced: Vec<String>,
+    /// Nodes it revoked. They stay revoked unless declined.
+    pub revoked: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

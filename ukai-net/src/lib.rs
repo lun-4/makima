@@ -1,0 +1,274 @@
+//! Links between nodes. iroh and its tokio runtime live on threads of their own, and the rest of
+//! ukai sees only flume channels.
+
+use std::{io, net::SocketAddr, time::Duration};
+
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey,
+    address_lookup::memory::MemoryLookup,
+    endpoint::{Connection, RecvStream, SendStream, presets},
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    runtime::{Builder, Runtime},
+    time::timeout,
+};
+
+const ALPN: &[u8] = b"ukai/1";
+const THREAD_NAME: &str = "ukai-net";
+const WORKER_THREADS: usize = 2;
+const MAX_LINE_BYTES: u64 = 64 << 20;
+const QUEUED_LINES: usize = 1024;
+const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a closing link waits for the peer to have read its last line.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const DONE: u32 = 0;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum Relay {
+    /// n0's public relays.
+    #[default]
+    Public,
+    Custom(String),
+    Off,
+}
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub secret: [u8; 32],
+    pub relay: Relay,
+    /// Publishes this node's address and looks others up by id.
+    pub discovery: bool,
+    /// Every interface when `None`.
+    pub bind: Option<SocketAddr>,
+}
+
+#[derive(Debug, Error)]
+pub enum NetError {
+    #[error("cannot start networking: {0}")]
+    Start(String),
+    #[error("'{0}' is not a relay url")]
+    BadRelay(String),
+    #[error("not a node id")]
+    BadNode,
+    #[error("cannot reach the node: {0}")]
+    Unreachable(String),
+    #[error("networking has stopped")]
+    Stopped,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+/// Where a node can be reached.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct Address(EndpointAddr);
+
+impl Address {
+    #[must_use]
+    pub fn node(&self) -> [u8; 32] {
+        *self.0.id.as_bytes()
+    }
+}
+
+/// An ordered stream of lines each way. iroh proved that the other end holds `peer`'s key; whether
+/// that node is welcome is up to the caller. Dropping `outgoing` closes the link once every line
+/// was sent, and `incoming` ends when the link does.
+#[derive(Debug)]
+pub struct Link {
+    pub peer: [u8; 32],
+    pub outgoing: flume::Sender<String>,
+    pub incoming: flume::Receiver<String>,
+}
+
+pub struct Net {
+    runtime: Option<Runtime>,
+    endpoint: Endpoint,
+    known: MemoryLookup,
+    links: flume::Receiver<Link>,
+}
+
+impl Net {
+    pub fn start(options: Options) -> Result<Self, NetError> {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(WORKER_THREADS)
+            .thread_name(THREAD_NAME)
+            .enable_all()
+            .build()?;
+        let known = MemoryLookup::new();
+        let endpoint = runtime.block_on(bind(options, known.clone()))?;
+        let (accepted, links) = flume::unbounded();
+        runtime.spawn(accept(endpoint.clone(), accepted));
+        Ok(Self {
+            runtime: Some(runtime),
+            endpoint,
+            known,
+            links,
+        })
+    }
+
+    /// Links that other nodes open.
+    #[must_use]
+    pub fn links(&self) -> flume::Receiver<Link> {
+        self.links.clone()
+    }
+
+    #[must_use]
+    pub fn address(&self) -> Address {
+        Address(self.endpoint.addr())
+    }
+
+    /// Remembers an address, for when discovery does not know it.
+    pub fn learn(&self, address: Address) {
+        self.known.add_endpoint_info(address.0);
+    }
+
+    /// Opens a link. The answer arrives on the channel, which closes if networking stops first.
+    pub fn dial(&self, node: [u8; 32]) -> flume::Receiver<Result<Link, NetError>> {
+        let (reply, answer) = flume::bounded(1);
+        let endpoint = self.endpoint.clone();
+        if let Some(runtime) = &self.runtime {
+            runtime.spawn(async move {
+                let _ = reply.send(open(&endpoint, node).await);
+            });
+        }
+        answer
+    }
+}
+
+impl Drop for Net {
+    fn drop(&mut self) {
+        let Some(runtime) = self.runtime.take() else {
+            return;
+        };
+        let endpoint = self.endpoint.clone();
+        runtime.block_on(async {
+            if timeout(SHUTDOWN_TIMEOUT, endpoint.close()).await.is_err() {
+                tracing::warn!("open links did not close in time");
+            }
+        });
+        runtime.shutdown_background();
+    }
+}
+
+async fn bind(options: Options, known: MemoryLookup) -> Result<Endpoint, NetError> {
+    let Options {
+        secret,
+        relay,
+        discovery,
+        bind,
+    } = options;
+    let relay = match relay {
+        Relay::Public => RelayMode::Default,
+        Relay::Off => RelayMode::Disabled,
+        Relay::Custom(url) => {
+            let parsed: RelayUrl = url.parse().map_err(|_| NetError::BadRelay(url))?;
+            RelayMode::custom([parsed])
+        }
+    };
+    let mut builder = Endpoint::builder(presets::N0)
+        .secret_key(SecretKey::from_bytes(&secret))
+        .alpns(vec![ALPN.to_vec()])
+        .relay_mode(relay);
+    if !discovery {
+        builder = builder.clear_address_lookup();
+    }
+    if let Some(address) = bind {
+        builder = builder
+            .clear_ip_transports()
+            .bind_addr(address)
+            .map_err(|error| NetError::Start(error.to_string()))?;
+    }
+    builder
+        .address_lookup(known)
+        .bind()
+        .await
+        .map_err(|error| NetError::Start(error.to_string()))
+}
+
+async fn accept(endpoint: Endpoint, links: flume::Sender<Link>) {
+    while let Some(incoming) = endpoint.accept().await {
+        let links = links.clone();
+        tokio::spawn(async move {
+            let opened = timeout(OPEN_TIMEOUT, async {
+                let connection = incoming.await.map_err(unreachable)?;
+                let streams = connection.accept_bi().await.map_err(unreachable)?;
+                Ok::<_, NetError>((connection, streams))
+            });
+            match opened.await {
+                Ok(Ok((connection, streams))) => {
+                    let _ = links.send(link(connection, streams));
+                }
+                Ok(Err(error)) => tracing::debug!(%error, "incoming link failed"),
+                Err(_) => tracing::debug!("incoming link opened no stream"),
+            }
+        });
+    }
+}
+
+fn unreachable(error: impl std::fmt::Display) -> NetError {
+    NetError::Unreachable(error.to_string())
+}
+
+async fn open(endpoint: &Endpoint, node: [u8; 32]) -> Result<Link, NetError> {
+    let node = EndpointId::from_bytes(&node).map_err(|_| NetError::BadNode)?;
+    let opened = timeout(OPEN_TIMEOUT, async {
+        let connection = endpoint.connect(node, ALPN).await.map_err(unreachable)?;
+        let streams = connection.open_bi().await.map_err(unreachable)?;
+        Ok::<_, NetError>((connection, streams))
+    });
+    let (connection, streams) = opened.await.map_err(unreachable)??;
+    Ok(link(connection, streams))
+}
+
+/// QUIC announces a stream with its first bytes, so whoever dials has to write first.
+fn link(connection: Connection, (send, receive): (SendStream, RecvStream)) -> Link {
+    let (outgoing, lines) = flume::bounded(QUEUED_LINES);
+    let (received, incoming) = flume::bounded(QUEUED_LINES);
+    let peer = *connection.remote_id().as_bytes();
+    tokio::spawn(write(connection, send, lines));
+    tokio::spawn(read(receive, received));
+    Link {
+        peer,
+        outgoing,
+        incoming,
+    }
+}
+
+async fn write(connection: Connection, mut send: SendStream, lines: flume::Receiver<String>) {
+    let closed = connection.closed();
+    tokio::pin!(closed);
+    loop {
+        let line = tokio::select! {
+            line = lines.recv_async() => line,
+            _ = &mut closed => return,
+        };
+        let Ok(line) = line else {
+            break;
+        };
+        if send.write_all(line.as_bytes()).await.is_err() {
+            return;
+        }
+    }
+    if send.finish().is_ok() {
+        let _ = timeout(FLUSH_TIMEOUT, send.stopped()).await;
+    }
+    connection.close(DONE.into(), &[]);
+}
+
+async fn read(receive: RecvStream, lines: flume::Sender<String>) {
+    let mut reader = BufReader::new(receive);
+    loop {
+        let mut line = String::new();
+        let read = (&mut reader)
+            .take(MAX_LINE_BYTES)
+            .read_line(&mut line)
+            .await;
+        if read.is_err() || !line.ends_with('\n') || lines.send_async(line).await.is_err() {
+            return;
+        }
+    }
+}
