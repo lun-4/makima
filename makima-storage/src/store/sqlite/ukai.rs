@@ -1,0 +1,398 @@
+//! `ukai.db`: what a ukai daemon keeps apart from the sessions, in a directory of its own. Every
+//! write is on disk before it returns, because peers and workers act on the answer.
+
+use std::fs::{self, OpenOptions};
+use std::io::ErrorKind;
+use std::path::Path;
+use std::sync::Mutex;
+
+use makima_domain::LockExt;
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use sha2::{Digest, Sha256};
+
+use super::commit;
+use super::connection::{Role, open, set_durable};
+use super::migrations::{Migration, migrate};
+use crate::store::{LeaseToken, StoreError};
+
+pub const UKAI_DB_FILE: &str = "ukai.db";
+const MIGRATIONS: &[Migration] = &[initial_schema];
+const NODE_KEY: &str = "node_key";
+const NODE_KEY_BYTES: usize = 32;
+
+const INITIAL_SCHEMA: &str = "
+CREATE TABLE secrets (
+  name TEXT PRIMARY KEY,
+  value BLOB NOT NULL
+) STRICT;
+
+CREATE TABLE directory_entries (
+  key TEXT NOT NULL,
+  author TEXT NOT NULL,
+  entry TEXT NOT NULL,
+  PRIMARY KEY (key, author)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE device_tokens (
+  token_hash BLOB PRIMARY KEY,
+  node TEXT NOT NULL
+) STRICT;
+CREATE INDEX device_tokens_by_node ON device_tokens(node);
+
+CREATE TABLE owned_sessions (
+  session_id TEXT PRIMARY KEY,
+  project TEXT,
+  cwd TEXT NOT NULL,
+  lease_token TEXT,
+  lease_pid INTEGER,
+  CHECK ((lease_token IS NULL) = (lease_pid IS NULL))
+) STRICT;
+
+CREATE TABLE plugin_state (
+  entry TEXT NOT NULL,
+  key TEXT NOT NULL,
+  value TEXT NOT NULL,
+  PRIMARY KEY (entry, key)
+) STRICT, WITHOUT ROWID;
+";
+
+fn initial_schema(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(INITIAL_SCHEMA)
+}
+
+/// A session whose worker belongs to the daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedSession {
+    pub session_id: String,
+    /// `None` for a scratch thread.
+    pub project: Option<String>,
+    pub cwd: String,
+    /// What the worker holds. A restarted daemon claims with it instead of
+    /// waiting for the lease to go stale.
+    pub lease: Option<LeaseToken>,
+}
+
+pub struct UkaiStore {
+    conn: Mutex<Connection>,
+}
+
+impl UkaiStore {
+    /// Opens or creates `ukai.db` under `root`, readable by its owner only.
+    pub fn open(root: &Path) -> Result<Self, StoreError> {
+        create_private_dir(root)?;
+        let path = root.join(UKAI_DB_FILE);
+        create_private_file(&path)?;
+        let mut conn = open(&path, Role::Read)?;
+        migrate(&mut conn, MIGRATIONS)?;
+        set_durable(&conn, true)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn write<T>(
+        &self,
+        change: impl FnOnce(&Transaction) -> rusqlite::Result<T>,
+    ) -> Result<T, StoreError> {
+        commit(&mut self.conn.lock_unpoisoned(), |tx| {
+            change(tx).map_err(StoreError::from)
+        })
+    }
+
+    fn rows<T>(
+        &self,
+        sql: &str,
+        read: impl FnMut(&Row) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>, StoreError> {
+        let conn = self.conn.lock_unpoisoned();
+        let mut statement = conn.prepare(sql)?;
+        let rows = statement.query_map([], read)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// This node's private key, made on first use.
+    pub fn node_key(&self) -> Result<[u8; NODE_KEY_BYTES], StoreError> {
+        let mut fresh = [0; NODE_KEY_BYTES];
+        getrandom::fill(&mut fresh).map_err(|error| StoreError::Io(error.to_string()))?;
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO secrets VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+                params![NODE_KEY, fresh],
+            )?;
+            tx.query_row(
+                "SELECT value FROM secrets WHERE name = ?1",
+                [NODE_KEY],
+                |row| row.get(0),
+            )
+        })
+    }
+
+    /// Stores signed directory entries as `(key, author, entry)`, all or none.
+    pub fn put_entries(&self, entries: &[(String, String, String)]) -> Result<(), StoreError> {
+        self.write(|tx| {
+            let mut put =
+                tx.prepare("INSERT OR REPLACE INTO directory_entries VALUES (?1, ?2, ?3)")?;
+            for (key, author, entry) in entries {
+                put.execute([key, author, entry])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn entries(&self) -> Result<Vec<String>, StoreError> {
+        self.rows("SELECT entry FROM directory_entries", |row| row.get(0))
+    }
+
+    /// Only a hash of `token` is stored.
+    pub fn add_device_token(&self, token: &str, node: &str) -> Result<(), StoreError> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO device_tokens VALUES (?1, ?2)",
+                params![token_hash(token), node],
+            )
+            .map(drop)
+        })
+    }
+
+    /// The node a token was given to, unless it was revoked.
+    pub fn device_of(&self, token: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock_unpoisoned();
+        Ok(conn
+            .query_row(
+                "SELECT node FROM device_tokens WHERE token_hash = ?1",
+                [token_hash(token)],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn revoke_device_tokens(&self, node: &str) -> Result<(), StoreError> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM device_tokens WHERE node = ?1", [node])
+                .map(drop)
+        })
+    }
+
+    /// Records a session as the daemon's, or updates its lease.
+    pub fn own_session(&self, session: &OwnedSession) -> Result<(), StoreError> {
+        let lease = session.lease.as_ref();
+        self.write(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO owned_sessions VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    session.session_id,
+                    session.project,
+                    session.cwd,
+                    lease.map(|lease| &lease.token),
+                    lease.map(|lease| lease.pid),
+                ],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn disown_session(&self, session_id: &str) -> Result<(), StoreError> {
+        self.write(|tx| {
+            tx.execute(
+                "DELETE FROM owned_sessions WHERE session_id = ?1",
+                [session_id],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn owned_sessions(&self) -> Result<Vec<OwnedSession>, StoreError> {
+        self.rows(
+            "SELECT session_id, project, cwd, lease_token, lease_pid FROM owned_sessions
+             ORDER BY session_id",
+            |row| {
+                let session_id: String = row.get(0)?;
+                let lease = match (row.get(3)?, row.get(4)?) {
+                    (Some(token), Some(pid)) => Some(LeaseToken {
+                        session_id: session_id.clone(),
+                        token,
+                        pid,
+                    }),
+                    _ => None,
+                };
+                Ok(OwnedSession {
+                    session_id,
+                    project: row.get(1)?,
+                    cwd: row.get(2)?,
+                    lease,
+                })
+            },
+        )
+    }
+
+    /// `None` removes the value.
+    pub fn set_plugin_state(
+        &self,
+        entry: &str,
+        key: &str,
+        value: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.write(|tx| {
+            match value {
+                Some(value) => tx.execute(
+                    "INSERT OR REPLACE INTO plugin_state VALUES (?1, ?2, ?3)",
+                    [entry, key, value],
+                ),
+                None => tx.execute(
+                    "DELETE FROM plugin_state WHERE entry = ?1 AND key = ?2",
+                    [entry, key],
+                ),
+            }
+            .map(drop)
+        })
+    }
+
+    pub fn plugin_state(&self, entry: &str, key: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock_unpoisoned();
+        Ok(conn
+            .query_row(
+                "SELECT value FROM plugin_state WHERE entry = ?1 AND key = ?2",
+                [entry, key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+}
+
+fn token_hash(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+#[cfg(unix)]
+fn create_private_dir(root: &Path) -> Result<(), StoreError> {
+    use std::os::unix::fs::DirBuilderExt;
+    const OWNER_ONLY: u32 = 0o700;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(OWNER_ONLY)
+        .create(root)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(root: &Path) -> Result<(), StoreError> {
+    Ok(fs::create_dir_all(root)?)
+}
+
+/// SQLite gives its WAL files the mode of the database.
+fn create_private_file(path: &Path) -> Result<(), StoreError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const OWNER_ONLY: u32 = 0o600;
+        options.mode(OWNER_ONLY);
+    }
+    match options.open(path) {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const SESSION: &str = "CNK1hV6GWoysH3KQMm5wu";
+    const TOKEN: &str = "device-token";
+    const PHONE: &str = "phone";
+
+    fn store() -> (TempDir, UkaiStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UkaiStore::open(&dir.path().join("ukai")).unwrap();
+        (dir, store)
+    }
+
+    fn reopen(dir: &TempDir, store: UkaiStore) -> UkaiStore {
+        drop(store);
+        UkaiStore::open(&dir.path().join("ukai")).unwrap()
+    }
+
+    fn owned(lease: Option<&str>) -> OwnedSession {
+        OwnedSession {
+            session_id: SESSION.into(),
+            project: Some("prj_1".into()),
+            cwd: "/w".into(),
+            lease: lease.map(|token| LeaseToken {
+                session_id: SESSION.into(),
+                token: token.into(),
+                pid: 7,
+            }),
+        }
+    }
+
+    #[test]
+    fn everything_survives_a_restart() {
+        let (dir, store) = store();
+        let key = store.node_key().unwrap();
+        let entry = |text: &str| ("k".to_owned(), "a".to_owned(), text.to_owned());
+        store.put_entries(&[entry("old")]).unwrap();
+        store.put_entries(&[entry("new")]).unwrap();
+        store.own_session(&owned(None)).unwrap();
+        store.own_session(&owned(Some("lease"))).unwrap();
+        store.set_plugin_state("e", "k", Some("1")).unwrap();
+
+        let store = reopen(&dir, store);
+        assert_eq!(store.node_key().unwrap(), key);
+        assert_eq!(store.entries().unwrap(), ["new"]);
+        assert_eq!(store.owned_sessions().unwrap(), [owned(Some("lease"))]);
+        assert_eq!(store.plugin_state("e", "k").unwrap().as_deref(), Some("1"));
+        store.disown_session(SESSION).unwrap();
+        store.set_plugin_state("e", "k", None).unwrap();
+        assert!(store.owned_sessions().unwrap().is_empty());
+        assert_eq!(store.plugin_state("e", "k").unwrap(), None);
+    }
+
+    #[test]
+    fn two_nodes_get_different_keys() {
+        let (_first_dir, first) = store();
+        let (_second_dir, second) = store();
+        assert_ne!(first.node_key().unwrap(), second.node_key().unwrap());
+    }
+
+    #[test]
+    fn a_revoked_device_token_opens_nothing() {
+        let (dir, store) = store();
+        store.add_device_token(TOKEN, PHONE).unwrap();
+        assert_eq!(store.device_of(TOKEN).unwrap().as_deref(), Some(PHONE));
+        assert_eq!(store.device_of("other").unwrap(), None);
+        store.revoke_device_tokens(PHONE).unwrap();
+        assert_eq!(reopen(&dir, store).device_of(TOKEN).unwrap(), None);
+    }
+
+    #[test]
+    fn a_newer_database_is_refused_untouched() {
+        let (dir, store) = store();
+        let newer = MIGRATIONS.len() as u32 + 1;
+        let conn = store.conn.lock_unpoisoned();
+        conn.pragma_update(None, "user_version", newer).unwrap();
+        drop(conn);
+        drop(store);
+        let refused = UkaiStore::open(&dir.path().join("ukai")).err();
+        assert!(matches!(refused, Some(StoreError::SchemaTooNew { found, .. }) if found == newer));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_owner_can_read_the_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, store) = store();
+        store.node_key().unwrap();
+        let root = dir.path().join("ukai");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&root), 0o700);
+        let files: Vec<_> = fs::read_dir(&root).unwrap().map(Result::unwrap).collect();
+        assert!(files.len() > 1, "the WAL is part of what must stay private");
+        for file in files {
+            assert_eq!(mode(&file.path()), 0o600, "{:?}", file.path());
+        }
+    }
+}

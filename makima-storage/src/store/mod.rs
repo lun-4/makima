@@ -32,7 +32,7 @@ pub(crate) use registry::key as root_key;
 #[cfg(any(test, feature = "test-support"))]
 pub use registry::uninstall;
 pub use registry::{install, local};
-pub use sqlite::SqliteStore;
+pub use sqlite::{OwnedSession, SqliteStore, UkaiStore};
 
 pub const LOAD_PAGE_BYTES: usize = 4 << 20;
 /// A journal is rewritten at most once (to v4), so a second restart of a

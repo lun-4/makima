@@ -9,6 +9,7 @@ mod connection;
 mod journal;
 mod migrations;
 mod state;
+mod ukai;
 
 use std::fs;
 use std::io::ErrorKind;
@@ -29,6 +30,7 @@ use self::journal::{
     ChunkLimits, DELETING, IMPORTING, LIVE, REWRITING, RewriteExpectation, RewriteStep,
 };
 pub(crate) use self::state::StateTx;
+pub use self::ukai::{OwnedSession, UkaiStore};
 use crate::lock::Lock;
 use crate::offload_cleanup::Root;
 use crate::plugin_session::PLUGIN_STATE_DIR;
@@ -180,7 +182,7 @@ impl SqliteStore {
         fs::create_dir_all(root)?;
         let path = root.join(DB_FILE);
         let mut write = connection::open(&path, Role::Write)?;
-        migrations::migrate(&mut write)?;
+        migrations::migrate(&mut write, migrations::MIGRATIONS)?;
         let store = Self {
             root: root.to_path_buf(),
             clock,

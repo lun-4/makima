@@ -3,7 +3,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 use super::connection::prepare_file;
 use crate::store::StoreError;
 
-type Migration = fn(&Transaction) -> rusqlite::Result<()>;
+pub(super) type Migration = fn(&Transaction) -> rusqlite::Result<()>;
 
 /// `MIGRATIONS[i]` moves `user_version` from `i` to `i + 1`.
 pub(super) const MIGRATIONS: &[Migration] = &[
@@ -173,45 +173,44 @@ fn user_version(conn: &Connection) -> rusqlite::Result<u32> {
     conn.pragma_query_value(None, "user_version", |row| row.get(0))
 }
 
-fn supported() -> u32 {
-    MIGRATIONS.len() as u32
+fn version_after(migrations: &[Migration]) -> u32 {
+    migrations.len() as u32
 }
 
-fn refuse_newer(found: u32) -> Result<(), StoreError> {
-    if found > supported() {
-        return Err(StoreError::SchemaTooNew {
-            found,
-            supported: supported(),
-        });
+fn refuse_newer(found: u32, supported: u32) -> Result<(), StoreError> {
+    if found > supported {
+        return Err(StoreError::SchemaTooNew { found, supported });
     }
     Ok(())
 }
 
 /// Brings the file to this build's schema. A file from a newer makima is
 /// refused before anything in it changes.
-pub(super) fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
+pub(super) fn migrate(conn: &mut Connection, migrations: &[Migration]) -> Result<(), StoreError> {
+    let supported = version_after(migrations);
     let current = user_version(conn)?;
-    refuse_newer(current)?;
-    if current == supported() {
+    refuse_newer(current, supported)?;
+    if current == supported {
         return Ok(());
     }
     if current == 0 {
         prepare_file(conn)?;
     }
     conn.pragma_update(None, "foreign_keys", false)?;
-    let migrated = run_migrations(conn);
+    let migrated = run_migrations(conn, migrations);
     conn.pragma_update(None, "foreign_keys", true)?;
     migrated
 }
 
-fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
+fn run_migrations(conn: &mut Connection, migrations: &[Migration]) -> Result<(), StoreError> {
+    let supported = version_after(migrations);
     let tx = Transaction::new(conn, TransactionBehavior::Immediate)?;
     let found = user_version(&tx)?;
-    refuse_newer(found)?;
-    for migration in &MIGRATIONS[found as usize..] {
+    refuse_newer(found, supported)?;
+    for migration in &migrations[found as usize..] {
         migration(&tx)?;
     }
-    tx.pragma_update(None, "user_version", supported())?;
+    tx.pragma_update(None, "user_version", supported)?;
     Ok(tx.commit()?)
 }
 
@@ -273,7 +272,7 @@ mod tests {
     fn fresh_db_has_expected_pragmas_and_schema() {
         let dir = tempfile::tempdir().unwrap();
         let mut conn = open(&dir.path().join(DB_FILE), Role::Write).unwrap();
-        migrate(&mut conn).unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
 
         let journal_mode: String = conn
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
@@ -287,7 +286,7 @@ mod tests {
             .pragma_query_value(None, "page_size", |row| row.get(0))
             .unwrap();
         assert_eq!(page_size, PAGE_SIZE_BYTES);
-        assert_eq!(user_version(&conn).unwrap(), supported());
+        assert_eq!(user_version(&conn).unwrap(), version_after(MIGRATIONS));
         assert_eq!(table_names(&conn), TABLES);
         assert_eq!(strict_tables(&conn), TABLES);
     }
@@ -313,8 +312,8 @@ mod tests {
         let path = dir.path().join(DB_FILE);
         create_at_version(&path, from, "");
         let mut conn = open(&path, Role::Write).unwrap();
-        migrate(&mut conn).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), supported());
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), version_after(MIGRATIONS));
         assert_eq!(table_names(&conn), TABLES);
         assert_eq!(strict_tables(&conn), TABLES);
     }
@@ -345,7 +344,7 @@ mod tests {
         create_at_version(&path, 1, SESSION_WITH_RECORD);
         let mut conn = open(&path, Role::Write).unwrap();
 
-        migrate(&mut conn).unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
 
         let records: i64 = conn
             .query_row("SELECT COUNT(*) FROM records", [], |row| row.get(0))
@@ -363,7 +362,7 @@ mod tests {
     fn current_schema_opens_without_writing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(DB_FILE);
-        migrate(&mut open(&path, Role::Write).unwrap()).unwrap();
+        migrate(&mut open(&path, Role::Write).unwrap(), MIGRATIONS).unwrap();
         let mut conn = open(&path, Role::Write).unwrap();
         let data_version = |conn: &Connection| -> i64 {
             conn.pragma_query_value(None, "data_version", |row| row.get(0))
@@ -372,7 +371,7 @@ mod tests {
         let observer = open(&path, Role::Read).unwrap();
         let before = data_version(&observer);
 
-        migrate(&mut conn).unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
 
         assert_eq!(data_version(&observer), before);
     }
@@ -381,7 +380,7 @@ mod tests {
     fn refuses_newer_schema_without_writing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(DB_FILE);
-        let newer = supported() + 1;
+        let newer = version_after(MIGRATIONS) + 1;
         {
             let conn = Connection::open(&path).unwrap();
             conn.pragma_update(None, "user_version", newer).unwrap();
@@ -389,21 +388,21 @@ mod tests {
         let before = fs::read(&path).unwrap();
 
         let mut conn = open(&path, Role::Write).unwrap();
-        let error = migrate(&mut conn).unwrap_err();
+        let error = migrate(&mut conn, MIGRATIONS).unwrap_err();
         drop(conn);
 
         assert_eq!(
             error,
             StoreError::SchemaTooNew {
                 found: newer,
-                supported: supported(),
+                supported: version_after(MIGRATIONS),
             }
         );
         assert_eq!(
             error.to_string(),
             format!(
                 "makima.db was upgraded by a newer makima (schema {newer}, this build supports {}); update makima",
-                supported()
+                version_after(MIGRATIONS)
             )
         );
         assert_eq!(fs::read(&path).unwrap(), before);
