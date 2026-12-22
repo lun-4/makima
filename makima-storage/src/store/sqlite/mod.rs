@@ -133,25 +133,27 @@ fn is_orphaned(heartbeat_at_ms: u64, now: SystemTime) -> bool {
     !is_within(from_epoch_ms(heartbeat_at_ms), now, ORPHANED_AFTER)
 }
 
-/// Deletes the `rows` whose session is gone (or not in the phase that keeps
-/// them) and has no lease, or one orphaned for `ORPHANED_AFTER`.
-fn drop_unleased(tx: &Transaction, rows: SessionRows, now: SystemTime) -> Result<(), StoreError> {
-    let table = rows.table();
+/// The sessions whose `rows` nobody is left to use: they are gone (or not in
+/// the phase that keeps the rows) and have no lease, or an orphaned one.
+fn unleased(
+    tx: &Transaction,
+    rows: SessionRows,
+    now: SystemTime,
+) -> Result<Vec<String>, StoreError> {
     let mut statement = tx.prepare(&format!(
-        "SELECT DISTINCT t.session_id, l.heartbeat_at_ms FROM {table} t
+        "SELECT DISTINCT t.session_id, l.heartbeat_at_ms FROM {} t
          LEFT JOIN session_leases l ON l.session_id = t.session_id
-         WHERE t.session_id NOT IN (SELECT id FROM sessions WHERE ?1 IS NULL OR phase = ?1)"
+         WHERE t.session_id NOT IN (SELECT id FROM sessions WHERE ?1 IS NULL OR phase = ?1)",
+        rows.table()
     ))?;
     let candidates: Vec<(String, Option<u64>)> = statement
         .query_map([rows.kept_in()], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    let mut delete = tx.prepare(&format!("DELETE FROM {table} WHERE session_id = ?1"))?;
-    for (session_id, beat) in candidates {
-        if beat.is_none_or(|at| is_orphaned(at, now)) {
-            delete.execute([&session_id])?;
-        }
-    }
-    Ok(())
+    Ok(candidates
+        .into_iter()
+        .filter(|(_, beat)| beat.is_none_or(|at| is_orphaned(at, now)))
+        .map(|(session_id, _)| session_id)
+        .collect())
 }
 
 /// Runs after every chunk transaction of an import or a delete commits.
@@ -444,25 +446,28 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Leases of sessions that were claimed but never published, once
-    /// orphaned: a merely stale one may belong to a stalled owner that is
-    /// about to publish.
-    fn drop_orphan_leases(&self) -> Result<(), StoreError> {
-        let orphaned = self.snapshot(|tx| {
-            let now = self.now();
-            let mut statement = tx.prepare(
-                "SELECT heartbeat_at_ms FROM session_leases
-                 WHERE session_id NOT IN (SELECT id FROM sessions)",
-            )?;
-            let beats: Vec<u64> = statement
-                .query_map([], |row| row.get(0))?
-                .collect::<Result<_, _>>()?;
-            Ok(beats.into_iter().any(|at| is_orphaned(at, now)))
-        })?;
-        if orphaned {
-            self.write(|tx| drop_unleased(tx, SessionRows::Leases, self.now()))?;
+    /// Drops the [`unleased`] `rows`, taking the write lock only when there
+    /// are any. A failure is logged and left for the next call.
+    fn drop_unleased(&self, rows: SessionRows) {
+        let table = rows.table();
+        let dropped = self
+            .snapshot(|tx| unleased(tx, rows, self.now()))
+            .and_then(|found| {
+                if found.is_empty() {
+                    return Ok(());
+                }
+                self.write(|tx| {
+                    let mut delete =
+                        tx.prepare(&format!("DELETE FROM {table} WHERE session_id = ?1"))?;
+                    for session_id in unleased(tx, rows, self.now())? {
+                        delete.execute([&session_id])?;
+                    }
+                    Ok(())
+                })
+            });
+        if let Err(error) = dropped {
+            warn!(%error, table, "dropping rows of sessions without an owner failed");
         }
-        Ok(())
     }
 
     /// A session caught mid-rewrite (its writer failed or timed out between
@@ -522,11 +527,12 @@ impl SqliteStore {
                 warn!(%error, session_id, phase, "sweeping an unfinished session failed");
             }
         }
-        if let Err(error) = self.drop_leftovers() {
-            warn!(%error, "dropping orphaned plugin state and staged rewrites failed");
-        }
-        if let Err(error) = self.drop_orphan_leases() {
-            warn!(%error, "dropping orphaned leases of unpublished sessions failed");
+        for rows in [
+            SessionRows::PluginState,
+            SessionRows::LegacyRewrites,
+            SessionRows::Leases,
+        ] {
+            self.drop_unleased(rows);
         }
         if !unfinished.is_empty() {
             self.vacuum();
@@ -565,31 +571,11 @@ impl SqliteStore {
         }
         Ok(())
     }
-
-    fn drop_leftovers(&self) -> Result<(), StoreError> {
-        let leftovers: bool = self.snapshot(|tx| {
-            Ok(tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM plugin_state WHERE session_id NOT IN (SELECT id FROM sessions))
-                     OR EXISTS (SELECT 1 FROM legacy_rewrites)",
-                [],
-                |row| row.get(0),
-            )?)
-        })?;
-        if leftovers {
-            self.write(|tx| {
-                let now = self.now();
-                drop_unleased(tx, SessionRows::PluginState, now)?;
-                drop_unleased(tx, SessionRows::LegacyRewrites, now)
-            })?;
-        }
-        Ok(())
-    }
 }
 
 impl Drop for SqliteStore {
     fn drop(&mut self) {
         self.checkpointer.stop();
-        staged: u64,
         let conn = self.write.lock_unpoisoned();
         if let Err(error) = conn.execute_batch("PRAGMA optimize") {
             warn!(%error, "makima.db optimize on close failed");
@@ -603,6 +589,7 @@ impl Store for SqliteStore {
         &self,
         lease: &LeaseToken,
         head: NewSession,
+        staged: u64,
         records: Vec<RecordIn>,
     ) -> Result<AppendAck, StoreError> {
         let now = self.now();
@@ -685,9 +672,7 @@ impl Store for SqliteStore {
 
     fn list(&self, filter: &ListFilter) -> Result<Vec<SessionSummary>, StoreError> {
         self.finish_stale_rewrites()?;
-        if let Err(error) = self.drop_orphan_leases() {
-            warn!(%error, "dropping orphaned leases of unpublished sessions failed");
-        }
+        self.drop_unleased(SessionRows::Leases);
         journal::list(&self.read()?, filter, self.now())
     }
 
