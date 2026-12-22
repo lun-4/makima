@@ -931,6 +931,7 @@ impl<'h> Agent<'h> {
         let owed = self.temporary_usage().map(TemporaryUsage::owe);
         let delivery = RequestDeliveryTracker::new();
         let system = std::mem::take(&mut inputs.system);
+        let call_ids = self.history.call_ids();
         let result = {
             let managed = self.managed_turn.as_ref();
             let request_tools = &mut inputs;
@@ -951,6 +952,7 @@ impl<'h> Agent<'h> {
                 &messages,
                 &system,
                 move || request_tools.publish(managed),
+                &call_ids,
                 &self.event_tx,
                 &self.cancel,
                 self.opts,

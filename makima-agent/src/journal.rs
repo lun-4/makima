@@ -36,6 +36,7 @@ use crate::actor::{
     ChildDelivery, DeliveryRejection, MAX_DELIVERY_PREVIEW_BYTES, MAX_PENDING_DELIVERIES,
     MAX_PENDING_PREVIEW_BYTES, StoredTurnProgress, TurnResult, TurnResultStorageError,
 };
+use crate::calls::{CallIds, uses_call_id};
 use crate::context::{CONTEXT_MANIFEST, ContextUpdate, manifest_hash};
 use crate::session::writer::{AppendAck, Receipt, SessionWriter, WriterError};
 use crate::state::{
@@ -841,6 +842,7 @@ pub struct SessionJournal {
     persistent: bool,
     state: Mutex<JournalState>,
     writer_error: Mutex<Option<String>>,
+    call_ids: CallIds,
     conversion_changed: Event,
     #[cfg(test)]
     pub(crate) checkpoints: Checkpoints<JournalCheckpoint>,
@@ -883,6 +885,7 @@ impl Default for SessionJournal {
                 captured_unwritten: 0,
             }),
             writer_error: Mutex::default(),
+            call_ids: CallIds::default(),
             conversion_changed: Event::new(),
             #[cfg(test)]
             checkpoints: Checkpoints::default(),
@@ -1255,6 +1258,19 @@ impl SessionJournal {
             state.unwritten.push(record);
             Self::emit_unwritten(&mut state);
         }
+    }
+
+    /// An id for a tool call that no other call of the session has, `id` itself
+    /// when it is free.
+    pub(crate) fn claim_call_id(&self, id: &str) -> String {
+        let projection = self.projection();
+        self.call_ids.claim(id, |id| {
+            projection.tool_outputs.contains_key(id)
+                || projection
+                    .histories
+                    .values()
+                    .any(|history| uses_call_id(&history.messages, id))
+        })
     }
 
     pub(crate) fn record_tool_output(&self, id: &str, output: &ToolOutput) {

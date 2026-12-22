@@ -14,6 +14,7 @@ use makima_providers::{
 use serde_json::Value;
 use tracing::warn;
 
+use crate::calls::CallIdSource;
 use crate::cancel::CancelToken;
 use crate::tools::canonical_tool_name;
 use crate::{AgentError, AgentEvent, EventSender};
@@ -88,23 +89,57 @@ fn canonicalize_tool_names(message: &mut Message) {
     }
 }
 
+/// Gives the tool uses of a finished {message} the ids their events carried.
+/// A provider can announce calls in another order than its message lists
+/// them, so they match by the id it gave them, and in order where it gave one
+/// id twice. A call it never announced gets an id here.
+fn settle_call_ids(message: &mut Message, mut announced: Vec<ClaimedId>, call_ids: &CallIdSource) {
+    for block in &mut message.content {
+        if let ContentBlock::ToolUse { id, .. } = block {
+            *id = match announced.iter().position(|claim| claim.provider == *id) {
+                Some(index) => announced.remove(index).unique,
+                None => call_ids.claim(id),
+            };
+        }
+    }
+}
+
+struct ClaimedId {
+    provider: String,
+    unique: String,
+}
+
+#[derive(Default)]
+struct Streamed {
+    text: String,
+    call_ids: Vec<ClaimedId>,
+}
+
 async fn forward_provider_events(
     prx: flume::Receiver<ProviderEvent>,
     event_tx: &EventSender,
-) -> String {
-    let mut streamed = String::new();
+    call_ids: &CallIdSource,
+) -> Streamed {
+    let mut streamed = Streamed::default();
     while let Ok(pe) = prx.recv_async().await {
         let ae = match pe {
             ProviderEvent::TextDelta { text } => {
-                streamed.push_str(&text);
+                streamed.text.push_str(&text);
                 AgentEvent::TextDelta { text }
             }
             ProviderEvent::ThinkingDelta { text } => AgentEvent::ThinkingDelta { text },
             ProviderEvent::ThinkingBlockEnd => AgentEvent::ThinkingBlockEnd,
-            ProviderEvent::ToolUseStart { id, name } => AgentEvent::ToolPending {
-                id,
-                name: canonical_tool_name(&name).to_owned(),
-            },
+            ProviderEvent::ToolUseStart { id, name } => {
+                let unique = call_ids.claim(&id);
+                streamed.call_ids.push(ClaimedId {
+                    provider: id,
+                    unique: unique.clone(),
+                });
+                AgentEvent::ToolPending {
+                    id: unique,
+                    name: canonical_tool_name(&name).to_owned(),
+                }
+            }
             ProviderEvent::PromptProgress {
                 processed,
                 total,
@@ -236,6 +271,7 @@ pub(crate) async fn stream_with_retry<'a>(
     messages: &[Message],
     system: &str,
     tools: impl FnOnce() -> &'a Value + Send,
+    call_ids: &CallIdSource,
     event_tx: &EventSender,
     cancel: &CancelToken,
     opts: ModelSettings,
@@ -261,7 +297,8 @@ pub(crate) async fn stream_with_retry<'a>(
         let (ptx, prx) = flume::unbounded();
         let forwarder = smol::spawn({
             let event_tx = event_tx.clone();
-            async move { forward_provider_events(prx, &event_tx).await }
+            let call_ids = call_ids.clone();
+            async move { forward_provider_events(prx, &event_tx, &call_ids).await }
         });
         let result = futures_lite::future::race(
             provider.stream_message(
@@ -287,6 +324,7 @@ pub(crate) async fn stream_with_retry<'a>(
         match result {
             Ok(mut r) => {
                 canonicalize_tool_names(&mut r.message);
+                settle_call_ids(&mut r.message, streamed.call_ids, call_ids);
                 if let Some(output) = event_tx.output() {
                     let text = r
                         .message
@@ -301,7 +339,11 @@ pub(crate) async fn stream_with_retry<'a>(
                 }
                 return Ok(r);
             }
-            Err(AgentError::Cancelled) => return Err(StreamError::Cancelled { streamed }),
+            Err(AgentError::Cancelled) => {
+                return Err(StreamError::Cancelled {
+                    streamed: streamed.text,
+                });
+            }
             Err(e) => {
                 invocation.attempt += 1;
                 let attempt = invocation.attempt;
@@ -350,6 +392,82 @@ mod tests {
 
     use super::*;
 
+    fn own_ids() -> CallIdSource {
+        CallIdSource::Own {
+            ids: Arc::default(),
+            history: Arc::default(),
+        }
+    }
+
+    /// The ids a provider announces and those its message lists become the
+    /// same unique ids, whatever it repeats, leaves out or puts in another
+    /// order.
+    #[test_case(&["a", "b"], &["a", "b"], &["a", "b"], &["a", "b"] ; "unique_ids_stay")]
+    #[test_case(&["b", "a"], &["a", "b"], &["b", "a"], &["a", "b"] ; "announced_in_another_order")]
+    #[test_case(&["a", "a"], &["a", "a"], &["a", "a-2"], &["a", "a-2"] ; "repeated_in_a_message")]
+    #[test_case(&["old"], &["old"], &["old-2"], &["old-2"] ; "used_earlier_in_the_session")]
+    #[test_case(&["a"], &["a", "b"], &["a"], &["a", "b"] ; "never_announced")]
+    #[test_case(&["a"], &["b", "a"], &["a"], &["b", "a"] ; "never_announced_and_listed_first")]
+    fn events_and_message_agree_on_ids(
+        announced: &[&str],
+        listed: &[&str],
+        expected_events: &[&str],
+        expected_message: &[&str],
+    ) {
+        let ids = CallIdSource::Own {
+            ids: Arc::default(),
+            history: Arc::new(vec![assistant_calls(&["old"])]),
+        };
+        let (provider_tx, provider_rx) = flume::unbounded();
+        for id in announced {
+            let (id, name) = ((*id).to_owned(), "bash".to_owned());
+            provider_tx
+                .send(ProviderEvent::ToolUseStart { id, name })
+                .unwrap();
+        }
+        drop(provider_tx);
+        let (event_tx, event_rx) = flume::unbounded();
+        let streamed = smol::block_on(forward_provider_events(
+            provider_rx,
+            &EventSender::new(event_tx),
+            &ids,
+        ));
+        let mut message = assistant_calls(listed);
+        settle_call_ids(&mut message, streamed.call_ids, &ids);
+
+        let events: Vec<_> = event_rx
+            .drain()
+            .filter_map(|envelope| match envelope.event {
+                AgentEvent::ToolPending { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        let in_message: Vec<_> = message.tool_uses().map(|(id, ..)| id).collect();
+        assert_eq!(events, expected_events);
+        assert_eq!(in_message, expected_message);
+    }
+
+    #[test]
+    fn calls_without_an_id_get_one() {
+        let ids = own_ids();
+        let mut message = assistant_calls(&["", ""]);
+        settle_call_ids(&mut message, Vec::new(), &ids);
+        let ids: Vec<_> = message.tool_uses().map(|(id, ..)| id).collect();
+        assert!(ids.iter().all(|id| !id.is_empty()));
+        assert_ne!(ids[0], ids[1]);
+    }
+
+    fn assistant_calls(ids: &[&str]) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: ids
+                .iter()
+                .map(|id| ContentBlock::tool_use(*id, "bash", json!({})))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn tool_use_names_canonicalized() {
         let mut message = Message {
@@ -382,7 +500,7 @@ mod tests {
             drop(prx_tx);
 
             let sender = EventSender::new(event_tx);
-            forward_provider_events(prx_rx, &sender).await;
+            forward_provider_events(prx_rx, &sender, &own_ids()).await;
 
             let events: Vec<AgentEvent> = event_rx.drain().map(|e| e.event).collect();
             assert_eq!(events.len(), 3);
@@ -422,7 +540,7 @@ mod tests {
                     .unwrap();
             }
             drop(provider_tx);
-            let streamed = forward_provider_events(provider_rx, &sender).await;
+            let streamed = forward_provider_events(provider_rx, &sender, &own_ids()).await;
             ticket.resolve(crate::TurnOutcome::cancelled(
                 crate::AgentId::generate(),
                 ticket.turn_id(),
@@ -430,7 +548,7 @@ mod tests {
                 0,
                 crate::TurnCancellationReason::User,
             ));
-            assert_eq!(streamed, EXPECTED);
+            assert_eq!(streamed.text, EXPECTED);
             assert_eq!(ticket.peek_result().unwrap().text, EXPECTED);
         });
     }
@@ -560,6 +678,7 @@ mod tests {
                     &[],
                     "",
                     || empty_tools,
+                    &own_ids(),
                     &sender,
                     &CancelToken::none(),
                     ModelSettings::default(),
@@ -597,6 +716,7 @@ mod tests {
                     &[],
                     "",
                     || empty_tools,
+                    &own_ids(),
                     &sender,
                     &CancelToken::none(),
                     ModelSettings::default(),
@@ -699,6 +819,7 @@ mod tests {
             &[Message::user("hi".into())],
             "",
             || empty_tools,
+            &own_ids(),
             &EventSender::new(tx),
             &CancelToken::none(),
             ModelSettings::default(),
@@ -807,6 +928,7 @@ mod tests {
                 &[Message::user("hi".into())],
                 "",
                 || empty_tools,
+                &own_ids(),
                 &EventSender::new(tx),
                 &CancelToken::none(),
                 ModelSettings::default(),

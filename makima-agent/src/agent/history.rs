@@ -19,6 +19,7 @@ use serde_json::Value;
 use tracing::warn;
 
 use crate::actor::HistoryMutationError;
+use crate::calls::{CallIdSource, CallIds};
 use crate::journal::{
     JournalChange, JournalCommit, JournalError, JournalIncarnation, SessionJournal,
     take_history_changes,
@@ -50,6 +51,8 @@ pub struct History {
     /// may already have been ended.
     conversation: ConversationState,
     compact_settlements: CompactSettlements,
+    /// Used without a journal, which otherwise hands out the ids.
+    own_call_ids: Arc<CallIds>,
 }
 
 impl History {
@@ -65,6 +68,7 @@ impl History {
             explicit_user_input: None,
             conversation,
             compact_settlements: CompactSettlements::default(),
+            own_call_ids: Arc::default(),
         }
     }
 
@@ -81,6 +85,7 @@ impl History {
             explicit_user_input: None,
             conversation,
             compact_settlements: CompactSettlements::default(),
+            own_call_ids: Arc::default(),
         }
     }
 
@@ -566,6 +571,16 @@ impl History {
 
     pub(crate) fn journal(&self) -> Option<&Arc<SessionJournal>> {
         self.journal.as_ref().map(|(_, journal)| journal)
+    }
+
+    pub(crate) fn call_ids(&self) -> CallIdSource {
+        match &self.journal {
+            Some((_, journal)) => CallIdSource::Session(Arc::clone(journal)),
+            None => CallIdSource::Own {
+                ids: Arc::clone(&self.own_call_ids),
+                history: Arc::clone(&self.snapshot.messages),
+            },
+        }
     }
 
     pub(crate) fn record_usage(&self, model: &ModelId, usage: TokenUsage, cost: Option<f64>) {
