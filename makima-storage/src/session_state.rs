@@ -549,8 +549,9 @@ pub struct StoredScopeState {
     /// The hold keeps every origin waiting, see `StateChange::InputHold`.
     pub hold_every_origin: bool,
     pub preambles: Vec<(MakimaId, String)>,
-    /// The policy generation of `config`. Other records carry the generation
-    /// they ran under, which can be older, so only configs set it.
+    /// The highest policy generation of any config or admitted turn. An
+    /// unchanged config writes no record, so turns can run past `config`'s
+    /// own generation, and a restored agent must not reuse theirs.
     pub generation: u64,
     pub config: Option<StoredAgentConfig>,
     pub rules: Vec<StoredRule>,
@@ -837,6 +838,11 @@ impl SessionStateReducer {
     fn apply_change(&mut self, record: &StoredStateRecord) -> Result<(), StateFoldError> {
         let seq = record.seq;
         let mut scope = self.scopes.get(&record.agent).cloned().unwrap_or_default();
+        if matches!(record.change, StateChange::Config(_))
+            || record.change.admitted_turn().is_some()
+        {
+            scope.generation = scope.generation.max(record.generation);
+        }
         match &record.change {
             StateChange::InputHold { held, every_origin } => {
                 scope.input_held = *held;
@@ -890,7 +896,6 @@ impl SessionStateReducer {
             }
             StateChange::Config(config) => {
                 scope.config = Some(Arc::new(config.clone()));
-                scope.generation = record.generation;
             }
             StateChange::Rules { rules, yolo } => {
                 scope.rules = Arc::new(rules.clone());
@@ -1181,6 +1186,32 @@ mod tests {
     }
     fn fold(state: &[StoredStateRecord]) -> SessionStateView {
         SessionStateView::fold(state, &[]).unwrap()
+    }
+
+    #[test_case(json!({"kind":"admitted", "turn":TurnId::generate(), "origin":"user"}); "admission")]
+    #[test_case(json!({"kind":"turn_input", "turn":TurnId::generate(), "input":{}, "preambles":[MakimaId::generate()]}); "admission_with_preambles")]
+    fn scope_generation_covers_admitted_turns_and_never_rolls_back(admission: Value) {
+        const CONFIG: u64 = 1;
+        const ADMITTED: u64 = 3;
+        const HISTORY_EPOCH: u64 = 9;
+        let agent = AgentId::generate();
+        let at = |seq, generation, change| StoredStateRecord {
+            generation,
+            ..state(seq, Some(agent), change)
+        };
+        let mut stored_config = config();
+        stored_config["kind"] = json!("config");
+        let anchor = json!({"kind":"turn_input", "turn":TurnId::generate(), "input":null});
+        let records = [
+            at(1, CONFIG, stored_config.clone()),
+            at(2, ADMITTED, admission),
+            at(3, HISTORY_EPOCH, anchor),
+            at(4, CONFIG, stored_config),
+        ];
+        let generations: Vec<_> = (1..=records.len())
+            .map(|len| fold(&records[..len]).scopes[&Some(agent)].generation)
+            .collect();
+        assert_eq!(generations, [CONFIG, ADMITTED, ADMITTED, ADMITTED]);
     }
 
     #[test_case(false; "consumed")]
