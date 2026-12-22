@@ -78,6 +78,7 @@ members = [
   "makima-config-macro",
   "makima-lua-macro",
   "makima-ui",
+  "ukai-lua",
 ]
 resolver = "3"
 
@@ -94,6 +95,7 @@ rust-version = "1.98"
 
 [workspace.dependencies]
 cordis-graph = { path = "cordis-graph" }
+luau-check = { path = "luau-check" }
 luau-host = { path = "luau-host" }
 cordis-runtime = { path = "cordis-runtime" }
 makima-agent = { path = "makima-agent" }

@@ -125,6 +125,9 @@ fn panic_message(panic: &(dyn Any + Send)) -> &str {
 /// kill conditions, and raises a plain string error that unwinds like any
 /// Lua error. Must not raise during GC (`gc >= 0`), same rule mlua follows.
 ///
+/// Stays armed after an [`InterruptCheck`] kill: Lua can catch the error, and
+/// the check then decides at the next safepoint whether to raise again.
+///
 /// # Safety
 /// Only for Luau to call, as the interrupt of a VM created by mlua.
 pub unsafe extern "C-unwind" fn watchdog_interrupt(state: *mut ffi::lua_State, gc: c_int) {
@@ -133,9 +136,12 @@ pub unsafe extern "C-unwind" fn watchdog_interrupt(state: *mut ffi::lua_State, g
     }
     unsafe { store_interrupt(state, None) };
     // A Rust panic must not unwind into the VM; treat it as "no kill".
-    let msg = catch_unwind(|| interrupt_reason(state)).unwrap_or(None);
-    if let Some(msg) = msg {
+    let kill = catch_unwind(|| interrupt_reason(state)).unwrap_or(None);
+    if let Some(Kill { msg, stay_armed }) = kill {
         unsafe {
+            if stay_armed {
+                store_interrupt(state, Some(watchdog_interrupt));
+            }
             // A safepoint frame may have zero free slots; grow before pushing
             // (raw pushes assert a free slot). On failure the next poke retries.
             if ffi::lua_checkstack(state, 1) == 0 {
@@ -147,15 +153,26 @@ pub unsafe extern "C-unwind" fn watchdog_interrupt(state: *mut ffi::lua_State, g
     }
 }
 
-fn interrupt_reason(state: *mut ffi::lua_State) -> Option<&'static str> {
+struct Kill {
+    msg: &'static str,
+    stay_armed: bool,
+}
+
+fn interrupt_reason(state: *mut ffi::lua_State) -> Option<Kill> {
     let lua = unsafe { Lua::get_or_init_from_ptr(state) };
     if lua
         .app_data_ref::<ShutdownFlag>()
         .is_some_and(|flag| flag.0.load(Ordering::Relaxed))
     {
-        return Some(INTERRUPT_SHUTDOWN_MSG);
+        return Some(Kill {
+            msg: INTERRUPT_SHUTDOWN_MSG,
+            stay_armed: false,
+        });
     }
     // Cloned so the check runs with no app data borrowed.
     let check = lua.app_data_ref::<InterruptCheck>()?.clone();
-    (check.0)(lua)
+    (check.0)(lua).map(|msg| Kill {
+        msg,
+        stay_armed: true,
+    })
 }

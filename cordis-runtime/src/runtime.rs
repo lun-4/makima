@@ -28,6 +28,18 @@ pub struct Limits {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct EffectId(u64);
 
+impl EffectId {
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EffectKind {
     /// Awaited work that ends before any inverse runs.
@@ -425,6 +437,22 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
                 if ending.inverting == Some(effect) || ending.draining.contains(&effect));
             !running && live.effects.remove(&effect).is_some()
         })
+    }
+
+    /// Whether an activation may still acquire things and serve others.
+    pub fn check(&self, activation: ActivationId) -> Result<(), RuntimeError> {
+        self.live_instance(activation).map(|_| ())
+    }
+
+    /// Whether an activation still exists, also while it is ending.
+    #[must_use]
+    pub fn is_live(&self, activation: ActivationId) -> bool {
+        self.activations.contains_key(&activation)
+    }
+
+    #[must_use]
+    pub fn knows(&self, instance: InstanceId) -> bool {
+        self.graph.state(instance).is_ok()
     }
 
     /// Fails for an activation that ended, was cancelled, or is no longer wanted.

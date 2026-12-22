@@ -124,6 +124,7 @@ mod tests {
     const HANG_ERROR: &str = "the Lua code never finished";
     const HEALTHY_POKES: usize = 2;
     const HOT_LOOP: &str = "while true do end";
+    const CATCHING_LOOP: &str = "while true do pcall(function() while true do end end) end";
 
     fn host(check: InterruptCheck) -> LuauHost {
         host_with(true, false, false, check)
@@ -173,6 +174,21 @@ mod tests {
         assert!(error.to_string().contains(KILL_REASON), "{error}");
         assert_eq!(pokes.load(Ordering::Relaxed), HEALTHY_POKES + 1);
         assert_eq!(run::<i64>(&host.lua, "return 6 * 7").unwrap(), 42);
+    }
+
+    #[test_case(true ; "jit")]
+    #[test_case(false ; "interpreter")]
+    fn catching_the_error_does_not_outlast_the_check(jit: bool) {
+        let host = host_with(
+            jit,
+            false,
+            false,
+            InterruptCheck::new(|_| Some(KILL_REASON)),
+        );
+
+        let error = run::<()>(&host.lua, CATCHING_LOOP).unwrap_err();
+
+        assert!(error.to_string().contains(KILL_REASON), "{error}");
     }
 
     #[test]

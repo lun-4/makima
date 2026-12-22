@@ -7047,6 +7047,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ukai-lua"
+version = "0.7.0"
+dependencies = [
+ "cordis-runtime",
+ "futures",
+ "luau-check",
+ "luau-host",
+ "mlua",
+ "serde_json",
+ "smol",
+ "test-case",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "unarray"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

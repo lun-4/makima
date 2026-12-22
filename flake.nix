@@ -61,7 +61,8 @@
             || (builtins.match ".*/themes/.*" path != null)
             || (builtins.match ".*/words/.*" path != null)
             || (builtins.match ".*/luau-check/.*" path != null)
-            || (lib.hasSuffix ".lua" path);
+            || (lib.hasSuffix ".lua" path)
+            || (lib.hasSuffix ".luau" path);
           src = lib.cleanSource ./.;
         };
 

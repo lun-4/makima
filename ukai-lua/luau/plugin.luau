@@ -1,0 +1,259 @@
+--!strict
+-- The only module plugins need: contracts, definitions and the context every side effect goes through.
+
+local native = require '@ukai-native'
+
+local plugin = {}
+
+-- `witness` carries the service type, so `Context:require` knows what it returns.
+export type Contract<T> = {
+  read name: string,
+  read version: number,
+  read witness: (T) -> T,
+}
+
+export type Effect = {
+  read dispose: (Effect) -> (),
+}
+
+-- Names an activation and nothing else. A provider's registering methods take one, so what they register is
+-- released when that activation ends.
+export type Owner = {
+  read active: (Owner) -> boolean,
+}
+
+export type Context = {
+  read owner: Owner,
+  read require: <T>(Context, Contract<T>) -> T,
+  -- Runs `acquire` and keeps the inverse it returns for unload.
+  read effect: (Context, acquire: () -> () -> ()) -> Effect,
+  -- As `effect`, on behalf of `owner`: the inverse runs when that activation ends.
+  read acquire: (Context, owner: Owner, acquire: () -> () -> ()) -> Effect,
+  -- Awaited before any inverse runs, within a deadline.
+  read drain: (Context, finish: () -> ()) -> Effect,
+  -- Starts a task that may yield. It is cancelled at unload, and an error while loading fails the activation.
+  read spawn: (Context, task: () -> ()) -> Effect,
+  read child: (Context, Definition) -> (),
+  read active: (Context) -> boolean,
+}
+
+-- Serves a declared contract. A provider may publish from a task after `init` returned. Its consumers wait.
+export type Publish = <T>(Contract<T>, T) -> ()
+
+type AnyContract = { read name: string, read version: number, read witness: (never) -> unknown }
+
+export type Schema<S> = {
+  read parse: (unknown) -> S,
+}
+
+export type Definition = {
+  read name: string,
+  read requires: { AnyContract },
+  read provides: { AnyContract },
+  read exclusive: boolean,
+  read parse: (unknown) -> unknown,
+  read start: (activation: number, settings: unknown) -> (),
+}
+
+export type Spec<S> = {
+  read name: string,
+  read requires: { AnyContract }?,
+  read provides: { AnyContract }?,
+  -- Two activations cannot run at once, so a replacement stops this one first.
+  read exclusive: boolean?,
+  read schema: Schema<S>?,
+  read init: (Context, S, Publish) -> (),
+}
+
+export type ProviderSpec<S, T> = {
+  read name: string,
+  read contract: Contract<T>,
+  read requires: { AnyContract }?,
+  read exclusive: boolean?,
+  read schema: Schema<S>?,
+  read build: (Context, S) -> T,
+}
+
+export type ConsumerSpec<S> = {
+  read name: string,
+  read requires: { AnyContract }?,
+  read schema: Schema<S>?,
+  read init: (Context, S) -> (),
+}
+
+local activations: { [Owner]: number } = setmetatable({}, { __mode = 'k' }) :: any
+local definitions: { [unknown]: boolean } = setmetatable({}, { __mode = 'k' }) :: any
+
+local function keyOf(contract: AnyContract): string
+  return contract.name .. '@' .. contract.version
+end
+
+function plugin.contract<T>(spec: { read name: string, read version: number }): Contract<T>
+  if type(spec.name) ~= 'string' or not string.find(spec.name, '^[%w-]+/[%w-]+$') then
+    error("contract: name is 'authority/name', not " .. tostring(spec.name), 2)
+  end
+  if type(spec.version) ~= 'number' or spec.version < 1 or spec.version % 1 ~= 0 then
+    error('contract: version is a positive integer, not ' .. tostring(spec.version), 2)
+  end
+  return table.freeze {
+    name = spec.name,
+    version = spec.version,
+    witness = function(value: T): T
+      return value
+    end,
+  }
+end
+
+-- Looks the provider up on every read, so a replaced provider serves the next call and an ended one raises.
+local function serviceProxy(activation: number, key: string): unknown
+  local view = table.freeze {
+    __index = function(_self: unknown, field: unknown): unknown
+      return native.read(activation, key, field)
+    end,
+    __newindex = function(_self: unknown, field: unknown): ()
+      error('service ' .. key .. ' is read-only, so ' .. tostring(field) .. ' cannot be assigned', 2)
+    end,
+  }
+  return table.freeze(setmetatable({}, view :: any) :: any)
+end
+
+local function effectHandle(activation: number, id: number): Effect
+  return table.freeze {
+    dispose = function(_self: Effect): ()
+      local inverse = native.take(activation, id)
+      if inverse then
+        inverse()
+      end
+    end,
+  }
+end
+
+local function acquireOn(activation: number, acquire: () -> () -> ()): Effect
+  native.check(activation)
+  local inverse = acquire()
+  if type(inverse) ~= 'function' then
+    error('effect: acquire returns the function that undoes it, not a ' .. type(inverse), 3)
+  end
+  local kept, id = pcall(native.effect, activation, 'inverse', inverse)
+  if not kept then
+    inverse()
+    error(id, 3)
+  end
+  return effectHandle(activation, id :: number)
+end
+
+local function contextFor(activation: number, requires: { AnyContract }): Context
+  local owner: Owner = table.freeze {
+    active = function(_self: Owner): boolean
+      return native.active(activation)
+    end,
+  }
+  activations[owner] = activation
+  local services: { [string]: unknown } = {}
+  for _, contract in requires do
+    services[keyOf(contract)] = serviceProxy(activation, keyOf(contract))
+  end
+  return table.freeze {
+    owner = owner,
+    require = function<T>(_self: Context, contract: Contract<T>): T
+      local service = services[keyOf(contract)]
+      if service == nil then
+        error('require: ' .. keyOf(contract) .. ' is not declared in requires', 2)
+      end
+      return service :: T
+    end,
+    effect = function(_self: Context, acquire: () -> () -> ()): Effect
+      return acquireOn(activation, acquire)
+    end,
+    acquire = function(_self: Context, target: Owner, acquire: () -> () -> ()): Effect
+      local owning = activations[target]
+      if owning == nil then
+        error('acquire: the owner is not a context owner', 2)
+      end
+      return acquireOn(owning, acquire)
+    end,
+    drain = function(_self: Context, finish: () -> ()): Effect
+      return effectHandle(activation, native.effect(activation, 'drain', finish))
+    end,
+    spawn = function(_self: Context, task: () -> ()): Effect
+      return effectHandle(activation, native.spawn(activation, task))
+    end,
+    child = function(_self: Context, definition: Definition): ()
+      if not definitions[definition] then
+        error('child: not a plugin definition', 2)
+      end
+      native.child(activation, definition)
+    end,
+    active = function(_self: Context): boolean
+      return native.active(activation)
+    end,
+  } :: Context
+end
+
+local function identity(value: unknown): unknown
+  return value
+end
+
+function plugin.define<S>(spec: Spec<S>): Definition
+  if type(spec.name) ~= 'string' or spec.name == '' then
+    error('define: name is a non-empty string', 2)
+  end
+  if type(spec.init) ~= 'function' then
+    error('define: init is a function, not a ' .. type(spec.init), 2)
+  end
+  local requires = table.freeze(table.clone(spec.requires or {}))
+  local provides = table.freeze(table.clone(spec.provides or {}))
+  local schema = spec.schema
+  local definition: Definition = table.freeze {
+    name = spec.name,
+    requires = requires,
+    provides = provides,
+    exclusive = spec.exclusive == true,
+    parse = if schema then schema.parse :: (unknown) -> unknown else identity,
+    start = function(activation: number, settings: unknown): ()
+      local publish = function<T>(contract: Contract<T>, service: T): ()
+        native.publish(activation, keyOf(contract), service)
+      end
+      spec.init(contextFor(activation, requires), settings :: any, publish)
+    end,
+  }
+  definitions[definition] = true
+  return definition
+end
+
+function plugin.provider<S, T>(spec: ProviderSpec<S, T>): Definition
+  return plugin.define {
+    name = spec.name,
+    requires = spec.requires,
+    provides = { spec.contract } :: { AnyContract },
+    exclusive = spec.exclusive,
+    schema = spec.schema,
+    init = function(context: Context, settings: S, publish: Publish): ()
+      publish(spec.contract, spec.build(context, settings))
+    end,
+  }
+end
+
+function plugin.consumer<S>(spec: ConsumerSpec<S>): Definition
+  return plugin.define {
+    name = spec.name,
+    requires = spec.requires,
+    schema = spec.schema,
+    init = function(context: Context, settings: S, _publish: Publish): ()
+      spec.init(context, settings)
+    end,
+  }
+end
+
+-- Runs `connect` whenever a provider of `contract` is there, without making the parent wait for one.
+function plugin.connectOptional<T>(context: Context, contract: Contract<T>, connect: (Context, T) -> ()): ()
+  context:child(plugin.consumer {
+    name = contract.name,
+    requires = { contract } :: { AnyContract },
+    init = function(child: Context, _settings: unknown): ()
+      connect(child, child:require(contract))
+    end,
+  })
+end
+
+return table.freeze(plugin)
