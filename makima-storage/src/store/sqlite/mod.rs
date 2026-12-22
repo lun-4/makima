@@ -33,7 +33,7 @@ use crate::lock::Lock;
 use crate::offload_cleanup::Root;
 use crate::plugin_session::PLUGIN_STATE_DIR;
 use crate::sessions::{ARCHIVE_DIR, OFFLOAD_DIR, SESSIONS_DIR, SessionSummary};
-use crate::store::clock::{Clock, epoch_ms, from_epoch_ms, is_fresh, system_clock};
+use crate::store::clock::{Clock, epoch_ms, from_epoch_ms, is_within, system_clock};
 use crate::store::{
     AppendAck, CwdKey, JournalHead, LeaseToken, ListFilter, LockBeat, NewSession, RecordIn,
     RecordPage, Setting, Store, StoreError, StoreStatus, TrustedFolder,
@@ -47,6 +47,10 @@ pub const LOCAL_HOLDER: &str = "local";
 const DELETE_CHUNK_ROWS: usize = 5000;
 /// A delete refreshes its row every chunk; one this quiet was interrupted.
 const ABANDONED_AFTER: Duration = Duration::from_secs(60);
+/// A lease this quiet has no owner left to come back. Staleness only lets
+/// another owner take a lease over: a stalled owner (a suspended laptop, a
+/// slow disk) still writes under it, so cleanup waits far longer.
+const ORPHANED_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const REWRITE_CHUNK: ChunkLimits = ChunkLimits {
     bytes: WRITE_CHUNK_BYTES,
     rows: DELETE_CHUNK_ROWS,
@@ -97,8 +101,8 @@ fn beat(
     Ok(beat)
 }
 
-/// Per-session rows that outlive their session unless a fresh lease still
-/// writes them.
+/// Per-session rows that outlive their session unless a lease that is not
+/// orphaned still writes them.
 #[derive(Clone, Copy)]
 enum SessionRows {
     PluginState,
@@ -125,8 +129,12 @@ impl SessionRows {
     }
 }
 
+fn is_orphaned(heartbeat_at_ms: u64, now: SystemTime) -> bool {
+    !is_within(from_epoch_ms(heartbeat_at_ms), now, ORPHANED_AFTER)
+}
+
 /// Deletes the `rows` whose session is gone (or not in the phase that keeps
-/// them) and has no fresh lease.
+/// them) and has no lease, or one orphaned for `ORPHANED_AFTER`.
 fn drop_unleased(tx: &Transaction, rows: SessionRows, now: SystemTime) -> Result<(), StoreError> {
     let table = rows.table();
     let mut statement = tx.prepare(&format!(
@@ -139,7 +147,7 @@ fn drop_unleased(tx: &Transaction, rows: SessionRows, now: SystemTime) -> Result
         .collect::<Result<_, _>>()?;
     let mut delete = tx.prepare(&format!("DELETE FROM {table} WHERE session_id = ?1"))?;
     for (session_id, beat) in candidates {
-        if beat.is_none_or(|at| !is_fresh(from_epoch_ms(at), now)) {
+        if beat.is_none_or(|at| is_orphaned(at, now)) {
             delete.execute([&session_id])?;
         }
     }
@@ -436,10 +444,11 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Leases of sessions that were claimed but never published, once stale:
-    /// a fresh one may still belong to a session about to publish.
+    /// Leases of sessions that were claimed but never published, once
+    /// orphaned: a merely stale one may belong to a stalled owner that is
+    /// about to publish.
     fn drop_orphan_leases(&self) -> Result<(), StoreError> {
-        let stale = self.snapshot(|tx| {
+        let orphaned = self.snapshot(|tx| {
             let now = self.now();
             let mut statement = tx.prepare(
                 "SELECT heartbeat_at_ms FROM session_leases
@@ -448,11 +457,9 @@ impl SqliteStore {
             let beats: Vec<u64> = statement
                 .query_map([], |row| row.get(0))?
                 .collect::<Result<_, _>>()?;
-            Ok(beats
-                .into_iter()
-                .any(|at| !is_fresh(from_epoch_ms(at), now)))
+            Ok(beats.into_iter().any(|at| is_orphaned(at, now)))
         })?;
-        if stale {
+        if orphaned {
             self.write(|tx| drop_unleased(tx, SessionRows::Leases, self.now()))?;
         }
         Ok(())
@@ -495,11 +502,11 @@ impl SqliteStore {
     /// Finishes deletes and rewrites that stopped, drops imports that never
     /// finished,
     /// plus plugin state of sessions that were claimed but never published
-    /// and staged rewrites no fresh lease is still writing.
+    /// and staged rewrites, once no lease or only an orphaned one is left.
     /// Runs only while no import holds the import lock, since an import's rows
     /// are in those phases while it works. Each drop reads the clock inside
-    /// its own transaction: the work before it can outlast `STALE_AFTER`, and
-    /// a beat stamped meanwhile would look stale against an earlier `now`.
+    /// its own transaction, so a beat stamped during the work before it is
+    /// never judged against an earlier `now`.
     /// Cleanup that fails is logged and left for the next open, so one row
     /// that keeps failing never keeps the store from opening.
     fn sweep(&self) {
@@ -519,7 +526,7 @@ impl SqliteStore {
             warn!(%error, "dropping orphaned plugin state and staged rewrites failed");
         }
         if let Err(error) = self.drop_orphan_leases() {
-            warn!(%error, "dropping stale leases of unpublished sessions failed");
+            warn!(%error, "dropping orphaned leases of unpublished sessions failed");
         }
         if !unfinished.is_empty() {
             self.vacuum();
@@ -678,7 +685,7 @@ impl Store for SqliteStore {
     fn list(&self, filter: &ListFilter) -> Result<Vec<SessionSummary>, StoreError> {
         self.finish_stale_rewrites()?;
         if let Err(error) = self.drop_orphan_leases() {
-            warn!(%error, "dropping stale leases of unpublished sessions failed");
+            warn!(%error, "dropping orphaned leases of unpublished sessions failed");
         }
         journal::list(&self.read()?, filter, self.now())
     }
