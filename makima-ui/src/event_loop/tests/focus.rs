@@ -21,6 +21,7 @@ use crate::chat::Chat;
 use crate::components::Action;
 use makima_lua::{SessionRequest, UiAction};
 use makima_providers::PreparedProvider;
+use makima_providers::test_util::offline_models;
 
 use crate::AppSession;
 use crate::command_runtime::{CLOSED_TARGET_ERR, CommandEvent};
@@ -529,11 +530,8 @@ fn model_argument_resolves_against_the_catalog(
     argument: &str,
     expected: Result<&str, &str>,
 ) {
-    let (_, providers) = super::discovery_providers();
+    let providers = Arc::new(offline_models(catalog));
     with_event_loop_providers(providers, |event_loop| {
-        event_loop.ctx.catalog.models().store(Some(Arc::new(
-            catalog.iter().map(|model| model_id(model)).collect(),
-        )));
         event_loop.sync_orchestration();
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let actor = manager.actor(root).unwrap();

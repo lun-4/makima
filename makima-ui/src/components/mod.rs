@@ -424,6 +424,15 @@ pub(crate) const TEST_CONTEXT_WINDOW: u32 = 200_000;
 #[cfg(test)]
 pub(crate) const TEST_MODEL_PROVIDER: &str = "anthropic";
 
+/// A catalog listing {models}, each `provider/id` text.
+#[cfg(test)]
+pub(crate) fn test_catalog(models: &[&str]) -> makima_lua::orchestration::ModelCatalog {
+    makima_lua::orchestration::ModelCatalog::new(
+        std::sync::Arc::new(makima_providers::test_util::offline_models(models)),
+        std::sync::Arc::default(),
+    )
+}
+
 #[cfg(test)]
 pub(crate) fn test_pricing() -> ModelPricing {
     ModelPricing {

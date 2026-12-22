@@ -3275,14 +3275,11 @@ mod tests {
     #[test_case("/review"; "before_notes")]
     fn tab_completed_model_accepts_brace_options(prefix: &str) {
         use crate::components::arg_completion::ModelArgSource;
-        use arc_swap::ArcSwapOption;
 
         let registry = CommandRegistry::new();
         let producer = registry.create_producer(ProducerPrecedence::Plugin);
         let source = Arc::new(ModelArgSource::new(
-            Arc::new(ArcSwapOption::from(Some(Arc::new(vec![crate::model_id(
-                "openai/gpt-5",
-            )])))),
+            crate::components::test_catalog(&["openai/gpt-5"]),
             crate::model_capabilities::test_support::seeded(
                 &[(
                     "openai/gpt-5",
@@ -3356,7 +3353,6 @@ mod tests {
         expected: &str,
     ) {
         use crate::components::arg_completion::ModelArgSource;
-        use arc_swap::ArcSwapOption;
 
         let registry = CommandRegistry::new();
         let producer = registry.create_producer(ProducerPrecedence::Plugin);
@@ -3365,9 +3361,7 @@ mod tests {
             .with_completion(CompletionPolicy::Replace);
         registration.spec.arguments = CommandArguments::Positional(Arc::from([argument]));
         registration.argument_completions = vec![Some(Arc::new(ModelArgSource::new(
-            Arc::new(ArcSwapOption::from(Some(Arc::new(vec![crate::model_id(
-                "openai/gpt-5",
-            )])))),
+            crate::components::test_catalog(&["openai/gpt-5"]),
             crate::model_capabilities::test_support::seeded(
                 &[(
                     "openai/gpt-5",

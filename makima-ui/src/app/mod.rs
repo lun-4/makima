@@ -98,7 +98,7 @@ use makima_config::{ToolKey, UiConfig};
 use makima_domain::ModelPolicy;
 use makima_domain::add_cost;
 use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
-use makima_lua::orchestration::PinnedCommandTarget;
+use makima_lua::orchestration::{ModelCatalog, PinnedCommandTarget};
 use makima_lua::{
     BarReader, BarSnapshot, BuiltinAction, CompletionCtx, EventHandle, FloatConfig, HintReader,
     HintSnapshot, ItemSpec, KeymapReader, Split, ToastEntry, ToastEvent, ToastReader,
@@ -489,7 +489,7 @@ pub struct App {
     pub(crate) storage: StateDir,
     pub(crate) trust_question: Option<TrustQuestion>,
     pub(crate) theme_provider: Arc<dyn ThemesProvider>,
-    pub(crate) available_models: Arc<ArcSwapOption<Vec<ModelId>>>,
+    pub(crate) available_models: ModelCatalog,
     model_picker_models: Arc<ArcSwapOption<Vec<ModelId>>>,
     pub(crate) shared_history: Option<SharedMessages>,
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
@@ -594,7 +594,7 @@ impl App {
         agent_config: &AgentConfig,
         session: AppSession,
         storage: StateDir,
-        available_models: Arc<ArcSwapOption<Vec<ModelId>>>,
+        available_models: ModelCatalog,
         mcp_reader: McpSnapshotReader,
         mcp_config_errors: McpConfigErrors,
         keymap_reader: KeymapReader,
@@ -766,7 +766,7 @@ impl App {
         model: &Model,
         session: AppSession,
         storage: StateDir,
-        available_models: Arc<ArcSwapOption<Vec<ModelId>>>,
+        available_models: ModelCatalog,
         mcp_reader: McpSnapshotReader,
         mcp_config_errors: McpConfigErrors,
         keymap_reader: KeymapReader,
@@ -2780,15 +2780,11 @@ impl App {
     }
 
     /// The context completion sources receive: the current mode id and the
-    /// available-models list, already loaded.
-    fn completion_ctx(&self) -> CompletionCtx {
+    /// models listed now.
+    pub(crate) fn completion_ctx(&self) -> CompletionCtx {
         CompletionCtx {
             mode: self.focused_mode().id_key().to_owned(),
-            models: self
-                .available_models
-                .load_full()
-                .map(|arc| (*arc).clone())
-                .unwrap_or_default(),
+            models: self.available_models.listed(),
         }
     }
 
