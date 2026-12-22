@@ -145,10 +145,18 @@ pub fn nested_call(ctx: &ToolContext, name: &str, input: &Value) -> Arc<CallScop
 }
 
 /// Records a call that the tool in {ctx} decides not to make, because of
-/// {reason}. It ends as one whose permission was denied.
-pub fn refuse_call(ctx: &ToolContext, name: &str, input: &Value, reason: &str) {
+/// {reason}. Like one whose permission was denied, it says what it would have
+/// done.
+pub async fn refuse_call(ctx: &ToolContext, name: &str, input: &Value, reason: &str) {
     let call = nested_call(ctx, name, input);
-    call.settle(rejected(&ctx.for_child(Arc::clone(&call)), name, reason));
+    let ctx = ctx.for_child(Arc::clone(&call));
+    let tool = Arc::from(name);
+    let entry = ctx.registry.get(name);
+    match entry.and_then(|entry| entry.try_parse(input)) {
+        Some(invocation) => start_native(&ctx, &tool, invocation.as_ref(), input).await,
+        None => start_raw(&ctx, &tool, call.summary().to_owned(), input),
+    }
+    call.settle(rejected(&ctx, name, reason));
 }
 
 /// The agent's pre-tool-call hook on {input}: the input to go on with, or
@@ -830,6 +838,25 @@ fn restricted_mutation_target(
     }
 }
 
+async fn start_native(
+    ctx: &ToolContext,
+    tool: &Arc<str>,
+    invocation: &dyn ToolInvocation,
+    input: &Value,
+) {
+    let header = invocation.start_header().await;
+    if let Some(call) = &ctx.call {
+        call.feed().start(StartedCall {
+            tool: Arc::clone(tool),
+            summary: header.text(),
+            input: Arc::new(input.clone()),
+            header: header.snapshot(),
+            annotation: invocation.start_annotation(),
+            output: invocation.start_output(ctx),
+        });
+    }
+}
+
 async fn run_native_tool(
     entry: RegisteredTool,
     name: &str,
@@ -877,18 +904,7 @@ async fn run_native_tool(
         }
     }
 
-    let header_result = invocation.start_header().await;
-    if let Some(call) = &ctx.call {
-        call.feed().start(StartedCall {
-            tool: Arc::clone(&tool_id),
-            summary: header_result.text(),
-            input: Arc::new(input.clone()),
-            header: header_result.snapshot(),
-            annotation: invocation.start_annotation(),
-            output: invocation.start_output(ctx),
-        });
-    }
-
+    start_native(ctx, &tool_id, invocation.as_ref(), input).await;
     invocation.start(ctx).await;
 
     if let Err(e) = enforce_permission(invocation.as_ref(), name, ctx).await {

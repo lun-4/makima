@@ -508,7 +508,9 @@ async fn call_tool(
         None => agent.deadline.clone(),
     };
     if let Err(error) = deadline.check() {
-        tool_dispatch::refuse_call(agent, &name, &input_json, &error);
+        let agent = ToolContext::clone(agent);
+        drop(ctx);
+        tool_dispatch::refuse_call(&agent, &name, &input_json, &error).await;
         return Ok((None, Some(error), LuaValue::Nil));
     }
     let call = tool_dispatch::nested_call(agent, &name, &input_json);
@@ -545,17 +547,18 @@ async fn call_tool(
 ///   makima.agent.refuse_call(ctx, call.tool, call.input, "too many calls")
 /// end
 #[lua_fn]
-fn refuse_call(
-    lua: &Lua,
+async fn refuse_call(
+    lua: Lua,
     ctx: mlua::UserDataRef<LuaCtx>,
     name: String,
     input: LuaValue,
     reason: String,
 ) -> LuaResult<Pair<bool>> {
     compaction_guard(&ctx, None)?;
-    let agent = try_pair!(dispatch_ctx(lua, &ctx, "refuse_call"));
-    let input = lua_to_json(lua, &input)?;
-    tool_dispatch::refuse_call(agent, &name, &input, &reason);
+    let agent = ToolContext::clone(try_pair!(dispatch_ctx(&lua, &ctx, "refuse_call")));
+    let input = lua_to_json(&lua, &input)?;
+    drop(ctx);
+    tool_dispatch::refuse_call(&agent, &name, &input, &reason).await;
     Ok((Some(true), None))
 }
 

@@ -125,6 +125,7 @@ fn batches(id: &str, tools: &[&str]) -> StreamResponse {
         .map(|tool| {
             let parameters = match *tool {
                 TASK => json!({ "description": "scout", "prompt": CHILD_PROMPT }),
+                BATCH => json!({ "tool_calls": [] }),
                 _ => json!({}),
             };
             json!({ "tool": tool, "parameters": parameters })
@@ -301,15 +302,18 @@ fn nested_calls_show_the_same_live_and_after_a_restart() {
     plugins.run(harness, session, |event_loop| {
         plugins.settle(event_loop);
         assert_eq!(outline(&event_loop.sessions[0].app.chats[0]), MIXED);
-        for text in [
-            "3 tools",
-            "passed",
-            "no luck",
-            "cannot nest",
-            "provide at least",
-        ] {
-            assert!(live.contains(text), "{live}");
-            assert!(screen(event_loop).contains(text), "{}", screen(event_loop));
+        for shown in [&live, &screen(event_loop)] {
+            for text in [
+                "3 tools",
+                "passed",
+                "no luck",
+                "cannot nest",
+                "provide at least",
+            ] {
+                assert!(shown.contains(text), "no {text:?} in {shown}");
+            }
+            // The batch that was refused says as much as the empty one.
+            assert_eq!(shown.matches("0 tools").count(), 2, "{shown}");
         }
         plugins.prompt(event_loop);
         plugins.settle(event_loop);
