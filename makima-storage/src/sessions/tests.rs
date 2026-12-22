@@ -1515,7 +1515,7 @@ fn publish_jsonl(dir: &StateDir, bytes: &[u8]) {
     };
     with_lease(dir, &id, |store, lease| {
         store
-            .publish_session(lease, session, journal_records(bytes).unwrap())
+            .publish_session(lease, session, 0, journal_records(bytes).unwrap())
             .unwrap();
     });
 }

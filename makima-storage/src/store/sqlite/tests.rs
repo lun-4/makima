@@ -83,7 +83,7 @@ fn published_as(
     let id = MakimaId::generate().to_string();
     let lease = store.claim(&id, PID, None).unwrap().unwrap();
     store
-        .publish_session(&lease, new_session(&id, log_version), records)
+        .publish_session(&lease, new_session(&id, log_version), 0, records)
         .unwrap();
     (id, lease)
 }
@@ -953,6 +953,7 @@ fn stalled_owner_still_publishes_after_another_store_cleans_up() {
 fn heartbeat_commits_between_vacuum_steps() {
     let dir = tempfile::tempdir().unwrap();
     let clock = ManualClock::default();
+            1,
     let store = open(dir.path(), &clock);
     let beating = open(dir.path(), &clock);
     let text = "x".repeat(WRITE_CHUNK_BYTES * 3 / 4);
