@@ -4,7 +4,7 @@ use super::{
 };
 use crate::journal::{JournalChange, JournalCommit, SessionJournal};
 use crate::test_util::{GateCall, GateStore, HANG_GUARD, gated_writer, poll_until, stored_records};
-use futures_lite::future::or;
+use futures_lite::future::{or, poll_once};
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId};
 use makima_domain::{ModelId, Post, PostLevel, StoredTokenUsage};
@@ -866,6 +866,27 @@ fn atomic_outcome_is_read_from_the_records_it_wrote(committed: bool) {
             false => vec![FOREIGN, FOLLOWING],
         };
         assert_eq!(stored, expected);
+        assert_eq!(writer.status().unsaved_records, 0);
+    });
+}
+
+/// Once a close is acknowledged, a request is refused at once even while the
+/// actor is still winding down, instead of waiting for a reply forever.
+#[test]
+fn request_after_a_close_is_refused_before_the_actor_is_gone() {
+    smol::block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(SqliteStore::open(tmp.path()).unwrap());
+        let (writer, mut actor) =
+            SessionWriter::unstarted(HANG_GUARD, INITIAL_BACKOFF, store, None, session().id);
+        let closed = writer.close();
+        assert!(!actor.receive().await);
+        closed.await.unwrap();
+
+        let refused = poll_once(writer.append(vec![output("late")])).await;
+
+        let error = refused.expect("answered at once").unwrap_err();
+        assert!(error.message.contains(CLOSED), "{error:?}");
         assert_eq!(writer.status().unsaved_records, 0);
     });
 }
