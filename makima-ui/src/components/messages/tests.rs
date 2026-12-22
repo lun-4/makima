@@ -40,6 +40,7 @@ fn start(id: &str, tool: &str) -> ToolStartEvent {
         raw_input: None,
         output: None,
         render_header: None,
+        children: None,
     }
 }
 
@@ -64,6 +65,7 @@ fn done(id: &str) -> ToolDoneEvent {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     }
 }
@@ -120,6 +122,7 @@ fn tool_done_updates_start_status(is_error: bool, expected: ToolStatus) {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
 
@@ -149,6 +152,7 @@ fn tool_done_sets_annotation(tool: &'static str, output: ToolOutput, expected: O
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     assert_eq!(panel.messages[0].annotation.as_deref(), expected);
@@ -173,6 +177,7 @@ fn tool_done_annotation_merge(output: &str, expected: Option<&str>) {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     assert_eq!(panel.messages[0].annotation.as_deref(), expected);
@@ -205,6 +210,7 @@ fn tool_done_grep_shows_matches() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     let text = &panel.messages[0].text;
@@ -496,6 +502,7 @@ fn unknown_tool_id_is_noop() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     assert!(panel.messages.is_empty());
@@ -527,6 +534,7 @@ fn in_progress_tracking() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     assert_eq!(panel.in_progress_count(), 1);
@@ -539,6 +547,7 @@ fn in_progress_tracking() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     assert_eq!(panel.in_progress_count(), 0);
@@ -612,6 +621,7 @@ fn events_before_cache_built_render_correctly() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     rebuild(&mut panel);
@@ -633,6 +643,7 @@ fn bash_code_start(panel: &mut MessagesPanel, id: &str, code: &str) {
         raw_input: None,
         output: None,
         render_header: None,
+        children: None,
     });
 }
 
@@ -657,6 +668,7 @@ fn bash_live_output_with_code_input() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     let text = seg_text(&panel, "t1");
@@ -676,6 +688,7 @@ fn cancel_in_progress_marks_pending_as_error(cache_built: bool) {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     if cache_built {
@@ -850,6 +863,7 @@ fn tick_drains_the_highlight_worker() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     rebuild(&mut panel);
@@ -892,6 +906,7 @@ fn tool_done_after_cancel_in_progress_does_not_underflow() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     assert_eq!(panel.in_progress_count(), 0);
@@ -947,6 +962,7 @@ fn search_text_grep_result_includes_structured_output() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     rebuild(&mut panel);
@@ -975,6 +991,7 @@ fn search_text_diff_output_includes_hunks() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     rebuild(&mut panel);
@@ -998,6 +1015,7 @@ fn search_text_bash_with_code_input() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     rebuild(&mut panel);
@@ -1334,6 +1352,7 @@ fn panel_with_long_tool(line_count: usize) -> MessagesPanel {
         raw_input: None,
         output: None,
         render_header: None,
+        children: None,
     });
     panel.tool_done(ToolDoneEvent {
         call: "t1".into(),
@@ -1343,6 +1362,7 @@ fn panel_with_long_tool(line_count: usize) -> MessagesPanel {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     render(&mut panel, 80, 24);
@@ -1447,7 +1467,7 @@ fn restored_result_expands_and_collapses_without_navigation() {
     };
     let notice = crate::chat::history_to_display(
         &[observation],
-        &HashMap::new(),
+        &Default::default(),
         &ToolOutputLines::default(),
         &[],
     )
@@ -1623,6 +1643,7 @@ fn panel_with_grep_tool(match_count: usize) -> MessagesPanel {
         raw_input: None,
         output: None,
         render_header: None,
+        children: None,
     });
     panel.tool_done(ToolDoneEvent {
         call: "t1".into(),
@@ -1632,6 +1653,7 @@ fn panel_with_grep_tool(match_count: usize) -> MessagesPanel {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     render(&mut panel, 80, 24);
@@ -1713,6 +1735,7 @@ fn search_text_includes_truncated_bash_output() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     rebuild(&mut panel);
@@ -1757,6 +1780,7 @@ fn instruction_segment_has_spacer_before_it() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     rebuild(&mut panel);
@@ -1796,6 +1820,7 @@ fn toggle_instruction_segment_expands_and_collapses() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     rebuild(&mut panel);
@@ -1838,6 +1863,7 @@ fn handle_click_on_done_tool_records_click_row() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     panel.tool_snapshot(
@@ -1913,6 +1939,7 @@ fn tool_done_removes_live_buf_and_snapshots_dirty() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
 
@@ -2237,6 +2264,7 @@ fn tool_done_without_live_buf_preserves_existing_snapshot() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
 
@@ -2266,6 +2294,7 @@ fn tool_done_clean_live_buf_does_not_snapshot() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
 
@@ -2298,6 +2327,7 @@ fn bash_tool_with_snapshot(id: &str) -> MessagesPanel {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     panel.tool_snapshot(
@@ -2964,6 +2994,7 @@ fn resize_reflows_tool_segment_and_keeps_instruction_segment() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     render(&mut panel, 80, 10);
@@ -3178,6 +3209,7 @@ fn theme_switch_repaints_highlighted_code() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     });
     render(&mut panel, 80, 20);

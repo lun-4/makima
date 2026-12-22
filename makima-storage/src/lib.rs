@@ -5,6 +5,7 @@
 #[cfg(test)]
 mod atomic_test_hook;
 pub mod auth;
+pub mod calls;
 pub mod checkpoint;
 pub mod defaults;
 pub mod input_history;

@@ -5,6 +5,7 @@
 use std::sync::{Arc, Mutex};
 
 use makima_domain::LockExt;
+use makima_domain::calls::ChildCalls;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -91,6 +92,7 @@ pub struct CallView {
     pub tool: Arc<str>,
     pub summary: String,
     pub input: Arc<Value>,
+    pub children: Option<ChildCalls>,
     pub header: Option<BufferSnapshot>,
     pub annotation: Option<String>,
     pub usage: Option<String>,
@@ -108,6 +110,7 @@ impl CallView {
             tool,
             summary,
             input,
+            children: None,
             header: None,
             annotation: None,
             usage: None,
@@ -119,7 +122,7 @@ impl CallView {
 }
 
 /// What a call adds to its view when it is accepted.
-pub(crate) struct CallStart {
+pub(crate) struct StartedCall {
     pub(crate) tool: Arc<str>,
     pub(crate) summary: String,
     /// What the call runs with, after the hooks.
@@ -185,7 +188,7 @@ impl CallFeed {
         self.send("pending", pending(self.call.clone(), &tool));
     }
 
-    pub(crate) fn start(&self, start: CallStart) {
+    pub(crate) fn start(&self, start: StartedCall) {
         let event = ToolStartEvent {
             call: self.call.clone(),
             tool: Arc::clone(&start.tool),
@@ -195,6 +198,7 @@ impl CallFeed {
             input: None,
             raw_input: Some(Value::clone(&start.input)),
             output: start.output.clone(),
+            children: self.view.lock_unpoisoned().children,
         };
         self.change(|view| {
             view.status = CallStatus::Started;

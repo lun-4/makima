@@ -39,6 +39,7 @@ fn tool_done_transitions_plan_to_ready(
         annotation: None,
         written_path,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     }))));
 
@@ -315,6 +316,7 @@ fn resolve_or_create_chat_sets_model_id_and_annotation() {
         raw_input: None,
         output: None,
         render_header: None,
+        children: None,
     }))));
 
     app.update(subagent_msg_with_model(

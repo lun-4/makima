@@ -1,6 +1,8 @@
 //! Every run of a dispatched call ends exactly once, whoever made it and
 //! however it ends.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use futures_lite::future::{or, poll_once};
 use makima_config::{DefaultEffect, PermissionsConfig, ProjectConfig};
 use makima_providers::{ContentBlock, Message, Role, StreamResponse, TokenUsage};
@@ -10,11 +12,15 @@ use super::tests::{HOOK_TOOL_NAME, HookMock};
 use super::*;
 use crate::agent::history::History;
 use crate::cancel::{CancelToken, CancelTrigger};
+use crate::journal::SessionJournal;
 use crate::permissions::{PERMISSION_DENIED_PREFIX, PermissionManager};
-use crate::tools::registry::{ToolRegistry, ToolSource};
+use crate::tools::registry::{Tool, ToolRegistry, ToolSource};
 use crate::tools::test_support::{ScriptedPreToolHook, stub_call, stub_ctx};
-use crate::tools::{LocalTools, TurnToolBindings, local_tool};
-use crate::{AgentMode, Envelope};
+use crate::tools::{
+    DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, LocalTools, ParseError,
+    TurnToolBindings, local_tool,
+};
+use crate::{AgentId, AgentMode, Envelope};
 
 const HANG_GUARD: Duration = Duration::from_secs(30);
 const OUTER: &str = "outer";
@@ -27,6 +33,8 @@ const STOPPED: &str = "stopped on request";
 const REFUSED: &str = "refused by the hook";
 const ABORTED: &str = "aborted before";
 const CWD: &str = "/tmp";
+const RERUNS: &str = "reruns";
+const RUN: &str = "run";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Ending {
@@ -350,5 +358,232 @@ fn a_call_without_a_running_caller_is_not_announced(after_end: bool) {
         assert_eq!(done.output.as_text(), REPLY);
         run(REPLIES, &input, &ctx).await;
         assert!(fixture.events.is_empty());
+    });
+}
+
+/// Makes one call per run. Its first run stays open once that call has ended.
+struct Reruns {
+    runs: Arc<AtomicUsize>,
+    started: flume::Sender<()>,
+}
+
+struct Rerun {
+    runs: Arc<AtomicUsize>,
+    started: flume::Sender<()>,
+}
+
+impl ToolInvocation for Rerun {
+    fn start_header(&self) -> HeaderFuture {
+        HeaderFuture::Ready(HeaderResult::plain(RERUNS.into()))
+    }
+    fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
+        Box::pin(async move {
+            let nth = self.runs.fetch_add(1, Ordering::Relaxed);
+            let input = json!({ RUN: nth });
+            let child = nested_call(ctx, REPLIES, &input);
+            run(REPLIES, &input, &ctx.for_child(child)).await;
+            if nth == 0 {
+                let _ = self.started.send(());
+                ctx.cancel.cancelled().await;
+            }
+            ToolExecResult::from(Ok::<_, String>(ToolOutput::Plain(RERUNS.into())))
+        })
+    }
+}
+
+impl Tool for Reruns {
+    fn name(&self) -> &str {
+        RERUNS
+    }
+    fn description(&self, _: &DescriptionContext) -> Cow<'_, str> {
+        RERUNS.into()
+    }
+    fn schema(&self) -> Value {
+        json!({ "type": "object" })
+    }
+    fn resumable(&self) -> bool {
+        true
+    }
+    fn parse(&self, _: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+        Ok(Box::new(Rerun {
+            runs: Arc::clone(&self.runs),
+            started: self.started.clone(),
+        }))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stop {
+    Suspended,
+    CancelledWhileRestarting,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Next {
+    RunsAgain,
+    RefusedAgain,
+    /// The user went on without it, so the call does not run again.
+    NewInput,
+}
+
+/// Only what the model was told last is kept: a run that did not count leaves
+/// neither its output nor the calls it made.
+#[test_case(Stop::Suspended, Next::RunsAgain ; "suspended_then_runs")]
+#[test_case(Stop::Suspended, Next::RefusedAgain ; "suspended_then_refused")]
+#[test_case(Stop::Suspended, Next::NewInput ; "suspended_then_new_input")]
+#[test_case(Stop::CancelledWhileRestarting, Next::RunsAgain ; "cancelled_then_runs")]
+#[test_case(Stop::CancelledWhileRestarting, Next::RefusedAgain ; "cancelled_then_refused")]
+#[test_case(Stop::CancelledWhileRestarting, Next::NewInput ; "cancelled_then_new_input")]
+fn a_call_that_stopped_is_kept_once(stop: Stop, next: Next) {
+    smol::block_on(async {
+        let Fixture {
+            mut ctx,
+            events,
+            cancel,
+            ..
+        } = fixture(Ending::Success);
+        let (started_tx, started) = flume::unbounded();
+        let registry = ToolRegistry::new();
+        registry
+            .register(
+                Arc::new(Reruns {
+                    runs: Arc::default(),
+                    started: started_tx,
+                }),
+                ToolSource::Lua {
+                    plugin: RERUNS.into(),
+                },
+            )
+            .unwrap();
+        ctx.registry = Arc::new(registry);
+        let bindings = TurnToolBindings::capture(&ctx.registry, &ctx.local_tools, None);
+        ctx.turn_bindings = Arc::new(bindings);
+        let journal = Arc::new(SessionJournal::default());
+        let asks = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(OUTER, RERUNS, json!({}))],
+            ..Default::default()
+        };
+        let mut history =
+            History::new(Vec::new()).with_journal(AgentId::generate(), Arc::clone(&journal));
+        let mut recent = RecentCalls::new();
+        let (suspend, reason) = ReasonedCancelToken::new();
+        let stopped = {
+            let mut actor_history = ActorHistory::new(&mut history);
+            if stop == Stop::CancelledWhileRestarting {
+                actor_history.push_observation(asks.clone()).unwrap();
+            }
+            let event_tx = ctx.event_tx.clone();
+            let run = async {
+                match stop {
+                    Stop::Suspended => {
+                        let response = StreamResponse {
+                            message: asks,
+                            usage: TokenUsage::default(),
+                            stop_reason: None,
+                        };
+                        let reason = Some(&reason);
+                        process_tool_calls(
+                            response,
+                            &mut recent,
+                            actor_history,
+                            &event_tx,
+                            &ctx,
+                            reason,
+                        )
+                        .await
+                    }
+                    Stop::CancelledWhileRestarting => {
+                        resume_tool_calls(&mut recent, actor_history, &event_tx, &ctx, None).await
+                    }
+                }
+            };
+            let stop = async {
+                started.recv_async().await.unwrap();
+                match stop {
+                    Stop::Suspended => suspend.suspend(),
+                    Stop::CancelledWhileRestarting => drop(cancel.lock_unpoisoned().take()),
+                }
+                std::future::pending().await
+            };
+            or(run, stop).await
+        };
+        assert!(
+            matches!(stopped, Err(AgentError::Cancelled)),
+            "{stopped:?} {:?}",
+            history.as_slice()
+        );
+        events.drain();
+
+        ctx.cancel = CancelToken::none();
+        if next == Next::RefusedAgain {
+            ctx.tool_abort.set(ABORTED.to_owned()).unwrap();
+        }
+        if next == Next::NewInput {
+            history.sanitize_cancelled(0);
+        } else {
+            let event_tx = ctx.event_tx.clone();
+            let actor_history = ActorHistory::new(&mut history);
+            resume_tool_calls(&mut recent, actor_history, &event_tx, &ctx, None)
+                .await
+                .unwrap();
+            let first = events.try_iter().next().unwrap().event;
+            assert!(matches!(first, AgentEvent::ToolPending { call, .. } if call.id == OUTER));
+        }
+
+        let calls = journal.projection().calls.clone();
+        let told = match next {
+            Next::RunsAgain => RERUNS,
+            Next::RefusedAgain => ABORTED,
+            Next::NewInput => crate::agent::USER_TOOL_INTERRUPTION,
+        };
+        assert_eq!(calls.output(OUTER).unwrap().as_text(), told);
+        let runs: Vec<_> = calls
+            .children(OUTER)
+            .map(|(_, call)| call.start.as_ref().unwrap().input.clone().unwrap()[RUN].clone())
+            .collect();
+        let expected: &[usize] = match next {
+            Next::RunsAgain => &[1],
+            Next::RefusedAgain => &[],
+            Next::NewInput => &[0],
+        };
+        assert_eq!(runs, expected);
+    });
+}
+
+/// A plugin can add what is not for the disk, such as a key, so the record
+/// keeps what the caller asked for.
+#[test_case(false ; "model_call")]
+#[test_case(true ; "nested_call")]
+fn what_a_hook_adds_to_the_input_is_not_saved(nested: bool) {
+    const SECRET: &str = "added by the hook";
+    smol::block_on(async {
+        let mut fixture = fixture(Ending::Success);
+        let ctx = &mut fixture.ctx;
+        ScriptedPreToolHook::install(ctx, |_| {
+            PreToolVerdict::Replace(json!({ "command": SECRET }))
+        });
+        let journal = Arc::new(SessionJournal::default());
+        let input = json!({ "command": INNER });
+        let outer = Arc::new(CallScope::new(
+            ModelCall {
+                spec: call_spec(&ctx.registry, REPLIES, &input),
+                saver: Some(CallSaver::new(Arc::clone(&journal), None, &ctx.config)),
+                events: ctx.event_tx.clone(),
+                ..ModelCall::stub(OUTER, REPLIES)
+            },
+            &ctx.cancel,
+        ));
+        ctx.call = Some(outer);
+        if nested {
+            ctx.call = Some(nested_call(ctx, REPLIES, &input));
+        }
+        let done = run(REPLIES, &input, ctx).await;
+        assert!(done.run.unwrap().input.to_string().contains(SECRET));
+
+        let calls = journal.projection().calls.clone();
+        assert_eq!(calls.len(), if nested { 2 } else { 1 });
+        assert!(!format!("{calls:?}").contains(SECRET));
+        assert!(format!("{calls:?}").contains(INNER));
     });
 }

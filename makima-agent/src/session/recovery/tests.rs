@@ -6,10 +6,11 @@ use crate::{
 use makima_domain::ModelId;
 use makima_domain::id::{AgentId, TurnId};
 use makima_storage::{
-    StateDir, checkpoint::CheckpointClaim, checkpoint::CheckpointPublication,
-    plans::PLAN_STATE_KEY, plans::PLAN_STATE_VERSION, plans::PlanEntry, plans::PlanSlot,
-    session_state::StoredAgentConfig, session_state::StoredTurnOrigin, sessions::encode_records,
-    sessions::journal_records, sessions::load_jsonl, store::CwdKey, store::NewSession,
+    StateDir, calls::CallEnd, calls::CallOp, checkpoint::CheckpointClaim,
+    checkpoint::CheckpointPublication, plans::PLAN_STATE_KEY, plans::PLAN_STATE_VERSION,
+    plans::PlanEntry, plans::PlanSlot, session_state::StoredAgentConfig,
+    session_state::StoredTurnOrigin, sessions::encode_records, sessions::journal_records,
+    sessions::load_jsonl, store::CwdKey, store::NewSession,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -215,7 +216,9 @@ fn sanitization_preserves_surviving_message_ids(repair_existing: bool) {
         messages.push(Message::user(DRAFT.into()));
     }
     let original = HistorySnapshot::new(messages);
-    let history = sanitize(original.clone());
+    let (history, closed) = sanitize(original.clone());
+    let closed: Vec<_> = closed.iter().map(|call| call.id.as_str()).collect();
+    assert_eq!(closed, [TOOL]);
     assert_ne!(history.epoch, original.epoch);
     assert_eq!(history.covered, original.ids.last().copied());
     assert_eq!(history.ids.len(), history.messages.len());
@@ -226,7 +229,8 @@ fn sanitization_preserves_surviving_message_ids(repair_existing: bool) {
         assert!(!original.ids.contains(&history.ids[1]));
         assert_eq!(history.ids[2], original.ids[2]);
     }
-    let again = sanitize(history.clone());
+    let (again, closed) = sanitize(history.clone());
+    assert!(closed.is_empty());
     assert_eq!(again.epoch, history.epoch);
     assert!(Arc::ptr_eq(&again.ids, &history.ids));
     assert!(Arc::ptr_eq(&again.messages, &history.messages));
@@ -961,4 +965,65 @@ fn fork_of_a_legacy_session_keeps_its_queued_prompts() {
 
     assert_eq!(held_root_queue(&seed), LEGACY_QUEUED);
     assert_eq!(source.legacy_queue(), LEGACY_QUEUED);
+}
+
+/// A crash loses the output of the calls that still ran, and nothing else. The
+/// call the model made says what the model is told, even if it had ended.
+#[test_case(false ; "its_caller_still_ran")]
+#[test_case(true ; "its_caller_had_ended")]
+fn nested_calls_that_ended_survive_a_crash(caller_ended: bool) {
+    const SCRIPT: &str = "script";
+    const READ: &str = "read";
+    const BASH: &str = "bash";
+    const FOUND: &str = "what the script read";
+    let opened = |parent: &str| {
+        CallOp::Opened(CallStart {
+            parent: Some(parent.into()),
+            ..CallStart::default()
+        })
+    };
+    let ended = || CallOp::Ended(CallEnd::of(ToolOutput::Plain(FOUND.into())));
+    smol::block_on(async {
+        let directory = TempDir::new().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let (session, ..) = fixture();
+        let id = session.id;
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
+        let journal = SessionJournal::from_session(&session).unwrap();
+        journal.bind_writer(writer).unwrap();
+        journal.record_call(TOOL, CallOp::Opened(CallStart::default()));
+        journal.record_call(SCRIPT, opened(TOOL));
+        journal.record_call(READ, opened(SCRIPT));
+        journal.record_call(READ, ended());
+        journal.record_call(BASH, opened(TOOL));
+        if caller_ended {
+            journal.record_call(TOOL, ended());
+        }
+        journal.flush().await.unwrap();
+        drop(journal);
+
+        let loaded = StoredSession::load(id, &storage).unwrap();
+        let writer = SessionWriter::open_session(&storage, &loaded).unwrap();
+        RecoveryCandidate::prepare_with_continuation(loaded, false)
+            .unwrap()
+            .publish(&writer, CheckpointPublication::default(), claim())
+            .await
+            .unwrap();
+        drop(writer);
+
+        let stored = StoredSession::load(id, &storage).unwrap();
+        let calls = stored.calls();
+        let caller = calls.get(TOOL).unwrap().end.as_ref().unwrap();
+        assert!(caller.is_error && caller.cut_short);
+        assert_eq!(
+            calls.output(TOOL).unwrap().as_text(),
+            crate::agent::UNAVAILABLE_RESULT
+        );
+        let ids: Vec<_> = calls.iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, [TOOL, SCRIPT, READ, BASH]);
+        assert_eq!(calls.output(READ).unwrap().as_text(), FOUND);
+        for lost in [SCRIPT, BASH] {
+            assert!(calls.get(lost).unwrap().end.is_none(), "{lost}");
+        }
+    });
 }

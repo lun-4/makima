@@ -385,6 +385,7 @@ mod tests {
             input: None,
             raw_input: None,
             output: None,
+            children: None,
         })))
         .unwrap();
         assert_eq!(event, TOOL_START_EVENT);
@@ -430,6 +431,7 @@ mod tests {
                 input: Arc::new(input.clone()),
                 duration: CALL_DURATION,
             }),
+            cut_short: false,
             answers: Answers::Turn,
         })))
         .unwrap();

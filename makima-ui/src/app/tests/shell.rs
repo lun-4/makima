@@ -39,6 +39,7 @@ fn agent_error_preserves_shell_and_child_tools() {
         raw_input: None,
         output: None,
         render_header: None,
+        children: None,
     }))));
     app.update(subagent_msg(
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
@@ -50,6 +51,7 @@ fn agent_error_preserves_shell_and_child_tools() {
             raw_input: None,
             output: None,
             render_header: None,
+            children: None,
         })),
         "task1",
         Some("research"),
@@ -90,6 +92,7 @@ fn parent_done_preserves_shell_and_same_id_child_tool() {
             raw_input: None,
             output: None,
             render_header: None,
+            children: None,
         })),
         "task1",
         Some("research"),

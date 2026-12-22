@@ -1170,7 +1170,7 @@ fn first_writer_open_upgrades_v2_once() {
     smol::block_on(writer.append(vec![output(AFTER_MIGRATION)])).unwrap();
     assert!(store.load_all(&id).unwrap().starts_with(&migrated));
     let loaded = StoredSession::load(session.id, &dir).unwrap();
-    assert!(loaded.tool_outputs().contains_key(AFTER_MIGRATION));
+    assert!(loaded.calls().contains(AFTER_MIGRATION));
     forget(&dir, session.id).unwrap();
 }
 
@@ -1185,16 +1185,16 @@ fn appended_records_survive_close_and_reopen() {
     forget(&dir, session.id).unwrap();
 
     let reopened = StoredSession::load(session.id, &dir).unwrap();
-    assert!(reopened.tool_outputs().contains_key(FIRST));
+    assert!(reopened.calls().contains(FIRST));
     let writer = SessionWriter::open_session(&dir, &reopened).unwrap();
     let second_ack = smol::block_on(writer.append(vec![output(SECOND)])).unwrap();
     assert_eq!(second_ack.next_seq, first_ack.next_seq + 1);
     forget(&dir, session.id).unwrap();
 
     let reopened = StoredSession::load(session.id, &dir).unwrap();
-    assert_eq!(reopened.tool_outputs().len(), 2);
-    assert!(reopened.tool_outputs().contains_key(FIRST));
-    assert!(reopened.tool_outputs().contains_key(SECOND));
+    assert_eq!(reopened.calls().len(), 2);
+    assert!(reopened.calls().contains(FIRST));
+    assert!(reopened.calls().contains(SECOND));
 }
 
 #[test]
@@ -1247,7 +1247,7 @@ fn lease_handoff_reopens_journal_and_preserves_record_order() {
             assert_eq!(record["seq"], first_ack.next_seq - 1 + offset as u64);
         }
         let loaded = StoredSession::load(id, &dir).unwrap();
-        assert_eq!(loaded.tool_outputs().len(), records.len());
+        assert_eq!(loaded.calls().len(), records.len());
     });
 }
 
@@ -1491,8 +1491,12 @@ fn journal_round_trip_all_record_kinds() {
         );
         assert_eq!(loaded.context_events(), expected.context_events());
         assert_eq!(
-            loaded.tool_outputs().keys().collect::<Vec<_>>(),
-            expected.tool_outputs().keys().collect::<Vec<_>>()
+            loaded.calls().iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            expected
+                .calls()
+                .iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
         );
         assert_eq!(loaded.posts(), expected.posts());
         assert_eq!(loaded.agents(), expected.agents());

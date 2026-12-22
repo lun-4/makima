@@ -723,6 +723,7 @@ mod tests {
             input: None,
             raw_input,
             output: None,
+            children: None,
         }
     }
 
@@ -813,6 +814,7 @@ mod tests {
             annotation: None,
             written_path: written.map(str::to_owned),
             run: None,
+            cut_short: false,
             answers: Default::default(),
         }
     }

@@ -864,6 +864,11 @@ pub(crate) fn sanitize_cancelled_history(history: &mut History, rollback_len: us
     if history.len() <= rollback_len && pending_tool_calls(history.as_slice()).is_empty() {
         return;
     }
+    if let Some(journal) = history.journal() {
+        for (id, tool, _) in pending_tool_calls(history.as_slice()) {
+            journal.cut_call_short(&id, &tool, USER_TOOL_INTERRUPTION);
+        }
+    }
     history.edit(|msgs| {
         close_dangling_tool_calls(msgs, USER_TOOL_INTERRUPTION);
         msgs.push(Message::synthetic(CANCEL_MARKER.into()));

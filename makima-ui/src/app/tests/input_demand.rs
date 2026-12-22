@@ -715,6 +715,7 @@ fn a_moved_call_appears_in_tasks_until_it_finishes() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Answers::Background,
     }))));
 

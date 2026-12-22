@@ -419,6 +419,9 @@ pub(super) async fn run_tool_call(
     let live_sink = ctx.agent().and_then(|agent| agent.live_sink.clone());
     let managed_turn = ctx.agent().and_then(|agent| agent.managed_turn.clone());
     let live_id = live.as_ref().map(|live| live.call().id.clone());
+    // One script can make more calls than the cache holds, and would push out
+    // every call of the model.
+    let keeps_warm = live.as_ref().is_some_and(|live| !live.call().is_nested());
     let mut cell = TaskCell::new(cancel.clone(), None, live);
     *cell.deadline.get_mut() = agent.deadline.clone();
     cell.worker_cancel = Some(worker_cancel);
@@ -502,7 +505,7 @@ pub(super) async fn run_tool_call(
         // Best-effort cache: any tool with a root buf can serve clicks.
         // Warming a tool the UI never watches is harmless because its
         // clicks arrive as restore requests, which evict the entry.
-        if let Some(root) = resolve_root_buf(&handle) {
+        if keeps_warm && let Some(root) = resolve_root_buf(&handle) {
             // A fresh cell, because the original's cancel token and
             // deadline are stale: the watchdog interrupt would use them to
             // kill warm clicks.

@@ -1753,6 +1753,7 @@ fn tool_done() -> AgentEvent {
             input: Arc::new(serde_json::json!({ "command": TOOL_COMMAND })),
             duration: TOOL_DURATION,
         }),
+        cut_short: false,
         answers: Default::default(),
     }))
 }

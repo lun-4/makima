@@ -14,7 +14,9 @@ use tracing::{debug, error, warn};
 
 use crate::actor::ActorHistory;
 use crate::actor::calls::RegisteredCall;
-use crate::calls::{Answers, CallFeed, CallScope, CallSpec, CallStart, ModelCall, MovedBy};
+use crate::calls::{
+    Answers, CallFeed, CallSaver, CallScope, CallSpec, ModelCall, MovedBy, StartedCall,
+};
 use crate::mcp::{McpSession, TOOL_SEARCH_TOOL_NAME, UNKNOWN_MCP};
 use crate::tools::hook::{
     Authority, HOOK_FAILED_REJECTION, HookCall, HookStage, OUTPUT_IS_ERROR, OUTPUT_TEXT,
@@ -874,7 +876,7 @@ async fn run_native_tool(
 
     let header_result = invocation.start_header().await;
     if let Some(call) = &ctx.call {
-        call.feed().start(CallStart {
+        call.feed().start(StartedCall {
             tool: Arc::clone(&tool_id),
             summary: header_result.text(),
             input: Arc::new(input.clone()),
@@ -1046,7 +1048,7 @@ async fn execute_caught(invocation: Box<dyn ToolInvocation>, ctx: &ToolContext) 
 /// so there is no parsed input to show; the UI gets the raw JSON instead.
 fn start_raw(ctx: &ToolContext, tool: &Arc<str>, summary: String, input: &Value) {
     if let Some(call) = &ctx.call {
-        call.feed().start(CallStart {
+        call.feed().start(StartedCall {
             tool: Arc::clone(tool),
             summary,
             input: Arc::new(input.clone()),
@@ -1287,7 +1289,11 @@ async fn execute_tool_calls(
     let journal = history.journal().cloned();
     for err in &immediate_errors {
         if let Some(journal) = &journal {
-            journal.record_tool_output(&err.call.id, &err.output);
+            journal.cut_call_short(
+                &err.call.id,
+                &err.tool,
+                super::history::RESTART_TOOL_INTERRUPTION,
+            );
         }
         CallFeed::of_ended(err.call.clone(), Arc::clone(&err.tool), event_tx.clone())
             .end(err.clone());
@@ -1306,13 +1312,19 @@ async fn execute_tool_calls(
     let mut pending: HashMap<String, smol::Task<()>> = HashMap::new();
     let mut calls: HashMap<String, Arc<DispatchedCall>> = HashMap::new();
 
+    let agent = owner.as_ref().map(|(actor, _)| actor.agent_id());
+    let saver = || {
+        let journal = Arc::clone(journal.as_ref()?);
+        Some(CallSaver::new(journal, agent, &ctx.config))
+    };
+
     for (id, name, input, repeated) in runnable {
         let scope = Arc::new(CallScope::new(
             ModelCall {
                 id: id.clone(),
                 spec: call_spec(&ctx.registry, &name, &input),
-                agent: owner.as_ref().map(|(actor, _)| actor.agent_id()),
-                journal: journal.clone(),
+                agent,
+                saver: saver(),
                 events: ctx.event_tx.clone(),
                 moves: Some(move_tx.clone()),
             },
@@ -1543,6 +1555,7 @@ fn call_spec(
         tool: Arc::from(name),
         summary,
         input: Arc::new(input.clone()),
+        children: registry.get(name).and_then(|entry| entry.tool.children()),
     }
 }
 

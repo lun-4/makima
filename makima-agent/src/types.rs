@@ -13,6 +13,7 @@ use event_listener::Event;
 use flume::{Receiver, Sender, TrySendError};
 use makima_config::ToolKey;
 use makima_domain::add_cost;
+use makima_domain::calls::ChildCalls;
 pub use makima_domain::id::{AgentId, TurnId};
 use makima_domain::{ModelId, Post};
 use makima_providers::{
@@ -464,6 +465,9 @@ pub struct ToolStartEvent {
     pub input: Option<ToolInput>,
     pub raw_input: Option<serde_json::Value>,
     pub output: Option<ToolOutput>,
+    /// What the calls are that this one will make.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub children: Option<ChildCalls>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -478,6 +482,9 @@ pub struct ToolDoneEvent {
     /// `None` for a call that never started executing, like a denied one.
     #[serde(skip)]
     pub run: Option<ToolRun>,
+    /// The host ended the call before its tool could answer.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cut_short: bool,
     /// Known once the call has settled.
     pub answers: Answers,
 }
@@ -507,6 +514,7 @@ impl ToolDoneEvent {
             annotation: None,
             written_path: None,
             run: None,
+            cut_short: false,
             answers: Answers::default(),
         }
     }
@@ -2013,6 +2021,7 @@ mod tests {
                 annotation: None,
                 written_path: None,
                 run: None,
+                cut_short: false,
                 answers: Default::default(),
             },
             ToolDoneEvent {
@@ -2023,6 +2032,7 @@ mod tests {
                 annotation: None,
                 written_path: None,
                 run: None,
+                cut_short: false,
                 answers: Default::default(),
             },
         ]);
@@ -2053,6 +2063,7 @@ mod tests {
             annotation: None,
             written_path: None,
             run: None,
+            cut_short: false,
             answers: Default::default(),
         };
 
@@ -2182,6 +2193,7 @@ mod tests {
             annotation: None,
             written_path: Some("/plans/slug.md".into()),
             run: None,
+            cut_short: false,
             answers: Default::default(),
         };
         assert!(!ok_event.wrote_to(Path::new("/plans/other.md")));
@@ -2308,6 +2320,7 @@ mod tests {
             annotation: None,
             written_path,
             run: None,
+            cut_short: false,
             answers: Default::default(),
         };
         assert_eq!(event.written_path(), expected);

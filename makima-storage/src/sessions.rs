@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tracing::warn;
 
+use crate::calls::{self, CallOp, SavedCalls};
 use crate::plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot};
 use crate::session_state::{
     ParentLink, SessionStateView, StateChange, StateFoldError, StoredAgentConfig,
@@ -242,7 +243,7 @@ pub struct Session<M, U, T> {
     context_events: Vec<serde_json::Value>,
     history_error: Option<String>,
     pub token_usage: U,
-    tool_outputs: HashMap<String, Arc<T>>,
+    calls: SavedCalls<T>,
     subagent_messages: HashMap<String, Arc<Vec<M>>>,
     subagent_history_epochs: HashMap<String, u64>,
     posts: Vec<StoredPost>,
@@ -409,8 +410,11 @@ pub enum SessionRecord<M, U, T> {
         compacted: bool,
         conversation: Option<ConversationState>,
     },
+    /// The output of a call, from before calls had records of their own.
     #[serde(rename = "out")]
     Out { id: String, d: T },
+    #[serde(rename = "call")]
+    Call { id: String, d: CallOp<T> },
     #[serde(rename = "post")]
     Post { d: StoredPost },
     #[serde(rename = "draft")]
@@ -801,14 +805,21 @@ where
             append_record(&mut buf, event)?;
         }
     }
-    for (id, output) in &session.tool_outputs {
-        append_record(
-            &mut buf,
-            &SessionRecord::<&M, &U, &T>::Out {
-                id: id.clone(),
-                d: output,
-            },
-        )?;
+    for (id, call) in session.calls.iter() {
+        if call.start.is_none()
+            && let Some(output) = call.output()
+        {
+            let id = id.to_owned();
+            append_record(
+                &mut buf,
+                &SessionRecord::<&M, &U, &T>::Out { id, d: output },
+            )?;
+            continue;
+        }
+        for d in calls::ops(call) {
+            let id = id.to_owned();
+            append_record(&mut buf, &SessionRecord::<&M, &U, &T>::Call { id, d })?;
+        }
     }
     for post in &session.posts {
         append_record(
@@ -1061,7 +1072,7 @@ where
     let mut forked_agents = BTreeSet::new();
     let mut agent_messages: BTreeMap<AgentId, Vec<M>> = BTreeMap::new();
     let mut agent_message_ids: BTreeMap<AgentId, Vec<MakimaId>> = BTreeMap::new();
-    let mut tool_outputs = HashMap::new();
+    let mut calls = SavedCalls::default();
     let mut legacy_children = LegacyChildren::default();
     let mut legacy_queue = Vec::new();
     let mut legacy_child_messages = Vec::new();
@@ -1305,9 +1316,8 @@ where
                         }
                     }
                 }
-                SessionRecord::Out { id: out_id, d } => {
-                    tool_outputs.insert(out_id, Arc::new(d));
-                }
+                SessionRecord::Out { id, d } => calls.insert_output(&id, d),
+                SessionRecord::Call { id, d } => calls.apply(&id, d),
                 SessionRecord::Post { d } => posts.push(d),
                 SessionRecord::Draft { text } => meta.input_draft = text,
                 SessionRecord::Title { title: next_title } => {
@@ -1440,7 +1450,7 @@ where
         context_events,
         history_error: None,
         token_usage,
-        tool_outputs,
+        calls,
         subagent_messages: child_messages
             .into_iter()
             .map(|(key, messages)| (key, Arc::new(messages)))
@@ -1952,7 +1962,7 @@ where
             context_events: Vec::new(),
             history_error: None,
             token_usage: U::default(),
-            tool_outputs: HashMap::new(),
+            calls: SavedCalls::default(),
             subagent_messages: HashMap::new(),
             subagent_history_epochs: HashMap::new(),
             posts: Vec::new(),
@@ -2249,8 +2259,8 @@ where
         }
     }
 
-    pub fn tool_outputs(&self) -> &HashMap<String, Arc<T>> {
-        &self.tool_outputs
+    pub fn calls(&self) -> &SavedCalls<T> {
+        &self.calls
     }
 
     pub fn subagent_messages(&self) -> &HashMap<String, Arc<Vec<M>>> {
@@ -2397,19 +2407,14 @@ where
         self.touch();
     }
 
-    /// A change under an existing id is not expressible as an append, so it
-    /// voids the cursors; a new id is a pure append.
-    pub fn insert_tool_output(&mut self, id: String, output: T) {
-        if self.tool_outputs.insert(id, Arc::new(output)).is_some() {
-            self.rewrite();
-        } else {
-            self.touch();
-        }
+    pub fn apply_call(&mut self, id: &str, op: CallOp<T>) {
+        self.calls.apply(id, op);
+        self.touch();
     }
 
-    /// Applies the journal's tool outputs to the in-memory projection.
-    pub fn replace_tool_outputs(&mut self, outputs: HashMap<String, Arc<T>>) {
-        self.tool_outputs = outputs;
+    /// Applies the journal's calls to the in-memory projection.
+    pub fn replace_calls(&mut self, calls: SavedCalls<T>) {
+        self.calls = calls;
     }
 
     pub fn subagent_history_snapshot(&self, id: &str) -> Option<HistorySnapshot<M>> {

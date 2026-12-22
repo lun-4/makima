@@ -15,6 +15,7 @@ fn double_esc_cancels_flushes_and_fails_tools() {
         raw_input: None,
         output: None,
         render_header: None,
+        children: None,
     }))));
 
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));

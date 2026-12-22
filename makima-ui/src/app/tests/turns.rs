@@ -484,6 +484,7 @@ fn tool_lifecycle_events_name_the_tool() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     }))));
 
@@ -796,6 +797,7 @@ fn search_reaches_output_that_lands_in_an_existing_segment() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     }))));
     rendered(&mut app);

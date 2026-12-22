@@ -132,6 +132,7 @@ impl App {
                     raw_input: None,
                     output: None,
                     render_header: None,
+                    children: None,
                 });
             }
             ShellEvent::Output { id, content } => {

@@ -32,6 +32,7 @@ use makima_lua::WinView;
 use makima_providers::{
     ContentBlock, ImageSource, Message, ModelId, ObservationSource, Role, format_tokens,
 };
+use makima_storage::calls::SavedCalls;
 use makima_storage::sessions::StoredPost;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -73,6 +74,7 @@ fn compaction_row_event(id: String, header: String) -> ToolStartEvent {
         input: None,
         raw_input: None,
         output: None,
+        children: None,
     }
 }
 
@@ -775,16 +777,16 @@ impl Chat {
 #[cfg(test)]
 pub fn history_to_display(
     messages: &[Message],
-    tool_outputs: &HashMap<String, Arc<ToolOutput>>,
+    calls: &SavedCalls<ToolOutput>,
     tool_output_lines: &ToolOutputLines,
     posts: &[&StoredPost],
 ) -> (Vec<DisplayMessage>, Vec<makima_lua::RestoreItem>) {
-    history_to_display_with_target(messages, tool_outputs, tool_output_lines, posts, None, &[])
+    history_to_display_with_target(messages, calls, tool_output_lines, posts, None, &[])
 }
 
 pub(crate) fn history_to_display_with_target(
     messages: &[Message],
-    tool_outputs: &HashMap<String, Arc<ToolOutput>>,
+    calls: &SavedCalls<ToolOutput>,
     tool_output_lines: &ToolOutputLines,
     posts: &[&StoredPost],
     state_target: Option<AgentRef>,
@@ -792,7 +794,7 @@ pub(crate) fn history_to_display_with_target(
 ) -> (Vec<DisplayMessage>, Vec<makima_lua::RestoreItem>) {
     history_to_display_with_notes(
         messages,
-        tool_outputs,
+        calls,
         tool_output_lines,
         posts,
         state_target,
@@ -802,7 +804,7 @@ pub(crate) fn history_to_display_with_target(
 
 pub(crate) fn history_to_display_with_notes(
     messages: &[Message],
-    tool_outputs: &HashMap<String, Arc<ToolOutput>>,
+    calls: &SavedCalls<ToolOutput>,
     tool_output_lines: &ToolOutputLines,
     posts: &[&StoredPost],
     state_target: Option<AgentRef>,
@@ -891,7 +893,7 @@ pub(crate) fn history_to_display_with_notes(
                                     (s, Some(&**text))
                                 })
                                 .unwrap_or((ToolStatus::Success, None));
-                            let stored = tool_outputs.get(id.as_str()).map(Arc::as_ref);
+                            let stored = calls.output(id).map(Arc::as_ref);
                             let (text, truncated_lines, tool_output, mut annotation) =
                                 build_loaded_tool(
                                     static_name,
@@ -1210,7 +1212,7 @@ mod tests {
         let notes = HashMap::from([(note, NOTE.to_owned())]);
         let (display, _) = history_to_display_with_notes(
             &messages,
-            &HashMap::new(),
+            &empty_outputs(),
             &ToolOutputLines::default(),
             &[],
             None,
@@ -1365,6 +1367,7 @@ mod tests {
             raw_input: None,
             output: None,
             render_header: None,
+            children: None,
         }))
     }
 
@@ -1386,6 +1389,7 @@ mod tests {
             annotation: None,
             written_path,
             run: None,
+            cut_short: false,
             answers: Default::default(),
         }))
     }
@@ -1406,8 +1410,8 @@ mod tests {
         }
     }
 
-    fn empty_outputs() -> HashMap<String, Arc<ToolOutput>> {
-        HashMap::new()
+    fn empty_outputs() -> SavedCalls<ToolOutput> {
+        SavedCalls::default()
     }
 
     #[test]
@@ -1819,7 +1823,8 @@ mod tests {
         for (tool_name, input_json, output) in variants {
             let discriminant = std::mem::discriminant(&output);
             let msgs = tool_use_pair(tool_name, input_json, "ok", false);
-            let outputs = HashMap::from([("t1".into(), Arc::new(output))]);
+            let mut outputs = empty_outputs();
+            outputs.insert_output("t1", output);
             let display = history_to_display(&msgs, &outputs, &ToolOutputLines::default(), &[]).0;
             assert_eq!(
                 std::mem::discriminant(display[0].tool_output.as_deref().unwrap()),
@@ -1879,7 +1884,7 @@ mod tests {
             ..Default::default()
         }];
         let display =
-            history_to_display(&msgs, &HashMap::new(), &ToolOutputLines::default(), &[]).0;
+            history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default(), &[]).0;
         assert_eq!(display.len(), 2);
         assert_eq!(display[0].role, DisplayRole::Thinking);
         assert_eq!(display[0].text, "reasoning");
@@ -1906,7 +1911,7 @@ mod tests {
             ..Default::default()
         }];
         let display =
-            history_to_display(&msgs, &HashMap::new(), &ToolOutputLines::default(), &[]).0;
+            history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default(), &[]).0;
         assert_eq!(display.len(), 3);
         assert_eq!(display[0].role, DisplayRole::Thinking);
         assert_eq!(display[0].text, "first");
@@ -1997,7 +2002,8 @@ mod tests {
             "edited a",
             false,
         );
-        let outputs = HashMap::from([("t1".to_owned(), Arc::new(edit_output("a")))]);
+        let mut outputs = empty_outputs();
+        outputs.insert_output("t1", edit_output("a"));
         let (_, items) = history_to_display(&msgs, &outputs, &ToolOutputLines::default(), &[]);
         assert!(items.is_empty(), "Rust owns Diff rendering on restore");
 

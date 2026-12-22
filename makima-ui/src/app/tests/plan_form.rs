@@ -20,6 +20,7 @@ fn tool_done_write_opens_plan_form(mode: Mode, expect_form: bool) {
         annotation: None,
         written_path: Some("/tmp/plans/test.md".into()),
         run: None,
+        cut_short: false,
         answers: Default::default(),
     }))));
     assert_eq!(app.plan_form.is_visible(), expect_form);
@@ -52,6 +53,7 @@ fn re_edit_keeps_plan_form_visible() {
         annotation: None,
         written_path: Some("test-plan.md".into()),
         run: None,
+        cut_short: false,
         answers: Default::default(),
     }))));
     assert!(matches!(app.state.plan, PlanState::Ready(_)));
@@ -158,6 +160,7 @@ fn plan_submit_availability_gates_auto_open(
         annotation: None,
         written_path: Some("/tmp/plans/test.md".into()),
         run: None,
+        cut_short: false,
         answers: Default::default(),
     }))));
     assert_eq!(app.plan_form.is_visible(), expect_form);
@@ -1400,6 +1403,7 @@ fn stamped_child_tool_done_does_not_finish_the_child_turn() {
             raw_input: None,
             output: None,
             render_header: None,
+            children: None,
         })),
         subagent: Some(info.clone()),
         identity: Some(work_identity(1)),
@@ -1413,6 +1417,7 @@ fn stamped_child_tool_done_does_not_finish_the_child_turn() {
             annotation: None,
             written_path: None,
             run: None,
+            cut_short: false,
             answers: Default::default(),
         })),
         subagent: Some(info.clone()),
@@ -1469,6 +1474,7 @@ fn outer_task_done_does_not_duplicate_stamped_child_completion() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     }))));
 
@@ -1644,6 +1650,7 @@ fn agent_error_creates_synthetic_tool_done_with_message() {
         raw_input: None,
         output: None,
         render_header: None,
+        children: None,
     }))));
     assert_eq!(app.main_chat().in_progress_count(), 1);
 

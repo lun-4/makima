@@ -38,6 +38,7 @@ pub use project::{GatedFile, ProjectConfig, policy_grant};
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 50 * 1024;
 pub const DEFAULT_MAX_OUTPUT_LINES: usize = 2000;
 pub const DEFAULT_MAX_LINE_BYTES: usize = 1000;
+pub const DEFAULT_MAX_NESTED_OUTPUT_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_FLASH_DURATION_MS: u64 = 1500;
 pub const DEFAULT_TYPEWRITER_MS_PER_CHAR: u64 = 4;
 pub const DEFAULT_MOUSE_SCROLL_LINES: u32 = 3;
@@ -722,6 +723,7 @@ pub struct AgentFileConfig {
     pub max_output_bytes: Option<usize>,
     pub max_output_lines: Option<usize>,
     pub max_line_bytes: Option<usize>,
+    pub max_nested_output_bytes: Option<usize>,
     pub max_continuation_turns: Option<u32>,
     pub max_turn_output: Option<u32>,
     pub max_concurrent_agent_turns: Option<usize>,
@@ -749,6 +751,7 @@ impl AgentFileConfig {
             max_output_bytes,
             max_output_lines,
             max_line_bytes,
+            max_nested_output_bytes,
             max_continuation_turns,
             max_turn_output,
             max_concurrent_agent_turns,
@@ -1169,6 +1172,9 @@ pub struct AgentConfig {
     #[config(default = DEFAULT_MAX_LINE_BYTES, min = MIN_LINE_BYTES, desc = "Max bytes of one line shown by read and grep; longer lines are cut, and write and edit_lines refuse to alter them")]
     pub max_line_bytes: usize,
 
+    #[config(default = DEFAULT_MAX_NESTED_OUTPUT_BYTES, desc = "Max input and output (bytes) a session saves of the calls that one tool call makes, as in batch and code_execution. Past it, their rows stay and their bodies are not saved")]
+    pub max_nested_output_bytes: usize,
+
     #[config(default = DEFAULT_MAX_CONTINUATION_TURNS, min = MIN_MAX_CONTINUATION_TURNS, desc = "Max automatic continuation turns")]
     pub max_continuation_turns: u32,
 
@@ -1284,6 +1290,9 @@ impl AgentConfig {
             max_output_bytes: file.max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES),
             max_output_lines: file.max_output_lines.unwrap_or(DEFAULT_MAX_OUTPUT_LINES),
             max_line_bytes: file.max_line_bytes.unwrap_or(DEFAULT_MAX_LINE_BYTES),
+            max_nested_output_bytes: file
+                .max_nested_output_bytes
+                .unwrap_or(DEFAULT_MAX_NESTED_OUTPUT_BYTES),
             max_continuation_turns: file
                 .max_continuation_turns
                 .unwrap_or(DEFAULT_MAX_CONTINUATION_TURNS),

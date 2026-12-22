@@ -2,6 +2,7 @@
 //! call still answers its turn or has moved to the background.
 
 use makima_domain::LockExt;
+use makima_domain::calls::ChildCalls;
 use std::sync::{Arc, Mutex, Weak};
 
 use event_listener::Event;
@@ -10,9 +11,9 @@ use makima_storage::session_state::StoredCall;
 use serde_json::Value;
 use thiserror::Error;
 
+use super::CallSaver;
 use super::call_feed::{Answers, CallFeed, CallRef, CallStatus, CallView};
 use crate::cancel::{CancelToken, CancelTrigger};
-use crate::journal::SessionJournal;
 use crate::types::{AgentId, EventSender, ToolDoneEvent};
 
 const CALL_CANCELLED: &str = "cancelled";
@@ -86,15 +87,19 @@ pub struct CallSpec {
     pub tool: Arc<str>,
     pub summary: String,
     pub input: Arc<Value>,
+    pub children: Option<ChildCalls>,
 }
 
 impl CallSpec {
     fn view(&self) -> CallView {
-        CallView::new(
-            Arc::clone(&self.tool),
-            self.summary.clone(),
-            Arc::clone(&self.input),
-        )
+        CallView {
+            children: self.children,
+            ..CallView::new(
+                Arc::clone(&self.tool),
+                self.summary.clone(),
+                Arc::clone(&self.input),
+            )
+        }
     }
 }
 
@@ -104,7 +109,7 @@ pub struct ModelCall {
     pub spec: CallSpec,
     /// Gets the result if the call moves. Without one it cannot move.
     pub agent: Option<AgentId>,
-    pub journal: Option<Arc<SessionJournal>>,
+    pub saver: Option<Arc<CallSaver>>,
     pub events: EventSender,
     /// Hears the id of the call when it moves.
     pub moves: Option<flume::Sender<String>>,
@@ -119,9 +124,10 @@ impl ModelCall {
                 tool: tool.into(),
                 summary: tool.to_owned(),
                 input: Arc::default(),
+                children: None,
             },
             agent: None,
-            journal: None,
+            saver: None,
             events: EventSender::unheard(),
             moves: None,
         }
@@ -156,7 +162,7 @@ pub struct CallScope {
     caller: Option<Caller>,
     spec: CallSpec,
     feed: Arc<CallFeed>,
-    journal: Option<Arc<SessionJournal>>,
+    saver: Option<Arc<CallSaver>>,
     agent: Option<AgentId>,
     run: CancelToken,
     cancel: CancelToken,
@@ -171,13 +177,16 @@ impl CallScope {
             id,
             spec,
             agent,
-            journal,
+            saver,
             events,
             moves,
         } = call;
         let feed = CallFeed::new(CallRef::outermost(id), Some(events), spec.view());
+        if let Some(saver) = &saver {
+            saver.opened(feed.call(), &spec);
+        }
         Self {
-            journal,
+            saver,
             agent,
             moves,
             ..Self::with_feed(MakimaId::generate(), CallOrigin::Model, spec, feed, run)
@@ -198,7 +207,7 @@ impl CallScope {
             caller: None,
             spec,
             feed: Arc::new(feed),
-            journal: None,
+            saver: None,
             agent: None,
             run: run.clone(),
             cancel,
@@ -246,7 +255,7 @@ impl CallScope {
                     None => Arc::downgrade(parent),
                 },
             }),
-            journal: parent.journal.clone(),
+            saver: parent.saver.clone().filter(|_| public),
             ..Self::with_feed(key, CallOrigin::Nested, spec, feed, run)
         });
         // Held until the call is announced, so its caller cannot end it first.
@@ -255,6 +264,9 @@ impl CallScope {
             family.children.push(Arc::clone(&call));
         }
         drop(family);
+        if let Some(saver) = &call.saver {
+            saver.opened(call.feed.call(), &call.spec);
+        }
         call.feed.announce();
         drop(opening);
         call
@@ -468,10 +480,8 @@ impl CallScope {
         for child in open {
             child.settle(child.cancelled());
         }
-        if self.origin.is_model()
-            && let Some(journal) = &self.journal
-        {
-            journal.record_tool_output(self.id(), &done.output);
+        if let Some(saver) = &self.saver {
+            saver.ended(&done, self.feed.view().usage);
         }
         done.answers = self.close_gate();
         deliver(&done);
@@ -504,7 +514,10 @@ impl CallScope {
             CallStatus::Executing => CALL_CANCELLED_WHILE_RUNNING,
             CallStatus::Pending | CallStatus::Started | CallStatus::Ended => CALL_CANCELLED,
         };
-        ToolDoneEvent::failed(self.feed.call().clone(), view.tool, reason)
+        ToolDoneEvent {
+            cut_short: true,
+            ..ToolDoneEvent::failed(self.feed.call().clone(), view.tool, reason)
+        }
     }
 }
 

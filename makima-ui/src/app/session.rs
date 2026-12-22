@@ -168,7 +168,7 @@ impl App {
         let notes = self.fork_notes(Some(id));
         let (display, items) = history_to_display_with_notes(
             &history.messages,
-            &self.state.projection.tool_outputs,
+            &self.state.projection.calls,
             &self.ui_config.tool_output_lines,
             &posts_for(&self.state.projection.posts, Some(id)),
             Some(agent),
@@ -186,7 +186,7 @@ impl App {
         let (messages, ids) = history_display_parts(self.state.projection.root_history());
         let (display, items) = history_to_display_with_notes(
             messages,
-            &self.state.projection.tool_outputs,
+            &self.state.projection.calls,
             &self.ui_config.tool_output_lines,
             &posts_for(&self.state.projection.posts, None),
             self.root_agent.clone(),
@@ -305,7 +305,7 @@ impl App {
         let (messages, ids) = history_display_parts(self.state.projection.root_history());
         let (display, items) = history_to_display_with_notes(
             messages,
-            &self.state.projection.tool_outputs,
+            &self.state.projection.calls,
             &self.ui_config.tool_output_lines,
             &posts_for(posts, None),
             self.chats[0].agent_id.and_then(|id| {
@@ -326,7 +326,7 @@ impl App {
             let notes = self.fork_notes(self.chats[index].agent_id);
             let (display, items) = history_to_display_with_notes(
                 messages,
-                &self.state.projection.tool_outputs,
+                &self.state.projection.calls,
                 &self.ui_config.tool_output_lines,
                 &posts_for(posts, self.chats[index].agent_id),
                 self.chats[index].agent_id.and_then(|id| {
@@ -422,7 +422,7 @@ impl App {
             .map_or(&[][..], |history| history.ids.as_slice());
         let (display, items) = history_to_display_with_target(
             &change.messages,
-            &projection.tool_outputs,
+            &projection.calls,
             &self.ui_config.tool_output_lines,
             &posts_for(&projection.posts, (index != 0).then_some(change.agent_id)),
             target,
@@ -458,7 +458,6 @@ mod tests {
     use makima_agent::{AgentId, HistorySnapshot, SubagentInfo, ToolOutput};
     use makima_domain::{Post, PostLevel};
     use makima_providers::{ContentBlock, Effort, Message, ModelSettings, Role, ThinkingConfig};
-    use std::sync::Arc;
 
     use crate::model_id;
 
@@ -561,8 +560,9 @@ mod tests {
             ..Default::default()
         });
         let mut snapshot = SessionJournal::from_session(&session).unwrap().snapshot();
-        Arc::make_mut(&mut snapshot.tool_outputs)
-            .insert(TOOL_ID.into(), Arc::new(ToolOutput::Plain(OUTPUT.into())));
+        snapshot
+            .calls
+            .insert_output(TOOL_ID, ToolOutput::Plain(OUTPUT.into()));
         snapshot.apply_to(&mut session).unwrap();
         app.set_session_fixture(&session);
         app.restore_display();

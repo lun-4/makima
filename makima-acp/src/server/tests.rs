@@ -4235,6 +4235,7 @@ fn event_pump_projects_tool_permission_lifecycle_in_wire_order() {
             input: None,
             raw_input: Some(serde_json::json!({ "command": "true" })),
             output: None,
+            children: None,
         })),
         AgentEvent::PermissionRequest {
             call: tool_id.into(),

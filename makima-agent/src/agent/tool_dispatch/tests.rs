@@ -2,6 +2,7 @@ use crate::SubmitWhen;
 use crate::test_util::stored_records;
 use makima_domain::ModelId;
 use makima_storage::StateDir;
+use makima_storage::calls::CallOp;
 use std::future::ready;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -972,6 +973,7 @@ fn interrupted_output_filter_denies_unfiltered_text(during_filter: bool) {
             annotation: None,
             written_path: None,
             run: None,
+            cut_short: false,
             answers: Default::default(),
         };
         let denied = if during_filter {
@@ -1026,6 +1028,7 @@ fn output_filter_spends_the_effective_absolute_deadline() {
             annotation: None,
             written_path: None,
             run: None,
+            cut_short: false,
             answers: Default::default(),
         };
         let mut filtering = Box::pin(hook.filter_output(&mut done, pending, None));
@@ -4086,7 +4089,10 @@ fn a_moved_call_returns_a_receipt_and_saves_its_output() {
             .into_iter()
             .filter_map(
                 |record| match serde_json::from_value::<Record>(record).unwrap() {
-                    Record::Out { id, d } if id == SLOW_ID => Some(d),
+                    Record::Call {
+                        id,
+                        d: CallOp::Ended(end),
+                    } if id == SLOW_ID => end.output,
                     _ => None,
                 },
             )

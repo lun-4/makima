@@ -946,6 +946,7 @@ fn tool_start(id: &str, tool: &str) -> AgentEvent {
         raw_input: None,
         output: None,
         render_header: None,
+        children: None,
     }))
 }
 
@@ -1285,6 +1286,7 @@ fn finish_subagent(app: &mut App, id: &str, is_error: bool) {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
         answers: Default::default(),
     }))));
 }
@@ -2218,6 +2220,7 @@ fn plan_app() -> App {
         annotation: None,
         written_path: Some("test-plan.md".into()),
         run: None,
+        cut_short: false,
         answers: Default::default(),
     }))));
     app.update(done_event());
@@ -2250,6 +2253,7 @@ fn rewrite_plan(app: &mut App) {
         annotation: None,
         written_path: Some("test-plan.md".into()),
         run: None,
+        cut_short: false,
         answers: Default::default(),
     }))));
 }

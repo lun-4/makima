@@ -18,6 +18,7 @@ use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_domain::title::{generate_title, normalize_title};
 use makima_domain::{ModelId, StoredTokenUsage};
 use makima_providers::{Message, TokenUsage};
+use makima_storage::calls::{CallOp, CallStart, SavedCalls};
 use makima_storage::now_epoch;
 use makima_storage::session_state::StoredOptions;
 use makima_storage::session_state::{
@@ -236,7 +237,7 @@ pub struct SessionJournalSnapshot {
     pub histories: OrdMap<AgentId, HistorySnapshot>,
     pub managed_histories: OrdSet<AgentId>,
     pub authoritative: bool,
-    pub tool_outputs: Arc<HashMap<String, Arc<ToolOutput>>>,
+    pub calls: SavedCalls<ToolOutput>,
     pub posts: Arc<Vec<StoredPost>>,
     title: Option<Arc<str>>,
     cwd: Arc<str>,
@@ -322,7 +323,7 @@ impl SessionJournalSnapshot {
         self.draft = session.meta.input_draft.as_deref().map(Arc::from);
         self.draft_changed = false;
         self.usage = Arc::new(SessionUsage::from_session(session));
-        self.tool_outputs = Arc::new(session.tool_outputs().clone());
+        self.calls = session.calls().clone();
         self.posts = Arc::new(session.posts().to_vec());
         self.refresh_root_header();
     }
@@ -425,7 +426,7 @@ impl SessionJournalSnapshot {
             histories: OrdMap::new(),
             managed_histories: OrdSet::new(),
             authoritative: false,
-            tool_outputs: Arc::default(),
+            calls: SavedCalls::default(),
             posts: Arc::default(),
             title: None,
             cwd: Arc::default(),
@@ -508,7 +509,7 @@ impl SessionJournalSnapshot {
     }
 
     fn apply_session_fields(&self, session: &mut StoredSession) {
-        session.replace_tool_outputs(self.tool_outputs.as_ref().clone());
+        session.replace_calls(self.calls.clone());
         session.replace_posts(self.posts.as_ref().clone());
         if session.token_usage != self.usage.tokens
             || session.usage_by_model() != &self.usage.by_model
@@ -1265,7 +1266,7 @@ impl SessionJournal {
     pub(crate) fn claim_call_id(&self, id: &str) -> String {
         let projection = self.projection();
         self.call_ids.claim(id, |id| {
-            projection.tool_outputs.contains_key(id)
+            projection.calls.contains(id)
                 || projection
                     .histories
                     .values()
@@ -1273,16 +1274,44 @@ impl SessionJournal {
         })
     }
 
-    pub(crate) fn record_tool_output(&self, id: &str, output: &ToolOutput) {
+    pub(crate) fn record_call(&self, id: &str, op: CallOp<ToolOutput>) {
+        self.record_calls(id, |_| [op]);
+    }
+
+    /// Records that the model was told {text} in place of a result of the call
+    /// {id} to {tool}, whatever the call came to.
+    pub(crate) fn cut_call_short(&self, id: &str, tool: &str, text: &str) {
+        let output = ToolOutput::Plain(text.into());
+        let start = || CallStart {
+            tool: tool.to_owned(),
+            summary: tool.to_owned(),
+            ..CallStart::default()
+        };
+        self.record_calls(id, |calls| {
+            calls.cut_short(id, start, output).collect::<Vec<_>>()
+        });
+    }
+
+    fn record_calls<Ops: IntoIterator<Item = CallOp<ToolOutput>>>(
+        &self,
+        id: &str,
+        ops: impl FnOnce(&SavedCalls<ToolOutput>) -> Ops,
+    ) {
         let mut state = self.lock();
+        let ops = ops(&state.ready.calls);
         let snapshot = Arc::make_mut(&mut state.ready);
         snapshot.updated_at = now_epoch();
-        Arc::make_mut(&mut snapshot.tool_outputs).insert(id.to_owned(), Arc::new(output.clone()));
+        let mut records = Vec::new();
+        for op in ops {
+            if self.persistent {
+                let id = id.to_owned();
+                let d = op.clone();
+                records.push(SessionRecord::Call { id, d });
+            }
+            snapshot.calls.apply(id, op);
+        }
         if self.persistent {
-            state.unwritten.push(SessionRecord::Out {
-                id: id.to_owned(),
-                d: output.clone(),
-            });
+            state.unwritten.extend(records);
             Self::emit_unwritten(&mut state);
         }
     }
@@ -2075,7 +2104,7 @@ impl SessionJournal {
                     Self::validate_incarnations(&state, &commit.incarnations)?;
                     self.resolve_state_edits(&mut state, &mut commit)?;
                     let mut candidate = Self::apply_commit(&state.snapshot, commit.clone())?;
-                    candidate.tool_outputs = Arc::clone(&state.ready.tool_outputs);
+                    candidate.calls = state.ready.calls.clone();
                     candidate.posts = Arc::clone(&state.ready.posts);
                     candidate.prepared_installed = Some(Arc::new(AtomicBool::new(false)));
                     let pending = if commit.changes.is_empty() {
@@ -2880,7 +2909,7 @@ impl SessionJournal {
         entry.snapshot.model = state.ready.model.clone();
         entry.snapshot.root = state.ready.root;
         entry.snapshot.usage = Arc::clone(&state.ready.usage);
-        entry.snapshot.tool_outputs = Arc::clone(&state.ready.tool_outputs);
+        entry.snapshot.calls = state.ready.calls.clone();
         entry.snapshot.posts = Arc::clone(&state.ready.posts);
         let mut records: Vec<_> = entry
             .snapshot

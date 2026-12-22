@@ -1,5 +1,6 @@
 use super::*;
 use crate::support::BUNDLE;
+use makima_agent::agent::tool_dispatch;
 
 const USAGE_TOOL_NAME: &str = "usage_child";
 
@@ -408,6 +409,26 @@ fn warm_fifo_evicts_oldest_runtime_side() {
         WARM_INITIAL_LINE,
         "evicted tool's click must be ignored"
     );
+}
+
+/// One script can make more calls than the cache holds, so its calls stay out
+/// of it and are restored on a click.
+#[test]
+fn nested_calls_do_not_push_out_the_calls_of_the_model() {
+    const WARM_ID: &str = "warm-model-call";
+    let (reg, host) = warm_host(false, true);
+    let (ctx, rx) = warm_ctx(WARM_ID);
+    exec_warm_tool(&reg, WARM_TOOL_NAME, &ctx).expect("tool output");
+    let body = recv_live_buf(&rx, WARM_ID).expect("live buf published");
+    for _ in 0..=WARM_TOOL_CAP {
+        let call = tool_dispatch::nested_call(&ctx, WARM_TOOL_NAME, &serde_json::json!({}));
+        exec_warm_tool(&reg, WARM_TOOL_NAME, &ctx.for_child(call)).expect("tool output");
+    }
+
+    host.event_handle().request_click(WARM_ID.to_owned(), 0);
+    barrier(&host);
+
+    assert_eq!(body.read()[0].spans[0].text, WARM_CLICK_LINE);
 }
 
 /// After a plugin (re)load the old handlers are gone, so stale warm

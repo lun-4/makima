@@ -4162,6 +4162,7 @@ fn partial_messages_stream_only_the_root_agent() {
             input: None,
             raw_input: Some(tool_input.clone()),
             output: None,
+            children: None,
         })),
         AgentEvent::PermissionRequest {
             call: TOOL_USE.into(),

@@ -443,6 +443,7 @@ fn cancel_preserves_descendant_chats_and_indices() {
             raw_input: None,
             output: None,
             render_header: None,
+            children: None,
         })),
         TASK_ID,
         None,
@@ -893,6 +894,7 @@ fn parent_done_preserves_unresolved_children_and_reconciles_own_tools() {
         raw_input: None,
         output: None,
         render_header: None,
+        children: None,
     }))));
     app.update(subagent_msg(
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
@@ -904,6 +906,7 @@ fn parent_done_preserves_unresolved_children_and_reconciles_own_tools() {
             raw_input: None,
             output: None,
             render_header: None,
+            children: None,
         })),
         "task1",
         Some("research"),
@@ -936,7 +939,7 @@ fn parent_done_preserves_unresolved_children_and_reconciles_own_tools() {
             .len(),
         2
     );
-    assert!(app.session_projection().tool_outputs.is_empty());
+    assert!(app.session_projection().calls.is_empty());
     assert_eq!(app.chat_index.get("task1"), Some(&1));
 }
 

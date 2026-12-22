@@ -793,7 +793,10 @@ fn command_waiting_on_an_answer_still_gets_it(frontend: Frontend) {
             session.chat_message_ids(None).last().copied()
         );
         assert!(
-            session.tool_outputs()[ASK_TOOL_USE]
+            session
+                .calls()
+                .output(ASK_TOOL_USE)
+                .unwrap()
                 .as_text()
                 .starts_with(PERMISSION_DENIED_PREFIX)
         );
