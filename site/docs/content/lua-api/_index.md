@@ -2526,6 +2526,7 @@ Agent:retire({ctx})
 ```
 
 Retire a quiescent leaf, preserving its retained results and transcript.
+A close still under way is waited for.
 
 **Parameters:**
 

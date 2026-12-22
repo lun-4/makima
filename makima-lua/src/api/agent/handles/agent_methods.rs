@@ -1259,6 +1259,7 @@ fn agent_close(lua: &Lua, this: &LuaAgent, ctx: UserDataRef<LuaCtx>) -> mlua::Re
 }
 
 /// Retire a quiescent leaf, preserving its retained results and transcript.
+/// A close still under way is waited for.
 /// @param ctx LuaCtx Invocation context.
 /// @return (boolean?, string?) Success or a retirement error.
 #[lua_fn(name = "retire")]
