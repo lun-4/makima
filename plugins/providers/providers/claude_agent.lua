@@ -267,8 +267,9 @@ function M.provider(cache)
     local found, err = shared(config).models()
     if not found then
       -- Discovery is best effort: a missing or logged out Claude Code only
-      -- matters to a step. `prepare` reports it then, and `auth_status`
-      -- from the login picker, so the cached models stay listed.
+      -- matters to a step, and `prepare` reports it then. The cached models
+      -- still describe a model already in use; `auth_status` decides whether
+      -- they are listed.
       makima.log.debug("claude-agent: model discovery failed: " .. tostring(err))
       return M.cached_models(cache)
     end

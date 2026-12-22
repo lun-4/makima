@@ -99,10 +99,12 @@ local function auth_status(def)
   local key_status = compat.auth_status(def)
   return function(ctx, config)
     local status = key_status(ctx, config)
-    if status.state == "missing" and config.base_url then
+    if status.state ~= "missing" or not host(def, config) then
+      return status
+    elseif config.base_url then
       return { state = "configured" }
     end
-    return status
+    return { state = "env", detail = "via " .. def.host_env }
   end
 end
 

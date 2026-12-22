@@ -171,6 +171,15 @@ t.case("auth_status_counts_a_configured_host", function()
       { state = "env", detail = "via OLLAMA_API_KEY" }
     )
   end)
+  for spec, host_env in pairs({ [ollama_spec] = "OLLAMA_HOST", [llama_spec] = "LLAMA_CPP_HOST" }) do
+    t.with_env({ [host_env] = HOST }, function()
+      t.same(spec.auth_status(t.provider_ctx({}), {}), { state = "env", detail = "via " .. host_env })
+      t.eq(spec.auth_status(t.provider_ctx({}), { base_url = CONFIG_HOST }).state, "configured")
+    end)
+    t.with_env({ [host_env] = "" }, function()
+      t.eq(spec.auth_status(t.provider_ctx({}), {}).state, "missing")
+    end)
+  end
 end)
 
 t.case("login_asks_host_then_optional_key", function()

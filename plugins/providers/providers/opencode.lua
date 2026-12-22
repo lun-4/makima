@@ -36,6 +36,7 @@ M.GO = { id = "opencode-go", display_name = "Opencode Go", usage = true, notes =
 
 -- Stands in for the catalog entry until the catalog is downloaded.
 local FALLBACK_ENTRY = { env = { "OPENCODE_API_KEY" } }
+local FREE_MODELS_DETAIL = "free models"
 local USAGE_PATH = "/usage"
 local LANES = {
   { "rolling", usage.hours(5) },
@@ -134,7 +135,11 @@ function M.provider(cache, member)
     docs = { env = FALLBACK_ENTRY.env, notes = member.notes },
     auth = compat.api_key_auth({ display_name = member.display_name }),
     auth_status = function(ctx, config)
-      return catalog.auth_status(ctx, config, entry() or FALLBACK_ENTRY)
+      local status = catalog.auth_status(ctx, config, entry() or FALLBACK_ENTRY)
+      if status.state == "missing" and M.free_models(config, member) then
+        return { state = "configured", detail = FREE_MODELS_DETAIL }
+      end
+      return status
     end,
   }
 
