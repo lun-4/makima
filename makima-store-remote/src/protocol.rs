@@ -132,6 +132,7 @@ requests! {
     "session.records" => Records { session_id: String, after_ord: Option<u64>, limit_bytes: usize },
     "session.list" => List { filter: ListFilter },
     "session.latest" => Latest { cwd: CwdKey },
+    "schema_version" => SchemaVersion {},
     "session.delete" => DeleteSession { session_id: String, own: Option<LeaseToken> },
     "lease.claim" => Claim { session_id: String, pid: u32, previous: Option<LeaseToken> },
     "lease.heartbeat" => Heartbeat { lease: LeaseToken },

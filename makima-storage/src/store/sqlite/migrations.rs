@@ -169,11 +169,11 @@ fn deleted_by(tx: &Transaction) -> rusqlite::Result<()> {
     tx.execute_batch(DELETED_BY)
 }
 
-fn user_version(conn: &Connection) -> rusqlite::Result<u32> {
+pub(super) fn user_version(conn: &Connection) -> rusqlite::Result<u32> {
     conn.pragma_query_value(None, "user_version", |row| row.get(0))
 }
 
-fn version_after(migrations: &[Migration]) -> u32 {
+pub(super) fn version_after(migrations: &[Migration]) -> u32 {
     migrations.len() as u32
 }
 

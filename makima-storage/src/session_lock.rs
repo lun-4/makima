@@ -270,8 +270,18 @@ pub enum LockBeat {
 /// Claims session `id` unless another owner holds a fresh lease on it.
 /// Blocks on the store.
 pub fn claim(dir: &StateDir, id: &MakimaId) -> Result<Option<ClaimedSessionLock>, StoreError> {
+    claim_after(dir, id, None)
+}
+
+/// [`claim`] for whoever takes over from the owner of `previous`, also while
+/// that lease is still fresh. The lease keeps its token.
+pub fn claim_after(
+    dir: &StateDir,
+    id: &MakimaId,
+    previous: Option<&LeaseToken>,
+) -> Result<Option<ClaimedSessionLock>, StoreError> {
     let store = dir.store()?;
-    let Some(lease) = store.claim(&id.to_string(), std::process::id(), None)? else {
+    let Some(lease) = store.claim(&id.to_string(), std::process::id(), previous)? else {
         return Ok(None);
     };
     let root = root_key(dir);
@@ -319,6 +329,22 @@ mod tests {
             .claim(&id.to_string(), FAKE_PID, None)
             .unwrap()
             .unwrap()
+    }
+
+    #[test]
+    fn a_successor_claims_a_fresh_lease_only_with_its_token() {
+        let (_tmp, dir) = state();
+        let id = MakimaId::generate();
+        let previous = foreign_claim(&dir, &id);
+        assert!(claim(&dir, &id).unwrap().is_none());
+        let stranger = LeaseToken {
+            token: "guess".to_owned(),
+            ..previous.clone()
+        };
+        assert!(claim_after(&dir, &id, Some(&stranger)).unwrap().is_none());
+        let claimed = claim_after(&dir, &id, Some(&previous)).unwrap().unwrap();
+        assert_eq!(claimed.lease.token, previous.token);
+        assert_eq!(claimed.lease.pid, std::process::id());
     }
 
     #[test_case(HERE, HERE, false; "same_cwd_free")]

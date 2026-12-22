@@ -262,6 +262,9 @@ pub trait Store: Send + Sync {
     /// Newest first.
     fn list(&self, filter: &ListFilter) -> Result<Vec<SessionSummary>, StoreError>;
     fn latest(&self, cwd: &CwdKey) -> Result<Option<String>, StoreError>;
+    /// The schema the database has now. It passes what this build knows once
+    /// a newer makima opened the file.
+    fn schema_version(&self) -> Result<u32, StoreError>;
     /// Refused while a fresh lease other than `own` holds the session.
     fn delete_session(&self, session_id: &str, own: Option<&LeaseToken>) -> Result<(), StoreError>;
 

@@ -150,6 +150,10 @@ impl Store for FaultStore {
         self.read()?.latest(cwd)
     }
 
+    fn schema_version(&self) -> Result<u32, StoreError> {
+        self.read()?.schema_version()
+    }
+
     fn delete_session(&self, session_id: &str, own: Option<&LeaseToken>) -> Result<(), StoreError> {
         self.write()?.delete_session(session_id, own)
     }

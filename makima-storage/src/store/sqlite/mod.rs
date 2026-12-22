@@ -152,6 +152,11 @@ fn drop_unleased(tx: &Transaction, rows: SessionRows, now: SystemTime) -> Result
 #[cfg(test)]
 pub(crate) type ChunkHook = Box<dyn FnMut() + Send>;
 
+/// The newest `makima.db` schema this build can use.
+pub fn supported_schema() -> u32 {
+    migrations::version_after(migrations::MIGRATIONS)
+}
+
 pub struct SqliteStore {
     root: PathBuf,
     clock: Clock,
@@ -688,6 +693,10 @@ impl Store for SqliteStore {
     fn latest(&self, cwd: &CwdKey) -> Result<Option<String>, StoreError> {
         self.finish_stale_rewrites()?;
         journal::latest(&self.read()?, cwd)
+    }
+
+    fn schema_version(&self) -> Result<u32, StoreError> {
+        Ok(migrations::user_version(&self.read()?)?)
     }
 
     fn delete_session(&self, session_id: &str, own: Option<&LeaseToken>) -> Result<(), StoreError> {

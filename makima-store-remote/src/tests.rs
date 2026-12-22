@@ -336,6 +336,39 @@ fn reconnect_reclaims_and_replays_once() {
 }
 
 #[test]
+fn a_store_connected_once_stays_down_and_leaves_its_lease() {
+    let harness = Harness::new();
+    let running = harness.start();
+    let client = RemoteStore::connect_once(&harness.url, &harness.token).unwrap();
+    let lease = publish(&client);
+    running.stop();
+    wait_for(&client, false);
+
+    let running = harness.start();
+    let successor = harness.client();
+    let taken = successor.claim(SESSION, PID, Some(&lease)).unwrap();
+    assert_eq!(taken.as_ref(), Some(&lease));
+    successor.append(&lease, SESSION, 1, vec![msg(0)]).unwrap();
+    assert_eq!(
+        client.append(&lease, SESSION, 2, vec![msg(1)]),
+        Err(StoreError::Disconnected)
+    );
+    assert_eq!(client.heartbeat(&lease), Err(StoreError::Disconnected));
+    drop((client, successor));
+    running.stop();
+}
+
+#[test]
+fn schema_version_crosses() {
+    let harness = Harness::new();
+    let running = harness.start();
+    let client = harness.client();
+    assert_eq!(client.schema_version(), harness.store.schema_version());
+    drop(client);
+    running.stop();
+}
+
+#[test]
 fn reconnect_after_takeover_is_lease_lost() {
     let harness = Harness::new();
     let running = harness.start();

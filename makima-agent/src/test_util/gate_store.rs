@@ -185,6 +185,11 @@ impl Store for GateStore {
         self.inner.latest(cwd)
     }
 
+    fn schema_version(&self) -> Result<u32, StoreError> {
+        check_thread();
+        self.inner.schema_version()
+    }
+
     fn delete_session(&self, session_id: &str, own: Option<&LeaseToken>) -> Result<(), StoreError> {
         check_thread();
         self.inner.delete_session(session_id, own)

@@ -1073,3 +1073,15 @@ fn session_files_survive_a_non_id(session_id: &str) {
         assert!(file.exists(), "{} was removed", file.display());
     }
 }
+
+#[test]
+fn an_open_store_notices_a_newer_makima_migrating_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path()).unwrap();
+    assert_eq!(store.schema_version(), Ok(supported_schema()));
+    let newer = connection::open(&dir.path().join(DB_FILE), Role::Write).unwrap();
+    newer
+        .pragma_update(None, "user_version", supported_schema() + 1)
+        .unwrap();
+    assert_eq!(store.schema_version(), Ok(supported_schema() + 1));
+}
