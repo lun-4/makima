@@ -251,6 +251,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             advertise,
             relay,
             no_discovery,
+            projects_dir,
             action: None,
         }) => {
             let storage = StateDir::resolve().context("resolve state directory")?;
@@ -261,11 +262,17 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
                 listen,
                 advertise,
                 ukai::network(relay, no_discovery),
+                projects_dir,
             )?;
         }
         Some(Command::Ukai { action }) => {
             let storage = StateDir::resolve().context("resolve state directory")?;
-            ukai::run(action, &storage, &mut io::stdout().lock())?;
+            ukai::run(
+                action,
+                &storage,
+                &mut io::stdin().lock(),
+                &mut io::stdout().lock(),
+            )?;
         }
         Some(Command::Storage { action }) => {
             let storage = StateDir::resolve().context("resolve state directory")?;

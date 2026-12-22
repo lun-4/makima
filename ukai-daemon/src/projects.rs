@@ -12,6 +12,9 @@ use crate::state::{State, StateError};
 
 const PROJECT_PREFIX: &str = "prj_";
 const PROJECT_ID_CHARS: usize = 12;
+const SHORT_ID_CHARS: usize = 8;
+/// File systems allow 255 for a whole name.
+const MAX_NAME_BYTES: usize = 100;
 
 #[derive(Debug, Error)]
 pub enum ProjectError {
@@ -57,6 +60,7 @@ fn copies(directory: &Directory, wanted: &str) -> Vec<CopyInfo> {
                     place: place(*machine, &copy.path),
                     copied_at_ms: copy.copied_at_ms,
                     from: copy.from.to_string(),
+                    created_by_ukai: copy.created_by_ukai,
                 })
             }
             _ => None,
@@ -121,11 +125,56 @@ fn project_key(id: &str) -> Key {
     }
 }
 
-fn find(state: &State, id: &str) -> Result<Project, ProjectError> {
+pub(crate) fn find(state: &State, id: &str) -> Result<Project, ProjectError> {
     match state.directory().get(&project_key(id)) {
         Some(Body::Project(project)) => Ok(project.clone()),
         _ => Err(ProjectError::Unknown(id.to_owned())),
     }
+}
+
+pub(crate) fn copy_key(id: &str, machine: NodeId) -> Key {
+    Key::Copy {
+        project: id.to_owned(),
+        machine,
+    }
+}
+
+pub(crate) fn copy_on(state: &State, id: &str, machine: NodeId) -> Option<Copy> {
+    match state.directory().get(&copy_key(id, machine)) {
+        Some(Body::Copy(copy)) => Some(copy.clone()),
+        _ => None,
+    }
+}
+
+/// What a copy's folder is called: readable, unique, and one plain path component whatever the
+/// project is called.
+pub(crate) fn folder_name(project: &Project, id: &str) -> String {
+    let plain = |text: &str| -> String {
+        text.chars()
+            .map(|letter| match letter {
+                '.' | '_' => letter,
+                letter if letter.is_alphanumeric() => letter,
+                _ => '-',
+            })
+            .collect()
+    };
+    let mut name = plain(&project.name).trim_start_matches('.').to_owned();
+    name.truncate(name.floor_char_boundary(MAX_NAME_BYTES));
+    let id = id.strip_prefix(PROJECT_PREFIX).unwrap_or(id);
+    let short: String = id.chars().take(SHORT_ID_CHARS).collect();
+    format!("{name}-{}", plain(&short))
+}
+
+/// Another project that lives in `folder` on this machine, or in a folder below it.
+pub(crate) fn inside(state: &State, id: &str, folder: &Path) -> Option<ProjectInfo> {
+    let here = state.node.to_string();
+    list(state).into_iter().find(|project| {
+        let copies = project.copies.iter().map(|copy| &copy.place);
+        project.id != id
+            && copies
+                .chain([&project.primary])
+                .any(|place| place.machine == here && Path::new(&place.path).starts_with(folder))
+    })
 }
 
 fn info(state: &State, id: &str) -> Result<ProjectInfo, ProjectError> {
@@ -164,14 +213,8 @@ pub(crate) fn make_primary(
         machine: machine.to_owned(),
     };
     let target = NodeId::try_from(machine.to_owned()).map_err(|_| no_copy())?;
-    let copy_key = |machine| Key::Copy {
-        project: id.to_owned(),
-        machine,
-    };
-    let copy = match state.directory().get(&copy_key(target)) {
-        Some(Body::Copy(copy)) => copy.clone(),
-        _ => return Err(no_copy()),
-    };
+    let copy_key = |machine| copy_key(id, machine);
+    let copy = copy_on(state, id, target).ok_or_else(no_copy)?;
     let former = Copy {
         path: project.primary.path.clone(),
         copied_at_ms: (state.now)(),
@@ -194,7 +237,8 @@ pub(crate) fn make_primary(
     info(state, id)
 }
 
-/// Follows a primary folder that was moved on this machine.
+/// Follows a primary folder that was moved on this machine. The user picked the new folder, so ukai
+/// will never delete it.
 pub(crate) fn relocate(state: &State, id: &str, path: &Path) -> Result<ProjectInfo, ProjectError> {
     let project = find(state, id)?;
     if project.primary.machine != state.node {
@@ -206,6 +250,7 @@ pub(crate) fn relocate(state: &State, id: &str, path: &Path) -> Result<ProjectIn
             machine: state.node,
             path,
         },
+        primary_created_by_ukai: false,
         ..project
     };
     state.write(vec![(project_key(id), Body::Project(moved))])?;
@@ -215,6 +260,7 @@ pub(crate) fn relocate(state: &State, id: &str, path: &Path) -> Result<ProjectIn
 #[cfg(test)]
 mod tests {
     use makima_storage::store::UkaiStore;
+    use test_case::test_case;
 
     use super::*;
 
@@ -262,11 +308,39 @@ mod tests {
         assert!(!owned(entry(&state, &project_key(&project.id))));
         assert!(owned(entry(&state, &copy_on(LAPTOP))));
         assert!(make_primary(&state, &project.id, &state.node.to_string()).is_err());
-        assert!(relocate(&state, &project.id, root.path()).is_ok());
+
+        make_primary(&state, &project.id, &LAPTOP.to_string()).unwrap();
+        let mut laptops = find(&state, &project.id).unwrap();
+        assert!(laptops.primary_created_by_ukai);
+        laptops.primary.machine = state.node;
+        let here = vec![(project_key(&project.id), Body::Project(laptops))];
+        state.write(here).unwrap();
+        relocate(&state, &project.id, root.path()).unwrap();
+        assert!(!owned(entry(&state, &project_key(&project.id))));
 
         remove(&state, &project.id).unwrap();
         assert!(list(&state).is_empty());
         assert!(state.directory().get(&copy_on(LAPTOP)).is_none());
         assert!(folder.is_dir());
+    }
+
+    #[test_case("app", "app-0123abcd" ; "plain")]
+    #[test_case("my app/../..", "my-app-..-..-0123abcd" ; "separators")]
+    #[test_case("..", "-0123abcd" ; "parent")]
+    #[test_case(".incoming-x", "incoming-x-0123abcd" ; "hidden")]
+    #[test_case("プロジェクト", "プロジェクト-0123abcd" ; "letters_of_any_script")]
+    fn a_copy_is_named_after_its_project(name: &str, expected: &str) {
+        let project = |name: &str| Project {
+            name: name.to_owned(),
+            primary: Location {
+                machine: LAPTOP,
+                path: String::new(),
+            },
+            primary_created_by_ukai: false,
+        };
+        assert_eq!(folder_name(&project(name), "prj_0123abcdef01"), expected);
+        assert_eq!(folder_name(&project("a"), "../../x"), "a-..-..-x");
+        let long = folder_name(&project(&"プ".repeat(200)), "prj_0123abcdef01");
+        assert!(long.len() <= MAX_NAME_BYTES + "-0123abcd".len());
     }
 }

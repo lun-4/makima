@@ -38,6 +38,7 @@ use ukai_protocol::{
 };
 
 use crate::{
+    copies::{Copies, CopyError},
     discovery::{Announcement, DaemonFile, token},
     mesh::{Mesh, MeshError},
     projects::{self, ProjectError},
@@ -51,12 +52,16 @@ const MAX_MESSAGE_BYTES: u64 = 64 << 20;
 /// Events a client may leave unread before it is dropped.
 const MAX_QUEUED: usize = 1024;
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+/// How long a stopping daemon waits for unfinished copies to be deleted.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Options {
     /// makima's state directory, where local processes look for the daemon.
     pub state: StateDir,
     /// ukai's own directory, which holds `ukai.db`.
     pub ukai: PathBuf,
+    /// Where copies of projects land.
+    pub projects: PathBuf,
     pub makima_version: String,
     /// `makima.db`, watched for migrations by newer makimas.
     pub store: Arc<dyn Store>,
@@ -100,6 +105,17 @@ enum RequestError {
     Project(#[from] ProjectError),
     #[error(transparent)]
     Mesh(#[from] MeshError),
+    #[error(transparent)]
+    Copy(#[from] CopyError),
+}
+
+impl From<RequestError> for RpcError {
+    fn from(error: RequestError) -> Self {
+        match error {
+            RequestError::Copy(error) => error.into(),
+            error => Self::new(FAILED_CODE, error.to_string()),
+        }
+    }
 }
 
 pub struct Daemon {
@@ -114,6 +130,7 @@ pub struct Daemon {
 struct Shared {
     state: Arc<State>,
     mesh: Arc<Mesh>,
+    copies: Arc<Copies>,
     clients: Arc<Clients>,
     token: Arc<str>,
     makima_version: Arc<str>,
@@ -172,6 +189,7 @@ impl Daemon {
         let Options {
             state,
             ukai,
+            projects,
             makima_version,
             store,
             migration_poll,
@@ -182,6 +200,9 @@ impl Daemon {
             LockError::Held { .. } => StartError::AlreadyRunning,
             error => StartError::Lock(error),
         })?;
+        if let Err(error) = ukai_transfer::clean(&projects) {
+            tracing::warn!(%error, folder = %projects.display(), "unfinished copies not removed");
+        }
         let host_id = HostId::current()?;
         let node = Arc::new(State::load(
             UkaiStore::open(&ukai)?,
@@ -201,6 +222,12 @@ impl Daemon {
             net,
             network.redial,
         ));
+        let copies = Arc::new(Copies::new(
+            Arc::clone(&node),
+            Arc::clone(&clients),
+            Arc::clone(&mesh),
+            projects,
+        ));
         let listener = std::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
         let token = token(&state)?;
         announcement.publish(
@@ -219,6 +246,7 @@ impl Daemon {
             shared: Shared {
                 state: node,
                 mesh,
+                copies,
                 clients,
                 token: token.into(),
                 makima_version: makima_version.into(),
@@ -271,14 +299,24 @@ impl Daemon {
                 }
             }
         };
+        let answer_nodes = async {
+            while let Ok(stream) = self.shared.mesh.asks().recv_async().await {
+                let copies = Arc::clone(&self.shared.copies);
+                smol::unblock(move || copies.answer(stream)).detach();
+            }
+        };
         smol::block_on(
             executor.run(
                 accept
                     .or(self.shared.mesh.run())
+                    .or(answer_nodes)
                     .or(self.watch_migrations())
                     .or(shutdown),
             ),
         );
+        drop(executor);
+        self.shared.mesh.close();
+        self.shared.copies.settle(SETTLE_TIMEOUT);
         Ok(())
     }
 
@@ -415,20 +453,34 @@ fn answer(line: &str, shared: &Shared) -> Option<String> {
         "params": if request.params.is_null() { json!({}) } else { request.params },
     }));
     let result = match parsed {
-        Ok(request) => {
-            perform(request, shared).map_err(|error| RpcError::new(FAILED_CODE, error.to_string()))
-        }
+        Ok(request) => perform(request, shared).map_err(RpcError::from),
         Err(error) => Err(RpcError::new(INVALID_REQUEST, error.to_string())),
     };
     Some(respond(Some(request.id), result))
 }
 
 fn perform(request: Request, shared: &Shared) -> Result<Value, RequestError> {
-    let Shared { state, mesh, .. } = shared;
+    let Shared {
+        state,
+        mesh,
+        copies,
+        ..
+    } = shared;
     let value = match request {
         Request::ListNodes {} => return Ok(json!(mesh.nodes())),
         Request::CreateTicket {} => return Ok(json!(mesh.create_ticket()?)),
         Request::RevocationImpactOf { node } => return Ok(json!(mesh.impact(&node)?)),
+        Request::PlanCopy { project, to, from } => {
+            return Ok(json!(copies.plan(&project, &to, from)?));
+        }
+        Request::StartCopy { project, to, from } => {
+            return Ok(json!(copies.copy(&project, &to, from)?));
+        }
+        Request::RemoveCopy {
+            project,
+            machine,
+            path,
+        } => value(copies.remove(&project, &machine, path)?),
         Request::Enroll { ticket } => value(mesh.enroll(&ticket)?),
         Request::RevokeNode {
             node,

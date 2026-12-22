@@ -9,6 +9,10 @@ pub const HELLO: &str = "_ukai/hello";
 pub const EVENT: &str = "_ukai/event";
 pub const REFUSED_CODE: i64 = -32001;
 pub const FAILED_CODE: i64 = -32000;
+/// The primary is offline, but another copy may serve as the source.
+pub const PRIMARY_OFFLINE_CODE: i64 = -32002;
+/// Clients ask the user before they start a bigger copy.
+pub const CONFIRM_ABOVE_BYTES: u64 = 1 << 30;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Hello {
@@ -66,6 +70,14 @@ requests! {
     "_ukai/projects/remove" => RemoveProject { project: String },
     "_ukai/projects/make_primary" => MakePrimary { project: String, machine: String },
     "_ukai/projects/relocate" => RelocatePrimary { project: String, path: String },
+    "_ukai/projects/remove_copy" => RemoveCopy {
+        project: String,
+        machine: String,
+        // Where the user was told the copy is. Another place is refused.
+        path: String,
+    },
+    "_ukai/transfer/plan" => PlanCopy { project: String, to: String, from: Option<String> },
+    "_ukai/transfer/start" => StartCopy { project: String, to: String, from: Option<String> },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -105,6 +117,36 @@ pub struct CopyInfo {
     pub place: Place,
     pub copied_at_ms: u64,
     pub from: String,
+    /// Whether removing the copy deletes its folder. ukai leaves folders that the user added.
+    pub created_by_ukai: bool,
+}
+
+/// What a copy would do.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CopyPlan {
+    /// The machine that would send it.
+    pub from: String,
+    /// Where it would land.
+    pub path: String,
+    pub files: u64,
+    pub bytes: u64,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TransferState {
+    /// Starts over at 0 when the repository changed under the copy.
+    Copying {
+        bytes: u64,
+        total: u64,
+    },
+    Copied {
+        path: String,
+    },
+    Failed {
+        message: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -114,4 +156,11 @@ pub enum Event {
     DirectoryChanged,
     /// A newer makima migrated `makima.db` under the daemon.
     RestartNeeded { message: String },
+    /// News of a copy. `id` is what starting it answered.
+    Transfer {
+        id: String,
+        project: String,
+        machine: String,
+        state: TransferState,
+    },
 }

@@ -1,0 +1,523 @@
+//! Copies of projects: streaming them between machines, and removing them.
+//!
+//! The machine that gets a copy is in charge of it. It picks the source, asks it for the stream,
+//! and lets everyone who wants the same copy meanwhile share it.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    fs,
+    io::{self, BufRead, BufReader, BufWriter, Read, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    thread,
+    time::Duration,
+};
+
+use makima_protocol::rpc::RpcError;
+use makima_storage::paths::canonicalize_clean;
+use makima_store_remote::protocol::generate_token;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use thiserror::Error;
+use ukai_directory::{Body, Copy, NodeId};
+use ukai_net::{ByteReader, ByteStream, ByteWriter};
+use ukai_protocol::{CopyPlan, Event, FAILED_CODE, PRIMARY_OFFLINE_CODE, TransferState};
+use ukai_transfer::{Incoming, Plan, ReceiveError, SendError, Source};
+
+use crate::{
+    mesh::{Mesh, MeshError},
+    projects::{self, ProjectError},
+    server::Clients,
+    state::{State, StateError},
+};
+
+const GIT: &str = "git";
+const TRANSFER_ID_CHARS: usize = 16;
+const MAX_LINE_BYTES: u64 = 1 << 20;
+const BUFFER_BYTES: usize = 64 << 10;
+/// Progress is told this often over a whole copy, and never for less than `MIN_STEP_BYTES`.
+const PROGRESS_STEPS: u64 = 100;
+const MIN_STEP_BYTES: u64 = 1 << 20;
+
+pub const LOST_CONTACT: &str = "lost contact with the machine; it may still finish the copy";
+
+#[derive(Debug, Error)]
+pub enum CopyError {
+    #[error("primary {0} is offline. Copy from another copy? It may be older or differ.")]
+    PrimaryOffline(String),
+    #[error("{machine} already has the project at {path}")]
+    AlreadyThere { machine: String, path: String },
+    #[error("a machine cannot copy from itself")]
+    FromItself,
+    #[error("{0} is being removed or copied right now; try again later")]
+    Busy(String),
+    #[error("the copy is at {0} by now; look again before you remove it")]
+    Moved(String),
+    #[error("project '{0}' lives in that folder; remove or relocate it first")]
+    InUse(String),
+    #[error("cannot delete {path}: {error}")]
+    Delete { path: String, error: io::Error },
+    #[error("{0}")]
+    Peer(RpcError),
+    #[error("the other machine went away: {0}")]
+    Stream(#[from] io::Error),
+    #[error(transparent)]
+    Project(#[from] ProjectError),
+    #[error(transparent)]
+    Mesh(#[from] MeshError),
+    #[error(transparent)]
+    State(#[from] StateError),
+    #[error(transparent)]
+    Send(#[from] SendError),
+    #[error(transparent)]
+    Receive(#[from] ReceiveError),
+}
+
+impl From<CopyError> for RpcError {
+    fn from(error: CopyError) -> Self {
+        match error {
+            CopyError::Peer(error) => error,
+            CopyError::PrimaryOffline(_) => Self::new(PRIMARY_OFFLINE_CODE, error.to_string()),
+            error => Self::new(FAILED_CODE, error.to_string()),
+        }
+    }
+}
+
+/// The first line of a stream between nodes. Answers are lines too, except for `Send`.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Ask {
+    /// To the target: what would a copy be like?
+    Plan {
+        project: String,
+        from: Option<String>,
+    },
+    /// To the target: make a copy. Answered with its id, then with every [`TransferState`].
+    Copy {
+        project: String,
+        from: Option<String>,
+    },
+    /// To the machine that has a copy.
+    Remove { project: String, path: String },
+    /// To the source: what would you send?
+    Measure { project: String },
+    /// To the source: answered with the project as `ukai-transfer` streams it.
+    Send { project: String },
+}
+
+enum Activity {
+    Copying {
+        id: String,
+        /// Streams of other nodes that wait for news.
+        watchers: Vec<flume::Sender<TransferState>>,
+    },
+    Removing,
+}
+
+pub(crate) struct Copies {
+    state: Arc<State>,
+    clients: Arc<Clients>,
+    mesh: Arc<Mesh>,
+    root: PathBuf,
+    /// What happens to this machine's copies right now, by project.
+    active: Mutex<BTreeMap<String, Activity>>,
+    settled: Condvar,
+    /// Copies on other machines whose news are passed on to clients here.
+    relayed: Mutex<BTreeSet<String>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Copies {
+    pub(crate) fn new(
+        state: Arc<State>,
+        clients: Arc<Clients>,
+        mesh: Arc<Mesh>,
+        root: PathBuf,
+    ) -> Self {
+        Self {
+            state,
+            clients,
+            mesh,
+            root,
+            active: Mutex::default(),
+            settled: Condvar::new(),
+            relayed: Mutex::default(),
+        }
+    }
+
+    /// Waits until nothing is copied or removed any more.
+    pub(crate) fn settle(&self, limit: Duration) {
+        let _ = self
+            .settled
+            .wait_timeout_while(lock(&self.active), limit, |active| !active.is_empty());
+    }
+
+    pub(crate) fn plan(
+        &self,
+        project: &str,
+        to: &str,
+        from: Option<String>,
+    ) -> Result<CopyPlan, CopyError> {
+        let target = self.mesh.node(to)?;
+        if target == self.state.node {
+            return self.plan_here(project, from);
+        }
+        let project = project.to_owned();
+        self.ask(target, &Ask::Plan { project, from })
+    }
+
+    /// Starts a copy, or joins the one that runs, and returns its id. The rest is told in events.
+    pub(crate) fn copy(
+        self: &Arc<Self>,
+        project: &str,
+        to: &str,
+        from: Option<String>,
+    ) -> Result<String, CopyError> {
+        let target = self.mesh.node(to)?;
+        if target == self.state.node {
+            return self.start(project, from, None);
+        }
+        let ask = Ask::Copy {
+            project: project.to_owned(),
+            from,
+        };
+        let mut news = self.open(target, &ask)?;
+        let id: String = read_answer(&mut news)?;
+        if lock(&self.relayed).insert(id.clone()) {
+            let copies = Arc::clone(self);
+            let (id, project) = (id.clone(), project.to_owned());
+            thread::spawn(move || copies.relay(&id, &project, target, news));
+        }
+        Ok(id)
+    }
+
+    pub(crate) fn remove(
+        &self,
+        project: &str,
+        machine: &str,
+        path: String,
+    ) -> Result<(), CopyError> {
+        let machine = self.mesh.node(machine)?;
+        if machine == self.state.node {
+            return self.remove_here(project, &path);
+        }
+        let project = project.to_owned();
+        self.ask(machine, &Ask::Remove { project, path })
+    }
+
+    fn open(&self, node: NodeId, ask: &Ask) -> Result<BufReader<ByteReader>, CopyError> {
+        let ByteStream { reader, mut writer } = self.mesh.open(node)?;
+        write_line(&mut writer, ask)?;
+        writer.finish()?;
+        Ok(BufReader::with_capacity(BUFFER_BYTES, reader))
+    }
+
+    fn ask<T: DeserializeOwned>(&self, node: NodeId, ask: &Ask) -> Result<T, CopyError> {
+        read_answer(&mut self.open(node, ask)?)
+    }
+
+    /// Answers another node. Blocks until everything was said.
+    pub(crate) fn answer(self: &Arc<Self>, stream: ByteStream) {
+        let mut writer = BufWriter::with_capacity(BUFFER_BYTES, stream.writer);
+        let answered = read_line(&mut BufReader::new(stream.reader))
+            .and_then(|ask| self.answer_with(ask, &mut writer))
+            .and_then(|()| writer.into_inner().map_err(io::IntoInnerError::into_error))
+            .and_then(ByteWriter::finish);
+        if let Err(error) = answered {
+            tracing::info!(%error, "another node was not answered");
+        }
+    }
+
+    fn answer_with(self: &Arc<Self>, ask: Ask, out: &mut impl Write) -> io::Result<()> {
+        match ask {
+            Ask::Plan { project, from } => write_answer(out, self.plan_here(&project, from)),
+            Ask::Remove { project, path } => write_answer(out, self.remove_here(&project, &path)),
+            Ask::Measure { project } => write_answer(out, self.measure(&project)),
+            Ask::Copy { project, from } => {
+                let (watcher, news) = flume::unbounded();
+                write_answer(out, self.start(&project, from, Some(watcher)))?;
+                news.iter().try_for_each(|state| write_line(out, &state))
+            }
+            Ask::Send { project } => {
+                match self.source(&project) {
+                    Ok(source) => source.send(out),
+                    Err(error) => ukai_transfer::refuse(out, &error),
+                }
+                .unwrap_or_else(|error| tracing::warn!(%error, project, "project not sent"));
+                Ok(())
+            }
+        }
+    }
+
+    /// Tells clients here about a copy on another machine.
+    fn relay(&self, id: &str, project: &str, machine: NodeId, mut news: impl BufRead) {
+        loop {
+            let state = read_line(&mut news).unwrap_or_else(|_| TransferState::Failed {
+                message: LOST_CONTACT.to_owned(),
+            });
+            let last = !matches!(state, TransferState::Copying { .. });
+            self.broadcast(id, project, machine, state);
+            if last {
+                break;
+            }
+        }
+        lock(&self.relayed).remove(id);
+    }
+
+    fn broadcast(&self, id: &str, project: &str, machine: NodeId, state: TransferState) {
+        self.clients.broadcast(&Event::Transfer {
+            id: id.to_owned(),
+            project: project.to_owned(),
+            machine: machine.to_string(),
+            state,
+        });
+    }
+
+    /// This machine's folder of a project, ready to be sent.
+    fn source(&self, project: &str) -> Result<Source, CopyError> {
+        let entry = projects::find(&self.state, project)?;
+        let here = self.state.node;
+        let path = if entry.primary.machine == here {
+            entry.primary.path
+        } else {
+            projects::copy_on(&self.state, project, here)
+                .ok_or_else(|| self.no_copy(&entry.name, here))?
+                .path
+        };
+        Ok(Source::open(Path::new(&path), OsStr::new(GIT))?)
+    }
+
+    fn no_copy(&self, project: &str, machine: NodeId) -> ProjectError {
+        ProjectError::NoCopy {
+            project: project.to_owned(),
+            machine: self.mesh.name(machine),
+        }
+    }
+
+    fn already_there(&self, path: String) -> CopyError {
+        CopyError::AlreadyThere {
+            machine: self.state.name.clone(),
+            path,
+        }
+    }
+
+    fn measure(&self, project: &str) -> Result<Plan, CopyError> {
+        Ok(self.source(project)?.plan()?)
+    }
+
+    fn plan_here(&self, project: &str, from: Option<String>) -> Result<CopyPlan, CopyError> {
+        let route = self.route(project, from)?;
+        let project = project.to_owned();
+        let plan: Plan = self.ask(route.source, &Ask::Measure { project })?;
+        Ok(CopyPlan {
+            from: route.source.to_string(),
+            path: self.root.join(route.name).to_string_lossy().into_owned(),
+            files: plan.files,
+            bytes: plan.bytes,
+            warnings: plan.warnings,
+        })
+    }
+
+    /// Where a copy for this machine comes from and what it is called, or why there is none.
+    fn route(&self, project: &str, from: Option<String>) -> Result<Route, CopyError> {
+        let here = self.state.node;
+        let entry = projects::find(&self.state, project)?;
+        let primary = entry.primary.machine;
+        if primary == here {
+            return Err(self.already_there(entry.primary.path));
+        }
+        // A copy whose folder is gone may be made again.
+        if let Some(copy) = projects::copy_on(&self.state, project, here)
+            && fs::symlink_metadata(&copy.path).is_ok()
+        {
+            return Err(self.already_there(copy.path));
+        }
+        let source = match from {
+            Some(from) => self.mesh.node(&from)?,
+            None => primary,
+        };
+        if source == here {
+            return Err(CopyError::FromItself);
+        }
+        if source != primary && projects::copy_on(&self.state, project, source).is_none() {
+            return Err(self.no_copy(&entry.name, source).into());
+        }
+        if !self.mesh.is_online(source) {
+            let name = self.mesh.name(source);
+            return Err(if source == primary {
+                CopyError::PrimaryOffline(name)
+            } else {
+                MeshError::Offline(name).into()
+            });
+        }
+        Ok(Route {
+            source,
+            name: projects::folder_name(&entry, project),
+        })
+    }
+
+    fn start(
+        self: &Arc<Self>,
+        project: &str,
+        from: Option<String>,
+        watcher: Option<flume::Sender<TransferState>>,
+    ) -> Result<String, CopyError> {
+        let mut active = lock(&self.active);
+        match active.get_mut(project) {
+            Some(Activity::Copying { id, watchers }) => {
+                watchers.extend(watcher);
+                return Ok(id.clone());
+            }
+            Some(Activity::Removing) => return Err(CopyError::Busy(project.to_owned())),
+            None => {}
+        }
+        let route = self.route(project, from)?;
+        let id = generate_token()[..TRANSFER_ID_CHARS].to_owned();
+        active.insert(
+            project.to_owned(),
+            Activity::Copying {
+                id: id.clone(),
+                watchers: watcher.into_iter().collect(),
+            },
+        );
+        let copies = Arc::clone(self);
+        let (project, started) = (project.to_owned(), id.clone());
+        thread::spawn(move || {
+            let end = match copies.receive(&project, &started, &route) {
+                Ok(path) => {
+                    copies.clients.broadcast(&Event::DirectoryChanged);
+                    TransferState::Copied { path }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, project, "copy failed");
+                    TransferState::Failed {
+                        message: error.to_string(),
+                    }
+                }
+            };
+            copies.tell(&project, end);
+        });
+        Ok(id)
+    }
+
+    /// Tells everyone who waits for a copy how it stands, and forgets it when it is over.
+    fn tell(&self, project: &str, state: TransferState) {
+        let mut active = lock(&self.active);
+        if let Some(Activity::Copying { id, watchers }) = active.get_mut(project) {
+            watchers.retain(|watcher| watcher.send(state.clone()).is_ok());
+            self.broadcast(id, project, self.state.node, state.clone());
+        }
+        if !matches!(state, TransferState::Copying { .. }) {
+            active.remove(project);
+            self.settled.notify_all();
+        }
+    }
+
+    fn receive(&self, project: &str, id: &str, route: &Route) -> Result<String, CopyError> {
+        let ask = Ask::Send {
+            project: project.to_owned(),
+        };
+        let mut stream = self.open(route.source, &ask)?;
+        let mut told = None;
+        let incoming = Incoming::receive(&mut stream, &self.root, id, |bytes, total| {
+            let step = (total / PROGRESS_STEPS).max(MIN_STEP_BYTES);
+            if told.is_none_or(|told| bytes < told || bytes - told >= step) {
+                told = Some(bytes);
+                self.tell(project, TransferState::Copying { bytes, total });
+            }
+        })?;
+        // The project may have been removed or moved here meanwhile.
+        let primary = projects::find(&self.state, project)?.primary;
+        if primary.machine == self.state.node {
+            return Err(self.already_there(primary.path));
+        }
+        let folder = incoming.place(&route.name)?;
+        let path = canonicalize_clean(&folder).to_string_lossy().into_owned();
+        let copy = Copy {
+            path: path.clone(),
+            copied_at_ms: (self.state.now)(),
+            from: route.source,
+            created_by_ukai: true,
+        };
+        let key = projects::copy_key(project, self.state.node);
+        if let Err(error) = self.state.write(vec![(key, Body::Copy(copy))]) {
+            if let Err(error) = ukai_transfer::remove(&folder, id) {
+                tracing::error!(%error, path, "copy without a record not deleted");
+            }
+            return Err(error.into());
+        }
+        Ok(path)
+    }
+
+    fn remove_here(&self, project: &str, path: &str) -> Result<(), CopyError> {
+        {
+            let mut active = lock(&self.active);
+            if active.contains_key(project) {
+                return Err(CopyError::Busy(project.to_owned()));
+            }
+            active.insert(project.to_owned(), Activity::Removing);
+        }
+        let removed = self.delete(project, path);
+        lock(&self.active).remove(project);
+        self.settled.notify_all();
+        self.clients.broadcast(&Event::DirectoryChanged);
+        removed
+    }
+
+    /// Deletes a copy's folder, but only one that ukai made itself, then its record.
+    fn delete(&self, project: &str, expected: &str) -> Result<(), CopyError> {
+        let here = self.state.node;
+        let entry = projects::find(&self.state, project)?;
+        let copy = projects::copy_on(&self.state, project, here)
+            .ok_or_else(|| self.no_copy(&entry.name, here))?;
+        if copy.path != expected {
+            return Err(CopyError::Moved(copy.path));
+        }
+        let folder = Path::new(&copy.path);
+        if copy.created_by_ukai && fs::symlink_metadata(folder).is_ok() {
+            if let Some(other) = projects::inside(&self.state, project, folder) {
+                return Err(CopyError::InUse(other.name));
+            }
+            let id = &generate_token()[..TRANSFER_ID_CHARS];
+            ukai_transfer::remove(folder, id).map_err(|error| CopyError::Delete {
+                path: copy.path.clone(),
+                error,
+            })?;
+        }
+        let key = projects::copy_key(project, here);
+        Ok(self.state.write(vec![(key, Body::Tombstone)])?)
+    }
+}
+
+struct Route {
+    source: NodeId,
+    /// Of the folder in the projects root.
+    name: String,
+}
+
+fn write_line(out: &mut impl Write, message: &impl Serialize) -> io::Result<()> {
+    let mut line = serde_json::to_vec(message)?;
+    line.push(b'\n');
+    out.write_all(&line)?;
+    out.flush()
+}
+
+fn write_answer(out: &mut impl Write, answer: Result<impl Serialize, CopyError>) -> io::Result<()> {
+    write_line(out, &answer.map_err(RpcError::from))
+}
+
+fn read_line<T: DeserializeOwned>(input: &mut impl BufRead) -> io::Result<T> {
+    let mut line = String::new();
+    input.take(MAX_LINE_BYTES).read_line(&mut line)?;
+    if line.is_empty() {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(serde_json::from_str(&line)?)
+}
+
+fn read_answer<T: DeserializeOwned>(input: &mut impl BufRead) -> Result<T, CopyError> {
+    read_line::<Result<T, RpcError>>(input)?.map_err(CopyError::Peer)
+}

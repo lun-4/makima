@@ -1,8 +1,16 @@
-use std::{net::Ipv4Addr, time::Duration};
+use std::{
+    io::{Read, Write},
+    net::Ipv4Addr,
+    thread,
+    time::Duration,
+};
 
-use ukai_net::{Link, Net, Options, Relay};
+use ukai_net::{ByteStream, Link, Net, Options, Relay};
 
 const PATIENCE: Duration = Duration::from_secs(20);
+const BIG: usize = 8 << 20;
+/// Far more than the network and both queues hold.
+const MORE_THAN_FITS: usize = 64 << 20;
 
 fn node(seed: u8) -> Net {
     Net::start(Options {
@@ -54,4 +62,67 @@ fn a_node_that_stops_ends_its_links() {
     drop(phone);
     assert!(at_desk.incoming.recv_timeout(PATIENCE).is_err());
     assert!(at_desk.incoming.is_disconnected());
+}
+
+fn open(from: &Link, accepted: &flume::Receiver<ByteStream>) -> (ByteStream, ByteStream) {
+    let mut opened = from.streams.open().recv_timeout(PATIENCE).unwrap().unwrap();
+    opened.writer.write_all(b"ask").unwrap();
+    let mut taken = accepted.recv_timeout(PATIENCE).unwrap();
+    let mut ask = [0; 3];
+    taken.reader.read_exact(&mut ask).unwrap();
+    assert_eq!(&ask, b"ask");
+    (opened, taken)
+}
+
+#[test]
+fn a_stream_carries_bytes_beside_the_lines() {
+    let (desk, phone) = (node(1), node(2));
+    let (at_desk, at_phone) = connect(&desk, &phone);
+    let (opened, mut taken) = open(&at_desk, &at_phone.streams.accept());
+    let sent: Vec<u8> = (0..BIG).map(|at| (at % 251) as u8).collect();
+    let expected = sent.clone();
+    let writer = thread::spawn(move || {
+        taken.writer.write_all(&sent).unwrap();
+        taken.writer.finish().unwrap();
+    });
+    at_phone.outgoing.send("line\n".to_owned()).unwrap();
+    assert_eq!(at_desk.incoming.recv_timeout(PATIENCE).unwrap(), "line\n");
+    let mut received = Vec::new();
+    let mut reader = opened.reader;
+    reader.read_to_end(&mut received).unwrap();
+    assert!(received == expected);
+    writer.join().unwrap();
+}
+
+#[test]
+fn a_stream_that_is_cut_off_is_an_error_and_not_an_end() {
+    let (desk, phone) = (node(1), node(2));
+    let (at_desk, at_phone) = connect(&desk, &phone);
+    let accepted = at_phone.streams.accept();
+    let (mut opened, taken) = open(&at_desk, &accepted);
+    drop(taken.writer);
+    assert!(opened.reader.read_to_end(&mut Vec::new()).is_err());
+
+    let (mut opened, _taken) = open(&at_desk, &accepted);
+    phone.close();
+    assert!(opened.reader.read_to_end(&mut Vec::new()).is_err());
+}
+
+#[test]
+fn a_writer_waits_for_its_reader_and_stops_with_it() {
+    let (desk, phone) = (node(1), node(2));
+    let (at_desk, at_phone) = connect(&desk, &phone);
+    let (opened, mut taken) = open(&at_desk, &at_phone.streams.accept());
+    let (written, progress) = flume::unbounded();
+    let writer = thread::spawn(move || {
+        let chunk = vec![0; 1 << 20];
+        for _ in 0..MORE_THAN_FITS / chunk.len() {
+            taken.writer.write_all(&chunk)?;
+            let _ = written.send(());
+        }
+        taken.writer.finish()
+    });
+    progress.recv_timeout(PATIENCE).unwrap();
+    drop(opened.reader);
+    assert!(writer.join().unwrap().is_err());
 }

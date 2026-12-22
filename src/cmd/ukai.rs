@@ -11,14 +11,18 @@ use async_signal::Signals;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 use futures_lite::StreamExt;
-use makima_storage::StateDir;
+use jiff::{Timestamp, tz::TimeZone};
+use makima_storage::{StateDir, paths};
 use serde_json::Value;
 use smol::channel;
 use tracing::error;
-use ukai_daemon::{Client, Daemon, Network, Options, Relay, now_ms};
-use ukai_protocol::{NodeInfo, Place, ProjectInfo, Request, RevocationImpact};
+use ukai_daemon::{Client, ClientError, Daemon, Network, Options, Relay, now_ms};
+use ukai_protocol::{
+    CONFIRM_ABOVE_BYTES, CopyInfo, CopyPlan, Event, NodeInfo, PRIMARY_OFFLINE_CODE, Place,
+    ProjectInfo, Request, RevocationImpact, TransferState,
+};
 
-use super::storage::{SHUTDOWN_SIGNALS, is_yes, prepare_serve};
+use super::storage::{SHUTDOWN_SIGNALS, format_size, is_yes, prepare_serve};
 use super::subcmd::print_lines;
 use crate::cli::{DaemonAction, ProjectAction, UkaiAction};
 
@@ -30,6 +34,18 @@ pub const ENROLLED_MSG: &str = "enrolled; `makima ukai nodes` lists your machine
 pub const REVOKED_MSG: &str = "revoked; it is shut out of every machine that hears of this";
 pub const REVOKE_PROMPT: &str = "revoke it for good? [y/N] ";
 pub const NOT_REVOKED_ERR: &str = "nothing was revoked";
+pub const COPY_PROMPT: &str = "that is a lot; copy it? [y/N] ";
+pub const NOT_COPIED_ERR: &str = "nothing was copied";
+pub const PICK_SOURCE_MSG: &str = "pick a copy with --from:";
+pub const DELETE_PROMPT: &str = "delete this folder and everything in it? [y/N] ";
+pub const FORGET_PROMPT: &str =
+    "forget this copy? ukai did not make the folder, so it stays [y/N] ";
+pub const COPY_REMOVED_MSG: &str = "removed the copy";
+pub const COPY_KEPT_ERR: &str = "nothing was removed";
+const PROJECTS_DIR: &str = "projects";
+const DATE_FORMAT: &str = "%Y-%m-%d %H:%M";
+/// Progress is printed once per this many percent.
+const PERCENT_STEP: u64 = 10;
 const RELAY_OFF: &str = "off";
 const REDIAL: Duration = Duration::from_secs(30);
 const CLIENT_NAME: &str = "makima ukai";
@@ -61,9 +77,16 @@ pub fn daemon(
     listen: SocketAddr,
     advertise: Option<String>,
     network: Network,
+    projects_dir: Option<PathBuf>,
 ) -> Result<()> {
+    let projects = match projects_dir {
+        Some(dir) => std::path::absolute(dir).context("resolve the projects directory")?,
+        None => paths::data_dir()
+            .context("resolve data directory")?
+            .join(PROJECTS_DIR),
+    };
     let mut signals = Signals::new(SHUTDOWN_SIGNALS).context("listen for shutdown signals")?;
-    run_daemon(state, listen, advertise, network, async move {
+    run_daemon(state, listen, advertise, network, projects, async move {
         signals.next().await;
     })?;
     eprintln!("{DAEMON_STOPPED_MSG}");
@@ -75,12 +98,14 @@ fn run_daemon(
     listen: SocketAddr,
     advertise: Option<String>,
     network: Network,
+    projects: PathBuf,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let serving = prepare_serve(state, listen, advertise, &mut io::stderr())?;
     let daemon = Daemon::start(Options {
         state: state.clone(),
         ukai: ukai_dir(state),
+        projects,
         makima_version: env!("CARGO_PKG_VERSION").to_owned(),
         store: serving.store() as Arc<_>,
         migration_poll: MIGRATION_POLL,
@@ -106,14 +131,19 @@ fn run_daemon(
     })
 }
 
-pub fn run(action: UkaiAction, state: &StateDir, mut out: &mut dyn Write) -> Result<()> {
+pub fn run(
+    action: UkaiAction,
+    state: &StateDir,
+    input: &mut dyn BufRead,
+    mut out: &mut dyn Write,
+) -> Result<()> {
     let mut client = Client::connect(state, CLIENT_NAME)?;
     match action {
         UkaiAction::Nodes => {
             let nodes: Vec<NodeInfo> = client.request(&Request::ListNodes {})?;
             print_lines(&mut out, nodes.iter().map(node_line))?;
         }
-        UkaiAction::Project { action } => project(&mut client, action, out)?,
+        UkaiAction::Project { action } => project(&mut client, action, input, out)?,
     }
     Ok(())
 }
@@ -150,14 +180,8 @@ pub fn membership(
             for line in impact_lines(&node, &impact, &keep, &decline, &nodes) {
                 writeln!(out, "{line}")?;
             }
-            if !yes {
-                write!(out, "{REVOKE_PROMPT}")?;
-                out.flush()?;
-                let mut answer = String::new();
-                input.read_line(&mut answer)?;
-                if !is_yes(&answer) {
-                    bail!(NOT_REVOKED_ERR);
-                }
+            if !yes && !confirm(REVOKE_PROMPT, input, out)? {
+                bail!(NOT_REVOKED_ERR);
             }
             client.request::<Value>(&Request::RevokeNode {
                 node,
@@ -168,6 +192,14 @@ pub fn membership(
         }
     }
     Ok(())
+}
+
+fn confirm(prompt: &str, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<bool> {
+    write!(out, "{prompt}")?;
+    out.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    Ok(is_yes(&answer))
 }
 
 fn impact_lines(
@@ -205,7 +237,12 @@ fn name_of<'a>(id: &str, nodes: &'a [NodeInfo]) -> &'a str {
         .map_or(UNKNOWN_NODE, |node| &node.name)
 }
 
-fn project(client: &mut Client, action: ProjectAction, mut out: &mut dyn Write) -> Result<()> {
+fn project(
+    client: &mut Client,
+    action: ProjectAction,
+    input: &mut dyn BufRead,
+    mut out: &mut dyn Write,
+) -> Result<()> {
     let nodes: Vec<NodeInfo> = client.request(&Request::ListNodes {})?;
     match action {
         ProjectAction::Add { path, name } => {
@@ -234,8 +271,124 @@ fn project(client: &mut Client, action: ProjectAction, mut out: &mut dyn Write) 
             let moved: ProjectInfo = client.request(&Request::RelocatePrimary { project, path })?;
             print_lines(&mut out, project_lines(&moved, &nodes))?;
         }
+        ProjectAction::Copy {
+            project,
+            to,
+            from,
+            yes,
+        } => {
+            // Listing a big project may take a while, and so may the next bit of progress.
+            client.wait_forever()?;
+            let planned = client.request(&Request::PlanCopy {
+                project: project.clone(),
+                to: to.clone(),
+                from: from.clone(),
+            });
+            let plan: CopyPlan = match planned {
+                Err(ClientError::Daemon(error)) if error.code == PRIMARY_OFFLINE_CODE => {
+                    let projects: Vec<ProjectInfo> = client.request(&Request::ListProjects {})?;
+                    print_lines(&mut out, source_lines(&project, &to, &projects, &nodes))?;
+                    bail!(error);
+                }
+                planned => planned?,
+            };
+            print_lines(&mut out, plan_lines(&plan, &to, &nodes))?;
+            if plan.bytes > CONFIRM_ABOVE_BYTES && !yes && !confirm(COPY_PROMPT, input, out)? {
+                bail!(NOT_COPIED_ERR);
+            }
+            let id: String = client.request(&Request::StartCopy {
+                project,
+                to,
+                from: Some(plan.from),
+            })?;
+            follow(client, &id, out)?;
+        }
+        ProjectAction::RemoveCopy { project, on } => {
+            let projects: Vec<ProjectInfo> = client.request(&Request::ListProjects {})?;
+            let copy = projects
+                .into_iter()
+                .filter(|found| found.id == project)
+                .flat_map(|found| found.copies)
+                .find(|copy| copy.place.machine == on);
+            let Some(copy) = copy else {
+                bail!("project {project} has no copy on {}", name_of(&on, &nodes));
+            };
+            writeln!(out, "{}", place_line(&copy.place, &nodes))?;
+            let prompt = if copy.created_by_ukai {
+                DELETE_PROMPT
+            } else {
+                FORGET_PROMPT
+            };
+            if !confirm(prompt, input, out)? {
+                bail!(COPY_KEPT_ERR);
+            }
+            client.wait_forever()?;
+            client.request::<Value>(&Request::RemoveCopy {
+                project,
+                machine: on,
+                path: copy.place.path,
+            })?;
+            writeln!(out, "{COPY_REMOVED_MSG}")?;
+        }
     }
     Ok(())
+}
+
+/// Prints how a copy goes until it is over.
+fn follow(client: &mut Client, id: &str, out: &mut dyn Write) -> Result<()> {
+    let mut printed = 0;
+    loop {
+        let state = match client.next_event()? {
+            Event::Transfer { id: of, state, .. } if of == id => state,
+            _ => continue,
+        };
+        match state {
+            TransferState::Copying { bytes, total } => {
+                let percent = (bytes * 100).checked_div(total).unwrap_or(0).min(100);
+                let step = percent / PERCENT_STEP;
+                if step != printed {
+                    printed = step;
+                    let (bytes, total) = (format_size(bytes), format_size(total));
+                    writeln!(out, "{percent:>3}%  {bytes} of {total}")?;
+                }
+            }
+            TransferState::Copied { path } => return Ok(writeln!(out, "copied to {path}")?),
+            TransferState::Failed { message } => bail!(message),
+        }
+    }
+}
+
+fn plan_lines(plan: &CopyPlan, to: &str, nodes: &[NodeInfo]) -> Vec<String> {
+    let mut lines = vec![format!(
+        "copying {} files, {}, from {} to {}:{}",
+        plan.files,
+        format_size(plan.bytes),
+        name_of(&plan.from, nodes),
+        name_of(to, nodes),
+        plan.path,
+    )];
+    lines.extend(plan.warnings.iter().map(|text| format!("warning: {text}")));
+    lines
+}
+
+/// The copies that may stand in for the primary.
+fn source_lines(
+    project: &str,
+    to: &str,
+    projects: &[ProjectInfo],
+    nodes: &[NodeInfo],
+) -> Vec<String> {
+    let copies: Vec<String> = projects
+        .iter()
+        .filter(|found| found.id == project)
+        .flat_map(|found| &found.copies)
+        .filter(|copy| copy.place.machine != to)
+        .map(|copy| format!("  {}  {}", copy.place.machine, copy_line(copy, nodes)))
+        .collect();
+    if copies.is_empty() {
+        return copies;
+    }
+    [vec![PICK_SOURCE_MSG.to_owned()], copies].concat()
 }
 
 /// The daemon has another working directory.
@@ -255,18 +408,34 @@ fn node_line(node: &NodeInfo) -> String {
 }
 
 fn project_lines(project: &ProjectInfo, nodes: &[NodeInfo]) -> Vec<String> {
-    let at = |place: &Place| format!("{}:{}", name_of(&place.machine, nodes), place.path);
     let mut lines = vec![
         format!("{}  {}", project.id, project.name),
-        format!("  primary  {}", at(&project.primary)),
+        format!("  primary  {}", place_line(&project.primary, nodes)),
     ];
     lines.extend(
         project
             .copies
             .iter()
-            .map(|copy| format!("  copy     {}", at(&copy.place))),
+            .map(|copy| format!("  copy     {}", copy_line(copy, nodes))),
     );
     lines
+}
+
+fn place_line(place: &Place, nodes: &[NodeInfo]) -> String {
+    format!("{}:{}", name_of(&place.machine, nodes), place.path)
+}
+
+fn copy_line(copy: &CopyInfo, nodes: &[NodeInfo]) -> String {
+    let date = i64::try_from(copy.copied_at_ms)
+        .ok()
+        .and_then(|at| Timestamp::from_millisecond(at).ok())
+        .map(|at| at.to_zoned(TimeZone::system()).strftime(DATE_FORMAT));
+    let date = date.map_or_else(String::new, |date| date.to_string());
+    format!(
+        "{}  copied {date} from {}",
+        place_line(&copy.place, nodes),
+        name_of(&copy.from, nodes)
+    )
 }
 
 #[cfg(test)]
@@ -293,7 +462,7 @@ mod tests {
 
     fn output(action: UkaiAction, state: &StateDir) -> Result<String> {
         let mut out = Vec::new();
-        run(action, state, &mut out)?;
+        run(action, state, &mut io::empty(), &mut out)?;
         Ok(String::from_utf8(out)?)
     }
 
@@ -301,83 +470,192 @@ mod tests {
         UkaiAction::Project { action }
     }
 
-    #[test]
-    fn the_daemon_serves_the_store_and_project_commands() {
-        let root = tempfile::tempdir().unwrap();
-        let state = StateDir::from_path(root.path().join("makima"));
-        let folder = root.path().join("app");
-        fs::create_dir(&folder).unwrap();
-        assert!(output(UkaiAction::Nodes, &state).is_err(), "no daemon yet");
-        let (stop, stopped) = channel::bounded::<()>(1);
+    fn state_in(root: &Path) -> StateDir {
+        StateDir::from_path(root.join("makima"))
+    }
+
+    fn eventually<T>(mut check: impl FnMut() -> Option<T>) -> T {
+        let started = Instant::now();
+        loop {
+            if let Some(found) = check() {
+                return found;
+            }
+            assert!(started.elapsed() < START_LIMIT, "it never happened");
+            thread::yield_now();
+        }
+    }
+
+    /// Runs `check` while a daemon serves `root`.
+    fn with_daemon(root: &Path, check: impl FnOnce(&StateDir)) {
+        let state = state_in(root);
         thread::scope(|scope| {
+            // Dropped by a failing check too, which stops the daemon.
+            let (stop, stopped) = channel::bounded::<()>(1);
             let daemon = scope.spawn(|| {
                 run_daemon(
                     &state,
                     LOOPBACK.parse().unwrap(),
                     None,
                     offline(),
+                    root.join(PROJECTS_DIR),
                     async move {
                         let _ = stopped.recv().await;
                     },
                 )
             });
-            let started = Instant::now();
-            while find(&state).unwrap().is_none() {
-                assert!(started.elapsed() < START_LIMIT, "the daemon never started");
-                thread::yield_now();
-            }
-            let server = discovery::read(&state).unwrap().unwrap();
+            eventually(|| find(&state).unwrap());
+            check(&state);
+            stop.close();
+            daemon.join().unwrap().unwrap();
+        });
+    }
+
+    fn member(action: DaemonAction, state: &StateDir, answer: &str) -> Result<String> {
+        let mut out = Vec::new();
+        membership(action, state, &mut answer.as_bytes(), &mut out)?;
+        Ok(String::from_utf8(out)?)
+    }
+
+    fn print_ticket(state: &StateDir) -> String {
+        let print = DaemonAction::Enroll {
+            ticket: None,
+            print_ticket: true,
+        };
+        member(print, state, "").unwrap()
+    }
+
+    fn enroll_with(ticket: String) -> DaemonAction {
+        DaemonAction::Enroll {
+            ticket: Some(ticket),
+            print_ticket: false,
+        }
+    }
+
+    fn add(folder: &Path, state: &StateDir) -> String {
+        fs::create_dir_all(folder).unwrap();
+        let path = Some(folder.to_owned());
+        output(on_project(ProjectAction::Add { path, name: None }), state).unwrap()
+    }
+
+    fn first_word(text: &str) -> String {
+        text.split_whitespace().next().unwrap().to_owned()
+    }
+
+    #[test]
+    fn the_daemon_serves_the_store_and_project_commands() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("app");
+        let state = state_in(root.path());
+        assert!(output(UkaiAction::Nodes, &state).is_err(), "no daemon yet");
+        with_daemon(root.path(), |state| {
+            let server = discovery::read(state).unwrap().unwrap();
             RemoteStore::connect_once(&server.url, &server.token).unwrap();
-            let second = prepare_serve(&state, LOOPBACK.parse().unwrap(), None, &mut Vec::new());
+            let second = prepare_serve(state, LOOPBACK.parse().unwrap(), None, &mut Vec::new());
             let refused = second.err().unwrap().to_string();
             assert!(refused.starts_with(ALREADY_SERVING_ERR), "{refused}");
 
-            assert!(
-                output(UkaiAction::Nodes, &state)
-                    .unwrap()
-                    .contains("this machine")
-            );
-            let list = || output(on_project(ProjectAction::List), &state).unwrap();
+            let nodes = output(UkaiAction::Nodes, state).unwrap();
+            assert!(nodes.contains("this machine"));
+            let list = || output(on_project(ProjectAction::List), state).unwrap();
             assert!(list().contains(NO_PROJECTS_MSG));
-            let added = output(
-                on_project(ProjectAction::Add {
-                    path: Some(folder.clone()),
-                    name: None,
-                }),
-                &state,
-            )
-            .unwrap();
+            let added = add(&folder, state);
             assert_eq!(list(), added);
-            let project = added.split_whitespace().next().unwrap().to_owned();
-            output(on_project(ProjectAction::Remove { project }), &state).unwrap();
+            let project = first_word(&added);
+            output(on_project(ProjectAction::Remove { project }), state).unwrap();
             assert!(folder.is_dir());
 
-            let member = |action, answer: &str| {
-                let mut out = Vec::new();
-                membership(action, &state, &mut answer.as_bytes(), &mut out)
-                    .map(|()| String::from_utf8(out).unwrap())
-            };
-            let print = DaemonAction::Enroll {
-                ticket: None,
-                print_ticket: true,
-            };
-            let ticket = member(print, "").unwrap();
-            let own = DaemonAction::Enroll {
-                ticket: Some(ticket),
-                print_ticket: false,
-            };
-            assert!(member(own, "").is_err());
+            assert!(member(enroll_with(print_ticket(state)), state, "").is_err());
             let revoke = DaemonAction::Revoke {
                 node: "0a".repeat(32),
                 keep: Vec::new(),
                 decline: Vec::new(),
                 yes: false,
             };
-            let kept = member(revoke, "n\n").unwrap_err();
+            let kept = member(revoke, state, "n\n").unwrap_err();
             assert_eq!(kept.to_string(), NOT_REVOKED_ERR);
-            stop.close();
-            daemon.join().unwrap().unwrap();
         });
         assert!(discovery::read(&state).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_project_is_copied_and_the_copy_removed_after_a_question() {
+        let (desk, laptop) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        with_daemon(desk.path(), |at_desk| {
+            let folder = desk.path().join("app");
+            let project = first_word(&add(&folder, at_desk));
+            fs::write(folder.join("a"), "a").unwrap();
+            with_daemon(laptop.path(), |at_laptop| {
+                member(enroll_with(print_ticket(at_desk)), at_laptop, "").unwrap();
+                let list = || output(on_project(ProjectAction::List), at_laptop).unwrap();
+                eventually(|| list().contains(&project).then_some(()));
+                let nodes = output(UkaiAction::Nodes, at_laptop).unwrap();
+                let this = nodes.lines().find(|line| line.contains("this machine"));
+                let on = first_word(this.unwrap());
+
+                let copy = ProjectAction::Copy {
+                    project: project.clone(),
+                    to: on.clone(),
+                    from: None,
+                    yes: false,
+                };
+                let copied = output(on_project(copy), at_laptop).unwrap();
+                assert!(
+                    copied.starts_with("copying 1 files, 1 B, from "),
+                    "{copied}"
+                );
+                let path = PathBuf::from(copied.trim_end().rsplit(' ').next().unwrap());
+                assert!(path.starts_with(fs::canonicalize(laptop.path()).unwrap()));
+                assert_eq!(fs::read(path.join("a")).unwrap(), b"a");
+                assert!(list().contains("  copied "));
+
+                let remove = |answer: &str| {
+                    let (project, on) = (project.clone(), on.clone());
+                    let action = on_project(ProjectAction::RemoveCopy { project, on });
+                    let mut out = Vec::new();
+                    let removed = run(action, at_laptop, &mut answer.as_bytes(), &mut out);
+                    (removed, String::from_utf8(out).unwrap())
+                };
+                let (kept, asked) = remove("n\n");
+                assert_eq!(kept.unwrap_err().to_string(), COPY_KEPT_ERR);
+                assert!(asked.contains(path.to_str().unwrap()) && asked.contains(DELETE_PROMPT));
+                assert!(path.is_dir());
+                remove("y\n").0.unwrap();
+                assert!(!path.exists() && folder.is_dir());
+            });
+        });
+    }
+
+    fn copy_info(machine: &str, created_by_ukai: bool) -> CopyInfo {
+        CopyInfo {
+            place: Place {
+                machine: machine.to_owned(),
+                path: "/copy".to_owned(),
+            },
+            copied_at_ms: 0,
+            from: "desk".to_owned(),
+            created_by_ukai,
+        }
+    }
+
+    #[test]
+    fn copies_that_can_replace_an_offline_primary_are_listed() {
+        let project = |id: &str, copies| ProjectInfo {
+            id: id.to_owned(),
+            name: "app".to_owned(),
+            primary: copy_info("desk", false).place,
+            copies,
+        };
+        let projects = [
+            project(
+                "prj_1",
+                vec![copy_info("laptop", true), copy_info("phone", true)],
+            ),
+            project("prj_2", vec![copy_info("tablet", true)]),
+        ];
+        let lines = source_lines("prj_1", "phone", &projects, &[]);
+        assert_eq!(lines[0], PICK_SOURCE_MSG);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].contains("laptop") && lines[1].contains("copied "));
+        assert!(source_lines("prj_2", "tablet", &projects, &[]).is_empty());
     }
 }

@@ -1,5 +1,7 @@
 //! Links between nodes. iroh and its tokio runtime live on threads of their own, and the rest of
-//! ukai sees only flume channels.
+//! ukai sees only flume channels and blocking streams.
+
+mod streams;
 
 use std::{io, net::SocketAddr, time::Duration};
 
@@ -12,9 +14,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-    runtime::{Builder, Runtime},
+    runtime::{Builder, Handle, Runtime},
     time::timeout,
 };
+
+pub use self::streams::{ByteReader, ByteStream, ByteWriter, Streams};
 
 const ALPN: &[u8] = b"ukai/1";
 const THREAD_NAME: &str = "ukai-net";
@@ -82,6 +86,8 @@ pub struct Link {
     pub peer: [u8; 32],
     pub outgoing: flume::Sender<String>,
     pub incoming: flume::Receiver<String>,
+    /// Raw streams beside the lines. They end with the link.
+    pub streams: Streams,
 }
 
 pub struct Net {
@@ -137,20 +143,29 @@ impl Net {
         }
         answer
     }
+
+    /// Ends every link and stream, for good.
+    pub fn close(&self) {
+        let Some(runtime) = &self.runtime else {
+            return;
+        };
+        runtime.block_on(async {
+            if timeout(SHUTDOWN_TIMEOUT, self.endpoint.close())
+                .await
+                .is_err()
+            {
+                tracing::warn!("open links did not close in time");
+            }
+        });
+    }
 }
 
 impl Drop for Net {
     fn drop(&mut self) {
-        let Some(runtime) = self.runtime.take() else {
-            return;
-        };
-        let endpoint = self.endpoint.clone();
-        runtime.block_on(async {
-            if timeout(SHUTDOWN_TIMEOUT, endpoint.close()).await.is_err() {
-                tracing::warn!("open links did not close in time");
-            }
-        });
-        runtime.shutdown_background();
+        self.close();
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
     }
 }
 
@@ -229,12 +244,14 @@ fn link(connection: Connection, (send, receive): (SendStream, RecvStream)) -> Li
     let (outgoing, lines) = flume::bounded(QUEUED_LINES);
     let (received, incoming) = flume::bounded(QUEUED_LINES);
     let peer = *connection.remote_id().as_bytes();
+    let streams = Streams::new(connection.clone(), Handle::current());
     tokio::spawn(write(connection, send, lines));
     tokio::spawn(read(receive, received));
     Link {
         peer,
         outgoing,
         incoming,
+        streams,
     }
 }
 

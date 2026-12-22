@@ -145,7 +145,7 @@ makima storage serve [--listen ADDR] [--advertise URL]
 ### `makima daemon` and `makima ukai`
 
 ```bash
-makima daemon [--listen ADDR] [--advertise URL] [--relay URL|off] [--no-discovery]
+makima daemon [--listen ADDR] [--advertise URL] [--relay URL|off] [--no-discovery] [--projects-dir DIR]
 makima daemon enroll --print-ticket
 makima daemon enroll <TICKET>
 makima daemon revoke <NODE> [--keep NODE]... [--decline NODE]... [--yes]
@@ -154,6 +154,8 @@ makima ukai project add [PATH] [--name NAME]
 makima ukai project list
 makima ukai project relocate <ID> <PATH>
 makima ukai project remove <ID>
+makima ukai project copy <ID> --to <NODE> [--from <NODE>] [--yes]
+makima ukai project remove-copy <ID> --on <NODE>
 ```
 
 `daemon` runs ukai's daemon in the foreground until Ctrl-C, so keep it alive with your own supervisor. It also serves `makima.db` as `makima storage serve` does, with the same flags, and the two cannot run together. A plain makima never needs it.
@@ -163,6 +165,14 @@ To join two machines, run `enroll --print-ticket` on one and `enroll <TICKET>` o
 Every enrolled machine is fully trusted. `revoke` shuts one out for good, for example a stolen laptop. It lists the machines the revoked one had let in, which go with it unless you `--keep` them, and the ones it had revoked, which stay out unless you `--decline` that.
 
 `ukai` talks to the daemon of this machine. A project is a folder your machines share: `add` records one (the current directory by default), `relocate` follows a folder you moved, and `remove` forgets the record and leaves every folder alone.
+
+`copy` brings a project to another machine, straight from its primary, the folder you added. It takes what git would keep: tracked files, plus untracked ones that no ignore rule matches, so a `.env` travels unless you ignore it. `.git/` and `.jj/` go along whole. You see the size first, and Makima asks before it sends more than 1 GiB; `--yes` skips the question. If you commit in the middle of a copy, it starts over, and after three restarts it gives up. The copy shows up in its place only once all of it has arrived.
+
+Copies land in `projects/` in the [data directory](/docs/configuration/#directory-layout) of the machine that gets them, or in the `--projects-dir` its daemon was started with. A copy is not kept in sync: run `git pull` in it. If the primary is offline, `copy` lists the other copies, and `--from` picks one of them. It may be older than the primary.
+
+Give `copy` the root of a repository. A folder inside one, a git worktree, or a second jj workspace has its history somewhere else, so it is refused.
+
+`remove-copy` shows the path and asks before it deletes the folder. Folders that ukai did not make itself, such as a former primary, only leave the list and stay on disk.
 
 ### `makima mcp`
 

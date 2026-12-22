@@ -21,6 +21,7 @@ tracing = { workspace = true }
 ukai-directory = { workspace = true }
 ukai-net = { workspace = true }
 ukai-protocol = { workspace = true }
+ukai-transfer = { workspace = true }
 
 [dev-dependencies]
 makima-storage = { workspace = true, features = ["test-support"] }

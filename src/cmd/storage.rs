@@ -237,7 +237,7 @@ fn tree_size(path: &Path) -> io::Result<u64> {
     fs::read_dir(path)?.try_fold(0, |total, entry| Ok(total + tree_size(&entry?.path())?))
 }
 
-fn format_size(bytes: u64) -> String {
+pub(super) fn format_size(bytes: u64) -> String {
     let mut size = bytes as f64;
     let mut unit = 0;
     while size >= SIZE_STEP && unit + 1 < SIZE_UNITS.len() {

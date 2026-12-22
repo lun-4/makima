@@ -1,0 +1,308 @@
+//! The sending side.
+
+use std::{
+    ffi::{OsStr, OsString},
+    fmt::Display,
+    fs::{self, File, Metadata},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+
+use tar::{Builder, EntryType, Header};
+use thiserror::Error;
+use zstd::Encoder;
+
+use crate::{
+    files::{
+        FileSet, INSIDE_REPOSITORY, Kind, Plan, WORKTREE, check_root, is_gone, is_installed, list,
+        look,
+    },
+    frames::{Control, FrameWriter, Total, write_control},
+};
+
+pub(crate) const MAX_RESTARTS: usize = 3;
+/// How tar names the project folder itself.
+pub(crate) const ROOT_ENTRY: &str = ".";
+const LINK_MODE: u32 = 0o777;
+/// Longer targets do not fit the header and get an entry of their own.
+const SHORT_TARGET_BYTES: usize = 100;
+
+pub const KEPT_CHANGING: &str = "the repository kept changing during the copy";
+
+#[derive(Debug, Error)]
+pub enum SendError {
+    #[error("{} is missing; if the folder moved, relocate the project", .0.display())]
+    Missing(PathBuf),
+    #[error("{WORKTREE}")]
+    Worktree,
+    #[error("{INSIDE_REPOSITORY}")]
+    InsideRepository,
+    #[error("{KEPT_CHANGING}")]
+    KeptChanging,
+    #[error("cannot read {}: {error}", path.display())]
+    Read { path: PathBuf, error: io::Error },
+    #[error("git cannot list {}: {message}", folder.display())]
+    Git { folder: PathBuf, message: String },
+    #[error("cannot list the project: {0}")]
+    Walk(String),
+    #[error("the other machine stopped reading: {0}")]
+    Peer(io::Error),
+}
+
+impl SendError {
+    pub(crate) fn read(path: &Path, error: io::Error) -> Self {
+        Self::Read {
+            path: path.to_owned(),
+            error,
+        }
+    }
+}
+
+/// A folder that may be sent.
+#[derive(Debug)]
+pub struct Source {
+    folder: PathBuf,
+    git: Option<OsString>,
+}
+
+impl Source {
+    /// `git` is the program to list repositories with.
+    pub fn open(folder: &Path, git: &OsStr) -> Result<Self, SendError> {
+        let folder = match fs::canonicalize(folder) {
+            Ok(folder) if folder.is_dir() => folder,
+            Err(error) if !is_gone(&error) => return Err(SendError::read(folder, error)),
+            _ => return Err(SendError::Missing(folder.to_owned())),
+        };
+        check_root(&folder)?;
+        Ok(Self {
+            folder,
+            git: is_installed(git).then(|| git.to_owned()),
+        })
+    }
+
+    fn list(&self) -> Result<FileSet, SendError> {
+        list(&self.folder, self.git.as_deref())
+    }
+
+    pub fn plan(&self) -> Result<Plan, SendError> {
+        Ok(self.list()?.plan())
+    }
+
+    /// Streams the project. The receiver learns of every failure that is not its own.
+    pub fn send(&self, out: &mut impl Write) -> Result<(), SendError> {
+        match self.try_send(out) {
+            Err(error) if !matches!(error, SendError::Peer(_)) => {
+                refuse(out, &error)?;
+                Err(error)
+            }
+            outcome => outcome,
+        }
+    }
+
+    fn try_send(&self, out: &mut impl Write) -> Result<(), SendError> {
+        for _ in 0..=MAX_RESTARTS {
+            let files = self.list()?;
+            let bytes = files.plan().bytes;
+            write_control(out, &Control::Start { bytes }).map_err(SendError::Peer)?;
+            if let Some(sent) = self.send_archive(&files, out)? {
+                write_control(out, &Control::Commit { sent }).map_err(SendError::Peer)?;
+                return out.flush().map_err(SendError::Peer);
+            }
+            write_control(out, &Control::Restart).map_err(SendError::Peer)?;
+        }
+        Err(SendError::KeptChanging)
+    }
+
+    /// `None` if the repository changed under the archive.
+    fn send_archive(
+        &self,
+        files: &FileSet,
+        out: &mut impl Write,
+    ) -> Result<Option<Total>, SendError> {
+        let encoder = Encoder::new(FrameWriter(out), zstd::DEFAULT_COMPRESSION_LEVEL)
+            .map_err(SendError::Peer)?;
+        let mut archive = Builder::new(encoder);
+        let mut sent = Total::default();
+        let tree = files.tree.iter().map(|entry| (entry, false));
+        let history = files.history.iter().map(|entry| (entry, true));
+        for ((path, found), in_history) in tree.chain(history) {
+            match append(&mut archive, &self.folder, path, found.kind)? {
+                Appended::Sent(bytes) => {
+                    sent.entries += 1;
+                    sent.bytes += bytes;
+                }
+                Appended::Gone if !in_history && found.kind != Kind::Dir => {}
+                Appended::Gone | Appended::Changed => return Ok(None),
+            }
+        }
+        archive
+            .into_inner()
+            .and_then(Encoder::finish)
+            .map_err(SendError::Peer)?;
+        Ok(files.history_held_still(&self.folder)?.then_some(sent))
+    }
+}
+
+/// Tells the receiver why nothing comes.
+pub fn refuse(out: &mut impl Write, reason: &impl Display) -> Result<(), SendError> {
+    let message = reason.to_string();
+    write_control(out, &Control::Failed { message })
+        .and_then(|()| out.flush())
+        .map_err(SendError::Peer)
+}
+
+enum Appended {
+    Sent(u64),
+    Gone,
+    Changed,
+}
+
+fn append(
+    archive: &mut Builder<impl Write>,
+    folder: &Path,
+    path: &Path,
+    kind: Kind,
+) -> Result<Appended, SendError> {
+    let full = folder.join(path);
+    match look(&full)? {
+        None => return Ok(Appended::Gone),
+        Some(now) if now.kind != kind => return Ok(Appended::Changed),
+        Some(_) => {}
+    }
+    match kind {
+        Kind::Dir => append_dir(archive, &full, path),
+        Kind::File => append_file(archive, &full, path),
+        Kind::Symlink => append_symlink(archive, &full, path),
+    }
+}
+
+/// Unwraps a read of the project, where a file may be gone by now.
+macro_rules! read_or_gone {
+    ($path:expr, $read:expr) => {
+        match $read {
+            Ok(value) => value,
+            Err(error) if is_gone(&error) => return Ok(Appended::Gone),
+            Err(error) => return Err(SendError::read($path, error)),
+        }
+    };
+}
+
+fn append_dir(
+    archive: &mut Builder<impl Write>,
+    full: &Path,
+    path: &Path,
+) -> Result<Appended, SendError> {
+    let metadata = read_or_gone!(full, fs::symlink_metadata(full));
+    let name = if path.as_os_str().is_empty() {
+        Path::new(ROOT_ENTRY)
+    } else {
+        path
+    };
+    let mut header = header(EntryType::Directory, mode(&metadata), 0);
+    archive
+        .append_data(&mut header, name, io::empty())
+        .map_err(SendError::Peer)?;
+    Ok(Appended::Sent(0))
+}
+
+fn append_symlink(
+    archive: &mut Builder<impl Write>,
+    full: &Path,
+    path: &Path,
+) -> Result<Appended, SendError> {
+    let target = read_or_gone!(full, fs::read_link(full));
+    let mut header = header(EntryType::Symlink, LINK_MODE, 0);
+    // `append_link` tidies up short targets, and git would see a changed link.
+    let raw = target.as_os_str().as_encoded_bytes();
+    if raw.len() <= SHORT_TARGET_BYTES {
+        header
+            .set_link_name_literal(raw)
+            .and_then(|()| archive.append_data(&mut header, path, io::empty()))
+    } else {
+        archive.append_link(&mut header, path, &target)
+    }
+    .map_err(SendError::Peer)?;
+    Ok(Appended::Sent(0))
+}
+
+fn append_file(
+    archive: &mut Builder<impl Write>,
+    full: &Path,
+    path: &Path,
+) -> Result<Appended, SendError> {
+    let file = read_or_gone!(full, File::open(full));
+    let metadata = read_or_gone!(full, file.metadata());
+    let size = metadata.len();
+    let mut header = header(EntryType::Regular, mode(&metadata), size);
+    let mut contents = Contents {
+        file,
+        left: size,
+        failure: None,
+    };
+    match archive.append_data(&mut header, path, &mut contents) {
+        Ok(()) => Ok(Appended::Sent(size)),
+        Err(error) => match contents.failure {
+            None => Err(SendError::Peer(error)),
+            Some(failure) if failure.kind() == io::ErrorKind::UnexpectedEof => {
+                Ok(Appended::Changed)
+            }
+            Some(failure) => Err(SendError::read(full, failure)),
+        },
+    }
+}
+
+/// Exactly as many bytes of a file as its header promised, also while it grows.
+struct Contents {
+    file: File,
+    left: u64,
+    /// Kept apart, because tar reports reading and writing errors alike.
+    failure: Option<io::Error>,
+}
+
+impl Read for Contents {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let wanted = buffer
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        if wanted == 0 {
+            return Ok(0);
+        }
+        let failure = match self.file.read(&mut buffer[..wanted]) {
+            Ok(0) => io::ErrorKind::UnexpectedEof.into(),
+            Ok(read) => {
+                self.left -= read as u64;
+                return Ok(read);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
+            Err(error) => error,
+        };
+        let kind = failure.kind();
+        self.failure = Some(failure);
+        Err(kind.into())
+    }
+}
+
+fn header(kind: EntryType, mode: u32, size: u64) -> Header {
+    let mut header = Header::new_gnu();
+    header.set_entry_type(kind);
+    header.set_mode(mode);
+    header.set_size(size);
+    header
+}
+
+#[cfg(unix)]
+fn mode(metadata: &Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode()
+}
+
+#[cfg(not(unix))]
+fn mode(metadata: &Metadata) -> u32 {
+    const DIR_MODE: u32 = 0o755;
+    const FILE_MODE: u32 = 0o644;
+    if metadata.is_dir() {
+        DIR_MODE
+    } else {
+        FILE_MODE
+    }
+}

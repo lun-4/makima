@@ -1,0 +1,386 @@
+//! Which files of a project are sent.
+
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    fs, io,
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+    time::SystemTime,
+};
+
+use ignore::WalkBuilder;
+use serde::{Deserialize, Serialize};
+
+use crate::send::SendError;
+
+const GIT_DIR: &str = ".git";
+const GIT_HEAD: &str = "HEAD";
+const JJ_DIR: &str = ".jj";
+const JJ_REPO: &str = "repo";
+/// The daemon may not start a program that the repository's own config names.
+const NO_FSMONITOR: [&str; 2] = ["-c", "core.fsmonitor=false"];
+const LIST_FILES: [&str; 5] = [
+    "ls-files",
+    "-z",
+    "--cached",
+    "--others",
+    "--exclude-standard",
+];
+/// Set when the daemon was started from a git hook, and they would point git at that repository.
+const INHERITED_GIT_ENV: [&str; 7] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+];
+
+pub const WORKTREE: &str = "primary is a worktree. Make the main checkout the primary";
+pub const INSIDE_REPOSITORY: &str =
+    "the project is inside a repository: make the repository root the project";
+pub const NO_GIT: &str =
+    "git is not installed, so tracked files that match an ignore pattern are not sent";
+
+/// What a copy would send.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Plan {
+    pub files: u64,
+    pub bytes: u64,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Kind {
+    Dir,
+    File,
+    Symlink,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Found {
+    pub(crate) kind: Kind,
+    size: u64,
+    /// `None` for folders: what changes in them shows in their entries.
+    modified: Option<SystemTime>,
+}
+
+/// Paths relative to the project, which is itself the empty path. Folders sort before their
+/// contents.
+type Listing = BTreeMap<PathBuf, Found>;
+
+#[derive(Debug, Default)]
+pub(crate) struct FileSet {
+    pub(crate) tree: Listing,
+    /// Everything in `.git` and `.jj`, which must not change while it is sent.
+    pub(crate) history: Listing,
+    history_roots: Vec<PathBuf>,
+    git_missing: bool,
+}
+
+impl FileSet {
+    pub(crate) fn plan(&self) -> Plan {
+        let files = || {
+            self.tree
+                .values()
+                .chain(self.history.values())
+                .filter(|found| found.kind != Kind::Dir)
+        };
+        Plan {
+            files: files().count() as u64,
+            bytes: files().map(|found| found.size).sum(),
+            warnings: self
+                .git_missing
+                .then(|| NO_GIT.to_owned())
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    /// Whether `.git` and `.jj` are still as they were listed.
+    pub(crate) fn history_held_still(&self, root: &Path) -> Result<bool, SendError> {
+        let mut now = Listing::new();
+        for path in &self.history_roots {
+            list_whole(root, path, &mut now)?;
+        }
+        Ok(now == self.history)
+    }
+}
+
+/// `None` for what is gone and for sockets and the like, which cannot be sent.
+pub(crate) fn look(path: &Path) -> Result<Option<Found>, SendError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if is_gone(&error) => return Ok(None),
+        Err(error) => return Err(SendError::read(path, error)),
+    };
+    let kind = match metadata.file_type() {
+        kind if kind.is_dir() => Kind::Dir,
+        kind if kind.is_file() => Kind::File,
+        kind if kind.is_symlink() => Kind::Symlink,
+        _ => return Ok(None),
+    };
+    Ok(Some(Found {
+        kind,
+        size: if kind == Kind::File {
+            metadata.len()
+        } else {
+            0
+        },
+        modified: if kind == Kind::Dir {
+            None
+        } else {
+            metadata.modified().ok()
+        },
+    }))
+}
+
+pub(crate) fn is_gone(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+fn exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// Whether git takes `folder` for the root of a checkout. A submodule has a `.git` file.
+fn is_git(folder: &Path) -> bool {
+    let git = folder.join(GIT_DIR);
+    git.is_file() || exists(&git.join(GIT_HEAD))
+}
+
+fn is_repository(folder: &Path) -> bool {
+    is_git(folder) || exists(&folder.join(JJ_DIR).join(JJ_REPO))
+}
+
+fn is_history(name: &OsStr) -> bool {
+    name == GIT_DIR || name == JJ_DIR
+}
+
+/// Refuses folders whose history is somewhere else, since their copy would have none.
+pub(crate) fn check_root(folder: &Path) -> Result<(), SendError> {
+    let elsewhere = |path: PathBuf| exists(&path) && !is_real_dir(&path);
+    if elsewhere(folder.join(GIT_DIR)) || elsewhere(folder.join(JJ_DIR).join(JJ_REPO)) {
+        return Err(SendError::Worktree);
+    }
+    if !is_repository(folder) && folder.ancestors().skip(1).any(is_repository) {
+        return Err(SendError::InsideRepository);
+    }
+    Ok(())
+}
+
+pub(crate) fn is_installed(git: &OsStr) -> bool {
+    Command::new(git)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+/// Lists the project at `root`. Without `git`, ignore files alone decide.
+pub(crate) fn list(root: &Path, git: Option<&OsStr>) -> Result<FileSet, SendError> {
+    let mut lister = Lister {
+        root,
+        git,
+        set: FileSet::default(),
+    };
+    if !lister.add_dir(Path::new(""))? {
+        return Err(SendError::Missing(root.to_owned()));
+    }
+    lister.add_contents(Path::new(""))?;
+    Ok(lister.set)
+}
+
+struct Lister<'a> {
+    root: &'a Path,
+    git: Option<&'a OsStr>,
+    set: FileSet,
+}
+
+impl Lister<'_> {
+    fn add_contents(&mut self, dir: &Path) -> Result<(), SendError> {
+        let folder = self.root.join(dir);
+        match self.git {
+            Some(git) if is_git(&folder) => {
+                for path in git_files(git, &folder)? {
+                    self.add_listed(dir, &path)?;
+                }
+                Ok(())
+            }
+            _ => self.walk(&folder),
+        }
+    }
+
+    /// Adds a folder, the folders above it and the history right inside it. `false` if it is not
+    /// a folder, or is behind a symlink.
+    fn add_dir(&mut self, dir: &Path) -> Result<bool, SendError> {
+        if let Some(found) = self.set.tree.get(dir) {
+            return Ok(found.kind == Kind::Dir);
+        }
+        if let Some(parent) = dir.parent()
+            && !self.add_dir(parent)?
+        {
+            return Ok(false);
+        }
+        let folder = self.root.join(dir);
+        let Some(found) = look(&folder)?.filter(|found| found.kind == Kind::Dir) else {
+            return Ok(false);
+        };
+        self.set.tree.insert(dir.to_owned(), found);
+        self.set.git_missing |= self.git.is_none() && is_git(&folder);
+        for name in [GIT_DIR, JJ_DIR] {
+            let path = dir.join(name);
+            if exists(&self.root.join(&path)) {
+                list_whole(self.root, &path, &mut self.set.history)?;
+                self.set.history_roots.push(path);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Adds a path that git listed in the repository at `repository`.
+    fn add_listed(&mut self, repository: &Path, listed: &Path) -> Result<(), SendError> {
+        let outside_history: PathBuf = listed
+            .components()
+            .take_while(|component| !is_history(component.as_os_str()))
+            .collect();
+        let path = repository.join(&outside_history);
+        if outside_history.components().count() < listed.components().count() {
+            return self.add_dir(&path).map(drop);
+        }
+        if !self.add_dir(path.parent().unwrap_or(repository))? {
+            return Ok(());
+        }
+        let Some(found) = look(&self.root.join(&path))? else {
+            return Ok(());
+        };
+        if found.kind != Kind::Dir {
+            self.set.tree.insert(path, found);
+            return Ok(());
+        }
+        // A submodule, which has no `.git` until it is initialized, or a nested repository.
+        self.add_dir(&path)?;
+        if is_git(&self.root.join(&path)) {
+            self.add_contents(&path)?;
+        }
+        Ok(())
+    }
+
+    fn walk(&mut self, folder: &Path) -> Result<(), SendError> {
+        let git_lists = self.git.is_some();
+        let walk = WalkBuilder::new(folder)
+            .hidden(false)
+            .ignore(false)
+            .parents(false)
+            .require_git(false)
+            .git_ignore(true)
+            .git_exclude(true)
+            .git_global(true)
+            .filter_entry(move |entry| {
+                let in_repository = entry.depth() > 1 && entry.path().parent().is_some_and(is_git);
+                !is_history(entry.file_name()) && !(git_lists && in_repository)
+            })
+            .build();
+        for entry in walk {
+            let entry = entry.map_err(|error| SendError::Walk(error.to_string()))?;
+            if entry.depth() == 0 {
+                continue;
+            }
+            let path = entry
+                .path()
+                .strip_prefix(self.root)
+                .map_err(|error| SendError::Walk(error.to_string()))?;
+            match look(entry.path())? {
+                Some(found) if found.kind != Kind::Dir => {
+                    self.set.tree.insert(path.to_owned(), found);
+                }
+                Some(_) => {
+                    self.add_dir(path)?;
+                    if git_lists && is_git(entry.path()) {
+                        self.add_contents(path)?;
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Adds `path` and everything below it, ignored or not.
+fn list_whole(root: &Path, path: &Path, listing: &mut Listing) -> Result<(), SendError> {
+    let full = root.join(path);
+    let Some(found) = look(&full)? else {
+        return Ok(());
+    };
+    listing.insert(path.to_owned(), found);
+    if found.kind != Kind::Dir {
+        return Ok(());
+    }
+    let entries = match fs::read_dir(&full) {
+        Ok(entries) => entries,
+        Err(error) if is_gone(&error) => return Ok(()),
+        Err(error) => return Err(SendError::read(&full, error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| SendError::read(&full, error))?;
+        list_whole(root, &path.join(entry.file_name()), listing)?;
+    }
+    Ok(())
+}
+
+fn git_files(git: &OsStr, folder: &Path) -> Result<Vec<PathBuf>, SendError> {
+    let mut command = Command::new(git);
+    for name in INHERITED_GIT_ENV {
+        command.env_remove(name);
+    }
+    if let Some(parent) = folder.parent() {
+        command.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    let output = command
+        .args(NO_FSMONITOR)
+        .args(LIST_FILES)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .current_dir(folder)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| SendError::read(folder, error))?;
+    if !output.status.success() {
+        return Err(SendError::Git {
+            folder: folder.to_owned(),
+            message: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+    Ok(output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(path_of)
+        // git ends the names of nested repositories with a slash.
+        .map(|path| {
+            path.components()
+                .filter(|component| matches!(component, Component::Normal(_)))
+                .collect()
+        })
+        .collect())
+}
+
+#[cfg(unix)]
+fn path_of(name: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(OsStr::from_bytes(name))
+}
+
+#[cfg(not(unix))]
+fn path_of(name: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(name).into_owned())
+}

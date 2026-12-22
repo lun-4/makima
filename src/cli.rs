@@ -344,6 +344,9 @@ pub enum Command {
         /// Do not publish this machine's address or look others up by id
         #[arg(long)]
         no_discovery: bool,
+        /// Where copies of projects land on this machine (default: `projects` in makima's data directory)
+        #[arg(long, value_name = "DIR")]
+        projects_dir: Option<PathBuf>,
         #[command(subcommand)]
         action: Option<DaemonAction>,
     },
@@ -421,6 +424,28 @@ pub enum ProjectAction {
         /// Project ID
         project: String,
         path: PathBuf,
+    },
+    /// Copy a project to another machine, straight from its primary
+    Copy {
+        /// Project ID
+        project: String,
+        /// Node ID of the machine that gets the copy
+        #[arg(long, value_name = "NODE")]
+        to: String,
+        /// Copy from this machine's copy instead, for example while the primary is offline
+        #[arg(long, value_name = "NODE")]
+        from: Option<String>,
+        /// Copy more than 1 GiB without asking
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Remove a copy; its folder is deleted if ukai made it
+    RemoveCopy {
+        /// Project ID
+        project: String,
+        /// Node ID of the machine that has the copy
+        #[arg(long, value_name = "NODE")]
+        on: String,
     },
 }
 

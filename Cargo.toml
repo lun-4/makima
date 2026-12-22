@@ -45,6 +45,7 @@ thiserror = { workspace = true }
 libc = { workspace = true }
 uuid = { workspace = true }
 flume = { workspace = true }
+jiff = { workspace = true }
 event-listener = { workspace = true }
 open = { workspace = true }
 async-signal = { workspace = true }
@@ -85,6 +86,7 @@ members = [
   "ukai-lua",
   "ukai-net",
   "ukai-protocol",
+  "ukai-transfer",
 ]
 resolver = "3"
 
@@ -126,6 +128,7 @@ ukai-daemon = { path = "ukai-daemon" }
 ukai-directory = { path = "ukai-directory" }
 ukai-net = { path = "ukai-net" }
 ukai-protocol = { path = "ukai-protocol" }
+ukai-transfer = { path = "ukai-transfer" }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 bs58 = "0.5"
@@ -150,6 +153,8 @@ getrandom = "0.3"
 fastrand = "2"
 test-case = "3"
 ignore = "0.4"
+tar = { version = "0.4", default-features = false }
+zstd = { version = "0.13", default-features = false }
 strum = { version = "0.27", features = ["derive"] }
 htmd = "0.5"
 pulldown-cmark = { version = "0.13.6", default-features = false }

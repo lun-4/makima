@@ -6,13 +6,13 @@ use std::{
     time::Duration,
 };
 
-use futures_lite::FutureExt;
+use futures_lite::{FutureExt, future::pending};
 use makima_store_remote::protocol::generate_token;
 use serde::{Deserialize, Serialize};
 use smol::{LocalExecutor, Timer};
 use thiserror::Error;
 use ukai_directory::{Body, Choices, Digest, Key, Node, NodeId, SignedEntry};
-use ukai_net::{Address, Link, Net, NetError};
+use ukai_net::{Address, ByteStream, Link, Net, NetError, Streams};
 use ukai_protocol::{Event, NodeInfo, RevocationImpact};
 
 use crate::{
@@ -45,6 +45,8 @@ pub enum MeshError {
     Closed,
     #[error("no node {0}")]
     UnknownNode(String),
+    #[error("{0} is offline")]
+    Offline(String),
     #[error(transparent)]
     Net(#[from] NetError),
     #[error(transparent)]
@@ -122,6 +124,7 @@ async fn receive(link: &flume::Receiver<String>) -> Result<Peer, MeshError> {
 struct Connected {
     node: NodeId,
     outgoing: Outgoing,
+    streams: Streams,
     /// Dropped with this record, which ends the link at once.
     _open: flume::Sender<()>,
 }
@@ -141,6 +144,8 @@ pub(crate) struct Mesh {
     /// Secrets of unused tickets and when they expire.
     tickets: Mutex<BTreeMap<String, u64>>,
     arrivals: (flume::Sender<Arrival>, flume::Receiver<Arrival>),
+    /// Streams that welcomed nodes opened.
+    asks: (flume::Sender<ByteStream>, flume::Receiver<ByteStream>),
     redial: Duration,
 }
 
@@ -164,6 +169,7 @@ impl Mesh {
             connected: Mutex::default(),
             tickets: Mutex::default(),
             arrivals: flume::unbounded(),
+            asks: flume::unbounded(),
             redial,
         }
     }
@@ -174,6 +180,40 @@ impl Mesh {
 
     pub(crate) fn learn(&self, address: Address) {
         self.net.learn(address);
+    }
+
+    /// Streams that other nodes open once they are welcome.
+    pub(crate) fn asks(&self) -> flume::Receiver<ByteStream> {
+        self.asks.1.clone()
+    }
+
+    /// Ends every link and stream, for good.
+    pub(crate) fn close(&self) {
+        self.net.close();
+    }
+
+    pub(crate) fn is_online(&self, node: NodeId) -> bool {
+        lock(&self.connected).iter().any(|link| link.node == node)
+    }
+
+    pub(crate) fn name(&self, node: NodeId) -> String {
+        match self.state.directory().get(&Key::Node { node }) {
+            Some(Body::Node(entry)) => entry.name.clone(),
+            _ => node.to_string(),
+        }
+    }
+
+    /// Opens a stream to a node. Blocks until it is open.
+    pub(crate) fn open(&self, node: NodeId) -> Result<ByteStream, MeshError> {
+        let streams = lock(&self.connected)
+            .iter()
+            .rev()
+            .find(|link| link.node == node)
+            .map(|link| link.streams.clone());
+        let Some(streams) = streams else {
+            return Err(MeshError::Offline(self.name(node)));
+        };
+        Ok(streams.open().recv().map_err(|_| NetError::Stopped)??)
     }
 
     pub(crate) fn nodes(&self) -> Vec<NodeInfo> {
@@ -275,6 +315,7 @@ impl Mesh {
             lock(&self.connected).push(Connected {
                 node,
                 outgoing: link.outgoing.clone(),
+                streams: link.streams.clone(),
                 _open: open,
             });
             let digest = self.state.directory().digest();
@@ -294,11 +335,21 @@ impl Mesh {
             };
             forgotten.or(receive(&link.incoming))
         };
-        while let Ok(message) = next().await {
-            if !self.hear(message, &link.outgoing).await {
-                break;
+        let hear = async {
+            while let Ok(message) = next().await {
+                if !self.hear(message, &link.outgoing).await {
+                    break;
+                }
             }
-        }
+        };
+        let accepted = link.streams.accept();
+        let take_streams = async {
+            while let Ok(stream) = accepted.recv_async().await {
+                let _ = self.asks.0.send(stream);
+            }
+            pending().await
+        };
+        hear.or(take_streams).await;
         lock(&self.connected).retain(|other| !other.outgoing.same_channel(&link.outgoing));
         self.clients.broadcast(&Event::DirectoryChanged);
     }
@@ -470,7 +521,7 @@ impl Mesh {
         reported.recv().map_err(|_| MeshError::Closed)?
     }
 
-    fn node(&self, id: &str) -> Result<NodeId, MeshError> {
+    pub(crate) fn node(&self, id: &str) -> Result<NodeId, MeshError> {
         NodeId::try_from(id.to_owned()).map_err(|_| MeshError::UnknownNode(id.to_owned()))
     }
 

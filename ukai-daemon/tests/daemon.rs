@@ -1,7 +1,10 @@
 //! Real daemons with real databases, driven by real clients.
 
+mod copies;
+
 use std::{
     fs,
+    io::{Read, Write},
     net::Ipv4Addr,
     path::PathBuf,
     sync::{
@@ -63,6 +66,10 @@ impl Machine {
         StateDir::from_path(self.root.path().join("makima"))
     }
 
+    fn projects(&self) -> PathBuf {
+        self.root.path().join("projects")
+    }
+
     fn start(&self) -> Result<Running, StartError> {
         let store = SqliteStore::open(self.state().path()).unwrap();
         self.start_with(Arc::new(store), NEVER)
@@ -80,6 +87,7 @@ impl Machine {
         let daemon = Daemon::start(Options {
             state: self.state(),
             ukai: self.root.path().join("ukai"),
+            projects: self.projects(),
             makima_version: VERSION.to_owned(),
             store,
             migration_poll,
@@ -377,7 +385,7 @@ fn a_ticket_enrolls_one_node_and_projects_spread() {
 fn a_stranger_learns_nothing() {
     let machine = Machine::new();
     let (running, mut client) = machine.up();
-    add(&mut client, &machine.folder("secret")).unwrap();
+    let project = add(&mut client, &machine.folder("secret")).unwrap();
     let stranger = Net::start(ukai_net::Options {
         secret: [9; 32],
         relay: Relay::Off,
@@ -398,6 +406,12 @@ fn a_stranger_learns_nothing() {
     ] {
         link.outgoing.send(format!("{line}\n")).unwrap();
     }
+    let stream = link.streams.open().recv().unwrap();
+    if let Ok(mut stream) = stream {
+        let ask = json!({ "type": "remove", "project": project.id, "path": project.primary.path });
+        let _ = stream.writer.write_all(format!("{ask}\n").as_bytes());
+        assert!(stream.reader.read_to_end(&mut Vec::new()).is_err());
+    }
     let heard: Vec<Value> = link
         .incoming
         .iter()
@@ -410,6 +424,7 @@ fn a_stranger_learns_nothing() {
     assert_eq!(kinds, ["hello", "refused"]);
     assert_eq!(heard[1]["reason"], NOT_ENROLLED);
     assert_eq!(nodes(&mut client).len(), 1);
+    assert_eq!(projects(&mut client), [project]);
     drop((link, stranger, client));
     running.stop();
 }

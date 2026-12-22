@@ -73,6 +73,11 @@ impl Client {
         Ok(client)
     }
 
+    /// Lifts the limit on answers and events. Listing or copying a big project takes its time.
+    pub fn wait_forever(&mut self) -> Result<(), ClientError> {
+        Ok(self.writer.set_read_timeout(None)?)
+    }
+
     pub fn request<T: DeserializeOwned>(&mut self, request: &Request) -> Result<T, ClientError> {
         let mut wire = serde_json::to_value(request)?;
         let method = wire["method"].as_str().unwrap_or_default().to_owned();
