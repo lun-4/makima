@@ -1245,7 +1245,7 @@ fn setup_with_registry(
     host.event_handle()
         .install_orchestration_services(event_loop.orchestration.clone());
     host.load_source(OBSERVER_PLUGIN, &observer()).unwrap();
-    event_loop.ctx.lua_event_handle = host.event_handle();
+    event_loop.ctx.lua_event_handle = host.event_handle().into();
     let path = PathBuf::from(&event_loop.ctx.workspace_cwd).join(PLAN_FILE);
     fs::write(&path, PLAN).unwrap();
     let (requests, receiver) = flume::unbounded();

@@ -113,7 +113,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
         |harness| {
             let session = harness.session();
             let ctx = harness.ctx.as_mut().unwrap();
-            ctx.lua_event_handle = host.event_handle();
+            ctx.lua_event_handle = host.event_handle().into();
             ctx.bar_reader = bar.clone();
             ctx.command_runtime = Arc::new(CommandRuntime::new_for_test(
                 &[],

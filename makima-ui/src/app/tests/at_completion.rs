@@ -139,10 +139,10 @@ fn at_completion_insertion_synchronizes_argument_completion() {
                 },
                 required_capabilities: makima_commands::TargetCapabilities::default(),
             },
-            behavior: makima_lua::EventHandle::disconnected_for_test()
+            behavior: makima_lua::LuaPort::disconnected_for_test()
                 .command_behavior_for_test("deploy", "/deploy"),
             argument_completions: vec![Some(Arc::new(TestLuaCompletion {
-                handle: makima_lua::EventHandle::disconnected_for_test(),
+                handle: makima_lua::LuaPort::disconnected_for_test(),
                 plugin: Arc::from("deploy"),
             })
                 as Arc<dyn makima_commands::CommandCompletion>)],
@@ -630,7 +630,7 @@ fn cd_slash_completion_uses_child_cwd_before_argument_dispatch() {
 fn cd_completion_does_not_hijack_plugin_override() {
     let (tmp, mut app, _backend) = completion_app();
     std::fs::create_dir(tmp.path().join("alpha")).unwrap();
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let _producer = register_test_lua_command(
         &app.command_runtime.registry,
         TestLuaCommand {

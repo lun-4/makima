@@ -1,5 +1,4 @@
-//! Bars, toasts, keymaps and hints: whole snapshots, pushed when they change,
-//! and what the user does to them, sent back.
+//! Bars, toasts, keymaps and hints: whole snapshots, pushed when they change.
 
 use std::future::pending;
 use std::sync::Arc;
@@ -11,7 +10,6 @@ use makima_protocol::{key, status};
 use serde::Serialize;
 
 use super::encode_notification;
-use crate::api::ui::toast::ToastEvent;
 use crate::published::Published;
 use crate::{
     BarReader, BarSnapshot, HintReader, HintSnapshot, KeymapReader, KeymapSnapshot, ToastReader,
@@ -36,13 +34,6 @@ impl Surfaces {
             toasts: ToastReader::empty(),
         }
     }
-}
-
-/// What the user did to a bar item, or what became of a toast on screen.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SurfaceEvent {
-    BarClick { handle: u32 },
-    Toast { id: u32, event: ToastEvent },
 }
 
 pub(super) trait Snapshot: Send + Sync + 'static {

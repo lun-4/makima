@@ -46,7 +46,7 @@ fn start(id: &str, tool: &str) -> ToolStartEvent {
 fn panel_with_tools(ids: &[(&str, &'static str)]) -> MessagesPanel {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     for &(id, tool) in ids {
@@ -107,7 +107,7 @@ fn a_running_tool_hints_the_background_key_until_it_moves() {
 fn tool_done_updates_start_status(is_error: bool, expected: ToolStatus) {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(start("t1", "bash"));
@@ -135,7 +135,7 @@ fn tool_done_updates_start_status(is_error: bool, expected: ToolStatus) {
 fn tool_done_sets_annotation(tool: &'static str, output: ToolOutput, expected: Option<&str>) {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(start("t1", tool));
@@ -156,7 +156,7 @@ fn tool_done_sets_annotation(tool: &'static str, output: ToolOutput, expected: O
 fn tool_done_annotation_merge(output: &str, expected: Option<&str>) {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     let mut event = start("t1", BASH_TOOL_NAME);
@@ -189,7 +189,7 @@ fn grep_output(n_files: usize) -> ToolOutput {
 fn tool_done_grep_shows_matches() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(start("t1", GREP_TOOL_NAME));
@@ -211,7 +211,7 @@ fn tool_done_grep_shows_matches() {
 fn tool_start_flushes_streaming_text() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.streaming_text.set_buffer("partial response");
@@ -227,7 +227,7 @@ fn tool_start_flushes_streaming_text() {
 fn thinking_delta_separate_from_text() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.thinking_delta("reasoning");
@@ -245,7 +245,7 @@ fn thinking_delta_separate_from_text() {
 fn thinking_block_end_starts_new_block() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.thinking_delta("first");
@@ -264,7 +264,7 @@ fn thinking_block_end_starts_new_block() {
 fn scroll_up_pins_viewport_during_streaming() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.streaming_text.set_buffer(&"a\n".repeat(30));
@@ -448,7 +448,7 @@ fn task_markdown_table_fits_the_transcript(tool: &str) {
 fn ctrl_d_to_bottom_re_enables_auto_scroll() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.streaming_text.set_buffer(&"a\n".repeat(30));
@@ -469,7 +469,7 @@ fn ctrl_d_to_bottom_re_enables_auto_scroll() {
 fn unknown_tool_id_is_noop() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_output("ghost", "data");
@@ -539,7 +539,7 @@ fn has_scrollbar_thumb(terminal: &ratatui::Terminal<TestBackend>) -> bool {
 fn scrollbar_visibility(line_count: usize, expected: bool) {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel
@@ -621,7 +621,7 @@ fn bash_code_start(panel: &mut MessagesPanel, id: &str, code: &str) {
 fn bash_live_output_with_code_input() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     bash_code_start(&mut panel, "t1", "echo hello");
@@ -686,7 +686,7 @@ fn thinking_animates_only_while_it_is_on_screen(thinking_lines: i64) -> Cadence 
     };
     let mut panel = MessagesPanel::new(
         config,
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
 
@@ -725,7 +725,7 @@ fn cadence_while_a_tool_is_in_progress(text_streaming: bool) -> Cadence {
 fn splash_stops_driving_cadence_once_a_message_exists() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     assert_eq!(
@@ -742,7 +742,7 @@ fn splash_stops_driving_cadence_once_a_message_exists() {
 
 #[test]
 fn settled_splash_one_shot_stays_pending_until_completion_is_polled() {
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let config = UiConfig {
         splash_animation: false,
         ..UiConfig::default()
@@ -763,7 +763,7 @@ fn settled_splash_one_shot_stays_pending_until_completion_is_polled() {
 
 #[test]
 fn settled_splash_resize_forces_fresh_request() {
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let config = UiConfig {
         splash_animation: false,
         ..UiConfig::default()
@@ -811,7 +811,7 @@ fn splash_frame(width: u16, height: u16) -> makima_lua::SplashFrame {
 fn tick_drains_the_highlight_worker() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(start("t1", "read"));
@@ -879,7 +879,7 @@ fn tool_done_after_cancel_in_progress_does_not_underflow() {
 fn selection_freezes_viewport_during_auto_scroll() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.streaming_text.set_buffer(&"a\n".repeat(30));
@@ -912,7 +912,7 @@ fn seg_search(panel: &MessagesPanel, tool_id: &str) -> String {
 fn search_text_grep_result_includes_structured_output() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(start("t1", "grep"));
@@ -934,7 +934,7 @@ fn search_text_grep_result_includes_structured_output() {
 fn search_text_diff_output_includes_hunks() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(start("t1", "edit"));
@@ -961,7 +961,7 @@ fn search_text_diff_output_includes_hunks() {
 fn search_text_bash_with_code_input() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     bash_code_start(&mut panel, "t1", "echo hello");
@@ -984,7 +984,7 @@ fn search_text_includes_role_prefix() {
     let md = "# Heading\n\nSome **bold** text";
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.push(DisplayMessage::new(DisplayRole::User, "hello".into()));
@@ -1048,7 +1048,7 @@ fn win_view_clamps_a_restored_offset_past_the_end() {
 
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel
@@ -1069,7 +1069,7 @@ fn win_view_clamps_a_restored_offset_past_the_end() {
 fn scroll_clamps_to_max_scroll() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.streaming_text.set_buffer(&"a\n".repeat(15));
@@ -1085,7 +1085,7 @@ fn scroll_clamps_to_max_scroll() {
 fn tool_pending(tool: &str, expected_msgs: usize, expected_in_progress: usize) {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_pending("t1".into(), tool);
@@ -1097,7 +1097,7 @@ fn tool_pending(tool: &str, expected_msgs: usize, expected_in_progress: usize) {
 fn tool_start_upgrades_pending_in_place() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_pending("t1".into(), "bash");
@@ -1152,7 +1152,7 @@ fn make_sel(area: Rect, anchor: (u32, u16), cursor: (u32, u16)) -> Selection {
 fn panel_with_msgs(texts: &[&str], width: u16, height: u16) -> MessagesPanel {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     for &text in texts {
@@ -1190,7 +1190,7 @@ fn extract_skips_out_of_range_segments() {
 fn extract_off_screen_rows_via_temp_buffer() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     let text = (0..20)
@@ -1231,7 +1231,7 @@ fn extract_mixed_fully_enclosed_and_partial() {
 fn extract_partial_col_symmetric(msgs: &[&str], expect_start: &str, expect_end: &str) {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     for &text in msgs {
@@ -1257,7 +1257,7 @@ fn extract_wrapped_no_soft_breaks(template: &str, anchor: (u32, u16)) {
     let msg = template.replace("{L}", &long);
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.push(DisplayMessage::new(DisplayRole::Assistant, msg));
@@ -1276,7 +1276,7 @@ fn extract_wrapped_no_soft_breaks(template: &str, anchor: (u32, u16)) {
 fn extract_partial_last_line_truncated() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.push(DisplayMessage::new(
@@ -1299,7 +1299,7 @@ fn panel_with_long_tool(line_count: usize) -> MessagesPanel {
         .join("\n");
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(ToolStartEvent {
@@ -1329,7 +1329,7 @@ fn panel_with_long_tool(line_count: usize) -> MessagesPanel {
 fn user_annotation_renders_below_message() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.push(DisplayMessage::new(DisplayRole::User, "hello".into()));
@@ -1351,7 +1351,7 @@ fn user_annotation_renders_below_message() {
 fn user_turn_renders_with_lifted_background() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.push(DisplayMessage::new(DisplayRole::User, "hello".into()));
@@ -1423,7 +1423,7 @@ fn restored_result_expands_and_collapses_without_navigation() {
     .remove(0);
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.push(notice);
@@ -1445,7 +1445,7 @@ fn expanding_bottom_result_keeps_the_start_visible() {
     let notice = crate::chat::format_child_result_notice("reviewer", &text, &[], None);
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.push(notice);
@@ -1579,7 +1579,7 @@ fn panel_with_grep_tool(match_count: usize) -> MessagesPanel {
     }];
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(ToolStartEvent {
@@ -1638,7 +1638,7 @@ fn buffer_text(terminal: &ratatui::Terminal<TestBackend>) -> String {
 fn streaming_with_cached_segments_shows_end_on_auto_scroll() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.push(DisplayMessage::new(
@@ -1668,7 +1668,7 @@ fn search_text_includes_truncated_bash_output() {
         .join("\n");
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     bash_code_start(&mut panel, "t1", "echo lines");
@@ -1711,7 +1711,7 @@ fn prev_segment_is_spacer(panel: &MessagesPanel, tool_id: &str) -> bool {
 fn instruction_segment_has_spacer_before_it() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(start("t1", "read"));
@@ -1745,7 +1745,7 @@ fn seg_line_count(panel: &MessagesPanel, tool_id: &str) -> usize {
 fn toggle_instruction_segment_expands_and_collapses() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     let blocks = vec![InstructionBlock {
@@ -1778,7 +1778,7 @@ fn toggle_instruction_segment_expands_and_collapses() {
 fn handle_click_returns_nothing_when_no_segment_at_row() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     render(&mut panel, 80, 24);
@@ -1790,7 +1790,7 @@ fn handle_click_returns_nothing_when_no_segment_at_row() {
 fn handle_click_on_done_tool_records_click_row() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(start("t1", BASH_TOOL_NAME));
@@ -1818,7 +1818,7 @@ fn handle_click_on_done_tool_records_click_row() {
 fn handle_click_on_running_tool_forwards_live_without_recording() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(start("t1", BASH_TOOL_NAME));
@@ -1844,7 +1844,7 @@ fn handle_click_returns_toggled_for_truncated_tool_without_snapshot() {
 fn handle_click_non_tool_segment_returns_nothing() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.push(DisplayMessage::new(
@@ -1863,7 +1863,7 @@ fn tool_done_removes_live_buf_and_snapshots_dirty() {
 
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.register_live_buf("t1".into(), Arc::clone(&buf));
@@ -1896,7 +1896,7 @@ fn second_register_live_buf_replaces_first() {
 
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(start("t1", BASH_TOOL_NAME));
@@ -1917,7 +1917,7 @@ fn second_register_live_buf_replaces_first() {
 #[test_case(false ; "success")]
 #[test_case(true ; "error_finish")]
 fn handle_click_on_watched_tool_sends_click_with_fallback(is_error: bool) {
-    let (eh, probe) = makima_lua::test_support::probed_event_handle();
+    let (eh, probe) = makima_lua::test_support::probed_port();
     let (tx, _rx) = flume::unbounded();
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
@@ -1941,7 +1941,7 @@ fn handle_click_on_watched_tool_sends_click_with_fallback(is_error: bool) {
 fn tool_done_moves_live_buf_to_watched_polled_but_not_animating() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     let buf = finish_with_live_buf(&mut panel, "t1", "before", false);
@@ -1963,7 +1963,7 @@ fn tool_done_moves_live_buf_to_watched_polled_but_not_animating() {
 
 #[test]
 fn watched_fifo_evicts_oldest_which_stops_polling_and_restores_with_recorded_clicks() {
-    let (eh, probe) = makima_lua::test_support::probed_event_handle();
+    let (eh, probe) = makima_lua::test_support::probed_port();
     let (tx, _rx) = flume::unbounded();
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
@@ -2009,7 +2009,7 @@ fn watched_fifo_evicts_oldest_which_stops_polling_and_restores_with_recorded_cli
 
 #[test]
 fn tool_done_without_live_buf_is_not_watched_and_click_restores() {
-    let (eh, probe) = makima_lua::test_support::probed_event_handle();
+    let (eh, probe) = makima_lua::test_support::probed_port();
     let (tx, _rx) = flume::unbounded();
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
@@ -2043,7 +2043,7 @@ fn tool_done_without_live_buf_is_not_watched_and_click_restores() {
 /// the tool stays clickable through the warm path.
 #[test]
 fn cancel_in_progress_retires_live_buf_to_watched() {
-    let (eh, probe) = makima_lua::test_support::probed_event_handle();
+    let (eh, probe) = makima_lua::test_support::probed_port();
     let (tx, _rx) = flume::unbounded();
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
@@ -2090,7 +2090,7 @@ fn cancel_in_progress_retires_live_buf_to_watched() {
 /// snapshot, and later clicks must go through restore.
 #[test]
 fn restore_reply_stops_watching_buf() {
-    let (eh, probe) = makima_lua::test_support::probed_event_handle();
+    let (eh, probe) = makima_lua::test_support::probed_port();
     let (tx, _rx) = flume::unbounded();
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
@@ -2137,7 +2137,7 @@ fn restore_reply_stops_watching_buf() {
 /// mutating the old-theme buf.
 #[test]
 fn rebake_request_stops_watching_buf() {
-    let (eh, probe) = makima_lua::test_support::probed_event_handle();
+    let (eh, probe) = makima_lua::test_support::probed_port();
     let (tx, _rx) = flume::unbounded();
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
@@ -2160,7 +2160,7 @@ fn live_buf_streams_across_clean_polls() {
     let buf = Arc::new(makima_agent::SharedBuf::new());
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(start("t1", BASH_TOOL_NAME));
@@ -2182,7 +2182,7 @@ fn live_buf_streams_across_clean_polls() {
 fn tool_done_without_live_buf_preserves_existing_snapshot() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(start("t1", BASH_TOOL_NAME));
@@ -2214,7 +2214,7 @@ fn tool_done_clean_live_buf_does_not_snapshot() {
 
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.register_live_buf("t1".into(), Arc::clone(&buf));
@@ -2246,7 +2246,7 @@ const SUPERSEDED_DROP_MSG: &str =
 fn bash_tool_with_snapshot(id: &str) -> MessagesPanel {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(start(id, BASH_TOOL_NAME));
@@ -2325,7 +2325,7 @@ const REBAKE_NOOP_MSG: &str = "rebake without channel must be a no-op (no reques
 fn tool_start_propagates_raw_input(pre_pending: bool) {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     if pre_pending {
@@ -2352,7 +2352,7 @@ fn tool_start_propagates_raw_input(pre_pending: bool) {
 fn header_snapshot_stamps_gen_on_top_level() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(start("t1", BASH_TOOL_NAME));
@@ -2367,7 +2367,7 @@ fn header_snapshot_stamps_gen_on_top_level() {
 fn live_snapshot_uses_panel_generation() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(start("t1", BASH_TOOL_NAME));
@@ -2398,7 +2398,7 @@ fn hide_collapses_streaming_thinking() {
             thinking_lines: 0,
             ..UiConfig::default()
         },
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel
@@ -2431,7 +2431,7 @@ fn hide_click_expands_streaming_thinking() {
             thinking_lines: 0,
             ..UiConfig::default()
         },
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.streaming_thinking.set_buffer("secret reasoning");
@@ -2461,7 +2461,7 @@ fn hide_keeps_cached_thinking_as_indicator() {
             thinking_lines: 0,
             ..UiConfig::default()
         },
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.thinking_delta("reasoning here");
@@ -2497,7 +2497,7 @@ fn full_config_renders_streaming_thinking() {
             thinking_lines: -1,
             ..UiConfig::default()
         },
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.streaming_thinking.set_buffer("visible reasoning");
@@ -2516,7 +2516,7 @@ fn hide_cached_thinking_persists_as_indicator() {
             thinking_lines: 0,
             ..UiConfig::default()
         },
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     let lines: Vec<String> = (1..=7).map(|n| format!("cached line {n}")).collect();
@@ -2554,7 +2554,7 @@ fn hide_cached_thinking_click_expands() {
             thinking_lines: 0,
             ..UiConfig::default()
         },
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.thinking_delta("hidden cached reasoning");
@@ -2584,7 +2584,7 @@ fn stream_reset_clears_thinking_expand_state() {
             thinking_lines: 0,
             ..UiConfig::default()
         },
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.streaming_thinking.set_buffer("secret reasoning");
@@ -2622,7 +2622,7 @@ fn live_click_toggles_and_preserves_state_through_flush(thinking_lines: i64) {
             thinking_lines,
             ..UiConfig::default()
         },
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel
@@ -2650,7 +2650,7 @@ fn global_thinking_actions_apply_to_current_and_future_blocks() {
             thinking_lines: 0,
             ..UiConfig::default()
         },
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.thinking_delta("first");
@@ -2684,7 +2684,7 @@ fn collapsed_tail_shows_last_rows_live_and_settled() {
             thinking_lines: 2,
             ..UiConfig::default()
         },
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel
@@ -2708,7 +2708,7 @@ fn expanding_thinking_keeps_clicked_block_visible(live: bool) {
             thinking_lines: 0,
             ..UiConfig::default()
         },
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel
@@ -2756,7 +2756,7 @@ fn stale_height_keeps_the_old_width_but_drawn_height_does_not() {
 fn copy_after_resize_keeps_offscreen_text() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     let body = "x".repeat(60);
@@ -2787,7 +2787,7 @@ fn copy_after_resize_keeps_offscreen_text() {
 fn resize_reflows_only_viewport_segments() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     // 30 messages, each ~60 chars beyond the label — enough to exceed
@@ -2855,7 +2855,7 @@ fn msg_seg_text(panel: &MessagesPanel, msg_idx: usize) -> String {
 fn reflow_rebuilds_collapsed_thinking_instead_of_only_stamping() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.thinking_lines = 0;
@@ -2886,7 +2886,7 @@ fn reflow_rebuilds_collapsed_thinking_instead_of_only_stamping() {
 fn reflow_runs_without_a_width_or_scroll_change() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     for i in 0..5 {
@@ -2911,7 +2911,7 @@ fn reflow_runs_without_a_width_or_scroll_change() {
 fn resize_reflows_tool_segment_and_keeps_instruction_segment() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(start("t1", "read"));
@@ -2952,7 +2952,7 @@ fn resize_reflows_tool_segment_and_keeps_instruction_segment() {
 fn big_widen_keeps_no_stale_segment_in_the_viewport() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     for i in 0..40 {
@@ -2995,7 +2995,7 @@ fn resize_low_in_a_tall_segment_leaves_no_stale_segment_in_the_viewport() {
 
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     let tall = (0..TALL_LINES)
@@ -3039,7 +3039,7 @@ fn resize_low_in_a_tall_segment_leaves_no_stale_segment_in_the_viewport() {
 fn anchored_resize_keeps_the_topmost_visible_segment() {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     for i in 0..40 {
@@ -3118,7 +3118,7 @@ fn theme_switch_repaints_highlighted_code() {
     provider.install("dracula").unwrap();
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::clone(&provider),
     );
     panel.tool_start(start("t1", "read"));
@@ -3214,14 +3214,14 @@ fn plugin_labels_render_and_select_by_display_width() {
             ..Default::default()
         })
         .unwrap();
-    let mut labels = MessageLabels::new(host.event_handle());
+    let mut labels = MessageLabels::new(host.event_handle().into());
     labels.observe(&Arc::new(journal.snapshot()));
     let mut panel = MessagesPanel::new(
         UiConfig {
             copy_markdown: false,
             ..UiConfig::default()
         },
-        host.event_handle(),
+        host.event_handle().into(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.push(labelled(DisplayRole::Assistant, LABELLED_TEXT, Some(1)));

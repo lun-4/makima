@@ -41,7 +41,6 @@ use crate::runtime::{
 };
 use crate::splash::{SPLASH_PULL_TIMEOUT, SplashFrame, SplashPull};
 use crate::ui_sink::HostUi;
-use crate::wire::SurfaceEvent;
 use makima_agent::agent::PromptSlotSource;
 use makima_agent::prompt::ResolvedSlots;
 #[cfg(debug_assertions)]
@@ -574,7 +573,6 @@ impl PluginHost {
             tools: Arc::clone(&self.registry),
             session_options: self.inner.session_options.clone(),
             views: self.inner.views.clone(),
-            surface_events: None,
             #[cfg(debug_assertions)]
             command_generations: Arc::clone(&self.inner.command_generations),
         }
@@ -625,9 +623,6 @@ pub struct EventHandle {
     pub(crate) tools: Arc<ToolRegistry>,
     pub(crate) session_options: SessionOptionCatalog,
     pub(crate) views: FrontendViewStore,
-    /// Where bar clicks and toast events go instead of straight to the host,
-    /// for a frontend behind the worker protocol.
-    pub(crate) surface_events: Option<flume::Sender<SurfaceEvent>>,
     #[cfg(debug_assertions)]
     pub(crate) command_generations: Arc<Mutex<CommandGenerationMap>>,
 }
@@ -846,24 +841,12 @@ impl EventHandle {
 
     /// Runs the `on_click` of the bar item with {id}.
     pub fn click_region(&self, id: u32) {
-        self.report(SurfaceEvent::BarClick { handle: id });
+        self.post(Request::ClickRegion { id });
     }
 
     /// Reports that toast {id} was dismissed or that its timer ran out.
     pub fn toast_event(&self, id: u32, event: ToastEvent) {
-        self.report(SurfaceEvent::Toast { id, event });
-    }
-
-    pub(crate) fn report(&self, event: SurfaceEvent) {
-        if let Some(client) = &self.surface_events {
-            // A client that is gone has nothing on screen to report about.
-            let _ = client.send(event);
-            return;
-        }
-        self.post(match event {
-            SurfaceEvent::BarClick { handle } => Request::ClickRegion { id: handle },
-            SurfaceEvent::Toast { id, event } => Request::ToastEvent { id, event },
-        });
+        self.post(Request::ToastEvent { id, event });
     }
 
     /// Hands a host {notice} about session {session_id} to `makima.notify`.
@@ -978,20 +961,19 @@ impl EventHandle {
         elapsed_secs: f32,
         fade: f32,
     ) -> Option<flume::Receiver<Option<SplashFrame>>> {
-        if self.lanes.tx.is_disconnected() && self.lanes.prio_tx.is_disconnected() {
-            return None;
-        }
         let (reply_tx, reply_rx) = flume::bounded(1);
-        self.lanes
-            .splash_frames
-            .submit(SplashFrameRequest {
-                width,
-                height,
-                elapsed_secs,
-                fade,
-                reply: reply_tx,
-            })
-            .then_some(reply_rx)
+        self.submit_splash_frame(SplashFrameRequest {
+            width,
+            height,
+            elapsed_secs,
+            fade,
+            reply: reply_tx,
+        })
+        .then_some(reply_rx)
+    }
+
+    pub(crate) fn submit_splash_frame(&self, request: SplashFrameRequest) -> bool {
+        !self.is_disconnected() && self.lanes.splash_frames.submit(request)
     }
 
     /// Blocking compatibility wrapper around [`Self::request_splash_frame`].

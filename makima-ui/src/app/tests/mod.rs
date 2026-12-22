@@ -131,7 +131,7 @@ fn build_app(dir: StateDir, writer: Option<SessionWriter>) -> App {
 fn build_app_with_handle(
     dir: StateDir,
     writer: Option<SessionWriter>,
-    handle: makima_lua::EventHandle,
+    handle: makima_lua::LuaPort,
 ) -> App {
     build_app_with_full(
         dir,
@@ -151,14 +151,14 @@ fn build_app_with_registry(
         dir,
         writer,
         registry,
-        makima_lua::EventHandle::disconnected_for_test(),
+        makima_lua::LuaPort::disconnected_for_test(),
         UiConfig::default(),
     )
 }
 
 #[derive(Clone)]
 struct TestLuaCompletion {
-    handle: makima_lua::EventHandle,
+    handle: makima_lua::LuaPort,
     plugin: Arc<str>,
 }
 
@@ -191,7 +191,11 @@ impl makima_commands::CommandCompletion for TestLuaCompletion {
                 .map(|kind| kind.type_name().to_owned()),
             preceding_arguments: context.preceding_arguments.clone(),
         };
-        let Some(rx) = self.handle.collect_command_argument_items(context, cancel) else {
+        let Some(rx) = self
+            .handle
+            .host_for_test()
+            .collect_command_argument_items(context, cancel)
+        else {
             return Box::pin(async { Ok(Vec::new()) });
         };
         Box::pin(async move {
@@ -236,7 +240,7 @@ impl makima_commands::CommandCompletion for TestLuaCompletion {
                 (makima_lua::CommandArgumentLifecycle::Cancel, None)
             }
         };
-        self.handle.command_argument_lifecycle(
+        self.handle.host_for_test().command_argument_lifecycle(
             makima_lua::CommandArgumentContext {
                 command: Arc::clone(&context.invoked_name),
                 plugin: Arc::clone(&self.plugin),
@@ -265,7 +269,7 @@ impl makima_commands::CommandCompletion for TestLuaCompletion {
 }
 
 struct TestLuaCommand {
-    handle: makima_lua::EventHandle,
+    handle: makima_lua::LuaPort,
     name: Arc<str>,
     plugin: Arc<str>,
     max_args: Option<usize>,
@@ -390,7 +394,7 @@ fn build_app_with_full(
     dir: StateDir,
     writer: Option<SessionWriter>,
     registry: makima_commands::CommandRegistry,
-    handle: makima_lua::EventHandle,
+    handle: makima_lua::LuaPort,
     ui: UiConfig,
 ) -> App {
     build_app_in(Path::new("/tmp/test"), dir, writer, registry, handle, ui)
@@ -401,7 +405,7 @@ fn build_app_in(
     dir: StateDir,
     writer: Option<SessionWriter>,
     registry: makima_commands::CommandRegistry,
-    handle: makima_lua::EventHandle,
+    handle: makima_lua::LuaPort,
     ui: UiConfig,
 ) -> App {
     // `App::new` prepares under `ForbidStoreCalls`, which only a
@@ -454,7 +458,7 @@ fn build_app_in(
 fn app_with_custom_commands(commands: &[CustomCommand]) -> App {
     let dir = StateDir::from_path(env::temp_dir());
     let model = test_model();
-    let handle = makima_lua::EventHandle::disconnected_for_test();
+    let handle = makima_lua::LuaPort::disconnected_for_test();
     let command_runtime = Arc::new(crate::command_runtime::CommandRuntime::new_for_test(
         commands,
         makima_commands::CommandRegistry::new(),
@@ -1207,7 +1211,7 @@ fn lifecycle_app() -> (
     makima_commands::Producer,
 ) {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let registry = makima_commands::CommandRegistry::new();
     let producer = register_test_lua_command(
         &registry,
@@ -1811,7 +1815,7 @@ fn copy_tui_fixture() -> CopyTuiFixture {
         dir,
         None,
         registry,
-        handle,
+        handle.into(),
         UiConfig::default(),
     );
     assert_eq!(app.focused_cwd(), root.path());
@@ -2268,7 +2272,7 @@ fn install_override(
             plugin: Arc::from("test-plugin"),
             id: OVERRIDE_ID,
         }]);
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     app.lua_event_handle = handle;
     probe
 }
@@ -2323,7 +2327,7 @@ const FINISHED_TASK_ID: &str = "task-finished";
 const UNFINISHED_TASK_ID: &str = "task-unfinished";
 
 /// An app whose cwd points at a fresh temp dir, so walk results are
-/// deterministic no matter the machine. The `EventHandle` is backed by an
+/// deterministic no matter the machine. The `LuaPort` is backed by an
 /// in-memory completion store so `@` sources/expanders work without a plugin
 /// host; the store handle is returned so tests can seed it.
 fn completion_app() -> (
@@ -2333,7 +2337,7 @@ fn completion_app() -> (
 ) {
     let tmp = TempDir::new().unwrap();
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, backend) = makima_lua::test_support::event_handle_with_completion();
+    let (handle, backend) = makima_lua::test_support::port_with_completion();
     let app = build_app_in(
         tmp.path(),
         dir,

@@ -100,9 +100,9 @@ use makima_domain::add_cost;
 use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
 use makima_lua::orchestration::PinnedCommandTarget;
 use makima_lua::{
-    BarReader, BarSnapshot, BuiltinAction, CompletionCtx, EventHandle, FloatConfig, HintReader,
-    HintSnapshot, ItemSpec, KeymapReader, Split, ToastEntry, ToastEvent, ToastReader,
-    ToastSnapshot, WinCommand, WinEvent, WinView, normalize_key,
+    BarReader, BarSnapshot, BuiltinAction, CompletionCtx, FloatConfig, HintReader, HintSnapshot,
+    ItemSpec, KeymapReader, LuaPort, Split, ToastEntry, ToastEvent, ToastReader, ToastSnapshot,
+    WinCommand, WinEvent, WinView, normalize_key,
 };
 #[cfg(test)]
 use makima_providers::Model;
@@ -513,7 +513,7 @@ pub struct App {
     pub(crate) coordinator: Option<makima_agent::session::coordinator::SessionCoordinatorHandle>,
     pub(crate) model_policy: Arc<ModelPolicy>,
     providers: Arc<ProviderRegistry>,
-    pub(crate) lua_event_handle: EventHandle,
+    pub(crate) lua_event_handle: LuaPort,
     tool_filter: ToolFilter,
     pub(super) keymap_reader: KeymapReader,
     pub(super) hint_reader: HintReader,
@@ -604,7 +604,7 @@ impl App {
         ui_config: UiConfig,
         input_history_size: usize,
         permissions: Arc<PermissionManager>,
-        lua_event_handle: EventHandle,
+        lua_event_handle: LuaPort,
         model_policy: Arc<ModelPolicy>,
         providers: Arc<ProviderRegistry>,
         theme_provider: Arc<dyn ThemesProvider>,
@@ -777,7 +777,7 @@ impl App {
         ui_config: UiConfig,
         input_history_size: usize,
         permissions: Arc<PermissionManager>,
-        lua_event_handle: EventHandle,
+        lua_event_handle: LuaPort,
         model_policy: Arc<ModelPolicy>,
         theme_provider: Arc<dyn ThemesProvider>,
         command_runtime: Arc<CommandRuntime>,
@@ -3295,7 +3295,7 @@ impl App {
         }
 
         if let Some(root) = &self.root_agent {
-            makima_lua::agent_autocmd::dispatch(&self.lua_event_handle, root, &envelope);
+            self.lua_event_handle.dispatch_envelope(root, &envelope);
         }
 
         let subagent_id = envelope

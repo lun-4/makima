@@ -116,9 +116,16 @@ const NON_PROVIDER_HOST_VALUES: &[&str] = &[
     "https://api.github.com/repos/lun-4/makima/releases/latest",
 ];
 const URL_SCHEMES: &[&str] = &["https://", "http://"];
+/// The live plugin host handle. The TUI calls `LuaPort` instead, whose calls
+/// cross the worker protocol or are named in `InProcessCall`.
+const HOST_HANDLE_TYPE: &str = "EventHandle";
 const PLUGIN_BUNDLE_CRATE: &str = "makima-plugins";
 const ROOT_MANIFEST: &str = "Cargo.toml";
 const SHARED_CORDIS_CRATES: &[&str] = &["cordis-graph", "luau-check", "luau-host"];
+const CORDIS_CRATES: &[&str] = &["cordis-graph", "cordis-runtime"];
+const LUA_CRATES: &[&str] = &["mlua", "luau-host", "luau-check", "makima-lua"];
+const MAKIMA_LUA_MANIFEST: &str = "makima-lua/Cargo.toml";
+const UKAI_CRATE_PREFIX: &str = "ukai-";
 const PROTOCOL_MANIFEST: &str = "makima-protocol/Cargo.toml";
 const DOMAIN_CRATE: &str = "makima-domain";
 const WORKSPACE_CRATE_PREFIX: &str = "makima-";
@@ -447,6 +454,20 @@ fn rust_frontends_do_not_own_bar_presentation() {
 }
 
 #[test]
+fn makima_ui_reaches_the_plugin_host_only_through_its_port() {
+    for source in production_sources(&["makima-ui/src"]).expect(SOURCE_SCAN_ERROR) {
+        assert!(
+            !source
+                .identifiers
+                .iter()
+                .any(|name| name == HOST_HANDLE_TYPE),
+            "{} names the live `{HOST_HANDLE_TYPE}`; call `LuaPort`",
+            source.path.display()
+        );
+    }
+}
+
+#[test]
 fn acp_is_command_agnostic_proxy() {
     for source in production_sources(&["makima-acp/src"]).expect(SOURCE_SCAN_ERROR) {
         let path = source.path.to_string_lossy();
@@ -616,6 +637,31 @@ fn shared_cordis_crates_depend_on_no_workspace_crate() {
                 "{name} depends on the workspace crate {dependency}"
             );
         }
+    }
+}
+
+#[test]
+fn cordis_knows_no_lua() {
+    for name in CORDIS_CRATES {
+        let manifest = fs::read_to_string(format!("{name}/Cargo.toml")).unwrap();
+        for dependency in production_dependencies(&manifest) {
+            assert!(
+                !LUA_CRATES.contains(&dependency.as_str()),
+                "{name} depends on {dependency}"
+            );
+        }
+    }
+}
+
+/// Workers run makima plugins and the daemon runs ukai plugins, never one VM for both.
+#[test]
+fn makima_lua_depends_on_no_ukai_crate() {
+    let manifest = fs::read_to_string(MAKIMA_LUA_MANIFEST).unwrap();
+    for dependency in production_dependencies(&manifest) {
+        assert!(
+            !dependency.starts_with(UKAI_CRATE_PREFIX),
+            "makima-lua depends on {dependency}"
+        );
     }
 }
 

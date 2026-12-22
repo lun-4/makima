@@ -4,18 +4,24 @@
 //! frontend cannot tell the two apart.
 //! [`Loopback`] runs both in one process, over the real JSON line codec.
 
+mod call;
 mod client;
 mod convert;
+mod port;
+#[cfg(test)]
+mod port_tests;
 mod surface;
 #[cfg(test)]
 mod surface_tests;
 #[cfg(test)]
 mod tests;
+mod views;
 mod worker;
 
 use std::convert::Infallible;
 use std::future::pending;
 use std::path::PathBuf;
+use std::time::Duration;
 use std::{io, thread};
 
 use futures::future::LocalBoxFuture;
@@ -28,13 +34,18 @@ use makima_protocol::rpc::{
 use serde::Serialize;
 
 use crate::{EventHandle, PluginHost, ToastReader, UiAction};
+use call::InProcessCall;
 use client::Client;
-pub(crate) use surface::SurfaceEvent;
+pub use port::LuaPort;
 pub use surface::Surfaces;
 use surface::{Pushed, pushed};
+use views::Attached;
+pub use views::FrontendSession;
 use worker::Worker;
 
 const THREAD_NAME: &str = "ui-wire";
+/// Bounds the wait for a worker that is still writing an edited file.
+const DETACH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Waits that live as long as the side that started them.
 type Tasks<T> = FuturesUnordered<LocalBoxFuture<'static, T>>;
@@ -46,7 +57,26 @@ enum Packet {
     InProcess(InProcess),
 }
 
-/// Everything that still skips the protocol because worker and client share a
+/// What a client hands its worker.
+enum ClientPacket {
+    /// One encoded protocol message.
+    Line {
+        line: String,
+        attached: Option<Attached>,
+    },
+    InProcess(Box<InProcessCall>),
+}
+
+impl From<String> for ClientPacket {
+    fn from(line: String) -> Self {
+        Self::Line {
+            line,
+            attached: None,
+        }
+    }
+}
+
+/// Everything the worker sends that still skips the protocol because the two share a
 /// process. It shares the channel with the encoded messages, so nothing
 /// overtakes. This has to be empty before the two can split.
 enum InProcess {
@@ -94,16 +124,28 @@ impl From<&PluginHost> for HostEnd {
 }
 
 /// Runs a host's UI through the worker protocol inside this process.
-/// Dropping it disconnects the client, which fails every open request with
-/// `NO_UI_ERR`, and every later one at once.
+/// Dropping it disconnects the client: the host still gets every call made so
+/// far, then every open request fails with `NO_UI_ERR`, and every later one at
+/// once.
 ///
 /// Each loopback has readers of its own, so nothing of an earlier host can
 /// show up in them.
 pub struct Loopback {
     actions: flume::Receiver<UiAction>,
     surfaces: Surfaces,
-    surface_events: flume::Sender<SurfaceEvent>,
-    _attached: flume::Sender<Infallible>,
+    port: LuaPort,
+    attached: Option<flume::Sender<Infallible>>,
+    /// Closes once the worker is done with the client.
+    finished: flume::Receiver<Infallible>,
+}
+
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        self.attached.take();
+        if let Err(flume::RecvTimeoutError::Timeout) = self.finished.recv_timeout(DETACH_TIMEOUT) {
+            tracing::warn!("the worker did not let go of the UI in time");
+        }
+    }
 }
 
 impl Loopback {
@@ -116,6 +158,8 @@ impl Loopback {
         let (to_ui, actions) = flume::unbounded();
         let (attached, detached) = flume::bounded(0);
         let (caught_up, ready) = flume::bounded(1);
+        let (serving, finished) = flume::bounded(0);
+        let shared = host.events.clone();
         thread::Builder::new()
             .name(THREAD_NAME.into())
             .spawn(move || {
@@ -125,16 +169,22 @@ impl Loopback {
                     if let Err(error) = greet(&mut worker, &mut client).await {
                         tracing::error!(%error, "first snapshots did not cross");
                     }
-                    let _ = caught_up.send((client.surfaces(), client.surface_events()));
-                    join!(worker.serve(), client.serve())
+                    let _ = caught_up.send((client.surfaces(), client.port(shared)));
+                    let worker = async {
+                        let actions = worker.converse().await;
+                        drop(serving);
+                        worker::decline(actions).await;
+                    };
+                    join!(worker, client.serve())
                 });
             })?;
-        let (surfaces, surface_events) = ready.recv().map_err(io::Error::other)?;
+        let (surfaces, port) = ready.recv().map_err(io::Error::other)?;
         Ok(Self {
             actions,
             surfaces,
-            surface_events,
-            _attached: attached,
+            port,
+            attached: Some(attached),
+            finished,
         })
     }
 
@@ -146,13 +196,8 @@ impl Loopback {
         self.surfaces.clone()
     }
 
-    /// {host} for this frontend: bar clicks and toast events travel as
-    /// protocol messages, everything else still goes to the host directly.
-    pub fn event_handle(&self, host: EventHandle) -> EventHandle {
-        EventHandle {
-            surface_events: Some(self.surface_events.clone()),
-            ..host
-        }
+    pub fn port(&self) -> LuaPort {
+        self.port.clone()
     }
 }
 

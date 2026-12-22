@@ -5,9 +5,7 @@ use crate::components::toasts::{
 };
 use crate::theme;
 use makima_agent::SnapshotLine;
-use makima_lua::test_support::{
-    RequestProbe, ToastWriterHandle, probed_event_handle, toast_writer_pair,
-};
+use makima_lua::test_support::{RequestProbe, ToastWriterHandle, probed_port, toast_writer_pair};
 use makima_lua::{BarRow, BarScope, NoticeLevel, ToastEntry, ToastEvent, ToastScope, ToastSpec};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -71,7 +69,7 @@ fn show_toasts(app: &mut App, entries: Vec<ToastEntry>) -> ToastWriterHandle {
 }
 
 fn probed_app() -> (App, RequestProbe) {
-    let (handle, probe) = probed_event_handle();
+    let (handle, probe) = probed_port();
     let mut app = build_app_with_handle(StateDir::from_path(env::temp_dir()), None, handle);
     bind_root(&mut app, parked_root());
     (app, probe)

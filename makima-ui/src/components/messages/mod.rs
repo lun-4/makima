@@ -44,7 +44,7 @@ use makima_agent::{
     AgentId, AgentRef, BufferSnapshot, EventSender, ImageSource, InstructionBlock, NO_FILES_FOUND,
     SharedBuf, ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
-use makima_lua::{EventHandle, MessageLabel, WARM_TOOL_CAP, WinView};
+use makima_lua::{LuaPort, MessageLabel, WARM_TOOL_CAP, WinView};
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -113,7 +113,7 @@ pub struct MessagesPanel {
     /// warm cache.
     watched_bufs: VecDeque<(String, Arc<SharedBuf>)>,
     tool_output_lines: ToolOutputLines,
-    lua_event_handle: EventHandle,
+    lua_event_handle: LuaPort,
     restore_event_tx: Option<EventSender>,
     restore_target: Option<AgentRef>,
     copy_markdown: bool,
@@ -154,7 +154,7 @@ pub struct MessagesPanel {
 impl MessagesPanel {
     pub fn new(
         ui_config: UiConfig,
-        lua_event_handle: EventHandle,
+        lua_event_handle: LuaPort,
         provider: Arc<dyn ThemesProvider>,
     ) -> Self {
         let thinking = thinking_style();

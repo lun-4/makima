@@ -147,7 +147,7 @@ fn tick_error_expiry(age: Duration, expect_error: bool) {
 
 #[test]
 fn slow_splash_renderer_does_not_block_tick_or_input() {
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let dir = StateDir::from_path(env::temp_dir());
     let mut app = build_app_with_handle(dir, None, handle);
     rendered(&mut app);
@@ -175,7 +175,7 @@ fn slow_splash_renderer_does_not_block_tick_or_input() {
 
 #[test]
 fn test_splash_lifecycle_events() {
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let dir = StateDir::from_path(env::temp_dir());
     let mut app = build_app_with_handle(dir, None, handle);
 
@@ -208,7 +208,7 @@ fn test_splash_survives_reset_to_empty_session() {
     let (handle, _guard) =
         makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["splashes_default"]);
     let dir = StateDir::from_path(env::temp_dir());
-    let mut app = build_app_with_handle(dir, None, handle.clone());
+    let mut app = build_app_with_handle(dir, None, handle.clone().into());
     app.main_chat().advance_splash_past_fade();
     let deadline = Instant::now() + SETTLE_TIMEOUT;
     while !next_splash_text(&mut app).contains(SPLASH_LOGO) {
@@ -251,7 +251,7 @@ fn test_splash_off_settles_idle() {
     // A still splash only ever animates during its entry fade; after that the
     // cadence is IDLE and no frame is owed. Use a disconnected handle so this
     // test is about the cadence/tick, not host behavior.
-    let (handle, _guard) = (makima_lua::EventHandle::disconnected_for_test(), ());
+    let (handle, _guard) = (makima_lua::LuaPort::disconnected_for_test(), ());
     let dir = StateDir::from_path(env::temp_dir());
     let ui = UiConfig {
         splash_animation: false,
@@ -288,7 +288,7 @@ fn test_splash_still_repulls_once_on_version_change() {
         dir,
         None,
         makima_commands::CommandRegistry::new(),
-        handle,
+        handle.into(),
         ui,
     );
     let latest = LatestVersion::isolated();

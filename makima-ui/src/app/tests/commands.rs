@@ -428,7 +428,7 @@ fn undo_takes_back_an_accepted_argument(accept: KeyCode) {
 #[test]
 fn argument_completion_retains_old_rows_while_request_pending() {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let (registry, _producer) = lua_registry(TestLuaCommand {
         handle: handle.clone(),
         name: Arc::from("/deploy"),
@@ -506,7 +506,7 @@ fn programmatic_overlay_close_cancels_completion_lifecycle_once() {
 #[test]
 fn argument_completion_enter_fills_then_next_enter_executes() {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let (registry, _producer) = lua_registry(TestLuaCommand {
         handle: handle.clone(),
         name: Arc::from("/rename"),
@@ -547,7 +547,7 @@ fn argument_completion_enter_fills_then_next_enter_executes() {
 #[test]
 fn argument_completion_tab_preserves_command_for_next_request() {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let (registry, _producer) = lua_registry_with_commands(vec![
         TestLuaCommand {
             handle: handle.clone(),
@@ -627,7 +627,7 @@ fn argument_completion_tab_preserves_command_for_next_request() {
 #[test]
 fn argument_completion_enter_on_exact_match_executes_immediately() {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let (registry, _producer) = lua_registry(TestLuaCommand {
         handle: handle.clone(),
         name: Arc::from("/rename"),
@@ -1139,7 +1139,7 @@ fn typed_slash_command_executes() {
 #[test]
 fn typed_lua_command_with_args_executes() {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let (registry, _producer) = lua_registry(TestLuaCommand {
         handle: handle.clone(),
         name: Arc::from("/rename"),
@@ -1277,7 +1277,7 @@ fn run_cmdline_keeps_typed_input() {
 #[test]
 fn run_cmdline_unknown_name_errors_without_dispatching() {
     let mut app = test_app();
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     app.lua_event_handle = handle;
 
     let Err(err) = app.run_cmdline("/nope", 0) else {
@@ -1314,7 +1314,7 @@ fn run_cmdline_uses_registry_depth_limit() {
 #[test]
 fn run_cmdline_forwards_depth_to_lua_command() {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let (registry, _producer) = lua_registry(TestLuaCommand {
         handle: handle.clone(),
         name: Arc::from("/Sessions"),

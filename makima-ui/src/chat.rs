@@ -127,7 +127,7 @@ impl Chat {
     pub(crate) fn new(
         name: String,
         ui_config: UiConfig,
-        lua_event_handle: makima_lua::EventHandle,
+        lua_event_handle: makima_lua::LuaPort,
         theme_provider: Arc<dyn ThemesProvider>,
     ) -> Self {
         Self {
@@ -1237,7 +1237,7 @@ mod tests {
         Chat::new(
             "Main".into(),
             UiConfig::default(),
-            makima_lua::EventHandle::disconnected_for_test(),
+            makima_lua::LuaPort::disconnected_for_test(),
             Arc::new(InMemoryThemesProvider::bundled()),
         )
     }
@@ -1420,7 +1420,7 @@ mod tests {
         let mut chat = Chat::new(
             "Main".into(),
             UiConfig::default(),
-            makima_lua::EventHandle::disconnected_for_test(),
+            makima_lua::LuaPort::disconnected_for_test(),
             Arc::new(InMemoryThemesProvider::bundled()),
         );
         chat.handle_event(tool_start("t1", "bash"), None);
@@ -1438,7 +1438,7 @@ mod tests {
         let mut chat = Chat::new(
             "Main".into(),
             UiConfig::default(),
-            makima_lua::EventHandle::disconnected_for_test(),
+            makima_lua::LuaPort::disconnected_for_test(),
             Arc::new(InMemoryThemesProvider::bundled()),
         );
         let dir = tempfile::tempdir().unwrap();
@@ -1463,7 +1463,7 @@ mod tests {
         let mut chat = Chat::new(
             "Main".into(),
             UiConfig::default(),
-            makima_lua::EventHandle::disconnected_for_test(),
+            makima_lua::LuaPort::disconnected_for_test(),
             Arc::new(InMemoryThemesProvider::bundled()),
         );
         let plan_path = Path::new("/plans/123.md");
@@ -1481,7 +1481,7 @@ mod tests {
         let mut chat = Chat::new(
             "Main".into(),
             UiConfig::default(),
-            makima_lua::EventHandle::disconnected_for_test(),
+            makima_lua::LuaPort::disconnected_for_test(),
             Arc::new(InMemoryThemesProvider::bundled()),
         );
         let dir = tempfile::tempdir().unwrap();
@@ -2032,7 +2032,7 @@ mod tests {
         let mut chat = Chat::new(
             "Main".into(),
             UiConfig::default(),
-            makima_lua::EventHandle::disconnected_for_test(),
+            makima_lua::LuaPort::disconnected_for_test(),
             Arc::new(InMemoryThemesProvider::bundled()),
         );
 
@@ -2087,7 +2087,7 @@ mod tests {
         let mut chat = Chat::new(
             "Main".into(),
             UiConfig::default(),
-            makima_lua::EventHandle::disconnected_for_test(),
+            makima_lua::LuaPort::disconnected_for_test(),
             Arc::new(InMemoryThemesProvider::bundled()),
         );
 

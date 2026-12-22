@@ -15,7 +15,7 @@ fn paste_works_regardless_of_status(status: Status) {
 #[test]
 fn ordinary_paste_synchronizes_argument_completion() {
     let dir = StateDir::from_path(env::temp_dir());
-    let handle = makima_lua::EventHandle::disconnected_for_test();
+    let handle = makima_lua::LuaPort::disconnected_for_test();
     let (registry, _producer) = lua_registry(TestLuaCommand {
         handle,
         name: Arc::from("/deploy"),

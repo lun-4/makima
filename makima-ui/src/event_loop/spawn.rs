@@ -21,7 +21,7 @@ use makima_config::{ProjectConfig, SessionDefaults, UiConfig};
 use makima_domain::Timeouts;
 use makima_domain::{ModelPolicy, StoredThinking};
 use makima_lua::orchestration::ModelCatalog;
-use makima_lua::{BarReader, EventHandle, HintReader, KeymapReader, ToastReader};
+use makima_lua::{BarReader, HintReader, KeymapReader, LuaPort, ToastReader};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{Model, ModelId, PreparedProvider, ProviderRegistry};
 use makima_storage::StateDir;
@@ -58,7 +58,7 @@ pub(super) struct SpawnCtx {
     pub(super) hint_reader: HintReader,
     pub(super) bar_reader: BarReader,
     pub(super) toast_reader: ToastReader,
-    pub(super) lua_event_handle: EventHandle,
+    pub(super) lua_event_handle: LuaPort,
     pub(super) mcp_handle: Option<McpHandle>,
     pub(super) mcp_config_errors: McpConfigErrors,
     pub(super) model_slot: Arc<ProviderSlot>,

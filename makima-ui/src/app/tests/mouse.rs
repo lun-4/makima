@@ -9,7 +9,7 @@ const TOP_BAR_TEXT: &str = "TOPBAR";
 #[test]
 fn scrolled_argument_completion_accepts_offscreen_candidate() {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let (registry, _producer) = lua_registry_with_commands(vec![
         TestLuaCommand {
             handle: handle.clone(),
@@ -82,7 +82,7 @@ fn scrolled_argument_completion_accepts_offscreen_candidate() {
 #[test]
 fn click_on_scrolled_palette_runs_command_under_pointer() {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let (registry, _producer) = lua_registry_with_commands(
         (0..40)
             .map(|number| TestLuaCommand {

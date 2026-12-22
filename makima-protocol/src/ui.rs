@@ -149,12 +149,16 @@ pub enum PickerResult {
     Close,
 }
 
-/// What happens while a picker stays open. Its close is the reply.
+/// What happens to a picker besides its answer, which is the reply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PickerEvent {
-    Change { index: usize },
+    Change {
+        index: usize,
+    },
     Timeout,
+    /// The picker is gone, answered or not, and reports nothing further.
+    Done,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

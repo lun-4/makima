@@ -128,7 +128,7 @@ impl App {
             .skip(1)
             .filter(|chat| !chat.is_finished())
             .count();
-        view.tasks_key = key::TASKS.label;
+        view.tasks_key = key::TASKS.label.into();
         view.input_prefix = self.is_bash_input().then_some(InputPrefix::Bash);
         view.restoring = self.restoring.load(Ordering::Relaxed);
         view.closed = false;

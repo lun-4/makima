@@ -18,12 +18,38 @@ macro_rules! mirror_enum {
     };
 }
 
+macro_rules! mirror_struct {
+    ($internal:ident, $wire:ty { $($field:ident),* ; into $($converted:ident),* }) => {
+        impl From<$internal> for $wire {
+            fn from(value: $internal) -> Self {
+                let $internal { $($field,)* $($converted,)* } = value;
+                Self { $($field,)* $($converted: $converted.into(),)* }
+            }
+        }
+
+        impl From<$wire> for $internal {
+            fn from(value: $wire) -> Self {
+                type Wire = $wire;
+                let Wire { $($field,)* $($converted,)* } = value;
+                Self { $($field,)* $($converted: $converted.into(),)* }
+            }
+        }
+    };
+}
+
 mod action;
+mod call;
 mod key;
 mod line;
 mod surface;
+mod view;
 mod window;
 
 pub(super) use action::{list_picker, wire_picker};
+pub(super) use call::{
+    click_row, click_target, clock_format, host_notice, label_request, wire_clock_format,
+    wire_label, wire_notice,
+};
 pub(super) use line::{snapshot_line, wire_lines};
+pub(super) use view::{session_view, wire_agent_view, wire_session_view};
 pub(super) use window::{win_command, wire_event};

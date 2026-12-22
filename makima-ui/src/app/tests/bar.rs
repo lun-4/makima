@@ -2,9 +2,7 @@ use super::*;
 use crate::components::menu::MenuKind;
 use crate::components::split_layout::MIN_CHAT_ROWS;
 use makima_agent::SpanStyle;
-use makima_lua::test_support::{
-    BarWriterHandle, RequestProbe, bar_writer_pair, probed_event_handle,
-};
+use makima_lua::test_support::{BarWriterHandle, RequestProbe, bar_writer_pair, probed_port};
 use makima_lua::{BarEntry, BarItem, BarRow, BarScope, BarSide, BarSpan, BarSpanKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -78,7 +76,7 @@ fn clickable(handle: u32, content: &str, scope: BarScope) -> BarEntry {
 
 /// An app that reports bar clicks to the probe, showing {items}.
 fn probed_bar_app(items: Vec<BarEntry>) -> (App, RequestProbe) {
-    let (handle, probe) = probed_event_handle();
+    let (handle, probe) = probed_port();
     let mut app = build_app_with_handle(StateDir::from_path(env::temp_dir()), None, handle);
     bind_root(&mut app, parked_root());
     show_bar(&mut app, items);

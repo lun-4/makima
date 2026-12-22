@@ -464,7 +464,7 @@ fn submit_prompt_rejects(mk: fn() -> App, text: &str, expected: &str) {
 #[test]
 fn tool_lifecycle_events_name_the_tool() {
     let mut app = streaming_app();
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     app.lua_event_handle = handle;
     let manager = AgentManagerHandle::new(makima_agent::AgentLimits::default()).unwrap();
     app.root_agent = Some(manager.reference(AgentId::generate()));

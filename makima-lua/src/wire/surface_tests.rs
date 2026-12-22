@@ -367,9 +367,7 @@ fn bars_arrive_before_the_acknowledgement_that_names_them() {
 fn bar_clicks_reach_the_host() {
     let host = Host::new();
     let loopback = host.attach();
-    loopback
-        .event_handle(host.events.clone())
-        .click_region(HANDLE);
+    loopback.port().click_region(HANDLE);
     let clicked = poll_until("bar click", || host.probe.try_recv_bar_click());
     assert_eq!(clicked, HANDLE);
 }
@@ -379,9 +377,7 @@ fn bar_clicks_reach_the_host() {
 fn toast_events_reach_the_host(event: ToastEvent) {
     let host = Host::new();
     let loopback = host.attach();
-    loopback
-        .event_handle(host.events.clone())
-        .toast_event(TOAST_ID, event.clone());
+    loopback.port().toast_event(TOAST_ID, event.clone());
     let reported = poll_until("toast event", || host.probe.try_recv_toast_event());
     assert_eq!(reported, (TOAST_ID, event));
 }
@@ -390,7 +386,7 @@ fn toast_events_reach_the_host(event: ToastEvent) {
 fn a_dropped_client_leaves_the_surfaces_for_the_next_one() {
     let host = Host::new();
     let gone = host.attach();
-    let handle = gone.event_handle(host.events.clone());
+    let handle = gone.port();
     drop(gone);
     handle.click_region(HANDLE);
     host.publish_all(NEW);
@@ -421,9 +417,7 @@ fn lua_opens_toasts_only_while_a_client_is_attached() {
     let toast = Arc::clone(&shown.load_full().entries[0]);
     assert_eq!(toast.spec.body, SnapshotLine::plain(TOAST_BODY.into()));
 
-    loopback
-        .event_handle(host.event_handle())
-        .toast_event(toast.id, ToastEvent::Dismissed);
+    loopback.port().toast_event(toast.id, ToastEvent::Dismissed);
     wait_for(&shown.snapshot, |toasts| toasts.entries.is_empty());
 
     drop(loopback);

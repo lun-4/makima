@@ -35,8 +35,9 @@ pub use api::ui::toast::{
     ToastEntry, ToastEvent, ToastReader, ToastScope, ToastSnapshot, ToastSpec,
 };
 pub use api::ui::view::{
-    AgentStatus, AgentView, AgentViewEntry, ContextView, FrontendViewStore, InputPrefix, ModeView,
-    ModelView, RetryView, SessionView, StorageView, ViewSnapshot,
+    AGENT_VIEW_CHANGED, AgentStatus, AgentView, AgentViewEntry, ContextView, FrontendViewStore,
+    InputPrefix, ModeView, ModelView, RetryView, SESSION_VIEW_CHANGED, SessionView, StorageView,
+    ViewSnapshot,
 };
 pub use api::util::command::{
     Anchor, Axis, Border, BuiltinAction, CommandArgumentItem, Dimension, Edge, FloatConfig,
@@ -55,7 +56,7 @@ pub use runtime::{CommandArgumentContext, CommandArgumentLifecycle, RestoreItem,
 pub use splash::{
     SPLASH_PULL_TIMEOUT, SplashFrame, SplashPull, SplashRow, SplashStyle, VersionInfo,
 };
-pub use wire::{Loopback, Surfaces};
+pub use wire::{FrontendSession, Loopback, LuaPort, Surfaces};
 
 pub use api::completion::{
     ActiveAtToken, AtToken, AtTokenStatus, CompletionCtx, ItemSpec, active_at_token,

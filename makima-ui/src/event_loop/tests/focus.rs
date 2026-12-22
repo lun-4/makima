@@ -56,8 +56,8 @@ fn install_expanders(event_loop: &mut EventLoop<'_>) -> makima_lua::PluginHost {
         ),
     )
     .unwrap();
-    event_loop.ctx.lua_event_handle = host.event_handle();
-    event_loop.sessions[0].app.lua_event_handle = host.event_handle();
+    event_loop.ctx.lua_event_handle = host.event_handle().into();
+    event_loop.sessions[0].app.lua_event_handle = host.event_handle().into();
     host
 }
 

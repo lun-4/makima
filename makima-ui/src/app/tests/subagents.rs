@@ -1737,7 +1737,7 @@ fn test_idle_splash_pulls_lua_frame() {
     let (handle, _guard) =
         makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["splashes_default"]);
     let dir = StateDir::from_path(env::temp_dir());
-    let mut app = build_app_with_handle(dir, None, handle);
+    let mut app = build_app_with_handle(dir, None, handle.into());
     rendered(&mut app); // assigns the splash area in view
     // Cadence is SMOOTH at startup so ticks keep pulling; the first frame or
     // two can miss the pull timeout while the Lua JIT warms up, so loop.

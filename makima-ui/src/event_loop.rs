@@ -33,8 +33,8 @@ use makima_domain::id::MakimaId;
 use makima_lua::orchestration::{AgentOrchestration, Discovery, ModelCatalog};
 use makima_lua::ui_sink::UiSink;
 use makima_lua::{
-    BarReader, EventHandle, HintReader, KeymapReader, ProviderUsageInvalidation,
-    ProviderUsageReply, ToastEvent, ToastReader, UiAction,
+    BarReader, HintReader, KeymapReader, LuaPort, ProviderUsageInvalidation, ProviderUsageReply,
+    ToastEvent, ToastReader, UiAction,
 };
 use makima_providers::provider::Provider;
 use makima_providers::{Model, ProviderRegistry};
@@ -246,7 +246,7 @@ pub struct EventLoopParams {
     pub bar_reader: BarReader,
     pub toast_reader: ToastReader,
     pub ui_action_rx: flume::Receiver<UiAction>,
-    pub lua_event_handle: EventHandle,
+    pub lua_event_handle: LuaPort,
     pub model_policy: Arc<ModelPolicy>,
     pub providers: Arc<ProviderRegistry>,
     pub session_defaults: SessionDefaults,

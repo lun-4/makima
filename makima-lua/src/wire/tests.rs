@@ -750,7 +750,7 @@ fn a_diff_that_does_not_fit_waits_for_a_fresh_snapshot(bad: BufferUpdate) {
     settle(&window);
     assert_eq!(*window.buf.read(), lines(&["fresh", "next"]));
 
-    let asked: Vec<String> = from_client.try_iter().collect();
+    let asked: Vec<String> = from_client.try_iter().map(line_of).collect();
     assert_eq!(
         asked,
         [encode_notification(WIN_RESYNC, &json!({ "win": WIN })).unwrap()],
@@ -758,10 +758,17 @@ fn a_diff_that_does_not_fit_waits_for_a_fresh_snapshot(bad: BufferUpdate) {
     );
 }
 
+fn line_of(packet: ClientPacket) -> String {
+    match packet {
+        ClientPacket::Line { line, .. } => line,
+        ClientPacket::InProcess(_) => panic!("{NOT_A_LINE}"),
+    }
+}
+
 /// A worker whose messages the test reads itself.
 struct WorkerProbe {
     from_worker: flume::Receiver<Packet>,
-    to_worker: flume::Sender<String>,
+    to_worker: flume::Sender<ClientPacket>,
 }
 
 impl WorkerProbe {
@@ -802,7 +809,11 @@ fn the_worker_answers_a_resync_with_its_current_lines() {
 
     probe
         .to_worker
-        .send(encode_notification(WIN_RESYNC, &json!({ "win": win })).unwrap())
+        .send(
+            encode_notification(WIN_RESYNC, &json!({ "win": win }))
+                .unwrap()
+                .into(),
+        )
         .unwrap();
     let WindowUpdate { update, .. } = probe.expect(WIN_UPDATE);
     assert_eq!(

@@ -12,8 +12,7 @@ use makima_protocol::buffer::{
     ApplyError, BufferDiff, BufferSnapshot, BufferUpdate, Splice, splice,
 };
 use makima_protocol::method::{
-    BAR, BAR_CLICK, HINTS, KEYMAPS, TOAST, TOAST_EVENT, UI_ACTION, WIN_COMMAND, WIN_EVENT,
-    WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
+    BAR, HINTS, KEYMAPS, TOAST, UI_ACTION, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
 };
 use makima_protocol::rpc::{CodecError, Message, Notification, Request, RequestId, RpcError};
 use makima_protocol::session::{SESSION_REFUSED_CODE, SessionReply};
@@ -27,17 +26,19 @@ use serde_json::from_value;
 use smol::future::or;
 use tempfile::TempDir;
 
+use super::call::PendingAnswer;
 use super::convert::{list_picker, snapshot_line, win_command, wire_event};
-use super::surface::{SurfaceEvent, Surfaces};
+use super::port::{CallInbox, LuaPort, PortMessage};
+use super::surface::Surfaces;
 use super::{
-    InProcess, Packet, Tasks, encode_error, encode_notification, encode_result, next_done,
-    unknown_method,
+    ClientPacket, InProcess, Packet, Tasks, encode_error, encode_notification, encode_result,
+    next_done, unknown_method,
 };
-use crate::{UiAction, WinCommand, WinEvent};
+use crate::{EventHandle, UiAction, WinCommand, WinEvent};
 
 pub(super) struct Client {
     worker: flume::Receiver<Packet>,
-    out: flume::Sender<String>,
+    out: flume::Sender<ClientPacket>,
     ui: flume::Sender<UiAction>,
     /// Closes when the frontend is gone.
     detached: flume::Receiver<Infallible>,
@@ -46,7 +47,9 @@ pub(super) struct Client {
     tasks: Tasks<TaskDone>,
     /// What the UI reads, which this client alone writes.
     surfaces: Surfaces,
-    surface_events: (flume::Sender<SurfaceEvent>, flume::Receiver<SurfaceEvent>),
+    calls: CallInbox,
+    last_request: i64,
+    pending: HashMap<RequestId, PendingAnswer>,
 }
 
 struct ShownWindow {
@@ -73,14 +76,15 @@ enum TaskDone {
 enum Wake {
     Packet(Packet),
     Task(TaskDone),
-    Surface(SurfaceEvent),
+    Port(PortMessage),
+    Detached,
     Disconnected,
 }
 
 impl Client {
     pub(super) fn new(
         worker: flume::Receiver<Packet>,
-        out: flume::Sender<String>,
+        out: flume::Sender<ClientPacket>,
         ui: flume::Sender<UiAction>,
         detached: flume::Receiver<Infallible>,
     ) -> Self {
@@ -93,7 +97,9 @@ impl Client {
             editor_targets: HashMap::new(),
             tasks: Tasks::new(),
             surfaces: Surfaces::empty(),
-            surface_events: flume::unbounded(),
+            calls: CallInbox::new(),
+            last_request: 0,
+            pending: HashMap::new(),
         }
     }
 
@@ -101,8 +107,8 @@ impl Client {
         self.surfaces.clone()
     }
 
-    pub(super) fn surface_events(&self) -> flume::Sender<SurfaceEvent> {
-        self.surface_events.0.clone()
+    pub(super) fn port(&self, shared: EventHandle) -> LuaPort {
+        self.calls.port(shared)
     }
 
     /// Handles what the worker has sent so far, without waiting for more.
@@ -117,7 +123,13 @@ impl Client {
         loop {
             let handled = match self.next_wake().await {
                 Wake::Packet(packet) => self.on_packet(packet).await,
-                Wake::Surface(event) => self.on_surface_event(event),
+                Wake::Port(message) => self.on_port_message(message),
+                Wake::Detached => {
+                    if let Err(error) = self.flush_calls() {
+                        tracing::error!(%error, "last calls did not encode");
+                    }
+                    return;
+                }
                 Wake::Task(TaskDone::Answered(line)) => line.map(|line| self.send(line)),
                 Wake::Task(TaskDone::WindowClosed(win)) => {
                     self.windows.remove(&win);
@@ -137,14 +149,14 @@ impl Client {
             worker,
             detached,
             tasks,
-            surface_events: (_, surface_events),
+            calls,
             ..
         } = self;
         or(
             async {
                 match detached.recv_async().await {
                     Ok(never) => match never {},
-                    Err(_) => Wake::Disconnected,
+                    Err(_) => Wake::Detached,
                 }
             },
             or(
@@ -155,10 +167,7 @@ impl Client {
                         .map_or(Wake::Disconnected, Wake::Packet)
                 },
                 or(async { Wake::Task(next_done(tasks).await) }, async {
-                    surface_events
-                        .recv_async()
-                        .await
-                        .map_or(Wake::Disconnected, Wake::Surface)
+                    calls.next().await.map_or(Wake::Disconnected, Wake::Port)
                 }),
             ),
         )
@@ -167,7 +176,7 @@ impl Client {
 
     /// A worker that is gone shows up as a closed packet channel.
     fn send(&self, line: String) {
-        let _ = self.out.send(line);
+        let _ = self.out.send(line.into());
     }
 
     /// An action the UI is not there to take is dropped with its channels,
@@ -186,20 +195,28 @@ impl Client {
         }
     }
 
-    fn on_surface_event(&self, event: SurfaceEvent) -> Result<(), CodecError> {
-        self.send(match event {
-            SurfaceEvent::BarClick { handle } => {
-                encode_notification(BAR_CLICK, &status::BarClick { handle })?
+    fn on_port_message(&mut self, message: PortMessage) -> Result<(), CodecError> {
+        match message {
+            PortMessage::Call(call) => {
+                let _ = self.out.send(call.into_packet()?);
             }
-            SurfaceEvent::Toast { id, event } => encode_notification(
-                TOAST_EVENT,
-                &status::ToastEventParams {
-                    id,
-                    event: event.into(),
-                },
-            )?,
-        });
+            PortMessage::Request(request) => {
+                self.last_request += 1;
+                let id = RequestId::Number(self.last_request);
+                let (line, answer) = request.encode(id.clone())?;
+                self.pending.insert(id, answer);
+                self.send(line);
+            }
+        }
         Ok(())
+    }
+
+    /// The frontend may report how it ended right before it goes, and plugins
+    /// still hear of it.
+    fn flush_calls(&mut self) -> Result<(), CodecError> {
+        let last: Vec<PortMessage> = self.calls.close().collect();
+        last.into_iter()
+            .try_for_each(|message| self.on_port_message(message))
     }
 
     fn on_in_process(&mut self, packet: InProcess) {
@@ -220,7 +237,10 @@ impl Client {
             Message::Notification(notification) => self.on_notification(notification),
             Message::Request(request) => self.on_request(request).await,
             Message::Response(response) => {
-                tracing::warn!(id = ?response.id, "response to no open request");
+                match response.id.as_ref().and_then(|id| self.pending.remove(id)) {
+                    Some(answer) => answer.resolve(response),
+                    None => tracing::warn!(id = ?response.id, "response to no open request"),
+                }
                 Ok(())
             }
         }
@@ -503,7 +523,7 @@ impl ShownWindow {
 async fn forward_events(
     win: WindowId,
     events: flume::Receiver<WinEvent>,
-    out: flume::Sender<String>,
+    out: flume::Sender<ClientPacket>,
 ) -> TaskDone {
     loop {
         let event = events.recv_async().await.unwrap_or(WinEvent::Close);
@@ -513,7 +533,7 @@ async fn forward_events(
         let closed = event == WindowEvent::Close;
         match encode_notification(WIN_EVENT, &WindowEventParams { win, event }) {
             Ok(line) => {
-                let _ = out.send(line);
+                let _ = out.send(line.into());
             }
             Err(error) => tracing::error!(%error, ?win, "window event did not encode"),
         }

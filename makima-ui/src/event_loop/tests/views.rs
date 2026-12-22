@@ -1,10 +1,9 @@
 use super::*;
 use crate::components::RetryInfo;
 use crate::components::keybindings::key;
-use crate::event_loop::views::{AGENT_VIEW_CHANGED, SESSION_VIEW_CHANGED};
 use makima_config::project::GatedFile;
-use makima_lua::BarSpanKind;
-use makima_lua::test_support::{PluginHostTestExt, RequestProbe, probed_event_handle};
+use makima_lua::test_support::{PluginHostTestExt, RequestProbe, probed_port};
+use makima_lua::{AGENT_VIEW_CHANGED, BarSpanKind, SESSION_VIEW_CHANGED};
 use makima_storage::trusted_folders::CanonicalFolder;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -164,7 +163,7 @@ pub(super) fn spawn_child_chat(event_loop: &mut EventLoop<'_>) -> AgentId {
 /// Moves the loop onto a probed handle, so the view events it fires can be
 /// read back.
 fn probe_events(event_loop: &mut EventLoop<'_>) -> RequestProbe {
-    let (handle, probe) = probed_event_handle();
+    let (handle, probe) = probed_port();
     event_loop.ctx.lua_event_handle = handle.clone();
     event_loop.sessions[0].app.lua_event_handle = handle;
     probe

@@ -144,7 +144,7 @@ fn plan_submit_availability_gates_auto_open(
         &app.root_config().model,
         &[],
     );
-    app.lua_event_handle = host.event_handle();
+    app.lua_event_handle = host.event_handle().into();
     set_root_mode(&mut app, Mode::Plan);
     app.state.plan = PlanState::Drafting(PathBuf::from("/tmp/plans/test.md"));
 
@@ -1261,7 +1261,7 @@ fn streaming_cancel_wins_over_quit_override() {
 fn dead_host_override_falls_back_to_builtin() {
     let mut app = test_app();
     let _probe = install_override(&mut app, kb::HELP.code, kb::HELP.modifiers);
-    app.lua_event_handle = makima_lua::EventHandle::disconnected_for_test();
+    app.lua_event_handle = makima_lua::LuaPort::disconnected_for_test();
 
     app.update(Msg::Key(kb::HELP.to_key_event()));
 

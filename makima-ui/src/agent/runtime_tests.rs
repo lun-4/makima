@@ -1142,7 +1142,7 @@ fn ui_submission_fires_one_turn_start() {
             "#,
         )
         .unwrap();
-        app.lua_event_handle = host.event_handle();
+        app.lua_event_handle = host.event_handle().into();
         app.lua_event_handle.observe_agents(&manager);
         host.wait_for_worker_barrier_for_test();
         app.update(crate::app::Msg::Paste(PROMPT.into()));

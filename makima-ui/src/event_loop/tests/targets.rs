@@ -1171,7 +1171,7 @@ fn keymap_run_command_addresses_its_pinned_target_after_focus_moves() {
         .unwrap();
         host.event_handle()
             .install_orchestration_services(event_loop.orchestration.clone());
-        event_loop.sessions[0].app.lua_event_handle = host.event_handle();
+        event_loop.sessions[0].app.lua_event_handle = host.event_handle().into();
         host.load_source(
                 "keymap_pin_command",
                 &format!(

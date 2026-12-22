@@ -11,13 +11,12 @@ use makima_agent::{AgentRef, SharedBuf, SnapshotLine};
 use makima_protocol::buffer::{BufferSnapshot, BufferUpdate, diff};
 use makima_protocol::hello::ClientId;
 use makima_protocol::method::{
-    BAR_CLICK, TOAST_EVENT, UI_ACTION, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
+    UI_ACTION, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
 };
 use makima_protocol::rpc::{
     CodecError, Message, NO_CLIENT_ATTACHED_CODE, Notification, Request, RequestId, Response,
 };
 use makima_protocol::session::SessionReply;
-use makima_protocol::status::{BarClick, ToastEventParams};
 use makima_protocol::ui;
 use makima_protocol::window::{
     WindowCommand, WindowCommandParams, WindowEvent, WindowEventParams, WindowId, WindowKind,
@@ -28,14 +27,15 @@ use serde_json::from_value;
 use smol::Timer;
 use smol::future::or;
 
+use super::call::{HostBridge, HostCall, answer_request};
 use super::convert::{wire_lines, wire_picker};
-use super::surface::{AttachedRenderer, Pushed, SurfaceEvent, any_changed};
+use super::surface::{AttachedRenderer, Pushed, any_changed};
+use super::views::Attached;
 use super::{
-    HostEnd, InProcess, Packet, Tasks, encode_error, encode_notification, next_done, unknown_method,
+    ClientPacket, HostEnd, InProcess, Packet, Tasks, encode_error, encode_notification, next_done,
+    unknown_method,
 };
-use crate::{
-    EventHandle, FloatConfig, PickerResult, UiAction, UiReply, WinCommand, WinEvent, WinView,
-};
+use crate::{FloatConfig, PickerResult, UiAction, UiReply, WinCommand, WinEvent, WinView};
 
 /// Changes within one interval travel as one diff, so a plugin that appends
 /// line by line does not send one message per line. Surfaces keep to the same
@@ -48,7 +48,7 @@ const EDITOR_FAILED: i32 = -1;
 
 pub(super) struct Worker {
     actions: flume::Receiver<UiAction>,
-    client: flume::Receiver<String>,
+    client: flume::Receiver<ClientPacket>,
     out: Outbound,
     last_request: i64,
     last_window: u64,
@@ -57,7 +57,7 @@ pub(super) struct Worker {
     feeds: Tasks<()>,
     surfaces: Vec<Box<dyn Pushed>>,
     next_push: Instant,
-    events: EventHandle,
+    bridge: HostBridge,
     _renderer: AttachedRenderer,
 }
 
@@ -84,7 +84,7 @@ struct OpenWindow {
 
 enum Wake {
     Action(UiAction),
-    Client(String),
+    Client(ClientPacket),
     Disconnected,
     FeedEnded,
     SurfaceChanged,
@@ -93,7 +93,7 @@ enum Wake {
 impl Worker {
     pub(super) fn new(
         host: impl Into<HostEnd>,
-        client: flume::Receiver<String>,
+        client: flume::Receiver<ClientPacket>,
         out: flume::Sender<Packet>,
     ) -> Self {
         let HostEnd {
@@ -113,24 +113,23 @@ impl Worker {
             feeds: Tasks::new(),
             surfaces: pushed,
             next_push: Instant::now(),
-            events,
+            bridge: HostBridge::new(events),
             _renderer: AttachedRenderer::attach(toasts),
         }
     }
 
-    /// Serves the client until it or the host is gone. Without a client, every
-    /// further action is dropped as it comes, so its caller fails at once.
+    /// Serves the client until it or the host is gone, then nobody.
+    #[cfg(test)]
     pub(super) async fn serve(self) {
-        let actions = self.converse().await;
-        while actions.recv_async().await.is_ok() {}
+        decline(self.converse().await).await;
     }
 
     /// Takes `self`, so all pending replies and windows are dropped on return.
-    async fn converse(mut self) -> flume::Receiver<UiAction> {
+    pub(super) async fn converse(mut self) -> flume::Receiver<UiAction> {
         loop {
             let handled = match self.next_wake().await {
                 Wake::Action(action) => self.on_action(action).await,
-                Wake::Client(line) => self.on_line(&line).await,
+                Wake::Client(packet) => self.on_packet(packet).await,
                 Wake::Disconnected => break,
                 Wake::FeedEnded => Ok(()),
                 Wake::SurfaceChanged => {
@@ -378,23 +377,52 @@ impl Worker {
         Ok(())
     }
 
-    async fn on_line(&mut self, line: &str) -> Result<(), CodecError> {
+    async fn on_packet(&mut self, packet: ClientPacket) -> Result<(), CodecError> {
+        match packet {
+            ClientPacket::Line { line, attached } => self.on_line(&line, attached).await,
+            ClientPacket::InProcess(call) => {
+                self.bridge.perform(HostCall::InProcess(call));
+                Ok(())
+            }
+        }
+    }
+
+    async fn on_line(&mut self, line: &str, attached: Option<Attached>) -> Result<(), CodecError> {
         match Message::decode(line)? {
-            Message::Notification(notification) => self.on_notification(notification)?,
+            Message::Notification(notification) => {
+                self.on_notification(notification, attached)?;
+            }
             Message::Response(response) => self.on_response(response).await,
-            Message::Request(request) => self.out.send(Packet::Line(encode_error(
-                request.id,
-                unknown_method(&request.method),
-            )?)),
+            Message::Request(request) => self.on_request(request)?,
         }
         Ok(())
     }
 
-    fn on_notification(&mut self, notification: Notification) -> Result<(), CodecError> {
-        let Notification { method, params, .. } = notification;
-        match method.as_str() {
+    fn on_request(&mut self, request: Request) -> Result<(), CodecError> {
+        let (id, method) = (request.id.clone(), request.method.clone());
+        let Some(answer) = answer_request(&self.bridge.host, request)? else {
+            let refusal = encode_error(id, unknown_method(&method))?;
+            self.out.send(Packet::Line(refusal));
+            return Ok(());
+        };
+        let out = self.out.clone();
+        self.feeds.push(Box::pin(async move {
+            match answer.await {
+                Ok(line) => out.send(Packet::Line(line)),
+                Err(error) => tracing::error!(%error, method, "answer did not encode"),
+            }
+        }));
+        Ok(())
+    }
+
+    fn on_notification(
+        &mut self,
+        notification: Notification,
+        attached: Option<Attached>,
+    ) -> Result<(), CodecError> {
+        match notification.method.as_str() {
             WIN_EVENT => {
-                let WindowEventParams { win, event } = from_value(params)?;
+                let WindowEventParams { win, event } = from_value(notification.params)?;
                 let closed = event == WindowEvent::Close;
                 if let Some(window) = self.windows.get(&win) {
                     let _ = window.events.send(event.into());
@@ -404,23 +432,16 @@ impl Worker {
                 }
             }
             WIN_RESYNC => {
-                let WindowResync { win } = from_value(params)?;
+                let WindowResync { win } = from_value(notification.params)?;
                 if let Some(window) = self.windows.get(&win) {
                     let _ = window.resync.send(());
                 }
             }
-            BAR_CLICK => {
-                let BarClick { handle } = from_value(params)?;
-                self.events.report(SurfaceEvent::BarClick { handle });
+            _ => {
+                if let Some(call) = HostCall::decode(notification, attached)? {
+                    self.bridge.perform(call);
+                }
             }
-            TOAST_EVENT => {
-                let ToastEventParams { id, event } = from_value(params)?;
-                self.events.report(SurfaceEvent::Toast {
-                    id,
-                    event: event.into(),
-                });
-            }
-            _ => tracing::warn!(%method, "unknown client notification"),
         }
         Ok(())
     }
@@ -468,6 +489,12 @@ impl Worker {
             tracing::debug!(%error, "client did not answer");
         }
     }
+}
+
+/// Without a client, every action is dropped as it comes, so its caller fails
+/// at once.
+pub(super) async fn decline(actions: flume::Receiver<UiAction>) {
+    while actions.recv_async().await.is_ok() {}
 }
 
 /// Where the agent that asked would find {path}, like the TUI resolves it.

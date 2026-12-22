@@ -1,6 +1,7 @@
 //! Frontend views: what the interactive frontend shows for each agent and
 //! session, published for plugins to read and to react to as it changes.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
@@ -15,6 +16,10 @@ use crate::api::util::command::NO_UI_ERR;
 use crate::api::util::lua_serde::to_lua;
 use crate::api::util::pair::{Pair, err_pair};
 
+/// Fires with the new view of an agent.
+pub const AGENT_VIEW_CHANGED: &str = "AgentViewChanged";
+/// Fires with the new view of a session.
+pub const SESSION_VIEW_CHANGED: &str = "SessionViewChanged";
 const NO_AGENT_VIEW: &str = "no view for agent";
 const NO_SESSION_VIEW: &str = "no view for session";
 const VIEW_KEY: &str = "view";
@@ -118,7 +123,7 @@ pub struct SessionView {
     pub total_cost: Option<f64>,
     pub chat_count: usize,
     pub running_tasks: usize,
-    pub tasks_key: &'static str,
+    pub tasks_key: Cow<'static, str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_prefix: Option<InputPrefix>,
     pub restoring: bool,

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use flume::Sender;
-use makima_lua::{EventHandle, PickerConfig, PickerEvent, PickerItemSpec, PickerResult};
+use makima_lua::{LuaPort, PickerConfig, PickerEvent, PickerItemSpec, PickerResult};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 
@@ -72,7 +72,7 @@ pub enum LuaPickerAction {
 
 pub struct LuaPicker {
     picker: ListPicker<PickerEntry>,
-    event_handle: EventHandle,
+    event_handle: LuaPort,
     id: Option<u64>,
     reply_tx: Option<Sender<PickerResult>>,
     prev_selected: Option<usize>,
@@ -81,7 +81,7 @@ pub struct LuaPicker {
 }
 
 impl LuaPicker {
-    pub fn new(event_handle: EventHandle) -> Self {
+    pub fn new(event_handle: LuaPort) -> Self {
         Self {
             picker: ListPicker::new().with_picker(PickerId::Lua),
             event_handle,
@@ -348,7 +348,7 @@ mod tests {
 
     #[test]
     fn choice_reports_result_then_done() {
-        let (handle, probe) = test_support::probed_event_handle();
+        let (handle, probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         let (tx, rx) = flume::bounded(1);
         lp.open(7, vec![spec("A"), spec("B")], PickerConfig::default(), tx);
@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn done_is_reported_exactly_once_on_double_close() {
-        let (handle, probe) = test_support::probed_event_handle();
+        let (handle, probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         let (tx, rx) = flume::bounded(1);
         lp.open(3, vec![spec("A")], PickerConfig::default(), tx);
@@ -394,7 +394,7 @@ mod tests {
 
     #[test]
     fn esc_reports_close() {
-        let (handle, probe) = test_support::probed_event_handle();
+        let (handle, probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         let (tx, rx) = flume::bounded(1);
         lp.open(1, vec![spec("A")], PickerConfig::default(), tx);
@@ -409,7 +409,7 @@ mod tests {
 
     #[test]
     fn delete_key_arms_then_reports_delete() {
-        let (handle, probe) = test_support::probed_event_handle();
+        let (handle, probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         let (tx, rx) = flume::bounded(1);
         lp.open(2, vec![spec("A"), spec("B")], PickerConfig::default(), tx);
@@ -426,7 +426,7 @@ mod tests {
 
     #[test]
     fn timeout_fires_once_per_idle_window_and_rearms() {
-        let (handle, probe) = test_support::probed_event_handle();
+        let (handle, probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         let config = PickerConfig {
             timeout: Some(Duration::from_secs(1)),
@@ -463,7 +463,7 @@ mod tests {
 
     #[test]
     fn lua_picker_live_age_reaches_visible_buffer() {
-        let (handle, _probe) = test_support::probed_event_handle();
+        let (handle, _probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         let (tx, rx) = flume::bounded(1);
         lp.open(
@@ -516,7 +516,7 @@ mod tests {
 
     #[test]
     fn lua_picker_age_is_independent_of_idle_timeout() {
-        let (handle, probe) = test_support::probed_event_handle();
+        let (handle, probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         let config = PickerConfig {
             timeout: Some(Duration::from_secs(5)),
@@ -537,7 +537,7 @@ mod tests {
 
     #[test]
     fn lua_picker_age_close_and_replacement() {
-        let (handle, probe) = test_support::probed_event_handle();
+        let (handle, probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         let (tx, _rx) = flume::bounded(1);
         lp.open(
@@ -571,7 +571,7 @@ mod tests {
 
     #[test]
     fn closed_dialog_is_idle_and_close_is_a_noop() {
-        let (handle, probe) = test_support::probed_event_handle();
+        let (handle, probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         assert_eq!(lp.cadence(), Cadence::IDLE);
         lp.close();
@@ -580,7 +580,7 @@ mod tests {
 
     #[test]
     fn notify_initial_fires_change_for_the_initial_item() {
-        let (handle, probe) = test_support::probed_event_handle();
+        let (handle, probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         let config = PickerConfig {
             notify_initial: true,
@@ -606,7 +606,7 @@ mod tests {
 
     #[test]
     fn a_second_open_sends_done_for_the_replaced_dialog() {
-        let (handle, probe) = test_support::probed_event_handle();
+        let (handle, probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         let (tx1, _rx1) = flume::bounded(1);
         lp.open(5, vec![spec("A")], PickerConfig::default(), tx1);

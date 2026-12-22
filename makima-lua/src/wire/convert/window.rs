@@ -5,25 +5,6 @@ use crate::{
     Anchor, Border, Dimension, FloatConfig, FloatConfigPatch, Split, TitlePos, WinCommand, WinEvent,
 };
 
-macro_rules! mirror_struct {
-    ($internal:ident, $wire:ty { $($field:ident),+ ; into $($converted:ident),+ $(,)? }) => {
-        impl From<$internal> for $wire {
-            fn from(value: $internal) -> Self {
-                let $internal { $($field,)+ $($converted,)+ } = value;
-                Self { $($field,)+ $($converted: $converted.into(),)+ }
-            }
-        }
-
-        impl From<$wire> for $internal {
-            fn from(value: $wire) -> Self {
-                type Wire = $wire;
-                let Wire { $($field,)+ $($converted,)+ } = value;
-                Self { $($field,)+ $($converted: $converted.into(),)+ }
-            }
-        }
-    };
-}
-
 macro_rules! mirror_patch {
     ($internal:ident, $wire:ty { $($field:ident),+ ; into $($converted:ident),+ $(,)? }) => {
         impl From<$internal> for $wire {

@@ -436,7 +436,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                 bar_reader: surfaces.bars,
                 toast_reader: surfaces.toasts,
                 ui_action_rx: ui_wire.actions(),
-                lua_event_handle: ui_wire.event_handle(stack.plugin_host.event_handle()),
+                lua_event_handle: ui_wire.port(),
                 model_policy: Arc::new(stack.config.provider.model_policy.clone()),
                 providers: Arc::clone(&stack.providers),
                 session_defaults: stack.config.session_defaults,

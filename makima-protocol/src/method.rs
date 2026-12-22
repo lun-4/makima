@@ -58,6 +58,25 @@ pub const KEYMAP_PRESS: &str = "_makima/ui/keymaps/press";
 pub const HINTS: &str = "_makima/ui/hints";
 /// Client notification: [`ViewSnapshot`](crate::view::ViewSnapshot).
 pub const VIEWS: &str = "_makima/ui/views";
+/// Client notification: [`ClientNotice`](crate::frontend::ClientNotice).
+pub const NOTIFY: &str = "_makima/ui/notify";
+/// Client notification: [`SessionClosed`](crate::frontend::SessionClosed).
+pub const SESSION_CLOSED: &str = "_makima/ui/session/closed";
+/// Client notification: [`ChatClosed`](crate::frontend::ChatClosed).
+pub const CHAT_CLOSED: &str = "_makima/ui/chat/closed";
+/// Client notification: [`Autocmd`](crate::frontend::Autocmd).
+pub const AUTOCMD: &str = "_makima/ui/autocmd";
+/// Client notification: [`VersionInfo`](crate::frontend::VersionInfo).
+pub const VERSION: &str = "_makima/ui/version";
+/// Client notification: [`ClockFormatParams`](crate::frontend::ClockFormatParams).
+pub const CLOCK_FORMAT: &str = "_makima/ui/clock_format";
+/// Client request: [`LabelParams`](crate::frontend::LabelParams).
+pub const MESSAGE_LABEL: &str = "_makima/ui/label";
+
+/// Client request: [`ReferenceListParams`](crate::reference::ReferenceListParams).
+pub const REFERENCES_LIST: &str = "_makima/references/list";
+/// Client request: [`ExpandParams`](crate::reference::ExpandParams).
+pub const REFERENCES_EXPAND: &str = "_makima/references/expand";
 
 /// Client request: [`FilesListParams`](crate::files::FilesListParams).
 pub const FILES_LIST: &str = "_makima/files/list";

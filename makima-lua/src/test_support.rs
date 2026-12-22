@@ -51,8 +51,8 @@ use crate::runtime::{
 };
 use crate::ui_sink::{HostUi, UiSink};
 use crate::{
-    Bundle, CommandArgumentItem, EventHandle, KeymapReader, NoticeLevel, PickerEvent, PluginError,
-    PluginHost, SplashFrame,
+    Bundle, CommandArgumentItem, EventHandle, KeymapReader, LuaPort, NoticeLevel, PickerEvent,
+    PluginError, PluginHost, SplashFrame,
 };
 
 pub use crate::api::fs::{FsBackend, FsError, FsMeta, InMemoryFs, InMemoryOffloadBackend, RealFs};
@@ -441,6 +441,27 @@ pub fn probed_event_handle() -> (EventHandle, RequestProbe) {
     (hostless_handle(tx.clone(), tx), RequestProbe(rx))
 }
 
+/// Performs every call on the calling thread, so a test can look at the host
+/// right after the frontend acted. The TUI's own port crosses to the host on
+/// the loopback's thread.
+impl From<EventHandle> for LuaPort {
+    fn from(host: EventHandle) -> Self {
+        Self::direct(host)
+    }
+}
+
+/// [`probed_event_handle`] behind a frontend's port.
+pub fn probed_port() -> (LuaPort, RequestProbe) {
+    let (handle, probe) = probed_event_handle();
+    (handle.into(), probe)
+}
+
+/// [`event_handle_with_completion`] behind a frontend's port.
+pub fn port_with_completion() -> (LuaPort, Arc<TestCompletionBackend>) {
+    let (handle, backend) = event_handle_with_completion();
+    (handle.into(), backend)
+}
+
 /// A headless sink that hands notifications to a channel, so a test can
 /// wait on them where a real frontend would write to stderr.
 pub struct RecordingUi(flume::Sender<String>);
@@ -676,7 +697,6 @@ pub(crate) fn hostless_handle(
         tools: Arc::new(ToolRegistry::new()),
         session_options: SessionOptionCatalog::default(),
         views: FrontendViewStore::default(),
-        surface_events: None,
         command_generations: Arc::default(),
     }
 }
@@ -955,6 +975,34 @@ impl EventHandleTestExt for EventHandle {
                 "splash frame never matched {needle:?}"
             );
         }
+    }
+}
+
+impl EventHandleTestExt for LuaPort {
+    fn disconnected_for_test() -> Self {
+        EventHandle::disconnected_for_test().into()
+    }
+
+    fn disconnected_for_test_with_modes(modes: Arc<ModeRegistry>) -> Self {
+        EventHandle::disconnected_for_test_with_modes(modes).into()
+    }
+
+    fn command_generation_for_test(&self, plugin: &str, command: &str) -> u64 {
+        self.host_for_test()
+            .command_generation_for_test(plugin, command)
+    }
+
+    fn command_behavior_for_test(&self, plugin: &str, command: &str) -> Arc<dyn CommandBehavior> {
+        self.host_for_test()
+            .command_behavior_for_test(plugin, command)
+    }
+
+    fn wait_restore_complete_for_test(&self) {
+        self.host_for_test().wait_restore_complete_for_test();
+    }
+
+    fn wait_for_splash_frame(&self, needle: Option<&str>) -> SplashFrame {
+        self.host_for_test().wait_for_splash_frame(needle)
     }
 }
 

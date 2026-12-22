@@ -1,6 +1,6 @@
 use super::*;
 use makima_config::{PluginFileConfig, PluginsConfig};
-use makima_lua::test_support::{PluginHostTestExt, probed_event_handle};
+use makima_lua::test_support::{PluginHostTestExt, probed_port};
 use makima_lua::{NoticeLevel, SessionView, ToastReader, ToastScope};
 use makima_providers::PreparedProvider;
 use std::collections::HashMap;
@@ -118,7 +118,7 @@ impl io::Write for SharedLog {
 #[test_case(NoticeLevel::Error, "ERROR" ; "error")]
 fn tui_notice_without_handler_logs_and_does_not_repost(level: NoticeLevel, logged_level: &str) {
     with_event_loop(|event_loop| {
-        let (handle, probe) = probed_event_handle();
+        let (handle, probe) = probed_port();
         event_loop.ctx.lua_event_handle = handle.clone();
         event_loop.sessions[0].app.lua_event_handle = handle;
         let log = SharedLog::default();

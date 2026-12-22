@@ -31,13 +31,22 @@ pub const SESSION_CWD_CHANGED_EVENT: &str = "SessionCwdChanged";
 
 /// Fires the autocmd for one envelope a frontend read from {root}'s graph.
 pub fn dispatch(handle: &EventHandle, root: &AgentRef, envelope: &Envelope) {
+    if let Some((event, agent, data)) = agent_event(root, envelope) {
+        handle.fire_agent_autocmd(event, agent, data);
+    }
+}
+
+/// The autocmd of {envelope}, with the agent it is about.
+pub(crate) fn agent_event(
+    root: &AgentRef,
+    envelope: &Envelope,
+) -> Option<(&'static str, AgentRef, Value)> {
+    let (event, data) = envelope_autocmd(&envelope.event)?;
     let agent = match &envelope.subagent {
         Some(subagent) => root.manager().reference(subagent.agent_id),
         None => root.clone(),
     };
-    if let Some((event, data)) = envelope_autocmd(&envelope.event) {
-        handle.fire_agent_autocmd(event, agent, data);
-    }
+    Some((event, agent, data))
 }
 
 /// Fires the lifecycle autocmds of every agent in {manager}'s graph until

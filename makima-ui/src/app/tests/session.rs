@@ -474,7 +474,7 @@ fn restored_notice_keeps_durable_target(nested: bool, missing: bool) {
 #[test]
 fn unmatched_completion_items_keep_session_until_dismissal() {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let registry = makima_commands::CommandRegistry::new();
     let _producer = register_test_lua_command(
         &registry,
@@ -560,7 +560,7 @@ fn session_switch_cancels_completion_lifecycle_once() {
 #[test]
 fn reset_session_request_defers_autocmd_and_names_ended_session() {
     let mut app = test_app();
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     app.lua_event_handle = handle;
     let ended_id = app.session_projection().id;
 
@@ -830,7 +830,7 @@ fn restore_resumed_session_keeps_recovered_draft_inactive() {
 #[test]
 fn startup_session_picker_emits_plugin_request() {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let app = build_app_with_handle(dir.clone(), None, handle);
 
     app.open_startup_session_picker();

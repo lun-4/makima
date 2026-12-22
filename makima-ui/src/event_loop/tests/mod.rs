@@ -672,7 +672,7 @@ impl RuntimeHarness {
             hint_reader: HintReader::empty(),
             bar_reader: host.bar_reader(),
             toast_reader: ToastReader::empty(),
-            lua_event_handle: host.event_handle(),
+            lua_event_handle: host.event_handle().into(),
             mcp_handle: None,
             mcp_config_errors: McpConfigErrors::new(temp_dir.path().to_path_buf()),
             model_slot,

@@ -384,7 +384,7 @@ fn reserved_mode_change_waits_for_predecessor_before_committing() {
             &runtime,
             Ok(manager.lookup(root).unwrap()),
             &storage,
-            EventHandle::disconnected_for_test().mode_registry(),
+            LuaPort::disconnected_for_test().mode_registry(),
             None,
             internal_tx,
             "plan".into(),
@@ -404,7 +404,7 @@ fn reserved_mode_change_waits_for_predecessor_before_committing() {
         assert!(plan.starts_with(storage.path().join(makima_storage::plans::PLANS_DIR)));
         assert_eq!(
             config.mode_def,
-            EventHandle::disconnected_for_test()
+            LuaPort::disconnected_for_test()
                 .mode_registry()
                 .get(&makima_agent::ModeId::Plan)
         );
@@ -1473,8 +1473,8 @@ fn cwd_changed_fires_only_when_the_move_succeeds() {
         host.event_handle()
             .install_orchestration_services(event_loop.orchestration.clone());
         host.load_source(CWD_OBSERVER_PLUGIN, CWD_OBSERVER).unwrap();
-        event_loop.ctx.lua_event_handle = host.event_handle();
-        event_loop.sessions[0].app.lua_event_handle = host.event_handle();
+        event_loop.ctx.lua_event_handle = host.event_handle().into();
+        event_loop.sessions[0].app.lua_event_handle = host.event_handle().into();
 
         let moved = tempfile::tempdir().unwrap();
         let moved = moved.path().canonicalize().unwrap();

@@ -11,7 +11,7 @@ use makima_agent::AgentId;
 use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::message_labels::MessageGenerations;
 use makima_domain::{ModelSelection, ModelSettings};
-use makima_lua::{EventHandle, MessageLabel, MessageLabelAgent, MessageLabelContext};
+use makima_lua::{LuaPort, MessageLabel, MessageLabelAgent, MessageLabelContext};
 use makima_providers::ModelReport;
 
 use crate::components::tool_display::{assistant_prefix, label_prefix, thinking_prefix};
@@ -24,7 +24,7 @@ struct PendingLabel {
 }
 
 pub(crate) struct MessageLabels {
-    lua: EventHandle,
+    lua: LuaPort,
     projection: Option<Arc<SessionJournalSnapshot>>,
     generations: MessageGenerations,
     /// `None` keeps the default: no policy, or it errored or returned nil.
@@ -35,7 +35,7 @@ pub(crate) struct MessageLabels {
 }
 
 impl MessageLabels {
-    pub(crate) fn new(lua: EventHandle) -> Self {
+    pub(crate) fn new(lua: LuaPort) -> Self {
         Self {
             lua,
             projection: None,
