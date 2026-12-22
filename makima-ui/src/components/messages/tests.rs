@@ -1,12 +1,12 @@
+mod tree;
+
 use super::*;
 use crate::BUNDLE;
 use crate::components::scrollbar::SCROLLBAR_THUMB;
 use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{Selection, SelectionZone};
 use crate::theme::InMemoryThemesProvider;
-use makima_agent::tools::{
-    BASH_TOOL_NAME, BATCH_TOOL_NAME, GREP_TOOL_NAME, TASK_SPAWN_TOOL_NAME, ToolRegistry,
-};
+use makima_agent::tools::{BASH_TOOL_NAME, GREP_TOOL_NAME, TASK_SPAWN_TOOL_NAME, ToolRegistry};
 use makima_agent::{
     AgentEvent, GrepFileEntry, GrepMatchGroup, SnapshotLine, SnapshotSpan, SpanStyle, ToolInput,
     ToolOutput,
@@ -419,49 +419,6 @@ fn restored_body(
             _ => None,
         })
         .expect("restore draws a body")
-}
-
-/// A table laid out wider than its body wraps its right border onto the next
-/// row. Draws the same call standalone and as a batch child, whose body is
-/// narrower.
-#[test_case("task_wait" ; "report")]
-#[test_case("task_send" ; "quoted_message")]
-fn task_markdown_table_fits_the_transcript(tool: &str) {
-    const TOOL_ID: &str = "t1";
-    const WIDTH: u16 = 60;
-    const HEIGHT: u16 = 24;
-    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
-    for plugin in [BATCH_TOOL_NAME, "task"] {
-        let source = BUNDLE.file(plugin, "init.lua").unwrap();
-        host.load_source(
-            plugin,
-            &format!(
-                "makima.ui.terminal_size = function() return {{ cols = {WIDTH}, rows = {HEIGHT} }} end\n{source}"
-            ),
-        )
-        .unwrap();
-    }
-    let top_border = |tool: &str, input: Value, output: &str, state: Option<Value>| {
-        let body = restored_body(&host, tool, input, output, state);
-        let mut panel = panel_with_tools(&[(TOOL_ID, BATCH_TOOL_NAME)]);
-        panel.tool_snapshot(TOOL_ID, body, None);
-        let text = buffer_text(&render(&mut panel, WIDTH, HEIGHT));
-        let row = text.lines().find(|row| row.contains('╭')).expect(&text);
-        row.trim().to_owned()
-    };
-
-    let table = format!("| a | b |\n|---|---|\n| {} | c |", "word ".repeat(40));
-    let input = json!({ "task_id": "task", "message": table });
-    let output = json!({ "status": "done", "result": { "text": table } }).to_string();
-    let standalone = top_border(tool, input.clone(), &output, None);
-    let batch_child = top_border(
-        BATCH_TOOL_NAME,
-        json!({ "tool_calls": [{ "tool": tool, "parameters": input }] }),
-        "",
-        Some(json!({ "children": [{ "tool": tool, "status": "success", "output": output }] })),
-    );
-    assert!(standalone.ends_with('╮'), "{standalone}");
-    assert_eq!(batch_child, standalone);
 }
 
 #[test]
@@ -1144,7 +1101,7 @@ fn tool_pending(tool: &str, expected_msgs: usize, expected_in_progress: usize) {
         EventHandle::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.tool_pending("t1".into(), tool);
+    panel.tool_pending(&"t1".into(), tool);
     assert_eq!(panel.messages.len(), expected_msgs);
     assert_eq!(panel.in_progress_count(), expected_in_progress);
 }
@@ -1156,7 +1113,7 @@ fn tool_start_upgrades_pending_in_place() {
         EventHandle::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.tool_pending("t1".into(), "bash");
+    panel.tool_pending(&"t1".into(), "bash");
     assert_eq!(panel.messages.len(), 1);
     assert_eq!(panel.in_progress_count(), 1);
 
@@ -1945,7 +1902,7 @@ fn tool_done_removes_live_buf_and_snapshots_dirty() {
         answers: Default::default(),
     });
 
-    let msg = panel.find_tool_msg_mut("t1").unwrap();
+    let msg = panel.find_call_mut("t1").unwrap();
     assert_eq!(
         msg.render_snapshot.as_ref().unwrap().first_line_text(),
         "dirty content"
@@ -1971,7 +1928,7 @@ fn second_register_live_buf_replaces_first() {
     panel.register_live_buf("t1".into(), Arc::clone(&handler));
     let _ = panel.poll_live_bufs();
 
-    let msg = panel.find_tool_msg_mut("t1").unwrap();
+    let msg = panel.find_call_mut("t1").unwrap();
     assert_eq!(
         msg.render_snapshot.as_ref().unwrap().first_line_text(),
         "handler"
@@ -2021,7 +1978,7 @@ fn tool_done_moves_live_buf_to_watched_polled_but_not_animating() {
 
     buf.set_lines(vec![snap_line("after")]);
     assert_eq!(panel.poll_live_bufs(), Dirty::YES, "{OWED}");
-    let msg = panel.find_tool_msg_mut("t1").unwrap();
+    let msg = panel.find_call_mut("t1").unwrap();
     assert_eq!(
         msg.render_snapshot.as_ref().unwrap().first_line_text(),
         "after"
@@ -2058,7 +2015,7 @@ fn watched_fifo_evicts_oldest_which_stops_polling_and_restores_with_recorded_cli
         Dirty::NO,
         "evicted buf must no longer be polled"
     );
-    let msg = panel.find_tool_msg_mut("t0").unwrap();
+    let msg = panel.find_call_mut("t0").unwrap();
     assert_eq!(
         msg.render_snapshot.as_ref().unwrap().first_line_text(),
         "before",
@@ -2139,7 +2096,7 @@ fn cancel_in_progress_retires_live_buf_to_watched() {
     // last thing a cancelled tool painted.
     let _dropped_reply = buf.take();
     assert_eq!(panel.poll_live_bufs(), Dirty::YES, "{OWED}");
-    let msg = panel.find_tool_msg_mut("t1").unwrap();
+    let msg = panel.find_call_mut("t1").unwrap();
     assert_eq!(
         msg.render_snapshot.as_ref().unwrap().first_line_text(),
         "after-cancel"
@@ -2182,7 +2139,7 @@ fn restore_reply_stops_watching_buf() {
         Dirty::NO,
         "unwatched buf must no longer be polled"
     );
-    let msg = panel.find_tool_msg_mut("t1").unwrap();
+    let msg = panel.find_call_mut("t1").unwrap();
     assert_eq!(
         msg.render_snapshot.as_ref().unwrap().first_line_text(),
         "rebaked",
@@ -2240,7 +2197,7 @@ fn live_buf_streams_across_clean_polls() {
     buf.append(snap_line("second"));
     assert_eq!(panel.poll_live_bufs(), Dirty::YES);
 
-    let msg = panel.find_tool_msg_mut("t1").unwrap();
+    let msg = panel.find_call_mut("t1").unwrap();
     let snapshot = msg.render_snapshot.as_ref().unwrap();
     assert_eq!(snapshot.lines.len(), 2);
 }
@@ -2270,7 +2227,7 @@ fn tool_done_without_live_buf_preserves_existing_snapshot() {
         answers: Default::default(),
     });
 
-    let msg = panel.find_tool_msg_mut("t1").unwrap();
+    let msg = panel.find_call_mut("t1").unwrap();
     assert_eq!(
         msg.render_snapshot.as_ref().unwrap().first_line_text(),
         "pre-existing"
@@ -2300,7 +2257,7 @@ fn tool_done_clean_live_buf_does_not_snapshot() {
         answers: Default::default(),
     });
 
-    let msg = panel.find_tool_msg_mut("t1").unwrap();
+    let msg = panel.find_call_mut("t1").unwrap();
     assert!(
         msg.render_snapshot.is_none(),
         "clean (never-written) live buf should not produce a snapshot"
@@ -2347,7 +2304,7 @@ fn rendered_snapshot() -> BufferSnapshot {
 #[test]
 fn rebake_walk_requests_without_stamping_displayed_generation() {
     let mut panel = bash_tool_with_snapshot("t1");
-    panel.find_tool_msg_mut("t1").unwrap().tool_raw_input =
+    panel.find_call_mut("t1").unwrap().tool_raw_input =
         Some(Arc::new(serde_json::json!({ "command": "echo" })));
     panel.push(DisplayMessage::new(DisplayRole::Assistant, "plain".into()));
     panel.set_restore_channel(Some(test_event_sender()));
@@ -2402,17 +2359,13 @@ fn tool_start_propagates_raw_input(pre_pending: bool) {
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     if pre_pending {
-        panel.tool_pending("t1".into(), BASH_TOOL_NAME);
+        panel.tool_pending(&"t1".into(), BASH_TOOL_NAME);
     }
     let mut event = start("t1", BASH_TOOL_NAME);
     event.raw_input = Some(serde_json::json!({"command": "echo"}));
     panel.tool_start(event);
 
-    let raw = panel
-        .find_tool_msg_mut("t1")
-        .unwrap()
-        .tool_raw_input
-        .as_ref();
+    let raw = panel.find_call_mut("t1").unwrap().tool_raw_input.as_ref();
     assert!(raw.is_some(), "{RAW_INPUT_SET_MSG}");
     assert_eq!(
         raw.unwrap().as_ref(),
@@ -2432,7 +2385,7 @@ fn header_snapshot_stamps_gen_on_top_level() {
     panel.tool_header_snapshot("t1", rendered_snapshot(), Some(5), None);
 
     assert_eq!(panel.snapshot_gen_of("t1"), Some(5), "{HEADER_GEN_MSG}");
-    let msg = panel.find_tool_msg_mut("t1").unwrap();
+    let msg = panel.find_call_mut("t1").unwrap();
     assert!(msg.render_header.is_some(), "render_header must be set");
 }
 
@@ -2452,7 +2405,7 @@ fn live_snapshot_uses_panel_generation() {
 #[test]
 fn rebake_without_channel_is_noop() {
     let mut panel = bash_tool_with_snapshot("t1");
-    panel.find_tool_msg_mut("t1").unwrap().tool_raw_input =
+    panel.find_call_mut("t1").unwrap().tool_raw_input =
         Some(Arc::new(serde_json::json!({"command": "echo"})));
     let baked_gen = panel.snapshot_gen_of("t1").unwrap();
 
@@ -3424,58 +3377,6 @@ fn chip_glyphs_are_not_copied(powerline_arrows: bool) {
         line_text(&panel, 0),
         format!("{}hello", user_style().prefix)
     );
-}
-
-/// The batch plugin draws its children itself, so this runs the real one. A
-/// child wears its own status, even inside a batch that went another way.
-#[test]
-fn batch_children_get_chips_in_their_own_status_color() {
-    const TOOL_ID: &str = "t1";
-    let _guard = theme::theme_test_guard();
-    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
-    let source = BUNDLE.file(BATCH_TOOL_NAME, "init.lua").unwrap();
-    host.load_source(BATCH_TOOL_NAME, source).unwrap();
-    let theme = theme::current();
-    let children = [
-        ("one", "success", theme.tool_success),
-        ("two", "error", theme.tool_error),
-        // A child that never finished is restored as a failure.
-        ("three", "pending", theme.tool_error),
-    ];
-    let calls: Vec<_> = children
-        .iter()
-        .map(|(tool, ..)| json!({ "tool": tool, "parameters": {} }))
-        .collect();
-    let states: Vec<_> = children
-        .iter()
-        .map(|(tool, status, _)| json!({ "tool": tool, "status": status, "output": "out" }))
-        .collect();
-    let body = restored_body(
-        &host,
-        BATCH_TOOL_NAME,
-        json!({ "tool_calls": calls }),
-        "",
-        Some(json!({ "children": states })),
-    );
-    let mut panel = panel_with_tools(&[(TOOL_ID, BATCH_TOOL_NAME)]);
-    panel.tool_snapshot(TOOL_ID, body, None);
-    let terminal = render(&mut panel, 80, 24);
-
-    let buf = terminal.backend().buffer();
-    let text = buffer_text(&terminal);
-    for (tool, _, style) in children {
-        let color = style.fg.expect("a color");
-        let row = text
-            .lines()
-            .position(|row| row.contains(tool))
-            .expect(&text) as u16;
-        let label_end = GUTTER * 2 + tool.len() as u16;
-        for x in GUTTER..label_end {
-            assert_eq!(buf[(x, row)].bg, color, "{tool} (x={x})");
-        }
-        assert_eq!(buf[(label_end, row)].fg, color, "{tool} arrow");
-        assert!(line_text(&panel, row.into()).contains(&format!("{tool}> ")));
-    }
 }
 
 /// More rows than `u16` can count, in one segment and in the document.

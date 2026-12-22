@@ -23,7 +23,6 @@ use crate::markdown::{should_truncate, text_to_lines, truncate_output, truncatio
 use makima_agent::{
     BufferSnapshot, InstructionBlock, PostLevel, SnapshotSpan, SpanStyle, ToolInput, ToolOutput,
 };
-use makima_lua::{CALL_DONE_GLYPH, CALL_LABEL_STYLE, LABEL_SEPARATOR, SPINNER_STYLE};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
@@ -35,6 +34,11 @@ pub struct RenderCtx<'a> {
     pub tool_output_lines: &'a ToolOutputLines,
 }
 
+pub(crate) const LABEL_SEPARATOR: &str = "> ";
+/// Opens what is done, where a spinner turned before.
+pub(crate) const CALL_DONE_GLYPH: &str = "● ";
+/// Spans of this style show the live spinner.
+pub(crate) const SPINNER_STYLE: &str = "spinner";
 pub(crate) const SPINNER_STYLE_PREFIX: &str = "spinner:";
 
 const CODE_OUTPUT_DIVIDER: &str = "────────────";
@@ -45,6 +49,9 @@ const UNNAMED_TOOL: &str = "?";
 const THINKING_EXPAND_HINT: &str = " (click to expand)";
 
 const THINKING_LABEL: &str = "thinking";
+const CLOSED_MARKER: &str = "▸";
+const OPEN_MARKER: &str = "▾";
+const ELLIPSIS: &str = "…";
 
 static ASSISTANT_PREFIX: OnceLock<Arc<str>> = OnceLock::new();
 static USER_PREFIX: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("you> "));
@@ -157,8 +164,6 @@ pub struct ToolLines {
     pub lines: Vec<Line<'static>>,
     pub highlight: Option<HighlightRequest>,
     pub spinner_lines: Vec<(usize, usize)>,
-    /// Line and span of every label in the live buffer, see [`CALL_LABEL_STYLE`].
-    pub child_labels: Vec<(usize, usize)>,
     /// Index of the first live-buffer snapshot line, recorded in the same
     /// pass that lays out `lines`, so click rows can never drift from them.
     pub snapshot_base: Option<usize>,
@@ -207,10 +212,78 @@ impl HighlightRequest {
 }
 
 impl ToolLines {
+    /// Keeps the header, and as much of it as fits in one row.
+    pub fn into_header(mut self, width: u16) -> Self {
+        self.lines.truncate(1);
+        if let Some(header) = self.lines.first_mut() {
+            cut_to_width(header, width);
+        }
+        self.spinner_lines.retain(|(line, _)| *line == 0);
+        Self {
+            highlight: None,
+            snapshot_base: None,
+            truncation: SectionFlags::default(),
+            ..self
+        }
+    }
+
     pub fn send_highlight(&self, worker: &RenderWorker) -> Option<u64> {
         let hl = self.highlight.as_ref()?;
         Some(worker.send(hl.input.clone(), hl.output.clone(), hl.limits))
     }
+}
+
+fn cut_to_width(line: &mut Line<'static>, width: u16) {
+    let width = usize::from(width);
+    if line.width() <= width {
+        return;
+    }
+    let mut left = width.saturating_sub(ELLIPSIS.width());
+    let mut kept = Vec::with_capacity(line.spans.len() + 1);
+    for span in line.spans.drain(..) {
+        let mut end = 0;
+        for grapheme in span.styled_graphemes(Style::default()) {
+            let Some(rest) = left.checked_sub(grapheme.symbol.width()) else {
+                break;
+            };
+            left = rest;
+            end += grapheme.symbol.len();
+        }
+        let whole = end == span.content.len();
+        kept.push(Span::styled(span.content[..end].to_owned(), span.style));
+        if !whole {
+            break;
+        }
+    }
+    kept.push(Span::styled(ELLIPSIS, theme::current().tool_dim));
+    line.spans = kept;
+}
+
+/// The line that stands for the calls {msg} made on the way to its result.
+pub fn build_steps_line(msg: &DisplayMessage, open: bool) -> Line<'static> {
+    let theme = theme::current();
+    let mut spans = vec![Span::styled(steps_summary(msg, open), theme.tool_dim)];
+    let failed = failed_calls(msg);
+    if failed > 0 {
+        spans.push(Span::styled(", ", theme.tool_dim));
+        spans.push(Span::styled(format!("{failed} failed"), theme.tool_error));
+    }
+    Line::from(spans)
+}
+
+fn steps_summary(msg: &DisplayMessage, open: bool) -> String {
+    let marker = if open { OPEN_MARKER } else { CLOSED_MARKER };
+    match msg.calls.len() {
+        1 => format!("{marker} 1 call"),
+        calls => format!("{marker} {calls} calls"),
+    }
+}
+
+fn failed_calls(msg: &DisplayMessage) -> usize {
+    let calls = msg.calls.iter();
+    calls
+        .filter(|call| call.role.tool_status() == Some(ToolStatus::Error))
+        .count()
 }
 
 pub fn format_timestamp_now(format: ClockFormat) -> String {
@@ -331,7 +404,6 @@ fn resolve_output<'a>(
 struct ToolLineBuilder {
     lines: Vec<Line<'static>>,
     spinner_lines: Vec<(usize, usize)>,
-    child_labels: Vec<(usize, usize)>,
     snapshot_base: Option<usize>,
     content_range: (usize, usize),
     width: u16,
@@ -352,7 +424,6 @@ impl ToolLineBuilder {
         Self {
             lines: Vec::new(),
             spinner_lines: Vec::new(),
-            child_labels: Vec::new(),
             snapshot_base: None,
             content_range: (0, 0),
             width,
@@ -474,12 +545,6 @@ impl ToolLineBuilder {
         self.lines.extend(lines);
         self.spinner_lines
             .extend(spinners.into_iter().map(|(line, span)| (base + line, span)));
-        let is_label = |span: &SnapshotSpan| matches!(&span.style, SpanStyle::Named(name) if name == CALL_LABEL_STYLE);
-        self.child_labels
-            .extend(snapshot.lines.iter().enumerate().filter_map(|(i, line)| {
-                let label = line.spans.iter().position(is_label)?;
-                Some((base + i, label))
-            }));
     }
 
     fn finish(self, input: Option<Arc<ToolInput>>, output: Option<Arc<ToolOutput>>) -> ToolLines {
@@ -488,7 +553,6 @@ impl ToolLineBuilder {
             lines: self.lines,
             highlight,
             spinner_lines: self.spinner_lines,
-            child_labels: self.child_labels,
             snapshot_base: self.snapshot_base,
             status: self.status,
             truncation: self.truncation,

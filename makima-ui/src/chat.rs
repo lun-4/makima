@@ -8,21 +8,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::app::COMPACTION_FAILED;
+use crate::call_rows::{CallRows, ToolUse, restore_items};
 use crate::components::keybindings::key;
 use crate::components::messages::RowName;
 use crate::components::messages::labels::MessageLabels;
 use crate::components::messages::{COMPACTION_TOOL, MessagesPanel, PromptProgress};
-use crate::components::tool_display::append_annotation;
-use crate::components::{
-    DisplayMessage, DisplayRole, LabelOrigin, RetryInfo, ToolRole, ToolStatus,
-};
-use crate::markdown::truncate_output;
+use crate::components::{DisplayMessage, DisplayRole, LabelOrigin, RetryInfo};
 
 use crate::selection::Selection;
 #[cfg(test)]
 use crate::update::LatestVersion;
 use makima_agent::session::AnswerKey;
-use makima_agent::tools::{ToolInvocation, ToolRegistry, WRITE_TOOL_NAME};
+use makima_agent::tools::WRITE_TOOL_NAME;
 use makima_agent::{
     AgentEvent, AgentId, AgentRef, BufferSnapshot, CompactionStatus, Post, PostLevel,
     ToolDoneEvent, ToolOutput, ToolStartEvent, TurnId,
@@ -33,6 +30,7 @@ use makima_lua::WinView;
 use makima_providers::{
     ContentBlock, ImageSource, Message, ModelId, ObservationSource, Role, format_tokens,
 };
+#[cfg(test)]
 use makima_storage::calls::SavedCalls;
 use makima_storage::sessions::StoredPost;
 use ratatui::Frame;
@@ -189,7 +187,7 @@ impl Chat {
                 self.messages_panel.text_delta(&text);
             }
             AgentEvent::ToolPending { call, name } => {
-                self.messages_panel.tool_pending(call.id, &name)
+                self.messages_panel.tool_pending(&call, &name)
             }
             AgentEvent::ToolStart(e) => self.messages_panel.tool_start(*e),
             AgentEvent::ToolExecutionStart { .. } => {}
@@ -778,16 +776,23 @@ impl Chat {
 #[cfg(test)]
 pub fn history_to_display(
     messages: &[Message],
-    calls: &SavedCalls<ToolOutput>,
+    saved: &SavedCalls<ToolOutput>,
     tool_output_lines: &ToolOutputLines,
     posts: &[&StoredPost],
 ) -> (Vec<DisplayMessage>, Vec<makima_lua::RestoreItem>) {
-    history_to_display_with_target(messages, calls, tool_output_lines, posts, None, &[])
+    history_to_display_with_target(
+        messages,
+        CallRows::finished(saved),
+        tool_output_lines,
+        posts,
+        None,
+        &[],
+    )
 }
 
 pub(crate) fn history_to_display_with_target(
     messages: &[Message],
-    calls: &SavedCalls<ToolOutput>,
+    rows: CallRows<'_>,
     tool_output_lines: &ToolOutputLines,
     posts: &[&StoredPost],
     state_target: Option<AgentRef>,
@@ -795,7 +800,7 @@ pub(crate) fn history_to_display_with_target(
 ) -> (Vec<DisplayMessage>, Vec<makima_lua::RestoreItem>) {
     history_to_display_with_notes(
         messages,
-        calls,
+        rows,
         tool_output_lines,
         posts,
         state_target,
@@ -805,7 +810,7 @@ pub(crate) fn history_to_display_with_target(
 
 pub(crate) fn history_to_display_with_notes(
     messages: &[Message],
-    calls: &SavedCalls<ToolOutput>,
+    rows: CallRows<'_>,
     tool_output_lines: &ToolOutputLines,
     posts: &[&StoredPost],
     state_target: Option<AgentRef>,
@@ -814,7 +819,6 @@ pub(crate) fn history_to_display_with_notes(
     let (message_ids, fork_notes) = context;
     let results = build_tool_results_map(messages);
     let mut display = Vec::new();
-    let mut restore_items: Vec<makima_lua::RestoreItem> = Vec::new();
     let mut turn = 0;
     for (boundary, msg) in messages.iter().enumerate() {
         push_posts_at(&mut display, posts, boundary, message_ids);
@@ -878,89 +882,12 @@ pub(crate) fn history_to_display_with_notes(
                         ContentBlock::ToolUse {
                             id, name, input, ..
                         } => {
-                            let static_name = name.as_str();
-                            let reg = ToolRegistry::global();
-                            let tool_call: Option<Box<dyn ToolInvocation>> =
-                                reg.get(name).and_then(|entry| entry.try_parse(input));
-                            let summary = reg.resolve_header(name, input);
-                            let (status, result_text) = results
-                                .get(id.as_str())
-                                .map(|(err, text)| {
-                                    let s = if *err {
-                                        ToolStatus::Error
-                                    } else {
-                                        ToolStatus::Success
-                                    };
-                                    (s, Some(&**text))
-                                })
-                                .unwrap_or((ToolStatus::Success, None));
-                            let stored = calls.output(id).map(Arc::as_ref);
-                            let (text, truncated_lines, tool_output, mut annotation) =
-                                build_loaded_tool(
-                                    static_name,
-                                    &summary,
-                                    stored.cloned(),
-                                    result_text,
-                                    tool_output_lines,
-                                );
-                            if let Some(ta) =
-                                tool_call.as_deref().and_then(|tc| tc.start_annotation())
-                            {
-                                append_annotation(&mut annotation, &ta);
-                            }
-                            let output = stored
-                                .map(|o| o.as_text())
-                                .or_else(|| result_text.map(str::to_owned))
-                                .unwrap_or_default();
-                            let state = stored.and_then(|o| o.state().cloned());
-                            // Structured outputs (e.g. Diff) render natively
-                            // in Rust with full fidelity; a Lua restore
-                            // snapshot would replace that with a poorer text
-                            // view.
-                            let rust_rendered =
-                                stored.is_some_and(|o| o.structured_display_text().is_some());
-                            if !rust_rendered {
-                                restore_items.push(makima_lua::RestoreItem {
-                                    tool: Arc::from(static_name),
-                                    tool_use_id: id.clone(),
-                                    output,
-                                    input: input.clone(),
-                                    is_error: status == ToolStatus::Error,
-                                    tool_output_lines: *tool_output_lines,
-                                    theme_gen: None,
-                                    clicks: Vec::new(),
-                                    state,
-                                    state_target: state_target.clone(),
-                                });
-                            }
-                            display.push(DisplayMessage {
-                                role: DisplayRole::Tool(Box::new(ToolRole {
-                                    id: id.clone(),
-                                    status,
-                                    name: static_name.into(),
-                                })),
-                                text,
-                                images: Vec::new(),
-                                tool_input: None,
-                                tool_raw_input: Some(Arc::new(input.clone())),
-                                tool_output,
-                                live_output: None,
-                                annotation,
-                                plan_path: None,
-                                result_agent: None,
-                                result_expanded: false,
-                                result_preview: None,
-                                agent_link: None,
-                                timestamp: None,
-                                turn_usage: None,
-                                truncated_lines,
-                                render_snapshot: None,
-                                render_header: None,
-                                snapshot_theme_gen: 0,
-                                thinking_collapsed: false,
-                                label_origin: Default::default(),
-                                label: None,
-                            });
+                            display.push(rows.of_history(ToolUse {
+                                id,
+                                tool: name,
+                                input,
+                                result: results.get(id.as_str()).copied(),
+                            }));
                         }
                         _ => {}
                     }
@@ -969,7 +896,8 @@ pub(crate) fn history_to_display_with_notes(
         }
     }
     push_posts_at(&mut display, posts, messages.len(), message_ids);
-    (display, restore_items)
+    let items = restore_items(&display, *tool_output_lines, state_target.as_ref());
+    (display, items)
 }
 
 fn child_result_notice(message: &Message) -> Option<DisplayMessage> {
@@ -1075,74 +1003,6 @@ fn post_message(post: &Post) -> DisplayMessage {
     }
 }
 
-/// `ToolResult` is gone after session load, so we rebuild from
-/// whatever the `DisplayMessage` kept.
-pub(crate) fn restore_item_for(
-    msg: &DisplayMessage,
-    tool_output_lines: makima_config::ToolOutputLines,
-    theme_gen: u64,
-    state_target: Option<AgentRef>,
-) -> Option<makima_lua::RestoreItem> {
-    let DisplayRole::Tool(role) = &msg.role else {
-        return None;
-    };
-    let input = msg.tool_raw_input.as_deref()?;
-    let stored = msg.tool_output.as_deref()?;
-    if stored.structured_display_text().is_some() {
-        return None;
-    }
-    let output = stored.as_text();
-    let state = stored.state().cloned();
-    Some(makima_lua::RestoreItem {
-        tool: role.name.clone(),
-        tool_use_id: role.id.clone(),
-        output,
-        input: input.clone(),
-        is_error: role.status == ToolStatus::Error,
-        tool_output_lines,
-        theme_gen: Some(theme_gen),
-        clicks: Vec::new(),
-        state,
-        state_target,
-    })
-}
-
-/// Mirrors the live `tool_done` path so restored sessions
-/// look the same as streamed ones.
-fn build_loaded_tool(
-    tool: &str,
-    summary: &str,
-    reconstructed: Option<ToolOutput>,
-    result_text: Option<&str>,
-    tool_output_lines: &ToolOutputLines,
-) -> (String, usize, Option<Arc<ToolOutput>>, Option<String>) {
-    match reconstructed {
-        Some(output) => {
-            let annotation = output.annotation();
-            (summary.to_owned(), 0, Some(Arc::new(output)), annotation)
-        }
-        None => {
-            let result = result_text.unwrap_or("");
-            let annotation = if !result.is_empty() {
-                ToolOutput::Plain(result.into()).annotation()
-            } else {
-                None
-            };
-            if result.is_empty() {
-                (summary.to_owned(), 0, None, annotation)
-            } else {
-                let tr = truncate_output(result, tool_output_lines.get(tool));
-                (
-                    format!("{}\n{}", summary, tr.kept),
-                    tr.skipped,
-                    None,
-                    annotation,
-                )
-            }
-        }
-    }
-}
-
 /// Images the user attached. A tool result also rides in a user message, and
 /// its images already render under the tool itself, so those stay out.
 fn user_images(msg: &Message) -> Vec<ImageSource> {
@@ -1185,14 +1045,17 @@ fn build_tool_results_map(messages: &[Message]) -> HashMap<&str, (bool, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::components::IMAGE_PLACEHOLDER;
+    use crate::call_rows::restore_item_for;
+    use crate::components::{IMAGE_PLACEHOLDER, ToolRole, ToolStatus};
     use crate::theme::InMemoryThemesProvider;
     use makima_agent::{
-        AgentEvent, Post, PostLevel, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
+        AgentEvent, Post, PostLevel, TextOutput, ToolDoneEvent, ToolOutput, ToolStartEvent,
+        TurnCompleteEvent,
     };
     use makima_config::UiConfig;
     use makima_lua::test_support::EventHandleTestExt;
     use makima_providers::ImageMediaType;
+    use makima_storage::calls::{CallEnd, CallOp, CallStart};
     use test_case::test_case;
 
     const IMAGE_DATA: &str = "dGVzdA==";
@@ -1213,7 +1076,7 @@ mod tests {
         let notes = HashMap::from([(note, NOTE.to_owned())]);
         let (display, _) = history_to_display_with_notes(
             &messages,
-            &empty_outputs(),
+            CallRows::finished(&empty_outputs()),
             &ToolOutputLines::default(),
             &[],
             None,
@@ -1549,7 +1412,7 @@ mod tests {
         };
         let display = history_to_display_with_target(
             &msgs,
-            &empty_outputs(),
+            CallRows::finished(&empty_outputs()),
             &ToolOutputLines::default(),
             &[&post],
             None,
@@ -1600,7 +1463,7 @@ mod tests {
         ];
         let display = history_to_display_with_target(
             &messages,
-            &empty_outputs(),
+            CallRows::finished(&empty_outputs()),
             &ToolOutputLines::default(),
             &[&post],
             None,
@@ -1864,8 +1727,69 @@ mod tests {
         );
         let display =
             history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default(), &[]).0;
-        assert!(display[0].tool_output.is_none());
-        assert!(display[0].text.contains("fn main"));
+        let output = display[0].tool_output.as_deref().unwrap();
+        assert_eq!(output.as_text(), "1: fn main() {}");
+    }
+
+    /// Its state holds the children that its plugin drew, which nothing reads.
+    #[test]
+    fn a_batch_from_an_older_version_shows_its_text() {
+        const TEXT: &str = "## read\nfn main() {}\n\nAll 1 tools executed successfully.";
+        let input = serde_json::json!({ "tool_calls": [{ "tool": "read", "path": "main.rs" }] });
+        let msgs = tool_use_pair("batch", input, TEXT, false);
+        let mut saved = empty_outputs();
+        let state = serde_json::json!({ "children": [{ "tool": "read", "status": "success" }] });
+        let output = TextOutput {
+            state: Some(state),
+            ..TEXT.into()
+        };
+        saved.insert_output("t1", ToolOutput::Plain(output));
+        let display = history_to_display(&msgs, &saved, &ToolOutputLines::default(), &[]).0;
+        assert!(display[0].calls.is_empty());
+        assert_eq!(display[0].tool_output.as_ref().unwrap().as_text(), TEXT);
+        assert!(!display[0].cut_short);
+    }
+
+    /// A provider that counts its calls from zero in each message gets a suffix
+    /// from the second one on, so each row has its own output and calls.
+    #[test]
+    fn calls_with_a_repeated_provider_id_keep_apart() {
+        let mut msgs = Vec::new();
+        let mut saved = empty_outputs();
+        for id in ["call_0", "call_0-2"] {
+            let mut pair = tool_use_pair("script", serde_json::json!({}), id, false);
+            pair[0].content = vec![ContentBlock::tool_use(id, "script", serde_json::json!({}))];
+            pair[1].content = vec![ContentBlock::ToolResult {
+                tool_use_id: id.into(),
+                content: id.into(),
+                is_error: false,
+            }];
+            msgs.extend(pair);
+            let child = format!("child of {id}");
+            let open = |parent: Option<&str>| {
+                CallOp::Opened(CallStart {
+                    parent: parent.map(str::to_owned),
+                    ..CallStart::default()
+                })
+            };
+            saved.apply(id, open(None));
+            saved.apply(&child, open(Some(id)));
+            for ended in [id, &child] {
+                let output = ToolOutput::Plain(format!("output of {ended}").into());
+                saved.apply(ended, CallOp::Ended(CallEnd::of(output)));
+            }
+        }
+        let display = history_to_display(&msgs, &saved, &ToolOutputLines::default(), &[]).0;
+        let said = |msg: &DisplayMessage| msg.tool_output.as_ref().unwrap().as_text();
+        let rows: Vec<_> = display
+            .iter()
+            .map(|row| (said(row), row.calls.iter().map(said).collect::<Vec<_>>()))
+            .collect();
+        let expected = ["call_0", "call_0-2"].map(|id| {
+            let calls = vec![format!("output of child of {id}")];
+            (format!("output of {id}"), calls)
+        });
+        assert_eq!(rows, expected);
     }
 
     #[test]
@@ -1951,7 +1875,7 @@ mod tests {
         );
         let (_, items) = history_to_display_with_target(
             &messages,
-            &empty_outputs(),
+            CallRows::finished(&empty_outputs()),
             &ToolOutputLines::default(),
             &[],
             Some(target.clone()),
@@ -1964,7 +1888,7 @@ mod tests {
         let rebaked = restore_item_for(
             &message,
             ToolOutputLines::default(),
-            RESTORE_THEME_GEN,
+            Some(RESTORE_THEME_GEN),
             Some(target.clone()),
         )
         .unwrap();
@@ -1976,8 +1900,13 @@ mod tests {
     #[test]
     fn restore_item_for_round_trips_fields() {
         let msg = tool_msg_with_input("bash");
-        let item = restore_item_for(&msg, ToolOutputLines::default(), RESTORE_THEME_GEN, None)
-            .expect("tool message with input and output must produce a RestoreItem");
+        let item = restore_item_for(
+            &msg,
+            ToolOutputLines::default(),
+            Some(RESTORE_THEME_GEN),
+            None,
+        )
+        .expect("tool message with input and output must produce a RestoreItem");
         assert_eq!(&*item.tool, "bash");
         assert_eq!(item.tool_use_id, "t1");
         assert!(!item.is_error);
@@ -1991,7 +1920,13 @@ mod tests {
         let mut msg = tool_msg_with_input("edit");
         msg.tool_output = Some(Arc::new(edit_output("/src/main.rs")));
         assert!(
-            restore_item_for(&msg, ToolOutputLines::default(), RESTORE_THEME_GEN, None).is_none()
+            restore_item_for(
+                &msg,
+                ToolOutputLines::default(),
+                Some(RESTORE_THEME_GEN),
+                None
+            )
+            .is_none()
         );
     }
 
@@ -2018,15 +1953,15 @@ mod tests {
         let tol = ToolOutputLines::default();
 
         let plain = DisplayMessage::new(DisplayRole::Assistant, "hi".into());
-        assert!(restore_item_for(&plain, tol, RESTORE_THEME_GEN, None).is_none());
+        assert!(restore_item_for(&plain, tol, Some(RESTORE_THEME_GEN), None).is_none());
 
         let mut no_input = tool_msg_with_input("bash");
         no_input.tool_raw_input = None;
-        assert!(restore_item_for(&no_input, tol, RESTORE_THEME_GEN, None).is_none());
+        assert!(restore_item_for(&no_input, tol, Some(RESTORE_THEME_GEN), None).is_none());
 
         let mut no_output = tool_msg_with_input("bash");
         no_output.tool_output = None;
-        assert!(restore_item_for(&no_output, tol, RESTORE_THEME_GEN, None).is_none());
+        assert!(restore_item_for(&no_output, tol, Some(RESTORE_THEME_GEN), None).is_none());
     }
 
     #[test]

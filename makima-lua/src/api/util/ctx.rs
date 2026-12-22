@@ -10,8 +10,7 @@ use makima_agent::cancel::CancelToken;
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::state::StateAccess;
 use makima_agent::tools::{
-    Deadline, FileReadTracker, QuestionMode, ToolAudience, ToolClaim, ToolContext, ToolLive,
-    ToolOutputMode,
+    Deadline, FileReadTracker, QuestionMode, ToolAudience, ToolClaim, ToolContext, ToolOutputMode,
 };
 use makima_agent::{AgentEvent, AgentRef, MoveError, MovedBy};
 use makima_config::{AgentConfig, ToolOutputLines};
@@ -71,16 +70,13 @@ into_lua_serde!(ToolClaimInfo, InstructionFile);
 fn send_live_buf(lua: &mlua::Lua, buf: &mlua::AnyUserData) -> mlua::Result<()> {
     let shared = buf.borrow::<BufHandle>().map(|h| Arc::clone(&h.buf))?;
     let task = active_task(lua);
-    let (live, sink) = {
+    let live = {
         let mut cell = lock_cell(&task);
         cell.root_buf = Some(Arc::clone(&shared));
-        (cell.live.clone(), cell.live_sink.clone())
+        cell.live.clone()
     };
     if let Some(live) = live {
-        live.show_body(Arc::clone(&shared));
-    }
-    if let Some(sink) = sink {
-        let _ = sink.send(ToolLive::Buf(shared));
+        live.show_body(shared);
     }
     Ok(())
 }
@@ -1226,7 +1222,6 @@ mod tests {
             }),
         );
         ctx.local_tools = Arc::new(tools);
-        ctx.live_sink = Some(flume::unbounded().0);
         ctx
     }
 
@@ -1259,10 +1254,6 @@ mod tests {
     #[test]
     fn a_child_context_serves_its_own_call_and_a_template_serves_none() {
         let agent = AgentContext::from(&populated_ctx());
-        assert!(
-            agent.live_sink.is_some(),
-            "the sink set by the caller must survive into AgentContext"
-        );
         let call = tool_dispatch::nested_call(&agent, LOCAL_TOOL_NAME, &serde_json::Value::Null);
         let child = agent.for_child(Arc::clone(&call));
         let template = agent.for_template();
@@ -1272,7 +1263,6 @@ mod tests {
         assert_eq!(child.origin(), CallOrigin::Nested);
         assert_eq!(template.call_id(), None);
         for ctx in [child, template] {
-            assert!(ctx.live_sink.is_none(), "sink must not be inherited");
             assert_eq!(ctx.session_id, Some(session_ref()));
         }
     }

@@ -25,9 +25,8 @@ use crate::tools::hook::{
 use crate::tools::offload::{OutputLimitOptions, OutputLimits, PreviewShape};
 use crate::tools::registry::{InstalledHook, RegisteredTool, ToolExecResult, ToolInvocation};
 use crate::tools::{
-    BATCH_TOOL_NAME, DEADLINE_EXCEEDED, Deadline, LocalTool, LocalToolFn, ToolAudience,
-    ToolContext, ToolOutputMode, TurnToolRoute, canonical_tool_name, is_file_write_tool,
-    truncate_scope,
+    DEADLINE_EXCEEDED, Deadline, LocalTool, LocalToolFn, ToolAudience, ToolContext, ToolOutputMode,
+    TurnToolRoute, canonical_tool_name, is_file_write_tool, truncate_scope,
 };
 use crate::{
     AgentError, AgentEvent, EventSender, ReasonedCancelToken, ToolDoneEvent, ToolOutput, ToolRun,
@@ -73,12 +72,11 @@ impl RecentCalls {
 
     /// Key order never matters, as `Value` hashes objects by sorted key.
     /// Whitespace around a string does not either, except to a tool that writes
-    /// files, or a batch that may hold one: there a call may differ only in the
-    /// indentation it corrects.
-    fn hash_input(name: &str, input: &Value) -> u64 {
-        let name = canonical_tool_name(name);
+    /// files, or to one that makes calls ({holds_calls}) and may hold such a
+    /// call: there a call may differ only in the indentation it corrects.
+    fn hash_input(name: &str, input: &Value, holds_calls: bool) -> u64 {
         let mut input = Cow::Borrowed(input);
-        if !is_file_write_tool(name) && name != BATCH_TOOL_NAME {
+        if !is_file_write_tool(canonical_tool_name(name)) && !holds_calls {
             trim_strings(input.to_mut());
         }
         let mut h = DefaultHasher::new();
@@ -86,8 +84,7 @@ impl RecentCalls {
         h.finish()
     }
 
-    fn is_doom_loop(&self, name: &str, input: &Value) -> bool {
-        let hash = Self::hash_input(name, input);
+    fn is_doom_loop(&self, name: &str, hash: u64) -> bool {
         self.0.len() >= DOOM_LOOP_THRESHOLD - 1
             && self
                 .0
@@ -97,8 +94,15 @@ impl RecentCalls {
                 .all(|(n, h)| n == name && *h == hash)
     }
 
-    fn record(&mut self, name: String, input: &Value) {
-        let hash = Self::hash_input(&name, input);
+    /// Whether the call repeats the ones before it. It counts for the next one.
+    fn repeats(&mut self, name: &str, input: &Value, holds_calls: bool) -> bool {
+        let hash = Self::hash_input(name, input, holds_calls);
+        let repeats = self.is_doom_loop(name, hash);
+        self.record(name.to_owned(), hash);
+        repeats
+    }
+
+    fn record(&mut self, name: String, hash: u64) {
         self.0.push_back((name, hash));
         if self.0.len() > DOOM_LOOP_THRESHOLD {
             self.0.pop_front();
@@ -135,6 +139,13 @@ pub async fn run(name: &str, input: &Value, ctx: &ToolContext) -> ToolDoneEvent 
 pub fn nested_call(ctx: &ToolContext, name: &str, input: &Value) -> Arc<CallScope> {
     let spec = call_spec(&ctx.registry, name, input);
     CallScope::nested(ctx.call.as_ref(), spec, &ctx.event_tx, &ctx.cancel)
+}
+
+/// Records a call that the tool in {ctx} decides not to make, because of
+/// {reason}. It ends as one whose permission was denied.
+pub fn refuse_call(ctx: &ToolContext, name: &str, input: &Value, reason: &str) {
+    let call = nested_call(ctx, name, input);
+    call.settle(rejected(&ctx.for_child(Arc::clone(&call)), name, reason));
 }
 
 /// The agent's pre-tool-call hook on {input}: the input to go on with, or
@@ -1271,6 +1282,11 @@ async fn execute_tool_calls(
             input_preview = %crate::tools::schema::preview(&input.to_string()),
             "parsing tool call"
         );
+        let holds_calls = ctx
+            .registry
+            .get(canonical_tool_name(&name))
+            .is_some_and(|entry| entry.tool.children().is_some());
+        let repeated = recent_calls.repeats(&name, &input, holds_calls);
         if restarting
             && !matches!(resolve(ctx, &name).route, Route::Native(ref entry) if entry.tool.resumable())
         {
@@ -1280,10 +1296,8 @@ async fn execute_tool_calls(
                 super::history::RESTART_TOOL_INTERRUPTION,
             ));
         } else {
-            let repeated = recent_calls.is_doom_loop(&name, &input);
-            runnable.push((id, name.clone(), input.clone(), repeated));
+            runnable.push((id, name, input, repeated));
         }
-        recent_calls.record(name, &input);
     }
 
     let journal = history.journal().cloned();
@@ -1342,10 +1356,7 @@ async fn execute_tool_calls(
             results: result_tx.clone(),
             cancel: cancel_reason.cloned(),
         });
-        let mut tool_ctx = ToolContext {
-            live_sink: ctx.live_sink.clone(),
-            ..ctx.for_child(Arc::clone(&scope))
-        };
+        let mut tool_ctx = ctx.for_child(Arc::clone(&scope));
         if let Some(turn) = &mut tool_ctx.managed_turn {
             turn.tool_call = Some(scope);
         }

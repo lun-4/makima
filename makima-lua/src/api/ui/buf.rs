@@ -93,21 +93,14 @@ impl BufferStore {
 }
 
 /// The click handler lives on the `SharedBuf` itself, so every handle
-/// wrapping the same buf (clones, replies, restores, foreign wrappers from
-/// `on_live_buf`) routes clicks to the one handler the owner registered.
+/// wrapping the same buf (clones, replies, restores) routes clicks to the one
+/// handler the owner registered.
 #[derive(Clone)]
 pub(crate) struct BufHandle {
     pub buf: Arc<SharedBuf>,
 }
 
 impl BufHandle {
-    /// Wraps a buf owned by another task, e.g. a child tool's live buf
-    /// delivered through `on_live_buf`. Clicks still reach the owner's
-    /// handler.
-    pub(crate) fn foreign(buf: Arc<SharedBuf>) -> Self {
-        Self { buf }
-    }
-
     pub(crate) fn click_fn(&self) -> Option<Function> {
         click_fn(&self.buf)
     }
@@ -882,41 +875,6 @@ mod tests {
         });
         let row: i64 = lua.globals().get("clicked_row").unwrap();
         assert_eq!(row, 3);
-    }
-
-    /// A foreign wrapper (the shape `on_live_buf` hands to a batch) must
-    /// route clicks to the handler the owning task registered: the click
-    /// slot lives on the SharedBuf, not on any one handle.
-    #[test]
-    fn foreign_handle_shares_click_handler() {
-        let lua = test_lua();
-        set_buf_global(&lua);
-        lua.load(r#"buf:on("click", function(ev) clicked_row = ev.row end)"#)
-            .exec()
-            .unwrap();
-
-        let buf = lua
-            .globals()
-            .get::<mlua::AnyUserData>("buf")
-            .unwrap()
-            .borrow::<BufHandle>()
-            .map(|h| Arc::clone(&h.buf))
-            .unwrap();
-        lua.globals()
-            .set(
-                "foreign",
-                lua.create_userdata(BufHandle::foreign(buf)).unwrap(),
-            )
-            .unwrap();
-
-        smol::block_on(async {
-            lua.load(r#"foreign:click({ row = 7 })"#)
-                .exec_async()
-                .await
-                .unwrap();
-        });
-        let row: i64 = lua.globals().get("clicked_row").unwrap();
-        assert_eq!(row, 7);
     }
 
     /// A handler must be able to call back into its own buf (every

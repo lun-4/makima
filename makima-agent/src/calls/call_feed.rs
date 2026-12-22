@@ -286,6 +286,12 @@ impl CallFeed {
         self.change(|view| view.usage = Some(usage));
     }
 
+    /// Names the model of the agent that the call spawned. Like its usage, a
+    /// frontend learns it from the events of that agent.
+    pub fn annotate(&self, note: String) {
+        self.change(|view| view.annotation = Some(note));
+    }
+
     pub(crate) fn moved(&self, tool: Arc<str>, summary: String) {
         self.send(
             "moved",

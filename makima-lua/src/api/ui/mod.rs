@@ -38,7 +38,6 @@ use crate::docs::{FnDoc, ParamDoc};
 pub(crate) mod bar;
 pub(crate) mod blit;
 pub(crate) mod buf;
-pub(crate) mod call_label;
 pub(crate) mod label;
 pub(crate) mod toast;
 pub(crate) mod view;
@@ -48,7 +47,6 @@ use crate::runtime::{
     current_managed_turn, in_delegated_tool, pinned_target, validate_plugin_effect, with_task_bufs,
 };
 use buf::lines_to_lua;
-use call_label::{call_label__doc, call_label__register};
 use label::{set_assistant_label__doc, set_thinking_label__doc};
 use toast::{toast__doc, toast__register};
 use view::{
@@ -961,7 +959,7 @@ lua_table! {
     /// ```
     extend "makima.ui" => pub(crate) fn add_ui_fns(plugin: Arc<str>), DOCS [
         buf, theme_color, format_time, highlight, markdown, humantime, terminal_size,
-        display_width, truncate_text, focused_agent, post, call_label, toast(plugin),
+        display_width, truncate_text, focused_agent, post, toast(plugin),
         agent_view, agent_views, session_view, session_views,
         manual action, manual open_editor, manual open_list_picker, manual open_win,
         manual set_status_hint,

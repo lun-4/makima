@@ -94,12 +94,17 @@ const DEADLINE_PROBE_HELD: &str = "deadline held";
 /// Never reached in a test, so only a pause can move it.
 const HELD_BUDGET: Duration = Duration::from_secs(600);
 
-fn recent_calls(entries: &[(&str, Value)]) -> RecentCalls {
-    let mut rc = RecentCalls::new();
-    for (n, v) in entries {
-        rc.record(n.to_string(), v);
+/// Declares that it calls other tools.
+const CALLS_OTHERS: &str = "calls_others";
+
+/// Whether the last of {calls} is stopped as a repeat of those before it.
+fn is_doom_loop(calls: &[(&str, Value)], holds_calls: bool) -> bool {
+    let mut recent = RecentCalls::new();
+    let mut repeats = false;
+    for (name, input) in calls {
+        repeats = recent.repeats(name, input, holds_calls);
     }
-    rc
+    repeats
 }
 
 #[test_case("read", &[("read", "/a"), ("read", "/a")], true  ; "triggers_at_threshold")]
@@ -108,12 +113,12 @@ fn recent_calls(entries: &[(&str, Value)]) -> RecentCalls {
 #[test_case("grep", &[("glob", "/a"), ("glob", "/a")], false ; "different_tool_name")]
 #[test_case("bash", &[("bash", "/a"), ("bash", "/b"), ("bash", "/a")], false ; "interrupted_chain")]
 fn doom_loop_detection(name: &str, history: &[(&str, &str)], expected: bool) {
-    let entries: Vec<_> = history
+    let calls: Vec<_> = history
         .iter()
-        .map(|(n, p)| (*n, serde_json::json!({"path": p})))
+        .chain([&(name, "/a")])
+        .map(|(name, path)| (*name, serde_json::json!({"path": path})))
         .collect();
-    let input = serde_json::json!({"path": "/a"});
-    assert_eq!(recent_calls(&entries).is_doom_loop(name, &input), expected);
+    assert_eq!(is_doom_loop(&calls, false), expected);
 }
 
 #[test_case("read", json!({"path": "/a", "offset": 1}), json!({"offset": 1, "path": "/a"}), true ; "reordered_keys")]
@@ -122,13 +127,13 @@ fn doom_loop_detection(name: &str, history: &[(&str, &str)], expected: bool) {
 #[test_case("edit", json!({"path": "/a", "new_string": "x"}), json!({"new_string": "x", "path": "/a"}), true ; "reordered_keys_in_file_write")]
 #[test_case("edit", json!({"path": "/a", "new_string": "x"}), json!({"path": "/a", "new_string": "    x"}), false ; "reindented_file_write")]
 #[test_case("functions.edit", json!({"path": "/a", "new_string": "x"}), json!({"path": "/a", "new_string": "    x"}), false ; "reindented_file_write_with_prefixed_name")]
-#[test_case("batch", json!({"tool_calls": [{"tool": "edit", "new_string": "x"}]}), json!({"tool_calls": [{"tool": "edit", "new_string": "    x"}]}), false ; "reindented_file_write_in_batch")]
+#[test_case(CALLS_OTHERS, json!({"tool_calls": [{"tool": "edit", "new_string": "x"}]}), json!({"tool_calls": [{"tool": "edit", "new_string": "    x"}]}), false ; "reindented_file_write_in_batch")]
 #[test_case("bash", json!({"command": "grep 'a  b'"}), json!({"command": "grep 'a b'"}), false ; "interior_whitespace")]
 #[test_case("read", json!({"path": "/a", "offset": 1}), json!({"path": "/a", "offset": 201}), false ; "paginated_read")]
-#[test_case("batch", json!({"tool_calls": ["a", "b"]}), json!({"tool_calls": ["b", "a"]}), false ; "reordered_array")]
+#[test_case(CALLS_OTHERS, json!({"tool_calls": ["a", "b"]}), json!({"tool_calls": ["b", "a"]}), false ; "reordered_array")]
 fn doom_loop_input_normalization(name: &str, input: Value, variant: Value, expected: bool) {
-    let history = [(name, input.clone()), (name, variant)];
-    assert_eq!(recent_calls(&history).is_doom_loop(name, &input), expected);
+    let calls = [(name, input.clone()), (name, variant), (name, input)];
+    assert_eq!(is_doom_loop(&calls, name == CALLS_OTHERS), expected);
 }
 
 const DEFERRED_TOOL: &str = "deferred_output_probe";

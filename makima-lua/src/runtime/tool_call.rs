@@ -13,8 +13,8 @@ use crate::api::util::convert::json_to_lua;
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::lua_serde::into_lua_serde;
 use makima_agent::cancel::CancelToken;
+use makima_agent::tools::HeaderResult;
 use makima_agent::tools::offload::OutputLimits;
-use makima_agent::tools::{HeaderResult, ToolLive};
 use makima_agent::{CallFeed, SnapshotLine, SnapshotSpan, SpanStyle};
 use makima_domain::id::MakimaId;
 use mlua::{Function, Lua, RegistryKey, Value as LuaValue};
@@ -416,7 +416,6 @@ pub(super) async fn run_tool_call(
         return ToolCallReply::err("tool handler context required");
     };
     let output_limits = OutputLimits::from_config(&agent.config);
-    let live_sink = ctx.agent().and_then(|agent| agent.live_sink.clone());
     let managed_turn = ctx.agent().and_then(|agent| agent.managed_turn.clone());
     let live_id = live.as_ref().map(|live| live.call().id.clone());
     // One script can make more calls than the cache holds, and would push out
@@ -427,7 +426,6 @@ pub(super) async fn run_tool_call(
     cell.worker_cancel = Some(worker_cancel);
     cell.call = ctx.agent().and_then(|agent| agent.call.clone());
     cell.delegated_tool = Some(ctx.delegated_tool());
-    cell.live_sink = live_sink;
     cell.managed_turn = managed_turn;
     let owner = crate::orchestration::plugin_authority(&lua, plugin.clone());
     cell.set_plugin_origin(Some((plugin.clone(), owner.generation())));
@@ -454,17 +452,9 @@ pub(super) async fn run_tool_call(
         lock_cell(&handle).mutations_open = false;
         match result {
             Ok(LuaValue::Nil) => {
-                let (live, sink) = {
-                    let cell = lock_cell(&handle);
-                    (cell.live.clone(), cell.live_sink.clone())
-                };
-                if let Some(buf) = resolve_root_buf(&handle) {
-                    if let Some(live) = live {
-                        live.show_body(Arc::clone(&buf));
-                    }
-                    if let Some(sink) = sink {
-                        let _ = sink.send(ToolLive::Buf(buf));
-                    }
+                let live = lock_cell(&handle).live.clone();
+                if let (Some(live), Some(buf)) = (live, resolve_root_buf(&handle)) {
+                    live.show_body(buf);
                 }
                 dispatch_async(&lua, Arc::clone(&handle), &plugin, &tool, finish_rx).await
             }

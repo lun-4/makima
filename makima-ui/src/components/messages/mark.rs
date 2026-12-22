@@ -11,9 +11,8 @@ use ratatui::text::{Line, Span};
 use super::{DisplayMessage, DisplayRole, message_prefix, message_style};
 use crate::animation::spinner_frame;
 use crate::components::ToolStatus;
-use crate::components::tool_display::status_style;
+use crate::components::tool_display::{CALL_DONE_GLYPH, LABEL_SEPARATOR, status_style};
 use crate::theme;
-use makima_lua::{CALL_DONE_GLYPH, LABEL_SEPARATOR};
 
 /// Columns left of the transcript text: the status glyph and a space.
 pub(super) const GUTTER: u16 = 2;
@@ -103,38 +102,21 @@ impl Mark {
         })
     }
 
-    /// Gives a call nested in this one a chip of its own, in the color of the
-    /// status glyph that sits before its label.
-    pub fn paint_child(self, line: &mut Line<'static>, label_idx: usize) {
-        let Some(glyph) = label_idx
-            .checked_sub(1)
-            .and_then(|glyph_idx| line.spans.get_mut(glyph_idx))
-        else {
-            return;
-        };
-        let child = Self {
-            color: glyph.style.fg.unwrap_or(self.color),
-            ..self
-        };
-        glyph.style = child.chip_style();
-        child.paint_label(line, label_idx);
-    }
-
-    /// Turns the `label> ` span at `label_idx` into a chip.
-    pub fn paint_label(self, line: &mut Line<'static>, label_idx: usize) {
+    /// Turns the `label> ` span that opens {line} into a chip.
+    pub fn paint_label(self, line: &mut Line<'static>) {
         let Some(chip_end) = self.chip_end else {
             return;
         };
         let Some(label) = line
             .spans
-            .get(label_idx)
+            .first()
             .and_then(|span| span.content.strip_suffix(LABEL_SEPARATOR))
             .map(str::to_owned)
         else {
             return;
         };
         line.spans.splice(
-            label_idx..=label_idx,
+            ..1,
             [
                 Span::styled(label, self.chip_style().bold()),
                 Span::styled(chip_end, Style::new().fg(self.color)),
@@ -153,10 +135,10 @@ impl Mark {
 #[cfg(test)]
 mod tests {
     use super::{GUTTER, Mark, Marks, PLAIN_ARROW, POWERLINE_ARROW, content_area};
+    use crate::components::tool_display::{CALL_DONE_GLYPH, LABEL_SEPARATOR};
     use crate::components::{DisplayMessage, DisplayRole, ToolStatus};
     use crate::theme;
     use crate::wrap::total_rows;
-    use makima_lua::{CALL_DONE_GLYPH, LABEL_SEPARATOR};
     use ratatui::layout::Rect;
     use ratatui::style::{Modifier, Style};
     use ratatui::text::{Line, Span};
@@ -211,7 +193,7 @@ mod tests {
         let mark = Marks::new(0, powerline_arrows).tool(ToolStatus::Success);
         let plain = labelled();
         let mut painted = plain.clone();
-        mark.paint_label(&mut painted[0], 0);
+        mark.paint_label(&mut painted[0]);
 
         let spans = &painted[0].spans;
         assert_eq!(spans[0].content, LABEL);

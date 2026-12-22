@@ -860,6 +860,7 @@ impl LuaRuntime {
                     enabled_by_default: t.enabled_by_default,
                     audience: t.audience,
                     resumable: t.resumable,
+                    children: t.children,
                     kind: t.kind.clone(),
                     tx: self.tx.clone(),
                     plugin: Arc::clone(name),

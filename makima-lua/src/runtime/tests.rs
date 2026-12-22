@@ -726,7 +726,7 @@ fn make_buf_handle(text: &str) -> BufHandle {
             style: SpanStyle::Default,
         }],
     });
-    BufHandle::foreign(buf)
+    BufHandle { buf }
 }
 
 fn test_lua() -> Lua {

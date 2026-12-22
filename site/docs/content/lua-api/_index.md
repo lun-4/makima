@@ -465,6 +465,7 @@ only in compact mode so Python and other code callers get complete text.
   - `audiences` (`string[]`) Which model audiences see the tool. Values: "main", "sub", "all". Default: all audiences.
   - `kind` (`string`) Optional grouping label (e.g. "filesystem").
   - `resumable` (`boolean`) Default false. Stateless tools are resumable: opt in only when an in-flight call can safely run or wait again after restart. Makima records an interruption result for other in-flight calls instead of running them again.
+  - `children` (`string`) For a tool that calls other tools with `makima.agent.call_tool`. `"result"`: the calls are what the tool has to show, so a frontend shows them open and in place of the tool's own output. `"steps"` (default): they are how the tool got to its result, so a frontend shows them folded.
   - `timeout` (`number`) Execution timeout in seconds. 0 or false disables. Default: inherits agent deadline.
   - `header` (`function`) Optional. Called before execution, returns a string or BufHandle for the one-line header.
   - `restore` (`function`) Optional. Called to re-render a previous tool result. Receives `(tool_name, input, output, ctx)`. Returns a body BufHandle or a table with `body`, `header` and `agent` (the same fields as the handler's reply).
@@ -1860,8 +1861,8 @@ makima.agent.call_tool({ctx}, {name}, {input}, {opts?})
 Run a tool by name and wait for the result. This is how you call built-in
 tools (like `read`, `bash`, `glob`) from Lua without going through the LLM.
 
-Live events (streaming output, annotations, cumulative usage) are delivered
-through optional callbacks while the tool runs.
+The call shows up under yours, with its own status and output. Say what such
+calls are to your tool with `children` in `register_tool`.
 
 **Parameters:**
 
@@ -1874,12 +1875,6 @@ through optional callbacks while the tool runs.
     "compact" applies model output limits and automatic RTK rewriting.
     Hooks receive the mode in both cases so presentation filters can skip
     full results. Permissions and redaction still apply in both modes.
-  - `on_live_buf` (`function?`) called with a `BufHandle` for each live buffer
-    the tool publishes. Must not yield.
-  - `on_annotation` (`function?`) called with an annotation string for each
-    annotation event. Must not yield.
-  - `on_usage` (`function?`) called with a formatted cumulative token usage
-    string. Must not yield.
 
 **Returns:** (`string?`, `string?`, `any`) Tool output text, or `(nil, err)` on
   failure. The third value is the tool's `state` (see `register_tool`),
@@ -1894,6 +1889,35 @@ local out, err = makima.agent.call_tool(ctx, "bash", {
 })
 if err then error(err) end
 print(out)
+```
+
+---
+
+### `makima.agent.refuse_call()` {#makima-agent-refuse_call}
+
+```lua
+makima.agent.refuse_call({ctx}, {name}, {input}, {reason})
+```
+
+Records a call that your tool decides not to make, so that whoever looks at
+it sees what was asked for and why it did not happen. It shows up under yours
+as a call that failed with {reason}. Nothing runs.
+
+**Parameters:**
+
+- `{ctx}` ([`LuaCtx`](#LuaCtx)) Agent context.
+- `{name}` (`string`) Tool name, as for `call_tool`.
+- `{input}` (`table|any`) The input the call would have had.
+- `{reason}` (`string`) Why the call is not made.
+
+**Returns:** (`boolean?`, `string?`) `true`, or `(nil, err)` on failure.
+
+**Example:**
+
+```lua
+if #calls > MAX_CALLS then
+  makima.agent.refuse_call(ctx, call.tool, call.input, "too many calls")
+end
 ```
 
 ---
@@ -8004,34 +8028,6 @@ local ok, err = makima.ui.post(ctx, "review found 3 issues", {
   level = "warn",
   agent = reviewer,
 })
-```
-
----
-
-### `makima.ui.call_label()` {#makima-ui-call_label}
-
-```lua
-makima.ui.call_label({tool}, {status})
-```
-
-Returns the spans that open a row for a tool call, the way the transcript
-opens its own. Use it when your tool runs other tools and lists them:
-the label is drawn as a chip in the color of the status, and a running
-call gets the live spinner. Append your own spans after it.
-
-**Parameters:**
-
-- `{tool}` (`string`) Name of the tool.
-- `{status}` (`string`) `"pending"`, `"running"`, `"success"` or `"error"`.
-
-**Returns:** (`table`) A line of spans for a buffer.
-
-**Example:**
-
-```lua
-local line = makima.ui.call_label("bash", "running")
-line[#line + 1] = { "cargo test" }
-buf:line(line)
 ```
 
 ---

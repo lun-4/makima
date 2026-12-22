@@ -316,6 +316,7 @@ fn make_lua_tool(permission_scope_kind: Option<PermissionScopeKind>) -> LuaTool 
         enabled_by_default: true,
         audience: ToolAudience::default(),
         resumable: false,
+        children: None,
         kind: None,
         tx,
         plugin: Arc::from("test"),

@@ -22,7 +22,7 @@ use makima_agent::manager::{SpawnPublication, SpawnRestoration, UsageLedger};
 use makima_agent::session::coordinator::SessionCoordinatorHandle;
 use makima_agent::tools::schema::sanitize_tool_input_schema;
 use makima_agent::tools::{
-    FileReadTracker, LocalTool, RequestTools, ToolAudience, ToolContext, ToolLive, TurnToolBindings,
+    FileReadTracker, LocalTool, RequestTools, ToolAudience, ToolContext, TurnToolBindings,
 };
 use makima_agent::{
     AgentActorHandle, AgentId, AgentManagerHandle, AgentMode, AgentParams, AgentRef,
@@ -1154,22 +1154,16 @@ pub(super) async fn open_session(
         .manager()
         .incarnation(agent.id())
         .map_err(|error| error.to_string())?;
-    // A standalone task shows its model via SubagentInfo on the header;
-    // a dispatching caller (batch) gets the same thing as a live annotation.
-    if !silent && let Some(sink) = &parent.context.live_sink {
-        let _ = sink.send(ToolLive::Annotation(model_annotation));
+    let spawned_by = parent.context.call.as_ref().map(|call| call.feed());
+    if !silent && let Some(call) = spawned_by {
+        call.annotate(model_annotation);
     }
     info!(%name, model = %model_id, "subagent session opened");
     smol::spawn(relay_session_events_scoped(
         sub_rx,
         parent.context.event_tx.clone(),
         Arc::clone(&state.subagent_info),
-        parent
-            .context
-            .call
-            .as_ref()
-            .map(|call| Arc::clone(call.feed())),
-        parent.context.live_sink.clone(),
+        spawned_by.cloned(),
         silent,
         Some(Arc::downgrade(&state)),
     ))

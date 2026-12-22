@@ -801,7 +801,6 @@ impl HeadlessBackend {
                 &self.setup.local_tools,
                 self.setup.mcp.as_ref(),
             )),
-            live_sink: None,
             model_policy: Arc::clone(&self.params.model_policy),
             providers: Arc::clone(&self.params.providers),
             file_write_locks: Arc::clone(&self.params.file_write_locks),

@@ -1,6 +1,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use makima_domain::LockExt;
+use makima_domain::calls::ChildCalls;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fmt;
@@ -215,6 +216,7 @@ pub(crate) struct PendingTool {
     pub(crate) enabled_by_default: bool,
     pub(crate) audience: ToolAudience,
     pub(crate) resumable: bool,
+    pub(crate) children: Option<ChildCalls>,
     pub(crate) kind: Option<Arc<str>>,
     pub(crate) handler_key: RegistryKey,
     pub(crate) header_key: Option<RegistryKey>,
@@ -273,6 +275,7 @@ pub(crate) struct LuaTool {
     pub(crate) enabled_by_default: bool,
     pub(crate) audience: ToolAudience,
     pub(crate) resumable: bool,
+    pub(crate) children: Option<ChildCalls>,
     pub(crate) kind: Option<Arc<str>>,
     pub(crate) tx: Sender<Request>,
     pub(crate) plugin: Arc<str>,
@@ -371,6 +374,10 @@ impl Tool for LuaTool {
 
     fn resumable(&self) -> bool {
         self.resumable
+    }
+
+    fn children(&self) -> Option<ChildCalls> {
+        self.children
     }
 
     fn tool_kind(&self) -> Option<&str> {
@@ -758,6 +765,7 @@ fn invocation_deadline(inherited: &Deadline, timeout: Option<Duration>, now: Ins
 ///   audiences       (string[]) Which model audiences see the tool. Values: "main", "sub", "all". Default: all audiences.
 ///   kind            (string)   Optional grouping label (e.g. "filesystem").
 ///   resumable       (boolean)  Default false. Stateless tools are resumable: opt in only when an in-flight call can safely run or wait again after restart. Makima records an interruption result for other in-flight calls instead of running them again.
+///   children        (string)   For a tool that calls other tools with `makima.agent.call_tool`. `"result"`: the calls are what the tool has to show, so a frontend shows them open and in place of the tool's own output. `"steps"` (default): they are how the tool got to its result, so a frontend shows them folded.
 ///   timeout         (number)   Execution timeout in seconds. 0 or false disables. Default: inherits agent deadline.
 ///   header          (function) Optional. Called before execution, returns a string or BufHandle for the one-line header.
 ///   restore         (function) Optional. Called to re-render a previous tool result. Receives `(tool_name, input, output, ctx)`. Returns a body BufHandle or a table with `body`, `header` and `agent` (the same fields as the handler's reply).
@@ -1208,6 +1216,7 @@ struct ToolSpecFields {
     enabled_by_default: Option<bool>,
     #[serde(default)]
     resumable: bool,
+    children: Option<ChildCalls>,
     #[serde(default)]
     timeout: ToolTimeout,
     start_annotation: Option<StartAnnotationSpec>,
@@ -1388,6 +1397,7 @@ fn register_tool_from_lua(lua: &Lua, spec: ToolSpec, pending: PendingTools) -> L
             .audiences
             .map_or_else(ToolAudience::default, |ToolAudiences(a)| a),
         resumable: fields.resumable,
+        children: fields.children,
         kind: fields.kind.map(Arc::from),
         handler_key: lua.create_registry_value(handler)?,
         header_key: register(header)?,

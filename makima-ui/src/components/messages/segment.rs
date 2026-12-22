@@ -23,6 +23,8 @@ pub enum RowName {
     Call(String),
     /// The instruction files that a call loaded.
     Instructions(String),
+    /// The line that stands for the steps of a call, and opens them.
+    Steps(String),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -59,13 +61,14 @@ pub(super) struct Segment {
     pub owner: usize,
     /// Columns this row starts right of the outermost ones.
     pub indent: u16,
+    /// See [`super::rows::Row::step`].
+    pub step: bool,
     pub truncation: SectionFlags,
     cached_height: Cell<Option<CachedHeight>>,
     pending_highlight: Option<u64>,
     highlight_range: Option<(usize, usize)>,
     highlight_key: HighlightKey,
     pub spinner_lines: Vec<(usize, usize)>,
-    pub child_labels: Vec<(usize, usize)>,
     snapshot_base: Option<usize>,
     /// Set for tool calls, whose label chip shows it.
     pub status: Option<ToolStatus>,
@@ -259,7 +262,6 @@ impl Segment {
         self.highlight_range = tl.highlight.as_ref().map(|h| h.range);
         self.highlight_key = HighlightKey::from_request(tl.highlight.as_ref(), theme_gen);
         self.spinner_lines = tl.spinner_lines;
-        self.child_labels = tl.child_labels;
         self.snapshot_base = tl.snapshot_base;
         self.status = Some(tl.status);
         self.truncation = tl.truncation;
@@ -281,7 +283,6 @@ impl Segment {
             self.highlight_range = Some((s, e));
             self.pending_highlight = None;
             self.spinner_lines = tl.spinner_lines;
-            self.child_labels = tl.child_labels;
             self.snapshot_base = tl.snapshot_base;
             self.status = Some(tl.status);
         } else {
@@ -304,7 +305,7 @@ impl Segment {
         self.pending_highlight = None;
     }
 
-    /// Keeps recorded line positions (spinners, child labels, buffer base) in step when
+    /// Keeps recorded line positions (spinners, buffer base) in step when
     /// a splice changes the number of lines before them.
     fn shift_after(&mut self, from: usize, delta: isize) {
         if delta == 0 {
@@ -315,7 +316,7 @@ impl Segment {
                 *v = v.saturating_add_signed(delta);
             }
         };
-        for (line, _) in self.spinner_lines.iter_mut().chain(&mut self.child_labels) {
+        for (line, _) in &mut self.spinner_lines {
             shift(line);
         }
         if let Some(base) = &mut self.snapshot_base {
@@ -668,7 +669,6 @@ mod tests {
         let mut seg = seg_with_base(8, Some(4));
         seg.highlight_range = Some((1, 3));
         seg.spinner_lines = vec![(0, 0), (5, 1)];
-        seg.child_labels = vec![(5, 1)];
         seg.apply_highlight_result((0..replacement_lines).map(|_| Line::raw("hl")).collect());
         let delta = expected_base as isize - 4;
         assert_eq!(seg.snapshot_base, Some(expected_base));
@@ -676,10 +676,6 @@ mod tests {
             seg.spinner_lines,
             vec![(0, 0), (5usize.saturating_add_signed(delta), 1)],
             "positions before the splice stay, after it shift by the delta"
-        );
-        assert_eq!(
-            seg.child_labels,
-            vec![(5usize.saturating_add_signed(delta), 1)]
         );
     }
 }

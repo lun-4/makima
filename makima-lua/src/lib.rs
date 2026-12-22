@@ -28,7 +28,6 @@ pub use api::ui::bar::{
     BarEntry, BarItem, BarReader, BarRow, BarScope, BarSide, BarSnapshot, BarSpan, BarSpanKind,
     BarTruncate,
 };
-pub use api::ui::call_label::{CALL_DONE_GLYPH, CALL_LABEL_STYLE, LABEL_SEPARATOR, SPINNER_STYLE};
 pub use api::ui::label::{MessageLabel, MessageLabelAgent, MessageLabelContext};
 pub use api::ui::toast::{
     ToastEntry, ToastEvent, ToastReader, ToastScope, ToastSnapshot, ToastSpec,

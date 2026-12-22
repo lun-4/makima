@@ -24,10 +24,8 @@ pub(super) struct RenderCursor {
 
 /// How a segment is drawn, besides its lines.
 #[derive(Clone, Copy, Default)]
-pub(super) struct Decor<'a> {
+pub(super) struct Decor {
     pub mark: Option<Mark>,
-    /// Line and span of the labels of nested calls.
-    pub child_labels: &'a [(usize, usize)],
     pub style: Option<Style>,
     pub highlight: bool,
     /// Columns the segment starts right of the viewport's edge.
@@ -121,7 +119,7 @@ impl RenderCursor {
     /// Draws the rows of `lines` that are on screen. ratatui scrolls by `u16`,
     /// so drawing starts at the source line on top of the screen, and what is
     /// left to scroll lies within that line.
-    pub fn render(&mut self, lines: &[Line<'static>], h: u32, decor: Decor<'_>, frame: &mut Frame) {
+    pub fn render(&mut self, lines: &[Line<'static>], h: u32, decor: Decor, frame: &mut Frame) {
         if self.skip >= h {
             self.skip -= h;
             return;
@@ -158,15 +156,7 @@ impl RenderCursor {
             if first_line == 0
                 && let Some(line) = lines.first_mut()
             {
-                mark.paint_label(line, 0);
-            }
-            for &(line_idx, label_idx) in decor.child_labels {
-                if let Some(line) = line_idx
-                    .checked_sub(first_line)
-                    .and_then(|line_idx| lines.get_mut(line_idx))
-                {
-                    mark.paint_child(line, label_idx);
-                }
+                mark.paint_label(line);
             }
             if self.skip == 0 {
                 frame.render_widget(mark.gutter(), gutter);

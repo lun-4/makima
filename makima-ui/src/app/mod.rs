@@ -74,7 +74,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind as CrosstermKeyEventKind, KeyModifiers, MouseEvent,
 };
 use makima_agent::actor::EffectiveAgentConfig;
-use makima_agent::calls::{Answers, CallRef};
+use makima_agent::calls::Answers;
 use makima_agent::permissions::PermissionManager;
 #[cfg(test)]
 use makima_agent::permissions::PermissionSnapshot;
@@ -3141,7 +3141,7 @@ impl App {
                 _ => return vec![],
             };
             let is_header = header_agent.is_some();
-            if let Some(chat) = self.chats.iter_mut().find(|chat| chat.has_tool(&id)) {
+            if let Some(chat) = self.chat_with_call(&id) {
                 match header_agent {
                     Some(agent) => {
                         chat.tool_header_snapshot(&id, snapshot, theme_gen, agent.as_deref())
@@ -3179,8 +3179,10 @@ impl App {
             self.fire_autocmd(&envelope);
             let chat_idx = self.chat_of(&envelope);
             match envelope.event {
-                event if event.call().is_some_and(CallRef::is_nested) => {}
-                AgentEvent::ToolDone(done) => self.settle_background_call(chat_idx, &done),
+                // Only the call that moved is in the task picker.
+                AgentEvent::ToolDone(done) if !done.call.is_nested() => {
+                    self.settle_background_call(chat_idx, &done);
+                }
                 event => {
                     self.chats[chat_idx].handle_event(event, None);
                 }
@@ -3308,13 +3310,6 @@ impl App {
         }
 
         self.fire_autocmd(&envelope);
-        let asks = matches!(
-            envelope.event,
-            AgentEvent::PermissionRequest { .. } | AgentEvent::Question { .. }
-        );
-        if !asks && envelope.event.call().is_some_and(CallRef::is_nested) {
-            return vec![];
-        }
 
         let subagent_id = envelope
             .subagent
@@ -3405,7 +3400,9 @@ impl App {
             self.chats[chat_idx].set_pending_turn_usage(tc.usage.format(tc.cost));
             if let Some(tool_id) = &subagent_id {
                 let formatted = tc.usage.format_sum_cost(self.chats[chat_idx].cost);
-                self.chats[0].set_tool_turn_usage(tool_id, formatted);
+                if let Some(chat) = self.chat_with_call(tool_id) {
+                    chat.set_tool_turn_usage(tool_id, formatted);
+                }
             }
         }
 
@@ -3573,6 +3570,11 @@ impl App {
         self.chats[chat_idx].push_post(post);
     }
 
+    /// The chat that draws the call {id}, which any agent can have made.
+    fn chat_with_call(&mut self, id: &str) -> Option<&mut Chat> {
+        self.chats.iter_mut().find(|chat| chat.has_tool(id))
+    }
+
     fn resolve_or_create_chat(&mut self, subagent: &SubagentInfo) -> usize {
         let name = || {
             self.root_agent
@@ -3603,9 +3605,11 @@ impl App {
         self.agent_chat_index.insert(subagent.agent_id, idx);
         self.observed_live_agents.insert(subagent.agent_id);
         let name = name();
-        self.chats[0].update_tool_summary(id, &name);
-        if let Some(ref model) = subagent.model {
-            self.chats[0].update_tool_model(id, &model.to_string());
+        if let Some(chat) = self.chat_with_call(id) {
+            chat.update_tool_summary(id, &name);
+            if let Some(model) = &subagent.model {
+                chat.update_tool_model(id, &model.to_string());
+            }
         }
         let mut chat = Chat::new(
             name,

@@ -2,9 +2,7 @@ use std::{mem, sync::Arc};
 
 use crossterm::event::KeyEvent;
 use makima_agent::{SharedBuf, SnapshotLine, SpanStyle};
-use makima_lua::{
-    Anchor, Axis, Border, FloatConfig, SPINNER_STYLE, Split, TitlePos, WinCommand, WinEvent,
-};
+use makima_lua::{Anchor, Axis, Border, FloatConfig, Split, TitlePos, WinCommand, WinEvent};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span};
@@ -15,7 +13,7 @@ use crate::click::{ClickTarget, HitTarget, ScrollOwner, Surface};
 use crate::components::Overlay;
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
 use crate::components::split_layout::SplitReq;
-use crate::components::tool_display::{SPINNER_STYLE_PREFIX, resolve_span_style};
+use crate::components::tool_display::{SPINNER_STYLE, SPINNER_STYLE_PREFIX, resolve_span_style};
 use crate::keybindings::key::DEFER_INPUT;
 use crate::keybindings::key_event_to_string;
 use crate::repaint::{Cadence, Dirty};

@@ -1306,7 +1306,6 @@ impl<'h> Agent<'h> {
             local_tools: Arc::clone(&self.local_tools),
             local_tool_capture: self.local_tool_capture.clone(),
             turn_bindings: Arc::clone(&self.turn_bindings),
-            live_sink: None,
             model_policy: Arc::clone(&self.model_policy),
             providers: Arc::clone(&self.providers),
             file_write_locks: Arc::clone(&self.file_write_locks),

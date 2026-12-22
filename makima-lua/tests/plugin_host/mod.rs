@@ -16,9 +16,8 @@ use makima_agent::tools::truncation::LINE_CUT_PREFIX;
 use makima_agent::tools::{
     BoxFuture, CallOrigin, Deadline, DescriptionContext, ExecFuture, FILE_TRUNCATED_MARKER,
     HeaderFuture, HeaderResult, ParseError, QuestionMode, Tool, ToolAudience, ToolContext,
-    ToolExecResult, ToolFilter, ToolInvocation, ToolLive, ToolRegistry, ToolSource,
-    TurnToolBindings, format_line_truncated_marker, test_support::stub_ctx_with,
-    timeout_annotation,
+    ToolExecResult, ToolFilter, ToolInvocation, ToolRegistry, ToolSource, TurnToolBindings,
+    format_line_truncated_marker, test_support::stub_ctx_with, timeout_annotation,
 };
 use makima_agent::{
     AgentEvent, AgentId, AgentMode, CallScope, CancelToken, EventSender, Instructions, SharedBuf,

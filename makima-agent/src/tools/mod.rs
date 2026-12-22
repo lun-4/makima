@@ -60,9 +60,7 @@ use crate::mcp::{
 use crate::paths;
 use crate::permissions::PermissionManager;
 use crate::session::AnswerRouter;
-use crate::{
-    AgentConfig, AgentId, AgentMode, CurrentManagedTurn, EventSender, RunLedger, SharedBuf, TurnId,
-};
+use crate::{AgentConfig, AgentId, AgentMode, CurrentManagedTurn, EventSender, RunLedger, TurnId};
 use makima_config::ToolOutputLines;
 use makima_domain::ModelPolicy;
 use makima_domain::id::{MakimaId, SessionRef};
@@ -558,11 +556,6 @@ pub struct ToolContext {
     pub local_tools: LocalTools,
     pub local_tool_capture: Option<Arc<Mutex<Option<Value>>>>,
     pub turn_bindings: Arc<TurnToolBindings>,
-    /// Streams a dispatched child's live bufs and annotations back to the
-    /// caller (`makima.agent.call_tool` with `on_live_buf`/`on_annotation`).
-    /// Never inherited: `to_tool_context` clears it, and each caller sets
-    /// it for its own call only.
-    pub live_sink: Option<flume::Sender<ToolLive>>,
     pub model_policy: Arc<ModelPolicy>,
     pub providers: Arc<ProviderRegistry>,
     /// Shared same-process per-path mutation locks for every context cloned
@@ -593,7 +586,6 @@ impl ToolContext {
         Self {
             cancel: call.cancel().clone(),
             call: Some(call),
-            live_sink: None,
             ..self.clone()
         }
     }
@@ -603,7 +595,6 @@ impl ToolContext {
     pub fn for_template(&self) -> Self {
         Self {
             call: None,
-            live_sink: None,
             ..self.clone()
         }
     }
@@ -717,13 +708,6 @@ impl ToolContext {
     }
 }
 
-/// Live progress of a dispatched child tool, streamed while it runs.
-pub enum ToolLive {
-    Buf(Arc<SharedBuf>),
-    Annotation(String),
-    Usage(String),
-}
-
 use makima_providers::{Message, ProviderEvent, StreamResponse};
 
 pub(crate) struct NullProvider;
@@ -806,7 +790,6 @@ fn modelless_ctx(
         audience: ToolAudience::MAIN,
         local_tools: LocalTools::default(),
         local_tool_capture: None,
-        live_sink: None,
         model_policy: Arc::new(ModelPolicy::default()),
         providers: Arc::default(),
         file_write_locks: Arc::new(FileWriteLocks::new()),

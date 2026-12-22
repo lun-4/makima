@@ -14,7 +14,7 @@ use crate::api::util::lua_serde::into_lua_serde;
 use crate::orchestration::TrustedTarget;
 use event_listener::Event;
 use makima_agent::cancel::{CancelToken, CancelTrigger, PublicationRegistration};
-use makima_agent::tools::{Deadline, ToolLive};
+use makima_agent::tools::Deadline;
 use makima_agent::{AgentRef, CallFeed, CurrentManagedTurn, MoveError, MovedBy, SharedBuf};
 use makima_commands::CommandInvocation;
 use makima_domain::LockExt;
@@ -85,9 +85,6 @@ pub(crate) struct TaskCell {
     /// to `ctx:live_buf` or returned as a reply/restore `body`. Fallback is
     /// the first buf the task created (`bufs.live_buf()`).
     pub(crate) root_buf: Option<Arc<SharedBuf>>,
-    /// Forwards live bufs and annotations to a parent
-    /// `makima.agent.call_tool(on_live_buf/on_annotation)`.
-    pub(crate) live_sink: Option<flume::Sender<ToolLive>>,
     /// When `Some`, `makima.async.run` tasks queue here instead of the global
     /// `SpawnQueue` so restore can run them inline before snapshotting.
     pub(crate) inline_spawn: Option<Vec<PendingAsyncTask>>,
@@ -223,7 +220,6 @@ impl TaskCell {
             bufs: BufferStore::new(),
             live,
             root_buf: None,
-            live_sink: None,
             inline_spawn: None,
             cancel_hooks: Vec::new(),
             bufs_claim: Weak::new(),

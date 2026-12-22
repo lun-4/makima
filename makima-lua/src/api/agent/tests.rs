@@ -41,11 +41,9 @@ use makima_agent::agent::compaction::{
     DEFAULT_REPLACE_REASON,
 };
 use makima_agent::cancel::CancelMap;
-use makima_agent::tools::{
-    Deadline, FileReadTracker, LocalTools, RequestTools, ToolAudience, ToolLive,
-};
+use makima_agent::tools::{Deadline, FileReadTracker, LocalTools, RequestTools, ToolAudience};
 use makima_agent::{
-    Agent, AgentActorHandle, AgentEvent, AgentInput, AgentMode, AgentRunParams, Envelope,
+    Agent, AgentActorHandle, AgentEvent, AgentInput, AgentMode, AgentRunParams, CallFeed, Envelope,
     EventSender, History, RunSettings, SubagentCancel, SubagentInfo, TurnCancellationReason,
 };
 use mlua::{Function, Lua, Table, Value as LuaValue};
@@ -592,7 +590,6 @@ fn session_fixture(
                 )),
             ),
             Arc::clone(&state.subagent_info),
-            None,
             None,
             false,
             None,
@@ -1399,7 +1396,7 @@ impl Provider for FailOnceProvider {
 }
 
 #[test]
-fn relay_session_events_reports_live_usage_and_done_total() {
+fn relay_session_events_count_the_usage_of_an_agent_on_its_call() {
     let (sub_tx, sub_rx) = flume::unbounded();
     let (parent_raw_tx, parent_rx) = flume::unbounded();
     let subagent_info = Arc::new(OnceLock::new());
@@ -1415,7 +1412,11 @@ fn relay_session_events_reports_live_usage_and_done_total() {
             cancel: None,
         })
         .unwrap();
-    let (live_tx, live_rx) = flume::unbounded();
+    let call = Arc::new(CallFeed::of_ended(
+        PARENT_ID,
+        PARENT_ID.into(),
+        EventSender::unheard(),
+    ));
     let outcome = TurnOutcome::completed(
         AgentId::generate(),
         TurnId::generate(),
@@ -1445,28 +1446,16 @@ fn relay_session_events_reports_live_usage_and_done_total() {
         sub_rx,
         EventSender::new(parent_raw_tx),
         subagent_info,
-        None,
-        Some(live_tx),
+        Some(Arc::clone(&call)),
         false,
         None,
     ));
 
-    let live = live_rx
-        .drain()
-        .map(|event| match event {
-            ToolLive::Usage(usage) => usage,
-            _ => panic!("relay must only publish usage"),
-        })
-        .collect::<Vec<_>>();
-    let expected = [
-        tokens(100, 20).format_sum_cost(Some(0.25)),
-        tokens(100, 20).format_sum_cost(Some(1.25)),
-        tokens(50, 10).format_sum_cost(Some(1.75)),
-    ];
-    assert_eq!(live, expected);
+    let total = tokens(50, 10).format_sum_cost(Some(1.75));
+    assert_eq!(call.view().usage, Some(total));
 
     let forwarded = parent_rx.drain().collect::<Vec<_>>();
-    assert_eq!(forwarded.len(), expected.len() + 1);
+    assert_eq!(forwarded.len(), 4);
     assert!(forwarded.iter().all(|envelope| {
         envelope
             .subagent
@@ -1511,7 +1500,6 @@ fn relay_lets_the_background_calls_of_a_detached_agent_end() {
         sub_rx,
         EventSender::new(parent_raw_tx),
         Arc::default(),
-        None,
         None,
         false,
         gone,
@@ -1574,7 +1562,6 @@ fn relay_session_events_preserves_nested_subagent_identity_and_history() {
         sub_rx,
         EventSender::new(parent_raw_tx),
         parent_info,
-        None,
         None,
         false,
         None,

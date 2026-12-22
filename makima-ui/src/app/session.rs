@@ -3,6 +3,7 @@ use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use crate::call_rows::{CallRows, RunningCalls, running_calls};
 use crate::chat::{Chat, history_to_display_with_notes, history_to_display_with_target};
 use crate::components::DisplayRole;
 use crate::components::{Action, SessionReplacementKind, SessionReplacementRequest};
@@ -132,6 +133,19 @@ impl App {
         }
     }
 
+    /// Read this before the projection, so that a call which ends in between is
+    /// in one of the two.
+    fn running_calls(&self) -> RunningCalls {
+        running_calls(self.root_agent.as_ref())
+    }
+
+    fn call_rows<'a>(&'a self, running: &'a RunningCalls) -> CallRows<'a> {
+        CallRows {
+            saved: &self.state.projection.calls,
+            running,
+        }
+    }
+
     fn fork_notes(&self, agent: Option<AgentId>) -> HashMap<MakimaId, String> {
         agent
             .and_then(|agent| context_entries(self.state.projection.context_events(), agent).ok())
@@ -159,6 +173,7 @@ impl App {
         history: HistorySnapshot,
         draft: String,
     ) {
+        let running = self.running_calls();
         self.refresh_session_projection();
         self.finish_rewind_input(draft);
         let id = agent.id();
@@ -168,7 +183,7 @@ impl App {
         let notes = self.fork_notes(Some(id));
         let (display, items) = history_to_display_with_notes(
             &history.messages,
-            &self.state.projection.calls,
+            self.call_rows(&running),
             &self.ui_config.tool_output_lines,
             &posts_for(&self.state.projection.posts, Some(id)),
             Some(agent),
@@ -180,13 +195,14 @@ impl App {
     }
 
     pub(crate) fn finish_root_rewind(&mut self, draft: String) {
+        let running = self.running_calls();
         self.refresh_session_projection();
         self.queue.unfocus_root();
         let notes = self.root_fork_notes();
         let (messages, ids) = history_display_parts(self.state.projection.root_history());
         let (display, items) = history_to_display_with_notes(
             messages,
-            &self.state.projection.calls,
+            self.call_rows(&running),
             &self.ui_config.tool_output_lines,
             &posts_for(&self.state.projection.posts, None),
             self.root_agent.clone(),
@@ -205,6 +221,7 @@ impl App {
     }
 
     pub(crate) fn restore_display(&mut self) {
+        let running = self.running_calls();
         self.refresh_session_projection();
         let restoring = Arc::new(AtomicBool::new(true));
         self.restoring = restoring.clone();
@@ -305,7 +322,7 @@ impl App {
         let (messages, ids) = history_display_parts(self.state.projection.root_history());
         let (display, items) = history_to_display_with_notes(
             messages,
-            &self.state.projection.calls,
+            self.call_rows(&running),
             &self.ui_config.tool_output_lines,
             &posts_for(posts, None),
             self.chats[0].agent_id.and_then(|id| {
@@ -326,7 +343,7 @@ impl App {
             let notes = self.fork_notes(self.chats[index].agent_id);
             let (display, items) = history_to_display_with_notes(
                 messages,
-                &self.state.projection.calls,
+                self.call_rows(&running),
                 &self.ui_config.tool_output_lines,
                 &posts_for(posts, self.chats[index].agent_id),
                 self.chats[index].agent_id.and_then(|id| {
@@ -409,6 +426,7 @@ impl App {
             .context_size
             .saturating_sub(previous_tokens)
             .saturating_add(estimate_message_tokens(&change.messages));
+        let running = self.running_calls();
         self.refresh_session_projection();
         let target = self
             .root_agent
@@ -422,7 +440,10 @@ impl App {
             .map_or(&[][..], |history| history.ids.as_slice());
         let (display, items) = history_to_display_with_target(
             &change.messages,
-            &projection.calls,
+            CallRows {
+                saved: &projection.calls,
+                running: &running,
+            },
             &self.ui_config.tool_output_lines,
             &posts_for(&projection.posts, (index != 0).then_some(change.agent_id)),
             target,
