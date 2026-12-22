@@ -7,6 +7,7 @@ use crate::components::{DisplayMessage, DisplayRole, ToolStatus};
 use makima_agent::tools::ToolRegistry;
 use makima_lua::test_support::{InMemoryFs, PluginHostTestExt, run_command};
 use makima_providers::StopReason;
+use ratatui::layout::Rect;
 use std::collections::VecDeque;
 
 const PROMPT: &str = "go";
@@ -454,4 +455,49 @@ fn what_an_output_hook_takes_out_is_gone_everywhere() {
     assert!(!told.contains(SECRET), "{told}");
     assert!(told.contains("[batch]"), "{told}");
     assert!(told.contains("be nice"), "instructions stay: {told}");
+}
+
+/// The list of the calls that a script made says what each one did, also in a
+/// session that was opened again.
+#[test]
+fn listed_steps_have_their_headers_after_a_restart() {
+    const SCRIPT: &str = "script";
+    const TOOL: &str = r#"
+        makima.api.register_tool({
+            name = "script", description = "reads twice", children = "steps",
+            schema = { type = "object", properties = { path = { type = "string" } } },
+            handler = function(input, ctx)
+                for offset = 1, 2 do
+                    makima.agent.call_tool(ctx, "read", { path = input.path, offset = offset, limit = 0 })
+                end
+                return "done"
+            end,
+        })
+    "#;
+    let harness = RuntimeHarness::new();
+    let session = harness.session();
+    let id = session.id;
+    let path = std::path::Path::new(&session.cwd).join("notes.txt");
+    let call = ContentBlock::tool_use("t1", SCRIPT, json!({ "path": path }));
+    let provider = Scripted::new([reply(call, StopReason::ToolUse), says(ANSWER)], []);
+    let plugins = Plugins::load(Arc::clone(&provider));
+    plugins.fs.seed(&path, b"one\ntwo\n".to_vec());
+    plugins.host.load_source(SCRIPT, TOOL).unwrap();
+    let harness = plugins.run(harness, session, |event_loop| {
+        plugins.prompt(event_loop);
+        plugins.settle(event_loop);
+    });
+    let session = AppSession::load(id, &harness.ctx().storage).unwrap();
+    plugins.run(harness, session, |event_loop| {
+        plugins.settle(event_loop);
+        let folded = screen(event_loop);
+        let row = folded.lines().position(|line| line.contains("2 calls"));
+        let area = Rect::new(0, 0, 100, 24);
+        event_loop.sessions[0].app.chats[0].handle_click(row.unwrap() as u16, area);
+        plugins.settle(event_loop);
+        let listed = screen(event_loop);
+        for header in ["notes.txt:1", "notes.txt:2"] {
+            assert!(listed.contains(header), "no {header} in {listed}");
+        }
+    });
 }

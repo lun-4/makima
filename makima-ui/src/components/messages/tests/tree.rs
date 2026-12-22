@@ -298,11 +298,12 @@ fn click_reaches_the_innermost_call() {
     assert_eq!(panel.lua_clicks.keys().collect::<Vec<_>>(), ["deep"]);
 }
 
-/// A step is redrawn by its tool when it is opened, so a closed one is left
-/// alone by a new theme and is not asked for before.
-#[test_case(ChildCalls::Result, 2 ; "shown_calls")]
-#[test_case(ChildCalls::Steps, 0 ; "folded_calls")]
-fn a_new_theme_redraws_the_rows_on_screen(children: ChildCalls, redrawn: usize) {
+/// A step that is not on screen is left alone by a new theme, and is redrawn
+/// when its list is opened.
+#[test_case(ChildCalls::Result, false, 2 ; "shown_calls")]
+#[test_case(ChildCalls::Steps, false, 0 ; "folded_calls")]
+#[test_case(ChildCalls::Steps, true, 2 ; "listed_calls")]
+fn a_new_theme_redraws_the_rows_on_screen(children: ChildCalls, listed: bool, redrawn: usize) {
     let (mut panel, probe) = probed_panel(children);
     for id in ["one", "two"] {
         add_call(&mut panel, OUTER, id, "");
@@ -310,6 +311,10 @@ fn a_new_theme_redraws_the_rows_on_screen(children: ChildCalls, redrawn: usize) 
     }
     screen(&mut panel);
     let restores = || std::iter::from_fn(|| probe.try_recv()).count();
+    if listed {
+        click_on(&mut panel, "2 calls");
+        restores();
+    }
     assert_eq!(restores(), 0);
 
     let next_gen = panel.theme_generation + 1;
@@ -321,10 +326,12 @@ fn a_new_theme_redraws_the_rows_on_screen(children: ChildCalls, redrawn: usize) 
 fn a_step_is_drawn_by_its_tool_once_it_is_opened() {
     let (mut panel, probe) = probed_panel(ChildCalls::Steps);
     add_call(&mut panel, OUTER, "one", "");
-    click_on(&mut panel, "1 call");
+    screen(&mut panel);
     assert_eq!(probe.try_recv(), None);
+    click_on(&mut panel, "1 call");
+    assert_eq!(probe.try_recv(), Some(("restore", vec![])), "its header");
     click_on(&mut panel, "one");
-    assert_eq!(probe.try_recv(), Some(("restore", vec![])));
+    assert_eq!(probe.try_recv(), Some(("restore", vec![])), "its body");
 
     panel.tool_snapshot("one", rendered_snapshot(), Some(panel.theme_generation));
     click_on(&mut panel, "one");

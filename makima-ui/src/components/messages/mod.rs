@@ -974,8 +974,10 @@ impl MessagesPanel {
         if !self.open_rows.insert(row.clone()) {
             return;
         }
-        if let RowName::Call(id) = &row {
-            self.restore_step(id);
+        match &row {
+            RowName::Call(id) => self.restore_step(id),
+            RowName::Steps(id) => self.restore_step_headers(id),
+            RowName::Message(_) | RowName::Instructions(_) => {}
         }
         self.redraw_open(&row);
     }
@@ -997,6 +999,39 @@ impl MessagesPanel {
         {
             self.lua_event_handle.request_restore(item, tx.clone());
         }
+    }
+
+    /// Asks the tools of the steps under {id} for the one line that each has.
+    fn restore_step_headers(&mut self, id: &str) {
+        let (Some(msg), Some(tx)) = (self.find_call(id), &self.restore_event_tx) else {
+            return;
+        };
+        let gen_now = self.theme_generation;
+        let undrawn = |step: &&DisplayMessage| {
+            step.render_header.is_none() || step.snapshot_is_stale(gen_now)
+        };
+        for step in msg.calls.iter().filter(undrawn) {
+            if let Some(item) = self.closed_step_item(step, gen_now) {
+                self.lua_event_handle.request_restore(item, tx.clone());
+            }
+        }
+    }
+
+    /// A body that was drawn before is drawn again with the header, because the
+    /// two have one theme.
+    fn closed_step_item(
+        &self,
+        step: &DisplayMessage,
+        theme_gen: u64,
+    ) -> Option<makima_lua::RestoreItem> {
+        let mut item = restore_item_for(
+            step,
+            self.tool_output_lines,
+            Some(theme_gen),
+            self.restore_target.clone(),
+        )?;
+        item.header_only |= step.render_snapshot.is_none();
+        Some(item)
     }
 
     /// Opens what {row} had no room for, or closes it again.
@@ -1599,7 +1634,7 @@ impl MessagesPanel {
         self.rebake_requested.retain(|_, g| *g >= current_gen);
         let mut stale = Vec::new();
         for msg in &self.messages {
-            self.collect_stale(msg, false, current_gen, &mut stale);
+            self.collect_stale(msg, true, current_gen, &mut stale);
         }
         let mut requested = Vec::new();
         for (id, mut item) in stale {
@@ -1615,33 +1650,40 @@ impl MessagesPanel {
         }
     }
 
-    /// A step that is closed has no colors on screen, and is restored when it is
-    /// opened.
+    /// The calls on screen, from {msg} on. The others are restored when the list
+    /// they are in is opened. {open} is whether {msg} shows more than its header.
     fn collect_stale(
         &self,
         msg: &DisplayMessage,
-        step: bool,
+        open: bool,
         current_gen: u64,
         stale: &mut Vec<(String, makima_lua::RestoreItem)>,
     ) {
         let Some(id) = msg.role.tool_id() else {
             return;
         };
-        if step && !self.open_rows.contains(&RowName::Call(id.to_owned())) {
-            return;
+        if self.should_request_rebake(id, msg.snapshot_is_stale(current_gen), current_gen) {
+            let item = if open {
+                restore_item_for(
+                    msg,
+                    self.tool_output_lines,
+                    Some(current_gen),
+                    self.restore_target.clone(),
+                )
+            } else {
+                self.closed_step_item(msg, current_gen)
+            };
+            stale.extend(item.map(|item| (id.to_owned(), item)));
         }
-        if self.should_request_rebake(id, msg.snapshot_is_stale(current_gen), current_gen)
-            && let Some(item) = restore_item_for(
-                msg,
-                self.tool_output_lines,
-                Some(current_gen),
-                self.restore_target.clone(),
-            )
-        {
-            stale.push((id.to_owned(), item));
-        }
-        for call in &msg.calls {
-            self.collect_stale(call, !rows::shows_calls(msg), current_gen, stale);
+        let steps = !rows::shows_calls(msg);
+        let listed = !steps || self.open_rows.contains(&RowName::Steps(id.to_owned()));
+        for call in msg.calls.iter().filter(|_| open && listed) {
+            let open = !steps
+                || call
+                    .role
+                    .tool_id()
+                    .is_some_and(|id| self.open_rows.contains(&RowName::Call(id.to_owned())));
+            self.collect_stale(call, open, current_gen, stale);
         }
     }
 
