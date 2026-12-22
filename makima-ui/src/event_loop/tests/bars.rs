@@ -110,6 +110,8 @@ const RETRY_MESSAGE: &str = "rate limited";
 const RETRY_ATTEMPT: u32 = 2;
 /// Long past, so the countdown reads `0s` however long the test runs.
 const RETRY_DEADLINE_MS: u64 = 0;
+const BREADCRUMB: &str = "breadcrumb";
+const CWD: &str = "cwd";
 const CLOSE_PROBE_PLUGIN: &str = "close_probe";
 const CLOSE_PROBE_ITEM: &str = "closed";
 /// Shows an item once the host has handled an `AgentClosed`.
@@ -377,21 +379,11 @@ type Shown = Vec<(String, String)>;
 
 /// What the bar items show in a frame {width} by {height}: the top row's,
 /// then the bottom row's.
-fn shown_items(app: &mut App, host: &PluginHost, width: u16, height: u16) -> (Shown, Shown) {
+fn shown_items(app: &mut App, width: u16, height: u16) -> (Shown, Shown) {
     let buffer = draw_sized(app, width, height);
-    let snapshot = host.bar_reader().load_full();
     let mut placed: Vec<(Rect, String, String)> = app
-        .bar_rects
-        .iter()
-        .map(|(handle, rect)| {
-            let entry = snapshot
-                .items
-                .iter()
-                .find(|entry| entry.handle == *handle)
-                .unwrap();
-            let name = entry.id.rsplit(ITEM_ID_SEPARATOR).next().unwrap();
-            (*rect, name.to_owned(), covered(&buffer, *rect))
-        })
+        .drawn_bar_items()
+        .map(|(drawn, entry)| (drawn.rect, item_name(entry), covered(&buffer, drawn.rect)))
         .collect();
     placed.sort_by_key(|(rect, ..)| (rect.y, rect.x));
     let (bottom, top): (Vec<_>, Vec<_>) = placed
@@ -430,13 +422,10 @@ fn agent_items(host: &PluginHost, plugin: &str, agent: AgentId) -> BTreeSet<Stri
 }
 
 /// The names of the items scoped to {agent} that the last frame placed.
-fn placed_agent_items(app: &App, host: &PluginHost, agent: AgentId) -> BTreeSet<String> {
-    let snapshot = host.bar_reader().load_full();
-    app.bar_rects
-        .iter()
-        .filter_map(|(handle, _)| snapshot.items.iter().find(|entry| entry.handle == *handle))
-        .filter(|entry| entry.item.scope == BarScope::Agent(agent))
-        .map(|entry| item_name(entry))
+fn placed_agent_items(app: &App, agent: AgentId) -> BTreeSet<String> {
+    app.drawn_bar_items()
+        .filter(|(_, entry)| entry.item.scope == BarScope::Agent(agent))
+        .map(|(_, entry)| item_name(entry))
         .collect()
 }
 
@@ -510,7 +499,7 @@ fn bars_new_layout_order_wide() {
         let buffer = draw(app, WIDE);
         assert_eq!(collapse(&row(&buffer, 0)), golden_top(app));
         assert_eq!(collapse(&row(&buffer, HEIGHT - 1)), GOLDEN_BOTTOM);
-        let (_, idle) = shown_items(app, host, WIDE, HEIGHT);
+        let (_, idle) = shown_items(app, WIDE, HEIGHT);
         assert!(
             !names(&idle).contains(&SPINNER),
             "an idle chat shows no spinner: {idle:?}"
@@ -539,7 +528,7 @@ fn bars_new_layout_order_wide() {
 
         busy(event_loop, host);
         let app = &mut event_loop.sessions[0].app;
-        let (_, busy) = shown_items(app, host, WIDE, HEIGHT);
+        let (_, busy) = shown_items(app, WIDE, HEIGHT);
         assert_eq!(names(&busy), BUSY_BOTTOM);
     });
 }
@@ -549,12 +538,12 @@ fn bars_new_layout_narrow_priorities() {
     with_full_order(|event_loop, host| {
         busy(event_loop, host);
         let app = &mut event_loop.sessions[0].app;
-        let (top, bottom) = shown_items(app, host, WIDE, HEIGHT);
+        let (top, bottom) = shown_items(app, WIDE, HEIGHT);
         let (full_top, full_bottom): (BTreeMap<_, _>, BTreeMap<_, _>) =
             (top.into_iter().collect(), bottom.into_iter().collect());
         let mut cut = BTreeSet::new();
         for width in (NARROWEST..WIDE).rev() {
-            let (top, bottom) = shown_items(app, host, width, HEIGHT);
+            let (top, bottom) = shown_items(app, width, HEIGHT);
             cut.extend(check_give_way(&TOP_GIVE_WAY, &full_top, &top, width));
             cut.extend(check_give_way(
                 &BOTTOM_GIVE_WAY,
@@ -563,7 +552,7 @@ fn bars_new_layout_narrow_priorities() {
                 width,
             ));
         }
-        let (top, bottom) = shown_items(app, host, NARROWEST, HEIGHT);
+        let (top, bottom) = shown_items(app, NARROWEST, HEIGHT);
         assert_eq!(
             (names(&top), names(&bottom)),
             (vec![PERMISSION], vec![MODE])
@@ -574,9 +563,9 @@ fn bars_new_layout_narrow_priorities() {
 
 #[test]
 fn bars_pinned_fallback_on_short_terminal() {
-    with_full_order(|event_loop, host| {
+    with_full_order(|event_loop, _| {
         let app = &mut event_loop.sessions[0].app;
-        let (top, _) = shown_items(app, host, WIDE, SHORT_HEIGHT);
+        let (top, _) = shown_items(app, WIDE, SHORT_HEIGHT);
         assert_eq!(top, Shown::new(), "the top bar takes no row");
         let buffer = draw_sized(app, WIDE, SHORT_HEIGHT);
         assert_eq!(collapse(&row(&buffer, SHORT_HEIGHT - 1)), SHORT_BOTTOM);
@@ -717,6 +706,42 @@ fn breadcrumb_segments_switch_chats() {
     );
 }
 
+/// As the bar narrows, a nested path gives up columns before the working
+/// directory does.
+#[test]
+fn breadcrumb_shrinks_before_the_working_directory() {
+    let mut harness = RuntimeHarness::new();
+    load_builtins(&mut harness, &[BARS_PLUGIN]);
+    run_event_loop_with_host(
+        harness,
+        |harness| harness.runtime(harness.session()),
+        |event_loop, host| {
+            spawn_child_chat(event_loop);
+            publish(event_loop, host);
+            let app = &mut event_loop.sessions[0].app;
+            let mut texts = |width| {
+                let (top, _) = shown_items(app, width, HEIGHT);
+                [BREADCRUMB, CWD].map(|item| {
+                    let shown = top.iter().find(|(name, _)| name == item);
+                    shown.map(|(_, text)| text.clone())
+                })
+            };
+            let [path, cwd] = texts(WIDE);
+            assert!(path.is_some() && cwd.is_some());
+
+            let [narrow_path, narrow_cwd] = (NARROWEST..WIDE)
+                .rev()
+                .map(&mut texts)
+                .find(|shown| *shown != [path.clone(), cwd.clone()])
+                .expect("something gives way");
+
+            assert!(narrow_path.is_some());
+            assert_ne!(narrow_path, path);
+            assert_eq!(narrow_cwd, cwd);
+        },
+    );
+}
+
 /// Every mode label is bold in its mode's colour, `[BASH]` included.
 #[test_case(BASH_INPUT, BASH_LABEL, |theme| theme.mode_bash ; "bash")]
 #[test_case("", BUILD_LABEL, |theme| theme.mode_build ; "build")]
@@ -787,7 +812,7 @@ fn stopped_subagent_chat_keeps_bar_items() {
             let app = &mut event_loop.sessions[0].app;
             assert_eq!(app.active_chat, app.agent_chat_index[&child]);
             draw(app, WIDE);
-            let placed = placed_agent_items(app, host, child);
+            let placed = placed_agent_items(app, child);
             assert!(
                 CHAT_ITEMS.iter().all(|name| placed.contains(*name)),
                 "{placed:?}"

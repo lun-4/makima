@@ -137,7 +137,7 @@ pub(crate) use crate::agent::QueuedMessage;
 pub(crate) use mode::{Mode, PlanState, PlanTrigger};
 #[cfg(test)]
 use mouse::EDGE_SCROLL_LINES;
-use mouse::{MIDDLE_SCROLL_INTERVAL, MiddleScroll};
+use mouse::{MIDDLE_SCROLL_INTERVAL, MiddleScroll, PendingClick};
 pub(crate) use notice::Notice;
 pub(crate) use queue::{
     EMPTY_PROMPT_ERR, MessageQueue, REPLACEMENT_IN_PROGRESS, RESTORE_IN_PROGRESS, SubmitOutcome,
@@ -465,8 +465,10 @@ pub struct App {
     pub(super) hits: HitRegistry,
     /// Every bar item the last frame placed, so an action can anchor to one
     /// that takes no clicks.
-    pub(super) bar_rects: Vec<(u32, Rect)>,
-    pub(super) pending_click: Option<(ClickTarget, Position)>,
+    pub(super) bar_items: Vec<bar::Drawn>,
+    /// What the bars in the last frame were drawn from.
+    pub(super) bar_drawn: Option<Arc<BarSnapshot>>,
+    pending_click: Option<PendingClick>,
     scroll_drag: Option<mouse::ScrollDrag>,
     pub(super) hover: Option<ClickTarget>,
     /// Where the pointer last moved, so hover follows what is drawn under a
@@ -706,7 +708,8 @@ impl App {
             run_context_window: None,
             zones: ZoneRegistry::new(),
             hits: HitRegistry::default(),
-            bar_rects: Vec::new(),
+            bar_items: Vec::new(),
+            bar_drawn: None,
             pending_click: None,
             scroll_drag: None,
             hover: None,
@@ -1559,9 +1562,10 @@ impl App {
                 self.lua_event_handle.click_region(handle, None);
                 vec![]
             }
-            ClickTarget::BarSpan { handle, span } => {
-                if let Some(id) = self.bar_span_id(handle, span) {
-                    self.lua_event_handle.click_region(handle, Some(id));
+            ClickTarget::BarSpan { handle, .. } => {
+                if let Some(id) = self.bar_span_id(target) {
+                    self.lua_event_handle
+                        .click_region(handle, Some(id.to_owned()));
                 }
                 vec![]
             }
@@ -4271,17 +4275,10 @@ impl App {
     /// the fit hid, or one in a top bar without a row, owes no frame; a
     /// snapshot that changes what shows repaints on its own.
     fn bar_cadence(&self) -> Cadence {
-        let Some(snapshot) = self.bar.get() else {
-            return Cadence::IDLE;
-        };
-        let placed = self.bar_rects.iter().filter_map(|(handle, _)| {
-            snapshot
-                .items
-                .iter()
-                .find(|entry| entry.handle == *handle)
-                .map(Arc::as_ref)
-        });
-        bar::cadence(placed, bar::Clock::now().unix_ms)
+        let spans = self
+            .drawn_bar_items()
+            .flat_map(|(drawn, entry)| drawn.content(entry));
+        bar::cadence(spans, bar::Clock::now().unix_ms)
     }
 
     /// The toasts the last frame drew, which are the ones whose timers run.

@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::click::{ClickTarget, HitTarget, PickerId, ScrollOwner, Surface};
@@ -10,7 +11,7 @@ use crate::components::split_layout::{MIN_CHAT_ROWS, SplitLayout, carve};
 use crate::components::toasts::{self, PlacedToast};
 use crate::selection::{self, SelectableZone, SelectionZone, ZoneRegistry};
 use crate::theme;
-use makima_lua::{BarRow, Split};
+use makima_lua::{BarEntry, BarRow, Split};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -41,7 +42,7 @@ struct ViewLayout {
 impl App {
     pub fn view(&mut self, frame: &mut Frame) {
         self.hits.clear();
-        self.bar_rects.clear();
+        self.bar_items.clear();
         self.float_mgr.begin_frame();
         self.sync_focused_queue();
         // This frame draws the cwd it moves to, so no other frame is owed.
@@ -257,45 +258,57 @@ impl App {
         for (area, placed) in &bars {
             bar::render(frame.buffer_mut(), *area, placed, &clock, self.hover);
             for item in placed {
-                self.bar_rects.push((item.entry.handle, item.rect(*area)));
-                for hit in item.hits(*area, &clock) {
-                    self.hits.push(hit.rect, hit.target);
-                }
+                self.bar_items.push(item.drawn(*area));
+                item.hits(*area, &clock, |rect, target| self.hits.push(rect, target));
             }
         }
+        self.bar_drawn = Some(Arc::clone(&snapshot));
+    }
+
+    /// The bar items in the last frame, each with its data as it was drawn,
+    /// which a newer snapshot may have replaced since.
+    pub(crate) fn drawn_bar_items(&self) -> impl Iterator<Item = (&bar::Drawn, &BarEntry)> {
+        let entries = self
+            .bar_drawn
+            .as_deref()
+            .map_or(&[][..], |snapshot| &snapshot.items[..]);
+        self.bar_items.iter().filter_map(move |drawn| {
+            let entry = entries.iter().find(|entry| entry.handle == drawn.handle)?;
+            Some((drawn, entry.as_ref()))
+        })
     }
 
     /// Keeps the `over_tasks` bar items live beside the task switcher's
     /// {popup}.
     fn raise_bar_items(&mut self, popup: Rect) {
-        let Some(snapshot) = self.bar.shared() else {
-            return;
-        };
-        for &(handle, rect) in &self.bar_rects {
-            let raised = snapshot
-                .items
-                .iter()
-                .any(|entry| entry.handle == handle && entry.item.over_tasks);
-            if raised && !rect.intersects(popup) {
-                self.hits.raise_bar_item(handle, rect);
-            }
+        let raised: Vec<(u32, Rect)> = self
+            .drawn_bar_items()
+            .filter(|(drawn, entry)| entry.item.over_tasks && !drawn.rect.intersects(popup))
+            .map(|(drawn, _)| (drawn.handle, drawn.rect))
+            .collect();
+        for (handle, rect) in raised {
+            self.hits.raise_bar_item(handle, rect);
         }
     }
 
-    /// The id of the bar item {handle}'s span at {index}.
-    pub(super) fn bar_span_id(&self, handle: u32, index: usize) -> Option<String> {
-        let snapshot = self.bar.shared()?;
-        let entry = snapshot.items.iter().find(|entry| entry.handle == handle)?;
-        entry.item.span(index)?.id.clone()
+    /// The id of the bar item span {target} stands for in the last frame.
+    pub(super) fn bar_span_id(&self, target: ClickTarget) -> Option<&str> {
+        let ClickTarget::BarSpan { handle, span } = target else {
+            return None;
+        };
+        let (_, entry) = self
+            .drawn_bar_items()
+            .find(|(drawn, _)| drawn.handle == handle)?;
+        entry.item.span(span)?.id.as_deref()
     }
 
     /// Where the bar item with {handle} sits in the last frame, clickable or
     /// not.
     pub(super) fn bar_item_rect(&self, handle: u32) -> Option<Rect> {
-        self.bar_rects
+        self.bar_items
             .iter()
-            .find(|(placed, _)| *placed == handle)
-            .map(|(_, rect)| *rect)
+            .find(|drawn| drawn.handle == handle)
+            .map(|drawn| drawn.rect)
     }
 
     pub(crate) fn resolve_render_chat(&self) -> usize {

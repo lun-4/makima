@@ -26,6 +26,15 @@ fn result_action_hit(action: &str, width: u16, row: u16, col: u16) -> bool {
     crate::wrap::index_at(&line, width, row, col) < action.len()
 }
 
+/// A left press that a release on the same target turns into a click.
+pub(super) struct PendingClick {
+    target: ClickTarget,
+    pos: Position,
+    /// The id of the bar segment pressed, whose index can change with a frame
+    /// drawn before the release.
+    segment: Option<String>,
+}
+
 pub(super) struct MiddleScroll {
     pub(super) origin: Position,
     chat: usize,
@@ -201,10 +210,11 @@ impl App {
             && !self.hits.inside_modal(pos)
             && self.hits.surface_at(pos).is_none()
         {
-            self.pending_click = self
-                .hits
-                .modal()
-                .map(|(surface, _)| (ClickTarget::DismissSurface(surface), pos));
+            self.pending_click = self.hits.modal().map(|(surface, _)| PendingClick {
+                target: ClickTarget::DismissSurface(surface),
+                pos,
+                segment: None,
+            });
             return Dirty::NO;
         }
 
@@ -231,7 +241,11 @@ impl App {
             self.start_scroll_drag(owner, pos);
             return Dirty::NO;
         }
-        self.pending_click = target.map(|target| (target, pos));
+        self.pending_click = target.map(|target| PendingClick {
+            target,
+            pos,
+            segment: self.bar_span_id(target).map(str::to_owned),
+        });
         if !matches!(
             target,
             Some(ClickTarget::Toast(_) | ClickTarget::ToastClose(_))
@@ -271,6 +285,17 @@ impl App {
         }
     }
 
+    /// Whether a release on {target} completes {click}.
+    fn completes(&self, click: &PendingClick, target: Option<ClickTarget>) -> bool {
+        match (click.target, target) {
+            (
+                ClickTarget::BarSpan { handle, .. },
+                Some(released @ ClickTarget::BarSpan { handle: other, .. }),
+            ) => handle == other && click.segment.as_deref() == self.bar_span_id(released),
+            (pressed, target) => target == Some(pressed),
+        }
+    }
+
     fn left_up(&mut self, row: u16, col: u16) -> (Dirty, Vec<Action>) {
         if self.scroll_drag.is_some() {
             self.apply_scroll_drag(row);
@@ -279,9 +304,12 @@ impl App {
         }
         let pos = Position::new(col, row);
         let target = self.hits.target_at(pos);
-        if let Some((ClickTarget::DismissSurface(surface), _)) = self
+        if let Some(PendingClick {
+            target: ClickTarget::DismissSurface(surface),
+            ..
+        }) = self
             .pending_click
-            .take_if(|(target, _)| matches!(target, ClickTarget::DismissSurface(_)))
+            .take_if(|click| matches!(click.target, ClickTarget::DismissSurface(_)))
         {
             if self
                 .hits
@@ -296,17 +324,17 @@ impl App {
         let click = self
             .pending_click
             .take()
-            .filter(|(pending, _)| Some(*pending) == target);
+            .filter(|click| self.completes(click, target));
         let empty = match &self.selection_state {
             None => true,
             Some(SelectionState::Dragging { sel, .. }) => sel.is_empty(),
             Some(SelectionState::PendingCopy { .. }) => false,
         };
-        if let Some((target, pos)) = click
+        if let (Some(click), Some(target)) = (click, target)
             && empty
         {
             self.selection_state = None;
-            return (Dirty::NO, self.dispatch_click(target, pos));
+            return (Dirty::NO, self.dispatch_click(target, click.pos));
         }
         if let Some(SelectionState::Dragging { sel, .. }) = self.selection_state {
             if !sel.is_empty() {

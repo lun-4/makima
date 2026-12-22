@@ -30,6 +30,8 @@ const SHORT_HEIGHT: u16 = MIN_CHAT_ROWS;
 /// Fills the bottom bar from edge to edge.
 const FILL_WIDTH: usize = FRAME_WIDTH as usize;
 const FILL_CELL: &str = "=";
+/// One column short of [`FILL_WIDTH`].
+const SHY_WIDTH: u16 = FRAME_WIDTH - 1;
 const SEPARATOR: &str = " > ";
 /// The targets of [`segments`].
 const FIRST_SEGMENT: ClickTarget = ClickTarget::BarSpan {
@@ -235,6 +237,50 @@ fn segment_click_names_the_segment(target: ClickTarget, id: &str) {
     );
 }
 
+/// A click goes to what the frame shows, though a newer snapshot has already
+/// put another segment in its place.
+#[test]
+fn segment_click_goes_to_the_segment_drawn() {
+    let (mut app, probe) = probed_bar_app(Vec::new());
+    let writer = show_bar(&mut app, vec![segments(false)]);
+    render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
+    let mut replaced = segments(false);
+    replaced.item.content[0].id = Some(TASK_TEXT.into());
+    writer.publish(vec![replaced]);
+    assert_eq!(app.tick(), Dirty::YES, "{OWED}");
+
+    for kind in [MouseEventKind::Down, MouseEventKind::Up] {
+        app.update(mouse_event(kind(MouseButton::Left), 0, 0));
+    }
+    assert_eq!(
+        probe.try_recv_bar_click(),
+        Some((CLICKABLE, Some(GLOBAL_TEXT.into())))
+    );
+}
+
+/// A frame drawn between the press and the release can renumber the
+/// segments. The click counts only if the same one is still under the
+/// pointer.
+#[test_case(GLOBAL_TEXT, true ; "same_segment")]
+#[test_case(TASK_TEXT, false ; "another_segment")]
+fn segment_click_survives_a_redraw(released_on: &str, clicks: bool) {
+    let (mut app, probe) = probed_bar_app(Vec::new());
+    let writer = show_bar(&mut app, vec![segments(false)]);
+    render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
+    app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 1, 0));
+
+    let mut redrawn = segments(false);
+    redrawn.item.content[0].id = Some(released_on.into());
+    redrawn.item.content.insert(0, span(" "));
+    writer.publish(vec![redrawn]);
+    assert_eq!(app.tick(), Dirty::YES, "{OWED}");
+    render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
+    app.update(mouse_event(MouseEventKind::Up(MouseButton::Left), 1, 0));
+
+    let expected = clicks.then(|| (CLICKABLE, Some(released_on.to_owned())));
+    assert_eq!(probe.try_recv_bar_click(), expected);
+}
+
 #[test]
 fn over_tasks_item_stays_live_beside_the_switcher() {
     let (mut app, probe) = probed_bar_app(vec![segments(true)]);
@@ -365,6 +411,19 @@ fn hidden_spinner_requests_no_frames(bar: BarRow, height: u16) {
     assert_eq!(app.bar_item_rect(PLAIN), None, "the spinner is left out");
     assert!(app.bar_item_rect(CLICKABLE).is_some(), "the fill shows");
     assert_eq!(app.cadence(), Cadence::IDLE);
+}
+
+/// A spinner in the `shorter` contents turns while the bar shows them.
+#[test_case(FRAME_WIDTH, Cadence::IDLE ; "content_fits")]
+#[test_case(SHY_WIDTH, Cadence::SPINNER ; "shorter_shown")]
+fn spinner_in_shorter_contents_turns_only_when_shown(width: u16, expected: Cadence) {
+    let mut app = app_without_splash();
+    let mut busy = entry(PLAIN, &FILL_CELL.repeat(FILL_WIDTH), BarScope::Global);
+    busy.item.shorter = vec![spinner(BarScope::Global).item.content];
+    show_bar(&mut app, vec![busy]);
+
+    render_app(&mut app, width, FRAME_HEIGHT);
+    assert_eq!(app.cadence(), expected);
 }
 
 #[test]

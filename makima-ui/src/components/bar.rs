@@ -18,7 +18,7 @@ use super::split_layout::MIN_CHAT_ROWS;
 use super::tool_display::resolve_overlay_span_style;
 use super::truncate;
 use crate::animation::{animation_elapsed_ms, spinner_frame};
-use crate::click::{ClickTarget, HitTarget};
+use crate::click::ClickTarget;
 use crate::repaint::Cadence;
 use crate::theme;
 
@@ -120,35 +120,37 @@ impl Placed<'_> {
         Rect::new(area.x + self.x, area.y, self.width as u16, 1)
     }
 
-    /// Where a click on the item lands: on each span with an id, or anywhere
-    /// on an item without one.
-    pub(crate) fn hits(&self, area: Rect, clock: &Clock) -> Vec<HitTarget> {
+    pub(crate) fn drawn(&self, area: Rect) -> Drawn {
+        Drawn {
+            handle: self.entry.handle,
+            rect: self.rect(area),
+            shrunk: self.shrunk,
+        }
+    }
+
+    /// Hands {emit} where a click on the item lands: on each span with an id,
+    /// or anywhere on contents without one.
+    pub(crate) fn hits(&self, area: Rect, clock: &Clock, mut emit: impl FnMut(Rect, ClickTarget)) {
         let (rect, handle) = (self.rect(area), self.entry.handle);
         if !self.entry.clickable {
-            return Vec::new();
+            return;
         }
-        if self.entry.item.content.iter().all(|span| span.id.is_none()) {
-            return vec![HitTarget {
-                rect,
-                target: ClickTarget::BarItem(handle),
-            }];
+        let (content, _) = shown(self.entry, self.shrunk);
+        if content.iter().all(|span| span.id.is_none()) {
+            return emit(rect, ClickTarget::BarItem(handle));
         }
-        let mut hits: Vec<HitTarget> = Vec::new();
         let mut x = rect.x;
         pieces(self.entry, clock, self.shrunk, |index, span, text| {
             let width = (text.width() as u16).min(rect.right().saturating_sub(x));
             if span.id.is_some() {
-                hits.push(HitTarget {
-                    rect: Rect::new(x, rect.y, width, 1),
-                    target: ClickTarget::BarSpan {
-                        handle,
-                        span: index,
-                    },
-                });
+                let target = ClickTarget::BarSpan {
+                    handle,
+                    span: index,
+                };
+                emit(Rect::new(x, rect.y, width, 1), target);
             }
             x += width;
         });
-        hits
     }
 
     /// How the item gives up {over} columns, or `None` when it cannot shrink
@@ -175,6 +177,20 @@ impl Placed<'_> {
         item.shrink_priority
             .filter(|_| shrinks && self.shrunk.is_none())
             .unwrap_or(item.priority)
+    }
+}
+
+/// Where the last frame drew the item with {handle}, and in which form.
+pub(crate) struct Drawn {
+    pub(crate) handle: u32,
+    pub(crate) rect: Rect,
+    shrunk: Option<Shrunk>,
+}
+
+impl Drawn {
+    /// The contents of {entry}, the item as it was drawn, that the frame shows.
+    pub(crate) fn content<'a>(&self, entry: &'a BarEntry) -> &'a [BarSpan] {
+        shown(entry, self.shrunk).0
     }
 }
 
@@ -328,31 +344,44 @@ pub(crate) fn render(
     }
 }
 
-/// What the clock alone changes in {items}: a spinner turns every frame, and
+/// What the clock alone changes in {spans}: a spinner turns every frame, and
 /// a countdown or elapsed time owes a frame at its next whole second.
-pub(crate) fn cadence<'a>(items: impl IntoIterator<Item = &'a BarEntry>, unix_ms: u64) -> Cadence {
-    Cadence::any(items.into_iter().flat_map(|entry| &entry.item.content).map(
-        |span| match span.kind {
-            BarSpanKind::Text(_) => Cadence::IDLE,
-            BarSpanKind::Spinner => Cadence::SPINNER,
-            BarSpanKind::CountdownTo(at) => {
-                let left = at.saturating_sub(unix_ms);
-                Cadence::when(
-                    left >= MS_PER_SEC,
-                    Cadence::paint_in(Duration::from_millis(left % MS_PER_SEC + 1)),
-                )
-            }
-            BarSpanKind::ElapsedSince(since) => Cadence::paint_in(Duration::from_millis(
-                MS_PER_SEC - unix_ms.saturating_sub(since) % MS_PER_SEC,
-            )),
-        },
-    ))
+pub(crate) fn cadence<'a>(spans: impl IntoIterator<Item = &'a BarSpan>, unix_ms: u64) -> Cadence {
+    Cadence::any(spans.into_iter().map(|span| match span.kind {
+        BarSpanKind::Text(_) => Cadence::IDLE,
+        BarSpanKind::Spinner => Cadence::SPINNER,
+        BarSpanKind::CountdownTo(at) => {
+            let left = at.saturating_sub(unix_ms);
+            Cadence::when(
+                left >= MS_PER_SEC,
+                Cadence::paint_in(Duration::from_millis(left % MS_PER_SEC + 1)),
+            )
+        }
+        BarSpanKind::ElapsedSince(since) => Cadence::paint_in(Duration::from_millis(
+            MS_PER_SEC - unix_ms.saturating_sub(since) % MS_PER_SEC,
+        )),
+    }))
 }
 
 fn measure(entry: &BarEntry, clock: &Clock, shrunk: Option<Shrunk>) -> usize {
     let mut width = 0;
     pieces(entry, clock, shrunk, |_, _, text| width += text.width());
     width
+}
+
+/// The contents {entry} shows, and the [`BarItem::span`] index of the first of
+/// their spans.
+///
+/// [`BarItem::span`]: makima_lua::BarItem::span
+fn shown(entry: &BarEntry, shrunk: Option<Shrunk>) -> (&[BarSpan], usize) {
+    let item = &entry.item;
+    match shrunk {
+        Some(Shrunk::Shorter(chosen)) => (
+            &item.shorter[chosen],
+            item.content.len() + item.shorter[..chosen].iter().map(Vec::len).sum::<usize>(),
+        ),
+        _ => (&item.content, 0),
+    }
 }
 
 /// Hands {emit} the text {entry} shows, piece by piece and left to right, each
@@ -367,14 +396,7 @@ fn pieces(
     shrunk: Option<Shrunk>,
     mut emit: impl FnMut(usize, &BarSpan, &str),
 ) {
-    let item = &entry.item;
-    let (content, first) = match shrunk {
-        Some(Shrunk::Shorter(chosen)) => (
-            &item.shorter[chosen],
-            item.content.len() + item.shorter[..chosen].iter().map(Vec::len).sum::<usize>(),
-        ),
-        _ => (&item.content, 0),
-    };
+    let (content, first) = shown(entry, shrunk);
     let (mode, columns) = match shrunk {
         Some(Shrunk::Cut(mode, columns)) if measure(entry, clock, None) > columns => {
             (mode, columns)
@@ -819,18 +841,30 @@ mod tests {
         let items = [path()];
         let clock = clock();
         let placed = layout_bar(&items, BarRow::Bottom, true, width, &clock);
-        let hits: Vec<(u16, u16, &str)> = placed[0]
-            .hits(Rect::new(0, 0, width, 1), &clock)
-            .into_iter()
-            .map(|hit| {
-                let ClickTarget::BarSpan { span, .. } = hit.target else {
-                    panic!("{:?}", hit.target);
-                };
-                let id = items[0].item.span(span).unwrap().id.as_deref().unwrap();
-                (hit.rect.x, hit.rect.width, id)
-            })
-            .collect();
+        let mut hits: Vec<(u16, u16, &str)> = Vec::new();
+        placed[0].hits(Rect::new(0, 0, width, 1), &clock, |rect, target| {
+            let ClickTarget::BarSpan { span, .. } = target else {
+                panic!("{target:?}");
+            };
+            let id = items[0].item.span(span).unwrap().id.as_deref().unwrap();
+            hits.push((rect.x, rect.width, id));
+        });
         assert_eq!(hits, expected);
+    }
+
+    /// Whether the item or its spans take clicks follows the contents shown.
+    #[test]
+    fn shorter_contents_without_ids_are_one_target() {
+        let items = [with(path(), |entry| {
+            entry.item.shorter = vec![vec![text("path")]];
+        })];
+        let clock = clock();
+        let placed = layout_bar(&items, BarRow::Bottom, true, 5, &clock);
+        let mut hits = Vec::new();
+        placed[0].hits(Rect::new(0, 0, 5, 1), &clock, |rect, target| {
+            hits.push((rect, target));
+        });
+        assert_eq!(hits, [(Rect::new(0, 0, 4, 1), ClickTarget::BarItem(0))]);
     }
 
     #[test]
@@ -940,13 +974,15 @@ mod tests {
         });
         assert_eq!(line(slice::from_ref(&entry), label.width() as u16), label);
         assert_eq!(
-            cadence([&entry], NOW_MS).paint(),
+            cadence(&entry.item.content, NOW_MS).paint(),
             paint_ms.map(Duration::from_millis)
         );
     }
 
     #[test]
     fn text_only_items_owe_no_frames() {
-        assert_eq!(cadence(&old_bar(true, true), NOW_MS), Cadence::IDLE);
+        let bar = old_bar(true, true);
+        let spans = bar.iter().flat_map(|entry| &entry.item.content);
+        assert_eq!(cadence(spans, NOW_MS), Cadence::IDLE);
     }
 }
