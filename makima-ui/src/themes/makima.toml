@@ -100,22 +100,23 @@ rose         = "#ff8080"
 rose_muted   = "#c99b9b"
 peach        = "#ffb08a"
 amber        = "#e8b06a"
+sage         = "#9db870"
 current_line = "#241818"
 selection    = "#331d1d"
 mode_plan    = "#b98bdb"
 
 [ui]
 user_bg            = { bg = "current_line" }
-user               = { fg = "rose" }
+user               = { fg = "foreground" }
 assistant          = { fg = "foreground" }
-assistant_prefix   = { fg = "red" }
+assistant_prefix   = { fg = "rose" }
 thinking           = { fg = "comment", modifiers = ["italic"] }
 tool_bg            = { bg = "#0e0909" }
 tool               = { fg = "foreground" }
 tool_path          = { fg = "peach" }
 tool_annotation    = { fg = "comment" }
 tool_prefix        = { fg = "foreground", modifiers = ["bold"] }
-tool_success       = { fg = "rose" }
+tool_success       = { fg = "sage" }
 tool_error         = { fg = "red" }
 tool_dim           = { fg = "comment" }
 error              = { fg = "red" }
@@ -154,5 +155,5 @@ status_retry_info  = { fg = "comment" }
 input_placeholder  = { fg = "comment" }
 queue_delete       = { fg = "red", modifiers = ["bold"] }
 timestamp          = { fg = "comment" }
-spinner            = { fg = "red" }
+spinner            = { fg = "amber" }
 active             = { fg = "rose" }
