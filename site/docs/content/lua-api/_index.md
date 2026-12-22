@@ -1345,8 +1345,11 @@ an id another plugin already owns fails and names both plugins.
   `auth_status` (function) Optional. `auth_status(ctx, config)` returns
   `{ state, detail? }`, where `state` is `saved`, `env`, `configured`,
   `missing` or `failed` (the check could not tell, shown as an error and
-  treated as missing). It must work without credentials. Without it, the
-  provider counts as logged in while its credentials file exists.
+  treated as missing). It must work without credentials. The provider's
+  models are listed only while the state is `saved`, `env` or
+  `configured`, so it must not report `missing` when a request would
+  work. Without it, the provider counts as logged in while its credentials
+  file exists, or always when it has no login method.
   `logout` (function) Optional. `logout(ctx)`. Without it, logout
   deletes the credentials file.
   `docs` (table) Optional. What the providers reference page says
@@ -1713,7 +1716,9 @@ The returned table is the model, as `makima.model.info` describes it.
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Agent context.
 - `{opts?}` (`table?`) Optional fields:
   - `tier` (`string?`) target tier, one of `"weak"`, `"medium"`, `"strong"`.
-    Clamped to the parent tier so you cannot escalate.
+    Clamped to the parent tier so you cannot escalate. The agent's own
+    provider is tried first, then the providers you are logged in to. When
+    none has the tier, you get the agent's own model.
   - `model` (`table|string?`) an exact model: any table carrying `provider`
     and `id`, or its `"provider/model-id"` text. Takes precedence over `tier`.
 

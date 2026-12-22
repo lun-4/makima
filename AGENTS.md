@@ -73,12 +73,15 @@ Built-in lua plugins in ./plugins: index (return a compact skeleton of a source 
 
 Every provider lives in Lua. Rust never names a provider id or endpoint; `src/architecture_tests.rs` enforces this. `plugins/providers/init.lua` registers them all. Modules under `plugins/providers/providers/` hold the providers and what they share: codecs (`chat_completions`, `responses`, `anthropic`, `gemini`, `sse`, `bedrock_eventstream`), `http` (API keys and rotation, `${VAR}` headers, error responses, `config_error`), `openai_compat` (the factory for Chat Completions providers), `local_server`, `thinking`, `catalog` and `sigv4`. `types.lua` holds Luau annotations for authors.
 
+Every model list comes from `ProviderRegistry::listed_models`, which leaves out providers whose last auth check was `missing` or `failed`, or has not landed yet. A subagent's tier leaves its agent's own provider only through `fallback_for_tier`, which skips them too. The registry runs the checks itself. Frontends read the list through `ModelCatalog::listed` or `ToolContext::listed_models` and keep no copy, except the picker's projection for the agent it was opened on (`src/architecture_tests.rs` enforces this).
+
 Adding a provider:
 
 - An OpenAI-compatible API is a `def` table in `plugins/providers/providers/<id>.lua`, added to the `openai_compat` list in `init.lua`. Read the `def` fields at the top of `openai_compat.lua`.
 - Anything else returns a `register_provider` spec from its module. The fields (`id`, `display_name`, `models`, `prepare`, `discover`, `config`, `auth`, `aliases`, `section`, `auth_status`, `logout`, `docs`) and the instance and error contract are documented on `register_provider` in `makima-lua/src/api/provider.rs`. Reuse a codec and `http` rather than parsing streams or reading keys yourself.
 - Send requests with `ctx.send` (the plugin's `makima.net.send`, which has no private-address guard, so never give it a URL the model chose), store secrets with `ctx.credentials`, and return `http.config_error(message)` for what only the user can fix (missing key, setting or login), so the host does not retry it.
 - The host retries an error only when it names `retry`. `init.lua` passes every provider it registers through `http.classify_stream`, which names the class from the status or the `makima.net.send` failure; a provider that knows better (a step that must not repeat) names `retry` itself.
+- Return an `auth_status` that matches what `prepare` accepts: a provider that reports `missing` while it works has its models hidden.
 - Fill `docs` (`env`, `endpoint`, `notes` in Markdown): docgen renders the providers page from the registry, and a provider without `docs` is left off it. Run `just gen-docs`.
 - Write a spec in `plugins/providers/tests/<id>.lua` with `makima.test_helpers` (`t.provider_ctx` scripts responses and credentials); `makima-lua/tests/specs.rs` runs every `plugins/*/tests/*.lua`. Test what is specific to the provider, not the shared codecs again.
 

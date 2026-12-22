@@ -279,8 +279,11 @@ fn spec_error(message: impl fmt::Display) -> mlua::Error {
 ///   `auth_status` (function) Optional. `auth_status(ctx, config)` returns
 ///   `{ state, detail? }`, where `state` is `saved`, `env`, `configured`,
 ///   `missing` or `failed` (the check could not tell, shown as an error and
-///   treated as missing). It must work without credentials. Without it, the
-///   provider counts as logged in while its credentials file exists.
+///   treated as missing). It must work without credentials. The provider's
+///   models are listed only while the state is `saved`, `env` or
+///   `configured`, so it must not report `missing` when a request would
+///   work. Without it, the provider counts as logged in while its credentials
+///   file exists, or always when it has no login method.
 ///   `logout` (function) Optional. `logout(ctx)`. Without it, logout
 ///   deletes the credentials file.
 ///   `docs` (table) Optional. What the providers reference page says
