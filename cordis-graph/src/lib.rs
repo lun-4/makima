@@ -9,7 +9,7 @@ mod snapshot;
 
 pub use self::{
     error::{Diagnostic, DiagnosticKind, GraphError, Severity},
-    ids::{ActivationId, Binding, ContractKey, InstanceId, ProviderGeneration},
+    ids::{ActivationId, Binding, ContractKey, InstanceId, ProviderGeneration, Realm, Slot},
     lifecycle::{
         Action, Graph, Intent, IntentState, LifecycleState, LoadOutcome, LoadResolution, Stage,
     },

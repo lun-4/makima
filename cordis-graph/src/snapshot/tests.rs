@@ -9,7 +9,7 @@
 use pretty_assertions::assert_eq;
 
 use super::*;
-use crate::{Action, ContractKey, Intent, LoadOutcome, LoadResolution};
+use crate::{Action, ContractKey, Intent, LoadOutcome, LoadResolution, Slot};
 
 #[test]
 fn an_empty_graph_has_no_snapshot_instances() {
@@ -44,6 +44,8 @@ fn a_single_inactive_instance_has_no_allocation_or_edges() {
                 dependents: Vec::new(),
                 replacement_requested: false,
                 cleanup_failed: false,
+                replaces: None,
+                superseded_by: None,
             }],
         }
     );
@@ -99,8 +101,8 @@ fn children_include_inactive_instances_in_instance_order() {
 #[test]
 fn dependents_are_unique_and_ordered_across_multiple_contracts() {
     let mut graph = Graph::new();
-    let first_key = ContractKey::new("first", 1);
-    let second_key = ContractKey::new("second", 1);
+    let first_key = Slot::from(ContractKey::new("first", 1));
+    let second_key = Slot::from(ContractKey::new("second", 1));
     let required = [
         second_key.clone(),
         first_key.clone(),
@@ -121,12 +123,12 @@ fn dependents_are_unique_and_ordered_across_multiple_contracts() {
     let snapshot = graph.snapshot();
     let bindings = vec![
         Binding {
-            contract: first_key,
+            slot: first_key,
             provider,
             generation: ProviderGeneration::from_activation(activation),
         },
         Binding {
-            contract: second_key,
+            slot: second_key,
             provider,
             generation: ProviderGeneration::from_activation(activation),
         },
@@ -148,9 +150,9 @@ fn dependents_are_unique_and_ordered_across_multiple_contracts() {
 #[test]
 fn interleaved_provider_bindings_list_each_consumer_once() {
     let mut graph = Graph::new();
-    let first = ContractKey::new("a-first", 1);
-    let middle = ContractKey::new("b-middle", 1);
-    let last = ContractKey::new("c-last", 1);
+    let first = Slot::from(ContractKey::new("a-first", 1));
+    let middle = Slot::from(ContractKey::new("b-middle", 1));
+    let last = Slot::from(ContractKey::new("c-last", 1));
     let outer = root(&mut graph, &[], &[first.clone(), last.clone()]);
     let inner = root(&mut graph, &[], std::slice::from_ref(&middle));
     let consumer = root(&mut graph, &[first, middle, last], &[]);
@@ -179,7 +181,7 @@ fn interleaved_provider_bindings_list_each_consumer_once() {
 #[test]
 fn bindings_contribute_edges_until_the_live_allocation_ends() {
     let mut graph = Graph::new();
-    let key = ContractKey::new("service", 1);
+    let key = Slot::from(ContractKey::new("service", 1));
     let provider = root(&mut graph, &[], std::slice::from_ref(&key));
     let consumer = root(&mut graph, std::slice::from_ref(&key), &[]);
     graph.request(Intent::Enable(provider)).unwrap();
@@ -187,7 +189,7 @@ fn bindings_contribute_edges_until_the_live_allocation_ends() {
     graph.request(Intent::Enable(consumer)).unwrap();
     let activation = begin_load(&mut graph, consumer);
     let bindings = vec![Binding {
-        contract: key,
+        slot: key,
         provider,
         generation: ProviderGeneration::from_activation(provider_activation),
     }];
@@ -239,7 +241,7 @@ fn bindings_contribute_edges_until_the_live_allocation_ends() {
 #[test]
 fn failed_and_quarantined_instances_do_not_contribute_edges() {
     let mut graph = Graph::new();
-    let key = ContractKey::new("service", 1);
+    let key = Slot::from(ContractKey::new("service", 1));
     let provider = root(&mut graph, &[], std::slice::from_ref(&key));
     let failed = root(&mut graph, std::slice::from_ref(&key), &[]);
     let inactive = root(&mut graph, std::slice::from_ref(&key), &[]);
@@ -247,7 +249,7 @@ fn failed_and_quarantined_instances_do_not_contribute_edges() {
     graph.request(Intent::Enable(provider)).unwrap();
     let provider_activation = load(&mut graph, provider);
     let bindings = vec![Binding {
-        contract: key,
+        slot: key,
         provider,
         generation: ProviderGeneration::from_activation(provider_activation),
     }];
@@ -297,7 +299,7 @@ fn failed_and_quarantined_instances_do_not_contribute_edges() {
     assert!(instance(&snapshot, provider).dependents.is_empty());
 }
 
-fn root(graph: &mut Graph, required: &[ContractKey], provided: &[ContractKey]) -> InstanceId {
+fn root(graph: &mut Graph, required: &[Slot], provided: &[Slot]) -> InstanceId {
     graph
         .install(required.to_vec(), provided.to_vec(), None)
         .unwrap()

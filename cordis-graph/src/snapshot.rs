@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     ActivationId, Binding, Graph, InstanceId, IntentState, LifecycleState, ProviderGeneration,
-    lifecycle::Phase,
+    lifecycle::{Instance, Phase},
 };
 
 /// A coherent, read-only copy of graph state. Inspection does not plan transitions.
@@ -30,6 +30,8 @@ pub struct InstanceSnapshot {
     pub dependents: Vec<InstanceId>,
     pub replacement_requested: bool,
     pub cleanup_failed: bool,
+    pub replaces: Option<InstanceId>,
+    pub superseded_by: Option<InstanceId>,
 }
 
 impl Graph {
@@ -58,83 +60,71 @@ impl Graph {
                 .instances
                 .iter()
                 .map(|(id, node)| {
-                    let allocation = node.phase.allocation();
-                    InstanceSnapshot {
-                        id: *id,
-                        parent: node.parent,
-                        intent: node.intent,
-                        state: node.phase.state(),
-                        activation: allocation.map(|allocation| allocation.activation),
-                        generation: allocation
-                            .and_then(|allocation| allocation.published_generation),
-                        bindings: allocation
-                            .map_or_else(Vec::new, |allocation| allocation.bindings.clone()),
-                        failed_bindings: match &node.phase {
-                            Phase::Failed { against } => against.clone(),
-                            _ => Vec::new(),
-                        },
-                        children: children.remove(id).unwrap_or_default(),
-                        dependents: dependents.remove(id).unwrap_or_default(),
-                        replacement_requested: allocation
-                            .is_some_and(|allocation| allocation.replace),
-                        cleanup_failed: node.is_quarantined(),
-                    }
+                    inspect(
+                        *id,
+                        node,
+                        children.remove(id).unwrap_or_default(),
+                        dependents.remove(id).unwrap_or_default(),
+                    )
                 })
                 .collect(),
         }
     }
 }
 
+fn inspect(
+    id: InstanceId,
+    node: &Instance,
+    children: Vec<InstanceId>,
+    dependents: Vec<InstanceId>,
+) -> InstanceSnapshot {
+    let allocation = node.phase.allocation();
+    InstanceSnapshot {
+        id,
+        parent: node.parent,
+        intent: node.intent,
+        state: node.phase.state(),
+        activation: allocation.map(|allocation| allocation.activation),
+        generation: allocation.and_then(|allocation| allocation.published_generation),
+        bindings: allocation.map_or_else(Vec::new, |allocation| allocation.bindings.clone()),
+        failed_bindings: match &node.phase {
+            Phase::Failed { against } => against.clone(),
+            _ => Vec::new(),
+        },
+        children,
+        dependents,
+        replacement_requested: allocation.is_some_and(|allocation| allocation.replace),
+        cleanup_failed: node.is_quarantined(),
+        replaces: node.replaces,
+        superseded_by: node.superseded_by,
+    }
+}
+
 #[cfg(test)]
 impl Graph {
-    /// Preserves the nested-scan implementation as an independent rewrite oracle.
+    /// Finds reverse edges with nested scans, as an independent oracle for the grouped scan.
     pub(super) fn snapshot_reference(&self) -> GraphSnapshot {
+        let matching = |keep: &dyn Fn(&Instance) -> bool| {
+            self.instances
+                .iter()
+                .filter_map(|(id, node)| keep(node).then_some(*id))
+                .collect::<Vec<_>>()
+        };
         GraphSnapshot {
             instances: self
                 .instances
                 .iter()
                 .map(|(id, node)| {
-                    let allocation = node.phase.allocation();
-                    InstanceSnapshot {
-                        id: *id,
-                        parent: node.parent,
-                        intent: node.intent,
-                        state: node.phase.state(),
-                        activation: allocation.map(|allocation| allocation.activation),
-                        generation: allocation
-                            .and_then(|allocation| allocation.published_generation),
-                        bindings: allocation
-                            .map_or_else(Vec::new, |allocation| allocation.bindings.clone()),
-                        failed_bindings: match &node.phase {
-                            Phase::Failed { against } => against.clone(),
-                            _ => Vec::new(),
-                        },
-                        children: self
-                            .instances
-                            .iter()
-                            .filter_map(|(child, node)| {
-                                (node.parent == Some(*id)).then_some(*child)
-                            })
-                            .collect(),
-                        dependents: self
-                            .instances
-                            .iter()
-                            .filter_map(|(dependent, node)| {
-                                node.phase
-                                    .allocation()
-                                    .is_some_and(|allocation| {
-                                        allocation
-                                            .bindings
-                                            .iter()
-                                            .any(|binding| binding.provider == *id)
-                                    })
-                                    .then_some(*dependent)
-                            })
-                            .collect(),
-                        replacement_requested: allocation
-                            .is_some_and(|allocation| allocation.replace),
-                        cleanup_failed: node.is_quarantined(),
-                    }
+                    let children = matching(&|other| other.parent == Some(*id));
+                    let dependents = matching(&|other| {
+                        other.phase.allocation().is_some_and(|allocation| {
+                            allocation
+                                .bindings
+                                .iter()
+                                .any(|binding| binding.provider == *id)
+                        })
+                    });
+                    inspect(*id, node, children, dependents)
                 })
                 .collect(),
         }

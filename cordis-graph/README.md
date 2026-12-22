@@ -10,4 +10,12 @@ lunette as a whole is GPL. philpax approved using this code under MIT in [philpa
 
 The model follows Shi, Zhang and Cui, "A Programming Paradigm for Spatiotemporal Composability" ([arXiv:2608.25512](https://arxiv.org/abs/2608.25512)).
 
+## Changes from lunette
+
+- **Realms.** Requirements and provisions are slots, a contract inside a realm. A slot never falls back to another realm.
+- **Cancelled loads.** `Action::CancelLoad` ends a load whose result is no longer wanted, and `Graph::expire_load` ends one that missed its deadline. The host keeps the clock.
+- **Overlapping replacement.** `Intent::Replace` starts the successor while the old instance serves, moves consumers with `Action::Rebind`, then stops the old one. A failed successor leaves the old instance as it was. A successor that would come to depend on itself never loads.
+- **Force release.** `Intent::ForceRelease` takes a quarantined instance back to inactive.
+- **Several actions in flight.** The model tests start and complete loads and unloads in any order.
+
 This crate depends on nothing in makima, so it can move to its own repository with `git subtree split`.

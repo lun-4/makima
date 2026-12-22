@@ -20,11 +20,11 @@ pub(super) fn live_allocation(graph: &Graph, instance: InstanceId) -> Option<(St
     }
 }
 
-fn key(name: &str, schema: u32) -> ContractKey {
-    ContractKey::new(name, schema)
+fn key(name: &str, schema: u32) -> Slot {
+    ContractKey::new(name, schema).into()
 }
 
-fn root(graph: &mut Graph, required: &[ContractKey], provided: &[ContractKey]) -> InstanceId {
+fn root(graph: &mut Graph, required: &[Slot], provided: &[Slot]) -> InstanceId {
     graph
         .install(required.to_vec(), provided.to_vec(), None)
         .unwrap()
@@ -280,4 +280,261 @@ fn a_disposed_parent_retires_its_children_permanently() {
     unload(&mut graph, child, true);
     unload(&mut graph, parent, true);
     assert!(graph.state(child).is_err() && graph.state(parent).is_err());
+}
+
+fn active_pair(graph: &mut Graph) -> (InstanceId, InstanceId, ActivationId) {
+    let provider = root(graph, &[], &[key("service", 1)]);
+    let consumer = root(graph, &[key("service", 1)], &[]);
+    graph.request(Intent::Enable(provider)).unwrap();
+    graph.request(Intent::Enable(consumer)).unwrap();
+    load(graph, provider);
+    let activation = load(graph, consumer);
+    (provider, consumer, activation)
+}
+
+fn overlap(old: InstanceId, new: InstanceId) -> Intent {
+    Intent::Replace {
+        old,
+        new,
+        overlap: true,
+    }
+}
+
+#[test]
+fn a_replacement_moves_consumers_before_the_old_provider_stops() {
+    let mut graph = Graph::new();
+    let (old, consumer, consumer_activation) = active_pair(&mut graph);
+    let new = root(&mut graph, &[], &[key("service", 1)]);
+    graph.request(overlap(old, new)).unwrap();
+    assert_eq!(
+        graph.request(Intent::Reload(old)),
+        Err(GraphError::BeingReplaced(old))
+    );
+    let activation = begin_load(&mut graph, new);
+    let serving = |graph: &Graph| graph.active_provider(&key("service", 1)).unwrap().0;
+    assert_eq!(serving(&graph), old);
+    graph
+        .complete_load(new, activation, LoadOutcome::Success)
+        .unwrap();
+    assert_eq!(serving(&graph), new);
+    let Some(Action::Rebind {
+        instance,
+        activation,
+        bindings,
+    }) = graph.next_action()
+    else {
+        panic!("the consumer should rebind before anything unloads");
+    };
+    assert_eq!((instance, activation), (consumer, consumer_activation));
+    assert_eq!(bindings[0].provider, new);
+    assert_eq!(graph.state(old).unwrap(), LifecycleState::Active);
+    unload(&mut graph, old, true);
+    assert!(graph.next_action().is_none());
+    assert_eq!(graph.state(consumer).unwrap(), LifecycleState::Active);
+}
+
+#[test]
+fn a_failed_replacement_leaves_the_old_provider_serving() {
+    let mut graph = Graph::new();
+    let (old, consumer, _) = active_pair(&mut graph);
+    let new = root(&mut graph, &[], &[key("service", 1)]);
+    graph.request(overlap(old, new)).unwrap();
+    fail(&mut graph, new);
+    assert!(graph.next_action().is_none());
+    assert_eq!(graph.state(old).unwrap(), LifecycleState::Active);
+    assert_eq!(graph.state(consumer).unwrap(), LifecycleState::Active);
+    assert!(!graph.intent(new).unwrap().enabled);
+}
+
+#[test]
+fn a_replacement_without_overlap_stops_the_old_provider_first() {
+    let mut graph = Graph::new();
+    let (old, consumer, _) = active_pair(&mut graph);
+    let new = root(&mut graph, &[], &[key("service", 1)]);
+    graph
+        .request(Intent::Replace {
+            old,
+            new,
+            overlap: false,
+        })
+        .unwrap();
+    unload(&mut graph, consumer, true);
+    unload(&mut graph, old, true);
+    load(&mut graph, new);
+    load(&mut graph, consumer);
+}
+
+#[test]
+fn disabling_a_loading_instance_cancels_it_once_and_frees_its_provider() {
+    let mut graph = Graph::new();
+    let provider = root(&mut graph, &[], &[key("service", 1)]);
+    let consumer = root(&mut graph, &[key("service", 1)], &[]);
+    graph.request(Intent::Enable(provider)).unwrap();
+    graph.request(Intent::Enable(consumer)).unwrap();
+    load(&mut graph, provider);
+    let activation = begin_load(&mut graph, consumer);
+    graph.request(Intent::Disable(provider)).unwrap();
+    assert_eq!(
+        graph.next_action(),
+        Some(Action::CancelLoad {
+            instance: consumer,
+            activation,
+        })
+    );
+    assert!(graph.next_action().is_none());
+    graph
+        .complete_load(consumer, activation, LoadOutcome::Cancelled)
+        .unwrap();
+    unload(&mut graph, provider, true);
+    assert_eq!(
+        graph.complete_load(consumer, activation, LoadOutcome::Success),
+        Err(GraphError::InvalidAction)
+    );
+}
+
+#[test]
+fn an_expired_load_is_cancelled_and_fails() {
+    let mut graph = Graph::new();
+    let instance = root(&mut graph, &[], &[]);
+    graph.request(Intent::Enable(instance)).unwrap();
+    let activation = begin_load(&mut graph, instance);
+    graph.expire_load(instance, activation).unwrap();
+    assert!(matches!(
+        graph.next_action(),
+        Some(Action::CancelLoad { .. })
+    ));
+    assert_eq!(
+        graph.complete_load(instance, activation, LoadOutcome::Success),
+        Ok(LoadResolution::Rejected)
+    );
+    assert_eq!(
+        graph.complete_load(instance, activation, LoadOutcome::Cancelled),
+        Ok(LoadResolution::Ended(LifecycleState::Failed))
+    );
+    assert_eq!(kinds(&mut graph), vec![DiagnosticKind::LoadTimedOut]);
+    assert!(graph.next_action().is_none());
+}
+
+#[test]
+fn a_force_released_instance_frees_its_contract_and_stays_disabled() {
+    let mut graph = Graph::new();
+    let stuck = root(&mut graph, &[], &[key("service", 1)]);
+    assert_eq!(
+        graph.request(Intent::ForceRelease(stuck)),
+        Err(GraphError::NotQuarantined(stuck))
+    );
+    graph.request(Intent::Enable(stuck)).unwrap();
+    load(&mut graph, stuck);
+    graph.request(Intent::Disable(stuck)).unwrap();
+    unload(&mut graph, stuck, false);
+    let fallback = root(&mut graph, &[], &[key("service", 1)]);
+    assert!(graph.request(Intent::Enable(fallback)).is_err());
+    graph.request(Intent::ForceRelease(stuck)).unwrap();
+    assert!(!graph.intent(stuck).unwrap().enabled);
+    graph.request(Intent::Enable(fallback)).unwrap();
+    load(&mut graph, fallback);
+}
+
+#[test]
+fn realms_hold_separate_providers_and_never_fall_through() {
+    let mut graph = Graph::new();
+    let inner = Slot::new(
+        Realm::Named("infra".to_owned()),
+        ContractKey::new("service", 1),
+    );
+    let outer_provider = root(&mut graph, &[], &[key("service", 1)]);
+    let inner_provider = root(&mut graph, &[], std::slice::from_ref(&inner));
+    let consumer = root(&mut graph, std::slice::from_ref(&inner), &[]);
+    graph.request(Intent::Enable(outer_provider)).unwrap();
+    graph.request(Intent::Enable(consumer)).unwrap();
+    load(&mut graph, outer_provider);
+    assert!(graph.next_action().is_none());
+    assert_eq!(
+        kinds(&mut graph),
+        vec![DiagnosticKind::ProviderDisabled {
+            required: inner.clone(),
+            provider: inner_provider,
+        }]
+    );
+    graph.request(Intent::Enable(inner_provider)).unwrap();
+    load(&mut graph, inner_provider);
+    load(&mut graph, consumer);
+    assert_eq!(graph.active_provider(&inner).unwrap().0, inner_provider);
+    assert_eq!(
+        graph.active_provider(&key("service", 1)).unwrap().0,
+        outer_provider
+    );
+}
+
+#[test]
+fn a_successor_cannot_reload_while_its_predecessor_is_quarantined() {
+    let mut graph = Graph::new();
+    let (old, consumer, _) = active_pair(&mut graph);
+    let new = root(&mut graph, &[], &[key("service", 1)]);
+    graph.request(overlap(old, new)).unwrap();
+    load(&mut graph, new);
+    assert!(matches!(graph.next_action(), Some(Action::Rebind { .. })));
+    unload(&mut graph, old, false);
+    assert_eq!(
+        graph.request(Intent::Reload(new)),
+        Err(GraphError::ContractQuarantined {
+            key: key("service", 1),
+            owner: old,
+        })
+    );
+    assert_eq!(graph.state(consumer).unwrap(), LifecycleState::Active);
+    graph.request(Intent::ForceRelease(old)).unwrap();
+    graph.request(Intent::Reload(new)).unwrap();
+}
+
+#[test]
+fn a_successor_that_would_depend_on_itself_never_takes_over() {
+    let mut graph = Graph::new();
+    let (old, consumer, _) = active_pair(&mut graph);
+    let middle = root(&mut graph, &[key("service", 1)], &[key("middle", 1)]);
+    graph.request(Intent::Enable(middle)).unwrap();
+    load(&mut graph, middle);
+    let new = root(&mut graph, &[key("middle", 1)], &[key("service", 1)]);
+    graph.request(overlap(old, new)).unwrap();
+    assert!(graph.next_action().is_none());
+    assert_eq!(
+        kinds(&mut graph),
+        vec![DiagnosticKind::DependencyCycle {
+            instances: vec![middle, new, middle],
+        }]
+    );
+    assert_eq!(graph.state(old).unwrap(), LifecycleState::Active);
+    assert_eq!(graph.state(consumer).unwrap(), LifecycleState::Active);
+}
+
+#[test]
+fn two_successors_in_flight_cannot_come_to_depend_on_each_other() {
+    let mut graph = Graph::new();
+    let first = root(&mut graph, &[], &[key("first", 1)]);
+    let second = root(&mut graph, &[], &[key("second", 1)]);
+    graph.request(Intent::Enable(first)).unwrap();
+    graph.request(Intent::Enable(second)).unwrap();
+    load(&mut graph, first);
+    load(&mut graph, second);
+    let new_first = root(&mut graph, &[key("second", 1)], &[key("first", 1)]);
+    let new_second = root(&mut graph, &[key("first", 1)], &[key("second", 1)]);
+    graph.request(overlap(first, new_first)).unwrap();
+    graph.request(overlap(second, new_second)).unwrap();
+    let activation = begin_load(&mut graph, new_first);
+    assert!(
+        graph.next_action().is_none(),
+        "the second successor must not load into a cycle"
+    );
+    assert_eq!(
+        kinds(&mut graph),
+        vec![DiagnosticKind::DependencyCycle {
+            instances: vec![new_first, new_second, new_first],
+        }]
+    );
+    graph
+        .complete_load(new_first, activation, LoadOutcome::Success)
+        .unwrap();
+    unload(&mut graph, first, true);
+    assert!(graph.next_action().is_none());
+    assert_eq!(graph.state(second).unwrap(), LifecycleState::Active);
 }

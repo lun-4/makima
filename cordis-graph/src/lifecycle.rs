@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    ActivationId, Binding, ContractKey, Diagnostic, DiagnosticKind, GraphError, InstanceId,
-    ProviderGeneration,
+    ActivationId, Binding, Diagnostic, DiagnosticKind, GraphError, InstanceId, ProviderGeneration,
+    Slot,
 };
 
 /// The lifecycle phase of an instance.
@@ -48,6 +48,18 @@ pub enum Intent {
     Reload(InstanceId),
     /// Disables and retires an instance and its children.
     Dispose(InstanceId),
+    /// Hands the contracts of `old` to `new`, an installed instance that is not live.
+    ///
+    /// With `overlap`, `old` serves until `new` publishes. Consumers then rebind and `old` retires,
+    /// and a failed load of `new` leaves `old` as it was. Without it, or when `old` is not active,
+    /// `old` retires first.
+    Replace {
+        old: InstanceId,
+        new: InstanceId,
+        overlap: bool,
+    },
+    /// Returns a quarantined instance to inactive, disabled, and drops its reservations.
+    ForceRelease(InstanceId),
     /// Stop all new loads and drain every live attachment.
     Shutdown,
 }
@@ -58,6 +70,18 @@ pub enum Action {
     BeginLoad {
         instance: InstanceId,
         activation: ActivationId,
+    },
+    /// Cancel a load whose result is no longer wanted, then report its outcome. Issued once per activation.
+    CancelLoad {
+        instance: InstanceId,
+        activation: ActivationId,
+    },
+    /// Point an active consumer at these bindings before the next graph call. The graph already
+    /// uses them. A consumer that cannot follow must be reloaded.
+    Rebind {
+        instance: InstanceId,
+        activation: ActivationId,
+        bindings: Vec<Binding>,
     },
     /// Clean up the instance's current attachment.
     BeginUnload {
@@ -113,8 +137,8 @@ impl Graph {
     /// that activation ends.
     pub fn install(
         &mut self,
-        mut required: Vec<ContractKey>,
-        mut provided: Vec<ContractKey>,
+        mut required: Vec<Slot>,
+        mut provided: Vec<Slot>,
         parent: Option<InstanceId>,
     ) -> Result<InstanceId, GraphError> {
         if self.shutdown_requested {
@@ -159,6 +183,8 @@ impl Graph {
                     retired: false,
                 },
                 last_diagnostic: None,
+                replaces: None,
+                superseded_by: None,
             },
         );
         Ok(instance)
@@ -178,7 +204,9 @@ impl Graph {
             Intent::Enable(instance)
             | Intent::Disable(instance)
             | Intent::Reload(instance)
-            | Intent::Dispose(instance) => instance,
+            | Intent::Dispose(instance)
+            | Intent::ForceRelease(instance)
+            | Intent::Replace { old: instance, .. } => instance,
         };
         if self.shutdown_requested {
             return Err(GraphError::ShuttingDown);
@@ -189,7 +217,7 @@ impl Graph {
             .ok_or(GraphError::UnknownInstance(instance))?;
         match intent {
             Intent::Enable(_) | Intent::Reload(_) => {
-                self.check_enable(instance, node)?;
+                self.check_enable(instance, node, None)?;
                 let reload = matches!(intent, Intent::Reload(_));
                 let node = self.node_mut(instance)?;
                 node.intent.enabled = true;
@@ -205,13 +233,118 @@ impl Graph {
             Intent::Disable(_) => {
                 let node = self.node_mut(instance)?;
                 node.intent.enabled = false;
+                node.replaces = None;
                 node.last_diagnostic = None;
                 if let Phase::Live { allocation, .. } = &mut node.phase {
                     allocation.replace = true;
                 }
             }
             Intent::Dispose(_) => self.retire_subtree(instance),
+            Intent::Replace { old, new, overlap } => self.replace(old, new, overlap)?,
+            Intent::ForceRelease(_) => {
+                let node = self.node_mut(instance)?;
+                if !matches!(node.phase, Phase::Quarantined) {
+                    return Err(GraphError::NotQuarantined(instance));
+                }
+                node.phase = Phase::Inactive;
+                node.intent.enabled = false;
+                node.last_diagnostic = None;
+            }
             Intent::Shutdown => {}
+        }
+        Ok(())
+    }
+
+    fn replace(
+        &mut self,
+        old: InstanceId,
+        new: InstanceId,
+        overlap: bool,
+    ) -> Result<(), GraphError> {
+        let predecessor = self.node(old)?;
+        let successor = self.node(new)?;
+        if self.successor_of(old).is_some() {
+            return Err(GraphError::BeingReplaced(old));
+        }
+        if old == new
+            || successor.replaces.is_some()
+            || !matches!(successor.phase, Phase::Inactive | Phase::Failed { .. })
+        {
+            return Err(GraphError::InvalidSuccessor(new));
+        }
+        if predecessor.is_quarantined() {
+            return Err(GraphError::Quarantined(old));
+        }
+        self.check_enable(new, successor, Some(old))?;
+        let hand_over = overlap && predecessor.is_active() && !self.must_unload(old);
+        let successor = self.node_mut(new)?;
+        successor.intent.enabled = true;
+        successor.last_diagnostic = None;
+        successor.phase = Phase::Inactive;
+        if hand_over {
+            successor.replaces = Some(old);
+        } else {
+            self.retire_subtree(old);
+        }
+        Ok(())
+    }
+
+    /// The instance that replaces `instance` or has already taken its contracts over.
+    pub(super) fn successor_of(&self, instance: InstanceId) -> Option<InstanceId> {
+        self.instances
+            .get(&instance)
+            .and_then(|node| node.superseded_by)
+            .or_else(|| {
+                self.instances
+                    .iter()
+                    .find_map(|(id, node)| (node.replaces == Some(instance)).then_some(*id))
+            })
+    }
+
+    /// Whether a replacement lets both instances hold the same slot for a while.
+    fn overlaps(&self, left: InstanceId, right: InstanceId) -> bool {
+        let follows = |new: InstanceId, old: InstanceId| {
+            self.instances.get(&new).is_some_and(|node| {
+                node.replaces == Some(old)
+                    || node
+                        .phase
+                        .allocation()
+                        .is_some_and(|allocation| allocation.succeeds == Some(old))
+            })
+        };
+        follows(left, right) || follows(right, left)
+    }
+
+    /// Marks a load as past its deadline. The host keeps the clock. The graph answers with
+    /// [`Action::CancelLoad`], and the load ends as failed.
+    pub fn expire_load(
+        &mut self,
+        instance: InstanceId,
+        activation: ActivationId,
+    ) -> Result<(), GraphError> {
+        if self
+            .loading_allocation(instance, activation)?
+            .rejection
+            .is_some()
+        {
+            return Ok(());
+        }
+        self.record_diagnostic(instance, DiagnosticKind::LoadTimedOut);
+        if let Phase::Live { allocation, .. } = &mut self.node_mut(instance)?.phase {
+            allocation.rejection = Some(DiagnosticKind::LoadTimedOut);
+        }
+        Ok(())
+    }
+
+    /// Records that the host already rolls this load back, so no cancellation follows.
+    fn stop_load(
+        &mut self,
+        instance: InstanceId,
+        rejection: Option<DiagnosticKind>,
+    ) -> Result<(), GraphError> {
+        if let Phase::Live { allocation, .. } = &mut self.node_mut(instance)?.phase {
+            allocation.cancel_issued = true;
+            allocation.rejection = rejection.or(allocation.rejection.take());
         }
         Ok(())
     }
@@ -235,14 +368,16 @@ impl Graph {
                 Ok(self.end_load(instance, failed))
             }
             LoadOutcome::Success => {
-                if allocation.quarantine_pending || self.must_unload(instance) {
+                if allocation.quarantine_pending
+                    || allocation.rejection.is_some()
+                    || self.must_unload(instance)
+                {
+                    self.stop_load(instance, None)?;
                     return Ok(LoadResolution::Rejected);
                 }
                 if let Some(conflict) = self.publish_conflict(instance) {
                     self.record_diagnostic(instance, conflict.clone());
-                    if let Phase::Live { allocation, .. } = &mut self.node_mut(instance)?.phase {
-                        allocation.rejection = Some(conflict);
-                    }
+                    self.stop_load(instance, Some(conflict))?;
                     return Ok(LoadResolution::Rejected);
                 }
                 let generation = ProviderGeneration::from_activation(activation);
@@ -252,6 +387,11 @@ impl Graph {
                     allocation.published_generation = Some(generation);
                 }
                 node.last_diagnostic = None;
+                if let Some(old) = node.replaces.take()
+                    && let Some(predecessor) = self.instances.get_mut(&old)
+                {
+                    predecessor.superseded_by = Some(instance);
+                }
                 Ok(LoadResolution::Published(generation))
             }
         }
@@ -314,13 +454,21 @@ impl Graph {
         self.node(instance).map(|node| node.intent)
     }
 
-    /// Reports whether any active instance, including a child, publishes a contract with this name.
+    /// Finds the active instance that serves a slot. During a handover this is the successor.
     #[must_use]
-    pub fn has_active_provider(&self, name: &str) -> bool {
-        self.instances.values().any(|node| {
-            node.phase.state() == LifecycleState::Active
-                && node.provided.iter().any(|key| key.name() == name)
-        })
+    pub fn active_provider(&self, slot: &Slot) -> Option<(InstanceId, ProviderGeneration)> {
+        self.instances
+            .iter()
+            .filter(|(_, node)| node.provided.contains(slot))
+            .filter_map(|(id, node)| match node.phase {
+                Phase::Live {
+                    stage: Stage::Active(generation),
+                    ..
+                } => Some((node.superseded_by.is_some(), *id, generation)),
+                _ => None,
+            })
+            .min_by_key(|(superseded, id, _)| (*superseded, *id))
+            .map(|(_, id, generation)| (id, generation))
     }
 
     #[must_use]
@@ -363,7 +511,7 @@ impl Graph {
         };
         Ok(allocation.activation == activation
             && match stage {
-                Stage::Loading => !allocation.quarantine_pending,
+                Stage::Loading => !allocation.quarantine_pending && allocation.rejection.is_none(),
                 Stage::Active(_) => true,
                 Stage::Unloading => false,
             }
@@ -427,7 +575,17 @@ impl Graph {
     }
 
     /// Rejects an enable or reload that cannot hold the instance's reservations.
-    fn check_enable(&self, instance: InstanceId, node: &Instance) -> Result<(), GraphError> {
+    ///
+    /// `predecessor` is the instance whose reservations this request takes over.
+    fn check_enable(
+        &self,
+        instance: InstanceId,
+        node: &Instance,
+        predecessor: Option<InstanceId>,
+    ) -> Result<(), GraphError> {
+        if self.successor_of(instance).is_some() {
+            return Err(GraphError::BeingReplaced(instance));
+        }
         if node.is_quarantined() {
             return Err(GraphError::Quarantined(instance));
         }
@@ -437,13 +595,16 @@ impl Graph {
         // A quarantined rival or a rival that reserves the contract by intent rejects the
         // request.
         for (key, owner, other) in self.rivals(instance, node) {
+            if predecessor.or(node.replaces) == Some(owner) {
+                continue;
+            }
             if other.is_quarantined() {
                 return Err(GraphError::ContractQuarantined {
                     key: key.clone(),
                     owner,
                 });
             }
-            if other.claims() {
+            if other.claims() && other.superseded_by != Some(instance) {
                 return Err(GraphError::ContractConflict {
                     key: key.clone(),
                     owner,
@@ -459,7 +620,7 @@ impl Graph {
         &'a self,
         instance: InstanceId,
         node: &'a Instance,
-    ) -> impl Iterator<Item = (&'a ContractKey, InstanceId, &'a Instance)> {
+    ) -> impl Iterator<Item = (&'a Slot, InstanceId, &'a Instance)> {
         node.provided.iter().flat_map(move |key| {
             self.instances
                 .iter()
@@ -504,9 +665,28 @@ impl Graph {
         };
         node.phase = next;
         let state = node.phase.state();
+        if state != LifecycleState::Inactive {
+            self.keep_predecessor(instance);
+        }
         self.retire_children(instance);
         self.remove_retired();
         LoadResolution::Ended(state)
+    }
+
+    /// Abandons a replacement whose successor failed. A predecessor that still wants its
+    /// contracts keeps them.
+    fn keep_predecessor(&mut self, successor: InstanceId) {
+        let Some(old) = self
+            .instances
+            .get_mut(&successor)
+            .and_then(|node| node.replaces.take())
+        else {
+            return;
+        };
+        let claimed = self.instances.get(&old).is_some_and(Instance::claims);
+        if claimed && let Some(node) = self.instances.get_mut(&successor) {
+            node.intent.enabled = false;
+        }
     }
 
     fn publish_conflict(&self, instance: InstanceId) -> Option<DiagnosticKind> {
@@ -514,11 +694,11 @@ impl Graph {
         // Only a rival that holds an allocation or is quarantined conflicts
         // here. A claim alone does not: the claimant has not loaded.
         self.rivals(instance, node).find_map(|(key, owner, other)| {
-            (other.phase.allocation().is_some() || other.is_quarantined()).then(|| {
-                DiagnosticKind::PublishConflict {
-                    key: key.clone(),
-                    owner,
-                }
+            (!self.overlaps(instance, owner)
+                && (other.phase.allocation().is_some() || other.is_quarantined()))
+            .then(|| DiagnosticKind::PublishConflict {
+                key: key.clone(),
+                owner,
             })
         })
     }
@@ -534,10 +714,11 @@ impl Graph {
         }
     }
 
-    fn retire_subtree(&mut self, root: InstanceId) {
+    pub(super) fn retire_subtree(&mut self, root: InstanceId) {
         if let Some(node) = self.instances.get_mut(&root) {
             node.intent.enabled = false;
             node.intent.retired = true;
+            node.replaces = None;
             node.last_diagnostic = None;
             if let Phase::Live { allocation, .. } = &mut node.phase {
                 allocation.replace = true;
@@ -596,6 +777,8 @@ impl Graph {
                 replace: false,
                 quarantine_pending: false,
                 rejection: None,
+                succeeds: node.replaces,
+                cancel_issued: false,
             },
         };
         node.last_diagnostic = None;
@@ -630,18 +813,32 @@ impl Graph {
 
 #[derive(Clone, Debug)]
 pub(super) struct Instance {
-    pub(super) required: Vec<ContractKey>,
-    pub(super) provided: Vec<ContractKey>,
+    pub(super) required: Vec<Slot>,
+    pub(super) provided: Vec<Slot>,
     pub(super) parent: Option<InstanceId>,
     pub(super) phase: Phase,
     pub(super) intent: IntentState,
     pub(super) last_diagnostic: Option<DiagnosticKind>,
+    /// The instance this one takes over from when it publishes.
+    pub(super) replaces: Option<InstanceId>,
+    /// The published instance that took over. This instance retires once its consumers rebind.
+    pub(super) superseded_by: Option<InstanceId>,
 }
 
 impl Instance {
     /// Whether the instance reserves its provided contracts through enabled intent or quarantine.
     pub(super) fn claims(&self) -> bool {
         self.is_quarantined() || (self.intent.enabled && !self.intent.retired)
+    }
+
+    pub(super) const fn is_active(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Live {
+                stage: Stage::Active(_),
+                ..
+            }
+        )
     }
 
     /// Whether the instance is quarantined, or will be when its live allocation ends.
@@ -709,6 +906,9 @@ pub(super) struct Allocation {
     pub(super) replace: bool,
     /// An inverse failed, so the instance is quarantined when the allocation ends.
     pub(super) quarantine_pending: bool,
-    /// A successful load that cannot publish and must end in failure.
+    /// The load cannot publish and must end in failure.
     pub(super) rejection: Option<DiagnosticKind>,
+    /// The instance this activation may overlap with.
+    pub(super) succeeds: Option<InstanceId>,
+    pub(super) cancel_issued: bool,
 }

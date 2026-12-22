@@ -2,21 +2,21 @@
 
 use std::{error::Error, fmt};
 
-use crate::{ContractKey, InstanceId};
+use crate::{InstanceId, Slot};
 
 /// A rejected graph operation leaves graph state unchanged.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GraphError {
     ContractConflict {
-        key: ContractKey,
+        key: Slot,
         owner: InstanceId,
     },
     ContractQuarantined {
-        key: ContractKey,
+        key: Slot,
         owner: InstanceId,
     },
     DuplicateProvided {
-        key: ContractKey,
+        key: Slot,
     },
     UnknownInstance(InstanceId),
     /// The instance is retired, and retirement is permanent.
@@ -26,6 +26,12 @@ pub enum GraphError {
     /// Child installation requires a live parent activation.
     ParentInactive(InstanceId),
     ShuttingDown,
+    /// The instance hands its contracts to a successor and cannot be enabled again.
+    BeingReplaced(InstanceId),
+    /// A successor must be a distinct instance with no live activation.
+    InvalidSuccessor(InstanceId),
+    /// Only a quarantined instance can be force-released.
+    NotQuarantined(InstanceId),
     /// An identifier counter cannot allocate another identity.
     IdExhausted,
     /// An attachment report does not match the current activation.
@@ -62,6 +68,16 @@ impl fmt::Display for GraphError {
                 "plugin graph: {parent} has no live activation to own a child"
             ),
             Self::ShuttingDown => write!(formatter, "plugin graph: graph is shutting down"),
+            Self::BeingReplaced(instance) => {
+                write!(formatter, "plugin graph: {instance} is being replaced")
+            }
+            Self::InvalidSuccessor(instance) => write!(
+                formatter,
+                "plugin graph: {instance} cannot take over from another instance"
+            ),
+            Self::NotQuarantined(instance) => {
+                write!(formatter, "plugin graph: {instance} is not quarantined")
+            }
             Self::IdExhausted => write!(formatter, "plugin graph: identifier space is exhausted"),
             Self::StaleAction => write!(formatter, "plugin graph: action report is stale"),
             Self::InvalidAction => write!(formatter, "plugin graph: action report is invalid"),
@@ -84,25 +100,25 @@ pub enum Severity {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DiagnosticKind {
     MissingProvider {
-        required: ContractKey,
+        required: Slot,
     },
     ProviderDisabled {
-        required: ContractKey,
+        required: Slot,
         provider: InstanceId,
     },
     /// A provider exposes the required name with a different schema.
     SchemaMismatch {
-        required: ContractKey,
+        required: Slot,
         /// The key the provider exposes instead.
-        provided: ContractKey,
+        provided: Slot,
         provider: InstanceId,
     },
     ProviderQuarantined {
-        required: ContractKey,
+        required: Slot,
         provider: InstanceId,
     },
     ContractQuarantined {
-        key: ContractKey,
+        key: Slot,
         owner: InstanceId,
     },
     /// The declarations form a cycle, so no member can load first.
@@ -112,9 +128,11 @@ pub enum DiagnosticKind {
     },
     /// Another instance held a provided contract when the load completed, so publication failed.
     PublishConflict {
-        key: ContractKey,
+        key: Slot,
         owner: InstanceId,
     },
+    /// The load missed its deadline and was cancelled.
+    LoadTimedOut,
     /// No instance can begin a load again.
     ActivationsExhausted,
 }
@@ -130,6 +148,7 @@ impl DiagnosticKind {
             | Self::ContractQuarantined { .. }
             | Self::DependencyCycle { .. }
             | Self::PublishConflict { .. }
+            | Self::LoadTimedOut
             | Self::ActivationsExhausted => Severity::Error,
         }
     }
@@ -172,6 +191,7 @@ impl DiagnosticKind {
             Self::PublishConflict { key, owner } => {
                 format!("could not publish {key}, which {} holds", label(*owner))
             }
+            Self::LoadTimedOut => "did not finish loading before its deadline".to_owned(),
             Self::ActivationsExhausted => {
                 "could not begin a load; the activation identifier space is exhausted".to_owned()
             }

@@ -3,16 +3,20 @@
 use std::collections::BTreeSet;
 
 use crate::{
-    Action, Binding, ContractKey, DiagnosticKind, Graph, InstanceId,
+    Action, Binding, DiagnosticKind, Graph, InstanceId, Slot,
     lifecycle::{Phase, Stage},
 };
 
 impl Graph {
-    /// Returns the next coordinator action. Unloads precede loads, and dependents and children unload before
+    /// Returns the next coordinator action. Cancellations and rebinds come first, unloads precede loads, and dependents and children unload before
     /// providers and parents.
     pub fn next_action(&mut self) -> Option<Action> {
         self.retire_children_of_ending_parents();
+        self.finish_handovers();
         self.remove_retired();
+        if let Some(action) = self.plan_cancel().or_else(|| self.plan_rebind()) {
+            return Some(action);
+        }
         if let Some(action) = self.plan_unload() {
             return Some(action);
         }
@@ -82,6 +86,104 @@ impl Graph {
         }
     }
 
+    /// Retires superseded instances once no consumer is left to rebind, or at once when the
+    /// successor is ending too.
+    fn finish_handovers(&mut self) {
+        let finished: Vec<InstanceId> = self
+            .instances
+            .iter()
+            .filter(|(id, node)| {
+                !node.intent.retired
+                    && node.superseded_by.is_some_and(|new| {
+                        self.will_unload(new) || !self.has_consumer_to_move(**id, new)
+                    })
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for instance in finished {
+            self.retire_subtree(instance);
+        }
+    }
+
+    fn has_consumer_to_move(&self, old: InstanceId, new: InstanceId) -> bool {
+        self.instances.values().any(|node| {
+            matches!(&node.phase, Phase::Live { stage, allocation }
+                if *stage != Stage::Unloading
+                    && allocation
+                        .bindings
+                        .iter()
+                        .any(|binding| self.moves(binding, old, new)))
+        })
+    }
+
+    fn moves(&self, binding: &Binding, old: InstanceId, new: InstanceId) -> bool {
+        binding.provider == old
+            && self
+                .instances
+                .get(&new)
+                .is_some_and(|node| node.provided.contains(&binding.slot))
+    }
+
+    fn plan_cancel(&mut self) -> Option<Action> {
+        let instance = self.instances.iter().find_map(|(id, node)| {
+            matches!(&node.phase, Phase::Live { stage: Stage::Loading, allocation }
+                if !allocation.cancel_issued
+                    && (allocation.rejection.is_some() || self.must_unload(*id)))
+            .then_some(*id)
+        })?;
+        let Phase::Live { allocation, .. } = &mut self.instances.get_mut(&instance)?.phase else {
+            return None;
+        };
+        allocation.cancel_issued = true;
+        Some(Action::CancelLoad {
+            instance,
+            activation: allocation.activation,
+        })
+    }
+
+    fn plan_rebind(&mut self) -> Option<Action> {
+        let (instance, bindings) = self.instances.iter().find_map(|(id, node)| {
+            let Phase::Live {
+                stage: Stage::Active(_),
+                allocation,
+            } = &node.phase
+            else {
+                return None;
+            };
+            if self.must_unload(*id) {
+                return None;
+            }
+            let mut bindings = allocation.bindings.clone();
+            let mut moved = false;
+            for binding in &mut bindings {
+                let Some(new) = self
+                    .instances
+                    .get(&binding.provider)
+                    .and_then(|provider| provider.superseded_by)
+                else {
+                    continue;
+                };
+                if self.moves(binding, binding.provider, new)
+                    && let Some((provider, generation)) = self.active_provider(&binding.slot)
+                {
+                    binding.provider = provider;
+                    binding.generation = generation;
+                    moved = true;
+                }
+            }
+            moved.then_some((*id, bindings))
+        })?;
+        let Phase::Live { allocation, .. } = &mut self.instances.get_mut(&instance)?.phase else {
+            return None;
+        };
+        allocation.bindings.clone_from(&bindings);
+        Some(Action::Rebind {
+            instance,
+            activation: allocation.activation,
+            bindings,
+        })
+    }
+
     fn plan_unload(&mut self) -> Option<Action> {
         let instance = self.instances.iter().find_map(|(id, node)| {
             (matches!(
@@ -117,6 +219,7 @@ impl Graph {
             .filter(|(_, node)| {
                 node.intent.enabled
                     && !node.intent.retired
+                    && node.superseded_by.is_none()
                     && matches!(node.phase, Phase::Inactive | Phase::Failed { .. })
             })
             .map(|(id, _)| *id)
@@ -167,6 +270,9 @@ impl Graph {
         // quarantine, an allocation, or a claim until they drain or yield.
         let mut held = false;
         for (key, owner, other) in self.rivals(instance, node) {
+            if node.replaces == Some(owner) {
+                continue;
+            }
             if matches!(other.phase, Phase::Quarantined) {
                 return Some(OwnBlocker::Quarantined(
                     DiagnosticKind::ContractQuarantined {
@@ -175,7 +281,8 @@ impl Graph {
                     },
                 ));
             }
-            held |= other.phase.allocation().is_some() || other.claims();
+            held |= other.phase.allocation().is_some()
+                || (other.claims() && other.replaces != Some(instance));
         }
         held.then_some(OwnBlocker::Held)
     }
@@ -197,7 +304,12 @@ impl Graph {
             }
         }
         if problem.is_none() && !pending {
-            return Resolution::Bound(bindings);
+            return match self.takeover_cycle(instance, &bindings) {
+                Some(instances) => {
+                    Resolution::Blocked(DiagnosticKind::DependencyCycle { instances })
+                }
+                None => Resolution::Bound(bindings),
+            };
         }
         if let Some(instances) = self.declared_cycle(instance) {
             return Resolution::Blocked(DiagnosticKind::DependencyCycle { instances });
@@ -205,11 +317,52 @@ impl Graph {
         problem.map_or(Resolution::Waiting, Resolution::Blocked)
     }
 
-    fn resolve_requirement(
+    /// Finds the cycle a successor would close by taking its predecessor's consumers over.
+    ///
+    /// The successor binds while its predecessor still serves, so every requirement can resolve
+    /// even though one of them leads back to the successor. Bindings that other loading
+    /// successors will take over are followed to both providers.
+    fn takeover_cycle(
         &self,
         instance: InstanceId,
-        required: &ContractKey,
-    ) -> RequirementResolution {
+        bindings: &[Binding],
+    ) -> Option<Vec<InstanceId>> {
+        let successor = self.instances.get(&instance)?;
+        let old = successor.replaces?;
+        let mut visited = BTreeSet::new();
+        let mut pending: Vec<(InstanceId, Vec<InstanceId>)> = Vec::new();
+        let mut held = bindings;
+        let mut path = vec![instance];
+        loop {
+            for binding in held {
+                if binding.provider == old && successor.provided.contains(&binding.slot) {
+                    return Some(canonical_cycle(&path));
+                }
+                pending.push((binding.provider, path.clone()));
+                if let Some(new) = self.successor_of(binding.provider)
+                    && new != instance
+                    && self.moves(binding, binding.provider, new)
+                {
+                    pending.push((new, path.clone()));
+                }
+            }
+            let (provider, parents) = loop {
+                let next = pending.pop()?;
+                if visited.insert(next.0) {
+                    break next;
+                }
+            };
+            held = self
+                .instances
+                .get(&provider)
+                .and_then(|node| node.phase.allocation())
+                .map_or(&[], |allocation| allocation.bindings.as_slice());
+            path = parents;
+            path.push(provider);
+        }
+    }
+
+    fn resolve_requirement(&self, instance: InstanceId, required: &Slot) -> RequirementResolution {
         let blocked = RequirementResolution::Blocked;
         match self.provider_for(required) {
             Lookup::Claimant(provider) if provider == instance => {
@@ -231,7 +384,7 @@ impl Graph {
                 match generation {
                     Some(generation) if !self.will_unload(provider) => {
                         RequirementResolution::Bound(Binding {
-                            contract: required.clone(),
+                            slot: required.clone(),
                             provider,
                             generation,
                         })
@@ -259,12 +412,15 @@ impl Graph {
     }
 
     /// Finds the instance that serves, or would serve, an exact requirement.
-    fn provider_for(&self, required: &ContractKey) -> Lookup {
+    fn provider_for(&self, required: &Slot) -> Lookup {
         let exact = || {
             self.instances
                 .iter()
                 .filter(|(_, node)| node.provided.contains(required))
         };
+        if let Some((provider, _)) = self.active_provider(required) {
+            return Lookup::Claimant(provider);
+        }
         if let Some((provider, _)) =
             exact().find(|(_, node)| matches!(node.phase, Phase::Quarantined))
         {
@@ -282,7 +438,10 @@ impl Graph {
             .find_map(|(provider, node)| {
                 node.provided
                     .iter()
-                    .find(|key| key.name() == required.name())
+                    .find(|slot| {
+                        slot.realm == required.realm
+                            && slot.contract.name() == required.contract.name()
+                    })
                     .map(|key| Lookup::Mismatch {
                         provider: *provider,
                         provided: key.clone(),
@@ -365,7 +524,7 @@ enum Lookup {
     Disabled(InstanceId),
     Mismatch {
         provider: InstanceId,
-        provided: ContractKey,
+        provided: Slot,
     },
     Missing,
 }

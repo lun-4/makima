@@ -100,10 +100,60 @@ impl fmt::Display for ContractKey {
     }
 }
 
+/// The scope a contract name resolves in. Instances see each other only when they name the same realm.
+#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Realm {
+    #[default]
+    Root,
+    /// Private to the subtree the host allocated it for.
+    Local(u64),
+    /// Shared by every subtree that uses the same name.
+    Named(String),
+}
+
+impl fmt::Display for Realm {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Root => write!(formatter, "the root realm"),
+            Self::Local(id) => write!(formatter, "local realm {id}"),
+            Self::Named(name) => write!(formatter, "realm '{name}'"),
+        }
+    }
+}
+
+/// A contract inside a realm. One instance at a time provides a slot.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Slot {
+    pub realm: Realm,
+    pub contract: ContractKey,
+}
+
+impl Slot {
+    #[must_use]
+    pub const fn new(realm: Realm, contract: ContractKey) -> Self {
+        Self { realm, contract }
+    }
+}
+
+impl From<ContractKey> for Slot {
+    fn from(contract: ContractKey) -> Self {
+        Self::new(Realm::Root, contract)
+    }
+}
+
+impl fmt::Display for Slot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.realm {
+            Realm::Root => self.contract.fmt(formatter),
+            realm => write!(formatter, "{} in {realm}", self.contract),
+        }
+    }
+}
+
 /// A requirement bound to the exact published generation that satisfies it.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Binding {
-    pub contract: ContractKey,
+    pub slot: Slot,
     pub provider: InstanceId,
     /// The provider generation observed during allocation.
     pub generation: ProviderGeneration,
