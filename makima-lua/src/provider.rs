@@ -342,9 +342,7 @@ impl LuaBackend {
             .await
         })
     }
-}
 
-impl LuaBackend {
     /// The status of a provider without an `auth_status`: its credentials
     /// file decides. One with no login method has nothing to log in to.
     async fn default_auth_status(&self) -> Result<AuthStatus, AgentError> {

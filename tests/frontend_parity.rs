@@ -6,12 +6,13 @@
 //! switch between turns through each frontend's own mechanism, a mode set by
 //! a Lua command, and a Lua command whose UI round-trip answers "no UI" at
 //! once. All of them, and `makima models`, must list the same models, none of
-//! a provider that is logged out. SDK and ACP must also finish a turn whose input ended right after
-//! the prompt, wait for the subagents a command left running and the turns
-//! their results start, keep reading the answer a Lua command's turn waits
-//! on, and fold a message sent mid-turn into the running turn; a resumed SDK
-//! session comes back in the mode it was saved in, and one resumed with
-//! continuation opted out settles its interrupted turns once, without a request.
+//! a provider that is logged out. SDK and ACP must also finish a turn whose
+//! input ended right after the prompt, wait for the subagents a command left
+//! running and the turns their results start, keep reading the answer a Lua
+//! command's turn waits on, and fold a message sent mid-turn into the running
+//! turn; a resumed SDK session comes back in the mode it was saved in, and one
+//! resumed with continuation opted out settles its interrupted turns once,
+//! without a request.
 //! Each frontend, and the subcommands that load plugins, log what the plugins
 //! log while they load.
 //!

@@ -430,9 +430,9 @@ impl EventLoop<'_> {
 /// The models {target} may use, which `/model` fragments resolve among.
 pub(super) fn target_models(target: &PinnedCommandTarget) -> Result<HostResponse, CommandError> {
     target.validate().map_err(|_| CommandError::StaleTarget)?;
-    Ok(HostResponse::Context(
-        makima_commands::HostContextResponse::Models(target.template.listed_models().into()),
-    ))
+    Ok(HostResponse::Context(HostContextResponse::Models(
+        target.template.listed_models().into(),
+    )))
 }
 
 fn parse_session_id(id: &str) -> Result<MakimaId, String> {

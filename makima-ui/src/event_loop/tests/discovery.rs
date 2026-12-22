@@ -416,12 +416,16 @@ fn busy_session_does_not_hold_back_the_picker() {
             .reserve_transaction(Default::default())
             .unwrap();
 
-        for (state, shown) in [(AuthState::Missing, false), (AuthState::Saved, true)] {
-            auth.set(state);
-            event_loop.handle_action(0, Action::RefreshModels);
-            while picker_text(event_loop).contains("discovery-hidden") != shown {
-                wait_for_landing(event_loop);
-            }
+        // The first landing's options now wait for the lease, and the second
+        // must reach the picker all the same.
+        auth.set(AuthState::Missing);
+        auth.hold();
+        event_loop.handle_action(0, Action::RefreshModels);
+        wait_for_landing(event_loop);
+        assert!(picker_text(event_loop).contains("discovery-hidden"));
+        auth.release();
+        while picker_text(event_loop).contains("discovery-hidden") {
+            wait_for_landing(event_loop);
         }
         drop(lease);
     });

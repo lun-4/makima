@@ -1403,16 +1403,18 @@ impl SessionCoordinatorHandle {
 
     /// Waits its turn like any other option change, so a batch that lands
     /// while a change holds the lease is applied after it, not dropped.
+    /// {models} is read once the turn comes, so of two updates the later one
+    /// never commits an older list.
     pub async fn update_model_values(
         &self,
-        models: Vec<ModelId>,
+        models: impl FnOnce() -> Vec<ModelId>,
     ) -> Result<SessionOptionsSnapshot, ConfigChangeError> {
         self.ensure_live()?;
-        let specs = models
+        let reservation = self.reserve_options_in_turn().await?;
+        let specs = models()
             .iter()
             .map(|model| Arc::from(model.to_string()))
             .collect();
-        let reservation = self.reserve_options_in_turn().await?;
         let (reply, response) = flume::bounded(1);
         self.tx
             .send(Operation::UpdateModelValues {

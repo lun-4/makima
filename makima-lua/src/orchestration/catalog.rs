@@ -1,6 +1,5 @@
 use std::future::Future;
 use std::iter;
-use std::mem;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -126,7 +125,7 @@ impl ModelCatalog {
         let round = smol::spawn(async move {
             zip(checks, publisher.run(landings, |_| {}, |_| {})).await;
         });
-        let replaced = mem::replace(&mut *self.checks.lock_unpoisoned(), Some(round));
+        let replaced = self.checks.lock_unpoisoned().replace(round);
         drop(replaced);
         if let Some(pending) = pending {
             pending.await;
@@ -273,7 +272,7 @@ impl Publisher {
                 else {
                     continue;
                 };
-                if let Err(error) = coordinator.update_model_values(self.listed()).await {
+                if let Err(error) = coordinator.update_model_values(|| self.listed()).await {
                     warn!(session = %coordinator.session_id(), %error, "failed to publish the listed models");
                 }
             }

@@ -1,6 +1,6 @@
 //! Registry fakes for tests that need providers without plugins or network.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use flume::{Receiver, Sender};
@@ -22,6 +22,7 @@ pub struct FakeAuth(Arc<FakeAuthState>);
 struct FakeAuthState {
     state: Mutex<AuthState>,
     gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    release_on_prepare: AtomicBool,
     checks: AtomicUsize,
 }
 
@@ -30,6 +31,7 @@ impl FakeAuth {
         Self(Arc::new(FakeAuthState {
             state: Mutex::new(state),
             gate: Mutex::default(),
+            release_on_prepare: AtomicBool::new(false),
             checks: AtomicUsize::new(0),
         }))
     }
@@ -41,6 +43,12 @@ impl FakeAuth {
     /// Holds back every check started from now on, until [`Self::release`].
     pub fn hold(&self) {
         *self.0.gate.lock_unpoisoned() = Some(flume::bounded(0));
+    }
+
+    /// [`Self::hold`], until the provider prepares a model.
+    pub fn hold_until_prepare(&self) {
+        self.0.release_on_prepare.store(true, Ordering::SeqCst);
+        self.hold();
     }
 
     pub fn release(&self) {
@@ -78,6 +86,9 @@ impl ProviderBackend for OfflineBackend {
         model: Model,
         _info: ModelInfo,
     ) -> BoxFuture<'static, Result<PreparedProvider, AgentError>> {
+        if self.0.0.release_on_prepare.load(Ordering::SeqCst) {
+            self.0.release();
+        }
         Box::pin(async move {
             Ok(PreparedProvider {
                 model,

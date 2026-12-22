@@ -831,7 +831,7 @@ async fn open_acp_session(
     // attached, and then no round publishes it here.
     if let Err(error) = handle
         .coordinator
-        .update_model_values(srv.catalog.listed())
+        .update_model_values(|| srv.catalog.listed())
         .await
     {
         warn!(session = %id, %error, "failed to publish the listed models");

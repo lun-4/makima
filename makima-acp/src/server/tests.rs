@@ -5792,6 +5792,22 @@ fn a_round_publishes_changes_it_did_not_make() {
     });
 }
 
+/// The check lands after the options were read, and perhaps before the root is
+/// attached, when the round that waited for it has no session to tell.
+#[test]
+fn check_landing_during_the_open_reaches_the_client() {
+    smol::block_on(async {
+        let auth = FakeAuth::new(AuthState::Saved);
+        auth.hold_until_prepare();
+        let mut session = AuthSession::open(&auth).await;
+        if session.offered == [CURRENT_SPEC] {
+            session.offered = updated_models(&session.out_rx).await.1;
+        }
+        assert_eq!(session.offered, [CURRENT_SPEC, OTHER_SPEC]);
+        close_session(&mut session.srv).await;
+    });
+}
+
 #[test]
 fn late_check_reaches_the_open_session() {
     smol::block_on(async {
