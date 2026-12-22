@@ -31,7 +31,11 @@ Instruction changes on disk do not silently replace the session's recorded conte
 
 ### Session storage
 
-The session log is append-only. It keeps every saved message, including cut-off branches and the original messages from before compaction, until the session is deleted. Saved TUI, SDK, and ACP sessions also retain tool outputs, posts, and usage, including recorded cost.
+The session log is append-only. It keeps every saved message, including cut-off branches and the original messages from before compaction, until the session is deleted. Saved TUI, SDK, and ACP sessions also retain tool calls, posts, and usage, including recorded cost.
+
+A tool call is saved when it starts and when it ends, and so is each call that `batch` or `code_execution` makes. If Makima stops in between, the calls that ended keep their output, and the others show as `interrupted`. The model never sees the saved calls inside another one, just the text that the outer one returned. A script can make thousands of calls, so [`agent.max_nested_output_bytes`](/docs/configuration/) limits what a session saves of the calls under one call of the model. Past the limit, a call is saved without its input and output.
+
+An older version of Makima refuses to open a session that has such records.
 
 If a write fails, the terminal UI shows an unsaved warning. Makima keeps the records in memory and retries while agents keep working. If any records remain unsaved at quit, Makima warns before exiting. Unsaved records may be lost on exit or crash.
 

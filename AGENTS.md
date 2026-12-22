@@ -63,6 +63,12 @@ Rust workspace, key crates in root dir:
 - makima-match: shared fuzzy matching (nucleo): `fuzzy_match`/`fuzzy_resolve` used by command-argument resolution and the `makima.match` Lua API
 - makima-acp: ACP ndjson stdio server
 
+Tool calls: every call, from the model or from another tool, is a `CallScope` (`makima-agent/src/calls/`) with an id, an origin, one end and a saved record. See [Tool calls](docs/agent-system.md#tool-calls). Three rules keep it that way (`src/architecture_tests.rs` checks what it can):
+
+- The scope holds the state, and events announce changes to it. Whatever a frontend can draw is readable from the scope while the call runs, and from the journal once it ended. Send an event about a call only from `CallFeed`.
+- The kernel stores facts, not appearance. Whether calls are open, indented or folded belongs to each frontend.
+- A tool declares what the host needs to know, and the host never refers to it by name. A user plugin can do everything `batch` does.
+
 Invariant: no `Drop` reachable from Lua touches the VM. Luau can free a coroutine, userdata, or closure capture inside a GC sweep, where any `Lua` call aborts the process: a silent SIGSEGV on macOS. Such types hold no `Lua`; they park work in a Lua-free queue (`JobStore`'s released receivers, `DepthGuard`'s `Arc<Mutex>`) and the next safe point applies it. Run Lua callbacks through `Function::call_async`, never `Thread::into_async` (clippy enforces it): an abandoned coroutine future would otherwise be dropped by the collector.
 
 Invariant: only makima-storage touches `rusqlite` (architecture test), and `makima.db` is never opened on a shared mount; remote access goes through `Store`. Every `Store` call may block on disk or network: never call it on an async executor or the UI thread (use `smol::unblock` or a dedicated thread).

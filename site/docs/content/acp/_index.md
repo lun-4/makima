@@ -35,14 +35,14 @@ The `model` value is a `provider/model-id` spec, same format as `makima --model`
 
 ## What works
 
-- Sessions persist. Loading a session sends its saved conversation to the editor. A session that is open in another terminal cannot be loaded.
+- Sessions persist. Loading a session sends its saved conversation to the editor, with the titles, file locations and diffs of its tool calls. A session that is open in another terminal cannot be loaded.
 - Session options include Model, YOLO, Fast, Workflow, and available plugin options such as Bash auto mode. New and loaded sessions return the complete ordered option list. Option updates also contain the complete list.
 - `session/new` starts on the saved default model (unless `makima acp -m` named one) and the saved thinking level; see [Default model](/docs/quick-start/#default-model-optional). Changing the main agent's model or thinking saves them for the next session.
 - Model switching uses the editor's model selector. All configured providers appear. Providers such as OpenRouter add discovered models in the background. A model change and any required Fast disablement appear as one update.
 - Modes switch between build mode and plan mode. Build mode has full tool access. Plan mode limits writes to the plan file.
 - Tool permission prompts appear in the editor. The user can allow or reject the operation once or always.
 - The `question` tool becomes an ACP elicitation form. If the client does not support elicitation, Makima removes the tool and the model asks in plain text.
-- Tool progress streams during execution, including sub-agents and batched calls.
+- Tool calls appear as they start, run and end. So do the calls that `batch` and `code_execution` make. Each message about such a call names the one that made it in `_meta.makima.parentToolCallId`, for a client that shows calls as a tree. The calls of subagents are not sent, except to ask for a permission.
 - Prompts can include images and editor-attached files.
 - The editor receives the target-scoped command list. The list updates when plugin or MCP registrations change. An available leading slash command runs before model input. Unknown and unavailable slash-prefixed text is rejected with an error. Prefix a literal message that starts with `/` with another slash to send it as text: `//lmao` sends `/lmao`. Agent-turn commands preserve images and text resources. Local commands reject non-text content.
 - A `session/prompt` sent while a turn runs can [join that turn](/docs/agent-work/#messages-and-turns). Joined prompts resolve with the same stop reason. If a prompt cannot join, it resolves with its own turn. While `/compact` runs, ACP rejects new prompts.

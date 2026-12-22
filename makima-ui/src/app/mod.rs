@@ -1925,7 +1925,6 @@ impl App {
 
     fn settle_background_call(&mut self, chat_idx: usize, done: &ToolDoneEvent) {
         let id = &done.call.id;
-        self.chats[chat_idx].handle_event(AgentEvent::ToolDone(Box::new(done.clone())), None);
         if self.background_calls.iter().all(|call| call.id != *id) {
             self.track_background_call(chat_idx, id, &done.tool, "");
         }
@@ -3178,15 +3177,13 @@ impl App {
         if self.is_from_background(&envelope.event) {
             self.fire_autocmd(&envelope);
             let chat_idx = self.chat_of(&envelope);
-            match envelope.event {
-                // Only the call that moved is in the task picker.
-                AgentEvent::ToolDone(done) if !done.call.is_nested() => {
-                    self.settle_background_call(chat_idx, &done);
-                }
-                event => {
-                    self.chats[chat_idx].handle_event(event, None);
-                }
+            // Only the call that moved is in the task picker.
+            if let AgentEvent::ToolDone(done) = &envelope.event
+                && !done.call.is_nested()
+            {
+                self.settle_background_call(chat_idx, done);
             }
+            self.chats[chat_idx].handle_event(envelope.event, None);
             return vec![];
         }
         self.adopt_actor_presentation(&envelope);
