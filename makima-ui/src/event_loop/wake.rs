@@ -55,7 +55,8 @@ pub(super) enum InternalEvent {
 pub(super) enum Wake {
     Input(Event),
     InputGone,
-    Ui(UiAction),
+    /// From the worker behind the tab.
+    Ui(usize, UiAction),
     Agent(usize, Box<Envelope>),
     Ask(usize, AskNews),
     Approval(usize, ApprovalNews),
@@ -85,17 +86,17 @@ impl Wake {
 #[derive(Clone, Copy)]
 pub(super) enum GlobalSource {
     Input,
-    Ui,
     Internal,
 }
 
 impl GlobalSource {
-    const ALL: [Self; 3] = [Self::Input, Self::Ui, Self::Internal];
+    const ALL: [Self; 2] = [Self::Input, Self::Internal];
 }
 
 /// The channels every session runtime owns.
 #[derive(Clone, Copy)]
 pub(super) enum TabSource {
+    Ui,
     Agent,
     Actor,
     Shell,
@@ -103,7 +104,13 @@ pub(super) enum TabSource {
 }
 
 impl TabSource {
-    const ALL: [Self; 4] = [Self::Agent, Self::Actor, Self::Shell, Self::Changed];
+    const ALL: [Self; 5] = [
+        Self::Ui,
+        Self::Agent,
+        Self::Actor,
+        Self::Shell,
+        Self::Changed,
+    ];
 }
 
 #[derive(Clone, Copy)]
@@ -156,13 +163,16 @@ impl EventLoop<'_> {
                 Err(flume::TryRecvError::Disconnected) => Some(Wake::InputGone),
                 Err(flume::TryRecvError::Empty) => None,
             },
-            Source::Global(GlobalSource::Ui) => self.ui_action_rx.try_recv().ok().map(Wake::Ui),
             Source::Global(GlobalSource::Internal) => {
                 self.internal_rx.try_recv().ok().map(Wake::Internal)
             }
             Source::Session(i, source) => {
                 let rt = &self.sessions[i];
                 match source {
+                    TabSource::Ui => {
+                        let action = rt.ctx.worker.actions.try_recv().ok();
+                        action.map(|action| Wake::Ui(i, action))
+                    }
                     TabSource::Agent => rt
                         .handles
                         .events
@@ -205,11 +215,12 @@ impl EventLoop<'_> {
                             .await
                             .map_or(Wake::InputGone, Wake::Input)
                     }),
-                    Source::Global(GlobalSource::Ui) => {
-                        Box::pin(recv(&self.ui_action_rx, Wake::Ui))
-                    }
                     Source::Global(GlobalSource::Internal) => {
                         Box::pin(recv(&self.internal_rx, Wake::Internal))
+                    }
+                    Source::Session(i, TabSource::Ui) => {
+                        let actions = &self.sessions[i].ctx.worker.actions;
+                        Box::pin(recv(actions, move |action| Wake::Ui(i, action)))
                     }
                     Source::Session(i, TabSource::Agent) => {
                         let events = &self.sessions[i].handles.events;

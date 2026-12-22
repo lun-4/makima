@@ -128,10 +128,13 @@ fn tui_notice_without_handler_logs_and_does_not_repost(level: NoticeLevel, logge
             .finish();
         tracing::subscriber::with_default(subscriber, || {
             event_loop
-                .handle_wake(Wake::Ui(UiAction::Notice {
-                    text: NOTICE_TEXT.into(),
-                    level,
-                }))
+                .handle_wake(Wake::Ui(
+                    0,
+                    UiAction::Notice {
+                        text: NOTICE_TEXT.into(),
+                        level,
+                    },
+                ))
                 .unwrap();
         });
 
@@ -213,7 +216,7 @@ fn toasts_disabled_notices_logged() {
                 .with_writer(move || writer.clone())
                 .finish();
             tracing::subscriber::with_default(subscriber, || {
-                event_loop.handle_wake(Wake::Ui(notice)).unwrap();
+                event_loop.handle_wake(Wake::Ui(0, notice)).unwrap();
             });
 
             let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
@@ -257,7 +260,7 @@ fn real_turn_autocmds_reach_the_tui() {
             panic!("autocmd sent a UI action that is not a notice");
         };
         let text = text.clone();
-        event_loop.handle_wake(Wake::Ui(action)).unwrap();
+        event_loop.handle_wake(Wake::Ui(0, action)).unwrap();
         text
     };
     run_event_loop(

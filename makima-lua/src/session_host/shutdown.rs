@@ -5,6 +5,7 @@ use futures::future::BoxFuture;
 use makima_agent::session::SessionPersistence;
 use makima_domain::LockExt;
 use makima_protocol::session::{CloseReason, SessionEnd, ShutdownResult};
+use makima_storage::defaults::flush_all as flush_defaults;
 use makima_storage::ordered_saves::OrderedSaves;
 use makima_storage::session_lock::LockHeartbeat;
 use tracing::{info, warn};
@@ -82,6 +83,11 @@ pub(super) fn join_all(tasks: Vec<smol::Task<()>>, timeout: Duration) -> bool {
 }
 
 impl SessionHost {
+    /// Whether a client had every session end.
+    pub(crate) fn has_shut_down(&self) -> bool {
+        self.0.tasks.lock_unpoisoned().shut_down
+    }
+
     /// Saves and releases every session, once {settled} tells that everything
     /// their clients sent was done. The second time there is nothing left.
     pub(crate) fn shutdown(
@@ -174,6 +180,7 @@ impl SessionHost {
         if !OrderedSaves::flush_all(AGENT_SHUTDOWN_TIMEOUT) {
             warn!("settings saves did not finish before shutdown");
         }
+        unsaved.extend(flush_defaults());
         let storage_drain_ms = lap();
         drop(heartbeats);
         let release_locks_ms = lap();

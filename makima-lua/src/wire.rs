@@ -2,8 +2,8 @@
 //! [`UiAction`] and each changed surface into protocol messages, and the
 //! [`Client`] rebuilds equivalent actions and readers from them, so a
 //! frontend cannot tell the two apart.
-//! [`Loopback`] runs both in one process, over the real JSON line codec. Over
-//! a socket, a [`ServedWorker`] takes any number of [`Frontend`]s.
+//! Over a socket, a [`ServedWorker`] takes any number of [`Frontend`]s. For
+//! tests, [`Loopback`] runs both in one process, over the real JSON line codec.
 
 #[cfg(test)]
 mod ask_tests;
@@ -59,8 +59,10 @@ use std::time::Duration;
 use std::{io, thread};
 
 use futures::future::LocalBoxFuture;
+#[cfg(debug_assertions)]
 use futures::join;
 use futures::stream::{FuturesUnordered, StreamExt};
+#[cfg(debug_assertions)]
 use makima_protocol::hello::ClientId;
 use makima_protocol::rpc::{
     CodecError, METHOD_NOT_FOUND, Message, RequestId, Response, RpcError, encode_notification,
@@ -76,7 +78,9 @@ pub use config::{ShownConfig, ShownModel};
 pub(crate) use convert::command::wire_candidate;
 pub use convert::input::{activation, question};
 pub(crate) use convert::input::{wire_content, wire_incarnation};
-use link::{Connection, Peer, in_process};
+#[cfg(debug_assertions)]
+use link::in_process;
+use link::{Connection, Peer};
 pub use port::LuaPort;
 pub use session::{CapabilitiesAnswer, LoginTalk, RewindOffer, SessionClient, SessionNews};
 pub use session_call::{ApprovalNews, CommandEvent, Prompt};
@@ -88,6 +92,7 @@ use surface::{ModePush, Pushed, pushed, pushed_by_host};
 pub use views::FrontendSession;
 use worker::Worker;
 
+#[cfg(debug_assertions)]
 const THREAD_NAME: &str = "ui-wire";
 const CLIENT_THREAD: &str = "worker-client";
 const WORKER_THREAD: &str = "worker";
@@ -96,8 +101,10 @@ const WORKER_THREAD: &str = "worker";
 const SOCKET_TESTS: &str = "MAKIMA_TEST_WIRE_SOCKET";
 /// Why a subscription is refused.
 const UNKNOWN_SESSION: &str = "the worker does not have this session open";
+#[cfg(debug_assertions)]
 const LOOPBACK_CLIENT: ClientId = ClientId(0);
 /// What other clients call the one in this process.
+#[cfg(debug_assertions)]
 const LOOPBACK_NAME: &str = "tui";
 /// Bounds the wait for a worker that is still writing an edited file, or that
 /// ends its sessions because its client did not ask for it.
@@ -143,6 +150,21 @@ impl HostEnd {
         self.sessions = sessions;
         self
     }
+
+    /// For clients in other processes, whose theme this one has to install.
+    pub fn for_other_processes(mut self) -> Self {
+        self.own_theme = true;
+        self
+    }
+}
+
+/// When a worker lets go of its sessions by itself.
+pub struct Leaving {
+    /// How long it goes on without a client. Once a client had it end its
+    /// sessions, it goes with that client.
+    pub alone_for: Duration,
+    /// Closes when it is to go at once.
+    pub now: flume::Receiver<Infallible>,
 }
 
 impl From<&PluginHost> for HostEnd {
@@ -187,19 +209,18 @@ impl Frontend {
     /// connection is lost. {name} is what other clients call this one. Returns
     /// once the client has every surface as it is now, so the first frame
     /// already shows them.
-    pub fn connect(address: WorkerAddress, name: &str) -> io::Result<Self> {
-        Self::connect_within(address, name, WireLimits::default())
-    }
-
-    pub(crate) fn connect_within(
+    /// Once {gone} closes, the worker's process is over and nobody waits for it
+    /// to come back.
+    pub fn connect(
         address: WorkerAddress,
         name: &str,
-        limits: WireLimits,
+        gone: Option<flume::Receiver<Infallible>>,
     ) -> io::Result<Self> {
         let dialer = Dialer {
             address,
             name: name.to_owned(),
-            limits,
+            limits: WireLimits::default(),
+            gone,
         };
         let worker = smol::block_on(dialer.dial()).map_err(io::Error::other)?;
         let (entered, ready) = Entrance::new();
@@ -310,12 +331,24 @@ impl ServedWorker {
     }
 
     pub(crate) fn start_within(host: impl Into<HostEnd>, limits: WireLimits) -> io::Result<Self> {
-        let host = host.into();
+        Self::start_leaving(host.into(), limits, None)
+    }
+
+    /// Like [`Self::start`], for a worker that ends as {leaving} says.
+    pub fn start_until(host: impl Into<HostEnd>, leaving: Leaving) -> io::Result<Self> {
+        Self::start_leaving(host.into(), WireLimits::default(), Some(leaving))
+    }
+
+    pub(crate) fn start_leaving(
+        host: HostEnd,
+        limits: WireLimits,
+        leaving: Option<Leaving>,
+    ) -> io::Result<Self> {
         let (serving, finished) = flume::bounded(0);
         let (server, connections) = WorkerServer::start(limits, finished.clone())?;
         thread::Builder::new()
             .name(WORKER_THREAD.into())
-            .spawn(move || smol::block_on(serve(host, connections, serving)))?;
+            .spawn(move || smol::block_on(serve(host, connections, leaving, serving)))?;
         Ok(Self {
             server: Some(server),
             finished,
@@ -327,6 +360,11 @@ impl ServedWorker {
             .as_ref()
             .expect("the server lives until this is dropped")
             .address()
+    }
+
+    /// Blocks until the worker saved and released its sessions.
+    pub fn wait(&self) {
+        let _ = self.finished.recv();
     }
 }
 
@@ -340,9 +378,13 @@ impl Drop for ServedWorker {
 async fn serve(
     host: HostEnd,
     connections: flume::Receiver<Connection>,
+    leaving: Option<Leaving>,
     serving: flume::Sender<Infallible>,
 ) {
-    let alone = Worker::new(host, connections).converse().await;
+    let alone = Worker::new(host, connections)
+        .leaving(leaving)
+        .converse()
+        .await;
     drop(serving);
     alone.serve().await;
 }
@@ -353,10 +395,11 @@ fn wait_for_end(finished: &flume::Receiver<Infallible>) {
     }
 }
 
-/// Runs a host's UI through the worker protocol inside this process.
+/// Runs a host's UI through the worker protocol inside this process, for tests.
 /// Dropping it disconnects the client: the host still gets every call made so
 /// far, then every open request fails with `NO_UI_ERR`, and every later one at
 /// once.
+#[cfg(debug_assertions)]
 pub struct Loopback {
     /// Goes first, so that the worker loses its last client.
     frontend: Option<Frontend>,
@@ -364,35 +407,36 @@ pub struct Loopback {
 }
 
 /// The worker of a [`Loopback`].
+#[cfg(debug_assertions)]
 enum Inside {
     /// Closes once the worker is done with the client.
     Thread(flume::Receiver<Infallible>),
-    #[cfg(debug_assertions)]
-    Socket { _worker: ServedWorker },
+    Socket {
+        _worker: ServedWorker,
+    },
 }
 
+#[cfg(debug_assertions)]
 impl Drop for Loopback {
     fn drop(&mut self) {
         self.frontend.take();
         match &self.worker {
             Inside::Thread(finished) => wait_for_end(finished),
-            #[cfg(debug_assertions)]
             Inside::Socket { .. } => {}
         }
     }
 }
 
+#[cfg(debug_assertions)]
 impl Loopback {
     /// Returns once the client has every surface as it is now, so the first
     /// frame already shows them.
     pub fn spawn(host: impl Into<HostEnd>) -> io::Result<Self> {
         let host = host.into();
-        #[cfg(debug_assertions)]
         let (shared, sessions) = (host.events.clone(), host.sessions.clone());
-        #[cfg(debug_assertions)]
         if env::var_os(SOCKET_TESTS).is_some() {
             let worker = ServedWorker::start(host)?;
-            let mut frontend = Frontend::connect(worker.address().clone(), LOOPBACK_NAME)?;
+            let mut frontend = Frontend::connect(worker.address().clone(), LOOPBACK_NAME, None)?;
             frontend.port = frontend.port.clone().knowing(shared, sessions);
             return Ok(Self {
                 frontend: Some(frontend),
@@ -410,15 +454,14 @@ impl Loopback {
             .name(THREAD_NAME.into())
             .spawn(move || {
                 smol::block_on(async {
-                    join!(serve(host, connections, serving), entered.serve(peer, None));
+                    join!(
+                        serve(host, connections, None, serving),
+                        entered.serve(peer, None)
+                    );
                 });
             })?;
-        #[cfg_attr(not(debug_assertions), expect(unused_mut))]
         let mut frontend = ready.frontend()?;
-        #[cfg(debug_assertions)]
-        {
-            frontend.port = frontend.port.clone().knowing(shared, sessions);
-        }
+        frontend.port = frontend.port.clone().knowing(shared, sessions);
         Ok(Self {
             frontend: Some(frontend),
             worker: Inside::Thread(finished),

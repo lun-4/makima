@@ -1156,7 +1156,7 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
             // Only that is rendered, as the session's own events are read below.
             let warned = poll_until(PUMP_TIMEOUT, || host.try_notice_for_test());
             let warned = smol::block_on(warned).unwrap();
-            event_loop.render(UiAction::WorkerNotice(warned));
+            event_loop.render_in(event_loop.focused, UiAction::WorkerNotice(warned));
             assert_eq!(
                 event_loop.sessions[0].app.notices().last(),
                 Some(&Notice::warn(restore_warning(

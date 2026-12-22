@@ -175,6 +175,7 @@ fn push_session(event_loop: &mut EventLoop<'_>) {
     event_loop
         .sessions
         .push(test_runtime(model_named(OTHER_MODEL)));
+    event_loop.sessions[1].ctx.worker = event_loop.ctx.worker.clone();
     let port = event_loop.ctx.lua_event_handle.clone();
     open_on(event_loop, 1, &port);
 }
@@ -334,10 +335,13 @@ fn session_view_fields_cover_outage_save_error_yolo_restricted() {
     with_event_loop(|event_loop| {
         let probe = probe_events(event_loop);
         event_loop
-            .handle_wake(Wake::Ui(UiAction::Storage(StorageState {
-                disconnected_since_ms: Some(OUTAGE_SINCE_MS),
-                refusal: Some(REFUSAL.into()),
-            })))
+            .handle_wake(Wake::Ui(
+                0,
+                UiAction::Storage(StorageState {
+                    disconnected_since_ms: Some(OUTAGE_SINCE_MS),
+                    refusal: Some(REFUSAL.into()),
+                }),
+            ))
             .unwrap();
         let session = &event_loop.sessions[0].handles.session;
         let journal = session.manager.journal();

@@ -253,6 +253,18 @@ pub fn generate() -> color_eyre::Result<String> {
     );
 
     doc_line!(out);
+    doc_line!(
+        out,
+        "Each open session runs in a process of its own, with its own plugins and MCP servers. It ends with the TUI: when you quit, close the terminal or the TUI crashes, the running turn is cancelled and the session is saved and free to resume. If the process of one session dies, the others go on. That session says so, and `Enter` starts it again."
+    );
+
+    doc_line!(out);
+    doc_line!(
+        out,
+        "A new session reads the config as it is on disk at that moment. The sessions that are open already see a change after `/reload`."
+    );
+
+    doc_line!(out);
     doc_line!(out, "## Modes and toggles");
     doc_line!(out);
     doc_line!(
@@ -277,7 +289,7 @@ pub fn generate() -> color_eyre::Result<String> {
     );
     doc_line!(
         out,
-        "- **`/reload`**: rebuild plugins and config without leaving the app."
+        "- **`/reload`**: rebuild plugins and config for every open session without leaving the app. When the new config does not load, you see why and everything goes on with the old one."
     );
     doc_line!(
         out,

@@ -282,9 +282,22 @@ pub(super) struct Dialer {
     pub(super) address: WorkerAddress,
     pub(super) name: String,
     pub(super) limits: WireLimits,
+    /// Closes once the worker's process is over. `None` where that shows only as
+    /// refused connections.
+    pub(super) gone: Option<flume::Receiver<Infallible>>,
 }
 
 impl Dialer {
+    /// Resolves once dialing again is no use.
+    pub(super) async fn gone(&self) {
+        match &self.gone {
+            Some(gone) => {
+                let _ = gone.recv_async().await;
+            }
+            None => pending().await,
+        }
+    }
+
     pub(super) async fn dial(&self) -> Result<Peer, DialError> {
         let WireLimits { hello_timeout, .. } = self.limits;
         let (reader, writer) = timed(hello_timeout, async {

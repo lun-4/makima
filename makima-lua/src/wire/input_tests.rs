@@ -1043,7 +1043,7 @@ fn a_hold_counts_until_its_client_ends_it(another_looks: bool) {
     let address = worker.address();
     let cable = Cable::to(address.port);
     let holding = cable.connect(address, FIRST);
-    let other = Frontend::connect(address.clone(), SECOND).unwrap();
+    let other = Frontend::connect(address.clone(), SECOND, None).unwrap();
     let port = holding.port().knowing(events, sessions);
     let fixture = Fixture::on(&port, SessionServices::default());
     leased.bind(&fixture);

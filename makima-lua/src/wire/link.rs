@@ -202,6 +202,7 @@ pub(super) struct Peer {
 }
 
 /// The two ends of a connection inside one process. It is never cut.
+#[cfg(debug_assertions)]
 pub(super) fn in_process(id: ClientId, name: &str) -> (Connection, Peer) {
     let (to_client, from_worker) = outbound(usize::MAX);
     let (to_worker, from_client) = outbound(usize::MAX);

@@ -1,3 +1,5 @@
+use std::mem;
+
 use makima_agent::{AgentEvent, Envelope};
 use makima_lua::session_snapshot::{STATUS_IDLE, STATUS_NEEDS_INPUT, STATUS_WORKING};
 use makima_providers::Message;
@@ -147,19 +149,21 @@ pub(super) fn select_notification(
 
 impl EventLoop<'_> {
     pub(super) fn emit_status_changes(&mut self) {
-        let handle = &self.ctx.lua_event_handle;
+        // One worker alone hears of it, or a plugin would act on it once per tab.
+        let handle = self.sessions[self.focused].app.lua_event_handle.clone();
         for (i, rt) in self.sessions.iter_mut().enumerate() {
             let status = SessionStatus::of(&rt.app);
             if status == rt.last_status {
                 continue;
             }
-            rt.last_status = status;
+            let previous = mem::replace(&mut rt.last_status, status);
             handle.fire_autocmd(
                 "SessionStatusChanged",
                 json!({
                     "session_id": rt.id(),
                     "title": rt.app.title(),
                     "status": status.as_str(),
+                    "previous": previous.as_str(),
                     "focused": i == self.focused,
                 }),
             );
@@ -199,7 +203,8 @@ impl EventLoop<'_> {
             data["previous_session_id"] = json!(previous.to_string());
         }
         self.last_focused = Some(id);
-        self.ctx
+        self.sessions[self.focused]
+            .app
             .lua_event_handle
             .fire_autocmd("SessionFocusChanged", data);
     }

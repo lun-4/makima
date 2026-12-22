@@ -8,7 +8,7 @@ use makima_agent::AgentConfig;
 use makima_agent::session::coordinator::ModelPreparer;
 use makima_config::UiConfig;
 use makima_config::project::TrustQuestion;
-use makima_domain::ModelPolicy;
+use makima_domain::{ModelId, ModelPolicy};
 #[cfg(test)]
 use makima_lua::session_host::SessionHost;
 use makima_lua::session_host::{Refusal, session_has_content};
@@ -25,12 +25,14 @@ use crate::agent::RuntimeChannels;
 use crate::agent::live::LiveSession;
 use crate::app::App;
 use crate::command_runtime::CommandRuntime;
+use crate::components::arg_completion::ThemeCompletion;
+use crate::workers::{TabWorker, WorkerLink, WorkerSetup};
 
 use super::SessionRuntime;
 
 const NO_CONFIG_ERR: &str = "the worker did not describe the session it opened";
 
-/// What every tab is made with.
+/// What a tab is made with: its worker, and what that read for the tab.
 #[derive(Clone)]
 pub(super) struct TabCtx {
     /// The worker's, for tests that look past the client.
@@ -48,12 +50,19 @@ pub(super) struct TabCtx {
     pub(super) model_policy: Arc<ModelPolicy>,
     pub(super) command_runtime: Arc<CommandRuntime>,
     pub(super) trust_question: Option<TrustQuestion>,
+    pub(super) worker: WorkerLink,
     /// The worker's sessions, for tests that look past the client.
     #[cfg(test)]
     pub(super) host: SessionHost,
     /// What {host} prepares models with, for tests to replace.
     #[cfg(test)]
     pub(super) preparer: Arc<std::sync::Mutex<ModelPreparer>>,
+}
+
+/// Tests make a context around a worker they can look into.
+#[cfg(test)]
+fn no_fixture() -> (StateDir, SessionHost, Arc<std::sync::Mutex<ModelPreparer>>) {
+    unimplemented!("a test has no worker process")
 }
 
 /// A session this client follows, before it has a tab.
@@ -63,13 +72,84 @@ struct Followed {
     headers: Vec<ToolHeader>,
 }
 
+/// What a worker has to tell when it starts.
+pub(super) struct Greeting {
+    pub(super) needs_login: bool,
+    pub(super) notice: Option<String>,
+    pub(super) warnings: Vec<String>,
+}
+
+/// Starts a worker for another tab, which starts blank sessions on the given
+/// model when the user saved none. Blocks until it is there.
+pub(super) type StartWorker =
+    Arc<dyn Fn(Option<ModelId>) -> Result<(TabCtx, Greeting), String> + Send + Sync>;
+
 impl TabCtx {
+    pub(super) fn new(worker: TabWorker) -> (Self, Greeting) {
+        let TabWorker {
+            frontend,
+            setup,
+            process,
+        } = worker;
+        let WorkerSetup {
+            config,
+            ui_config,
+            input_history_size,
+            model_policy,
+            trust_question,
+            needs_login,
+            notice,
+            warnings,
+        } = setup;
+        #[cfg(test)]
+        let (storage, host, preparer) = no_fixture();
+        let surfaces = frontend.surfaces();
+        let port = frontend.port();
+        port.set_clock_format(crate::clock::resolved(ui_config.clock_format));
+        let themes = Arc::new(ThemeCompletion::new(
+            crate::theme::default_provider().clone(),
+        ));
+        let ctx = Self {
+            #[cfg(test)]
+            storage,
+            config,
+            ui_config,
+            input_history_size,
+            keymap_reader: surfaces.keymaps,
+            hint_reader: surfaces.hints,
+            bar_reader: surfaces.bars,
+            toast_reader: surfaces.toasts,
+            mcp_reader: surfaces.mcp,
+            lua_event_handle: port,
+            model_policy: Arc::new(model_policy),
+            command_runtime: Arc::new(CommandRuntime::new(surfaces.commands, themes)),
+            trust_question,
+            worker: WorkerLink::new(frontend, process),
+            #[cfg(test)]
+            host,
+            #[cfg(test)]
+            preparer,
+        };
+        let greeting = Greeting {
+            needs_login,
+            notice,
+            warnings,
+        };
+        (ctx, greeting)
+    }
+
+    pub(super) fn publish_appearance(&self) {
+        self.worker
+            .publish_appearance(&self.lua_event_handle, &self.ui_config);
+    }
+
     /// Has the worker open a session, and resolves with all that its first
     /// frame needs. Its agents wait until [`SessionRuntime::activate_deferred`].
     pub(super) fn open(
         &self,
         params: OpenParams,
     ) -> impl Future<Output = Result<Box<SessionRuntime>, Refusal>> + Send + 'static + use<> {
+        self.publish_appearance();
         let opening = self.lua_event_handle.open_session(params);
         let ctx = self.clone();
         async move { ctx.attach(opening.await?).await }
@@ -153,7 +233,12 @@ impl TabCtx {
         };
         handles.apply_to_app(&mut app);
         Ok(SessionRuntime::new(
-            session_id, app, handles, resumed, warnings,
+            session_id,
+            self.clone(),
+            app,
+            handles,
+            resumed,
+            warnings,
         ))
     }
 }

@@ -28,6 +28,7 @@ makima-storage = { workspace = true }
 makima-store-remote = { workspace = true }
 makima-lua = { workspace = true }
 makima-plugins = { workspace = true }
+makima-protocol = { workspace = true }
 ukai-daemon = { workspace = true }
 ukai-protocol = { workspace = true }
 clap = { workspace = true }

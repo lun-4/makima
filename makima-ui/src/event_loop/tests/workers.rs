@@ -1,0 +1,252 @@
+//! Which worker a tab gets, what a lost one costs, and what a tab draws after
+//! it missed events.
+
+use std::convert::Infallible;
+
+use makima_lua::{Frontend, Leaving, ServedWorker};
+use test_case::test_case;
+
+use super::views::spawn_child_chat;
+use super::*;
+use crate::components::{Action, DisplayRole};
+use crate::workers::WorkerProcess;
+use crossterm::event::{KeyCode, KeyEvent};
+
+const DRAFT: &str = "not sent yet";
+const KILLED: &str = "killed by signal 9";
+const NO_WORKER: &str = "init.lua is broken";
+const MISSED: &str = "posted while the client was away";
+
+/// Counts the workers that are started, with the model each is to fall back
+/// on.
+fn count_workers(event_loop: &mut EventLoop<'_>) -> flume::Receiver<Option<ModelId>> {
+    let (started, workers) = flume::unbounded();
+    let start = start_same_worker(&event_loop.ctx);
+    event_loop.start_worker = Arc::new(move |beside| {
+        started.send(beside.clone()).unwrap();
+        start(beside)
+    });
+    workers
+}
+
+fn ask(event_loop: &mut EventLoop<'_>, request: SessionRequest) -> UiReply {
+    let (reply_tx, reply) = flume::bounded(1);
+    event_loop.handle_session_request(event_loop.focused, request, reply_tx);
+    pump_until(event_loop, |_| !reply.is_empty());
+    reply.recv().unwrap()
+}
+
+#[test]
+fn each_new_tab_has_a_worker_of_its_own() {
+    with_event_loop(|event_loop| {
+        let workers = count_workers(event_loop);
+        let beside = event_loop.sessions[0].app.root_config().model.id.clone();
+
+        let request = SessionRequest::New {
+            prompt: None,
+            focus: true,
+        };
+        ask(event_loop, request).unwrap();
+
+        assert_eq!(event_loop.sessions.len(), 2);
+        assert_eq!(workers.try_iter().collect::<Vec<_>>(), [Some(beside)]);
+    });
+}
+
+/// What takes the place of a tab's session is opened by the worker that the
+/// tab has.
+#[test]
+fn a_replaced_session_stays_in_its_worker() {
+    with_event_loop(|event_loop| {
+        let workers = count_workers(event_loop);
+        let before = event_loop.sessions[0].id();
+
+        event_loop.request_replacement(0, SessionReplacementKind::Reset);
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[0].id() != before
+        });
+
+        assert!(workers.is_empty());
+    });
+}
+
+#[test]
+fn a_tab_whose_worker_does_not_start_is_refused() {
+    with_event_loop(|event_loop| {
+        event_loop.start_worker = Arc::new(|_| Err(NO_WORKER.into()));
+        let request = SessionRequest::New {
+            prompt: None,
+            focus: true,
+        };
+        assert_eq!(ask(event_loop, request), Err(NO_WORKER.into()));
+        assert_eq!(event_loop.sessions.len(), 1);
+    });
+}
+
+/// A config that does not load any more leaves the running sessions alone.
+#[test]
+fn a_reload_without_new_workers_keeps_the_old_ones() {
+    with_event_loop(|event_loop| {
+        event_loop.start_worker = Arc::new(|_| Err(NO_WORKER.into()));
+        event_loop.sessions[0].app.exit_request = ExitRequest::Reload;
+
+        assert!(!event_loop.start_reload(0));
+
+        let app = &event_loop.sessions[0].app;
+        assert_eq!(app.exit_request, ExitRequest::None);
+        assert!(app.last_notice().unwrap().contains(NO_WORKER));
+        assert!(event_loop.sessions[0].quiescent());
+    });
+}
+
+#[test]
+fn a_reload_starts_a_worker_for_every_tab() {
+    with_event_loop(|event_loop| {
+        push_blank(event_loop);
+        event_loop.focused = 1;
+        let workers = count_workers(event_loop);
+
+        assert!(event_loop.start_reload(1));
+
+        assert_eq!(workers.len(), 2);
+        let ids: Vec<_> = event_loop.sessions.iter().map(SessionRuntime::id).collect();
+        let Reloaded { tabs, focused } = &event_loop.reloaded;
+        assert!(tabs.iter().map(|(id, ..)| id).eq(&ids));
+        assert_eq!(*focused, 1);
+    });
+}
+
+/// A process that is over as soon as its worker let go of its clients.
+struct Killed;
+
+impl WorkerProcess for Killed {
+    fn ended(&self) -> Option<String> {
+        Some(KILLED.to_owned())
+    }
+
+    fn end(&self, _: Instant) -> bool {
+        true
+    }
+}
+
+fn post(manager: &makima_agent::AgentManagerHandle, root: AgentId) {
+    let post = makima_agent::Post {
+        text: MISSED.into(),
+        level: Default::default(),
+        agent: None,
+    };
+    manager.journal().record_post(root, post);
+}
+
+/// Runs {test} on a tab whose worker was lost. Its session holds something.
+fn with_lost_worker(exit_on_done: bool, test: impl FnOnce(&mut EventLoop<'_>)) {
+    let mut harness = RuntimeHarness::new();
+    let ctx = harness.ctx.as_mut().unwrap();
+    let end = HostEnd::from(&harness._host).with_sessions(ctx.host.clone());
+    let (alive, now) = flume::bounded::<Infallible>(0);
+    let leaving = Leaving {
+        alone_for: HANG_GUARD,
+        now,
+    };
+    let served = ServedWorker::start_until(end, leaving).unwrap();
+    let (running, gone) = flume::bounded(0);
+    let frontend = Frontend::connect(served.address().clone(), "test", Some(gone)).unwrap();
+    let port = frontend.port();
+    ctx.lua_event_handle = port.knowing(harness._host.event_handle(), ctx.host.clone());
+    ctx.worker = WorkerLink::new(frontend, Arc::new(Killed));
+    let runtime = *smol::block_on(harness.ctx().open(OpenParams {
+        session: OpenSession::New { model: None },
+        reason: OpenReason::Startup,
+        in_place_of: None,
+        beside: None,
+    }))
+    .map_err(|refusal| refusal.message)
+    .unwrap();
+    let (manager, root) = runtime.handles.manager_and_root();
+    post(&manager, root);
+    let mut terminal = test_tty();
+    let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
+    event_loop.sessions[0].app.exit_on_done = exit_on_done;
+    let stored = poll_until(HANG_GUARD, || {
+        let app = &mut event_loop.sessions[0].app;
+        app.refresh_session_projection();
+        app.has_content().then_some(())
+    });
+    assert!(smol::block_on(stored).is_some());
+    let _ = event_loop.tick();
+    assert!(!event_loop.sessions[0].worker_lost);
+
+    drop((running, alive));
+    let lost = poll_until(HANG_GUARD, || {
+        let _ = event_loop.tick();
+        event_loop.sessions[0].worker_lost.then_some(())
+    });
+    assert!(smol::block_on(lost).is_some(), "nobody noticed");
+    test(&mut event_loop);
+}
+
+#[test_case(""; "nothing typed")]
+#[test_case(DRAFT; "with a draft")]
+fn a_lost_worker_is_told_and_replaced_only_on_request(typed: &str) {
+    with_lost_worker(false, |event_loop| {
+        let app = &mut event_loop.sessions[0].app;
+        assert!(app.chats[0].last_message_text().contains(KILLED));
+        assert_eq!(app.chats[0].last_message_role(), Some(&DisplayRole::Error));
+        assert_eq!(app.exit_request, ExitRequest::None);
+        let workers = count_workers(event_loop);
+        let _ = event_loop.tick();
+        assert!(workers.is_empty(), "nothing starts by itself");
+
+        let app = &mut event_loop.sessions[0].app;
+        let enter = KeyEvent::from(KeyCode::Enter);
+        app.input_box.set_input(typed.into());
+        let actions = app.update(Msg::Key(enter));
+        assert!(matches!(actions[..], [Action::RestartWorker]));
+        assert_eq!(app.input_box.buffer.value(), typed);
+        event_loop.dispatch(0, actions);
+        assert!(workers.recv_timeout(HANG_GUARD).is_ok());
+    });
+}
+
+/// Nobody is there to press a key.
+#[test]
+fn a_lost_worker_ends_an_exit_on_done_run_with_an_error() {
+    with_lost_worker(true, |event_loop| {
+        let app = &event_loop.sessions[0].app;
+        assert_eq!(app.exit_request, ExitRequest::Error);
+    });
+}
+
+/// Events that got lost with a connection are never sent again, so the tab
+/// draws what the session holds. What the user typed and looks at stays.
+#[test_case(false; "main chat")]
+#[test_case(true; "child chat")]
+fn a_tab_that_missed_events_draws_its_session_again(child: bool) {
+    with_event_loop(|event_loop| {
+        let shown = child.then(|| spawn_child_chat(event_loop));
+        let chat = event_loop.sessions[0].app.active_chat;
+        let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
+        post(&manager, root);
+        let runtime = &mut event_loop.sessions[0];
+        while runtime.handles.events.try_next().is_some() {}
+        runtime.app.input_box.set_input(DRAFT.into());
+        let posts = |app: &App| {
+            let chat = &app.chats[0];
+            let messages = (0..chat.message_count()).filter_map(|index| chat.message_at(index));
+            messages
+                .filter(|message| message.text.contains(MISSED))
+                .count()
+        };
+        assert_eq!(posts(&runtime.app), 0);
+        runtime.app.refresh_session_projection();
+
+        for _ in 0..2 {
+            event_loop.handle_wake(Wake::Resumed(0)).unwrap();
+            let app = &event_loop.sessions[0].app;
+            assert_eq!(posts(app), 1);
+            assert_eq!(app.input_box.buffer.value(), DRAFT);
+            assert_eq!(app.active_chat, chat);
+            assert_eq!(app.chats[chat].agent_id, Some(shown.unwrap_or(root)));
+        }
+    });
+}

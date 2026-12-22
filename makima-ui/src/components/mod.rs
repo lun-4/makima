@@ -116,9 +116,13 @@ pub enum SessionReplacementKind {
     Linked { id: MakimaId, draft: String },
     /// The one that planned the tab's.
     Planning { id: MakimaId },
+    /// The tab's own, in a new worker, after the last one was lost.
+    Restarted,
 }
 
 pub enum Action {
+    /// The tab goes on in a new worker, as its own is gone.
+    RestartWorker,
     RunKeybind(u64),
     ManualExit,
     WakeForInput {

@@ -44,6 +44,7 @@ use crate::agent::live::LiveSession;
 use crate::agent::shared_queue::QueueItem;
 use crate::app::{EMPTY_PROMPT_ERR, Notification, SubmitOutcome};
 use crate::components::{SessionReplacementKind, Status};
+use makima_agent::AgentConfig;
 use makima_agent::context::root_context;
 use makima_agent::headless::default_model_preparer;
 use makima_agent::permissions::PermissionAnswer;
@@ -53,16 +54,26 @@ use makima_agent::session::writer::SessionWriter;
 use makima_agent::tools::offload::OffloadStore;
 use makima_agent::{AgentRef, CancelToken};
 use makima_config::ProjectConfig;
+use makima_config::UiConfig;
+use makima_config::project::TrustQuestion;
+use makima_domain::ModelPolicy;
 use makima_domain::id::SessionRef;
 use makima_lua::orchestration::ModelCatalog;
 use makima_lua::provider_usage::ProviderSlot;
 use makima_lua::session_host::{HostCtx, SessionHost};
-use makima_lua::{HostEnd, Loopback, StorageState, WorkerNotice};
+use makima_lua::{
+    HintReader, HostEnd, KeymapReader, Loopback, LuaPort, McpReader, StorageState, ToastReader,
+    UiAction, WorkerNotice,
+};
 use makima_providers::provider::Provider;
 use makima_providers::{Model, ProviderRegistry};
 use makima_storage::StorageError;
 use makima_storage::session_lock;
 use makima_storage::sessions::{SESSIONS_DIR, SessionError, SessionRecord};
+use makima_storage::store::StoreStatus;
+
+use crate::command_runtime::CommandRuntime;
+use crate::workers::WorkerLink;
 
 mod bars;
 mod commands;
@@ -81,6 +92,7 @@ mod streaming_perf;
 mod targets;
 mod turns;
 mod views;
+mod workers;
 use futures_lite::future::poll_once;
 use makima_agent::actor::{
     ActorError, ActorHistory, ConfigPatch, TurnContext, TurnOrigin, TurnProvenance,
@@ -399,8 +411,12 @@ pub(super) fn follow_store(event_loop: &mut EventLoop<'_>) {
     let status = disconnected_since_ms.map_or(StoreStatus::Connected, |since_ms| {
         StoreStatus::Disconnected { since_ms }
     });
-    if (status, refusal) != (event_loop.storage.0, &event_loop.storage.1) {
-        event_loop.render(UiAction::Storage(StorageState::clone(&state)));
+    let app = &event_loop.sessions[event_loop.focused].app;
+    if (status, refusal) != (app.storage_status, &app.storage_refusal) {
+        event_loop.render_in(
+            event_loop.focused,
+            UiAction::Storage(StorageState::clone(&state)),
+        );
     }
 }
 
@@ -486,11 +502,14 @@ pub(super) fn runtime_on(event_loop: &EventLoop<'_>, model: Model) -> SessionRun
 
 /// What the worker tells the user in whatever tab is focused.
 pub(super) fn worker_warning(text: &str) -> Wake {
-    Wake::Ui(UiAction::WorkerNotice(WorkerNotice {
-        session_id: None,
-        level: makima_lua::NoticeLevel::Warn.into(),
-        text: text.into(),
-    }))
+    Wake::Ui(
+        0,
+        UiAction::WorkerNotice(WorkerNotice {
+            session_id: None,
+            level: makima_lua::NoticeLevel::Warn.into(),
+            text: text.into(),
+        }),
+    )
 }
 
 /// Makes `storage` resolve to a `GateStore`, so a store call on a thread
@@ -514,7 +533,7 @@ pub(super) fn pump_until(
             event_loop.handle_internal(event);
         }
         while let Some(notice) = event_loop.ctx.host.try_notice_for_test() {
-            event_loop.render(UiAction::WorkerNotice(notice));
+            event_loop.render_in(event_loop.focused, UiAction::WorkerNotice(notice));
         }
         follow_store(event_loop);
         for index in 0..event_loop.sessions.len() {
@@ -622,6 +641,20 @@ fn run_event_loop_with_host(
     harness.ctx = Some(event_loop.ctx);
 }
 
+/// Hands every tab the one worker of {ctx}, which tests can look into.
+pub(super) fn start_same_worker(ctx: &TabCtx) -> StartWorker {
+    let ctx = Mutex::new(ctx.clone());
+    Arc::new(move |_| Ok((ctx.lock().unwrap().clone(), no_greeting())))
+}
+
+pub(super) fn no_greeting() -> Greeting {
+    Greeting {
+        needs_login: false,
+        notice: None,
+        warnings: Vec::new(),
+    }
+}
+
 /// An event loop on {runtime} that takes over the harness context.
 fn event_loop_on<'t>(
     harness: &mut RuntimeHarness,
@@ -638,17 +671,16 @@ fn event_loop_on<'t>(
         last_focused: None,
         terminal_focused: true,
         notifier: None,
+        start_worker: start_same_worker(&ctx),
         ctx,
         input: InputReader::disconnected(),
         next_wake_source: 0,
-        ui_action_rx: flume::unbounded().1,
         internal_tx,
         internal_rx,
-        storage: (StoreStatus::Connected, None),
         opening_sessions: HashMap::new(),
-        toast_timers: ToastTimers::default(),
         views: PublishedViews::default(),
-        appearance: None,
+        shown_notices: ShownNotices::default(),
+        reloaded: Reloaded::default(),
     }
 }
 
@@ -1030,6 +1062,7 @@ impl RuntimeHarness {
             model_policy: Arc::new(ModelPolicy::default()),
             command_runtime,
             trust_question: None,
+            worker: WorkerLink::unattached(flume::unbounded().1),
             host: sessions,
         };
         Self {

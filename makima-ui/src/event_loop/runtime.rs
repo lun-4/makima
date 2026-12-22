@@ -17,7 +17,8 @@ use crate::components::{Action, SessionReplacementKind};
 use crate::repaint::Dirty;
 
 use super::{
-    LOCK_LOST_ERR, NOT_LIVE_ERR, PendingPlanApproval, RunNotificationState, SessionStatus,
+    Greeting, LOCK_LOST_ERR, NOT_LIVE_ERR, PendingPlanApproval, RunNotificationState,
+    SessionStatus, TabCtx, ToastTimers,
 };
 
 static NEXT_RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -27,6 +28,8 @@ pub(super) struct SessionRuntime {
     /// Tells it apart from an earlier runtime of the tab or the session, so
     /// that a late answer for one of those is ignored.
     pub(super) generation: u64,
+    /// The worker that has the session.
+    pub(super) ctx: TabCtx,
     /// The last root configuration the app followed, so the next one can tell
     /// what changed.
     pub(super) projected_config: Option<Arc<ShownConfig>>,
@@ -50,6 +53,13 @@ pub(super) struct SessionRuntime {
     pub(super) restoring: bool,
     /// What the worker was told last; see [`Self::sync_hold`].
     pub(super) held: bool,
+    /// The worker is gone for good, so nothing here is answered any more.
+    pub(super) worker_lost: bool,
+    pub(super) toast_timers: ToastTimers,
+    /// What plugins of this tab named the terminal window.
+    pub(super) window_title: Option<String>,
+    /// What its new worker has to tell, until the tab is placed.
+    pub(super) greeting: Option<Greeting>,
     #[cfg(test)]
     pub(super) test_storage: Option<tempfile::TempDir>,
 }
@@ -74,11 +84,14 @@ pub(super) fn install_runtime(
     mut runtime: SessionRuntime,
 ) -> SessionRuntime {
     runtime.app.exit_on_done = current.app.exit_on_done;
-    runtime.app.storage_status = current.app.storage_status;
-    runtime
-        .app
-        .storage_refusal
-        .clone_from(&current.app.storage_refusal);
+    if runtime.ctx.worker.is_same(&current.ctx.worker) {
+        runtime.app.storage_status = current.app.storage_status;
+        runtime
+            .app
+            .storage_refusal
+            .clone_from(&current.app.storage_refusal);
+        runtime.window_title.clone_from(&current.window_title);
+    }
     runtime
         .app
         .input_box
@@ -91,6 +104,7 @@ pub(super) fn install_runtime(
 impl SessionRuntime {
     pub(super) fn new(
         id: MakimaId,
+        ctx: TabCtx,
         app: App,
         handles: RuntimeChannels,
         resumed: bool,
@@ -99,6 +113,7 @@ impl SessionRuntime {
         Self {
             id,
             generation: NEXT_RUNTIME_GENERATION.fetch_add(1, Ordering::Relaxed),
+            ctx,
             projected_config: None,
             app,
             handles,
@@ -112,6 +127,10 @@ impl SessionRuntime {
             view_dirty: true,
             restoring: false,
             held: false,
+            worker_lost: false,
+            toast_timers: ToastTimers::default(),
+            window_title: None,
+            greeting: None,
             #[cfg(test)]
             test_storage: None,
         }

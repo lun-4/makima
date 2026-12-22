@@ -164,6 +164,8 @@ const WIRE_CHANNELS: &[(&str, &str, &str)] = &[
     ("Peer", "lines", "Lines"),
     ("Peer", "out", "Outbound"),
 ];
+const WORKER_SOURCE: &str = "src/cmd/worker.rs";
+const IN_PROCESS_WORKER: &[&str] = &["HostEnd", "Loopback", "ServedWorker", "SessionHost"];
 const WIRE_LINK: &str = "makima-lua/src/wire/link.rs";
 /// The ends of the protocol, with the parameter of `new` through which each
 /// is connected.
@@ -528,8 +530,25 @@ fn makima_ui_reaches_the_plugin_host_only_through_its_port() {
     }
 }
 
-/// The worker that has the sessions open moves to a process of its own, so a
-/// client can only name them.
+/// A TUI holds no Lua VM: its sessions run in worker processes.
+#[test]
+fn tui_runs_no_session_in_its_own_process() {
+    for source in production_sources(&["makima-ui/src", "src"]).expect(SOURCE_SCAN_ERROR) {
+        if source.path == Path::new(WORKER_SOURCE) {
+            continue;
+        }
+        for identifier in IN_PROCESS_WORKER {
+            assert!(
+                !source.identifiers.iter().any(|name| name == identifier),
+                "{} names `{identifier}`; only `makima worker` serves sessions",
+                source.path.display()
+            );
+        }
+    }
+}
+
+/// The worker has the sessions open in a process of its own, so a client can
+/// only name them.
 #[test]
 fn makima_ui_holds_no_live_session() {
     let mut found = Vec::new();

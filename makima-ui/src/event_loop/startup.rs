@@ -1,17 +1,17 @@
+use std::collections::HashSet;
 use std::sync::Once;
 
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
+use makima_domain::id::MakimaId;
 use makima_lua::{OpenParams, OpenReason, OpenSession};
 
 use crate::app::{App, Notice};
 use crate::theme::ThemesProvider;
 
-use super::StartupSessions;
 use super::runtime::SessionRuntime;
-use super::spawn::TabCtx;
+use super::spawn::{Greeting, TabCtx};
 
-const NO_SESSIONS_ERR: &str = "event loop needs at least one session";
 const MCP_CONFIG_ERROR_KEY: &str = "mcp_config_error";
 const STARTUP_NOTICE_KEY: &str = "startup_notice";
 const STARTUP_WARNINGS_KEY: &str = "startup_warnings";
@@ -49,35 +49,67 @@ pub(super) fn apply_config_theme(theme: Option<&str>, warnings: &mut Vec<String>
     });
 }
 
-/// Opens the sessions this client starts with, one after the other so the tabs
-/// keep their order. When one fails, the worker releases the others once this
-/// client is gone.
+/// The notices of the workers so far. Each worker reads the same configuration,
+/// so what one said the others say too.
+#[derive(Default)]
+pub(super) struct ShownNotices(HashSet<String>);
+
+impl ShownNotices {
+    /// Shows in {runtime} what its worker has to tell that no other told
+    /// before.
+    pub(super) fn greet(&mut self, runtime: &mut SessionRuntime, greeting: Greeting) {
+        let Greeting {
+            needs_login,
+            notice,
+            mut warnings,
+        } = greeting;
+        let config_error = runtime.ctx.mcp_reader.load_full().config_error.clone();
+        let mcp_config_error = config_error.filter(|error| self.0.insert(error.clone()));
+        let notice = notice.filter(|notice| self.0.insert(notice.clone()));
+        warnings.retain(|warning| self.0.insert(warning.clone()));
+        flash_notices(
+            &mut runtime.app,
+            needs_login,
+            mcp_config_error.as_deref(),
+            notice,
+            warnings,
+        );
+    }
+}
+
+/// Opens the sessions this client starts with, all at once, each in its worker.
+/// When one fails, the workers release the others once this client is gone.
 pub(super) fn open_runtimes(
-    ctx: &TabCtx,
-    sessions: StartupSessions,
+    tabs: Vec<(Option<MakimaId>, TabCtx)>,
+    reloads: bool,
 ) -> Result<Vec<SessionRuntime>> {
-    let wanted = match sessions {
-        StartupSessions::New => vec![(OpenSession::New { model: None }, OpenReason::Startup)],
-        StartupSessions::Resume(id) => vec![(OpenSession::Stored { id }, OpenReason::Startup)],
-        StartupSessions::Reload(ids) => ids
-            .into_iter()
-            .map(|id| (OpenSession::Stored { id }, OpenReason::Reload))
-            .collect(),
+    let reason = if reloads {
+        OpenReason::Reload
+    } else {
+        OpenReason::Startup
     };
-    let mut runtimes = Vec::with_capacity(wanted.len());
-    for (session, reason) in wanted {
-        let opened = ctx.open(OpenParams {
-            session,
-            reason,
-            in_place_of: None,
-            beside: None,
-        });
-        runtimes.push(*smol::block_on(opened).map_err(|refusal| eyre!(refusal.message))?);
-    }
-    if runtimes.is_empty() {
-        return Err(eyre!(NO_SESSIONS_ERR));
-    }
-    Ok(runtimes)
+    let opening: Vec<_> = tabs
+        .into_iter()
+        .map(|(id, ctx)| {
+            let session = id.map_or(OpenSession::New { model: None }, |id| OpenSession::Stored {
+                id,
+            });
+            smol::spawn(ctx.open(OpenParams {
+                session,
+                reason,
+                in_place_of: None,
+                beside: None,
+            }))
+        })
+        .collect();
+    opening
+        .into_iter()
+        .map(|opened| {
+            smol::block_on(opened)
+                .map(|runtime| *runtime)
+                .map_err(|refusal| eyre!(refusal.message))
+        })
+        .collect()
 }
 
 /// What the user must see on the first frame of the focused session. Each

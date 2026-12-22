@@ -1,5 +1,5 @@
 use makima_lua::SessionEnd;
-use tracing::warn;
+use tracing::{error, warn};
 
 use crate::app::Notice;
 use crate::components::ExitRequest;
@@ -33,6 +33,26 @@ impl SessionRuntime {
         self.app.notify(Notice::error(notice));
         self.app.exit_request = ExitRequest::Error;
         warn!(id = %self.id(), ?end, "the session stopped; leaving without saving");
+        true
+    }
+
+    /// Tells the user once the tab's worker is gone. The worker draws notices,
+    /// so this goes to the transcript. True when it is news.
+    pub(super) fn follow_worker(&mut self) -> bool {
+        if self.worker_lost {
+            return false;
+        }
+        let Some(reason) = self.ctx.worker.lost(&self.app.lua_event_handle) else {
+            return false;
+        };
+        error!(id = %self.id(), reason, "the session worker is gone");
+        self.worker_lost = true;
+        self.pending_approval = None;
+        self.notifications.reset();
+        self.app.worker_lost(&reason);
+        if self.app.exit_on_done {
+            self.app.exit_request = ExitRequest::Error;
+        }
         true
     }
 }

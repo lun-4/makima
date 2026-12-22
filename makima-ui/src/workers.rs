@@ -1,0 +1,140 @@
+//! The worker processes behind the tabs. Each tab has one of its own, which
+//! ends with the last thing that holds it.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use makima_agent::AgentConfig;
+use makima_config::UiConfig;
+use makima_config::project::TrustQuestion;
+use makima_domain::{LockExt, ModelPolicy};
+use makima_lua::session_host::SHUTDOWN_LIMIT;
+use makima_lua::{Frontend, LuaPort, UiAction};
+use makima_providers::ModelId;
+use tracing::warn;
+
+/// How long a worker that was let go gets to save, release and exit.
+const EXIT_TIMEOUT: Duration = SHUTDOWN_LIMIT.saturating_add(Duration::from_secs(3));
+
+/// Starts a worker process for each tab.
+pub trait Launcher: Send + Sync {
+    /// Blocks until the worker can be asked for a session. It starts blank
+    /// ones on {fallback} when the user saved no model that can be used.
+    fn launch(&self, fallback: Option<ModelId>) -> Result<TabWorker, String>;
+}
+
+/// The process of one worker.
+pub trait WorkerProcess: Send + Sync {
+    /// Why the process is over, once it is.
+    fn ended(&self) -> Option<String>;
+    /// Lets go of the worker, which saves and exits. Blocks until it did, or
+    /// until {deadline} had it killed. False when it was killed.
+    fn end(&self, deadline: Instant) -> bool;
+}
+
+/// A worker that a client is connected to.
+pub struct TabWorker {
+    pub frontend: Frontend,
+    pub setup: WorkerSetup,
+    pub process: Arc<dyn WorkerProcess>,
+}
+
+/// What the worker read from the configuration for its client.
+pub struct WorkerSetup {
+    pub config: AgentConfig,
+    pub ui_config: UiConfig,
+    pub input_history_size: usize,
+    pub model_policy: ModelPolicy,
+    pub trust_question: Option<TrustQuestion>,
+    pub needs_login: bool,
+    pub notice: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+/// A tab's end of its worker. Clones share it.
+#[derive(Clone)]
+pub(crate) struct WorkerLink {
+    /// Tells the workers apart.
+    id: u64,
+    pub(crate) actions: flume::Receiver<UiAction>,
+    /// The theme generation the worker has.
+    appearance: Arc<Mutex<Option<u64>>>,
+    attached: Option<Arc<Attached>>,
+}
+
+struct Attached {
+    /// Taken on drop.
+    frontend: Mutex<Option<Frontend>>,
+    process: Arc<dyn WorkerProcess>,
+}
+
+impl WorkerLink {
+    pub(crate) fn new(frontend: Frontend, process: Arc<dyn WorkerProcess>) -> Self {
+        let actions = frontend.actions();
+        let attached = Attached {
+            frontend: Mutex::new(Some(frontend)),
+            process,
+        };
+        Self {
+            attached: Some(Arc::new(attached)),
+            ..Self::unattached(actions)
+        }
+    }
+
+    /// Without a process behind it, as in most tests.
+    pub(crate) fn unattached(actions: flume::Receiver<UiAction>) -> Self {
+        static NEXT_LINK: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT_LINK.fetch_add(1, Ordering::Relaxed),
+            actions,
+            appearance: Arc::default(),
+            attached: None,
+        }
+    }
+
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+
+    /// Why nobody answers on {port} any more, once that is so for good.
+    pub(crate) fn lost(&self, port: &LuaPort) -> Option<String> {
+        const CONNECTION_LOST: &str = "the connection to it was lost";
+        let attached = self.attached.as_ref()?;
+        port.is_disconnected()
+            .then(|| attached.process.ended())
+            .map(|ended| ended.unwrap_or_else(|| CONNECTION_LOST.to_owned()))
+    }
+
+    /// The worker draws finished tool bodies in our colours, so it hears of a
+    /// new theme before the frame that asks for them.
+    pub(crate) fn publish_appearance(&self, port: &LuaPort, ui_config: &UiConfig) {
+        let generation = makima_highlight::theme_generation();
+        if self.appearance.lock_unpoisoned().replace(generation) != Some(generation) {
+            port.set_appearance(ui_config.tool_output_lines);
+        }
+    }
+
+    /// Has the process killed at {deadline} unless it is over by then.
+    pub(crate) fn end_by(&self, deadline: Instant) -> bool {
+        self.attached
+            .as_ref()
+            .is_none_or(|attached| attached.process.end(deadline))
+    }
+}
+
+/// Off the calling thread, which may be the UI loop: a worker takes a while to
+/// save.
+impl Drop for Attached {
+    fn drop(&mut self) {
+        let frontend = self.frontend.lock_unpoisoned().take();
+        let process = Arc::clone(&self.process);
+        thread::spawn(move || {
+            drop(frontend);
+            if !process.end(Instant::now() + EXIT_TIMEOUT) {
+                warn!("a session worker did not exit in time and was killed");
+            }
+        });
+    }
+}

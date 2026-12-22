@@ -8,6 +8,7 @@
 //! `makima storage serve`.
 
 use std::env;
+use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -64,6 +65,16 @@ pub enum StorageServer {
     Auto,
     Off,
     Url(String),
+}
+
+impl fmt::Display for StorageServer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Auto => AUTO,
+            Self::Off => OFF,
+            Self::Url(url) => url,
+        })
+    }
 }
 
 pub fn parse_storage_server(value: &str) -> Result<StorageServer, String> {

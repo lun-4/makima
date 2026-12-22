@@ -80,27 +80,14 @@ fn startup_draws_and_quits_while_saved_model_is_preparing() {
         let mut terminal = test_tty();
         let event_loop = EventLoop::new_with(
             &mut terminal,
-            EventLoopParams {
-                needs_login: false,
-                sessions: StartupSessions::Resume(session.id),
+            Start {
+                start_worker: start_same_worker(&ctx),
+                tabs: vec![(Some(session.id), ctx, no_greeting())],
                 focused: 0,
-                startup_warnings: Vec::new(),
-                config: ctx.config,
-                ui_config: ctx.ui_config,
-                input_history_size: ctx.input_history_size,
+                reloads: false,
+                warnings: Vec::new(),
                 exit_on_done: false,
-                command_menu: CommandMenuReader::empty(),
                 session_picker: false,
-                keymap_reader: ctx.keymap_reader,
-                hint_reader: ctx.hint_reader,
-                bar_reader: ctx.bar_reader,
-                toast_reader: ctx.toast_reader,
-                mcp_reader: ctx.mcp_reader,
-                ui_action_rx: harness._host.ui_action_rx(),
-                lua_event_handle: ctx.lua_event_handle,
-                model_policy: ctx.model_policy,
-                trust_question: None,
-                startup_notice: None,
             },
             || InputReader::from_receiver(input),
         )
@@ -148,6 +135,7 @@ fn gated_tab_open_prepare_keeps_loop_running_then_opens_tab() {
 
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.handle_session_request(
+            event_loop.focused,
             SessionRequest::Focus {
                 id: stored.id.to_string(),
             },

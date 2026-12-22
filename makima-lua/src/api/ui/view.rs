@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 use makima_agent::AgentRef;
+use makima_domain::id::MakimaId;
 use makima_lua_macro::lua_fn;
 use makima_providers::ThinkingConfig;
 use mlua::{IntoLua, Lua, Result as LuaResult, UserDataRef, Value as LuaValue};
@@ -168,6 +169,15 @@ impl FrontendViewStore {
     fn load(lua: &Lua) -> Option<Arc<ViewSnapshot>> {
         lua.app_data_ref::<Self>()?.0.load_full()
     }
+
+    /// Whether the frontend has {session} open, in whichever worker.
+    pub(crate) fn shows_session(lua: &Lua, session: MakimaId) -> bool {
+        let session = session.to_string();
+        Self::load(lua).is_some_and(|views| {
+            let mut sessions = views.sessions.iter();
+            sessions.any(|view| view.session_id == session)
+        })
+    }
 }
 
 /// The view of {agent}'s chat: its model, mode, settings, context, cost and
@@ -196,7 +206,8 @@ fn agent_view(lua: &Lua, agent: UserDataRef<LuaAgentRef>) -> LuaResult<Pair<Agen
     )
 }
 
-/// Every chat's view, as `makima.ui.agent_view` returns it. A plugin that
+/// Every chat's view, as `makima.ui.agent_view` returns it. In the TUI each
+/// session runs plugins of its own, which see the chats of that session. A plugin that
 /// loads after the views were published seeds itself from this instead of
 /// waiting for `AgentViewChanged`.
 ///

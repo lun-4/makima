@@ -7,7 +7,6 @@ use crate::theme::{ThemesProvider, apply_theme};
 use std::sync::Arc;
 
 use crossterm::event::KeyEvent;
-use makima_lua::LuaPort;
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 
@@ -22,18 +21,16 @@ pub enum ThemePickerAction {
 pub struct ThemePicker {
     picker: ListPicker<String>,
     provider: Arc<dyn ThemesProvider>,
-    worker: LuaPort,
     original_theme_name: Option<String>,
 }
 
 impl ThemePicker {
-    pub fn new(provider: Arc<dyn ThemesProvider>, worker: LuaPort) -> Self {
+    pub fn new(provider: Arc<dyn ThemesProvider>) -> Self {
         Self {
             picker: ListPicker::new()
                 .with_picker(PickerId::Theme)
                 .with_max_visible(MAX_VISIBLE),
             provider,
-            worker,
             original_theme_name: None,
         }
     }
@@ -67,7 +64,7 @@ impl ThemePicker {
             }
             PickerAction::Select(name) => {
                 apply_theme(self.provider.as_ref(), &name);
-                self.provider.persist(&name, &self.worker);
+                self.provider.persist(&name);
                 self.original_theme_name = None;
                 ThemePickerAction::Closed
             }
@@ -158,7 +155,6 @@ mod tests {
     use crate::theme::InMemoryThemesProvider;
     use crate::theme::Theme;
     use crossterm::event::KeyCode;
-    use makima_lua::test_support::EventHandleTestExt;
     use std::sync::Mutex;
     use test_case::test_case;
 
@@ -187,12 +183,12 @@ mod tests {
                 .push(("select", name.to_owned()));
             self.inner.select(name);
         }
-        fn persist(&self, name: &str, worker: &LuaPort) {
+        fn persist(&self, name: &str) {
             self.events
                 .lock()
                 .unwrap()
                 .push(("persist", name.to_owned()));
-            self.inner.persist(name, worker);
+            self.inner.persist(name);
         }
         fn install(&self, name: &str) -> Result<(), String> {
             self.inner.install(name)
@@ -208,7 +204,7 @@ mod tests {
             inner: InMemoryThemesProvider::bundled(),
             events: Mutex::new(Vec::new()),
         });
-        let mut picker = ThemePicker::new(provider.clone(), LuaPort::disconnected_for_test());
+        let mut picker = ThemePicker::new(provider.clone());
         picker.open();
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
@@ -238,7 +234,7 @@ mod tests {
     }
 
     fn open_and_move_down(provider: &Arc<InMemoryThemesProvider>) -> (ThemePicker, String) {
-        let mut picker = ThemePicker::new(provider.clone(), LuaPort::disconnected_for_test());
+        let mut picker = ThemePicker::new(provider.clone());
         picker.open();
         let original = provider.current_theme_name();
         picker.handle_key(key(KeyCode::Down));

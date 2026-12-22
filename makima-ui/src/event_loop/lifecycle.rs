@@ -1,8 +1,11 @@
+use std::sync::Arc;
+
 use makima_domain::id::MakimaId;
 use makima_lua::session_host::Refusal;
 use makima_lua::{
     CloseReason, OpenParams, OpenReason, OpenSession, SessionRequest, SessionRow, UiReply,
 };
+use makima_providers::ModelId;
 use serde_json::json;
 use tracing::warn;
 
@@ -10,6 +13,8 @@ use crate::app::{Notice, REPLACEMENT_IN_PROGRESS};
 use crate::components::SessionReplacementKind;
 
 use super::runtime::install_runtime;
+use super::spawn::TabCtx;
+use super::ui_actions::name_window;
 use super::{
     EventLoop, InternalEvent, LOCK_LOST_ERR, RuntimeTarget, SessionRuntime, assign_session_focus,
 };
@@ -27,6 +32,15 @@ pub(super) enum Opening {
         target: RuntimeTarget,
         replace: bool,
     },
+}
+
+/// Which worker opens a session.
+enum OpenIn {
+    /// That of the tab whose place the session takes.
+    Tab(Box<TabCtx>),
+    /// One of its own, for a tab of its own. It starts a blank session on this
+    /// model when the user saved none.
+    NewWorker(ModelId),
 }
 
 /// Why a blank tab is being opened.
@@ -54,16 +68,22 @@ impl NewTab {
 
 impl SessionReplacementKind {
     /// What the worker opens for it in place of {current}.
-    fn open(&self, current: MakimaId) -> OpenParams {
+    fn open(&self, runtime: &SessionRuntime) -> OpenParams {
+        let current = runtime.id();
         let (session, reason) = match self {
             Self::Reset => (OpenSession::New { model: None }, OpenReason::Reset),
             Self::Linked { id, .. } => (OpenSession::Linked { id: *id }, OpenReason::Tab),
             Self::Planning { id } => (OpenSession::Stored { id: *id }, OpenReason::Planning),
+            // A blank session was never stored.
+            Self::Restarted if !runtime.app.has_content() => {
+                (OpenSession::New { model: None }, OpenReason::Startup)
+            }
+            Self::Restarted => (OpenSession::Stored { id: current }, OpenReason::Restart),
         };
         OpenParams {
             session,
             reason,
-            in_place_of: Some(current),
+            in_place_of: (*self != Self::Restarted).then_some(current),
             beside: None,
         }
     }
@@ -74,6 +94,7 @@ impl SessionReplacementKind {
             Self::Reset => CloseReason::Reset,
             Self::Linked { .. } => CloseReason::Replaced,
             Self::Planning { .. } => CloseReason::Parked,
+            Self::Restarted => CloseReason::Unused,
         }
     }
 }
@@ -101,12 +122,17 @@ impl EventLoop<'_> {
         if !runtime.lock_lost && !runtime.restore_pending {
             runtime.app.persist_input();
         }
-        let id = runtime.id();
-        let closed = self.ctx.lua_event_handle.close_session(id, reason);
+        if runtime.worker_lost {
+            return;
+        }
+        // The worker ends once it has answered.
+        let (id, worker) = (runtime.id(), runtime.ctx.worker.clone());
+        let closed = runtime.app.lua_event_handle.close_session(id, reason);
         smol::spawn(async move {
             if let Err(error) = closed.await {
                 warn!(%id, ?reason, error = error.message, "a session did not close cleanly");
             }
+            drop(worker);
         })
         .detach();
     }
@@ -117,14 +143,16 @@ impl EventLoop<'_> {
         error: String,
         reply: flume::Sender<UiReply>,
     ) {
-        let port = &self.ctx.lua_event_handle;
+        let port = &runtime.app.lua_event_handle;
         let closed = port.close_session(runtime.id(), CloseReason::Unused);
+        let worker = runtime.ctx.worker.clone();
         smol::spawn(async move {
             let error = match closed.await {
                 Ok(()) => error,
                 Err(cleanup) => format!("{error}; new-session cleanup failed: {}", cleanup.message),
             };
             let _ = reply.send(Err(error));
+            drop(worker);
         })
         .detach();
     }
@@ -137,7 +165,8 @@ impl EventLoop<'_> {
             in_place_of: None,
             beside: Some(self.sessions[self.focused].id()),
         };
-        self.open_off_loop(params, Opening::NewTab(tab));
+        let worker = OpenIn::NewWorker(self.focused_model());
+        self.open_off_loop(worker, params, Opening::NewTab(tab));
     }
 
     fn finish_new_tab(&mut self, mut runtime: SessionRuntime, tab: NewTab) {
@@ -153,7 +182,8 @@ impl EventLoop<'_> {
                 } else {
                     self.push_runtime(runtime);
                 }
-                return self.handle_session_request(SessionRequest::Delete { id }, reply);
+                let request = SessionRequest::Delete { id };
+                return self.handle_session_request(self.focused, request, reply);
             }
         };
         if let Some(prompt) = prompt
@@ -171,8 +201,14 @@ impl EventLoop<'_> {
     }
 
     pub(super) fn push_runtime(&mut self, mut rt: SessionRuntime) -> usize {
-        rt.app.storage_status = self.storage.0;
-        rt.app.storage_refusal.clone_from(&self.storage.1);
+        // A worker tells once how its store is.
+        let mut tabs = self.sessions.iter();
+        if let Some(beside) = tabs.find(|tab| tab.ctx.worker.is_same(&rt.ctx.worker)) {
+            rt.app.storage_status = beside.app.storage_status;
+            rt.app
+                .storage_refusal
+                .clone_from(&beside.app.storage_refusal);
+        }
         rt.activate_deferred();
         self.sessions.push(rt);
         self.sessions.len() - 1
@@ -180,14 +216,36 @@ impl EventLoop<'_> {
 
     /// Asks the worker for a session and hands its runtime to
     /// [`Self::complete_open`]; the loop keeps rendering meanwhile.
-    fn open_off_loop(&mut self, params: OpenParams, opening: Opening) {
-        let opened = self.ctx.open(params);
+    fn open_off_loop(&self, worker: OpenIn, params: OpenParams, opening: Opening) {
         let internal_tx = self.internal_tx.clone();
-        smol::spawn(async move {
-            let result = opened.await;
+        let tell = move |result| {
             let _ = internal_tx.send(InternalEvent::RuntimeOpened { opening, result });
-        })
-        .detach();
+        };
+        match worker {
+            OpenIn::Tab(ctx) => {
+                let opened = ctx.open(params);
+                smol::spawn(async move { tell(opened.await) }).detach();
+            }
+            OpenIn::NewWorker(model) => {
+                let start = Arc::clone(&self.start_worker);
+                smol::spawn(async move {
+                    let started = smol::unblock(move || start(Some(model))).await;
+                    tell(match started {
+                        Ok((ctx, greeting)) => ctx.open(params).await.map(|mut runtime| {
+                            runtime.greeting = Some(greeting);
+                            runtime
+                        }),
+                        Err(error) => Err(error.into()),
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn focused_model(&self) -> ModelId {
+        let app = &self.sessions[self.focused].app;
+        app.root_config().model.id.clone()
     }
 
     /// Opens a session at {target}, unless a tab has it by now or it is being
@@ -197,8 +255,16 @@ impl EventLoop<'_> {
             OpenSession::New { .. } => None,
             OpenSession::Stored { id } | OpenSession::Linked { id } => Some(*id),
         };
+        let restarts = matches!(
+            &target,
+            RuntimeTarget::Replace {
+                kind: Some(SessionReplacementKind::Restarted),
+                ..
+            }
+        );
         if let Some(id) = session {
-            if let Some(open) = self.position(id) {
+            // The tab that restarts shows its session already.
+            if let Some(open) = self.position(id).filter(|_| !restarts) {
                 self.set_focused(open);
                 return self.report_placement(target, Ok(()));
             }
@@ -212,14 +278,30 @@ impl EventLoop<'_> {
             replace: matches!(target, RuntimeTarget::Replace { .. }),
             target,
         };
-        self.open_off_loop(params, opening);
+        let in_place = match &opening {
+            Opening::Placed {
+                target: RuntimeTarget::Replace { runtime, .. },
+                ..
+            } if !restarts => self.runtime_position(*runtime),
+            _ => None,
+        };
+        let worker = match in_place {
+            Some(idx) => OpenIn::Tab(Box::new(self.sessions[idx].ctx.clone())),
+            None => OpenIn::NewWorker(self.focused_model()),
+        };
+        self.open_off_loop(worker, params, opening);
     }
 
     pub(super) fn complete_open(
         &mut self,
         opening: Opening,
-        result: Result<Box<SessionRuntime>, Refusal>,
+        mut result: Result<Box<SessionRuntime>, Refusal>,
     ) {
+        if let Ok(runtime) = &mut result
+            && let Some(greeting) = runtime.greeting.take()
+        {
+            self.shown_notices.greet(runtime, greeting);
+        }
         match opening {
             Opening::NewTab(tab) => match result {
                 Ok(runtime) => self.finish_new_tab(*runtime, tab),
@@ -346,11 +428,12 @@ impl EventLoop<'_> {
                 let model = runtime.app.root_config().model.id.clone();
                 runtime.app.record_recent_model(&model);
             }
-            Some(SessionReplacementKind::Reset) => self
-                .ctx
+            Some(SessionReplacementKind::Reset) => self.sessions[idx]
+                .app
                 .lua_event_handle
                 .fire_autocmd("SessionReset", json!({ "session_id": ended })),
-            Some(SessionReplacementKind::Planning { .. }) | None => {}
+            Some(SessionReplacementKind::Planning { .. } | SessionReplacementKind::Restarted)
+            | None => {}
         }
         Ok(())
     }
@@ -430,7 +513,7 @@ impl EventLoop<'_> {
             return runtime.app.notify(Notice::error(LOCK_LOST_ERR));
         }
         runtime.app.replacement_pending = true;
-        let params = kind.open(runtime.id());
+        let params = kind.open(runtime);
         let target = RuntimeTarget::Replace {
             runtime: runtime.generation,
             kind: Some(kind),
@@ -440,6 +523,11 @@ impl EventLoop<'_> {
     }
 
     pub(super) fn set_focused(&mut self, next: usize) {
+        if next != self.focused
+            && let Some(title) = &self.sessions[next].window_title
+        {
+            name_window(title);
+        }
         assign_session_focus(
             &mut self.sessions[self.focused].app,
             &mut self.focused,
@@ -474,9 +562,10 @@ impl EventLoop<'_> {
         self.open_at(target, params);
     }
 
-    /// Answers {reply} with the stored sessions, of every directory for {all}.
-    pub(super) fn list_sessions(&self, all: bool, reply: flume::Sender<UiReply>) {
-        let listed = self.ctx.lua_event_handle.list_sessions(all);
+    /// Answers {reply} with the stored sessions, of every directory for {all},
+    /// as the worker of the tab at {idx} finds them.
+    pub(super) fn list_sessions(&self, idx: usize, all: bool, reply: flume::Sender<UiReply>) {
+        let listed = self.sessions[idx].app.lua_event_handle.list_sessions(all);
         smol::spawn(async move {
             let rows: Result<Vec<SessionRow>, _> = listed.await;
             let _ = reply.send(

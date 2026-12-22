@@ -1,5 +1,5 @@
-//! What the worker remembers for its clients: input history, recent models,
-//! the picked theme and trusted folders. Requests are performed in the order
+//! What the worker remembers for its clients: input history, recent models
+//! and trusted folders. Requests are performed in the order
 //! they were sent, so a client reads what it wrote.
 
 use makima_domain::ModelId;
@@ -31,10 +31,6 @@ pub enum StateSetParams {
     },
     PushRecentModel {
         model: ModelId,
-    },
-    /// The theme that the client starts with next time.
-    Theme {
-        name: String,
     },
     /// The user trusts `folder` with the kinds of gated `files` it was asked
     /// about.

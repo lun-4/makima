@@ -8,7 +8,7 @@ use makima_commands::{ArgumentValue, CommandArguments, ModelQuery, PositionalArg
 use makima_domain::id::MakimaId;
 use makima_protocol::frontend::WorkerNotice;
 use makima_protocol::hello::ClientId;
-use makima_protocol::session::StorageState;
+use makima_protocol::session::{SessionNotify, StorageState};
 use mlua::{Lua, RegistryKey, Result as LuaResult, Value};
 use serde::Serialize;
 use strum::{EnumString, VariantNames};
@@ -457,6 +457,7 @@ pub enum SessionRequest {
         id: String,
         title: String,
     },
+    Notify(SessionNotify),
 }
 
 pub type UiReply = Result<serde_json::Value, String>;

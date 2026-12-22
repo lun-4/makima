@@ -99,10 +99,12 @@ pub use splash::{
     VersionInfo,
 };
 pub use tool_calls::{SessionEnding, SessionServices, SessionSource, ToolBodyRequest};
+#[cfg(debug_assertions)]
+pub use wire::Loopback;
 pub use wire::files::{FileFeed, WalkStatus};
 pub use wire::{
     ApprovalNews, AskAnswer, AskNews, Asked, AskedFor, BodySink, CapabilitiesAnswer, CommandEvent,
-    Frontend, FrontendSession, HostEnd, LoginTalk, Loopback, LuaPort, McpReader, Prompt,
+    Frontend, FrontendSession, HostEnd, Leaving, LoginTalk, LuaPort, McpReader, Prompt,
     RestoreBatch, RewindOffer, ServedWorker, SessionClient, SessionNews, ShownConfig, ShownModel,
     SplashFeed, Surfaces, ToolClickRequest, WorkerAddress, activation, question,
 };

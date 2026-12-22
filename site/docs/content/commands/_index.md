@@ -91,6 +91,10 @@ Completion callbacks receive the typed argument name as `ctx.argument`, its type
 
 Sessions run concurrently. `/new` starts a fresh session while the old one keeps working in the background, and `/sessions` shows the live status of each (working, needs input, idle) so you can jump between them. The picker lists this directory's sessions; a session open in another terminal is greyed out and cannot be opened from here. When a background session finishes or needs input, Makima shows a toast. `/rename` renames the current session; in the session picker, `Ctrl+N` / `Ctrl+R` / `Ctrl+D` create, rename, and delete. Deleting the current session moves you to another one and keeps the picker open.
 
+Each open session runs in a process of its own, with its own plugins and MCP servers. It ends with the TUI: when you quit, close the terminal or the TUI crashes, the running turn is cancelled and the session is saved and free to resume. If the process of one session dies, the others go on. That session says so, and `Enter` starts it again.
+
+A new session reads the config as it is on disk at that moment. The sessions that are open already see a change after `/reload`.
+
 ## Modes and toggles
 
 - **`/yolo`**: skip permission prompts for this session (deny rules still apply). Config: `always_yolo = true`.
@@ -98,7 +102,7 @@ Sessions run concurrently. `/new` starts a fresh session while the old one keeps
 - **`/fast`**: toggle fast mode when the selected model reports support for it. Availability can depend on the provider, model, and signed-in account. Config: `always_fast = true`.
 - **`/workflow`**: let `code_execution` call the task tools (and other workflow-only tools) from inside the Python sandbox. Config: `always_workflow = true`.
 - **Plan / build**: not a slash command. Press `Shift+Tab` in the input to toggle plan mode (plan-file writes only).
-- **`/reload`**: rebuild plugins and config without leaving the app.
+- **`/reload`**: rebuild plugins and config for every open session without leaving the app. When the new config does not load, you see why and everything goes on with the old one.
 - **`/btw`**: one-shot side question that never runs tools and leaves no trace in the history.
 - **`/memory`**: open the memory file picker (view / edit / delete). See the `memory` tool under [Tools](/docs/tools/).
 

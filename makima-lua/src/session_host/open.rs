@@ -1,6 +1,8 @@
 use std::iter;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use makima_agent::AgentId;
@@ -19,7 +21,7 @@ use makima_protocol::session::{
 use makima_providers::PreparedProvider;
 use makima_providers::provider::Provider;
 use makima_storage::defaults::DefaultsStore;
-use makima_storage::session_lock::ResumeBlock;
+use makima_storage::session_lock::{self, ResumeBlock, STALE_AFTER};
 use makima_storage::sessions::{SessionError, SessionSummary};
 use makima_storage::store::{StoreError, StoreStatus};
 use makima_storage::{StateDir, StorageError};
@@ -42,6 +44,7 @@ const NEW_SESSION_ACTION: &str = "start a new session";
 const NEW_TAB_ACTION: &str = "open a new tab";
 const OPEN_SESSION_ACTION: &str = "open the session";
 const SET_TITLE_ACTION: &str = "rename the session";
+const LEASE_POLL: Duration = Duration::from_millis(100);
 
 pub(super) fn disconnected_message(action: &str) -> String {
     format!("storage disconnected: could not {action}")
@@ -134,7 +137,7 @@ fn open_failure(storage: &StateDir, action: &str, error: String) -> Refusal {
 fn load_failure(storage: &StateDir, reason: OpenReason, error: OpenSessionError) -> Refusal {
     let action = match reason {
         OpenReason::Planning => LOAD_PLANNING_ACTION,
-        OpenReason::Reload => RELOAD_ACTION,
+        OpenReason::Reload | OpenReason::Restart => RELOAD_ACTION,
         OpenReason::Tab | OpenReason::Startup | OpenReason::Reset => LOAD_ACTION,
     };
     if open_disconnected(&error) {
@@ -149,6 +152,18 @@ fn load_failure(storage: &StateDir, reason: OpenReason, error: OpenSessionError)
         }
         error => open_failure(storage, OPEN_SESSION_ACTION, error.to_string()),
     }
+}
+
+/// Blocks while a worker that died still has {id} on paper. One that lives
+/// renews its lease meanwhile, so opening the session is refused after this.
+fn await_stale_lease(storage: &StateDir, id: MakimaId) -> Result<(), Refusal> {
+    let deadline = Instant::now() + STALE_AFTER + LEASE_POLL;
+    while session_lock::open_elsewhere(storage, &id).map_err(|error| error.to_string())?
+        && Instant::now() < deadline
+    {
+        thread::sleep(LEASE_POLL);
+    }
+    Ok(())
 }
 
 /// Keeps a session from being opened twice at once.
@@ -284,7 +299,10 @@ impl SessionHost {
                 ctx.expecting_cwd(),
             )
             .map_err(|error| failed(error.to_string()))?;
-        self.publish(ctx, prepared, warning).map_err(failed)
+        let opened = self.publish(ctx, prepared, warning).map_err(failed)?;
+        // The startup model may still wait for its provider.
+        self.await_provider(opened.session_id, Arc::default());
+        Ok(opened)
     }
 
     /// A blank session starts on {wanted}, reusing the provider of a session
@@ -345,7 +363,7 @@ impl SessionHost {
             supplied,
             pending: Some(Arc::clone(&pending)),
         };
-        let options = if reason == OpenReason::Reload {
+        let options = if matches!(reason, OpenReason::Reload | OpenReason::Restart) {
             PrepareOptions::default()
         } else {
             ctx.expecting_cwd()
@@ -374,7 +392,13 @@ impl SessionHost {
             return Ok(open.describe(Vec::new()));
         }
         let source = SessionSource::Existing(id);
-        if matches!(reason, OpenReason::Startup | OpenReason::Reload) {
+        if reason == OpenReason::Restart {
+            await_stale_lease(&ctx.storage, id)?;
+        }
+        if matches!(
+            reason,
+            OpenReason::Startup | OpenReason::Reload | OpenReason::Restart
+        ) {
             return self.open_pending(ctx, source, None, reason);
         }
         let options = PrepareOptions {

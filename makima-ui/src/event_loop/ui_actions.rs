@@ -12,7 +12,19 @@ use super::EventLoop;
 const UNHANDLED_NOTICE: &str = "unhandled notice";
 const WORKER_ACTION: &str = "an action the worker handles reached the frontend";
 
-impl UiSink for EventLoop<'_> {
+/// The tab that an action of its worker is for.
+struct Tab<'l, 't> {
+    event_loop: &'l mut EventLoop<'t>,
+    idx: usize,
+}
+
+pub(super) fn name_window(title: &str) {
+    if let Err(error) = terminal::set_window_title(title) {
+        tracing::warn!(%error, "failed to set window title");
+    }
+}
+
+impl UiSink for Tab<'_, '_> {
     /// The TUI shows notices only through a `makima.notify` handler, so one
     /// that reaches here had none or was declined. It is logged, never posted
     /// back to Lua, where it would come straight back.
@@ -25,6 +37,8 @@ impl UiSink for EventLoop<'_> {
     }
 
     fn render(&mut self, action: UiAction) {
+        let Self { event_loop, idx } = self;
+        let idx = *idx;
         match action {
             UiAction::For { .. }
             | UiAction::ToolWake { .. }
@@ -32,42 +46,43 @@ impl UiSink for EventLoop<'_> {
             | UiAction::UsageFetch { .. }
             | UiAction::ProviderUsageAck(_) => tracing::error!("{WORKER_ACTION}"),
             UiAction::Notice { text, level } => self.notify(text, level),
-            UiAction::Storage(state) => self.follow_storage(state),
+            UiAction::Storage(state) => event_loop.follow_storage(idx, state),
             UiAction::WorkerNotice(WorkerNotice {
                 session_id,
                 level,
                 text,
             }) => {
-                let idx = session_id.and_then(|id| self.position(id));
+                let named = session_id.and_then(|id| event_loop.position(id));
                 let notice = match level.into() {
                     NoticeLevel::Info => Notice::info(text),
                     NoticeLevel::Warn => Notice::warn(text),
                     NoticeLevel::Error => Notice::error(text),
                 };
-                self.sessions[idx.unwrap_or(self.focused)]
-                    .app
-                    .notify(notice);
+                event_loop.sessions[named.unwrap_or(idx)].app.notify(notice);
             }
             UiAction::MessageLabelChanged(label) => {
-                for session in &mut self.sessions {
-                    session.app.message_labels.invalidate(label);
-                }
+                event_loop.sessions[idx]
+                    .app
+                    .message_labels
+                    .invalidate(label);
             }
             UiAction::SetWindowTitle(title) => {
-                if let Err(error) = terminal::set_window_title(&title) {
-                    tracing::warn!(%error, "failed to set window title");
+                if idx == event_loop.focused {
+                    name_window(&title);
                 }
+                event_loop.sessions[idx].window_title = Some(title);
             }
             UiAction::EditCopy {
                 session_id,
                 path,
                 reply_tx,
             } => {
-                let index = session_id.map_or(Some(self.focused), |id| self.position(id));
+                let index = session_id.map_or(Some(idx), |id| event_loop.position(id));
                 let code = match index {
-                    Some(index) => self.open_editor(index, &path),
+                    Some(index) => event_loop.open_editor(index, &path),
                     None => {
-                        self.focused_app().notify(Notice::error(CLOSED_TARGET_ERR));
+                        let app = &mut event_loop.sessions[idx].app;
+                        app.notify(Notice::error(CLOSED_TARGET_ERR));
                         -1
                     }
                 };
@@ -79,7 +94,8 @@ impl UiSink for EventLoop<'_> {
                 config,
                 reply_tx,
             } => {
-                self.focused_app()
+                event_loop.sessions[idx]
+                    .app
                     .lua_picker
                     .open(id, items, config, reply_tx);
             }
@@ -90,7 +106,7 @@ impl UiSink for EventLoop<'_> {
                 event_tx,
                 cmd_rx,
             } => {
-                let app = self.focused_app();
+                let app = &mut event_loop.sessions[idx].app;
                 app.handle_open_win(buf, config, focus, event_tx, cmd_rx);
                 // An active (non-deferred) ask rings now; a deferred one rings
                 // on promotion. Draining here keeps the active path immediate.
@@ -99,25 +115,43 @@ impl UiSink for EventLoop<'_> {
                 }
             }
             UiAction::Session { req, reply_tx } => {
-                self.handle_session_request(req, reply_tx);
+                event_loop.handle_session_request(idx, req, reply_tx);
             }
             UiAction::WinSaveView { reply_tx } => {
-                let _ = reply_tx.send(self.focused_app().win_view());
+                let _ = reply_tx.send(event_loop.sessions[idx].app.win_view());
             }
             UiAction::WinRestView { scroll_top } => {
-                self.focused_app().set_scroll_top(scroll_top);
+                event_loop.sessions[idx].app.set_scroll_top(scroll_top);
             }
             UiAction::Builtin { action, anchor } => {
-                let actions = self.focused_app().run_anchored_builtin(action, anchor);
-                self.dispatch(self.focused, actions);
+                let app = &mut event_loop.sessions[idx].app;
+                let actions = app.run_anchored_builtin(action, anchor);
+                event_loop.dispatch(idx, actions);
             }
         }
     }
 }
 
 impl EventLoop<'_> {
-    /// The worker's store went away or came back, or turns the worker away.
-    pub(super) fn follow_storage(&mut self, state: StorageState) {
+    /// Performs {action} of the worker behind the tab at {idx}. When several
+    /// tabs share it, that is the one the user looks at.
+    pub(super) fn render_in(&mut self, idx: usize, action: UiAction) {
+        let focused = &self.sessions[self.focused].ctx.worker;
+        let idx = if self.sessions[idx].ctx.worker.is_same(focused) {
+            self.focused
+        } else {
+            idx
+        };
+        Tab {
+            event_loop: self,
+            idx,
+        }
+        .render(action);
+    }
+
+    /// The store of a tab's worker went away or came back, or turns the worker
+    /// away.
+    fn follow_storage(&mut self, idx: usize, state: StorageState) {
         let StorageState {
             disconnected_since_ms,
             refusal,
@@ -125,10 +159,12 @@ impl EventLoop<'_> {
         let status = disconnected_since_ms.map_or(StoreStatus::Connected, |since_ms| {
             StoreStatus::Disconnected { since_ms }
         });
+        let worker = self.sessions[idx].ctx.worker.clone();
         for runtime in &mut self.sessions {
-            runtime.app.storage_status = status;
-            runtime.app.storage_refusal.clone_from(&refusal);
+            if runtime.ctx.worker.is_same(&worker) {
+                runtime.app.storage_status = status;
+                runtime.app.storage_refusal.clone_from(&refusal);
+            }
         }
-        self.storage = (status, refusal);
     }
 }

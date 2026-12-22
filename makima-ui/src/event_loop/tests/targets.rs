@@ -418,11 +418,14 @@ fn delayed_agent_toggle_keeps_admitted_target(workflow: bool) {
 fn an_editor_for_a_closed_session_is_refused() {
     with_event_loop(|event_loop| {
         let (reply_tx, response) = flume::bounded(1);
-        event_loop.render(UiAction::EditCopy {
-            session_id: Some(MakimaId::generate()),
-            path: PathBuf::from("plan.md"),
-            reply_tx,
-        });
+        event_loop.render_in(
+            event_loop.focused,
+            UiAction::EditCopy {
+                session_id: Some(MakimaId::generate()),
+                path: PathBuf::from("plan.md"),
+                reply_tx,
+            },
+        );
         assert_eq!(response.recv().unwrap(), -1);
         let app = &event_loop.sessions[0].app;
         assert_eq!(app.notices(), [Notice::error(CLOSED_TARGET_ERR)]);

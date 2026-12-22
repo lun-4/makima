@@ -1,0 +1,287 @@
+//! `makima worker`: runs the sessions of one tab for the client that launched
+//! it, and ends with that client.
+
+use std::convert::Infallible;
+use std::env;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use async_signal::{Signal, Signals};
+use color_eyre::Result;
+use color_eyre::eyre::{Context, eyre};
+use futures_lite::StreamExt;
+use makima_agent::command::StandardCommands;
+use makima_agent::model_tiers;
+use makima_agent::permissions::PermissionManager;
+use makima_agent::tools::ToolRegistry;
+use makima_config::project::{TrustAnswer, TrustQuestion};
+use makima_domain::LockExt;
+use makima_lua::session_host::{HostParams, SHUTDOWN_LIMIT, SessionHost, SystemPromptOverride};
+use makima_lua::{HostEnd, Leaving, ServedWorker};
+use makima_providers::ModelId;
+use makima_storage::StateDir;
+use tracing::{error, info, warn};
+
+use super::handshake::{FromWorker, Ready, TrustReply};
+use super::stack::{Startup, build_startup_stack, initial_workspace};
+use crate::cli::Cli;
+use crate::storage_setup::open_store;
+
+/// Longer than a client tries to get back after it lost the connection.
+const ALONE_FOR: Duration = Duration::from_secs(10);
+/// A worker that is still there so long after its launcher is stuck.
+const EXIT_LIMIT: Duration = SHUTDOWN_LIMIT.saturating_add(Duration::from_secs(3));
+const LAUNCHER_THREAD: &str = "launcher-watch";
+const SIGNAL_THREAD: &str = "signal-watch";
+const LAUNCHER_GONE: &str = "whoever launched the worker is gone";
+
+/// Whoever launched this process, on the other end of stdin and stdout.
+struct LauncherEnd {
+    lines: flume::Receiver<String>,
+    leaving: LeaveNow,
+}
+
+/// Has the worker save and release its sessions once it serves them. Before
+/// that there is nothing to save.
+#[derive(Clone)]
+struct LeaveNow(Arc<Mutex<Phase>>);
+
+enum Phase {
+    Starting,
+    Serving {
+        _until_left: flume::Sender<Infallible>,
+    },
+    Leaving,
+}
+
+impl LeaveNow {
+    fn leave(&self) {
+        let mut phase = self.0.lock_unpoisoned();
+        if matches!(*phase, Phase::Starting) {
+            process::exit(1);
+        }
+        *phase = Phase::Leaving;
+    }
+
+    /// The receiver closes when the worker is to leave.
+    fn serving(&self) -> flume::Receiver<Infallible> {
+        let (leaving, left) = flume::bounded(0);
+        *self.0.lock_unpoisoned() = Phase::Serving {
+            _until_left: leaving,
+        };
+        left
+    }
+}
+
+impl LauncherEnd {
+    fn watch() -> io::Result<Self> {
+        let leaving = LeaveNow(Arc::new(Mutex::new(Phase::Starting)));
+        let (told, lines) = flume::unbounded();
+        let leave = leaving.clone();
+        thread::Builder::new()
+            .name(LAUNCHER_THREAD.into())
+            .spawn(move || {
+                // The end of stdin is the end of the launcher, however it went.
+                for line in io::stdin().lines().map_while(Result::ok) {
+                    let _ = told.send(line);
+                }
+                drop(told);
+                info!("{LAUNCHER_GONE}, leaving");
+                leave.leave();
+                thread::sleep(EXIT_LIMIT);
+                error!("the worker is stuck, giving up its sessions");
+                process::exit(1);
+            })?;
+        Ok(Self { lines, leaving })
+    }
+
+    fn tell(&self, message: &FromWorker) -> Result<()> {
+        let mut line = serde_json::to_string(message)?;
+        line.push('\n');
+        let mut out = io::stdout().lock();
+        out.write_all(line.as_bytes())?;
+        out.flush()?;
+        Ok(())
+    }
+
+    fn ask_trust(&self, question: &TrustQuestion) -> Result<TrustAnswer> {
+        self.tell(&FromWorker::AskTrust {
+            question: question.clone(),
+        })?;
+        let line = self.lines.recv().map_err(|_| eyre!(LAUNCHER_GONE))?;
+        Ok(serde_json::from_str::<TrustReply>(&line)?.answer)
+    }
+}
+
+pub(super) fn run(
+    cli: &Cli,
+    launch_cwd: PathBuf,
+    beside: Option<&ModelId>,
+    asks: bool,
+) -> Result<()> {
+    let launcher = LauncherEnd::watch().context("watch the launcher")?;
+    if let Err(error) = serve(cli, launch_cwd, beside, asks, &launcher) {
+        // Said once: the launcher tells the user.
+        launcher.tell(&FromWorker::Failed((&error).into()))?;
+        process::exit(1);
+    }
+    Ok(())
+}
+
+fn serve(
+    cli: &Cli,
+    launch_cwd: PathBuf,
+    beside: Option<&ModelId>,
+    asks: bool,
+    launcher: &LauncherEnd,
+) -> Result<()> {
+    let storage = StateDir::resolve().context("resolve data directory")?;
+    // Whoever launched this opened the same store, and told its warnings.
+    open_store(&cli.storage_selection()?, &storage, &mut io::sink())?;
+    let (cwd, resumed) = initial_workspace(cli, launch_cwd.clone(), &storage)?;
+    if cwd != launch_cwd {
+        env::set_current_dir(&cwd)
+            .with_context(|| format!("enter saved session directory {}", cwd.display()))?;
+    }
+    let tiers = model_tiers::load(&storage);
+    let mut unasked = None;
+    let startup = build_startup_stack(cli, &cwd, &storage, &tiers, beside, |question| {
+        asks.then(|| {
+            launcher.ask_trust(question).unwrap_or_else(|error| {
+                unasked = Some(error);
+                TrustAnswer::NotNow
+            })
+        })
+    })?;
+    if let Some(error) = unasked {
+        return Err(error);
+    }
+    let Startup {
+        stack,
+        trust,
+        mut warnings,
+        notice,
+    } = startup;
+    warnings.extend(super::unmatched_permission_rules(&stack.config.permissions));
+    super::check_disallowed_tools(cli, ToolRegistry::global())?;
+
+    let commands = stack.plugin_host.command_registry();
+    let _standard_commands = StandardCommands::register(&commands, &stack.commands)
+        .context("register standard commands")?;
+    let timeouts = stack.timeouts();
+    let config = stack.config;
+    let sessions = SessionHost::start(HostParams {
+        events: stack.plugin_host.event_handle(),
+        cwd: cwd.clone(),
+        model: stack.model,
+        needs_login: stack.needs_login,
+        explicit_model: cli.model.is_some(),
+        storage,
+        config: config.agent.clone(),
+        tool_output_lines: config.ui.tool_output_lines,
+        permissions: Arc::new(PermissionManager::new(
+            config.permissions,
+            cwd.clone(),
+            trust.project_config.clone(),
+            stack.plugin_host.plugin_rules(),
+        )),
+        timeouts,
+        commands,
+        model_policy: Arc::new(config.provider.model_policy),
+        providers: stack.providers,
+        session_defaults: config.session_defaults,
+        project_config: trust.project_config.clone(),
+        system_prompt: SystemPromptOverride {
+            override_text: cli.system_prompt.clone(),
+            append_text: cli.append_system_prompt.clone(),
+        },
+    });
+    let end = HostEnd::from(&stack.plugin_host)
+        .with_sessions(sessions)
+        .for_other_processes();
+    let served = ServedWorker::start_until(
+        end,
+        Leaving {
+            alone_for: ALONE_FOR,
+            now: launcher.leaving.serving(),
+        },
+    )
+    .context("listen for the client")?;
+    leave_on_signal(launcher.leaving.clone());
+    let address = served.address();
+    let told = launcher.tell(&FromWorker::Ready(Box::new(Ready {
+        port: address.port,
+        token: address.token.clone(),
+        cwd,
+        resumed,
+        agent: config.agent,
+        ui: config.ui,
+        storage: config.storage,
+        allowed_models: config.provider.allowed_models,
+        excluded_models: config.provider.excluded_models,
+        needs_login: stack.needs_login,
+        trust_question: trust.state.question().cloned(),
+        notice,
+        warnings,
+    })));
+    if let Err(error) = told {
+        // Its end of stdin is closed too, so the worker leaves.
+        warn!(%error, "the launcher did not hear where the worker listens");
+    }
+    forget_launcher_output();
+    served.wait();
+    info!("every session is released, exiting");
+    Ok(())
+}
+
+/// Asked to stop, the worker saves like at the end of its launcher.
+fn leave_on_signal(leaving: LeaveNow) {
+    let watching = thread::Builder::new()
+        .name(SIGNAL_THREAD.into())
+        .spawn(move || {
+            let mut signals = match Signals::new(STOP_SIGNALS) {
+                Ok(signals) => signals,
+                Err(error) => return warn!(%error, "signals are not handled"),
+            };
+            if smol::block_on(signals.next()).is_some() {
+                leaving.leave();
+            }
+        });
+    if let Err(error) = watching {
+        warn!(%error, "signals are not handled");
+    }
+}
+
+#[cfg(unix)]
+const STOP_SIGNALS: [Signal; 2] = [Signal::Int, Signal::Term];
+#[cfg(not(unix))]
+const STOP_SIGNALS: [Signal; 1] = [Signal::Int];
+
+/// Nobody reads what is printed from here on, and once the launcher is gone
+/// printing would fail, which panics.
+#[cfg(unix)]
+fn forget_launcher_output() {
+    use std::fs::OpenOptions;
+    use std::os::fd::AsRawFd;
+
+    let nowhere = OpenOptions::new().write(true).open("/dev/null");
+    let forgotten = nowhere.and_then(|nowhere| {
+        for output in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+            // SAFETY: both descriptors are open, and `dup2` keeps {output} open.
+            if unsafe { libc::dup2(nowhere.as_raw_fd(), output) } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    });
+    if let Err(error) = forgotten {
+        warn!(%error, "output still goes to the launcher");
+    }
+}
+
+#[cfg(not(unix))]
+fn forget_launcher_output() {}

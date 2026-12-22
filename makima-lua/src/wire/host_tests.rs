@@ -17,7 +17,6 @@ use makima_storage::StateDir;
 use makima_storage::session_lock;
 use makima_storage::store::fault::FaultStore;
 use makima_storage::store::{StoreError, StoreStatus, install};
-use makima_storage::theme::read_theme_name;
 use makima_storage::trusted_folders::{CanonicalFolder, TrustedFolders};
 use test_case::test_case;
 
@@ -333,8 +332,6 @@ fn state_is_stored_in_order_and_read_back(wire: bool) {
         let model = model.clone();
         let recent = StateSetParams::PushRecentModel { model };
         client.port.save_state(recent, NOT_SAVED);
-        let theme = StateSetParams::Theme { name: name.into() };
-        client.port.save_state(theme, NOT_SAVED);
     }
 
     let entries = block_on_bounded(client.port.input_history(LIMIT)).unwrap();
@@ -344,8 +341,6 @@ fn state_is_stored_in_order_and_read_back(wire: bool) {
     assert_eq!(entries, PICKS);
     assert!(recents.iter().eq(models.iter().rev()));
     assert!(client.port.settle_saves(Instant::now() + HANG_GUARD));
-    let theme = read_theme_name(&client.worker.storage);
-    assert_eq!(theme.as_deref(), PICKS.last().copied());
 }
 
 #[test_case(false; "direct")]

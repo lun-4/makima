@@ -578,7 +578,7 @@ impl UiFileConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NotificationMethod {
     #[default]
@@ -870,7 +870,7 @@ pub struct Config {
     pub plugins: PluginsConfig,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub enum ClockFormat {
     #[serde(rename = "12h")]
     Hour12,
@@ -881,7 +881,7 @@ pub enum ClockFormat {
     System,
 }
 
-#[derive(Debug, Clone, ConfigSection)]
+#[derive(Debug, Clone, ConfigSection, Serialize, Deserialize)]
 #[config(section = "ui")]
 pub struct UiConfig {
     #[config(default = true, desc = "Show splash animation on startup")]
@@ -1148,7 +1148,7 @@ impl Default for BellConfig {
     }
 }
 
-#[derive(Debug, Clone, ConfigSection, Serialize)]
+#[derive(Debug, Clone, ConfigSection, Serialize, Deserialize)]
 #[config(section = "agent")]
 pub struct AgentConfig {
     #[config(default = DEFAULT_MAX_OUTPUT_BYTES, min = MIN_OUTPUT_BYTES, desc = "Max tool output size (bytes)")]
@@ -1243,7 +1243,7 @@ pub struct AgentConfig {
     /// Off when `MAKIMA_DISABLE_AUTOCOMPACT` is `1` or `true`; a manual
     /// `/compact` still compacts.
     #[config(skip, default = "true")]
-    #[serde(skip)]
+    #[serde(skip, default = "auto_compact_from_env")]
     pub auto_compact: bool,
 
     #[config(skip, default = "None")]
@@ -1443,7 +1443,7 @@ impl From<ModelPatternError> for ConfigError {
     }
 }
 
-#[derive(Debug, Clone, Copy, ConfigSection)]
+#[derive(Debug, Clone, Copy, ConfigSection, Serialize, Deserialize)]
 #[config(section = "storage", fields_only)]
 pub struct StorageConfig {
     #[config(key = "max_log_bytes_mb", ty = "u64", default = DEFAULT_MAX_LOG_BYTES_MB,

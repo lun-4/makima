@@ -62,6 +62,7 @@ fn install_expanders(event_loop: &mut EventLoop<'_>) -> makima_lua::PluginHost {
     .unwrap();
     let port = port_on(&event_loop.ctx, host.event_handle());
     event_loop.ctx.lua_event_handle = port.clone();
+    event_loop.start_worker = super::start_same_worker(&event_loop.ctx);
     event_loop.sessions[0].app.lua_event_handle = port;
     host
 }
@@ -417,6 +418,7 @@ fn rejected_new_prompt_never_publishes_a_runtime(prompt: &str) {
         };
         let (reply, response) = flume::bounded(1);
         event_loop.handle_session_request(
+            event_loop.focused,
             SessionRequest::New {
                 prompt: Some(prompt),
                 focus: true,

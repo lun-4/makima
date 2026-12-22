@@ -1027,8 +1027,10 @@ Host events with no agent, where `ctx` is nil: `"SessionReset"`,
 `data.session_id`: the session left behind, and the one now focused, which
 also has `data.previous_session_id` except on initial startup.
 `"SessionStatusChanged"` carries `data.session_id`, `data.title`,
-`data.focused` and `data.status` (`"working"`, `"needs_input"` or
-`"idle"`). `"SessionViewChanged"` fires once for each change to what the
+`data.focused`, and `data.status` and `data.previous` (`"working"`,
+`"needs_input"` or `"idle"`). In the TUI each tab runs plugins of its own;
+`"SessionStatusChanged"` and `"SessionFocusChanged"` fire only in the tab
+that has the focus. `"SessionViewChanged"` fires in every tab, once for each change to what the
 interactive frontend shows for a session, and its `ev.data` is the view,
 as `makima.ui.session_view` returns it; a session that closes fires once
 more with `closed = true`, after its chats' closed views.
@@ -8090,7 +8092,8 @@ end
 makima.ui.agent_views({session_id?})
 ```
 
-Every chat's view, as `makima.ui.agent_view` returns it. A plugin that
+Every chat's view, as `makima.ui.agent_view` returns it. In the TUI each
+session runs plugins of its own, which see the chats of that session. A plugin that
 loads after the views were published seeds itself from this instead of
 waiting for `AgentViewChanged`.
 

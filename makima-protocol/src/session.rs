@@ -69,6 +69,9 @@ pub enum OpenReason {
     Reset,
     /// Goes back to the session that planned the one it replaces.
     Planning,
+    /// Like `Reload`, for a session whose worker died. That could not release
+    /// it, so this waits until its lease is stale.
+    Restart,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +225,17 @@ pub enum SessionRequest {
         id: String,
         title: String,
     },
+    Notify(SessionNotify),
+}
+
+/// What a plugin reports to the main agent of a session, which may be open in
+/// another worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionNotify {
+    pub id: MakimaId,
+    pub text: String,
+    /// Starts a turn once the session is idle.
+    pub wake: bool,
 }
 
 /// The JSON Lua gets back. A refusal is an error response with

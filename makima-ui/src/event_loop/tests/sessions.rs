@@ -38,6 +38,7 @@ fn in_tui_switch_rejects_a_session_from_another_workspace(planning: bool) {
         } else {
             let (reply, result) = flume::bounded(1);
             event_loop.handle_session_request(
+                event_loop.focused,
                 SessionRequest::Focus {
                     id: session.id.to_string(),
                 },
@@ -69,6 +70,7 @@ fn disconnected_store_notifies_when_a_stored_session_cannot_load(planning: bool)
             event_loop.back_to_planning(0, session.id);
         } else {
             event_loop.handle_session_request(
+                event_loop.focused,
                 SessionRequest::Focus {
                     id: session.id.to_string(),
                 },
@@ -169,6 +171,7 @@ fn session_set_title_persists_without_checkpoint(live: bool) {
         };
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.handle_session_request(
+            event_loop.focused,
             SessionRequest::SetTitle {
                 id: id.to_string(),
                 title: RAW_TITLE.into(),
@@ -237,7 +240,11 @@ fn background_deletion_drains_in_flight_offload_persistence(lose_ownership: bool
         });
         entered_rx.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
         let (reply_tx, reply_rx) = flume::unbounded();
-        event_loop.handle_session_request(SessionRequest::Delete { id: id.to_string() }, reply_tx);
+        event_loop.handle_session_request(
+            event_loop.focused,
+            SessionRequest::Delete { id: id.to_string() },
+            reply_tx,
+        );
         assert!(event_loop.position(id).is_none());
         assert!(matches!(store.put(BODY), Err(OffloadError::Closed)));
         assert!(reply_rx.is_empty());
@@ -295,7 +302,11 @@ fn deleting_the_focused_session_leaves_a_live_session(next: bool) {
         assert!(AppSession::load(id, &event_loop.ctx.storage).is_ok());
 
         let (reply_tx, reply_rx) = flume::bounded(1);
-        event_loop.handle_session_request(SessionRequest::Delete { id: id.to_string() }, reply_tx);
+        event_loop.handle_session_request(
+            event_loop.focused,
+            SessionRequest::Delete { id: id.to_string() },
+            reply_tx,
+        );
         pump_until(event_loop, |_| !reply_rx.is_empty());
         assert_eq!(reply_rx.try_recv().unwrap(), Ok(json!(true)));
 
@@ -307,7 +318,7 @@ fn deleting_the_focused_session_leaves_a_live_session(next: bool) {
         }
 
         let (live_tx, live_rx) = flume::bounded(1);
-        event_loop.handle_session_request(SessionRequest::Live, live_tx);
+        event_loop.handle_session_request(event_loop.focused, SessionRequest::Live, live_tx);
         let rows = live_rx.recv_timeout(PUMP_TIMEOUT).unwrap().unwrap();
         let rows = rows.as_array().unwrap();
         assert_eq!(rows.len(), 1);
@@ -415,7 +426,11 @@ fn background_deletion_lease_failure_cancels_and_drains_active_turn() {
         beating.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
 
         let (reply_tx, reply_rx) = flume::bounded(1);
-        event_loop.handle_session_request(SessionRequest::Delete { id: id.to_string() }, reply_tx);
+        event_loop.handle_session_request(
+            event_loop.focused,
+            SessionRequest::Delete { id: id.to_string() },
+            reply_tx,
+        );
         assert!(event_loop.position(id).is_none());
         lose.send(()).unwrap();
         assert_eq!(
@@ -694,6 +709,7 @@ fn live_session_requests_remain_independent_during_changes_and_restore(command: 
         stored.save(&event_loop.ctx.storage).unwrap();
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.handle_session_request(
+            event_loop.focused,
             SessionRequest::Focus {
                 id: stored.id.to_string(),
             },
@@ -762,6 +778,7 @@ fn resuming_a_session_saves_nothing_as_the_defaults() {
         stored.save(&storage).unwrap();
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.handle_session_request(
+            event_loop.focused,
             SessionRequest::Focus {
                 id: stored.id.to_string(),
             },
@@ -787,6 +804,7 @@ fn a_blank_tab_whose_saved_provider_fails_opens_on_the_startup_model() {
         let startup = event_loop.ctx.model_slot.load().model.id.clone();
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.handle_session_request(
+            event_loop.focused,
             SessionRequest::New {
                 prompt: None,
                 focus: true,
@@ -810,6 +828,7 @@ fn a_tab_opened_meanwhile_spares_the_deleted_last_tab_a_replacement() {
         let deleted = event_loop.sessions[0].id();
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.handle_session_request(
+            event_loop.focused,
             SessionRequest::Delete {
                 id: deleted.to_string(),
             },
@@ -935,6 +954,7 @@ fn new_tab_starts_on_the_saved_defaults_not_the_focused_model() {
         fn new_tab(event_loop: &mut EventLoop<'_>) -> usize {
             let (reply_tx, reply_rx) = flume::bounded(1);
             event_loop.handle_session_request(
+                event_loop.focused,
                 SessionRequest::New {
                     prompt: None,
                     focus: false,
@@ -1076,10 +1096,12 @@ fn messages_request_reads_the_session_it_names() {
             .refresh_session_projection();
         let (reply_tx, reply_rx) = flume::bounded(2);
         event_loop.handle_session_request(
+            event_loop.focused,
             SessionRequest::Messages { id, last: Some(1) },
             reply_tx.clone(),
         );
         event_loop.handle_session_request(
+            event_loop.focused,
             SessionRequest::Messages {
                 id: MakimaId::generate(),
                 last: None,

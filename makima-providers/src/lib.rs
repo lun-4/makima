@@ -21,7 +21,7 @@ pub use model::{
     FastPricing, FastSupport, Model, ModelError, ModelInfo, ModelPricing, ModelReport,
     ModelResolved, ModelTier, ThinkingSupport, TokenUsage, format_tokens,
 };
-pub use model_tiers::{ModelTiers, TierOverrides};
+pub use model_tiers::{ModelTiers, TierChange, TierOverrides};
 pub use pricing::{model_cost, settle_session};
 pub use registry::{
     PreparedProvider, ProviderBackend, ProviderDocs, ProviderListing, ProviderRegistry,

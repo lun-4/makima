@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -208,6 +209,111 @@ impl Cli {
         }
     }
 
+    /// The flags that every worker of this TUI runs with. Names every flag, so
+    /// that a new one has to say whether it is the worker's.
+    pub fn worker_args(&self) -> Vec<OsString> {
+        let Self {
+            no_commands,
+            no_plugins,
+            no_jit,
+            yolo,
+            automode,
+            trust,
+            no_project,
+            allowed_tools,
+            disallowed_tools,
+            background_timeout,
+            system_prompt,
+            append_system_prompt,
+            storage_server,
+            // See `first_worker_args`.
+            model: _,
+            last_session: _,
+            continue_session: _,
+            // The TUI's own.
+            command: _,
+            prompt: _,
+            exit_on_done: _,
+            // Without a TUI there is no worker.
+            print: _,
+            images: _,
+            verbose: _,
+            output_format: _,
+            input_format: _,
+            session_id: _,
+            fork_session: _,
+            max_turns: _,
+            permission_mode: _,
+            include_partial_messages: _,
+            permission_prompt_tool: _,
+            // Ignored everywhere.
+            fallback_model: _,
+            settings: _,
+            setting_sources: _,
+            add_dir: _,
+            strict_mcp_config: _,
+            include_hook_events: _,
+            mcp_config: _,
+            tools: _,
+            betas: _,
+            max_thinking_tokens: _,
+            effort: _,
+            json_schema: _,
+            max_budget_usd: _,
+            thinking: _,
+            thinking_display: _,
+        } = self;
+        let switches = [
+            ("--no-commands", no_commands),
+            ("--no-plugins", no_plugins),
+            ("--no-jit", no_jit),
+            ("--yolo", yolo),
+            ("--automode", automode),
+            ("--trust", trust),
+            ("--no-project", no_project),
+        ];
+        let mut args: Vec<OsString> = switches
+            .into_iter()
+            .filter(|(_, set)| **set)
+            .map(|(flag, _)| flag.into())
+            .collect();
+        let mut value = |flag: &str, value: &str| args.push(format!("{flag}={value}").into());
+        for tool in allowed_tools {
+            value("--allowed-tools", tool);
+        }
+        for tool in disallowed_tools {
+            value("--disallowed-tools", tool);
+        }
+        if let Some(secs) = background_timeout {
+            value("--background-timeout", &secs.to_string());
+        }
+        if let Some(prompt) = system_prompt {
+            value("--system-prompt", prompt);
+        }
+        if let Some(prompt) = append_system_prompt {
+            value("--append-system-prompt", prompt);
+        }
+        if let Some(server) = storage_server {
+            value("--storage-server", &server.to_string());
+        }
+        args
+    }
+
+    /// The flags for the worker of the first tab alone: later tabs start on
+    /// the saved model, with a session of their own.
+    pub fn first_worker_args(&self) -> Vec<OsString> {
+        let mut args = Vec::new();
+        if let Some(model) = &self.model {
+            args.push(format!("--model={model}").into());
+        }
+        if let Some(Some(id)) = &self.continue_session {
+            args.push(format!("--continue={id}").into());
+        } else if self.last_session {
+            args.push("--last".into());
+        }
+        args
+    }
+
     pub fn warn_ignored_flags(&self) {
         let ignored = [
             ("fallback-model", self.fallback_model.is_some()),
@@ -359,6 +465,17 @@ pub enum Command {
     Storage {
         #[command(subcommand)]
         action: StorageAction,
+    },
+    /// Run the sessions of one tab for the process that started this one, which
+    /// learns on stdout where to connect
+    #[command(hide = true)]
+    Worker {
+        /// What a blank session starts on without a saved model that can be used
+        #[arg(long)]
+        beside_model: Option<ModelId>,
+        /// Whoever started this can answer the folder trust question
+        #[arg(long)]
+        ask_trust: bool,
     },
 }
 
@@ -630,5 +747,53 @@ mod tests {
             .err()
             .unwrap_or_else(|| panic!("{args:?} must be rejected"))
             .kind()
+    }
+
+    /// What a worker reads from its arguments is what the user told the TUI.
+    #[test]
+    fn worker_args_carry_the_flags_that_sessions_run_with() {
+        const PROMPT_TEXT: &str = "-be brief";
+        let cli = Cli::parse_from([
+            "makima",
+            "--no-commands",
+            "--no-plugins",
+            "--no-jit",
+            "--yolo",
+            "--automode",
+            "--trust",
+            "--allowed-tools=read,grep",
+            "--disallowed-tools=bash",
+            "--background-timeout=7",
+            &format!("--system-prompt={PROMPT_TEXT}"),
+            &format!("--append-system-prompt={PROMPT_TEXT}"),
+            "--storage-server=off",
+            "--model=openai/gpt-5",
+            "--exit-on-done",
+            "--prompt=hello",
+        ]);
+        let program = [OsString::from("makima")];
+        let args = program.into_iter().chain(cli.worker_args());
+        let worker = Cli::parse_from(args.chain(["worker".into()]));
+
+        assert!(worker.no_commands && worker.no_plugins && worker.no_jit);
+        assert!(worker.yolo && worker.automode && worker.trust);
+        assert_eq!(worker.allowed_tools, ["read", "grep"]);
+        assert_eq!(worker.disallowed_tools, ["bash"]);
+        assert_eq!(worker.background_timeout, Some(7));
+        assert_eq!(worker.system_prompt.as_deref(), Some(PROMPT_TEXT));
+        assert_eq!(worker.append_system_prompt.as_deref(), Some(PROMPT_TEXT));
+        assert_eq!(worker.storage_server, Some(StorageServer::Off));
+        assert_eq!(worker.model, None, "a later tab starts on the saved model");
+        assert_eq!(worker.prompt, None);
+        assert!(!worker.exit_on_done);
+    }
+
+    #[test_case(&["--model=openai/gpt-5"], &["--model=openai/gpt-5"]; "model")]
+    #[test_case(&["-c", SESSION_ID], &["--continue=abc"]; "session")]
+    #[test_case(&["-l"], &["--last"]; "last session")]
+    #[test_case(&["-c"], &[]; "the picker is the tui's")]
+    fn first_worker_opens_what_the_user_named(given: &[&str], expected: &[&str]) {
+        let cli = Cli::parse_from(["makima"].iter().chain(given));
+        assert_eq!(cli.first_worker_args(), expected);
     }
 }

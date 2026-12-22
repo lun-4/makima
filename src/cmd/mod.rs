@@ -1,8 +1,12 @@
 mod acp;
+mod handshake;
+mod launcher;
+mod stack;
 mod storage;
 mod subcmd;
 mod tui;
 mod ukai;
+mod worker;
 
 use std::env;
 use std::io;
@@ -309,6 +313,12 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
                 cli.no_jit,
                 trust_mode,
             )?;
+        }
+        Some(Command::Worker {
+            beside_model,
+            ask_trust,
+        }) => {
+            worker::run(&cli, startup_cwd()?, beside_model.as_ref(), ask_trust)?;
         }
         None => {
             tui::run(cli, startup_cwd()?)?;

@@ -84,7 +84,7 @@ impl Served {
     }
 
     fn connect(&self, name: &str) -> Frontend {
-        Frontend::connect(self.address(), name).unwrap()
+        Frontend::connect(self.address(), name, None).unwrap()
     }
 
     fn notice(&self, text: String) {
@@ -255,7 +255,7 @@ impl Cable {
             port: self.port,
             token: worker.token.clone(),
         };
-        Frontend::connect(address, name).unwrap()
+        Frontend::connect(address, name, None).unwrap()
     }
 }
 
@@ -303,7 +303,7 @@ fn a_refused_frontend_does_not_try_again() {
         token: WorkerToken("guess".into()),
         ..served.address()
     };
-    let error = Frontend::connect(address, PHONE).err().unwrap();
+    let error = Frontend::connect(address, PHONE, None).err().unwrap();
     assert!(error.to_string().contains("wrong worker token"), "{error}");
 }
 
@@ -329,7 +329,7 @@ fn a_peer_that_says_nothing_is_dropped_and_blocks_nobody_for_long() {
     assert_eq!(silent.next(), None, "{STILL_OPEN}");
     // Its place is free only a moment after it was hung up on.
     poll_until("a free place", || {
-        Frontend::connect(served.address(), LAPTOP).ok()
+        Frontend::connect(served.address(), LAPTOP, None).ok()
     });
 }
 
@@ -838,8 +838,8 @@ fn what_a_key_opens_goes_to_the_client_it_was_pressed_in() {
     let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(PLUGIN, &keymap_source("help")).unwrap();
     let worker = ServedWorker::start(&host).unwrap();
-    let clients =
-        [LAPTOP, PHONE].map(|name| Frontend::connect(worker.address().clone(), name).unwrap());
+    let clients = [LAPTOP, PHONE]
+        .map(|name| Frontend::connect(worker.address().clone(), name, None).unwrap());
     let key = poll_until("the keymap", || {
         let keymaps = clients[0].surfaces().keymaps.0.load_full();
         keymaps.entries.first().map(|entry| entry.id)
@@ -991,4 +991,96 @@ fn notices_reach_every_client_as_notifications() {
     let told = std::iter::from_fn(|| raw.next()).find(|message| message["method"] == UI_ACTION);
     let told: Notification = Notification::new(UI_ACTION, &told.unwrap()["params"]).unwrap();
     assert_eq!(told.params["text"], PROMPT);
+}
+
+impl Sessions {
+    /// A worker that leaves as {leaving} says.
+    fn leaving(leaving: Leaving) -> Self {
+        let worker = Fixture::new();
+        let end = HostEnd::from(&worker.plugins).with_sessions(worker.host.clone());
+        let (host, _) = flume::unbounded();
+        let served = ServedWorker::start_leaving(end, WireLimits::default(), Some(leaving));
+        Self {
+            served: Served {
+                host,
+                worker: served.unwrap(),
+            },
+            worker,
+        }
+    }
+
+    fn assert_ended(&self) {
+        let ended = self.served.worker.finished.recv_timeout(HANG_GUARD);
+        assert_eq!(ended.err(), Some(flume::RecvTimeoutError::Disconnected));
+    }
+}
+
+/// A client whose process lives, but that does not come back.
+#[test]
+fn a_worker_that_is_left_alone_releases_its_sessions() {
+    let (_alive, now) = flume::bounded(0);
+    let sessions = Sessions::leaving(Leaving {
+        alone_for: SHORT,
+        now,
+    });
+    let laptop = sessions.served.connect(LAPTOP);
+    let id = sessions.open(&laptop);
+
+    drop(laptop);
+
+    sessions.assert_ended();
+    assert!(sessions.is_free(id));
+}
+
+#[test]
+fn a_worker_whose_launcher_is_gone_leaves_its_clients() {
+    let (alive, now) = flume::bounded(0);
+    let sessions = Sessions::leaving(Leaving {
+        alone_for: HANG_GUARD,
+        now,
+    });
+    let laptop = sessions.served.connect(LAPTOP);
+    let id = sessions.open(&laptop);
+
+    drop(alive);
+
+    sessions.assert_ended();
+    assert!(sessions.is_free(id));
+}
+
+#[test]
+fn a_worker_whose_sessions_were_ended_waits_for_nobody() {
+    let (_alive, now) = flume::bounded(0);
+    let sessions = Sessions::leaving(Leaving {
+        alone_for: HANG_GUARD * 2,
+        now,
+    });
+    let laptop = sessions.served.connect(LAPTOP);
+    block_on_bounded(laptop.port().shutdown()).unwrap();
+
+    drop(laptop);
+
+    sessions.assert_ended();
+}
+
+/// The process is over, so the client does not spend seconds on calling it.
+#[test]
+fn a_client_gives_up_at_once_on_a_worker_whose_process_ended() {
+    let served = Served::new();
+    let address = served.address();
+    let cable = Cable::to(address.port);
+    let (running, gone) = flume::bounded(0);
+    let through = WorkerAddress {
+        port: cable.port,
+        ..address
+    };
+    let laptop = Frontend::connect(through, LAPTOP, Some(gone)).unwrap();
+    let port = laptop.port();
+
+    drop(running);
+    cable.cut();
+
+    poll_until("the client gives up", || {
+        port.is_disconnected().then_some(())
+    });
 }

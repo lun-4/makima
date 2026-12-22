@@ -32,7 +32,9 @@ pub(crate) mod terminal_image;
 mod trust_card;
 pub use trust_card::ask_trust;
 mod update;
+mod workers;
 pub mod wrap;
+pub use workers::{Launcher, TabWorker, WorkerProcess, WorkerSetup};
 
 mod agent;
 mod event_loop;
@@ -63,17 +65,15 @@ pub(crate) fn model_id(text: &str) -> ModelId {
     ModelId::parse(text).expect("test model id is provider/model")
 }
 
-pub use event_loop::{EventLoopParams, StartupSessions};
+pub use event_loop::{EventLoopParams, Reloaded, StartupSessions};
 
 pub enum RunOutcome {
     Exit {
         session: Option<(MakimaId, String)>,
         code: i32,
     },
-    Reload {
-        tabs: Vec<MakimaId>,
-        focused: usize,
-    },
+    /// Every tab goes on in a worker that started anew.
+    Reload(Reloaded),
 }
 
 pub fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Result<RunOutcome> {
@@ -87,10 +87,7 @@ pub fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Result<Ru
         eprintln!("Warning: {notice}");
     }
     Ok(match report.exit {
-        components::ExitRequest::Reload => RunOutcome::Reload {
-            tabs: report.tabs.iter().map(|session| session.id).collect(),
-            focused: report.focused,
-        },
+        components::ExitRequest::Reload => RunOutcome::Reload(report.reloaded),
         exit => {
             let session = report.resumable();
             let started = Instant::now();

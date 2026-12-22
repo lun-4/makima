@@ -16,6 +16,7 @@ fn a_blank_tab_prepares_its_saved_model_without_blocking_the_loop() {
         let (reply_tx, reply_rx) = flume::bounded(1);
         let _ui = ForbidStoreCalls::on_this_thread();
         event_loop.handle_session_request(
+            event_loop.focused,
             SessionRequest::New {
                 prompt: None,
                 focus: true,
@@ -50,6 +51,7 @@ fn deleting_the_last_tab_prepares_its_replacement_without_blocking_the_loop() {
         let deleted = event_loop.sessions[0].id();
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.handle_session_request(
+            event_loop.focused,
             SessionRequest::Delete {
                 id: deleted.to_string(),
             },

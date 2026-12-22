@@ -236,10 +236,17 @@ impl Client {
         while let Some(delay) = REDIAL_DELAYS.get(self.redials) {
             self.redials += 1;
             let dialed = or(
-                async {
-                    let _ = self.detached.recv_async().await;
-                    None
-                },
+                or(
+                    async {
+                        let _ = self.detached.recv_async().await;
+                        None
+                    },
+                    async {
+                        dialer.gone().await;
+                        tracing::error!("the worker's process ended");
+                        None
+                    },
+                ),
                 async {
                     Timer::after(*delay).await;
                     Some(dialer.dial().await)

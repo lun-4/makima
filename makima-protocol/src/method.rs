@@ -242,6 +242,9 @@ pub const NOTIFY: &str = "_makima/ui/notify";
 pub const SESSION_RESTORED: &str = "_makima/ui/session/restored";
 /// Client notification: [`SessionClosed`](crate::frontend::SessionClosed).
 pub const SESSION_CLOSED: &str = "_makima/ui/session/closed";
+/// Client notification that passes on what a plugin of another worker reports
+/// to a session of this one: [`SessionNotify`](crate::session::SessionNotify).
+pub const SESSION_NOTIFY: &str = "_makima/session/notify";
 /// Client notification: [`ChatClosed`](crate::frontend::ChatClosed).
 pub const CHAT_CLOSED: &str = "_makima/ui/chat/closed";
 /// Client notification: [`Autocmd`](crate::frontend::Autocmd).

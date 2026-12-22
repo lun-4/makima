@@ -1,6 +1,6 @@
 //! The user's tier overrides, saved in the store across runs.
 
-use makima_providers::{ModelTiers, TierOverrides};
+use makima_providers::{ModelTiers, TierChange, TierOverrides};
 use makima_storage::StateDir;
 use makima_storage::ordered_saves::OrderedSaves;
 use makima_storage::store::settings;
@@ -12,13 +12,14 @@ use tracing::warn;
 
 /// The assignments saved for {dir}, where every later change is saved. A
 /// change is saved off the caller's thread, which may be the UI loop, in
-/// the order the changes were made.
+/// the order the changes were made, and leaves alone what other processes
+/// assigned meanwhile.
 pub fn load(dir: &StateDir) -> ModelTiers {
     let saved = dir.clone();
     let saves = OrderedSaves::default();
-    ModelTiers::new(read_overrides(dir), move |overrides| {
-        let (dir, overrides) = (saved.clone(), overrides.clone());
-        saves.queue(move || write_overrides(&dir, &overrides));
+    ModelTiers::new(read_overrides(dir), move |change| {
+        let (dir, change) = (saved.clone(), change.clone());
+        saves.queue(move || save_change(&dir, &change));
     })
 }
 
@@ -32,10 +33,12 @@ fn read_overrides(dir: &StateDir) -> TierOverrides {
         .unwrap_or_default()
 }
 
-fn write_overrides(dir: &StateDir, overrides: &TierOverrides) {
-    let written = dir
-        .store()
-        .and_then(|store| settings::write_json(store.as_ref(), settings::MODEL_TIERS, overrides));
+fn save_change(dir: &StateDir, change: &TierChange) {
+    let written = dir.store().and_then(|store| {
+        settings::update_json(store.as_ref(), settings::MODEL_TIERS, |overrides| {
+            change.apply(overrides);
+        })
+    });
     if let Err(error) = written {
         warn!(%error, "failed to persist tier overrides");
     }
@@ -127,8 +130,29 @@ mod tests {
         overrides.insert(ModelTier::Strong, model("qwen3"));
         overrides.insert(ModelTier::Medium, model("qwen3"));
         overrides.insert(ModelTier::Weak, model("qwen3:8b"));
-        write_overrides(&dir, &overrides);
+        let store = dir.store().unwrap();
+        settings::write_json(store.as_ref(), settings::MODEL_TIERS, &overrides).unwrap();
 
         assert_eq!(read_overrides(&dir), overrides);
+    }
+
+    /// Every tab has a process of its own, which loaded the tiers on its own.
+    #[test]
+    fn assignments_of_two_processes_are_both_kept() {
+        let tmp = TempDir::new().unwrap();
+        let dir = state(&tmp);
+        let (one, other) = (load(&dir), load(&dir));
+        one.assign(model("a"), ModelTier::Strong);
+        other.assign(model("b"), ModelTier::Weak);
+
+        let expected: TierOverrides = [
+            (ModelTier::Strong, model("a")),
+            (ModelTier::Weak, model("b")),
+        ]
+        .into();
+        let saved = smol::block_on(poll_until(HANG_GUARD, || {
+            (read_overrides(&dir) == expected).then_some(())
+        }));
+        assert!(saved.is_some());
     }
 }

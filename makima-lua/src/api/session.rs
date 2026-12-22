@@ -1,12 +1,14 @@
 //! `makima.session`: host session primitives. Session management round-trips to
 //! the UI event loop, which owns live runtimes and storage. `notify` posts
-//! directly to the agent mailbox so synchronous callbacks can use it.
+//! directly to the agent mailbox so synchronous callbacks can use it, and goes
+//! through the UI only for a session that another worker has open.
 
 use std::sync::Arc;
 
 use makima_agent::SessionMailbox;
 use makima_domain::id::MakimaId;
 use makima_lua_macro::{lua_fn, lua_table};
+use makima_protocol::session::SessionNotify;
 use makima_providers::{Message, ModelSettingsPatch, ThinkingConfig};
 use makima_storage::defaults::DefaultsStore;
 use mlua::{Lua, Result as LuaResult, Value};
@@ -14,6 +16,7 @@ use serde::Deserialize;
 
 use crate::agent_errors::AgentApiError;
 use crate::api::env::host_state_dir;
+use crate::api::ui::view::FrontendViewStore;
 use crate::api::util::command::{SessionRequest, UiAction, ui_json_roundtrip};
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::lua_serde::{error_text, from_lua, from_lua_serde, to_lua};
@@ -311,16 +314,40 @@ async fn new(
 /// @example
 /// makima.session.notify("[monitor] deploy failed", { session = id, wake = true })
 #[lua_fn]
-fn notify(_lua: &Lua, text: String, opts: Value) -> LuaResult<Pair<bool>> {
+fn notify(
+    lua: &Lua,
+    #[ctx] tx: Option<flume::Sender<UiAction>>,
+    text: String,
+    opts: Value,
+) -> LuaResult<Pair<bool>> {
     if text.trim().is_empty() {
         return Ok(err_pair(BLANK_NOTIFY_ERR));
     }
     let opts: NotifyOpts = from_lua(opts)?;
     let session_id = try_pair!(required_session(opts.session));
-    if let Err(error) = SessionMailbox::notify(session_id, text, opts.wake) {
-        return Ok(err_pair(error));
+    let error = match SessionMailbox::open(session_id) {
+        Ok(mailbox) => {
+            mailbox.push(text, opts.wake);
+            return Ok((Some(true), None));
+        }
+        Err(error) => error,
+    };
+    // Another worker has it, which the client reaches. Nobody waits for that,
+    // as a synchronous callback may be asking.
+    if FrontendViewStore::shows_session(lua, session_id)
+        && let Some(tx) = tx
+    {
+        let req = SessionRequest::Notify(SessionNotify {
+            id: session_id,
+            text,
+            wake: opts.wake,
+        });
+        let (reply_tx, _) = flume::bounded(1);
+        if tx.send(UiAction::Session { req, reply_tx }).is_ok() {
+            return Ok((Some(true), None));
+        }
     }
-    Ok((Some(true), None))
+    Ok(err_pair(error))
 }
 
 /// Renames a session, live or stored.
@@ -448,7 +475,7 @@ lua_table! {
     /// changes one session takes it explicitly; `ctx:session_id()` names the
     /// invocation's session.
     "makima.session" => pub(crate) fn create_session_table(tx: Option<flume::Sender<UiAction>>),
-    DOCS [list(tx), list_all(tx), live(tx), read(tx), messages(tx), focus(tx), delete(tx), new(tx), notify(), set_title(tx), set_default_thinking, confirm_default_thinking, saves_defaults]
+    DOCS [list(tx), list_all(tx), live(tx), read(tx), messages(tx), focus(tx), delete(tx), new(tx), notify(tx), set_title(tx), set_default_thinking, confirm_default_thinking, saves_defaults]
 }
 
 #[cfg(test)]
@@ -457,6 +484,7 @@ mod tests {
     use crate::api::env::StateDirOverride;
     use crate::api::util::command::NO_UI_ERR;
 
+    use crate::api::ui::view::{SessionView, ViewSnapshot};
     use crate::session_snapshot::not_live;
     use makima_providers::{ContentBlock, Role};
 
@@ -688,6 +716,45 @@ mod tests {
             .eval()
             .unwrap();
         assert_eq!(not_live, Some(format!("session not live: {id}")));
+    }
+
+    /// The session is open in another tab, whose worker the UI reaches.
+    #[test]
+    fn notify_goes_through_the_ui_to_a_session_of_another_worker() {
+        let id = MakimaId::generate();
+        let (tx, rx) = flume::unbounded::<UiAction>();
+        let lua = lua_with_session(Some(tx));
+        lua.globals().set("session_id", id.to_string()).unwrap();
+        let views = FrontendViewStore::default();
+        views.publish(ViewSnapshot {
+            sessions: vec![Arc::new(SessionView {
+                session_id: id.to_string(),
+                ..SessionView::default()
+            })],
+            agents: Vec::new(),
+        });
+        lua.set_app_data(views);
+
+        let (value, error): (bool, Option<String>) = lua
+            .load("return session.notify('built', { session = session_id, wake = true })")
+            .eval()
+            .unwrap();
+
+        assert!(value);
+        assert_eq!(error, None);
+        let Ok(UiAction::Session {
+            req: SessionRequest::Notify(notify),
+            ..
+        }) = rx.try_recv()
+        else {
+            panic!("expected a notify request");
+        };
+        let expected = SessionNotify {
+            id,
+            text: "built".into(),
+            wake: true,
+        };
+        assert_eq!(notify, expected);
     }
 
     #[test]

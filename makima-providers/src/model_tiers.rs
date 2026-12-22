@@ -12,7 +12,25 @@ use crate::model::ModelTier;
 /// previous holder.
 pub type TierOverrides = BTreeMap<ModelTier, ModelId>;
 
-type Persist = Box<dyn Fn(&TierOverrides) + Send + Sync>;
+/// What the user changed about one tier.
+#[derive(Clone)]
+pub struct TierChange {
+    tier: ModelTier,
+    model: ModelId,
+    assigned: bool,
+}
+
+impl TierChange {
+    pub fn apply(&self, overrides: &mut TierOverrides) {
+        if self.assigned {
+            overrides.insert(self.tier, self.model.clone());
+        } else if overrides.get(&self.tier) == Some(&self.model) {
+            overrides.remove(&self.tier);
+        }
+    }
+}
+
+type Persist = Box<dyn Fn(&TierChange) + Send + Sync>;
 
 /// The user's tier assignments, shared by every clone. Built once per process
 /// and handed to the provider registry; the default value holds no assignment
@@ -30,7 +48,7 @@ impl ModelTiers {
     /// Starts from {overrides} and hands every later change to {persist}.
     pub fn new(
         overrides: TierOverrides,
-        persist: impl Fn(&TierOverrides) + Send + Sync + 'static,
+        persist: impl Fn(&TierChange) + Send + Sync + 'static,
     ) -> Self {
         Self(Arc::new(Shared {
             overrides: RwLock::new(overrides),
@@ -56,31 +74,27 @@ impl ModelTiers {
     }
 
     pub fn assign(&self, model: ModelId, tier: ModelTier) {
-        self.update(|overrides| {
-            overrides.insert(tier, model);
+        self.update(&TierChange {
+            tier,
+            model,
+            assigned: true,
         });
     }
 
     pub fn unassign(&self, model: &ModelId, tier: ModelTier) {
-        self.update(|overrides| unset(overrides, model, tier));
+        self.update(&TierChange {
+            tier,
+            model: model.clone(),
+            assigned: false,
+        });
     }
 
     /// Persisting must never run while holding the lock.
-    fn update(&self, update: impl FnOnce(&mut TierOverrides)) {
-        let snapshot = {
-            let mut overrides = self.0.overrides.write_unpoisoned();
-            update(&mut overrides);
-            overrides.clone()
-        };
+    fn update(&self, change: &TierChange) {
+        change.apply(&mut self.0.overrides.write_unpoisoned());
         if let Some(persist) = &self.0.persist {
-            persist(&snapshot);
+            persist(change);
         }
-    }
-}
-
-fn unset(overrides: &mut TierOverrides, model: &ModelId, tier: ModelTier) {
-    if overrides.get(&tier) == Some(model) {
-        overrides.remove(&tier);
     }
 }
 
@@ -141,7 +155,12 @@ mod tests {
     #[test_case("a", ModelTier::Weak, false ; "mismatched_tier_kept")]
     fn unset_removes_only_a_matching_override(id: &str, tier: ModelTier, removed: bool) {
         let mut overrides = overrides_of(&[(ModelTier::Strong, "a")]);
-        unset(&mut overrides, &model(id), tier);
+        let change = TierChange {
+            tier,
+            model: model(id),
+            assigned: false,
+        };
+        change.apply(&mut overrides);
         assert_eq!(overrides.is_empty(), removed);
     }
 }

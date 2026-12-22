@@ -143,6 +143,9 @@ pub(crate) use queue::{
 use session_state::{ConfigSource, SessionState};
 
 const CANCEL_MSG: &str = "Cancelled.";
+const EXIT_COMMAND: &str = "exit";
+const WORKER_LOST_MSG: &str = "The worker of this session is gone";
+const RESTART_HINT: &str = "Press Enter to go on with the session in a new one";
 pub(crate) const COMPACTION_FAILED: &str = "Compaction failed";
 const FLASH_COPIED: &str = "Copied selection";
 /// Presentation reserved for re-bake replies. They belong to no agent run, so
@@ -534,6 +537,8 @@ pub struct App {
     /// The tab is opening another session in its place; prompts wait in the
     /// input box and move to the new session.
     pub(crate) replacement_pending: bool,
+    /// Enter starts a new worker then; the typed text stays in the input box.
+    worker_lost: bool,
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
     pub(crate) model_policy: Arc<ModelPolicy>,
@@ -657,7 +662,7 @@ impl App {
             task_picker_original: None,
             background_calls: Vec::new(),
             lua_picker: LuaPicker::new(lua_event_handle.clone()),
-            theme_picker: ThemePicker::new(Arc::clone(&theme_provider), lua_event_handle.clone()),
+            theme_picker: ThemePicker::new(Arc::clone(&theme_provider)),
             model_picker: ModelPicker::new(models.clone()),
             model_picker_purpose: ModelPickerPurpose::Session,
             model_picker_target: None,
@@ -743,6 +748,7 @@ impl App {
             message_labels: MessageLabels::new(lua_event_handle.clone()),
             restore_in_progress: false,
             replacement_pending: false,
+            worker_lost: false,
             shell: shell::ShellState::default(),
             ui_config,
             model_policy: Arc::clone(&model_policy),
@@ -2628,6 +2634,13 @@ impl App {
     }
 
     fn handle_chat_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        // Also with nothing typed, which is never submitted.
+        if self.worker_lost
+            && key.code == KeyCode::Enter
+            && self.input_box.buffer.value().trim() != EXIT_COMMAND
+        {
+            return vec![Action::RestartWorker];
+        }
         if self.input_wake_pending {
             return vec![];
         }
@@ -2979,6 +2992,23 @@ impl App {
         }
     }
 
+    /// Tells the user in the transcript that the session goes on only in a new
+    /// worker: nothing that a worker draws, such as a toast, shows any more.
+    pub(crate) fn worker_lost(&mut self, reason: &str) {
+        self.worker_lost = true;
+        self.replacement_pending = false;
+        self.rewind_pending = false;
+        self.plan_approval_pending = false;
+        self.restore_in_progress = false;
+        self.status = Status::Idle;
+        let text = format!("{WORKER_LOST_MSG}: {reason}. {RESTART_HINT}");
+        for chat in &mut self.chats {
+            chat.flush();
+            chat.push(DisplayMessage::new(DisplayRole::Error, text.clone()));
+        }
+        self.pending_dirty |= Dirty::YES;
+    }
+
     /// Says why a session that is on its way in or out takes nothing.
     fn refuses_input(&mut self) -> bool {
         let reason = if self.restore_in_progress {
@@ -3007,7 +3037,7 @@ impl App {
         if self.refuses_input() {
             return vec![];
         }
-        if sub.text.trim() == "exit" {
+        if sub.text.trim() == EXIT_COMMAND {
             self.accept_submission(&sub);
             return self.quit();
         }
@@ -3726,7 +3756,7 @@ impl App {
             FrontendRequest::SetTheme { name } => {
                 let applied = match self.theme_provider.install(&name) {
                     Ok(()) => {
-                        self.theme_provider.persist(&name, &self.lua_event_handle);
+                        self.theme_provider.persist(&name);
                         self.notify(Notice::info(format!("{THEME_APPLIED_PREFIX}: {name}")));
                         true
                     }

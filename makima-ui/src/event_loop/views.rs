@@ -60,14 +60,13 @@ impl EventLoop<'_> {
     }
 
     /// Rebuilds the views of the runtimes an update, tick or drawn frame left
-    /// dirty, and publishes only if one changed. The host fires the event of
-    /// each view that changed.
+    /// dirty, and publishes them to every worker if one changed. Its host fires
+    /// the event of each view that changed.
     pub(super) fn publish_views(&mut self) {
         let focused = self.sessions[self.focused].id();
         if self.views.focused.replace(focused) != Some(focused) {
             self.mark_views_dirty();
         }
-        let handle = &self.ctx.lua_event_handle;
         let sessions = &mut self.sessions;
         let views = &mut self.views;
         let closed: Vec<(MakimaId, Vec<AgentId>)> = views
@@ -87,13 +86,27 @@ impl EventLoop<'_> {
             views
                 .sessions
                 .sort_by_key(|published| sessions.iter().position(|rt| rt.id() == published.id));
-            handle.publish_views(views.snapshot());
         }
-        for agent in views.closed_chats.drain(..) {
-            handle.chat_closed(agent);
-        }
-        for (session, agents) in closed {
-            handle.session_closed(session.to_string(), agents);
+        let closed_chats = mem::take(&mut views.closed_chats);
+        for (index, runtime) in sessions.iter().enumerate() {
+            let worker = &runtime.ctx.worker;
+            let mut before = sessions[..index].iter();
+            if before.any(|earlier| earlier.ctx.worker.is_same(worker)) {
+                continue;
+            }
+            let port = &runtime.app.lua_event_handle;
+            if changed {
+                port.publish_views(views.snapshot(|id| {
+                    let session = sessions.iter().find(|rt| rt.id() == id);
+                    session.is_some_and(|rt| rt.ctx.worker.is_same(worker))
+                }));
+            }
+            for agent in &closed_chats {
+                port.chat_closed(*agent);
+            }
+            for (session, agents) in &closed {
+                port.session_closed(session.to_string(), agents.clone());
+            }
         }
     }
 
@@ -179,7 +192,8 @@ impl PublishedViews {
         changed
     }
 
-    fn snapshot(&self) -> Vec<FrontendSession> {
+    /// Every session, for a worker that knows the agents of {its_own} only.
+    fn snapshot(&self, its_own: impl Fn(MakimaId) -> bool) -> Vec<FrontendSession> {
         self.sessions
             .iter()
             .map(|published| FrontendSession {
@@ -187,6 +201,7 @@ impl PublishedViews {
                 agents: published
                     .agents
                     .iter()
+                    .filter(|_| its_own(published.id))
                     .map(|agent| Arc::clone(&agent.view))
                     .collect(),
             })

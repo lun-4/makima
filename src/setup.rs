@@ -9,9 +9,12 @@ use makima_providers::{ModelId, ProviderRegistry};
 use makima_storage::StateDir;
 use makima_storage::defaults::DefaultsStore;
 
+/// {explicit} goes before the saved model, and {beside}, the one the user looks
+/// at, before the configured default.
 pub fn resolve_model(
     providers: &ProviderRegistry,
     explicit: Option<&ModelId>,
+    beside: Option<&ModelId>,
     provider_config: &makima_config::ProviderConfig,
     storage: &StateDir,
 ) -> Result<Model> {
@@ -34,6 +37,11 @@ pub fn resolve_model(
             model = %saved,
             "saved model unavailable or disallowed, falling back to default"
         );
+    }
+    if let Some(model) = beside.filter(|model| policy.allows(model))
+        && let Ok(model) = providers.model(model)
+    {
+        return Ok(model);
     }
     if let Some(text) = provider_config.default_model.as_deref() {
         let model = ModelId::parse(text)

@@ -63,8 +63,8 @@ use super::shown::advance;
 use super::splash::{SplashScreen, painted};
 use super::surface::{AttachedRenderer, Pushed, any_changed};
 use super::{
-    HostEnd, Tasks, UNKNOWN_SESSION, encode_error, encode_notification, encode_result, next_done,
-    unknown_method,
+    HostEnd, Leaving, Tasks, UNKNOWN_SESSION, encode_error, encode_notification, encode_result,
+    next_done, unknown_method,
 };
 #[cfg(test)]
 use super::{LOOPBACK_CLIENT, LOOPBACK_NAME};
@@ -115,6 +115,10 @@ pub(super) struct Worker {
     toasts: ToastReader,
     /// While there is a client.
     renderer: Option<AttachedRenderer>,
+    /// `None` for a worker that whoever holds it ends.
+    leaving: Option<Leaving>,
+    /// Since when no client is there.
+    alone_since: Instant,
 }
 
 /// One client, and what the worker does for it alone. Dropping it ends that.
@@ -213,6 +217,8 @@ enum FeedOrder {
 enum Wake {
     Action(UiAction),
     HostGone,
+    /// Whoever started the worker is gone, or no client came back.
+    Leave,
     Attached(Connection),
     NoMoreClients,
     Client(usize, ClientWake),
@@ -348,7 +354,14 @@ impl Worker {
             ask_feeds: Tasks::new(),
             toasts,
             renderer: None,
+            leaving: None,
+            alone_since: Instant::now(),
         }
+    }
+
+    pub(super) fn leaving(mut self, leaving: Option<Leaving>) -> Self {
+        self.leaving = leaving;
+        self
     }
 
     /// One client, whose lines a test reads and writes itself.
@@ -384,7 +397,7 @@ impl Worker {
             match self.next_wake().await {
                 Wake::Attached(connection) => self.attach(connection),
                 Wake::NoMoreClients => self.connections = None,
-                Wake::HostGone => break,
+                Wake::HostGone | Wake::Leave => break,
                 Wake::Client(index, wake) => {
                     // The others get their turn first.
                     let client = self.clients.remove(index);
@@ -466,9 +479,33 @@ impl Worker {
             usage,
             edits,
             bridge,
+            leaving,
+            alone_since,
             ..
         } = self;
-        or(
+        let alone = clients.is_empty().then_some(*alone_since);
+        let leave = or(
+            async {
+                match (&*leaving, alone) {
+                    (Some(_), Some(_)) if sessions.has_shut_down() => {}
+                    (Some(Leaving { alone_for, .. }), Some(since)) => {
+                        Timer::at(since + *alone_for).await;
+                    }
+                    _ => pending().await,
+                }
+                Wake::Leave
+            },
+            async {
+                match &*leaving {
+                    Some(Leaving { now, .. }) => {
+                        let _ = now.recv_async().await;
+                        Wake::Leave
+                    }
+                    None => pending().await,
+                }
+            },
+        );
+        let work = or(
             or(
                 async {
                     match connections {
@@ -510,8 +547,9 @@ impl Worker {
                     ),
                 ),
             ),
-        )
-        .await
+        );
+        // A worker that never runs out of work still leaves.
+        or(leave, work).await
     }
 
     /// Shows a new client everything that is not about one session.
@@ -551,6 +589,7 @@ impl Worker {
         self.asks.leave(id);
         if self.clients.is_empty() {
             self.renderer = None;
+            self.alone_since = Instant::now();
         }
         if self.active == Some(id) {
             let next = self.clients.iter().max_by_key(|client| client.activity);

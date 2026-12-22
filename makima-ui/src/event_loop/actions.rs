@@ -6,8 +6,8 @@ use makima_lua::{AgentLifecycle, ConfigureChange, KeymapTarget, RewindResult, Sa
 use crate::app::shell::ShellEvent;
 use crate::app::{Notice, RESTORE_IN_PROGRESS};
 use crate::command_runtime::CLOSED_TARGET_ERR;
-use crate::components::Action;
 use crate::components::input::Submission;
+use crate::components::{Action, SessionReplacementKind};
 
 use crate::terminal;
 use ratatui::DefaultTerminal;
@@ -263,7 +263,8 @@ impl EventLoop<'_> {
                     .assign_tier(model, tier, false);
             }
             Action::ToggleMcp(server_name, enabled) => {
-                self.ctx.lua_event_handle.toggle_mcp(server_name, enabled);
+                let port = &self.sessions[idx].app.lua_event_handle;
+                port.toggle_mcp(server_name, enabled);
             }
             Action::ShellCommand {
                 submission,
@@ -314,10 +315,14 @@ impl EventLoop<'_> {
             Action::Suspend => self.hand_off_terminal(terminal::suspend),
             Action::Bell => terminal::ring_bell(),
             Action::RefreshModels => {
-                let session = self.sessions[self.focused].id().to_string();
-                self.ctx.lua_event_handle.refresh_models(session);
+                let runtime = &self.sessions[idx];
+                let session = runtime.id().to_string();
+                runtime.app.lua_event_handle.refresh_models(session);
             }
             Action::ManualExit => self.sessions[idx].notifications.on_manual_exit(),
+            Action::RestartWorker => {
+                self.request_replacement(idx, SessionReplacementKind::Restarted);
+            }
         }
     }
 

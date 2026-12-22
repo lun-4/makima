@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use futures::future::LocalBoxFuture;
 #[cfg(debug_assertions)]
 use makima_agent::EventSender;
-use makima_agent::{AgentEvent, AgentId, AgentRef};
+use makima_agent::{AgentEvent, AgentId, AgentRef, SessionMailbox};
 use makima_config::ClockFormat;
 use makima_domain::LockExt;
 use makima_protocol::files::FilesCancel;
@@ -24,8 +24,8 @@ use makima_protocol::mcp::McpToggle;
 use makima_protocol::method::{
     APPEARANCE, AUTOCMD, BAR_CLICK, CHAT_CLOSED, CLOCK_FORMAT, FILES_CANCEL, KEYMAP_PRESS,
     MCP_TOGGLE, MESSAGE_LABEL, MODELS_REFRESH, NOTIFY, PICKER_EVENT, PLAN_EDIT, REFERENCES_EXPAND,
-    REFERENCES_LIST, SESSION_ACTIVATE, SESSION_CLOSED, SESSION_RESTORED, SYNC, TOAST_EVENT,
-    TOOL_BODY, TOOL_CLICK, VERSION, VIEWS,
+    REFERENCES_LIST, SESSION_ACTIVATE, SESSION_CLOSED, SESSION_NOTIFY, SESSION_RESTORED, SYNC,
+    TOAST_EVENT, TOOL_BODY, TOOL_CLICK, VERSION, VIEWS,
 };
 use makima_protocol::plan::PlanEditParams;
 use makima_protocol::reference::{
@@ -35,6 +35,7 @@ use makima_protocol::rpc::{
     CodecError, INTERNAL_ERROR, INVALID_PARAMS, Message, Notification, Request as RpcRequest,
     RequestId, Response, RpcError,
 };
+use makima_protocol::session::SessionNotify;
 use makima_protocol::status::{BarClick, ToastEventParams};
 use makima_protocol::subscribe::{SessionParams, SubscribeResult};
 use makima_protocol::tool::{Appearance, ToolBody, ToolBodyParams, ToolClick, ToolRedrawn};
@@ -118,6 +119,7 @@ pub(super) enum HostCall {
         session_id: String,
     },
     CancelWalk(FilesCancel),
+    SessionNotify(SessionNotify),
 }
 
 /// A click on a tool call.
@@ -334,6 +336,7 @@ impl HostCall {
                 encode_notification(MODELS_REFRESH, &SessionParams { session_id })
             }
             Self::CancelWalk(cancel) => encode_notification(FILES_CANCEL, &cancel),
+            Self::SessionNotify(notify) => encode_notification(SESSION_NOTIFY, &notify),
         }
     }
 
@@ -367,6 +370,7 @@ impl HostCall {
                 Self::SessionRestored { session_id }
             }
             APPEARANCE => Self::Appearance(from_value(params)?),
+            SESSION_NOTIFY => Self::SessionNotify(from_value(params)?),
             TOOL_CLICK => {
                 let ToolClick {
                     id,
@@ -684,6 +688,11 @@ impl HostBridge {
             HostCall::RefreshModels { session_id } => {
                 if let Err(error) = self.sessions.refresh_models(&session_id) {
                     tracing::warn!(%error, session_id, "models were not looked for again");
+                }
+            }
+            HostCall::SessionNotify(SessionNotify { id, text, wake }) => {
+                if let Err(error) = SessionMailbox::notify(id, text, wake) {
+                    tracing::warn!(%error, "a report of another tab was dropped");
                 }
             }
             HostCall::CancelWalk(FilesCancel { walk }) => {

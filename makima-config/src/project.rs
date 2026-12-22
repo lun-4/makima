@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use makima_storage::StateDir;
 use makima_storage::paths::{canonicalize_clean, home};
 use makima_storage::trusted_folders::{CanonicalFolder, TrustDecision, TrustedFolders};
+use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 use tracing::warn;
 
@@ -37,7 +38,7 @@ const REJECTION_NOT_SAVED: &str = "folder rejection was not saved";
 /// `config.toml` is deliberately absent. Makima stopped reading it, so it can do
 /// nothing, and asking about a file that has no powers is a question with no
 /// honest answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, VariantArray)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, VariantArray, Serialize, Deserialize)]
 pub enum GatedFile {
     Env,
     Permissions,
@@ -160,7 +161,7 @@ impl ProjectConfig {
 /// The question a folder poses, and the only thing an answer is recorded
 /// against. Passing it whole rather than loose arguments is what keeps a
 /// recorded yes covering exactly the file kinds the user was shown.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustQuestion {
     pub folder: CanonicalFolder,
     /// The kinds present now; what a yes is recorded against.
@@ -256,7 +257,7 @@ impl TrustState {
 /// The three answers the card offers. "Not now" is a no that records nothing,
 /// not a session grant: `--trust` stays the only way to load project config
 /// without writing a decision down.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrustAnswer {
     Trust,
     NotNow,

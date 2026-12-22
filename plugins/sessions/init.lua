@@ -598,16 +598,13 @@ end
 -- A background agent flipping state deserves a heads-up even with the picker
 -- closed, so the flash names the session and where to find it. The open
 -- board refreshes on the next tick of its recv loop.
-local last_status = {}
 makima.api.create_autocmd("SessionStatusChanged", {
   callback = function(ev)
     local d = ev.data or {}
-    local prev = last_status[d.session_id]
-    last_status[d.session_id] = d.status
     if not d.focused then
       if d.status == "needs_input" then
         makima.notify("◆ " .. d.title .. " needs input · /sessions")
-      elseif d.status == "idle" and prev == "working" then
+      elseif d.status == "idle" and d.previous == "working" then
         makima.notify("✓ " .. d.title .. " finished · /sessions")
       end
     end

@@ -59,12 +59,14 @@ impl EventLoop<'_> {
         }
     }
 
+    /// Answers {req} of a plugin in the worker of the tab at {idx}.
     pub(super) fn handle_session_request(
         &mut self,
+        idx: usize,
         req: SessionRequest,
         reply_tx: flume::Sender<UiReply>,
     ) {
-        if let Some(reply) = self.session_request(req, &reply_tx) {
+        if let Some(reply) = self.session_request(idx, req, &reply_tx) {
             let _ = reply_tx.send(reply);
         }
     }
@@ -74,16 +76,17 @@ impl EventLoop<'_> {
     /// in the background too.
     fn session_request(
         &mut self,
+        idx: usize,
         req: SessionRequest,
         reply_tx: &flume::Sender<UiReply>,
     ) -> Option<UiReply> {
         match req {
             SessionRequest::List => {
-                self.list_sessions(false, reply_tx.clone());
+                self.list_sessions(idx, false, reply_tx.clone());
                 None
             }
             SessionRequest::ListAll => {
-                self.list_sessions(true, reply_tx.clone());
+                self.list_sessions(idx, true, reply_tx.clone());
                 None
             }
             SessionRequest::Delete { id } => {
@@ -101,14 +104,20 @@ impl EventLoop<'_> {
                     });
                     return None;
                 }
-                if let Some(idx) = self.position(id) {
-                    drop(self.remove_runtime(idx));
+                let open = self.position(id);
+                // The worker that has it open holds its lease.
+                let by = open.filter(|open| !self.sessions[*open].worker_lost);
+                let by = &self.sessions[by.unwrap_or(idx)];
+                let (port, worker) = (by.app.lua_event_handle.clone(), by.ctx.worker.clone());
+                if let Some(open) = open {
+                    drop(self.remove_runtime(open));
                 }
-                let deleted = self.ctx.lua_event_handle.delete_session(id);
+                let deleted = port.delete_session(id);
                 let reply_tx = reply_tx.clone();
                 smol::spawn(async move {
                     let deleted = deleted.await.map(|()| json!(true));
                     let _ = reply_tx.send(deleted.map_err(|refusal| refusal.message));
+                    drop(worker);
                 })
                 .detach();
                 None
@@ -161,7 +170,7 @@ impl EventLoop<'_> {
                     Err(error) => return Some(Err(error)),
                 };
                 let Some(i) = self.position(id) else {
-                    self.set_stored_title(id, title, reply_tx);
+                    self.set_stored_title(idx, id, title, reply_tx);
                     return None;
                 };
                 let runtime = &mut self.sessions[i];
@@ -171,12 +180,28 @@ impl EventLoop<'_> {
                 runtime.app.set_title(title);
                 Some(Ok(json!(true)))
             }
+            SessionRequest::Notify(notify) => Some(
+                self.position(notify.id)
+                    .map(|i| {
+                        let port = &self.sessions[i].app.lua_event_handle;
+                        port.notify_session(notify);
+                        json!(true)
+                    })
+                    .ok_or_else(|| NOT_LIVE_ERR.into()),
+            ),
         }
     }
 
-    /// Has the worker retitle a session no tab holds.
-    fn set_stored_title(&self, id: MakimaId, title: String, reply_tx: &flume::Sender<UiReply>) {
-        let titled = self.ctx.lua_event_handle.retitle_session(id, title);
+    /// Has the worker of the tab at {idx} retitle a session no tab holds.
+    fn set_stored_title(
+        &self,
+        idx: usize,
+        id: MakimaId,
+        title: String,
+        reply_tx: &flume::Sender<UiReply>,
+    ) {
+        let port = &self.sessions[idx].app.lua_event_handle;
+        let titled = port.retitle_session(id, title);
         let reply_tx = reply_tx.clone();
         let internal_tx = self.internal_tx.clone();
         smol::spawn(async move {

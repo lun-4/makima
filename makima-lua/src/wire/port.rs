@@ -20,6 +20,7 @@ use makima_protocol::mcp::McpToggle;
 use makima_protocol::method::FILES_LIST;
 use makima_protocol::mode::ModeList;
 use makima_protocol::plan::PlanEditParams;
+use makima_protocol::session::SessionNotify;
 use makima_protocol::splash::SplashShow;
 use serde_json::Value;
 
@@ -185,8 +186,9 @@ pub(super) enum PortMessage {
 }
 
 impl LuaPort {
+    /// The same port for a fixture that stands in for the live host.
     #[cfg(debug_assertions)]
-    pub(super) fn knowing(self, shared: EventHandle, sessions: SessionHost) -> Self {
+    pub fn knowing(self, shared: EventHandle, sessions: SessionHost) -> Self {
         Self {
             shared,
             sessions,
@@ -322,6 +324,11 @@ impl LuaPort {
     /// Lets the agents of a session that this client shows by now run.
     pub fn activate_session(&self, session_id: String) {
         self.call(HostCall::Activate { session_id });
+    }
+
+    /// Passes on what a plugin of another worker reports to a session here.
+    pub fn notify_session(&self, notify: SessionNotify) {
+        self.call(HostCall::SessionNotify(notify));
     }
 
     pub fn toggle_mcp(&self, server: String, enabled: bool) {

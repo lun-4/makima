@@ -2,7 +2,7 @@
 
 use makima_config::project;
 use makima_protocol::state::{StateGetParams, StateSetParams, StateValue};
-use makima_storage::{StateDir, input_history, model, theme};
+use makima_storage::{StateDir, input_history, model};
 
 use super::{Refusal, SessionHost};
 
@@ -87,9 +87,6 @@ fn write(state: &StateDir, params: StateSetParams) -> Result<(), String> {
         }
         StateSetParams::PushRecentModel { model } => {
             model::push_recent(state, &model).map_err(|error| error.to_string())
-        }
-        StateSetParams::Theme { name } => {
-            theme::persist_theme_name(state, &name).map_err(|error| error.to_string())
         }
         StateSetParams::Trust { folder, files } => project::grant_named(state, &folder, &files),
     }
