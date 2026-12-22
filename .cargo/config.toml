@@ -2,3 +2,10 @@
 # which rustc's `-nodefaultlibs` musl link would otherwise drop.
 [target.aarch64-unknown-linux-musl]
 rustflags = ["-C", "link-arg=-lgcc"]
+
+# `cargo run` sets CARGO_PKG_VERSION for makima, and every shell command makima
+# runs inherits it. rustls-ffi's build script depends on that variable, so a
+# build from inside makima and one from a plain shell would each rebuild it and
+# everything above it.
+[target.'cfg(unix)']
+runner = ["env", "-u", "CARGO_PKG_VERSION"]
