@@ -32,7 +32,7 @@ pub enum SearchAction {
     Consumed,
     Navigate,
     Select(usize),
-    Close(Option<(u16, bool)>),
+    Close(Option<(u32, bool)>),
 }
 
 pub struct SearchModal {
@@ -40,7 +40,7 @@ pub struct SearchModal {
     publication: Published<String, Vec<SearchMatch>>,
     viewport: ListViewport,
     open: bool,
-    saved_scroll: Option<(u16, bool)>,
+    saved_scroll: Option<(u32, bool)>,
     scrollbar_hit: Option<ScrollbarHit>,
     row_hits: Vec<(Rect, usize)>,
     popup: Rect,
@@ -68,7 +68,7 @@ impl SearchModal {
         self.publication.value().map_or(&[], Vec::as_slice)
     }
 
-    pub fn open(&mut self, scroll_top: u16, auto_scroll: bool) {
+    pub fn open(&mut self, scroll_top: u32, auto_scroll: bool) {
         self.reset();
         self.open = true;
         self.saved_scroll = Some((scroll_top, auto_scroll));

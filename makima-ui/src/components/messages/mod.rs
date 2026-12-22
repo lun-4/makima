@@ -19,7 +19,7 @@ use super::tool_display::{
 };
 use super::{
     AGENT_LINK, DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER, LabelOrigin, ToolRole, ToolStatus,
-    apply_scroll_delta, code_view::SectionFlags,
+    code_view::SectionFlags,
 };
 use crate::animation::spinner_str;
 use crate::components::keybindings::key;
@@ -87,13 +87,13 @@ pub struct MessagesPanel {
     pub streaming_thinking: StreamingContent,
     pub streaming_text: StreamingContent,
     started_at: Instant,
-    scroll_top: u16,
+    scroll_top: u32,
     auto_scroll: bool,
     viewport_height: u16,
     /// Columns the text wraps to, without the gutter and the scrollbar.
     viewport_width: u16,
     cache: SegmentCache,
-    last_total_lines: u16,
+    last_total_lines: u32,
     scrollbar_hit: Option<ScrollbarHit>,
     hl_worker: RenderWorker,
     image_picker: Option<Picker>,
@@ -124,7 +124,7 @@ pub struct MessagesPanel {
     thinking_lines: i64,
     default_thinking_collapsed: bool,
     thinking_collapsed: bool,
-    streaming_thinking_height: u16,
+    streaming_thinking_height: u32,
     clock_format: ClockFormat,
     latest_version: LatestVersion,
     /// Last-seen reported latest version; drives the Lua-side version store and
@@ -180,7 +180,7 @@ impl MessagesPanel {
                 ms,
             ),
             started_at: Instant::now(),
-            scroll_top: u16::MAX,
+            scroll_top: 0,
             auto_scroll: true,
             viewport_height: 24,
             viewport_width: crossterm::terminal::size()
@@ -754,12 +754,12 @@ impl MessagesPanel {
     }
 
     pub fn scroll(&mut self, delta: i32) {
-        self.set_scroll_top(apply_scroll_delta(self.scroll_top, delta));
+        self.set_scroll_top(self.scroll_top.saturating_sub_signed(delta));
     }
 
     /// Always unpins, and the next `view` re-pins if this lands on the
     /// bottom line.
-    pub fn set_scroll_top(&mut self, top: u16) {
+    pub fn set_scroll_top(&mut self, top: u32) {
         self.scroll_top = top.min(self.max_scroll());
         self.auto_scroll = false;
     }
@@ -794,13 +794,12 @@ impl MessagesPanel {
             .segments()
             .iter()
             .take(segment_index)
-            .map(|s| s.height(width) as u32)
-            .sum::<u32>()
-            .min(u16::MAX as u32) as u16;
+            .map(|s| s.height(width))
+            .sum();
         self.set_scroll_top(offset);
     }
 
-    pub fn restore_scroll(&mut self, scroll_top: u16, auto_scroll: bool) {
+    pub fn restore_scroll(&mut self, scroll_top: u32, auto_scroll: bool) {
         self.scroll_top = scroll_top;
         self.auto_scroll = auto_scroll;
     }
@@ -817,11 +816,18 @@ impl MessagesPanel {
         self.accent.set(color);
     }
 
+    /// The document row drawn at screen row {row}. A restored offset can lie
+    /// past the end until the next `view`.
+    fn doc_row(&self, row: u16, area: Rect) -> u32 {
+        self.scroll_top
+            .saturating_add(row.saturating_sub(area.y).into())
+    }
+
     pub fn message_at_row(&self, row: u16, area: Rect) -> Option<&DisplayMessage> {
         if row < area.y || row >= area.bottom() {
             return None;
         }
-        let doc_row = u32::from(row - area.y) + u32::from(self.scroll_top);
+        let doc_row = self.doc_row(row, area);
         let (_, segment, _) = self.cache.segment_at_row(doc_row, self.viewport_width)?;
         self.messages.get(segment.msg_index?)
     }
@@ -830,12 +836,11 @@ impl MessagesPanel {
         if row < area.y || row >= area.bottom() {
             return None;
         }
-        let doc_row = u32::from(row - area.y) + u32::from(self.scroll_top);
+        let doc_row = self.doc_row(row, area);
         let (_, segment, start) = self.cache.segment_at_row(doc_row, self.viewport_width)?;
         let message = self.messages.get(segment.msg_index?)?;
         let agent = message.result_agent?;
-        let rel = u16::try_from(doc_row - start).ok()?;
-        let line = segment.source_line_at(rel, self.viewport_width)?;
+        let line = segment.source_line_at(doc_row - start, self.viewport_width)?;
         (line + 1 == segment.lines().len()).then_some(agent)
     }
 
@@ -845,13 +850,12 @@ impl MessagesPanel {
         if row < area.y || row >= area.bottom() {
             return None;
         }
-        let doc_row = u32::from(row - area.y) + u32::from(self.scroll_top);
+        let doc_row = self.doc_row(row, area);
         let (_, segment, start) = self.cache.segment_at_row(doc_row, self.viewport_width)?;
         let Some(tool_id) = segment.tool_id.as_deref() else {
             return self.messages.get(segment.msg_index?)?.agent_link;
         };
-        let rel = u16::try_from(doc_row - start).ok()?;
-        if segment.source_line_at(rel, self.viewport_width) != Some(0) {
+        if segment.source_line_at(doc_row - start, self.viewport_width) != Some(0) {
             return None;
         }
         self.messages
@@ -864,7 +868,7 @@ impl MessagesPanel {
         if area.height == 0 {
             return false;
         }
-        let doc_row = (row.saturating_sub(area.y)) as u32 + self.scroll_top as u32;
+        let doc_row = self.doc_row(row, area);
         let width = self.viewport_width;
         // Both fallbacks toggle thinking: a row past the cached segments
         // belongs to the still-streaming indicator, and a segment without a
@@ -872,7 +876,7 @@ impl MessagesPanel {
         let Some((seg_idx, seg, seg_start)) = self.cache.segment_at_row(doc_row, width) else {
             return self.try_toggle_collapsed_thinking(doc_row, width);
         };
-        let rel = u16::try_from(doc_row - seg_start).unwrap_or(u16::MAX);
+        let rel = doc_row - seg_start;
         if !seg.images.is_empty() && rel >= seg.text_height(width) {
             return false;
         }
@@ -886,7 +890,7 @@ impl MessagesPanel {
                 let expanding = !msg.result_expanded;
                 msg.result_expanded = expanding;
                 let lines = build_message_lines(msg, width);
-                let anchor = self.cache.anchor_at(u32::from(self.scroll_top), width);
+                let anchor = self.cache.anchor_at(self.scroll_top, width);
                 let Some(seg) = self.cache.get_mut(seg_idx) else {
                     return false;
                 };
@@ -897,15 +901,14 @@ impl MessagesPanel {
                     && !expanding
                     && rel > 0
                 {
-                    self.scroll_top = seg_start.min(u32::from(u16::MAX)) as u16;
+                    self.scroll_top = seg_start;
                 }
-                let total = u32::from(self.last_total_lines)
-                    .saturating_sub(u32::from(old_height))
-                    .saturating_add(u32::from(new_height));
+                let total = self
+                    .last_total_lines
+                    .saturating_sub(old_height)
+                    .saturating_add(new_height);
                 let max_scroll = total.saturating_sub(u32::from(self.viewport_height));
-                if u32::from(self.scroll_top) < max_scroll
-                    && (new_height > old_height || !expanding)
-                {
+                if self.scroll_top < max_scroll && (new_height > old_height || !expanding) {
                     self.auto_scroll = false;
                 }
                 return true;
@@ -914,7 +917,6 @@ impl MessagesPanel {
         };
 
         if self.has_snapshot(tool_id) {
-            let rel = u16::try_from(doc_row - seg_start).unwrap_or(u16::MAX);
             let buf_row = seg.source_line_at(rel, width).map_or(0, |l| seg.buf_row(l));
             if self.tool_in_progress(tool_id) {
                 self.lua_event_handle
@@ -1250,7 +1252,7 @@ impl MessagesPanel {
 
         let cached_count = self.cache.len();
         let spacer_lines: [Line<'static>; 1] = [Line::default()];
-        let mut streaming_heights: Vec<u16> = Vec::new();
+        let mut streaming_heights: Vec<u32> = Vec::new();
 
         let thinking_collapsed = self.streaming_thinking_collapsed();
         let collapsed_thinking_lines = if thinking_collapsed {
@@ -1284,7 +1286,7 @@ impl MessagesPanel {
             streaming_heights.push(crate::wrap::total_rows(lines, width));
         }
 
-        let streaming_sum: u32 = streaming_heights.iter().map(|&h| h as u32).sum();
+        let streaming_sum: u32 = streaming_heights.iter().sum();
         // The reflow window is picked from `scroll_top` and the bottom pin,
         // and the reflow changes the heights both are derived from: resolve
         // before to aim the window, and after to place the result.
@@ -1297,7 +1299,7 @@ impl MessagesPanel {
 
         let first_drawn = self
             .cache
-            .segment_at_row(self.scroll_top as u32, width)
+            .segment_at_row(self.scroll_top, width)
             .map(|(idx, _, _)| idx)
             .unwrap_or(0);
         let mut last_drawn = first_drawn;
@@ -1390,22 +1392,23 @@ impl MessagesPanel {
             );
         }
 
-        self.scrollbar_hit = if total_lines > area.height {
+        self.scrollbar_hit = if total_lines > area.height.into() {
             render_vertical_scrollbar(frame, area, total_lines, self.scroll_top)
         } else {
             None
         };
     }
 
-    fn max_scroll(&self) -> u16 {
-        self.last_total_lines.saturating_sub(self.viewport_height)
+    fn max_scroll(&self) -> u32 {
+        self.last_total_lines
+            .saturating_sub(self.viewport_height.into())
     }
 
-    pub fn scroll_top(&self) -> u16 {
+    pub fn scroll_top(&self) -> u32 {
         self.scroll_top
     }
 
-    pub fn scroll_to_line(&mut self, line: u16) {
+    pub fn scroll_to_line(&mut self, line: u32) {
         self.set_scroll_top(line);
     }
 
@@ -1413,7 +1416,7 @@ impl MessagesPanel {
         self.scrollbar_hit
     }
 
-    pub fn content_len(&self) -> u16 {
+    pub fn content_len(&self) -> u32 {
         self.last_total_lines
     }
 
@@ -1430,7 +1433,7 @@ impl MessagesPanel {
     }
 
     #[cfg(test)]
-    pub fn segment_heights(&self) -> Vec<u16> {
+    pub fn segment_heights(&self) -> Vec<u32> {
         let width = self.viewport_width;
         self.cache
             .segments()
@@ -1788,9 +1791,7 @@ impl MessagesPanel {
         let cached_height = self.cache.total_height(width);
         let spacer = if self.cache.len() > 0 { 1 } else { 0 };
         let thinking_start = cached_height + spacer;
-        if doc_row >= thinking_start
-            && doc_row < thinking_start + u32::from(self.streaming_thinking_height)
-        {
+        if doc_row >= thinking_start && doc_row < thinking_start + self.streaming_thinking_height {
             self.thinking_collapsed = !self.thinking_collapsed;
             self.anchor_thinking_click(thinking_start);
             return true;
@@ -1799,7 +1800,7 @@ impl MessagesPanel {
     }
 
     fn anchor_thinking_click(&mut self, start: u32) {
-        self.scroll_top = self.scroll_top.min(start.min(u32::from(u16::MAX)) as u16);
+        self.scroll_top = self.scroll_top.min(start);
         self.auto_scroll = false;
     }
 
@@ -1971,11 +1972,10 @@ impl MessagesPanel {
 
     /// Clamps `scroll_top` against the document height and applies the bottom
     /// pin, returning the total the scrollbar draws from.
-    fn resolve_scroll(&mut self, width: u16, streaming_sum: u32, has_selection: bool) -> u16 {
-        let total_lines: u16 =
-            (self.cache.total_height(width) + streaming_sum).min(u16::MAX as u32) as u16;
+    fn resolve_scroll(&mut self, width: u16, streaming_sum: u32, has_selection: bool) -> u32 {
+        let total_lines = self.cache.total_height(width) + streaming_sum;
         self.last_total_lines = total_lines;
-        let max_scroll = total_lines.saturating_sub(self.viewport_height);
+        let max_scroll = total_lines.saturating_sub(self.viewport_height.into());
         self.scroll_top = self.scroll_top.min(max_scroll);
         if !has_selection {
             if self.scroll_top >= max_scroll {
@@ -2002,7 +2002,7 @@ impl MessagesPanel {
         // that is exactly when the viewport is the document tail.
         let pinned_to_bottom = self.auto_scroll && !has_selection;
         let anchor = (!pinned_to_bottom)
-            .then(|| self.cache.anchor_at(self.scroll_top as u32, width))
+            .then(|| self.cache.anchor_at(self.scroll_top, width))
             .flatten();
         let viewport = self.viewport_height as u32;
         let margin = viewport.saturating_mul(REFLOW_MARGIN_VIEWPORTS);
@@ -2015,7 +2015,7 @@ impl MessagesPanel {
         // covering the viewport; counting from the segment's start instead
         // leaves stale segments on screen whenever `rel` exceeds the margin.
         let (start, above, below) = match anchor {
-            Some((i, rel)) => (i, margin, below.saturating_add(rel as u32)),
+            Some((i, rel)) => (i, margin, below.saturating_add(rel)),
             None => (self.cache.len().saturating_sub(1), below, below),
         };
         let len_before = self.cache.len();
@@ -2038,7 +2038,7 @@ impl MessagesPanel {
         if let Some(anchor) = anchor
             && self.cache.len() == len_before
         {
-            self.scroll_top = self.cache.anchor_offset(anchor, width).min(u16::MAX as u32) as u16;
+            self.scroll_top = self.cache.anchor_offset(anchor, width);
         }
     }
 
@@ -2050,9 +2050,7 @@ impl MessagesPanel {
         if self.cache.get(seg_idx).is_some_and(|s| s.stale) {
             self.reflow_segment(seg_idx, width);
         }
-        self.cache
-            .get(seg_idx)
-            .map_or(0, |s| s.height(width) as u32)
+        self.cache.get(seg_idx).map_or(0, |s| s.height(width))
     }
 
     fn reflow_segment(&mut self, seg_idx: usize, width: u16) {

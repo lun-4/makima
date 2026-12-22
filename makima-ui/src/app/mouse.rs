@@ -68,7 +68,7 @@ impl MiddleScroll {
 pub(super) struct ScrollDrag {
     pub(super) owner: ScrollOwner,
     pub(super) area: Rect,
-    pub(super) content_len: u16,
+    pub(super) content_len: u32,
     pub(super) grab: u16,
     chat: usize,
 }
@@ -122,7 +122,7 @@ impl App {
         let before = chat.scroll_top();
         chat.scroll(delta);
         let after = chat.scroll_top();
-        if u32::from(before.abs_diff(after)) < delta.unsigned_abs() {
+        if before.abs_diff(after) < delta.unsigned_abs() {
             state.fractional_lines = 0.0;
         }
         dirty | Dirty::from(before != after)
@@ -377,7 +377,7 @@ impl App {
             last_row += 1;
         }
         let line = ratatui::text::Line::raw(action);
-        let height = crate::wrap::total_rows(std::slice::from_ref(&line), width);
+        let height = crate::wrap::screen_rows(std::slice::from_ref(&line), width);
         let wrapped_row = if last_row + 1 < area.bottom() {
             height.saturating_sub(1 + last_row - row)
         } else {
@@ -667,7 +667,7 @@ impl App {
 
     pub(super) fn scroll_offset(&self, zone: SelectionZone) -> u32 {
         match zone {
-            SelectionZone::Messages => self.chats[self.active_chat].scroll_top() as u32,
+            SelectionZone::Messages => self.chats[self.active_chat].scroll_top(),
             SelectionZone::Input => self.input_box.scroll_y() as u32,
             SelectionZone::Overlay => 0,
         }

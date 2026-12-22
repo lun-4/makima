@@ -9,7 +9,7 @@ pub const SCROLLBAR_THUMB: &str = "\u{2590}";
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
-pub(super) fn saturating_u16(value: usize) -> u16 {
+pub(crate) fn saturating_u16(value: usize) -> u16 {
     u16::try_from(value).unwrap_or(u16::MAX)
 }
 
@@ -25,7 +25,7 @@ pub struct ScrollbarHit {
 
 /// The thumb geometry ratatui derives for a bar drawn over `height` rows with
 /// `total` content lines. Returns `(length, start)`.
-pub fn thumb(height: u16, total: u16, position: u16) -> (u16, u16) {
+pub fn thumb(height: u16, total: u32, position: u32) -> (u16, u16) {
     if height == 0 {
         return (0, 0);
     }
@@ -42,7 +42,7 @@ pub fn thumb(height: u16, total: u16, position: u16) -> (u16, u16) {
 
 /// Maps a pointer row inside the bar to the scroll position whose thumb
 /// covers it, given the pointer's offset within the thumb (`grab`).
-pub fn position_at(height: u16, total: u16, grab: u16, y: u16, current: u16) -> u16 {
+pub fn position_at(height: u16, total: u32, grab: u16, y: u16, current: u32) -> u32 {
     if height == 0 {
         return current;
     }
@@ -51,7 +51,7 @@ pub fn position_at(height: u16, total: u16, grab: u16, y: u16, current: u16) -> 
     if travel == 0 {
         return current;
     }
-    let max_scroll = total.max(1).saturating_sub(height);
+    let max_scroll = total.max(1).saturating_sub(height.into());
     let offset = i64::from(y) - i64::from(grab);
     if offset == i64::from(thumb_start) {
         return current.min(max_scroll);
@@ -62,11 +62,11 @@ pub fn position_at(height: u16, total: u16, grab: u16, y: u16, current: u16) -> 
     } else {
         (numerator - i64::from(travel) / 2) / i64::from(travel)
     };
-    rounded.clamp(0, i64::from(max_scroll)) as u16
+    rounded.clamp(0, i64::from(max_scroll)) as u32
 }
 
 /// The offset to grab within the thumb for a press at `y` rows into the bar.
-pub fn grab_at(height: u16, total: u16, position: u16, y: u16) -> u16 {
+pub fn grab_at(height: u16, total: u32, position: u32, y: u16) -> u16 {
     let (thumb_len, thumb_start) = thumb(height, total, position);
     if (thumb_start..thumb_start + thumb_len).contains(&y) {
         y.saturating_sub(thumb_start)
@@ -78,15 +78,15 @@ pub fn grab_at(height: u16, total: u16, position: u16, y: u16) -> u16 {
 pub fn render_vertical_scrollbar(
     frame: &mut Frame,
     area: Rect,
-    content_len: u16,
-    position: u16,
+    content_len: impl Into<u32>,
+    position: impl Into<u32>,
 ) -> Option<ScrollbarHit> {
     render_scrollbar_if(
         ENABLED.load(Ordering::Relaxed),
         frame,
         area,
-        content_len,
-        position,
+        content_len.into(),
+        position.into(),
     )
 }
 
@@ -94,13 +94,13 @@ fn render_scrollbar_if(
     enabled: bool,
     frame: &mut Frame,
     area: Rect,
-    content_len: u16,
-    position: u16,
+    content_len: u32,
+    position: u32,
 ) -> Option<ScrollbarHit> {
     if !enabled || area.width == 0 || area.height == 0 {
         return None;
     }
-    let max_scroll = content_len.saturating_sub(area.height);
+    let max_scroll = content_len.saturating_sub(area.height.into());
     let mut state = ScrollbarState::default()
         .content_length(max_scroll as usize + 1)
         .position(position as usize);
@@ -135,11 +135,11 @@ mod tests {
         assert_eq!(saturating_u16(value), expected);
     }
 
-    #[test_case(0, u16::MAX, u16::MAX, (0, 0); "zero_height")]
+    #[test_case(0, u32::MAX, u32::MAX, (0, 0); "zero_height")]
     #[test_case(u16::MAX, 0, 0, (u16::MAX, 0); "zero_total")]
-    #[test_case(u16::MAX, u16::MAX, u16::MAX, (u16::MAX, 0); "maximum_height")]
-    #[test_case(2, u16::MAX, u16::MAX, (1, 1); "maximum_position")]
-    fn boundary_geometry(height: u16, total: u16, position: u16, expected: (u16, u16)) {
+    #[test_case(u16::MAX, u16::MAX.into(), u16::MAX.into(), (u16::MAX, 0); "maximum_height")]
+    #[test_case(2, u32::MAX, u32::MAX, (1, 1); "maximum_position")]
+    fn boundary_geometry(height: u16, total: u32, position: u32, expected: (u16, u16)) {
         assert_eq!(thumb(height, total, position), expected);
         let (_, start) = expected;
         let grab = grab_at(height, total, position, start);
@@ -147,12 +147,12 @@ mod tests {
         let expected_position = if height == 0 || expected.0 == height {
             position
         } else {
-            position.min(total.saturating_sub(height))
+            position.min(total.saturating_sub(height.into()))
         };
         assert_eq!(recovered, expected_position);
     }
 
-    fn drawn_thumb(height: u16, total: u16, position: u16) -> Vec<u16> {
+    fn drawn_thumb(height: u16, total: u32, position: u32) -> Vec<u16> {
         let backend = TestBackend::new(1, height);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
@@ -172,8 +172,8 @@ mod tests {
 
     #[test]
     fn thumb_matches_ratatui_render() {
-        for &(height, total) in &[(10u16, 100u16), (7, 13), (20, 21), (4, 4), (1, 9)] {
-            let max_scroll = total.saturating_sub(height);
+        for &(height, total) in &[(10u16, 100u32), (7, 13), (20, 21), (4, 4), (1, 9)] {
+            let max_scroll = total.saturating_sub(height.into());
             for position in [0, max_scroll / 2, max_scroll] {
                 let (len, start) = thumb(height, total, position);
                 let expected: Vec<u16> = (start..start + len).collect();
@@ -184,9 +184,9 @@ mod tests {
 
     #[test]
     fn thumb_and_position_round_trip() {
-        for &(height, total) in &[(10u16, 100u16), (7, 13), (20, 21), (5, 40)] {
-            let max_scroll = total.saturating_sub(height);
-            let step = max_scroll / (height - 1).max(1) + 1;
+        for &(height, total) in &[(10u16, 100u32), (7, 13), (20, 21), (5, 40)] {
+            let max_scroll = total.saturating_sub(height.into());
+            let step = max_scroll / u32::from(height - 1).max(1) + 1;
             for position in [0, max_scroll / 3, max_scroll / 2, max_scroll] {
                 let (_, start) = thumb(height, total, position);
                 let y = start;
@@ -202,8 +202,8 @@ mod tests {
 
     #[test]
     fn position_at_reaches_both_ends() {
-        let (height, total) = (10u16, 100u16);
-        let max_scroll = total - height;
+        let (height, total) = (10u16, 100u32);
+        let max_scroll = total - u32::from(height);
         let (len, _) = thumb(height, total, 0);
         let grab = grab_at(height, total, 0, 0);
         assert_eq!(grab, 0);

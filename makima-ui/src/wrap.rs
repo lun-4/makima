@@ -26,11 +26,17 @@ pub(crate) enum Break {
 /// ratatui reports nothing, because that is what makima's layout expects.
 ///
 /// Public so `benches/wrap.rs` can race it against `Paragraph::line_count`.
-pub fn total_rows(lines: &[Line<'_>], width: u16) -> u16 {
+pub fn total_rows(lines: &[Line<'_>], width: u16) -> u32 {
     let mut measure = Measure::new(width);
     lines
         .iter()
         .fold(0, |rows, line| rows.saturating_add(measure.rows(line)))
+}
+
+/// [`total_rows`] for what is drawn in one piece, such as a modal, where more
+/// rows than the terminal can address are as good as endless.
+pub(crate) fn screen_rows(lines: &[Line<'_>], width: u16) -> u16 {
+    u16::try_from(total_rows(lines, width)).unwrap_or(u16::MAX)
 }
 
 /// Measures one line at a time, keeping the scan machine between them, so a
@@ -48,7 +54,7 @@ impl Measure {
         }
     }
 
-    pub(crate) fn rows(&mut self, line: &Line<'_>) -> u16 {
+    pub(crate) fn rows(&mut self, line: &Line<'_>) -> u32 {
         self.scan
             .as_mut()
             .map_or(1, |scan| scan.run(line, &mut |_| {}))
@@ -84,12 +90,12 @@ pub(crate) fn breaks(line: &Line<'_>, width: u16, mut on_break: impl FnMut(Break
 }
 
 pub(crate) fn index_at(line: &Line<'_>, width: u16, row: u16, col: u16) -> usize {
-    grapheme_at(line, width, row, col).start
+    grapheme_at(line, width, row.into(), col).start
 }
 
 /// The bytes of `line` that are drawn in one cell. Past the end of a row, an empty range
 /// after its last grapheme.
-pub(crate) fn grapheme_at(line: &Line<'_>, width: u16, row: u16, col: u16) -> Range<usize> {
+pub(crate) fn grapheme_at(line: &Line<'_>, width: u16, row: u32, col: u16) -> Range<usize> {
     if width == 0 {
         return 0..0;
     }
@@ -230,10 +236,10 @@ impl Scan {
         };
     }
 
-    fn run(&mut self, line: &Line<'_>, on_break: &mut impl FnMut(Break)) -> u16 {
+    fn run(&mut self, line: &Line<'_>, on_break: &mut impl FnMut(Break)) -> u32 {
         self.reset();
 
-        let mut rows = 0u16;
+        let mut rows = 0u32;
         let mut broke = |kind| {
             rows = rows.saturating_add(1);
             on_break(kind);
@@ -369,10 +375,10 @@ mod tests {
         "carriage\r\nreturn cluster",
     ];
 
-    fn ratatui_rows(lines: &[Line<'_>], width: u16) -> u16 {
+    fn ratatui_rows(lines: &[Line<'_>], width: u16) -> u32 {
         Paragraph::new(lines.to_vec())
             .wrap(Wrap { trim: false })
-            .line_count(width) as u16
+            .line_count(width) as u32
     }
 
     fn corpus_lines() -> Vec<Line<'static>> {
@@ -422,7 +428,7 @@ mod tests {
     #[test_case(&["", "a", ""],      40, 3 ; "empty_lines_count_as_one")]
     #[test_case(&[&"a".repeat(80)],  80, 1 ; "exactly_width_no_wrap")]
     #[test_case(&[&"a".repeat(81)],  80, 2 ; "one_over_width_wraps")]
-    fn total_rows_cases(input: &[&str], width: u16, expected: u16) {
+    fn total_rows_cases(input: &[&str], width: u16, expected: u32) {
         let lines: Vec<Line<'_>> = input.iter().copied().map(Line::from).collect();
         assert_eq!(total_rows(&lines, width), expected);
     }

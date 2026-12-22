@@ -322,9 +322,9 @@ fn agent_link_target_follows_wrapping_and_scroll(linked: bool) {
     post.agent_link = linked.then_some(agent_id);
     panel.push(post);
     render(&mut panel, WIDTH, HEIGHT);
-    panel.set_scroll_top(SCROLL_ROW);
+    panel.set_scroll_top(SCROLL_ROW.into());
     let terminal = render(&mut panel, WIDTH, HEIGHT);
-    assert_eq!(panel.scroll_top(), SCROLL_ROW);
+    assert_eq!(panel.scroll_top(), u32::from(SCROLL_ROW));
     let area = Rect::new(0, 0, WIDTH, HEIGHT);
     let expected = linked.then_some(agent_id);
     for row in 0..HEIGHT {
@@ -1014,7 +1014,7 @@ fn search_text_includes_role_prefix() {
 #[test_case(&["hello", "world"],              0, 2 ; "zero_width_returns_line_count")]
 #[test_case(&["aaaa bbbb cccc dddd"],         10, 2 ; "word_boundary_wrap")]
 #[test_case(&["aaaaaa bbbbbbbbb"],            10, 2 ; "word_straddles_boundary")]
-fn wrapped_line_count_cases(input: &[&str], width: u16, expected: u16) {
+fn wrapped_line_count_cases(input: &[&str], width: u16, expected: u32) {
     let lines: Vec<Line<'static>> = input
         .iter()
         .map(|s| Line::from(Span::raw(s.to_string())))
@@ -1053,7 +1053,7 @@ fn set_tool_turn_usage_updates_exact_tool_and_keeps_annotation() {
 
 #[test]
 fn win_view_clamps_a_restored_offset_past_the_end() {
-    const LINES: u16 = 15;
+    const LINES: u32 = 15;
     const HEIGHT: u16 = 10;
 
     let mut panel = MessagesPanel::new(
@@ -1066,7 +1066,7 @@ fn win_view_clamps_a_restored_offset_past_the_end() {
         .set_buffer(&"a\n".repeat(LINES as usize));
     render(&mut panel, 80, HEIGHT);
 
-    panel.restore_scroll(u16::MAX, true);
+    panel.restore_scroll(u32::MAX, true);
 
     let view = panel.win_view();
     assert_eq!(view.scroll_top, panel.max_scroll());
@@ -1187,10 +1187,10 @@ fn extract_partial_column_selection() {
 fn extract_skips_out_of_range_segments() {
     let panel = panel_with_msgs(&["seg0", "seg1", "seg2"], 80, 24);
     let heights = panel.segment_heights();
-    let total: u16 = heights.iter().sum();
+    let total: u32 = heights.iter().sum();
     let mid = total / 2;
     let area = Rect::new(0, 0, 80, 24);
-    let sel = make_sel(area, (mid as u32, 0), (mid as u32, 79));
+    let sel = make_sel(area, (mid, 0), (mid, 79));
     let text = panel.extract_selection_text(&sel, area);
     assert!(text.contains("seg1"));
     assert!(!text.contains("seg0"));
@@ -1211,10 +1211,10 @@ fn extract_off_screen_rows_via_temp_buffer() {
     panel.push(DisplayMessage::new(DisplayRole::Assistant, text));
     render(&mut panel, 80, 5);
 
-    let total: u16 = panel.segment_heights().iter().sum();
+    let total: u32 = panel.segment_heights().iter().sum();
     assert!(total > 5, "content must exceed viewport");
-    let sel_area = Rect::new(0, 0, 80, total);
-    let sel = make_sel(sel_area, (1, 0), ((total - 1) as u32, 79));
+    let sel_area = Rect::new(0, 0, 80, total as u16);
+    let sel = make_sel(sel_area, (1, 0), ((total - 1), 79));
 
     let extracted = panel.extract_selection_text(&sel, sel_area);
     assert!(!extracted.contains("line 0"), "first line excluded");
@@ -1227,7 +1227,7 @@ fn extract_mixed_fully_enclosed_and_partial() {
     let heights = panel.segment_heights().to_vec();
     let area = Rect::new(0, 0, 80, 24);
     let seg1_start = heights[0] + heights[1];
-    let sel = make_sel(area, (0, 0), (seg1_start as u32, assistant_text_col() + 6));
+    let sel = make_sel(area, (0, 0), (seg1_start, assistant_text_col() + 6));
     let text = panel.extract_selection_text(&sel, area);
     assert!(text.contains("full segment"));
     assert!(text.contains("partial"));
@@ -1245,11 +1245,11 @@ fn extract_partial_col_symmetric(msgs: &[&str], expect_start: &str, expect_end: 
         panel.push(DisplayMessage::new(DisplayRole::Assistant, text.into()));
     }
     render(&mut panel, 80, 24);
-    let total: u16 = panel.segment_heights().iter().sum();
+    let total: u32 = panel.segment_heights().iter().sum();
     let area = Rect::new(0, 0, 80, 24);
     let text_col = assistant_text_col();
-    let down = make_sel(area, (0, text_col), ((total - 1) as u32, 79));
-    let up = make_sel(area, ((total - 1) as u32, 79), (0, text_col));
+    let down = make_sel(area, (0, text_col), ((total - 1), 79));
+    let up = make_sel(area, ((total - 1), 79), (0, text_col));
     let text_down = panel.extract_selection_text(&down, area);
     let text_up = panel.extract_selection_text(&up, area);
     assert!(text_down.contains(expect_start));
@@ -1269,9 +1269,9 @@ fn extract_wrapped_no_soft_breaks(template: &str, anchor: (u32, u16)) {
     );
     panel.push(DisplayMessage::new(DisplayRole::Assistant, msg));
     render(&mut panel, 40, 30);
-    let total: u16 = panel.segment_heights().iter().sum();
+    let total: u32 = panel.segment_heights().iter().sum();
     let area = Rect::new(0, 0, 40, 30);
-    let sel = make_sel(area, anchor, ((total - 1) as u32, 39));
+    let sel = make_sel(area, anchor, ((total - 1), 39));
     let text = panel.extract_selection_text(&sel, area);
     assert!(
         text.contains(&long),
@@ -1291,9 +1291,9 @@ fn extract_partial_last_line_truncated() {
         "first\nABCDEFGHIJKLMNOP".into(),
     ));
     render(&mut panel, 80, 24);
-    let total: u16 = panel.segment_heights().iter().sum();
+    let total: u32 = panel.segment_heights().iter().sum();
     let area = Rect::new(0, 0, 80, 24);
-    let last_row = (total - 1) as u32;
+    let last_row = total - 1;
     let sel = make_sel(area, (0, 0), (last_row, GUTTER + 3));
     let text = panel.extract_selection_text(&sel, area);
     assert_eq!(text.lines().last().unwrap(), "ABCD");
@@ -1569,8 +1569,8 @@ fn toggle_expand_collapse_truncated_tool() {
 fn extract_selection_copies_visible_content_only() {
     let panel = panel_with_long_tool(200);
     let area = Rect::new(0, 0, 80, 24);
-    let total: u16 = panel.segment_heights().iter().sum();
-    let sel = make_sel(area, (0, 0), ((total - 1) as u32, 79));
+    let total: u32 = panel.segment_heights().iter().sum();
+    let sel = make_sel(area, (0, 0), ((total - 1), 79));
     let text = panel.extract_selection_text(&sel, area);
     assert!(
         !text.contains("line 50"),
@@ -2784,7 +2784,7 @@ fn copy_after_resize_keeps_offscreen_text() {
     render(&mut panel, 80, 10);
     render(&mut panel, 40, 10);
 
-    let total: u32 = panel.segment_heights().iter().map(|&h| h as u32).sum();
+    let total: u32 = panel.segment_heights().iter().sum();
     let area = Rect::new(0, 0, 40, 10);
     let sel = make_sel(area, (0, 0), (total - 1, 39));
     let text = panel.extract_selection_text(&sel, area);
@@ -2982,10 +2982,10 @@ fn big_widen_keeps_no_stale_segment_in_the_viewport() {
     // 3x widen: content shrinks and the bottom pin pulls up, so a single
     // pre-reflow pass would leave stale segments in the viewport.
     let vh = 30u32;
-    let top = panel.scroll_top() as u32;
+    let top = panel.scroll_top();
     let mut offset: u32 = 0;
     for seg in panel.cache.segments() {
-        let h = seg.height(240) as u32;
+        let h = seg.height(240);
         let in_view = offset < top.saturating_add(vh) && offset + h > top;
         assert!(
             !(in_view && seg.stale),
@@ -3028,7 +3028,7 @@ fn resize_low_in_a_tall_segment_leaves_no_stale_segment_in_the_viewport() {
 
     // Five rows from the bottom of the tall first segment: the rest of the
     // viewport is filled by the segments after it.
-    panel.set_scroll_top(TALL_LINES as u16 - 5);
+    panel.set_scroll_top(TALL_LINES as u32 - 5);
     render(&mut panel, 80, VIEWPORT_HEIGHT);
     assert!(
         !panel.auto_scroll(),
@@ -3037,10 +3037,10 @@ fn resize_low_in_a_tall_segment_leaves_no_stale_segment_in_the_viewport() {
 
     render(&mut panel, 40, VIEWPORT_HEIGHT);
 
-    let top = panel.scroll_top() as u32;
+    let top = panel.scroll_top();
     let mut offset: u32 = 0;
     for seg in panel.cache.segments() {
-        let h = seg.height(39) as u32;
+        let h = seg.height(39);
         let in_view = offset < top + VIEWPORT_HEIGHT as u32 && offset + h > top;
         assert!(
             !(in_view && seg.stale),
@@ -3072,14 +3072,14 @@ fn anchored_resize_keeps_the_topmost_visible_segment() {
     );
     let before = panel
         .cache
-        .anchor_at(panel.scroll_top() as u32, 79)
+        .anchor_at(panel.scroll_top(), 79)
         .expect("scroll_top lands inside a segment");
 
     render(&mut panel, 40, 10);
 
     let after = panel
         .cache
-        .anchor_at(panel.scroll_top() as u32, 39)
+        .anchor_at(panel.scroll_top(), 39)
         .expect("scroll_top still lands inside a segment after the resize");
     assert_eq!(
         after.0, before.0,
@@ -3260,11 +3260,10 @@ fn plugin_labels_render_and_select_by_display_width() {
         format!("{WIDE_ASSISTANT_LABEL}> {LABELLED_TEXT}")
     );
     assert!(
-        line_text(&panel, u32::from(thinking_row))
-            .starts_with(&format!("{LABELLED_MODEL}[thinking]> ...")),
+        line_text(&panel, thinking_row).starts_with(&format!("{LABELLED_MODEL}[thinking]> ...")),
     );
     assert_eq!(
-        line_text(&panel, u32::from(summary_row)),
+        line_text(&panel, summary_row),
         format!("{}{UNLABELLED_TEXT}", assistant_style().prefix)
     );
     let area = Rect::new(0, 0, 80, 24);
@@ -3333,7 +3332,7 @@ fn wrapped_rows_stay_clear_of_the_gutter() {
     let mut row = 0;
     for height in panel.segment_heights() {
         first_rows.push(row);
-        row += height;
+        row += height as u16;
     }
     assert!(row <= HEIGHT, "every row has to be on screen");
     let buf = terminal.backend().buffer();
@@ -3415,4 +3414,85 @@ fn batch_children_get_chips_in_their_own_status_color() {
         assert_eq!(buf[(label_end, row)].fg, color, "{tool} arrow");
         assert!(line_text(&panel, row.into()).contains(&format!("{tool}> ")));
     }
+}
+
+/// More rows than `u16` can count, in one segment and in the document.
+const TALL_ROWS: usize = 100_000;
+const TALL_ROW: u32 = 70_000;
+const TALL_VIEW: Rect = Rect::new(0, 0, 80, 10);
+const TALL_FIRST: &str = "words that wrap once the terminal is a good deal narrower than now";
+
+/// A message that wraps when narrow, [`TALL_ROWS`] numbered rows, and a tool
+/// whose output is cut.
+fn tall_panel() -> MessagesPanel {
+    let mut panel = panel_with_msgs(&[TALL_FIRST], TALL_VIEW.width, TALL_VIEW.height);
+    let rows: Vec<_> = (0..TALL_ROWS).map(|row| format!("row {row}")).collect();
+    panel.push(DisplayMessage::new(DisplayRole::Error, rows.join("\n")));
+    panel.tool_start(start("t1", BASH_TOOL_NAME));
+    let mut tool = done("t1");
+    tool.output = ToolOutput::Plain("cut\n".repeat(100).into());
+    panel.tool_done(tool);
+    render(&mut panel, TALL_VIEW.width, TALL_VIEW.height);
+    panel
+}
+
+fn top_row(terminal: &ratatui::Terminal<TestBackend>) -> String {
+    row_from(terminal, GUTTER, 0).trim_end().to_owned()
+}
+
+#[test]
+fn bottom_past_u16_rows_is_reachable() {
+    let mut panel = tall_panel();
+    assert!(panel.scroll_top() > u16::MAX.into());
+    assert_eq!(
+        panel.scroll_top() + u32::from(TALL_VIEW.height),
+        panel.content_len()
+    );
+    let shown = buffer_text(&render(&mut panel, TALL_VIEW.width, TALL_VIEW.height));
+    assert!(shown.contains(&format!("row {}", TALL_ROWS - 1)), "{shown}");
+    assert!(shown.contains("click to expand"), "{shown}");
+}
+
+/// The first message takes one row and a spacer when wide.
+#[test]
+fn middle_of_a_segment_past_u16_rows_draws_and_copies() {
+    let mut panel = tall_panel();
+    panel.set_scroll_top(TALL_ROW + 2);
+    let terminal = render(&mut panel, TALL_VIEW.width, TALL_VIEW.height);
+    assert_eq!(top_row(&terminal), format!("row {TALL_ROW}"));
+
+    let mut sel = Selection::start(
+        0,
+        GUTTER,
+        TALL_VIEW,
+        SelectionZone::Messages,
+        panel.scroll_top(),
+    );
+    sel.update(1, TALL_VIEW.width - 1, panel.scroll_top());
+    assert_eq!(
+        panel.extract_selection_text(&sel, TALL_VIEW),
+        format!("row {TALL_ROW}\nrow {}", TALL_ROW + 1)
+    );
+}
+
+#[test]
+fn click_past_u16_rows_reaches_its_tool() {
+    let mut panel = tall_panel();
+    let before = panel.content_len();
+    assert!(panel.toggle_expansion_at(TALL_VIEW.bottom() - 1, TALL_VIEW));
+    render(&mut panel, TALL_VIEW.width, TALL_VIEW.height);
+    assert!(panel.content_len() > before, "the output opened");
+}
+
+#[test]
+fn resize_past_u16_rows_keeps_the_top_row() {
+    let mut panel = tall_panel();
+    panel.set_scroll_top(TALL_ROW + 2);
+    render(&mut panel, TALL_VIEW.width, TALL_VIEW.height);
+    let narrow = render(&mut panel, TALL_VIEW.width / 2, TALL_VIEW.height);
+    assert_eq!(top_row(&narrow), format!("row {TALL_ROW}"));
+    assert!(
+        panel.scroll_top() > TALL_ROW + 2,
+        "the message above wraps now"
+    );
 }

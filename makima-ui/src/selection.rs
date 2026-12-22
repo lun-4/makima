@@ -1157,7 +1157,7 @@ mod tests {
             Line::from("second"),
         ];
         let lb = LineBreaks::from_lines(&lines, WIDTH);
-        (0..wrap::total_rows(&lines, WIDTH))
+        (0..wrap::screen_rows(&lines, WIDTH))
             .filter(|&row| lb.is_line_start(row))
             .collect()
     }

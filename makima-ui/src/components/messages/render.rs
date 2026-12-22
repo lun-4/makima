@@ -10,10 +10,12 @@ use ratatui_image::{
 };
 
 use super::mark::{GUTTER, Mark};
+use super::segment::RowWalk;
+use crate::components::scrollbar::saturating_u16;
 use crate::terminal_image::InlineImage;
 
 pub(super) struct RenderCursor {
-    skip: u16,
+    skip: u32,
     y: u16,
     bottom: u16,
     /// Where text goes. The gutter is the columns to its left.
@@ -31,7 +33,7 @@ pub(super) struct Decor<'a> {
 }
 
 impl RenderCursor {
-    pub fn new(scroll_top: u16, viewport: Rect) -> Self {
+    pub fn new(scroll_top: u32, viewport: Rect) -> Self {
         Self {
             skip: scroll_top,
             y: viewport.y,
@@ -64,18 +66,17 @@ impl RenderCursor {
             image.prepare(picker, self.viewport.width);
         }
         let height = image.height();
-        if self.skip >= height {
-            self.skip -= height;
+        if self.skip >= u32::from(height) {
+            self.skip -= u32::from(height);
             return;
         }
         let Some(protocol) = image.protocol(self.viewport.width) else {
             let fallback = image.fallback().map(Line::from);
-            self.render(fallback.as_slice(), height, Decor::default(), frame);
+            self.render(fallback.as_slice(), height.into(), Decor::default(), frame);
             return;
         };
-        let visible_rows = height
-            .saturating_sub(self.skip)
-            .min(self.bottom.saturating_sub(self.y));
+        let skip = self.skip as u16;
+        let visible_rows = (height - skip).min(self.bottom.saturating_sub(self.y));
         let area = Rect::new(self.viewport.x, self.y, self.viewport.width, visible_rows);
         if let SlicedProtocol::Sliced(rows) = protocol {
             // Not `SlicedImage::new`: upstream renders `.skip(skip).take(len - drop)`
@@ -84,7 +85,7 @@ impl RenderCursor {
             // into the segments below. Placing each row ourselves cannot overdraw.
             for (offset, row) in rows
                 .iter()
-                .skip(self.skip as usize)
+                .skip(skip.into())
                 .take(visible_rows as usize)
                 .enumerate()
             {
@@ -94,42 +95,54 @@ impl RenderCursor {
                 );
             }
         } else {
-            let position = SignedPosition::from((0, -(self.skip as i16)));
+            let position = SignedPosition::from((0, -(skip as i16)));
             frame.render_widget(SlicedImage::new(protocol, position), area);
         }
         self.skip = 0;
         self.y += visible_rows;
     }
 
-    pub fn render(&mut self, lines: &[Line<'static>], h: u16, decor: Decor<'_>, frame: &mut Frame) {
+    /// Draws the rows of `lines` that are on screen. ratatui scrolls by `u16`,
+    /// so drawing starts at the source line on top of the screen, and what is
+    /// left to scroll lies within that line.
+    pub fn render(&mut self, lines: &[Line<'static>], h: u32, decor: Decor<'_>, frame: &mut Frame) {
         if self.skip >= h {
             self.skip -= h;
             return;
         }
-        if self.y >= self.bottom {
+        if self.past_bottom() {
             return;
         }
-        let visible_h = h
-            .saturating_sub(self.skip)
-            .min(self.bottom.saturating_sub(self.y));
+        let visible_h = (h - self.skip).min(u32::from(self.bottom - self.y)) as u16;
         let seg_area = Rect::new(self.viewport.x, self.y, self.viewport.width, visible_h);
         let gutter = Rect {
             x: self.viewport.x.saturating_sub(GUTTER),
             width: GUTTER,
             ..seg_area
         };
-        let mut lines = lines.to_vec();
+        let mut walk = RowWalk::new(lines, self.skip, self.viewport.width);
+        let first_line = walk.line().unwrap_or(lines.len());
+        let (mut lines, clipped) = walk
+            .next_chunk_covering(self.skip..self.skip + u32::from(visible_h))
+            .map_or((Vec::new(), 0), |(lines, clipped)| {
+                (lines.to_vec(), saturating_u16(clipped as usize))
+            });
         let mut base = decor.style.unwrap_or_default();
         if decor.highlight {
             base = base.add_modifier(Modifier::REVERSED);
         }
         frame.buffer_mut().set_style(gutter, base);
         if let Some(mark) = decor.mark {
-            if let Some(line) = lines.first_mut() {
+            if first_line == 0
+                && let Some(line) = lines.first_mut()
+            {
                 mark.paint_label(line, 0);
             }
             for &(line_idx, label_idx) in decor.child_labels {
-                if let Some(line) = lines.get_mut(line_idx) {
+                if let Some(line) = line_idx
+                    .checked_sub(first_line)
+                    .and_then(|line_idx| lines.get_mut(line_idx))
+                {
                     mark.paint_child(line, label_idx);
                 }
             }
@@ -137,12 +150,14 @@ impl RenderCursor {
                 frame.render_widget(mark.gutter(), gutter);
             }
         }
-        let mut p = Paragraph::new(lines).wrap(Wrap { trim: false }).style(base);
-        if self.skip > 0 {
-            p = p.scroll((self.skip, 0));
-            self.skip = 0;
-        }
-        frame.render_widget(p, seg_area);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .style(base)
+                .scroll((clipped, 0)),
+            seg_area,
+        );
+        self.skip = 0;
         self.y += visible_h;
     }
 }
@@ -205,7 +220,7 @@ mod tests {
             })?
             .buffer
             .clone();
-        let mut cursor = RenderCursor::new(TOP_SKIP, VIEWPORT);
+        let mut cursor = RenderCursor::new(TOP_SKIP.into(), VIEWPORT);
         terminal.draw(|frame| {
             let before = frame.buffer_mut().clone();
             cursor.render_image(&mut image, Some(&picker), true, frame);

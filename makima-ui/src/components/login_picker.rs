@@ -416,7 +416,7 @@ impl LoginPicker {
                     .chain(iter::once(input_line_with_cursor(input, *secret)))
                     .collect();
                 let (popup, inner, scroll) = notes_modal(frame, area, lines);
-                let row = crate::wrap::total_rows(&above, inner.width).saturating_sub(scroll);
+                let row = crate::wrap::screen_rows(&above, inner.width).saturating_sub(scroll);
                 if row < inner.height {
                     self.input_area = Rect::new(inner.x, inner.y + row, inner.width, 1);
                 }
@@ -466,7 +466,7 @@ fn notes_modal(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) -> (Rec
         title: TITLE,
         size: ModalSize::PICKER,
     };
-    let rows = crate::wrap::total_rows(&lines, modal.inner_width(area));
+    let rows = crate::wrap::screen_rows(&lines, modal.inner_width(area));
     let (popup, inner) = modal.render(frame, area, rows);
     let scroll = rows.saturating_sub(inner.height);
     frame.render_widget(

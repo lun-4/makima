@@ -1313,7 +1313,7 @@ impl App {
         self.chats[self.active_chat].win_view()
     }
 
-    pub(crate) fn set_scroll_top(&mut self, top: u16) {
+    pub(crate) fn set_scroll_top(&mut self, top: u32) {
         self.active_chat().set_scroll_top(top);
     }
 
@@ -1439,9 +1439,11 @@ impl App {
             .or_else(|| self.root_agent.as_ref()?.manager().lookup(id).ok())
     }
 
-    pub(super) fn scroll_content_len(&self, owner: ScrollOwner) -> Option<u16> {
-        match owner {
-            ScrollOwner::Messages => Some(self.chats[self.resolve_render_chat()].content_len()),
+    pub(super) fn scroll_content_len(&self, owner: ScrollOwner) -> Option<u32> {
+        let rows = match owner {
+            ScrollOwner::Messages => {
+                return Some(self.chats[self.resolve_render_chat()].content_len());
+            }
             ScrollOwner::Input => Some(self.input_box.content_len()),
             ScrollOwner::Picker(picker) => match picker {
                 PickerId::Model => self.model_picker.content_len(),
@@ -1470,12 +1472,13 @@ impl App {
                 .is_open()
                 .then(|| self.btw_modal.content_len()),
             ScrollOwner::Float(id) => self.float_mgr.content_len(id),
-        }
+        };
+        rows.map(u32::from)
     }
 
-    pub(super) fn scroll_line(&self, owner: ScrollOwner) -> u16 {
-        match owner {
-            ScrollOwner::Messages => self.chats[self.resolve_render_chat()].scroll_top(),
+    pub(super) fn scroll_line(&self, owner: ScrollOwner) -> u32 {
+        let line = match owner {
+            ScrollOwner::Messages => return self.chats[self.resolve_render_chat()].scroll_top(),
             ScrollOwner::Input => self.input_box.scroll_y(),
             ScrollOwner::Picker(picker) => match picker {
                 PickerId::Model => self.model_picker.scroll_line().unwrap_or(0),
@@ -1491,13 +1494,17 @@ impl App {
             ScrollOwner::Help => self.help_modal.scroll_line(),
             ScrollOwner::Btw => self.btw_modal.scroll_line(),
             ScrollOwner::Float(id) => self.float_mgr.scroll_line(id).unwrap_or(0),
-        }
+        };
+        line.into()
     }
 
-    pub(super) fn scroll_owner_to(&mut self, owner: ScrollOwner, line: u16) {
-        let chat = self.resolve_render_chat();
+    pub(super) fn scroll_owner_to(&mut self, owner: ScrollOwner, row: u32) {
+        let line = scrollbar::saturating_u16(row as usize);
         match owner {
-            ScrollOwner::Messages => self.chats[chat].scroll_to_line(line),
+            ScrollOwner::Messages => {
+                let chat = self.resolve_render_chat();
+                self.chats[chat].scroll_to_line(row);
+            }
             ScrollOwner::Input => self.input_box.scroll_to_line(line),
             ScrollOwner::Picker(picker) => match picker {
                 PickerId::Model => self.model_picker.scroll_to_line(line),

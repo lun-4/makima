@@ -15,6 +15,7 @@ use crate::click::{ClickTarget, HitTarget};
 use crate::components::Overlay;
 use crate::components::is_ctrl;
 use crate::components::keybindings::key;
+use crate::components::scrollbar::saturating_u16;
 use crate::text_buffer::TextBuffer;
 use crate::theme;
 use crate::wrap::{Measure, index_at};
@@ -441,7 +442,7 @@ impl PermissionPrompt {
                 if index + 2 == body.len() {
                     start = Some(row);
                 }
-                row = row.saturating_add(measure.rows(line).max(1));
+                row = row.saturating_add(saturating_u16(measure.rows(line) as usize));
             }
             start
         };

@@ -7,6 +7,7 @@ use super::{
     DisplayMessage, IMAGE_PLACEHOLDER, is_image_only, message_prefix, message_style,
     visible_message_text,
 };
+use crate::components::scrollbar::saturating_u16;
 use crate::markdown::{render_message, shares_line_with_prefix};
 use crate::selection::{self, LineBreaks, ScreenSelection, Selection};
 use crate::wrap::total_rows;
@@ -19,14 +20,40 @@ use ratatui::widgets::{Paragraph, Widget, Wrap};
 /// Rows re-rendered per pass of the copy path. A `Cell` is 40 bytes, so at a
 /// usual terminal width this holds the scratch buffer near a megabyte however
 /// tall the selected segment is.
-const COPY_CHUNK_ROWS: u16 = 256;
+const COPY_CHUNK_ROWS: u32 = 256;
 const PART_SEPARATOR: &str = "\n\n";
 
 /// A segment the selection touches, with the selected rows counted from its top.
 struct Selected<'a> {
     segment: &'a Segment,
-    columns: ScreenSelection,
-    rows: Range<u16>,
+    columns: RowSelection,
+    rows: Range<u32>,
+}
+
+/// A [`ScreenSelection`] in the rows of a segment, which a screen may be too
+/// short to hold.
+struct RowSelection {
+    start_row: u32,
+    start_col: u16,
+    end_row: u32,
+    end_col: u16,
+}
+
+impl RowSelection {
+    /// As seen by a buffer whose first row is segment row {top}.
+    fn below(&self, top: u32) -> ScreenSelection {
+        let row = |row: u32| saturating_u16(row.saturating_sub(top) as usize);
+        ScreenSelection {
+            start_row: row(self.start_row),
+            start_col: if self.start_row < top {
+                0
+            } else {
+                self.start_col
+            },
+            end_row: row(self.end_row),
+            end_col: self.end_col,
+        }
+    }
 }
 
 fn selected_segments<'a>(
@@ -39,7 +66,7 @@ fn selected_segments<'a>(
     let mut doc_row: u32 = 0;
     cache.segments().iter().filter_map(move |segment| {
         let seg_start = doc_row;
-        let seg_end = doc_row + u32::from(segment.height(width));
+        let seg_end = doc_row + segment.height(width);
         doc_row = seg_end;
 
         if seg_end <= doc_start.row || seg_start > doc_end.row {
@@ -47,11 +74,11 @@ fn selected_segments<'a>(
         }
 
         let drawn = segment.drawn_height(width);
-        let rel_start = (doc_start.row.saturating_sub(seg_start) as u16).min(drawn);
+        let rel_start = doc_start.row.saturating_sub(seg_start).min(drawn);
         let rel_end = if doc_end.row + 1 >= seg_end {
             drawn
         } else {
-            ((doc_end.row + 1 - seg_start) as u16).min(drawn)
+            (doc_end.row + 1 - seg_start).min(drawn)
         };
 
         let start_col = if seg_start > doc_start.row {
@@ -65,7 +92,7 @@ fn selected_segments<'a>(
             doc_end.col.saturating_sub(msg_area.x)
         };
 
-        let columns = ScreenSelection {
+        let columns = RowSelection {
             start_row: rel_start,
             start_col,
             end_row: rel_end.saturating_sub(1),
@@ -291,7 +318,7 @@ impl Selected<'_> {
         self.drawn(start.max(self.rows.start)..end.min(self.rows.end), width)
     }
 
-    fn drawn(&self, rows: Range<u16>, width: u16) -> String {
+    fn drawn(&self, rows: Range<u32>, width: u16) -> String {
         let mut out = String::new();
         self.append_drawn(rows, width, &mut out);
         out
@@ -299,16 +326,17 @@ impl Selected<'_> {
 
     /// Only the selected rows are re-rendered, a chunk at a time. The cursor measures
     /// the segment once for all the chunks it hands out.
-    fn append_drawn(&self, rows: Range<u16>, width: u16, out: &mut String) {
+    fn append_drawn(&self, rows: Range<u32>, width: u16, out: &mut String) {
         let mut carry = selection::RowCarry::default();
         let mut walk = self.segment.rows_from(rows.start, width);
         while let Some((lines, chunk)) = walk.next_chunk(COPY_CHUNK_ROWS) {
             if chunk.start >= rows.end {
                 break;
             }
-            // The buffer sits at the rows it draws, so `columns` keeps talking in
-            // segment rows across every chunk.
-            let area = Rect::new(0, chunk.start, width, chunk.end - chunk.start);
+            let in_chunk = |row: u32| {
+                saturating_u16((row.clamp(chunk.start, chunk.end) - chunk.start) as usize)
+            };
+            let area = Rect::new(0, 0, width, in_chunk(chunk.end));
             // A double width grapheme landing on the last column makes ratatui
             // write one past the area it wrapped to, so the scratch buffer
             // holds a spare column for that write. `area` keeps the real width,
@@ -327,8 +355,8 @@ impl Selected<'_> {
             selection::append_rows(
                 &tmp,
                 area,
-                &self.columns,
-                rows.clone(),
+                &self.columns.below(chunk.start),
+                in_chunk(rows.start)..in_chunk(rows.end),
                 out,
                 &LineBreaks::from_lines(lines, width),
                 &mut carry,
@@ -364,7 +392,7 @@ mod tests {
             .get(0)
             .expect("segment")
             .height(width)
-            .saturating_sub(1);
+            .saturating_sub(1) as u16;
         let area = Rect::new(0, 0, width, last_row.saturating_add(1));
 
         let mut sel = Selection::start(0, 0, area, SelectionZone::Messages, 0);
