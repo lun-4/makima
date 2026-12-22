@@ -735,11 +735,11 @@ fn a_lost_background_call_reads_as_failed() {
         tool: "bash".into(),
         summary: "cargo test".into(),
     }));
-    app.update(agent_msg(AgentEvent::BackgroundLost {
-        id: "call_lost".into(),
+    let lost = ToolDoneEvent {
         tool: "bash".into(),
-        reason: "worker died".into(),
-    }));
+        ..ToolDoneEvent::error("call_lost".into(), "worker died")
+    };
+    app.update(agent_msg(AgentEvent::BackgroundDone(Box::new(lost))));
 
     let entry = app
         .task_entries()

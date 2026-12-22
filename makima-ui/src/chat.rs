@@ -188,9 +188,6 @@ impl Chat {
             AgentEvent::ToolPending { id, name } => self.messages_panel.tool_pending(id, &name),
             AgentEvent::ToolStart(e) => self.messages_panel.tool_start(*e),
             AgentEvent::ToolExecutionStart { .. } => {}
-            AgentEvent::ToolOutput { id, content } => {
-                self.messages_panel.tool_output(&id, &content)
-            }
             AgentEvent::ToolDone(e) => {
                 let plan_write = plan_path.filter(|pp| e.wrote_to(pp));
                 let is_full_write = &*e.tool == WRITE_TOOL_NAME;
@@ -316,7 +313,6 @@ impl Chat {
             AgentEvent::SubagentHistory { .. }
             | AgentEvent::SubagentClosed
             | AgentEvent::ToolMoved { .. }
-            | AgentEvent::BackgroundLost { .. }
             | AgentEvent::Post(_)
             | AgentEvent::StreamClosed => {}
             AgentEvent::LiveToolBuf { id, body } => {

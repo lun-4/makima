@@ -84,7 +84,6 @@ use makima_agent::{
     ActorWorkKind, AgentConfig, AgentEvent, AgentId, AgentInput, AgentMode, AgentRef,
     CompactionStatus, Envelope, GraphLifecycle, ImageMediaType, ImageSource, McpConfigErrors,
     McpPromptRef, McpSnapshotReader, Post, SharedBuf, SharedMessages, SubagentInfo, ToolDoneEvent,
-    ToolOutput,
 };
 #[cfg(test)]
 use makima_commands::CommandOutcome;
@@ -3159,24 +3158,6 @@ impl App {
                     .map(|subagent| self.resolve_or_create_chat(subagent))
                     .unwrap_or(0);
                 self.settle_background_call(chat_idx, done);
-                return vec![];
-            }
-            AgentEvent::BackgroundLost { id, tool, reason } => {
-                let done = ToolDoneEvent {
-                    id: id.clone(),
-                    tool: std::sync::Arc::clone(tool),
-                    output: ToolOutput::Plain(format!("Background task lost: {reason}").into()),
-                    is_error: true,
-                    annotation: None,
-                    written_path: None,
-                    run: None,
-                };
-                let chat_idx = envelope
-                    .subagent
-                    .as_ref()
-                    .map(|subagent| self.resolve_or_create_chat(subagent))
-                    .unwrap_or(0);
-                self.settle_background_call(chat_idx, &done);
                 return vec![];
             }
             _ => {}

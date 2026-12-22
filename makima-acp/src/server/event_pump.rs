@@ -122,7 +122,6 @@ pub(super) fn start_event_pump(
                     update
                 }
                 AgentEvent::ToolExecutionStart { id } => translate::tool_execution_start(&id),
-                AgentEvent::ToolOutput { id, content } => translate::tool_output(&id, &content),
                 AgentEvent::ToolDone(event) => {
                     translate::tool_done(&event, session.cwd().as_deref(), home.as_deref())
                 }

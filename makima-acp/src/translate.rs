@@ -328,16 +328,6 @@ fn done_locations(
     vec![location(resolved, None)]
 }
 
-pub fn tool_output(id: &str, content: &str) -> SessionUpdate {
-    let fields = ToolCallUpdateFields::new().content(vec![ToolCallContent::Content(Content::new(
-        ContentBlock::Text(TextContent::new(fenced(content))),
-    ))]);
-    SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-        ToolCallId::from(id.to_string()),
-        fields,
-    ))
-}
-
 pub fn tool_done(event: &ToolDoneEvent, cwd: Option<&Path>, home: Option<&Path>) -> SessionUpdate {
     let status = if event.is_error {
         ToolCallStatus::Failed

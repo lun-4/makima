@@ -54,9 +54,7 @@ pub(super) async fn relay_session_events_scoped(
                     let _ = sink.send(ToolLive::Usage(usage.format_sum_cost(cost)));
                 }
             }
-            AgentEvent::ToolOutput { .. }
-            | AgentEvent::ToolPending { .. }
-            | AgentEvent::ToolExecutionStart { .. } => continue,
+            AgentEvent::ToolPending { .. } | AgentEvent::ToolExecutionStart { .. } => continue,
             AgentEvent::SubagentHistory { .. } if envelope.subagent.is_none() => continue,
             _ => {}
         }
@@ -105,9 +103,7 @@ pub(super) async fn call_opt(
     }
 }
 
-/// Like `interpreter_bridge::dispatch`, but keeps the full `ToolDoneEvent`
-/// (the annotation lives there) and feeds live events to `cbs` while the
-/// child runs.
+/// Runs a nested call and feeds its live events to `cbs` meanwhile.
 pub(super) async fn dispatch_racing_live(
     tctx: &ToolContext,
     name: &str,

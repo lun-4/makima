@@ -538,29 +538,3 @@ fn view_image_small_gif_passes_through_unchanged() {
         "under-limit gif must ship byte-identical, not re-encoded"
     );
 }
-
-#[test]
-fn interpreter_bridge_flattens_image_with_visibility_note() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
-    load_img_tool(&host);
-
-    let mut ctx = makima_agent::tools::test_support::stub_ctx(&makima_agent::AgentMode::Build);
-    ctx.registry = Arc::clone(&reg);
-    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(
-        &ctx.registry,
-        &ctx.local_tools,
-        ctx.mcp.as_ref(),
-    ));
-    let out = smol::block_on(makima_agent::tools::interpreter_bridge::dispatch(
-        &ctx,
-        "img_probe",
-        &serde_json::json!({}),
-    ))
-    .unwrap();
-    assert!(out.starts_with("[image: test 1x1]"), "got: {out}");
-    assert!(
-        out.contains(makima_agent::tools::interpreter_bridge::IMAGE_NOT_VISIBLE_NOTE),
-        "got: {out}"
-    );
-}
