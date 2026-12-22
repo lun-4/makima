@@ -42,20 +42,15 @@ fn rewind_entries_list_the_newest_prompt_first_and_planning_last() {
     const OLDEST: &str = "oldest prompt";
     const CUT: &str = "cut prompt";
     const NEWEST: &str = "newest prompt";
-    let prompt = |text: &str, cut_off: bool| RewindTarget {
-        id: RewindTargetId::Message(MakimaId::generate()),
-        prompt: Some(Message::user(text.into())),
+    let prompt = |text: &str, cut_off: bool| RewindTarget::Prompt {
+        text: Some(text.into()),
         cut_off,
     };
     let targets = [
         prompt(OLDEST, false),
         prompt(CUT, true),
         prompt(NEWEST, false),
-        RewindTarget {
-            id: RewindTargetId::PlanningSession,
-            prompt: None,
-            cut_off: false,
-        },
+        RewindTarget::PlanningSession,
     ];
     let order: Vec<_> = rewind_entries(&targets)
         .into_iter()
@@ -164,7 +159,7 @@ fn cancelling_rewind_picker_keeps_the_draft_and_chat() {
     );
     assert!(app.update(Msg::Key(key(KeyCode::Esc))).is_empty());
     assert!(!app.rewind_picker.is_open());
-    assert!(app.rewind_guard.is_none());
+    assert!(app.rewind_offer.is_none());
     assert_eq!(app.input_box.buffer.value(), "keep draft");
     assert_eq!(app.chats[0].last_message_text(), "keep chat");
 }

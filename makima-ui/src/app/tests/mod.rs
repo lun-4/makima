@@ -6,13 +6,10 @@ use crate::chat::{
     CANCELLED_TEXT, COMPACTED_TEXT, COMPACTING_TEXT, COMPACTION_CANCELLED, DONE_TEXT,
 };
 use crate::click::{ClickTarget, PickerId, ScrollOwner, Surface};
-use crate::components::btw_modal::BtwEvent;
-use crate::components::command::ParsedCommand;
-use crate::components::file_completion::DIRECTORY_SUFFIX;
 use crate::components::file_picker::EMPTY_DIR_MSG;
 use crate::components::keybindings::{KeybindContext, key as kb};
 use crate::components::{Action, ExitRequest, TEST_MODEL_PROVIDER, buffer_text, key, test_model};
-use crate::model_capabilities::test_support::seeded;
+use crate::model_facts::ModelFacts;
 use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{SelectableZone, SelectionState, SelectionZone};
 use crate::{BUNDLE, model_id};
@@ -28,7 +25,6 @@ use makima_agent::headless::{
 };
 use makima_agent::journal::{JournalCommit, SessionJournal};
 use makima_agent::permissions::{PermissionAnswer, PermissionManager};
-use makima_agent::rewind::{RewindTarget, RewindTargetId};
 use makima_agent::session::recovery::{OpenModel, SessionSource, open_session};
 use makima_agent::session::writer::SessionWriter;
 use makima_agent::session::{AnswerRouter, PendingAnswer, SessionEventPump};
@@ -38,20 +34,23 @@ use makima_agent::tools::{
 };
 use makima_agent::{
     ActorBackend, AgentId, AgentInput, AgentManagerHandle, AgentMode, AgentRef, BackendResult,
-    BufferSnapshot, DoneReason, EffectiveAgentConfig, HistorySnapshot, ImageMediaType,
-    McpConfigErrors, McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, ModeDefSpec,
+    BufferSnapshot, DoneReason, EffectiveAgentConfig, HistorySnapshot, ImageMediaType, ModeDefSpec,
     ModeRegistry, Post, PostLevel, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
     TurnContext, TurnFailure, TurnFailureKind, TurnId, TurnOutcome,
 };
 use makima_config::project::{GatedFile, TrustQuestion};
 use makima_config::{PermissionsConfig, ProjectConfig, UiConfig};
-use makima_domain::id::{MakimaId, SessionRef};
+use makima_domain::id::SessionRef;
+use makima_lua::orchestration::{
+    AgentOrchestration, OrchestrationServices, PinnedCommandTarget, TrustedTarget,
+};
+use makima_lua::path_completion::DIRECTORY_SUFFIX;
 use makima_lua::test_support::EventHandleTestExt;
 use makima_lua::test_support::{HintWriterHandle, hint_writer_pair};
 use makima_lua::{
-    AgentStatus, AgentView, BarReader, BuiltinAction, CommandArgumentItem, HintReader,
-    KeymapReader, NoticeLevel, SessionClient, SessionNews, SessionServices, SessionView,
-    ToastReader,
+    AgentStatus, AgentView, AsideNews, BarReader, BuiltinAction, CommandArgumentItem, CommandEvent,
+    HintReader, KeymapReader, NoticeLevel, RewindTarget, SessionClient, SessionNews,
+    SessionServices, SessionView, ToastReader,
 };
 use makima_providers::PreparedProvider;
 use makima_providers::model::FastSupport;
@@ -414,24 +413,16 @@ fn build_app_in(
         install(&dir, Arc::new(GateStore::new(store, |_| Ok(()))));
     }
     let model = test_model();
-    let command_runtime = Arc::new(crate::command_runtime::CommandRuntime::new_for_test(
+    let command_runtime = Arc::new(crate::command_runtime::CommandRuntime::with_standard(
         &[],
         registry,
-        Arc::new(crate::components::arg_completion::ModelArgSource::new(
-            Arc::new(ArcSwapOption::empty()),
-            seeded(&[], &[]),
-        )),
-        Arc::new(crate::components::arg_completion::ThemeArgSource::new(
-            Arc::new(crate::theme::InMemoryThemesProvider::bundled()),
-        )),
+        Arc::new(crate::theme::InMemoryThemesProvider::bundled()),
     ));
     App::new(
         &model,
         AppSession::new(model.id.clone(), &cwd.to_string_lossy()),
         dir,
-        Arc::new(ArcSwapOption::empty()),
-        McpSnapshotReader::empty(),
-        McpConfigErrors::new(PathBuf::new()),
+        McpReader::default(),
         KeymapReader::empty(),
         HintReader::empty(),
         BarReader::empty(),
@@ -459,24 +450,16 @@ fn app_with_custom_commands(commands: &[CustomCommand]) -> App {
     let dir = StateDir::from_path(env::temp_dir());
     let model = test_model();
     let handle = makima_lua::LuaPort::disconnected_for_test();
-    let command_runtime = Arc::new(crate::command_runtime::CommandRuntime::new_for_test(
+    let command_runtime = Arc::new(crate::command_runtime::CommandRuntime::with_standard(
         commands,
         makima_commands::CommandRegistry::new(),
-        Arc::new(crate::components::arg_completion::ModelArgSource::new(
-            Arc::new(ArcSwapOption::empty()),
-            seeded(&[], &[]),
-        )),
-        Arc::new(crate::components::arg_completion::ThemeArgSource::new(
-            Arc::new(crate::theme::InMemoryThemesProvider::bundled()),
-        )),
+        Arc::new(crate::theme::InMemoryThemesProvider::bundled()),
     ));
     let mut app = App::new(
         &model,
         AppSession::new(model.id.clone(), "/tmp/test"),
         dir,
-        Arc::new(ArcSwapOption::empty()),
-        McpSnapshotReader::empty(),
-        McpConfigErrors::new(PathBuf::new()),
+        McpReader::default(),
         KeymapReader::empty(),
         HintReader::empty(),
         BarReader::empty(),
@@ -578,6 +561,10 @@ fn root_config() -> EffectiveAgentConfig {
     .with_mode_def(makima_agent::ModeRegistry::builtin().get(&makima_agent::ModeId::Build))
 }
 
+fn permissions(app: &App) -> &PermissionManager {
+    app.fixture_permissions.as_ref().unwrap()
+}
+
 fn root_actor(app: &App) -> makima_agent::actor::AgentActorHandle {
     app.root_actor.clone().unwrap()
 }
@@ -609,7 +596,12 @@ fn commit_config(
 
 /// Commits `mode` on the root and follows it the way the event loop does.
 fn set_root_mode(app: &mut App, mode: Mode) {
-    let mode_def = mode.def(&app.lua_event_handle.mode_registry());
+    let mode_def = app
+        .lua_event_handle
+        .host_for_test()
+        .mode_registry()
+        .get(&makima_agent::ModeId::parse(mode.id_key()))
+        .unwrap_or_else(|| makima_agent::ModeDef::default_for(makima_agent::ModeId::Build));
     let agent_mode = match mode {
         Mode::Build => AgentMode::Build,
         Mode::Plan => {
@@ -631,10 +623,7 @@ fn set_root_mode(app: &mut App, mode: Mode) {
         },
     );
     if let Some(path) = agent_mode.plan_path() {
-        let root = app
-            .command_runtime
-            .target_agent(&app.command_target)
-            .unwrap();
+        let root = selected_agent(app);
         if let Some(edit) = makima_agent::plan_state::allocation_edit(&root, path).unwrap() {
             root.manager()
                 .journal()
@@ -668,12 +657,25 @@ fn commit_model(actor: &makima_agent::actor::AgentActorHandle, model: Model) {
 pub(crate) fn bind_root(app: &mut App, root: AgentRef) {
     let (stream, raw) = flume::unbounded();
     let router = AnswerRouter::default();
+    let orchestration = Arc::new(AgentOrchestration::new(Arc::default()));
+    orchestration.register_root(trusted(&root), None);
+    let commands = app.command_runtime.prepare_target().activate(
+        root.clone(),
+        Arc::clone(&orchestration),
+        None,
+    );
+    app.fixture_orchestration = Some(orchestration);
+    app.fixture_commands = Some(commands.clone());
     let source = makima_lua::SessionSource::new(root.clone(), &SessionEventPump::new(raw))
         .with_services(SessionServices {
+            commands: Some(commands),
             answers: router.clone(),
+            permissions: app.fixture_permissions.clone(),
             ..Default::default()
         });
     let client = smol::block_on(SessionClient::direct(root.id().to_string(), source)).unwrap();
+    app.command_palette.connect(client.clone());
+    app.login_picker.connect(client.clone());
     app.queue.set_session(client, root.id());
     app.root_actor = root.actor().ok();
     app.fixture_root = Some(root.clone());
@@ -743,14 +745,13 @@ fn app_without_splash() -> App {
 
 /// Hands back the slot providers publish their model lists into, since the app
 /// keeps no handle to it once the picker owns it.
-fn app_with_model_slot() -> (App, Arc<ArcSwapOption<Vec<ModelId>>>) {
+fn app_with_model_slot() -> (App, ModelFacts) {
     let mut app = test_app();
     let models = install_model_slot(&mut app);
     (app, models)
 }
 
-fn install_model_slot(app: &mut App) -> Arc<ArcSwapOption<Vec<ModelId>>> {
-    let models = Arc::new(ArcSwapOption::empty());
+fn install_model_slot(app: &mut App) -> ModelFacts {
     let options = ModelCapabilities {
         thinking: ThinkingSupport::Yes,
         fast: true,
@@ -762,18 +763,14 @@ fn install_model_slot(app: &mut App) -> Arc<ArcSwapOption<Vec<ModelId>>> {
         LATE_MODEL_SPEC,
     ]
     .map(|spec| (spec, options));
-    app.model_picker = ModelPicker::new(
-        Arc::clone(&models),
-        Arc::new(offline_ids(&[
-            TEST_MODEL_PROVIDER,
-            "ollama",
-            "openai",
-            "zai",
-        ])),
-        seeded(&resolved, &[]),
-    );
-    app.available_models = Arc::clone(&models);
+    let models = ModelFacts::seeded(&resolved, &[]);
+    show_models(app, &models);
     models
+}
+
+fn show_models(app: &mut App, models: &ModelFacts) {
+    app.models = models.clone();
+    app.model_picker = ModelPicker::new(models.clone());
 }
 
 /// Hands back the end a plugin publishes hints through. That is the Lua thread
@@ -1130,7 +1127,7 @@ fn type_and_submit(app: &mut App, text: &str) -> Vec<Action> {
     if text.trim_start().starts_with('/') {
         settle_command_palette(app);
     }
-    app.update(Msg::Key(key(KeyCode::Enter)))
+    app.press_enter()
 }
 
 fn cancel_app(app: &mut App) {
@@ -1309,7 +1306,7 @@ fn open_tasks_picker(app: &mut App) {
         app.update(Msg::Key(key(KeyCode::Char(c))));
     }
     settle_command_palette(app);
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
 }
 
 fn clock_at(time: SystemTime) -> ClockSample {
@@ -1442,13 +1439,13 @@ fn scrollbar_fixture(fixture: ScrollbarFixture) -> (App, ScrollOwner) {
             app.btw_modal = crate::components::btw_modal::BtwModal::new(0);
             let (tx, rx) = flume::bounded(2);
             app.btw_modal.open("scroll regression", rx);
-            tx.send(BtwEvent::TextDelta(
-                (0..SCROLLBAR_ROWS)
+            tx.send(AsideNews::Text {
+                text: (0..SCROLLBAR_ROWS)
                     .map(|i| format!("answer row {i}\n\n"))
                     .collect(),
-            ))
+            })
             .unwrap();
-            tx.send(BtwEvent::Done).unwrap();
+            tx.send(AsideNews::Done).unwrap();
             let _ = app.btw_modal.poll();
             ScrollOwner::Btw
         }
@@ -1635,10 +1632,6 @@ fn assert_owes_one_frame(app: &mut App, arrival: impl FnOnce()) {
     arrival();
     assert_eq!(app.tick(), Dirty::YES, "{OWED}");
     assert_eq!(app.tick(), Dirty::NO, "{QUIET}");
-}
-
-fn late_model_selection(thinking: ThinkingConfig, fast: bool) -> ModelSelectionPatch {
-    model_selection(Some(LATE_MODEL_SPEC), Some(thinking), Some(fast))
 }
 
 const MIDDLE_ORIGIN: u16 = 10;
@@ -1946,7 +1939,7 @@ fn bind_history_actor(app: &mut App, messages: Vec<Message>) -> AgentRef {
 }
 
 fn auth_retry_enter(app: &mut App) -> Vec<Action> {
-    app.update(Msg::Key(key(KeyCode::Enter)))
+    app.press_enter()
 }
 
 fn auth_retry_type_then_enter(app: &mut App) -> Vec<Action> {
@@ -1993,10 +1986,7 @@ fn deliver_news(app: &mut App) -> Vec<Action> {
     let session = app.queue.session().cloned().unwrap();
     let mut actions = Vec::new();
     while let Some(news) = session.try_next() {
-        actions.extend(app.update(match news {
-            SessionNews::Agent(envelope) => Msg::Agent(envelope),
-            SessionNews::Ask(news) => Msg::Ask(news),
-        }));
+        app.hear(&session, news, &mut actions);
     }
     actions
 }
@@ -2071,10 +2061,7 @@ fn configure_model_options(
 }
 
 fn ready_root_plan(app: &mut App, path: &str) {
-    let root = app
-        .command_runtime
-        .target_agent(&app.command_target)
-        .unwrap();
+    let root = selected_agent(app);
     commit_target_plan_path(app, &root, path, true);
     makima_agent::plan_state::set_written(&root, Path::new(path), true).unwrap();
     app.state.plan = PlanState::Ready(path.into());
@@ -2119,19 +2106,6 @@ fn focus_chat(app: &mut App, index: usize, target: &AgentRef) {
     app.sync_focused_queue();
 }
 
-fn sync_child_plan(app: &mut App, child: &AgentRef) {
-    app.sync_child_plan_paths(|id| {
-        assert_eq!(id, child.id());
-        child
-            .effective_config()
-            .unwrap()
-            .unwrap()
-            .mode
-            .plan_path()
-            .map(Path::to_path_buf)
-    });
-}
-
 struct StagedForms {
     child: AgentRef,
     _child_input: flume::Receiver<AgentInput>,
@@ -2146,10 +2120,7 @@ fn stage_root_and_child_forms(app: &mut App) -> StagedForms {
     let root_stage = model_selection(None, Some(ThinkingConfig::Off), Some(false));
     app.stage_plan_selection(root_stage.clone());
     app.update(Msg::Key(key(KeyCode::Char(' '))));
-    let root = app
-        .command_runtime
-        .target_agent(&app.command_target)
-        .unwrap();
+    let root = selected_agent(app);
     let (child, child_input) =
         spawn_input_child_under(app, TASK_ID, SUBAGENT_NAME, AgentMode::Build, Some(root));
     configure_model_options(
@@ -2177,10 +2148,7 @@ fn stage_root_and_child_forms(app: &mut App) -> StagedForms {
 
 fn model_options_app(child: bool, plan: bool) -> (TempDir, App, AgentRef) {
     let (tmp, _dir, _writer, mut app) = tempdir_app();
-    let root = app
-        .command_runtime
-        .target_agent(&app.command_target)
-        .unwrap();
+    let root = selected_agent(&app);
     configure_model_options(&root, PLAN_OPTIONS_MODEL, ThinkingConfig::Off, false, true);
     if plan {
         set_root_mode(&mut app, Mode::Plan);
@@ -2254,10 +2222,7 @@ fn model_persistence(app: &App) -> serde_json::Value {
 fn plan_app() -> App {
     let mut app = streaming_app();
     set_root_mode(&mut app, Mode::Plan);
-    let root = app
-        .command_runtime
-        .target_agent(&app.command_target)
-        .unwrap();
+    let root = selected_agent(&app);
     commit_target_plan_path(&mut app, &root, "test-plan.md", true);
     makima_agent::plan_state::set_written(&root, Path::new("test-plan.md"), true).unwrap();
     app.state.plan = PlanState::Drafting(PathBuf::from("test-plan.md"));
@@ -2400,6 +2365,10 @@ fn completion_app() -> (
 
 fn set_completion_cwd(app: &mut App, cwd: &Path) {
     app.edit_session_fixture(|session| session.set_cwd(cwd.to_string_lossy().into_owned()));
+    let completer = app
+        .command_runtime
+        .completer(app.fixture_target.as_ref().unwrap(), &cwd.to_string_lossy());
+    app.command_palette.connect(completer);
     app.apply_directory_change(cwd.to_path_buf());
     assert_eq!(app.focused_cwd(), cwd);
 }
@@ -2618,14 +2587,137 @@ impl ActorBackend for CompactingBackend {
     }
 }
 
+/// How long a command may say nothing before a fixture stops listening.
+const COMMAND_IDLE_WINDOW: Duration = Duration::from_secs(1);
+
+fn trusted(target: &AgentRef) -> TrustedTarget {
+    TrustedTarget {
+        target: target.clone(),
+        template: cli_tool_ctx(std::env::current_dir().unwrap()),
+    }
+}
+
 fn bind_actor_target(app: &App, target: AgentRef) {
-    app.command_runtime.sync_admissions(HashMap::from([(
-        app.command_target.id(),
-        makima_lua::orchestration::TrustedTarget {
-            target,
-            template: cli_tool_ctx(std::env::current_dir().unwrap()),
-        },
-    )]));
+    if let Some(orchestration) = &app.fixture_orchestration
+        && app
+            .fixture_root
+            .as_ref()
+            .is_some_and(|root| root.id() != target.id())
+    {
+        let key = target.id().to_string();
+        let _ = orchestration.register_child_target(trusted(&target), key);
+    }
+}
+
+struct ParsedCommand {
+    name: String,
+    args: String,
+}
+
+/// Runs commands as the event loop does.
+impl App {
+    fn execute_command(&mut self, command: ParsedCommand) -> Vec<Action> {
+        self.run_command(format!("{} {}", command.name, command.args), Vec::new())
+    }
+
+    fn press_enter(&mut self) -> Vec<Action> {
+        let actions = self.update(Msg::Key(key(KeyCode::Enter)));
+        self.run_commands(actions)
+    }
+
+    /// Runs what {actions} ask for, and hands on the rest.
+    fn run_commands(&mut self, actions: Vec<Action>) -> Vec<Action> {
+        let mut rest = Vec::new();
+        for action in actions {
+            match action {
+                Action::RunCommand { text, images } => rest.extend(self.run_command(text, images)),
+                action => rest.push(action),
+            }
+        }
+        rest
+    }
+
+    fn run_command(&mut self, text: String, images: Vec<ImageSource>) -> Vec<Action> {
+        if self.queue.session().is_none() {
+            bind_root(self, parked_root());
+        }
+        let session = self.queue.session().cloned().unwrap();
+        let target = self.selected_activation();
+        let shown = (self.status != Status::Streaming).then_some(self.run_id);
+        session.run_command(target, text, images, shown);
+        self.hear_command(&session, |_| false)
+    }
+
+    /// Takes the news of a command until it is over. One whose handler waits
+    /// for the test goes quiet instead.
+    fn hear_command(
+        &mut self,
+        session: &SessionClient,
+        over: impl Fn(&Self) -> bool,
+    ) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let mut quiet_since = Instant::now();
+        while !over(self) && quiet_since.elapsed() < COMMAND_IDLE_WINDOW {
+            match session.try_next() {
+                Some(news) => {
+                    if self.hear(session, news, &mut actions) {
+                        break;
+                    }
+                    quiet_since = Instant::now();
+                }
+                None => std::thread::yield_now(),
+            }
+        }
+        actions
+    }
+
+    /// Runs {cmdline} for a plugin, {depth} hops deep.
+    fn run_cmdline(&mut self, cmdline: &str, depth: u8) -> Result<Vec<Action>, String> {
+        if self.queue.session().is_none() {
+            bind_root(self, parked_root());
+        }
+        let session = self.queue.session().cloned().unwrap();
+        let admission = PinnedCommandTarget::pin(trusted(&selected_agent(self))).ok();
+        let line = format!("/{}", cmdline.trim().trim_start_matches('/'));
+        let runner = self.fixture_commands.as_ref().unwrap().runner();
+        let running = smol::spawn(runner(line, depth, admission.unwrap()));
+        let mut actions = self.hear_command(&session, |_| running.is_finished());
+        if running.is_finished() {
+            smol::block_on(running)?;
+        }
+        while let Some(news) = session.try_next() {
+            self.hear(&session, news, &mut actions);
+        }
+        Ok(actions)
+    }
+
+    /// Whether a command that this client ran is over.
+    fn hear(
+        &mut self,
+        session: &SessionClient,
+        news: SessionNews,
+        actions: &mut Vec<Action>,
+    ) -> bool {
+        match news {
+            SessionNews::Command(CommandEvent::Ran(outcome)) => {
+                self.show_command_outcome(outcome);
+                return true;
+            }
+            SessionNews::Command(CommandEvent::News(news)) => self.hear_command_news(news),
+            SessionNews::Command(CommandEvent::Frontend(request, asked)) => {
+                let answer = self.execute_frontend_request(asked);
+                let answer = answer.map(|(answer, asked)| {
+                    actions.extend(asked);
+                    answer
+                });
+                session.answer_frontend(request, answer);
+            }
+            SessionNews::Agent(envelope) => actions.extend(self.update(Msg::Agent(envelope))),
+            SessionNews::Ask(news) => actions.extend(self.update(Msg::Ask(news))),
+            SessionNews::Approval(news) => panic!("only the event loop approves plans: {news:?}"),
+        }
+        false
+    }
 }
 
 fn spawn_input_child(
@@ -2719,10 +2811,14 @@ fn received_input(rx: &flume::Receiver<AgentInput>) -> AgentInput {
 }
 
 fn focused_target(app: &App) -> AgentRef {
-    app.command_runtime
-        .target_agent(&app.command_target)
-        .filter(|target| Some(target.id()) == app.selected_agent_id())
-        .unwrap()
+    selected_agent(app)
+}
+
+/// The agent that the user looks at.
+fn selected_agent(app: &App) -> AgentRef {
+    let selected = app.selected_activation().unwrap();
+    let root = app.fixture_root.as_ref().unwrap();
+    root.manager().lookup(selected.agent_id).unwrap()
 }
 
 /// From now on the agents say how they stand, as in a running session.
@@ -2795,17 +2891,14 @@ fn open_question_win(
 }
 
 fn app_with_tall_model_picker() -> App {
-    let (mut app, models) = app_with_model_slot();
+    let mut app = test_app();
     let names: Vec<String> = (0..40).map(|i| format!("anthropic/model-{i}")).collect();
     let resolved: Vec<_> = names
         .iter()
         .map(|spec| (spec.as_str(), ModelCapabilities::NONE))
         .collect();
-    app.model_picker = ModelPicker::new(
-        Arc::clone(&models),
-        Arc::new(offline_ids(&[TEST_MODEL_PROVIDER])),
-        seeded(&resolved, &[]),
-    );
+    let models = ModelFacts::seeded(&resolved, &[]);
+    show_models(&mut app, &models);
     models.store(Some(Arc::new(
         names.iter().map(|name| model_id(name)).collect(),
     )));

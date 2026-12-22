@@ -154,6 +154,8 @@ pub enum SessionEvent {
         mcp_startup_notice: Option<usize>,
         already_displayed: bool,
     },
+    /// `work` ended and the root's queue is empty. Not sent while a run that
+    /// started since goes on, which settles in its turn.
     QueueSettled,
     ModelSwitched {
         model: ModelId,
@@ -250,8 +252,6 @@ pub struct RootNewsParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RootNews {
-    /// Its queue is empty and `settled` ended last.
-    Idle { agent: AgentId, settled: Work },
     /// The result of a child reached it in turn `turn`.
     Delivered {
         #[serde(default, skip_serializing_if = "Option::is_none")]

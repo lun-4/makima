@@ -1,9 +1,11 @@
-use super::with_event_loop_providers;
+use super::{RuntimeHarness, limit_models, pump_until, run_event_loop};
 use crate::components::{Action, key, model_picker::ModelPickerAction};
 use crate::event_loop::EventLoop;
 use crate::model_id;
 use crossterm::event::KeyCode;
+use makima_config::PermissionsConfig;
 use makima_domain::ModelPolicy;
+use makima_lua::orchestration::ModelCatalog;
 use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
 use makima_providers::provider::{self, BoxFuture};
 use makima_providers::{
@@ -15,10 +17,8 @@ use makima_providers::{
 };
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::Value;
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -107,6 +107,12 @@ fn open(event_loop: &mut EventLoop<'_>, model: &str) {
     open_with_draft(event_loop, model, ModelSelectionPatch::default());
 }
 
+/// Has the app take in what its worker says of the models by now.
+fn show_models(event_loop: &mut EventLoop<'_>) {
+    let app = &mut event_loop.sessions[0].app;
+    let _ = app.poll_models();
+}
+
 fn picker_text(event_loop: &mut EventLoop<'_>) -> String {
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     terminal
@@ -175,13 +181,13 @@ fn refresh_keeps_catalog_and_recents_through_slow_provider_failure() {
         ModelTiers::default(),
     ));
 
-    with_event_loop_providers(providers, |event_loop| {
-        let policy = Arc::new(ModelPolicy::new(&[RECENT.into(), CATALOG.into()], &[]).unwrap());
-        event_loop.ctx.model_policy = Arc::clone(&policy);
-        event_loop.sessions[0]
-            .handles
-            .orchestration_template
-            .model_policy = Arc::clone(&policy);
+    let policy = Arc::new(ModelPolicy::new(&[RECENT.into(), CATALOG.into()], &[]).unwrap());
+    let catalog = ModelCatalog::offline(Arc::clone(&providers), &ModelPolicy::default());
+    let mut harness = RuntimeHarness::with(PermissionsConfig::default(), providers, catalog);
+    harness.change_host(|ctx| ctx.model_policy = Arc::clone(&policy));
+    let runtime = |harness: &mut RuntimeHarness| harness.runtime(harness.session());
+    run_event_loop(harness, runtime, |event_loop| {
+        limit_models(event_loop, 0, Arc::clone(&policy));
         let catalog = Arc::new(vec![model_id(RECENT), model_id(CATALOG)]);
         event_loop
             .ctx
@@ -189,6 +195,7 @@ fn refresh_keeps_catalog_and_recents_through_slow_provider_failure() {
             .models()
             .store(Some(Arc::clone(&catalog)));
         event_loop.sync_orchestration();
+        show_models(event_loop);
         event_loop.sessions[0]
             .app
             .model_picker
@@ -202,7 +209,7 @@ fn refresh_keeps_catalog_and_recents_through_slow_provider_failure() {
             &event_loop.ctx.catalog.models().load_full().unwrap(),
             &catalog
         ));
-        event_loop.sync_model_discovery();
+        show_models(event_loop);
         let text = picker_text(event_loop);
         assert!(text.contains("Recent"), "{text}");
         assert!(text.contains("discovery-recent"), "{text}");
@@ -217,11 +224,13 @@ fn refresh_keeps_catalog_and_recents_through_slow_provider_failure() {
         assert_picker_usable(event_loop);
         open(event_loop, RECENT);
 
-        event_loop.sessions[0]
-            .handles
-            .orchestration_template
-            .model_policy = Arc::new(ModelPolicy::new(&[], &[RECENT.into()]).unwrap());
+        limit_models(
+            event_loop,
+            0,
+            Arc::new(ModelPolicy::new(&[], &[RECENT.into()]).unwrap()),
+        );
         event_loop.sync_orchestration();
+        show_models(event_loop);
         let text = picker_text(event_loop);
         assert!(text.contains("discovery-recent"), "{text}");
         assert!(!text.contains("Recent"), "{text}");
@@ -233,26 +242,19 @@ fn refresh_keeps_catalog_and_recents_through_slow_provider_failure() {
                 .handle_key(key(KeyCode::Enter)),
             ModelPickerAction::Select(selection) if selection == ModelSelectionPatch::default()
         ));
-        event_loop.sessions[0]
-            .handles
-            .orchestration_template
-            .model_policy = policy;
+        limit_models(event_loop, 0, policy);
         event_loop.sync_orchestration();
+        show_models(event_loop);
         assert_picker_usable(event_loop);
 
         release_tx.send(()).unwrap();
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            let warning = event_loop
-                .warn_rx
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap();
-            if warning.starts_with(&format!("{DISPLAY_NAME}:")) {
-                assert!(warning.contains(FAILURE_MESSAGE), "{warning}");
-                break;
-            }
-        }
-        event_loop.sync_model_discovery();
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[0].app.notices().iter().any(|notice| {
+                notice.text.starts_with(&format!("{DISPLAY_NAME}:"))
+                    && notice.text.contains(FAILURE_MESSAGE)
+            })
+        });
+        show_models(event_loop);
         assert!(Arc::ptr_eq(
             &event_loop.ctx.catalog.models().load_full().unwrap(),
             &catalog
@@ -264,7 +266,7 @@ fn refresh_keeps_catalog_and_recents_through_slow_provider_failure() {
             .catalog
             .models()
             .store(Some(Arc::new(Vec::new())));
-        event_loop.sync_model_discovery();
+        show_models(event_loop);
         open(event_loop, RECENT);
         let text = picker_text(event_loop);
         assert!(text.contains("discovery-recent"), "{text}");

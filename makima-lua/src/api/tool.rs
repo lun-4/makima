@@ -691,7 +691,9 @@ impl ToolInvocation for LuaToolInvocation {
                             header: reply.header,
                             agent: reply.agent,
                         }
-                        .emit(id, None, &ctx.event_tx);
+                        .emit(id, None, |what, event| {
+                            crate::runtime::send_render_event(&ctx.event_tx, id, what, event);
+                        });
                     }
                     let format = reply.format;
                     let instructions = reply.instructions;

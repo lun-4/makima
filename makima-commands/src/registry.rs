@@ -14,6 +14,7 @@ use crate::dispatch::{
     CommandError, CommandHost, ParsedInput, RegistrationError, ResolutionError, ResolvedCommand,
     ResolvedInput,
 };
+use crate::menu::{CommandMenu, MenuCommand};
 use crate::spec::{
     CommandFuture, CommandId, CompletionSessionId, InvocationTargetId, ProducerId, Registration,
     RegistryId, TargetCapabilities,
@@ -342,6 +343,14 @@ impl CommandRegistry {
             record.capabilities,
             record.presentation_capabilities,
         ))
+    }
+
+    /// What a target with every capability can run.
+    pub fn menu(&self) -> CommandMenu {
+        let projection = Arc::clone(&self.0.state.lock_unpoisoned().projection);
+        CommandMenu {
+            commands: projection.iter().map(MenuCommand::from).collect(),
+        }
     }
 
     pub fn presented_commands(

@@ -177,10 +177,8 @@ pub struct OpenEditor {
     pub agent: Option<AgentId>,
     /// File name without directories, so an editor can pick a syntax.
     pub file_name: String,
-    /// Empty for a file that does not exist yet, absent for one that cannot
-    /// travel as text.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
+    /// Empty for a file that does not exist yet.
+    pub content: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

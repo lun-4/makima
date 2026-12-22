@@ -11,20 +11,20 @@ use makima_domain::id::MakimaId;
 use makima_domain::{Effort, ModelSelectionPatch, ModelSettingsPatch, ThinkingConfig};
 use makima_providers::model::FastSupport;
 use makima_providers::{ModelSettings, ThinkingSupport};
+use makima_storage::checkpoint::CheckpointError;
 use test_case::test_case;
 
 use crate::model_id;
 
 use super::{
-    APPROVAL_CHANGED, ActorStatus, AppSession, ApprovalStep, EventLoop, HISTORY, InternalEvent,
-    Mode, PLAN, RecordingProvider, SOURCE_MODEL, Status, TARGET_MODEL, WAIT, approve,
-    assert_preserved, capable_model, checkpoint, final_ready, implementation_options,
-    implementation_selection, next_ready, pump_until, read_recents, saved_defaults, setup,
-    sync_preparer, with_event_loop,
+    APPROVAL_CHANGED, ActorStatus, AppSession, EventLoop, HISTORY, Mode, PLAN, RecordingProvider,
+    RootCheckpoint, SOURCE_MODEL, Status, TARGET_MODEL, WAIT, approve, assert_preserved,
+    capable_model, checkpoint, hold_preparation, hook_root_checkpoint, implementation_options,
+    implementation_selection, preparer, pump_until, read_recents, saved_defaults, set_preparer,
+    settle, setup, sync_preparer, with_event_loop,
 };
 
 const CHECKPOINT_FAILURE: &str = "approval checkpoint failed";
-const CHECKPOINT_FLASH: &str = "history checkpoint failed: approval checkpoint failed";
 
 pub(super) fn apply_source_patch(
     event_loop: &mut EventLoop<'_>,
@@ -34,7 +34,8 @@ pub(super) fn apply_source_patch(
     let runtime = &event_loop.sessions[index];
     let (manager, root) = runtime.handles.manager_and_root();
     let ticket = super::reserve_config_change(
-        super::ConfigTarget::Live(&manager.lookup(root).unwrap()),
+        &manager.lookup(root).unwrap(),
+        None,
         &runtime.coordinator,
         None,
     )
@@ -48,7 +49,7 @@ pub(super) fn apply_source_patch(
         )
         .unwrap()
     );
-    event_loop.sessions[index].project_config(&commit);
+    event_loop.sessions[index].follow_config();
     commit
 }
 
@@ -141,20 +142,23 @@ fn approval_selection_uses_predecessor_and_explicit_disables(
         );
         let preparations = Arc::new(AtomicUsize::new(0));
         let preparation_count = Arc::clone(&preparations);
-        event_loop.ctx.prepare_provider = sync_preparer(move |model| {
-            preparation_count.fetch_add(1, Ordering::SeqCst);
-            let mut model = capable_model(model.id);
-            if required {
-                model.thinking_support = Some(ThinkingSupport::Required);
-            }
-            Ok(PreparedProvider {
-                model,
-                provider: Arc::new(RecordingProvider {
-                    requests: record.clone(),
-                    release: None,
-                }),
-            })
-        });
+        set_preparer(
+            &event_loop.ctx,
+            sync_preparer(move |model| {
+                preparation_count.fetch_add(1, Ordering::SeqCst);
+                let mut model = capable_model(model.id);
+                if required {
+                    model.thinking_support = Some(ThinkingSupport::Required);
+                }
+                Ok(PreparedProvider {
+                    model,
+                    provider: Arc::new(RecordingProvider {
+                        requests: record.clone(),
+                        release: None,
+                    }),
+                })
+            }),
+        );
         let source = event_loop.sessions[index].id();
         let source_config = actor.effective_config().unwrap();
         let source_history = actor.committed_history();
@@ -252,14 +256,16 @@ fn approval_option_only_change_makes_request_stale() {
         let history = actor.committed_history();
         let recents = read_recents(&event_loop.ctx.storage);
         let defaults = saved_defaults(event_loop);
+        let preparation = hold_preparation(event_loop);
         approve(event_loop, index, false);
-        let ready = final_ready(event_loop, &requests);
+        preparation.entered();
         let mut selection = implementation_selection();
         selection.settings.fast = Some(true);
         event_loop.sessions[index]
             .app
             .stage_plan_selection(selection.clone());
-        event_loop.handle_internal(ready);
+        preparation.release();
+        settle(event_loop, index);
         assert_eq!(
             event_loop.sessions[index].app.last_notice(),
             Some(APPROVAL_CHANGED)
@@ -304,19 +310,22 @@ fn approval_rejects_unsupported_explicit_options(fast: bool, clear: bool) {
         event_loop.sessions[index]
             .app
             .stage_plan_selection(selection.clone());
-        let prepare = event_loop.ctx.prepare_provider.clone();
-        event_loop.ctx.prepare_provider = Arc::new(move |model| {
-            let prepared = prepare(model);
-            Box::pin(async move {
-                let mut prepared = prepared.await?;
-                if fast {
-                    prepared.model.fast_support = Some(FastSupport::Unsupported);
-                } else {
-                    prepared.model.thinking_support = Some(ThinkingSupport::No);
-                }
-                Ok(prepared)
-            })
-        });
+        let prepare = preparer(&event_loop.ctx);
+        set_preparer(
+            &event_loop.ctx,
+            Arc::new(move |model| {
+                let prepared = prepare(model);
+                Box::pin(async move {
+                    let mut prepared = prepared.await?;
+                    if fast {
+                        prepared.model.fast_support = Some(FastSupport::Unsupported);
+                    } else {
+                        prepared.model.thinking_support = Some(ThinkingSupport::No);
+                    }
+                    Ok(prepared)
+                })
+            }),
+        );
         let source = event_loop.sessions[index].id();
         approve(event_loop, index, clear);
         pump_until(event_loop, |event_loop| {
@@ -366,21 +375,17 @@ fn approval_checkpoint_failure_retains_stage_for_retry(clear: bool) {
         let history = actor.committed_history();
         let source = event_loop.sessions[index].id();
         let run = event_loop.sessions[index].app.run_id;
+        hook_root_checkpoint(event_loop, index, RootCheckpoint::Fail(CHECKPOINT_FAILURE));
         approve(event_loop, index, clear);
-        let mut ready = final_ready(event_loop, &requests);
-        let InternalEvent::PlanApprovalReady {
-            result: Ok(ApprovalStep::Prepared(prepared)),
-            ..
-        } = &mut ready
-        else {
-            unreachable!()
-        };
-        prepared.transaction.publish =
-            Box::new(|_, _| Box::pin(async { Err(CHECKPOINT_FAILURE.into()) }));
-        event_loop.handle_internal(ready);
-        let failed = next_ready(event_loop);
-        event_loop.handle_internal(failed);
-        assert_preserved(event_loop, &host, index, &path, run, Some(CHECKPOINT_FLASH));
+        settle(event_loop, index);
+        let flash = format!(
+            "history checkpoint failed: {}",
+            CheckpointError::Save {
+                session_id: source,
+                message: CHECKPOINT_FAILURE.into(),
+            }
+        );
+        assert_preserved(event_loop, &host, index, &path, run, Some(&flash));
         assert!(Arc::ptr_eq(&config, &actor.effective_config().unwrap()));
         assert!(Arc::ptr_eq(&history, &actor.committed_history()));
         assert!(requests.is_empty());

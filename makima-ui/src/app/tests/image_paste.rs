@@ -1,6 +1,5 @@
 use super::*;
-use makima_providers::ModelInfo;
-use makima_providers::test_util::offline_registry;
+use makima_lua::orchestration::ListedModel;
 use test_case::test_case;
 
 #[test_case(Status::Idle      ; "idle")]
@@ -53,10 +52,7 @@ fn paste_file_path_triggers_image_load() {
 /// accepts images.
 fn app_with_split_vision(child_vision: bool) -> (App, [(AgentRef, bool); 2]) {
     let mut app = test_app();
-    let root = app
-        .command_runtime
-        .target_agent(&app.command_target)
-        .unwrap();
+    let root = selected_agent(&app);
     let (child, _) = spawn_input_child_under(
         &mut app,
         TASK_ID,
@@ -116,13 +112,15 @@ fn finished_image_read_checks_the_chat_focused_on_completion(child_vision: bool)
 fn image_paste_in_a_dormant_chat_checks_the_model_it_wakes_with(child_vision: bool) {
     let (mut app, [(root, _), (child, _)]) = app_with_split_vision(child_vision);
     let model = model_id(MODEL_SPEC_GPT9);
-    app.providers = Arc::new(offline_registry(vec![(
-        model.provider.as_ref(),
-        vec![ModelInfo {
-            supports_vision: Some(child_vision),
-            ..ModelInfo::id_only(model.id.to_string())
-        }],
-    )]));
+    let models = ModelFacts::default();
+    models.list_for_test(vec![ListedModel {
+        id: model.clone(),
+        provider_name: Arc::clone(&model.provider),
+        tier: None,
+        free: false,
+        vision: child_vision,
+    }]);
+    app.models = models;
     app.chats[1].model_id = Some(model);
     focus_chat(&mut app, 1, &child);
     root.manager()

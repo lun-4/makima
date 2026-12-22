@@ -882,12 +882,8 @@ fn test_registry(
     custom_commands: &[makima_agent::command::CustomCommand],
 ) -> makima_commands::CommandRegistry {
     let registry = makima_commands::CommandRegistry::new();
-    let commands = makima_agent::command::StandardCommands::register(
-        &registry,
-        custom_commands,
-        makima_agent::command::StandardCompletions::default(),
-    )
-    .unwrap();
+    let commands =
+        makima_agent::command::StandardCommands::register(&registry, custom_commands).unwrap();
     std::mem::forget(commands);
     registry
 }

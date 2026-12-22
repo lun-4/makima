@@ -1,16 +1,19 @@
 use super::*;
 use makima_agent::session::recovery::continuation_notice;
 use makima_domain::{ModelSelectionPatch, ModelSettingsPatch};
+use makima_lua::{OpenParams, OpenReason, OpenSession};
 use makima_providers::PreparedProvider;
 use makima_storage::session_state::{StoredCall, StoredCallOp};
 use makima_storage::store::fault::FaultStore;
 use makima_storage::store::install;
 use test_case::test_case;
 
-use super::super::lifecycle::{LOAD_FOCUS_ACTION, LOAD_PLANNING_ACTION};
-use super::super::runtime::disconnected_flash;
 use crate::model_id;
 use makima_agent::journal::JournalCommit;
+
+const LOAD_FOCUS_DISCONNECTED: &str = "storage disconnected: could not load the session";
+const LOAD_PLANNING_DISCONNECTED: &str =
+    "storage disconnected: could not load the planning session";
 
 #[test_case(false; "session_picker")]
 #[test_case(true; "back_to_planning")]
@@ -77,17 +80,14 @@ fn disconnected_store_notifies_when_a_stored_session_cannot_load(planning: bool)
         });
         install(&storage, inner);
 
-        let expected = disconnected_flash(if planning {
-            LOAD_PLANNING_ACTION
+        let expected = if planning {
+            LOAD_PLANNING_DISCONNECTED
         } else {
-            LOAD_FOCUS_ACTION
-        });
-        assert_eq!(
-            event_loop.sessions[0].app.last_notice(),
-            Some(expected.as_str())
-        );
+            LOAD_FOCUS_DISCONNECTED
+        };
+        assert_eq!(event_loop.sessions[0].app.last_notice(), Some(expected));
         if !planning {
-            assert_eq!(result.try_recv().unwrap(), Err(expected));
+            assert_eq!(result.try_recv().unwrap(), Err(expected.to_owned()));
         }
         assert_eq!(event_loop.sessions.len(), 1);
         assert_eq!(event_loop.sessions[0].id(), current);
@@ -219,19 +219,17 @@ fn background_deletion_drains_in_flight_offload_persistence(lose_ownership: bool
             entered: entered_tx,
             release: release_rx,
         })));
-        let prepared = event_loop
+        let opened = event_loop
             .ctx
-            .prepare_runtime_with_options(
-                session,
-                None,
-                PrepareOptions {
-                    offload: Some(Arc::clone(&store)),
-                    ..Default::default()
-                },
-                None,
-            )
+            .host
+            .open_changed_for_test(session, |options| {
+                options.offload = Some(Arc::clone(&store));
+            })
             .unwrap();
-        let runtime = prepared.activate(&event_loop.ctx.model_slot, None).unwrap();
+        let attached = smol::block_on(event_loop.ctx.clone().attach(opened));
+        let Ok(runtime) = attached.map(|runtime| *runtime) else {
+            panic!("the session opens");
+        };
         event_loop.push_runtime(runtime);
         let worker = std::thread::spawn({
             let store = Arc::clone(&store);
@@ -383,7 +381,7 @@ fn background_deletion_lease_failure_cancels_and_drains_active_turn() {
         let (entered_tx, entered_rx) = flume::bounded(1);
         let (_release_tx, release_rx) = flume::bounded(1);
         let dropped = Arc::new(AtomicBool::new(false));
-        let mut runtime = event_loop
+        let runtime = event_loop
             .ctx
             .spawn_runtime_with_provider(
                 session,
@@ -402,32 +400,27 @@ fn background_deletion_lease_failure_cancels_and_drains_active_turn() {
         let artifact = store.path_of(&saved);
         let (manager, root) = runtime.handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
-        let Some(SessionLockState::Held(lease)) = runtime.session_lock.take() else {
-            panic!("expected held session lock");
-        };
-        let (completion_tx, completion_rx) = flume::bounded(1);
-        assert!(
-            completion_tx
-                .send(HeartbeatCompletion {
-                    result: Ok(session_lock::LockBeat::Lost),
-                    lease: Some(lease),
-                    deleted: false,
-                })
-                .is_ok()
-        );
-        runtime.session_lock = Some(SessionLockState::InFlight(completion_rx));
         let index = event_loop.push_runtime(runtime);
         event_loop.submit_text(index, PROMPT.into()).unwrap();
         entered_rx.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
         assert!(actor.snapshot().active_turn.is_some());
         assert!(!dropped.load(Ordering::Acquire));
+        let (beating_tx, beating) = flume::bounded(1);
+        let (lose, lost) = flume::bounded::<()>(1);
+        event_loop.ctx.host.beat_for_test(id, move |lease| {
+            beating_tx.send(()).unwrap();
+            lost.recv().unwrap();
+            (lease, Ok(session_lock::LockBeat::Lost))
+        });
+        beating.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
 
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.handle_session_request(SessionRequest::Delete { id: id.to_string() }, reply_tx);
         assert!(event_loop.position(id).is_none());
+        lose.send(()).unwrap();
         assert_eq!(
             reply_rx.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(),
-            Err(LOCK_LOST_MSG.into())
+            Err(crate::event_loop::lock::LOCK_LOST_MSG.into())
         );
         assert!(dropped.load(Ordering::Acquire));
         let snapshot = actor.snapshot();
@@ -489,14 +482,25 @@ fn new_session_inherits_focused_model_and_provider() {
 
     let harness = RuntimeHarness::new();
     let focused_model = Model::from_id(model_id(FOCUSED_MODEL));
-    let (focused_slot, _) = ProviderSlot::new(focused_model, Arc::new(FocusedProvider));
-
-    let (session, provider) = new_session_from_slot(&focused_slot, "/tmp");
-    assert_eq!(provider.provider.key_count(), FOCUSED_KEY_COUNT);
-    let runtime = harness
+    let focused = harness
         .ctx()
-        .spawn_runtime_with_provider(session, Some(provider))
+        .spawn_runtime_with_provider(
+            AppSession::new(focused_model.id.clone(), &harness.ctx().workspace_cwd),
+            Some(PreparedProvider {
+                model: focused_model,
+                provider: Arc::new(FocusedProvider),
+            }),
+        )
         .unwrap();
+    let opened = smol::block_on(harness.ctx().open(OpenParams {
+        session: OpenSession::New { model: None },
+        reason: OpenReason::Tab,
+        in_place_of: None,
+        beside: Some(focused.id()),
+    }));
+    let Ok(runtime) = opened else {
+        panic!("the session opens");
+    };
 
     let runtime_slot = runtime.model_slot.load();
     assert_eq!(runtime_slot.model.id, model_id(FOCUSED_MODEL));
@@ -504,8 +508,10 @@ fn new_session_inherits_focused_model_and_provider() {
         runtime.coordinator.read().model(),
         Some(model_id(FOCUSED_MODEL))
     );
+    assert_eq!(runtime_slot.provider.key_count(), FOCUSED_KEY_COUNT);
     drop(runtime_slot);
-    release_runtime(runtime);
+    release_runtime(*runtime);
+    release_runtime(focused);
 }
 
 #[test_case("/model anthropic/claude-opus-4-6 thinking=high fast=false"; "trailing_options")]
@@ -626,40 +632,31 @@ fn live_session_requests_remain_independent_during_changes_and_restore(command: 
 
         let (changed_release, changed_gate) = flume::unbounded();
         let (restored_release, restored_gate) = flume::unbounded();
-        event_loop.ctx.prepare_provider = sync_preparer(move |requested| {
-            let (name, release) = if requested.id == model_id(FIRST) {
-                ("changed", changed_gate.clone())
-            } else if requested.id == model_id(THIRD) {
-                ("restored", restored_gate.clone())
-            } else {
-                panic!("unexpected provider preparation: {}", requested.id)
-            };
-            Ok(PreparedProvider {
-                model: model(requested.id),
-                provider: Arc::new(RecordingProvider {
-                    name,
-                    requests: requests_tx.clone(),
-                    release,
-                }),
-            })
-        });
+        set_preparer(
+            &event_loop.ctx,
+            sync_preparer(move |requested| {
+                let (name, release) = if requested.id == model_id(FIRST) {
+                    ("changed", changed_gate.clone())
+                } else if requested.id == model_id(THIRD) {
+                    ("restored", restored_gate.clone())
+                } else {
+                    panic!("unexpected provider preparation: {}", requested.id)
+                };
+                Ok(PreparedProvider {
+                    model: model(requested.id),
+                    provider: Arc::new(RecordingProvider {
+                        name,
+                        requests: requests_tx.clone(),
+                        release,
+                    }),
+                })
+            }),
+        );
         event_loop.set_focused(2);
         event_loop.sync_orchestration();
-        let command_target = event_loop.sessions[2].app.command_target.clone();
-        let dispatch = event_loop
-            .ctx
-            .command_runtime
-            .registry
-            .dispatch_input(&command_target, command.into());
-        let dispatch = smol::spawn(dispatch);
-        let command = event_loop
-            .ctx
-            .command_runtime
-            .recv_timeout_for_test(RUNTIME_SHUTDOWN_TIMEOUT)
-            .unwrap();
+        start_command(event_loop, 2, command);
         event_loop.set_focused(1);
-        event_loop.handle_command(command);
-        smol::block_on(dispatch);
+        command_outcome(event_loop, 2).unwrap();
         let _ = event_loop.tick();
         releases[1].send(()).unwrap();
         send(event_loop, 2);
@@ -670,24 +667,12 @@ fn live_session_requests_remain_independent_during_changes_and_restore(command: 
 
         event_loop.set_focused(2);
         event_loop.sync_orchestration();
-        let dispatch = smol::spawn(
-            event_loop
-                .ctx
-                .command_runtime
-                .registry
-                .dispatch_input(&command_target, "/model fast=true".into()),
-        );
-        let command = event_loop
-            .ctx
-            .command_runtime
-            .recv_timeout_for_test(RUNTIME_SHUTDOWN_TIMEOUT)
-            .unwrap();
+        start_command(event_loop, 2, "/model fast=true");
         event_loop.set_focused(1);
-        event_loop.handle_command(command);
-        assert!(matches!(
-            smol::block_on(dispatch),
-            makima_commands::InputDispatch::Dispatched(makima_commands::CommandOutcome::Completed)
-        ));
+        assert_eq!(
+            command_outcome(event_loop, 2),
+            Ok(CommandOutcome::Completed)
+        );
         changed_release.send(()).unwrap();
         send(event_loop, 2);
         assert_eq!(
@@ -754,12 +739,15 @@ fn live_session_requests_remain_independent_during_changes_and_restore(command: 
 fn resuming_a_session_saves_nothing_as_the_defaults() {
     with_event_loop(|event_loop| {
         let storage = event_loop.ctx.storage.clone();
-        event_loop.ctx.prepare_provider = sync_preparer(|model| {
-            Ok(PreparedProvider {
-                model,
-                provider: Arc::new(StubProvider),
-            })
-        });
+        set_preparer(
+            &event_loop.ctx,
+            sync_preparer(|model| {
+                Ok(PreparedProvider {
+                    model,
+                    provider: Arc::new(StubProvider),
+                })
+            }),
+        );
         let mut stored = AppSession::new(model_id(PREPARED_MODEL), &event_loop.ctx.workspace_cwd);
         stored.meta.thinking = Some(StoredThinking::Effort {
             level: Effort::High,
@@ -793,7 +781,7 @@ fn resuming_a_session_saves_nothing_as_the_defaults() {
 fn a_blank_tab_whose_saved_provider_fails_opens_on_the_startup_model() {
     const REVOKED: &str = "credentials revoked";
     with_event_loop(|event_loop| {
-        event_loop.ctx.prepare_provider = sync_preparer(|_| Err(REVOKED.into()));
+        set_preparer(&event_loop.ctx, sync_preparer(|_| Err(REVOKED.into())));
         DefaultsStore::shared(&event_loop.ctx.storage)
             .record(Some(&model_id(PREPARED_MODEL)), None);
         let startup = event_loop.ctx.model_slot.load().model.id.clone();
@@ -816,7 +804,7 @@ fn a_blank_tab_whose_saved_provider_fails_opens_on_the_startup_model() {
 fn a_tab_opened_meanwhile_spares_the_deleted_last_tab_a_replacement() {
     with_event_loop(|event_loop| {
         let (prepare, started, release) = gated_preparer(Arc::new(StubProvider));
-        event_loop.ctx.prepare_provider = prepare;
+        set_preparer(&event_loop.ctx, prepare);
         DefaultsStore::shared(&event_loop.ctx.storage)
             .record(Some(&model_id(PREPARED_MODEL)), None);
         let deleted = event_loop.sessions[0].id();
@@ -875,8 +863,7 @@ fn a_reopened_session_shows_that_background_calls_were_interrupted() {
         });
         stored.save(&ctx.storage).unwrap();
         let mut runtime = ctx
-            .prepare_runtime(AppSession::load(stored.id, &ctx.storage).unwrap())
-            .and_then(|prepared| prepared.activate(&ctx.model_slot, None))
+            .spawn_runtime(AppSession::load(stored.id, &ctx.storage).unwrap(), None)
             .unwrap();
 
         runtime.activate_deferred();
@@ -895,15 +882,20 @@ fn a_reopened_session_shows_that_background_calls_were_interrupted() {
 #[test_case(false; "default_launch")]
 #[test_case(true; "explicit_launch_model")]
 fn new_command_starts_on_the_saved_defaults(explicit_model: bool) {
-    with_event_loop(|event_loop| {
-        event_loop.ctx.initial_model_override = explicit_model;
-        event_loop.ctx.prepare_provider = sync_preparer(|mut model| {
-            model.thinking_support = Some(makima_providers::ThinkingSupport::Yes);
-            Ok(PreparedProvider {
-                model,
-                provider: Arc::new(StubProvider),
-            })
-        });
+    let mut harness = RuntimeHarness::new();
+    harness.change_host(|ctx| ctx.explicit_model = explicit_model);
+    let runtime = |harness: &mut RuntimeHarness| harness.runtime(harness.session());
+    run_event_loop(harness, runtime, |event_loop| {
+        set_preparer(
+            &event_loop.ctx,
+            sync_preparer(|mut model| {
+                model.thinking_support = Some(makima_providers::ThinkingSupport::Yes);
+                Ok(PreparedProvider {
+                    model,
+                    provider: Arc::new(StubProvider),
+                })
+            }),
+        );
         let high = StoredThinking::Effort {
             level: Effort::High,
         };
@@ -912,21 +904,16 @@ fn new_command_starts_on_the_saved_defaults(explicit_model: bool) {
         let ended_id = event_loop.sessions[0].id();
         let carried = event_loop.sessions[0].app.root_config().model.id.clone();
         assert_ne!(carried, model_id(PREPARED_MODEL));
-        let request = SessionReplacementRequest {
-            session: AppSession::new(carried, &event_loop.ctx.workspace_cwd),
-            kind: SessionReplacementKind::Reset { ended_id },
-            provider: None,
-        };
         guard_store(&event_loop.ctx.storage);
         let ui = ForbidStoreCalls::on_this_thread();
-        event_loop.request_replacement(0, request);
+        event_loop.request_replacement(0, SessionReplacementKind::Reset);
         pump_until(event_loop, |event_loop| {
             event_loop.sessions[0].id() != ended_id
         });
         drop(ui);
         let config = event_loop.sessions[0].app.root_config();
         assert_eq!(config.model.id, model_id(PREPARED_MODEL));
-        assert_eq!(StoredThinking::from(config.thinking), high);
+        assert_eq!(StoredThinking::from(config.settings.thinking), high);
     });
 }
 
@@ -935,13 +922,16 @@ fn new_command_starts_on_the_saved_defaults(explicit_model: bool) {
 #[test]
 fn new_tab_starts_on_the_saved_defaults_not_the_focused_model() {
     with_event_loop(|event_loop| {
-        event_loop.ctx.prepare_provider = sync_preparer(|mut model| {
-            model.thinking_support = Some(makima_providers::ThinkingSupport::Yes);
-            Ok(PreparedProvider {
-                model,
-                provider: Arc::new(StubProvider),
-            })
-        });
+        set_preparer(
+            &event_loop.ctx,
+            sync_preparer(|mut model| {
+                model.thinking_support = Some(makima_providers::ThinkingSupport::Yes);
+                Ok(PreparedProvider {
+                    model,
+                    provider: Arc::new(StubProvider),
+                })
+            }),
+        );
         fn new_tab(event_loop: &mut EventLoop<'_>) -> usize {
             let (reply_tx, reply_rx) = flume::bounded(1);
             event_loop.handle_session_request(
@@ -992,22 +982,27 @@ fn deferred_blank_tab_replacement_keeps_a_tab_that_gained_a_draft() {
 
     with_event_loop(|event_loop| {
         let current_id = event_loop.sessions[0].id();
-        let session = AppSession::new(model_id(MODEL), &event_loop.ctx.workspace_cwd);
+        let mut session = AppSession::new(model_id(MODEL), &event_loop.ctx.workspace_cwd);
+        session.save(&event_loop.ctx.storage).unwrap();
         let loaded_id = session.id;
+        let (prepare, started, release) = gated_preparer(Arc::new(StubProvider));
+        set_preparer(&event_loop.ctx, prepare);
         let (reply_tx, reply_rx) = flume::bounded(1);
         let target = RuntimeTarget::Replace {
-            runtime: event_loop.sessions[0].handles.identity(),
+            runtime: event_loop.sessions[0].generation,
             kind: None,
             reply: Some(reply_tx),
-            saved_thinking: None,
         };
+        let params = OpenParams {
+            session: OpenSession::Stored { id: loaded_id },
+            reason: OpenReason::Tab,
+            in_place_of: Some(current_id),
+            beside: None,
+        };
+        event_loop.open_at(target, params);
+        started.recv_timeout(HANG_GUARD).unwrap();
         event_loop.sessions[0].app.input_box.set_input(DRAFT.into());
-        let provider = PreparedProvider {
-            model: Model::from_id(model_id(MODEL)),
-            provider: Arc::new(StubProvider),
-        };
-
-        event_loop.complete_bring_up(target, session, Ok(provider));
+        release.send(()).unwrap();
         pump_until(event_loop, |_| !reply_rx.is_empty());
 
         assert!(reply_rx.try_recv().unwrap().is_ok());

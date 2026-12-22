@@ -1,35 +1,14 @@
-use std::sync::Arc;
-
-use color_eyre::Result;
-
-use makima_agent::session::options::{FAST_OPTION_ID, WORKFLOW_OPTION_ID};
-use makima_agent::session::{OpenSessionError, set_title};
-use makima_commands::{
-    BuiltinOperation, CommandError, CommandOutcome, HostContextRequest, HostContextResponse,
-    HostRequest, HostResponse,
-};
+use makima_commands::CommandError;
 use makima_domain::id::{MakimaId, MakimaIdParseError};
-use makima_lua::orchestration::PinnedCommandTarget;
 use makima_lua::session_snapshot::{SessionSnapshot, messages_json, session_usage};
-use makima_lua::{SessionRequest, UiReply};
-use makima_providers::ModelSelectionPatch;
-use makima_storage::store::StoreError;
-use makima_storage::{StateDir, StorageError};
+use makima_lua::{CommandEvent, SessionRequest, UiReply};
+use makima_providers::ImageSource;
 use serde_json::json;
 
-use crate::AppSession;
-use crate::app::{App, Notice};
-use crate::command_runtime::CommandEvent;
-use crate::components::Action;
+use crate::app::App;
+use crate::components::Status;
 
-use super::config::{ConfigTarget, DefaultsSave};
-use super::runtime::{disconnected_flash, session_store_disconnected};
-use super::{
-    EventLoop, InternalEvent, LOCK_LOST_REPLACEMENT_ERR, NOT_LIVE_ERR, NewTab, SessionStatus,
-    delete_session,
-};
-
-pub(super) const SET_TITLE_ACTION: &str = "rename the session";
+use super::{EventLoop, InternalEvent, LOCK_LOST_ERR, NOT_LIVE_ERR, NewTab, SessionStatus};
 
 pub(super) fn live_session_row(app: &App, focused: bool) -> serde_json::Value {
     let projection = app.session_projection();
@@ -43,214 +22,41 @@ pub(super) fn live_session_row(app: &App, focused: bool) -> serde_json::Value {
     })
 }
 
-pub(super) type CommandReply = flume::Sender<Result<HostResponse, CommandError>>;
-
-/// What a command reply carries once a dispatched operation settles.
-pub(super) fn completed(result: Result<(), String>) -> Result<HostResponse, CommandError> {
-    result
-        .map(|()| HostResponse::Completed)
-        .map_err(|error| CommandError::Producer(Arc::from(error)))
-}
-
-/// A dispatched operation answers later; only a failure to dispatch answers now.
-fn deferred(dispatched: Result<(), CommandError>) -> Option<Result<HostResponse, CommandError>> {
-    dispatched.err().map(Err)
-}
-
-pub(super) fn command_target_index(
-    targets: impl IntoIterator<Item = makima_commands::InvocationTargetId>,
-    target: makima_commands::InvocationTargetId,
-) -> Option<usize> {
-    targets
-        .into_iter()
-        .position(|candidate| candidate == target)
-}
-
 impl EventLoop<'_> {
-    pub(super) fn handle_command(&mut self, event: CommandEvent) {
-        let target = match &event {
-            CommandEvent::Host { target, .. } | CommandEvent::Outcome { target, .. } => *target,
-        };
-        let index = command_target_index(
-            self.sessions
-                .iter()
-                .map(|runtime| runtime.app.command_target.id()),
-            target,
-        )
-        .filter(|&index| !self.sessions[index].app.restore_in_progress);
+    /// Runs {text} on the selected agent. Plugins read the views of the update
+    /// that ran the command, so those go to the worker first.
+    pub(super) fn run_command(&mut self, idx: usize, text: String, images: Vec<ImageSource>) {
+        self.sessions[idx].view_dirty = true;
+        self.publish_views();
+        let target = self.sessions[idx].app.selected_activation();
+        let app = &self.sessions[idx].app;
+        let shown = (app.status != Status::Streaming).then_some(app.run_id);
+        let events = &self.sessions[idx].handles.events;
+        events.run_command(target, text, images, shown);
+    }
+
+    pub(super) fn handle_command(&mut self, idx: usize, event: CommandEvent) {
+        let runtime = &mut self.sessions[idx];
         match event {
-            CommandEvent::Host {
-                request,
-                admission,
-                reply,
-                ..
-            } => {
-                let response = match index {
-                    Some(index) => self.host_request(index, request, admission, &reply),
-                    None => Some(Err(CommandError::StaleTarget)),
+            CommandEvent::Ran(outcome) => runtime.app.show_command_outcome(outcome),
+            CommandEvent::News(news) => {
+                runtime.app.hear_command_news(news);
+                runtime.follow_config();
+            }
+            CommandEvent::Frontend(request, asked) => {
+                let events = runtime.handles.events.clone();
+                let answer = if runtime.app.restore_in_progress {
+                    Err(CommandError::StaleTarget)
+                } else {
+                    runtime.app.execute_frontend_request(asked)
                 };
-                if let Some(response) = response {
-                    let _ = reply.send(response);
-                }
-            }
-            CommandEvent::Outcome {
-                outcome, admission, ..
-            } => {
-                let Some(index) = index else {
-                    return;
-                };
-                match outcome {
-                    CommandOutcome::AgentTurn(turn) => {
-                        let actions = self.sessions[index]
-                            .app
-                            .submit_command_turn(turn, admission.as_deref());
-                        self.dispatch(index, actions);
-                    }
-                    CommandOutcome::IsolatedTurn(turn) => {
-                        let actions = self.sessions[index]
-                            .app
-                            .submit_isolated_turn(turn, admission.as_deref());
-                        self.dispatch(index, actions);
-                    }
-                    CommandOutcome::FrontendFeedback(feedback) => {
-                        self.sessions[index].app.present_frontend_feedback(feedback);
-                    }
-                    CommandOutcome::Failed(error) => {
-                        self.sessions[index]
-                            .app
-                            .notify(Notice::error(error.to_string()));
-                    }
-                    CommandOutcome::ManualCompaction(_) | CommandOutcome::Completed => {}
-                }
+                let answer = answer.map(|(answer, actions)| {
+                    self.dispatch(idx, actions);
+                    answer
+                });
+                events.answer_frontend(request, answer);
             }
         }
-    }
-
-    /// The answer to {request}, or `None` when an operation dispatched off the
-    /// loop answers {reply} once it settles.
-    fn host_request(
-        &mut self,
-        index: usize,
-        request: HostRequest,
-        admission: Option<Box<PinnedCommandTarget>>,
-        reply: &CommandReply,
-    ) -> Option<Result<HostResponse, CommandError>> {
-        if let Some(pinned) = &admission
-            && (pinned.validate().is_err() || pinned.target.validate_live().is_err())
-        {
-            return Some(Err(CommandError::StaleTarget));
-        }
-        let pinned = admission.as_deref().ok_or(CommandError::StaleTarget);
-        let producer = |error: String| CommandError::Producer(Arc::from(error));
-        let stale = |_| CommandError::StaleTarget;
-        let pinned_config = |pinned| {
-            self.target_actor(index, ConfigTarget::Pinned(pinned))
-                .map_err(stale)?
-                .effective_config()
-                .ok_or(CommandError::StaleTarget)
-        };
-        match request {
-            HostRequest::Builtin(BuiltinOperation::ToggleFast) => {
-                deferred(pinned.and_then(|pinned| {
-                    self.dispatch_toggle(index, pinned, FAST_OPTION_ID, reply.clone())
-                        .map_err(producer)
-                }))
-            }
-            HostRequest::Builtin(BuiltinOperation::ToggleWorkflow) => {
-                deferred(pinned.and_then(|pinned| {
-                    self.dispatch_toggle(index, pinned, WORKFLOW_OPTION_ID, reply.clone())
-                        .map_err(producer)
-                }))
-            }
-            HostRequest::Builtin(BuiltinOperation::ReloadContext) => {
-                deferred(pinned.and_then(|pinned| {
-                    self.dispatch_context_reload(index, pinned, reply.clone())
-                        .map_err(producer)
-                }))
-            }
-            HostRequest::Builtin(BuiltinOperation::Compact(instructions)) => Some(
-                pinned
-                    .and_then(|pinned| {
-                        self.sessions[index]
-                            .handles
-                            .events
-                            .compact(pinned.incarnation(), instructions)
-                            .map_err(producer)
-                    })
-                    .map(|()| HostResponse::Completed),
-            ),
-            HostRequest::Builtin(BuiltinOperation::SelectModel(selection)) => {
-                self.select_model(index, admission, selection, reply)
-            }
-            HostRequest::Builtin(BuiltinOperation::SetModel { model }) => {
-                self.select_model(index, admission, model.into(), reply)
-            }
-            HostRequest::Builtin(BuiltinOperation::ChangeDirectory { path }) => Some(
-                pinned
-                    .and_then(|pinned| {
-                        self.dispatch_directory(index, pinned, path)
-                            .map_err(producer)
-                    })
-                    .map(|()| HostResponse::Completed),
-            ),
-            HostRequest::Context(HostContextRequest::WorkingDirectory) => {
-                Some(pinned.and_then(pinned_config).map(|config| {
-                    HostResponse::Context(HostContextResponse::WorkingDirectory(
-                        config.context.cwd().to_path_buf(),
-                    ))
-                }))
-            }
-            HostRequest::Context(HostContextRequest::FastModeSupported) => {
-                Some(pinned.and_then(pinned_config).map(|config| {
-                    HostResponse::Context(HostContextResponse::FastModeSupported(
-                        config.model.supports_fast() || config.model.fast_pending(),
-                    ))
-                }))
-            }
-            HostRequest::Context(HostContextRequest::Models) => {
-                Some(pinned.and_then(|pinned| self.target_models(pinned)))
-            }
-            HostRequest::Builtin(BuiltinOperation::OpenModelPicker) => {
-                let result = admission
-                    .ok_or(CommandError::StaleTarget)
-                    .and_then(|pinned| {
-                        self.target_actor(index, ConfigTarget::Pinned(&pinned))
-                            .map_err(stale)?;
-                        self.sessions[index].app.open_pinned_model_picker(*pinned)
-                    });
-                if result.is_ok() {
-                    self.handle_action(index, Action::RefreshModels);
-                    self.sync_model_discovery();
-                }
-                Some(result.map(|()| HostResponse::Completed))
-            }
-            request => Some(self.sessions[index].app.execute_host_request(request).map(
-                |(response, actions)| {
-                    self.dispatch(index, actions);
-                    response
-                },
-            )),
-        }
-    }
-
-    fn select_model(
-        &mut self,
-        index: usize,
-        admission: Option<Box<PinnedCommandTarget>>,
-        selection: ModelSelectionPatch,
-        reply: &CommandReply,
-    ) -> Option<Result<HostResponse, CommandError>> {
-        let Some(pinned) = admission else {
-            return Some(Err(CommandError::StaleTarget));
-        };
-        self.dispatch_model_selection(
-            index,
-            Some(*pinned),
-            selection,
-            Some(reply.clone()),
-            DefaultsSave::Named,
-        );
-        None
     }
 
     pub(super) fn handle_session_request(
@@ -273,12 +79,11 @@ impl EventLoop<'_> {
     ) -> Option<UiReply> {
         match req {
             SessionRequest::List => {
-                let cwd = self.ctx.workspace_cwd.clone();
-                self.list_sessions(reply_tx, move |storage| AppSession::list(&cwd, storage));
+                self.list_sessions(false, reply_tx.clone());
                 None
             }
             SessionRequest::ListAll => {
-                self.list_sessions(reply_tx, AppSession::list_all);
+                self.list_sessions(true, reply_tx.clone());
                 None
             }
             SessionRequest::Delete { id } => {
@@ -296,15 +101,16 @@ impl EventLoop<'_> {
                     });
                     return None;
                 }
-                let runtime = self.position(id).map(|i| self.remove_runtime(i));
-                if let Some(store) = runtime.as_ref().and_then(|rt| rt.handles.offload.as_ref()) {
-                    store.request_close();
+                if let Some(idx) = self.position(id) {
+                    drop(self.remove_runtime(idx));
                 }
-                let storage = self.ctx.storage.clone();
+                let deleted = self.ctx.lua_event_handle.delete_session(id);
                 let reply_tx = reply_tx.clone();
-                self.retire_in_background(None, async move {
-                    let _ = reply_tx.send(delete_session(runtime, storage, id).await);
-                });
+                smol::spawn(async move {
+                    let deleted = deleted.await.map(|()| json!(true));
+                    let _ = reply_tx.send(deleted.map_err(|refusal| refusal.message));
+                })
+                .detach();
                 None
             }
             SessionRequest::Live => {
@@ -360,7 +166,7 @@ impl EventLoop<'_> {
                 };
                 let runtime = &mut self.sessions[i];
                 if runtime.lock_lost {
-                    return Some(Err(LOCK_LOST_REPLACEMENT_ERR.into()));
+                    return Some(Err(LOCK_LOST_ERR.into()));
                 }
                 runtime.app.set_title(title);
                 Some(Ok(json!(true)))
@@ -368,38 +174,19 @@ impl EventLoop<'_> {
         }
     }
 
-    /// Retitles a session no tab holds, on the blocking pool since it claims
-    /// the session and writes to the store.
+    /// Has the worker retitle a session no tab holds.
     fn set_stored_title(&self, id: MakimaId, title: String, reply_tx: &flume::Sender<UiReply>) {
-        let storage = self.ctx.storage.clone();
+        let titled = self.ctx.lua_event_handle.retitle_session(id, title);
         let reply_tx = reply_tx.clone();
         let internal_tx = self.internal_tx.clone();
-        smol::unblock(move || {
-            let reply = match smol::block_on(set_title(&storage, id, title)) {
-                Ok(()) => Ok(json!(true)),
-                Err(error) if open_store_disconnected(&error) => {
-                    let message = disconnected_flash(SET_TITLE_ACTION);
-                    let _ = internal_tx.send(InternalEvent::StorageFlash(message.clone()));
-                    Err(message)
+        smol::spawn(async move {
+            let reply = titled.await.map(|()| json!(true)).map_err(|refusal| {
+                if refusal.disconnected {
+                    let message = refusal.message.clone();
+                    let _ = internal_tx.send(InternalEvent::StorageFlash(message));
                 }
-                Err(error) => Err(error.to_string()),
-            };
-            let _ = reply_tx.send(reply);
-        })
-        .detach();
-    }
-
-    fn list_sessions<T: serde::Serialize, E: ToString>(
-        &self,
-        reply_tx: &flume::Sender<UiReply>,
-        list: impl FnOnce(&StateDir) -> Result<T, E> + Send + 'static,
-    ) {
-        let storage = self.ctx.storage.clone();
-        let reply_tx = reply_tx.clone();
-        smol::unblock(move || {
-            let reply = list(&storage)
-                .map_err(|e| e.to_string())
-                .and_then(|list| serde_json::to_value(list).map_err(|e| e.to_string()));
+                refusal.message
+            });
             let _ = reply_tx.send(reply);
         })
         .detach();
@@ -425,41 +212,8 @@ impl EventLoop<'_> {
         };
         serde_json::to_value(snapshot).unwrap_or_default()
     }
-
-    /// The model catalog filtered by {target}'s model policy, so `/model`
-    /// fragments resolve only to models the pinned agent may use.
-    pub(super) fn target_models(
-        &self,
-        target: &PinnedCommandTarget,
-    ) -> Result<HostResponse, CommandError> {
-        target.validate().map_err(|_| CommandError::StaleTarget)?;
-        let models = self
-            .ctx
-            .catalog
-            .models()
-            .load_full()
-            .ok_or(CommandError::StaleTarget)?;
-        Ok(HostResponse::Context(
-            makima_commands::HostContextResponse::Models(
-                models
-                    .iter()
-                    .filter(|model| target.template.model_policy.allows(model))
-                    .cloned()
-                    .collect(),
-            ),
-        ))
-    }
 }
 
 fn parse_session_id(id: &str) -> Result<MakimaId, String> {
     id.parse().map_err(|e: MakimaIdParseError| e.to_string())
-}
-
-fn open_store_disconnected(error: &OpenSessionError) -> bool {
-    match error {
-        OpenSessionError::Store(StoreError::Disconnected)
-        | OpenSessionError::Storage(StorageError::Store(StoreError::Disconnected)) => true,
-        OpenSessionError::Load(error) => session_store_disconnected(error),
-        _ => false,
-    }
 }

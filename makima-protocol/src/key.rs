@@ -54,10 +54,19 @@ pub struct KeymapSnapshot {
     pub generation: u64,
 }
 
-/// The user pressed the key of keymap `id` while `agent`'s chat was focused.
+/// The chat that was focused when a key was pressed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeymapTarget {
+    pub session_id: String,
+    pub agent: AgentId,
+}
+
+/// The user pressed the key of keymap `id`. The callback acts on `target`,
+/// wherever the focus goes until it runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeymapPress {
     pub id: u64,
+    /// Absent when the focused chat has no agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<AgentId>,
+    pub target: Option<KeymapTarget>,
 }

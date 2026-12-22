@@ -111,19 +111,22 @@ impl RestoreReply {
     /// Emits the reply to {item} on {event_tx}.
     pub(crate) fn emit_on(item: &RestoreItem, event_tx: makima_agent::EventSender) -> RestoreSink {
         let (id, theme_gen) = (item.tool_use_id.clone(), item.theme_gen);
-        Box::new(move |reply| reply.emit(&id, theme_gen, &event_tx))
+        Box::new(move |reply| {
+            reply.emit(&id, theme_gen, |what, event| {
+                send_render_event(&event_tx, &id, what, event);
+            });
+        })
     }
 
+    /// Hands the parts of the reply to {send}, each with what to call it.
     pub(crate) fn emit(
         self,
         tool_use_id: &str,
         theme_gen: Option<u64>,
-        event_tx: &makima_agent::EventSender,
+        send: impl Fn(&str, makima_agent::AgentEvent),
     ) {
         if let Some(snapshot) = self.body {
-            send_render_event(
-                event_tx,
-                tool_use_id,
+            send(
                 "body_snapshot",
                 makima_agent::AgentEvent::ToolSnapshot {
                     id: tool_use_id.to_owned(),
@@ -133,9 +136,7 @@ impl RestoreReply {
             );
         }
         if let Some(snapshot) = self.header {
-            send_render_event(
-                event_tx,
-                tool_use_id,
+            send(
                 "header_snapshot",
                 makima_agent::AgentEvent::ToolHeaderSnapshot {
                     id: tool_use_id.to_owned(),

@@ -20,7 +20,7 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 use makima_agent::agent::isolated_turn::collect_answer;
 use makima_agent::cancel::CancelToken;
-use makima_agent::command::{StandardCommands, StandardCompletions, session_capabilities};
+use makima_agent::command::{StandardCommands, session_capabilities};
 use makima_agent::headless::{
     self, FrontendProfile, InteractiveParams, ProviderPreparation, SESSION_SHUTDOWN_TIMEOUT,
     call_names, wait_limit_notice,
@@ -645,8 +645,7 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
     let defaults =
         session_defaults::resolve(defaults, &prefs, &SessionMeta::default(), true, &model);
     let literal = AgentInput::new(prompt, images);
-    let _standard_commands =
-        StandardCommands::register(&command_registry, &commands, StandardCompletions::default())?;
+    let _standard_commands = StandardCommands::register(&command_registry, &commands)?;
     let mcp_handle = smol::block_on(start_mcp(
         &cwd,
         project_config.clone(),

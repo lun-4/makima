@@ -2,23 +2,28 @@
 //! to plugins, and tells when their bar items still show another provider.
 
 mod coordinator;
+mod tracked;
 
 use std::future::pending;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::stream::{FuturesUnordered, StreamExt};
+use makima_agent::AgentRef;
+use makima_agent::actor::ConfigCommit;
 use makima_domain::ModelId;
 use makima_providers::provider::Provider;
-use makima_providers::{UsageLimit, UsageWindow};
+use makima_providers::{ProviderRegistry, UsageLimit, UsageWindow};
 use serde_json::json;
 use smol::Task;
+use smol::future::or;
 
 pub use coordinator::{ProviderAuthGeneration, ProviderIdentity, ProviderInstanceGeneration};
 use coordinator::{
     ProviderUsageCoordinator, ProviderUsageFetch, ProviderUsageFetchResult, ProviderUsageInput,
     ProviderUsageOutput, ProviderUsageRequestKind, ProviderUsageResolution,
 };
+pub use tracked::{ProviderChanged, ProviderSlot, ProviderSnapshot, TrackedProvider};
 
 use crate::{
     EventHandle, ProviderUsageAck, ProviderUsageInvalidation, ProviderUsageLimit,
@@ -28,6 +33,7 @@ use crate::{
 const PROVIDER_CHANGED: &str = "ProviderChanged";
 const PROVIDER_USAGE_CHANGED_ERR: &str = "provider changed while fetching usage";
 const PROVIDER_USAGE_SHUTDOWN_ERR: &str = "the plugin host shut down while fetching usage";
+const UNKNOWN_PROVIDER: &str = "Unknown";
 const STATUS_LOADING: &str = "loading";
 const STATUS_READY: &str = "ready";
 const STATUS_UNSUPPORTED: &str = "unsupported";
@@ -36,13 +42,12 @@ const STATUS_ERROR: &str = "error";
 type UsageWaiter = flume::Sender<ProviderUsageReply>;
 
 /// The provider a session runs on.
-#[derive(Clone)]
-pub struct UsageSource {
-    pub provider: Arc<dyn Provider>,
+struct UsageSource {
+    provider: Arc<dyn Provider>,
     /// Another one means that the provider was replaced or logged in again.
-    pub identity: ProviderIdentity,
-    pub model: ModelId,
-    pub display_name: Arc<str>,
+    identity: ProviderIdentity,
+    model: ModelId,
+    display_name: Arc<str>,
 }
 
 impl UsageSource {
@@ -107,6 +112,82 @@ fn provider_usage_limit(limit: UsageLimit) -> ProviderUsageLimit {
     }
 }
 
+/// A session's root, whose provider changes with its configuration and with
+/// every login.
+struct WatchedRoot {
+    root: AgentRef,
+    providers: Option<Arc<ProviderRegistry>>,
+    commits: Option<flume::Receiver<ConfigCommit>>,
+}
+
+impl WatchedRoot {
+    /// Subscribes at once, so no change after this call is missed.
+    fn new(root: &AgentRef, providers: Option<Arc<ProviderRegistry>>) -> Self {
+        Self {
+            commits: root
+                .actor()
+                .ok()
+                .map(|actor| actor.subscribe_config_commits()),
+            root: root.clone(),
+            providers,
+        }
+    }
+
+    /// `None` for a root without a configuration.
+    fn source(&self) -> Option<UsageSource> {
+        let config = self.root.effective_config().ok().flatten()?;
+        Some(UsageSource {
+            identity: identity(&config.provider),
+            provider: Arc::clone(&config.provider),
+            model: config.model.id.clone(),
+            display_name: self
+                .providers
+                .as_ref()
+                .and_then(|providers| providers.display_name(&config.model.id.provider))
+                .unwrap_or_else(|| UNKNOWN_PROVIDER.into()),
+        })
+    }
+
+    /// Resolves once {source} may be out of date.
+    async fn changed(&self, source: &UsageSource) {
+        or(
+            async {
+                match &self.commits {
+                    Some(commits) if commits.recv_async().await.is_ok() => {}
+                    Some(_) | None => pending().await,
+                }
+            },
+            async {
+                match TrackedProvider::of(source.provider.as_ref()) {
+                    Some(tracked) => tracked.changed_since(source.identity).await,
+                    None => pending().await,
+                }
+            },
+        )
+        .await;
+    }
+}
+
+/// A provider that no slot tracks is told apart by its address.
+fn identity(provider: &Arc<dyn Provider>) -> ProviderIdentity {
+    TrackedProvider::of(provider.as_ref()).map_or_else(
+        || {
+            ProviderIdentity::new(
+                ProviderInstanceGeneration(Arc::as_ptr(provider).addr() as u64),
+                ProviderAuthGeneration(0),
+            )
+        },
+        TrackedProvider::identity,
+    )
+}
+
+/// What a [`UsageService`] waits for.
+pub(crate) enum UsageNews {
+    Fetched(Fetched),
+    /// The focused session may run on another provider or login now.
+    ProviderMoved,
+}
+
 pub(crate) struct Fetched {
     fetch: ProviderUsageFetch,
     result: ProviderUsageFetchResult,
@@ -114,6 +195,7 @@ pub(crate) struct Fetched {
 
 struct Focused {
     session: String,
+    root: WatchedRoot,
     source: UsageSource,
     coordinator: ProviderUsageCoordinator<UsageWaiter>,
 }
@@ -145,33 +227,59 @@ impl UsageService {
         }
     }
 
-    /// Follows the focused session. Plugins hear of a change only when the
-    /// session itself got another provider: after a switch to another
+    /// Follows {root} of the focused session. Plugins hear of a change only
+    /// when the session itself got another provider: after a switch to another
     /// session, the next fetch brings its figures.
-    pub(crate) fn follow(&mut self, session: &str, source: UsageSource) {
-        let provider = source.identity;
+    pub(crate) fn follow(
+        &mut self,
+        session: &str,
+        root: &AgentRef,
+        providers: Option<&Arc<ProviderRegistry>>,
+    ) {
+        let same_session = match &self.focused {
+            Some(focused) if focused.session == session => {
+                if focused.root.root.same_manager(root) {
+                    return;
+                }
+                true
+            }
+            Some(_) | None => false,
+        };
+        let root = WatchedRoot::new(root, providers.cloned());
+        let Some(source) = root.source() else {
+            return;
+        };
         let Some(focused) = &mut self.focused else {
             self.focused = Some(Focused {
                 session: session.to_owned(),
+                root,
+                coordinator: ProviderUsageCoordinator::new(source.identity),
                 source,
-                coordinator: ProviderUsageCoordinator::new(provider),
             });
             for (kind, waiter) in std::mem::take(&mut self.early) {
                 self.request(kind, waiter);
             }
             return;
         };
-        let same_session = focused.session == session;
+        focused.root = root;
+        session.clone_into(&mut focused.session);
+        self.adopt(source, same_session);
+    }
+
+    /// Goes on with {source}, and with {announce} tells plugins when it is
+    /// another provider.
+    fn adopt(&mut self, source: UsageSource, announce: bool) {
+        let Some(focused) = &mut self.focused else {
+            return;
+        };
+        let provider = source.identity;
         let changed = focused.source.identity != provider;
         focused.source = source;
-        if !same_session {
-            session.clone_into(&mut focused.session);
-        }
         if !changed {
             return;
         }
         self.drive(ProviderUsageInput::Transition { provider });
-        if same_session {
+        if announce {
             self.announce_change();
         }
     }
@@ -228,16 +336,45 @@ impl UsageService {
         }
     }
 
-    /// The next finished fetch, for [`Self::complete`], or never while none
-    /// runs.
-    pub(crate) async fn next_fetched(&mut self) -> Fetched {
-        match self.fetches.next().await {
-            Some(fetched) => fetched,
-            None => pending().await,
+    /// The next news, for [`Self::handle`]. Cancel-safe.
+    pub(crate) async fn next(&mut self) -> UsageNews {
+        let Self {
+            fetches, focused, ..
+        } = self;
+        or(
+            async {
+                match fetches.next().await {
+                    Some(fetched) => UsageNews::Fetched(fetched),
+                    None => pending().await,
+                }
+            },
+            async {
+                match focused {
+                    Some(Focused { root, source, .. }) => root.changed(source).await,
+                    None => pending().await,
+                }
+                UsageNews::ProviderMoved
+            },
+        )
+        .await
+    }
+
+    pub(crate) fn handle(&mut self, news: UsageNews) {
+        match news {
+            UsageNews::Fetched(fetched) => self.complete(fetched),
+            UsageNews::ProviderMoved => {
+                let source = self
+                    .focused
+                    .as_ref()
+                    .and_then(|focused| focused.root.source());
+                if let Some(source) = source {
+                    self.adopt(source, true);
+                }
+            }
         }
     }
 
-    pub(crate) fn complete(&mut self, Fetched { fetch, result }: Fetched) {
+    fn complete(&mut self, Fetched { fetch, result }: Fetched) {
         self.drive(ProviderUsageInput::Completed {
             fetch_id: fetch.id,
             provider: fetch.provider,

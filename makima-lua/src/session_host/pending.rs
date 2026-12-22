@@ -14,38 +14,36 @@ use makima_providers::{
 };
 use serde_json::Value;
 
-use super::TrackedProvider;
+use crate::provider_usage::TrackedProvider;
 
 #[derive(Default)]
-pub(crate) struct PendingProvider {
+pub struct PendingProvider {
     ready: OnceCell<Result<PreparedProvider, Arc<str>>>,
-    #[cfg(test)]
+    #[cfg(debug_assertions)]
     request_probe: Option<flume::Sender<()>>,
 }
 
 impl PendingProvider {
-    pub(crate) fn from_provider(provider: &dyn Provider) -> Option<&Self> {
-        let provider: &dyn Any = provider;
-        provider
-            .downcast_ref::<Self>()
-            .or_else(|| provider.downcast_ref::<TrackedProvider>()?.pending())
+    pub fn from_provider(provider: &dyn Provider) -> Option<&Self> {
+        let tracked = (provider as &dyn Any).downcast_ref::<TrackedProvider>();
+        (tracked.map_or(provider, TrackedProvider::inner) as &dyn Any).downcast_ref()
     }
 
     /// Settles the provider every waiting and later request uses. Only the
     /// first call counts.
-    pub(crate) async fn fill(&self, result: Result<PreparedProvider, Arc<str>>) {
+    pub async fn fill(&self, result: Result<PreparedProvider, Arc<str>>) {
         let _ = self.ready.set(result).await;
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_request_probe(request_probe: flume::Sender<()>) -> Self {
+    #[cfg(debug_assertions)]
+    pub fn with_request_probe(request_probe: flume::Sender<()>) -> Self {
         Self {
             request_probe: Some(request_probe),
             ..Self::default()
         }
     }
 
-    pub(crate) async fn prepared(&self) -> Result<&PreparedProvider, AgentError> {
+    pub async fn prepared(&self) -> Result<&PreparedProvider, AgentError> {
         self.ready
             .wait()
             .await
@@ -59,7 +57,7 @@ impl PendingProvider {
 impl Provider for PendingProvider {
     fn model_preparation(&self) -> Option<BoxFuture<'_, Result<&PreparedProvider, AgentError>>> {
         Some(Box::pin(async {
-            #[cfg(test)]
+            #[cfg(debug_assertions)]
             if let Some(probe) = &self.request_probe {
                 let _ = probe.try_send(());
             }

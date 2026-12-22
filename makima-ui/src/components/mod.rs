@@ -40,9 +40,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{KeyEvent, KeyModifiers};
+use makima_agent::manager::AgentIncarnation;
 use makima_agent::{AgentId, BufferSnapshot, PostLevel, ToolInput, ToolOutput};
 use makima_domain::id::MakimaId;
-use makima_lua::orchestration::PinnedCommandTarget;
 use makima_providers::{ImageSource, ModelId, ModelSelectionPatch, ModelTier};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
@@ -107,22 +107,15 @@ pub fn menu_navigation_blocked(key: &KeyEvent) -> bool {
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The session that takes the place of a tab's.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionReplacementKind {
-    Reset {
-        ended_id: makima_domain::id::MakimaId,
-    },
-    Linked,
-    Planning,
-    #[cfg(test)]
-    Load,
-}
-
-#[derive(Clone)]
-pub struct SessionReplacementRequest {
-    pub(crate) session: crate::AppSession,
-    pub(crate) kind: SessionReplacementKind,
-    pub(crate) provider: Option<makima_providers::PreparedProvider>,
+    /// A new one that starts over from the tab's.
+    Reset,
+    /// The one that implements an approved plan, whose prompt is {draft}.
+    Linked { id: MakimaId, draft: String },
+    /// The one that planned the tab's.
+    Planning { id: MakimaId },
 }
 
 pub enum Action {
@@ -144,12 +137,12 @@ pub enum Action {
     },
     BeginRewind,
     CommitRewind(usize),
-    ReplaceSession(Box<SessionReplacementRequest>),
+    ReplaceSession(SessionReplacementKind),
     ChangeModel(ModelId),
     /// The model picker's choice for a pinned target: its model was picked
     /// even when `selection` names none because it is the current one.
     SelectPinnedModel {
-        target: Box<PinnedCommandTarget>,
+        target: AgentIncarnation,
         selection: ModelSelectionPatch,
     },
     /// `model_picked`: the user picked the model, also when `selection`
@@ -168,15 +161,8 @@ pub enum Action {
         path: PathBuf,
     },
     CancelPlanApproval,
-    /// A session option toggled from a command. Applied by the event loop
-    /// through the coordinator, off the event-loop thread.
-    ToggleSessionOption {
-        id: &'static str,
-    },
-    SetSessionOption {
-        id: &'static str,
-        enabled: bool,
-    },
+    /// Sets the session's YOLO mode through the worker, or flips it.
+    SetYolo(Option<bool>),
     RefreshProvider {
         slug: String,
     },
@@ -184,7 +170,15 @@ pub enum Action {
     UnassignTier(ModelId, ModelTier),
     RefreshModels,
     ToggleMcp(String, bool),
-    OpenEditor(PathBuf),
+    /// Opens the plan of this agent.
+    /// Shows the agent's plan as it is now, for the user to approve.
+    ReadPlan(AgentId),
+    /// Runs a slash command on the selected agent.
+    RunCommand {
+        text: String,
+        images: Vec<ImageSource>,
+    },
+    EditPlan(AgentId),
     EditInputInEditor,
     Btw(String, Vec<ImageSource>),
     Bell,

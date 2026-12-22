@@ -10,7 +10,8 @@ use crate::AppSession;
 use crate::app::session_state::SessionState;
 use crate::app::{App, Notice, Status};
 use crate::chat::Chat;
-use crate::components::{Action, Overlay, SessionReplacementKind, SessionReplacementRequest};
+use crate::components::{Action, Overlay, SessionReplacementKind};
+use makima_domain::id::MakimaId;
 
 impl App {
     pub(crate) fn reset_ui_chrome(&mut self) {
@@ -24,7 +25,7 @@ impl App {
             self.lua_event_handle.clone(),
             Arc::clone(&self.theme_provider),
         );
-        main.set_restore_channel(self.restore_event_tx.clone());
+        main.set_body_sink(self.body_sink.clone());
         main.set_splash_frame(splash_frame);
         main.agent_id = root;
         self.chats.push(main);
@@ -97,7 +98,7 @@ impl App {
     }
 
     pub(crate) fn apply_loaded_session(&mut self, session: AppSession, _fallback_model: &Model) {
-        self.rotate_command_target();
+        self.renew_palette();
         let view = session.latest_state().unwrap();
         let snapshot = view
             .scopes
@@ -107,7 +108,9 @@ impl App {
                 |scope| PermissionSnapshot::from_stored(&scope.rules, scope.yolo),
             )
             .unwrap();
-        self.permissions.restore(snapshot);
+        if let Some(permissions) = &self.fixture_permissions {
+            permissions.restore(snapshot);
+        }
         self.fixture_journal = Some(Arc::new(SessionJournal::from_session(&session).unwrap()));
         self.state = SessionState::from_session(&session).unwrap();
         self.session_key = self.state.projection.id.to_string();
@@ -119,15 +122,10 @@ impl App {
         self.session_client = None;
     }
 
-    /// Applies an already-loaded session, for callers that loaded it
-    /// themselves (e.g. to run their own checks first).
-    pub(crate) fn load_loaded_session(&mut self, session: AppSession) -> Vec<Action> {
-        vec![Action::ReplaceSession(Box::new(
-            SessionReplacementRequest {
-                session,
-                kind: SessionReplacementKind::Load,
-                provider: None,
-            },
-        ))]
+    /// Asks for stored session {id} in place of this one.
+    pub(crate) fn load_stored_session(&mut self, id: MakimaId) -> Vec<Action> {
+        vec![Action::ReplaceSession(SessionReplacementKind::Planning {
+            id,
+        })]
     }
 }

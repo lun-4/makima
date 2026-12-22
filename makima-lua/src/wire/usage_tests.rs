@@ -1,10 +1,13 @@
 use std::sync::Arc;
 
+use makima_agent::actor::EffectiveAgentConfig;
+use makima_agent::agent::RunSettings;
+use makima_agent::session::SessionEventPump;
 use makima_agent::test_util::MockBackend;
 use makima_agent::tools::ToolRegistry;
-use makima_agent::{AgentLimits, AgentManagerHandle};
-use makima_domain::ModelId;
+use makima_agent::{ActorBackend, AgentLimits, AgentManagerHandle, AgentMode, AgentRef};
 use makima_domain::id::SessionRef;
+use makima_domain::{ModelId, ThinkingConfig};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
     AgentError, Invocation, Message as ModelMessage, Model, ModelSettings, ProviderEvent,
@@ -15,14 +18,12 @@ use serde_json::Value;
 use super::*;
 use crate::api::ui::bar::BarWriter;
 use crate::bundle::BUNDLE;
-use crate::provider_usage::{
-    ProviderAuthGeneration, ProviderIdentity, ProviderInstanceGeneration, UsageSource,
-};
+use crate::provider_usage::ProviderSlot;
 use crate::runtime::Request;
 use crate::test_support::{HANG_GUARD, hostless_handle, poll_until};
 use crate::{
     BarEntry, BarItem, BarReader, BarRow, BarScope, BarSide, NoticeLevel, ProviderUsageAck,
-    ProviderUsageInvalidation, ProviderUsageReply, SessionView,
+    ProviderUsageInvalidation, ProviderUsageReply, SessionSource, SessionView,
 };
 
 const PROBE: &str = "bar_probe";
@@ -81,7 +82,8 @@ struct Fixture {
     bars: BarWriter,
     plans: flume::Sender<String>,
     provider: Arc<dyn Provider>,
-    manager: AgentManagerHandle,
+    /// What {OTHER_SESSION} runs on.
+    other: Arc<dyn Provider>,
     loopback: Loopback,
 }
 
@@ -96,22 +98,25 @@ impl Fixture {
         };
         let end = HostEnd::new(actions, &surfaces, hostless_handle(tx.clone(), tx));
         let (plans, answers) = flume::unbounded();
+        let loopback = Loopback::spawn(end).unwrap();
+        let [provider, other] = [SESSION, OTHER_SESSION].map(|session| {
+            let provider = tracked(QuotaProvider(answers.clone()));
+            open(&loopback.port(), session, &provider);
+            provider
+        });
         Self {
             host,
             requests,
             bars,
             plans,
-            provider: Arc::new(QuotaProvider(answers)),
-            manager: manager(),
-            loopback: Loopback::spawn(end).unwrap(),
+            provider,
+            other,
+            loopback,
         }
     }
 
-    fn show(&self, session: &str, instance: u64) {
-        let source = source(Arc::clone(&self.provider), instance);
-        self.loopback
-            .port()
-            .publish_views(vec![frontend_session(session, &self.manager, source)]);
+    fn show(&self, session: &str) {
+        show(&self.loopback.port(), session);
     }
 
     fn fetch(&self) -> flume::Receiver<ProviderUsageReply> {
@@ -169,40 +174,49 @@ impl Fixture {
     }
 }
 
-fn manager() -> AgentManagerHandle {
+fn tracked(provider: QuotaProvider) -> Arc<dyn Provider> {
+    let model = Model::from_id(ModelId::new(PROBE, MODEL));
+    let (slot, _) = ProviderSlot::new(model, Arc::new(provider));
+    slot.load().provider.clone()
+}
+
+fn log_in(provider: &Arc<dyn Provider>) {
+    smol::block_on(provider.reload_auth()).unwrap();
+}
+
+/// Opens {session} with a root on {provider}.
+fn open(port: &LuaPort, session: &str, provider: &Arc<dyn Provider>) {
+    let config = EffectiveAgentConfig::new(
+        RunSettings {
+            provider: Arc::clone(provider),
+            model: Model::from_id(ModelId::new(PROBE, MODEL)),
+            thinking: ThinkingConfig::default(),
+            fast: false,
+            workflow: false,
+        },
+        AgentMode::Build,
+    );
     let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-    smol::block_on(manager.create_root(Vec::new(), None, Box::new(MockBackend::STRICT))).unwrap();
-    manager
+    let root: AgentRef = smol::block_on(manager.create_root_with_config(
+        Some(config),
+        Vec::new(),
+        None,
+        |_| Ok::<Box<dyn ActorBackend>, String>(Box::new(MockBackend::STRICT)),
+    ))
+    .unwrap();
+    let events = SessionEventPump::new(flume::unbounded().1);
+    port.serve_for_test(session.into(), SessionSource::new(root, &events));
 }
 
-fn source(provider: Arc<dyn Provider>, instance: u64) -> UsageSource {
-    UsageSource {
-        provider,
-        identity: ProviderIdentity::new(
-            ProviderInstanceGeneration(instance),
-            ProviderAuthGeneration(0),
-        ),
-        model: ModelId::new(PROBE, MODEL),
-        display_name: PROBE.into(),
-    }
-}
-
-fn frontend_session(
-    session: &str,
-    manager: &AgentManagerHandle,
-    provider: UsageSource,
-) -> FrontendSession {
-    FrontendSession {
+fn show(port: &LuaPort, session: &str) {
+    port.publish_views(vec![FrontendSession {
         view: Arc::new(SessionView {
             session_id: session.into(),
             focused: true,
             ..SessionView::default()
         }),
         agents: Vec::new(),
-        manager: manager.clone(),
-        provider,
-        runtime: 0,
-    }
+    }]);
 }
 
 fn fetch(host: &flume::Sender<UiAction>) -> flume::Receiver<ProviderUsageReply> {
@@ -258,8 +272,9 @@ fn provider_change_hides_only_provider_scoped_items_until_ack() {
     let fixture = Fixture::new();
     let shown = fixture.loopback.surfaces().bars;
     let suppressed = || shown.load_full().provider_stale;
-    fixture.show(SESSION, 0);
-    fixture.show(SESSION, 1);
+    fixture.show(SESSION);
+    assert_eq!(fixture.provider_changes(), 0);
+    log_in(&fixture.provider);
     let ack = fixture.next_invalidation();
     fixture.bars.publish(vec![
         entry(PROVIDER_ITEM, BarSide::Right, true),
@@ -284,39 +299,39 @@ fn plugins_catch_up_with_a_provider_change() {
     let loopback = Loopback::spawn(&host).unwrap();
     let shown = loopback.surfaces().bars;
     let (_plans, answers) = flume::unbounded();
-    let provider: Arc<dyn Provider> = Arc::new(QuotaProvider(answers));
-    let manager = manager();
-    for instance in 0..2 {
-        loopback.port().publish_views(vec![frontend_session(
-            SESSION,
-            &manager,
-            source(Arc::clone(&provider), instance),
-        )]);
-    }
+    let provider = tracked(QuotaProvider(answers));
+    let port = loopback.port();
+    open(&port, SESSION, &provider);
+    show(&port, SESSION);
+    port.sync().unwrap().recv_timeout(HANG_GUARD).unwrap();
+    log_in(&provider);
     let both = owned(&[PROVIDER_ITEM, STEADY_ITEM]);
     poll_until("the provider item to show", || {
         (items(&shown) == (both.clone(), both.clone())).then_some(())
     });
 }
 
+/// The worker hears of a login by itself: no client says a word about it.
 #[test]
 fn only_a_provider_change_within_a_session_is_announced() {
     let fixture = Fixture::new();
-    fixture.show(SESSION, 0);
+    fixture.show(SESSION);
     assert_eq!(fixture.provider_changes(), 0, "the first provider");
-    fixture.show(SESSION, 0);
+    fixture.show(SESSION);
     assert_eq!(fixture.provider_changes(), 0, "the same provider");
-    fixture.show(OTHER_SESSION, 1);
+    fixture.show(OTHER_SESSION);
     assert_eq!(fixture.provider_changes(), 0, "another session's provider");
-    fixture.show(OTHER_SESSION, 2);
-    assert_eq!(fixture.provider_changes(), 1);
+    log_in(&fixture.provider);
+    log_in(&fixture.other);
+    fixture.next_invalidation();
+    assert_eq!(fixture.provider_changes(), 1, "only the focused session's");
 }
 
 #[test]
 fn a_fetch_before_the_first_session_waits_for_it() {
     let fixture = Fixture::new();
     let reply = fixture.fetch();
-    fixture.show(SESSION, 0);
+    fixture.show(SESSION);
     fixture.plans.send(PLAN.into()).unwrap();
     let usage = reply.recv_timeout(HANG_GUARD).unwrap().unwrap();
     assert_eq!(usage.plan.as_deref(), Some(PLAN));
@@ -327,7 +342,7 @@ fn a_fetch_before_the_first_session_waits_for_it() {
 #[test]
 fn usage_is_answered_after_the_client_left() {
     let fixture = Fixture::new();
-    fixture.show(SESSION, 0);
+    fixture.show(SESSION);
     let running = fixture.fetch();
     let Fixture {
         host,

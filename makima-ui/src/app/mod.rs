@@ -19,25 +19,24 @@ pub(crate) mod view;
 mod views;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::convert::Infallible;
 use std::iter;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
 use crate::AppSession;
 use crate::chat::Chat;
-use crate::chat::{CANCELLED_TEXT, ChatEventResult, DONE_TEXT, ERROR_TEXT};
+use crate::chat::{CANCELLED_TEXT, ChatEventResult, DONE_TEXT, ERROR_TEXT, ToolHeadings};
 use crate::click::{ClickTarget, CompletionGrid, HitRegistry, PickerId, ScrollOwner, Surface};
 use crate::clipboard::{ClipboardState, CopyResult};
-use crate::command_runtime::{CommandRuntime, PreparedCommandTarget};
-use crate::model_capabilities::ModelCapabilityCache;
+use crate::command_runtime::CommandRuntime;
 
 use crate::components::bar;
 use crate::components::btw_modal::BtwModal;
-#[cfg(test)]
-use crate::components::command::ParsedCommand;
-use crate::components::command::{CommandAction, CommandPalette, ConfirmedCommand};
+use crate::components::command::{CommandAction, CommandPalette};
 use crate::components::file_completion::{
     CompletionAction, CompletionItem, FileCompletionMenu, at_token_query, at_token_range,
 };
@@ -63,56 +62,55 @@ use crate::components::tool_display;
 use crate::components::{
     Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, RetryInfo, Status, is_ctrl,
 };
-use crate::git_branch::GitBranch;
 use crate::image;
+use crate::model_facts::ModelFacts;
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
 use crate::text_buffer::{EditKind, is_newline_key};
-use arc_swap::ArcSwapOption;
 #[cfg(test)]
 pub(crate) use crossterm::event::KeyEventKind;
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind as CrosstermKeyEventKind, KeyModifiers, MouseEvent,
 };
-use makima_agent::actor::EffectiveAgentConfig;
+use makima_agent::command::CONTEXT_RELOADED;
+use makima_agent::journal::SessionJournalSnapshot;
+use makima_agent::manager::AgentIncarnation;
+use makima_agent::permissions::PermissionAnswer;
 #[cfg(test)]
-use makima_agent::permissions::PermissionSnapshot;
-use makima_agent::permissions::{PermissionAnswer, PermissionManager};
-use makima_agent::rewind::RewindGuard;
+use makima_agent::permissions::{PermissionManager, PermissionSnapshot};
+use makima_agent::plan_state;
 use makima_agent::tools::ToolFilter;
 use makima_agent::{
-    ActorWorkKind, AgentActorHandle, AgentConfig, AgentEvent, AgentId, AgentInput, AgentMode,
-    CompactionStatus, Envelope, ImageMediaType, ImageSource, McpConfigErrors, McpPromptRef,
-    McpSnapshotReader, Post, SharedBuf, SubagentInfo, ToolDoneEvent, ToolOutput,
+    ActorWorkKind, AgentConfig, AgentEvent, AgentId, AgentMode, CompactionStatus, Envelope,
+    ImageSource, Post, SharedBuf, SubagentInfo, ToolDoneEvent, ToolOutput,
 };
 #[cfg(test)]
-use makima_commands::CommandOutcome;
-use makima_commands::{
-    AgentTurn, BuiltinOperation, CommandAttachment, CommandContent, CommandError,
-    HostContextRequest, HostContextResponse, HostRequest, HostResponse, SlashClass, TargetHandle,
-    classify_input,
-};
+use makima_agent::{AgentActorHandle, AgentRef};
+use makima_commands::{CommandError, SlashClass, classify_input};
 use makima_config::project::{self, GatedFile, TrustQuestion};
 use makima_config::{ToolKey, UiConfig};
 use makima_domain::ModelPolicy;
 use makima_domain::add_cost;
 use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
-use makima_lua::orchestration::PinnedCommandTarget;
 use makima_lua::{
     AgentLifecycle, AnswerKey, AskAnswer, AskNews, Asked, AskedFor, BarReader, BarSnapshot,
-    BuiltinAction, CompletionCtx, FloatConfig, HintReader, HintSnapshot, InputState, ItemSpec,
-    KeymapReader, LuaPort, SessionClient, Split, ToastEntry, ToastEvent, ToastReader,
-    ToastSnapshot, TurnStatus, WinCommand, WinEvent, WinView, normalize_key,
+    BuiltinAction, CommandNews, CommandOutcome, CompletionCtx, FloatConfig, FrontendAnswer,
+    FrontendRequest, HintReader, HintSnapshot, InputState, ItemSpec, KeymapReader, LuaPort,
+    PlanChange, PlanContent, RewindOffer, SessionClient, ShownConfig, Split, ToastEntry,
+    ToastEvent, ToastReader, ToastSnapshot, TurnStatus, WinCommand, WinEvent, WinView, activation,
+    normalize_key,
 };
+use makima_lua::{BodySink, McpReader};
 #[cfg(test)]
 use makima_providers::Model;
 use makima_providers::{
-    ContentBlock, Message, ModelCapabilities, ModelId, ModelSelectionPatch, ModelSettingsPatch,
-    ProviderRegistry, ThinkingConfig, format_tokens,
+    ContentBlock, Message, ModelId, ModelSelectionPatch, ModelSettingsPatch, ThinkingConfig,
+    format_tokens,
 };
 use makima_storage::StateDir;
 use makima_storage::input_history::InputHistory;
 use makima_storage::ordered_saves::OrderedSaves;
+use makima_storage::plans::PlanEntry;
 use makima_storage::session_state::StoredAgentLifecycle;
 use makima_storage::store::StoreStatus;
 
@@ -123,6 +121,8 @@ use makima_agent::journal::SessionJournal;
 use makima_agent::session::writer::SessionWriter;
 use ratatui::layout::{Position, Rect};
 
+const YOLO_ENABLED: &str = "YOLO mode enabled";
+const YOLO_DISABLED: &str = "YOLO mode disabled";
 const SUBAGENT_STREAMING_STATUS: Status = Status::Streaming;
 /// Every tab records into the one recent-models list, so they share the order.
 static RECENT_MODEL_SAVES: LazyLock<OrderedSaves> = LazyLock::new(OrderedSaves::default);
@@ -130,7 +130,6 @@ const SUBAGENT_IDLE_STATUS: Status = Status::Idle;
 #[cfg(test)]
 use crate::chat::{COMPLETION_PREVIEW_CHARS, COMPLETION_TRUNCATED};
 
-use queue::InputTarget;
 #[cfg(test)]
 pub(crate) use queue::QueuedMessage;
 
@@ -142,7 +141,6 @@ pub(crate) use notice::Notice;
 pub(crate) use queue::{
     EMPTY_PROMPT_ERR, MessageQueue, REPLACEMENT_IN_PROGRESS, RESTORE_IN_PROGRESS, SubmitOutcome,
 };
-pub(crate) use session::session_has_content;
 use session_state::{ConfigSource, SessionState};
 
 const CANCEL_MSG: &str = "Cancelled.";
@@ -161,6 +159,7 @@ const UNSHOWABLE_QUESTION: &str = "This question cannot be shown";
 const AUTH_EXPIRED_MSG: &str =
     "Token expired. Run `makima auth login` in another terminal, then press Enter to retry.";
 const FLASH_NO_AGENT_CHAT: &str = "Agent chat is unavailable";
+const PLAN_EDIT_RUNS: &str = "The edited plan is not saved yet";
 const FLASH_NO_PLAN: &str = "No plan file";
 const FLASH_NO_PLAN_BODY: &str = "Plan file is empty or unreadable";
 const PLAN_SUBMIT_TOOL: &str = "plan_submit";
@@ -206,22 +205,6 @@ const NOTIFICATION_PREVIEW_CHARS: usize = 120;
 /// A tool-call demand that needs the user's input is held this long after the
 /// last keystroke before it steals focus, so it does not interrupt mid-typing.
 const INPUT_DEFER: Duration = Duration::from_secs(2);
-
-fn command_palette_defaults(runtime: &CommandRuntime) -> makima_commands::CompletionProviders {
-    makima_commands::CompletionProviders::default()
-        .with(
-            makima_commands::CompletionKind::File,
-            Arc::clone(&runtime.path_completion) as Arc<dyn makima_commands::CommandCompletion>,
-        )
-        .with(
-            makima_commands::CompletionKind::Directory,
-            Arc::clone(&runtime.path_completion) as Arc<dyn makima_commands::CommandCompletion>,
-        )
-        .with(
-            makima_commands::CompletionKind::Model,
-            Arc::clone(&runtime.model_completion) as Arc<dyn makima_commands::CommandCompletion>,
-        )
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Notification {
@@ -422,11 +405,11 @@ pub struct App {
     pub(super) chat_index: HashMap<String, usize>,
     pub(super) agent_chat_index: HashMap<makima_agent::AgentId, usize>,
     pub(crate) input_box: InputBox,
-    pub(super) command_palette: CommandPalette,
+    pub(crate) command_palette: CommandPalette,
+    #[cfg(test)]
     pub(crate) command_runtime: Arc<CommandRuntime>,
-    pub(crate) command_target: TargetHandle,
     pub(super) rewind_picker: ListPicker<rewind::RewindEntry>,
-    pub(crate) rewind_guard: Option<RewindGuard>,
+    pub(crate) rewind_offer: Option<RewindOffer>,
     pub(crate) rewind_pending: bool,
     pub(crate) input_wake_pending: bool,
     pub(super) task_picker: ListPicker<TaskEntry>,
@@ -436,9 +419,11 @@ pub struct App {
     pub(super) theme_picker: ThemePicker,
     pub(super) model_picker: ModelPicker,
     model_picker_purpose: ModelPickerPurpose,
-    pub(crate) model_picker_target: Option<PinnedCommandTarget>,
+    pub(crate) model_picker_target: Option<AgentIncarnation>,
     pub(crate) plan_approval_pending: bool,
-    pub(super) login_picker: LoginPicker,
+    /// Closes once the plan the user edits is saved.
+    pub(crate) plan_edit: Option<flume::Receiver<Infallible>>,
+    pub(crate) login_picker: LoginPicker,
     pub(super) mcp_picker: McpPicker,
     pub(super) help_modal: HelpModal,
     pub(super) btw_modal: BtwModal,
@@ -452,11 +437,9 @@ pub struct App {
     pub(super) plan_form: PlanForm,
     plan_form_target: Option<AgentId>,
     plan_forms: HashMap<Option<AgentId>, (PlanForm, bool)>,
-    pub(crate) git_branch: GitBranch,
+    saved_plan: Option<SavedPlan>,
     pub(crate) storage_status: StoreStatus,
     pub(crate) storage_refusal: Option<String>,
-    /// Why the session journal last failed to save, until it saves again.
-    pub(crate) writer_warning: Option<String>,
     pub(super) menu: Menu,
     pub status: Status,
     pub(crate) state: session_state::SessionState,
@@ -464,12 +447,13 @@ pub struct App {
     /// scope never formats the id.
     session_key: String,
     /// The config the root was seeded with, shown until the root answers.
-    seed_config: Arc<makima_agent::EffectiveAgentConfig>,
+    seed_config: Arc<ShownConfig>,
     pub exit_request: ExitRequest,
     pub(crate) exit_on_done: bool,
     pub(crate) queue: MessageQueue,
-    pub(crate) root_agent: Option<makima_agent::AgentRef>,
-    /// Knows the root's config, also after the root closed.
+    #[cfg(test)]
+    pub(crate) root_agent: Option<AgentRef>,
+    #[cfg(test)]
     pub(crate) root_actor: Option<AgentActorHandle>,
     pending_auth: VecDeque<AnswerKey>,
     pub(crate) run_id: u64,
@@ -510,8 +494,7 @@ pub struct App {
     pub(crate) storage: StateDir,
     pub(crate) trust_question: Option<TrustQuestion>,
     pub(crate) theme_provider: Arc<dyn ThemesProvider>,
-    pub(crate) available_models: Arc<ArcSwapOption<Vec<ModelId>>>,
-    model_picker_models: Arc<ArcSwapOption<Vec<ModelId>>>,
+    pub(crate) models: ModelFacts,
     /// Feeds the projection; a fixture without one reads its own journal.
     pub(crate) session_client: Option<SessionClient>,
     /// The draft on its way to the projection.
@@ -528,7 +511,17 @@ pub struct App {
     fixture_input: Option<SessionClient>,
     /// Parent of the children a fixture spawns.
     #[cfg(test)]
-    fixture_root: Option<makima_agent::AgentRef>,
+    fixture_root: Option<AgentRef>,
+    #[cfg(test)]
+    fixture_orchestration: Option<Arc<makima_lua::orchestration::AgentOrchestration>>,
+    /// What the palette of a fixture without a session completes for.
+    #[cfg(test)]
+    fixture_target: Option<makima_commands::TargetHandle>,
+    #[cfg(test)]
+    fixture_commands: Option<makima_lua::session_commands::SessionCommands>,
+    /// What a fixture's session shows as its yolo mode.
+    #[cfg(test)]
+    fixture_permissions: Option<Arc<PermissionManager>>,
     /// Where the agents of a fixture ask.
     #[cfg(test)]
     fixture_asks: Option<tests::AskFixture>,
@@ -542,10 +535,7 @@ pub struct App {
     pub(crate) replacement_pending: bool,
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
-    pub(crate) permissions: Arc<PermissionManager>,
-    pub(crate) coordinator: Option<makima_agent::session::coordinator::SessionCoordinatorHandle>,
     pub(crate) model_policy: Arc<ModelPolicy>,
-    providers: Arc<ProviderRegistry>,
     pub(crate) lua_event_handle: LuaPort,
     tool_filter: ToolFilter,
     pub(super) keymap_reader: KeymapReader,
@@ -555,7 +545,9 @@ pub struct App {
     pub(crate) bar: Watch<BarSnapshot>,
     pub(super) toast_reader: ToastReader,
     toasts: Watch<ToastSnapshot>,
-    pub(crate) restore_event_tx: Option<makima_agent::EventSender>,
+    pub(crate) body_sink: Option<BodySink>,
+    /// How the finished calls of the transcripts are headed.
+    tool_headers: ToolHeadings,
     pub(super) restoring: Arc<AtomicBool>,
     /// The first live event for a restored chat reopens it.
     observed_live_agents: HashSet<AgentId>,
@@ -563,34 +555,12 @@ pub struct App {
     stamped_subagent_outcomes: HashSet<(makima_agent::AgentId, makima_agent::TurnId)>,
 }
 
-pub(crate) struct PreparedApp {
-    pub(crate) app: App,
-    command_target: PreparedCommandTarget,
-}
-
-impl PreparedApp {
-    pub(crate) fn session_id(&self) -> makima_domain::id::MakimaId {
-        self.app.session_projection().id
-    }
-
-    #[cfg(test)]
-    pub(crate) fn command_target_id(&self) -> makima_commands::InvocationTargetId {
-        self.command_target.handle().id()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn session_rule_allows(&self, tool: &ToolKey, scope: &str) -> bool {
-        matches!(
-            self.app.permissions.check(tool, scope, None),
-            makima_agent::permissions::PermissionCheck::Allowed
-        )
-    }
-
-    pub(crate) fn activate(mut self) -> App {
-        self.app.command_target = self.command_target.activate();
-        scrollbar::set_enabled(self.app.ui_config.scrollbar);
-        self.app
-    }
+/// What the projection keeps of a plan, read once for each state it had.
+struct SavedPlan {
+    agent: AgentId,
+    path: PathBuf,
+    seq: u64,
+    entry: Option<PlanEntry>,
 }
 
 impl App {
@@ -620,30 +590,26 @@ impl App {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare(
-        config: EffectiveAgentConfig,
+        shown: Arc<ShownConfig>,
         agent_config: &AgentConfig,
-        session: AppSession,
+        projection: Arc<SessionJournalSnapshot>,
         storage: StateDir,
-        available_models: Arc<ArcSwapOption<Vec<ModelId>>>,
-        mcp_reader: McpSnapshotReader,
-        mcp_config_errors: McpConfigErrors,
+        mcp_reader: McpReader,
         keymap_reader: KeymapReader,
         hint_reader: HintReader,
         bar_reader: BarReader,
         toast_reader: ToastReader,
         ui_config: UiConfig,
         input_history_size: usize,
-        permissions: Arc<PermissionManager>,
         lua_event_handle: LuaPort,
         model_policy: Arc<ModelPolicy>,
-        providers: Arc<ProviderRegistry>,
         theme_provider: Arc<dyn ThemesProvider>,
         command_runtime: Arc<CommandRuntime>,
-        model_capabilities: Arc<ModelCapabilityCache>,
-    ) -> color_eyre::Result<PreparedApp> {
+    ) -> color_eyre::Result<Self> {
         tool_display::init_assistant_label(&agent_config.identity_name);
-        let mut state = SessionState::from_session(&session)?;
-        state.adopt(&config);
+        scrollbar::set_enabled(ui_config.scrollbar);
+        let mut state = SessionState::from_projection(projection)?;
+        state.adopt(&shown);
         let typewriter = ui_config.typewriter_ms_per_char;
         let mut input_box = InputBox::new(InputHistory::default(), ui_config.max_input_lines);
         let (history_tx, stored_history) = flume::bounded(1);
@@ -655,15 +621,8 @@ impl App {
         })
         .detach();
         input_box.load_history(stored_history);
-        let model_picker_models = Arc::new(ArcSwapOption::from(Some(Arc::new(Vec::new()))));
-        let prepared_command_target = command_runtime.prepare_target();
-        let command_target = prepared_command_target.handle().clone();
-        let login_picker = LoginPicker::new(
-            Arc::clone(&providers),
-            storage.clone(),
-            Arc::clone(&model_policy),
-        );
-        let app = Self {
+        let models = ModelFacts::default();
+        Ok(Self {
             chats: vec![Chat::new(
                 "Main".into(),
                 ui_config.clone(),
@@ -674,17 +633,11 @@ impl App {
             chat_index: HashMap::new(),
             agent_chat_index: HashMap::new(),
             input_box,
+            #[cfg(test)]
             command_runtime: Arc::clone(&command_runtime),
-            command_target: command_target.clone(),
-            command_palette: CommandPalette::prepared(
-                command_runtime.registry.clone(),
-                command_target,
-                prepared_command_target.snapshot(),
-                command_palette_defaults(&command_runtime),
-                Arc::from(config.context.cwd().to_string_lossy().as_ref()),
-            ),
+            command_palette: command_runtime.palette(),
             rewind_picker: ListPicker::new().with_picker(PickerId::Rewind),
-            rewind_guard: None,
+            rewind_offer: None,
             rewind_pending: false,
             input_wake_pending: false,
             task_picker: ListPicker::new().with_picker(PickerId::Task),
@@ -692,16 +645,13 @@ impl App {
             background_calls: Vec::new(),
             lua_picker: LuaPicker::new(lua_event_handle.clone()),
             theme_picker: ThemePicker::new(Arc::clone(&theme_provider)),
-            model_picker: ModelPicker::new(
-                Arc::clone(&model_picker_models),
-                Arc::clone(&providers),
-                model_capabilities,
-            ),
+            model_picker: ModelPicker::new(models.clone()),
             model_picker_purpose: ModelPickerPurpose::Session,
             model_picker_target: None,
             plan_approval_pending: false,
-            login_picker,
-            mcp_picker: McpPicker::new(mcp_reader, mcp_config_errors),
+            plan_edit: None,
+            login_picker: LoginPicker::new(),
+            mcp_picker: McpPicker::new(mcp_reader),
             help_modal: HelpModal::new(),
             btw_modal: BtwModal::new(typewriter),
             float_mgr: FloatManager::new(),
@@ -713,20 +663,21 @@ impl App {
             plan_form: PlanForm::new(),
             plan_form_target: None,
             plan_forms: HashMap::new(),
-            git_branch: GitBranch::new(config.context.cwd().to_path_buf()),
+            saved_plan: None,
             storage_status: StoreStatus::Connected,
             storage_refusal: None,
-            writer_warning: None,
             menu: Menu::default(),
             status: Status::Idle,
             session_key: state.projection.id.to_string(),
             state,
-            tool_filter: ToolFilter::from_config(agent_config, &config.model, &[]),
-            seed_config: Arc::new(config),
+            tool_filter: ToolFilter::configured(agent_config),
+            seed_config: shown,
             exit_request: ExitRequest::None,
             exit_on_done: false,
             queue: MessageQueue::default(),
+            #[cfg(test)]
             root_agent: None,
+            #[cfg(test)]
             root_actor: None,
             pending_auth: VecDeque::new(),
             run_id: 0,
@@ -751,8 +702,7 @@ impl App {
             storage,
             trust_question: None,
             theme_provider,
-            available_models,
-            model_picker_models,
+            models,
             session_client: None,
             sent_draft: None,
             image_paste_rx: vec![],
@@ -765,6 +715,14 @@ impl App {
             #[cfg(test)]
             fixture_root: None,
             #[cfg(test)]
+            fixture_orchestration: None,
+            #[cfg(test)]
+            fixture_target: None,
+            #[cfg(test)]
+            fixture_commands: None,
+            #[cfg(test)]
+            fixture_permissions: None,
+            #[cfg(test)]
             fixture_asks: None,
             #[cfg(test)]
             notices: Vec::new(),
@@ -773,10 +731,7 @@ impl App {
             replacement_pending: false,
             shell: shell::ShellState::default(),
             ui_config,
-            permissions,
-            coordinator: None,
             model_policy: Arc::clone(&model_policy),
-            providers,
             lua_event_handle,
             hints: Watch::seeded(hint_reader.load_full()),
             bar: Watch::seeded(bar_reader.load_full()),
@@ -785,15 +740,12 @@ impl App {
             bar_reader,
             toasts: Watch::seeded(toast_reader.load_full()),
             toast_reader,
-            restore_event_tx: None,
+            body_sink: None,
+            tool_headers: ToolHeadings::default(),
             restoring: Arc::new(AtomicBool::new(false)),
             observed_live_agents: HashSet::new(),
             stamped_subagent_outcomes: HashSet::new(),
             pending_dirty: Dirty::NO,
-        };
-        Ok(PreparedApp {
-            app,
-            command_target: prepared_command_target,
         })
     }
 
@@ -803,9 +755,7 @@ impl App {
         model: &Model,
         session: AppSession,
         storage: StateDir,
-        available_models: Arc<ArcSwapOption<Vec<ModelId>>>,
-        mcp_reader: McpSnapshotReader,
-        mcp_config_errors: McpConfigErrors,
+        mcp_reader: McpReader,
         keymap_reader: KeymapReader,
         hint_reader: HintReader,
         bar_reader: BarReader,
@@ -825,7 +775,7 @@ impl App {
                 Arc::new(DetachedProvider),
                 model,
                 PathBuf::from(&session.cwd),
-                &lua_event_handle.mode_registry(),
+                &lua_event_handle.host_for_test().mode_registry(),
                 &storage,
                 makima_config::SessionDefaults::default(),
             )
@@ -848,41 +798,39 @@ impl App {
         // every call.
         let ui = makima_agent::test_util::ForbidStoreCalls::on_this_thread();
         let mut app = Self::prepare(
-            config,
+            Arc::new(ShownConfig::new(0, &config)),
             &AgentConfig::default(),
-            session,
+            journal.projection(),
             storage,
-            available_models,
             mcp_reader,
-            mcp_config_errors,
             keymap_reader,
             hint_reader,
             bar_reader,
             toast_reader,
             ui_config,
             input_history_size,
-            permissions,
             lua_event_handle,
             model_policy,
-            Arc::default(),
             theme_provider,
             command_runtime,
-            ModelCapabilityCache::new(|_| ModelCapabilities::NONE, || {}),
         )
-        .unwrap()
-        .activate();
+        .unwrap();
         drop(ui);
+        app.renew_palette();
         app.wait_for_stored_state();
         app.fixture_journal = Some(journal);
+        app.fixture_permissions = Some(permissions);
         app.refresh_session_projection();
         app
     }
 
-    pub(crate) fn focused_config(&self) -> Option<Arc<makima_agent::EffectiveAgentConfig>> {
-        self.command_runtime
-            .target_agent(&self.command_target)
-            .filter(|target| Some(target.id()) == self.selected_agent_id())
-            .and_then(|target| target.effective_config().ok().flatten())
+    /// What {agent} runs with, `None` for one that does not run now.
+    pub(crate) fn agent_config(&self, agent: AgentId) -> Option<Arc<ShownConfig>> {
+        self.queue.session()?.config(agent)
+    }
+
+    pub(crate) fn focused_config(&self) -> Option<Arc<ShownConfig>> {
+        self.agent_config(self.selected_agent_id()?)
     }
 
     /// The request settings the visible chat is rendered with, resolved from
@@ -903,10 +851,10 @@ impl App {
     }
 
     /// The root's committed config, or the seed before the root is bound.
-    pub(crate) fn root_config(&self) -> Arc<makima_agent::EffectiveAgentConfig> {
-        self.root_actor
-            .as_ref()
-            .and_then(AgentActorHandle::effective_config)
+    pub(crate) fn root_config(&self) -> Arc<ShownConfig> {
+        self.chats
+            .first()
+            .and_then(|main| self.agent_config(main.agent_id?))
             .unwrap_or_else(|| Arc::clone(&self.seed_config))
     }
 
@@ -921,16 +869,16 @@ impl App {
             })
     }
 
-    /// A dormant subagent has no live config, so the registry describes
-    /// the model it wakes with.
+    /// A dormant subagent has no live config, so the model list
+    /// describes what it wakes with.
     pub(super) fn focused_supports_vision(&self) -> bool {
         match self.focused_config() {
-            Some(config) => config.model.supports_vision(),
-            None if self.is_main_chat() => self.root_config().model.supports_vision(),
+            Some(config) => config.model.vision,
+            None if self.is_main_chat() => self.root_config().model.vision,
             None => self
-                .providers
-                .model(&self.focused_model())
-                .is_ok_and(|model| model.supports_vision()),
+                .models
+                .find(&self.focused_model())
+                .is_some_and(|model| model.vision),
         }
     }
 
@@ -948,26 +896,21 @@ impl App {
 
     pub(crate) fn focused_cwd(&self) -> PathBuf {
         self.focused_config()
-            .map(|config| config.context.cwd().to_path_buf())
+            .map(|config| config.cwd.clone())
             .unwrap_or_else(|| PathBuf::from(self.state.projection.cwd()))
-    }
-
-    /// Points the branch watcher at the focused chat's cwd, allocating only
-    /// when it moved.
-    pub(crate) fn follow_cwd(&mut self) -> Dirty {
-        let moved = match self.focused_config() {
-            Some(config) => self.git_branch.set_cwd(config.context.cwd()),
-            None => self
-                .git_branch
-                .set_cwd(Path::new(self.state.projection.cwd())),
-        };
-        Dirty::from(moved)
     }
 
     pub(crate) fn selected_agent_id(&self) -> Option<makima_agent::AgentId> {
         self.chats
             .get(self.active_chat)
             .and_then(|chat| chat.agent_id)
+    }
+
+    /// What the selected agent runs as, unless it does not run.
+    pub(crate) fn selected_activation(&self) -> Option<AgentIncarnation> {
+        let input = self.focused_input()?;
+        (input.lifecycle == AgentLifecycle::Live)
+            .then_some(activation(input.agent, input.incarnation?))
     }
 
     pub(crate) fn main_chat(&mut self) -> &mut Chat {
@@ -1026,15 +969,48 @@ impl App {
         }
     }
 
-    fn focused_plan_agent(&self) -> Option<makima_agent::AgentRef> {
-        self.command_runtime
-            .target_agent(&self.command_target)
-            .filter(|target| Some(target.id()) == self.selected_agent_id())
-            .or_else(|| {
-                self.is_main_chat()
-                    .then(|| self.root_agent.clone())
-                    .flatten()
-            })
+    /// Has the worker change {agent}'s plan at {path}.
+    fn change_plan(
+        &self,
+        agent: Option<AgentId>,
+        path: &Path,
+        change: PlanChange,
+    ) -> Result<(), String> {
+        match (self.queue.session(), agent) {
+            (Some(session), Some(agent)) => session.change_plan(agent, path, change),
+            _ => Ok(()),
+        }
+    }
+
+    /// The journal the plans of this session are in. A fixture's root keeps
+    /// one of its own.
+    fn plan_projection(&self) -> Arc<SessionJournalSnapshot> {
+        #[cfg(test)]
+        if self.session_client.is_none()
+            && let Some(session) = self.queue.session()
+        {
+            return session.projection().unwrap();
+        }
+        self.session_projection()
+    }
+
+    /// Runs on every turn of the event loop, so it reads the projection only
+    /// when the state in it or the plan is another one.
+    fn saved_plan(&mut self, agent: AgentId, path: &Path) -> Option<&PlanEntry> {
+        let changed = self.refresh_session_projection();
+        self.pending_dirty |= Dirty::from(changed);
+        let projection = self.plan_projection();
+        let seq = projection.seq;
+        let saved = self
+            .saved_plan
+            .take_if(|saved| saved.agent == agent && saved.path == path && saved.seq == seq)
+            .unwrap_or_else(|| SavedPlan {
+                agent,
+                path: path.to_path_buf(),
+                seq,
+                entry: plan_state::saved_plan(&projection, agent, path),
+            });
+        self.saved_plan.insert(saved).entry.as_ref()
     }
 
     pub(crate) fn stage_plan_selection(&mut self, selection: ModelSelectionPatch) {
@@ -1044,15 +1020,14 @@ impl App {
     /// Stages {selection} for the implementation; {model_picked} marks that
     /// the user picked its model, also when it names none.
     fn stage_plan(&mut self, selection: ModelSelectionPatch, model_picked: bool) {
-        if let (Some(target), Some(path)) = (self.focused_plan_agent(), self.focused_plan_path())
-            && let Err(error) = makima_agent::plan_state::set_staged_model(
-                &target,
-                &path,
-                selection.clone(),
-                model_picked,
-            )
+        let change = PlanChange::Staged {
+            selection: selection.clone(),
+            model_picked,
+        };
+        if let Some(path) = self.focused_plan_path()
+            && let Err(error) = self.change_plan(self.selected_agent_id(), &path, change)
         {
-            self.notify(Notice::error(error.to_string()));
+            self.notify(Notice::error(error));
             return;
         }
         if model_picked {
@@ -1097,30 +1072,21 @@ impl App {
             return;
         };
         self.sync_plan_form_path(self.plan_form_target, path.as_deref());
-        if let Some(target) = self.focused_plan_agent() {
-            let access = target.state_access();
-            if let Ok(slot) = makima_agent::plan_state::slot(&access)
-                && let Ok(snapshot) = slot.get(&access)
-                && let Some(entry) = snapshot
-                    .value
-                    .as_ref()
-                    .and_then(|plans| plans.get(&target.id()))
-                && path.as_deref().is_some_and(|path| {
-                    makima_agent::plan_state::plan_path_matches(&target, &entry.path, path)
-                })
+        if let (Some(agent), Some(path)) = (self.selected_agent_id(), path.as_deref())
+            && let Some(entry) = self.saved_plan(agent, path)
+        {
+            let (written, model_picked) = (entry.written, entry.model_picked);
+            let staged = entry.staged_model.clone().unwrap_or_default();
+            if self.plan_form.implementation_selection() != &staged
+                || self.plan_form.model_picked() != model_picked
             {
-                let staged = entry.staged_model.clone().unwrap_or_default();
-                if self.plan_form.implementation_selection() != &staged
-                    || self.plan_form.model_picked() != entry.model_picked
-                {
-                    if entry.model_picked {
-                        self.plan_form.pick_implementation_selection(staged);
-                    } else {
-                        self.plan_form.set_implementation_selection(staged);
-                    }
+                if model_picked {
+                    self.plan_form.pick_implementation_selection(staged);
+                } else {
+                    self.plan_form.set_implementation_selection(staged);
                 }
-                self.plan_form.restore_ready(entry.written);
             }
+            self.plan_form.restore_ready(written);
         }
         if path.is_none() && self.plan_picker_edits(self.plan_form_target) {
             self.close_model_picker();
@@ -1129,10 +1095,7 @@ impl App {
     }
 
     /// Retires the staging of saved child plan forms whose plans are gone.
-    pub(crate) fn sync_child_plan_paths(
-        &mut self,
-        mut path_for: impl FnMut(AgentId) -> Option<PathBuf>,
-    ) {
+    pub(crate) fn sync_child_plan_paths(&mut self) {
         let targets = self
             .plan_forms
             .keys()
@@ -1141,7 +1104,9 @@ impl App {
             .chain(self.plan_form_target)
             .collect::<Vec<_>>();
         for target in targets {
-            self.sync_plan_form_path(Some(target), path_for(target).as_deref());
+            let config = self.agent_config(target);
+            let path = config.as_ref().and_then(|config| config.plan_path());
+            self.sync_plan_form_path(Some(target), path);
         }
     }
 
@@ -1808,21 +1773,7 @@ impl App {
 
     fn apply_menu_action(&mut self, action: MenuAction) -> Vec<Action> {
         match action {
-            MenuAction::Permission(enabled) => {
-                if self.coordinator.is_none() {
-                    self.permissions.set_yolo(enabled);
-                    self.apply_toggled_option(
-                        makima_agent::session::options::YOLO_OPTION_ID,
-                        enabled,
-                    );
-                    vec![]
-                } else {
-                    vec![Action::SetSessionOption {
-                        id: makima_agent::session::options::YOLO_OPTION_ID,
-                        enabled,
-                    }]
-                }
-            }
+            MenuAction::Permission(enabled) => vec![Action::SetYolo(Some(enabled))],
             MenuAction::Mode(key) => vec![Action::ChangeMode(key)],
             MenuAction::Thinking(thinking) => {
                 vec![Action::SelectModel {
@@ -1844,8 +1795,7 @@ impl App {
             self.menu.close();
             return;
         }
-        self.menu
-            .open_permission(anchor, self.permissions.is_yolo());
+        self.menu.open_permission(anchor, self.is_yolo());
     }
 
     fn toggle_mode_menu(&mut self, anchor: Option<Rect>) {
@@ -1853,28 +1803,24 @@ impl App {
             self.menu.close();
             return;
         }
-        let registry = self.lua_event_handle.mode_registry();
-        let current = self.focused_mode().def(&registry).id.key().to_owned();
-        let mut defs = registry.list();
-        defs.sort_by(|a, b| {
-            let rank = |id: &makima_agent::ModeId| match id {
-                makima_agent::ModeId::Build => 0,
-                makima_agent::ModeId::Plan => 1,
-                makima_agent::ModeId::Custom(_) => 2,
+        let list = self.lua_event_handle.modes();
+        let current = self.focused_mode();
+        let current = current.info(&list).map(|mode| mode.id.as_str());
+        let mut modes: Vec<_> = list.modes.iter().collect();
+        modes.sort_by_key(|mode| {
+            let rank = match Mode::from_key(&mode.id) {
+                Mode::Build => 0,
+                Mode::Plan => 1,
+                Mode::Custom(_) => 2,
             };
-            rank(&a.id)
-                .cmp(&rank(&b.id))
-                .then_with(|| a.label.cmp(&b.label))
+            (rank, &mode.label)
         });
-        let items = defs
+        let items = modes
             .into_iter()
-            .map(|def| {
-                let key = def.id.key().to_owned();
-                MenuItem {
-                    current: key == current,
-                    label: def.label.to_string(),
-                    action: MenuAction::Mode(key),
-                }
+            .map(|mode| MenuItem {
+                current: current == Some(mode.id.as_str()),
+                label: mode.label.clone(),
+                action: MenuAction::Mode(mode.id.clone()),
             })
             .collect();
         self.menu.open(MenuKind::Mode, anchor, items);
@@ -2131,36 +2077,33 @@ impl App {
 
     fn sync_command_arguments(&mut self, input: &str, cursor: usize) {
         self.command_palette
-            .set_cwd(Arc::from(self.focused_cwd().to_string_lossy().as_ref()));
+            .set_agent(self.focused_input().map(|input| input.agent));
         if self
             .command_palette
             .sync_arguments(input, cursor, self.focused_mode().id_key())
         {
-            self.command_runtime
-                .finish_theme_preview(self.command_target.id(), false);
+            self.command_palette.finish_theme_preview(false);
         }
     }
 
     fn close_command_palette(&mut self) {
         if self.command_palette.has_accepted_argument() {
-            self.command_runtime
-                .finish_theme_preview(self.command_target.id(), false);
+            self.command_palette.finish_theme_preview(false);
         }
         self.command_palette.close();
     }
 
     #[cfg(test)]
-    fn rotate_command_target(&mut self) {
-        self.command_runtime
-            .finish_theme_preview(self.command_target.id(), false);
+    fn renew_palette(&mut self) {
+        self.command_palette.finish_theme_preview(false);
         self.command_palette.close();
-        self.command_target = self.command_runtime.bind_target();
-        self.command_palette = CommandPalette::with_defaults(
-            self.command_runtime.registry.clone(),
-            self.command_target.clone(),
-            command_palette_defaults(&self.command_runtime),
-            Arc::from(self.focused_cwd().to_string_lossy().as_ref()),
+        self.command_palette = self.command_runtime.palette();
+        let target = self.command_runtime.bind_target();
+        self.command_palette.connect(
+            self.command_runtime
+                .completer(&target, &self.focused_cwd().to_string_lossy()),
         );
+        self.fixture_target = Some(target);
     }
 
     fn handle_ctrl(&mut self, key: KeyEvent) -> Option<Vec<Action>> {
@@ -2367,30 +2310,40 @@ impl App {
         None
     }
 
-    pub(crate) fn project_model_discovery(&mut self, models: Vec<ModelId>) {
-        self.model_picker_models.store(Some(Arc::new(models)));
-        self.command_palette.refresh_model_arguments();
-        self.pending_dirty |= self.model_picker.refresh();
+    fn model_picker_agent(&self) -> Option<AgentId> {
+        self.model_picker_target
+            .as_ref()
+            .map(|target| target.agent_id)
+            .or_else(|| self.selected_agent_id())
+            .or_else(|| self.queue.root())
     }
 
-    pub(crate) fn open_pinned_model_picker(
+    pub(crate) fn poll_models(&mut self) -> Dirty {
+        if self.models.take_list() {
+            self.command_palette.refresh_model_arguments();
+        }
+        self.model_picker.set_agent(self.model_picker_agent());
+        self.model_picker.refresh()
+    }
+
+    pub(crate) fn open_agent_model_picker(
         &mut self,
-        target: PinnedCommandTarget,
+        target: AgentIncarnation,
     ) -> Result<(), CommandError> {
-        target
-            .target
-            .validate_live()
-            .map_err(|_| CommandError::StaleTarget)?;
-        let config = target
-            .actor()
-            .map_err(|_| CommandError::StaleTarget)?
-            .effective_config()
+        let live = self
+            .queue
+            .input(target.agent_id)
+            .is_some_and(|input| input.lifecycle == AgentLifecycle::Live);
+        let config = self
+            .agent_config(target.agent_id)
+            .filter(|_| live)
             .ok_or(CommandError::StaleTarget)?;
         self.model_picker_purpose = ModelPickerPurpose::Session;
         self.model_picker_target = Some(target);
+        self.model_picker.set_agent(self.model_picker_agent());
         self.model_picker.open(
             config.model_selection(),
-            ModelCapabilities::from(&config.model),
+            config.model.capabilities(),
             &ModelSelectionPatch::default(),
         );
         Ok(())
@@ -2398,16 +2351,16 @@ impl App {
 
     fn open_model_picker(&mut self, purpose: ModelPickerPurpose) {
         if purpose == ModelPickerPurpose::Session
-            && let Some(target) = self.command_runtime.target_admission(&self.command_target)
+            && let Some(target) = self.selected_activation()
         {
-            if let Err(error) = self.open_pinned_model_picker(target) {
+            if let Err(error) = self.open_agent_model_picker(target) {
                 self.close_model_picker();
                 self.notify(Notice::error(error.to_string()));
             }
             return;
         }
         if purpose == ModelPickerPurpose::Session
-            && (self.selected_agent_id().is_some() || self.coordinator.is_some())
+            && (self.selected_agent_id().is_some() || self.session_client.is_some())
         {
             self.close_model_picker();
             self.notify(Notice::error(CommandError::StaleTarget.to_string()));
@@ -2422,9 +2375,10 @@ impl App {
         };
         self.model_picker_target = None;
         self.model_picker_purpose = purpose;
+        self.model_picker.set_agent(self.model_picker_agent());
         self.model_picker.open(
             config.model_selection(),
-            ModelCapabilities::from(&config.model),
+            config.model.capabilities(),
             &draft,
         );
     }
@@ -2448,10 +2402,7 @@ impl App {
                     self.stage_plan(selection, true);
                     vec![]
                 } else if let Some(target) = target {
-                    vec![Action::SelectPinnedModel {
-                        target: Box::new(target),
-                        selection,
-                    }]
+                    vec![Action::SelectPinnedModel { target, selection }]
                 } else {
                     vec![Action::SelectModel {
                         selection,
@@ -2482,39 +2433,68 @@ impl App {
         if self.focused_plan_path().is_none() {
             return false;
         }
-        let def = self
-            .focused_config()
-            .and_then(|config| config.mode_def.clone())
-            .unwrap_or_else(|| {
-                self.focused_mode()
-                    .def(&self.lua_event_handle.mode_registry())
-            });
-        def.tools
+        let tools = match self.focused_config() {
+            Some(config) => config.mode_tools.clone(),
+            None => {
+                let modes = self.lua_event_handle.modes();
+                let mode = self.focused_mode();
+                mode.info(&modes).and_then(|mode| mode.tools.clone())
+            }
+        };
+        tools
             .as_deref()
             .is_none_or(|tools| tools.iter().any(|t| t.as_str() == PLAN_SUBMIT_TOOL))
             && self.tool_filter.matches(PLAN_SUBMIT_TOOL)
             && self.lua_event_handle.has_native_tool(PLAN_SUBMIT_TOOL)
     }
 
+    /// Whether the plan file may still change under the user's last edit.
+    pub(crate) fn plan_edit_runs(&self) -> bool {
+        self.plan_edit
+            .as_ref()
+            .is_some_and(|ended| !ended.is_disconnected())
+    }
+
     fn submit_plan(&mut self) -> Vec<Action> {
-        let Some(path) = self.focused_plan_path() else {
+        if self.focused_plan_path().is_none() {
             self.notify(Notice::warn(FLASH_NO_PLAN));
             return vec![];
+        }
+        if self.plan_edit_runs() {
+            self.notify(Notice::warn(PLAN_EDIT_RUNS));
+            return vec![];
+        }
+        match self.selected_agent_id() {
+            Some(agent) => vec![Action::ReadPlan(agent)],
+            None => vec![],
+        }
+    }
+
+    /// Offers {agent}'s plan for approval. The user may look at another agent
+    /// by now.
+    pub(crate) fn show_submitted_plan(
+        &mut self,
+        agent: AgentId,
+        read: Result<PlanContent, String>,
+    ) {
+        let plan = match read {
+            Ok(plan) if !plan.content.trim().is_empty() => plan,
+            _ => return self.notify(Notice::warn(FLASH_NO_PLAN_BODY)),
         };
-        let content = match std::fs::read_to_string(&path) {
-            Ok(c) if !c.trim().is_empty() => c,
-            _ => {
-                self.notify(Notice::warn(FLASH_NO_PLAN_BODY));
-                return vec![];
-            }
-        };
-        if self.is_main_chat() {
+        let key = self.plan_form_key(agent);
+        if key.is_none() {
             self.state.plan.mark_ready();
         }
-        self.plan_form.on_plan_ready();
-        self.active_chat()
-            .push(DisplayMessage::plan(content, path.display().to_string()));
-        vec![]
+        if let Some((form, _)) = self.plan_form_entry(key) {
+            form.on_plan_ready();
+        }
+        if let Some(chat) = self
+            .chats
+            .iter_mut()
+            .find(|chat| chat.agent_id == Some(agent))
+        {
+            chat.push(DisplayMessage::plan(plan.content, plan.path));
+        }
     }
 
     /// Single implementation behind both the default keybindings and
@@ -2555,8 +2535,9 @@ impl App {
                 }
             }
             BuiltinAction::PlanEditor => {
-                return match self.state.plan.path() {
-                    Some(p) => vec![Action::OpenEditor(p.to_path_buf())],
+                let root = self.chats[0].agent_id;
+                return match root.filter(|_| self.state.plan.path().is_some()) {
+                    Some(root) => vec![Action::EditPlan(root)],
                     None => {
                         self.notify(Notice::warn(FLASH_NO_PLAN));
                         vec![]
@@ -2685,35 +2666,13 @@ impl App {
                 self.sync_command_arguments(&input, self.input_box.buffer.cursor_byte_offset());
                 return vec![];
             }
+            CommandAction::Execute(_) if self.refuses_input() => return vec![],
             CommandAction::Execute(cmd) => {
-                let attachments = self
-                    .input_box
-                    .take_pending_images()
-                    .into_iter()
-                    .map(|image| CommandAttachment {
-                        media_type: Arc::from(image.media_type.mime()),
-                        data: image.data,
-                    })
-                    .collect();
-                self.input_box.record_and_discard(format!(
-                    "{} {}",
-                    cmd.command.invoked_name(),
-                    cmd.args
-                ));
+                let images = self.input_box.take_pending_images();
+                let text = format!("{} {}", cmd.command.name, cmd.args);
+                self.input_box.record_and_discard(text.clone());
                 self.file_completion.close();
-                return self
-                    .dispatch_confirmed_command(
-                        cmd,
-                        CommandContent {
-                            text: Arc::from(""),
-                            attachments,
-                        },
-                        0,
-                    )
-                    .unwrap_or_else(|error| {
-                        self.notify(Notice::error(error));
-                        Vec::new()
-                    });
+                return vec![Action::RunCommand { text, images }];
             }
             CommandAction::AcceptArgument { text, cursor } => {
                 self.pending_dirty |= self.command_palette.sync(&text);
@@ -2839,11 +2798,7 @@ impl App {
     fn completion_ctx(&self) -> CompletionCtx {
         CompletionCtx {
             mode: self.focused_mode().id_key().to_owned(),
-            models: self
-                .available_models
-                .load_full()
-                .map(|arc| (*arc).clone())
-                .unwrap_or_default(),
+            models: self.models.ids(),
         }
     }
 
@@ -2879,7 +2834,6 @@ impl App {
 
     fn sync_file_completion(&mut self) {
         let cwd = self.focused_cwd().to_string_lossy().into_owned();
-        self.command_palette.set_cwd(Arc::from(cwd.as_str()));
         if self.typed_path_completion_context().is_some() {
             self.file_completion.close();
             return;
@@ -3003,6 +2957,19 @@ impl App {
         }
     }
 
+    /// Says why a session that is on its way in or out takes nothing.
+    fn refuses_input(&mut self) -> bool {
+        let reason = if self.restore_in_progress {
+            RESTORE_IN_PROGRESS
+        } else if self.replacement_pending {
+            REPLACEMENT_IN_PROGRESS
+        } else {
+            return false;
+        };
+        self.notify(Notice::warn(reason));
+        true
+    }
+
     pub(crate) fn handle_submit(&mut self, sub: Submission) -> Vec<Action> {
         // Any main-input submit releases a manual Alt+M hold, so the deferred
         // panel re-promotes once the user has placed their message.
@@ -3015,12 +2982,7 @@ impl App {
         if sub.is_empty() {
             return vec![];
         }
-        if self.restore_in_progress {
-            self.notify(Notice::warn(RESTORE_IN_PROGRESS));
-            return vec![];
-        }
-        if self.replacement_pending {
-            self.notify(Notice::warn(REPLACEMENT_IN_PROGRESS));
+        if self.refuses_input() {
             return vec![];
         }
         if sub.text.trim() == "exit" {
@@ -3057,23 +3019,11 @@ impl App {
             SlashClass::Plain => self.submit_or_queue(&sub, sub.text.clone()),
             SlashClass::EscapedLiteral(literal) => self.submit_or_queue(&sub, literal.to_owned()),
             SlashClass::Command(_) => {
-                let attachments = sub
-                    .images
-                    .iter()
-                    .map(|image| CommandAttachment {
-                        media_type: Arc::from(image.media_type.mime()),
-                        data: Arc::clone(&image.data),
-                    })
-                    .collect::<Arc<[_]>>();
-                self.command_runtime.dispatch_input(
-                    &self.command_target,
-                    CommandContent {
-                        text: Arc::from(sub.text.as_str()),
-                        attachments,
-                    },
-                );
                 self.accept_submission(&sub);
-                vec![]
+                vec![Action::RunCommand {
+                    text: sub.text,
+                    images: sub.images,
+                }]
             }
         }
     }
@@ -3273,7 +3223,7 @@ impl App {
                     || self
                         .model_picker_target
                         .as_ref()
-                        .is_some_and(|target| target.target.id() == subagent.agent_id)
+                        .is_some_and(|target| target.agent_id == subagent.agent_id)
                 {
                     self.close_model_picker();
                 }
@@ -3693,7 +3643,7 @@ impl App {
             self.lua_event_handle.clone(),
             Arc::clone(&self.theme_provider),
         );
-        chat.set_restore_channel(self.restore_event_tx.clone());
+        chat.set_body_sink(self.body_sink.clone());
         chat.model_id = subagent.model.clone();
         chat.opts = subagent.opts;
         chat.subagent_id = Some(id.clone());
@@ -3706,199 +3656,52 @@ impl App {
         idx
     }
 
-    /// Resolves and enqueues `cmdline` against this session. The caller only
-    /// waits on resolution; the command's effects are applied by the event
-    /// loop on a later iteration, so state inspected immediately after this
-    /// call may predate them.
-    #[cfg(test)]
-    pub(crate) fn run_cmdline(&mut self, cmdline: &str, depth: u8) -> Result<Vec<Action>, String> {
-        let trimmed = cmdline.trim();
-        let input = format!("/{}", trimmed.trim_start_matches('/'));
-        let resolved = self
-            .command_runtime
-            .registry
-            .resolve_input_for(&self.command_target, &input)
-            .map_err(|error| match error {
-                makima_commands::ResolutionError::UnknownCommand(name) => {
-                    format!("unknown command '{name}'")
-                }
-                makima_commands::ResolutionError::StaleTarget => error.to_string(),
-            })?;
-        self.command_runtime.dispatch_command(
-            &self.command_target,
-            resolved.command,
-            resolved.arguments,
-            CommandContent::default(),
-            depth.into(),
-        );
-        #[cfg(test)]
-        return Ok(self.execute_pending_commands());
-        #[cfg(not(test))]
-        Ok(Vec::new())
+    pub(crate) fn is_yolo(&self) -> bool {
+        self.queue
+            .session()
+            .is_some_and(|session| session.state().yolo)
     }
 
-    #[cfg(test)]
-    fn execute_command(&mut self, command: ParsedCommand, depth: u8) -> Vec<Action> {
-        self.run_cmdline(&format!("{} {}", command.name, command.args), depth)
-            .unwrap_or_default()
+    pub(crate) fn announce_yolo(&mut self, enabled: bool) {
+        self.notify(Notice::info(if enabled {
+            YOLO_ENABLED
+        } else {
+            YOLO_DISABLED
+        }));
     }
 
-    fn dispatch_confirmed_command(
+    pub(crate) fn execute_frontend_request(
         &mut self,
-        command: ConfirmedCommand,
-        content: CommandContent,
-        depth: u8,
-    ) -> Result<Vec<Action>, String> {
-        self.command_runtime.dispatch_command(
-            &self.command_target,
-            command.command,
-            Arc::from(command.args),
-            content,
-            depth.into(),
-        );
-        #[cfg(test)]
-        return Ok(self.execute_pending_commands());
-        #[cfg(not(test))]
-        Ok(Vec::new())
-    }
-
-    #[cfg(test)]
-    fn execute_pending_commands(&mut self) -> Vec<Action> {
-        let mut actions = Vec::new();
-        loop {
-            let Some(event) = self.command_runtime.recv_for_test() else {
-                break;
-            };
-            match event {
-                crate::command_runtime::CommandEvent::Host { request, reply, .. } => {
-                    match self.execute_host_request(request) {
-                        Ok((response, host_actions)) => {
-                            actions.extend(host_actions);
-                            let _ = reply.send(Ok(response));
-                        }
-                        Err(error) => {
-                            let _ = reply.send(Err(error));
-                        }
-                    }
-                }
-                crate::command_runtime::CommandEvent::Outcome {
-                    outcome, admission, ..
-                } => match outcome {
-                    CommandOutcome::AgentTurn(turn) => {
-                        actions.extend(self.submit_command_turn(turn, admission.as_deref()))
-                    }
-                    CommandOutcome::IsolatedTurn(turn) => {
-                        actions.extend(self.submit_isolated_turn(turn, admission.as_deref()))
-                    }
-                    CommandOutcome::FrontendFeedback(feedback) => {
-                        self.present_frontend_feedback(feedback)
-                    }
-                    CommandOutcome::Failed(error) => self.notify(Notice::error(error.to_string())),
-                    CommandOutcome::ManualCompaction(_) | CommandOutcome::Completed => break,
-                },
+        request: FrontendRequest,
+    ) -> Result<(FrontendAnswer, Vec<Action>), CommandError> {
+        let actions = match request {
+            FrontendRequest::ThemeNames => {
+                let names = self.theme_provider.names();
+                return Ok((FrontendAnswer { names }, vec![]));
             }
-        }
-        actions
-    }
-
-    /// Hands the toggle to the event loop rather than awaiting the
-    /// coordinator on the UI thread (see the event loop's SessionOpKind).
-    /// Without a coordinator there is nothing to await, so it applies at once.
-    fn toggle_coordinator_option(&mut self, id: &'static str, current: bool) -> Vec<Action> {
-        if self.coordinator.is_none() {
-            if id == makima_agent::session::options::YOLO_OPTION_ID {
-                self.permissions.set_yolo(!current);
-            }
-            self.apply_toggled_option(id, !current);
-            return Vec::new();
-        }
-        vec![Action::ToggleSessionOption { id }]
-    }
-
-    /// The app-side half of a toggle, run once the coordinator has committed
-    /// it (or immediately when there is no coordinator); the commit itself
-    /// already projected YOLO onto the permissions.
-    pub(crate) fn apply_toggled_option(&mut self, id: &str, enabled: bool) {
-        use makima_agent::session::options::YOLO_OPTION_ID;
-        let message = match id {
-            YOLO_OPTION_ID => {
-                if enabled {
-                    "YOLO mode enabled"
-                } else {
-                    "YOLO mode disabled"
-                }
-            }
-            other => {
-                self.notify(Notice::error(format!("unknown session option: {other}")));
-                return;
-            }
-        };
-        self.notify(Notice::info(message));
-    }
-
-    pub(crate) fn execute_host_request(
-        &mut self,
-        request: HostRequest,
-    ) -> Result<(HostResponse, Vec<Action>), CommandError> {
-        let operation = match request {
-            HostRequest::Context(request) => {
-                let response = match request {
-                    HostContextRequest::ThemeNames => HostContextResponse::Values(
-                        self.theme_provider
-                            .names()
-                            .into_iter()
-                            .map(Arc::from)
-                            .collect::<Vec<_>>()
-                            .into(),
-                    ),
-                    HostContextRequest::Models
-                    | HostContextRequest::WorkingDirectory
-                    | HostContextRequest::FastModeSupported => {
-                        return Err(CommandError::StaleTarget);
-                    }
-                    HostContextRequest::SessionId => HostContextResponse::SessionId(Arc::from(
-                        self.session_projection().id.to_string(),
-                    )),
-                };
-                return Ok((HostResponse::Context(response), vec![]));
-            }
-            HostRequest::Builtin(operation) => operation,
-        };
-        let actions = match operation {
-            BuiltinOperation::OpenTasks => {
+            FrontendRequest::OpenTasks => {
                 self.open_tasks();
                 vec![]
             }
-            BuiltinOperation::Compact(_)
-            | BuiltinOperation::ReloadContext
-            | BuiltinOperation::ChangeDirectory { .. }
-            | BuiltinOperation::ToggleFast
-            | BuiltinOperation::ToggleWorkflow => return Err(CommandError::StaleTarget),
-            BuiltinOperation::ResetSession => self.reset_session(),
-            BuiltinOperation::ToggleHelp => {
+            FrontendRequest::ResetSession => self.reset_session(),
+            FrontendRequest::ToggleHelp => {
                 self.help_modal.toggle();
                 vec![]
             }
-            BuiltinOperation::FocusQueue => {
+            FrontendRequest::FocusQueue => {
                 self.queue.set_focus();
                 vec![]
             }
-            BuiltinOperation::OpenModelPicker => {
-                self.open_model_picker(ModelPickerPurpose::Session);
+            FrontendRequest::OpenModelPicker { agent, incarnation } => {
+                self.open_agent_model_picker(activation(agent, incarnation))?;
                 vec![Action::RefreshModels]
             }
-            BuiltinOperation::SetModel { model } => vec![Action::ChangeModel(model)],
-            BuiltinOperation::SelectModel(selection) => vec![Action::SelectModel {
-                selection,
-                model_picked: false,
-            }],
-            BuiltinOperation::OpenThemePicker => {
+            FrontendRequest::OpenThemePicker => {
                 self.theme_picker.open();
-                self.command_runtime
-                    .finish_theme_preview(self.command_target.id(), false);
+                self.command_palette.finish_theme_preview(false);
                 vec![]
             }
-            BuiltinOperation::SetTheme { name } => {
+            FrontendRequest::SetTheme { name } => {
                 let applied = match self.theme_provider.install(&name) {
                     Ok(()) => {
                         self.theme_provider.persist(&name);
@@ -3910,114 +3713,63 @@ impl App {
                         false
                     }
                 };
-                self.command_runtime
-                    .finish_theme_preview(self.command_target.id(), applied);
+                self.command_palette.finish_theme_preview(applied);
                 vec![]
             }
-            BuiltinOperation::OpenMcpPicker => {
+            FrontendRequest::OpenMcpPicker => {
                 self.mcp_picker.open();
                 vec![]
             }
-            BuiltinOperation::OpenLoginPicker => {
+            FrontendRequest::OpenLoginPicker => {
                 self.login_picker.open();
                 vec![]
             }
-            BuiltinOperation::QuickQuestion {
-                question,
-                attachments,
-            } => {
-                let images = attachments
-                    .iter()
-                    .filter_map(|attachment| {
-                        ImageMediaType::from_mime(&attachment.media_type).map(|media_type| {
-                            ImageSource::new(media_type, Arc::clone(&attachment.data))
-                        })
-                    })
-                    .collect();
-                vec![Action::Btw(question.to_string(), images)]
+            FrontendRequest::QuickQuestion { question } => {
+                let (question, images) = makima_lua::question(question)
+                    .map_err(|error| CommandError::Producer(error.into()))?;
+                vec![Action::Btw(question, images)]
             }
-            BuiltinOperation::ToggleYolo => self.toggle_coordinator_option(
-                makima_agent::session::options::YOLO_OPTION_ID,
-                self.permissions.is_yolo(),
-            ),
-            BuiltinOperation::Exit => self.quit(),
-            BuiltinOperation::Reload => self.quit_with(ExitRequest::Reload),
-            BuiltinOperation::Trust => self.trust_folder(),
+            FrontendRequest::Exit => self.quit(),
+            FrontendRequest::Reload => self.quit_with(ExitRequest::Reload),
+            FrontendRequest::Trust => self.trust_folder(),
         };
-        Ok((HostResponse::Completed, actions))
+        Ok((FrontendAnswer::default(), actions))
     }
 
-    pub(crate) fn submit_isolated_turn(
-        &mut self,
-        turn: makima_commands::IsolatedTurn,
-        admission: Option<&PinnedCommandTarget>,
-    ) -> Vec<Action> {
-        let Some(admission) = admission else {
-            self.notify(Notice::error(CommandError::StaleTarget.to_string()));
-            return vec![];
-        };
-        if let Err(error) = admission.validate() {
-            self.notify(Notice::error(error));
-            return vec![];
+    /// Shows what came of a command. A prompt is drawn from its events.
+    pub(crate) fn show_command_outcome(&mut self, outcome: Result<CommandOutcome, String>) {
+        match outcome {
+            Ok(CommandOutcome::Completed) => {}
+            Ok(CommandOutcome::Prompted { admission }) => {
+                if admission.starting {
+                    self.record_run_start(admission.presentation);
+                }
+            }
+            Ok(CommandOutcome::Aside {
+                agent,
+                incarnation,
+                question,
+            }) => match makima_lua::question(question) {
+                Ok((question, images)) => {
+                    let incarnation = Some(activation(agent, incarnation));
+                    self.start_btw_on(agent, incarnation, question, images);
+                }
+                Err(error) => self.notify(Notice::error(error)),
+            },
+            Ok(CommandOutcome::Text { text }) => self.notify(Notice::info(text)),
+            Err(error) => self.notify(Notice::error(error)),
         }
-        let images = turn
-            .content
-            .attachments
-            .iter()
-            .filter_map(|attachment| {
-                ImageMediaType::from_mime(&attachment.media_type)
-                    .map(|media_type| ImageSource::new(media_type, Arc::clone(&attachment.data)))
-            })
-            .collect();
-        self.start_btw_on(&admission.target, turn.content.text.to_string(), images);
-        vec![]
     }
 
-    pub(crate) fn present_frontend_feedback(
-        &mut self,
-        feedback: makima_commands::FrontendFeedback,
-    ) {
-        self.notify(Notice::info(feedback.to_string()));
-    }
-
-    pub(crate) fn submit_command_turn(
-        &mut self,
-        turn: AgentTurn,
-        admission: Option<&PinnedCommandTarget>,
-    ) -> Vec<Action> {
-        let Some(admission) = admission else {
-            self.notify(Notice::error(CommandError::StaleTarget.to_string()));
-            return vec![];
-        };
-        let images = turn
-            .content
-            .attachments
-            .iter()
-            .filter_map(|attachment| {
-                ImageMediaType::from_mime(&attachment.media_type)
-                    .map(|media_type| ImageSource::new(media_type, Arc::clone(&attachment.data)))
-            })
-            .collect();
-        let input = AgentInput {
-            message: turn.content.text.to_string(),
-            images,
-            preamble: Vec::new(),
-            prompt: turn.prompt.map(|prompt| {
-                Box::new(McpPromptRef {
-                    qualified_name: prompt.qualified_name.to_string(),
-                    arguments: prompt
-                        .arguments
-                        .iter()
-                        .map(|(name, value)| (name.to_string(), value.to_string()))
-                        .collect(),
-                })
-            }),
-        };
-        let target = InputTarget::Pinned(admission.incarnation());
-        if let Err(error) = self.admit_user_turn(target, input, None) {
-            self.notify(Notice::error(error));
+    pub(crate) fn hear_command_news(&mut self, news: CommandNews) {
+        match news {
+            CommandNews::Ran { outcome } => self.show_command_outcome(Ok(outcome)),
+            CommandNews::ModelSelected { model } => self.record_recent_model(&model),
+            CommandNews::Yolo { enabled } => self.announce_yolo(enabled),
+            CommandNews::ContextReloaded => self.notify(Notice::info(CONTEXT_RELOADED)),
+            CommandNews::Moved { cwd } => self.apply_directory_change(cwd.into()),
+            CommandNews::Failed { message } => self.notify(Notice::error(message)),
         }
-        vec![]
     }
 
     pub(crate) fn open_startup_session_picker(&self) {
@@ -4029,7 +3781,6 @@ impl App {
     /// canonical path.
     pub(crate) fn apply_directory_change(&mut self, path: PathBuf) {
         self.refresh_session_projection();
-        self.git_branch.set_cwd(&path);
         self.fire_session_autocmd(
             SESSION_CWD_CHANGED_EVENT,
             serde_json::json!({ "cwd": path.to_string_lossy() }),
@@ -4123,7 +3874,7 @@ impl App {
     }
 
     /// A plugin's own below-split input window has the keyboard.
-    fn question_window_active(&self) -> bool {
+    pub(crate) fn question_window_active(&self) -> bool {
         self.active_input == Some(InputKind::Question)
             && self.question.is_none()
             && self.float_mgr.below_is_input()
@@ -4342,7 +4093,7 @@ impl App {
     }
 
     pub fn close_all_overlays(&mut self) {
-        self.rewind_guard = None;
+        self.rewind_offer = None;
         self.close_model_picker();
         self.close_command_palette();
         self.file_completion.close();
@@ -4394,9 +4145,8 @@ impl App {
             | self.tick_error_expiry()
             | self.poll_image_paste()
             | self.btw_modal.poll()
-            | self.git_branch.poll()
             | self.mcp_picker.refresh()
-            | self.model_picker.refresh()
+            | self.poll_models()
             | self.hints.poll(self.hint_reader.load_full())
             | self.reconcile_bar()
             | self.toasts.poll(self.toast_reader.load_full())
@@ -4420,8 +4170,19 @@ impl App {
         dirty
     }
 
+    /// Stops the splash until the next frame draws it again.
+    pub(crate) fn hide_splash(&mut self) {
+        self.chats.iter_mut().for_each(Chat::hide_splash);
+    }
+
     fn tick_chats(&mut self) -> Dirty {
-        Dirty::any(self.chats.iter_mut().map(Chat::tick))
+        let shown = self.resolve_render_chat();
+        Dirty::any(self.chats.iter_mut().enumerate().map(|(index, chat)| {
+            if index != shown {
+                chat.hide_splash();
+            }
+            chat.tick()
+        }))
     }
 
     fn sync_message_labels(&mut self) -> Dirty {
@@ -4587,8 +4348,11 @@ impl App {
                 self.plan_form.hide();
                 vec![]
             }
-            PlanFormAction::OpenEditor => match self.focused_plan_path() {
-                Some(p) => vec![Action::OpenEditor(p)],
+            PlanFormAction::OpenEditor => match self
+                .selected_agent_id()
+                .filter(|_| self.focused_plan_path().is_some())
+            {
+                Some(agent) => vec![Action::EditPlan(agent)],
                 None => {
                     self.notify(Notice::warn(FLASH_NO_PLAN));
                     vec![]
@@ -4616,24 +4380,6 @@ impl App {
 
     fn plan_form_key(&self, target: AgentId) -> Option<AgentId> {
         (self.chats.first().and_then(|chat| chat.agent_id) != Some(target)).then_some(target)
-    }
-
-    pub(crate) fn plan_approval_matches(
-        &self,
-        target: AgentId,
-        selection: &ModelSelectionPatch,
-        parallel: bool,
-    ) -> bool {
-        let key = self.plan_form_key(target);
-        let (form, pending) = if self.plan_form_target == key {
-            (&self.plan_form, self.plan_approval_pending)
-        } else {
-            match self.plan_forms.get(&key) {
-                Some((form, pending)) => (form, *pending),
-                None => return false,
-            }
-        };
-        pending && form.implementation_selection() == selection && form.parallel() == parallel
     }
 
     pub(crate) fn clear_plan_approval_pending(&mut self, target: AgentId) {

@@ -34,12 +34,8 @@ fn starting_submit_follows_the_turn_it_folds_into() {
     assert_ne!(app.status, Status::Streaming);
     let typed = app.build_agent_input(&message(FOLDED_TEXT));
     assert!(
-        app.admit_user_turn(
-            InputTarget::Agent(root.id()),
-            typed,
-            Some(FOLDED_TEXT.into())
-        )
-        .unwrap()
+        app.admit_user_turn(root.id(), typed, FOLDED_TEXT.into())
+            .unwrap()
     );
     assert_eq!(app.run_id, host);
 }
@@ -67,9 +63,9 @@ fn prompt_queued_behind_compaction_keeps_its_failure_visible() {
     actor.push_compact(run_id, None).unwrap();
     started.recv_timeout(SETTLE_TIMEOUT).unwrap();
     app.admit_user_turn(
-        InputTarget::Agent(root.id()),
+        root.id(),
         AgentInput::new(QUEUED_PROMPT.into(), Vec::new()),
-        Some(QUEUED_PROMPT.into()),
+        QUEUED_PROMPT.into(),
     )
     .unwrap();
     let compact = |event| {
@@ -96,11 +92,11 @@ fn prompt_queued_behind_compaction_keeps_its_failure_visible() {
 fn submit_during_streaming_queues_message() {
     let mut app = test_app();
     app.update(Msg::Key(key(KeyCode::Char('a'))));
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(app.status, Status::Streaming);
 
     app.update(Msg::Key(key(KeyCode::Char('b'))));
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let actions = app.press_enter();
     assert!(actions.is_empty());
     assert_eq!(app.queue.len(), 1);
 }
@@ -200,7 +196,7 @@ fn queue_command_sets_focus(has_queue: bool) {
     } else {
         test_app()
     };
-    app.execute_command(cmd("/queue"), 0);
+    app.execute_command(cmd("/queue"));
     assert_eq!(app.queue.focus().is_some(), has_queue);
 }
 
@@ -222,7 +218,7 @@ fn queue_enter_removes_selected() {
     app.queue_and_notify(queued_msg("second"));
     app.queue.set_focus_at(0);
 
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(app.queue.len(), 1);
     assert_eq!(app.queue.panel_entries()[0].text, "second");
     assert_eq!(app.queue.focus(), Some(0));
@@ -233,7 +229,7 @@ fn queue_enter_deletes_last_unfocuses() {
     let mut app = app_with_queued_message();
     app.queue.set_focus_at(0);
 
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert!(app.queue.is_empty());
     assert!(app.queue.focus().is_none());
 }
@@ -275,12 +271,7 @@ fn focused_queue_removes_the_selected_compact_with_a_shared_run_id() {
     let (mut app, rx) = app_with_subagent_actor(TASK_ID);
     type_and_submit(&mut app, "active");
     received_input(&rx);
-    let actor = app
-        .command_runtime
-        .target_agent(&app.command_target)
-        .unwrap()
-        .actor()
-        .unwrap();
+    let actor = selected_agent(&app).actor().unwrap();
     actor.push_compact(app.run_id, Some(FIRST.into())).unwrap();
     actor.push_compact(app.run_id, Some(SECOND.into())).unwrap();
     app.sync_focused_queue();
@@ -299,12 +290,7 @@ fn focused_queue_preserves_compact_and_stale_removal_identity() {
     type_and_submit(&mut app, "active");
     received_input(&rx);
     type_and_submit(&mut app, "first queued");
-    let actor = app
-        .command_runtime
-        .target_agent(&app.command_target)
-        .unwrap()
-        .actor()
-        .unwrap();
+    let actor = selected_agent(&app).actor().unwrap();
     actor
         .push_compact(1, Some(COMPACT_GUIDANCE.into()))
         .unwrap();

@@ -1,24 +1,31 @@
 //! The calls behind a frontend's port: their protocol messages, and how the
 //! worker performs them on the live host.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::future::LocalBoxFuture;
-use makima_agent::{AgentId, EventSender};
+#[cfg(debug_assertions)]
+use makima_agent::EventSender;
+use makima_agent::{AgentEvent, AgentId, AgentRef};
 use makima_config::ClockFormat;
 use makima_domain::LockExt;
 use makima_protocol::frontend::{
-    Autocmd, ChatClosed, ClockFormatParams, LabelResult, SessionClosed, SessionOpened,
-    SessionRestored, VersionInfo,
+    Autocmd, ChatClosed, ClockFormatParams, LabelResult, SessionClosed, SessionRestored,
+    VersionInfo,
 };
-use makima_protocol::key::KeymapPress;
+use makima_protocol::key::{KeymapPress, KeymapTarget};
+use makima_protocol::mcp::McpToggle;
 use makima_protocol::method::{
-    APPEARANCE, AUTOCMD, BAR_CLICK, CHAT_CLOSED, CLOCK_FORMAT, KEYMAP_PRESS, MESSAGE_LABEL, NOTIFY,
-    PICKER_EVENT, REFERENCES_EXPAND, REFERENCES_LIST, SESSION_CLOSED, SESSION_OPENED,
-    SESSION_RESTORED, SYNC, TOAST_EVENT, TOOL_BODY, TOOL_CLICK, VERSION, VIEWS,
+    APPEARANCE, AUTOCMD, BAR_CLICK, CHAT_CLOSED, CLOCK_FORMAT, KEYMAP_PRESS, MCP_TOGGLE,
+    MESSAGE_LABEL, MODELS_REFRESH, NOTIFY, PICKER_EVENT, PLAN_EDIT, REFERENCES_EXPAND,
+    REFERENCES_LIST, SESSION_ACTIVATE, SESSION_CLOSED, SESSION_RESTORED, SYNC, TOAST_EVENT,
+    TOOL_BODY, TOOL_CLICK, VERSION, VIEWS,
 };
+use makima_protocol::plan::PlanEditParams;
 use makima_protocol::reference::{
     EXPANSION_REFUSED_CODE, ExpandParams, Expansion, ReferenceList, ReferenceListParams,
 };
@@ -27,22 +34,27 @@ use makima_protocol::rpc::{
     RequestId, Response, RpcError,
 };
 use makima_protocol::status::{BarClick, ToastEventParams};
-use makima_protocol::subscribe::SubscribeResult;
+use makima_protocol::subscribe::{SessionParams, SubscribeResult};
 use makima_protocol::tool::{Appearance, ToolBody, ToolBodyParams, ToolClick, ToolRedrawn};
 use makima_protocol::ui::PickerEventParams;
+use makima_providers::ProviderRegistry;
 use serde::Serialize;
 use serde_json::{Value, from_value};
 
+use super::branches::Branches;
 use super::convert::{
     appearance, click_row, click_rows, click_target, click_targets, clock_format, host_notice,
     label_request, wire_clock_format, wire_label, wire_notice,
 };
+use super::host::{HostReply, answer_host};
 use super::session::Mirror;
-use super::views::{Attached, FrontendSession, ViewPublisher, decode_views, encode_views};
-use super::{ClientPacket, encode_error, encode_notification, encode_result};
+use super::views::{FrontendSession, ViewPublisher, decode_views, encode_views};
+use super::{encode_error, encode_notification, encode_result};
 use crate::agent_autocmd::ToolEvents;
-use crate::orchestration::{OrchestrationServices, TrustedTarget};
-use crate::runtime::{Request, RestoreReply, RestoreSink, SplashFrameRequest};
+use crate::orchestration::{AgentOrchestration, OrchestrationServices, TrustedTarget};
+use crate::runtime::{Request, RestoreReply, RestoreSink};
+use crate::session_control::SessionControl;
+use crate::session_host::{KnownSessions, ServedNews, SessionHost};
 use crate::tool_calls::{SessionSource, ToolBodyRequest, ToolCalls};
 use crate::{
     CompletionCtx, EventHandle, HostNotice, ItemSpec, MessageLabel, MessageLabelContext,
@@ -65,10 +77,6 @@ pub(super) enum HostCall {
     ChatClosed {
         agent: AgentId,
     },
-    SessionOpened {
-        session_id: String,
-        source: Option<Box<SessionSource>>,
-    },
     SessionRestored {
         session_id: String,
     },
@@ -89,7 +97,7 @@ pub(super) enum HostCall {
     },
     Keymap {
         id: u64,
-        target: Option<Box<TrustedTarget>>,
+        target: Option<KeymapTarget>,
     },
     BarClick {
         handle: u32,
@@ -99,14 +107,14 @@ pub(super) enum HostCall {
         event: ToastEvent,
     },
     Views(Vec<FrontendSession>),
-    InProcess(Box<InProcessCall>),
-}
-
-/// Calls that still skip the protocol, because they carry live objects of
-/// this process. This has to be empty before worker and client can split.
-pub(super) enum InProcessCall {
-    InstallOrchestration(Arc<dyn OrchestrationServices>),
-    SplashFrame(SplashFrameRequest),
+    /// Lets the agents of an opened session run.
+    Activate {
+        session_id: String,
+    },
+    McpToggle(McpToggle),
+    RefreshModels {
+        session_id: String,
+    },
 }
 
 /// A click on a tool call.
@@ -136,33 +144,58 @@ impl Drop for RestoreBatch {
     }
 }
 
-/// Where the body of a call goes, as [`AgentEvent::ToolSnapshot`] and
+/// Takes the bodies of finished calls, as [`AgentEvent::ToolSnapshot`] and
 /// [`AgentEvent::ToolHeaderSnapshot`].
-///
-/// [`AgentEvent::ToolSnapshot`]: makima_agent::AgentEvent::ToolSnapshot
-/// [`AgentEvent::ToolHeaderSnapshot`]: makima_agent::AgentEvent::ToolHeaderSnapshot
+#[derive(Clone)]
+pub struct BodySink(Arc<dyn Fn(AgentEvent) + Send + Sync>);
+
+impl BodySink {
+    pub(super) fn new(take: impl Fn(AgentEvent) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(take))
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn send_for_test(&self, event: AgentEvent) {
+        (self.0)(event);
+    }
+
+    fn take(&self, id: &str, theme: u64, reply: RestoreReply) {
+        reply.emit(id, Some(theme), |_, event| (self.0)(event));
+    }
+}
+
+#[cfg(debug_assertions)]
+impl From<EventSender> for BodySink {
+    fn from(sender: EventSender) -> Self {
+        Self::new(move |event| {
+            let _ = sender.send(event);
+        })
+    }
+}
+
+/// Where the body of a call goes.
 pub(super) struct BodyReceiver {
     pub(super) id: String,
     pub(super) theme: u64,
-    pub(super) event_tx: EventSender,
+    pub(super) sink: BodySink,
     pub(super) batch: Option<Arc<RestoreBatch>>,
 }
 
 impl BodyReceiver {
     pub(super) fn receive(self, reply: RestoreReply) {
-        reply.emit(&self.id, Some(self.theme), &self.event_tx);
+        self.sink.take(&self.id, self.theme, reply);
         drop(self.batch);
     }
 }
 
-/// Where the bodies go that clicks drew again: one stream per chat, the one
+/// Where the bodies go that clicks drew again: one sink per chat, the one
 /// its last click named.
 #[derive(Clone, Default)]
-pub(super) struct ClickedChats(Arc<Mutex<HashMap<Option<AgentId>, EventSender>>>);
+pub(super) struct ClickedChats(Arc<Mutex<HashMap<Option<AgentId>, BodySink>>>);
 
 impl ClickedChats {
-    pub(super) fn clicked(&self, agent: Option<AgentId>, event_tx: EventSender) {
-        self.0.lock_unpoisoned().insert(agent, event_tx);
+    pub(super) fn clicked(&self, agent: Option<AgentId>, sink: BodySink) {
+        self.0.lock_unpoisoned().insert(agent, sink);
     }
 
     pub(super) fn redrawn(&self, redrawn: ToolRedrawn) {
@@ -172,8 +205,8 @@ impl ClickedChats {
             theme,
             body,
         } = redrawn;
-        if let Some(event_tx) = self.0.lock_unpoisoned().get(&agent) {
-            RestoreReply::from(body).emit(&id, Some(theme), event_tx);
+        if let Some(sink) = self.0.lock_unpoisoned().get(&agent) {
+            sink.take(&id, theme, body.into());
         }
     }
 }
@@ -200,28 +233,34 @@ pub(super) enum HostRequest {
         ctx: Box<MessageLabelContext>,
         reply: flume::Sender<Option<String>>,
     },
+    /// Only a worker opens editors, so a direct host drops it.
+    EditPlan {
+        params: PlanEditParams,
+        /// Closes once the edit is over.
+        ended: flume::Sender<Infallible>,
+    },
+    /// Performed by the session host.
+    Host {
+        method: &'static str,
+        params: Value,
+        reply: HostReply,
+    },
 }
 
 impl HostCall {
-    pub(super) fn into_packet(self) -> Result<ClientPacket, CodecError> {
-        let line = match self {
+    pub(super) fn encode(self) -> Result<String, CodecError> {
+        match self {
             Self::Notify { session_id, notice } => {
-                encode_notification(NOTIFY, &wire_notice(session_id, notice))?
+                encode_notification(NOTIFY, &wire_notice(session_id, notice))
             }
             Self::SessionClosed { session_id, agents } => {
-                encode_notification(SESSION_CLOSED, &SessionClosed { session_id, agents })?
+                encode_notification(SESSION_CLOSED, &SessionClosed { session_id, agents })
             }
-            Self::ChatClosed { agent } => encode_notification(CHAT_CLOSED, &ChatClosed { agent })?,
-            Self::SessionOpened { session_id, source } => {
-                return Ok(ClientPacket::Line {
-                    line: encode_notification(SESSION_OPENED, &SessionOpened { session_id })?,
-                    attached: source.map(Attached::Session),
-                });
-            }
+            Self::ChatClosed { agent } => encode_notification(CHAT_CLOSED, &ChatClosed { agent }),
             Self::SessionRestored { session_id } => {
-                encode_notification(SESSION_RESTORED, &SessionRestored { session_id })?
+                encode_notification(SESSION_RESTORED, &SessionRestored { session_id })
             }
-            Self::Appearance(appearance) => encode_notification(APPEARANCE, &appearance)?,
+            Self::Appearance(appearance) => encode_notification(APPEARANCE, &appearance),
             Self::ToolClick(ToolClickRequest {
                 row,
                 body:
@@ -242,73 +281,57 @@ impl HostCall {
                     detached,
                     theme,
                 },
-            )?,
-            Self::Autocmd { event, data } => {
-                encode_notification(AUTOCMD, &Autocmd { event, data })?
-            }
+            ),
+            Self::Autocmd { event, data } => encode_notification(AUTOCMD, &Autocmd { event, data }),
             Self::Version { current, latest } => {
-                encode_notification(VERSION, &VersionInfo { current, latest })?
+                encode_notification(VERSION, &VersionInfo { current, latest })
             }
             Self::ClockFormat(format) => encode_notification(
                 CLOCK_FORMAT,
                 &ClockFormatParams {
                     format: wire_clock_format(format),
                 },
-            )?,
+            ),
             Self::Picker { id, event } => encode_notification(
                 PICKER_EVENT,
                 &PickerEventParams {
                     picker: id,
                     event: event.into(),
                 },
-            )?,
+            ),
             Self::Keymap { id, target } => {
-                let press = KeymapPress {
-                    id,
-                    agent: target.as_ref().map(|target| target.target.id()),
-                };
-                return Ok(ClientPacket::Line {
-                    line: encode_notification(KEYMAP_PRESS, &press)?,
-                    attached: target.map(Attached::KeymapTarget),
-                });
+                encode_notification(KEYMAP_PRESS, &KeymapPress { id, target })
             }
-            Self::BarClick { handle } => encode_notification(BAR_CLICK, &BarClick { handle })?,
+            Self::BarClick { handle } => encode_notification(BAR_CLICK, &BarClick { handle }),
             Self::Toast { id, event } => encode_notification(
                 TOAST_EVENT,
                 &ToastEventParams {
                     id,
                     event: event.into(),
                 },
-            )?,
-            Self::Views(sessions) => {
-                let (views, sources) = encode_views(sessions);
-                return Ok(ClientPacket::Line {
-                    line: encode_notification(VIEWS, &views)?,
-                    attached: Some(Attached::ViewSources(sources)),
-                });
+            ),
+            Self::Views(sessions) => encode_notification(VIEWS, &encode_views(sessions)),
+            Self::Activate { session_id } => {
+                encode_notification(SESSION_ACTIVATE, &SessionParams { session_id })
             }
-            Self::InProcess(call) => return Ok(ClientPacket::InProcess(call)),
-        };
-        Ok(line.into())
+            Self::McpToggle(toggle) => encode_notification(MCP_TOGGLE, &toggle),
+            Self::RefreshModels { session_id } => {
+                encode_notification(MODELS_REFRESH, &SessionParams { session_id })
+            }
+        }
     }
 
     #[cfg(debug_assertions)]
-    pub(super) fn from_packet(packet: ClientPacket) -> Result<Self, CodecError> {
-        Ok(match packet {
-            ClientPacket::Line { line, attached } => match Message::decode(&line)? {
-                Message::Notification(notification) => Self::decode(notification, attached)?,
-                Message::Request(_) | Message::Response(_) => None,
-            }
-            .expect("a call is a known notification"),
-            ClientPacket::InProcess(call) => Self::InProcess(call),
-        })
+    pub(super) fn from_line(line: &str) -> Result<Self, CodecError> {
+        let call = match Message::decode(line)? {
+            Message::Notification(notification) => Self::decode(notification)?,
+            Message::Request(_) | Message::Response(_) => None,
+        };
+        Ok(call.expect("a call is a known notification"))
     }
 
     /// `None` for a method that is no call.
-    pub(super) fn decode(
-        notification: Notification,
-        attached: Option<Attached>,
-    ) -> Result<Option<Self>, CodecError> {
+    pub(super) fn decode(notification: Notification) -> Result<Option<Self>, CodecError> {
         let Notification { method, params, .. } = notification;
         Ok(Some(match method.as_str() {
             NOTIFY => {
@@ -322,21 +345,6 @@ impl HostCall {
             CHAT_CLOSED => {
                 let ChatClosed { agent } = from_value(params)?;
                 Self::ChatClosed { agent }
-            }
-            SESSION_OPENED => {
-                let SessionOpened { session_id } = from_value(params)?;
-                Self::SessionOpened {
-                    session_id,
-                    source: match attached {
-                        Some(Attached::Session(source)) => Some(source),
-                        Some(
-                            Attached::KeymapTarget(_)
-                            | Attached::ViewSources(_)
-                            | Attached::Streams(_),
-                        )
-                        | None => None,
-                    },
-                }
             }
             SESSION_RESTORED => {
                 let SessionRestored { session_id } = from_value(params)?;
@@ -383,17 +391,8 @@ impl HostCall {
                 }
             }
             KEYMAP_PRESS => {
-                let KeymapPress { id, agent: _ } = from_value(params)?;
-                Self::Keymap {
-                    id,
-                    target: match attached {
-                        Some(Attached::KeymapTarget(target)) => Some(target),
-                        Some(
-                            Attached::ViewSources(_) | Attached::Session(_) | Attached::Streams(_),
-                        )
-                        | None => None,
-                    },
-                }
+                let KeymapPress { id, target } = from_value(params)?;
+                Self::Keymap { id, target }
             }
             BAR_CLICK => {
                 let BarClick { handle } = from_value(params)?;
@@ -406,16 +405,16 @@ impl HostCall {
                     event: event.into(),
                 }
             }
-            VIEWS => Self::Views(decode_views(
-                from_value(params)?,
-                match attached {
-                    Some(Attached::ViewSources(sources)) => sources,
-                    Some(
-                        Attached::KeymapTarget(_) | Attached::Session(_) | Attached::Streams(_),
-                    )
-                    | None => Vec::new(),
-                },
-            )),
+            VIEWS => Self::Views(decode_views(from_value(params)?)),
+            SESSION_ACTIVATE => {
+                let SessionParams { session_id } = from_value(params)?;
+                Self::Activate { session_id }
+            }
+            MCP_TOGGLE => Self::McpToggle(from_value(params)?),
+            MODELS_REFRESH => {
+                let SessionParams { session_id } = from_value(params)?;
+                Self::RefreshModels { session_id }
+            }
             _ => {
                 tracing::warn!(%method, "unknown client notification");
                 return Ok(None);
@@ -428,7 +427,14 @@ impl HostCall {
 pub(super) struct HostBridge {
     pub(super) host: EventHandle,
     views: ViewPublisher,
+    branches: Branches,
     pub(super) calls: ToolCalls,
+    pub(super) sessions: SessionHost,
+    /// The sessions that Lua was told of.
+    known: KnownSessions,
+    /// What the open sessions share, known from the first one on.
+    orchestration: Option<Arc<AgentOrchestration>>,
+    providers: Option<Arc<ProviderRegistry>>,
     /// Whether this process has a theme of its own. Inside the client's
     /// process the client has set it already, and may be a theme ahead.
     own_theme: bool,
@@ -441,13 +447,19 @@ type OnRedrawn = Arc<dyn Fn(ToolRedrawn) + Send + Sync>;
 impl HostBridge {
     pub(super) fn new(
         host: EventHandle,
+        sessions: SessionHost,
         own_theme: bool,
         on_redrawn: impl Fn(ToolRedrawn) + Send + Sync + 'static,
     ) -> Self {
         Self {
             host,
             views: ViewPublisher::default(),
+            branches: Branches::default(),
             calls: ToolCalls::default(),
+            sessions,
+            known: KnownSessions::default(),
+            orchestration: None,
+            providers: None,
             own_theme,
             on_redrawn: Arc::new(on_redrawn),
         }
@@ -508,23 +520,112 @@ impl HostBridge {
         }
     }
 
+    /// Lua needs these before anything of the session reaches it. Installing
+    /// them wakes agents, so it happens once.
+    fn install_services(&mut self, control: SessionControl) {
+        let SessionControl {
+            orchestration,
+            providers,
+            ..
+        } = control;
+        self.providers = Some(providers);
+        let installed = self.orchestration.as_ref();
+        if installed.is_none_or(|installed| !Arc::ptr_eq(installed, &orchestration)) {
+            self.host
+                .install_orchestration_services(orchestration.clone());
+            self.orchestration = Some(orchestration);
+        }
+    }
+
+    /// Tells Lua of the sessions served since the last call. It fires the
+    /// autocmds of their agents and finds their tool calls from then on.
+    pub(super) fn meet_sessions(&mut self) {
+        self.sessions.sync_roots();
+        let ServedNews { gone, new } = self.sessions.news_of(&mut self.known);
+        for id in gone {
+            self.calls.close(&id);
+        }
+        for (session_id, source) in new {
+            let SessionSource {
+                root,
+                events,
+                services,
+            } = source;
+            if let Some(control) = services.control {
+                self.install_services(control);
+            }
+            if let Some(log) = self.calls.open(session_id, &root) {
+                let events = events.subscribe();
+                self.host.observe_session(ToolEvents { root, events, log });
+            }
+        }
+    }
+
+    /// The authority a keymap callback runs under, `None` once the agent is
+    /// gone.
+    fn trusted(&self, target: &KeymapTarget) -> Option<TrustedTarget> {
+        let KeymapTarget { session_id, agent } = target;
+        let target = self.calls.root(session_id)?.manager().lookup(*agent).ok()?;
+        let template = self.orchestration.as_ref()?.template(&target).ok()?;
+        Some(TrustedTarget { target, template })
+    }
+
+    /// Plugins act on the agent that the user looks at.
+    fn select_agent(&self) {
+        let Some(orchestration) = &self.orchestration else {
+            return;
+        };
+        let selected = self.views.selected().and_then(|(session, agent)| {
+            let agent = self.calls.root(session)?.manager().lookup(agent).ok()?;
+            agent.validate_live().is_ok().then_some(agent)
+        });
+        orchestration.select(selected);
+    }
+
+    /// The session the client focuses, and its root.
+    pub(super) fn focused(&self) -> Option<(&str, &AgentRef)> {
+        let session = self.focused_session()?;
+        Some((session, self.calls.root(session)?))
+    }
+
+    pub(super) fn focused_session(&self) -> Option<&str> {
+        self.views.focused()
+    }
+
+    pub(super) fn providers(&self) -> Option<&Arc<ProviderRegistry>> {
+        self.providers.as_ref()
+    }
+
+    /// Resolves once [`Self::show_branches`] has something to do. Cancel-safe.
+    pub(super) async fn branch_read(&mut self) {
+        self.branches.next().await;
+    }
+
+    pub(super) fn show_branches(&mut self) {
+        self.views.update_branches(&self.host, &self.branches);
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn settle_branches(&mut self) {
+        smol::block_on(self.branches.settle());
+        self.show_branches();
+    }
+
+    /// The live agent whose plan {params} names, and the file it is in.
+    pub(super) fn plan_of(&self, params: &PlanEditParams) -> Option<(AgentRef, PathBuf)> {
+        let PlanEditParams { session_id, agent } = params;
+        let target = self.calls.root(session_id)?.manager().lookup(*agent).ok()?;
+        let config = target.effective_config().ok().flatten()?;
+        let path = config.mode.plan_path()?.to_path_buf();
+        Some((target, path))
+    }
+
     /// False when the host is gone.
     pub(super) fn perform(&mut self, call: HostCall) -> bool {
+        self.meet_sessions();
         let host = &self.host;
         match call {
             HostCall::Notify { session_id, notice } => host.notify(session_id, notice),
-            HostCall::SessionOpened { session_id, source } => {
-                if let Some(source) = source {
-                    let SessionSource {
-                        root,
-                        events,
-                        services: _,
-                    } = *source;
-                    if let Some(log) = self.calls.open(session_id, &root) {
-                        host.observe_session(ToolEvents { root, events, log });
-                    }
-                }
-            }
             HostCall::SessionRestored { session_id } => {
                 if let Some(root) = self.calls.root(&session_id) {
                     host.notify_state_restored(root.clone());
@@ -547,25 +648,31 @@ impl HostBridge {
             HostCall::ClockFormat(format) => host.set_clock_format(format),
             HostCall::Picker { id, event } => host.picker_event(id, event),
             HostCall::Keymap { id, target } => {
-                return host.run_keybind_callback(id, target.map(|target| *target));
+                let target = target.and_then(|target| self.trusted(&target));
+                return host.run_keybind_callback(id, target);
             }
             HostCall::BarClick { handle } => host.click_region(handle),
             HostCall::Toast { id, event } => host.toast_event(id, event),
-            HostCall::Views(sessions) => self.views.publish(host, sessions),
-            HostCall::InProcess(call) => return perform_in_process(host, *call),
+            HostCall::Views(sessions) => {
+                let dirs: HashSet<&str> = sessions
+                    .iter()
+                    .map(|session| session.view.cwd.as_str())
+                    .collect();
+                self.branches.follow(&dirs);
+                self.views
+                    .publish(host, sessions, &self.calls, &self.branches);
+                self.select_agent();
+            }
+            HostCall::Activate { session_id } => self.sessions.activate(&session_id),
+            HostCall::McpToggle(toggle) => self.sessions.toggle_mcp(toggle),
+            HostCall::RefreshModels { session_id } => {
+                if let Err(error) = self.sessions.refresh_models(&session_id) {
+                    tracing::warn!(%error, session_id, "models were not looked for again");
+                }
+            }
         }
-        !host.is_disconnected()
+        !self.host.is_disconnected()
     }
-}
-
-fn perform_in_process(host: &EventHandle, call: InProcessCall) -> bool {
-    match call {
-        InProcessCall::InstallOrchestration(services) => {
-            host.install_orchestration_services(services);
-        }
-        InProcessCall::SplashFrame(request) => return host.submit_splash_frame(request),
-    }
-    !host.is_disconnected()
 }
 
 impl HostRequest {
@@ -579,6 +686,21 @@ impl HostRequest {
             Self::Completions { ctx, reply } => Request::CollectCompletionItems { ctx, reply },
             Self::Expand { text, reply } => Request::ExpandReferences { text, reply },
             Self::Label { label, ctx, reply } => Request::MessageLabel { label, ctx, reply },
+            Self::EditPlan { .. } => return false,
+            Self::Host {
+                method,
+                params,
+                reply,
+            } => {
+                let answer = answer_host(&bridge.sessions, method, params, async {})
+                    .expect("a host call passes the codec")
+                    .expect("the host knows its calls");
+                smol::spawn(async move {
+                    let _ = reply.send(answer.await.map_err(Into::into));
+                })
+                .detach();
+                return true;
+            }
         })
     }
 
@@ -615,6 +737,18 @@ impl HostRequest {
                 encode_request(id, MESSAGE_LABEL, &wire_label(label, *ctx))?,
                 PendingAnswer::Label(reply),
             ),
+            Self::EditPlan { params, ended } => (
+                encode_request(id, PLAN_EDIT, &params)?,
+                PendingAnswer::PlanEdited(ended),
+            ),
+            Self::Host {
+                method,
+                params,
+                reply,
+            } => (
+                encode_request(id, method, &params)?,
+                PendingAnswer::Host(reply),
+            ),
         })
     }
 }
@@ -634,6 +768,8 @@ pub(super) enum PendingAnswer {
     Completions(flume::Sender<Vec<ItemSpec>>),
     Expansion(flume::Sender<Result<String, String>>),
     Label(flume::Sender<Option<String>>),
+    PlanEdited(flume::Sender<Infallible>),
+    Host(HostReply),
     Subscribed(Arc<Mirror>, flume::Sender<Result<(), String>>),
 }
 
@@ -674,6 +810,14 @@ impl PendingAnswer {
                 .into_result::<LabelResult>()
                 .map(|result| reply.send(result.label).ok())
                 .err(),
+            Self::PlanEdited(ended) => {
+                drop(ended);
+                response.into_result::<()>().err()
+            }
+            Self::Host(reply) => {
+                let _ = reply.send(response.into_result().map_err(Into::into));
+                None
+            }
             Self::Subscribed(mirror, reply) => {
                 let subscribed = response
                     .into_result::<SubscribeResult>()

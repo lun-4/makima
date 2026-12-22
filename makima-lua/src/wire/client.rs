@@ -4,15 +4,17 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::{fs, io};
 
-use makima_agent::AgentRef;
 use makima_protocol::method::{
-    BAR, HINTS, KEYMAPS, SESSION_SYNC, SUBSCRIBE, TOAST, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE,
-    WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
+    BAR, COMMANDS_LIST, HINTS, KEYMAPS, MCP_LIST, MODES_LIST, SESSION_SYNC, SPLASH_UPDATE, STORAGE,
+    SUBSCRIBE, TOAST, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE, WIN_COMMAND, WIN_EVENT, WIN_OPEN,
+    WIN_RESYNC, WIN_UPDATE, WORKER_NOTICE,
 };
+use makima_protocol::mode::ModeList;
 use makima_protocol::rpc::{
-    CodecError, Message, Notification, Request, RequestId, Response, RpcError,
+    CodecError, INTERNAL_ERROR, Message, Notification, Request, RequestId, Response, RpcError,
 };
 use makima_protocol::session::{SESSION_REFUSED_CODE, SessionReply};
 use makima_protocol::subscribe::{SessionParams, SubscribeParams};
@@ -28,30 +30,33 @@ use tempfile::TempDir;
 
 use super::asks::is_ask;
 use super::call::{ClickedChats, HostCall, PendingAnswer};
+use super::convert::command::menu;
 use super::convert::{list_picker, win_command, wire_event};
 use super::port::{CallInbox, LuaPort, PortMessage};
 use super::session::{SessionReceiver, Subscribing, is_session_method, named_session};
 use super::session_call::{Outgoing, SessionCall};
 use super::shown::ShownBuffer;
+use super::splash::SplashReceiver;
 use super::surface::Surfaces;
-use super::views::Attached;
-use super::{
-    ClientPacket, Packet, Tasks, encode_error, encode_notification, encode_result, next_done,
-    unknown_method,
-};
-use crate::{EventHandle, UiAction, WinCommand, WinEvent};
+use super::{Tasks, encode_error, encode_notification, encode_result, next_done, unknown_method};
+use crate::command_menu::MenuSource;
+use crate::published::Published;
+use crate::{UiAction, WinCommand, WinEvent};
+
+const NO_COPY: &str = "no local copy to edit";
 
 pub(super) struct Client {
-    worker: flume::Receiver<Packet>,
-    out: flume::Sender<ClientPacket>,
+    worker: flume::Receiver<String>,
+    out: flume::Sender<String>,
     ui: flume::Sender<UiAction>,
     /// Closes when the frontend is gone.
     detached: flume::Receiver<Infallible>,
     windows: HashMap<WindowId, ShownWindow>,
-    editor_targets: HashMap<RequestId, (Option<AgentRef>, PathBuf)>,
+    splash: SplashReceiver,
     tasks: Tasks<TaskDone>,
     /// What the UI reads, which this client alone writes.
     surfaces: Surfaces,
+    modes: Arc<Published<ModeList>>,
     calls: CallInbox,
     clicked: ClickedChats,
     last_request: i64,
@@ -73,7 +78,7 @@ enum TaskDone {
 }
 
 enum Wake {
-    Packet(Packet),
+    Line(String),
     Task(TaskDone),
     Port(PortMessage),
     Detached,
@@ -82,8 +87,8 @@ enum Wake {
 
 impl Client {
     pub(super) fn new(
-        worker: flume::Receiver<Packet>,
-        out: flume::Sender<ClientPacket>,
+        worker: flume::Receiver<String>,
+        out: flume::Sender<String>,
         ui: flume::Sender<UiAction>,
         detached: flume::Receiver<Infallible>,
     ) -> Self {
@@ -93,9 +98,10 @@ impl Client {
             ui,
             detached,
             windows: HashMap::new(),
-            editor_targets: HashMap::new(),
+            splash: SplashReceiver::default(),
             tasks: Tasks::new(),
             surfaces: Surfaces::empty(),
+            modes: Arc::default(),
             calls: CallInbox::new(),
             clicked: ClickedChats::default(),
             last_request: 0,
@@ -109,14 +115,14 @@ impl Client {
         self.surfaces.clone()
     }
 
-    pub(super) fn port(&self, shared: EventHandle) -> LuaPort {
-        self.calls.port(shared)
+    pub(super) fn port(&self) -> LuaPort {
+        self.calls.port(Arc::clone(&self.modes))
     }
 
     /// Handles what the worker has sent so far, without waiting for more.
     pub(super) async fn catch_up(&mut self) -> Result<(), CodecError> {
-        while let Ok(packet) = self.worker.try_recv() {
-            self.on_packet(packet).await?;
+        while let Ok(line) = self.worker.try_recv() {
+            self.on_line(&line).await?;
         }
         Ok(())
     }
@@ -124,7 +130,7 @@ impl Client {
     pub(super) async fn serve(mut self) {
         loop {
             let handled = match self.next_wake().await {
-                Wake::Packet(packet) => self.on_packet(packet).await,
+                Wake::Line(line) => self.on_line(&line).await,
                 Wake::Port(message) => self.on_port_message(message),
                 Wake::Detached => {
                     if let Err(error) = self.flush_calls() {
@@ -166,7 +172,7 @@ impl Client {
                     worker
                         .recv_async()
                         .await
-                        .map_or(Wake::Disconnected, Wake::Packet)
+                        .map_or(Wake::Disconnected, Wake::Line)
                 },
                 or(async { Wake::Task(next_done(tasks).await) }, async {
                     calls.next().await.map_or(Wake::Disconnected, Wake::Port)
@@ -178,7 +184,7 @@ impl Client {
 
     /// A worker that is gone shows up as a closed packet channel.
     fn send(&self, line: String) {
-        let _ = self.out.send(line.into());
+        let _ = self.out.send(line);
     }
 
     /// An action the UI is not there to take is dropped with its channels,
@@ -187,34 +193,25 @@ impl Client {
         let _ = self.ui.send(action);
     }
 
-    async fn on_packet(&mut self, packet: Packet) -> Result<(), CodecError> {
-        match packet {
-            Packet::Line(line) => self.on_line(&line).await,
-            Packet::EditorTarget {
-                request,
-                target,
-                path,
-            } => {
-                self.editor_targets.insert(request, (target, path));
-                Ok(())
-            }
-        }
-    }
-
     fn on_port_message(&mut self, message: PortMessage) -> Result<(), CodecError> {
         match message {
             PortMessage::Call(call) => {
-                let _ = self.out.send(call.into_packet()?);
+                self.send(call.encode()?);
             }
-            PortMessage::Click { click, event_tx } => {
-                self.clicked.clicked(click.body.agent, event_tx);
-                let _ = self.out.send(HostCall::ToolClick(click).into_packet()?);
+            PortMessage::Click { click, sink } => {
+                self.clicked.clicked(click.body.agent, sink);
+                self.send(HostCall::ToolClick(click).encode()?);
             }
             PortMessage::Request(request) => {
                 let id = self.next_request();
                 let (line, answer) = request.encode(id.clone())?;
                 self.pending.insert(id, answer);
                 self.send(line);
+            }
+            PortMessage::Splash(call) => {
+                if let Some(line) = self.splash.call(call)? {
+                    self.send(line);
+                }
             }
             PortMessage::Subscribe(subscribing) => self.subscribe(*subscribing)?,
             PortMessage::SyncSession { session_id, reply } => {
@@ -248,6 +245,7 @@ impl Client {
                     self.send(line?);
                 }
             }
+            PortMessage::Respond(line) => self.send(line),
             PortMessage::Unsubscribe {
                 session_id,
                 subscription,
@@ -279,7 +277,6 @@ impl Client {
         let Subscribing {
             session_id,
             subscription,
-            sources,
             receiver,
             reply,
         } = subscribing;
@@ -293,10 +290,7 @@ impl Client {
         self.pending
             .insert(id, PendingAnswer::Subscribed(receiver.mirror(), reply));
         self.sessions.insert(session_id, (subscription, receiver));
-        let _ = self.out.send(ClientPacket::Line {
-            line,
-            attached: Some(Attached::Streams(Box::new(sources))),
-        });
+        self.send(line);
         Ok(())
     }
 
@@ -394,7 +388,21 @@ impl Client {
                 let hints: status::HintSnapshot = from_value(params)?;
                 self.surfaces.hints.0.store(hints.into());
             }
+            MODES_LIST => self.modes.store(from_value(params)?),
+            MCP_LIST => self.surfaces.mcp.0.store(from_value(params)?),
+            STORAGE => self.show(UiAction::Storage(from_value(params)?)),
+            WORKER_NOTICE => self.show(UiAction::WorkerNotice(from_value(params)?)),
+            COMMANDS_LIST => {
+                if let MenuSource::Sent(commands) = &self.surfaces.commands.0 {
+                    commands.store(menu(from_value(params)?));
+                }
+            }
             TOOL_REDRAWN => self.clicked.redrawn(from_value(params)?),
+            SPLASH_UPDATE => {
+                if let Some(line) = self.splash.receive(from_value(params)?)? {
+                    self.send(line);
+                }
+            }
             WIN_OPEN => self.open_window(from_value(params)?),
             WIN_UPDATE => self.update_window(from_value(params)?)?,
             WIN_COMMAND => {
@@ -505,60 +513,47 @@ impl Client {
                 Ok(reply) => convert(reply),
                 Err(_) => Err(RpcError::no_client_attached()),
             };
-            TaskDone::Answered(match result {
-                Ok(result) => encode_result(id, &result),
-                Err(error) => encode_error(id, error),
-            })
+            answered(id, result)
         }));
     }
 
+    /// The UI edits a copy, because the file is the worker's.
     async fn open_editor(
         &mut self,
         id: RequestId,
         editor: ui::OpenEditor,
     ) -> Result<(), CodecError> {
-        let (reply_tx, reply) = flume::bounded(1);
-        if let Some((target, path)) = self.editor_targets.remove(&id) {
-            self.show(UiAction::OpenEditor {
-                target,
-                path,
-                reply_tx,
-            });
-            self.answer(id, reply, |exit_code| {
-                Ok(ui::EditorResult {
-                    exit_code,
-                    content: None,
-                })
-            });
-            return Ok(());
-        }
-        let copy = smol::unblock(move || EditorCopy::create(editor)).await;
-        let copy = match copy {
+        let session_id = editor.session_id;
+        let copy = match smol::unblock(move || EditorCopy::create(editor)).await {
             Ok(copy) => copy,
             Err(error) => {
-                tracing::warn!(%error, "no local copy to edit");
-                self.send(encode_error(id, RpcError::no_client_attached())?);
+                let error = RpcError::new(INTERNAL_ERROR, format!("{NO_COPY}: {error}"));
+                self.send(encode_error(id, error)?);
                 return Ok(());
             }
         };
-        self.show(UiAction::OpenEditor {
-            target: None,
+        let (reply_tx, reply) = flume::bounded(1);
+        self.show(UiAction::EditCopy {
+            session_id,
             path: copy.path.clone(),
             reply_tx,
         });
-        self.answer(id, reply, move |exit_code| {
-            Ok(ui::EditorResult {
-                exit_code,
-                content: copy.changed_content(),
-            })
-        });
+        self.tasks.push(Box::pin(async move {
+            let result = match reply.recv_async().await {
+                Ok(exit_code) => smol::unblock(move || copy.changed_content())
+                    .await
+                    .map(|content| ui::EditorResult { exit_code, content })
+                    .map_err(|error| RpcError::new(INTERNAL_ERROR, error)),
+                Err(_) => Err(RpcError::no_client_attached()),
+            };
+            answered(id, result)
+        }));
         Ok(())
     }
 
     fn open_window(&mut self, open: WindowOpen) {
         let WindowOpen {
             win,
-            kind: _,
             config,
             focus,
             buffer,
@@ -595,12 +590,19 @@ impl Client {
     }
 }
 
+fn answered(id: RequestId, result: Result<impl Serialize, RpcError>) -> TaskDone {
+    TaskDone::Answered(match result {
+        Ok(result) => encode_result(id, &result),
+        Err(error) => encode_error(id, error),
+    })
+}
+
 /// Ends with a close event in any case, so the worker lets go of the window
 /// even when the UI dropped it without a word.
 async fn forward_events(
     win: WindowId,
     events: flume::Receiver<WinEvent>,
-    out: flume::Sender<ClientPacket>,
+    out: flume::Sender<String>,
 ) -> TaskDone {
     loop {
         let event = events.recv_async().await.unwrap_or(WinEvent::Close);
@@ -610,7 +612,7 @@ async fn forward_events(
         let closed = event == WindowEvent::Close;
         match encode_notification(WIN_EVENT, &WindowEventParams { win, event }) {
             Ok(line) => {
-                let _ = out.send(line.into());
+                let _ = out.send(line);
             }
             Err(error) => tracing::error!(%error, ?win, "window event did not encode"),
         }
@@ -620,17 +622,16 @@ async fn forward_events(
     }
 }
 
-/// A private copy of the worker's file, for a client that cannot reach the
-/// file itself. Removed when dropped.
+/// A private copy of the worker's file. Removed when dropped.
 struct EditorCopy {
     path: PathBuf,
     original: String,
-    _dir: TempDir,
+    dir: TempDir,
 }
 
 impl EditorCopy {
     fn create(editor: ui::OpenEditor) -> io::Result<Self> {
-        let original = editor.content.ok_or(io::ErrorKind::InvalidData)?;
+        let original = editor.content;
         // The name comes from the worker: it must not lead out of the copy's
         // directory.
         let name = Path::new(&editor.file_name)
@@ -642,14 +643,22 @@ impl EditorCopy {
         Ok(Self {
             path,
             original,
-            _dir: dir,
+            dir,
         })
     }
 
-    fn changed_content(&self) -> Option<String> {
-        fs::read_to_string(&self.path)
-            .inspect_err(|error| tracing::error!(%error, "edited copy is unreadable"))
-            .ok()
-            .filter(|content| *content != self.original)
+    /// `None` when the user changed nothing. A copy that cannot be sent stays
+    /// where it is, so the edits are not lost.
+    fn changed_content(self) -> Result<Option<String>, String> {
+        match fs::read_to_string(&self.path) {
+            Ok(content) => Ok((content != self.original).then_some(content)),
+            Err(error) => {
+                let _ = self.dir.keep();
+                Err(format!(
+                    "{error}, the edited copy is {}",
+                    self.path.display()
+                ))
+            }
+        }
     }
 }

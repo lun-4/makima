@@ -7,13 +7,17 @@ use std::sync::Arc;
 use makima_agent::ModeId;
 #[cfg(test)]
 use makima_agent::actor::AgentContextSnapshot;
+#[cfg(test)]
 use makima_agent::actor::EffectiveAgentConfig;
-use makima_agent::journal::{SessionJournal, SessionJournalSnapshot};
+#[cfg(test)]
+use makima_agent::journal::SessionJournal;
+use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::plan_state;
 #[cfg(test)]
 use makima_agent::{AgentMode, ModeRegistry, RunSettings, SessionDefaults};
 #[cfg(test)]
 use makima_agent::{modes, session::defaults as session_defaults};
+use makima_lua::ShownConfig;
 #[cfg(test)]
 use makima_providers::Model;
 #[cfg(test)]
@@ -26,6 +30,7 @@ use makima_storage::StateDir;
 use makima_storage::session_state::StoredAgentConfig;
 use makima_storage::sessions::StoredMode;
 
+#[cfg(test)]
 use crate::AppSession;
 
 use super::mode::{Mode, PlanState};
@@ -35,17 +40,14 @@ use super::mode::{Mode, PlanState};
 /// both together keeps a view from mixing one source's thinking with
 /// another's fast flag.
 pub(crate) enum ConfigSource {
-    Actor(Arc<makima_agent::EffectiveAgentConfig>),
+    Actor(Arc<ShownConfig>),
     Chat(makima_providers::ModelSettings),
 }
 
 impl ConfigSource {
     pub(crate) fn options(&self) -> makima_providers::ModelSettings {
         match self {
-            Self::Actor(config) => makima_providers::ModelSettings {
-                thinking: config.thinking,
-                fast: config.fast,
-            },
+            Self::Actor(config) => config.settings,
             Self::Chat(options) => *options,
         }
     }
@@ -74,11 +76,12 @@ pub(crate) struct SessionState {
 const PLAN_FILE_MISSING_WARNING: &str = "Plan file was deleted \u{2014} started a new plan";
 
 impl SessionState {
+    #[cfg(test)]
     pub fn from_session(session: &AppSession) -> Result<Self> {
         Self::from_projection(SessionJournal::from_session(session)?.projection())
     }
 
-    fn from_projection(projection: Arc<SessionJournalSnapshot>) -> Result<Self> {
+    pub(crate) fn from_projection(projection: Arc<SessionJournalSnapshot>) -> Result<Self> {
         let view = projection.fold()?;
         let root = projection.root_agent_id();
         let stored = root
@@ -201,8 +204,8 @@ impl SessionState {
     }
 
     /// Adopts the plan path of the config the agent was seeded with.
-    pub fn adopt(&mut self, config: &EffectiveAgentConfig) {
-        match config.mode.plan_path() {
+    pub fn adopt(&mut self, config: &ShownConfig) {
+        match config.plan_path() {
             Some(path) if self.plan.path() != Some(path) => {
                 let ready = self.projection.fold().ok().is_some_and(|view| {
                     let Some(root) = self.projection.root_agent_id() else {
@@ -374,7 +377,7 @@ mod tests {
                 },
             )
             .unwrap();
-        state.adopt(&config);
+        state.adopt(&ShownConfig::new(0, &config));
         assert_eq!(config.fast, stored.fast);
         assert_eq!(config.workflow, stored.workflow);
         assert_eq!(config.thinking, stored.thinking.into());
@@ -417,14 +420,14 @@ mod tests {
             assert!(modes::is_read_only_fallback(&config.mode));
             assert_eq!(state.warnings, [MISSING_SLOT_WARNING]);
             assert!(state.plan.path().is_none());
-            state.adopt(&config);
+            state.adopt(&ShownConfig::new(0, &config));
             assert_eq!(state.warnings, [MISSING_SLOT_WARNING]);
             assert!(state.plan.path().is_none());
             return;
         }
         assert_eq!(config.mode, AgentMode::Build);
         assert!(state.warnings.is_empty());
-        state.adopt(&config);
+        state.adopt(&ShownConfig::new(0, &config));
         assert!(state.warnings.is_empty());
         assert!(state.plan.path().is_none());
     }
@@ -526,7 +529,7 @@ mod tests {
                 SessionDefaults::default(),
             )
             .unwrap();
-        state.adopt(&config);
+        state.adopt(&ShownConfig::new(0, &config));
         (state, config)
     }
 

@@ -5,7 +5,6 @@
 use std::cell::Cell;
 
 use makima_agent::{TextOutput, ToolOutput};
-use makima_lua::Loopback;
 use makima_providers::{ProviderEvent, StopReason};
 use ratatui::buffer::Buffer;
 use test_case::test_case;
@@ -279,8 +278,7 @@ fn streaming_perf(paced: bool) {
     let restore_started = Cell::new(None);
     let mut harness = RuntimeHarness::new();
     load_builtins(&mut harness, &[READ_TOOL]);
-    let loopback = Loopback::spawn(&harness._host).unwrap();
-    harness.ctx.as_mut().unwrap().lua_event_handle = loopback.port();
+    let _loopback = harness.connect_loopback();
     run_event_loop(
         harness,
         |harness| {

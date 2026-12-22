@@ -290,12 +290,14 @@ fn setup_with_defer(
         generation: 0,
         command_context: None,
         command_producer: None,
+        changed: Arc::default(),
     };
     let published = Arc::new(ArcSwap::from_pointee(McpPublishedState::default()));
     publish(&inner, &published);
     let handle = McpHandle {
         cmd_tx: flume::unbounded().0,
         published,
+        changed: Arc::default(),
         defer_tools,
         ready_rx: flume::bounded(0).1,
     };
@@ -815,6 +817,7 @@ fn shutdown_command_drains_and_acks() {
             generation: 0,
             command_context: None,
             command_producer: None,
+            changed: Arc::default(),
         };
         let published = Arc::new(ArcSwap::from_pointee(McpPublishedState::default()));
         let (cmd_tx, cmd_rx) = flume::unbounded();
@@ -858,6 +861,7 @@ fn command_producer_is_removed_on_every_loop_exit() {
                     published: Arc::clone(&published),
                 }),
                 command_producer: Some(producer),
+                changed: Arc::default(),
             };
             let (cmd_tx, cmd_rx) = flume::unbounded();
             let loop_task = smol::spawn(run(inner, published, cmd_rx, flume::bounded(0).0));

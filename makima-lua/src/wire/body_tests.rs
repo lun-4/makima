@@ -78,7 +78,7 @@ impl Fixture {
             smol::block_on(manager.create_root(history, None, Box::new(MockBackend::STRICT)))
                 .unwrap();
         let (stream, raw) = flume::unbounded();
-        loopback.port().session_opened(
+        loopback.port().serve_for_test(
             SESSION.into(),
             SessionSource::new(root, &SessionEventPump::new(raw)),
         );
@@ -104,7 +104,7 @@ impl Fixture {
         let restoring = Arc::new(AtomicBool::new(true));
         self.loopback.port().request_tool_body(
             request(id, Vec::new(), theme),
-            self.event_tx.clone(),
+            self.event_tx.clone().into(),
             Some(RestoreBatch::new(Arc::clone(&restoring))),
         );
         restoring
@@ -195,7 +195,7 @@ fn a_click_on_a_cold_call_comes_back_as_a_fresh_body(detached: bool) {
             body: request(CALL, vec![1, 2], THEME),
             detached,
         },
-        fixture.event_tx.clone(),
+        fixture.event_tx.clone().into(),
     );
     let (body, theme) = fixture.next_body();
     assert_eq!(body.text(), format!("{OUTPUT}\nrow 1\nrow 2"));
@@ -209,7 +209,7 @@ fn a_click_on_a_cold_call_comes_back_as_a_fresh_body(detached: bool) {
 fn an_appearance_installs_only_a_theme_of_its_own(own_theme: bool, expected: Rgb) {
     let (requests, _requests) = flume::unbounded();
     let host = hostless_handle(requests.clone(), requests);
-    let mut worker = HostBridge::new(host, own_theme, |_| {});
+    let mut worker = HostBridge::new(host, SessionHost::default(), own_theme, |_| {});
     let sent = wire_appearance(&themed(RED), ToolOutputLines::DEFAULT).unwrap();
     set_theme(themed(BLUE));
     worker.perform(HostCall::Appearance(Box::new(sent)));

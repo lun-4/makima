@@ -7,7 +7,7 @@ fn typing_and_submit() {
     app.update(Msg::Key(key(KeyCode::Char('h'))));
     app.update(Msg::Key(key(KeyCode::Char('i'))));
 
-    assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+    assert!(app.press_enter().is_empty());
     assert_eq!(root_submissions(&app), ["hi"]);
     assert_eq!(app.status, Status::Streaming);
     // Regression check: the bubble has to be on screen the same frame we
@@ -725,7 +725,7 @@ fn concurrent_auth_retries_route_distinct_keys_in_order() {
 
     for answer in [&child, &root, &other_child_ask] {
         assert!(app.awaiting_input());
-        assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+        assert!(app.press_enter().is_empty());
         assert_eq!(answer.try_recv().unwrap(), "");
     }
     assert!(!app.awaiting_input());

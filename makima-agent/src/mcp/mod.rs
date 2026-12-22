@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use event_listener::{Event, EventListener};
 use makima_commands::{
     AgentTurn, CommandBehavior, CommandContent, CommandDocs, CommandError, CommandFuture,
     CommandInvocation, CommandOutcome, CommandRegistry, CommandSpec, Producer, ProducerPrecedence,
@@ -193,6 +194,7 @@ struct McpManagerInner {
     generation: u64,
     command_context: Option<McpCommandContext>,
     command_producer: Option<Producer>,
+    changed: Arc<Event>,
 }
 
 #[derive(Default)]
@@ -434,6 +436,7 @@ pub enum McpCommand {
 pub struct McpHandle {
     cmd_tx: flume::Sender<McpCommand>,
     published: Arc<ArcSwap<McpPublishedState>>,
+    changed: Arc<Event>,
     /// Never changes after startup, so it lives here instead of being
     /// copied into every republished `ToolIndex`.
     defer_tools: usize,
@@ -761,6 +764,12 @@ impl McpHandle {
         McpSnapshotReader(Arc::clone(&self.published))
     }
 
+    /// Wakes on the next snapshot. Listen before reading, so one between the
+    /// two is not missed.
+    pub fn changed(&self) -> EventListener {
+        self.changed.listen()
+    }
+
     pub fn has_tool(&self, name: &str) -> bool {
         self.published.load().index.tools.contains_key(name)
     }
@@ -951,6 +960,7 @@ fn start_with_config_inner(
     let handle = McpHandle {
         cmd_tx,
         published: Arc::clone(&published),
+        changed: Arc::clone(&inner.changed),
         defer_tools,
         ready_rx,
     };
@@ -1291,6 +1301,7 @@ fn parse_entries(
         generation: 0,
         command_context,
         command_producer,
+        changed: Arc::default(),
     }
 }
 
@@ -1475,6 +1486,7 @@ fn publish(inner: &McpManagerInner, published: &ArcSwap<McpPublishedState>) {
             .collect()
     });
     published.store(Arc::clone(&state));
+    inner.changed.notify(usize::MAX);
     if let (Some(producer), Some(registrations)) = (&inner.command_producer, registrations)
         && let Err(error) = producer.replace(registrations)
     {
@@ -1606,6 +1618,7 @@ pub mod test_support {
             generation: 0,
             command_context: None,
             command_producer: None,
+            changed: Arc::default(),
         };
         let published = Arc::new(ArcSwap::from_pointee(McpPublishedState::default()));
         publish(&inner, &published);
@@ -1613,6 +1626,7 @@ pub mod test_support {
             McpHandle {
                 cmd_tx: flume::unbounded().0,
                 published,
+                changed: Arc::clone(&inner.changed),
                 defer_tools: 0,
                 ready_rx: flume::bounded(0).1,
             },

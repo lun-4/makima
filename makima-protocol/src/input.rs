@@ -14,6 +14,9 @@ pub struct InputState {
     pub session_id: String,
     pub agent: AgentId,
     pub lifecycle: AgentLifecycle,
+    /// The activation that takes work now. Absent when none does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<Incarnation>,
     pub status: TurnStatus,
     /// Queued user input waits until the user sends more, or cancels.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

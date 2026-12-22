@@ -5,6 +5,7 @@ use crate::components::scrollbar::SCROLLBAR_THUMB;
 use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{Selection, SelectionZone};
 use crate::theme::InMemoryThemesProvider;
+use makima_agent::EventSender;
 use makima_agent::tools::{
     BASH_TOOL_NAME, BATCH_TOOL_NAME, GREP_TOOL_NAME, TASK_SPAWN_TOOL_NAME, ToolRegistry,
 };
@@ -805,16 +806,20 @@ fn settled_splash_resize_forces_fresh_request() {
     assert_eq!(
         panel
             .splash_frame()
-            .map(|frame| (frame.width, frame.height)),
+            .map(|lines| (lines[0].spans[0].text.len(), lines.len())),
         Some((100, 25))
     );
 }
 
 fn splash_frame(width: u16, height: u16) -> makima_lua::SplashFrame {
+    let row = makima_lua::SplashRow {
+        glyphs: "x".repeat(width.into()),
+        style: makima_lua::SplashStyle::Field,
+    };
     makima_lua::SplashFrame {
         width,
         height,
-        rows: Vec::new(),
+        rows: vec![row; height.into()],
     }
 }
 
@@ -1939,7 +1944,7 @@ fn handle_click_on_watched_tool_sends_click_with_fallback(is_error: bool) {
         eh,
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.set_restore_channel(Some(EventSender::new(tx)));
+    panel.set_body_sink(Some(EventSender::new(tx).into()));
     finish_with_live_buf(&mut panel, "t1", "body", is_error);
     assert!(panel.watching("t1"));
 
@@ -1985,7 +1990,7 @@ fn watched_fifo_evicts_oldest_which_stops_polling_and_restores_with_recorded_cli
         eh,
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.set_restore_channel(Some(EventSender::new(tx)));
+    panel.set_body_sink(Some(EventSender::new(tx).into()));
     let buf = finish_with_live_buf(&mut panel, "t0", "before", false);
 
     render(&mut panel, 80, 24);
@@ -2031,7 +2036,7 @@ fn tool_done_without_live_buf_is_not_watched_and_click_restores() {
         eh,
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.set_restore_channel(Some(EventSender::new(tx)));
+    panel.set_body_sink(Some(EventSender::new(tx).into()));
     let mut ev = start("t1", BASH_TOOL_NAME);
     ev.raw_input = Some(serde_json::json!({ "command": "true" }));
     finish(&mut panel, ev, done("t1"));
@@ -2064,7 +2069,7 @@ fn cancel_in_progress_retires_live_buf_to_watched() {
         eh,
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.set_restore_channel(Some(EventSender::new(tx)));
+    panel.set_body_sink(Some(EventSender::new(tx).into()));
     let buf = Arc::new(makima_agent::SharedBuf::new());
     buf.set_lines(vec![snap_line("body")]);
     let mut ev = start("t1", BASH_TOOL_NAME);
@@ -2111,7 +2116,7 @@ fn restore_reply_stops_watching_buf() {
         eh,
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.set_restore_channel(Some(EventSender::new(tx)));
+    panel.set_body_sink(Some(EventSender::new(tx).into()));
     let buf = finish_with_live_buf(&mut panel, "t1", "old-theme", false);
     assert!(panel.watching("t1"));
 
@@ -2158,7 +2163,7 @@ fn rebake_request_stops_watching_buf() {
         eh,
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.set_restore_channel(Some(EventSender::new(tx)));
+    panel.set_body_sink(Some(EventSender::new(tx).into()));
     finish_with_live_buf(&mut panel, "t1", "old-theme", false);
     assert!(panel.watching("t1"));
 
@@ -2291,7 +2296,7 @@ fn rebake_walk_requests_without_stamping_displayed_generation() {
     panel.find_tool_msg_mut("t1").unwrap().tool_raw_input =
         Some(Arc::new(serde_json::json!({ "command": "echo" })));
     panel.push(DisplayMessage::new(DisplayRole::Assistant, "plain".into()));
-    panel.set_restore_channel(Some(test_event_sender()));
+    panel.set_body_sink(Some(test_event_sender().into()));
 
     let baked_gen = panel.snapshot_gen_of("t1").unwrap();
     let next_gen = baked_gen + 1;

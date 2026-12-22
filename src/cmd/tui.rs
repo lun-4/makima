@@ -10,15 +10,16 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 use crossterm::style::Stylize;
 
-use makima_agent::command::{self, CustomCommand};
+use makima_agent::command::{self, CustomCommand, StandardCommands};
 use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
 use makima_config::project::{self, ProjectDecision, TrustAnswer};
 use makima_config::{Config, ProjectConfig, load_env_files};
 use makima_domain::Timeouts;
 use makima_domain::id::MakimaId;
+use makima_lua::session_host::{HostParams, SessionHost, SystemPromptOverride};
 use makima_lua::ui_sink::{HeadlessUi, HostUi};
-use makima_lua::{Loopback, PluginHost};
+use makima_lua::{HostEnd, Loopback, PluginHost};
 use makima_providers::model::{Model, ModelTier};
 use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::StateDir;
@@ -211,7 +212,7 @@ fn initial_workspace(
     cli: &Cli,
     launch_cwd: PathBuf,
     storage: &StateDir,
-) -> Result<(PathBuf, Option<AppSession>)> {
+) -> Result<(PathBuf, Option<MakimaId>)> {
     if cli.print || cli.is_sdk_mode() || session_picker_requested(cli) {
         return Ok((launch_cwd, None));
     }
@@ -234,7 +235,9 @@ fn initial_workspace(
     let Some(session) = session else {
         return Ok((launch_cwd, None));
     };
-    // Loading folds the durable root config into `cwd`; the UI reopens under a lock.
+    // The directory decides which config and plugins load, so it has to be known
+    // before there is a worker to ask. Loading folds the durable root config into
+    // `cwd`; the worker loads the session again under its lease.
     let cwd = PathBuf::from(&session.cwd);
     if !cwd.is_absolute() {
         bail!(
@@ -243,7 +246,7 @@ fn initial_workspace(
             cwd.display()
         );
     }
-    Ok((cwd, Some(session)))
+    Ok((cwd, Some(session.id)))
 }
 
 /// Piped stdin follows the `--prompt` text, or stands alone without it.
@@ -395,25 +398,47 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     let mut initial_prompt =
         read_initial_prompt(cli.prompt.take(), io::stdin(), !io::stdin().is_terminal())?;
 
-    let cwd_str = cwd.to_string_lossy().into_owned();
     let mut session_picker = session_picker_requested(&cli);
-    let mut sessions = StartupSessions::Open(Box::new(
-        resumed.unwrap_or_else(|| AppSession::new(stack.model.id.clone(), &cwd_str)),
-    ));
+    let mut sessions = resumed.map_or(StartupSessions::New, StartupSessions::Resume);
     let mut focused = 0;
     let mut warnings = startup_warnings;
     let mut teardown = Teardown::default();
     loop {
-        let ui_wire = Loopback::spawn(&stack.plugin_host)
+        let _standard_commands =
+            StandardCommands::register(&stack.plugin_host.command_registry(), &stack.commands)
+                .context("register standard commands")?;
+        let host = SessionHost::start(HostParams {
+            events: stack.plugin_host.event_handle(),
+            cwd: cwd.clone(),
+            model: stack.model.clone(),
+            needs_login: stack.needs_login,
+            explicit_model: apply_explicit_model,
+            storage: storage.clone(),
+            config: stack.config.agent.clone(),
+            tool_output_lines: stack.config.ui.tool_output_lines,
+            permissions: Arc::new(makima_agent::permissions::PermissionManager::new(
+                stack.config.permissions.clone(),
+                cwd.clone(),
+                trust.project_config.clone(),
+                stack.plugin_host.plugin_rules(),
+            )),
+            timeouts: stack.timeouts(),
+            commands: stack.plugin_host.command_registry(),
+            model_policy: Arc::new(stack.config.provider.model_policy.clone()),
+            providers: Arc::clone(&stack.providers),
+            session_defaults: stack.config.session_defaults,
+            project_config: trust.project_config.clone(),
+            system_prompt: SystemPromptOverride {
+                override_text: cli.system_prompt.clone(),
+                append_text: cli.append_system_prompt.clone(),
+            },
+        });
+        let ui_wire = Loopback::spawn(HostEnd::from(&stack.plugin_host).with_sessions(host))
             .context("start the UI's worker protocol loopback")?;
         let surfaces = ui_wire.surfaces();
         let outcome = makima_ui::run(
             makima_ui::EventLoopParams {
-                cwd: cwd.clone(),
-                model: stack.model.clone(),
                 needs_login: stack.needs_login,
-                explicit_model: apply_explicit_model,
-                commands: std::mem::take(&mut stack.commands),
                 sessions,
                 focused,
                 startup_warnings: std::mem::take(&mut warnings),
@@ -421,28 +446,17 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                 config: stack.config.agent.clone(),
                 ui_config: stack.config.ui.clone(),
                 input_history_size: stack.config.storage.input_history_size,
-                permissions: Arc::new(makima_agent::permissions::PermissionManager::new(
-                    stack.config.permissions.clone(),
-                    cwd.clone(),
-                    trust.project_config.clone(),
-                    stack.plugin_host.plugin_rules(),
-                )),
-                timeouts: stack.timeouts(),
                 exit_on_done: cli.exit_on_done,
-                command_registry: stack.plugin_host.command_registry(),
+                command_menu: surfaces.commands,
                 session_picker,
                 keymap_reader: surfaces.keymaps,
                 hint_reader: surfaces.hints,
                 bar_reader: surfaces.bars,
                 toast_reader: surfaces.toasts,
+                mcp_reader: surfaces.mcp,
                 ui_action_rx: ui_wire.actions(),
                 lua_event_handle: ui_wire.port(),
                 model_policy: Arc::new(stack.config.provider.model_policy.clone()),
-                providers: Arc::clone(&stack.providers),
-                session_defaults: stack.config.session_defaults,
-                system_prompt_override: cli.system_prompt.clone(),
-                append_system_prompt: cli.append_system_prompt.clone(),
-                project_config: trust.project_config.clone(),
                 trust_question: trust.state.question().cloned(),
                 startup_notice: notice.take(),
             },
@@ -875,7 +889,7 @@ mod tests {
         session.save(&storage).unwrap();
         let cli = Cli::parse_from(["makima", "-c", &session.id.to_string(), "-m", STARTUP_MODEL]);
         let (cwd, loaded) = initial_workspace(&cli, launch, &storage).unwrap();
-        assert_eq!(loaded.unwrap().id, session.id);
+        assert_eq!(loaded, Some(session.id));
         assert_eq!(cwd, saved);
         let mut prompted = false;
         let (stack, trust, _, _) =

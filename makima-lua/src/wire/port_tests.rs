@@ -1,26 +1,28 @@
+use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::{fs::File, io::Write, path::PathBuf, process::Command};
 
 use makima_agent::session::SessionEventPump;
 use makima_agent::test_util::MockBackend;
 use makima_agent::tools::ToolRegistry;
-use makima_agent::{AgentId, AgentLimits, AgentManagerHandle, AgentRef, Envelope, EventSender};
+use makima_agent::{
+    ActorBackend, AgentId, AgentLimits, AgentManagerHandle, AgentRef, Envelope, EventSender,
+};
 use makima_config::ClockFormat;
 use makima_domain::{ModelId, ModelSelection, ModelSettings};
 use makima_providers::ModelReport;
-use makima_providers::provider::unconfigured;
 use serde_json::{Value, json};
 use test_case::test_case;
 
 use super::*;
 use crate::bundle::BUNDLE;
-use crate::provider_usage::{
-    ProviderAuthGeneration, ProviderIdentity, ProviderInstanceGeneration, UsageSource,
-};
 use crate::runtime::Request;
 use crate::test_support::{HANG_GUARD, hostless_handle, poll_until};
 use crate::{
-    AGENT_VIEW_CHANGED, AgentView, CompletionCtx, HostNotice, ItemSpec, MessageLabel,
+    AGENT_VIEW_CHANGED, AgentView, CompletionCtx, HostNotice, ItemSpec, KeymapTarget, MessageLabel,
     MessageLabelAgent, MessageLabelContext, NoticeLevel, PickerEvent, RetryView,
     SESSION_VIEW_CHANGED, SessionSource, SessionView, ToolBodyRequest,
 };
@@ -30,6 +32,9 @@ const EVENT: &str = "Custom";
 const LAST_EVENT: &str = "Last";
 const TITLE: &str = "title";
 const BRANCH: &str = "main";
+const NEXT_BRANCH: &str = "next";
+#[cfg(unix)]
+const LATE_BRANCH: &str = "late";
 const TEXT: &str = "see @skill:x";
 const EXPANDED: &str = "see the skill";
 const REFUSAL: &str = "no such skill";
@@ -82,6 +87,18 @@ impl Fixture {
         self.requests.recv_timeout(HANG_GUARD).unwrap()
     }
 
+    /// Opens {root}'s session, as the host hears of it.
+    fn open(&self, root: &AgentRef) {
+        open(&self.port, root);
+        assert!(matches!(self.next(), Request::ObserveAgents { .. }));
+    }
+
+    fn next_session_view(&self) -> Value {
+        let (event, data, _) = self.next_autocmd();
+        assert_eq!(event, SESSION_VIEW_CHANGED);
+        data
+    }
+
     fn next_autocmd(&self) -> (String, Value, Option<AgentId>) {
         let Request::FireAutocmd { event, data, agent } = self.next() else {
             panic!("{NOT_AN_AUTOCMD}");
@@ -101,10 +118,26 @@ fn notice() -> HostNotice {
 }
 
 fn root() -> (AgentManagerHandle, AgentRef) {
+    root_with_id(AgentId::generate())
+}
+
+fn root_with_id(id: AgentId) -> (AgentManagerHandle, AgentRef) {
     let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-    let root = smol::block_on(manager.create_root(Vec::new(), None, Box::new(MockBackend::STRICT)))
+    let root =
+        smol::block_on(
+            manager.create_root_with_id_and_config(id, None, Vec::new(), None, |_| {
+                Ok::<Box<dyn ActorBackend>, String>(Box::new(MockBackend::STRICT))
+            }),
+        )
         .unwrap();
     (manager, root)
+}
+
+/// A directory with {branch} checked out.
+fn checkout(dir: &Path, branch: &str) {
+    let git = dir.join(".git");
+    fs::create_dir_all(&git).unwrap();
+    fs::write(git.join("HEAD"), format!("ref: refs/heads/{branch}\n")).unwrap();
 }
 
 fn body(clicks: Vec<usize>) -> ToolBodyRequest {
@@ -128,7 +161,7 @@ fn click(row: usize, clicks: Vec<usize>) -> ToolClickRequest {
 fn open(port: &LuaPort, root: &AgentRef) -> flume::Sender<Envelope> {
     let (stream, raw) = flume::unbounded();
     let events = SessionEventPump::new(raw);
-    port.session_opened(SESSION.into(), SessionSource::new(root.clone(), &events));
+    port.serve_for_test(SESSION.into(), SessionSource::new(root.clone(), &events));
     stream
 }
 
@@ -143,7 +176,10 @@ fn posts_reach_the_host_in_order() {
     port.chat_closed(agent);
     let (stream, _received) = flume::unbounded();
     for row in [0, 3] {
-        port.click_tool(click(row, Vec::new()), EventSender::new(stream.clone()));
+        port.click_tool(
+            click(row, Vec::new()),
+            EventSender::new(stream.clone()).into(),
+        );
     }
     open(port, &root);
     port.fire_autocmd(EVENT, json!({ "n": 1, "nested": [null, COST] }));
@@ -199,6 +235,29 @@ fn posts_reach_the_host_in_order() {
             target: None
         }
     ));
+}
+
+/// The worker finds the agent by itself, and one it does not know leaves the
+/// callback without a target.
+#[test]
+fn a_press_for_an_unknown_chat_has_no_target() {
+    let fixture = Fixture::new();
+    let (_manager, root) = root();
+    fixture.open(&root);
+    for (session_id, agent) in [(EVENT, root.id()), (SESSION, AgentId::generate())] {
+        let target = KeymapTarget {
+            session_id: session_id.into(),
+            agent,
+        };
+        assert!(fixture.port.run_keybind_callback(KEYMAP, Some(target)));
+        assert!(matches!(
+            fixture.next(),
+            Request::RunKeybindCallback {
+                id: KEYMAP,
+                target: None
+            }
+        ));
+    }
 }
 
 /// The TUI reports how its sessions ended right before it drops the loopback.
@@ -365,11 +424,11 @@ fn calls_fail_at_once_after_the_host_went() {
         port.request_message_label(MessageLabel::Assistant, label_context())
             .is_none()
     );
-    assert!(port.request_splash_frame(1, 1, 0.0, 0.0).is_none());
+    assert!(port.show_splash(1, 1, 0.0, true).is_none());
     let restoring = Arc::new(AtomicBool::new(true));
     port.request_tool_body(
         body(Vec::new()),
-        EventSender::new(flume::unbounded().0),
+        EventSender::new(flume::unbounded().0).into(),
         Some(RestoreBatch::new(Arc::clone(&restoring))),
     );
     assert!(
@@ -378,14 +437,13 @@ fn calls_fail_at_once_after_the_host_went() {
     );
 }
 
-fn session(title: &str, manager: &AgentManagerHandle, agents: &[AgentId]) -> FrontendSession {
+fn session(title: &str, agents: &[AgentId]) -> FrontendSession {
     FrontendSession {
         view: Arc::new(SessionView {
             session_id: SESSION.into(),
             focused: true,
             title: title.into(),
             displayed_agent: agents.first().map(ToString::to_string),
-            branch: Some(BRANCH.into()),
             tasks_key: "Ctrl+X".into(),
             ..SessionView::default()
         }),
@@ -405,25 +463,36 @@ fn session(title: &str, manager: &AgentManagerHandle, agents: &[AgentId]) -> Fro
                 })
             })
             .collect(),
-        manager: manager.clone(),
-        provider: UsageSource {
-            provider: unconfigured(),
-            identity: ProviderIdentity::new(
-                ProviderInstanceGeneration(0),
-                ProviderAuthGeneration(0),
-            ),
-            model: ModelId::new(LABEL, LABEL),
-            display_name: LABEL.into(),
-        },
-        runtime: 0,
     }
+}
+
+/// {session} in {dir}.
+fn working_in(dir: &Path, session: FrontendSession) -> FrontendSession {
+    FrontendSession {
+        view: Arc::new(SessionView {
+            cwd: dir.to_str().unwrap().into(),
+            ..Arc::unwrap_or_clone(session.view)
+        }),
+        ..session
+    }
+}
+
+fn on_branch(view: &SessionView, branch: &str) -> Value {
+    serde_json::to_value(SessionView {
+        branch: Some(branch.into()),
+        ..view.clone()
+    })
+    .unwrap()
 }
 
 #[test]
 fn views_resolve_agents_and_fire_what_changed() {
     let fixture = Fixture::new();
-    let (manager, root) = root();
-    let shown = session(TITLE, &manager, &[root.id()]);
+    let (_manager, root) = root();
+    fixture.open(&root);
+    let dir = tempfile::tempdir().unwrap();
+    checkout(dir.path(), BRANCH);
+    let shown = working_in(dir.path(), session(TITLE, &[root.id()]));
     fixture.port.publish_views(vec![shown.clone()]);
     let (event, data, agent) = fixture.next_autocmd();
     assert_eq!((event.as_str(), agent), (SESSION_VIEW_CHANGED, None));
@@ -434,11 +503,13 @@ fn views_resolve_agents_and_fire_what_changed() {
         (AGENT_VIEW_CHANGED, Some(root.id()))
     );
     assert_eq!(data, serde_json::to_value(&*shown.agents[0]).unwrap());
+    assert_eq!(fixture.next_session_view(), on_branch(&shown.view, BRANCH));
 
     fixture.port.publish_views(vec![shown]);
-    fixture
-        .port
-        .publish_views(vec![session(EXPANDED, &manager, &[root.id()])]);
+    fixture.port.publish_views(vec![working_in(
+        dir.path(),
+        session(EXPANDED, &[root.id()]),
+    )]);
     fixture.port.publish_views(Vec::new());
     fixture.port.fire_autocmd(LAST_EVENT, Value::Null);
     let fired: Vec<(String, Value)> = (0..4)
@@ -461,11 +532,12 @@ fn views_resolve_agents_and_fire_what_changed() {
 #[test]
 fn an_agent_id_that_does_not_resolve_is_dropped() {
     let fixture = Fixture::new();
-    let (manager, root) = root();
+    let (_manager, root) = root();
+    fixture.open(&root);
     let unknown = AgentId::generate();
     fixture
         .port
-        .publish_views(vec![session(TITLE, &manager, &[unknown, root.id()])]);
+        .publish_views(vec![session(TITLE, &[unknown, root.id()])]);
     fixture.port.fire_autocmd(LAST_EVENT, Value::Null);
     let fired: Vec<(String, Option<AgentId>)> = (0..3)
         .map(|_| {
@@ -483,29 +555,177 @@ fn an_agent_id_that_does_not_resolve_is_dropped() {
     );
 }
 
-/// Another runtime owns the session now, so plugins get references into its
-/// graph even though no view changed.
+/// The branch is the worker's to know: a checkout elsewhere and a `/cd` both
+/// show up as a changed session view, and nothing else fires.
+#[test]
+fn a_session_view_follows_its_branch() {
+    let fixture = Fixture::new();
+    let (_manager, root) = root();
+    fixture.open(&root);
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    checkout(first.path(), BRANCH);
+    checkout(second.path(), BRANCH);
+    let shown = working_in(first.path(), session(TITLE, &[root.id()]));
+    fixture.port.publish_views(vec![shown.clone()]);
+    fixture.next_autocmd();
+    fixture.next_autocmd();
+    assert_eq!(fixture.next_session_view(), on_branch(&shown.view, BRANCH));
+
+    checkout(first.path(), NEXT_BRANCH);
+    // The file may be seen while it is still empty.
+    let data = loop {
+        let data = fixture.next_session_view();
+        if data["branch"] == json!(NEXT_BRANCH) {
+            break data;
+        }
+    };
+    assert_eq!(data, on_branch(&shown.view, NEXT_BRANCH));
+
+    let moved = working_in(second.path(), shown);
+    fixture.port.publish_views(vec![moved.clone()]);
+    assert_eq!(
+        fixture.next_session_view(),
+        serde_json::to_value(&*moved.view).unwrap(),
+        "the branch of the directory before is not this one's"
+    );
+    assert_eq!(fixture.next_session_view(), on_branch(&moved.view, BRANCH));
+}
+
+/// A repository whose `HEAD` is a pipe, so that reading it hangs.
+#[cfg(unix)]
+fn stuck_checkout(dir: &Path) -> PathBuf {
+    let git = dir.join(".git");
+    fs::create_dir(&git).unwrap();
+    let head = git.join("HEAD");
+    let made = Command::new("mkfifo").arg(&head).status().unwrap();
+    assert!(made.success());
+    head
+}
+
+/// Returns once a read of {head} hangs, which goes on when the pipe closes.
+#[cfg(unix)]
+fn catch_read(head: &Path) -> File {
+    File::options().write(true).open(head).unwrap()
+}
+
+#[cfg(unix)]
+fn release_read(mut pipe: File, branch: &str) {
+    writeln!(pipe, "ref: refs/heads/{branch}").unwrap();
+}
+
+/// The UI thread waits for some answers of the loop, so a filesystem that
+/// hangs must not keep them.
+#[cfg(unix)]
+#[test]
+fn a_stuck_branch_read_holds_up_nothing_else() {
+    let fixture = Fixture::new();
+    let (_manager, root) = root();
+    fixture.open(&root);
+    let dir = tempfile::tempdir().unwrap();
+    let head = stuck_checkout(dir.path());
+    let shown = working_in(dir.path(), session(TITLE, &[root.id()]));
+    fixture.port.publish_views(vec![shown.clone()]);
+    let read = catch_read(&head);
+    fixture
+        .port
+        .sync()
+        .unwrap()
+        .recv_timeout(HANG_GUARD)
+        .unwrap();
+    assert_eq!(
+        fixture.next_session_view(),
+        serde_json::to_value(&*shown.view).unwrap()
+    );
+    fixture.next_autocmd();
+
+    release_read(read, BRANCH);
+    assert_eq!(fixture.next_session_view(), on_branch(&shown.view, BRANCH));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_late_branch_of_a_directory_left_behind_is_dropped() {
+    let fixture = Fixture::new();
+    let (_manager, root) = root();
+    fixture.open(&root);
+    let (stuck, next) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let head = stuck_checkout(stuck.path());
+    checkout(next.path(), BRANCH);
+    let shown = working_in(stuck.path(), session(TITLE, &[root.id()]));
+    fixture.port.publish_views(vec![shown.clone()]);
+    fixture.next_autocmd();
+    fixture.next_autocmd();
+    let read = catch_read(&head);
+    let moved = working_in(next.path(), shown);
+    fixture.port.publish_views(vec![moved.clone()]);
+    fixture.next_session_view();
+    assert_eq!(fixture.next_session_view(), on_branch(&moved.view, BRANCH));
+
+    release_read(read, LATE_BRANCH);
+    checkout(next.path(), NEXT_BRANCH);
+    loop {
+        let data = fixture.next_session_view();
+        assert_ne!(data["branch"], json!(LATE_BRANCH));
+        assert_eq!(data["cwd"], json!(moved.view.cwd));
+        if data["branch"] == json!(NEXT_BRANCH) {
+            break;
+        }
+    }
+}
+
+/// The user hears of it, and whoever waits for the edit goes on.
+#[test]
+fn an_edit_of_no_plan_is_over_at_once() {
+    let fixture = Fixture::new();
+    let (_manager, root) = root();
+    fixture.open(&root);
+    let ended = fixture.port.edit_plan(SESSION.into(), root.id()).unwrap();
+    assert!(matches!(
+        fixture.next(),
+        Request::Notify { session_id, notice }
+            if session_id == SESSION && notice.level == NoticeLevel::Error
+    ));
+    assert_eq!(
+        ended.recv_timeout(HANG_GUARD),
+        Err(flume::RecvTimeoutError::Disconnected)
+    );
+    assert!(fixture.loopback.actions().is_empty());
+}
+
+/// Other agents run under the session now, so plugins get references to them
+/// even though no view changed.
 #[test]
 fn a_taken_over_session_resolves_its_agents_again() {
     let fixture = Fixture::new();
-    let (manager, root) = root();
-    let shown = session(TITLE, &manager, &[root.id()]);
+    let (_manager, root) = root();
+    fixture.open(&root);
+    let shown = session(TITLE, &[root.id()]);
     fixture.port.publish_views(vec![shown.clone()]);
-    fixture.port.publish_views(vec![FrontendSession {
-        runtime: shown.runtime + 1,
-        ..shown
-    }]);
+    let (_next_manager, next_root) = root_with_id(root.id());
+    let first = [fixture.next(), fixture.next()];
+    fixture.open(&next_root);
+    fixture.port.publish_views(vec![shown]);
+    let Request::FireAutocmd {
+        event,
+        agent: Some(agent),
+        ..
+    } = fixture.next()
+    else {
+        panic!("{NOT_AN_AUTOCMD}");
+    };
+    assert_eq!(event, AGENT_VIEW_CHANGED);
+    assert!(agent.same_manager(&next_root));
     fixture.port.fire_autocmd(LAST_EVENT, Value::Null);
-    let fired: Vec<(String, Option<AgentId>)> = iter_events(&fixture).collect();
-    let agent_event = (AGENT_VIEW_CHANGED.to_owned(), Some(root.id()));
-    assert_eq!(
-        fired,
-        [
-            (SESSION_VIEW_CHANGED.to_owned(), None),
-            agent_event.clone(),
-            agent_event,
-        ]
-    );
+    assert_eq!(iter_events(&fixture).count(), 0);
+    let agents: Vec<_> = first
+        .into_iter()
+        .filter_map(|request| match request {
+            Request::FireAutocmd { agent, .. } => agent,
+            _ => panic!("{NOT_AN_AUTOCMD}"),
+        })
+        .collect();
+    assert_eq!(agents.len(), 1);
+    assert!(agents[0].same_manager(&root));
 }
 
 /// Events up to the marker.
@@ -524,10 +744,11 @@ fn lua_reads_the_views_sent_before_an_event() {
     let loopback = Loopback::spawn(&host).unwrap();
     let port = loopback.port();
     let hints = host.hint_reader();
-    let (manager, root) = root();
+    let (_manager, root) = root();
+    open(&port, &root);
     for round in 0..50 {
         let title = round.to_string();
-        port.publish_views(vec![session(&title, &manager, &[root.id()])]);
+        port.publish_views(vec![session(&title, &[root.id()])]);
         port.fire_autocmd(EVENT, Value::Null);
         poll_until("the handler ran", || {
             let shown = hints.load_full();

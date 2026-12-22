@@ -112,3 +112,26 @@ pub struct Appearance {
     /// How many lines each kind of tool shows before it is expanded.
     pub output_lines: BTreeMap<String, usize>,
 }
+
+/// Asks how the finished calls of a transcript are headed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolHeadersParams {
+    pub session_id: String,
+    /// Absent asks for every call that the session has saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolHeaders {
+    pub headers: Vec<ToolHeader>,
+}
+
+/// Calls that the session does not have are left out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolHeader {
+    pub id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotation: Option<String>,
+}

@@ -5,19 +5,12 @@ use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use makima_agent::{AgentId, AgentManagerHandle};
+use makima_agent::AgentId;
 use makima_domain::id::MakimaId;
-use makima_lua::provider_usage::UsageSource;
-use makima_lua::{AgentView, FrontendSession, SessionView};
-use makima_providers::ProviderRegistry;
-use makima_providers::provider::Provider;
+use makima_lua::{AgentLifecycle, AgentView, FrontendSession, SessionView};
 
 use super::EventLoop;
 use super::runtime::SessionRuntime;
-use crate::agent::ProviderSlot;
-use crate::app::App;
-
-const UNKNOWN_PROVIDER: &str = "Unknown";
 
 /// The views last published, one entry per session.
 #[derive(Default)]
@@ -33,10 +26,7 @@ pub(super) struct PublishedViews {
 /// reuses its strings instead of allocating new ones.
 struct PublishedSession {
     id: MakimaId,
-    /// The runtime {manager} belongs to.
     generation: u64,
-    manager: AgentManagerHandle,
-    provider: UsageSource,
     view: Arc<SessionView>,
     scratch: SessionView,
     agents: Vec<PublishedAgent>,
@@ -48,33 +38,27 @@ struct PublishedAgent {
     scratch: AgentView,
 }
 
-/// What the views read that other threads flip without waking the loop.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct ViewFlags {
-    restoring: bool,
-    yolo: bool,
-}
-
-impl ViewFlags {
-    fn of(app: &App) -> Self {
-        Self {
-            restoring: app.restoring.load(Ordering::Relaxed),
-            yolo: app.permissions.is_yolo(),
-        }
-    }
-}
-
 impl SessionRuntime {
-    /// Marks the views dirty when a flag flipped since the last poll.
-    pub(super) fn poll_view_flags(&mut self) {
-        let flags = ViewFlags::of(&self.app);
-        if mem::replace(&mut self.view_flags, flags) != flags {
+    /// Marks the views dirty when a restore began or ended since the last
+    /// poll.
+    pub(super) fn poll_restoring(&mut self) {
+        let restoring = self.app.restoring.load(Ordering::Relaxed);
+        if mem::replace(&mut self.restoring, restoring) != restoring {
             self.view_dirty = true;
         }
     }
 }
 
 impl EventLoop<'_> {
+    /// Retires plan-form staging, and a picker editing it, once the plan it
+    /// was staged for is gone.
+    pub(super) fn sync_plan_forms(&mut self) {
+        for runtime in &mut self.sessions {
+            runtime.app.sync_child_plan_paths();
+            runtime.app.sync_focused_plan_form();
+        }
+    }
+
     /// Rebuilds the views of the runtimes an update, tick or drawn frame left
     /// dirty, and publishes only if one changed. The host fires the event of
     /// each view that changed.
@@ -96,8 +80,7 @@ impl EventLoop<'_> {
         let mut changed = !closed.is_empty();
         for (index, runtime) in sessions.iter_mut().enumerate() {
             if mem::take(&mut runtime.view_dirty) {
-                let provider = usage_source(&runtime.model_slot, &self.ctx.providers);
-                changed |= views.update(runtime, provider, index == self.focused);
+                changed |= views.update(runtime, index == self.focused);
             }
         }
         if changed {
@@ -121,32 +104,12 @@ impl EventLoop<'_> {
     }
 }
 
-fn usage_source(slot: &ProviderSlot, providers: &ProviderRegistry) -> UsageSource {
-    let current = slot.load();
-    UsageSource {
-        provider: Arc::clone(&current.provider) as Arc<dyn Provider>,
-        identity: current.provider.identity(),
-        model: current.model.id.clone(),
-        display_name: providers
-            .display_name(&current.model.id.provider)
-            .unwrap_or_else(|| UNKNOWN_PROVIDER.into()),
-    }
-}
-
 impl PublishedViews {
     /// Compares {runtime}'s views with the published ones and keeps those
     /// that changed. True when anything did. A view seen for the first time
     /// starts from an empty one, so it always counts as changed.
-    fn update(
-        &mut self,
-        runtime: &mut SessionRuntime,
-        provider: UsageSource,
-        focused: bool,
-    ) -> bool {
-        let moved = runtime.app.follow_cwd();
-        runtime.app.pending_dirty |= moved;
+    fn update(&mut self, runtime: &SessionRuntime, focused: bool) -> bool {
         let app = &runtime.app;
-        let (manager, _) = runtime.handles.manager_and_root();
         let index = match self
             .sessions
             .iter()
@@ -157,8 +120,6 @@ impl PublishedViews {
                 self.sessions.push(PublishedSession {
                     id: runtime.id(),
                     generation: runtime.generation,
-                    manager: manager.clone(),
-                    provider: provider.clone(),
                     view: Arc::default(),
                     scratch: SessionView::default(),
                     agents: Vec::new(),
@@ -168,12 +129,10 @@ impl PublishedViews {
         };
         let published = &mut self.sessions[index];
         app.fill_session_view(focused, &mut published.scratch);
-        // A runtime that took over the session knows other live agents behind
-        // the same ids, so the host has to resolve them again.
+        // Another runtime took the session over, and the host has to resolve
+        // the same ids to its agents.
         let mut changed =
             mem::replace(&mut published.generation, runtime.generation) != runtime.generation;
-        changed |= published.provider.identity != provider.identity;
-        published.provider = provider;
         if *published.view != published.scratch {
             published.view = Arc::new(published.scratch.clone());
             changed = true;
@@ -189,7 +148,9 @@ impl PublishedViews {
             {
                 Some(slot) => slot,
                 None => {
-                    if manager.lookup(agent).is_err() {
+                    // The host drops a view whose agent it does not know.
+                    let input = runtime.handles.events.input(agent);
+                    if input.is_none_or(|input| input.lifecycle == AgentLifecycle::Removed) {
                         continue;
                     }
                     published.agents.push(PublishedAgent {
@@ -207,7 +168,6 @@ impl PublishedViews {
                 changed = true;
             }
         }
-        published.manager = manager;
         for gone in published.agents.extract_if(.., |published| {
             app.chats
                 .iter()
@@ -229,9 +189,6 @@ impl PublishedViews {
                     .iter()
                     .map(|agent| Arc::clone(&agent.view))
                     .collect(),
-                manager: published.manager.clone(),
-                provider: published.provider.clone(),
-                runtime: published.generation,
             })
             .collect()
     }

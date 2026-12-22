@@ -10,7 +10,13 @@ const SPLASH_TIMELINE_END: Duration = Duration::from_millis(2200);
 fn splash_text(app: &mut App) -> String {
     app.main_chat()
         .splash_frame()
-        .map(|frame| frame.rows.iter().map(|row| row.glyphs.as_str()).collect())
+        .map(|lines| {
+            lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .map(|span| span.text.as_str())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -158,7 +164,7 @@ fn slow_splash_renderer_does_not_block_tick_or_input() {
     assert_eq!(app.input_box.buffer.value(), "x");
 
     let frame = makima_lua::SplashFrame {
-        width: 1,
+        width: 80,
         height: 1,
         rows: vec![makima_lua::SplashRow {
             glyphs: SPLASH_LOGO.into(),
@@ -171,6 +177,27 @@ fn slow_splash_renderer_does_not_block_tick_or_input() {
     );
     let _ = app.tick();
     assert!(splash_text(&mut app).contains(SPLASH_LOGO));
+}
+
+/// The worker draws a frame ahead at most, so a chat that is off screen has
+/// to say that nobody looks, and goes on where it was once it is back.
+#[test]
+fn a_splash_off_screen_is_not_drawn_until_it_is_back() {
+    let (handle, probe) = makima_lua::test_support::probed_port();
+    let dir = StateDir::from_path(env::temp_dir());
+    let mut app = build_app_with_handle(dir, None, handle);
+    rendered(&mut app);
+    let _ = app.tick();
+    assert!(probe.try_finish_splash_frame(None).is_some());
+
+    app.hide_splash();
+    let _ = app.tick();
+    let _ = app.tick();
+    assert!(probe.try_finish_splash_frame(None).is_none());
+
+    rendered(&mut app);
+    let _ = app.tick();
+    assert!(probe.try_finish_splash_frame(None).is_some());
 }
 
 #[test]

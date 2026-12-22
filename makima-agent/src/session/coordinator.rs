@@ -757,14 +757,16 @@ impl SessionCoordinatorHandle {
             .ok_or(SessionCoordinatorError::StaleSession(session_id))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn rebind_checkpoint_writer(
         &self,
         checkpoint: Arc<dyn CheckpointWriter<SessionCheckpoint>>,
-    ) -> Result<(), SessionCoordinatorError> {
+    ) -> Result<Arc<dyn CheckpointWriter<SessionCheckpoint>>, SessionCoordinatorError> {
         self.ensure_live()?;
-        *self.read.checkpoint.lock_unpoisoned() = checkpoint;
-        Ok(())
+        Ok(std::mem::replace(
+            &mut *self.read.checkpoint.lock_unpoisoned(),
+            checkpoint,
+        ))
     }
 
     pub fn read(&self) -> SessionReadHandle {

@@ -33,7 +33,6 @@ pub fn run(
     let standard_commands = command::StandardCommands::register(
         &command_registry,
         &command::discover_commands(&cwd, &trust.project_config),
-        command::StandardCompletions::default(),
     )
     .context("register standard commands")?;
     let mut plugin_host = PluginHost::with_command_registry(

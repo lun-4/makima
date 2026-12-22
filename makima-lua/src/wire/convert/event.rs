@@ -558,13 +558,6 @@ pub(in crate::wire) fn agent_event(
 /// `None` for what no client shows.
 pub(in crate::wire) fn root_news(event: ActorEvent) -> Result<Option<RootNews>, Error> {
     Ok(match event {
-        ActorEvent::Idle {
-            agent_id,
-            settled: Some(settled),
-        } => Some(RootNews::Idle {
-            agent: agent_id,
-            settled: wire_work(settled),
-        }),
         ActorEvent::Delivery(DeliveryEvent {
             delivery,
             status: DeliveryStatus::Executed { parent_turn_id },
@@ -576,7 +569,7 @@ pub(in crate::wire) fn root_news(event: ActorEvent) -> Result<Option<RootNews>, 
                 turn: parent_turn_id,
             })
         }
-        ActorEvent::Idle { settled: None, .. }
+        ActorEvent::Idle { .. }
         | ActorEvent::Delivery(DeliveryEvent {
             status:
                 DeliveryStatus::Accepted | DeliveryStatus::Rejected(_) | DeliveryStatus::Discarded(_),
@@ -594,10 +587,6 @@ pub(in crate::wire) fn root_news(event: ActorEvent) -> Result<Option<RootNews>, 
 
 pub(in crate::wire) fn actor_event(news: RootNews) -> Result<ActorEvent, Error> {
     Ok(match news {
-        RootNews::Idle { agent, settled } => ActorEvent::Idle {
-            agent_id: agent,
-            settled: Some(work_identity(settled)),
-        },
         RootNews::Delivered {
             label,
             result,

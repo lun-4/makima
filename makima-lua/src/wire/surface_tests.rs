@@ -2,10 +2,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyModifiers};
+use makima_agent::ModeDefSpec;
 use makima_agent::tools::ToolRegistry;
 use makima_agent::types::InlineStyle;
 use makima_agent::{AgentId, SnapshotLine, SpanStyle};
-use makima_protocol::method::{BAR, HINTS, KEYMAPS, TOAST, UI_ACTION};
+use makima_commands::{
+    ArgumentKind, CommandArguments, CommandBehavior, CommandDocs, CommandError, CommandFuture,
+    CommandInvocation, CommandOutcome, CommandRegistry, CommandSpec, CompletionPolicy,
+    PositionalArgument, Producer, ProducerPrecedence, Registration, TargetCapabilities,
+};
+use makima_protocol::method::{BAR, COMMANDS_LIST, HINTS, KEYMAPS, MODES_LIST, TOAST, UI_ACTION};
 use test_case::test_case;
 
 use super::*;
@@ -14,6 +20,7 @@ use crate::api::ui::bar::BarWriter;
 use crate::api::ui::toast::ToastWriter;
 use crate::api::util::command::{HintEntries, HintWriter};
 use crate::bundle::BUNDLE;
+use crate::command_menu::MenuSource;
 use crate::published::Published;
 use crate::test_support::{
     HANG_GUARD, RequestProbe, block_on_bounded, poll_until, probed_event_handle, run_command,
@@ -53,6 +60,7 @@ impl From<flume::Receiver<UiAction>> for HostEnd {
             pushed: Vec::new(),
             toasts: ToastReader::empty(),
             events: probed_event_handle().0,
+            sessions: SessionHost::default(),
             provider_stale: Arc::default(),
             own_theme: false,
         }
@@ -67,6 +75,7 @@ struct Host {
     hints: HintWriter,
     bars: BarWriter,
     toasts: ToastWriter,
+    commands: Producer,
     readers: Surfaces,
     events: EventHandle,
     probe: RequestProbe,
@@ -79,6 +88,7 @@ impl Host {
         let (hints, hint_reader) = HintWriter::new();
         let (bars, bar_reader) = BarWriter::new();
         let (toasts, toast_reader) = ToastWriter::new();
+        let registry = CommandRegistry::new();
         let (events, probe) = probed_event_handle();
         Self {
             actions,
@@ -87,11 +97,14 @@ impl Host {
             hints,
             bars,
             toasts,
+            commands: registry.create_producer(ProducerPrecedence::Plugin),
             readers: Surfaces {
+                mcp: McpReader::default(),
                 keymaps: keymap_reader,
                 hints: hint_reader,
                 bars: bar_reader,
                 toasts: toast_reader,
+                commands: CommandMenuReader::of(registry),
             },
             events,
             probe,
@@ -111,6 +124,16 @@ impl Host {
         self.hints.publish(hints(text));
         self.bars.publish(bars(text));
         self.toasts.publish(toasts(text));
+        self.commands.replace(commands(text)).unwrap();
+    }
+
+    fn define_mode(&self, name: &str) {
+        let spec = ModeDefSpec {
+            name: name.into(),
+            tools: Some(vec![name.into()]),
+            ..ModeDefSpec::default()
+        };
+        self.events.mode_registry().define(spec).unwrap();
     }
 
     fn publish(&self, method: &str, text: &str) {
@@ -119,6 +142,8 @@ impl Host {
             HINTS => self.hints.publish(hints(text)),
             BAR => self.bars.publish(bars(text)),
             TOAST => self.toasts.publish(toasts(text)),
+            COMMANDS_LIST => self.commands.replace(commands(text)).unwrap(),
+            MODES_LIST => self.define_mode(text),
             _ => panic!("{method} is no surface"),
         }
     }
@@ -226,6 +251,68 @@ fn toasts(text: &str) -> Vec<Arc<ToastEntry>> {
         .collect()
 }
 
+struct Nothing;
+
+impl CommandBehavior for Nothing {
+    fn execute(&self, _: CommandInvocation) -> CommandFuture<Result<CommandOutcome, CommandError>> {
+        Box::pin(async { Ok(CommandOutcome::Completed) })
+    }
+}
+
+/// Every kind of argument, with a policy the wire keeps as it is.
+fn commands(summary: &str) -> Vec<Registration> {
+    let choices: Arc<[Arc<str>]> = [OLD.into(), NEW.into()].into();
+    let mut arguments: Vec<_> = [
+        ArgumentKind::String,
+        ArgumentKind::Integer,
+        ArgumentKind::Enum(Arc::clone(&choices)),
+        ArgumentKind::enum_with_default(choices, OLD),
+        ArgumentKind::File,
+        ArgumentKind::Directory,
+        ArgumentKind::Model,
+    ]
+    .into_iter()
+    .map(|kind| {
+        PositionalArgument::required(
+            kind.type_name().to_owned() + kind.default_value().unwrap_or_default(),
+            kind,
+        )
+    })
+    .collect();
+    arguments[0].completion = CompletionPolicy::Disabled;
+    if let Some(last) = arguments.last_mut() {
+        last.optional = true;
+        last.variadic = true;
+    }
+    let count = arguments.len();
+    let registration = |name: &str, arguments, argument_completions| Registration {
+        spec: CommandSpec {
+            name: name.into(),
+            aliases: [Arc::from(format!("{name}-alias"))].into(),
+            arguments,
+            docs: CommandDocs {
+                summary: summary.into(),
+                argument_hint: None,
+            },
+            required_capabilities: TargetCapabilities::ALL,
+        },
+        behavior: Arc::new(Nothing),
+        argument_completions,
+    };
+    vec![
+        registration(
+            "/typed",
+            CommandArguments::Positional(arguments.into()),
+            vec![None; count],
+        ),
+        registration(
+            "/raw",
+            CommandArguments::named_raw(true, "text"),
+            Vec::new(),
+        ),
+    ]
+}
+
 fn assert_same(shown: &Surfaces, published: &Surfaces) {
     assert_eq!(
         shown.keymaps.load().entries,
@@ -240,6 +327,7 @@ fn assert_same(shown: &Surfaces, published: &Surfaces) {
         shown.toasts.load_full().entries,
         published.toasts.load_full().entries
     );
+    assert_eq!(shown.commands.load(), published.commands.load());
 }
 
 fn wait_for<T>(published: &Published<T>, done: impl Fn(&T) -> bool) {
@@ -273,7 +361,29 @@ fn each_surface_follows_its_plugin() {
     wait_for(&shown.hints.0, |hints| !hints.entries.is_empty());
     wait_for(&shown.bars.0, |bars| !bars.items.is_empty());
     wait_for(&shown.toasts.snapshot, |toasts| !toasts.entries.is_empty());
+    let MenuSource::Sent(menu) = &shown.commands.0 else {
+        panic!("a client has no registry");
+    };
+    wait_for(menu, |menu| !menu.commands.is_empty());
     assert_same(&shown, &host.readers);
+}
+
+#[test]
+fn the_modes_follow_their_registry() {
+    let host = Host::new();
+    let loopback = host.attach();
+    let port = loopback.port();
+    let direct = LuaPort::direct(host.events.clone());
+    assert_eq!(port.modes(), direct.modes());
+    host.define_mode(NEW);
+    poll_until("the client has the new mode", || {
+        port.modes()
+            .modes
+            .iter()
+            .any(|mode| mode.id == NEW)
+            .then_some(())
+    });
+    assert_eq!(port.modes(), direct.modes());
 }
 
 /// `/reload` builds a new host and a new loopback while the old ones may
@@ -293,10 +403,8 @@ fn a_new_host_never_shows_what_the_old_one_published() {
     assert_same(&new_loopback.surfaces(), &new.readers);
 }
 
-fn next_method(from_worker: &flume::Receiver<Packet>) -> String {
-    let Ok(Packet::Line(line)) = from_worker.recv_timeout(HANG_GUARD) else {
-        panic!("expected an encoded message");
-    };
+fn next_method(from_worker: &flume::Receiver<String>) -> String {
+    let line = from_worker.recv_timeout(HANG_GUARD).unwrap();
     match Message::decode(&line).unwrap() {
         Message::Notification(notification) => notification.method,
         other => panic!("expected a notification: {other:?}"),
@@ -307,6 +415,8 @@ fn next_method(from_worker: &flume::Receiver<Packet>) -> String {
 #[test_case(HINTS)]
 #[test_case(BAR)]
 #[test_case(TOAST)]
+#[test_case(COMMANDS_LIST)]
+#[test_case(MODES_LIST)]
 fn only_a_changed_surface_is_sent(method: &str) {
     let host = Host::new();
     host.publish_all(OLD);
@@ -325,15 +435,16 @@ fn only_a_changed_surface_is_sent(method: &str) {
         };
         host.actions.send(notice).unwrap();
     };
-    let mut greeting: Vec<String> = (0..4).map(|_| next_method(&from_worker)).collect();
+    let mut greeting: Vec<String> = (0..6).map(|_| next_method(&from_worker)).collect();
     greeting.sort();
-    let mut every = [KEYMAPS, HINTS, BAR, TOAST];
+    let mut every = [KEYMAPS, HINTS, BAR, TOAST, COMMANDS_LIST, MODES_LIST];
     every.sort();
     assert_eq!(greeting, every);
 
     host.keymaps.publish(keymaps(OLD));
     host.hints.publish(hints(OLD));
     host.toasts.publish(toasts(OLD));
+    host.commands.replace(commands(OLD)).unwrap();
     mark();
     assert_eq!(next_method(&from_worker), UI_ACTION);
 

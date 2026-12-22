@@ -228,16 +228,19 @@ fn full_order(event_loop: &mut EventLoop<'_>) {
     spawn_child_chat(event_loop);
     event_loop.sessions[0].app.active_chat = 0;
     event_loop.sync_orchestration();
+    let (manager, _) = event_loop.sessions[0].handles.manager_and_root();
+    manager
+        .journal()
+        .set_checkpoint_error(Some(SAVE_ERROR.into()));
     let app = &mut event_loop.sessions[0].app;
     app.chats[0].cost = Some(CHAT_COST);
     app.chats[0].context_size = CONTEXT_SIZE;
     app.chats[0].restore_scroll(0, false);
     app.trust_question = Some(TrustQuestion {
-        folder: CanonicalFolder::resolve(app.git_branch.cwd()).unwrap(),
+        folder: CanonicalFolder::resolve(&app.focused_cwd()).unwrap(),
         present: vec![GatedFile::InitLua],
         added: Vec::new(),
     });
-    app.writer_warning = Some(SAVE_ERROR.into());
 }
 
 /// Publishes the views and waits for the plugins to answer them.
@@ -338,7 +341,8 @@ fn is_bar_item(target: ClickTarget) -> bool {
 /// [`GOLDEN_TOP`] in {app}'s working directory, with the home directory as
 /// `~`.
 fn golden_top(app: &App) -> String {
-    let cwd = app.git_branch.cwd().to_string_lossy();
+    let cwd = app.focused_cwd();
+    let cwd = cwd.to_string_lossy();
     let home = makima_storage::paths::home().map(|home| home.to_string_lossy().into_owned());
     let cwd = home
         .and_then(|home| {

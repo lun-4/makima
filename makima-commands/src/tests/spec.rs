@@ -99,7 +99,7 @@ fn builtin_argument_descriptors_carry_completion_metadata() {
             .first()
             .unwrap()
             .completion,
-        CompletionPolicy::Replace
+        CompletionPolicy::Default
     );
     assert_eq!(
         theme

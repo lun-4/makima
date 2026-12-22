@@ -2,9 +2,7 @@ use crossterm::event::KeyEvent;
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 
-use makima_agent::{
-    McpConfigErrors, McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader,
-};
+use makima_lua::{McpList, McpReader, McpServer, McpStatus};
 
 use crate::click::{HitTarget, PickerId};
 use crate::components::Overlay;
@@ -13,44 +11,44 @@ use crate::repaint::{Cadence, Dirty, Watch};
 
 const TITLE: &str = " MCP Servers ";
 
-fn build_entries(infos: &[McpServerInfo]) -> (Vec<McpEntry>, Vec<bool>) {
-    let entries = infos
+fn build_entries(servers: &[McpServer]) -> (Vec<McpEntry>, Vec<bool>) {
+    let entries = servers
         .iter()
         .map(|info| McpEntry {
             name: info.name.clone(),
             detail_text: match &info.status {
-                McpServerStatus::Connecting => {
-                    format!("{} \u{00b7} connecting\u{2026}", info.transport_kind)
+                McpStatus::Connecting => {
+                    format!("{} \u{00b7} connecting\u{2026}", info.transport)
                 }
-                McpServerStatus::Running => {
-                    let mut parts = vec![info.transport_kind.to_string()];
-                    if info.tool_count > 0 {
-                        parts.push(format!("{} tools", info.tool_count));
+                McpStatus::Running => {
+                    let mut parts = vec![info.transport.clone()];
+                    if info.tools > 0 {
+                        parts.push(format!("{} tools", info.tools));
                     }
-                    if info.prompt_count > 0 {
-                        parts.push(format!("{} prompts", info.prompt_count));
+                    if info.prompts > 0 {
+                        parts.push(format!("{} prompts", info.prompts));
                     }
-                    if info.tool_count == 0 && info.prompt_count == 0 {
+                    if info.tools == 0 && info.prompts == 0 {
                         parts.push("no capabilities".into());
                     }
                     parts.join(" \u{00b7} ")
                 }
-                McpServerStatus::Disabled => {
-                    format!("{} \u{00b7} disabled", info.transport_kind)
+                McpStatus::Disabled => {
+                    format!("{} \u{00b7} disabled", info.transport)
                 }
-                McpServerStatus::Failed(e) => {
-                    format!("{} \u{00b7} error: {}", info.transport_kind, e)
+                McpStatus::Failed { message } => {
+                    format!("{} \u{00b7} error: {}", info.transport, message)
                 }
-                McpServerStatus::NeedsAuth { .. } => {
+                McpStatus::NeedsAuth => {
                     format!(
                         "{} \u{00b7} needs auth \u{00b7} run 'makima mcp auth {}'",
-                        info.transport_kind, info.name
+                        info.transport, info.name
                     )
                 }
             },
         })
         .collect();
-    let enabled = infos.iter().map(|info| info.status.is_active()).collect();
+    let enabled = servers.iter().map(|info| info.status.is_active()).collect();
     (entries, enabled)
 }
 
@@ -77,26 +75,24 @@ impl PickerItem for McpEntry {
 
 pub struct McpPicker {
     picker: ListPicker<McpEntry>,
-    reader: McpSnapshotReader,
-    servers: Watch<McpSnapshot>,
-    config_errors: McpConfigErrors,
+    reader: McpReader,
+    servers: Watch<McpList>,
 }
 
 impl McpPicker {
-    pub fn new(reader: McpSnapshotReader, config_errors: McpConfigErrors) -> Self {
+    pub fn new(reader: McpReader) -> Self {
         Self {
             picker: ListPicker::new().with_picker(PickerId::Mcp),
             reader,
             servers: Watch::default(),
-            config_errors,
         }
     }
 
     pub fn open(&mut self) {
-        self.servers = Watch::seeded(self.reader.load_full());
+        let list = self.reader.load_full();
+        self.picker.set_error_text(list.config_error.clone());
+        self.servers = Watch::seeded(list);
         let (entries, enabled) = self.entries();
-        let errors = (!self.config_errors.is_empty()).then(|| self.config_errors.to_string());
-        self.picker.set_error_text(errors);
         self.picker.open_toggleable(entries, enabled, TITLE);
     }
 
@@ -115,7 +111,7 @@ impl McpPicker {
     fn entries(&self) -> (Vec<McpEntry>, Vec<bool>) {
         self.servers
             .get()
-            .map(|s| build_entries(&s.infos))
+            .map(|list| build_entries(&list.servers))
             .unwrap_or_default()
     }
 
@@ -204,43 +200,28 @@ mod tests {
     use crate::components::key;
     use crate::components::keybindings::key as kb;
     use crossterm::event::{KeyCode, KeyEvent};
-    use makima_agent::{McpServerInfo, McpSnapshot};
-    use std::path::PathBuf;
     use test_case::test_case;
 
-    fn test_snapshot() -> McpSnapshotReader {
-        McpSnapshotReader::from_snapshot(McpSnapshot {
-            infos: vec![
-                McpServerInfo {
-                    name: "fs".into(),
-                    transport_kind: "stdio",
-                    tool_count: 5,
-                    prompt_count: 0,
-                    status: McpServerStatus::Running,
-                    config_path: PathBuf::from("/home/.config/makima/config.toml"),
-                    url: None,
-                    oauth: None,
-                },
-                McpServerInfo {
-                    name: "github".into(),
-                    transport_kind: "stdio",
-                    tool_count: 3,
-                    prompt_count: 0,
-                    status: McpServerStatus::Disabled,
-                    config_path: PathBuf::from("/project/.makima/config.toml"),
-                    url: None,
-                    oauth: None,
-                },
+    fn test_servers() -> McpReader {
+        let server = |name: &str, tools, status| McpServer {
+            name: name.into(),
+            transport: "stdio".into(),
+            tools,
+            prompts: 0,
+            status,
+        };
+        McpReader::of(McpList {
+            servers: vec![
+                server("fs", 5, McpStatus::Running),
+                server("github", 3, McpStatus::Disabled),
             ],
-            prompts: vec![],
-            pids: vec![],
-            generation: 0,
+            config_error: None,
         })
     }
 
     #[test]
     fn toggle_returns_server_name_and_new_state() {
-        let mut p = McpPicker::new(test_snapshot(), McpConfigErrors::new(PathBuf::new()));
+        let mut p = McpPicker::new(test_servers());
         p.open();
         let action = p.handle_key(key(KeyCode::Enter));
         assert!(matches!(
@@ -252,7 +233,7 @@ mod tests {
     #[test_case(key(KeyCode::Esc)       ; "esc_closes")]
     #[test_case(kb::QUIT.to_key_event() ; "ctrl_c_closes")]
     fn close_keys(cancel_key: KeyEvent) {
-        let mut p = McpPicker::new(test_snapshot(), McpConfigErrors::new(PathBuf::new()));
+        let mut p = McpPicker::new(test_servers());
         p.open();
         let action = p.handle_key(cancel_key);
         assert!(matches!(action, McpPickerAction::Close));

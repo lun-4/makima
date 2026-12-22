@@ -46,7 +46,8 @@ use std::{
 mod catalog;
 mod command_host;
 mod targets;
-pub use catalog::{ACTIVE_DISCOVERY_BOUND, Discovery, ModelCatalog};
+pub(crate) use catalog::CatalogMark;
+pub use catalog::{ACTIVE_DISCOVERY_BOUND, Discovery, ListedModel, ModelCatalog, ModelListing};
 pub use command_host::PinnedCommandHost;
 pub use targets::AgentOrchestration;
 
@@ -152,6 +153,8 @@ pub struct PinnedCommandTarget {
     trusted: TrustedTarget,
     incarnation: AgentIncarnation,
     actor: AgentActorHandle,
+    /// The client that ran the command, unless a plugin did.
+    client: Option<u64>,
 }
 
 impl PinnedCommandTarget {
@@ -179,6 +182,7 @@ impl PinnedCommandTarget {
             trusted: target,
             incarnation,
             actor,
+            client: None,
         })
     }
 
@@ -197,6 +201,17 @@ impl PinnedCommandTarget {
 
     pub fn trusted(&self) -> TrustedTarget {
         self.trusted.clone()
+    }
+
+    pub(crate) fn run_by(self, client: u64) -> Self {
+        Self {
+            client: Some(client),
+            ..self
+        }
+    }
+
+    pub(crate) fn client(&self) -> Option<u64> {
+        self.client
     }
 
     pub fn incarnation(&self) -> AgentIncarnation {

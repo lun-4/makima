@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 use makima_agent::{AgentRef, SharedBuf};
 use makima_commands::{ArgumentValue, CommandArguments, ModelQuery, PositionalArgument};
 use makima_domain::id::MakimaId;
+use makima_protocol::frontend::WorkerNotice;
+use makima_protocol::session::StorageState;
 use mlua::{Lua, RegistryKey, Result as LuaResult, Value};
 use serde::Serialize;
 use strum::{EnumString, VariantNames};
@@ -574,6 +576,17 @@ pub enum UiAction {
     SetWindowTitle(String),
     OpenEditor {
         target: Option<AgentRef>,
+        path: PathBuf,
+        reply_tx: flume::Sender<i32>,
+    },
+    /// What a frontend gets for an [`Self::OpenEditor`]: a local copy of the
+    /// file, for the session that asked.
+    /// From the worker's session host to its client.
+    Storage(StorageState),
+    /// From the worker's session host to its client.
+    WorkerNotice(WorkerNotice),
+    EditCopy {
+        session_id: Option<MakimaId>,
         path: PathBuf,
         reply_tx: flume::Sender<i32>,
     },

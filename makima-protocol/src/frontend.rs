@@ -2,7 +2,7 @@
 //! them to draw its transcript.
 
 use makima_domain::ModelSelection;
-use makima_domain::id::AgentId;
+use makima_domain::id::{AgentId, MakimaId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -24,10 +24,14 @@ pub struct ClientNotice {
     pub timeout_ms: Option<u64>,
 }
 
-/// The client opened a session. Sent before its first turn runs.
+/// Something the user should hear from the worker itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionOpened {
-    pub session_id: String,
+pub struct WorkerNotice {
+    /// Absent goes to the session the user looks at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<MakimaId>,
+    pub level: NoticeLevel,
+    pub text: String,
 }
 
 /// The client shows what a session had saved, so its plugins may resume.

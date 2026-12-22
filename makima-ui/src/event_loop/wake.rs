@@ -1,133 +1,50 @@
 use std::future::{pending, poll_fn};
-use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use color_eyre::Result;
-
 use crossterm::event::Event;
 use futures_lite::future::or;
-use makima_agent::actor::{ActorEvent, ActorIdentity};
-use makima_agent::config_change::ConfigChangeError;
-use makima_agent::rewind::RewindOutcome;
+use makima_agent::actor::ActorEvent;
 use makima_agent::{AgentId, Envelope};
-use makima_domain::id::MakimaId;
-use makima_lua::provider_usage::ProviderIdentity;
-use makima_lua::{AskNews, SessionNews, UiAction, UiReply};
-use makima_providers::provider::BoxFuture;
-use makima_providers::{Model, ModelId, PreparedProvider};
-use makima_storage::defaults::SavedDefaults;
-use makima_storage::sessions::SessionError;
-use makima_storage::store::StoreStatus;
-
-use crate::AppSession;
-use crate::agent::ProviderChanged;
-use crate::agent::pending::PendingProvider;
-use crate::app::shell::ShellEvent;
-use crate::command_runtime::CommandEvent;
-use crate::components::SessionReplacementRequest;
-
-use super::runtime::StoreFailure;
-use super::{
-    ApprovalStep, EventLoop, NewTab, Opening, RuntimeTarget, SessionOpKind, SessionRuntime,
-    WakeOperation,
+use makima_lua::session_host::Refusal;
+use makima_lua::{
+    ApprovalNews, AskNews, CommandEvent, Configured, PlanContent, RewindResult, SessionNews,
+    UiAction,
 };
+use makima_providers::provider::BoxFuture;
 
+use crate::app::shell::ShellEvent;
+
+use super::{EventLoop, Opening, SessionOpKind, SessionRuntime, WakeOperation};
+
+/// What came of work off the loop, for the runtime of generation `runtime`.
 pub(super) enum InternalEvent {
-    /// The store went away or came back; `refusal` is why the server turns
-    /// this makima away, when it does.
-    StorageStatus {
-        status: StoreStatus,
-        refusal: Option<String>,
-    },
     AgentWoken {
-        runtime: ActorIdentity,
+        runtime: u64,
         agent: AgentId,
         operation: WakeOperation,
         result: Result<(), String>,
     },
     RewindCommitted {
-        runtime: ActorIdentity,
+        runtime: u64,
         agent: AgentId,
-        result: Result<RewindOutcome, String>,
+        result: Result<RewindResult, String>,
     },
-    ModelsDiscovered,
-    /// The UI slot's model prepared differently once discovery landed.
-    ModelRediscovered {
-        id: ModelId,
-        provider: ProviderIdentity,
-        model: Model,
-    },
-    ModelCapabilitiesResolved,
-    /// A coordinator operation dispatched off the event-loop thread has
-    /// finished. See [`SessionOpKind`] for why they cannot run inline.
+    /// See [`SessionOpKind`] for why these do not run inline.
     SessionOp {
-        session: MakimaId,
-        runtime: ActorIdentity,
+        runtime: u64,
         kind: SessionOpKind,
-        result: Result<(), String>,
+        result: Result<Configured, String>,
     },
-    PlanApprovalReady {
-        session: MakimaId,
-        runtime: ActorIdentity,
-        request: Arc<()>,
-        result: Result<ApprovalStep, String>,
+    PlanRead {
+        runtime: u64,
+        agent: AgentId,
+        result: Result<PlanContent, String>,
     },
-    /// A startup prepare finished; see [`StartupPrepare`](super::models::StartupPrepare).
-    StartupPrepared {
-        model: ModelId,
-        root: bool,
-        targets: Vec<(MakimaId, PreparedProvider)>,
-        result: Result<PreparedProvider, String>,
-        fallback_waiter: Option<Arc<PendingProvider>>,
-    },
-    /// A reset's saved defaults were read off the loop; see
-    /// [`EventLoop::request_replacement`].
-    ResetDefaultsRead {
-        runtime: ActorIdentity,
-        request: Box<SessionReplacementRequest>,
-        defaults: SavedDefaults,
-    },
-    /// A session's model finished preparing off the loop; see
-    /// [`EventLoop::bring_up`].
-    RuntimePrepared {
-        target: RuntimeTarget,
-        session: Box<AppSession>,
-        result: Result<PreparedProvider, (ModelId, ConfigChangeError)>,
-    },
-    /// A blank tab's saved default model was read off the loop; see
-    /// [`EventLoop::open_new_tab`].
-    NewTabDefaultsRead {
-        tab: NewTab,
-        saved: Option<ModelId>,
-    },
-    /// A runtime was opened and published off the loop; see
-    /// [`EventLoop::open_off_loop`].
+    /// The worker opened a session, or refused to.
     RuntimeOpened {
         opening: Opening,
-        result: Result<Box<SessionRuntime>, String>,
-    },
-    /// A blank tab's provider finished preparing off the loop; see
-    /// [`EventLoop::prepare_new_tab`].
-    NewTabPrepared {
-        session: Box<AppSession>,
-        tab: NewTab,
-        result: Result<PreparedProvider, ConfigChangeError>,
-    },
-    SessionHeartbeat(u64),
-    /// A stored planning session loaded off the loop; see
-    /// [`EventLoop::back_to_planning`].
-    PlanningLoaded {
-        runtime: ActorIdentity,
-        id: MakimaId,
-        result: Result<Box<AppSession>, SessionError>,
-    },
-    /// A stored session to focus loaded off the loop, with whether a live
-    /// process elsewhere holds it; see [`EventLoop::request_focus`].
-    FocusLoaded {
-        id: MakimaId,
-        reply: flume::Sender<UiReply>,
-        result: Result<(Box<AppSession>, bool), StoreFailure>,
+        result: Result<Box<SessionRuntime>, Refusal>,
     },
     /// A store failure from work off the loop the user must see.
     StorageFlash(String),
@@ -141,13 +58,12 @@ pub(super) enum Wake {
     Ui(UiAction),
     Agent(usize, Box<Envelope>),
     Ask(usize, AskNews),
+    Approval(usize, ApprovalNews),
+    Command(usize, CommandEvent),
     Actor(usize, ActorEvent),
     Shell(usize, ShellEvent),
     /// Something the session shows changed without an event.
     Changed(usize),
-    Warn(String),
-    Command(CommandEvent),
-    ProviderChanged,
     Internal(InternalEvent),
 }
 
@@ -156,6 +72,8 @@ impl Wake {
         match news {
             SessionNews::Agent(envelope) => Self::Agent(index, envelope),
             SessionNews::Ask(news) => Self::Ask(index, news),
+            SessionNews::Approval(news) => Self::Approval(index, news),
+            SessionNews::Command(event) => Self::Command(index, event),
         }
     }
 }
@@ -165,40 +83,30 @@ impl Wake {
 pub(super) enum GlobalSource {
     Input,
     Ui,
-    Warn,
-    Command,
-    ProviderChanged,
     Internal,
 }
 
 impl GlobalSource {
-    const ALL: [Self; 6] = [
-        Self::Input,
-        Self::Ui,
-        Self::Warn,
-        Self::Command,
-        Self::ProviderChanged,
-        Self::Internal,
-    ];
+    const ALL: [Self; 3] = [Self::Input, Self::Ui, Self::Internal];
 }
 
 /// The channels every session runtime owns.
 #[derive(Clone, Copy)]
-pub(super) enum SessionSource {
+pub(super) enum TabSource {
     Agent,
     Actor,
     Shell,
     Changed,
 }
 
-impl SessionSource {
+impl TabSource {
     const ALL: [Self; 4] = [Self::Agent, Self::Actor, Self::Shell, Self::Changed];
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Source {
     Global(GlobalSource),
-    Session(usize, SessionSource),
+    Session(usize, TabSource),
 }
 
 impl EventLoop<'_> {
@@ -230,7 +138,7 @@ impl EventLoop<'_> {
 
     pub(super) fn wake_sources(&self) -> Vec<Source> {
         let sessions = (0..self.sessions.len())
-            .flat_map(|index| SessionSource::ALL.map(|source| Source::Session(index, source)));
+            .flat_map(|index| TabSource::ALL.map(|source| Source::Session(index, source)));
         GlobalSource::ALL
             .map(Source::Global)
             .into_iter()
@@ -246,37 +154,28 @@ impl EventLoop<'_> {
                 Err(flume::TryRecvError::Empty) => None,
             },
             Source::Global(GlobalSource::Ui) => self.ui_action_rx.try_recv().ok().map(Wake::Ui),
-            Source::Global(GlobalSource::Warn) => self.warn_rx.try_recv().ok().map(Wake::Warn),
-            Source::Global(GlobalSource::Command) => {
-                self.command_rx.try_recv().ok().map(Wake::Command)
-            }
-            Source::Global(GlobalSource::ProviderChanged) => self
-                .provider_change_rx
-                .try_recv()
-                .ok()
-                .map(|ProviderChanged| Wake::ProviderChanged),
             Source::Global(GlobalSource::Internal) => {
                 self.internal_rx.try_recv().ok().map(Wake::Internal)
             }
             Source::Session(i, source) => {
                 let rt = &self.sessions[i];
                 match source {
-                    SessionSource::Agent => rt
+                    TabSource::Agent => rt
                         .handles
                         .events
                         .try_next()
                         .map(|news| Wake::session(i, news)),
-                    SessionSource::Actor => rt
+                    TabSource::Actor => rt
                         .handles
                         .events
                         .try_next_actor()
                         .map(|ev| Wake::Actor(i, ev)),
-                    SessionSource::Shell => rt
+                    TabSource::Shell => rt
                         .handles
                         .events
                         .try_next_shell()
                         .map(|news| Wake::Shell(i, news.into())),
-                    SessionSource::Changed => {
+                    TabSource::Changed => {
                         rt.handles.events.take_changed().then_some(Wake::Changed(i))
                     }
                 }
@@ -306,19 +205,10 @@ impl EventLoop<'_> {
                     Source::Global(GlobalSource::Ui) => {
                         Box::pin(recv(&self.ui_action_rx, Wake::Ui))
                     }
-                    Source::Global(GlobalSource::Warn) => Box::pin(recv(&self.warn_rx, Wake::Warn)),
-                    Source::Global(GlobalSource::Command) => {
-                        Box::pin(recv(&self.command_rx, Wake::Command))
-                    }
-                    Source::Global(GlobalSource::ProviderChanged) => {
-                        Box::pin(recv(&self.provider_change_rx, |ProviderChanged| {
-                            Wake::ProviderChanged
-                        }))
-                    }
                     Source::Global(GlobalSource::Internal) => {
                         Box::pin(recv(&self.internal_rx, Wake::Internal))
                     }
-                    Source::Session(i, SessionSource::Agent) => {
+                    Source::Session(i, TabSource::Agent) => {
                         let events = &self.sessions[i].handles.events;
                         Box::pin(async move {
                             match events.next().await {
@@ -327,7 +217,7 @@ impl EventLoop<'_> {
                             }
                         })
                     }
-                    Source::Session(i, SessionSource::Actor) => {
+                    Source::Session(i, TabSource::Actor) => {
                         let events = &self.sessions[i].handles.events;
                         Box::pin(async move {
                             match events.next_actor().await {
@@ -336,7 +226,7 @@ impl EventLoop<'_> {
                             }
                         })
                     }
-                    Source::Session(i, SessionSource::Shell) => {
+                    Source::Session(i, TabSource::Shell) => {
                         let events = &self.sessions[i].handles.events;
                         Box::pin(async move {
                             match events.next_shell().await {
@@ -345,7 +235,7 @@ impl EventLoop<'_> {
                             }
                         })
                     }
-                    Source::Session(i, SessionSource::Changed) => {
+                    Source::Session(i, TabSource::Changed) => {
                         let events = &self.sessions[i].handles.events;
                         Box::pin(async move {
                             events.changed().await;

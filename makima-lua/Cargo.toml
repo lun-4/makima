@@ -27,6 +27,7 @@ makima-markdown = { workspace = true }
 makima-protocol = { workspace = true }
 makima-providers = { workspace = true }
 mlua = { workspace = true }
+notify = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde-saphyr = { workspace = true, features = ["deserialize", "serialize"] }

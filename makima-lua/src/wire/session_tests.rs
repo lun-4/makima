@@ -64,7 +64,7 @@ impl Fixture {
                 .unwrap();
         let (stream, raw) = flume::unbounded();
         let source = SessionSource::new(root.clone(), &SessionEventPump::new(raw));
-        let client = smol::block_on(self.port.open_session(id.into(), source)).unwrap();
+        let client = smol::block_on(self.port.open_for_test(id.into(), source)).unwrap();
         Open {
             client,
             stream,

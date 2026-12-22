@@ -4,7 +4,8 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,12 +21,21 @@ use makima_agent::journal::{
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::session::{SessionEvent as PumpEvent, SessionSubscription};
 use makima_agent::{
-    AgentEvent, AgentId, AgentRef, Envelope, SharedBuf, SnapshotLine, SubagentInfo,
+    ActorWorkIdentity, ActorWorkKind, AgentEvent, AgentId, AgentRef, Envelope, ImageSource,
+    SharedBuf, SnapshotLine, SubagentInfo,
 };
+use makima_commands::CommandError;
 use makima_domain::LockExt;
+use makima_domain::{ModelId, ModelSelectionPatch};
 use makima_protocol::acp::{SESSION_CANCEL, SESSION_PROMPT};
+use makima_protocol::aside::{AsideNews, AsideParams};
 use makima_protocol::ask::{AnswerKey, Answered, Withdrawn};
 use makima_protocol::buffer::{BufferSnapshot, BufferUpdate};
+use makima_protocol::command::{
+    CommandNewsParams, CommandRunParams, CompleteParams, CompletionEvent, CompletionEventParams,
+    CompletionUpdate, FrontendAnswer, FrontendParams, STALE_TARGET_CODE,
+};
+use makima_protocol::config::{ConfigState, ConfigureChange, ConfigureParams, Configured};
 use makima_protocol::event::{
     RootNewsParams, SessionEvent, SessionEventParams, Subagent, SubagentEntry,
 };
@@ -34,19 +44,40 @@ use makima_protocol::input::{
     Admission, AgentLifecycle, BackgroundParams, BackgroundResult, CompactParams, DraftParams,
     InputState, ShellCancel, ShellNewsParams, ShellParams, TitleParams, WakeParams,
 };
+use makima_protocol::login::{LoginAnswer, LoginNews, LoginParams};
 use makima_protocol::method::{
-    ANSWERED, ASK_WITHDRAWN, JOURNAL, JOURNAL_SAVED, JOURNAL_START, QUEUE_LIST, QUEUE_REMOVE,
-    SESSION_ADMITTED, SESSION_BACKGROUND, SESSION_CANCELLED, SESSION_COMPACT, SESSION_DRAFT,
-    SESSION_EVENT, SESSION_INPUT, SESSION_ROOT, SESSION_SYNC, SESSION_TITLE, SESSION_WAKE,
-    SHELL_CANCEL, SHELL_NEWS, SHELL_RUN, SUBSCRIBE, TOOL_BUF, TOOL_BUF_RESYNC,
+    ANSWERED, ASIDE, ASIDE_CANCEL, ASIDE_NEWS, ASK_WITHDRAWN, COMMANDS_COMPLETE,
+    COMMANDS_COMPLETE_EVENT, COMMANDS_COMPLETE_UPDATE, COMMANDS_FRONTEND, COMMANDS_NEWS,
+    COMMANDS_RUN, JOURNAL, JOURNAL_REPLAY, JOURNAL_SAVED, JOURNAL_START, LOGIN, LOGIN_ANSWER,
+    LOGIN_CANCEL, LOGIN_NEWS, MODELS_ASSIGN, MODELS_CAPABILITIES, MODELS_LIST, PLAN_APPROVE,
+    PLAN_APPROVE_CANCEL, PLAN_READ, QUEUE_LIST, QUEUE_REMOVE, REWIND, REWIND_CANCEL, REWIND_COMMIT,
+    SESSION_ADMITTED, SESSION_BACKGROUND, SESSION_CANCELLED, SESSION_COMPACT, SESSION_CONFIG,
+    SESSION_CONFIGURE, SESSION_DRAFT, SESSION_EVENT, SESSION_HOLD, SESSION_INPUT,
+    SESSION_INTERRUPTED, SESSION_PLAN, SESSION_ROOT, SESSION_STATE, SESSION_SYNC, SESSION_TITLE,
+    SESSION_WAKE, SHELL_CANCEL, SHELL_NEWS, SHELL_RUN, TOOL_BUF, TOOL_BUF_RESYNC, TOOL_HEADERS,
+};
+use makima_protocol::model::{AssignTierParams, CapabilitiesParams, TierAssignment};
+use makima_protocol::plan::{
+    ApproveCancel, ApproveParams, PlanChange, PlanContent, PlanParams, PlanReadParams,
 };
 use makima_protocol::queue::{QueueEntry, QueueEntryId, QueueRemoveParams, QueueRemoveResult};
-use makima_protocol::rpc::{
-    CodecError, INTERNAL_ERROR, INVALID_PARAMS, Message, Notification, Request, RequestId,
-    Response, RpcError, encode_notification,
+use makima_protocol::rewind::{
+    self, RewindCancel, RewindCommit, RewindParams, RewindResult, RewindTarget,
 };
-use makima_protocol::subscribe::{JournalEvent, JournalSaved, JournalStart, SubscribeResult};
-use makima_protocol::tool::{ToolBufResync, ToolBufUpdate, ToolPart};
+#[cfg(debug_assertions)]
+use makima_protocol::rpc::Notification;
+use makima_protocol::rpc::{
+    CodecError, INTERNAL_ERROR, INVALID_PARAMS, Message, Request, RequestId, Response, RpcError,
+    encode_notification,
+};
+use makima_protocol::session::{HoldParams, Interrupted, SessionState};
+use makima_protocol::subscribe::{
+    JournalEvent, JournalSaved, JournalStart, SessionParams, SubscribeResult,
+};
+use makima_protocol::tool::{
+    ToolBufResync, ToolBufUpdate, ToolHeader, ToolHeaders, ToolHeadersParams, ToolPart,
+};
+use makima_providers::{ModelCapabilities, ModelTier};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
@@ -54,20 +85,28 @@ use serde_json::{Value, from_value};
 use smol::Timer;
 
 use super::asks::{AskAnswer, AskNews, AskOutlet, AskSource, Asks, Effect, SessionAsks, asked};
+use super::call::BodySink;
+use super::config::ShownConfig;
 use super::convert::event::{
     actor_event, agent_event, root_news, subagent_info, wire_event, wire_subagent, wire_work,
     work_identity,
 };
-use super::convert::input::wire_incarnation;
+use super::convert::input::{wire_content, wire_incarnation};
+use super::convert::model::{model_capabilities, model_listing, wire_tier};
 use super::convert::wire_lines;
-use super::input::{InputWoken, SessionInput};
+use super::input::{Answer, InputWoken, SessionInput};
 use super::port::{CallQueue, PortMessage};
-use super::session_call::{OpenCalls, Outgoing, Prompt, Reply, SessionCall};
+use super::session_call::{
+    ApprovalNews, CommandEvent, OpenCalls, Outgoing, Prompt, Reply, SessionCall, Settled,
+};
 use super::shown::{ShownBuffer, advance};
 #[cfg(debug_assertions)]
 use super::{LOOPBACK_CLIENT, LOOPBACK_NAME};
 use super::{encode_error, encode_result};
 use crate::WARM_TOOL_CAP;
+use crate::orchestration::ModelListing;
+use crate::plan_approval::PlanEdits;
+use crate::session_commands::SeatNews;
 use crate::tool_calls::SessionSource;
 
 /// Changes of a tool buffer within one interval travel as one diff.
@@ -75,6 +114,13 @@ const UPDATE_INTERVAL: Duration = Duration::from_millis(16);
 const WORKER_GONE: &str = "the session worker is gone";
 /// The `t` of the record that keeps what the user typed so far.
 const DRAFT_RECORD: &str = "draft";
+
+/// How soon a direct caller looks again while somebody else drives.
+#[cfg(debug_assertions)]
+const DIRECT_POLL: Duration = Duration::from_millis(1);
+static NEXT_ASIDE: AtomicU64 = AtomicU64::new(1);
+static NEXT_APPROVAL: AtomicU64 = AtomicU64::new(1);
+static NEXT_LOGIN: AtomicU64 = AtomicU64::new(1);
 
 /// The call a buffer belongs to. A fork shares its call ids with the original.
 type BufKey = (Option<AgentId>, String);
@@ -91,6 +137,7 @@ pub(super) struct FollowedSources {
     source: SessionSource,
     actor: Option<flume::Receiver<ActorEvent>>,
     asks: AskOutlet,
+    edits: PlanEdits,
 }
 
 impl SessionSources {
@@ -115,6 +162,7 @@ impl SessionSources {
         hub: &Asks,
         client: ClientId,
         name: &str,
+        edits: PlanEdits,
     ) -> (FollowedSources, Option<SessionAsks>) {
         let Self {
             source,
@@ -125,6 +173,7 @@ impl SessionSources {
             source,
             actor,
             asks: hub.attach(client, name, session_id, asks.router()),
+            edits,
         };
         (followed, hub.follow(session_id, asks))
     }
@@ -170,6 +219,7 @@ impl SessionStream {
             source,
             actor,
             asks,
+            edits,
         } = sources;
         let SessionSource {
             root,
@@ -177,7 +227,7 @@ impl SessionStream {
             services,
         } = source;
         let (journal, result) = replay(&session_id, &root, cursor, &mut send).await?;
-        let mut input = SessionInput::new(session_id.clone(), root.clone(), services);
+        let mut input = SessionInput::new(session_id.clone(), root.clone(), services, edits);
         let mut states = VecDeque::new();
         if let Err(error) = input.push_changes(&mut states) {
             tracing::error!(%error, "an input state did not encode");
@@ -189,7 +239,7 @@ impl SessionStream {
             input,
             subagents: HashMap::new(),
             journal,
-            events: Some(events),
+            events: Some(events.subscribe()),
             held: None,
             actor,
             asks,
@@ -220,9 +270,12 @@ impl SessionStream {
                 self.push_buffer(&key, generation)?;
             } else if let Some(answer) = self.input.try_answer() {
                 self.push_answer(answer?)?;
+            } else if let Some(news) = self.input.try_command() {
+                self.push_command(news)?;
             } else if let Some(news) = self.input.try_news() {
                 self.input.push_news(news, &mut self.ready)?;
             } else {
+                self.input.notify_tools();
                 return Ok(None);
             }
         }
@@ -246,12 +299,14 @@ impl SessionStream {
                 Woken::Buffer(key, generation) => self.push_buffer(&key, generation)?,
                 Woken::Ask(effect) => self.push_ask(effect)?,
                 Woken::Input(InputWoken::Marked(marks)) => {
-                    self.input.push_marked(marks, &mut self.ready)?;
+                    self.with_input(|input, told| input.push_marked(marks, told))?;
                 }
-                // Every look for changes starts the run it asks for.
-                Woken::Input(InputWoken::Mailbox) => {}
+                // Every look for changes starts the run it asks for, and sends
+                // the state.
+                Woken::Input(InputWoken::Mailbox | InputWoken::State) => {}
                 Woken::Input(InputWoken::Answered(answer)) => self.push_answer(answer?)?,
-                Woken::Input(InputWoken::Shell(news)) => {
+                Woken::Input(InputWoken::Command(news)) => self.push_command(news)?,
+                Woken::Input(InputWoken::News(news)) => {
                     self.input.push_news(news, &mut self.ready)?;
                 }
             }
@@ -308,16 +363,16 @@ impl SessionStream {
     pub(super) async fn on_message(&mut self, message: Message) -> Result<(), CodecError> {
         match message {
             Message::Request(request) => match request.method.as_str() {
-                SESSION_SYNC => self.push_answer(encode_result(request.id, &())?),
-                SUBSCRIBE => self.replay_journal(request.id).await,
-                _ => self.input.request(request, &mut self.ready),
+                SESSION_SYNC => self.push_answer(encode_result(request.id, &())?.into()),
+                JOURNAL_REPLAY => self.replay_journal(request.id).await,
+                _ => self.with_input(|input, told| input.request(request, told)),
             },
             Message::Notification(notification) => {
                 let told = match notification.method.as_str() {
                     TOOL_BUF_RESYNC => from_value(notification.params)
                         .map_err(CodecError::from)
                         .and_then(|resync| self.resync(resync)),
-                    _ => self.input.notify(notification, &mut self.ready),
+                    _ => self.with_input(|input, told| input.notify(notification, told)),
                 };
                 if let Err(error) = told {
                     tracing::warn!(%error, "a session call was not understood");
@@ -363,16 +418,40 @@ impl SessionStream {
         }
     }
 
-    /// Sends {answer} once everything that happened so far was sent.
-    fn push_answer(&mut self, answer: String) -> Result<(), CodecError> {
+    /// Sends {answer} once everything that happened so far was sent. A turn that
+    /// waits for it starts then, so all that the turn does comes later.
+    fn push_answer(&mut self, answer: Answer) -> Result<(), CodecError> {
+        self.catch_up()?;
+        let Answer { line, turn } = answer;
+        self.ready.push_back(line);
+        drop(turn);
+        Ok(())
+    }
+
+    /// Sends everything that happened so far.
+    fn catch_up(&mut self) -> Result<(), CodecError> {
         while let Some(envelope) = self.next_envelope() {
             self.push_envelope(envelope)?;
         }
         while let Some(effect) = self.asks.try_next() {
             self.push_ask(effect)?;
         }
-        self.push_changes()?;
-        self.ready.push_back(answer);
+        self.push_changes()
+    }
+
+    /// What a command starts reports later, because it starts only now.
+    fn push_command(&mut self, news: SeatNews) -> Result<(), CodecError> {
+        self.catch_up()?;
+        let (request, reply) = match news {
+            SeatNews::Ask(request, reply) => (request, reply),
+            news => return self.with_input(|input, told| input.push_command(news, told)),
+        };
+        let params = FrontendParams {
+            session_id: self.session_id.clone(),
+            request,
+        };
+        let request = Request::new(self.asks.expect(reply), COMMANDS_FRONTEND, &params)?;
+        self.ready.push_back(Message::Request(request).encode()?);
         Ok(())
     }
 
@@ -388,8 +467,20 @@ impl SessionStream {
 
     /// What has no event of its own. It goes before the event that it led to.
     fn push_changes(&mut self) -> Result<(), CodecError> {
+        self.with_input(SessionInput::push_changes)
+    }
+
+    /// Sends what {tell} says after the records that it may speak of. They are
+    /// read last: a state that is there has its records in the journal.
+    fn with_input(
+        &mut self,
+        tell: impl FnOnce(&mut SessionInput, &mut VecDeque<String>) -> Result<(), CodecError>,
+    ) -> Result<(), CodecError> {
+        let mut told = VecDeque::new();
+        let result = tell(&mut self.input, &mut told);
         self.push_records()?;
-        self.input.push_changes(&mut self.ready)
+        self.ready.append(&mut told);
+        result
     }
 
     /// Names {subagent}, and describes it unless the client knows it as it is.
@@ -473,6 +564,13 @@ impl SessionStream {
     }
 
     fn push_root(&mut self, event: ActorEvent) -> Result<(), CodecError> {
+        if let ActorEvent::Idle {
+            settled: Some(settled),
+            ..
+        } = event
+        {
+            return self.push_settled(settled);
+        }
         if let Some(news) = root_news(event)? {
             self.push_changes()?;
             self.ready.push_back(encode_notification(
@@ -483,6 +581,33 @@ impl SessionStream {
                 },
             )?);
         }
+        Ok(())
+    }
+
+    /// The queue settles after everything that led to it, and not while a run
+    /// that started since goes on, such as one for the mailbox. That settles
+    /// in its turn. The root is looked at first: when such a run is over
+    /// already, its events go before this too.
+    fn push_settled(&mut self, settled: ActorWorkIdentity) -> Result<(), CodecError> {
+        self.push_changes()?;
+        if !self.input.root_is_free() {
+            return Ok(());
+        }
+        while let Some(envelope) = self.next_envelope() {
+            self.push_envelope(envelope)?;
+        }
+        if !self.input.root_is_free() {
+            return Ok(());
+        }
+        self.ready.push_back(encode_notification(
+            SESSION_EVENT,
+            &SessionEventParams {
+                session_id: self.session_id.clone(),
+                event: SessionEvent::QueueSettled,
+                work: Some(wire_work(settled)),
+                subagent: None,
+            },
+        )?);
         Ok(())
     }
 
@@ -773,6 +898,9 @@ impl ToolBufs {
 pub(super) struct Mirror {
     replica: Mutex<JournalReplica>,
     inputs: Mutex<HashMap<AgentId, Arc<InputState>>>,
+    configs: Mutex<HashMap<AgentId, Arc<ShownConfig>>>,
+    state: Mutex<Arc<SessionState>>,
+    models: Mutex<Option<Arc<ModelListing>>>,
     /// A replay that mends the replica is on its way.
     mending: AtomicBool,
 }
@@ -808,6 +936,8 @@ impl Mirror {
 pub enum SessionNews {
     Agent(Box<Envelope>),
     Ask(AskNews),
+    Approval(ApprovalNews),
+    Command(CommandEvent),
 }
 
 /// Rebuilds one session from the lines about it.
@@ -840,13 +970,21 @@ impl SessionReceiver {
 
     pub(super) fn on_response(&mut self, response: Response) {
         let mended = match self.calls.answered(response) {
-            Some(Ok(result)) => self
+            Some(Settled::Replay(Ok(result))) => self
                 .mirror
                 .caught_up(result)
                 .map_err(|error| error.to_string()),
-            Some(Err(error)) => {
+            Some(Settled::Replay(Err(error))) => {
                 self.mirror.mending.store(false, Ordering::Release);
                 Err(error.message)
+            }
+            Some(Settled::Command(ran)) => {
+                self.command(CommandEvent::Ran(ran));
+                return;
+            }
+            Some(Settled::Approval(news)) => {
+                let _ = self.events.send(SessionNews::Approval(news));
+                return;
             }
             None => return,
         };
@@ -854,6 +992,10 @@ impl SessionReceiver {
             tracing::error!(%error, "the session projection stays behind");
         }
         self.wake();
+    }
+
+    fn command(&self, event: CommandEvent) {
+        let _ = self.events.send(SessionNews::Command(event));
     }
 
     /// Wakes the frontend for a change that no event tells of. Several count
@@ -921,6 +1063,26 @@ impl SessionReceiver {
         self.wake();
     }
 
+    fn config(&self, state: ConfigState) {
+        let ConfigState {
+            session_id: _,
+            agent,
+            config,
+        } = state;
+        let mut configs = self.mirror.configs.lock_unpoisoned();
+        match config {
+            Some(config) => configs.insert(agent, Arc::new(config.into())),
+            None => configs.remove(&agent),
+        };
+        drop(configs);
+        self.wake();
+    }
+
+    fn state(&self, state: SessionState) {
+        *self.mirror.state.lock_unpoisoned() = Arc::new(state);
+        self.wake();
+    }
+
     fn subagent(&mut self, entry: SubagentEntry) -> Option<SubagentInfo> {
         match entry {
             SubagentEntry::New(subagent) => {
@@ -972,8 +1134,16 @@ impl SessionReceiver {
         let Request {
             id, method, params, ..
         } = request;
-        let ask = asked(&method, params)
-            .map_err(|error| RpcError::new(INVALID_PARAMS, error.to_string()))?;
+        let invalid = |error: String| RpcError::new(INVALID_PARAMS, error);
+        if method == COMMANDS_FRONTEND {
+            let FrontendParams {
+                session_id: _,
+                request,
+            } = from_value(params).map_err(|error| invalid(error.to_string()))?;
+            self.command(CommandEvent::Frontend(id, request));
+            return Ok(());
+        }
+        let ask = asked(&method, params).map_err(|error| invalid(error.to_string()))?;
         self.asks.insert(ask.key, id);
         self.tell(AskNews::Asked(Box::new(ask)));
         Ok(())
@@ -1045,11 +1215,28 @@ impl SessionReceiver {
                     .transpose();
             }
             SESSION_INPUT => self.input(from_value(params)?),
+            SESSION_CONFIG => self.config(from_value(params)?),
+            SESSION_STATE => self.state(from_value(params)?),
+            MODELS_LIST => {
+                *self.mirror.models.lock_unpoisoned() =
+                    Some(Arc::new(model_listing(from_value(params)?)));
+                self.wake();
+            }
             SESSION_ADMITTED => self.calls.admitted(from_value(params)?),
             SESSION_CANCELLED => self.calls.cancelled(from_value(params)?),
             SHELL_NEWS => {
                 let _ = self.shell.send(from_value(params)?);
             }
+            COMMANDS_NEWS => {
+                let CommandNewsParams {
+                    session_id: _,
+                    news,
+                } = from_value(params)?;
+                self.command(CommandEvent::News(news));
+            }
+            ASIDE_NEWS => return self.calls.aside(from_value(params)?),
+            LOGIN_NEWS => self.calls.login(from_value(params)?),
+            COMMANDS_COMPLETE_UPDATE => self.calls.completed(from_value(params)?),
             ANSWERED => {
                 let answered: Answered = from_value(params)?;
                 self.close(answered.ask, AskNews::Answered(answered));
@@ -1073,9 +1260,16 @@ pub(super) fn is_session_method(method: &str) -> bool {
             | SESSION_EVENT
             | SESSION_ROOT
             | SESSION_INPUT
+            | SESSION_CONFIG
+            | SESSION_STATE
             | SESSION_ADMITTED
             | SESSION_CANCELLED
             | SHELL_NEWS
+            | ASIDE_NEWS
+            | COMMANDS_NEWS
+            | LOGIN_NEWS
+            | MODELS_LIST
+            | COMMANDS_COMPLETE_UPDATE
             | TOOL_BUF
             | ANSWERED
             | ASK_WITHDRAWN
@@ -1094,7 +1288,7 @@ pub(super) fn named_session(params: &Value) -> Option<&str> {
 pub(super) fn is_session_call(method: &str) -> bool {
     matches!(
         method,
-        SUBSCRIBE
+        JOURNAL_REPLAY
             | SESSION_SYNC
             | SESSION_PROMPT
             | SESSION_CANCEL
@@ -1108,8 +1302,67 @@ pub(super) fn is_session_call(method: &str) -> bool {
             | QUEUE_LIST
             | QUEUE_REMOVE
             | TOOL_BUF_RESYNC
+            | SESSION_CONFIGURE
+            | SESSION_PLAN
+            | PLAN_READ
+            | PLAN_APPROVE
+            | PLAN_APPROVE_CANCEL
+            | SESSION_INTERRUPTED
+            | SESSION_HOLD
+            | REWIND
+            | REWIND_COMMIT
+            | REWIND_CANCEL
+            | ASIDE
+            | ASIDE_CANCEL
+            | COMMANDS_RUN
+            | LOGIN
+            | LOGIN_ANSWER
+            | LOGIN_CANCEL
+            | MODELS_ASSIGN
+            | MODELS_CAPABILITIES
+            | TOOL_HEADERS
+            | COMMANDS_COMPLETE
+            | COMMANDS_COMPLETE_EVENT
     )
 }
+
+/// The client's end of a login. Dropping it cancels the login.
+pub struct LoginTalk {
+    client: SessionClient,
+    login: u64,
+    news: flume::Receiver<LoginNews>,
+}
+
+impl LoginTalk {
+    /// What the login says next. Closes when the worker is gone.
+    pub fn try_next(&self) -> Result<LoginNews, flume::TryRecvError> {
+        self.client.drive();
+        self.news.try_recv()
+    }
+
+    pub fn answer(&self, question: u64, answer: String) {
+        let params = LoginAnswer {
+            session_id: self.client.0.session_id.clone(),
+            login: self.login,
+            question,
+            answer,
+        };
+        self.client.tell(LOGIN_ANSWER, &params);
+    }
+}
+
+impl Drop for LoginTalk {
+    fn drop(&mut self) {
+        let params = LoginParams {
+            session_id: self.client.0.session_id.clone(),
+            login: self.login,
+        };
+        self.client.tell(LOGIN_CANCEL, &params);
+    }
+}
+
+/// Read with [`SessionClient::poll_capabilities`].
+pub struct CapabilitiesAnswer(flume::Receiver<Result<Value, String>>);
 
 /// A frontend's end of one session. Clones share it, and the last one to go
 /// ends the subscription.
@@ -1126,6 +1379,8 @@ struct ClientEnd {
 /// What a client hands out one by one.
 struct Inbound {
     events: flume::Receiver<SessionNews>,
+    /// Weak, so that the events still end with the worker.
+    bodies: flume::WeakSender<SessionNews>,
     actor: flume::Receiver<ActorEvent>,
     shell: flume::Receiver<ShellNewsParams>,
     changed: flume::Receiver<()>,
@@ -1139,7 +1394,12 @@ enum Link {
     },
     /// Both ends on the calling thread, driven whenever somebody looks.
     #[cfg(debug_assertions)]
-    Direct(Box<async_lock::Mutex<DirectSession>>),
+    Direct {
+        session: Box<async_lock::Mutex<DirectSession>>,
+        /// Read by whoever drives the session, who may wait for something
+        /// that only a later call brings about.
+        calls: flume::Sender<SessionCall>,
+    },
 }
 
 impl Drop for ClientEnd {
@@ -1155,7 +1415,7 @@ impl Drop for ClientEnd {
                 });
             }
             #[cfg(debug_assertions)]
-            Link::Direct(_) => {}
+            Link::Direct { .. } => {}
         }
     }
 }
@@ -1164,10 +1424,18 @@ impl Drop for ClientEnd {
 struct DirectSession {
     stream: SessionStream,
     receiver: SessionReceiver,
+    calls: flume::Receiver<SessionCall>,
     asks: Option<SessionAsks>,
     hub: Asks,
     client: ClientId,
     last_request: i64,
+}
+
+#[cfg(debug_assertions)]
+enum DirectWoken {
+    Call(SessionCall),
+    Line(Result<String, CodecError>),
+    Asks(bool),
 }
 
 #[cfg(debug_assertions)]
@@ -1204,6 +1472,9 @@ impl DirectSession {
     }
 
     fn drain(&mut self) {
+        while let Ok(call) = self.calls.try_recv() {
+            self.call(call).expect("a session call passes the codec");
+        }
         if let Some(asks) = &self.asks {
             asks.catch_up();
         }
@@ -1235,7 +1506,6 @@ fn deliver(
 pub(super) struct Subscribing {
     pub(super) session_id: String,
     pub(super) subscription: u64,
-    pub(super) sources: SessionSources,
     pub(super) receiver: SessionReceiver,
     pub(super) reply: flume::Sender<Result<(), String>>,
 }
@@ -1259,6 +1529,7 @@ fn ends(session_id: String) -> (SessionReceiver, Inbound) {
     };
     let inbound = Inbound {
         events,
+        bodies: receiver.events.downgrade(),
         actor,
         shell,
         changed,
@@ -1271,7 +1542,6 @@ impl SessionClient {
         queue: Arc<CallQueue>,
         session_id: String,
         subscription: u64,
-        source: SessionSource,
     ) -> Result<Self, String> {
         let (receiver, inbound) = ends(session_id.clone());
         let (reply, answer) = flume::bounded(1);
@@ -1287,7 +1557,6 @@ impl SessionClient {
         queue.send(PortMessage::Subscribe(Box::new(Subscribing {
             session_id,
             subscription,
-            sources: SessionSources::new(source),
             receiver,
             reply,
         })));
@@ -1322,7 +1591,13 @@ impl SessionClient {
         source: SessionSource,
     ) -> Result<Self, String> {
         let (mut receiver, inbound) = ends(session_id.clone());
-        let (sources, asks) = SessionSources::new(source).follow(&session_id, hub, client, name);
+        let (sources, asks) = SessionSources::new(source).follow(
+            &session_id,
+            hub,
+            client,
+            name,
+            PlanEdits::default(),
+        );
         let (stream, head) = SessionStream::open(session_id.clone(), sources, None, |line| {
             let message = Message::decode(&line).expect("a stored record is a message");
             deliver(&mut receiver, message).expect("a stored record decodes");
@@ -1333,18 +1608,23 @@ impl SessionClient {
             .mirror
             .caught_up(head)
             .map_err(|error| error.to_string())?;
+        let (calls, inbox) = flume::unbounded();
         Ok(Self(Arc::new(ClientEnd {
             session_id,
             mirror: receiver.mirror(),
             inbound,
-            link: Link::Direct(Box::new(async_lock::Mutex::new(DirectSession {
-                stream,
-                receiver,
-                asks,
-                hub: hub.clone(),
-                client,
-                last_request: 0,
-            }))),
+            link: Link::Direct {
+                calls,
+                session: Box::new(async_lock::Mutex::new(DirectSession {
+                    stream,
+                    receiver,
+                    calls: inbox,
+                    asks,
+                    hub: hub.clone(),
+                    client,
+                    last_request: 0,
+                })),
+            },
         })))
     }
 
@@ -1353,8 +1633,8 @@ impl SessionClient {
         match &self.0.link {
             Link::Wire { .. } => {}
             #[cfg(debug_assertions)]
-            Link::Direct(direct) => {
-                if let Some(mut direct) = direct.try_lock() {
+            Link::Direct { session, .. } => {
+                if let Some(mut direct) = session.try_lock() {
                     direct.drain();
                 }
             }
@@ -1365,24 +1645,40 @@ impl SessionClient {
         match &self.0.link {
             Link::Wire { .. } => pending().await,
             #[cfg(debug_assertions)]
-            Link::Direct(direct) => {
-                let mut direct = direct.lock().await;
+            Link::Direct { session, .. } => {
+                let mut direct = session.lock().await;
                 loop {
-                    let DirectSession { stream, asks, .. } = &mut *direct;
-                    let woken = or(async { Ok(stream.next().await) }, async {
-                        match asks {
-                            Some(asks) => Err(asks.next().await),
-                            None => pending().await,
-                        }
-                    })
+                    let DirectSession {
+                        stream,
+                        asks,
+                        calls,
+                        ..
+                    } = &mut *direct;
+                    let woken = or(
+                        async {
+                            match calls.recv_async().await {
+                                Ok(call) => DirectWoken::Call(call),
+                                Err(_) => pending().await,
+                            }
+                        },
+                        or(async { DirectWoken::Line(stream.next().await) }, async {
+                            match asks {
+                                Some(asks) => DirectWoken::Asks(asks.next().await),
+                                None => pending().await,
+                            }
+                        }),
+                    )
                     .await;
                     match woken {
-                        Ok(line) => {
+                        DirectWoken::Call(call) => {
+                            direct.call(call).expect("a session call passes the codec");
+                        }
+                        DirectWoken::Line(line) => {
                             let line = line.expect("a session line encodes");
                             direct.deliver(&line).expect("a session line decodes");
                         }
-                        Err(true) => {}
-                        Err(false) => direct.asks = None,
+                        DirectWoken::Asks(true) => {}
+                        DirectWoken::Asks(false) => direct.asks = None,
                     }
                 }
             }
@@ -1483,10 +1779,194 @@ impl SessionClient {
         .await
     }
 
+    /// Puts finished tool bodies among this session's events, as work of the
+    /// root in {presentation}.
+    pub fn body_sink(&self, root: AgentId, presentation: u64) -> BodySink {
+        let events = self.0.inbound.bodies.clone();
+        BodySink::new(move |event| {
+            let Some(events) = events.upgrade() else {
+                return;
+            };
+            let _ = events.send(SessionNews::Agent(Box::new(Envelope {
+                event,
+                subagent: None,
+                identity: Some(ActorWorkIdentity::new(
+                    root,
+                    ActorWorkKind::Control { operation_id: 0 },
+                    presentation,
+                )),
+            })));
+        })
+    }
+
+    /// Resolves with how the saved calls {ids} are headed, or all of them. One
+    /// that the session does not have is left out.
+    pub fn tool_headers(
+        &self,
+        ids: Option<Vec<String>>,
+    ) -> impl Future<Output = Result<Vec<ToolHeader>, String>> + Send + 'static + use<> {
+        let params = ToolHeadersParams {
+            session_id: self.0.session_id.clone(),
+            ids,
+        };
+        let answer = self.request(TOOL_HEADERS, &params);
+        let client = self.clone();
+        async move {
+            let ToolHeaders { headers } = client.answered(answer).await?;
+            Ok(headers)
+        }
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.0.session_id
+    }
+
     /// How {agent} stands towards new input, as of the last event at least.
     pub fn input(&self, agent: AgentId) -> Option<Arc<InputState>> {
         self.drive();
         self.0.mirror.inputs.lock_unpoisoned().get(&agent).cloned()
+    }
+
+    /// What {agent} runs with, as of the last event at least. `None` while it
+    /// does not run. The same `Arc` comes back until it changes.
+    pub fn config(&self, agent: AgentId) -> Option<Arc<ShownConfig>> {
+        self.drive();
+        self.0.mirror.configs.lock_unpoisoned().get(&agent).cloned()
+    }
+
+    /// How the session as a whole stands, as of the last event at least.
+    pub fn state(&self) -> Arc<SessionState> {
+        self.drive();
+        Arc::clone(&self.0.mirror.state.lock_unpoisoned())
+    }
+
+    /// Blocks until the worker counted what an earlier process left
+    /// unfinished.
+    pub fn interrupted(&self) -> Result<Interrupted, String> {
+        let session_id = self.0.session_id.clone();
+        self.ask(SESSION_INTERRUPTED, &SessionParams { session_id })
+    }
+
+    /// Whether this client keeps tools from going on once the root is idle.
+    pub fn hold(&self, held: bool) {
+        let session_id = self.0.session_id.clone();
+        self.tell(SESSION_HOLD, &HoldParams { session_id, held });
+    }
+
+    /// Blocks until the projection has {change} to {agent}'s plan at {path},
+    /// or says why not.
+    pub fn change_plan(
+        &self,
+        agent: AgentId,
+        path: &Path,
+        change: PlanChange,
+    ) -> Result<(), String> {
+        self.ask(
+            SESSION_PLAN,
+            &PlanParams {
+                session_id: self.0.session_id.clone(),
+                agent,
+                path: path.to_string_lossy().into_owned(),
+                change,
+            },
+        )
+    }
+
+    /// Runs what the user typed on {target}, or on no agent. What comes of it
+    /// is [`SessionNews::Command`]. {shown} is as in [`Prompt`].
+    pub fn run_command(
+        &self,
+        target: Option<AgentIncarnation>,
+        text: String,
+        images: Vec<ImageSource>,
+        shown: Option<u64>,
+    ) {
+        self.call(SessionCall::run_command(&CommandRunParams {
+            session_id: self.0.session_id.clone(),
+            agent: target.as_ref().map(|target| target.agent_id),
+            incarnation: target.map(wire_incarnation),
+            input: wire_content(text, images),
+            shown,
+        }));
+    }
+
+    /// Answers what a command asked of this client, without waiting.
+    pub fn answer_frontend(
+        &self,
+        request: RequestId,
+        answer: Result<FrontendAnswer, CommandError>,
+    ) {
+        let answered = match answer {
+            Ok(answer) => encode_result(request, &answer),
+            Err(CommandError::Producer(error)) => {
+                encode_error(request, RpcError::new(INTERNAL_ERROR, error.to_string()))
+            }
+            Err(error) => {
+                encode_error(request, RpcError::new(STALE_TARGET_CODE, error.to_string()))
+            }
+        };
+        let line = match answered {
+            Ok(line) => line,
+            Err(error) => return tracing::error!(%error, "an answer did not encode"),
+        };
+        match &self.0.link {
+            Link::Wire { queue, .. } => {
+                queue.send(PortMessage::Respond(line));
+            }
+            #[cfg(debug_assertions)]
+            Link::Direct { session, .. } => {
+                let mut direct = session.lock_blocking();
+                direct.respond(&line).expect("an answer decodes");
+            }
+        }
+    }
+
+    /// Resolves with the plan that {agent} works on, as its file is now.
+    pub fn read_plan(
+        &self,
+        agent: AgentId,
+    ) -> impl Future<Output = Result<PlanContent, String>> + Send + 'static + use<> {
+        let params = PlanReadParams {
+            session_id: self.0.session_id.clone(),
+            agent,
+        };
+        let answer = self.request(PLAN_READ, &params);
+        self.clone().answered(answer)
+    }
+
+    /// Has {agent} implement its plan. What comes of it is
+    /// [`SessionNews::Approval`] with the number this returns.
+    pub fn approve_plan(
+        &self,
+        agent: AgentId,
+        clear_context: bool,
+        selection: ModelSelectionPatch,
+        model_picked: bool,
+        parallel: bool,
+    ) -> u64 {
+        let approval = NEXT_APPROVAL.fetch_add(1, Ordering::Relaxed);
+        self.call(SessionCall::approve(&ApproveParams {
+            session_id: self.0.session_id.clone(),
+            approval,
+            agent,
+            clear_context,
+            selection,
+            model_picked,
+            parallel,
+        }));
+        approval
+    }
+
+    /// The approval still reports what came of it.
+    pub fn cancel_approval(&self, approval: u64) {
+        let session_id = self.0.session_id.clone();
+        self.tell(
+            PLAN_APPROVE_CANCEL,
+            &ApproveCancel {
+                session_id,
+                approval,
+            },
+        );
     }
 
     /// Blocks until the worker took {prompt} or refused it, and says why.
@@ -1504,12 +1984,18 @@ impl SessionClient {
             displayed,
             reply,
         ));
-        // A notification has no response that could fail, so wait for one
-        // that comes after the outcome.
-        let _ = self.sync().recv();
-        answer
-            .try_recv()
-            .unwrap_or_else(|_| Err(WORKER_GONE.into()))
+        match &self.0.link {
+            // A notification has no response that could fail, so wait for one
+            // that comes after the outcome.
+            Link::Wire { .. } => {
+                let _ = self.sync().recv();
+                answer
+                    .try_recv()
+                    .unwrap_or_else(|_| Err(WORKER_GONE.into()))
+            }
+            #[cfg(debug_assertions)]
+            Link::Direct { .. } => self.settled(&answer),
+        }
     }
 
     /// Blocks until {entry} is out of {agent}'s queue. `None` when it ran
@@ -1562,18 +2048,175 @@ impl SessionClient {
             session_id: self.0.session_id.clone(),
             agent,
         };
-        let (reply, answer) = flume::bounded(1);
-        self.call(SessionCall::request(SESSION_WAKE, &params, reply));
-        let client = self.clone();
-        async move {
-            or(async { answer.recv_async().await.ok() }, async {
-                client.drive_on().await;
-                None
-            })
-            .await
-            .unwrap_or_else(|| Err(WORKER_GONE.into()))
-            .map(drop)
+        let answer = self.request(SESSION_WAKE, &params);
+        self.clone().answered(answer)
+    }
+
+    /// Changes what {agent} runs with, as long as {incarnation} runs. Its place
+    /// among the changes is taken at once. Resolves once the change is saved
+    /// and the projection and [`Self::config`] have it.
+    pub fn configure(
+        &self,
+        agent: AgentId,
+        incarnation: Option<AgentIncarnation>,
+        change: ConfigureChange,
+    ) -> impl Future<Output = Result<Configured, String>> + Send + 'static {
+        let params = ConfigureParams {
+            session_id: self.0.session_id.clone(),
+            agent,
+            incarnation: incarnation.map(wire_incarnation),
+            change,
+        };
+        let answer = self.request(SESSION_CONFIGURE, &params);
+        self.clone().answered(answer)
+    }
+
+    /// Keeps {agent} idle and offers where its conversation can go back to.
+    /// Blocks until the worker did, or says why not.
+    pub fn begin_rewind(&self, agent: AgentId) -> Result<RewindOffer, String> {
+        let params = RewindParams {
+            session_id: self.0.session_id.clone(),
+            agent,
+        };
+        let rewind::RewindOffer { rewind, targets } = self.ask(REWIND, &params)?;
+        Ok(RewindOffer {
+            client: self.clone(),
+            agent,
+            rewind,
+            targets,
+            open: true,
+        })
+    }
+
+    /// Asks {agent} next to its conversation, as long as {incarnation} runs.
+    /// Blocks until the worker took the question. Dropping the receiver stops
+    /// the answer.
+    pub fn ask_aside(
+        &self,
+        agent: AgentId,
+        incarnation: Option<AgentIncarnation>,
+        question: String,
+        images: Vec<ImageSource>,
+    ) -> Result<flume::Receiver<AsideNews>, String> {
+        let params = AsideParams {
+            session_id: self.0.session_id.clone(),
+            aside: NEXT_ASIDE.fetch_add(1, Ordering::Relaxed),
+            agent,
+            incarnation: incarnation.map(wire_incarnation),
+            question: wire_content(question, images),
+        };
+        let (sender, news) = flume::unbounded();
+        self.outcome(|taken| SessionCall::aside(&params, sender, taken))?;
+        Ok(news)
+    }
+
+    /// Asks for the candidates of an argument. Each update replaces the one
+    /// before; the last one is finished. Closes without one when a later
+    /// question took its place, or the worker is gone.
+    pub fn complete(&self, params: CompleteParams) -> flume::Receiver<CompletionUpdate> {
+        let (sender, updates) = flume::unbounded();
+        let params = CompleteParams {
+            session_id: self.0.session_id.clone(),
+            ..params
+        };
+        self.call(SessionCall::complete(&params, sender));
+        updates
+    }
+
+    pub fn poll_completion(
+        &self,
+        updates: &flume::Receiver<CompletionUpdate>,
+    ) -> Result<CompletionUpdate, flume::TryRecvError> {
+        self.drive();
+        updates.try_recv()
+    }
+
+    pub fn tell_completion(&self, completion: u64, event: CompletionEvent) {
+        let params = CompletionEventParams {
+            session_id: self.0.session_id.clone(),
+            completion,
+            event,
+        };
+        self.tell(COMMANDS_COMPLETE_EVENT, &params);
+    }
+
+    /// Has the user log in with a provider of their choice.
+    pub fn start_login(&self) -> LoginTalk {
+        let params = LoginParams {
+            session_id: self.0.session_id.clone(),
+            login: NEXT_LOGIN.fetch_add(1, Ordering::Relaxed),
+        };
+        let (sender, news) = flume::unbounded();
+        self.call(SessionCall::login(&params, sender));
+        LoginTalk {
+            client: self.clone(),
+            login: params.login,
+            news,
         }
+    }
+
+    /// What the worker knows of the models. `None` until it said so.
+    pub fn models(&self) -> Option<Arc<ModelListing>> {
+        self.drive();
+        self.0.mirror.models.lock_unpoisoned().clone()
+    }
+
+    /// Asks what {model} can do, which may take as long as a login.
+    pub fn ask_capabilities(&self, model: ModelId) -> CapabilitiesAnswer {
+        let params = CapabilitiesParams {
+            session_id: self.0.session_id.clone(),
+            model,
+        };
+        CapabilitiesAnswer(self.request(MODELS_CAPABILITIES, &params))
+    }
+
+    /// `None` while there is no answer. An error leaves nothing to know.
+    pub fn poll_capabilities(&self, answer: &CapabilitiesAnswer) -> Option<ModelCapabilities> {
+        self.drive();
+        match answer.0.try_recv() {
+            Err(flume::TryRecvError::Empty) => None,
+            Ok(Ok(value)) => {
+                Some(from_value(value).map_or(ModelCapabilities::NONE, model_capabilities))
+            }
+            Ok(Err(_)) | Err(flume::TryRecvError::Disconnected) => Some(ModelCapabilities::NONE),
+        }
+    }
+
+    /// Makes {model} the one of {tier}, or takes that back.
+    pub fn assign_tier(&self, model: ModelId, tier: ModelTier, assigned: bool) {
+        let params = AssignTierParams {
+            session_id: self.0.session_id.clone(),
+            assignment: TierAssignment {
+                tier: wire_tier(tier),
+                model,
+            },
+            assigned,
+        };
+        self.tell(MODELS_ASSIGN, &params);
+    }
+
+    fn request(
+        &self,
+        method: &'static str,
+        params: &impl Serialize,
+    ) -> flume::Receiver<Result<Value, String>> {
+        let (reply, answer) = flume::bounded(1);
+        self.call(SessionCall::request(method, params, reply));
+        answer
+    }
+
+    /// Resolves with {answer}, after everything that led to it.
+    async fn answered<T: DeserializeOwned>(
+        self,
+        answer: flume::Receiver<Result<Value, String>>,
+    ) -> Result<T, String> {
+        let value = or(async { answer.recv_async().await.ok() }, async {
+            self.drive_on().await;
+            None
+        })
+        .await
+        .unwrap_or_else(|| Err(WORKER_GONE.into()))?;
+        from_value(value).map_err(|error| error.to_string())
     }
 
     /// Runs {command} for the user where {agent} works. What it prints comes
@@ -1624,8 +2267,8 @@ impl SessionClient {
                 });
             }
             #[cfg(debug_assertions)]
-            Link::Direct(direct) => {
-                let mut direct = direct.lock_blocking();
+            Link::Direct { session, .. } => {
+                let mut direct = session.lock_blocking();
                 if let Some(line) = direct.receiver.answer(ask, answer) {
                     let line = line.expect("an answer encodes");
                     direct.respond(&line).expect("an answer decodes");
@@ -1655,7 +2298,22 @@ impl SessionClient {
     ) -> Result<T, String> {
         let (reply, answer) = flume::bounded(1);
         self.call(call(reply));
-        answer.recv().unwrap_or_else(|_| Err(WORKER_GONE.into()))
+        self.settled(&answer)
+    }
+
+    fn settled<T>(&self, answer: &flume::Receiver<Result<T, String>>) -> Result<T, String> {
+        match &self.0.link {
+            Link::Wire { .. } => answer.recv().unwrap_or_else(|_| Err(WORKER_GONE.into())),
+            #[cfg(debug_assertions)]
+            Link::Direct { .. } => loop {
+                self.drive();
+                match answer.recv_timeout(DIRECT_POLL) {
+                    Ok(result) => return result,
+                    Err(flume::RecvTimeoutError::Timeout) => {}
+                    Err(flume::RecvTimeoutError::Disconnected) => return Err(WORKER_GONE.into()),
+                }
+            },
+        }
     }
 
     /// Dropping a call that cannot be made fails its caller.
@@ -1676,10 +2334,9 @@ impl SessionClient {
                 });
             }
             #[cfg(debug_assertions)]
-            Link::Direct(direct) => {
-                let mut direct = direct.lock_blocking();
-                direct.call(call).expect("a session call passes the codec");
-                direct.drain();
+            Link::Direct { calls, .. } => {
+                let _ = calls.send(call);
+                self.drive();
             }
         }
     }
@@ -1698,7 +2355,10 @@ impl SessionClient {
             }
             // Every look brings it up to date.
             #[cfg(debug_assertions)]
-            Link::Direct(_) => drop(reply),
+            Link::Direct { .. } => {
+                self.drive();
+                drop(reply);
+            }
         }
         answer
     }
@@ -1715,9 +2375,55 @@ impl SessionClient {
     /// Has {actor} stand in for the root agent's own events.
     #[cfg(debug_assertions)]
     pub fn replace_actor_events_for_test(&self, actor: flume::Receiver<ActorEvent>) {
-        if let Link::Direct(direct) = &self.0.link {
-            let mut direct = direct.try_lock().expect("nobody waits on the session");
+        if let Link::Direct { session, .. } = &self.0.link {
+            let mut direct = session.try_lock().expect("nobody waits on the session");
             direct.stream.actor = Some(actor);
+        }
+    }
+}
+
+/// Where an agent's conversation can go back to. The agent stays idle until
+/// this is committed or dropped.
+pub struct RewindOffer {
+    client: SessionClient,
+    agent: AgentId,
+    rewind: u64,
+    targets: Vec<RewindTarget>,
+    open: bool,
+}
+
+impl RewindOffer {
+    pub fn agent_id(&self) -> AgentId {
+        self.agent
+    }
+
+    pub fn targets(&self) -> &[RewindTarget] {
+        &self.targets
+    }
+
+    /// Resolves once the projection has the outcome.
+    pub fn commit(
+        mut self,
+        target: usize,
+    ) -> impl Future<Output = Result<RewindResult, String>> + Send + 'static {
+        self.open = false;
+        let commit = RewindCommit {
+            session_id: self.client.0.session_id.clone(),
+            rewind: self.rewind,
+            target,
+        };
+        let answer = self.client.request(REWIND_COMMIT, &commit);
+        self.client.clone().answered(answer)
+    }
+}
+
+impl Drop for RewindOffer {
+    fn drop(&mut self) {
+        if self.open {
+            let session_id = self.client.0.session_id.clone();
+            let rewind = self.rewind;
+            self.client
+                .tell(REWIND_CANCEL, &RewindCancel { session_id, rewind });
         }
     }
 }

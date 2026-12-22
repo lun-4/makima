@@ -2,6 +2,7 @@
 //! modes and full overrides of the built-ins. The UI, Lua host, CLI, SDK and
 //! ACP all share one `Arc<ModeRegistry>`.
 
+use event_listener::{Event, EventListener};
 #[cfg(unix)]
 use libc::O_NONBLOCK;
 use makima_domain::RwLockExt;
@@ -307,6 +308,7 @@ pub fn restored(
 #[derive(Debug)]
 pub struct ModeRegistry {
     modes: RwLock<HashMap<String, ModeDef>>,
+    changes: Event,
 }
 
 impl ModeRegistry {
@@ -319,6 +321,7 @@ impl ModeRegistry {
         }
         Self {
             modes: RwLock::new(map),
+            changes: Event::new(),
         }
     }
 
@@ -342,6 +345,12 @@ impl ModeRegistry {
         self.modes
             .write_unpoisoned()
             .insert(def.id.key().to_owned(), def);
+        self.changes.notify(usize::MAX);
+    }
+
+    /// Wakes on the next change. Listen before looking at the modes.
+    pub fn changed(&self) -> EventListener {
+        self.changes.listen()
     }
 
     pub fn get(&self, id: &ModeId) -> Option<ModeDef> {

@@ -12,6 +12,7 @@ pub(super) fn assign_session_focus(outgoing: &mut App, focused: &mut usize, next
     if *focused != next {
         let dirty = outgoing.cancel_middle_scroll();
         outgoing.pending_dirty |= dirty;
+        outgoing.hide_splash();
         *focused = next;
     }
 }
@@ -80,7 +81,7 @@ impl EventLoop<'_> {
     pub(super) fn handle_input(&mut self, raw: Event) {
         let mut pending = Some(raw);
         while let Some(ev) = pending.take() {
-            self.sync_orchestration();
+            self.sync_plan_forms();
             let (msg, leftover) = self.translate(ev);
             if let Some(msg) = msg {
                 let actions = self.sessions[self.focused].update(msg);

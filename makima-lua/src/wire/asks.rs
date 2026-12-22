@@ -12,6 +12,7 @@ use makima_agent::session::{
     AnswerKey as AgentKey, AnswerRouter, SessionEvent, SessionSubscription,
 };
 use makima_agent::{AgentEvent, Envelope, SubagentInfo};
+use makima_commands::CommandError;
 use makima_config::ToolKey;
 use makima_domain::LockExt;
 use makima_protocol::acp::{
@@ -20,9 +21,10 @@ use makima_protocol::acp::{
 use makima_protocol::ask::{
     AnswerKey, Answered, AuthRequiredParams, PermissionMeta, QuestionParams, QuestionResult,
 };
+use makima_protocol::command::STALE_TARGET_CODE;
 use makima_protocol::event::Subagent;
 use makima_protocol::hello::ClientId;
-use makima_protocol::method::{AUTH_REQUIRED, QUESTION};
+use makima_protocol::method::{AUTH_REQUIRED, COMMANDS_FRONTEND, QUESTION};
 use makima_protocol::rpc::{
     CodecError, INVALID_PARAMS, Message, Request, RequestId, Response, RpcError,
 };
@@ -32,12 +34,15 @@ use serde_json::{Error, Value, from_value};
 use super::convert::ask::{OPTIONS, agent_key, permission_answer, permission_result, wire_key};
 use super::convert::event::{subagent_info, wire_subagent};
 use super::{encode_error, encode_result};
+use crate::session_commands::FrontendReply;
 use crate::tool_calls::SessionSource;
 use broker::AskBroker;
 pub(super) use broker::Effect;
 
 const NOT_AN_ANSWER: &str = "the answer to a question is an object";
 const UNSHOWABLE_CODE: i64 = -32014;
+/// Followed by a number. Keeps these requests apart from the asks.
+const FRONTEND_REQUEST: &str = "frontend-";
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Ask {
@@ -201,6 +206,10 @@ struct Hub {
     followed: Vec<AnswerRouter>,
     /// Closes with the last open ask.
     settled: Option<flume::Sender<()>>,
+    /// What commands ask of one client, with the outlet it went through.
+    frontend: HashMap<RequestId, (u64, FrontendReply)>,
+    last_frontend: u64,
+    last_outlet: u64,
 }
 
 impl Hub {
@@ -239,8 +248,11 @@ impl Asks {
         hub.outlets.insert((client, session_id.to_owned()), outlet);
         let open = hub.broker.attach(client, session_id, name.to_owned());
         hub.deliver(open);
+        hub.last_outlet += 1;
+        let id = hub.last_outlet;
         drop(hub);
         AskOutlet {
+            id,
             asks: self.clone(),
             session_id: session_id.to_owned(),
             router,
@@ -323,6 +335,10 @@ impl Asks {
             return tracing::warn!("response to no request");
         };
         let mut hub = self.0.lock_unpoisoned();
+        if let Some((_, reply)) = hub.frontend.remove(&request) {
+            let _ = reply.send(response.into_result().map_err(frontend_error));
+            return;
+        }
         let (key, payload) = match hub.broker.asked(client, &request) {
             Ok(ask) => (ask.key, ask.payload(response)),
             Err(error) => return tracing::debug!(%error, ?request, "late response"),
@@ -452,6 +468,8 @@ impl SessionAsks {
 
 /// The asks of one session on their way to one client.
 pub(super) struct AskOutlet {
+    /// Tells it apart from a later one of the same client.
+    id: u64,
     asks: Asks,
     session_id: String,
     router: AnswerRouter,
@@ -472,6 +490,23 @@ impl AskOutlet {
     /// `None` once another outlet took its place.
     pub(super) async fn next(&self) -> Option<Effect> {
         self.effects.recv_async().await.ok()
+    }
+
+    /// The request that {reply} is the answer to. It fails once this outlet is
+    /// gone.
+    pub(super) fn expect(&self, reply: FrontendReply) -> RequestId {
+        let mut hub = self.asks.0.lock_unpoisoned();
+        hub.last_frontend += 1;
+        let request = RequestId::Text(format!("{FRONTEND_REQUEST}{}", hub.last_frontend));
+        hub.frontend.insert(request.clone(), (self.id, reply));
+        request
+    }
+}
+
+impl Drop for AskOutlet {
+    fn drop(&mut self) {
+        let mut hub = self.asks.0.lock_unpoisoned();
+        hub.frontend.retain(|_, (outlet, _)| *outlet != self.id);
     }
 }
 
@@ -525,8 +560,16 @@ impl AskAnswer {
 pub(super) fn is_ask(method: &str) -> bool {
     matches!(
         method,
-        SESSION_REQUEST_PERMISSION | QUESTION | AUTH_REQUIRED
+        SESSION_REQUEST_PERMISSION | QUESTION | AUTH_REQUIRED | COMMANDS_FRONTEND
     )
+}
+
+fn frontend_error(error: RpcError) -> CommandError {
+    if error.code == STALE_TARGET_CODE {
+        CommandError::StaleTarget
+    } else {
+        CommandError::Producer(error.message.into())
+    }
 }
 
 /// What a request that [`is_ask`] asks the user.

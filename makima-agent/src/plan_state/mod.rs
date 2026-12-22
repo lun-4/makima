@@ -1,5 +1,6 @@
 use crate::AgentRef;
 use crate::ModeRegistry;
+use crate::journal::SessionJournalSnapshot;
 use crate::modes::{self, ModeError, ModeId, RestoredMode};
 use crate::state::{
     StateAccess, StateEdit, StateError, StateRevision, StateScope, StateSlot, StateSlotSpec,
@@ -33,21 +34,43 @@ pub fn slot(access: &StateAccess) -> Result<StateSlot<PlanSlot>, StateError> {
     })
 }
 
-pub fn plan_path_matches(target: &AgentRef, stored: &Path, requested: &Path) -> bool {
-    same_plan_path(&target.state_access(), stored, requested)
+/// What {projection} keeps of {agent}'s plan, unless that is another one than
+/// {path}.
+pub fn saved_plan(
+    projection: &SessionJournalSnapshot,
+    agent: AgentId,
+    path: &Path,
+) -> Option<PlanEntry> {
+    let stored = projection.plugin(None, PLAN_STATE_KEY)?;
+    if stored.version != PLAN_STATE_VERSION {
+        return None;
+    }
+    let mut plans: PlanSlot = serde_json::from_value(stored.value?).ok()?;
+    plans
+        .remove(&agent)
+        .filter(|entry| projects_same_plan(projection, agent, &entry.path, path))
 }
 
 fn same_plan_path(access: &StateAccess, stored: &Path, requested: &Path) -> bool {
+    let projection = access.journal().projection();
+    projects_same_plan(&projection, access.target(), stored, requested)
+}
+
+fn projects_same_plan(
+    projection: &SessionJournalSnapshot,
+    agent: AgentId,
+    stored: &Path,
+    requested: &Path,
+) -> bool {
     if stored == requested {
         return true;
     }
-    let snapshot = access.journal().snapshot();
-    let Ok(view) = snapshot.fold() else {
+    let Ok(view) = projection.fold() else {
         return false;
     };
     match (
-        resolved_plan_path(&view, access.target(), stored),
-        resolved_plan_path(&view, access.target(), requested),
+        resolved_plan_path(&view, agent, stored),
+        resolved_plan_path(&view, agent, requested),
     ) {
         (Ok(stored), Ok(requested)) => stored == requested,
         _ => false,

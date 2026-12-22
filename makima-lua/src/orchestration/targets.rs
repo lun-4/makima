@@ -4,22 +4,26 @@ use makima_agent::config_change::ConfigChangeError;
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::session::coordinator::ConfigMutation;
 use makima_agent::{
-    AgentActorHandle, AgentReactivator, AgentRef,
+    AgentActorHandle, AgentId, AgentReactivator, AgentRef,
     agent::LoadedInstructions,
     cancel::CancelToken,
     tools::{Deadline, ToolContext, TurnToolBindings},
 };
 use makima_commands::CommandInvocation;
-use makima_domain::LockExt;
+use makima_domain::{LockExt, ModelPolicy};
 use makima_providers::{Message, Model, ModelId};
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::sessions::HistorySnapshot;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::{
-    CommandRunner, ConfigMutationReserver, OrchestrationServices, TrustedTarget, TurnCompletion,
-    TurnCompletionFuture, default_config_mutation,
+    CommandRunner, ConfigMutationReserver, OrchestrationServices, PinnedCommandTarget,
+    TrustedTarget, TurnCompletion, TurnCompletionFuture, default_config_mutation,
 };
+
+use crate::model_capabilities::ModelCapabilityCache;
+use crate::model_completion::ModelArgSource;
 
 const CHILD_HISTORY_KEY_UNAVAILABLE: &str = "child agent history key is unavailable";
 const FOREIGN_PLUGIN_HOST_AGENT: &str = "agent does not belong to this plugin host";
@@ -47,7 +51,10 @@ struct Targets {
 
 pub struct AgentOrchestration {
     targets: Mutex<Targets>,
+    /// Rises whenever an agent comes with a policy.
+    registrations: AtomicU64,
     models: Arc<ArcSwapOption<Vec<ModelId>>>,
+    capabilities: Arc<ModelCapabilityCache>,
     completion: Option<TurnCompletion>,
 }
 
@@ -59,7 +66,9 @@ impl AgentOrchestration {
     pub fn new(models: Arc<ArcSwapOption<Vec<ModelId>>>) -> Self {
         Self {
             targets: Mutex::new(Targets::default()),
+            registrations: AtomicU64::new(0),
             models,
+            capabilities: Arc::default(),
             completion: None,
         }
     }
@@ -70,6 +79,12 @@ impl AgentOrchestration {
         services.register_root(root, None);
         services.select(Some(target));
         services
+    }
+
+    /// What models can do is unknown without it.
+    pub fn with_capabilities(mut self, capabilities: Arc<ModelCapabilityCache>) -> Self {
+        self.capabilities = capabilities;
+        self
     }
 
     pub fn with_completion(mut self, completion: TurnCompletion) -> Self {
@@ -98,6 +113,23 @@ impl AgentOrchestration {
             config_mutations,
             commands: None,
         });
+        self.registrations.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn registrations(&self) -> u64 {
+        self.registrations.load(Ordering::Acquire)
+    }
+
+    /// The model policies of {root} and the agents below it.
+    pub(crate) fn policies(&self, root: &AgentRef) -> Vec<(AgentId, Arc<ModelPolicy>)> {
+        let targets = self.targets.lock_unpoisoned();
+        let roots = targets.roots.iter().map(|entry| &entry.target);
+        let children = targets.children.iter().map(|entry| &entry.target);
+        roots
+            .chain(children)
+            .filter(|entry| entry.target.same_manager(root))
+            .map(|entry| (entry.target.id(), Arc::clone(&entry.template.model_policy)))
+            .collect()
     }
 
     /// Runs plugin-requested commands for {root}'s graph through {runner},
@@ -112,6 +144,23 @@ impl AgentOrchestration {
         {
             entry.commands = Some(runner);
         }
+    }
+
+    /// The models that {policy} allows. `None` before they are known.
+    pub(crate) fn model_ids(&self, policy: &ModelPolicy) -> Option<Vec<ModelId>> {
+        let models = self.models.load_full()?;
+        Some(
+            models
+                .iter()
+                .filter(|model| policy.allows(model))
+                .cloned()
+                .collect(),
+        )
+    }
+
+    pub(crate) fn complete_models(&self, agent: Option<PinnedCommandTarget>) -> ModelArgSource {
+        ModelArgSource::new(Arc::clone(&self.models), Arc::clone(&self.capabilities))
+            .for_agent(agent)
     }
 
     pub fn history_key(&self, target: &AgentRef) -> Result<String, String> {
@@ -241,6 +290,7 @@ impl OrchestrationServices for AgentOrchestration {
             history_key,
             actor_identity: actor.identity(),
         });
+        self.registrations.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -278,6 +328,7 @@ impl OrchestrationServices for AgentOrchestration {
             history_key,
             actor_identity,
         });
+        self.registrations.fetch_add(1, Ordering::Release);
         Ok(())
     }
 

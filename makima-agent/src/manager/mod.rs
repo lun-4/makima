@@ -1380,14 +1380,24 @@ impl AgentManagerHandle {
 
     /// `None` once the agent left the graph.
     pub fn input_state(&self, agent_id: AgentId) -> Option<AgentInputState> {
-        let (lifecycle, actor) = {
+        let (lifecycle, actor, open, reservation) = {
             let graph = self.lock_graph();
             let node = graph.nodes.get(&agent_id)?;
             let live = node.lifecycle == GraphLifecycle::Live && !node.detach_pending;
-            (node.lifecycle, node.actor.clone().filter(|_| live))
+            let actor = node.actor.clone().filter(|_| live);
+            let open = !graph.shutting_down
+                && actor
+                    .as_ref()
+                    .is_some_and(|actor| actor.lifecycle() == ActorLifecycle::Open);
+            (node.lifecycle, actor, open, node.reservation)
         };
         Some(AgentInputState {
             lifecycle,
+            incarnation: open.then(|| AgentIncarnation {
+                agent_id,
+                manager_generation: self.generation(),
+                reservation,
+            }),
             actor: actor.map(|actor| actor.input()),
         })
     }

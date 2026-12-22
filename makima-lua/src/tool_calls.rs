@@ -1,26 +1,60 @@
 //! Finds a finished tool call by its id, with all that a plugin needs to draw
 //! its body again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use makima_agent::journal::{SessionJournal, SessionJournalSnapshot};
-use makima_agent::session::{AnswerRouter, SessionEventPump, SessionSubscription};
+use makima_agent::permissions::PermissionManager;
+use makima_agent::session::{AnswerRouter, SessionEventPump};
+use makima_agent::tools::ToolRegistry;
 use makima_agent::{
     AgentConfig, AgentEvent, AgentId, AgentRef, HistorySnapshot, SessionMailbox, ToolOutput,
 };
 use makima_config::ToolOutputLines;
 use makima_domain::LockExt;
+use makima_protocol::session::SessionEnd;
+use makima_protocol::tool::ToolHeader;
 use makima_providers::{ContentBlock, Message, Role};
 use serde_json::Value;
 
 use crate::RestoreItem;
+use crate::orchestration::ModelCatalog;
+use crate::published::Published;
+use crate::session_commands::SessionCommands;
+use crate::session_control::SessionControl;
 
 /// A session as its worker knows it.
+#[derive(Clone)]
 pub struct SessionSource {
     pub(crate) root: AgentRef,
-    pub(crate) events: SessionSubscription,
+    pub(crate) events: Arc<SessionEventPump>,
     pub(crate) services: SessionServices,
+}
+
+/// Empty until a session stops by itself. Clones share it.
+#[derive(Clone, Default)]
+pub struct SessionEnding(Arc<Published<Option<SessionEnd>>>);
+
+impl SessionEnding {
+    pub(crate) fn set(&self, end: SessionEnd) {
+        self.0.store(Some(end));
+    }
+
+    pub(crate) fn get(&self) -> Option<SessionEnd> {
+        self.0.load().as_ref().clone()
+    }
+
+    /// Resolves once the session stopped.
+    pub(crate) async fn happened(&self) {
+        loop {
+            let changed = self.0.changed();
+            if self.0.load().is_some() {
+                return;
+            }
+            changed.await;
+        }
+    }
 }
 
 /// What a session's input and its asks need besides its agents.
@@ -32,29 +66,31 @@ pub struct SessionServices {
     pub config: AgentConfig,
     /// Where the answers to permission requests and questions go.
     pub answers: AnswerRouter,
+    /// Without one, the session counts as asking for permission.
+    pub permissions: Option<Arc<PermissionManager>>,
+    /// Without one, nobody changes what its agents run with.
+    pub control: Option<SessionControl>,
+    /// Without them, the session runs no commands.
+    pub commands: Option<SessionCommands>,
+    /// Without it, the client hears of no models.
+    pub models: Option<ModelCatalog>,
+    /// Without them, a call is headed by the name of its tool.
+    pub tools: Option<Arc<ToolRegistry>>,
+    /// Why the session stopped by itself. Without it, that is never told.
+    pub ended: Option<SessionEnding>,
 }
 
 impl SessionSource {
-    /// Subscribes at once, so no event after this call is missed.
     pub fn new(root: AgentRef, events: &Arc<SessionEventPump>) -> Self {
         Self {
             root,
-            events: events.subscribe(),
+            events: Arc::clone(events),
             services: SessionServices::default(),
         }
     }
 
     pub fn with_services(self, services: SessionServices) -> Self {
         Self { services, ..self }
-    }
-
-    /// A second reader of the same session, from the same point on.
-    pub(crate) fn again(&self) -> Self {
-        Self {
-            root: self.root.clone(),
-            events: self.events.again(),
-            services: self.services.clone(),
-        }
     }
 }
 
@@ -167,6 +203,36 @@ impl LoggedCalls {
             }
         }
     }
+}
+
+/// How the calls that {journal} has saved are headed, those of {ids} or all.
+/// Tools of plugins answer this themselves, so it can wait for Lua.
+pub(crate) fn tool_headers(
+    tools: Option<&ToolRegistry>,
+    journal: &SessionJournalSnapshot,
+    ids: Option<HashSet<String>>,
+) -> Vec<ToolHeader> {
+    let mut seen = HashSet::new();
+    journal
+        .histories
+        .values()
+        .flat_map(|history| tool_uses(&history.messages))
+        .filter(|(id, ..)| ids.as_ref().is_none_or(|ids| ids.contains(*id)))
+        .filter(|(id, ..)| seen.insert(*id))
+        .map(|(id, name, input)| {
+            let call = tools
+                .and_then(|tools| tools.get(name))
+                .and_then(|tool| tool.try_parse(input));
+            ToolHeader {
+                id: id.to_owned(),
+                text: call.as_ref().map_or_else(
+                    || name.to_owned(),
+                    |call| call.start_header().into_ready().text(),
+                ),
+                annotation: call.and_then(|call| call.start_annotation()),
+            }
+        })
+        .collect()
 }
 
 struct SavedCall<'a> {

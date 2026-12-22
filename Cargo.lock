@@ -4114,6 +4114,7 @@ dependencies = [
  "makima-providers",
  "makima-storage",
  "mlua",
+ "notify",
  "nucleo-matcher",
  "open",
  "pin-project-lite",
@@ -4293,7 +4294,6 @@ version = "0.7.0"
 dependencies = [
  "arboard",
  "arc-swap",
- "async-lock",
  "base64 0.22.1",
  "color-eyre",
  "criterion",
@@ -4316,7 +4316,6 @@ dependencies = [
  "makima-plugins",
  "makima-providers",
  "makima-storage",
- "notify",
  "nucleo",
  "nucleo-matcher",
  "open",

@@ -101,8 +101,8 @@ impl From<view::AgentView> for AgentView {
     }
 }
 
-/// The wire view next to the git branch, which it leaves out.
-pub(in crate::wire) fn wire_session_view(view: SessionView) -> (view::SessionView, Option<String>) {
+/// Leaves the git branch out, which the worker knows by itself.
+pub(in crate::wire) fn wire_session_view(view: SessionView) -> view::SessionView {
     let SessionView {
         session_id,
         focused,
@@ -114,7 +114,7 @@ pub(in crate::wire) fn wire_session_view(view: SessionView) -> (view::SessionVie
         storage,
         save_error,
         cwd,
-        branch,
+        branch: _,
         total_cost,
         chat_count,
         running_tasks,
@@ -124,34 +124,28 @@ pub(in crate::wire) fn wire_session_view(view: SessionView) -> (view::SessionVie
         closed,
     } = view;
     let agent = |id: Option<String>| id?.parse::<AgentId>().ok();
-    (
-        view::SessionView {
-            session_id,
-            focused,
-            title,
-            displayed_agent: agent(displayed_agent),
-            active_agent: agent(active_agent),
-            yolo,
-            restricted,
-            storage: storage.into(),
-            save_error,
-            cwd,
-            total_cost,
-            chat_count,
-            running_tasks,
-            tasks_key: tasks_key.into_owned(),
-            input_prefix: input_prefix.map(Into::into),
-            restoring,
-            closed,
-        },
-        branch,
-    )
+    view::SessionView {
+        session_id,
+        focused,
+        title,
+        displayed_agent: agent(displayed_agent),
+        active_agent: agent(active_agent),
+        yolo,
+        restricted,
+        storage: storage.into(),
+        save_error,
+        cwd,
+        total_cost,
+        chat_count,
+        running_tasks,
+        tasks_key: tasks_key.into_owned(),
+        input_prefix: input_prefix.map(Into::into),
+        restoring,
+        closed,
+    }
 }
 
-pub(in crate::wire) fn session_view(
-    view: view::SessionView,
-    branch: Option<String>,
-) -> SessionView {
+pub(in crate::wire) fn session_view(view: view::SessionView) -> SessionView {
     let view::SessionView {
         session_id,
         focused,
@@ -182,7 +176,7 @@ pub(in crate::wire) fn session_view(
         storage: storage.into(),
         save_error,
         cwd,
-        branch,
+        branch: None,
         total_cost,
         chat_count,
         running_tasks,

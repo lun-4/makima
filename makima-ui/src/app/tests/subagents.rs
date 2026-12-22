@@ -677,8 +677,7 @@ fn session_view_counts_running_tasks_and_names_the_cwd() {
     let view = session_view(&app);
     assert_eq!(view.running_tasks, 1, "one running subagent");
     assert_eq!(view.tasks_key, kb::TASKS.label);
-    assert_eq!(view.cwd, app.git_branch.cwd().to_string_lossy());
-    assert_eq!(view.branch.as_deref(), app.git_branch.branch());
+    assert_eq!(view.cwd, app.focused_cwd().to_string_lossy());
 
     app.update(subagent_msg(
         AgentEvent::TextDelta { text: "z".into() },
@@ -871,7 +870,7 @@ fn expired_subagent_auth_retry_does_not_fall_back() {
     );
     assert_eq!(app.pending_auth.front(), Some(&shown_key(&expired)));
     drop(expired);
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
 
     assert!(app.pending_auth.is_empty());
     assert!(root.is_empty());
@@ -1020,14 +1019,14 @@ fn child_mcp_command_preserves_full_input_while_root_busy() {
             argument_completions: vec![None],
         }])
         .unwrap();
-    app.handle_submit(Submission {
+    let actions = app.handle_submit(Submission {
         text: "/fixture-review subject".into(),
         images: vec![ImageSource::new(
             ImageMediaType::Png,
             Arc::from(TEST_IMAGE_DATA),
         )],
     });
-    assert!(app.execute_pending_commands().is_empty());
+    assert!(app.run_commands(actions).is_empty());
     let input = received_input(&rx);
     assert_eq!(input.images.len(), 1);
     assert_eq!(input.images[0].data.as_ref(), TEST_IMAGE_DATA);
@@ -1106,7 +1105,7 @@ fn tasks_selection_routes_keyboard_submission_to_child() {
     let (target, input_rx) = spawn_input_child(&mut app, TASK_ID, "research");
     app.update(Msg::Key(kb::TASKS.to_key_event()));
     app.update(Msg::Key(key(KeyCode::Down)));
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(app.selected_agent_id(), Some(target.id()));
     bind_actor_target(&app, target);
     for character in INPUT.chars() {
@@ -1115,7 +1114,7 @@ fn tasks_selection_routes_keyboard_submission_to_child() {
                 .is_empty()
         );
     }
-    assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+    assert!(app.press_enter().is_empty());
     assert_eq!(received_input(&input_rx).message, INPUT);
     assert!(app.queue.root_text_messages().is_empty());
 }
@@ -1606,7 +1605,7 @@ fn typing_in_subagent_chat_edits_input_and_submits_to_subagent() {
     app.update(Msg::Key(key(KeyCode::Char('i'))));
     assert_eq!(app.input_box.buffer.value(), "hi");
     // Enter submits to the subagent's driver queue, not the main agent.
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(received_input(&input_rx).message, "hi");
 }
 
@@ -1618,7 +1617,7 @@ fn paste_in_subagent_chat_edits_input_and_submits_to_subagent() {
     app.update(Msg::Paste("first\r\nsecond".into()));
     assert_eq!(app.input_box.buffer.value(), PASTED);
 
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(received_input(&input_rx).message, PASTED);
     assert!(app.chats[0].message_count() == 0);
 }
@@ -1751,7 +1750,11 @@ fn test_idle_splash_pulls_lua_frame() {
             );
             continue;
         };
-        let all: String = frame.rows.iter().map(|r| r.glyphs.as_str()).collect();
+        let all: String = frame
+            .iter()
+            .flat_map(|line| &line.spans)
+            .map(|span| span.text.as_str())
+            .collect();
         if all.contains("makima") {
             break all;
         }

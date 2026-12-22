@@ -1,14 +1,16 @@
-use makima_domain::LockExt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use makima_commands::{
-    ArgumentKind, CommandArguments, CommandId, CommandRegistry, CompletionCandidate,
-    CompletionInput, CompletionItem, CompletionItemNavigation, CompletionPolicy,
-    CompletionProviders, CompletionResult, CompletionSession, CompletionSnapshot,
-    CompletionSnapshotSink, MAX_COMPLETION_CANDIDATES, PositionalArgument, QuoteStyle,
-    RegistrySnapshot, ResolvedCommand, SlashClass, TargetHandle, argument_for_token,
-    classify_input, encode_completion_value, lex_strict, lex_tolerant,
+    ArgumentKind, CommandArguments, CommandMenu, CompletionInput, CompletionKey, CompletionPolicy,
+    MAX_COMPLETION_CANDIDATES, MODEL_COMMAND_NAME, MenuCommand, PositionalArgument, QuoteStyle,
+    SlashClass, argument_for_token, classify_input, encode_completion_value, lex_strict,
+    lex_tolerant,
+};
+use makima_domain::id::AgentId;
+use makima_lua::{
+    CommandMenuReader, CompleteParams, CompletionEvent, CompletionItem, CompletionUpdate,
 };
 use makima_match::{CompletionMatchOptions, completion_match};
 use nucleo::pattern::{CaseMatching, Normalization};
@@ -20,6 +22,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 
 use crate::click::{ClickTarget, CompletionGrid, HitTarget};
+use crate::components::arg_completion::{Completer, ThemeCompletion};
 use crate::components::coherent_completion::{Publication, Published};
 use crate::components::file_completion::{
     CompletionGridItem, CompletionGridState, render_completion_grid,
@@ -29,6 +32,8 @@ use crate::{
     repaint::{Cadence, Dirty},
     theme,
 };
+static NEXT_COMPLETION: AtomicU64 = AtomicU64::new(1);
+
 /// Note appended to builtin alias rows: `(Alias for /new)`.
 const ALIAS_NOTE: &str = " (Alias for ";
 #[cfg(test)]
@@ -36,14 +41,8 @@ const MATCHER_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 #[cfg(test)]
 const MATCHER_SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(1);
 
-#[cfg(test)]
-pub struct ParsedCommand {
-    pub name: String,
-    pub args: String,
-}
-
 pub struct ConfirmedCommand {
-    pub command: ResolvedCommand,
+    pub command: MenuCommand,
     pub args: String,
 }
 
@@ -57,12 +56,12 @@ pub enum CommandAction {
 }
 
 struct CommandItem {
-    command: ResolvedCommand,
+    command: MenuCommand,
     source_order: usize,
 }
 
 struct Match {
-    command: ResolvedCommand,
+    command: MenuCommand,
     indices: Vec<u32>,
 }
 
@@ -73,11 +72,15 @@ pub struct CommandPalette {
     argument_scroll_offset: usize,
     argument_grid: CompletionGridState,
     filtered: Vec<Match>,
-    registry: CommandRegistry,
-    target: TargetHandle,
-    defaults: CompletionProviders,
-    cwd: Arc<str>,
-    snapshot: RegistrySnapshot,
+    menu_reader: CommandMenuReader,
+    /// What the matcher has.
+    menu: Arc<CommandMenu>,
+    menu_revision: u64,
+    themes: Arc<ThemeCompletion>,
+    /// What completes everything else, once the session is there.
+    worker: Option<Box<dyn Completer>>,
+    /// Whose command it would be.
+    agent: Option<AgentId>,
     nucleo: Nucleo<CommandItem>,
     current_arg_count: usize,
     last_hits: Vec<HitTarget>,
@@ -87,12 +90,12 @@ pub struct CommandPalette {
     argument_kind: Option<ArgumentKind>,
     typed_argument_owned: bool,
     argument_generation: u64,
-    argument_revision: u64,
-    completion_session: Option<CompletionSession>,
-    completion_session_cwd: Option<Arc<str>>,
+    completion: Option<OpenCompletion>,
+    /// The completion whose theme is still previewed.
+    accepted_theme: Option<u64>,
     pending_arguments: Option<PendingArguments>,
     accepted_argument_input: Option<(String, usize)>,
-    accepted_argument_command: Option<ResolvedCommand>,
+    accepted_argument_command: Option<MenuCommand>,
     dismissed_argument_input: Option<(String, usize)>,
     command_publication: Published<CommandRequest, ()>,
     pending_command: Option<(u64, CommandRequest)>,
@@ -104,14 +107,13 @@ pub struct CommandPalette {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CommandRequest {
     query: String,
-    registry_generation: u64,
+    menu_revision: u64,
     argument_count: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ArgumentRequest {
-    command_id: CommandId,
-    invoked_name: Arc<str>,
+    command: Arc<str>,
     argument_index: usize,
     query: String,
     range: (usize, usize),
@@ -120,7 +122,6 @@ struct ArgumentRequest {
 
 #[derive(Clone)]
 struct ArgumentMatch {
-    candidate: Option<CompletionCandidate>,
     item: CompletionItem,
     indices: Vec<u32>,
     ranking: makima_match::CompletionRanking,
@@ -134,57 +135,26 @@ enum PaletteLifecycle {
     Cancel,
 }
 
+/// What the user completes, for as long as they stay with one command.
+struct OpenCompletion {
+    id: u64,
+    command: MenuCommand,
+}
+
 struct PendingArguments {
-    rx: flume::Receiver<CompletionResult>,
-    snapshots: Option<Arc<std::sync::Mutex<Option<CompletionSnapshot>>>>,
+    updates: flume::Receiver<CompletionUpdate>,
+    /// The latest one, when it was looked at before it was due.
+    unread: Option<CompletionUpdate>,
     generation: u64,
     key: ArgumentRequest,
-    snapshot_applied: bool,
+    shown: bool,
     last_highlighted_item: Option<CompletionItem>,
 }
 
 impl CommandPalette {
-    #[cfg(test)]
-    pub fn new(registry: CommandRegistry, target: TargetHandle) -> Self {
-        Self::with_defaults(
-            registry,
-            target,
-            CompletionProviders::default(),
-            Arc::from(""),
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_defaults(
-        registry: CommandRegistry,
-        target: TargetHandle,
-        defaults: CompletionProviders,
-        cwd: Arc<str>,
-    ) -> Self {
-        let snapshot = registry
-            .snapshot_for(&target)
-            .expect("new command target is live");
-        Self::from_snapshot(registry, target, snapshot, defaults, cwd)
-    }
-
-    pub(crate) fn prepared(
-        registry: CommandRegistry,
-        target: TargetHandle,
-        snapshot: RegistrySnapshot,
-        defaults: CompletionProviders,
-        cwd: Arc<str>,
-    ) -> Self {
-        Self::from_snapshot(registry, target, snapshot, defaults, cwd)
-    }
-
-    fn from_snapshot(
-        registry: CommandRegistry,
-        target: TargetHandle,
-        snapshot: RegistrySnapshot,
-        defaults: CompletionProviders,
-        cwd: Arc<str>,
-    ) -> Self {
-        let nucleo = Self::build_nucleo(&snapshot);
+    pub(crate) fn new(menu_reader: CommandMenuReader, themes: Arc<ThemeCompletion>) -> Self {
+        let menu = menu_reader.load();
+        let nucleo = Self::build_nucleo(&menu);
         Self {
             command_viewport: ListViewport::default(),
             command_query: String::new(),
@@ -192,11 +162,12 @@ impl CommandPalette {
             argument_scroll_offset: 0,
             argument_grid: CompletionGridState::default(),
             filtered: Vec::new(),
-            registry,
-            target,
-            defaults,
-            cwd,
-            snapshot,
+            menu_reader,
+            menu,
+            menu_revision: 0,
+            themes,
+            worker: None,
+            agent: None,
             nucleo,
             current_arg_count: 0,
             argument_items: Vec::new(),
@@ -205,9 +176,8 @@ impl CommandPalette {
             argument_kind: None,
             typed_argument_owned: false,
             argument_generation: 0,
-            argument_revision: 0,
-            completion_session: None,
-            completion_session_cwd: None,
+            completion: None,
+            accepted_theme: None,
             pending_arguments: None,
             accepted_argument_input: None,
             accepted_argument_command: None,
@@ -221,17 +191,17 @@ impl CommandPalette {
         }
     }
 
-    fn build_nucleo(snapshot: &RegistrySnapshot) -> Nucleo<CommandItem> {
+    fn build_nucleo(menu: &CommandMenu) -> Nucleo<CommandItem> {
         let mut nucleo = Nucleo::new(Config::DEFAULT, Arc::new(|| {}), None, 1);
         let injector = nucleo.injector();
-        for (source_order, command) in snapshot.commands().iter().enumerate() {
+        for (source_order, command) in menu.commands.iter().enumerate() {
             injector.push(
                 CommandItem {
                     command: command.clone(),
                     source_order,
                 },
                 |item, cols| {
-                    cols[0] = Utf32String::from(item.command.invoked_name());
+                    cols[0] = Utf32String::from(&*item.command.name);
                 },
             );
         }
@@ -321,7 +291,7 @@ impl CommandPalette {
             }
             KeyCode::Esc => {
                 if self.argument_range.is_some()
-                    || self.completion_session.is_some()
+                    || self.completion.is_some()
                     || self.typed_argument_owned
                 {
                     let dismissed_start = self.active_argument_start;
@@ -354,10 +324,9 @@ impl CommandPalette {
                     .argument_range
                     .zip(self.argument_items.get(self.argument_selection()).cloned())
                 {
-                    if item.candidate.as_ref().is_some_and(|candidate| {
-                        candidate.navigation() == CompletionItemNavigation::Directory
-                    }) && (key.code == KeyCode::Tab
-                        || self.active_argument_kind() == Some(ArgumentKind::File))
+                    if item.item.descend
+                        && (key.code == KeyCode::Tab
+                            || self.active_argument_kind() == Some(ArgumentKind::File))
                     {
                         return self.advance_argument(input, range, &item);
                     }
@@ -370,7 +339,7 @@ impl CommandPalette {
                     if self.argument_range.is_none()
                         && let Some(command) = self.confirm_command_name(input)
                     {
-                        let name = command.command.invoked_name().to_owned();
+                        let name = command.command.name.to_string();
                         let text = if command_has_args(&command.command) {
                             format!("{name} ")
                         } else {
@@ -393,15 +362,13 @@ impl CommandPalette {
                     else {
                         return CommandAction::Consumed;
                     };
-                    if item.candidate.as_ref().is_some_and(|candidate| {
-                        candidate.navigation() == CompletionItemNavigation::Directory
-                    }) {
+                    if item.item.descend {
                         return self.advance_argument(input, range, &item);
                     }
                     return self.accept_argument(input, range, &item, true);
                 }
                 if let Some(item) = self.filtered.get(self.command_viewport.selected) {
-                    let name = item.command.invoked_name().to_string();
+                    let name = item.command.name.to_string();
                     let text = if self.item_has_args(item) {
                         format!("{name} ")
                     } else {
@@ -425,10 +392,10 @@ impl CommandPalette {
             && (self.command_publication.is_pending()
                 || !self.filtered.is_empty()
                 || !self.argument_items.is_empty()
-                || self.completion_session.is_some())
+                || self.completion.is_some())
     }
 
-    pub(crate) fn selected_command(&self) -> Option<ResolvedCommand> {
+    pub(crate) fn selected_command(&self) -> Option<MenuCommand> {
         self.filtered
             .get(self.command_viewport.selected)
             .map(|item| item.command.clone())
@@ -443,7 +410,7 @@ impl CommandPalette {
         if !typed {
             return None;
         }
-        let schema = command.spec().arguments.positional()?;
+        let schema = command.arguments.positional()?;
         let (start, end, _, index) = typed_argument_at_cursor(input, cursor, schema)?;
         let kind = schema[index].kind.clone();
         if !matches!(kind, ArgumentKind::File | ArgumentKind::Directory) {
@@ -460,13 +427,12 @@ impl CommandPalette {
             return None;
         };
         let name = command_input.split_whitespace().next()?;
-        let command = self.registry.resolve_for(&self.target, name).ok()?;
-        let spec = command.spec();
+        let command = self.resolve(name)?;
         let args = command_args(input);
         let hint = if args.trim().is_empty() {
-            spec.argument_hint()
+            command.argument_hint
         } else {
-            spec.arguments.pending_hint(args)
+            command.arguments.pending_hint(args)
         }?;
         Some(if input.ends_with(char::is_whitespace) {
             hint.to_string()
@@ -475,7 +441,11 @@ impl CommandPalette {
         })
     }
 
-    fn argument_command(&self, input: &str) -> Option<(ResolvedCommand, bool)> {
+    fn resolve(&self, spelling: &str) -> Option<MenuCommand> {
+        self.menu_reader.load().resolve(spelling).cloned()
+    }
+
+    fn argument_command(&self, input: &str) -> Option<(MenuCommand, bool)> {
         let SlashClass::Command(input) = classify_input(input) else {
             return None;
         };
@@ -484,13 +454,9 @@ impl CommandPalette {
             .split_whitespace()
             .next()
             .unwrap_or_default();
-        let exact = self
-            .registry
-            .resolve_for(&self.target, &format!("/{command_name}"))
-            .ok();
-        exact
+        self.resolve(&format!("/{command_name}"))
             .map(|command| {
-                let typed = command.spec().arguments.positional().is_some();
+                let typed = command.arguments.positional().is_some();
                 (command, typed)
             })
             .or_else(|| self.selected_command().map(|command| (command, false)))
@@ -502,8 +468,8 @@ impl CommandPalette {
     }
 
     #[cfg(test)]
-    pub(crate) fn completion_session_id(&self) -> Option<makima_commands::CompletionSessionId> {
-        self.completion_session.as_ref().map(CompletionSession::id)
+    pub(crate) fn completion_id(&self) -> Option<u64> {
+        self.completion.as_ref().map(|open| open.id)
     }
 
     #[cfg(test)]
@@ -519,11 +485,11 @@ impl CommandPalette {
         self.active_argument_start = Some(0);
         self.argument_items = (0..count)
             .map(|index| ArgumentMatch {
-                candidate: None,
                 item: CompletionItem {
-                    label: format!("item-{index}").into(),
-                    insertion: format!("item-{index}").into(),
+                    label: format!("item-{index}"),
+                    insertion: format!("item-{index}"),
                     description: None,
+                    descend: false,
                 },
                 indices: Vec::new(),
                 ranking: completion_match(
@@ -546,7 +512,7 @@ impl CommandPalette {
     /// Select a specific argument item (test seam; `argument_items` are
     /// refiltered on every poll, so tests must target the current rows).
     #[cfg(test)]
-    pub(crate) fn select_for_test(&mut self, item: &makima_commands::CompletionItem) {
+    pub(crate) fn select_for_test(&mut self, item: &CompletionItem) {
         self.argument_selected = self
             .argument_items
             .iter()
@@ -610,14 +576,7 @@ impl CommandPalette {
         }
         self.argument_publication.commit_sync(
             ArgumentRequest {
-                command_id: self.filtered[self.command_viewport.selected]
-                    .command
-                    .command_id(),
-                invoked_name: Arc::from(
-                    self.filtered[self.command_viewport.selected]
-                        .command
-                        .invoked_name(),
-                ),
+                command: Arc::clone(&self.filtered[self.command_viewport.selected].command.name),
                 argument_index: 0,
                 query: String::new(),
                 range,
@@ -643,11 +602,11 @@ impl CommandPalette {
                 .unwrap()
                 .ranking;
                 ArgumentMatch {
-                    candidate: None,
                     item: CompletionItem {
-                        label: Arc::from(item.label),
-                        insertion: Arc::from(item.insertion),
-                        description: item.description.map(Arc::from),
+                        label: item.label,
+                        insertion: item.insertion,
+                        description: item.description,
+                        descend: false,
                     },
                     indices: Vec::new(),
                     ranking,
@@ -676,7 +635,6 @@ impl CommandPalette {
         };
         let argument_at_cursor = if typed {
             command
-                .spec()
                 .arguments
                 .positional()
                 .and_then(|schema| typed_argument_at_cursor(input, cursor, schema))
@@ -706,10 +664,16 @@ impl CommandPalette {
         let arguments = command_args(input);
         let arguments_start = input.len() - arguments.len();
         let schema = typed
-            .then(|| command.spec().arguments.positional())
+            .then(|| command.arguments.positional())
             .flatten()
             .unwrap_or_default();
-        let completion_input = CompletionInput {
+        let CompletionInput {
+            arguments: _,
+            argument,
+            argument_index: index,
+            argument_range,
+            mode: _,
+        } = CompletionInput {
             arguments: Arc::from(arguments),
             argument: Arc::from(argument.as_str()),
             argument_index: index,
@@ -717,17 +681,15 @@ impl CommandPalette {
             mode: Arc::from(mode),
         }
         .normalized(schema, cursor - arguments_start);
-        let Some(range) = completion_input.argument_range.as_ref() else {
+        let Some(range) = argument_range else {
             self.cancel_arguments();
             return abandoned;
         };
         let (start, end) = (range.start + arguments_start, range.end + arguments_start);
-        let argument = completion_input.argument.to_string();
-        let index = completion_input.argument_index;
         self.typed_argument_owned = typed;
         self.active_argument_start = Some(start);
         let descriptor = typed
-            .then(|| command.spec().arguments.positional())
+            .then(|| command.arguments.positional())
             .flatten()
             .and_then(|schema| schema.get(index));
         self.argument_kind = descriptor.map(|argument| argument.kind.clone());
@@ -741,65 +703,79 @@ impl CommandPalette {
             return abandoned;
         }
         let request_key = ArgumentRequest {
-            command_id: command.command_id(),
-            invoked_name: Arc::from(command.invoked_name()),
+            command: Arc::clone(&command.name),
             argument_index: index,
-            query: argument.clone(),
+            query: argument.to_string(),
             range: (start, end),
             mode: mode.to_owned(),
         };
         self.argument_generation = self.argument_publication.begin(request_key.clone());
-        let same_session = self.completion_session.as_ref().is_some_and(|session| {
-            session.command().command_id() == command.command_id()
-                && session.command().invoked_name() == command.invoked_name()
-                && self.completion_session_cwd.as_deref() == Some(self.cwd.as_ref())
-        });
-        if !same_session {
-            self.notify_lifecycle(PaletteLifecycle::Cancel);
-            self.argument_revision = 0;
-            self.completion_session = self
-                .registry
-                .open_completion_with_defaults(
-                    command,
-                    self.target.id(),
-                    self.defaults.clone(),
-                    Arc::clone(&self.cwd),
-                )
-                .ok();
-            self.completion_session_cwd = self
-                .completion_session
-                .as_ref()
-                .map(|_| Arc::clone(&self.cwd));
+        let open = self.completion.take_if(|open| open.command != command);
+        if let Some(open) = open {
+            self.tell(&open, CompletionEvent::Cancel);
         }
-        let Some(session) = self.completion_session.clone() else {
+        let open = self.completion.get_or_insert_with(|| OpenCompletion {
+            id: NEXT_COMPLETION.fetch_add(1, Ordering::Relaxed),
+            command: command.clone(),
+        });
+        let question = CompleteParams {
+            session_id: String::new(),
+            completion: open.id,
+            question: self.argument_generation,
+            agent: self.agent,
+            name: command.name.to_string(),
+            arguments: arguments.to_owned(),
+            argument: argument.to_string(),
+            index,
+            range,
+            mode: mode.to_owned(),
+        };
+        let Some(completer) = self.completer(&command) else {
             self.argument_publication.clear();
             self.argument_items.clear();
             self.argument_range = None;
             self.argument_grid.reset();
             return abandoned;
         };
-        let (tx, rx) = flume::bounded(1);
-        let latest_snapshot = Arc::new(std::sync::Mutex::new(None::<CompletionSnapshot>));
-        let sink_snapshot = Arc::clone(&latest_snapshot);
-        let request = session.complete_input_with_sink(
-            completion_input,
-            Some(CompletionSnapshotSink::new(move |snapshot| {
-                *sink_snapshot.lock_unpoisoned() = Some(snapshot);
-            })),
-        );
-        smol::spawn(async move {
-            let _ = tx.send_async(request.await).await;
-        })
-        .detach();
         self.pending_arguments = Some(PendingArguments {
-            rx,
-            snapshots: Some(latest_snapshot),
+            updates: completer.ask(question),
+            unread: None,
             generation: self.argument_generation,
             key: request_key,
-            snapshot_applied: false,
+            shown: false,
             last_highlighted_item: None,
         });
         abandoned
+    }
+
+    fn completer(&self, command: &MenuCommand) -> Option<&dyn Completer> {
+        match command.frontend_completion {
+            Some(CompletionKey::Theme) => Some(&*self.themes),
+            None => self.worker.as_deref(),
+        }
+    }
+
+    fn tell(&self, open: &OpenCompletion, event: CompletionEvent) {
+        if let Some(completer) = self.completer(&open.command) {
+            completer.tell(open.id, event);
+        }
+    }
+
+    /// The latest update nobody has looked at, and whether more can come.
+    fn read_updates(&self, pending: &mut PendingArguments) -> bool {
+        let completer = self
+            .completion
+            .as_ref()
+            .and_then(|open| self.completer(&open.command));
+        let Some(completer) = completer else {
+            return false;
+        };
+        loop {
+            match completer.poll(&pending.updates) {
+                Ok(update) => pending.unread = Some(update),
+                Err(error) => return error == flume::TryRecvError::Empty,
+            }
+        }
     }
 
     fn poll_argument_response(&mut self) -> Dirty {
@@ -809,84 +785,63 @@ impl CommandPalette {
         if pending.generation != self.argument_generation {
             return Dirty::NO;
         }
-        let mut dirty = Dirty::NO;
-        if let Some(latest) = pending
-            .snapshots
-            .as_deref()
-            .and_then(|slab| slab.lock_unpoisoned().take())
-            && latest.revision >= self.argument_revision
-        {
-            let publication = if self.argument_publication.is_pending() {
-                self.argument_publication
-                    .commit(pending.generation, pending.key.clone(), ())
-            } else {
-                self.argument_publication.stream(pending.key.clone(), ())
-            };
-            if publication != Publication::Wait {
-                dirty |= self.apply_completion_items(
-                    &pending.key.query,
-                    pending.key.range,
-                    latest.candidates,
-                    pending.snapshot_applied,
-                    &mut pending.last_highlighted_item,
-                );
-                self.argument_revision = latest.revision;
-                pending.snapshot_applied = true;
-            }
-        }
-        let result = match pending.rx.try_recv() {
-            Ok(result) => result,
-            Err(flume::TryRecvError::Disconnected) => {
-                return if dirty == Dirty::YES {
-                    dirty
-                } else {
-                    self.finish_empty_arguments(pending);
-                    Dirty::YES
-                };
-            }
-            Err(flume::TryRecvError::Empty) => {
+        let open = self.read_updates(&mut pending);
+        let Some(update) = pending.unread.take() else {
+            if open {
                 self.pending_arguments = Some(pending);
-                return dirty;
+                return Dirty::NO;
             }
+            self.finish_empty_arguments(&pending);
+            return Dirty::YES;
         };
-        match result {
-            CompletionResult::Items(items) => {
-                let publication = if self.argument_publication.is_pending() {
-                    self.argument_publication
-                        .commit(pending.generation, pending.key.clone(), ())
-                } else {
-                    self.argument_publication.stream(pending.key.clone(), ())
-                };
-                if publication == Publication::Wait {
-                    return dirty;
-                }
-                dirty |= self.apply_completion_items(
-                    &pending.key.query,
-                    pending.key.range,
-                    items,
-                    pending.snapshot_applied,
-                    &mut pending.last_highlighted_item,
-                );
-                dirty
-            }
-            CompletionResult::Stale | CompletionResult::Cancelled => {
-                self.finish_empty_arguments(pending);
-                Dirty::YES
-            }
+        let publication = if self.argument_publication.is_pending() {
+            self.argument_publication
+                .commit(pending.generation, pending.key.clone(), ())
+        } else {
+            self.argument_publication.stream(pending.key.clone(), ())
+        };
+        let mut dirty = Dirty::NO;
+        if publication != Publication::Wait {
+            dirty = self.apply_completion_items(
+                &pending.key.query,
+                pending.key.range,
+                update.items,
+                pending.shown,
+                &mut pending.last_highlighted_item,
+            );
+            pending.shown = true;
         }
+        if !update.finished {
+            self.pending_arguments = Some(pending);
+        }
+        dirty
+    }
+
+    /// Whether {item} can still be chosen. A newer update may be there that
+    /// the user has not seen.
+    fn offers(&mut self, item: &CompletionItem) -> bool {
+        let Some(mut pending) = self.pending_arguments.take() else {
+            return true;
+        };
+        self.read_updates(&mut pending);
+        let offers = pending
+            .unread
+            .as_ref()
+            .is_none_or(|update| update.items.contains(item));
+        self.pending_arguments = Some(pending);
+        offers
     }
 
     fn apply_completion_items(
         &mut self,
         query: &str,
         range: (usize, usize),
-        items: Vec<CompletionCandidate>,
+        items: Vec<CompletionItem>,
         preserve_selection: bool,
         last_highlighted_item: &mut Option<CompletionItem>,
     ) -> Dirty {
         let mut matches = Vec::new();
-        for (order, candidate) in items.into_iter().enumerate() {
-            let item = candidate.item().clone();
+        for (order, item) in items.into_iter().enumerate() {
             let Some(matched) = completion_match(
                 query,
                 &item.label,
@@ -898,7 +853,6 @@ impl CommandPalette {
                 continue;
             };
             matches.push(ArgumentMatch {
-                candidate: Some(candidate),
                 item,
                 indices: matched.indices,
                 ranking: matched.ranking,
@@ -967,9 +921,10 @@ impl CommandPalette {
             argument_quote_style(input, range),
         );
         let mut text = self.replace_argument(input, &edit.text);
-        if !self.notify_lifecycle(PaletteLifecycle::Accept) {
+        if !self.offers(&item.item) {
             return CommandAction::Consumed;
         }
+        self.notify_lifecycle(PaletteLifecycle::Accept);
         let typed_command = self
             .typed_argument_owned
             .then(|| self.argument_command(input).map(|(command, _)| command))
@@ -980,7 +935,7 @@ impl CommandPalette {
             && self.argument_kind != Some(ArgumentKind::Model)
             && let Some(request) = self.argument_publication.key()
             && let Some(command) = &typed_command
-            && let Some(schema) = command.spec().arguments.positional()
+            && let Some(schema) = command.arguments.positional()
             && request.argument_index + 1 < schema.len()
         {
             text.push(' ');
@@ -1015,13 +970,7 @@ impl CommandPalette {
         range: (usize, usize),
         item: &ArgumentMatch,
     ) -> CommandAction {
-        let Some(candidate) = item.candidate.as_ref() else {
-            return CommandAction::Consumed;
-        };
-        let Some(session) = self.completion_session.as_ref() else {
-            return CommandAction::Consumed;
-        };
-        if session.validate(candidate).is_err() {
+        if self.completion.is_none() || !self.offers(&item.item) {
             return CommandAction::Consumed;
         }
         let edit = encode_completion_value(
@@ -1058,7 +1007,7 @@ impl CommandPalette {
         }
     }
 
-    fn finish_empty_arguments(&mut self, pending: PendingArguments) {
+    fn finish_empty_arguments(&mut self, pending: &PendingArguments) {
         if self
             .argument_publication
             .clear_request(pending.generation, &pending.key)
@@ -1081,40 +1030,38 @@ impl CommandPalette {
         self.notify_lifecycle(PaletteLifecycle::Highlight);
     }
 
-    fn notify_lifecycle(&mut self, event: PaletteLifecycle) -> bool {
-        let Some(session) = &self.completion_session else {
-            return true;
+    fn notify_lifecycle(&mut self, event: PaletteLifecycle) {
+        let Some(open) = self.completion.take() else {
+            return;
         };
-        let selected = self.argument_selection();
-        match event {
-            PaletteLifecycle::Highlight => {
-                if let Some(candidate) = self
-                    .argument_items
-                    .get(selected)
-                    .and_then(|item| item.candidate.as_ref())
-                {
-                    let _ = session.highlight(candidate);
+        let selected = self
+            .argument_items
+            .get(self.argument_selection())
+            .map(|item| item.item.clone());
+        match (event, selected) {
+            (PaletteLifecycle::Highlight, selected) => {
+                if let Some(item) = selected {
+                    self.tell(&open, CompletionEvent::Highlight { item });
                 }
+                self.completion = Some(open);
             }
-            PaletteLifecycle::Accept => {
-                if let Some(candidate) = self
-                    .argument_items
-                    .get(selected)
-                    .and_then(|item| item.candidate.clone())
-                    && session.accept(candidate).is_err()
-                {
-                    return false;
+            (PaletteLifecycle::Accept, Some(item)) => {
+                if open.command.frontend_completion == Some(CompletionKey::Theme) {
+                    self.accepted_theme = Some(open.id);
                 }
-                self.completion_session = None;
-                self.completion_session_cwd = None;
+                self.tell(&open, CompletionEvent::Accept { item });
             }
-            PaletteLifecycle::Cancel => {
-                let _ = session.cancel();
-                self.completion_session = None;
-                self.completion_session_cwd = None;
+            (PaletteLifecycle::Accept, None) | (PaletteLifecycle::Cancel, _) => {
+                self.tell(&open, CompletionEvent::Cancel);
             }
         }
-        true
+    }
+
+    /// Keeps the theme whose name was accepted, or goes back to the one before.
+    pub(crate) fn finish_theme_preview(&mut self, commit: bool) {
+        if let Some(completion) = self.accepted_theme.take() {
+            self.themes.finish(completion, commit);
+        }
     }
 
     fn reset_argument_state(&mut self) {
@@ -1141,7 +1088,7 @@ impl CommandPalette {
         };
         if self
             .argument_command(&input)
-            .is_some_and(|(command, _)| command.spec().name.as_ref() == "/model")
+            .is_some_and(|(command, _)| *command.canonical == *MODEL_COMMAND_NAME)
         {
             self.cancel_arguments();
             self.sync_arguments(&input, cursor, &mode);
@@ -1155,19 +1102,21 @@ impl CommandPalette {
         format!("{}{}{}", &input[..start], replacement, &input[end..])
     }
 
-    pub(crate) fn set_cwd(&mut self, cwd: Arc<str>) {
-        self.cwd = cwd;
+    pub(crate) fn set_agent(&mut self, agent: Option<AgentId>) {
+        self.agent = agent;
+    }
+
+    pub(crate) fn connect(&mut self, worker: impl Completer + 'static) {
+        self.worker = Some(Box::new(worker));
     }
 
     pub fn sync(&mut self, input: &str) -> Dirty {
-        let Ok(snapshot) = self.registry.snapshot_for(&self.target) else {
-            self.close();
-            return Dirty::YES;
-        };
-        let registry_changed = snapshot.generation() != self.snapshot.generation();
-        if registry_changed {
-            self.snapshot = snapshot;
-            self.nucleo = Self::build_nucleo(&self.snapshot);
+        let menu = self.menu_reader.load();
+        let menu_changed = !Arc::ptr_eq(&menu, &self.menu) && menu != self.menu;
+        if menu_changed {
+            self.nucleo = Self::build_nucleo(&menu);
+            self.menu_revision += 1;
+            self.menu = menu;
         }
         let SlashClass::Command(trimmed) = classify_input(input) else {
             self.filtered.clear();
@@ -1187,23 +1136,21 @@ impl CommandPalette {
             parts.len().saturating_sub(1)
         };
         let argument_count = self
-            .registry
-            .resolve_for(&self.target, &format!("/{cmd_word}"))
-            .ok()
-            .filter(|command| matches!(command.spec().arguments, CommandArguments::Positional(_)))
+            .resolve(&format!("/{cmd_word}"))
+            .filter(|command| matches!(command.arguments, CommandArguments::Positional(_)))
             .and_then(|_| lex_tolerant(command_args(input)).ok())
             .map_or(whitespace_argument_count, |tokens| {
                 tokens.len() + usize::from(command_args(input).ends_with(char::is_whitespace))
             });
         let request = CommandRequest {
             query: cmd_word.to_owned(),
-            registry_generation: self.snapshot.generation(),
+            menu_revision: self.menu_revision,
             argument_count,
         };
-        if !registry_changed
+        if !menu_changed
             && self.command_publication.can_accept()
             && self.command_query == request.query
-            && request.registry_generation == self.snapshot.generation()
+            && request.menu_revision == self.menu_revision
         {
             if self.current_arg_count != request.argument_count {
                 self.current_arg_count = request.argument_count;
@@ -1217,12 +1164,7 @@ impl CommandPalette {
             .pending_command
             .as_ref()
             .is_some_and(|(_, pending)| pending.query == request.query);
-        if pending_same_query
-            && self
-                .registry
-                .resolve_for(&self.target, &format!("/{cmd_word}"))
-                .is_ok()
-        {
+        if pending_same_query && self.resolve(&format!("/{cmd_word}")).is_some() {
             self.pending_command = None;
             self.command_publication.commit_sync(request.clone(), ());
             self.current_arg_count = request.argument_count;
@@ -1314,14 +1256,12 @@ impl CommandPalette {
         for item in snapshot.matched_items(0..count) {
             let cmd_item = &item.data;
 
-            if let CommandArguments::Positional(arguments) = &cmd_item.command.spec().arguments
+            if let CommandArguments::Positional(arguments) = &cmd_item.command.arguments
                 && !positional_accepts(arguments, self.current_arg_count)
             {
                 continue;
             }
-            let Some(completion) =
-                completion_match(query, cmd_item.command.invoked_name(), options)
-            else {
+            let Some(completion) = completion_match(query, &cmd_item.command.name, options) else {
                 continue;
             };
             matches.push((cmd_item.source_order, cmd_item.command.clone(), completion));
@@ -1335,8 +1275,8 @@ impl CommandPalette {
                     0,
                     *left_order,
                     *right_order,
-                    left.invoked_name(),
-                    right.invoked_name(),
+                    &left.name,
+                    &right.name,
                 )
             },
         );
@@ -1409,12 +1349,11 @@ impl CommandPalette {
     }
 
     fn item_description<'a>(&self, item: &'a Match) -> &'a str {
-        &item.command.spec().docs.summary
+        &item.command.summary
     }
 
     fn alias_target<'a>(&self, item: &'a Match) -> Option<&'a str> {
-        (item.command.invoked_name() != item.command.spec().name.as_ref())
-            .then_some(item.command.spec().name.as_ref())
+        (item.command.name != item.command.canonical).then_some(&*item.command.canonical)
     }
 
     /// Description as rendered, with the alias note appended for alias rows.
@@ -1464,10 +1403,11 @@ impl CommandPalette {
     }
 
     fn confirm_exact(&self, input: &str) -> Option<ConfirmedCommand> {
-        let resolved = self.registry.resolve_input_for(&self.target, input).ok()?;
+        let menu = self.menu_reader.load();
+        let (command, args) = menu.resolve_input(input)?;
         Some(ConfirmedCommand {
-            command: resolved.command,
-            args: resolved.arguments.trim().to_owned(),
+            command: command.clone(),
+            args: args.to_owned(),
         })
     }
 
@@ -1480,7 +1420,7 @@ impl CommandPalette {
             return None;
         }
         let name = &input[..name_end];
-        let command = self.registry.resolve_for(&self.target, name).ok()?;
+        let command = self.resolve(name)?;
         Some(ConfirmedCommand {
             command,
             args: String::new(),
@@ -1558,7 +1498,7 @@ impl CommandPalette {
         const GAP: usize = 2;
         let max_name = filtered
             .iter()
-            .map(|item| item.command.invoked_name().len())
+            .map(|item| item.command.name.len())
             .max()
             .unwrap_or(0);
         let max_desc = filtered
@@ -1583,7 +1523,7 @@ impl CommandPalette {
             .skip(offset)
             .take(visible_rows)
             .map(|(i, m)| {
-                let name = m.command.invoked_name().to_string();
+                let name = m.command.name.to_string();
                 let selected = i == self.command_viewport.selected;
                 let name_pad = max_name - name.len() + GAP;
 
@@ -1796,8 +1736,8 @@ fn argument_visible_rows(
         .min(fraction_rows.max(1))
 }
 
-fn command_has_args(command: &ResolvedCommand) -> bool {
-    match &command.spec().arguments {
+fn command_has_args(command: &MenuCommand) -> bool {
+    match &command.arguments {
         CommandArguments::Positional(arguments) => !arguments.is_empty(),
         CommandArguments::Raw { .. } => true,
     }
@@ -1918,14 +1858,17 @@ mod tests {
         CommandRegistry, CommandSpec, CompletionContext, CompletionError, CompletionItem,
         CompletionItemNavigation, CompletionKind, CompletionPolicy, CompletionProviders,
         CompletionPublisher, HostResponse, PositionalArgument, Producer, ProducerPrecedence,
-        QuoteStyle, Registration, TargetCapabilities, encode_completion_value,
+        QuoteStyle, Registration, TargetCapabilities, TargetHandle, encode_completion_value,
     };
     use makima_config::DEFAULT_AUTOCOMPLETE_HEIGHT;
+    use makima_lua::CommandMenuReader;
     use ratatui::Terminal;
     use ratatui::buffer::{Buffer, Cell};
 
-    use crate::repaint::Cadence;
-    use crate::theme;
+    use crate::components::arg_completion::ThemeCompletion;
+    use crate::components::arg_completion::test_support::RegistryCompleter;
+    use crate::repaint::{Cadence, Dirty};
+    use crate::theme::{self, InMemoryThemesProvider};
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
     use test_case::test_case;
@@ -2021,20 +1964,33 @@ mod tests {
         }
     }
 
-    /// Parks on the completion's own reply channel instead of spinning; the
-    /// reply is queued back so `poll_arguments` applies it as it would live.
+    fn registry_palette(
+        registry: CommandRegistry,
+        target: TargetHandle,
+        defaults: CompletionProviders,
+    ) -> CommandPalette {
+        let themes = ThemeCompletion::new(Arc::new(InMemoryThemesProvider::bundled()));
+        let menu = CommandMenuReader::of(registry.clone());
+        let mut palette = CommandPalette::new(menu, Arc::new(themes));
+        palette.connect(RegistryCompleter::new(
+            registry,
+            target,
+            defaults,
+            Arc::from(""),
+        ));
+        palette
+    }
+
     fn settle_arguments(palette: &mut CommandPalette) {
-        while let Some(pending) = palette.pending_arguments.as_mut() {
-            let (reply_tx, reply_rx) = flume::bounded(1);
-            match pending.rx.recv_timeout(MATCHER_SETTLE_TIMEOUT) {
-                Ok(result) => reply_tx.send(result).unwrap(),
-                Err(flume::RecvTimeoutError::Disconnected) => {}
-                Err(flume::RecvTimeoutError::Timeout) => {
-                    panic!("argument completion did not settle")
-                }
+        let deadline = std::time::Instant::now() + MATCHER_SETTLE_TIMEOUT;
+        while palette.pending_arguments.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "argument completion did not settle"
+            );
+            if palette.poll_arguments() == Dirty::NO {
+                std::thread::sleep(MATCHER_SETTLE_POLL);
             }
-            pending.rx = reply_rx;
-            let _ = palette.poll_arguments();
         }
     }
 
@@ -2082,7 +2038,7 @@ mod tests {
         ship.argument_completions = vec![None, None];
         producer.replace(vec![ship]).unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        let mut palette = CommandPalette::new(registry, target);
+        let mut palette = registry_palette(registry, target, CompletionProviders::default());
         palette.sync_arguments(input, input.len(), "insert");
         settle_arguments(&mut palette);
         let action = palette.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), input);
@@ -2117,7 +2073,7 @@ mod tests {
         prompt.spec.docs.argument_hint = Some(Arc::from("<topic> [style]"));
         producer.replace(vec![deploy, read, prompt]).unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        let palette = CommandPalette::new(registry, target);
+        let palette = registry_palette(registry, target, CompletionProviders::default());
         assert_eq!(palette.argument_ghost(input).as_deref(), expected);
     }
 
@@ -2133,6 +2089,11 @@ mod tests {
     }
 
     fn gated_directory_palette_with_policy(policy: CompletionPolicy) -> GatedPalette {
+        let (palette, _) = gated_directory_palette_of(policy);
+        palette
+    }
+
+    fn gated_directory_palette_of(policy: CompletionPolicy) -> (GatedPalette, Producer) {
         let (started_tx, started_rx) = mpsc::sync_channel(1);
         let (release_tx, release_rx) = mpsc::sync_channel(1);
         let events = Arc::default();
@@ -2169,13 +2130,13 @@ mod tests {
             ])
             .unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        let mut palette = CommandPalette::new(registry, target);
+        let mut palette = registry_palette(registry, target, CompletionProviders::default());
         let timeout = u64::try_from(MATCHER_SETTLE_TIMEOUT.as_millis()).unwrap();
         assert!(
             !palette.nucleo.tick(timeout).running,
             "command matcher did not settle"
         );
-        (palette, started_rx, release_tx, events)
+        ((palette, started_rx, release_tx, events), producer)
     }
 
     #[test_case("/cd missing ", "/cd missing ".len(); "trailing_space")]
@@ -2187,10 +2148,7 @@ mod tests {
         let _ = palette.sync("/cd");
         settle(&mut palette);
         palette.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), "/cd");
-        assert_eq!(
-            palette.selected_command().unwrap().invoked_name(),
-            "/cdebug"
-        );
+        assert_eq!(palette.selected_command().unwrap().name.as_ref(), "/cdebug");
 
         let _ = palette.sync(input);
         settle(&mut palette);
@@ -2198,7 +2156,7 @@ mod tests {
 
         assert!(matches!(
             palette.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), input),
-            CommandAction::Execute(command) if command.command.invoked_name() == "/cd"
+            CommandAction::Execute(command) if command.command.name.as_ref() == "/cd"
         ));
     }
 
@@ -2241,14 +2199,11 @@ mod tests {
             ])
             .unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        let mut palette = CommandPalette::new(registry, target);
+        let mut palette = registry_palette(registry, target, CompletionProviders::default());
         let _ = palette.sync("/cd");
         settle(&mut palette);
         palette.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), "/cd");
-        assert_eq!(
-            palette.selected_command().unwrap().invoked_name(),
-            "/cdebug"
-        );
+        assert_eq!(palette.selected_command().unwrap().name.as_ref(), "/cdebug");
         let input = format!("/cd {typed_argument}");
         palette.sync_arguments(&input, input.len(), "insert");
         settle_arguments(&mut palette);
@@ -2257,7 +2212,7 @@ mod tests {
         if exact {
             assert!(matches!(
                 action,
-                CommandAction::Execute(command) if command.command.invoked_name() == "/cd"
+                CommandAction::Execute(command) if command.command.name.as_ref() == "/cd"
             ));
             return;
         }
@@ -2269,7 +2224,7 @@ mod tests {
         };
         assert!(matches!(
             palette.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &text),
-            CommandAction::Execute(command) if command.command.invoked_name() == "/cd"
+            CommandAction::Execute(command) if command.command.name.as_ref() == "/cd"
         ));
     }
 
@@ -2289,7 +2244,7 @@ mod tests {
         ));
         assert!(matches!(
             palette.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), input),
-            CommandAction::Execute(command) if command.command.invoked_name() == "/cd"
+            CommandAction::Execute(command) if command.command.name.as_ref() == "/cd"
         ));
     }
 
@@ -2307,7 +2262,7 @@ mod tests {
         ));
         assert!(matches!(
             palette.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), input),
-            CommandAction::Execute(command) if command.command.invoked_name() == "/cd"
+            CommandAction::Execute(command) if command.command.name.as_ref() == "/cd"
         ));
     }
 
@@ -2421,13 +2376,14 @@ mod tests {
             }])
             .unwrap();
         let _ = palette.poll_arguments();
-        assert_eq!(palette.argument_match_items()[0].label.as_ref(), "match");
+        assert_eq!(palette.argument_match_items()[0].label.as_str(), "match");
         release.send(()).unwrap();
     }
 
     #[test]
     fn cancelled_incremental_completion_clears_visible_rows() {
-        let (mut palette, started, release, _) = gated_directory_palette();
+        let ((mut palette, started, release, _), producer) =
+            gated_directory_palette_of(CompletionPolicy::Replace);
         let input = "/cd ";
         palette.sync_arguments(input, input.len(), "insert");
         let publisher = started.recv().unwrap();
@@ -2439,15 +2395,10 @@ mod tests {
             }])
             .unwrap();
         let _ = palette.poll_arguments();
-        assert_eq!(palette.argument_match_items()[0].label.as_ref(), "visible");
+        assert_eq!(palette.argument_match_items()[0].label.as_str(), "visible");
         assert_eq!(palette.cadence(), Cadence::PENDING);
 
-        palette
-            .completion_session
-            .as_ref()
-            .unwrap()
-            .cancel()
-            .unwrap();
+        producer.replace(Vec::new()).unwrap();
         release.send(()).unwrap();
         settle_arguments(&mut palette);
 
@@ -2492,7 +2443,7 @@ mod tests {
         assert!(matches!(
             events.as_slice(),
             [makima_commands::CompletionLifecycleEvent::Highlight(item)]
-                if item.label.as_ref() == "new"
+                if &*item.label == "new"
         ));
         drop(events);
         release.send(()).unwrap();
@@ -2534,7 +2485,7 @@ mod tests {
         assert!(matches!(
             events.as_slice(),
             [makima_commands::CompletionLifecycleEvent::Highlight(item)]
-                if item.label.as_ref() == "first"
+                if &*item.label == "first"
         ));
         drop(events);
         release.send(()).unwrap();
@@ -2566,7 +2517,7 @@ mod tests {
         assert!(matches!(
             events.lock().unwrap().as_slice(),
             [makima_commands::CompletionLifecycleEvent::Highlight(item)]
-                if item.label.as_ref() == "second"
+                if &*item.label == "second"
         ));
         release.send(()).unwrap();
     }
@@ -2602,7 +2553,7 @@ mod tests {
             }])
             .unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        let mut palette = CommandPalette::new(registry, target);
+        let mut palette = registry_palette(registry, target, CompletionProviders::default());
         let input = "/cd old";
         palette.sync_arguments(input, input.len(), "insert");
         let publisher = started_rx.recv().unwrap();
@@ -2614,7 +2565,7 @@ mod tests {
             }])
             .unwrap();
         let _ = palette.poll_arguments();
-        assert_eq!(palette.argument_match_items()[0].insertion.as_ref(), "old/");
+        assert_eq!(palette.argument_match_items()[0].insertion.as_str(), "old/");
 
         publisher.publish(Vec::new()).unwrap();
         publisher.finish().unwrap();
@@ -2626,7 +2577,7 @@ mod tests {
             palette.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), input),
             super::CommandAction::Consumed
         ));
-        assert!(palette.argument_items[0].candidate.is_some());
+        assert_eq!(palette.argument_items.len(), 1);
         assert_eq!(input, "/cd old");
         release_tx.send(()).unwrap();
     }
@@ -2662,7 +2613,7 @@ mod tests {
             }])
             .unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        let mut palette = CommandPalette::new(registry, target);
+        let mut palette = registry_palette(registry, target, CompletionProviders::default());
         let input = "/cd old";
         palette.sync_arguments(input, input.len(), "insert");
         let publisher = started_rx.recv().unwrap();
@@ -2735,10 +2686,10 @@ mod tests {
             }])
             .unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        let mut palette = CommandPalette::new(registry, target);
+        let mut palette = registry_palette(registry, target, CompletionProviders::default());
         let _ = palette.sync("/cop");
         settle(&mut palette);
-        assert_eq!(palette.filtered[0].command.invoked_name(), "/copy");
+        assert_eq!(palette.filtered[0].command.name.as_ref(), "/copy");
         assert!(matches!(
             palette.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), "/cop"),
             CommandAction::Complete { text, .. } if text == "/copy "
@@ -2753,13 +2704,13 @@ mod tests {
             .replace(vec![registration("/dynamic", "Dynamic command")])
             .unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        let mut palette = CommandPalette::new(registry, target);
+        let mut palette = registry_palette(registry, target, CompletionProviders::default());
 
         let _ = palette.sync("/");
         settle(&mut palette);
 
         assert_eq!(palette.filtered.len(), 1);
-        assert_eq!(palette.filtered[0].command.invoked_name(), "/dynamic");
+        assert_eq!(palette.filtered[0].command.name.as_ref(), "/dynamic");
     }
 
     #[test]
@@ -2773,16 +2724,16 @@ mod tests {
             ])
             .unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        let mut palette = CommandPalette::new(registry, target);
+        let mut palette = registry_palette(registry, target, CompletionProviders::default());
         let _ = palette.sync("/one");
         settle(&mut palette);
-        assert_eq!(palette.selected_command().unwrap().invoked_name(), "/one");
+        assert_eq!(palette.selected_command().unwrap().name.as_ref(), "/one");
 
         palette.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), "/one");
 
-        assert_eq!(palette.selected_command().unwrap().invoked_name(), "/oner");
+        assert_eq!(palette.selected_command().unwrap().name.as_ref(), "/oner");
         assert_eq!(
-            palette.confirm("/one").unwrap().command.invoked_name(),
+            palette.confirm("/one").unwrap().command.name.as_ref(),
             "/oner"
         );
     }
@@ -2809,7 +2760,7 @@ mod tests {
             }])
             .unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        CommandPalette::new(registry, target)
+        registry_palette(registry, target, CompletionProviders::default())
     }
 
     #[test_case("/sessions \"two words\"", false; "initial_closed_quote")]
@@ -2827,7 +2778,7 @@ mod tests {
         settle(&mut palette);
 
         assert_eq!(palette.filtered.len(), 1);
-        assert_eq!(palette.filtered[0].command.invoked_name(), "/sessions");
+        assert_eq!(palette.filtered[0].command.name.as_ref(), "/sessions");
     }
 
     #[test_case(KeyCode::Up; "up")]
@@ -2855,7 +2806,7 @@ mod tests {
             .replace(vec![registration("/model", "Switch model")])
             .unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        let mut palette = CommandPalette::new(registry, target);
+        let mut palette = registry_palette(registry, target, CompletionProviders::default());
 
         let _ = palette.sync("/model");
         settle(&mut palette);
@@ -2886,10 +2837,10 @@ mod tests {
     fn pending_command_without_published_rows_consumes_submission(key_code: KeyCode) {
         let registry = CommandRegistry::new();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        let mut palette = CommandPalette::new(registry, target);
+        let mut palette = registry_palette(registry, target, CompletionProviders::default());
         let request = CommandRequest {
             query: "model".into(),
-            registry_generation: palette.snapshot.generation(),
+            menu_revision: palette.menu_revision,
             argument_count: 0,
         };
         let generation = palette.command_publication.begin(request.clone());
@@ -2910,7 +2861,7 @@ mod tests {
             .replace(vec![registration("/model", "Switch model")])
             .unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        let mut palette = CommandPalette::new(registry, target);
+        let mut palette = registry_palette(registry, target, CompletionProviders::default());
 
         let _ = palette.sync("/model");
         settle(&mut palette);
@@ -2951,7 +2902,7 @@ mod tests {
             .replace(vec![registration("/dynamic", "First")])
             .unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        let mut palette = CommandPalette::new(registry, target);
+        let mut palette = registry_palette(registry, target, CompletionProviders::default());
         let _ = palette.sync("  /dynamic arg");
         settle(&mut palette);
         let confirmed = palette.confirm("  /dynamic arg").unwrap();
@@ -2960,7 +2911,7 @@ mod tests {
             .replace(vec![registration("/dynamic", "Second")])
             .unwrap();
 
-        assert_eq!(confirmed.command.spec().docs.summary.as_ref(), "First");
+        assert_eq!(confirmed.command.summary.as_ref(), "First");
         assert_eq!(confirmed.args, "arg");
     }
 
@@ -2972,13 +2923,10 @@ mod tests {
             .replace(vec![registration("/dynamic", "First")])
             .unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        let mut palette = CommandPalette::new(registry, target);
+        let mut palette = registry_palette(registry, target, CompletionProviders::default());
         let _ = palette.sync("/dynamic");
         settle(&mut palette);
-        assert_eq!(
-            palette.filtered[0].command.spec().docs.summary.as_ref(),
-            "First"
-        );
+        assert_eq!(palette.filtered[0].command.summary.as_ref(), "First");
 
         producer
             .replace(vec![registration("/dynamic", "Second")])
@@ -2987,17 +2935,12 @@ mod tests {
         settle(&mut palette);
 
         assert_eq!(palette.filtered.len(), 1);
-        assert_eq!(
-            palette.filtered[0].command.spec().docs.summary.as_ref(),
-            "Second"
-        );
+        assert_eq!(palette.filtered[0].command.summary.as_ref(), "Second");
         assert_eq!(
             palette
                 .confirm("/dynamic")
                 .unwrap()
                 .command
-                .spec()
-                .docs
                 .summary
                 .as_ref(),
             "Second"
@@ -3015,7 +2958,7 @@ mod tests {
             ])
             .unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        let mut palette = CommandPalette::new(registry, target);
+        let mut palette = registry_palette(registry, target, CompletionProviders::default());
 
         let _ = palette.sync("/deploy a");
         settle(&mut palette);
@@ -3039,7 +2982,7 @@ mod tests {
                 KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
                 "/plain value"
             ),
-            CommandAction::Execute(confirmed) if confirmed.command.invoked_name() == "/plain"
+            CommandAction::Execute(confirmed) if confirmed.command.name.as_ref() == "/plain"
         ));
     }
 
@@ -3054,7 +2997,7 @@ mod tests {
             ])
             .unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        let mut palette = CommandPalette::new(registry, target);
+        let mut palette = registry_palette(registry, target, CompletionProviders::default());
 
         let _ = palette.sync("/mo");
         settle(&mut palette);
@@ -3062,7 +3005,7 @@ mod tests {
         let names: Vec<&str> = palette
             .filtered
             .iter()
-            .map(|item| item.command.invoked_name())
+            .map(|item| item.command.name.as_ref())
             .collect();
         assert_eq!(names, vec!["/model", "/remodel"]);
     }
@@ -3074,15 +3017,15 @@ mod tests {
             .replace(vec![registration("/test", "Test")])
             .unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        let mut palette = CommandPalette::new(registry, target);
+        let mut palette = registry_palette(registry, target, CompletionProviders::default());
         palette.argument_range = Some((6, 7));
         palette.argument_items = (0..count)
             .map(|i| ArgumentMatch {
-                candidate: None,
-                item: CompletionItem {
-                    label: format!("item-{i}").into(),
-                    insertion: format!("item-{i}").into(),
+                item: makima_lua::CompletionItem {
+                    label: format!("item-{i}"),
+                    insertion: format!("item-{i}"),
                     description: None,
+                    descend: false,
                 },
                 indices: Vec::new(),
                 ranking: completion_match(
@@ -3148,7 +3091,7 @@ mod tests {
         let producer = registry.create_producer(ProducerPrecedence::Plugin);
         producer.replace(numbered_commands(count)).unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        let mut palette = CommandPalette::new(registry, target);
+        let mut palette = registry_palette(registry, target, CompletionProviders::default());
         let _ = palette.sync("/");
         settle(&mut palette);
         (palette, producer)
@@ -3241,7 +3184,7 @@ mod tests {
             ])
             .unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        let mut palette = CommandPalette::new(registry, target);
+        let mut palette = registry_palette(registry, target, CompletionProviders::default());
         let _ = palette.sync("/");
         settle(&mut palette);
 
@@ -3274,8 +3217,8 @@ mod tests {
     #[test_case("/picktyped x hello{world"; "earlier_brace_ignored")]
     #[test_case("/review"; "before_notes")]
     fn tab_completed_model_accepts_brace_options(prefix: &str) {
-        use crate::components::arg_completion::ModelArgSource;
         use arc_swap::ArcSwapOption;
+        use makima_lua::model_completion::ModelArgSource;
 
         let registry = CommandRegistry::new();
         let producer = registry.create_producer(ProducerPrecedence::Plugin);
@@ -3283,13 +3226,10 @@ mod tests {
             Arc::new(ArcSwapOption::from(Some(Arc::new(vec![crate::model_id(
                 "openai/gpt-5",
             )])))),
-            crate::model_capabilities::test_support::seeded(
-                &[(
-                    "openai/gpt-5",
-                    crate::model_capabilities::test_support::ALL_OPTIONS,
-                )],
-                &[],
-            ),
+            makima_lua::model_capabilities::test_support::seeded(&[(
+                "openai/gpt-5",
+                makima_lua::model_capabilities::test_support::ALL_OPTIONS,
+            )]),
         ));
         let mut variadic = PositionalArgument::optional("model", ArgumentKind::Model);
         variadic.variadic = true;
@@ -3317,14 +3257,14 @@ mod tests {
             CompletionKind::Model,
             Arc::clone(&source) as Arc<dyn makima_commands::CommandCompletion>,
         );
-        let mut palette = CommandPalette::with_defaults(registry, target, defaults, Arc::from(""));
+        let mut palette = registry_palette(registry, target, defaults);
         let mut complete = |input: &str, selection: &str| {
             palette.sync_arguments(input, input.len(), "insert");
             settle_arguments(&mut palette);
             let items = palette.argument_match_items();
             let item = items
                 .iter()
-                .find(|item| item.insertion.as_ref() == selection)
+                .find(|item| item.insertion.as_str() == selection)
                 .unwrap_or_else(|| panic!("{selection} not offered for {input:?}: {items:?}"));
             palette.select_for_test(item);
             let action = palette.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), input);
@@ -3355,8 +3295,8 @@ mod tests {
         selection: &str,
         expected: &str,
     ) {
-        use crate::components::arg_completion::ModelArgSource;
         use arc_swap::ArcSwapOption;
+        use makima_lua::model_completion::ModelArgSource;
 
         let registry = CommandRegistry::new();
         let producer = registry.create_producer(ProducerPrecedence::Plugin);
@@ -3368,23 +3308,20 @@ mod tests {
             Arc::new(ArcSwapOption::from(Some(Arc::new(vec![crate::model_id(
                 "openai/gpt-5",
             )])))),
-            crate::model_capabilities::test_support::seeded(
-                &[(
-                    "openai/gpt-5",
-                    crate::model_capabilities::test_support::ALL_OPTIONS,
-                )],
-                &[],
-            ),
+            makima_lua::model_capabilities::test_support::seeded(&[(
+                "openai/gpt-5",
+                makima_lua::model_capabilities::test_support::ALL_OPTIONS,
+            )]),
         )))];
         producer.replace(vec![registration]).unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        let mut palette = CommandPalette::new(registry, target);
+        let mut palette = registry_palette(registry, target, CompletionProviders::default());
         palette.sync_arguments(input, cursor.unwrap_or(input.len()), "insert");
         settle_arguments(&mut palette);
         let items = palette.argument_match_items();
         let item = items
             .iter()
-            .find(|item| item.insertion.as_ref() == selection)
+            .find(|item| item.insertion.as_str() == selection)
             .unwrap();
         let other_key = if selection.starts_with("thinking=") {
             "fast="
@@ -3433,13 +3370,13 @@ mod tests {
             }])
             .unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        let mut palette = CommandPalette::new(registry, target);
+        let mut palette = registry_palette(registry, target, CompletionProviders::default());
         let input = "/choose choice640";
         palette.sync_arguments(input, input.len(), "insert");
         settle_arguments(&mut palette);
 
         assert_eq!(palette.argument_items.len(), 1);
-        assert_eq!(palette.argument_items[0].item.label.as_ref(), "choice640");
+        assert_eq!(palette.argument_items[0].item.label.as_str(), "choice640");
     }
 
     #[test]
@@ -3478,19 +3415,18 @@ mod tests {
             }])
             .unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
-        let mut palette = CommandPalette::with_defaults(
+        let mut palette = registry_palette(
             registry,
             target,
             CompletionProviders::default()
                 .with(CompletionKind::String, Arc::new(StaticCompletion(defaults))),
-            Arc::from(""),
         );
         let input = "/choose special";
         palette.sync_arguments(input, input.len(), "insert");
         settle_arguments(&mut palette);
 
         assert_eq!(palette.argument_items.len(), 1);
-        assert_eq!(palette.argument_items[0].item.label.as_ref(), "special");
+        assert_eq!(palette.argument_items[0].item.label.as_str(), "special");
     }
 
     #[test]

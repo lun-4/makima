@@ -1375,18 +1375,33 @@ impl SessionJournal {
             })
     }
 
+    /// Resolves once [`Self::persistence_error`] is not {known} any more.
+    /// Cancel-safe.
+    pub async fn persistence_error_changed(&self, known: Option<&str>) {
+        loop {
+            let changed = self.conversion_changed.listen();
+            if self.persistence_error().as_deref() != known {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     pub(crate) fn set_writer_error(&self, error: Option<String>) {
         *self.writer_error.lock_unpoisoned() = error;
+        self.conversion_changed.notify(usize::MAX);
     }
 
     pub fn set_checkpoint_error(&self, error: Option<String>) {
         self.lock().checkpoint_error = error;
+        self.conversion_changed.notify(usize::MAX);
     }
 
     /// Reports a turn that runs without its admission journaled, until that
     /// turn's terminal checkpoint saves it.
     pub(crate) fn set_admission_error(&self, agent: AgentId, turn: TurnId, error: String) {
         self.lock().admission_errors.insert((agent, turn), error);
+        self.conversion_changed.notify(usize::MAX);
     }
 
     /// Whether this turn's terminal record reached the published prefix.
@@ -1399,6 +1414,7 @@ impl SessionJournal {
 
     pub(crate) fn clear_admission_error(&self, agent: AgentId, turn: TurnId) {
         self.lock().admission_errors.remove(&(agent, turn));
+        self.conversion_changed.notify(usize::MAX);
     }
 
     pub(crate) fn listen_for_progress(&self) -> EventListener {

@@ -991,18 +991,14 @@ impl EventHandle {
         fade: f32,
     ) -> Option<flume::Receiver<Option<SplashFrame>>> {
         let (reply_tx, reply_rx) = flume::bounded(1);
-        self.submit_splash_frame(SplashFrameRequest {
+        let request = SplashFrameRequest {
             width,
             height,
             elapsed_secs,
             fade,
             reply: reply_tx,
-        })
-        .then_some(reply_rx)
-    }
-
-    pub(crate) fn submit_splash_frame(&self, request: SplashFrameRequest) -> bool {
-        !self.is_disconnected() && self.lanes.splash_frames.submit(request)
+        };
+        (!self.is_disconnected() && self.lanes.splash_frames.submit(request)).then_some(reply_rx)
     }
 
     /// Blocking compatibility wrapper around [`Self::request_splash_frame`].

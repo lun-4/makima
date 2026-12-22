@@ -42,11 +42,14 @@ use std::time::Instant;
 use super::scrollbar::{ScrollbarHit, render_vertical_scrollbar};
 use super::streaming_content::StreamingContent;
 use makima_agent::{
-    AgentId, BufferSnapshot, EventSender, ImageSource, InstructionBlock, NO_FILES_FOUND, SharedBuf,
+    AgentId, BufferSnapshot, ImageSource, InstructionBlock, NO_FILES_FOUND, SharedBuf,
     ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
+#[cfg(test)]
+use makima_lua::SplashLines;
 use makima_lua::{
-    LuaPort, MessageLabel, RestoreBatch, ToolBodyRequest, ToolClickRequest, WARM_TOOL_CAP, WinView,
+    BodySink, LuaPort, MessageLabel, RestoreBatch, SplashFeed, ToolBodyRequest, ToolClickRequest,
+    WARM_TOOL_CAP, WinView,
 };
 
 use ratatui::Frame;
@@ -77,10 +80,12 @@ enum SnapshotPart {
     Header(Option<AgentId>),
 }
 
-struct PendingSplashFrame {
-    receiver: flume::Receiver<Option<makima_lua::SplashFrame>>,
+/// The splash as the worker draws it for this panel.
+struct ShownSplash {
+    feed: SplashFeed,
     area: Rect,
-    latest: Option<&'static str>,
+    /// Its first frame is still on the way.
+    awaited: bool,
 }
 
 pub struct MessagesPanel {
@@ -116,7 +121,7 @@ pub struct MessagesPanel {
     watched_bufs: VecDeque<(String, Arc<SharedBuf>)>,
     tool_output_lines: ToolOutputLines,
     lua_event_handle: LuaPort,
-    restore_event_tx: Option<EventSender>,
+    body_sink: Option<BodySink>,
     /// Whose chat this is, for the host to find its tool calls.
     restore_agent: Option<AgentId>,
     copy_markdown: bool,
@@ -126,24 +131,15 @@ pub struct MessagesPanel {
     streaming_thinking_height: u16,
     clock_format: ClockFormat,
     latest_version: LatestVersion,
-    /// Last-seen reported latest version; drives the Lua-side version store and
-    /// a one-shot repull when a newer version arrives.
-    last_seen_latest: Option<&'static str>,
-    /// One extra `splash.render` pull owed because the version changed; a
-    /// settled still splash re-renders its update notice exactly once.
-    force_pull_once: bool,
-    /// Whether version/update info has been forwarded to the Lua store yet.
-    /// Seeds `current` on the first pull so the notice never shows a blank
-    /// version before an update ever gets reported.
-    version_seeded: bool,
-    /// True once discovery marked the renderer dead so we stop hammering a
-    /// host with no splash.render. Reset on `SplashShown`.
-    splash_pull_suppressed: bool,
-    pending_splash_frame: Option<PendingSplashFrame>,
+    /// The latest version the Lua store knows of, `None` until it got the
+    /// first one, so the splash never shows a blank version.
+    seeded_latest: Option<Option<&'static str>>,
+    shown_splash: Option<ShownSplash>,
     /// Whether the idle splash is currently shown; transitions queue a
     /// `SplashShown`/`SplashHidden` event for the app to fire.
     splash_shown: bool,
     pending_splash_event: Option<bool>,
+    /// Where the splash was last drawn, empty while it is off screen.
     last_splash_area: Rect,
     /// One re-bake per tool per generation; `snapshot_theme_gen`
     /// only bumps when colors actually land.
@@ -202,7 +198,7 @@ impl MessagesPanel {
             watched_bufs: VecDeque::new(),
             tool_output_lines: ui_config.tool_output_lines,
             lua_event_handle,
-            restore_event_tx: None,
+            body_sink: None,
             restore_agent: None,
             copy_markdown: ui_config.copy_markdown,
             thinking_lines: ui_config.thinking_lines,
@@ -211,11 +207,8 @@ impl MessagesPanel {
             streaming_thinking_height: 0,
             clock_format: ui_config.clock_format,
             latest_version: LatestVersion::default(),
-            last_seen_latest: None,
-            force_pull_once: false,
-            version_seeded: false,
-            splash_pull_suppressed: false,
-            pending_splash_frame: None,
+            seeded_latest: None,
+            shown_splash: None,
             splash_shown: false,
             pending_splash_event: None,
             last_splash_area: Rect::default(),
@@ -225,8 +218,8 @@ impl MessagesPanel {
         }
     }
 
-    pub fn set_restore_channel(&mut self, event_tx: Option<EventSender>) {
-        self.restore_event_tx = event_tx;
+    pub fn set_body_sink(&mut self, sink: Option<BodySink>) {
+        self.body_sink = sink;
     }
 
     pub(crate) fn set_restore_agent(&mut self, agent: Option<AgentId>) {
@@ -914,14 +907,14 @@ impl MessagesPanel {
             let rel = u16::try_from(doc_row - seg_start).unwrap_or(u16::MAX);
             let buf_row = seg.source_line_at(rel, width).map_or(0, |l| seg.buf_row(l));
             if self.tool_in_progress(tool_id) {
-                if let Some(tx) = self.restore_event_tx.clone() {
+                if let Some(sink) = self.body_sink.clone() {
                     self.lua_event_handle.click_tool(
                         ToolClickRequest {
                             row: buf_row,
                             body: self.body_request(tool_id, Vec::new(), self.theme_generation),
                             detached: false,
                         },
-                        tx,
+                        sink,
                     );
                 }
                 return true;
@@ -933,7 +926,7 @@ impl MessagesPanel {
                 .or_default()
                 .push(buf_row);
             let clicks = self.lua_clicks[tool_id].clone();
-            let Some(tx) = self.restore_event_tx.clone() else {
+            let Some(sink) = self.body_sink.clone() else {
                 return true;
             };
             let restorable = self.has_plugin_body(tool_id);
@@ -952,7 +945,7 @@ impl MessagesPanel {
                         ),
                         detached,
                     },
-                    tx,
+                    sink,
                 );
             }
             return true;
@@ -1016,13 +1009,12 @@ impl MessagesPanel {
         if shown_now != self.splash_shown {
             self.splash_shown = shown_now;
             self.pending_splash_event = Some(shown_now);
-            if shown_now {
-                self.splash_pull_suppressed = false;
-            }
         }
 
-        if self.show_idle_splash() {
-            dirty |= self.pull_splash_frame();
+        if shown_now {
+            dirty |= self.follow_splash();
+        } else {
+            self.hide_splash();
         }
         dirty
     }
@@ -1061,63 +1053,59 @@ impl MessagesPanel {
         }
     }
 
-    /// Poll and request Lua `splash.render` frames without waiting for the host.
-    /// A dead renderer returns `None` once and is suppressed until `SplashShown`.
-    fn pull_splash_frame(&mut self) -> Dirty {
+    /// Shows the splash where the last frame drew it, and takes what the
+    /// worker drew since. A new size or version shows it afresh, so a still
+    /// splash draws its update notice too.
+    fn follow_splash(&mut self) -> Dirty {
         let latest = self.latest_version.get();
-        let version_changed = !self.version_seeded || latest != self.last_seen_latest;
-        if version_changed {
-            self.version_seeded = true;
-            self.last_seen_latest = latest;
+        if self.seeded_latest != Some(latest) {
+            self.seeded_latest = Some(latest);
             self.lua_event_handle.set_version(version::CURRENT, latest);
-            self.force_pull_once = true;
+            self.shown_splash = None;
         }
-
         let area = self.last_splash_area;
-        let mut dirty = Dirty::NO;
-        if let Some(pending) = self.pending_splash_frame.as_ref() {
-            match pending.receiver.try_recv() {
-                Ok(frame) => {
-                    let pending = self.pending_splash_frame.take().unwrap();
-                    if pending.area == area && pending.latest == latest {
-                        self.force_pull_once = false;
-                        match frame {
-                            Some(frame) => {
-                                self.idle_splash.set_frame(Some(frame));
-                                self.splash_pull_suppressed = false;
-                                dirty = Dirty::YES;
-                            }
-                            None => {
-                                self.splash_pull_suppressed = true;
-                                self.idle_splash.set_frame(None);
-                            }
-                        }
-                    }
-                }
-                Err(flume::TryRecvError::Disconnected) => {
-                    self.pending_splash_frame = None;
-                }
-                Err(flume::TryRecvError::Empty) => return dirty,
-            }
-        }
-
         if area.width == 0 {
-            return dirty;
+            return Dirty::NO;
         }
-        let animating = self.idle_splash.cadence() == Cadence::SMOOTH;
-        let should_pull = self.force_pull_once || (animating && !self.splash_pull_suppressed);
-        if should_pull {
-            let (t, fade) = self.idle_splash.frame_inputs();
-            self.pending_splash_frame = self
+        if self
+            .shown_splash
+            .as_ref()
+            .is_none_or(|shown| shown.area != area)
+        {
+            self.shown_splash = self
                 .lua_event_handle
-                .request_splash_frame(area.width, area.height, t, fade)
-                .map(|receiver| PendingSplashFrame {
-                    receiver,
+                .show_splash(
+                    area.width,
+                    area.height,
+                    self.idle_splash.elapsed_secs(),
+                    self.idle_splash.animates(),
+                )
+                .map(|feed| ShownSplash {
+                    feed,
                     area,
-                    latest,
+                    awaited: true,
                 });
+            return Dirty::NO;
         }
-        dirty
+        let Some(shown) = &mut self.shown_splash else {
+            return Dirty::NO;
+        };
+        let Some(lines) = shown.feed.take() else {
+            if shown.feed.is_closed() {
+                self.shown_splash = None;
+            }
+            return Dirty::NO;
+        };
+        shown.awaited = false;
+        self.idle_splash.set_frame(Some(lines));
+        Dirty::YES
+    }
+
+    /// Nobody sees the splash any more. The next frame that draws it shows it
+    /// again.
+    pub(crate) fn hide_splash(&mut self) {
+        self.shown_splash = None;
+        self.last_splash_area = Rect::default();
     }
 
     /// The app drains this each tick and fires the matching autocmd.
@@ -1126,23 +1114,25 @@ impl MessagesPanel {
     }
 
     #[cfg(test)]
-    pub fn splash_frame(&self) -> Option<&makima_lua::SplashFrame> {
+    pub fn splash_frame(&self) -> Option<&SplashLines> {
         self.idle_splash.frame()
     }
 
     #[cfg(test)]
-    pub(crate) fn set_splash_frame(&mut self, frame: Option<makima_lua::SplashFrame>) {
+    pub(crate) fn set_splash_frame(&mut self, frame: Option<SplashLines>) {
         self.idle_splash.set_frame(frame);
     }
 
     #[cfg(test)]
     pub(crate) fn advance_splash_past_fade(&mut self) {
         self.idle_splash.advance_past_fade();
+        self.shown_splash = None;
     }
 
     #[cfg(test)]
     pub(crate) fn advance_splash(&mut self, by: Duration) {
         self.idle_splash.advance(by);
+        self.shown_splash = None;
     }
 
     #[cfg(test)]
@@ -1150,22 +1140,12 @@ impl MessagesPanel {
         self.latest_version = latest_version;
     }
 
-    /// Blocks until the outstanding `splash.render` request is answered, and
-    /// keeps the answer queued so the next [`Self::tick`] applies it.
+    /// Blocks until the next splash frame is there for [`Self::tick`].
     #[cfg(test)]
     pub(crate) fn await_splash_reply(&mut self, timeout: Duration) {
-        let Some(pending) = self.pending_splash_frame.as_mut() else {
-            return;
-        };
-        let frame = pending
-            .receiver
-            .recv_timeout(timeout)
-            .expect("splash host answered the pull");
-        let (reply_tx, reply_rx) = flume::bounded(1);
-        reply_tx
-            .send(frame)
-            .expect("the receiver outlives the send");
-        pending.receiver = reply_rx;
+        if let Some(shown) = &mut self.shown_splash {
+            shown.feed.wait_for_test(timeout);
+        }
     }
 
     pub fn cadence(&self) -> Cadence {
@@ -1180,7 +1160,11 @@ impl MessagesPanel {
             Cadence::when(smooth, Cadence::SMOOTH),
             Cadence::when(self.show_idle_splash(), self.idle_splash.cadence()),
             Cadence::when(
-                self.show_idle_splash() && self.pending_splash_frame.is_some(),
+                self.show_idle_splash()
+                    && self
+                        .shown_splash
+                        .as_ref()
+                        .is_some_and(|shown| shown.awaited),
                 Cadence::PENDING,
             ),
         ])
@@ -1217,10 +1201,7 @@ impl MessagesPanel {
         }
 
         if self.show_idle_splash() {
-            if self.last_splash_area != area {
-                self.last_splash_area = area;
-                self.force_pull_once = true;
-            }
+            self.last_splash_area = area;
             let accent = self.accent.resolve();
             self.idle_splash.render(area, frame.buffer_mut(), accent);
             return;
@@ -1536,14 +1517,14 @@ impl MessagesPanel {
 
     /// Asks for the bodies of {calls} of a transcript just loaded.
     pub(crate) fn request_bodies(&self, calls: Vec<String>, batch: Option<&Arc<RestoreBatch>>) {
-        let Some(tx) = &self.restore_event_tx else {
+        let Some(sink) = &self.body_sink else {
             return;
         };
         let theme = self.provider.generation();
         for id in calls {
             self.lua_event_handle.request_tool_body(
                 self.body_request(&id, Vec::new(), theme),
-                tx.clone(),
+                sink.clone(),
                 batch.cloned(),
             );
         }
@@ -1552,7 +1533,7 @@ impl MessagesPanel {
     /// Re-restores every snapshot still painted with old-theme colors.
     /// Replies carry a generation so stale ones can't overwrite fresher colors.
     fn rebake_stale_snapshots(&mut self, current_gen: u64) {
-        let Some(tx) = self.restore_event_tx.clone() else {
+        let Some(sink) = self.body_sink.clone() else {
             return;
         };
         self.rebake_requested.retain(|_, g| *g >= current_gen);
@@ -1571,7 +1552,7 @@ impl MessagesPanel {
                 let clicks = self.lua_clicks.get(&role.id).cloned().unwrap_or_default();
                 self.lua_event_handle.request_tool_body(
                     self.body_request(&role.id, clicks, current_gen),
-                    tx.clone(),
+                    sink.clone(),
                     None,
                 );
                 requested.push(role.id.clone());

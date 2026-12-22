@@ -18,7 +18,6 @@ use test_case::test_case;
 
 use super::asks::Asks;
 use super::input_tests::{Lines, in_time, request};
-use super::session::SessionSources;
 use super::*;
 use crate::test_support::hostless_handle;
 use crate::{AnswerKey, SessionNews, SessionServices, SessionSource};
@@ -69,7 +68,7 @@ impl Session {
     }
 
     fn open(&self, port: &LuaPort) -> SessionClient {
-        in_time(port.open_session(SESSION.into(), self.source())).unwrap()
+        in_time(port.open_for_test(SESSION.into(), self.source())).unwrap()
     }
 
     fn send(&self, event: AgentEvent, subagent: Option<SubagentInfo>) {
@@ -172,6 +171,8 @@ fn next_ask(client: &SessionClient) -> AskNews {
     match in_time(client.next()).unwrap() {
         SessionNews::Ask(news) => news,
         SessionNews::Agent(envelope) => panic!("{NOT_ASKED}, got {:?}", envelope.event),
+        SessionNews::Approval(news) => panic!("{NOT_ASKED}, got {news:?}"),
+        SessionNews::Command(event) => panic!("{NOT_ASKED}, got {event:?}"),
     }
 }
 
@@ -219,7 +220,9 @@ fn an_ask_reaches_the_client_and_its_answer_the_agent(wire: bool, kind: Kind) {
             SessionNews::Agent(envelope) => {
                 assert!(matches!(envelope.event, AgentEvent::QueueSettled));
             }
-            SessionNews::Ask(_) => panic!("{NOT_ASKED}"),
+            SessionNews::Ask(_) | SessionNews::Approval(_) | SessionNews::Command(_) => {
+                panic!("{NOT_ASKED}")
+            }
         }
     };
     assert_key(asked.key, &pending);
@@ -441,10 +444,8 @@ fn a_withdrawn_ask_closes_on_every_client() {
     }
 }
 
-fn response(id: &Value, result: Value) -> ClientPacket {
-    json!({ "jsonrpc": "2.0", "id": id, "result": result })
-        .to_string()
-        .into()
+fn response(id: &Value, result: Value) -> String {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string()
 }
 
 /// The next {method} request, with its id.
@@ -503,7 +504,7 @@ fn an_answer_that_makes_no_sense_is_none(kind: Kind, method: &str, nonsense: Val
     let (id, _) = next_request(&lines, method);
     lines.client.send(response(&id, nonsense)).unwrap();
     let sync = request(9, SESSION_SYNC, json!({ "session_id": SESSION }));
-    lines.client.send(sync.into()).unwrap();
+    lines.client.send(sync).unwrap();
     lines.answer();
     assert!(pending.is_empty(), "{STILL_WAITS}");
     assert!(session.router.is_pending(&pending.key()));
@@ -516,21 +517,20 @@ fn an_open_ask_keeps_a_worker_alive_that_lost_its_client_and_its_host() {
     let (client, from_client) = flume::unbounded();
     let (to_client, lines) = flume::unbounded();
     let pending = session.ask(Kind::Question);
-    let subscribe = ClientPacket::Line {
-        line: request(1, SUBSCRIBE, json!({ "session_id": SESSION })),
-        attached: Some(Attached::Streams(Box::new(SessionSources::new(
-            session.source(),
-        )))),
-    };
-    client.send(subscribe).unwrap();
-    let mut worker = Box::pin(Worker::new(actions, from_client, to_client).serve());
+    let sessions = SessionHost::default();
+    sessions.serve(SESSION.into(), session.source());
+    client
+        .send(request(1, SUBSCRIBE, json!({ "session_id": SESSION })))
+        .unwrap();
+    let end = HostEnd::from(actions).with_sessions(sessions);
+    let mut worker = Box::pin(Worker::new(end, from_client, to_client).serve());
     in_time(or(
         async {
             (&mut worker).await;
             panic!("the worker stopped");
         },
         async {
-            while let Ok(Packet::Line(line)) = lines.recv_async().await {
+            while let Ok(line) = lines.recv_async().await {
                 if matches!(Message::decode(&line).unwrap(), Message::Request(_)) {
                     return;
                 }

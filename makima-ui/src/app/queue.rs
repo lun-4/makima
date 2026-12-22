@@ -3,7 +3,6 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use makima_agent::manager::AgentIncarnation;
 use makima_agent::{AgentId, AgentInput, ImageSource};
 use makima_commands::COMPACT_COMMAND_NAME;
 use makima_lua::{
@@ -38,22 +37,6 @@ pub(crate) enum SubmitOutcome {
 }
 
 /// Whom input goes to.
-#[derive(Clone)]
-pub(super) enum InputTarget {
-    Agent(AgentId),
-    /// Only this activation, for a command that was dispatched to it.
-    Pinned(AgentIncarnation),
-}
-
-impl InputTarget {
-    fn agent(&self) -> AgentId {
-        match self {
-            Self::Agent(agent) => *agent,
-            Self::Pinned(incarnation) => incarnation.agent_id,
-        }
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct MessageQueue {
     session: Option<SessionClient>,
@@ -107,6 +90,10 @@ impl MessageQueue {
     pub(crate) fn set_session(&mut self, session: SessionClient, root: AgentId) {
         self.session = Some(session);
         self.root = Some(root);
+    }
+
+    pub(crate) fn root(&self) -> Option<AgentId> {
+        self.root
     }
 
     pub(crate) fn session(&self) -> Option<&SessionClient> {
@@ -267,7 +254,7 @@ impl App {
             return SubmitOutcome::Rejected(NO_SUBAGENT_ERR.into());
         };
         let input = self.build_agent_input(&msg);
-        match self.admit_user_turn(InputTarget::Agent(agent), input, Some(msg.text)) {
+        match self.admit_user_turn(agent, input, msg.text) {
             Ok(true) => SubmitOutcome::Started,
             Ok(false) => SubmitOutcome::Queued,
             Err(error) => SubmitOutcome::Rejected(error),
@@ -281,9 +268,9 @@ impl App {
     /// the turn starts, and under which presentation.
     pub(super) fn admit_user_turn(
         &mut self,
-        target: InputTarget,
+        agent: AgentId,
         input: AgentInput,
-        display: Option<String>,
+        display: String,
     ) -> Result<bool, String> {
         if self.restore_in_progress {
             return Err(RESTORE_IN_PROGRESS.into());
@@ -300,27 +287,18 @@ impl App {
             prompt,
         } = input;
         let admission = session.prompt(Prompt {
-            agent: target.agent(),
-            incarnation: match target {
-                InputTarget::Agent(_) => None,
-                InputTarget::Pinned(incarnation) => Some(incarnation),
-            },
+            agent,
+            incarnation: None,
             text: message,
             images: sent_images,
             mcp_prompt: prompt,
-            when: if display.is_some() {
-                PromptWhen::Join
-            } else {
-                PromptWhen::Queue
-            },
+            when: PromptWhen::Join,
             shown: (self.status != Status::Streaming).then_some(self.run_id),
-            draws: display.is_some(),
+            draws: true,
         })?;
         if admission.starting {
             self.record_run_start(admission.presentation);
-            if let Some(text) = display {
-                self.main_chat().show_user_message(text, images);
-            }
+            self.main_chat().show_user_message(display, images);
         }
         Ok(admission.starting)
     }

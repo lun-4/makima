@@ -1,8 +1,189 @@
-//! Session management a plugin asks the client for.
+//! Sessions as a whole: how one stands, and the management a plugin asks the
+//! client for.
 
-use makima_domain::id::MakimaId;
+use makima_domain::ModelId;
+use makima_domain::id::{AgentId, MakimaId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Sent after a subscription, then whenever it changed, before the event or
+/// answer that goes with the change.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionState {
+    pub session_id: String,
+    /// Nothing asks for permission.
+    pub yolo: bool,
+    /// Why the session was not saved the last time, until it is saved again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_error: Option<String>,
+    /// Set once the worker stopped the session for good. Nothing of it is
+    /// saved from then on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<SessionEnd>,
+}
+
+/// Why a session stopped that no client closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionEnd {
+    /// Another process took its lease.
+    LockLost,
+    /// It was deleted by another process.
+    Deleted,
+    Failed {
+        message: String,
+    },
+}
+
+/// Which session to open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum OpenSession {
+    New {
+        /// Absent takes the saved default model, or without one that of the
+        /// session in [`OpenParams::beside`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<ModelId>,
+    },
+    Stored {
+        id: MakimaId,
+    },
+    /// The session of an [`Approved::Linked`](crate::plan::Approved) plan.
+    Linked {
+        id: MakimaId,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenReason {
+    #[default]
+    Tab,
+    /// The first session of a client. It opens before its provider is ready,
+    /// and prompts wait for that.
+    Startup,
+    /// Like `Startup`, for a session the client had before. It may belong to
+    /// another directory.
+    Reload,
+    /// Starts over from the session it replaces, with its permissions.
+    Reset,
+    /// Goes back to the session that planned the one it replaces.
+    Planning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenParams {
+    pub session: OpenSession,
+    #[serde(default)]
+    pub reason: OpenReason,
+    /// The session whose place the new one takes. It goes on until the client
+    /// closes it, unless both are the same session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_place_of: Option<MakimaId>,
+    /// The session the user looks at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beside: Option<MakimaId>,
+}
+
+/// The session is open, but no agent of it runs before
+/// [`SESSION_ACTIVATE`](crate::method::SESSION_ACTIVATE).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenedSession {
+    pub session_id: MakimaId,
+    pub root: AgentId,
+    /// It has something to show.
+    pub resumed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// The store is out of reach; the message says what could not be done.
+pub const STORE_DISCONNECTED_CODE: i64 = -32012;
+
+/// What becomes of a session that its client closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseReason {
+    /// Another session took its place.
+    Replaced,
+    /// Another session that started over from it took its place.
+    Reset,
+    /// Its work goes on in another session.
+    Parked,
+    /// It was opened for nothing. It is deleted unless it holds something.
+    Unused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseParams {
+    pub session_id: MakimaId,
+    pub reason: CloseReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteParams {
+    pub session_id: MakimaId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListParams {
+    /// Of every directory, not only the worker's.
+    pub all: bool,
+}
+
+/// A stored session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRow {
+    pub id: MakimaId,
+    pub title: String,
+    pub updated_at: u64,
+    pub cwd: String,
+    pub message_count: usize,
+    pub open_elsewhere: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetitleParams {
+    pub session_id: MakimaId,
+    pub title: String,
+}
+
+/// Sent when everything is saved, or the worker gave up on it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShutdownResult {
+    /// One line for the user per session with records that were not saved.
+    pub unsaved: Vec<String>,
+    /// Sessions that another process deleted while they were open here.
+    pub deleted: Vec<MakimaId>,
+}
+
+/// How the worker reaches its store.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageState {
+    /// Unix time in milliseconds; absent while connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disconnected_since_ms: Option<u64>,
+    /// Why the store turns the worker away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
+}
+
+/// Work that an earlier process left unfinished.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Interrupted {
+    /// Turns that go on.
+    pub turns: usize,
+    /// Background calls that are lost.
+    pub calls: usize,
+}
+
+/// While a client holds the session, no tool hears from its stream that the
+/// root is idle, so none goes on by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoldParams {
+    pub session_id: String,
+    pub held: bool,
+}
 
 /// The client understood a [`SessionRequest`] and said no; the error message
 /// is for the plugin.

@@ -20,13 +20,16 @@ use crate::markdown::truncate_output;
 use crate::selection::Selection;
 #[cfg(test)]
 use crate::update::LatestVersion;
-use makima_agent::tools::{ToolInvocation, ToolRegistry, WRITE_TOOL_NAME};
+use makima_agent::tools::WRITE_TOOL_NAME;
 use makima_agent::{
     AgentEvent, AgentId, BufferSnapshot, CompactionStatus, Post, PostLevel, ToolDoneEvent,
     ToolOutput, ToolStartEvent, TurnId,
 };
 use makima_config::{ToolOutputLines, UiConfig};
 use makima_domain::id::MakimaId;
+#[cfg(test)]
+use makima_lua::SplashLines;
+use makima_lua::{BodySink, ToolHeader};
 use makima_lua::{RestoreBatch, WinView};
 use makima_providers::{
     ContentBlock, ImageSource, Message, ModelId, ObservationSource, Role, format_tokens,
@@ -157,8 +160,8 @@ impl Chat {
         self.pending_turn_usage = Some(usage);
     }
 
-    pub(crate) fn set_restore_channel(&mut self, event_tx: Option<makima_agent::EventSender>) {
-        self.messages_panel.set_restore_channel(event_tx);
+    pub(crate) fn set_body_sink(&mut self, sink: Option<BodySink>) {
+        self.messages_panel.set_body_sink(sink);
     }
 
     pub(crate) fn set_restore_agent(&mut self, agent: Option<AgentId>) {
@@ -402,17 +405,21 @@ impl Chat {
         }
     }
 
+    pub(crate) fn hide_splash(&mut self) {
+        self.messages_panel.hide_splash();
+    }
+
     pub fn take_splash_event(&mut self) -> Option<bool> {
         self.messages_panel.take_splash_event()
     }
 
     #[cfg(test)]
-    pub fn splash_frame(&self) -> Option<&makima_lua::SplashFrame> {
+    pub fn splash_frame(&self) -> Option<&SplashLines> {
         self.messages_panel.splash_frame()
     }
 
     #[cfg(test)]
-    pub(crate) fn set_splash_frame(&mut self, frame: Option<makima_lua::SplashFrame>) {
+    pub(crate) fn set_splash_frame(&mut self, frame: Option<SplashLines>) {
         self.messages_panel.set_splash_frame(frame);
     }
 
@@ -767,6 +774,33 @@ impl Chat {
     }
 }
 
+/// How finished calls are headed, by call id.
+#[derive(Clone, Default)]
+pub(crate) struct ToolHeadings(Arc<HashMap<String, ToolHeader>>);
+
+impl ToolHeadings {
+    pub(crate) fn extend(&mut self, headers: Vec<ToolHeader>) {
+        let known = Arc::make_mut(&mut self.0);
+        known.extend(
+            headers
+                .into_iter()
+                .map(|header| (header.id.clone(), header)),
+        );
+    }
+
+    /// The calls in {messages} without a header.
+    pub(crate) fn missing(&self, messages: &[Message]) -> Vec<String> {
+        messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse { id, .. } if !self.0.contains_key(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 /// {posts} must all belong to the chat {messages} come from.
 #[cfg(test)]
 pub fn history_to_display(
@@ -777,6 +811,7 @@ pub fn history_to_display(
 ) -> (Vec<DisplayMessage>, Vec<String>) {
     history_to_display_with_notes(
         messages,
+        &ToolHeadings::default(),
         tool_outputs,
         tool_output_lines,
         posts,
@@ -787,6 +822,7 @@ pub fn history_to_display(
 /// The transcript, and the calls whose bodies plugins draw.
 pub(crate) fn history_to_display_with_notes(
     messages: &[Message],
+    headings: &ToolHeadings,
     tool_outputs: &HashMap<String, Arc<ToolOutput>>,
     tool_output_lines: &ToolOutputLines,
     posts: &[&StoredPost],
@@ -860,10 +896,8 @@ pub(crate) fn history_to_display_with_notes(
                             id, name, input, ..
                         } => {
                             let static_name = name.as_str();
-                            let reg = ToolRegistry::global();
-                            let tool_call: Option<Box<dyn ToolInvocation>> =
-                                reg.get(name).and_then(|entry| entry.try_parse(input));
-                            let summary = reg.resolve_header(name, input);
+                            let heading = headings.0.get(id);
+                            let summary = heading.map_or(name, |heading| &heading.text);
                             let (status, result_text) = results
                                 .get(id.as_str())
                                 .map(|(err, text)| {
@@ -879,15 +913,15 @@ pub(crate) fn history_to_display_with_notes(
                             let (text, truncated_lines, tool_output, mut annotation) =
                                 build_loaded_tool(
                                     static_name,
-                                    &summary,
+                                    summary,
                                     stored.cloned(),
                                     result_text,
                                     tool_output_lines,
                                 );
                             if let Some(ta) =
-                                tool_call.as_deref().and_then(|tc| tc.start_annotation())
+                                heading.and_then(|heading| heading.annotation.as_deref())
                             {
-                                append_annotation(&mut annotation, &ta);
+                                append_annotation(&mut annotation, ta);
                             }
                             // Structured outputs (e.g. Diff) render natively
                             // in Rust with full fidelity; a Lua restore
@@ -1157,6 +1191,7 @@ mod tests {
         let notes = HashMap::from([(note, NOTE.to_owned())]);
         let (display, _) = history_to_display_with_notes(
             &messages,
+            &ToolHeadings::default(),
             &HashMap::new(),
             &ToolOutputLines::default(),
             &[],
@@ -1489,6 +1524,7 @@ mod tests {
         };
         let display = history_to_display_with_notes(
             &msgs,
+            &ToolHeadings::default(),
             &empty_outputs(),
             &ToolOutputLines::default(),
             &[&post],
@@ -1539,6 +1575,7 @@ mod tests {
         ];
         let display = history_to_display_with_notes(
             &messages,
+            &ToolHeadings::default(),
             &empty_outputs(),
             &ToolOutputLines::default(),
             &[&post],

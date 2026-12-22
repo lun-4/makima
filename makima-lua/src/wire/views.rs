@@ -9,110 +9,51 @@ use makima_protocol::view;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::branches::Branches;
 use super::convert::{session_view, wire_agent_view, wire_session_view};
-use super::session::SessionSources;
-use crate::orchestration::TrustedTarget;
-use crate::provider_usage::UsageSource;
-use crate::tool_calls::SessionSource;
+use crate::tool_calls::ToolCalls;
 use crate::{
     AGENT_VIEW_CHANGED, AgentView, AgentViewEntry, EventHandle, SESSION_VIEW_CHANGED, SessionView,
     ViewSnapshot,
 };
 
-/// One session as the frontend shows it, with its chats.
+/// One session as the frontend shows it, with its chats. The worker fills in
+/// the git branch.
 #[derive(Clone)]
 pub struct FrontendSession {
     pub view: Arc<SessionView>,
     pub agents: Vec<Arc<AgentView>>,
-    /// Knows the live agents behind the ids.
-    pub manager: AgentManagerHandle,
-    pub provider: UsageSource,
-    /// Another number means that another runtime took the session over.
-    pub runtime: u64,
 }
 
-/// What travels beside a message because it cannot be encoded while worker
-/// and client share a process.
-pub(super) enum Attached {
-    /// The authority a keymap callback runs under.
-    KeymapTarget(Box<TrustedTarget>),
-    /// One per session of the views, in their order.
-    ViewSources(Vec<ViewSource>),
-    /// The agents and the event stream of a session being opened.
-    Session(Box<SessionSource>),
-    /// What a session being subscribed to is read from.
-    Streams(Box<SessionSources>),
-}
-
-/// What the worker knows about a session by itself once agents run in it.
-pub(super) struct ViewSource {
-    manager: AgentManagerHandle,
-    provider: UsageSource,
-    runtime: u64,
-    branch: Option<String>,
-}
-
-pub(super) fn encode_views(
-    sessions: Vec<FrontendSession>,
-) -> (view::ViewSnapshot, Vec<ViewSource>) {
+pub(super) fn encode_views(sessions: Vec<FrontendSession>) -> view::ViewSnapshot {
     let mut views = view::ViewSnapshot::default();
-    let mut sources = Vec::with_capacity(sessions.len());
-    for FrontendSession {
-        view,
-        agents,
-        manager,
-        provider,
-        runtime,
-    } in sessions
-    {
-        let (view, branch) = wire_session_view(Arc::unwrap_or_clone(view));
-        views.sessions.push(view);
+    for FrontendSession { view, agents } in sessions {
+        views
+            .sessions
+            .push(wire_session_view(Arc::unwrap_or_clone(view)));
         views.agents.extend(
             agents
                 .into_iter()
                 .filter_map(|agent| wire_agent_view(Arc::unwrap_or_clone(agent))),
         );
-        sources.push(ViewSource {
-            manager,
-            provider,
-            runtime,
-            branch,
-        });
     }
-    (views, sources)
+    views
 }
 
-pub(super) fn decode_views(
-    views: view::ViewSnapshot,
-    sources: Vec<ViewSource>,
-) -> Vec<FrontendSession> {
+pub(super) fn decode_views(views: view::ViewSnapshot) -> Vec<FrontendSession> {
     let view::ViewSnapshot {
         sessions,
         mut agents,
     } = views;
     sessions
         .into_iter()
-        .zip(sources)
-        .map(
-            |(
-                view,
-                ViewSource {
-                    manager,
-                    provider,
-                    runtime,
-                    branch,
-                },
-            )| FrontendSession {
-                agents: agents
-                    .extract_if(.., |agent| agent.session_id == view.session_id)
-                    .map(|agent| Arc::new(agent.into()))
-                    .collect(),
-                view: Arc::new(session_view(view, branch)),
-                manager,
-                provider,
-                runtime,
-            },
-        )
+        .map(|view| FrontendSession {
+            agents: agents
+                .extract_if(.., |agent| agent.session_id == view.session_id)
+                .map(|agent| Arc::new(agent.into()))
+                .collect(),
+            view: Arc::new(session_view(view)),
+        })
         .collect()
 }
 
@@ -124,7 +65,8 @@ pub(super) struct ViewPublisher {
 
 struct PublishedSession {
     view: Arc<SessionView>,
-    runtime: u64,
+    /// Whose agents `agents` are, `None` for a session that never opened.
+    manager: Option<AgentManagerHandle>,
     agents: Vec<AgentViewEntry>,
 }
 
@@ -135,9 +77,14 @@ struct ViewEvent {
 }
 
 impl ViewPublisher {
-    /// The events fire after the snapshot is out, so a handler reads the new
-    /// views.
-    pub(super) fn publish(&mut self, host: &EventHandle, sessions: Vec<FrontendSession>) {
+    /// Publishes {sessions} with their agents in {calls} and their branches.
+    pub(super) fn publish(
+        &mut self,
+        host: &EventHandle,
+        sessions: Vec<FrontendSession>,
+        calls: &ToolCalls,
+        branches: &Branches,
+    ) {
         let mut events = Vec::new();
         for gone in self.sessions.extract_if(.., |published| {
             sessions
@@ -152,9 +99,52 @@ impl ViewPublisher {
                 .iter()
                 .position(|known| known.view.session_id == session.view.session_id)
                 .map(|index| known.swap_remove(index));
-            self.sessions
-                .push(PublishedSession::update(previous, session, &mut events));
+            let manager = calls.root(&session.view.session_id).map(AgentRef::manager);
+            self.sessions.push(PublishedSession::update(
+                previous,
+                session,
+                manager,
+                branches,
+                &mut events,
+            ));
         }
+        self.announce(host, events);
+    }
+
+    /// Publishes the sessions again whose branch is another now.
+    pub(super) fn update_branches(&mut self, host: &EventHandle, branches: &Branches) {
+        let mut events = Vec::new();
+        for PublishedSession { view, .. } in &mut self.sessions {
+            let branch = branches.of(&view.cwd);
+            if view.branch.as_deref() == branch {
+                continue;
+            }
+            Arc::make_mut(view).branch = branch.map(str::to_owned);
+            events.extend(view_event(SESSION_VIEW_CHANGED, None, &**view));
+        }
+        if !events.is_empty() {
+            self.announce(host, events);
+        }
+    }
+
+    /// The session the client focuses.
+    pub(super) fn focused(&self) -> Option<&str> {
+        self.sessions
+            .iter()
+            .find(|session| session.view.focused)
+            .map(|session| session.view.session_id.as_str())
+    }
+
+    /// The agent whose chat the client shows, with its session.
+    pub(super) fn selected(&self) -> Option<(&str, AgentId)> {
+        let session = self.sessions.iter().find(|session| session.view.focused)?;
+        let agent = session.view.active_agent.as_ref()?.parse().ok()?;
+        Some((&session.view.session_id, agent))
+    }
+
+    /// The events fire after the snapshot is out, so a handler reads the new
+    /// views.
+    fn announce(&self, host: &EventHandle, events: Vec<ViewEvent>) {
         host.publish_views(self.snapshot());
         for ViewEvent { event, agent, data } in events {
             match agent {
@@ -184,25 +174,32 @@ impl PublishedSession {
     /// {next} in place of {previous}, queueing the event of every view that
     /// is new or differs. An agent {next} shows for the first time is left
     /// out when its id no longer resolves.
-    fn update(previous: Option<Self>, next: FrontendSession, events: &mut Vec<ViewEvent>) -> Self {
+    fn update(
+        previous: Option<Self>,
+        next: FrontendSession,
+        manager: Option<AgentManagerHandle>,
+        branches: &Branches,
+        events: &mut Vec<ViewEvent>,
+    ) -> Self {
         let FrontendSession {
-            view,
+            mut view,
             agents: shown,
-            manager,
-            provider: _,
-            runtime,
         } = next;
+        Arc::make_mut(&mut view).branch = branches.of(&view.cwd).map(str::to_owned);
         if previous
             .as_ref()
             .is_none_or(|previous| previous.view != view)
         {
             events.extend(view_event(SESSION_VIEW_CHANGED, None, &*view));
         }
-        // Plugins need references into the new runtime's graph even where the
-        // views stayed the same.
-        let taken_over = previous
+        // Plugins need references to the new agents of a session that was
+        // opened again, even where the views stayed the same.
+        let known_manager = previous
             .as_ref()
-            .is_some_and(|previous| previous.runtime != runtime);
+            .and_then(|previous| previous.manager.as_ref());
+        let taken_over = known_manager
+            .zip(manager.as_ref())
+            .is_some_and(|(known, manager)| !known.same_manager(manager));
         let mut known = previous.map_or_else(Vec::new, |previous| previous.agents);
         let mut agents = Vec::with_capacity(shown.len());
         for view in shown {
@@ -211,7 +208,7 @@ impl PublishedSession {
                 .position(|known| known.view.agent == view.agent)
                 .map(|index| known.remove(index));
             let live = (taken_over || entry.is_none())
-                .then(|| lookup(&manager, &view.agent))
+                .then(|| lookup(manager.as_ref()?, &view.agent))
                 .flatten();
             let (agent, changed) = match (live, entry) {
                 (Some(live), _) => (live, true),
@@ -232,7 +229,7 @@ impl PublishedSession {
         events.extend(known.into_iter().filter_map(agent_closed_event));
         Self {
             view,
-            runtime,
+            manager,
             agents,
         }
     }

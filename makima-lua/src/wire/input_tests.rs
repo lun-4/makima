@@ -1,19 +1,29 @@
 //! Input over the loopback and over the direct link that fixtures use.
 
+use std::borrow::Cow;
+use std::fs;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use futures_lite::future::or;
-use makima_agent::actor::ActorHistory;
+use makima_agent::actor::{ActorHistory, ConfigChange, ToolLifecycleTrigger};
 use makima_agent::manager::{ResidentAgent, SpawnPublication, SpawnRestoration};
-use makima_agent::session::SessionEventPump;
+use makima_agent::permissions::PermissionManager;
+use makima_agent::plan_state;
+use makima_agent::session::{AnswerRouter, SessionEventPump};
 use makima_agent::test_util::MockBackend;
+use makima_agent::tools::{
+    DescriptionContext, ParseError, RegisteredTool, Tool, ToolInvocation, ToolSource,
+};
 use makima_agent::{
     ActorBackend, ActorWorkIdentity, ActorWorkKind, AgentActorHandle, AgentEvent, AgentId,
-    AgentInput, AgentLimits, AgentManagerHandle, AgentMode, AgentRef, BackendResult,
+    AgentInput, AgentLimits, AgentManagerHandle, AgentMode, AgentRef, BackendResult, CancelToken,
     CompactionOutcome, DoneReason, EffectiveAgentConfig, Envelope, ImageMediaType, ImageSource,
     ModeId, ModeRegistry, RunSettings, SessionMailbox, SubagentInfo, TurnContext, TurnFailure,
     TurnFailureKind, TurnOutcome, WorkKind,
 };
+use makima_config::{PermissionsConfig, ProjectConfig};
 use makima_domain::ModelId;
 use makima_domain::id::MakimaId;
 use makima_protocol::acp::SESSION_PROMPT;
@@ -22,17 +32,19 @@ use makima_providers::provider::{BoxFuture, unconfigured};
 use makima_providers::{Model, TokenUsage};
 use makima_storage::StateDir;
 use makima_storage::plugin_session::PluginSession;
-use makima_storage::session_lock;
+use makima_storage::session_lock::{self, ClaimedSessionLock};
 use makima_storage::session_state::{StoredAgentSpec, StoredModeCeiling};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use test_case::test_case;
 
-use super::session::SessionSources;
+use super::input::{NOT_CONFIGURABLE, REWIND_OVER};
 use super::*;
 use crate::test_support::{HANG_GUARD, hostless_handle};
 use crate::{
-    Admission, AgentLifecycle, InputState, PromptWhen, QueueEntryKind, SessionNews,
-    SessionServices, SessionSource, ShellNews, TurnStatus,
+    Admission, AgentLifecycle, AsideNews, ConfigureChange, InputState, Interrupted, PlanChange,
+    PromptWhen, QueueEntryKind, SessionNews, SessionServices, SessionSource, SessionState,
+    ShellNews, TurnStatus,
 };
 
 const SESSION: &str = "session";
@@ -40,6 +52,9 @@ const FIRST: &str = "first";
 const SECOND: &str = "second";
 const COMPACT: &str = "/compact";
 const IMAGE: &str = "aW1hZ2U=";
+const PLAN: &str = "/plans/next.md";
+const PLAN_FILE: &str = "plan.md";
+const TOOL: &str = "controlled";
 const NEVER: &str = "the agent never got there";
 
 /// Reports each input, then runs until it is released or cancelled.
@@ -139,7 +154,7 @@ impl Fixture {
         .unwrap();
         let (stream, raw) = flume::unbounded();
         let source = source(&root, raw).with_services(services);
-        let client = smol::block_on(port.open_session(SESSION.into(), source)).unwrap();
+        let client = smol::block_on(port.open_for_test(SESSION.into(), source)).unwrap();
         Self {
             client,
             actor: root.actor().unwrap(),
@@ -181,6 +196,15 @@ impl Fixture {
         self.client.input(self.root.id()).unwrap()
     }
 
+    fn drive_until(&self, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + HANG_GUARD;
+        while !done() {
+            assert!(Instant::now() < deadline, "{NEVER}");
+            self.input();
+            thread::yield_now();
+        }
+    }
+
     fn queued(&self) -> Vec<String> {
         let state = self.input();
         let text = |kind: &QueueEntryKind| match kind {
@@ -194,6 +218,8 @@ impl Fixture {
         match in_time(self.client.next()).unwrap() {
             SessionNews::Agent(envelope) => *envelope,
             SessionNews::Ask(_) => panic!("nobody asked anything"),
+            SessionNews::Approval(_) => panic!("nobody approved anything"),
+            SessionNews::Command(_) => panic!("nobody ran a command"),
         }
     }
 
@@ -611,6 +637,104 @@ fn a_shell_command_reports_until_it_ends_and_the_agent_reads_it(wire: bool) {
 
 #[test_case(false; "direct")]
 #[test_case(true; "loopback")]
+fn a_config_follows_every_commit_until_its_agent_closes(wire: bool) {
+    let fixture = Fixture::new(wire);
+    let (client, root) = (&fixture.client, fixture.root.id());
+    let before = client.config(root).unwrap();
+    assert!(!before.workflow);
+    assert!(Arc::ptr_eq(&before, &client.config(root).unwrap()));
+    let change = fixture.actor.reserve_prepared_operation(None).unwrap();
+    in_time(change.commit_when_ready(Some(ConfigChange::ToggleWorkflow))).unwrap();
+    let _ = client.sync().recv();
+    let after = client.config(root).unwrap();
+    assert!(after.workflow);
+    assert!(after.generation > before.generation);
+
+    let child = fixture.child();
+    let _ = client.sync().recv();
+    assert!(client.config(child.id()).is_some());
+    child.close_subtree().unwrap();
+    until(client, child.id(), |state| state.lifecycle.is_over());
+    assert!(client.config(child.id()).is_none());
+}
+
+#[test_case(false; "direct")]
+#[test_case(true; "loopback")]
+fn a_session_without_control_refuses_a_change(wire: bool) {
+    let fixture = Fixture::new(wire);
+    let changing =
+        fixture
+            .client
+            .configure(fixture.root.id(), None, ConfigureChange::ToggleWorkflow);
+    assert_eq!(in_time(changing).unwrap_err(), NOT_CONFIGURABLE);
+}
+
+#[test_case(false; "direct")]
+#[test_case(true; "loopback")]
+fn an_open_rewind_keeps_its_agent_idle_until_it_is_dropped(wire: bool) {
+    let fixture = Fixture::new(wire);
+    let (client, root) = (&fixture.client, fixture.root.id());
+    let held = || {
+        let _ = client.sync().recv();
+        fixture.actor.prepare_idle().is_err()
+    };
+    let first = client.begin_rewind(root).unwrap();
+    assert_eq!(first.agent_id(), root);
+    assert!(held());
+    let second = client.begin_rewind(root).unwrap();
+    drop(first);
+    assert!(held(), "a replaced offer does not end the one after it");
+    drop(second);
+    assert!(!held());
+}
+
+#[test_case(false; "direct")]
+#[test_case(true; "loopback")]
+fn a_replaced_rewind_cannot_be_committed(wire: bool) {
+    let fixture = Fixture::new(wire);
+    let (client, root) = (&fixture.client, fixture.root.id());
+    let replaced = client.begin_rewind(root).unwrap();
+    let _open = client.begin_rewind(root).unwrap();
+    let refused = in_time(replaced.commit(0)).unwrap_err();
+    assert_eq!(refused, REWIND_OVER);
+}
+
+#[test]
+fn a_client_that_leaves_lets_go_of_its_rewind() {
+    let mut fixture = Fixture::new(true);
+    let _open = fixture.client.begin_rewind(fixture.root.id()).unwrap();
+    assert!(fixture.actor.prepare_idle().is_err());
+    drop(fixture._loopback.take());
+    assert!(fixture.actor.prepare_idle().is_ok());
+}
+
+#[test]
+fn an_aside_reports_until_it_ends_and_leaves_the_history_alone() {
+    let fixture = Fixture::new(true);
+    let (client, root) = (&fixture.client, fixture.root.id());
+    let news = client
+        .ask_aside(root, None, FIRST.into(), Vec::new())
+        .unwrap();
+    let last = in_time(async {
+        loop {
+            let news = news.recv_async().await.unwrap();
+            if news.is_over() {
+                return news;
+            }
+        }
+    });
+    assert!(matches!(last, AsideNews::Error { .. }), "{last:?}");
+    assert!(fixture.actor.prepare_idle().is_ok());
+    fixture.root.close_subtree().unwrap();
+    assert!(
+        client
+            .ask_aside(root, None, SECOND.into(), Vec::new())
+            .is_err()
+    );
+}
+
+#[test_case(false; "direct")]
+#[test_case(true; "loopback")]
 fn drafts_and_titles_reach_the_journal(wire: bool) {
     let Fixture { client, .. } = &Fixture::new(wire);
     client.set_draft(Some(FIRST.into()));
@@ -623,16 +747,39 @@ fn drafts_and_titles_reach_the_journal(wire: bool) {
     assert_eq!(client.projection().unwrap().draft(), None);
 }
 
+/// A session that this process has the lease of.
+struct Leased {
+    id: MakimaId,
+    lease: ClaimedSessionLock,
+    _dir: TempDir,
+}
+
+impl Leased {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let id = MakimaId::generate();
+        let lease = session_lock::claim(&StateDir::from_path(dir.path().into()), &id)
+            .unwrap()
+            .unwrap();
+        Self {
+            id,
+            lease,
+            _dir: dir,
+        }
+    }
+
+    fn bind(&self, fixture: &Fixture) {
+        let binding = PluginSession::new(self.id, self.lease.publication_guard()).unwrap();
+        fixture.root.manager().bind_plugin_session(binding);
+    }
+}
+
 /// Nobody typed what a plugin tells the agent, so it must not read as a prompt.
 #[test_case(false; "direct")]
 #[test_case(true; "loopback")]
 fn a_mailbox_run_reads_its_messages_as_observations(wire: bool) {
-    let dir = tempfile::tempdir().unwrap();
-    let id = MakimaId::generate();
-    let lease = session_lock::claim(&StateDir::from_path(dir.path().into()), &id)
-        .unwrap()
-        .unwrap();
-    let mailbox = SessionMailbox::new(id);
+    let leased = Leased::new();
+    let mailbox = SessionMailbox::new(leased.id);
     let fixture = Fixture::with_services(
         wire,
         SessionServices {
@@ -640,8 +787,7 @@ fn a_mailbox_run_reads_its_messages_as_observations(wire: bool) {
             ..Default::default()
         },
     );
-    let binding = PluginSession::new(id, lease.publication_guard()).unwrap();
-    fixture.root.manager().bind_plugin_session(binding);
+    leased.bind(&fixture);
     mailbox.push(FIRST.into(), true);
     fixture.input();
     let input = fixture.running("");
@@ -652,10 +798,260 @@ fn a_mailbox_run_reads_its_messages_as_observations(wire: bool) {
     assert_eq!(told.user_text(), Some(FIRST));
 }
 
+#[test_case(false; "direct")]
+#[test_case(true; "loopback")]
+fn the_queue_settles_after_the_run_that_the_worker_starts(wire: bool) {
+    let leased = Leased::new();
+    let mailbox = SessionMailbox::new(leased.id);
+    let fixture = Fixture::with_services(
+        wire,
+        SessionServices {
+            mailbox: Some(mailbox.clone()),
+            ..Default::default()
+        },
+    );
+    leased.bind(&fixture);
+    fixture.prompt(FIRST, Some(0)).unwrap();
+    fixture.running(FIRST);
+    mailbox.push(SECOND.into(), true);
+    fixture.release.send(()).unwrap();
+    fixture.drive_until(|| !fixture.entered.is_empty());
+    fixture.running("");
+    fixture.input();
+    assert!(fixture.client.is_empty(), "the second run goes on");
+    fixture.stream.send(event(AgentEvent::Nudge)).unwrap();
+    fixture.release.send(()).unwrap();
+    assert!(matches!(fixture.next().event, AgentEvent::Nudge));
+    let settled = fixture.next();
+    assert!(matches!(settled.event, AgentEvent::QueueSettled));
+    assert_eq!(settled.identity.unwrap().agent_id, fixture.root.id());
+}
+
+#[test_case(false; "direct")]
+#[test_case(true; "loopback")]
+fn the_session_state_follows_yolo_and_save_errors(wire: bool) {
+    let folder = Path::new("/");
+    let permissions = Arc::new(PermissionManager::new(
+        PermissionsConfig::default(),
+        folder.into(),
+        ProjectConfig::for_project(folder),
+        Arc::default(),
+    ));
+    permissions.set_yolo(true);
+    let fixture = Fixture::with_services(
+        wire,
+        SessionServices {
+            permissions: Some(Arc::clone(&permissions)),
+            ..Default::default()
+        },
+    );
+    let client = &fixture.client;
+    let journal = fixture.root.manager().journal();
+    let until = |done: &dyn Fn(&SessionState) -> bool| {
+        in_time(async {
+            while !done(&client.state()) {
+                client.changed().await;
+            }
+        });
+    };
+    assert!(client.state().yolo, "a subscription starts with the state");
+    permissions.set_yolo(false);
+    until(&|state| !state.yolo);
+    assert_eq!(client.state().save_error, None);
+    journal.set_checkpoint_error(Some(FIRST.into()));
+    until(&|state| state.save_error.as_deref() == Some(FIRST));
+    journal.set_checkpoint_error(None);
+    until(&|state| state.save_error.is_none());
+}
+
+#[test_case(false; "direct")]
+#[test_case(true; "loopback")]
+fn a_plan_change_is_in_the_projection_with_its_answer(wire: bool) {
+    let fixture = Fixture::new(wire);
+    let (client, root) = (&fixture.client, fixture.root.id());
+    let plan = Path::new(PLAN);
+    let saved = || plan_state::saved_plan(&client.projection().unwrap(), root, plan).unwrap();
+    plan_state::set_written(&fixture.root, plan, true).unwrap();
+    let staged = PlanChange::Staged {
+        selection: ModelId::new("test", "other").into(),
+        model_picked: true,
+    };
+    client.change_plan(root, plan, staged.clone()).unwrap();
+    assert!(saved().written);
+    assert!(saved().model_picked);
+    assert_eq!(
+        saved().staged_model.unwrap().model_id(),
+        Some(ModelId::new("test", "other"))
+    );
+    client
+        .change_plan(root, plan, PlanChange::Reopened)
+        .unwrap();
+    assert!(!saved().written);
+    assert!(saved().staged_model.is_some());
+
+    let elsewhere = Path::new("/plans/other.md");
+    assert!(client.change_plan(root, elsewhere, staged.clone()).is_err());
+    assert!(
+        client
+            .change_plan(AgentId::generate(), plan, staged)
+            .is_err()
+    );
+}
+
+#[test_case(false; "direct")]
+#[test_case(true; "loopback")]
+fn a_plan_is_read_from_where_its_agent_works(wire: bool) {
+    let fixture = Fixture::new(wire);
+    let (client, root) = (&fixture.client, fixture.root.id());
+    assert!(in_time(client.read_plan(root)).is_err());
+
+    let dir = TempDir::new().unwrap();
+    let plan = dir.path().join(PLAN_FILE);
+    let mode = AgentMode::Plan(plan.clone());
+    let change = fixture.actor.reserve_prepared_operation(None).unwrap();
+    in_time(change.commit_when_ready(Some(ConfigChange::Mode {
+        mode_def: Some(ModeRegistry::builtin().current(&mode)),
+        mode,
+    })))
+    .unwrap();
+    assert!(in_time(client.read_plan(root)).is_err(), "no such file yet");
+    fs::write(&plan, FIRST).unwrap();
+    let read = in_time(client.read_plan(root)).unwrap();
+    assert_eq!(read.content, FIRST);
+    assert_eq!(Path::new(&read.path), plan);
+    assert!(in_time(client.read_plan(AgentId::generate())).is_err());
+}
+
+#[test_case(false; "direct")]
+#[test_case(true; "loopback")]
+fn a_refused_approval_is_told_after_what_came_before_it(wire: bool) {
+    let fixture = Fixture::new(wire);
+    let client = &fixture.client;
+    fixture
+        .stream
+        .send(event(AgentEvent::TextDelta { text: FIRST.into() }))
+        .unwrap();
+    let root = fixture.root.id();
+    let approval = client.approve_plan(root, false, Default::default(), false, false);
+    client.cancel_approval(approval);
+    let told = in_time(client.next()).unwrap();
+    assert!(matches!(told, SessionNews::Agent(_)));
+    let Some(SessionNews::Approval(news)) = in_time(client.next()) else {
+        panic!("the approval got no answer");
+    };
+    assert_eq!(news.approval, approval);
+    assert_eq!(news.result.unwrap_err(), NOT_CONFIGURABLE);
+}
+
+#[test_case(false; "direct")]
+#[test_case(true; "loopback")]
+fn unfinished_turns_are_counted(wire: bool) {
+    let fixture = Fixture::new(wire);
+    assert_eq!(fixture.client.interrupted(), Ok(Interrupted::default()));
+    fixture.prompt(FIRST, Some(0)).unwrap();
+    fixture.running(FIRST);
+    let counted = fixture.client.interrupted().unwrap();
+    assert_eq!(counted, Interrupted { turns: 1, calls: 0 });
+}
+
+/// An opt-in tool that reports what its controller hears.
+struct Controlled(flume::Sender<&'static str>);
+
+impl Tool for Controlled {
+    fn name(&self) -> &str {
+        TOOL
+    }
+
+    fn description(&self, _: &DescriptionContext) -> Cow<'_, str> {
+        TOOL.into()
+    }
+
+    fn schema(&self) -> Value {
+        json!({ "type": "object", "properties": {} })
+    }
+
+    fn enabled_by_default(&self) -> bool {
+        false
+    }
+
+    fn has_lifecycle_controller(&self) -> bool {
+        true
+    }
+
+    fn reconcile<'a>(
+        &'a self,
+        _: AgentRef,
+        trigger: ToolLifecycleTrigger,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        let _ = self.0.send(trigger.as_str());
+        Box::pin(async { Ok(()) })
+    }
+
+    fn parse(&self, _: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+        unreachable!("nobody calls it")
+    }
+}
+
+#[test_case(false; "direct")]
+#[test_case(true; "loopback")]
+fn a_tool_hears_that_the_root_is_idle_once_nothing_holds_it(wire: bool) {
+    let leased = Leased::new();
+    let answers = AnswerRouter::default();
+    let fixture = Fixture::with_services(
+        wire,
+        SessionServices {
+            answers: answers.clone(),
+            ..Default::default()
+        },
+    );
+    leased.bind(&fixture);
+    let (manager, root) = (fixture.root.manager(), fixture.root.id());
+    manager.enable_tool_attachments();
+    let (tell, heard) = flume::unbounded();
+    let tool = RegisteredTool {
+        tool: Arc::new(Controlled(tell)),
+        source: ToolSource::Lua {
+            plugin: Arc::from(TOOL),
+        },
+    };
+    let revision = MakimaId::generate();
+    let read_facts = || {
+        let transition = manager
+            .begin_tool_transition(root, tool.clone(), &CancelToken::none())
+            .unwrap();
+        let active = Some((revision, revision));
+        manager
+            .finish_tool_transition(root, TOOL, &transition, active)
+            .unwrap();
+    };
+    let hears = |expected: &str| {
+        fixture.drive_until(|| !heard.is_empty());
+        assert_eq!(heard.try_recv(), Ok(expected));
+    };
+    read_facts();
+    fixture.client.hold(true);
+    fixture.prompt(FIRST, Some(0)).unwrap();
+    fixture.running(FIRST);
+    fixture.release.send(()).unwrap();
+    hears(ToolLifecycleTrigger::Facts.as_str());
+    read_facts();
+    fixture.input();
+    assert!(heard.is_empty(), "the client holds the session");
+
+    let ask = answers.register(root);
+    fixture.client.hold(false);
+    fixture.input();
+    assert!(heard.is_empty(), "an agent waits for an answer");
+    drop(ask);
+    hears(ToolLifecycleTrigger::Idle.as_str());
+    fixture.input();
+    assert!(heard.is_empty(), "it hears of each turn once");
+}
+
 /// A subscribed session as raw protocol lines.
 pub(super) struct Lines {
-    pub(super) client: flume::Sender<ClientPacket>,
-    worker: flume::Receiver<Packet>,
+    pub(super) client: flume::Sender<String>,
+    worker: flume::Receiver<String>,
     _host: flume::Sender<UiAction>,
 }
 
@@ -664,14 +1060,15 @@ impl Lines {
         let (host, actions) = flume::unbounded::<UiAction>();
         let (client, from_client) = flume::unbounded();
         let (to_client, worker) = flume::unbounded();
+        let sessions = SessionHost::default();
+        sessions.serve(SESSION.into(), source);
+        let end = HostEnd::from(actions).with_sessions(sessions);
         thread::spawn(move || {
-            smol::block_on(Worker::new(actions, from_client, to_client).serve());
+            smol::block_on(Worker::new(end, from_client, to_client).serve());
         });
-        let subscribe = ClientPacket::Line {
-            line: request(1, SUBSCRIBE, json!({ "session_id": SESSION })),
-            attached: Some(Attached::Streams(Box::new(SessionSources::new(source)))),
-        };
-        client.send(subscribe).unwrap();
+        client
+            .send(request(1, SUBSCRIBE, json!({ "session_id": SESSION })))
+            .unwrap();
         let lines = Self {
             client,
             worker,
@@ -682,11 +1079,8 @@ impl Lines {
     }
 
     pub(super) fn next(&self) -> Message {
-        loop {
-            if let Packet::Line(line) = self.worker.recv_timeout(HANG_GUARD).unwrap() {
-                return Message::decode(&line).unwrap();
-            }
-        }
+        let line = self.worker.recv_timeout(HANG_GUARD).unwrap();
+        Message::decode(&line).unwrap()
     }
 
     /// The next {method}, with the methods sent before it.
@@ -723,7 +1117,7 @@ fn a_plain_acp_prompt_is_admitted_at_once_and_answered_when_its_turn_ends() {
     let lines = Lines::follow(source(&fixture.root, raw));
     let prompt = json!({ "sessionId": SESSION, "prompt": [{ "type": "text", "text": FIRST }] });
     let line = request(2, SESSION_PROMPT, prompt);
-    lines.client.send(line.into()).unwrap();
+    lines.client.send(line).unwrap();
     let (before, _) = lines.notified(SESSION_ADMITTED);
     assert!(before.iter().any(|method| method == SESSION_INPUT));
     fixture.running(FIRST);

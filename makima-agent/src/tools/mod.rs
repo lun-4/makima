@@ -117,7 +117,8 @@ impl ToolFilter {
         }
     }
 
-    pub fn from_config(config: &AgentConfig, model: &Model, extra_exclude: &[&str]) -> Self {
+    /// What {config} leaves, whatever the model can do with it.
+    pub fn configured(config: &AgentConfig) -> Self {
         let base = if config.allowed_tools.is_empty() {
             Self::All
         } else {
@@ -130,10 +131,14 @@ impl ToolFilter {
                     .collect(),
             )
         };
+        let disabled: Vec<&str> = config.disabled_tools.iter().map(String::as_str).collect();
+        base.excluding(&disabled)
+    }
+
+    pub fn from_config(config: &AgentConfig, model: &Model, extra_exclude: &[&str]) -> Self {
         let mut exclude: Vec<&str> = extra_exclude.to_vec();
         exclude.extend(capability_exclusions(model));
-        exclude.extend(config.disabled_tools.iter().map(|s| s.as_str()));
-        base.excluding(&exclude)
+        Self::configured(config).excluding(&exclude)
     }
 }
 

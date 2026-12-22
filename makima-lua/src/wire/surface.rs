@@ -1,20 +1,30 @@
-//! Bars, toasts, keymaps and hints: whole snapshots, pushed when they change.
+//! Bars, toasts, keymaps, hints and commands: whole snapshots, pushed when they change.
 
 use std::future::pending;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::future::{LocalBoxFuture, select_all};
-use makima_protocol::method::{BAR, HINTS, KEYMAPS, TOAST};
+use makima_agent::{McpHandle, McpServerStatus, ModeRegistry};
+use makima_commands::{CommandMenu, CommandRegistry, RegistrySubscription};
+use makima_protocol::mcp::{McpList, McpServer, McpStatus};
+use makima_protocol::method::{
+    BAR, COMMANDS_LIST, HINTS, KEYMAPS, MCP_LIST, MODES_LIST, STORAGE, TOAST,
+};
+use makima_protocol::mode::{ModeInfo, ModeList};
 use makima_protocol::rpc::CodecError;
-use makima_protocol::{key, status};
+use makima_protocol::session::StorageState;
+use makima_protocol::{command, key, status};
 use serde::Serialize;
 
+use super::convert::command::wire_menu;
 use super::encode_notification;
+use crate::command_menu::MenuSource;
 use crate::published::Published;
+use crate::session_host::SessionHost;
 use crate::{
-    BarReader, BarSnapshot, HintReader, HintSnapshot, KeymapReader, KeymapSnapshot, ToastReader,
-    ToastSnapshot,
+    BarReader, BarSnapshot, CommandMenuReader, EventHandle, HintReader, HintSnapshot, KeymapReader,
+    KeymapSnapshot, ToastReader, ToastSnapshot,
 };
 
 /// Every surface a frontend draws from a reader.
@@ -24,6 +34,25 @@ pub struct Surfaces {
     pub hints: HintReader,
     pub bars: BarReader,
     pub toasts: ToastReader,
+    pub commands: CommandMenuReader,
+    pub mcp: McpReader,
+}
+
+/// The MCP servers as the worker sent them last.
+#[derive(Clone, Default)]
+pub struct McpReader(pub(super) Arc<Published<McpList>>);
+
+impl McpReader {
+    pub fn load_full(&self) -> Arc<McpList> {
+        self.0.load_full()
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn of(list: McpList) -> Self {
+        let reader = Self::default();
+        reader.0.store(list);
+        reader
+    }
 }
 
 impl Surfaces {
@@ -33,6 +62,8 @@ impl Surfaces {
             hints: HintReader::empty(),
             bars: BarReader::empty(),
             toasts: ToastReader::empty(),
+            commands: CommandMenuReader::empty(),
+            mcp: McpReader::default(),
         }
     }
 }
@@ -82,6 +113,19 @@ impl Snapshot for ToastSnapshot {
 
     fn wire(&self) -> Self::Wire {
         self.into()
+    }
+}
+
+impl Snapshot for CommandMenu {
+    const METHOD: &'static str = COMMANDS_LIST;
+    type Wire = command::CommandList;
+
+    fn covers(&self, next: &Self) -> bool {
+        self == next
+    }
+
+    fn wire(&self) -> Self::Wire {
+        wire_menu(self)
     }
 }
 
@@ -148,6 +192,197 @@ impl Pushed for BarPush {
     }
 }
 
+/// The commands, read from their registry.
+struct MenuPush {
+    registry: CommandRegistry,
+    changes: RegistrySubscription,
+    /// With the generation it was read at.
+    seen: Option<(u64, CommandMenu)>,
+}
+
+impl Pushed for MenuPush {
+    fn changed(&self) -> LocalBoxFuture<'_, ()> {
+        Box::pin(async {
+            if let Some((generation, _)) = &self.seen {
+                self.changes.changed(*generation).await;
+            }
+        })
+    }
+
+    fn next_message(&mut self) -> Result<Option<String>, CodecError> {
+        let generation = self.changes.generation();
+        if self
+            .seen
+            .as_ref()
+            .is_some_and(|(seen, _)| *seen == generation)
+        {
+            return Ok(None);
+        }
+        let menu = self.registry.menu();
+        let covered = self
+            .seen
+            .as_ref()
+            .is_some_and(|(_, seen)| seen.covers(&menu));
+        let message = (!covered)
+            .then(|| encode_notification(CommandMenu::METHOD, &menu.wire()))
+            .transpose()?;
+        self.seen = Some((generation, menu));
+        Ok(message)
+    }
+}
+
+pub(super) fn mode_list(host: &EventHandle) -> ModeList {
+    ModeList {
+        tools: host
+            .tool_registry()
+            .names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect(),
+        modes: host
+            .mode_registry()
+            .list()
+            .into_iter()
+            .map(|mode| ModeInfo {
+                id: mode.id.key().to_owned(),
+                label: mode.label.to_string(),
+                tools: mode.tools,
+            })
+            .collect(),
+    }
+}
+
+/// The modes and tools, read from their registries. New tools alone wait for
+/// the next message.
+pub(super) struct ModePush {
+    host: EventHandle,
+    registry: Arc<ModeRegistry>,
+    seen: Option<ModeList>,
+}
+
+impl ModePush {
+    pub(super) fn new(host: EventHandle) -> Self {
+        Self {
+            registry: host.mode_registry(),
+            host,
+            seen: None,
+        }
+    }
+}
+
+impl Pushed for ModePush {
+    fn changed(&self) -> LocalBoxFuture<'_, ()> {
+        Box::pin(async {
+            loop {
+                let changed = self.registry.changed();
+                if self.seen.as_ref() != Some(&mode_list(&self.host)) {
+                    return;
+                }
+                changed.await;
+            }
+        })
+    }
+
+    fn next_message(&mut self) -> Result<Option<String>, CodecError> {
+        let modes = mode_list(&self.host);
+        if self.seen.as_ref() == Some(&modes) {
+            return Ok(None);
+        }
+        let modes = self.seen.insert(modes);
+        encode_notification(MODES_LIST, modes).map(Some)
+    }
+}
+
+impl Snapshot for StorageState {
+    const METHOD: &'static str = STORAGE;
+    type Wire = Self;
+
+    fn covers(&self, next: &Self) -> bool {
+        self == next
+    }
+
+    fn wire(&self) -> Self {
+        self.clone()
+    }
+}
+
+struct McpPush {
+    /// `None` without a configured server.
+    servers: Option<McpHandle>,
+    config_error: Option<String>,
+    seen: Option<McpList>,
+}
+
+impl McpPush {
+    fn list(&self) -> McpList {
+        let servers = self.servers.as_ref().map(|mcp| mcp.reader().load());
+        McpList {
+            servers: servers
+                .iter()
+                .flat_map(|snapshot| &snapshot.infos)
+                .map(|info| McpServer {
+                    name: info.name.clone(),
+                    transport: info.transport_kind.to_owned(),
+                    tools: info.tool_count,
+                    prompts: info.prompt_count,
+                    status: match &info.status {
+                        McpServerStatus::Connecting => McpStatus::Connecting,
+                        McpServerStatus::Running => McpStatus::Running,
+                        McpServerStatus::Disabled => McpStatus::Disabled,
+                        McpServerStatus::Failed(error) => McpStatus::Failed {
+                            message: error.clone(),
+                        },
+                        McpServerStatus::NeedsAuth { .. } => McpStatus::NeedsAuth,
+                    },
+                })
+                .collect(),
+            config_error: self.config_error.clone(),
+        }
+    }
+}
+
+impl Pushed for McpPush {
+    fn changed(&self) -> LocalBoxFuture<'_, ()> {
+        Box::pin(async {
+            let Some(servers) = &self.servers else {
+                return pending().await;
+            };
+            loop {
+                let changed = servers.changed();
+                if self.seen.as_ref() != Some(&self.list()) {
+                    return;
+                }
+                changed.await;
+            }
+        })
+    }
+
+    fn next_message(&mut self) -> Result<Option<String>, CodecError> {
+        let list = self.list();
+        if self.seen.as_ref() == Some(&list) {
+            return Ok(None);
+        }
+        let list = self.seen.insert(list);
+        encode_notification(MCP_LIST, list).map(Some)
+    }
+}
+
+/// What {sessions} show of the worker itself. Nothing for a host that opens
+/// no sessions.
+pub(super) fn pushed_by_host(sessions: &SessionHost) -> Vec<Box<dyn Pushed>> {
+    let Some((servers, config_error)) = sessions.mcp() else {
+        return Vec::new();
+    };
+    vec![
+        push(Arc::clone(sessions.storage())),
+        Box::new(McpPush {
+            servers,
+            config_error,
+            seen: None,
+        }),
+    ]
+}
+
 /// Resolves once {published} holds another value than {seen}.
 async fn changed_since<T>(published: &Published<T>, seen: Option<&Arc<T>>) {
     loop {
@@ -178,6 +413,8 @@ pub(super) fn pushed(
         hints,
         bars,
         toasts,
+        commands,
+        mcp: _,
     } = surfaces;
     vec![
         push(Arc::clone(&keymaps.0)),
@@ -188,6 +425,14 @@ pub(super) fn pushed(
             seen: None,
         }),
         push(Arc::clone(&toasts.snapshot)),
+        match &commands.0 {
+            MenuSource::Registry(registry) => Box::new(MenuPush {
+                registry: registry.clone(),
+                changes: registry.subscribe(),
+                seen: None,
+            }),
+            MenuSource::Sent(menu) => push(Arc::clone(menu)),
+        },
     ]
 }
 

@@ -1,5 +1,6 @@
 use super::*;
 use makima_config::{PluginFileConfig, PluginsConfig};
+use makima_lua::session_host::PendingProvider;
 use makima_lua::test_support::{PluginHostTestExt, probed_port};
 use makima_lua::{NoticeLevel, SessionView, ToastReader, ToastScope};
 use makima_providers::PreparedProvider;
@@ -58,9 +59,7 @@ fn host_notice_reaches_notify_handler_with_opts(source: HostNoticeSource) {
                 .to_string();
             let expected = match source {
                 HostNoticeSource::Warning => {
-                    event_loop
-                        .handle_wake(Wake::Warn(NOTICE_TEXT.into()))
-                        .unwrap();
+                    event_loop.handle_wake(worker_warning(NOTICE_TEXT)).unwrap();
                     ["warn", NIL, &session, NIL, &timeout]
                 }
                 HostNoticeSource::RunError => {
@@ -78,7 +77,7 @@ fn host_notice_reaches_notify_handler_with_opts(source: HostNoticeSource) {
                             RUN,
                         )),
                     })));
-                    ["error", app::RUN_ERROR_KEY, &session, &root, NIL]
+                    ["error", crate::app::RUN_ERROR_KEY, &session, &root, NIL]
                 }
             };
             let recorded = loop {
@@ -177,9 +176,7 @@ fn toasts_enabled_host_notice_opens_session_toast() {
         harness,
         |harness| harness.runtime(harness.session()),
         |event_loop| {
-            event_loop
-                .handle_wake(Wake::Warn(NOTICE_TEXT.into()))
-                .unwrap();
+            event_loop.handle_wake(worker_warning(NOTICE_TEXT)).unwrap();
             pump_until(event_loop, |_| !toasts.load_full().entries.is_empty());
             let snapshot = toasts.load_full();
             let spec = &snapshot.entries[0].spec;
@@ -200,9 +197,7 @@ fn toasts_disabled_notices_logged() {
         harness,
         |harness| harness.runtime(harness.session()),
         |event_loop| {
-            event_loop
-                .handle_wake(Wake::Warn(NOTICE_TEXT.into()))
-                .unwrap();
+            event_loop.handle_wake(worker_warning(NOTICE_TEXT)).unwrap();
             let notice = loop {
                 let action = actions
                     .recv_timeout(PUMP_TIMEOUT)
@@ -282,10 +277,6 @@ fn real_turn_autocmds_reach_the_tui() {
             runtime
         },
         |event_loop| {
-            event_loop
-                .ctx
-                .lua_event_handle
-                .install_orchestration_services(event_loop.orchestration.clone());
             let session = event_loop.sessions[0].id();
             let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
             let actor = manager.actor(root).unwrap();
@@ -299,7 +290,7 @@ fn real_turn_autocmds_reach_the_tui() {
 
             let (requests, _received) = flume::unbounded();
             smol::block_on(pending.fill(Ok(PreparedProvider {
-                model: event_loop.sessions[0].app.root_config().model.clone(),
+                model: event_loop.sessions[0].config().unwrap().model.clone(),
                 provider: Arc::new(AnsweringProvider {
                     requests,
                     usage: TokenUsage::default(),

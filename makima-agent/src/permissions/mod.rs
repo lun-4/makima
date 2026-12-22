@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use event_listener::Event;
 use makima_config::{
     DefaultEffect, Effect, FILE_WRITE_TOOLS, PermissionRule, PermissionTarget, PermissionsConfig,
     ProjectConfig, ToolKey, ToolKeyParseError, append_permission_rule,
@@ -294,6 +295,7 @@ struct SessionPermissions {
 
 pub struct PermissionManager {
     session: Mutex<SessionPermissions>,
+    session_changed: Event,
     config_rules: Vec<PermissionRule>,
     builtin_rules: Mutex<Vec<PermissionRule>>,
     seed_yolo: bool,
@@ -340,6 +342,7 @@ impl PermissionManager {
         Self {
             builtin_rules: Mutex::new(builtin_rules),
             session: Mutex::default(),
+            session_changed: Event::new(),
             config_rules,
             seed_yolo: config.yolo,
             default: config.default,
@@ -362,6 +365,7 @@ impl PermissionManager {
                 },
                 binding: None,
             }),
+            session_changed: Event::new(),
             config_rules: self.config_rules.clone(),
             builtin_rules: Mutex::new(self.builtin_rules.lock_unpoisoned().clone()),
             seed_yolo: self.seed_yolo,
@@ -626,6 +630,7 @@ impl PermissionManager {
 
     pub fn restore(&self, snapshot: PermissionSnapshot) {
         self.session().snapshot = snapshot;
+        self.session_changed.notify(usize::MAX);
     }
 
     fn update_session<T>(
@@ -686,6 +691,8 @@ impl PermissionManager {
         } else {
             session.snapshot = snapshot;
         }
+        drop(session);
+        self.session_changed.notify(usize::MAX);
         Ok(result)
     }
 
@@ -733,10 +740,22 @@ impl PermissionManager {
     /// Replaces stored intent without journaling during session restoration.
     pub fn set_session_yolo(&self, stored: Option<bool>) {
         self.session().snapshot.yolo = stored;
+        self.session_changed.notify(usize::MAX);
     }
 
     pub fn is_yolo(&self) -> bool {
         self.session().snapshot.yolo.unwrap_or(self.seed_yolo)
+    }
+
+    /// Resolves once [`Self::is_yolo`] is not {known} any more. Cancel-safe.
+    pub async fn yolo_changed(&self, known: bool) {
+        loop {
+            let changed = self.session_changed.listen();
+            if self.is_yolo() != known {
+                return;
+            }
+            changed.await;
+        }
     }
 
     /// What the session may persist. A one-shot `--yolo` is a property of the

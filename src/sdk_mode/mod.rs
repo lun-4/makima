@@ -22,7 +22,7 @@ use makima_agent::agent::isolated_turn::collect_answer;
 use makima_agent::cancel::{CancelScope, CancelToken, CancelTrigger, SessionCancellation};
 #[cfg(test)]
 use makima_agent::command::CustomCommand;
-use makima_agent::command::{StandardCommands, StandardCompletions, session_capabilities};
+use makima_agent::command::{StandardCommands, session_capabilities};
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::headless::{
     self, FrontendProfile, InteractiveControlSender, InteractiveInputSender, InteractiveParams,
@@ -287,8 +287,7 @@ impl SdkCommands {
         custom: &[CustomCommand],
         host: impl CommandHost,
     ) -> Result<Self> {
-        let standard_commands =
-            StandardCommands::register(&registry, custom, StandardCompletions::default())?;
+        let standard_commands = StandardCommands::register(&registry, custom)?;
         let target = registry.bind_target(session_capabilities(), Arc::new(host));
         Ok(Self {
             target,
@@ -679,7 +678,6 @@ impl SdkSession {
         let standard_commands = Arc::new(StandardCommands::register(
             &params.command_registry,
             &params.commands,
-            StandardCompletions::default(),
         )?);
         let reset_alias = params
             .command_registry

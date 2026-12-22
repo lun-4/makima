@@ -1,11 +1,13 @@
 use std::borrow::Cow;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use makima_lua::ItemSpec;
+use makima_lua::path_completion::{
+    DIRECTORY_SUFFIX, FileCandidate, PathDiscovery, ends_with_path_separator,
+};
 #[cfg(test)]
 use makima_match::completion_match_default;
 use makima_match::{
@@ -34,15 +36,6 @@ const PENDING_DEBOUNCE_MS: u128 = 100;
 const MAX_MATERIALIZED: u32 = 640;
 const FILE_KIND: &str = "file";
 const DIRECTORY_KIND: &str = "directory";
-/// The separator completion inserts into a prompt, not the one the filesystem
-/// uses: the same text then means the same path wherever the agent runs, and
-/// every platform accepts `/`.
-pub(crate) const DIRECTORY_SUFFIX: char = '/';
-
-fn ends_with_path_separator(value: &str) -> bool {
-    value.ends_with(std::path::is_separator)
-}
-
 pub(crate) struct CompletionGridItem<'a> {
     pub(crate) label: &'a str,
     pub(crate) description: Option<&'a str>,
@@ -271,12 +264,6 @@ fn normalize_completion_insertion(insertion: &str, file: bool) -> String {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct FileCandidate {
-    pub(crate) path: String,
-    pub(crate) is_directory: bool,
-}
-
-#[derive(Debug, Clone)]
 struct Candidate {
     item: CompletionItem,
     matching: CompletionMatch,
@@ -337,235 +324,6 @@ struct Session {
     token_byte_range: (usize, usize),
 }
 
-pub(crate) trait FileResolver: Send + Sync {
-    fn read_dir(&self, path: &Path) -> io::Result<Vec<FileCandidate>>;
-
-    fn visit_dir(
-        &self,
-        path: &Path,
-        visitor: &mut dyn FnMut(FileCandidate) -> bool,
-    ) -> io::Result<()> {
-        for candidate in self.read_dir(path)? {
-            if !visitor(candidate) {
-                break;
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Default)]
-struct RealFileResolver;
-
-impl FileResolver for RealFileResolver {
-    fn read_dir(&self, path: &Path) -> io::Result<Vec<FileCandidate>> {
-        discover_one_level(path)
-    }
-
-    fn visit_dir(
-        &self,
-        path: &Path,
-        visitor: &mut dyn FnMut(FileCandidate) -> bool,
-    ) -> io::Result<()> {
-        visit_one_level(path, visitor)
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct PathDiscovery {
-    resolver: Arc<dyn FileResolver>,
-    home: Option<PathBuf>,
-}
-
-impl PathDiscovery {
-    pub(crate) fn new(home: Option<PathBuf>) -> Self {
-        Self {
-            resolver: Arc::new(RealFileResolver),
-            home,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_resolver(resolver: Arc<dyn FileResolver>, home: Option<PathBuf>) -> Self {
-        Self { resolver, home }
-    }
-
-    fn read_dir(&self, path: &Path) -> io::Result<Vec<FileCandidate>> {
-        self.resolver.read_dir(path)
-    }
-
-    fn reference_query(&self, cwd: &Path, value: &str) -> (PathBuf, String, String) {
-        let path = if value == "~" {
-            self.home
-                .as_deref()
-                .map_or_else(|| PathBuf::from(value), Path::to_path_buf)
-        } else if let Some(rest) = value.strip_prefix("~/") {
-            self.home
-                .as_deref()
-                .map(|home| home.join(rest))
-                .unwrap_or_else(|| PathBuf::from(value))
-        } else {
-            PathBuf::from(value)
-        };
-        let path = if path.is_relative() {
-            cwd.join(path)
-        } else {
-            path
-        };
-        let lists_path = ends_with_path_separator(value) || matches!(value, "~" | "." | "..");
-        if lists_path {
-            let display_prefix = if ends_with_path_separator(value) {
-                value.to_string()
-            } else {
-                format!("{value}{DIRECTORY_SUFFIX}")
-            };
-            return (path, String::new(), display_prefix);
-        }
-        let leaf = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let display_prefix = value.strip_suffix(&leaf).unwrap_or(value).to_string();
-        (
-            path.parent().unwrap_or(cwd).to_path_buf(),
-            leaf,
-            display_prefix,
-        )
-    }
-
-    fn explicit_candidates(&self, cwd: &Path, value: &str) -> Vec<FileCandidate> {
-        if value.starts_with('~') && self.home.is_none() {
-            return Vec::new();
-        }
-        let (parent, leaf, display_prefix) = self.reference_query(cwd, value);
-        self.read_dir(&parent)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|candidate| {
-                leaf.is_empty()
-                    || completion_match(
-                        &leaf,
-                        &candidate.path,
-                        CompletionMatchOptions {
-                            case_matching: CaseMatching::Smart,
-                            normalization: Normalization::Smart,
-                        },
-                    )
-                    .is_some()
-            })
-            .map(|candidate| FileCandidate {
-                path: format!("{display_prefix}{}", candidate.path),
-                is_directory: candidate.is_directory,
-            })
-            .collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn typed_candidates(
-        &self,
-        cwd: &Path,
-        value: &str,
-        directory_only: bool,
-    ) -> io::Result<Vec<(String, bool)>> {
-        let mut candidates = Vec::new();
-        self.visit_typed_candidates(cwd, value, directory_only, &|| false, &mut |candidate| {
-            candidates.push(candidate);
-            true
-        })?;
-        Ok(candidates)
-    }
-
-    pub(crate) fn visit_typed_candidates(
-        &self,
-        cwd: &Path,
-        value: &str,
-        directory_only: bool,
-        cancelled: &dyn Fn() -> bool,
-        visitor: &mut dyn FnMut((String, bool)) -> bool,
-    ) -> io::Result<()> {
-        let (parent, prefix, display_prefix) = self
-            .typed_query(cwd, value)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-        self.resolver.visit_dir(&parent, &mut |candidate| {
-            if cancelled() {
-                return false;
-            }
-            if (directory_only && !candidate.is_directory)
-                || (!prefix.is_empty() && !candidate.path.starts_with(&prefix))
-            {
-                return true;
-            }
-            let is_directory = candidate.is_directory;
-            visitor((format!("{display_prefix}{}", candidate.path), is_directory))
-        })
-    }
-
-    fn typed_query(
-        &self,
-        cwd: &Path,
-        value: &str,
-    ) -> Result<(PathBuf, String, String), makima_commands::PathResolutionError> {
-        if value.is_empty() {
-            return Ok((cwd.to_path_buf(), String::new(), String::new()));
-        }
-        let path = makima_commands::resolve_path(cwd, self.home.as_deref(), value)?;
-        let lists_path = ends_with_path_separator(value)
-            || value == "~"
-            || matches!(value.rsplit(['/', '\\']).next(), Some("." | ".."));
-        if lists_path {
-            let display_prefix = if ends_with_path_separator(value) {
-                value.to_string()
-            } else {
-                format!("{value}{DIRECTORY_SUFFIX}")
-            };
-            return Ok((path, String::new(), display_prefix));
-        }
-        let prefix = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let display_prefix = value.strip_suffix(&prefix).unwrap_or(value).to_owned();
-        Ok((
-            path.parent().unwrap_or(cwd).to_path_buf(),
-            prefix,
-            display_prefix,
-        ))
-    }
-}
-
-fn discover_one_level(path: &Path) -> io::Result<Vec<FileCandidate>> {
-    let mut entries = Vec::new();
-    visit_one_level(path, &mut |candidate| {
-        entries.push(candidate);
-        true
-    })?;
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(entries)
-}
-
-fn visit_one_level(path: &Path, visitor: &mut dyn FnMut(FileCandidate) -> bool) -> io::Result<()> {
-    for entry in std::fs::read_dir(path)? {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(_) => continue,
-        };
-        let metadata = match std::fs::metadata(entry.path()) {
-            Ok(metadata) => metadata,
-            Err(_) => continue,
-        };
-        if !metadata.is_file() && !metadata.is_dir() {
-            continue;
-        }
-        if !visitor(FileCandidate {
-            path: entry.file_name().to_string_lossy().into_owned(),
-            is_directory: metadata.is_dir(),
-        }) {
-            break;
-        }
-    }
-    Ok(())
-}
-
 type WalkerSpawner = Arc<dyn Fn(&str) -> Option<FileWalker> + Send + Sync>;
 
 pub struct FileCompletionMenu {
@@ -584,7 +342,10 @@ impl FileCompletionMenu {
     }
 
     #[cfg(test)]
-    fn with_resolver(resolver: Arc<dyn FileResolver>, home: Option<PathBuf>) -> Self {
+    fn with_resolver(
+        resolver: Arc<dyn makima_lua::path_completion::FileResolver>,
+        home: Option<PathBuf>,
+    ) -> Self {
         Self::with_dependencies(
             PathDiscovery::with_resolver(resolver, home),
             Arc::new(FileWalker::spawn),
@@ -1339,10 +1100,11 @@ fn cell_line<'a>(
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::fs;
+    use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
+    use std::{fs, io};
 
     use crate::theme::ThemesProvider;
 
@@ -1354,6 +1116,7 @@ mod tests {
 
     use crate::text_buffer::TextBuffer;
     use makima_lua::ItemSpec;
+    use makima_lua::path_completion::FileResolver;
 
     use super::*;
     use tempfile::tempdir;
@@ -1874,39 +1637,6 @@ mod tests {
         let candidates = discovery.explicit_candidates(&cwd, "~/not");
         assert_eq!(resolver.reads.lock().unwrap().as_slice(), &[home]);
         assert_eq!(candidates[0].path, "~/notes.txt");
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn discover_one_level_follows_symlinks() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let tmp = dir.path();
-        std::fs::create_dir_all(tmp.join("real_dir")).unwrap();
-        std::fs::write(tmp.join("real.txt"), "x").unwrap();
-        std::os::unix::fs::symlink(tmp.join("real.txt"), tmp.join("link_file")).unwrap();
-        std::os::unix::fs::symlink(tmp.join("real_dir"), tmp.join("link_dir")).unwrap();
-        std::os::unix::fs::symlink(tmp.join("missing_target"), tmp.join("dangling")).unwrap();
-
-        let candidates = discover_one_level(tmp).unwrap();
-
-        let by_name = |name: &str| {
-            candidates
-                .iter()
-                .find(|candidate| candidate.path == name)
-                .unwrap_or_else(|| panic!("missing candidate {name:?}"))
-        };
-        assert!(
-            !by_name("link_file").is_directory,
-            "file symlink must classify as file"
-        );
-        assert!(
-            by_name("link_dir").is_directory,
-            "dir symlink must classify as directory"
-        );
-        assert!(
-            candidates.iter().all(|c| c.path != "dangling"),
-            "dangling symlink must be skipped"
-        );
     }
 
     #[test]

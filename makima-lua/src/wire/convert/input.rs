@@ -36,9 +36,14 @@ pub(in crate::wire) fn wire_input(
     agent: AgentId,
     state: Option<AgentInputState>,
 ) -> InputState {
-    let AgentInputState { lifecycle, actor } = state.unwrap_or(AgentInputState {
+    let AgentInputState {
+        lifecycle,
+        actor,
+        incarnation,
+    } = state.unwrap_or(AgentInputState {
         lifecycle: GraphLifecycle::Removed,
         actor: None,
+        incarnation: None,
     });
     let ActorInput {
         status,
@@ -57,6 +62,7 @@ pub(in crate::wire) fn wire_input(
         session_id: session_id.to_owned(),
         agent,
         lifecycle: wire_lifecycle(lifecycle),
+        incarnation: incarnation.map(wire_incarnation),
         status: match status {
             ActorStatus::Idle => TurnStatus::Idle,
             ActorStatus::Running(_) => TurnStatus::Running,
@@ -95,7 +101,7 @@ pub(in crate::wire) fn wire_message(message: PendingSubmission) -> QueueEntry {
     }
 }
 
-pub(in crate::wire) fn wire_incarnation(incarnation: AgentIncarnation) -> Incarnation {
+pub(crate) fn wire_incarnation(incarnation: AgentIncarnation) -> Incarnation {
     let AgentIncarnation {
         agent_id: _,
         manager_generation,
@@ -122,6 +128,25 @@ pub(in crate::wire) fn agent_incarnation(
     }
 }
 
+/// The activation of {agent} that a worker names.
+pub fn activation(agent: AgentId, incarnation: Incarnation) -> AgentIncarnation {
+    agent_incarnation(agent, incarnation)
+}
+
+/// The text and the images of a question that a worker hands on.
+pub fn question(blocks: Vec<ContentBlock>) -> Result<(String, Vec<ImageSource>), String> {
+    agent_input(blocks, None).map(|input| (input.message, input.images))
+}
+
+pub(crate) fn wire_content(text: String, images: Vec<ImageSource>) -> Vec<ContentBlock> {
+    let text = (!text.is_empty()).then_some(ContentBlock::Text { text });
+    let images = images.into_iter().map(|image| ContentBlock::Image {
+        data: image.data.as_ref().to_owned(),
+        mime_type: image.media_type.mime().to_owned(),
+    });
+    text.into_iter().chain(images).collect()
+}
+
 pub(in crate::wire) fn wire_prompt(session_id: String, prompt: Prompt) -> PromptParams {
     let Prompt {
         agent,
@@ -133,14 +158,9 @@ pub(in crate::wire) fn wire_prompt(session_id: String, prompt: Prompt) -> Prompt
         shown,
         draws,
     } = prompt;
-    let text = (!text.is_empty()).then_some(ContentBlock::Text { text });
-    let images = images.into_iter().map(|image| ContentBlock::Image {
-        data: image.data.as_ref().to_owned(),
-        mime_type: image.media_type.mime().to_owned(),
-    });
     PromptParams {
         session_id,
-        prompt: text.into_iter().chain(images).collect(),
+        prompt: wire_content(text, images),
         meta: PromptMeta {
             agent: Some(agent),
             incarnation: incarnation.map(wire_incarnation),

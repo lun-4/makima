@@ -117,8 +117,67 @@ const NON_PROVIDER_HOST_VALUES: &[&str] = &[
 ];
 const URL_SCHEMES: &[&str] = &["https://", "http://"];
 /// The live plugin host handle. The TUI calls `LuaPort` instead, whose calls
-/// cross the worker protocol or are named in `InProcessCall`.
+/// cross the worker protocol.
 const HOST_HANDLE_TYPE: &str = "EventHandle";
+/// What only a worker has of a session: its agents, its lease, its writer and
+/// what they run with. The TUI has the session's id and a `SessionClient`.
+const LIVE_SESSION_TYPES: &[&str] = &[
+    "AgentActorHandle",
+    "AgentManagerHandle",
+    "AgentOrchestration",
+    "AgentRef",
+    "ClaimedSessionLock",
+    "CommandRegistry",
+    "EventSender",
+    "McpHandle",
+    "ModeRegistry",
+    "ModelCatalog",
+    "ModelPreparer",
+    "OrchestrationServices",
+    "PermissionManager",
+    "PinnedCommandTarget",
+    "PreparedProvider",
+    "PreparedSession",
+    "ProviderRegistry",
+    "ProviderSlot",
+    "SessionControl",
+    "SessionCoordinatorHandle",
+    "SessionHandle",
+    "SessionHost",
+    "SessionPersistence",
+    "SessionSource",
+    "SessionWriter",
+    "ToolRegistry",
+    "TrustedTarget",
+];
+/// The channels between the two ends of the worker protocol, as (file, end,
+/// parameter of its `new`, type). They carry encoded lines.
+const WIRE_CHANNELS: &[(&str, &str, &str, &str)] = &[
+    (
+        "makima-lua/src/wire/worker.rs",
+        "Worker",
+        "client",
+        "flume::Receiver<String>",
+    ),
+    (
+        "makima-lua/src/wire/worker.rs",
+        "Worker",
+        "out",
+        "flume::Sender<String>",
+    ),
+    (
+        "makima-lua/src/wire/client.rs",
+        "Client",
+        "worker",
+        "flume::Receiver<String>",
+    ),
+    (
+        "makima-lua/src/wire/client.rs",
+        "Client",
+        "out",
+        "flume::Sender<String>",
+    ),
+];
 const PLUGIN_BUNDLE_CRATE: &str = "makima-plugins";
 const ROOT_MANIFEST: &str = "Cargo.toml";
 const SHARED_CORDIS_CRATES: &[&str] = &["cordis-graph", "luau-check", "luau-host"];
@@ -154,6 +213,8 @@ const LUA_CONVERSION_TRAITS: &[&str] = &["FromLua", "IntoLua", "FromLuaMulti", "
 const METHOD_REGISTRAR_PREFIX: &str = "add_";
 const MODULE_SCOPE: &str = "<module>";
 const WHOLE_FILE: &str = "*";
+/// Files whose submodules are next to them.
+const MODULE_ROOTS: &[&str] = &["lib", "main", "mod"];
 const FORBIDDEN_ACP_COMMANDS: &[&str] = &[
     "/compact",
     "/new",
@@ -466,6 +527,69 @@ fn makima_ui_reaches_the_plugin_host_only_through_its_port() {
             "{} names the live `{HOST_HANDLE_TYPE}`; call `LuaPort`",
             source.path.display()
         );
+    }
+}
+
+/// The worker that has the sessions open moves to a process of its own, so a
+/// client can only name them.
+#[test]
+fn makima_ui_holds_no_live_session() {
+    let mut found = Vec::new();
+    for source in production_sources(&["makima-ui/src"]).expect(SOURCE_SCAN_ERROR) {
+        let live = |name: &&&str| source.identifiers.iter().any(|used| used == **name);
+        for name in LIVE_SESSION_TYPES.iter().filter(live) {
+            found.push(format!("{}: {name}", source.path.display()));
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "makima-ui names what only the session worker has; name the session by its id and ask \
+         through `LuaPort` or its `SessionClient`, with a new protocol message if there is none:\n{}",
+        found.join("\n")
+    );
+}
+
+/// Whatever crosses in one process has to cross between two as well.
+#[test]
+fn worker_and_client_exchange_only_encoded_lines() {
+    for (path, end, parameter, lines) in WIRE_CHANNELS {
+        let text = fs::read_to_string(path).expect(SOURCE_SCAN_ERROR);
+        let tree = parse_tree(Path::new(path), &text).expect(SOURCE_SCAN_ERROR);
+        let mut parameters = BTreeMap::new();
+        collect_constructor(tree.root_node(), text.as_bytes(), end, &mut parameters);
+        assert_eq!(
+            parameters.get(*parameter).map(String::as_str),
+            Some(*lines),
+            "`{parameter}` of `{end}::new` is a channel between worker and client; \
+             encode what it is to carry"
+        );
+    }
+}
+
+/// The parameters of `{owner}::new`, by name.
+fn collect_constructor(
+    node: Node<'_>,
+    text: &[u8],
+    owner: &str,
+    parameters: &mut BTreeMap<String, String>,
+) {
+    let mut cursor = node.walk();
+    if node.kind() == "function_item" {
+        if field_text(node, "name", text).as_deref() == Some("new")
+            && let Some(list) = node.child_by_field_name("parameters")
+        {
+            parameters.extend(list.named_children(&mut cursor).filter_map(|parameter| {
+                let name = field_text(parameter, "pattern", text)?;
+                Some((name, field_text(parameter, "type", text)?))
+            }));
+        }
+        return;
+    }
+    if node.kind() == "impl_item" && field_text(node, "type", text).as_deref() != Some(owner) {
+        return;
+    }
+    for child in node.children(&mut cursor) {
+        collect_constructor(child, text, owner, parameters);
     }
 }
 
@@ -796,6 +920,8 @@ struct Source {
     identifiers: Vec<String>,
     calls: Vec<String>,
     strings: Vec<String>,
+    /// The files, without extension, of the modules only tests have.
+    test_modules: Vec<PathBuf>,
 }
 
 fn production_sources(roots: &[&str]) -> Result<Vec<Source>, String> {
@@ -805,7 +931,27 @@ fn production_sources(roots: &[&str]) -> Result<Vec<Source>, String> {
             sources.push(parse_source(path)?);
         }
     }
+    let test_modules: Vec<PathBuf> = sources
+        .iter()
+        .flat_map(|source: &Source| source.test_modules.iter().cloned())
+        .collect();
+    sources.retain(|source| {
+        let module = source.path.with_extension("");
+        !test_modules.iter().any(|test| module.starts_with(test))
+    });
     Ok(sources)
+}
+
+/// Where the file at {path} has its submodules.
+fn module_dir(path: &Path) -> PathBuf {
+    let is_root = path
+        .file_stem()
+        .is_some_and(|stem| MODULE_ROOTS.iter().any(|root| stem == *root));
+    if is_root {
+        path.with_file_name("")
+    } else {
+        path.with_extension("")
+    }
 }
 
 fn rust_files(root: &Path) -> Result<Vec<PathBuf>, String> {
@@ -865,6 +1011,7 @@ fn parse_source_text(path: PathBuf, text: &str) -> Result<Source, String> {
         identifiers: Vec::new(),
         calls: Vec::new(),
         strings: Vec::new(),
+        test_modules: Vec::new(),
     };
     collect(tree.root_node(), text.as_bytes(), false, &mut source);
     Ok(source)
@@ -873,6 +1020,13 @@ fn parse_source_text(path: PathBuf, text: &str) -> Result<Source, String> {
 fn collect(node: Node<'_>, text: &[u8], in_test: bool, source: &mut Source) {
     let in_test = in_test || is_test_item(node, text);
     if in_test {
+        if node.kind() == "mod_item"
+            && node.child_by_field_name("body").is_none()
+            && let Some(name) = field_text(node, "name", text)
+        {
+            let module = module_dir(&source.path).join(name);
+            source.test_modules.push(module);
+        }
         return;
     }
     match node.kind() {
@@ -905,8 +1059,18 @@ fn collect(node: Node<'_>, text: &[u8], in_test: bool, source: &mut Source) {
 }
 
 fn is_test_item(node: Node<'_>, text: &[u8]) -> bool {
-    if !node.kind().ends_with("_item") || node.kind() == "attribute_item" {
+    if node.kind() == "attribute_item" {
         return false;
+    }
+    // The attributes of a field in a struct expression are its children.
+    let mut cursor = node.walk();
+    if node.kind().ends_with("field_initializer")
+        && node
+            .named_children(&mut cursor)
+            .take_while(|child| child.kind() == "attribute_item")
+            .any(|attribute| attribute.utf8_text(text).is_ok_and(attribute_is_test))
+    {
+        return true;
     }
     let mut sibling = node.prev_named_sibling();
     while let Some(attribute) = sibling {
@@ -1238,6 +1402,10 @@ fn field_text(node: Node<'_>, field: &str, text: &[u8]) -> Option<String> {
 #[test_case::test_case("#[test_case(1)]\nfn test_only(_: u8) { \"provider/model\"; }", false ; "test_case")]
 #[test_case::test_case("#[cfg(test)]\nmod tests { fn test_only() { \"provider/model\"; } }", false ; "cfg_test")]
 #[test_case::test_case("#[cfg_attr(test, test)]\nfn test_only() { \"provider/model\"; }", false ; "cfg_attr_test")]
+#[test_case::test_case("struct Own { #[cfg(test)] only: Is<\"provider/model\"> }", false ; "cfg_test_field")]
+#[test_case::test_case("fn build() { Own { #[cfg(test)] only: \"provider/model\" } }", false ; "cfg_test_field_value")]
+#[test_case::test_case("fn run() { #[cfg(test)] { \"provider/model\"; } }", false ; "cfg_test_block")]
+#[test_case::test_case("fn build() { Own { #[cfg(test)] only: 1, kept: \"provider/model\" } }", true ; "field_after_cfg_test_field")]
 #[test_case::test_case("#[cfg(not(test))]\nfn production() { \"provider/model\"; }", true ; "cfg_not_test")]
 #[test_case::test_case("#[cfg(any(test, feature = \"extra\"))]\nfn production() { \"provider/model\"; }", true ; "cfg_may_be_production")]
 #[test_case::test_case("#[cfg_attr(not(test), test)]\nfn production() { \"provider/model\"; }", true ; "cfg_attr_not_test")]

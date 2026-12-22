@@ -1,5 +1,6 @@
 use makima_lua::ui_sink::UiSink;
-use makima_lua::{NoticeLevel, UiAction};
+use makima_lua::{NoticeLevel, StorageState, UiAction, WorkerNotice};
+use makima_storage::store::StoreStatus;
 
 use crate::app::Notice;
 use crate::command_runtime::CLOSED_TARGET_ERR;
@@ -26,9 +27,26 @@ impl UiSink for EventLoop<'_> {
     fn render(&mut self, action: UiAction) {
         match action {
             UiAction::ToolWake { .. }
+            | UiAction::OpenEditor { .. }
             | UiAction::UsageFetch { .. }
             | UiAction::ProviderUsageAck(_) => tracing::error!("{WORKER_ACTION}"),
             UiAction::Notice { text, level } => self.notify(text, level),
+            UiAction::Storage(state) => self.follow_storage(state),
+            UiAction::WorkerNotice(WorkerNotice {
+                session_id,
+                level,
+                text,
+            }) => {
+                let idx = session_id.and_then(|id| self.position(id));
+                let notice = match level.into() {
+                    NoticeLevel::Info => Notice::info(text),
+                    NoticeLevel::Warn => Notice::warn(text),
+                    NoticeLevel::Error => Notice::error(text),
+                };
+                self.sessions[idx.unwrap_or(self.focused)]
+                    .app
+                    .notify(notice);
+            }
             UiAction::MessageLabelChanged(label) => {
                 for session in &mut self.sessions {
                     session.app.message_labels.invalidate(label);
@@ -39,19 +57,16 @@ impl UiSink for EventLoop<'_> {
                     tracing::warn!(%error, "failed to set window title");
                 }
             }
-            UiAction::OpenEditor {
-                target,
+            UiAction::EditCopy {
+                session_id,
                 path,
                 reply_tx,
             } => {
-                let pinned = target
-                    .as_ref()
-                    .ok_or_else(|| CLOSED_TARGET_ERR.to_owned())
-                    .and_then(|target| self.pinned_editor_path(target, &path));
-                let code = match pinned {
-                    Ok((index, path)) => self.open_editor(index, &path),
-                    Err(error) => {
-                        self.focused_app().notify(Notice::error(error));
+                let index = session_id.map_or(Some(self.focused), |id| self.position(id));
+                let code = match index {
+                    Some(index) => self.open_editor(index, &path),
+                    None => {
+                        self.focused_app().notify(Notice::error(CLOSED_TARGET_ERR));
                         -1
                     }
                 };
@@ -96,5 +111,23 @@ impl UiSink for EventLoop<'_> {
                 self.dispatch(self.focused, actions);
             }
         }
+    }
+}
+
+impl EventLoop<'_> {
+    /// The worker's store went away or came back, or turns the worker away.
+    pub(super) fn follow_storage(&mut self, state: StorageState) {
+        let StorageState {
+            disconnected_since_ms,
+            refusal,
+        } = state;
+        let status = disconnected_since_ms.map_or(StoreStatus::Connected, |since_ms| {
+            StoreStatus::Disconnected { since_ms }
+        });
+        for runtime in &mut self.sessions {
+            runtime.app.storage_status = status;
+            runtime.app.storage_refusal.clone_from(&refusal);
+        }
+        self.storage = (status, refusal);
     }
 }

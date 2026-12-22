@@ -8223,11 +8223,16 @@ Opens {path} in the user's `$EDITOR` (e.g. vim, nano) and waits for
 it to close. This suspends the TUI while the editor is running.
 Returns the editor's exit code so you can check if the user saved.
 
+The user edits a copy, and the changes are written to {path} when the
+editor closes. A file over 8 MiB or one that is not UTF-8 text is refused
+with a notice. If the file changed in the meantime, it stays as it is, and
+a notice names the file that has the user's text.
+
 **Parameters:**
 
 - `{path}` (`string`) File to open.
 
-**Returns:** (`integer`) Editor exit code, or -1 if the action could not be dispatched.
+**Returns:** (`integer`) Editor exit code, or -1 if no editor opened or the changes could not be saved.
 
 **Example:**
 

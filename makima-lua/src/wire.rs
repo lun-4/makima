@@ -9,9 +9,16 @@ mod ask_tests;
 mod asks;
 #[cfg(test)]
 mod body_tests;
+mod branches;
 mod call;
 mod client;
+#[cfg(test)]
+mod command_tests;
+mod config;
 mod convert;
+mod host;
+#[cfg(test)]
+mod host_tests;
 mod input;
 #[cfg(test)]
 mod input_tests;
@@ -23,6 +30,9 @@ mod session_call;
 #[cfg(test)]
 mod session_tests;
 mod shown;
+mod splash;
+#[cfg(test)]
+mod splash_tests;
 mod surface;
 #[cfg(test)]
 mod surface_tests;
@@ -35,7 +45,6 @@ mod worker;
 
 use std::convert::Infallible;
 use std::future::pending;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -44,70 +53,42 @@ use std::{io, thread};
 use futures::future::LocalBoxFuture;
 use futures::join;
 use futures::stream::{FuturesUnordered, StreamExt};
-use makima_agent::AgentRef;
 use makima_protocol::hello::ClientId;
 use makima_protocol::rpc::{
     CodecError, METHOD_NOT_FOUND, Message, RequestId, Response, RpcError, encode_notification,
 };
 use serde::Serialize;
 
-use crate::{EventHandle, PluginHost, ToastReader, UiAction};
+use crate::session_host::{SHUTDOWN_LIMIT, SessionHost};
+use crate::{CommandMenuReader, EventHandle, PluginHost, ToastReader, UiAction};
 pub use asks::{AskAnswer, AskNews, Asked, AskedFor};
-use call::InProcessCall;
-pub use call::{RestoreBatch, ToolClickRequest};
+pub use call::{BodySink, RestoreBatch, ToolClickRequest};
 use client::Client;
+pub use config::{ShownConfig, ShownModel};
+pub(crate) use convert::command::wire_candidate;
+pub use convert::input::{activation, question};
+pub(crate) use convert::input::{wire_content, wire_incarnation};
 pub use port::LuaPort;
-pub use session::{SessionClient, SessionNews};
-pub use session_call::Prompt;
-pub use surface::Surfaces;
-use surface::{Pushed, pushed};
-use views::Attached;
+pub use session::{CapabilitiesAnswer, LoginTalk, RewindOffer, SessionClient, SessionNews};
+pub use session_call::{ApprovalNews, CommandEvent, Prompt};
+pub use splash::SplashFeed;
+pub use surface::{McpReader, Surfaces};
+use surface::{ModePush, Pushed, pushed, pushed_by_host};
 pub use views::FrontendSession;
 use worker::Worker;
 
 const THREAD_NAME: &str = "ui-wire";
+/// Why a subscription is refused.
+const UNKNOWN_SESSION: &str = "the worker does not have this session open";
 const LOOPBACK_CLIENT: ClientId = ClientId(0);
 /// What other clients call the one in this process.
 const LOOPBACK_NAME: &str = "tui";
-/// Bounds the wait for a worker that is still writing an edited file.
-const DETACH_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounds the wait for a worker that is still writing an edited file, or that
+/// ends its sessions because its client did not ask for it.
+const DETACH_TIMEOUT: Duration = Duration::from_secs(2).saturating_add(SHUTDOWN_LIMIT);
 
 /// Waits that live as long as the side that started them.
 type Tasks<T> = FuturesUnordered<LocalBoxFuture<'static, T>>;
-
-/// What a worker hands its client.
-enum Packet {
-    /// One encoded protocol message.
-    Line(String),
-    /// Lets the client edit the worker's own file in place. Without it the
-    /// client edits a temporary copy of the content in the request. It is all
-    /// the worker sends that still skips the protocol, and has to go before
-    /// the two can split.
-    EditorTarget {
-        request: RequestId,
-        target: Option<AgentRef>,
-        path: PathBuf,
-    },
-}
-
-/// What a client hands its worker.
-enum ClientPacket {
-    /// One encoded protocol message.
-    Line {
-        line: String,
-        attached: Option<Attached>,
-    },
-    InProcess(Box<InProcessCall>),
-}
-
-impl From<String> for ClientPacket {
-    fn from(line: String) -> Self {
-        Self::Line {
-            line,
-            attached: None,
-        }
-    }
-}
 
 /// A host as the worker serves it.
 pub struct HostEnd {
@@ -115,6 +96,7 @@ pub struct HostEnd {
     pushed: Vec<Box<dyn Pushed>>,
     toasts: ToastReader,
     events: EventHandle,
+    sessions: SessionHost,
     /// Shared with the bars in `pushed`.
     provider_stale: Arc<AtomicBool>,
     /// Whether the client lives in another process, and with it its theme.
@@ -124,14 +106,26 @@ pub struct HostEnd {
 impl HostEnd {
     fn new(actions: flume::Receiver<UiAction>, surfaces: &Surfaces, events: EventHandle) -> Self {
         let provider_stale = Arc::default();
+        let mut pushed = pushed(surfaces, &provider_stale);
+        pushed.push(Box::new(ModePush::new(events.clone())));
         Self {
             actions,
-            pushed: pushed(surfaces, &provider_stale),
+            pushed,
             toasts: surfaces.toasts.clone(),
             events,
+            sessions: SessionHost::default(),
             provider_stale,
             own_theme: false,
         }
+    }
+}
+
+impl HostEnd {
+    /// Has the worker open its sessions through {sessions}.
+    pub fn with_sessions(mut self, sessions: SessionHost) -> Self {
+        self.pushed.extend(pushed_by_host(&sessions));
+        self.sessions = sessions;
+        self
     }
 }
 
@@ -142,6 +136,8 @@ impl From<&PluginHost> for HostEnd {
             hints: host.hint_reader(),
             bars: host.bar_reader(),
             toasts: host.attach_toast_renderer(),
+            commands: CommandMenuReader::of(host.command_registry()),
+            mcp: McpReader::default(),
         };
         Self::new(host.ui_action_rx(), &surfaces, host.event_handle())
     }
@@ -183,7 +179,8 @@ impl Loopback {
         let (attached, detached) = flume::bounded(0);
         let (caught_up, ready) = flume::bounded(1);
         let (serving, finished) = flume::bounded(0);
-        let shared = host.events.clone();
+        #[cfg(debug_assertions)]
+        let (shared, sessions) = (host.events.clone(), host.sessions.clone());
         thread::Builder::new()
             .name(THREAD_NAME.into())
             .spawn(move || {
@@ -193,7 +190,10 @@ impl Loopback {
                     if let Err(error) = greet(&mut worker, &mut client).await {
                         tracing::error!(%error, "first snapshots did not cross");
                     }
-                    let _ = caught_up.send((client.surfaces(), client.port(shared)));
+                    let port = client.port();
+                    #[cfg(debug_assertions)]
+                    let port = port.knowing(shared, sessions);
+                    let _ = caught_up.send((client.surfaces(), port));
                     let worker = async {
                         let alone = worker.converse().await;
                         drop(serving);

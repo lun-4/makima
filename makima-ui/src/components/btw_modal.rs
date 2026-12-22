@@ -6,6 +6,7 @@ use crate::components::streaming_content::StreamingContent;
 use crate::theme;
 
 use crossterm::event::{KeyCode, KeyEvent};
+use makima_lua::AsideNews;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -17,20 +18,13 @@ const TITLE: &str = " /btw ";
 const H_PAD: u16 = 2;
 const SIZE: ModalSize = ModalSize::PICKER;
 
-pub enum BtwEvent {
-    TextDelta(String),
-    Discard,
-    Done,
-    Error(String),
-}
-
 pub struct BtwModal {
     open: bool,
     question: String,
     answer: StreamingContent,
     scroll: ModalScroll,
     scrollbar_hit: Option<ScrollbarHit>,
-    rx: Option<flume::Receiver<BtwEvent>>,
+    rx: Option<flume::Receiver<AsideNews>>,
 }
 
 impl BtwModal {
@@ -46,7 +40,7 @@ impl BtwModal {
         }
     }
 
-    pub fn open(&mut self, question: &str, rx: flume::Receiver<BtwEvent>) {
+    pub fn open(&mut self, question: &str, rx: flume::Receiver<AsideNews>) {
         self.close();
         self.open = true;
         self.question = question.to_string();
@@ -85,13 +79,13 @@ impl BtwModal {
         while let Ok(event) = rx.try_recv() {
             dirty = Dirty::YES;
             match event {
-                BtwEvent::TextDelta(text) => self.answer.push(&text),
-                BtwEvent::Discard => self.answer.clear(),
-                BtwEvent::Done => {
+                AsideNews::Text { text } => self.answer.push(&text),
+                AsideNews::Discard => self.answer.clear(),
+                AsideNews::Done => {
                     self.rx = None;
                     break;
                 }
-                BtwEvent::Error(msg) => {
+                AsideNews::Error { message: msg } => {
                     self.answer.clear();
                     self.answer.push(&msg);
                     self.rx = None;
@@ -215,7 +209,7 @@ mod tests {
     use crossterm::event::KeyCode;
     use test_case::test_case;
 
-    fn open_modal(m: &mut BtwModal, question: &str) -> flume::Sender<BtwEvent> {
+    fn open_modal(m: &mut BtwModal, question: &str) -> flume::Sender<AsideNews> {
         let (tx, rx) = flume::bounded(64);
         m.open(question, rx);
         tx
@@ -235,7 +229,10 @@ mod tests {
     fn close_resets_all_fields() {
         let mut m = BtwModal::new(0);
         let tx = open_modal(&mut m, "q");
-        tx.send(BtwEvent::TextDelta("some answer".into())).unwrap();
+        tx.send(AsideNews::Text {
+            text: "some answer".into(),
+        })
+        .unwrap();
         let _ = m.poll();
         m.scroll.update_dimensions(100, 10);
         m.scroll.scroll(-5);
@@ -251,8 +248,14 @@ mod tests {
     fn poll_accumulates_text() {
         let mut m = BtwModal::new(0);
         let tx = open_modal(&mut m, "q");
-        tx.send(BtwEvent::TextDelta("hello ".into())).unwrap();
-        tx.send(BtwEvent::TextDelta("world".into())).unwrap();
+        tx.send(AsideNews::Text {
+            text: "hello ".into(),
+        })
+        .unwrap();
+        tx.send(AsideNews::Text {
+            text: "world".into(),
+        })
+        .unwrap();
         let _ = m.poll();
         assert!(m.answer_eq("hello world"));
     }
@@ -261,7 +264,7 @@ mod tests {
     fn poll_done_sets_done_and_drops_rx() {
         let mut m = BtwModal::new(0);
         let tx = open_modal(&mut m, "q");
-        tx.send(BtwEvent::Done).unwrap();
+        tx.send(AsideNews::Done).unwrap();
         let _ = m.poll();
         assert!(!m.is_streaming());
         assert!(tx.is_disconnected());
@@ -271,8 +274,14 @@ mod tests {
     fn poll_error_replaces_answer_and_marks_done() {
         let mut m = BtwModal::new(0);
         let tx = open_modal(&mut m, "q");
-        tx.send(BtwEvent::TextDelta("partial".into())).unwrap();
-        tx.send(BtwEvent::Error("oops".into())).unwrap();
+        tx.send(AsideNews::Text {
+            text: "partial".into(),
+        })
+        .unwrap();
+        tx.send(AsideNews::Error {
+            message: "oops".into(),
+        })
+        .unwrap();
         let _ = m.poll();
         assert!(m.answer_eq("oops"));
         assert!(!m.is_streaming());
@@ -282,9 +291,15 @@ mod tests {
     fn poll_discard_drops_the_rejected_attempt() {
         let mut m = BtwModal::new(0);
         let tx = open_modal(&mut m, "q");
-        tx.send(BtwEvent::TextDelta("let me check".into())).unwrap();
-        tx.send(BtwEvent::Discard).unwrap();
-        tx.send(BtwEvent::TextDelta("answer".into())).unwrap();
+        tx.send(AsideNews::Text {
+            text: "let me check".into(),
+        })
+        .unwrap();
+        tx.send(AsideNews::Discard).unwrap();
+        tx.send(AsideNews::Text {
+            text: "answer".into(),
+        })
+        .unwrap();
         let _ = m.poll();
         assert!(m.answer_eq("answer"));
     }
@@ -327,7 +342,10 @@ mod tests {
     fn double_open_resets_first() {
         let mut m = BtwModal::new(0);
         let tx1 = open_modal(&mut m, "first");
-        tx1.send(BtwEvent::TextDelta("leftover".into())).unwrap();
+        tx1.send(AsideNews::Text {
+            text: "leftover".into(),
+        })
+        .unwrap();
         let _ = m.poll();
         m.scroll.update_dimensions(100, 10);
         m.scroll.scroll(-10);
@@ -343,7 +361,7 @@ mod tests {
         let mut m = BtwModal::new(0);
         let tx = open_modal(&mut m, "q");
         m.close();
-        assert!(tx.send(BtwEvent::TextDelta("x".into())).is_err());
+        assert!(tx.send(AsideNews::Text { text: "x".into() }).is_err());
     }
 
     #[test]

@@ -1,4 +1,6 @@
 use super::*;
+use crate::components::SessionReplacementKind;
+use makima_lua::session_host::session_has_content;
 use makima_storage::sessions::load_jsonl;
 use test_case::test_case;
 
@@ -510,14 +512,14 @@ fn unmatched_completion_items_keep_session_until_dismissal() {
         "completion result was not applied",
     );
 
-    assert!(app.command_palette.completion_session_id().is_some());
+    assert!(app.command_palette.completion_id().is_some());
     assert_eq!(
         probe.try_finish_command_argument_lifecycle(NO_COMMAND_WINDOW),
         None
     );
 
     app.update(Msg::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
-    assert!(app.command_palette.completion_session_id().is_none());
+    assert!(app.command_palette.completion_id().is_none());
     assert_eq!(
         probe.try_finish_command_argument_lifecycle(SETTLE_TIMEOUT),
         Some(("cancel", None, true))
@@ -568,14 +570,10 @@ fn reset_session_request_defers_autocmd_and_names_ended_session() {
 
     assert!(probe.try_recv_autocmd().is_none());
     assert_eq!(app.session_projection().id, ended_id);
-    let Action::ReplaceSession(request) = &actions[0] else {
-        panic!("expected replacement request");
-    };
-    assert_eq!(
-        request.kind,
-        crate::components::SessionReplacementKind::Reset { ended_id }
-    );
-    assert_ne!(request.session.id, ended_id);
+    assert!(matches!(
+        actions[..],
+        [Action::ReplaceSession(SessionReplacementKind::Reset)]
+    ));
 }
 
 #[test]
@@ -638,7 +636,7 @@ fn restored_task_keyboard_submission_never_reaches_main(missing_identity: bool) 
     }
     app.update(Msg::Key(kb::TASKS.to_key_event()));
     app.update(Msg::Key(key(KeyCode::Down)));
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(app.active_chat, 1);
     assert!(app.active_subagent_closed());
     let main_messages = app.chats[0].message_count();
@@ -648,7 +646,7 @@ fn restored_task_keyboard_submission_never_reaches_main(missing_identity: bool) 
                 .is_empty()
         );
     }
-    assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+    assert!(app.press_enter().is_empty());
     assert_eq!(app.input_box.buffer.value(), INPUT);
     assert_eq!(app.status, Status::Idle);
     assert_eq!(app.chats[0].message_count(), main_messages);
@@ -659,7 +657,7 @@ fn restored_task_keyboard_submission_never_reaches_main(missing_identity: bool) 
     ));
     const SHELL_INPUT: &str = "!pwd";
     app.input_box.set_input(SHELL_INPUT.into());
-    assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+    assert!(app.press_enter().is_empty());
     assert_eq!(app.input_box.buffer.value(), SHELL_INPUT);
 }
 

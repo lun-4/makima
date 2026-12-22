@@ -1146,7 +1146,7 @@ fn ui_submission_fires_one_turn_start() {
         .unwrap();
         app.lua_event_handle = host.event_handle().into();
         let (_stream, raw) = flume::unbounded();
-        app.lua_event_handle.session_opened(
+        app.lua_event_handle.serve_for_test(
             SESSION.into(),
             SessionSource::new(manager.root().unwrap(), &SessionEventPump::new(raw)),
         );

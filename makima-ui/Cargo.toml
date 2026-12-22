@@ -25,7 +25,6 @@ arboard = { workspace = true }
 jiff = { workspace = true }
 smol = { workspace = true }
 flume = { workspace = true }
-async-lock = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
 arc-swap = { workspace = true }
@@ -40,7 +39,6 @@ ignore = { workspace = true }
 libc = { workspace = true }
 strum = { workspace = true }
 termini = { workspace = true }
-notify = { workspace = true }
 tempfile = { workspace = true }
 shell-words = { workspace = true }
 open = { workspace = true }

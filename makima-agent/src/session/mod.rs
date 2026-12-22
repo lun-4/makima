@@ -83,6 +83,10 @@ impl ResetSeed {
         self
     }
 
+    pub fn session(&self) -> &StoredSession {
+        &self.session
+    }
+
     pub fn into_session(self) -> StoredSession {
         self.session
     }

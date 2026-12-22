@@ -1,51 +1,68 @@
 //! What a frontend calls on its plugin host. Every call crosses the worker
-//! protocol in the order it was made, except for what [`InProcessCall`]
-//! names, which keeps its place among the others.
+//! protocol in the order it was made.
 
+use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(debug_assertions)]
 use makima_agent::AgentEvent;
-use makima_agent::agent::PromptSlotSource;
+use makima_agent::AgentId;
 #[cfg(debug_assertions)]
 use makima_agent::journal::SessionJournal;
-use makima_agent::session::coordinator::SessionOptionCatalog;
-use makima_agent::tools::ToolRegistry;
-use makima_agent::{AgentId, EventSender, ModeRegistry};
 use makima_config::{ClockFormat, ToolOutputLines};
 use makima_domain::LockExt;
 use makima_protocol::ask::AnswerKey;
+use makima_protocol::key::KeymapTarget;
+use makima_protocol::mcp::McpToggle;
+use makima_protocol::mode::ModeList;
+use makima_protocol::plan::PlanEditParams;
+use makima_protocol::splash::SplashShow;
 use serde_json::Value;
 
+#[cfg(debug_assertions)]
+use super::UNKNOWN_SESSION;
 use super::asks::AskAnswer;
-use super::call::{
-    BodyReceiver, HostCall, HostRequest, InProcessCall, RestoreBatch, ToolClickRequest,
-};
+use super::call::{BodyReceiver, BodySink, HostCall, HostRequest, RestoreBatch, ToolClickRequest};
 #[cfg(debug_assertions)]
 use super::call::{ClickedChats, HostBridge};
 use super::convert::wire_appearance;
 use super::session::{SessionClient, Subscribing};
 use super::session_call::SessionCall;
+use super::splash::{SplashCall, SplashFeed};
+#[cfg(debug_assertions)]
+use super::surface::mode_list;
 use super::views::FrontendSession;
-use crate::orchestration::{OrchestrationServices, TrustedTarget};
-use crate::runtime::SplashFrameRequest;
-use crate::tool_calls::{SessionSource, ToolBodyRequest};
+#[cfg(debug_assertions)]
+use crate::EventHandle;
+use crate::published::Published;
+#[cfg(debug_assertions)]
+use crate::session_host::SessionHost;
+#[cfg(debug_assertions)]
+use crate::test_support::EventHandleTestExt;
+#[cfg(debug_assertions)]
+use crate::tool_calls::SessionSource;
+use crate::tool_calls::ToolBodyRequest;
 use crate::{
-    CompletionCtx, EventHandle, HostNotice, ItemSpec, MessageLabel, MessageLabelContext,
-    PickerEvent, SplashFrame, ToastEvent,
+    CompletionCtx, HostNotice, ItemSpec, MessageLabel, MessageLabelContext, PickerEvent, ToastEvent,
 };
 
 static NEXT_SUBSCRIPTION: AtomicU64 = AtomicU64::new(1);
+static NEXT_SPLASH: AtomicU64 = AtomicU64::new(1);
 
 /// The frontend's end of a plugin host. Calls return at once; the three that
 /// answer a value say how they wait for it.
 #[derive(Clone)]
 pub struct LuaPort {
     route: Route,
-    /// Registries that the agents running in this process share with the
-    /// host. They are read in place and never called through.
+    /// The live host, for fixtures that stand in for it.
+    #[cfg(debug_assertions)]
     shared: EventHandle,
+    /// What the worker sent.
+    modes: Arc<Published<ModeList>>,
+    /// Where fixtures put the sessions they made themselves.
+    #[cfg(debug_assertions)]
+    sessions: SessionHost,
 }
 
 #[derive(Clone)]
@@ -97,10 +114,14 @@ impl CallInbox {
         }
     }
 
-    pub(super) fn port(&self, shared: EventHandle) -> LuaPort {
+    pub(super) fn port(&self, modes: Arc<Published<ModeList>>) -> LuaPort {
         LuaPort {
             route: Route::Wire(Arc::clone(&self.queue)),
-            shared,
+            modes,
+            #[cfg(debug_assertions)]
+            shared: EventHandle::disconnected_for_test(),
+            #[cfg(debug_assertions)]
+            sessions: SessionHost::default(),
         }
     }
 
@@ -126,9 +147,10 @@ pub(super) enum PortMessage {
     Call(HostCall),
     Click {
         click: ToolClickRequest,
-        event_tx: EventSender,
+        sink: BodySink,
     },
     Request(HostRequest),
+    Splash(SplashCall),
     Subscribe(Box<Subscribing>),
     SyncSession {
         session_id: String,
@@ -145,6 +167,8 @@ pub(super) enum PortMessage {
         ask: AnswerKey,
         answer: AskAnswer,
     },
+    /// An encoded response.
+    Respond(String),
     Unsubscribe {
         session_id: String,
         subscription: u64,
@@ -153,12 +177,30 @@ pub(super) enum PortMessage {
 
 impl LuaPort {
     #[cfg(debug_assertions)]
+    pub(super) fn knowing(self, shared: EventHandle, sessions: SessionHost) -> Self {
+        Self {
+            shared,
+            sessions,
+            ..self
+        }
+    }
+
+    #[cfg(debug_assertions)]
     pub(crate) fn direct(host: EventHandle) -> Self {
+        Self::direct_on(host, SessionHost::default())
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn direct_on(host: EventHandle, sessions: SessionHost) -> Self {
         let clicked = ClickedChats::default();
         let chats = clicked.clone();
-        let bridge = HostBridge::new(host.clone(), false, move |redrawn| chats.redrawn(redrawn));
+        let bridge = HostBridge::new(host.clone(), sessions.clone(), false, move |redrawn| {
+            chats.redrawn(redrawn);
+        });
         Self {
             shared: host,
+            sessions,
+            modes: Arc::default(),
             route: Route::Direct {
                 bridge: Arc::new(Mutex::new(bridge)),
                 clicked,
@@ -176,6 +218,11 @@ impl LuaPort {
         }
     }
 
+    #[cfg(debug_assertions)]
+    pub fn sessions_for_test(&self) -> &SessionHost {
+        &self.sessions
+    }
+
     /// The live host, for fixtures that stand in for it.
     #[cfg(debug_assertions)]
     pub fn host_for_test(&self) -> &EventHandle {
@@ -188,23 +235,30 @@ impl LuaPort {
             #[cfg(debug_assertions)]
             Route::Direct { bridge, clicked } => {
                 let mut bridge = bridge.lock_unpoisoned();
+                bridge.meet_sessions();
                 match message {
-                    PortMessage::Click { click, event_tx } => {
-                        clicked.clicked(click.body.agent, event_tx);
+                    PortMessage::Click { click, sink } => {
+                        clicked.clicked(click.body.agent, sink);
                         bridge.perform(HostCall::ToolClick(click))
                     }
-                    PortMessage::Call(call) => bridge.perform(
-                        call.into_packet()
-                            .and_then(HostCall::from_packet)
-                            .expect("a call survives the codec"),
-                    ),
+                    PortMessage::Call(call) => {
+                        let performed = bridge.perform(
+                            call.encode()
+                                .and_then(|line| HostCall::from_line(&line))
+                                .expect("a call survives the codec"),
+                        );
+                        bridge.settle_branches();
+                        performed
+                    }
                     PortMessage::Request(request) => request.ask(&bridge),
-                    PortMessage::Subscribe(_)
+                    PortMessage::Splash(_)
+                    | PortMessage::Subscribe(_)
                     | PortMessage::SyncSession { .. }
                     | PortMessage::Session { .. }
                     | PortMessage::Answer { .. }
+                    | PortMessage::Respond(_)
                     | PortMessage::Unsubscribe { .. } => {
-                        unreachable!("a direct session has no port messages")
+                        unreachable!("a direct session or splash has no port messages")
                     }
                 }
             }
@@ -213,10 +267,6 @@ impl LuaPort {
 
     fn call(&self, call: HostCall) -> bool {
         self.send(PortMessage::Call(call))
-    }
-
-    fn call_in_process(&self, call: InProcessCall) -> bool {
-        self.call(HostCall::InProcess(Box::new(call)))
     }
 
     fn request<T>(
@@ -228,25 +278,37 @@ impl LuaPort {
             .then_some(answer)
     }
 
-    pub fn mode_registry(&self) -> Arc<ModeRegistry> {
-        self.shared.mode_registry()
+    /// The modes the user can choose from.
+    pub fn modes(&self) -> Arc<ModeList> {
+        match &self.route {
+            Route::Wire(_) => self.modes.load_full(),
+            #[cfg(debug_assertions)]
+            Route::Direct { .. } => Arc::new(mode_list(&self.shared)),
+        }
     }
 
-    pub fn tool_registry(&self) -> &Arc<ToolRegistry> {
-        self.shared.tool_registry()
-    }
-
+    /// Whether a plugin registered tool {name}.
     pub fn has_native_tool(&self, name: &str) -> bool {
-        self.shared.has_native_tool(name)
+        self.modes().tools.iter().any(|tool| tool == name)
     }
 
-    pub fn session_option_catalog(&self) -> SessionOptionCatalog {
-        self.shared.session_option_catalog()
+    /// Lets the agents of a session that this client shows by now run.
+    pub fn activate_session(&self, session_id: String) {
+        self.call(HostCall::Activate { session_id });
     }
 
-    /// Read by the agents, off the frontend's thread.
-    pub fn prompt_slot_source(&self) -> PromptSlotSource {
-        self.shared.prompt_slot_source()
+    pub fn toggle_mcp(&self, server: String, enabled: bool) {
+        self.call(HostCall::McpToggle(McpToggle { server, enabled }));
+    }
+
+    /// Looks for the models of every provider again, those of {session_id}'s
+    /// first.
+    pub fn refresh_models(&self, session_id: String) {
+        self.call(HostCall::RefreshModels { session_id });
+    }
+
+    pub(super) fn request_host(&self, request: HostRequest) {
+        self.send(PortMessage::Request(request));
     }
 
     /// True when nobody is left to take a call.
@@ -296,14 +358,10 @@ impl LuaPort {
         self.call(HostCall::Picker { id, event });
     }
 
-    /// Runs keymap callback {id} against the target the frontend captured
-    /// when the key was pressed. The press crosses with the agent's id; the
-    /// target itself travels beside it.
-    pub fn run_keybind_callback(&self, id: u64, target: Option<TrustedTarget>) -> bool {
-        self.call(HostCall::Keymap {
-            id,
-            target: target.map(Box::new),
-        })
+    /// Runs keymap callback {id} for the chat that was focused when the key
+    /// was pressed.
+    pub fn run_keybind_callback(&self, id: u64, target: Option<KeymapTarget>) -> bool {
+        self.call(HostCall::Keymap { id, target })
     }
 
     /// Runs the `on_click` of the bar item with {handle}.
@@ -364,19 +422,18 @@ impl LuaPort {
         })
     }
 
-    /// Asks for the body of a finished tool call. It arrives on {event_tx}
-    /// as snapshot events. {batch} hears when the request is over, with or
+    /// Asks for the body of a finished tool call, which {sink} takes. {batch} hears when the request is over, with or
     /// without a body.
     pub fn request_tool_body(
         &self,
         request: ToolBodyRequest,
-        event_tx: EventSender,
+        sink: BodySink,
         batch: Option<Arc<RestoreBatch>>,
     ) {
         let receiver = BodyReceiver {
             id: request.id.clone(),
             theme: request.theme,
-            event_tx,
+            sink,
             batch,
         };
         self.send(PortMessage::Request(HostRequest::Body {
@@ -386,9 +443,9 @@ impl LuaPort {
     }
 
     /// Clicks a tool call. When its own buffer cannot show what the click
-    /// did, a fresh body arrives on {event_tx}.
-    pub fn click_tool(&self, click: ToolClickRequest, event_tx: EventSender) {
-        self.send(PortMessage::Click { click, event_tx });
+    /// did, {sink} takes a fresh body.
+    pub fn click_tool(&self, click: ToolClickRequest, sink: BodySink) {
+        self.send(PortMessage::Click { click, sink });
     }
 
     /// How the frontend draws tools: the theme it has installed for this
@@ -402,32 +459,40 @@ impl LuaPort {
         }
     }
 
-    /// Tells the host of a session before its first turn runs. The host
-    /// fires the autocmds of its agents and finds its tool calls from then on.
-    pub fn session_opened(&self, session_id: String, source: SessionSource) {
-        self.call(HostCall::SessionOpened {
-            session_id,
-            source: Some(Box::new(source)),
-        });
+    /// Makes the worker know a session that a fixture made, after every call
+    /// made so far.
+    #[cfg(debug_assertions)]
+    pub fn serve_for_test(&self, session_id: String, source: SessionSource) {
+        let settle = || self.sync().map(|done| done.recv());
+        settle();
+        self.sessions.serve(session_id, source);
+        settle();
     }
 
-    /// Tells the host of a session and follows it. Resolves once the client
-    /// has all of its journal.
-    pub async fn open_session(
+    #[cfg(debug_assertions)]
+    pub async fn open_for_test(
         &self,
         session_id: String,
         source: SessionSource,
     ) -> Result<SessionClient, String> {
-        let followed = source.again();
-        self.session_opened(session_id.clone(), source);
+        self.serve_for_test(session_id.clone(), source);
+        self.subscribe(session_id).await
+    }
+
+    /// Follows a session that the worker has open. Resolves once the client
+    /// has all of its journal.
+    pub async fn subscribe(&self, session_id: String) -> Result<SessionClient, String> {
         match &self.route {
             Route::Wire(queue) => {
                 let subscription = NEXT_SUBSCRIPTION.fetch_add(1, Ordering::Relaxed);
-                SessionClient::over_wire(Arc::clone(queue), session_id, subscription, followed)
-                    .await
+                SessionClient::over_wire(Arc::clone(queue), session_id, subscription).await
             }
             #[cfg(debug_assertions)]
-            Route::Direct { .. } => SessionClient::direct(session_id, followed).await,
+            Route::Direct { bridge, .. } => {
+                bridge.lock_unpoisoned().meet_sessions();
+                let source = self.sessions.source(&session_id).ok_or(UNKNOWN_SESSION)?;
+                SessionClient::direct(session_id, source).await
+            }
         }
     }
 
@@ -436,26 +501,41 @@ impl LuaPort {
         self.call(HostCall::SessionRestored { session_id });
     }
 
-    pub fn install_orchestration_services(&self, services: Arc<dyn OrchestrationServices>) {
-        self.call_in_process(InProcessCall::InstallOrchestration(services));
+    /// Has the user edit {agent}'s plan. The editor opens through the
+    /// frontend's actions, and errors go out as notices. The receiver closes
+    /// once the plan is saved or left as it was. `None` without a host.
+    pub fn edit_plan(
+        &self,
+        session_id: String,
+        agent: AgentId,
+    ) -> Option<flume::Receiver<Infallible>> {
+        self.request(|ended| HostRequest::EditPlan {
+            params: PlanEditParams { session_id, agent },
+            ended,
+        })
     }
 
-    /// See [`EventHandle::request_splash_frame`].
-    pub fn request_splash_frame(
+    /// Shows the splash at this size for as long as the feed lives, in place
+    /// of the one before. It counts on from {elapsed_secs} and stops once it
+    /// has faded in, unless it is to {animate}. `None` when no host is left.
+    pub fn show_splash(
         &self,
         width: u16,
         height: u16,
         elapsed_secs: f32,
-        fade: f32,
-    ) -> Option<flume::Receiver<Option<SplashFrame>>> {
-        let (reply, frame) = flume::bounded(1);
-        self.call_in_process(InProcessCall::SplashFrame(SplashFrameRequest {
+        animate: bool,
+    ) -> Option<SplashFeed> {
+        let show = SplashShow {
+            show: NEXT_SPLASH.fetch_add(1, Ordering::Relaxed),
             width,
             height,
             elapsed_secs,
-            fade,
-            reply,
-        }))
-        .then_some(frame)
+            animate,
+        };
+        match &self.route {
+            Route::Wire(queue) => SplashFeed::over_wire(queue, show),
+            #[cfg(debug_assertions)]
+            Route::Direct { .. } => SplashFeed::direct(self.shared.clone(), show),
+        }
     }
 }

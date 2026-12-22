@@ -1,25 +1,17 @@
-use std::sync::{Arc, Once};
+use std::sync::Once;
 
 use color_eyre::Result;
-use color_eyre::eyre::{Report, eyre};
-use makima_agent::McpConfigErrors;
-use makima_agent::session::PrepareOptions;
-use makima_providers::{Model, PreparedProvider};
+use color_eyre::eyre::eyre;
+use makima_lua::{OpenParams, OpenReason, OpenSession};
 
-use crate::AppSession;
-use crate::agent::pending::PendingProvider;
 use crate::app::{App, Notice};
 use crate::theme::ThemesProvider;
 
 use super::StartupSessions;
-use super::models::StartupPrepare;
-use super::runtime::{
-    SessionRuntime, disconnected_flash, rollback_startup_runtimes, session_store_disconnected,
-};
-use super::spawn::SpawnCtx;
+use super::runtime::SessionRuntime;
+use super::spawn::TabCtx;
 
 const NO_SESSIONS_ERR: &str = "event loop needs at least one session";
-const RELOAD_ACTION: &str = "reload the open sessions";
 const MCP_CONFIG_ERROR_KEY: &str = "mcp_config_error";
 const STARTUP_NOTICE_KEY: &str = "startup_notice";
 const STARTUP_WARNINGS_KEY: &str = "startup_warnings";
@@ -57,90 +49,35 @@ pub(super) fn apply_config_theme(theme: Option<&str>, warnings: &mut Vec<String>
     });
 }
 
-/// Opens a runtime per startup session and plans the provider prepares they
-/// wait on: sessions on the startup `model` share `startup_pending`, the
-/// rest get one prepare each. A failure releases the runtimes opened so far.
+/// Opens the sessions this client starts with, one after the other so the tabs
+/// keep their order. When one fails, the worker releases the others once this
+/// client is gone.
 pub(super) fn open_runtimes(
-    ctx: &SpawnCtx,
+    ctx: &TabCtx,
     sessions: StartupSessions,
-    model: &Model,
-    startup_pending: Option<Arc<PendingProvider>>,
-) -> Result<(Vec<SessionRuntime>, Vec<StartupPrepare>)> {
-    let (sessions, reloading) = match sessions {
-        StartupSessions::Open(session) => (vec![*session], false),
-        StartupSessions::Reload(ids) => {
-            let storage = ctx.storage.clone();
-            let loaded = smol::block_on(smol::unblock(move || {
-                ids.into_iter()
-                    .map(|id| AppSession::load(id, &storage))
-                    .collect::<Result<Vec<_>, _>>()
-            }));
-            let sessions = loaded.map_err(|error| {
-                if session_store_disconnected(&error) {
-                    eyre!(disconnected_flash(RELOAD_ACTION))
-                } else {
-                    Report::new(error)
-                }
-            })?;
-            (sessions, true)
-        }
+) -> Result<Vec<SessionRuntime>> {
+    let wanted = match sessions {
+        StartupSessions::New => vec![(OpenSession::New { model: None }, OpenReason::Startup)],
+        StartupSessions::Resume(id) => vec![(OpenSession::Stored { id }, OpenReason::Startup)],
+        StartupSessions::Reload(ids) => ids
+            .into_iter()
+            .map(|id| (OpenSession::Stored { id }, OpenReason::Reload))
+            .collect(),
     };
-    let mut runtimes = Vec::with_capacity(sessions.len());
-    let mut on_startup_provider = Vec::new();
-    let mut prepares = Vec::new();
-    for session in sessions {
-        let pending = Arc::new(PendingProvider::default());
-        let runtime = ctx
-            .prepare_runtime_with_options(
-                session,
-                None,
-                PrepareOptions {
-                    expected_cwd: (!reloading).then(|| ctx.workspace_cwd.clone()),
-                    ..Default::default()
-                },
-                Some(Arc::clone(&pending)),
-            )
-            .and_then(|prepared| prepared.activate(&ctx.model_slot, None));
-        let runtime = match runtime {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                rollback_startup_runtimes(runtimes);
-                return Err(error);
-            }
-        };
-        if let Some(config) = runtime.config() {
-            let seeded = (
-                runtime.id(),
-                PreparedProvider {
-                    model: config.model.clone(),
-                    provider: Arc::clone(&config.provider),
-                },
-            );
-            if config.model.id == model.id {
-                on_startup_provider.push(seeded);
-            } else {
-                prepares.push(StartupPrepare {
-                    model: config.model.id.clone(),
-                    pending,
-                    root: false,
-                    targets: vec![seeded],
-                });
-            }
-        }
-        runtimes.push(runtime);
-    }
-    if let Some(pending) = startup_pending {
-        prepares.push(StartupPrepare {
-            model: model.id.clone(),
-            pending,
-            root: true,
-            targets: on_startup_provider,
+    let mut runtimes = Vec::with_capacity(wanted.len());
+    for (session, reason) in wanted {
+        let opened = ctx.open(OpenParams {
+            session,
+            reason,
+            in_place_of: None,
+            beside: None,
         });
+        runtimes.push(*smol::block_on(opened).map_err(|refusal| eyre!(refusal.message))?);
     }
     if runtimes.is_empty() {
         return Err(eyre!(NO_SESSIONS_ERR));
     }
-    Ok((runtimes, prepares))
+    Ok(runtimes)
 }
 
 /// What the user must see on the first frame of the focused session. Each
@@ -148,18 +85,15 @@ pub(super) fn open_runtimes(
 pub(super) fn flash_notices(
     app: &mut App,
     needs_login: bool,
-    mcp_config_errors: &McpConfigErrors,
+    mcp_config_error: Option<&str>,
     notice: Option<String>,
     warnings: Vec<String>,
 ) {
     if needs_login {
         app.login_picker.open();
     }
-    if !mcp_config_errors.is_empty() {
-        app.notify(
-            Notice::error(format!("MCP config error: {mcp_config_errors}"))
-                .key(MCP_CONFIG_ERROR_KEY),
-        );
+    if let Some(error) = mcp_config_error {
+        app.notify(Notice::error(format!("MCP config error: {error}")).key(MCP_CONFIG_ERROR_KEY));
     }
     if let Some(notice) = notice {
         app.notify(Notice::info(notice).key(STARTUP_NOTICE_KEY));
@@ -171,8 +105,6 @@ pub(super) fn flash_notices(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use makima_lua::NoticeLevel;
 
     use super::*;
@@ -187,7 +119,7 @@ mod tests {
         flash_notices(
             &mut app,
             false,
-            &McpConfigErrors::new(PathBuf::new()),
+            None,
             Some(STARTUP_NOTICE.into()),
             vec![FIRST_WARNING.into(), SECOND_WARNING.into()],
         );

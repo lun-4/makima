@@ -1,22 +1,34 @@
 use makima_domain::LockExt;
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
+use event_listener::Event;
+use makima_agent::AgentId;
 use makima_agent::actor::{ConfigChange, ConfigPatch, EffectiveAgentConfig};
 use makima_agent::session::coordinator::{SessionCoordinatorHandle, publication_claim};
 use makima_domain::ModelPolicy;
 use makima_providers::provider::ModelBatch;
-use makima_providers::{Model, ModelId, ProviderRegistry};
+use makima_providers::{Model, ModelId, ModelTier, ProviderRegistry};
 use tracing::warn;
 
 use super::{AgentOrchestration, commit_config_change};
+use crate::model_capabilities::ModelCapabilityCache;
 
 /// How long a one-shot run waits for its own provider's models before its
 /// first turn. Past it the run starts on the fallback metadata and the
 /// refresh lands whenever discovery does.
 pub const ACTIVE_DISCOVERY_BOUND: Duration = Duration::from_secs(3);
+
+/// As a model that has several is labelled.
+const TIERS: [ModelTier; 4] = [
+    ModelTier::Strong,
+    ModelTier::Medium,
+    ModelTier::Weak,
+    ModelTier::Compaction,
+];
 
 /// The process's one model catalog. Discovery merges every provider's models
 /// into it, refreshes the agents of each attached orchestration and
@@ -26,6 +38,42 @@ pub struct ModelCatalog {
     models: Arc<ArcSwapOption<Vec<ModelId>>>,
     attached: Arc<Mutex<Vec<Weak<AgentOrchestration>>>>,
     providers: Arc<ProviderRegistry>,
+    capabilities: Arc<ModelCapabilityCache>,
+    news: Arc<CatalogNews>,
+}
+
+#[derive(Default)]
+struct CatalogNews {
+    generation: AtomicU64,
+    changed: Event,
+}
+
+/// Tells one state of the catalog from another.
+#[derive(Clone)]
+pub(crate) struct CatalogMark {
+    generation: u64,
+    models: Option<Arc<Vec<ModelId>>>,
+}
+
+/// A model as a frontend lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedModel {
+    pub id: ModelId,
+    pub provider_name: Arc<str>,
+    /// `None` when the provider does not describe the model.
+    pub tier: Option<ModelTier>,
+    pub free: bool,
+    pub vision: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelListing {
+    pub models: Vec<ListedModel>,
+    /// The only models of agents that may not use all of them.
+    pub limits: Vec<(AgentId, Vec<ModelId>)>,
+    /// The models the user chose for tiers, strongest tier first. They need
+    /// not be listed.
+    pub assigned: Vec<(ModelTier, ModelId)>,
 }
 
 /// A running discovery; dropping it stops discovery.
@@ -59,9 +107,21 @@ impl Discovery {
 }
 
 impl ModelCatalog {
+    /// Lists nothing yet.
+    #[cfg(debug_assertions)]
+    pub fn empty(providers: Arc<ProviderRegistry>) -> Self {
+        Self {
+            providers,
+            ..Self::default()
+        }
+    }
+
     /// Seeded with the models known without a network round trip.
     pub fn offline(providers: Arc<ProviderRegistry>, policy: &ModelPolicy) -> Self {
         let catalog = Self {
+            capabilities: Arc::new(ModelCapabilityCache::provider_adjusted(Arc::clone(
+                &providers,
+            ))),
             providers,
             ..Self::default()
         };
@@ -69,6 +129,108 @@ impl ModelCatalog {
             .models
             .store(Some(Arc::new(catalog.providers.offline_ids(policy))));
         catalog
+    }
+
+    pub fn capabilities(&self) -> Arc<ModelCapabilityCache> {
+        Arc::clone(&self.capabilities)
+    }
+
+    /// For when a provider's login changed what its models can do.
+    pub fn forget_capabilities(&self) {
+        self.capabilities.clear();
+        self.tell();
+    }
+
+    pub(crate) fn assign_tier(&self, model: ModelId, tier: ModelTier, assigned: bool) {
+        let tiers = self.providers.tiers();
+        if assigned {
+            tiers.assign(model, tier);
+        } else {
+            tiers.unassign(&model, tier);
+        }
+        self.tell();
+    }
+
+    fn tell(&self) {
+        self.news.generation.fetch_add(1, Ordering::Release);
+        self.news.changed.notify(usize::MAX);
+    }
+
+    pub(crate) fn mark(&self) -> CatalogMark {
+        CatalogMark {
+            generation: self.news.generation.load(Ordering::Acquire),
+            models: self.models.load_full(),
+        }
+    }
+
+    pub(crate) fn is_at(&self, mark: &CatalogMark) -> bool {
+        let now = self.mark();
+        now.generation == mark.generation
+            && match (&now.models, &mark.models) {
+                (Some(now), Some(then)) => Arc::ptr_eq(now, then),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    /// Resolves once the catalog is not at {mark} any more.
+    pub(crate) async fn changed_since(&self, mark: &CatalogMark) {
+        loop {
+            let changed = self.news.changed.listen();
+            if !self.is_at(mark) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// What {policies} leave to agents that may not use every model.
+    pub(crate) fn limits(
+        &self,
+        policies: Vec<(AgentId, Arc<ModelPolicy>)>,
+    ) -> Vec<(AgentId, Vec<ModelId>)> {
+        let models = self.snapshot();
+        policies
+            .into_iter()
+            .filter_map(|(agent, policy)| {
+                let allowed: Vec<_> = models
+                    .iter()
+                    .filter(|model| policy.allows(model))
+                    .cloned()
+                    .collect();
+                (allowed.len() < models.len()).then_some((agent, allowed))
+            })
+            .collect()
+    }
+
+    /// What is known of the models. {limits} come from [`Self::limits`].
+    pub(crate) fn describe(&self, limits: Vec<(AgentId, Vec<ModelId>)>) -> ModelListing {
+        let models = self
+            .snapshot()
+            .into_iter()
+            .filter_map(|id| {
+                let provider_name = self.providers.display_name(&id.provider)?;
+                let model = self.providers.model(&id).ok();
+                let model = model.as_ref();
+                Some(ListedModel {
+                    provider_name,
+                    tier: model.map(|model| model.tier),
+                    free: model.is_some_and(|model| model.free),
+                    vision: model.is_some_and(Model::supports_vision),
+                    id,
+                })
+            })
+            .collect();
+        let tiers = self.providers.tiers();
+        let assigned = TIERS
+            .into_iter()
+            .filter_map(|tier| Some((tier, tiers.tier_override(tier)?)))
+            .collect();
+        ModelListing {
+            models,
+            limits,
+            assigned,
+        }
     }
 
     pub fn models(&self) -> Arc<ArcSwapOption<Vec<ModelId>>> {
@@ -165,6 +327,7 @@ impl ModelCatalog {
             }
             Some(Arc::new(merged))
         });
+        self.forget_capabilities();
         let known = grown.then(|| self.snapshot());
         let orchestrations = self
             .attached

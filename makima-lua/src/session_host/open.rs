@@ -1,0 +1,607 @@
+use std::iter;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
+
+use futures::future::BoxFuture;
+use makima_agent::session::recovery::OpenSessionError;
+use makima_agent::session::writer::StoredSession;
+use makima_agent::session::{PrepareOptions, ResetSeed, SessionSource, set_title};
+use makima_domain::id::MakimaId;
+use makima_domain::{LockExt, ModelId, StoredThinking};
+use makima_protocol::rpc::RpcError;
+use makima_protocol::session::{
+    CloseReason, ListParams, OpenParams, OpenReason, OpenSession, OpenedSession, RetitleParams,
+    SESSION_REFUSED_CODE, STORE_DISCONNECTED_CODE, SessionRow,
+};
+use makima_providers::PreparedProvider;
+use makima_providers::provider::Provider;
+use makima_storage::defaults::DefaultsStore;
+use makima_storage::session_lock::ResumeBlock;
+use makima_storage::sessions::{SessionError, SessionSummary};
+use makima_storage::store::{StoreError, StoreStatus};
+use makima_storage::{StateDir, StorageError};
+
+use super::pending::PendingProvider;
+use super::runtime::{
+    PreparedSessionRuntime, ProviderSource, SessionRuntime, publish_claimed, replace_same_session,
+};
+use super::{HostCtx, NOT_LIVE_ERR, SessionHost};
+use crate::provider_usage::ProviderSlot;
+
+pub(super) const OPEN_PANICKED: &str = "opening the session failed unexpectedly";
+const ALREADY_OPENING: &str = "the session is being opened already";
+const SHUTTING_DOWN: &str = "makima is shutting down";
+const NO_LINKED_SESSION: &str = "the implementation of this plan was opened already";
+const LOAD_ACTION: &str = "load the session";
+const LOAD_PLANNING_ACTION: &str = "load the planning session";
+const RELOAD_ACTION: &str = "reload the open sessions";
+const NEW_SESSION_ACTION: &str = "start a new session";
+const NEW_TAB_ACTION: &str = "open a new tab";
+const OPEN_SESSION_ACTION: &str = "open the session";
+const SET_TITLE_ACTION: &str = "rename the session";
+
+pub(super) fn disconnected_message(action: &str) -> String {
+    format!("storage disconnected: could not {action}")
+}
+
+/// Why the host does not do what a client asks, for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub message: String,
+    /// The store is out of reach.
+    pub disconnected: bool,
+}
+
+impl Refusal {
+    /// A disconnected store reads the same whatever failed, naming {action}.
+    fn disconnected(action: &str) -> Self {
+        Self {
+            message: disconnected_message(action),
+            disconnected: true,
+        }
+    }
+}
+
+impl From<String> for Refusal {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            disconnected: false,
+        }
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl From<Refusal> for RpcError {
+    fn from(refusal: Refusal) -> Self {
+        let code = if refusal.disconnected {
+            STORE_DISCONNECTED_CODE
+        } else {
+            SESSION_REFUSED_CODE
+        };
+        Self::new(code, refusal.message)
+    }
+}
+
+impl From<RpcError> for Refusal {
+    fn from(error: RpcError) -> Self {
+        Self {
+            disconnected: error.code == STORE_DISCONNECTED_CODE,
+            message: error.message,
+        }
+    }
+}
+
+fn store_disconnected(error: &SessionError) -> bool {
+    matches!(
+        error,
+        SessionError::Store(StoreError::Disconnected)
+            | SessionError::Storage(StorageError::Store(StoreError::Disconnected))
+    )
+}
+
+fn open_disconnected(error: &OpenSessionError) -> bool {
+    match error {
+        OpenSessionError::Store(StoreError::Disconnected)
+        | OpenSessionError::Storage(StorageError::Store(StoreError::Disconnected)) => true,
+        OpenSessionError::Load(error) => store_disconnected(error),
+        _ => false,
+    }
+}
+
+/// While the store is out of reach, names the step the outage stopped rather
+/// than the bare store error, which reads like the storage notice. Blocking.
+fn open_failure(storage: &StateDir, action: &str, error: String) -> Refusal {
+    let disconnected = storage
+        .store()
+        .is_ok_and(|store| matches!(store.status(), StoreStatus::Disconnected { .. }));
+    if disconnected {
+        Refusal::disconnected(action)
+    } else {
+        error.into()
+    }
+}
+
+/// What a session that did not load tells the user.
+fn load_failure(storage: &StateDir, reason: OpenReason, error: OpenSessionError) -> Refusal {
+    let action = match reason {
+        OpenReason::Planning => LOAD_PLANNING_ACTION,
+        OpenReason::Reload => RELOAD_ACTION,
+        OpenReason::Tab | OpenReason::Startup | OpenReason::Reset => LOAD_ACTION,
+    };
+    if open_disconnected(&error) {
+        return Refusal::disconnected(action);
+    }
+    match error {
+        OpenSessionError::Busy(_) if reason == OpenReason::Tab => {
+            ResumeBlock::OpenElsewhere.to_string().into()
+        }
+        OpenSessionError::Load(error) if reason == OpenReason::Tab => {
+            format!("Failed to load session: {error}").into()
+        }
+        error => open_failure(storage, OPEN_SESSION_ACTION, error.to_string()),
+    }
+}
+
+/// Keeps a session from being opened twice at once.
+pub(super) struct Opening {
+    host: SessionHost,
+    id: MakimaId,
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        self.host.0.opening.lock_unpoisoned().remove(&self.id);
+    }
+}
+
+impl HostCtx {
+    /// A reset starts on the saved model and thinking like a blank tab, `-m`
+    /// included. Without a usable saved model, or a prepared provider for it,
+    /// it keeps the carried model.
+    fn on_saved_defaults(
+        &self,
+        seed: ResetSeed,
+        current: &ModelId,
+        provider: Option<PreparedProvider>,
+        saved_thinking: Option<StoredThinking>,
+    ) -> ResetSeed {
+        let startup = self.model_slot.load();
+        let prepared = provider
+            .filter(|prepared| prepared.model.id == *current)
+            .or_else(|| {
+                (startup.model.id == *current).then(|| PreparedProvider {
+                    model: startup.model.clone(),
+                    provider: Arc::clone(&startup.provider) as Arc<dyn Provider>,
+                })
+            });
+        seed.with_defaults(prepared, saved_thinking.or(self.session_defaults.thinking))
+    }
+
+    pub(super) fn expecting_cwd(&self) -> PrepareOptions {
+        PrepareOptions {
+            expected_cwd: Some(self.workspace_cwd.clone()),
+            ..Default::default()
+        }
+    }
+}
+
+/// A blank session for the model in {slot}, with its provider.
+fn seed_from_slot(slot: &ProviderSlot, cwd: &str) -> (StoredSession, PreparedProvider) {
+    let current = slot.load();
+    (
+        StoredSession::new(current.model.id.clone(), cwd),
+        PreparedProvider {
+            model: current.model.clone(),
+            provider: Arc::clone(&current.provider) as Arc<dyn Provider>,
+        },
+    )
+}
+
+impl SessionHost {
+    /// Opens a session off the calling thread. One that opened for nobody,
+    /// because its client went away, is closed again.
+    pub(crate) fn open(
+        &self,
+        params: OpenParams,
+    ) -> BoxFuture<'static, Result<OpenedSession, Refusal>> {
+        self.open_with(move |host| host.open_blocking(params))
+    }
+
+    pub(super) fn open_with(
+        &self,
+        open: impl FnOnce(&Self) -> Result<OpenedSession, Refusal> + Send + 'static,
+    ) -> BoxFuture<'static, Result<OpenedSession, Refusal>> {
+        let (reply, opened) = flume::bounded(1);
+        let host = self.clone();
+        let mut tasks = self.0.tasks.lock_unpoisoned();
+        if tasks.shut_down {
+            let _ = reply.send(Err(SHUTTING_DOWN.into()));
+        } else {
+            tasks.openings.retain(|task| !task.is_finished());
+            tasks.openings.push(smol::unblock(move || {
+                // A panic still answers, or the session would stay opening
+                // for good.
+                let result = panic::catch_unwind(AssertUnwindSafe(|| open(&host)))
+                    .unwrap_or_else(|_| Err(OPEN_PANICKED.into()));
+                if let Err(flume::SendError(Ok(unwanted))) = reply.send(result) {
+                    host.close_inactive(unwanted.session_id);
+                }
+            }));
+        }
+        Box::pin(async move {
+            opened
+                .recv_async()
+                .await
+                .unwrap_or_else(|_| Err(OPEN_PANICKED.into()))
+        })
+    }
+
+    fn open_blocking(&self, params: OpenParams) -> Result<OpenedSession, Refusal> {
+        let ctx = self.ctx()?;
+        let OpenParams {
+            session,
+            reason,
+            in_place_of,
+            beside,
+        } = params;
+        match session {
+            OpenSession::New { .. } if reason == OpenReason::Reset => {
+                self.open_reset(ctx, in_place_of.ok_or(NOT_LIVE_ERR)?)
+            }
+            OpenSession::New { model } => self.open_new(ctx, model, reason, beside),
+            OpenSession::Stored { id } => self.open_stored(ctx, id, reason, in_place_of),
+            OpenSession::Linked { id } => self.open_linked(ctx, id, in_place_of),
+        }
+    }
+
+    fn open_new(
+        &self,
+        ctx: &HostCtx,
+        model: Option<ModelId>,
+        reason: OpenReason,
+        beside: Option<MakimaId>,
+    ) -> Result<OpenedSession, Refusal> {
+        let failed = |error: String| open_failure(&ctx.storage, NEW_TAB_ACTION, error);
+        if reason == OpenReason::Startup {
+            let (seed, provider) = seed_from_slot(&ctx.model_slot, &ctx.workspace_cwd);
+            return self.open_pending(ctx, SessionSource::New(seed), Some(provider), reason);
+        }
+        let wanted = model.or_else(|| DefaultsStore::shared(&ctx.storage).current().model);
+        let (seed, provider, warning) = self.blank_seed(ctx, wanted, beside);
+        let prepared = ctx
+            .prepare_runtime(
+                SessionSource::New(seed),
+                provider.into(),
+                ctx.expecting_cwd(),
+            )
+            .map_err(|error| failed(error.to_string()))?;
+        self.publish(ctx, prepared, warning).map_err(failed)
+    }
+
+    /// A blank session starts on {wanted}, reusing the provider of a session
+    /// that is on it, {beside} first; when {wanted} cannot be used it takes
+    /// {beside}'s model. One whose provider cannot be prepared starts on the
+    /// startup model, with a warning.
+    fn blank_seed(
+        &self,
+        ctx: &HostCtx,
+        wanted: Option<ModelId>,
+        beside: Option<MakimaId>,
+    ) -> (StoredSession, Option<PreparedProvider>, Option<String>) {
+        let cwd = &ctx.workspace_cwd;
+        let from_slot = |slot: &ProviderSlot| {
+            let (session, provider) = seed_from_slot(slot, cwd);
+            (session, Some(provider), None)
+        };
+        let (beside, others) = {
+            let runtimes = self.0.runtimes.lock_unpoisoned();
+            let beside = beside.and_then(|id| runtimes.get(&id));
+            let beside = beside.map_or(&ctx.model_slot, |runtime| &runtime.model_slot);
+            let others: Vec<_> = runtimes
+                .values()
+                .map(|runtime| Arc::clone(&runtime.model_slot))
+                .collect();
+            (Arc::clone(beside), others)
+        };
+        let Some(model) = ctx.usable_model(wanted).map(|model| model.id) else {
+            return from_slot(&beside);
+        };
+        let at_hand = iter::once(&beside)
+            .chain(&others)
+            .chain(iter::once(&ctx.model_slot))
+            .find(|slot| slot.load().model.id == model);
+        if let Some(slot) = at_hand {
+            return from_slot(slot);
+        }
+        match smol::block_on((ctx.prepare_provider)(model.clone())) {
+            Ok(provider) => (StoredSession::new(model, cwd), Some(provider), None),
+            Err(error) => {
+                let startup = ctx.model_slot.load().model.id.clone();
+                let warning = format!("failed to prepare {model}: {error}; using {startup}");
+                (StoredSession::new(startup, cwd), None, Some(warning))
+            }
+        }
+    }
+
+    /// Opens {source} without waiting for its provider.
+    fn open_pending(
+        &self,
+        ctx: &HostCtx,
+        source: SessionSource,
+        supplied: Option<PreparedProvider>,
+        reason: OpenReason,
+    ) -> Result<OpenedSession, Refusal> {
+        let pending = Arc::new(PendingProvider::default());
+        let provider = ProviderSource {
+            supplied,
+            pending: Some(Arc::clone(&pending)),
+        };
+        let options = if reason == OpenReason::Reload {
+            PrepareOptions::default()
+        } else {
+            ctx.expecting_cwd()
+        };
+        let prepared = ctx
+            .prepare_runtime(source, provider, options)
+            .map_err(|error| load_failure(&ctx.storage, reason, error))?;
+        let opened = self.publish(ctx, prepared, None)?;
+        self.await_provider(opened.session_id, pending);
+        Ok(opened)
+    }
+
+    fn open_stored(
+        &self,
+        ctx: &HostCtx,
+        id: MakimaId,
+        reason: OpenReason,
+        in_place_of: Option<MakimaId>,
+    ) -> Result<OpenedSession, Refusal> {
+        let _opening = self.begin_opening(id)?;
+        if in_place_of == Some(id) {
+            return self.reopen(ctx, id);
+        }
+        if let Some(runtime) = self.0.runtimes.lock_unpoisoned().get(&id) {
+            return Ok(describe(runtime, Vec::new()));
+        }
+        let source = SessionSource::Existing(id);
+        if matches!(reason, OpenReason::Startup | OpenReason::Reload) {
+            return self.open_pending(ctx, source, None, reason);
+        }
+        let options = PrepareOptions {
+            permission_base: self.permissions_of(in_place_of),
+            ..ctx.expecting_cwd()
+        };
+        let prepared = ctx
+            .prepare_runtime(source, None.into(), options)
+            .map_err(|error| load_failure(&ctx.storage, reason, error))?;
+        self.publish(ctx, prepared, None)
+            .map_err(|error| open_failure(&ctx.storage, OPEN_SESSION_ACTION, error))
+    }
+
+    /// Opens {id} again in its own place, on the lease it has.
+    fn reopen(&self, ctx: &HostCtx, id: MakimaId) -> Result<OpenedSession, Refusal> {
+        let mut current = self
+            .0
+            .runtimes
+            .lock_unpoisoned()
+            .remove(&id)
+            .ok_or(NOT_LIVE_ERR)?;
+        let seed = current.projection().to_session();
+        let replaced = ctx
+            .prepare_same_session(seed, None, &current)
+            .map_err(|error| error.to_string())
+            .and_then(|prepared| {
+                let warnings = shown_warnings(&prepared, None);
+                Ok((replace_same_session(ctx, &mut current, prepared)?, warnings))
+            });
+        let replaced = replaced.map(|(old, warnings)| {
+            self.retire_replaced(old, false);
+            (describe(&current, warnings), self.serve_runtime(&current))
+        });
+        self.0.runtimes.lock_unpoisoned().insert(id, current);
+        let (opened, ()) = replaced?;
+        Ok(opened)
+    }
+
+    fn open_linked(
+        &self,
+        ctx: &HostCtx,
+        id: MakimaId,
+        in_place_of: Option<MakimaId>,
+    ) -> Result<OpenedSession, Refusal> {
+        let linked = ctx.linked.take(id).ok_or(NO_LINKED_SESSION)?;
+        let options = PrepareOptions {
+            permission_base: self.permissions_of(in_place_of),
+            ..ctx.expecting_cwd()
+        };
+        let source = SessionSource::ExistingOrNew(linked.session);
+        let failed = |error: String| open_failure(&ctx.storage, OPEN_SESSION_ACTION, error);
+        let prepared = ctx
+            .prepare_runtime(source, Some(linked.provider).into(), options)
+            .map_err(|error| failed(error.to_string()))?;
+        self.publish(ctx, prepared, None).map_err(failed)
+    }
+
+    fn open_reset(&self, ctx: &HostCtx, current: MakimaId) -> Result<OpenedSession, Refusal> {
+        let defaults = DefaultsStore::shared(&ctx.storage).current();
+        let (carried, permissions) = {
+            let runtimes = self.0.runtimes.lock_unpoisoned();
+            let runtime = runtimes.get(&current).ok_or(NOT_LIVE_ERR)?;
+            let permissions = Arc::clone(&runtime.session.permissions);
+            let seed = ResetSeed::from_root(runtime.session.root(), &permissions)
+                .map_err(|error| error.to_string())?;
+            (seed, permissions)
+        };
+        let blank = carried.session();
+        let model = ctx
+            .usable_model(defaults.model)
+            .map_or_else(|| blank.model.clone(), |saved| saved.id);
+        let blank = StoredSession::new(model.clone(), &blank.cwd);
+        let provider = (model != ctx.model_slot.load().model.id)
+            .then(|| smol::block_on((ctx.prepare_provider)(model.clone())).ok())
+            .flatten();
+        let source = SessionSource::New(blank.clone());
+        let reset = ctx.on_saved_defaults(
+            carried.with_session(blank),
+            &model,
+            provider.clone(),
+            defaults.thinking,
+        );
+        let options = PrepareOptions {
+            permission_base: Some(permissions),
+            reset: Some(reset),
+            ..ctx.expecting_cwd()
+        };
+        let failed = |error: String| open_failure(&ctx.storage, NEW_SESSION_ACTION, error);
+        let prepared = ctx
+            .prepare_runtime(source, provider.into(), options)
+            .map_err(|error| failed(error.to_string()))?;
+        self.publish(ctx, prepared, None).map_err(failed)
+    }
+
+    pub(super) fn begin_opening(&self, id: MakimaId) -> Result<Opening, Refusal> {
+        if !self.0.opening.lock_unpoisoned().insert(id) {
+            return Err(ALREADY_OPENING.into());
+        }
+        Ok(Opening {
+            host: self.clone(),
+            id,
+        })
+    }
+
+    fn permissions_of(
+        &self,
+        session: Option<MakimaId>,
+    ) -> Option<Arc<makima_agent::permissions::PermissionManager>> {
+        let runtimes = self.0.runtimes.lock_unpoisoned();
+        let runtime = runtimes.get(&session?)?;
+        Some(Arc::clone(&runtime.session.permissions))
+    }
+
+    /// Makes {prepared} a session that clients can follow. Its agents wait for
+    /// [`Self::activate`].
+    pub(super) fn publish(
+        &self,
+        ctx: &HostCtx,
+        prepared: PreparedSessionRuntime,
+        warning: Option<String>,
+    ) -> Result<OpenedSession, String> {
+        let warnings = shown_warnings(&prepared, warning);
+        let resumed = prepared.resumed;
+        let runtime = publish_claimed(ctx, prepared)?;
+        let opened = OpenedSession {
+            resumed,
+            ..describe(&runtime, warnings)
+        };
+        self.serve_runtime(&runtime);
+        let mut runtimes = self.0.runtimes.lock_unpoisoned();
+        runtimes.insert(runtime.id(), runtime);
+        Ok(opened)
+    }
+
+    pub(super) fn serve_runtime(&self, runtime: &SessionRuntime) {
+        self.insert_served(
+            runtime.id().to_string(),
+            runtime.source.clone(),
+            Some(Arc::clone(&runtime.session)),
+        );
+    }
+
+    /// Closes {id} unless a client runs it by now.
+    fn close_inactive(&self, id: MakimaId) {
+        let inactive = self
+            .0
+            .runtimes
+            .lock_unpoisoned()
+            .get(&id)
+            .is_some_and(|runtime| runtime.session.runner_start_is_pending());
+        if inactive {
+            drop(self.close(id, CloseReason::Unused, async {}));
+        }
+    }
+
+    /// Retitles a session that is not open.
+    pub(crate) fn retitle(
+        &self,
+        params: RetitleParams,
+    ) -> impl Future<Output = Result<(), Refusal>> + Send + 'static + use<> {
+        let storage = self.ctx().map(|ctx| ctx.storage.clone());
+        async move {
+            let storage = storage?;
+            let RetitleParams { session_id, title } = params;
+            set_title(&storage, session_id, title)
+                .await
+                .map_err(|error| {
+                    if open_disconnected(&error) {
+                        Refusal::disconnected(SET_TITLE_ACTION)
+                    } else {
+                        error.to_string().into()
+                    }
+                })
+        }
+    }
+
+    pub(crate) fn list(
+        &self,
+        params: ListParams,
+    ) -> impl Future<Output = Result<Vec<SessionRow>, Refusal>> + Send + 'static + use<> {
+        let from = self
+            .ctx()
+            .map(|ctx| (ctx.storage.clone(), ctx.workspace_cwd.clone()));
+        async move {
+            let (storage, cwd) = from?;
+            let listed = smol::unblock(move || {
+                if params.all {
+                    StoredSession::list_all(&storage)
+                } else {
+                    StoredSession::list(&cwd, &storage)
+                }
+            });
+            let rows = listed.await.map_err(|error| error.to_string())?;
+            Ok(rows.into_iter().map(session_row).collect())
+        }
+    }
+}
+
+/// The warnings that the user has not seen yet. What restoring a session that
+/// has nothing to show came to is not worth one.
+fn shown_warnings(prepared: &PreparedSessionRuntime, warning: Option<String>) -> Vec<String> {
+    let restored = prepared
+        .resumed
+        .then(|| prepared.prepared.warnings().to_vec());
+    restored.into_iter().flatten().chain(warning).collect()
+}
+
+pub(super) fn describe(runtime: &SessionRuntime, warnings: Vec<String>) -> OpenedSession {
+    OpenedSession {
+        session_id: runtime.id(),
+        root: runtime.session.root().id(),
+        resumed: super::session_has_content(&runtime.projection()),
+        warnings,
+    }
+}
+
+fn session_row(summary: SessionSummary) -> SessionRow {
+    let SessionSummary {
+        id,
+        title,
+        updated_at,
+        cwd,
+        message_count,
+        open_elsewhere,
+    } = summary;
+    SessionRow {
+        id,
+        title,
+        updated_at,
+        cwd,
+        message_count,
+        open_elsewhere,
+    }
+}

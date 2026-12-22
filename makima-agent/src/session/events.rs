@@ -84,6 +84,11 @@ impl SessionEventPump {
         self.add_subscriber(false)
     }
 
+    /// A subscriber for nothing but the asks.
+    pub fn asks(self: &Arc<Self>) -> SessionSubscription {
+        self.add_subscriber(true)
+    }
+
     fn add_subscriber(self: &Arc<Self>, asks_only: bool) -> SessionSubscription {
         let (tx, rx) = flume::unbounded();
         if let Some(subscribers) = &mut self.state.lock_unpoisoned().subscribers {
@@ -102,17 +107,6 @@ pub struct SessionSubscription {
 }
 
 impl SessionSubscription {
-    /// A new subscriber of the same session, for events from now on.
-    pub fn again(&self) -> Self {
-        self.pump.subscribe()
-    }
-
-    /// A new subscriber of the same session, for nothing but the asks from now
-    /// on.
-    pub fn asks(&self) -> Self {
-        self.pump.add_subscriber(true)
-    }
-
     /// Checks both the subscriber backlog and events that have not been published yet.
     pub fn is_empty(&self) -> bool {
         let state = self.pump.state.lock_unpoisoned();
@@ -177,7 +171,7 @@ mod tests {
             let (guard, raw) = event_stream();
             let pump = SessionEventPump::new(raw.into_receiver());
             let all = pump.subscribe();
-            let asks = all.asks();
+            let asks = pump.asks();
             let mut waiting = Box::pin(asks.next());
             assert!(poll_once(&mut waiting).await.is_none());
             let ask = AnswerRouter::default().register(AgentId::generate()).key();

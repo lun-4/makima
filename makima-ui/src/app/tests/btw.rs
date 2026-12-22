@@ -24,13 +24,10 @@ fn confirmed_btw_preserves_pending_images() {
 #[test]
 fn btw_empty_is_rejected_by_registry() {
     let mut app = test_app();
-    let actions = app.execute_command(
-        ParsedCommand {
-            name: "/btw".into(),
-            args: String::new(),
-        },
-        0,
-    );
+    let actions = app.execute_command(ParsedCommand {
+        name: "/btw".into(),
+        args: String::new(),
+    });
     assert!(actions.is_empty());
     assert_eq!(
         app.last_notice().unwrap(),
@@ -41,13 +38,10 @@ fn btw_empty_is_rejected_by_registry() {
 #[test]
 fn btw_with_question_returns_action() {
     let mut app = test_app();
-    let actions = app.execute_command(
-        ParsedCommand {
-            name: "/btw".into(),
-            args: "what is rust?".into(),
-        },
-        0,
-    );
+    let actions = app.execute_command(ParsedCommand {
+        name: "/btw".into(),
+        args: "what is rust?".into(),
+    });
     assert!(
         matches!(&actions[..], [Action::Btw(q, images)] if q == "what is rust?" && images.is_empty())
     );
@@ -63,7 +57,7 @@ fn btw_modal_key_routing_and_animation() {
     // revealing the answer moves on its own.
     assert!(app.btw_modal.is_streaming());
     assert_eq!(app.btw_modal.cadence(), Cadence::IDLE);
-    tx.send(BtwEvent::TextDelta("hi".into())).unwrap();
+    tx.send(AsideNews::Text { text: "hi".into() }).unwrap();
     assert_eq!(app.btw_modal.poll(), Dirty::YES);
     assert_eq!(app.btw_modal.cadence(), Cadence::SMOOTH);
 

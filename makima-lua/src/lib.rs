@@ -3,6 +3,8 @@ pub mod agent_errors;
 mod api;
 mod bundle;
 mod coalesced_latest;
+pub mod command_completions;
+mod command_menu;
 mod credentials;
 mod ctx;
 pub mod docs;
@@ -12,12 +14,20 @@ pub(crate) mod hook;
 pub mod language;
 mod loader;
 mod login_ui;
+pub mod model_capabilities;
+pub mod model_completion;
 pub mod orchestration;
+pub mod path_completion;
+pub mod plan_approval;
 pub(crate) mod plugin_permissions;
 mod provider;
 pub mod provider_usage;
 mod published;
 mod runtime;
+pub mod session_commands;
+pub mod session_control;
+pub mod session_host;
+pub mod session_login;
 pub mod session_snapshot;
 mod splash;
 mod tool_calls;
@@ -51,24 +61,47 @@ pub use api::util::command::{
 };
 pub use api::util::picker::{PickerConfig, PickerEvent, PickerItemSpec, PickerResult};
 pub use bundle::Bundle;
+pub use command_menu::CommandMenuReader;
 pub use docs::{DocKind, FnDoc, ModuleDoc, ParamDoc, api_docs};
 pub use error::{PluginError, SessionOptionMutationError};
 pub use loader::{EventHandle, PluginHost};
 pub use makima_protocol::acp::PromptWhen;
+pub use makima_protocol::aside::AsideNews;
 pub use makima_protocol::ask::{AnswerKey, Answered};
+pub use makima_protocol::command::{
+    CommandNews, CommandOutcome, CompleteParams, CompletionEvent, CompletionEventParams,
+    CompletionItem, CompletionUpdate, FrontendAnswer, FrontendRequest,
+};
+pub use makima_protocol::config::{ConfigureChange, Configured, SaveDefaults};
+pub use makima_protocol::frontend::WorkerNotice;
 pub use makima_protocol::input::{
     Admission, AgentLifecycle, InputState, ShellNews, ShellNewsParams, TurnStatus,
 };
+pub use makima_protocol::key::KeymapTarget;
+pub use makima_protocol::login::{LoginNews, LoginNotice, LoginOption, LoginPrompt};
+pub use makima_protocol::mcp::{McpList, McpServer, McpStatus};
+pub use makima_protocol::mode::{ModeInfo, ModeList};
+pub use makima_protocol::plan::{ApproveParams, Approved, Implementation, PlanChange, PlanContent};
 pub use makima_protocol::queue::{QueueEntry, QueueEntryId, QueueEntryKind};
+pub use makima_protocol::rewind::{RewindResult, RewindTarget};
+pub use makima_protocol::session::{
+    CloseReason, Interrupted, OpenParams, OpenReason, OpenSession, OpenedSession, SessionEnd,
+    SessionRow, SessionState, ShutdownResult, StorageState,
+};
+pub use makima_protocol::splash::FIELD_STYLE as SPLASH_FIELD_STYLE;
+pub use makima_protocol::tool::ToolHeader;
 pub use plugin_permissions::{Permission, PluginPermissions};
 pub use runtime::{CommandArgumentContext, CommandArgumentLifecycle, RestoreItem, WARM_TOOL_CAP};
 pub use splash::{
-    SPLASH_PULL_TIMEOUT, SplashFrame, SplashPull, SplashRow, SplashStyle, VersionInfo,
+    SPLASH_FADE, SPLASH_PULL_TIMEOUT, SplashFrame, SplashLines, SplashPull, SplashRow, SplashStyle,
+    VersionInfo,
 };
-pub use tool_calls::{SessionServices, SessionSource, ToolBodyRequest};
+pub use tool_calls::{SessionEnding, SessionServices, SessionSource, ToolBodyRequest};
 pub use wire::{
-    AskAnswer, AskNews, Asked, AskedFor, FrontendSession, Loopback, LuaPort, Prompt, RestoreBatch,
-    SessionClient, SessionNews, Surfaces, ToolClickRequest,
+    ApprovalNews, AskAnswer, AskNews, Asked, AskedFor, BodySink, CapabilitiesAnswer, CommandEvent,
+    FrontendSession, HostEnd, LoginTalk, Loopback, LuaPort, McpReader, Prompt, RestoreBatch,
+    RewindOffer, SessionClient, SessionNews, ShownConfig, ShownModel, SplashFeed, Surfaces,
+    ToolClickRequest, activation, question,
 };
 
 pub use api::completion::{

@@ -186,6 +186,8 @@ pub struct AgentInputState {
     pub lifecycle: GraphLifecycle,
     /// `None` for an agent without a live actor.
     pub actor: Option<ActorInput>,
+    /// The activation of that actor, as long as it takes work.
+    pub incarnation: Option<AgentIncarnation>,
 }
 
 #[derive(Clone, Default)]

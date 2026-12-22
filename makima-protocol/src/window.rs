@@ -133,14 +133,6 @@ fn clearable<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Option
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WindowKind {
-    Plugin,
-    /// The home screen, drawn behind the prompt.
-    Splash,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Size {
     pub width: u16,
     pub height: u16,
@@ -149,7 +141,6 @@ pub struct Size {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowOpen {
     pub win: WindowId,
-    pub kind: WindowKind,
     pub config: WindowConfig,
     pub focus: bool,
     pub buffer: BufferSnapshot,

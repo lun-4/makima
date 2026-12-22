@@ -58,8 +58,6 @@ impl App {
         self.bar_rects.clear();
         self.float_mgr.begin_frame();
         self.sync_focused_queue();
-        // This frame draws the cwd it moves to, so no other frame is owed.
-        let _ = self.follow_cwd();
         let form_visible = self.permission_active() || self.plan_form_active();
         let layout = self.compute_layout(frame.area(), form_visible);
         let render_chat = self.resolve_render_chat();

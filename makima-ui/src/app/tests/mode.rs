@@ -1,4 +1,6 @@
 use super::*;
+use crate::components::SessionReplacementKind;
+use makima_lua::CommandNews;
 use test_case::test_case;
 
 const MALFORMED_MODEL: &str = "anthropic/";
@@ -47,15 +49,15 @@ fn tool_done_transitions_plan_to_ready(
 #[test]
 fn reset_session_request_does_not_author_yolo_metadata() {
     let mut app = test_app();
-    app.permissions.set_yolo(true);
+    permissions(&app).set_yolo(true);
 
     let actions = app.reset_session();
-    let Action::ReplaceSession(request) = &actions[0] else {
-        panic!("expected replacement request");
-    };
+    assert!(matches!(
+        actions[..],
+        [Action::ReplaceSession(SessionReplacementKind::Reset)]
+    ));
 
-    assert!(request.session.meta.yolo.is_none());
-    assert!(app.permissions.is_yolo());
+    assert!(app.is_yolo());
 }
 
 #[test]
@@ -67,19 +69,17 @@ fn reset_session_clears_plan() {
     app.queue_and_notify(queued_msg("q"));
     app.queue.set_focus_at(0);
     app.help_modal.toggle();
-    let (_tx, rx) = flume::bounded::<crate::components::btw_modal::BtwEvent>(1);
+    let (_tx, rx) = flume::bounded::<makima_lua::AsideNews>(1);
     app.btw_modal.open("q", rx);
     let old_id = app.session_projection().id;
-    let old_target = app.command_target.id();
+    let old_target = app.selected_activation();
     let actions = app.reset_session();
-    let Action::ReplaceSession(request) = &actions[0] else {
-        panic!("expected replacement request");
-    };
-    assert_ne!(request.session.id, old_id);
-    assert!(request.session.messages().is_empty());
-    assert_eq!(request.session.meta.context_size, 0);
+    assert!(matches!(
+        actions[..],
+        [Action::ReplaceSession(SessionReplacementKind::Reset)]
+    ));
     assert_eq!(app.session_projection().id, old_id);
-    assert_eq!(app.command_target.id(), old_target);
+    assert_eq!(app.selected_activation(), old_target);
     assert_eq!(app.chats[0].context_size, 1000);
     assert!(!app.queue.is_empty());
     assert!(app.help_modal.is_open());
@@ -92,17 +92,11 @@ fn reset_session_assigns_new_plan_path_in_plan_mode() {
     set_root_mode(&mut app, Mode::Plan);
     app.state.plan = PlanState::Drafting(PathBuf::from("old-plan.md"));
     let actions = app.reset_session();
-    let Action::ReplaceSession(request) = &actions[0] else {
-        panic!("expected replacement request");
-    };
+    assert!(matches!(
+        actions[..],
+        [Action::ReplaceSession(SessionReplacementKind::Reset)]
+    ));
     assert_eq!(app.state.plan.path(), Some(Path::new("old-plan.md")));
-    assert_eq!(request.session.meta.mode, Some(StoredMode::Build));
-    assert!(request.session.state().is_empty());
-    assert!(
-        makima_agent::plan_state::plan_entries(&request.session.latest_state().unwrap())
-            .unwrap()
-            .is_empty()
-    );
 }
 
 #[test]
@@ -111,18 +105,13 @@ fn reset_session_clears_drafting_plan_in_build_mode() {
     set_root_mode(&mut app, Mode::Build);
     app.state.plan = PlanState::Drafting(PathBuf::from("leftover.md"));
     let actions = app.reset_session();
-    let Action::ReplaceSession(request) = &actions[0] else {
-        panic!("expected replacement request");
-    };
+    assert!(matches!(
+        actions[..],
+        [Action::ReplaceSession(SessionReplacementKind::Reset)]
+    ));
     assert_eq!(
         app.state.plan,
         PlanState::Drafting(PathBuf::from("leftover.md"))
-    );
-    assert_eq!(request.session.meta.mode, Some(StoredMode::Build));
-    assert!(
-        makima_agent::plan_state::plan_entries(&request.session.latest_state().unwrap())
-            .unwrap()
-            .is_empty()
     );
 }
 
@@ -134,18 +123,20 @@ fn load_session_clears_plan() {
     let id = app.session_projection().id;
     set_root_mode(&mut app, Mode::Build);
     app.state.plan = PlanState::Ready(PathBuf::from("old-plan.md"));
-    let actions = app.load_loaded_session(AppSession::load(id, &app.storage).unwrap());
-    let Action::ReplaceSession(request) = &actions[0] else {
-        panic!("expected replacement request");
-    };
+    let actions = app.load_stored_session(id);
+    assert!(matches!(
+        actions[..],
+        [Action::ReplaceSession(SessionReplacementKind::Planning { id: wanted })] if wanted == id
+    ));
+    let stored = AppSession::load(id, &app.storage).unwrap();
     assert_eq!(
         app.state.plan,
         PlanState::Ready(PathBuf::from("old-plan.md"))
     );
     assert_eq!(app.root_config().mode, AgentMode::Build);
-    assert_eq!(request.session.meta.mode, None);
+    assert_eq!(stored.meta.mode, None);
     assert!(
-        makima_agent::plan_state::plan_entries(&request.session.latest_state().unwrap())
+        makima_agent::plan_state::plan_entries(&stored.latest_state().unwrap())
             .unwrap()
             .is_empty()
     );
@@ -157,13 +148,14 @@ fn load_session_clears_plan() {
 #[test_case(true, false; "yolo_to_normal")]
 fn permission_menu_sets_explicit_value(current: bool, enabled: bool) {
     let mut app = test_app();
-    app.permissions.set_yolo(current);
+    permissions(&app).set_yolo(current);
     assert_eq!(session_view(&app).yolo, current);
     assert!(app.run_builtin(BuiltinAction::PermissionMenu).is_empty());
-    assert_eq!(app.permissions.is_yolo(), current);
+    assert_eq!(app.is_yolo(), current);
     assert!(app.menu.is_open());
-    assert!(click_target(&mut app, ClickTarget::MenuRow(u16::from(enabled))).is_empty());
-    assert_eq!(app.permissions.is_yolo(), enabled);
+    let actions = click_target(&mut app, ClickTarget::MenuRow(u16::from(enabled)));
+    assert!(matches!(actions.as_slice(), [Action::SetYolo(Some(set))] if *set == enabled));
+    permissions(&app).set_yolo(enabled);
     assert_eq!(session_view(&app).yolo, enabled);
     assert!(!app.menu.is_open());
 }
@@ -230,7 +222,7 @@ fn model_footer_enter_does_not_answer_active_permission_confirmation() {
 #[test]
 fn model_list_arriving_in_the_background_owes_a_frame() {
     let (mut app, models) = app_with_model_slot();
-    app.execute_command(cmd("/model"), 0);
+    app.execute_command(cmd("/model"));
     assert!(app.model_picker.is_open());
 
     assert_owes_one_frame(&mut app, || {
@@ -239,48 +231,14 @@ fn model_list_arriving_in_the_background_owes_a_frame() {
 }
 
 #[test]
-fn model_arg_spec_emits_change_model() {
-    let (mut app, models) = app_with_model_slot();
-    models.store(Some(Arc::new(vec![model_id(LATE_MODEL_SPEC)])));
-
-    let actions = app.execute_command(
-        ParsedCommand {
-            name: "/model".into(),
-            args: LATE_MODEL_SPEC.into(),
-        },
-        0,
-    );
-    assert!(
-        matches!(&actions[..], [Action::ChangeModel(model)] if *model == model_id(LATE_MODEL_SPEC))
-    );
-    assert!(!app.model_picker.is_open());
-
-    // A spec not in the discovered list still emits ChangeModel.
-    let actions = app.execute_command(
-        ParsedCommand {
-            name: "/model".into(),
-            args: MODEL_SPEC_GPT9.into(),
-        },
-        0,
-    );
-    assert!(
-        matches!(&actions[..], [Action::ChangeModel(model)] if *model == model_id(MODEL_SPEC_GPT9))
-    );
-    assert!(!app.model_picker.is_open());
-}
-
-#[test]
 fn malformed_model_arg_notifies_invalid_model() {
     let (mut app, _models) = app_with_model_slot();
     let before = app.root_config().model.id.clone();
 
-    let actions = app.execute_command(
-        ParsedCommand {
-            name: "/model".into(),
-            args: MALFORMED_MODEL.into(),
-        },
-        0,
-    );
+    let actions = app.execute_command(ParsedCommand {
+        name: "/model".into(),
+        args: MALFORMED_MODEL.into(),
+    });
     assert!(actions.is_empty());
     assert_eq!(app.root_config().model.id, before);
     assert_eq!(
@@ -297,7 +255,7 @@ fn malformed_model_arg_notifies_invalid_model() {
 #[test]
 fn model_no_arg_opens_picker_and_refreshes() {
     let (mut app, _models) = app_with_model_slot();
-    let actions = app.execute_command(cmd("/model"), 0);
+    let actions = app.execute_command(cmd("/model"));
     assert!(app.model_picker.is_open());
     assert!(matches!(&actions[..], [Action::RefreshModels]));
 }
@@ -340,11 +298,8 @@ fn draft_and_committed_mode_count_as_content() {
     app.refresh_session_projection();
     assert!(!app.has_content());
 
-    set_root_mode(&mut app, Mode::from_id("plan"));
-    let root = app
-        .command_runtime
-        .target_agent(&app.command_target)
-        .unwrap();
+    set_root_mode(&mut app, Mode::from_key("plan"));
+    let root = selected_agent(&app);
     let snapshot = root.manager().journal().snapshot();
     app.edit_session_fixture(|session| {
         session.replace_state(snapshot.state.to_vec());
@@ -357,28 +312,25 @@ fn draft_and_committed_mode_count_as_content() {
 #[test]
 fn loaded_session_restores_yolo() {
     let mut app = test_app();
-    app.permissions.set_yolo(false);
+    permissions(&app).set_yolo(false);
     let mut session = AppSession::new(test_model().id, "/tmp/test");
     session.meta.yolo = Some(true);
 
-    let model = app.root_config().model.clone();
-    app.apply_loaded_session(session, &model);
+    app.apply_loaded_session(session, &test_model());
 
-    assert!(app.permissions.is_yolo());
+    assert!(app.is_yolo());
 }
 
 #[test]
 fn yolo_toggle() {
     let mut app = test_app();
-    assert!(!app.permissions.is_yolo());
-    app.execute_command(cmd("/yolo"), 0);
-    assert!(app.permissions.is_yolo());
-    let flash = app.last_notice().unwrap();
-    assert!(flash.contains("enabled"), "flash={flash:?}");
-    app.execute_command(cmd("/yolo"), 0);
-    assert!(!app.permissions.is_yolo());
-    let flash = app.last_notice().unwrap();
-    assert!(flash.contains("disabled"), "flash={flash:?}");
+    for (enabled, announced) in [(true, "enabled"), (false, "disabled")] {
+        permissions(&app).set_yolo(enabled);
+        assert_eq!(app.is_yolo(), enabled);
+        app.hear_command_news(CommandNews::Yolo { enabled });
+        let flash = app.last_notice().unwrap();
+        assert!(flash.contains(announced), "flash={flash:?}");
+    }
 }
 
 #[test]
@@ -424,13 +376,7 @@ fn focused_plan_state_is_isolated() {
         parallel: _,
         path,
     }] if selection.is_empty() && path == Path::new("child-plan.md")));
-    assert_eq!(
-        app.command_runtime
-            .target_agent(&app.command_target)
-            .unwrap()
-            .id(),
-        child_id
-    );
+    assert_eq!(selected_agent(&app).id(), child_id);
     assert!(app.plan_approval_pending);
     assert_eq!(app.state.plan.path(), Some(Path::new("root-plan.md")));
     app.active_chat = 0;

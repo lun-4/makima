@@ -1097,7 +1097,6 @@ fn print_turn_uses_initialized_config(nested: bool, outcome: &str) {
             accepts_args: false,
             argument_hint: None,
         }],
-        StandardCompletions::default(),
     )
     .unwrap();
     let state_dir = tempfile::tempdir().unwrap();
@@ -1556,8 +1555,7 @@ fn command_behavior_owns_attachment_policy() {
 #[test]
 fn quick_question_runs_as_isolated_turn() {
     let registry = CommandRegistry::new();
-    let _commands =
-        StandardCommands::register(&registry, &[], StandardCompletions::default()).unwrap();
+    let _commands = StandardCommands::register(&registry, &[]).unwrap();
     let mut literal = input("/btw explain this");
     literal.images.push(ImageSource::new(
         makima_agent::ImageMediaType::Png,
@@ -1611,8 +1609,7 @@ fn completed_command_skips_runner() {
 #[test_case("/clear"; "alias")]
 fn print_rejects_session_reset(command: &str) {
     let registry = CommandRegistry::new();
-    let _commands =
-        StandardCommands::register(&registry, &[], StandardCompletions::default()).unwrap();
+    let _commands = StandardCommands::register(&registry, &[]).unwrap();
     let Err(error) = dispatch_idle(&registry, input(command)) else {
         panic!("print accepted session replacement");
     };

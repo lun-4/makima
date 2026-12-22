@@ -1,60 +1,35 @@
-//! Multi-session supervisor: every session owns an `App` + `RuntimeChannels` and
-//! keeps draining agent events while backgrounded; only the focused session
-//! renders and receives input. `SpawnCtx` carries the shared resources needed
-//! to spawn session runtimes at any point.
-//!
-//! Terminal input arrives on a channel (see [`InputReader`]), so the loop
-//! waits on every event source at once and wakes the moment a plugin action,
-//! agent event, or keypress arrives instead of sleeping in `event::poll`.
-
 use std::collections::HashMap;
-use std::mem;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
 
-use makima_agent::actor::ActorEvent;
-use makima_agent::command::CustomCommand;
-use makima_agent::headless::default_model_preparer;
+use futures_lite::future::or;
 use makima_agent::journal::SessionJournalSnapshot;
-use makima_agent::permissions::PermissionManager;
-use makima_agent::session::SessionPersistence;
-use makima_agent::session::coordinator::ModelPreparer;
-use makima_agent::tools::FileWriteLocks;
-use makima_agent::{AgentConfig, AgentEvent, mcp};
+use makima_agent::{AgentConfig, AgentEvent};
+use makima_config::UiConfig;
 use makima_config::project::TrustQuestion;
-use makima_config::{ProjectConfig, SessionDefaults, UiConfig};
 use makima_domain::ModelPolicy;
-use makima_domain::Timeouts;
 use makima_domain::id::MakimaId;
-use makima_lua::orchestration::{AgentOrchestration, Discovery, ModelCatalog};
+use makima_lua::session_host::{SHUTDOWN_LIMIT, session_has_content};
 use makima_lua::ui_sink::UiSink;
 use makima_lua::{
-    AskNews, BarReader, HintReader, KeymapReader, LuaPort, ToastEvent, ToastReader, UiAction,
+    AskNews, BarReader, CommandMenuReader, HintReader, KeymapReader, LuaPort, McpReader,
+    ShutdownResult, ToastEvent, ToastReader, UiAction,
 };
-use makima_providers::provider::Provider;
-use makima_providers::{Model, ProviderRegistry};
 use makima_storage::StateDir;
-use makima_storage::defaults::DefaultsStore;
 use makima_storage::ordered_saves::OrderedSaves;
-use makima_storage::session_lock::{self, LockHeartbeat};
-use makima_storage::store::{Store, StoreStatus};
+use makima_storage::store::StoreStatus;
 use tracing::{info, warn};
 
-use crate::AppSession;
-use crate::agent::pending::PendingProvider;
-use crate::agent::{AGENT_SHUTDOWN_TIMEOUT, ProviderChanged, ProviderSlot, SystemPromptOverride};
-use crate::app::{self, App, Msg, Notice};
+use crate::app::{App, Msg, Notice};
 use crate::color_compat;
-use crate::command_runtime::{CommandEvent, CommandRuntime};
-use crate::components::arg_completion::{ModelArgSource, ThemeArgSource};
+use crate::command_runtime::CommandRuntime;
+use crate::components::arg_completion::ThemeCompletion;
 use crate::components::input::Submission;
 use crate::components::{Action, ExitRequest};
 use crate::input::InputReader;
-use crate::model_capabilities::ModelCapabilityCache;
 use crate::repaint::{Dirty, IDLE_POLL};
 
 use crate::terminal;
@@ -67,13 +42,10 @@ mod actions;
 mod approval;
 mod commands;
 mod config;
-mod deletion;
 mod input;
 mod lifecycle;
 mod lock;
-mod models;
 mod notify;
-mod orchestration;
 mod runtime;
 mod spawn;
 mod startup;
@@ -85,111 +57,25 @@ mod views;
 mod wake;
 
 use actions::WakeOperation;
-use approval::{ApprovalStep, PendingPlanApproval};
-use commands::{CommandReply, completed};
-use config::{
-    ConfigTarget, DefaultsSave, SessionOpKind, dispatch_mode_commit, dispatch_option_change,
-    prepare_config_change, reserve_config_change, runtime_config_mutations,
-};
-use deletion::{delete_session, discard_session};
+use approval::PendingPlanApproval;
+use config::{SessionOpKind, dispatch_configure, dispatch_yolo};
 use input::{assign_session_focus, prepare_terminal_handoff};
 use lifecycle::{NewTab, Opening};
-use lock::{
-    LOCK_LOST_MSG, LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR, LockSettlement,
-    SessionLockState, claim_lock, complete_runtime_heartbeat, release_lock_state,
-    release_when_saved, settle_lock_state, start_runtime_heartbeat,
-    stop_runtime_after_recovery_failure,
-};
-use models::discover_models;
+use lock::LOCK_LOST_ERR;
 use notify::{RunNotificationState, SessionStatus, is_current_top_level};
-use orchestration::OrchestrationRevision;
-use runtime::close_coordinator;
-use runtime::{
-    PreparedSessionRuntime, RuntimeTarget, SessionRuntime, bounded_session_op,
-    drain_session_tool_lifecycles, ensure_replacement_lock_available, replace_session_runtime,
-    tick_session,
-};
-use spawn::SpawnCtx;
+use runtime::{RuntimeTarget, SessionRuntime, tick_session};
+use spawn::TabCtx;
 use toast_timers::ToastTimers;
 use views::PublishedViews;
 use wake::{InternalEvent, Wake};
 
-const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(30);
-/// A retiring runtime suspends its agents and drains its writer, each within
-/// `AGENT_SHUTDOWN_TIMEOUT`, then releases its lease.
-const RETIREMENT_TIMEOUT: Duration = AGENT_SHUTDOWN_TIMEOUT.saturating_mul(3);
+/// How long the last input history and settings get to be saved.
+const SAVE_TIMEOUT: Duration = Duration::from_secs(3);
+/// The worker keeps to its own limit, so this only guards against one that is
+/// stuck.
+const WORKER_SHUTDOWN_TIMEOUT: Duration = SHUTDOWN_LIMIT.saturating_add(Duration::from_secs(1));
+const WORKER_STUCK: &str = "the session worker did not finish in time";
 const NOT_LIVE_ERR: &str = "session not live";
-
-fn has_unsaved(writer: &SessionPersistence) -> bool {
-    writer.status().unsaved_records > 0
-}
-
-/// What shutdown tells the user, once the terminal is theirs again, about a
-/// writer that still holds records it could not save.
-fn unsaved_notice(writer: &SessionPersistence) -> Option<String> {
-    let status = writer.status();
-    if status.unsaved_records == 0 {
-        return None;
-    }
-    let reason = status
-        .error
-        .map(|error| format!(" ({})", error.message))
-        .unwrap_or_default();
-    let notice = format!(
-        "{} records of session {} were not saved{reason}",
-        status.unsaved_records,
-        writer.session_id()
-    );
-    warn!(notice, "exiting with unsaved session records");
-    Some(notice)
-}
-
-/// Waits for every writer at once, each at most `AGENT_SHUTDOWN_TIMEOUT`, so
-/// one stalled writer takes no time from the others.
-fn drain_writers(writers: &[SessionPersistence]) {
-    let drains: Vec<_> = writers
-        .iter()
-        .cloned()
-        .map(|writer| {
-            smol::spawn(async move {
-                bounded_session_op(
-                    async { writer.drain().await.map_err(|error| error.to_string()) },
-                    AGENT_SHUTDOWN_TIMEOUT,
-                )
-                .await
-            })
-        })
-        .collect();
-    smol::block_on(async {
-        for drain in drains {
-            let _ = drain.await;
-        }
-    });
-}
-
-/// Posts every change of the store's status until the loop is gone. Local
-/// stores never change; a remote one does when its connection drops.
-fn watch_storage_status(store: Arc<dyn Store>, events: flume::Sender<InternalEvent>) {
-    smol::spawn(async move {
-        let mut last = (StoreStatus::Connected, None);
-        loop {
-            let changed = store.subscribe_status();
-            let current = (store.status(), store.refusal());
-            if current != last {
-                let (status, refusal) = current.clone();
-                if events
-                    .send(InternalEvent::StorageStatus { status, refusal })
-                    .is_err()
-                {
-                    return;
-                }
-                last = current;
-            }
-            changed.await;
-        }
-    })
-    .detach();
-}
 
 pub(crate) struct ShutdownReport {
     pub exit: ExitRequest,
@@ -208,23 +94,21 @@ impl ShutdownReport {
     pub fn resumable(&self) -> Option<(MakimaId, String)> {
         self.tabs
             .get(self.focused)
-            .filter(|session| app::session_has_content(session))
+            .filter(|session| session_has_content(session))
             .filter(|session| !self.deleted.contains(&session.id))
             .map(|session| (session.id, session.title().to_owned()))
     }
 }
 
+/// The sessions the TUI starts with, one per tab.
 pub enum StartupSessions {
-    Open(Box<AppSession>),
+    New,
+    Resume(MakimaId),
     Reload(Vec<MakimaId>),
 }
 
 pub struct EventLoopParams {
-    pub cwd: PathBuf,
-    pub model: Model,
     pub needs_login: bool,
-    pub explicit_model: bool,
-    pub commands: Vec<CustomCommand>,
     pub sessions: StartupSessions,
     pub focused: usize,
     pub startup_warnings: Vec<String>,
@@ -232,26 +116,20 @@ pub struct EventLoopParams {
     pub config: AgentConfig,
     pub ui_config: UiConfig,
     pub input_history_size: usize,
-    pub permissions: Arc<PermissionManager>,
-    pub timeouts: Timeouts,
     pub exit_on_done: bool,
-    pub command_registry: makima_commands::CommandRegistry,
+    pub command_menu: CommandMenuReader,
     /// One-shot startup request to open the session picker (bare `-c`).
     pub session_picker: bool,
     pub keymap_reader: KeymapReader,
     pub hint_reader: HintReader,
     pub bar_reader: BarReader,
     pub toast_reader: ToastReader,
+    pub mcp_reader: McpReader,
     pub ui_action_rx: flume::Receiver<UiAction>,
     pub lua_event_handle: LuaPort,
     pub model_policy: Arc<ModelPolicy>,
-    pub providers: Arc<ProviderRegistry>,
-    pub session_defaults: SessionDefaults,
-    pub project_config: ProjectConfig,
     pub trust_question: Option<TrustQuestion>,
     pub startup_notice: Option<String>,
-    pub system_prompt_override: Option<String>,
-    pub append_system_prompt: Option<String>,
 }
 
 pub(crate) struct EventLoop<'t> {
@@ -262,32 +140,16 @@ pub(crate) struct EventLoop<'t> {
     last_focused: Option<MakimaId>,
     terminal_focused: bool,
     notifier: Option<terminal::TerminalNotifier>,
-    ctx: SpawnCtx,
-    orchestration: Arc<AgentOrchestration>,
-    orchestration_revisions: Vec<OrchestrationRevision>,
-    orchestration_focus: Option<usize>,
-    last_heartbeat: Instant,
+    ctx: TabCtx,
     input: InputReader,
     next_wake_source: usize,
-    warn_rx: flume::Receiver<String>,
-    warn_tx: flume::Sender<String>,
     ui_action_rx: flume::Receiver<UiAction>,
-    command_rx: flume::Receiver<CommandEvent>,
-    provider_change_rx: flume::Receiver<ProviderChanged>,
     internal_tx: flume::Sender<InternalEvent>,
     internal_rx: flume::Receiver<InternalEvent>,
-    model_discovery: Discovery,
-    startup_prepares: Vec<smol::Task<()>>,
-    /// Runtimes stopping off the loop, each holding its session lease until
-    /// it is released, and the writer whose records it leaves; shutdown
-    /// waits for them and reports those records.
-    retiring: Vec<(smol::Task<()>, Option<SessionPersistence>)>,
-    /// Runtimes opening off the loop; shutdown parks what they open.
-    openings: Vec<smol::Task<()>>,
     /// The store's last status and refusal, which a new tab starts with.
     storage: (StoreStatus, Option<String>),
-    /// Sessions opening off the loop, each with the targets that asked for
-    /// it again meanwhile; they are answered when it lands.
+    /// Sessions that the worker opens now, each with the targets that asked
+    /// for it again meanwhile; they are answered when it lands.
     opening_sessions: HashMap<MakimaId, Vec<RuntimeTarget>>,
     toast_timers: ToastTimers,
     views: PublishedViews,
@@ -297,22 +159,16 @@ pub(crate) struct EventLoop<'t> {
 
 impl<'t> EventLoop<'t> {
     pub(crate) fn new(terminal: &'t mut DefaultTerminal, params: EventLoopParams) -> Result<Self> {
-        let prepare = default_model_preparer(Arc::clone(&params.providers));
-        Self::new_with(terminal, params, prepare, InputReader::spawn)
+        Self::new_with(terminal, params, InputReader::spawn)
     }
 
     fn new_with(
         terminal: &'t mut DefaultTerminal,
         params: EventLoopParams,
-        prepare_provider: ModelPreparer,
         input: impl FnOnce() -> InputReader,
     ) -> Result<Self> {
         let EventLoopParams {
-            cwd,
-            model,
             needs_login,
-            explicit_model,
-            commands,
             sessions,
             focused,
             mut startup_warnings,
@@ -320,134 +176,68 @@ impl<'t> EventLoop<'t> {
             config,
             ui_config,
             input_history_size,
-            permissions,
-            timeouts,
             exit_on_done,
-            command_registry,
+            command_menu,
             session_picker,
             keymap_reader,
             hint_reader,
             bar_reader,
             toast_reader,
+            mcp_reader,
             ui_action_rx,
             lua_event_handle,
             model_policy,
-            providers,
-            session_defaults,
-            project_config,
             trust_question,
             startup_notice,
-            system_prompt_override,
-            append_system_prompt,
         } = params;
+        #[cfg(test)]
+        let host = lua_event_handle.sessions_for_test().clone();
 
         lua_event_handle.set_clock_format(crate::clock::resolved(ui_config.clock_format));
 
         startup::apply_config_theme(ui_config.theme.as_deref(), &mut startup_warnings);
 
-        let startup_pending = (!needs_login).then(|| Arc::new(PendingProvider::default()));
-        let provider = match &startup_pending {
-            Some(pending) => Arc::clone(pending) as Arc<dyn Provider>,
-            None => makima_providers::provider::unconfigured(),
-        };
-        let (model_slot, provider_change_rx) = ProviderSlot::new(model.clone(), provider);
         let (internal_tx, internal_rx) = flume::unbounded();
-        let (warn_tx, warn_rx) = flume::unbounded::<String>();
-        DefaultsStore::shared(&storage).report_failures_to({
-            let warn_tx = warn_tx.clone();
-            move |message| warn_tx.try_send(message.to_owned()).is_ok()
-        });
-        let catalog = ModelCatalog::offline(Arc::clone(&providers), &model_policy);
-
         let notifier = terminal::TerminalNotifier::new(ui_config.notifications);
-        let model_capabilities = ModelCapabilityCache::provider_adjusted(Arc::clone(&providers), {
-            let internal_tx = internal_tx.clone();
-            move || {
-                let _ = internal_tx.send(InternalEvent::ModelCapabilitiesResolved);
-            }
-        });
-        let model_completion = Arc::new(ModelArgSource::new(
-            catalog.models(),
-            Arc::clone(&model_capabilities),
+        let command_runtime = Arc::new(CommandRuntime::new(
+            command_menu,
+            Arc::new(ThemeCompletion::new(
+                crate::theme::default_provider().clone(),
+            )),
         ));
-        let theme_completion = Arc::new(ThemeArgSource::new(
-            crate::theme::default_provider().clone(),
-        ));
-        let (command_runtime, command_rx) = CommandRuntime::new(
-            &commands,
-            command_registry,
-            model_completion,
-            theme_completion,
-        );
-        let command_runtime = Arc::new(command_runtime);
-        let (mcp_handle, mcp_config_errors) =
-            smol::block_on(mcp::start(&cwd, project_config.clone()));
-        let mut ctx = SpawnCtx {
-            initial_model_override: explicit_model,
-            workspace_cwd: cwd.to_string_lossy().into_owned(),
-            file_write_locks: Arc::new(FileWriteLocks::new()),
-            prepare_provider,
-            providers,
+        let ctx = TabCtx {
             storage,
             config,
             ui_config,
             input_history_size,
-            permissions,
-            timeouts,
             keymap_reader,
             hint_reader,
             bar_reader,
             toast_reader,
+            mcp_reader,
             lua_event_handle,
-            mcp_handle,
-            mcp_config_errors,
-            model_slot,
-            catalog,
             model_policy,
-            session_defaults,
-            project_config,
-            system_prompt: SystemPromptOverride {
-                override_text: system_prompt_override,
-                append_text: append_system_prompt,
-            },
             command_runtime,
-            model_capabilities,
             trust_question,
+            #[cfg(test)]
+            preparer: Arc::new(std::sync::Mutex::new(Arc::clone(
+                &host.ctx_for_test().prepare_provider,
+            ))),
+            #[cfg(test)]
+            host,
         };
-
-        match ctx.storage.store() {
-            Ok(store) => watch_storage_status(store, internal_tx.clone()),
-            Err(error) => warn!(%error, "storage status is not watched"),
-        }
-        let (mut runtimes, prepares) =
-            startup::open_runtimes(&ctx, sessions, &model, startup_pending)?;
-        ctx.initial_model_override = false;
-        let startup_prepares = prepares
-            .into_iter()
-            .map(|prepare| prepare.spawn(Arc::clone(&ctx.prepare_provider), internal_tx.clone()))
-            .collect();
+        let mut runtimes = startup::open_runtimes(&ctx, sessions)?;
         let focused = focused.min(runtimes.len() - 1);
         let app = &mut runtimes[focused].app;
         app.exit_on_done = exit_on_done;
         startup::flash_notices(
             app,
             needs_login,
-            &ctx.mcp_config_errors,
+            ctx.mcp_reader.load_full().config_error.as_deref(),
             startup_notice,
             startup_warnings,
         );
 
-        let orchestration = Arc::new(AgentOrchestration::new(ctx.catalog.models()));
-        ctx.catalog.attach(&orchestration);
-        ctx.lua_event_handle
-            .install_orchestration_services(orchestration.clone());
-        let model_discovery = discover_models(
-            &ctx.catalog,
-            Arc::clone(&ctx.model_policy),
-            model.id.provider.to_string(),
-            warn_tx.clone(),
-            internal_tx.clone(),
-        );
         let mut event_loop = Self {
             terminal,
             sessions: runtimes,
@@ -457,33 +247,21 @@ impl<'t> EventLoop<'t> {
             terminal_focused: false,
             notifier,
             ctx,
-            orchestration,
-            orchestration_revisions: Vec::new(),
-            orchestration_focus: None,
-            last_heartbeat: Instant::now(),
             input: input(),
-            warn_rx,
-            warn_tx,
             ui_action_rx,
-            command_rx,
-            provider_change_rx,
             internal_tx,
             internal_rx,
             next_wake_source: 0,
-            model_discovery,
-            startup_prepares,
-            retiring: Vec::new(),
-            openings: Vec::new(),
             storage: (StoreStatus::Connected, None),
             opening_sessions: HashMap::new(),
             toast_timers: ToastTimers::default(),
             views: PublishedViews::default(),
             appearance: None,
         };
-        event_loop.ctx.command_runtime.hold_commands();
         event_loop.publish_appearance();
-        event_loop.sync_orchestration();
+        event_loop.sync_plan_forms();
         for runtime in &mut event_loop.sessions {
+            runtime.sync_hold();
             runtime.activate_deferred();
         }
         Ok(event_loop)
@@ -494,7 +272,7 @@ impl<'t> EventLoop<'t> {
     }
 
     fn start(&mut self, initial_prompt: Option<String>) {
-        self.sync_orchestration();
+        self.sync_plan_forms();
         if let Some(prompt) = initial_prompt {
             let sub = Submission {
                 text: prompt,
@@ -515,7 +293,7 @@ impl<'t> EventLoop<'t> {
         let mut motion = Dirty::NO;
         let mut paint_due: Option<Instant> = None;
         let result = loop {
-            self.sync_orchestration();
+            self.sync_plan_forms();
             dirty |= self.tick();
             if self.sessions[self.focused].app.take_pending_bell() {
                 terminal::ring_bell();
@@ -587,8 +365,9 @@ impl<'t> EventLoop<'t> {
                 None => motion |= Dirty::from(paint_due.is_some_and(|due| Instant::now() >= due)),
             }
         };
-        // Fatal errors still save every session, kill MCP process groups,
-        // and drain the storage writer before the process exits.
+        // After a fatal error too, the worker saves every session, kills MCP
+        // process groups and drains the storage writer before the process
+        // exits.
         let report = self.shutdown();
         result.map(|()| report)
     }
@@ -601,7 +380,6 @@ impl<'t> EventLoop<'t> {
         self.sessions[self.focused].view_dirty |= changed;
         self.publish_appearance();
         self.publish_views();
-        self.ctx.command_runtime.release(&self.ctx.lua_event_handle);
         changed || motion
     }
 
@@ -633,6 +411,8 @@ impl<'t> EventLoop<'t> {
         match &wake {
             Wake::Agent(index, _)
             | Wake::Ask(index, _)
+            | Wake::Approval(index, _)
+            | Wake::Command(index, _)
             | Wake::Actor(index, _)
             | Wake::Shell(index, _)
             | Wake::Changed(index) => {
@@ -649,19 +429,12 @@ impl<'t> EventLoop<'t> {
             Wake::Ui(action) => self.render(action),
             Wake::Agent(i, envelope) => self.handle_agent(i, envelope),
             Wake::Ask(i, news) => self.handle_ask(i, news),
-            Wake::Actor(i, event) => {
-                self.handle_actor_settlement(i, &event);
-                self.sessions[i].app.handle_actor_event(event)
-            }
+            Wake::Approval(i, news) => self.complete_plan_approval(i, news),
+            Wake::Actor(i, event) => self.sessions[i].app.handle_actor_event(event),
             Wake::Shell(i, event) => self.sessions[i].app.handle_shell_event(event),
             // The loop reads the projection and the views before it draws.
             Wake::Changed(_) => {}
-            Wake::Warn(warning) => self.focused_app().notify(Notice::warn(warning)),
-            Wake::Command(command) => self.handle_command(command),
-            Wake::ProviderChanged => {
-                self.ctx.model_capabilities.clear();
-                self.mark_views_dirty();
-            }
+            Wake::Command(i, event) => self.handle_command(i, event),
             Wake::Internal(event) => self.handle_internal(event),
         }
         Ok(())
@@ -669,111 +442,28 @@ impl<'t> EventLoop<'t> {
 
     fn handle_internal(&mut self, event: InternalEvent) {
         match event {
-            InternalEvent::StorageStatus { status, refusal } => {
-                for runtime in &mut self.sessions {
-                    runtime.app.storage_status = status;
-                    runtime.app.storage_refusal.clone_from(&refusal);
-                }
-                self.storage = (status, refusal);
-            }
             InternalEvent::AgentWoken {
                 runtime,
                 agent,
                 operation,
                 result,
-            } => self.complete_agent_wake(&runtime, agent, operation, result),
-            InternalEvent::PlanApprovalReady {
-                session,
+            } => self.complete_agent_wake(runtime, agent, operation, result),
+            InternalEvent::PlanRead {
                 runtime,
-                request,
+                agent,
                 result,
-            } => {
-                if let Some(idx) = self.position(session).filter(|idx| {
-                    self.sessions[*idx].handles.identity() == runtime
-                        && self.sessions[*idx]
-                            .pending_approval
-                            .as_ref()
-                            .is_some_and(|pending| Arc::ptr_eq(&pending.identity, &request))
-                }) {
-                    self.complete_plan_approval(idx, result);
-                }
-            }
-            InternalEvent::ModelsDiscovered => {
-                self.ctx.model_capabilities.clear();
-                self.refresh_discovered_models();
-            }
-            InternalEvent::ModelCapabilitiesResolved => {
-                for runtime in &mut self.sessions {
-                    if runtime.app.model_picker.is_open() {
-                        runtime.app.pending_dirty |= Dirty::YES;
-                    }
-                }
-            }
-            InternalEvent::ModelRediscovered {
-                id,
-                provider,
-                model,
-            } => self.apply_rediscovered_model(&id, provider, model),
-            InternalEvent::StartupPrepared {
-                model,
-                root,
-                targets,
-                result,
-                fallback_waiter,
-            } => self.complete_startup_prepare(model, root, targets, result, fallback_waiter),
-            InternalEvent::ResetDefaultsRead {
-                runtime,
-                request,
-                defaults,
-            } => self.complete_reset_defaults(&runtime, *request, defaults),
-            InternalEvent::RuntimePrepared {
-                target,
-                session,
-                result,
-            } => self.complete_bring_up(target, *session, result),
-            InternalEvent::NewTabDefaultsRead { tab, saved } => self.open_new_tab_on(tab, saved),
+            } => self.complete_plan_read(runtime, agent, result),
             InternalEvent::RuntimeOpened { opening, result } => self.complete_open(opening, result),
-            InternalEvent::NewTabPrepared {
-                session,
-                tab,
-                result,
-            } => self.complete_new_tab(*session, tab, result),
             InternalEvent::RewindCommitted {
                 runtime,
                 agent,
                 result,
-            } => self.complete_rewind(&runtime, agent, result),
+            } => self.complete_rewind(runtime, agent, result),
             InternalEvent::SessionOp {
-                session,
                 runtime,
                 kind,
                 result,
-            } => {
-                let current = self
-                    .position(session)
-                    .is_some_and(|idx| self.sessions[idx].handles.identity() == runtime);
-                if current {
-                    self.handle_session_op(session, kind, result);
-                }
-            }
-            InternalEvent::SessionHeartbeat(runtime_generation) => {
-                let Some(idx) = self
-                    .sessions
-                    .iter()
-                    .position(|runtime| runtime.generation == runtime_generation)
-                else {
-                    return;
-                };
-                complete_runtime_heartbeat(&mut self.sessions[idx]);
-            }
-            InternalEvent::PlanningLoaded {
-                runtime,
-                id,
-                result,
-            } => self.complete_back_to_planning(&runtime, id, result),
-            InternalEvent::FocusLoaded { id, reply, result } => {
-                self.complete_focus(id, reply, result)
-            }
+            } => self.handle_session_op(runtime, kind, result),
             InternalEvent::StorageFlash(message) => {
                 self.focused_app().notify(Notice::error(message))
             }
@@ -787,32 +477,14 @@ impl<'t> EventLoop<'t> {
     fn tick(&mut self) -> Dirty {
         let mut dirty = Dirty::NO;
         let now = Instant::now();
-        if now.duration_since(self.last_heartbeat) >= session_lock::HEARTBEAT_INTERVAL {
-            self.last_heartbeat = now;
-            for runtime in &mut self.sessions {
-                start_runtime_heartbeat(runtime, &self.internal_tx);
-            }
-        }
         let mut login_actions: Vec<(usize, Vec<Action>)> = Vec::new();
-        let mut approvals = Vec::new();
         for (i, rt) in self.sessions.iter_mut().enumerate() {
-            if matches!(rt.session_lock, Some(SessionLockState::InFlight(_))) {
-                complete_runtime_heartbeat(rt);
-            }
-            if !matches!(rt.session_lock, Some(SessionLockState::InFlight(_)))
-                && let Some(step) = rt
-                    .pending_approval
-                    .as_mut()
-                    .and_then(|pending| pending.waiting_for_lock.take())
-            {
-                approvals.push((i, step));
-            }
-            let mut runtime_dirty = rt.app.sync_writer_warning();
+            let mut runtime_dirty = Dirty::from(rt.follow_end());
             runtime_dirty |= Dirty::from(rt.follow_config());
             let (session_dirty, actions) = tick_session(&mut rt.app, i == self.focused, now);
             runtime_dirty |= session_dirty;
             rt.view_dirty |= runtime_dirty == Dirty::YES;
-            rt.poll_view_flags();
+            rt.poll_restoring();
             dirty |= runtime_dirty;
             if !actions.is_empty() {
                 login_actions.push((i, actions));
@@ -821,33 +493,7 @@ impl<'t> EventLoop<'t> {
         for (i, actions) in login_actions {
             self.dispatch(i, actions);
         }
-        for (i, step) in approvals {
-            self.complete_plan_approval(i, Ok(step));
-            dirty = Dirty::YES;
-        }
         dirty
-    }
-
-    /// The actor settled: publish the one identity-bearing queue-settled
-    /// notification on the same guaranteed agent channel every other frontend
-    /// event uses. The actor already checked emptiness and ticket drain under
-    /// its own lock, so this never races a concurrent push. Work the worker
-    /// started since, such as a mailbox run, settles later in its place.
-    fn handle_actor_settlement(&mut self, idx: usize, event: &ActorEvent) {
-        let ActorEvent::Idle {
-            settled: Some(identity),
-            ..
-        } = event
-        else {
-            return;
-        };
-        let rt = &mut self.sessions[idx];
-        if !rt.root_is_free() {
-            return;
-        }
-        let _ =
-            makima_agent::EventSender::with_identity(rt.handles.agent_tx.clone(), Some(*identity))
-                .send(AgentEvent::QueueSettled);
     }
 
     fn handle_agent(&mut self, idx: usize, envelope: Box<makima_agent::Envelope>) {
@@ -861,6 +507,7 @@ impl<'t> EventLoop<'t> {
                 }
                 return;
             }
+            AgentEvent::StreamClosed => rt.stream_closed = true,
             AgentEvent::QueueItemConsumed { .. } if current => {
                 rt.notifications.on_queue_item_consumed();
                 if rt.app.exit_on_done {
@@ -905,24 +552,8 @@ impl<'t> EventLoop<'t> {
         }
 
         self.emit_focus_change();
-        for runtime in &self.sessions {
-            let (manager, id) = runtime.handles.manager_and_root();
-            let idle = runtime.quiescent() && runtime.app.exit_request == ExitRequest::None;
-            let notifications = manager.tool_lifecycle_notifications(id, idle);
-            if !notifications.is_empty()
-                && let Ok(root) = manager.lookup(id)
-            {
-                for (entry, trigger) in notifications {
-                    let (root, manager) = (root.clone(), manager.clone());
-                    smol::spawn(async move {
-                        if let Err(error) = entry.tool.reconcile(root, trigger).await {
-                            warn!(tool = entry.name(), %error, "conditional tool callback failed");
-                            manager.fail_tool_lifecycle(id, &entry);
-                        }
-                    })
-                    .detach();
-                }
-            }
+        for runtime in &mut self.sessions {
+            runtime.sync_hold();
         }
         self.emit_status_changes();
         self.emit_notifications();
@@ -931,7 +562,7 @@ impl<'t> EventLoop<'t> {
         if let Some(runtime) = self.sessions.iter().find(|rt| {
             rt.app.exit_request != ExitRequest::None
                 && rt.notifications.waiting_for_drain()
-                && rt.handles.is_finished()
+                && rt.stream_closed
                 && rt.handles.events.is_empty()
         }) {
             return Err(eyre!(
@@ -942,196 +573,48 @@ impl<'t> EventLoop<'t> {
         Ok(dirty)
     }
 
-    /// The slot the status line, usage panel, and new-session default are
-    /// about. Sessions own their models, so "current provider" means the
-    /// focused tab's, falling back to the startup slot before any tab exists.
-    fn focused_model_slot(&self) -> &Arc<ProviderSlot> {
-        self.sessions
-            .get(self.focused)
-            .map_or(&self.ctx.model_slot, |rt| &rt.model_slot)
-    }
-
-    /// Runs {work}, which stops a runtime and releases its lease, off the
-    /// loop; shutdown waits for it instead of exiting with the lease held.
-    /// A retired {writer} that still holds unsaved records keeps retrying
-    /// them, and shutdown reports them.
-    fn retire_in_background(
-        &mut self,
-        writer: Option<SessionPersistence>,
-        work: impl Future<Output = ()> + Send + 'static,
-    ) {
-        self.retiring.retain(|(task, writer)| {
-            !task.is_finished() || writer.as_ref().is_some_and(has_unsaved)
-        });
-        self.retiring.push((smol::spawn(work), writer));
-    }
-
-    /// Waits for the runtimes still opening and parks what they opened, so
-    /// shutdown releases their leases with the rest.
-    fn settle_openings(&mut self, deadline: Instant) {
-        let openings = mem::take(&mut self.openings);
-        let joined = smol::block_on(bounded_session_op(
-            async {
-                for opening in openings {
-                    opening.await;
-                }
-                Ok(())
-            },
-            deadline.saturating_duration_since(Instant::now()),
-        ));
-        if let Err(error) = joined {
-            warn!(%error, "opening sessions did not finish before shutdown");
-        }
-        let opened: Vec<_> = self.internal_rx.try_iter().collect();
-        for event in opened {
-            if let InternalEvent::RuntimeOpened {
-                result: Ok(runtime),
-                ..
-            } = event
-            {
-                self.retire_opened(*runtime);
-            }
-        }
-    }
-
-    /// Waits for the runtimes still retiring, then cancels the rest, which
-    /// drops and so releases the leases they hold, and tells which records
-    /// their writers could not save.
-    fn join_retiring(&mut self, deadline: Instant) -> Vec<String> {
-        let (tasks, writers): (Vec<_>, Vec<_>) = mem::take(&mut self.retiring).into_iter().unzip();
-        let joined = smol::block_on(bounded_session_op(
-            async {
-                for task in tasks {
-                    task.await;
-                }
-                Ok(())
-            },
-            deadline.saturating_duration_since(Instant::now()),
-        ));
-        if let Err(error) = joined {
-            warn!(%error, "retiring sessions did not stop before shutdown");
-        }
-        writers
-            .iter()
-            .flatten()
-            .filter_map(unsaved_notice)
-            .collect()
-    }
-
     fn shutdown(mut self) -> ShutdownReport {
-        self.startup_prepares.clear();
-        self.model_discovery = Discovery::idle();
         let started = Instant::now();
-        let mut phase_start = started;
-        let mut lap = || {
-            let elapsed = phase_start.elapsed().as_millis() as u64;
-            phase_start = Instant::now();
-            elapsed
-        };
         let exit = self.sessions[self.focused].app.exit_request;
-        drain_session_tool_lifecycles(self.sessions.iter().map(|rt| &rt.handles));
-        for rt in &self.sessions {
-            rt.handles.manager_and_root().0.retire_plugin_session();
-        }
         for rt in &mut self.sessions {
-            rt.cancel_background_work();
+            if !rt.lock_lost {
+                rt.app.persist_input();
+            }
         }
-        let kill_mcp_ms = lap();
-        let heartbeat_deadline = Instant::now() + AGENT_SHUTDOWN_TIMEOUT;
+        let ending = self.ctx.lua_event_handle.shutdown();
+        let ended = smol::block_on(or(
+            async { ending.await.map_err(|refusal| refusal.message) },
+            async {
+                smol::Timer::after(WORKER_SHUTDOWN_TIMEOUT).await;
+                Err(WORKER_STUCK.to_owned())
+            },
+        ));
+        let ShutdownResult { unsaved, deleted } = ended.unwrap_or_else(|error| {
+            warn!(%error, "the sessions may not be saved");
+            ShutdownResult::default()
+        });
+        let worker_ms = started.elapsed().as_millis() as u64;
+        let deadline = Instant::now() + SAVE_TIMEOUT;
         let mut tabs = Vec::with_capacity(self.sessions.len());
-        let mut agent_tasks = Vec::with_capacity(self.sessions.len());
-        let mut coordinators = Vec::with_capacity(self.sessions.len());
-        let mut heartbeats = Vec::with_capacity(self.sessions.len());
-        let mut writers = Vec::with_capacity(self.sessions.len());
-        let mut deleted_sessions = Vec::new();
-        for rt in self.sessions.drain(..) {
-            let SessionRuntime {
-                mut app,
-                handles,
-                coordinator,
-                session_lock,
-                lock_lost,
-                deleted,
-                checkpoint,
-                ..
-            } = rt;
-            if deleted {
-                deleted_sessions.push(app.state.projection.id);
-            }
-            app.input_box.settle_history(heartbeat_deadline);
-            let heartbeat_timeout = heartbeat_deadline.saturating_duration_since(Instant::now());
-            let settled_lock = settle_lock_state(session_lock, heartbeat_timeout);
-            match settled_lock {
-                LockSettlement::Held(lease) => {
-                    if !lock_lost {
-                        app.persist_input();
-                    }
-                    heartbeats.push(LockHeartbeat::spawn(lease, || {}));
-                }
-                LockSettlement::TimedOut => {
-                    warn!(id = %app.state.projection.id, "session lock heartbeat timed out during shutdown");
-                }
-                LockSettlement::Lost | LockSettlement::None => {}
-            }
-            writers.push(checkpoint);
-            coordinators.push(coordinator);
-            // `app` drops at the end of this iteration, closing the
-            // channels the agent loop waits on, so `join_all` can finish.
-            tabs.push((handles.events.clone(), app.session_projection()));
-            agent_tasks.push(handles.suspend());
+        for rt in &mut self.sessions {
+            rt.app.refresh_session_projection();
+            rt.app.input_box.settle_history(deadline);
+            tabs.push(rt.app.session_projection());
         }
-        let save_sessions_ms = lap();
-        crate::agent::join_all(agent_tasks, AGENT_SHUTDOWN_TIMEOUT);
-        for (client, projection) in &mut tabs {
-            let synced = smol::block_on(bounded_session_op(
-                async {
-                    let _ = client.sync().recv_async().await;
-                    Ok(())
-                },
-                AGENT_SHUTDOWN_TIMEOUT,
-            ));
-            if let Err(error) = synced {
-                warn!(%error, id = %projection.id, "the last records of a session did not arrive");
-            }
-            client.refresh(projection);
-        }
-        let retirement_deadline = Instant::now() + RETIREMENT_TIMEOUT;
-        self.settle_openings(retirement_deadline);
-        let mut unsaved = self.join_retiring(retirement_deadline);
-        // Dropping the handles is the teardown: the coordinator's loop ends
-        // when its channel closes and unregisters on the way out, and `Close`
-        // persists nothing. Awaiting it would buy nothing and could hang exit
-        // behind a turn that never finishes.
-        drop(coordinators);
-        let join_agents_ms = lap();
-        if let Some(ref h) = self.ctx.mcp_handle {
-            smol::block_on(h.shutdown());
-        }
-        let mcp_shutdown_ms = lap();
-        drain_writers(&writers);
-        unsaved.extend(writers.iter().filter_map(unsaved_notice));
-        if !OrderedSaves::flush_all(AGENT_SHUTDOWN_TIMEOUT) {
+        if !OrderedSaves::flush_all(SAVE_TIMEOUT) {
             warn!("settings and input history saves did not finish before shutdown");
         }
-        let storage_drain_ms = lap();
-        drop(heartbeats);
-        let release_locks_ms = lap();
         info!(
-            kill_mcp_ms,
-            save_sessions_ms,
-            join_agents_ms,
-            mcp_shutdown_ms,
-            storage_drain_ms,
-            release_locks_ms,
+            worker_ms,
             total_ms = started.elapsed().as_millis() as u64,
             "ui shutdown phases"
         );
         ShutdownReport {
             exit,
-            tabs: tabs.into_iter().map(|(_, projection)| projection).collect(),
+            tabs,
             focused: self.focused,
             unsaved,
-            deleted: deleted_sessions,
+            deleted,
         }
     }
 }

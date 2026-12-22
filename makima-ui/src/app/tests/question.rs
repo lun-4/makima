@@ -96,7 +96,7 @@ fn an_own_answer_takes_typed_and_pasted_text() {
 fn an_open_question_takes_the_keyboard_and_asks_for_attention() {
     let mut app = test_app();
     set_root_mode(&mut app, Mode::Plan);
-    app.state.plan = PlanState::Ready(PathBuf::from(PLAN));
+    ready_root_plan(&mut app, PLAN);
     let pending = ask_colour(&mut app, false);
     assert!(!app.state.plan.is_ready(), "the plan is not final yet");
     assert!(app.take_pending_bell());

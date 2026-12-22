@@ -1,14 +1,7 @@
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-
-use color_eyre::Result;
+use std::path::Path;
 
 use makima_agent::AgentId;
-use makima_agent::actor::ActorIdentity;
-use makima_agent::rewind::RewindOutcome;
-use makima_agent::{AgentRef, McpCommand};
-use makima_lua::AgentLifecycle;
-use makima_lua::orchestration::{OrchestrationServices, PinnedCommandTarget, TrustedTarget};
+use makima_lua::{AgentLifecycle, ConfigureChange, KeymapTarget, RewindResult, SaveDefaults};
 
 use crate::app::shell::ShellEvent;
 use crate::app::{Notice, RESTORE_IN_PROGRESS};
@@ -20,8 +13,8 @@ use crate::terminal;
 use ratatui::DefaultTerminal;
 
 use super::{
-    ConfigTarget, DefaultsSave, EventLoop, InternalEvent, NOT_LIVE_ERR, SessionStatus,
-    dispatch_mode_commit, dispatch_option_change, prepare_terminal_handoff,
+    EventLoop, InternalEvent, SessionOpKind, SessionStatus, dispatch_configure, dispatch_yolo,
+    prepare_terminal_handoff,
 };
 
 const MOVED_BACKGROUND_PREFIX: &str = "Moved to the background: ";
@@ -36,7 +29,7 @@ impl EventLoop<'_> {
     /// that operation, unless the user has moved to another agent meanwhile.
     pub(super) fn complete_agent_wake(
         &mut self,
-        runtime: &ActorIdentity,
+        runtime: u64,
         agent: AgentId,
         operation: WakeOperation,
         result: Result<(), String>,
@@ -44,7 +37,7 @@ impl EventLoop<'_> {
         let Some(idx) = self.runtime_position(runtime) else {
             return;
         };
-        self.sync_orchestration();
+        self.sync_plan_forms();
         let app = &mut self.sessions[idx].app;
         match operation {
             WakeOperation::Input(_) => app.input_wake_pending = false,
@@ -67,30 +60,29 @@ impl EventLoop<'_> {
 
     pub(super) fn complete_rewind(
         &mut self,
-        runtime: &ActorIdentity,
+        runtime: u64,
         agent: AgentId,
-        result: Result<RewindOutcome, String>,
+        result: Result<RewindResult, String>,
     ) {
         let Some(idx) = self.runtime_position(runtime) else {
             return;
         };
         let rt = &mut self.sessions[idx];
         rt.app.rewind_pending = false;
-        let (manager, root) = rt.handles.manager_and_root();
+        let root = rt.handles.root;
         match result {
-            Ok(RewindOutcome::Fork { history, draft }) => {
+            Ok(RewindResult::Forked { draft }) => {
                 rt.app.refresh_session_projection();
                 if agent == root {
                     rt.app.finish_root_rewind(draft);
                 } else {
-                    rt.app
-                        .finish_child_rewind(manager.reference(agent), history, draft);
+                    rt.app.finish_child_rewind(agent, draft);
                 }
             }
-            Ok(RewindOutcome::PlanningSession(parent)) if agent == root => {
-                self.back_to_planning(idx, parent.session);
+            Ok(RewindResult::PlanningSession { session }) if agent == root => {
+                self.back_to_planning(idx, session);
             }
-            Ok(RewindOutcome::PlanningSession(_)) => {}
+            Ok(RewindResult::PlanningSession { .. }) => {}
             Err(error) => rt.app.notify(Notice::error(error)),
         }
     }
@@ -108,29 +100,6 @@ impl EventLoop<'_> {
         };
         self.terminal_focused = false;
         result
-    }
-
-    pub(super) fn target_runtime_index(&self, target: &AgentRef) -> Result<usize, String> {
-        self.sessions
-            .iter()
-            .position(|runtime| {
-                let (manager, root) = runtime.handles.manager_and_root();
-                manager
-                    .lookup(root)
-                    .is_ok_and(|root| root.same_manager(target))
-            })
-            .ok_or_else(|| NOT_LIVE_ERR.to_owned())
-    }
-
-    pub(super) fn pinned_editor_path(
-        &self,
-        target: &AgentRef,
-        path: &Path,
-    ) -> Result<(usize, PathBuf), String> {
-        let index = self.target_runtime_index(target)?;
-        let actor = self.target_actor(index, ConfigTarget::Live(target))?;
-        let config = actor.effective_config().ok_or(NOT_LIVE_ERR)?;
-        Ok((index, config.context.cwd().join(path)))
     }
 
     /// Exits with the editor's status code; `-1` (flashed on the session's
@@ -160,7 +129,7 @@ impl EventLoop<'_> {
                 .notify(Notice::warn(RESTORE_IN_PROGRESS));
             return;
         }
-        self.sync_orchestration();
+        self.sync_plan_forms();
         match action {
             Action::CancelAgent => {
                 self.sessions[idx].notifications.reset();
@@ -178,44 +147,36 @@ impl EventLoop<'_> {
             }
             Action::BeginRewind => {
                 let selected = self.sessions[idx].selected_input();
-                if let Some(input) = selected
+                if let Some(input) = &selected
                     && input.lifecycle == AgentLifecycle::Dormant
                 {
                     self.wake_agent(idx, input.agent, WakeOperation::Rewind);
                     return;
                 }
-                let target = self.sessions[idx].selected_live_agent();
                 let rt = &mut self.sessions[idx];
-                let result = target
+                let result = selected
+                    .filter(|input| input.lifecycle == AgentLifecycle::Live)
                     .ok_or_else(|| CLOSED_TARGET_ERR.to_owned())
-                    .and_then(|target| target.begin_rewind().map_err(|error| error.to_string()));
+                    .and_then(|input| rt.handles.events.begin_rewind(input.agent));
                 rt.app.rewind_pending = false;
                 match result {
-                    Ok(guard) => rt.app.show_rewind(guard),
+                    Ok(offer) => rt.app.show_rewind(offer),
                     Err(error) => rt.app.notify(Notice::error(error)),
                 }
             }
             Action::CommitRewind(index) => {
                 let rt = &mut self.sessions[idx];
-                let Some(guard) = rt.app.rewind_guard.take() else {
+                let offer = rt.app.rewind_offer.take();
+                let Some(offer) = offer.filter(|offer| index < offer.targets().len()) else {
                     rt.app.rewind_pending = false;
                     return;
                 };
-                let Some(target) = guard.targets().get(index).map(|target| target.id.clone())
-                else {
-                    rt.app.rewind_pending = false;
-                    return;
-                };
-                let runtime = rt.handles.identity();
-                let agent = guard.agent_id();
-                let events = rt.handles.events.clone();
+                let runtime = rt.generation;
+                let agent = offer.agent_id();
+                let committed = offer.commit(index);
                 let tx = self.internal_tx.clone();
                 smol::spawn(async move {
-                    let result = guard
-                        .commit(target)
-                        .await
-                        .map_err(|error| error.to_string());
-                    let _ = events.sync().recv_async().await;
+                    let result = committed.await;
                     let _ = tx.send(InternalEvent::RewindCommitted {
                         runtime,
                         agent,
@@ -224,27 +185,22 @@ impl EventLoop<'_> {
                 })
                 .detach();
             }
-            Action::ReplaceSession(request) => self.request_replacement(idx, *request),
-            Action::ToggleSessionOption { id } => {
-                dispatch_option_change(&self.sessions[idx], id, None, &self.internal_tx);
-            }
-            Action::SetSessionOption { id, enabled } => {
-                dispatch_option_change(&self.sessions[idx], id, Some(enabled), &self.internal_tx);
+            Action::ReplaceSession(kind) => self.request_replacement(idx, kind),
+            Action::SetYolo(enabled) => {
+                dispatch_yolo(&self.sessions[idx], enabled, &self.internal_tx);
             }
             Action::ChangeModel(model) => self.dispatch_model_selection(
                 idx,
-                self.selected_pinned_target(idx),
+                self.sessions[idx].app.selected_activation(),
                 model.into(),
-                None,
-                DefaultsSave::Named,
+                SaveDefaults::Named,
             ),
             Action::SelectPinnedModel { target, selection } => {
                 self.dispatch_model_selection(
                     idx,
-                    Some(*target),
+                    Some(target),
                     selection,
-                    None,
-                    DefaultsSave::WithModel,
+                    SaveDefaults::WithModel,
                 );
             }
             Action::RunKeybind(id) => self.run_keybind(idx, id),
@@ -253,25 +209,30 @@ impl EventLoop<'_> {
                 model_picked,
             } => {
                 self.note_if_deferred(idx, "model");
-                let target = self.selected_pinned_target(idx);
+                let target = self.sessions[idx].app.selected_activation();
                 let saves = if model_picked {
-                    DefaultsSave::WithModel
+                    SaveDefaults::WithModel
                 } else {
-                    DefaultsSave::Named
+                    SaveDefaults::Named
                 };
-                self.dispatch_model_selection(idx, target, selection, None, saves);
+                self.dispatch_model_selection(idx, target, selection, saves);
             }
-            Action::ChangeMode(mode) => dispatch_mode_commit(
-                &self.sessions[idx],
-                self.sessions[idx]
-                    .selected_live_agent()
-                    .ok_or_else(|| CLOSED_TARGET_ERR.to_owned()),
-                &self.ctx.storage,
-                self.ctx.lua_event_handle.mode_registry(),
-                Some(Arc::clone(&self.orchestration)),
-                self.internal_tx.clone(),
-                mode,
-            ),
+            Action::ChangeMode(id) => {
+                let Some(target) = self.sessions[idx].selected_live_agent() else {
+                    self.sessions[idx]
+                        .app
+                        .notify(Notice::error(CLOSED_TARGET_ERR));
+                    return;
+                };
+                dispatch_configure(
+                    &self.sessions[idx],
+                    target,
+                    None,
+                    ConfigureChange::Mode { id },
+                    SessionOpKind::ModeChanged,
+                    &self.internal_tx,
+                );
+            }
             Action::ApprovePlan {
                 clear_context,
                 selection,
@@ -279,8 +240,7 @@ impl EventLoop<'_> {
                 parallel,
                 path,
             } => {
-                self.prepare_plan_approval(
-                    idx,
+                self.sessions[idx].approve_plan(
                     clear_context,
                     selection,
                     model_picked,
@@ -291,16 +251,19 @@ impl EventLoop<'_> {
             Action::CancelPlanApproval => self.sessions[idx].end_plan_approval(),
             Action::RefreshProvider { slug } => self.refresh_provider(idx, slug),
             Action::AssignTier(model, tier) => {
-                self.ctx.providers.tiers().assign(model, tier);
+                self.sessions[idx]
+                    .handles
+                    .events
+                    .assign_tier(model, tier, true);
             }
             Action::UnassignTier(model, tier) => {
-                self.ctx.providers.tiers().unassign(&model, tier);
+                self.sessions[idx]
+                    .handles
+                    .events
+                    .assign_tier(model, tier, false);
             }
             Action::ToggleMcp(server_name, enabled) => {
-                self.sessions[idx].handles.send_mcp(McpCommand::Toggle {
-                    server: server_name,
-                    enabled,
-                });
+                self.ctx.lua_event_handle.toggle_mcp(server_name, enabled);
             }
             Action::ShellCommand {
                 submission,
@@ -324,8 +287,14 @@ impl EventLoop<'_> {
                 });
                 rt.handles.events.run_shell(target, id, command, visible);
             }
-            Action::OpenEditor(path) => {
-                self.open_editor(idx, &path);
+            Action::ReadPlan(agent) => self.read_plan(idx, agent),
+            Action::RunCommand { text, images } => self.run_command(idx, text, images),
+            Action::EditPlan(agent) => {
+                let rt = &mut self.sessions[idx];
+                if !rt.app.plan_edit_runs() {
+                    let session = rt.id().to_string();
+                    rt.app.plan_edit = rt.app.lua_event_handle.edit_plan(session, agent);
+                }
             }
             Action::EditInputInEditor => {
                 let current_text = self.sessions[idx].app.input_box.buffer.value();
@@ -344,7 +313,10 @@ impl EventLoop<'_> {
             }
             Action::Suspend => self.hand_off_terminal(terminal::suspend),
             Action::Bell => terminal::ring_bell(),
-            Action::RefreshModels => self.refresh_models(),
+            Action::RefreshModels => {
+                let session = self.sessions[self.focused].id().to_string();
+                self.ctx.lua_event_handle.refresh_models(session);
+            }
             Action::ManualExit => self.sessions[idx].notifications.on_manual_exit(),
         }
     }
@@ -362,13 +334,13 @@ impl EventLoop<'_> {
     /// Runs keymap callback {id} pinned to the agent selected when the key was
     /// pressed, so later focus changes do not retarget it.
     pub(super) fn run_keybind(&mut self, idx: usize, id: u64) {
-        self.sync_orchestration();
-        let target = self.sessions[idx].selected_live_agent().and_then(|target| {
-            OrchestrationServices::template(&*self.orchestration, &target)
-                .ok()
-                .map(|template| TrustedTarget { target, template })
+        self.sync_plan_forms();
+        let runtime = &self.sessions[idx];
+        let target = runtime.app.selected_agent_id().map(|agent| KeymapTarget {
+            session_id: runtime.id().to_string(),
+            agent,
         });
-        if !self.sessions[idx]
+        if !runtime
             .app
             .lua_event_handle
             .run_keybind_callback(id, target)
@@ -378,9 +350,8 @@ impl EventLoop<'_> {
     }
 
     pub(super) fn wake_agent(&self, idx: usize, agent: AgentId, operation: WakeOperation) {
-        let handles = &self.sessions[idx].handles;
-        let runtime = handles.identity();
-        let woken = handles.events.wake(agent);
+        let runtime = self.sessions[idx].generation;
+        let woken = self.sessions[idx].handles.events.wake(agent);
         let tx = self.internal_tx.clone();
         smol::spawn(async move {
             let result = woken.await;
@@ -392,11 +363,5 @@ impl EventLoop<'_> {
             });
         })
         .detach();
-    }
-
-    pub(super) fn selected_pinned_target(&self, idx: usize) -> Option<PinnedCommandTarget> {
-        self.ctx
-            .command_runtime
-            .target_admission(&self.sessions[idx].app.command_target)
     }
 }

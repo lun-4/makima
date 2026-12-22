@@ -2,50 +2,66 @@
 //! waits on.
 
 use std::collections::HashMap;
-use std::io::ErrorKind;
+use std::convert::Infallible;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::{fs, io};
 
+use futures::stream::StreamExt;
 use makima_agent::journal::Cursor;
-use makima_agent::{AgentRef, SharedBuf, SnapshotLine};
+use makima_agent::{AgentId, AgentRef, SharedBuf, SnapshotLine};
+use makima_domain::id::MakimaId;
 use makima_protocol::buffer::{BufferSnapshot, BufferUpdate};
+use makima_protocol::frontend::WorkerNotice;
 use makima_protocol::method::{
-    SESSION_SYNC, SUBSCRIBE, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE, WIN_COMMAND, WIN_EVENT,
-    WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
+    PLAN_EDIT, SESSION_SYNC, SHUTDOWN, SPLASH_HIDE, SPLASH_SHOW, SPLASH_TAKEN, SUBSCRIBE,
+    TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
+    WORKER_NOTICE,
 };
+use makima_protocol::plan::PlanEditParams;
 use makima_protocol::rpc::{
     CodecError, INTERNAL_ERROR, INVALID_PARAMS, Message, NO_CLIENT_ATTACHED_CODE, Notification,
     Request, RequestId, Response, RpcError,
 };
 use makima_protocol::session::SessionReply;
+use makima_protocol::splash::{SplashHide, SplashShow};
 use makima_protocol::subscribe::{SessionParams, SubscribeParams};
 use makima_protocol::ui;
 use makima_protocol::window::{
-    WindowCommand, WindowCommandParams, WindowEvent, WindowEventParams, WindowId, WindowKind,
-    WindowOpen, WindowResync, WindowUpdate,
+    WindowCommand, WindowCommandParams, WindowEvent, WindowEventParams, WindowId, WindowOpen,
+    WindowResync, WindowUpdate,
 };
 use serde::Serialize;
 use serde_json::from_value;
 use smol::Timer;
 use smol::future::or;
+use tempfile::NamedTempFile;
+use thiserror::Error;
 
 use super::asks::Asks;
 use super::call::{HostBridge, HostCall, answer_request};
 use super::convert::{wire_lines, wire_picker};
+use super::host::answer_host;
 use super::session::{
     FollowedSources, SessionSources, SessionStream, is_session_call, named_session,
 };
 use super::shown::advance;
+use super::splash::{SplashScreen, painted};
 use super::surface::{AttachedRenderer, Pushed, any_changed};
-use super::views::Attached;
 use super::{
-    ClientPacket, HostEnd, LOOPBACK_CLIENT, LOOPBACK_NAME, Packet, Tasks, encode_error,
+    HostEnd, LOOPBACK_CLIENT, LOOPBACK_NAME, Tasks, UNKNOWN_SESSION, encode_error,
     encode_notification, encode_result, next_done, unknown_method,
 };
-use crate::provider_usage::{Fetched, UsageService};
+use crate::plan_approval::PlanEdits;
+use crate::provider_usage::{UsageNews, UsageService};
+use crate::session_host::AGENT_SHUTDOWN_TIMEOUT;
 use crate::tool_wake::admit_tool_wake;
-use crate::{FloatConfig, PickerResult, UiAction, UiReply, WinCommand, WinEvent, WinView};
+use crate::{
+    FloatConfig, HostNotice, NoticeLevel, PickerResult, UiAction, UiReply, WinCommand, WinEvent,
+    WinView,
+};
 
 /// Changes within one interval travel as one diff, so a plugin that appends
 /// line by line does not send one message per line. Surfaces keep to the same
@@ -54,11 +70,15 @@ const UPDATE_INTERVAL: Duration = Duration::from_millis(16);
 /// A larger file is not read into a message.
 const EDITOR_CONTENT_LIMIT: u64 = 8 * 1024 * 1024;
 const EDITOR_FAILED: i32 = -1;
+/// Followed by the path and the reason.
+const NOT_EDITED: &str = "could not edit";
+const CHANGED_MEANWHILE: &str = "it changed while the editor was open";
+const NO_PLAN: &str = "could not edit the plan: the agent works on none any more";
 const NOT_FOLLOWED: &str = "the client does not follow this session";
 
 pub(super) struct Worker {
     actions: flume::Receiver<UiAction>,
-    client: flume::Receiver<ClientPacket>,
+    client: flume::Receiver<String>,
     out: Outbound,
     last_request: i64,
     last_window: u64,
@@ -70,7 +90,11 @@ pub(super) struct Worker {
     bridge: HostBridge,
     usage: UsageService,
     /// The streams of the subscribed sessions. Dropping one ends it.
-    sessions: HashMap<String, flume::Sender<Message>>,
+    sessions: HashMap<String, flume::Sender<Control>>,
+    splash: Option<SplashScreen>,
+    edits: Tasks<EditNews>,
+    /// What an approval of an edited plan waits for.
+    plan_edits: PlanEdits,
     asks: Asks,
     /// One per session that was subscribed to, until its agents are gone.
     ask_feeds: Tasks<()>,
@@ -86,9 +110,33 @@ enum PendingReply {
     Picker(flume::Sender<PickerResult>),
     Session(flume::Sender<UiReply>),
     Editor {
-        reply: flume::Sender<i32>,
-        path: Option<PathBuf>,
+        file: EditedFile,
+        /// What the client got.
+        sent: String,
     },
+}
+
+/// A file on its way through a client's editor.
+struct EditedFile {
+    session_id: Option<MakimaId>,
+    agent: Option<AgentId>,
+    path: PathBuf,
+    reply: flume::Sender<i32>,
+}
+
+/// The disk is read and written next to the loop, which has clients to
+/// answer.
+enum EditNews {
+    Read(EditedFile, Result<String, NotEditable>),
+    /// With the editor's exit code.
+    Saved(EditedFile, Result<i32, String>),
+}
+
+/// What the worker has the stream of a session do, in order.
+enum Control {
+    Perform(Message),
+    /// Send all that happened so far. Dropped once that is out.
+    Settle(flume::Sender<Infallible>),
 }
 
 /// Lives until the client reports the window closed. Dropping it ends the
@@ -100,24 +148,28 @@ struct OpenWindow {
 
 enum Wake {
     Action(UiAction),
-    Client(ClientPacket),
+    Client(String),
     Disconnected,
     FeedEnded,
-    UsageFetched(Fetched),
+    Usage(UsageNews),
     SurfaceChanged,
+    BranchRead,
+    Edit(EditNews),
+    Notice(WorkerNotice),
 }
 
 impl Worker {
     pub(super) fn new(
         host: impl Into<HostEnd>,
-        client: flume::Receiver<ClientPacket>,
-        out: flume::Sender<Packet>,
+        client: flume::Receiver<String>,
+        out: flume::Sender<String>,
     ) -> Self {
         let HostEnd {
             actions,
             pushed,
             toasts,
             events,
+            sessions,
             provider_stale,
             own_theme,
         } = host.into();
@@ -135,12 +187,15 @@ impl Worker {
             surfaces: pushed,
             next_push: Instant::now(),
             usage: UsageService::new(events.clone(), provider_stale),
-            bridge: HostBridge::new(events, own_theme, move |body| {
+            bridge: HostBridge::new(events, sessions, own_theme, move |body| {
                 if let Err(error) = redrawn.notify(TOOL_REDRAWN, &body) {
                     tracing::error!(%error, id = body.id, "a redrawn body did not encode");
                 }
             }),
             sessions: HashMap::new(),
+            splash: None,
+            edits: Tasks::new(),
+            plan_edits: PlanEdits::default(),
             asks: Asks::default(),
             ask_feeds: Tasks::new(),
             _renderer: AttachedRenderer::attach(toasts),
@@ -158,13 +213,19 @@ impl Worker {
         loop {
             let handled = match self.next_wake().await {
                 Wake::Action(action) => self.on_action(action).await,
-                Wake::Client(packet) => self.on_packet(packet).await,
+                Wake::Client(line) => self.on_line(&line),
                 Wake::Disconnected => break,
                 Wake::FeedEnded => Ok(()),
-                Wake::UsageFetched(fetched) => {
-                    self.usage.complete(fetched);
+                Wake::Usage(news) => {
+                    self.usage.handle(news);
                     Ok(())
                 }
+                Wake::BranchRead => {
+                    self.bridge.show_branches();
+                    Ok(())
+                }
+                Wake::Edit(news) => self.on_edit(news),
+                Wake::Notice(notice) => self.out.notify(WORKER_NOTICE, &notice),
                 Wake::SurfaceChanged => {
                     self.next_push = Instant::now() + UPDATE_INTERVAL;
                     self.push_surfaces()
@@ -173,6 +234,13 @@ impl Worker {
             if let Err(error) = handled {
                 tracing::error!(%error, "worker protocol failed, dropping the client");
                 break;
+            }
+        }
+        self.end_sessions().await;
+        // What the user edited is saved even if the client is gone by now.
+        while let Some(news) = self.edits.next().await {
+            if let EditNews::Saved(file, saved) = news {
+                self.finish_edit(file, saved);
             }
         }
         self.asks.leave(LOOPBACK_CLIENT);
@@ -184,7 +252,26 @@ impl Worker {
         }
     }
 
+    /// Saves and releases the sessions of a client that went without asking
+    /// for it.
+    async fn end_sessions(&mut self) {
+        let streams = self.sessions.drain().map(|(_, stream)| stream).collect();
+        let ended = self.bridge.sessions.shutdown(settle(streams));
+        or(
+            async {
+                ended.await;
+            },
+            async {
+                loop {
+                    next_done(&mut self.feeds).await;
+                }
+            },
+        )
+        .await;
+    }
+
     async fn next_wake(&mut self) -> Wake {
+        let sessions = self.bridge.sessions.clone();
         let Self {
             actions,
             client,
@@ -193,6 +280,9 @@ impl Worker {
             surfaces,
             next_push,
             usage,
+            splash,
+            edits,
+            bridge,
             ..
         } = self;
         or(
@@ -212,16 +302,24 @@ impl Worker {
                 or(
                     or(
                         async {
-                            or(next_done(feeds), next_done(ask_feeds)).await;
+                            or(next_done(feeds), or(next_done(ask_feeds), painted(splash))).await;
                             Wake::FeedEnded
                         },
-                        async { Wake::UsageFetched(usage.next_fetched().await) },
+                        or(
+                            or(async { Wake::Usage(usage.next().await) }, async {
+                                Wake::Edit(next_done(edits).await)
+                            }),
+                            async {
+                                bridge.branch_read().await;
+                                Wake::BranchRead
+                            },
+                        ),
                     ),
-                    async {
+                    or(async { Wake::Notice(sessions.notice().await) }, async {
                         Timer::at(*next_push).await;
                         any_changed(surfaces).await;
                         Wake::SurfaceChanged
-                    },
+                    }),
                 ),
             ),
         )
@@ -232,7 +330,7 @@ impl Worker {
     pub(super) fn push_surfaces(&mut self) -> Result<(), CodecError> {
         for surface in &mut self.surfaces {
             if let Some(line) = surface.next_message()? {
-                self.out.send(Packet::Line(line));
+                self.out.send(line);
             }
         }
         Ok(())
@@ -251,6 +349,8 @@ impl Worker {
             UiAction::ToolWake { .. }
             | UiAction::UsageFetch { .. }
             | UiAction::ProviderUsageAck(_) => Ok(()),
+            // Only a client makes these.
+            UiAction::EditCopy { .. } | UiAction::Storage(_) | UiAction::WorkerNotice(_) => Ok(()),
             UiAction::OpenWin {
                 buf,
                 config,
@@ -307,7 +407,10 @@ impl Worker {
                 target,
                 path,
                 reply_tx,
-            } => self.open_editor(target, path, reply_tx).await,
+            } => {
+                self.open_editor(target.as_ref(), &path, reply_tx);
+                Ok(())
+            }
         }
     }
 
@@ -318,57 +421,101 @@ impl Worker {
 
     fn request(&mut self, action: &ui::UiAction, reply: PendingReply) -> Result<(), CodecError> {
         let id = self.next_request();
-        self.request_as(id, action, reply)
-    }
-
-    fn request_as(
-        &mut self,
-        id: RequestId,
-        action: &ui::UiAction,
-        reply: PendingReply,
-    ) -> Result<(), CodecError> {
         let request = Message::Request(Request::new(id.clone(), UI_ACTION, action)?).encode()?;
         self.pending.insert(id, reply);
-        self.out.send(Packet::Line(request));
+        self.out.send(request);
         Ok(())
     }
 
-    async fn open_editor(
-        &mut self,
-        target: Option<AgentRef>,
-        path: PathBuf,
-        reply: flume::Sender<i32>,
-    ) -> Result<(), CodecError> {
-        let absolute = worker_path(target.as_ref(), &path);
-        let content = match absolute.clone() {
-            Some(path) => smol::unblock(move || editor_content(&path)).await,
-            None => None,
+    /// Reads the file for a client to edit. {reply} gets the editor's exit
+    /// code once the result is saved.
+    fn open_editor(&self, target: Option<&AgentRef>, path: &Path, reply: flume::Sender<i32>) {
+        let absolute = worker_path(target, path);
+        let found = absolute.is_some();
+        let file = EditedFile {
+            session_id: target.and_then(|target| target.manager().journal().session_id()),
+            agent: target.map(AgentRef::id),
+            path: absolute.unwrap_or_else(|| path.to_owned()),
+            reply,
         };
-        let request = ui::OpenEditor {
-            session_id: target
-                .as_ref()
-                .and_then(|target| target.manager().journal().session_id()),
-            agent: target.as_ref().map(AgentRef::id),
-            file_name: path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            content,
-        };
-        let id = self.next_request();
-        self.out.send(Packet::EditorTarget {
-            request: id.clone(),
-            target,
-            path,
-        });
-        self.request_as(
-            id,
-            &ui::UiAction::OpenEditor(request),
-            PendingReply::Editor {
-                reply,
-                path: absolute,
+        if !found {
+            return self.finish_edit(file, Err(NotEditable::NoAgent.to_string()));
+        }
+        self.edits.push(Box::pin(async move {
+            let path = file.path.clone();
+            let content = smol::unblock(move || editor_content(&path)).await;
+            EditNews::Read(file, content)
+        }));
+    }
+
+    fn on_edit(&mut self, news: EditNews) -> Result<(), CodecError> {
+        match news {
+            EditNews::Read(file, Ok(content)) => {
+                let request = ui::OpenEditor {
+                    session_id: file.session_id,
+                    agent: file.agent,
+                    file_name: file
+                        .path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    content: content.clone(),
+                };
+                let reply = PendingReply::Editor {
+                    file,
+                    sent: content,
+                };
+                self.request(&ui::UiAction::OpenEditor(request), reply)?;
+            }
+            EditNews::Read(file, Err(error)) => self.finish_edit(file, Err(error.to_string())),
+            EditNews::Saved(file, saved) => self.finish_edit(file, saved),
+        }
+        Ok(())
+    }
+
+    fn finish_edit(&self, file: EditedFile, saved: Result<i32, String>) {
+        let _ = file.reply.send(saved.unwrap_or_else(|error| {
+            let text = format!("{NOT_EDITED} {}: {error}", file.path.display());
+            self.notify_error(file.session_id.map(|id| id.to_string()), text);
+            EDITOR_FAILED
+        }));
+    }
+
+    /// Has a client edit the plan of an agent, like a plugin would. The
+    /// response tells that it is over, and a notice what went wrong.
+    fn edit_plan(&self, id: RequestId, params: PlanEditParams) {
+        let (reply, ended) = flume::bounded(1);
+        let editing = self.plan_edits.begin(params.agent);
+        match self.bridge.plan_of(&params) {
+            Some((target, path)) => self.open_editor(Some(&target), &path, reply),
+            None => self.notify_error(Some(params.session_id), NO_PLAN.to_owned()),
+        }
+        let out = self.out.clone();
+        self.feeds.push(Box::pin(async move {
+            let _ = ended.recv_async().await;
+            drop(editing);
+            match encode_result(id, &()) {
+                Ok(line) => out.send(line),
+                Err(error) => tracing::error!(%error, "the end of an edit did not encode"),
+            }
+        }));
+    }
+
+    /// Tells the user in {session}, or in the focused one.
+    fn notify_error(&self, session: Option<String>, text: String) {
+        let session = session
+            .or_else(|| self.bridge.focused_session().map(str::to_owned))
+            .unwrap_or_default();
+        self.bridge.host.notify(
+            session,
+            HostNotice {
+                text,
+                level: NoticeLevel::Error,
+                key: None,
+                agent_id: None,
+                timeout_ms: None,
             },
-        )
+        );
     }
 
     fn open_window(
@@ -389,7 +536,6 @@ impl Worker {
         };
         let open = WindowOpen {
             win,
-            kind: WindowKind::Plugin,
             config: config.into(),
             focus,
             buffer: shown,
@@ -422,30 +568,20 @@ impl Worker {
         Ok(())
     }
 
-    async fn on_packet(&mut self, packet: ClientPacket) -> Result<(), CodecError> {
-        match packet {
-            ClientPacket::Line { line, attached } => self.on_line(&line, attached).await,
-            ClientPacket::InProcess(call) => {
-                self.bridge.perform(HostCall::InProcess(call));
-                Ok(())
-            }
-        }
-    }
-
-    async fn on_line(&mut self, line: &str, attached: Option<Attached>) -> Result<(), CodecError> {
+    fn on_line(&mut self, line: &str) -> Result<(), CodecError> {
+        self.bridge.meet_sessions();
         match Message::decode(line)? {
             Message::Notification(notification) if is_session_call(&notification.method) => {
                 self.forward(Message::Notification(notification))?;
             }
             Message::Notification(notification) => {
-                self.on_notification(notification, attached)?;
+                self.on_notification(notification)?;
             }
-            Message::Response(response) => self.on_response(response).await,
-            Message::Request(request) => match (request.method.as_str(), attached) {
-                (SUBSCRIBE, Some(Attached::Streams(sources))) => {
-                    self.subscribe(request.id, from_value(request.params)?, *sources);
-                }
-                (method, _) if is_session_call(method) => {
+            Message::Response(response) => self.on_response(response),
+            Message::Request(request) => match request.method.as_str() {
+                SUBSCRIBE => self.subscribe(request.id, from_value(request.params)?)?,
+                PLAN_EDIT => self.edit_plan(request.id, from_value(request.params)?),
+                method if is_session_call(method) => {
                     self.forward(Message::Request(request))?;
                 }
                 _ => self.on_request(request)?,
@@ -456,15 +592,50 @@ impl Worker {
 
     fn on_request(&mut self, request: Request) -> Result<(), CodecError> {
         let (id, method) = (request.id.clone(), request.method.clone());
+        let ends_all = method == SHUTDOWN;
+        let settled = if ends_all {
+            settle(self.sessions.values().cloned().collect())
+        } else {
+            let closing = named_session(&request.params);
+            settle(
+                closing
+                    .and_then(|id| self.sessions.get(id))
+                    .cloned()
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        let host = &self.bridge.sessions;
+        if let Some(answer) = answer_host(host, &method, request.params.clone(), settled)? {
+            // Its client gets the last records of a session before it hears
+            // that all is over.
+            let last = ends_all.then(|| self.sessions.values().cloned().collect());
+            let out = self.out.clone();
+            self.feeds.push(Box::pin(async move {
+                let answer = answer.await;
+                if let Some(last) = last {
+                    settle(last).await;
+                }
+                let line = match answer {
+                    Ok(result) => encode_result(id, &result),
+                    Err(error) => encode_error(id, error),
+                };
+                match line {
+                    Ok(line) => out.send(line),
+                    Err(error) => tracing::error!(%error, method, "answer did not encode"),
+                }
+            }));
+            return Ok(());
+        }
         let Some(answer) = answer_request(&self.bridge, request)? else {
             let refusal = encode_error(id, unknown_method(&method))?;
-            self.out.send(Packet::Line(refusal));
+            self.out.send(refusal);
             return Ok(());
         };
         let out = self.out.clone();
         self.feeds.push(Box::pin(async move {
             match answer.await {
-                Ok(line) => out.send(Packet::Line(line)),
+                Ok(line) => out.send(line),
                 Err(error) => tracing::error!(%error, method, "answer did not encode"),
             }
         }));
@@ -472,18 +643,28 @@ impl Worker {
     }
 
     /// A session subscribed to again starts a new stream in place of the last.
-    fn subscribe(&mut self, id: RequestId, params: SubscribeParams, sources: SessionSources) {
+    fn subscribe(&mut self, id: RequestId, params: SubscribeParams) -> Result<(), CodecError> {
         let SubscribeParams {
             session_id,
             after_ord,
             log_version,
         } = params;
+        let Some(source) = self.bridge.sessions.source(&session_id) else {
+            let error = RpcError::new(INVALID_PARAMS, UNKNOWN_SESSION);
+            self.out.send(encode_error(id, error)?);
+            return Ok(());
+        };
         let cursor = after_ord.map(|after_ord| Cursor {
             after_ord,
             log_version,
         });
-        let (sources, asks) =
-            sources.follow(&session_id, &self.asks, LOOPBACK_CLIENT, LOOPBACK_NAME);
+        let (sources, asks) = SessionSources::new(source).follow(
+            &session_id,
+            &self.asks,
+            LOOPBACK_CLIENT,
+            LOOPBACK_NAME,
+            self.plan_edits.clone(),
+        );
         if let Some(asks) = asks {
             self.ask_feeds.push(Box::pin(asks.run()));
         }
@@ -496,6 +677,7 @@ impl Worker {
                 tracing::error!(%error, session = %shown, "session stream did not encode");
             }
         }));
+        Ok(())
     }
 
     /// Hands {message} to the stream of its session, so that the outcome keeps
@@ -510,7 +692,7 @@ impl Worker {
             Message::Response(_) => return Ok(()),
         };
         let stream = named_session(params).and_then(|session| self.sessions.get(session));
-        if stream.is_some_and(|stream| stream.send(message).is_ok()) {
+        if stream.is_some_and(|stream| stream.send(Control::Perform(message)).is_ok()) {
             return Ok(());
         }
         let answer = match request {
@@ -519,15 +701,11 @@ impl Worker {
             Some((id, false)) => encode_error(id, RpcError::new(INVALID_PARAMS, NOT_FOLLOWED))?,
             None => return Ok(()),
         };
-        self.out.send(Packet::Line(answer));
+        self.out.send(answer);
         Ok(())
     }
 
-    fn on_notification(
-        &mut self,
-        notification: Notification,
-        attached: Option<Attached>,
-    ) -> Result<(), CodecError> {
+    fn on_notification(&mut self, notification: Notification) -> Result<(), CodecError> {
         match notification.method.as_str() {
             WIN_EVENT => {
                 let WindowEventParams { win, event } = from_value(notification.params)?;
@@ -545,13 +723,28 @@ impl Worker {
                     let _ = window.resync.send(());
                 }
             }
+            SPLASH_SHOW => {
+                let show: SplashShow = from_value(notification.params)?;
+                let out = self.out.clone();
+                let host = self.bridge.host.clone();
+                self.splash = Some(SplashScreen::open(show, host, move |line| out.send(line)));
+            }
+            SPLASH_TAKEN => {
+                if let Some(splash) = &self.splash {
+                    splash.taken(&from_value(notification.params)?);
+                }
+            }
+            SPLASH_HIDE => {
+                let SplashHide { show } = from_value(notification.params)?;
+                self.splash.take_if(|splash| splash.is(show));
+            }
             UNSUBSCRIBE => {
                 let SessionParams { session_id } = from_value(notification.params)?;
                 self.sessions.remove(&session_id);
                 self.asks.detach(LOOPBACK_CLIENT, &session_id);
             }
             _ => {
-                if let Some(call) = HostCall::decode(notification, attached)? {
+                if let Some(call) = HostCall::decode(notification)? {
                     self.perform(call);
                 }
             }
@@ -559,21 +752,15 @@ impl Worker {
         Ok(())
     }
 
+    /// A call may focus a session, or open the focused one again.
     fn perform(&mut self, call: HostCall) {
-        let focused = match &call {
-            HostCall::Views(sessions) => sessions
-                .iter()
-                .find(|session| session.view.focused)
-                .map(|session| (session.view.session_id.clone(), session.provider.clone())),
-            _ => None,
-        };
         self.bridge.perform(call);
-        if let Some((session, provider)) = focused {
-            self.usage.follow(&session, provider);
+        if let Some((session, root)) = self.bridge.focused() {
+            self.usage.follow(session, root, self.bridge.providers());
         }
     }
 
-    async fn on_response(&mut self, response: Response) {
+    fn on_response(&mut self, response: Response) {
         let Some(reply) = response.id.as_ref().and_then(|id| self.pending.remove(id)) else {
             return self.asks.respond(LOOPBACK_CLIENT, response);
         };
@@ -598,17 +785,22 @@ impl Worker {
                     None
                 }
             },
-            PendingReply::Editor { reply, path } => {
+            PendingReply::Editor { file, sent } => {
                 match response.into_result::<ui::EditorResult>() {
-                    Ok(ui::EditorResult { exit_code, content }) => {
-                        let _ = reply.send(match content {
-                            Some(content) => write_back(path, content, exit_code).await,
-                            None => exit_code,
-                        });
-                        None
+                    Ok(ui::EditorResult { exit_code, content }) => match content {
+                        Some(content) => self.edits.push(Box::pin(async move {
+                            let path = file.path.clone();
+                            let saved = smol::unblock(move || write_back(&path, &sent, &content));
+                            EditNews::Saved(file, saved.await.map(|()| exit_code))
+                        })),
+                        None => self.finish_edit(file, Ok(exit_code)),
+                    },
+                    Err(error) if error.code == NO_CLIENT_ATTACHED_CODE => {
+                        return tracing::debug!(%error, "client did not answer");
                     }
-                    Err(error) => Some(error),
+                    Err(error) => self.finish_edit(file, Err(error.message)),
                 }
+                None
             }
         };
         if let Some(error) = refused {
@@ -617,27 +809,51 @@ impl Worker {
     }
 }
 
+/// Resolves once {streams} sent all that happened so far, and performed what
+/// they were told before.
+async fn settle(streams: Vec<flume::Sender<Control>>) {
+    let settling: Vec<_> = streams
+        .iter()
+        .map(|stream| {
+            let (settled, done) = flume::bounded(0);
+            let _ = stream.send(Control::Settle(settled));
+            done
+        })
+        .collect();
+    drop(streams);
+    let all = async {
+        for done in settling {
+            let _ = done.recv_async().await;
+        }
+    };
+    or(all, async {
+        Timer::after(AGENT_SHUTDOWN_TIMEOUT).await;
+        tracing::warn!("a session stream did not settle in time");
+    })
+    .await;
+}
+
 /// Sends one session until its {controls} are gone.
 async fn follow(
     session_id: String,
     request: RequestId,
     sources: FollowedSources,
     cursor: Option<Cursor>,
-    controls: flume::Receiver<Message>,
+    controls: flume::Receiver<Control>,
     out: Outbound,
 ) -> Result<(), CodecError> {
     let opened = SessionStream::open(session_id, sources, cursor, |line| {
-        out.send(Packet::Line(line));
+        out.send(line);
     })
     .await;
     let mut stream = match opened {
         Ok((stream, result)) => {
-            out.send(Packet::Line(encode_result(request, &result)?));
+            out.send(encode_result(request, &result)?);
             stream
         }
         Err(error) => {
             let error = RpcError::new(INTERNAL_ERROR, error.to_string());
-            out.send(Packet::Line(encode_error(request, error)?));
+            out.send(encode_error(request, error)?);
             return Ok(());
         }
     };
@@ -647,8 +863,14 @@ async fn follow(
         })
         .await;
         match woken {
-            Ok(line) => out.send(Packet::Line(line?)),
-            Err(Ok(message)) => stream.on_message(message).await?,
+            Ok(line) => out.send(line?),
+            Err(Ok(Control::Perform(message))) => stream.on_message(message).await?,
+            Err(Ok(Control::Settle(settled))) => {
+                while let Some(line) = stream.try_next()? {
+                    out.send(line);
+                }
+                drop(settled);
+            }
             Err(Err(_)) => return Ok(()),
         }
     }
@@ -684,7 +906,7 @@ pub(super) struct Alone {
 enum AloneWake {
     Action(UiAction),
     HostGone,
-    UsageFetched(Fetched),
+    Usage(UsageNews),
     AskFeedEnded,
 }
 
@@ -706,19 +928,16 @@ impl Alone {
             };
             let wake = or(
                 action,
-                or(
-                    async { AloneWake::UsageFetched(usage.next_fetched().await) },
-                    async {
-                        next_done(&mut ask_feeds).await;
-                        AloneWake::AskFeedEnded
-                    },
-                ),
+                or(async { AloneWake::Usage(usage.next().await) }, async {
+                    next_done(&mut ask_feeds).await;
+                    AloneWake::AskFeedEnded
+                }),
             )
             .await;
             match wake {
                 AloneWake::Action(action) => drop(serve_action(action, &mut usage)),
                 AloneWake::HostGone => break,
-                AloneWake::UsageFetched(fetched) => usage.complete(fetched),
+                AloneWake::Usage(news) => usage.handle(news),
                 AloneWake::AskFeedEnded => {}
             }
         }
@@ -732,10 +951,11 @@ impl Alone {
     }
 }
 
-/// Where the agent that asked would find {path}, like the TUI resolves it.
+/// Where the live agent that asked finds {path}.
 fn worker_path(target: Option<&AgentRef>, path: &Path) -> Option<PathBuf> {
     match target {
         Some(target) => {
+            target.validate_live().ok()?;
             let config = target.effective_config().ok().flatten()?;
             Some(config.context.cwd().join(path))
         }
@@ -743,29 +963,55 @@ fn worker_path(target: Option<&AgentRef>, path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Why a file does not go to an editor.
+#[derive(Debug, Error)]
+enum NotEditable {
+    #[error("the agent that asked is not live")]
+    NoAgent,
+    #[error("it is not a regular file")]
+    NotAFile,
+    #[error("it is larger than {} MiB", EDITOR_CONTENT_LIMIT >> 20)]
+    TooLarge,
+    #[error("it is not UTF-8 text")]
+    NotText,
+    #[error(transparent)]
+    Unreadable(io::Error),
+}
+
 /// Only a regular file is read: opening a pipe could block for good.
-fn editor_content(path: &Path) -> Option<String> {
-    match std::fs::metadata(path) {
-        Ok(file) if file.is_file() && file.len() <= EDITOR_CONTENT_LIMIT => {
-            std::fs::read_to_string(path).ok()
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => Some(String::new()),
-        Ok(_) | Err(_) => None,
+fn editor_content(path: &Path) -> Result<String, NotEditable> {
+    match fs::metadata(path) {
+        Ok(file) if !file.is_file() => Err(NotEditable::NotAFile),
+        Ok(file) if file.len() > EDITOR_CONTENT_LIMIT => Err(NotEditable::TooLarge),
+        Ok(_) => fs::read_to_string(path).map_err(|error| match error.kind() {
+            ErrorKind::InvalidData => NotEditable::NotText,
+            _ => NotEditable::Unreadable(error),
+        }),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(NotEditable::Unreadable(error)),
     }
 }
 
-async fn write_back(path: Option<PathBuf>, content: String, exit_code: i32) -> i32 {
-    let Some(path) = path else {
-        return EDITOR_FAILED;
+/// Saves the edited {content}, unless the file no longer has what was {sent}.
+/// Text that is not saved goes to a file of its own, which the error names:
+/// nobody else has it any more.
+fn write_back(path: &Path, sent: &str, content: &str) -> Result<(), String> {
+    let saved = match editor_content(path) {
+        Ok(current) if current == sent => fs::write(path, content).map_err(|e| e.to_string()),
+        Ok(_) => Err(CHANGED_MEANWHILE.to_owned()),
+        Err(error) => Err(error.to_string()),
     };
-    let shown = path.display().to_string();
-    match smol::unblock(move || std::fs::write(path, content)).await {
-        Ok(()) => exit_code,
-        Err(error) => {
-            tracing::error!(%error, path = %shown, "edited file was not saved");
-            EDITOR_FAILED
-        }
-    }
+    saved.map_err(|error| match rescue(content) {
+        Ok(rescued) => format!("{error}, the edited text is in {}", rescued.display()),
+        Err(lost) => format!("{error}, and the edited text is lost: {lost}"),
+    })
+}
+
+fn rescue(content: &str) -> io::Result<PathBuf> {
+    let mut file = NamedTempFile::new()?;
+    file.write_all(content.as_bytes())?;
+    let (_, path) = file.keep()?;
+    Ok(path)
 }
 
 /// Sends one window's buffer changes and commands. Ends once the window is
@@ -873,17 +1119,17 @@ impl WindowFeed {
 }
 
 #[derive(Clone)]
-struct Outbound(flume::Sender<Packet>);
+struct Outbound(flume::Sender<String>);
 
 impl Outbound {
     fn notify(&self, method: &str, params: &impl Serialize) -> Result<(), CodecError> {
-        self.send(Packet::Line(encode_notification(method, params)?));
+        self.send(encode_notification(method, params)?);
         Ok(())
     }
 
     /// A client that is gone shows up as a closed inbound channel, which is
     /// where the worker reacts to it.
-    fn send(&self, packet: Packet) {
-        let _ = self.0.send(packet);
+    fn send(&self, line: String) {
+        let _ = self.0.send(line);
     }
 }

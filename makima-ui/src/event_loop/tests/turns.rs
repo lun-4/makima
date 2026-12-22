@@ -4,9 +4,10 @@ use crate::model_id;
 use makima_agent::SessionMailbox;
 use makima_agent::SubmitWhen;
 use makima_agent::TurnAdmissionOptions;
-use makima_agent::session::SessionEvent;
-use makima_lua::Loopback;
+use makima_agent::actor::ActorEvent;
+use makima_lua::session_host::{PendingProvider, restore_warning};
 use makima_lua::tool_wake::admit_tool_wake;
+use makima_lua::{OpenParams, OpenReason, OpenSession};
 use makima_providers::PreparedProvider;
 use ratatui::style::Color;
 use test_case::test_case;
@@ -116,19 +117,16 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
     with_event_loop_runtime(
         |harness| {
             let session = harness.session();
+            harness.change_host(|ctx| {
+                ctx.events = host.event_handle();
+                ctx.commands = registry.clone();
+            });
             let ctx = harness.ctx.as_mut().unwrap();
-            ctx.lua_event_handle = host.event_handle().into();
             ctx.bar_reader = bar.clone();
-            ctx.command_runtime = Arc::new(CommandRuntime::new_for_test(
+            ctx.command_runtime = Arc::new(CommandRuntime::with_standard(
                 &[],
                 registry.clone(),
-                Arc::new(ModelArgSource::new(
-                    ctx.catalog.models(),
-                    crate::model_capabilities::test_support::seeded(&[], &[]),
-                )),
-                Arc::new(ThemeArgSource::new(
-                    crate::theme::default_provider().clone(),
-                )),
+                crate::theme::default_provider().clone(),
             ));
             ctx.spawn_runtime_with_provider(
                 session,
@@ -141,15 +139,23 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
         },
         |event_loop| {
             host.event_handle()
-                .install_orchestration_services(event_loop.orchestration.clone());
+                .install_orchestration_services(event_loop.ctx.orchestration.clone());
             event_loop.sync_orchestration();
             let (manager, root_id) = event_loop.sessions[0].handles.manager_and_root();
             let root = manager.lookup(root_id).unwrap();
             let actor = root.actor().unwrap();
             let command = |event_loop: &mut EventLoop<'_>, text: String| {
-                let result = smol::block_on(registry.dispatch_input(
-                    &event_loop.sessions[0].app.command_target,
+                let target = event_loop.sessions[0].commands.target_for_test();
+                let agent = live_agent(event_loop, 0).unwrap();
+                let template = event_loop.ctx.orchestration.template(&agent).unwrap();
+                let admission = PinnedCommandTarget::pin(TrustedTarget {
+                    target: agent,
+                    template,
+                });
+                let result = smol::block_on(registry.dispatch_input_with_admission(
+                    target,
                     text.as_str().into(),
+                    Arc::new(admission.unwrap()),
                 ));
                 assert!(
                     matches!(
@@ -163,7 +169,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
             };
             // The bottom bar row as drawn for the displayed chat: the global
             // item, and the goal badge in gold only on the root's chat.
-            let badge = |event_loop: &mut EventLoop<'_>, expected: &str| {
+            let badge_text = |event_loop: &mut EventLoop<'_>| {
                 let app = &mut event_loop.sessions[0].app;
                 let _ = app.reconcile_bar();
                 let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
@@ -177,9 +183,36 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                     .filter(|cell| cell.fg == GOAL_COLOR)
                     .map(|cell| cell.symbol())
                     .collect();
-                assert_eq!(gold, expected, "{text}");
-                if expected.is_empty() {
+                if gold.is_empty() {
                     assert!(!text.contains(GOAL_PREFIX), "{text}");
+                }
+                gold
+            };
+            let badge = |event_loop: &mut EventLoop<'_>, expected: &str| {
+                assert_eq!(badge_text(event_loop), expected);
+            };
+            // The worker tells the goal what happened to the root by itself.
+            let badge_follows = |event_loop: &mut EventLoop<'_>, expected: &str| {
+                let deadline = Instant::now() + RUNTIME_SHUTDOWN_TIMEOUT;
+                loop {
+                    let shown = badge_text(event_loop);
+                    if shown == expected {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "the badge stays at {shown}");
+                    std::thread::yield_now();
+                }
+            };
+            let wake_after = |event_loop: &EventLoop<'_>, turn: TurnId| {
+                let deadline = Instant::now() + RUNTIME_SHUTDOWN_TIMEOUT;
+                loop {
+                    let _ = event_loop.sessions[0].handles.events.is_empty();
+                    if let Ok(wake) = actions.try_recv() {
+                        assert!(matches!(wake, UiAction::ToolWake { after, .. } if after == turn));
+                        break wake;
+                    }
+                    assert!(Instant::now() < deadline, "the goal did not go on");
+                    std::thread::yield_now();
                 }
             };
             let settle = |event_loop: &mut EventLoop<'_>, turn: TurnId| {
@@ -231,13 +264,6 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                     );
                 }
             };
-            let reconcile = |trigger| {
-                let notifications = manager.tool_lifecycle_notifications(root_id, true);
-                assert_eq!(notifications.len(), 1);
-                let (entry, got) = notifications.into_iter().next().unwrap();
-                assert_eq!(got.as_str(), trigger);
-                smol::block_on(entry.tool.reconcile(root.clone(), got)).unwrap();
-            };
 
             let admit = |wake: &UiAction| {
                 let UiAction::ToolWake {
@@ -285,23 +311,19 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                     .contains(OBJECTIVE)
             );
             let turn = actor.snapshot().active_turn.unwrap();
-            reconcile("facts");
-            badge(event_loop, "goal:1/10");
+            badge_follows(event_loop, "goal:1/10");
             let app = &mut event_loop.sessions[0].app;
             app.chats[0].agent_id = Some(AgentId::generate());
             badge(event_loop, "");
             event_loop.sessions[0].app.chats[0].agent_id = Some(root_id);
             initial.finish.send(()).unwrap();
             settle(event_loop, turn);
-            reconcile("facts");
-            reconcile("idle");
+            let wake = wake_after(event_loop, turn);
             assert!(
                 manager
                     .tool_lifecycle_notifications(root_id, true)
                     .is_empty()
             );
-            let wake = actions.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
-            assert!(matches!(wake, UiAction::ToolWake { after, .. } if after == turn));
             let child = if matches!(work, GoalCompetingWork::ChildDelivery) {
                 command(event_loop, "/goal-test-child".into());
                 let child = request();
@@ -360,9 +382,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
             assert_ne!(turn, next);
             continuation.finish.send(()).unwrap();
             settle(event_loop, next);
-            reconcile("facts");
-            reconcile("idle");
-            let stale_wake = actions.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
+            let stale_wake = wake_after(event_loop, next);
 
             if let Some(child) = child {
                 child.finish.send(()).unwrap();
@@ -384,6 +404,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                 let delivery_turn = actor.snapshot().active_turn.unwrap();
                 delivery.finish.send(()).unwrap();
                 settle(event_loop, delivery_turn);
+                wake_after(event_loop, delivery_turn);
                 assert_eq!(actor.latest_ticket().unwrap().turn_id(), delivery_turn);
                 command(event_loop, "/goal".into());
                 assert!(
@@ -406,8 +427,16 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                     USER_TEXT
                 );
                 let user_turn = actor.snapshot().active_turn.unwrap();
+                let leave_when_done = |event_loop: &mut EventLoop<'_>, leave| {
+                    event_loop.sessions[0].app.exit_on_done = leave;
+                    event_loop.sessions[0].sync_hold();
+                };
+                leave_when_done(event_loop, true);
                 ordinary.finish.send(()).unwrap();
                 settle(event_loop, user_turn);
+                assert!(actions.is_empty(), "the run ends the session");
+                leave_when_done(event_loop, false);
+                wake_after(event_loop, user_turn);
                 assert_eq!(actor.latest_ticket().unwrap().turn_id(), user_turn);
             }
             command(event_loop, "/goal pause".into());
@@ -495,8 +524,8 @@ fn tool_autocmds_follow_the_journal_without_the_event_loop() {
     with_event_loop_runtime(
         |harness| {
             let session = harness.session();
-            let ctx = harness.ctx.as_mut().unwrap();
-            ctx.lua_event_handle = host.event_handle().into();
+            harness.change_host(|ctx| ctx.events = host.event_handle());
+            let ctx = harness.ctx();
             ctx.spawn_runtime_with_provider(
                 session,
                 Some(PreparedProvider {
@@ -530,7 +559,7 @@ fn tool_autocmds_follow_the_journal_without_the_event_loop() {
 
 #[test_case(false; "queued_actor_wake")]
 #[test_case(true; "waiting_for_actor_wake")]
-fn actor_queue_settlement_flows_through_the_session_pump(waiting: bool) {
+fn actor_queue_settlement_arrives_as_an_event(waiting: bool) {
     with_event_loop(|event_loop| {
         let (_input_tx, input_rx) = flume::unbounded();
         event_loop.input = InputReader::from_receiver(input_rx);
@@ -542,7 +571,6 @@ fn actor_queue_settlement_flows_through_the_session_pump(waiting: bool) {
             .replace_actor_events_for_test(actor_rx);
         while runtime.handles.events.try_next().is_some() {}
         while runtime.handles.events.take_changed() {}
-        let observer = runtime.handles.session.events.subscribe();
         let (_, root) = runtime.handles.manager_and_root();
         let identity = ActorWorkIdentity::new(
             root,
@@ -570,21 +598,12 @@ fn actor_queue_settlement_flows_through_the_session_pump(waiting: bool) {
             actor_tx.send(settled).unwrap();
             event_loop.next_wake(Duration::ZERO).unwrap()
         };
-        assert!(matches!(wake, Wake::Actor(0, ActorEvent::Idle { .. })));
-        event_loop.handle_wake(wake).unwrap();
-        assert!(!event_loop.sessions[0].handles.events.is_empty());
-
-        let wake = event_loop.next_wake(Duration::ZERO).unwrap();
         assert!(
             matches!(&wake, Wake::Agent(0, event) if event.identity == Some(identity)
                 && matches!(event.event, AgentEvent::QueueSettled))
         );
         event_loop.handle_wake(wake).unwrap();
         assert!(!event_loop.sessions[0].notifications.waiting_for_drain());
-        assert!(
-            matches!(observer.try_next(), Some(SessionEvent::Agent(event))
-                if event.identity == Some(identity) && matches!(event.event, AgentEvent::QueueSettled))
-        );
     });
 }
 
@@ -605,8 +624,7 @@ fn rewind_runtime(harness: &mut RuntimeHarness, fail_fork: bool) -> SessionRunti
     let mut session = harness.session();
     session.push_message(Message::user(REWIND_TARGET.into()));
     let ctx = harness.ctx();
-    let prepared = ctx.prepare_runtime(session).unwrap();
-    let mut runtime = prepared.activate(&ctx.model_slot, None).unwrap();
+    let mut runtime = ctx.spawn_runtime(session, None).unwrap();
     if fail_fork {
         let stored = AppSession::load(runtime.id(), &ctx.storage).unwrap();
         let store = GateStore::new(ctx.storage.store().unwrap(), |call| match call {
@@ -620,9 +638,10 @@ fn rewind_runtime(harness: &mut RuntimeHarness, fail_fork: bool) -> SessionRunti
             _ => Ok(()),
         });
         let writer = SessionWriter::with_store(Arc::new(store), &stored);
-        let guard = runtime.session_lock.as_ref().unwrap().publication_guard();
-        writer.bind_publication_guard(guard);
-        runtime.checkpoint = SessionPersistence::from_writer(Arc::new(writer.clone()));
+        writer.bind_publication_guard(Some(lease_guard(&runtime)));
+        ctx.host.with_runtime(runtime.id(), |live| {
+            live.checkpoint = SessionPersistence::from_writer(Arc::new(writer.clone()));
+        });
         runtime
             .handles
             .session
@@ -698,7 +717,7 @@ fn rewind_picker_targets_viewed_child_after_navigation(navigate: bool) {
                 panic!("expected only the child prompt");
             };
             assert_eq!(entry.label, CHILD_PROMPT);
-            assert_eq!(app.rewind_guard.as_ref().unwrap().agent_id(), child.id());
+            assert_eq!(app.rewind_offer.as_ref().unwrap().agent_id(), child.id());
             let child_actor = child.actor().unwrap();
             let child_ticket = child_actor
                 .submit(
@@ -834,7 +853,7 @@ fn applied_rewind_matches_reopened_session() {
             assert!(matches!(
                 &completion,
                 InternalEvent::RewindCommitted {
-                    result: Ok(RewindOutcome::Fork { .. }),
+                    result: Ok(RewindResult::Forked { .. }),
                     ..
                 }
             ));
@@ -989,45 +1008,35 @@ fn failed_turn_keeps_actor_queue_visible(cancel: bool) {
 #[test]
 fn turn_submitted_at_startup_completes_on_prepared_provider() {
     with_event_loop(|event_loop| {
-        let pending = Arc::new(PendingProvider::default());
-        let runtime = event_loop
-            .ctx
-            .spawn_runtime_with_provider(
-                AppSession::new(model_id(PREPARED_MODEL), &event_loop.ctx.workspace_cwd),
-                Some(PreparedProvider {
-                    model: Model::from_id(model_id(PREPARED_MODEL)),
-                    provider: Arc::clone(&pending) as Arc<dyn Provider>,
-                }),
-            )
-            .unwrap();
-        let index = event_loop.push_runtime(runtime);
-        let seeded = {
-            let current = event_loop.sessions[index].model_slot.load();
-            PreparedProvider {
-                model: current.model.clone(),
-                provider: Arc::clone(&current.provider) as Arc<dyn Provider>,
-            }
-        };
-        event_loop
-            .submit_text(index, STARTUP_PROMPT.into())
-            .unwrap();
-
         let (requests_tx, requests_rx) = flume::unbounded();
         let (prepare, started, release) = gated_preparer(Arc::new(AnsweringProvider {
             requests: requests_tx,
             usage: TokenUsage::default(),
         }));
-        StartupPrepare {
-            model: model_id(PREPARED_MODEL),
-            pending,
-            root: false,
-            targets: vec![(event_loop.sessions[index].id(), seeded)],
-        }
-        .spawn(prepare, event_loop.internal_tx.clone())
-        .detach();
+        set_preparer(&event_loop.ctx, prepare);
+        let mut stored = AppSession::new(model_id(PREPARED_MODEL), &event_loop.ctx.workspace_cwd);
+        stored.save(&event_loop.ctx.storage).unwrap();
+        let opened = smol::block_on(event_loop.ctx.open(OpenParams {
+            session: OpenSession::Stored { id: stored.id },
+            reason: OpenReason::Startup,
+            in_place_of: None,
+            beside: None,
+        }));
+        let Ok(runtime) = opened else {
+            panic!("the session opens before its provider is ready");
+        };
+        let index = event_loop.push_runtime(*runtime);
+        event_loop
+            .submit_text(index, STARTUP_PROMPT.into())
+            .unwrap();
         started.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
         assert!(requests_rx.is_empty());
 
+        let before = event_loop.sessions[index]
+            .model_slot
+            .load()
+            .provider
+            .identity();
         release.send(()).unwrap();
         assert_eq!(
             requests_rx.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(),
@@ -1035,11 +1044,6 @@ fn turn_submitted_at_startup_completes_on_prepared_provider() {
         );
         let (manager, root) = event_loop.sessions[index].handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
-        let before = event_loop.sessions[index]
-            .model_slot
-            .load()
-            .provider
-            .identity();
         pump_until(event_loop, |event_loop| {
             matches!(actor.snapshot().latest, Some(TurnOutcome::Completed { .. }))
                 && event_loop.sessions[index]
@@ -1081,9 +1085,10 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
     with_event_loop_runtime(
         |harness| {
             if startup_pending {
-                let ctx = harness.ctx.as_mut().unwrap();
-                let model = ctx.model_slot.load().model.clone();
-                ctx.model_slot = ProviderSlot::new(model, startup.clone()).0;
+                harness.change_host(|ctx| {
+                    let model = ctx.model_slot.load().model.clone();
+                    ctx.model_slot = ProviderSlot::new(model, startup.clone()).0;
+                });
             }
             let ctx = harness.ctx();
             let mut session = harness.session();
@@ -1102,21 +1107,22 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
             session.save(&ctx.storage).unwrap();
             let mut saved_model = Model::from_id(model_id(PREPARED_MODEL));
             saved_model.pricing.input = SAVED_INPUT_PRICE;
-            let mut runtime = ctx
-                .prepare_runtime_with_options(
+            let opened = ctx
+                .host
+                .open_waiting_for_test(
                     session,
-                    Some(PreparedProvider {
+                    PreparedProvider {
                         model: saved_model,
                         provider: runtime_waiter.clone(),
-                    }),
-                    PrepareOptions::default(),
-                    Some(runtime_waiter),
+                    },
+                    runtime_waiter,
                 )
-                .unwrap()
-                .activate(&ctx.model_slot, None)
                 .unwrap();
+            let Ok(mut runtime) = smol::block_on(ctx.clone().attach(opened)) else {
+                panic!("the session opens");
+            };
             runtime.activate_deferred();
-            runtime
+            *runtime
         },
         |event_loop| {
             waiting_rx.recv_timeout(PUMP_TIMEOUT).unwrap();
@@ -1141,26 +1147,16 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
                     prepared_startup.provider.clone(),
                 );
             }
-            StartupPrepare {
-                model: model_id(PREPARED_MODEL),
-                pending: waiter,
-                root: false,
-                targets: vec![(
-                    session,
-                    PreparedProvider {
-                        model: config.model.clone(),
-                        provider: config.provider.clone(),
-                    },
-                )],
-            }
-            .spawn(
+            set_preparer(
+                &event_loop.ctx,
                 sync_preparer(|_| Err(Arc::from(RESTORE_FAILURE))),
-                event_loop.internal_tx.clone(),
-            )
-            .detach();
-            let event = event_loop.internal_rx.recv_timeout(PUMP_TIMEOUT).unwrap();
-            assert!(matches!(event, InternalEvent::StartupPrepared { .. }));
-            event_loop.handle_internal(event);
+            );
+            let host = event_loop.ctx.host.clone();
+            host.await_provider_for_test(session, waiter);
+            // Only that is rendered, as the session's own events are read below.
+            let warned = poll_until(PUMP_TIMEOUT, || host.try_notice_for_test());
+            let warned = smol::block_on(warned).unwrap();
+            event_loop.render(UiAction::WorkerNotice(warned));
             assert_eq!(
                 event_loop.sessions[0].app.notices().last(),
                 Some(&Notice::warn(restore_warning(
@@ -1235,9 +1231,7 @@ fn with_gated_provider(
     with_event_loop_runtime(
         |harness| {
             if wire {
-                let running = Loopback::spawn(&harness._host).unwrap();
-                harness.ctx.as_mut().unwrap().lua_event_handle = running.port();
-                loopback = Some(running);
+                loopback = Some(harness.connect_loopback());
             }
             let provider = PreparedProvider {
                 model: crate::components::test_model(),
@@ -1403,7 +1397,8 @@ fn a_background_tab_keeps_its_question_until_it_is_focused(wire: bool) {
         let pending = answers.register(root);
         let questions = json!([{ "question": "Which?", "options": [{ "label": "a" }] }]);
         tab.handles
-            .agent_tx
+            .session
+            .agent_sender()
             .send(Envelope {
                 event: AgentEvent::Question {
                     id: "question-1".into(),

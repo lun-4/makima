@@ -5,10 +5,20 @@ use std::collections::{HashMap, HashSet};
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::{AgentId, ImageSource, McpPromptRef};
 use makima_protocol::acp::{CancelMeta, CancelParams, PromptWhen, SESSION_CANCEL, SESSION_PROMPT};
+use makima_protocol::aside::{AsideCancel, AsideNews, AsideNewsParams, AsideParams};
+use makima_protocol::command::{
+    CommandNews, CommandOutcome, CommandRunParams, CompleteParams, CompletionUpdate,
+    FrontendRequest,
+};
 use makima_protocol::input::{Admission, AdmissionOutcome, Admitted, CancelOutcome, Cancelled};
-use makima_protocol::method::{SUBSCRIBE, TOOL_BUF_RESYNC};
+use makima_protocol::login::{LoginNews, LoginNewsParams, LoginParams};
+use makima_protocol::method::{
+    ASIDE, ASIDE_CANCEL, COMMANDS_COMPLETE, COMMANDS_RUN, JOURNAL_REPLAY, LOGIN, PLAN_APPROVE,
+    TOOL_BUF_RESYNC,
+};
+use makima_protocol::plan::{ApproveParams, Approved};
 use makima_protocol::rpc::{CodecError, Message, Request, RequestId, Response, RpcError};
-use makima_protocol::subscribe::{SubscribeParams, SubscribeResult};
+use makima_protocol::subscribe::{SessionParams, SubscribeResult};
 use makima_protocol::tool::ToolBufResync;
 use serde::Serialize;
 use serde_json::{Value, to_value};
@@ -32,6 +42,34 @@ pub struct Prompt {
     pub draws: bool,
 }
 
+/// What came of an approval. It takes its place among the session's events:
+/// the implementation's own come after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalNews {
+    pub approval: u64,
+    pub result: Result<Approved, String>,
+}
+
+/// What a client hears of commands. It takes its place among the session's
+/// events: those of a turn that a command starts come after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandEvent {
+    /// What came of a command that this client ran.
+    Ran(Result<CommandOutcome, String>),
+    News(CommandNews),
+    /// Answered with [`SessionClient::answer_frontend`].
+    ///
+    /// [`SessionClient::answer_frontend`]: super::SessionClient::answer_frontend
+    Frontend(RequestId, FrontendRequest),
+}
+
+/// An answer that nobody waits for on its own.
+pub(super) enum Settled {
+    Command(Result<CommandOutcome, String>),
+    Replay(Result<SubscribeResult, RpcError>),
+    Approval(ApprovalNews),
+}
+
 pub(super) type Reply<T> = flume::Sender<Result<T, String>>;
 
 pub(super) struct SessionCall {
@@ -45,6 +83,22 @@ enum Expects {
     Answer(Reply<Value>),
     Admission(Reply<Admission>),
     Cancelled(AgentId, Reply<u64>),
+    Aside {
+        aside: u64,
+        news: flume::Sender<AsideNews>,
+        taken: Reply<Value>,
+    },
+    Completion {
+        completion: u64,
+        question: u64,
+        updates: flume::Sender<CompletionUpdate>,
+    },
+    Login {
+        login: u64,
+        news: flume::Sender<LoginNews>,
+    },
+    Approval(u64),
+    Command,
     Replay,
 }
 
@@ -89,18 +143,59 @@ impl SessionCall {
         Self::new(SESSION_CANCEL, &params, Expects::Cancelled(agent, reply))
     }
 
+    /// What comes of the question goes to {news}.
+    pub(super) fn aside(
+        params: &AsideParams,
+        news: flume::Sender<AsideNews>,
+        taken: Reply<Value>,
+    ) -> Result<Self, CodecError> {
+        let expects = Expects::Aside {
+            aside: params.aside,
+            news,
+            taken,
+        };
+        Self::new(ASIDE, params, expects)
+    }
+
+    pub(super) fn login(
+        params: &LoginParams,
+        news: flume::Sender<LoginNews>,
+    ) -> Result<Self, CodecError> {
+        let login = params.login;
+        Self::new(LOGIN, params, Expects::Login { login, news })
+    }
+
+    pub(super) fn complete(
+        params: &CompleteParams,
+        updates: flume::Sender<CompletionUpdate>,
+    ) -> Result<Self, CodecError> {
+        let expects = Expects::Completion {
+            completion: params.completion,
+            question: params.question,
+            updates,
+        };
+        Self::new(COMMANDS_COMPLETE, params, expects)
+    }
+
+    pub(super) fn run_command(params: &CommandRunParams) -> Result<Self, CodecError> {
+        Self::new(COMMANDS_RUN, params, Expects::Command)
+    }
+
+    pub(super) fn approve(params: &ApproveParams) -> Result<Self, CodecError> {
+        Self::new(PLAN_APPROVE, params, Expects::Approval(params.approval))
+    }
+
     pub(super) fn resync(params: &ToolBufResync) -> Result<Self, CodecError> {
         Self::notify(TOOL_BUF_RESYNC, params)
     }
 
     /// Asks for the whole journal again.
     pub(super) fn replay(session_id: String) -> Result<Self, CodecError> {
-        let params = SubscribeParams {
-            session_id,
-            after_ord: None,
-            log_version: None,
-        };
-        Self::new(SUBSCRIBE, &params, Expects::Replay)
+        Self::new(
+            JOURNAL_REPLAY,
+            &SessionParams { session_id },
+            Expects::Replay,
+        )
     }
 
     fn new(
@@ -123,6 +218,12 @@ pub(super) struct OpenCalls {
     answers: HashMap<RequestId, Reply<Value>>,
     admissions: HashMap<RequestId, Reply<Admission>>,
     cancels: Vec<(AgentId, Reply<u64>)>,
+    asides: HashMap<u64, flume::Sender<AsideNews>>,
+    logins: HashMap<u64, flume::Sender<LoginNews>>,
+    /// With the last question of each.
+    completions: HashMap<u64, (u64, flume::Sender<CompletionUpdate>)>,
+    approvals: HashMap<RequestId, u64>,
+    commands: HashSet<RequestId>,
     replays: HashSet<RequestId>,
 }
 
@@ -150,11 +251,36 @@ impl OpenCalls {
                 self.cancels.push((agent, reply));
                 return Self::notification(method, &params);
             }
+            Expects::Completion {
+                completion,
+                question,
+                updates,
+            } => {
+                self.completions
+                    .retain(|_, (_, updates)| !updates.is_disconnected());
+                self.completions.insert(completion, (question, updates));
+                return Self::notification(method, &params);
+            }
+            Expects::Login { login, news } => {
+                self.logins.insert(login, news);
+                return Self::notification(method, &params);
+            }
             Expects::Answer(reply) => {
                 self.answers.insert(id.clone(), reply);
             }
             Expects::Admission(reply) => {
                 self.admissions.insert(id.clone(), reply);
+            }
+            Expects::Aside { aside, news, taken } => {
+                self.asides.retain(|_, news| !news.is_disconnected());
+                self.asides.insert(aside, news);
+                self.answers.insert(id.clone(), taken);
+            }
+            Expects::Approval(approval) => {
+                self.approvals.insert(id.clone(), approval);
+            }
+            Expects::Command => {
+                self.commands.insert(id.clone());
             }
             Expects::Replay => {
                 self.replays.insert(id.clone());
@@ -182,6 +308,59 @@ impl OpenCalls {
         }
     }
 
+    /// Answers what ends a question whose answer nobody reads any more.
+    pub(super) fn aside(
+        &mut self,
+        params: AsideNewsParams,
+    ) -> Result<Option<SessionCall>, CodecError> {
+        let AsideNewsParams {
+            session_id,
+            aside,
+            news,
+        } = params;
+        let over = news.is_over();
+        let read = self
+            .asides
+            .get(&aside)
+            .is_some_and(|reader| reader.send(news).is_ok());
+        if over || !read {
+            self.asides.remove(&aside);
+        }
+        (!over && !read)
+            .then(|| SessionCall::notify(ASIDE_CANCEL, &AsideCancel { session_id, aside }))
+            .transpose()
+    }
+
+    pub(super) fn login(&mut self, params: LoginNewsParams) {
+        let LoginNewsParams {
+            session_id: _,
+            login,
+            news,
+        } = params;
+        let over = news.is_over();
+        let Some(reader) = self.logins.get(&login) else {
+            return;
+        };
+        if reader.send(news).is_err() || over {
+            self.logins.remove(&login);
+        }
+    }
+
+    /// Drops the answer to a question that is not the last one.
+    pub(super) fn completed(&mut self, update: CompletionUpdate) {
+        let (completion, finished) = (update.completion, update.finished);
+        let Some((_, updates)) = self
+            .completions
+            .get(&completion)
+            .filter(|(question, _)| *question == update.question)
+        else {
+            return;
+        };
+        if updates.send(update).is_err() || finished {
+            self.completions.remove(&completion);
+        }
+    }
+
     pub(super) fn cancelled(&mut self, cancelled: Cancelled) {
         let waiting = self
             .cancels
@@ -196,15 +375,19 @@ impl OpenCalls {
         }
     }
 
-    /// Hands back the end of a replay. The end of a turn says nothing that its
-    /// events did not.
-    pub(super) fn answered(
-        &mut self,
-        response: Response,
-    ) -> Option<Result<SubscribeResult, RpcError>> {
+    /// The end of a turn says nothing that its events did not.
+    pub(super) fn answered(&mut self, response: Response) -> Option<Settled> {
         let id = response.id.clone()?;
         if self.replays.remove(&id) {
-            return Some(response.into_result());
+            return Some(Settled::Replay(response.into_result()));
+        }
+        if self.commands.remove(&id) {
+            let ran = response.into_result().map_err(|error| error.message);
+            return Some(Settled::Command(ran));
+        }
+        if let Some(approval) = self.approvals.remove(&id) {
+            let result = response.into_result().map_err(|error| error.message);
+            return Some(Settled::Approval(ApprovalNews { approval, result }));
         }
         if let Some(reply) = self.answers.remove(&id) {
             let _ = reply.send(response.into_result().map_err(|error| error.message));

@@ -55,6 +55,11 @@ impl ShownBuffer {
         Arc::clone(&self.buf)
     }
 
+    /// `None` while a fresh snapshot is on its way.
+    pub(super) fn version(&self) -> Option<u64> {
+        self.version
+    }
+
     /// After an error every diff is ignored until a fresh snapshot comes,
     /// which the caller has to ask for.
     pub(super) fn update(&mut self, update: BufferUpdate) -> Result<(), ApplyError> {

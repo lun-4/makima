@@ -3,20 +3,23 @@ use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use crate::chat::{Chat, history_to_display_with_notes};
+use crate::chat::{Chat, ToolHeadings, history_to_display_with_notes};
 use crate::components::DisplayRole;
-use crate::components::{Action, SessionReplacementKind, SessionReplacementRequest};
+use crate::components::{Action, SessionReplacementKind};
 use crate::repaint::Dirty;
 use makima_agent::actor::HistoryChange;
-use makima_agent::journal::{SessionJournal, SessionJournalSnapshot};
-use makima_agent::{AgentId, AgentRef, HistorySnapshot, ModeId};
+#[cfg(test)]
+use makima_agent::journal::SessionJournal;
+use makima_agent::journal::SessionJournalSnapshot;
+use makima_agent::{AgentId, HistorySnapshot};
 use makima_domain::id::MakimaId;
 use makima_lua::RestoreBatch;
-use makima_providers::estimate_message_tokens;
+use makima_lua::ToolHeader;
+use makima_lua::session_host::session_has_content;
+use makima_providers::{Message, estimate_message_tokens};
 use makima_storage::session_state::StoredAgentLifecycle;
-use makima_storage::sessions::{ContextEntry, StoredMode, StoredPost, context_entries};
+use makima_storage::sessions::{ContextEntry, StoredPost, context_entries};
 
-use crate::AppSession;
 use makima_providers::ModelSettings;
 
 use super::{App, Notice};
@@ -28,49 +31,14 @@ const DORMANT_AGENT_TEXT: &str = "Dormant";
 const CLOSED_AGENT_TEXT: &str = "Closed";
 const RETIRED_AGENT_TEXT: &str = "Retired";
 
-pub(crate) fn session_has_content(session: &SessionJournalSnapshot) -> bool {
-    session
-        .root_history()
-        .is_some_and(|history| !history.messages.is_empty())
-        || !session.posts.is_empty()
-        || session.draft().is_some()
-        || session
-            .histories
-            .values()
-            .any(|history| !history.messages.is_empty())
-        || session.fold().is_ok_and(|view| {
-            view.agents.values().any(|record| record.parent.is_some())
-                || view
-                    .scopes
-                    .values()
-                    .any(|scope| scope.plugins.values().any(|stored| stored.value.is_some()))
-                || session
-                    .root_agent_id()
-                    .and_then(|root| view.scopes.get(&Some(root)))
-                    .and_then(|scope| scope.config.as_ref())
-                    .map_or_else(
-                        || {
-                            matches!(
-                                session.seed_meta().mode,
-                                Some(StoredMode::Plan | StoredMode::Custom(_))
-                            )
-                        },
-                        |config| config.mode.id != ModeId::Build.key(),
-                    )
-        })
-}
-
 impl App {
+    #[cfg(test)]
     pub(crate) fn journal(&self) -> Option<Arc<SessionJournal>> {
-        let journal = self
-            .root_agent
+        self.root_agent
             .as_ref()
-            .map(|root| root.manager().journal());
-        #[cfg(test)]
-        let journal = journal
+            .map(|root| root.manager().journal())
             .filter(|journal| journal.session_id() == Some(self.state.projection.id))
-            .or_else(|| self.fixture_journal.clone());
-        journal
+            .or_else(|| self.fixture_journal.clone())
     }
 
     pub(crate) fn session_projection(&self) -> Arc<SessionJournalSnapshot> {
@@ -107,17 +75,6 @@ impl App {
 
     pub(crate) fn has_content(&self) -> bool {
         session_has_content(&self.state.projection)
-    }
-
-    pub(crate) fn sync_writer_warning(&mut self) -> Dirty {
-        let warning = self
-            .journal()
-            .and_then(|journal| journal.persistence_error());
-        if self.writer_warning == warning {
-            return Dirty::NO;
-        }
-        self.writer_warning = warning;
-        Dirty::YES
     }
 
     pub(crate) fn persist_input(&mut self) {
@@ -191,21 +148,20 @@ impl App {
         )
     }
 
-    pub(crate) fn finish_child_rewind(
-        &mut self,
-        agent: AgentRef,
-        history: HistorySnapshot,
-        draft: String,
-    ) {
+    pub(crate) fn finish_child_rewind(&mut self, id: AgentId, draft: String) {
         self.refresh_session_projection();
         self.finish_rewind_input(draft);
-        let id = agent.id();
         let Some(&index) = self.agent_chat_index.get(&id) else {
             return;
         };
+        let Some(history) = self.state.projection.histories.get(&id).cloned() else {
+            return;
+        };
         let notes = self.fork_notes(Some(id));
+        let headers = self.headings(&history.messages);
         let (display, bodies) = history_to_display_with_notes(
             &history.messages,
+            &headers,
             &self.state.projection.tool_outputs,
             &self.ui_config.tool_output_lines,
             &posts_for(&self.state.projection.posts, Some(id)),
@@ -220,9 +176,12 @@ impl App {
         self.refresh_session_projection();
         self.queue.unfocus_root();
         let notes = self.root_fork_notes();
-        let (messages, ids) = history_display_parts(self.state.projection.root_history());
+        let projection = self.session_projection();
+        let (messages, ids) = history_display_parts(projection.root_history());
+        let headers = self.headings(messages);
         let (display, bodies) = history_to_display_with_notes(
             messages,
+            &headers,
             &self.state.projection.tool_outputs,
             &self.ui_config.tool_output_lines,
             &posts_for(&self.state.projection.posts, None),
@@ -290,7 +249,7 @@ impl App {
                 self.lua_event_handle.clone(),
                 Arc::clone(&self.theme_provider),
             );
-            chat.set_restore_channel(self.restore_event_tx.clone());
+            chat.set_body_sink(self.body_sink.clone());
             chat.subagent_id = Some(record.transcript_key.clone());
             chat.agent_id = Some(record.id);
             chat.parent_agent_id = record.parent;
@@ -333,9 +292,12 @@ impl App {
         let projection = self.session_projection();
         let posts = &projection.posts;
         let notes = self.root_fork_notes();
-        let (messages, ids) = history_display_parts(self.state.projection.root_history());
+        let projection = self.session_projection();
+        let (messages, ids) = history_display_parts(projection.root_history());
+        let headers = self.headings(messages);
         let (display, bodies) = history_to_display_with_notes(
             messages,
+            &headers,
             &self.state.projection.tool_outputs,
             &self.ui_config.tool_output_lines,
             &posts_for(posts, None),
@@ -347,11 +309,13 @@ impl App {
         for index in 1..self.chats.len() {
             let history = self.chats[index]
                 .agent_id
-                .and_then(|id| self.state.projection.histories.get(&id));
+                .and_then(|id| projection.histories.get(&id));
             let (messages, ids) = history_display_parts(history);
             let notes = self.fork_notes(self.chats[index].agent_id);
+            let headers = self.headings(messages);
             let (display, bodies) = history_to_display_with_notes(
                 messages,
+                &headers,
                 &self.state.projection.tool_outputs,
                 &self.ui_config.tool_output_lines,
                 &posts_for(posts, self.chats[index].agent_id),
@@ -371,6 +335,27 @@ impl App {
         }
     }
 
+    pub(crate) fn know_tool_headers(&mut self, headers: Vec<ToolHeader>) {
+        self.tool_headers.extend(headers);
+    }
+
+    /// How the calls in {messages} are headed. Calls the client has not seen
+    /// yet are asked for, which blocks like every question to the worker; it
+    /// never waits for this client meanwhile.
+    fn headings(&self, messages: &[Message]) -> ToolHeadings {
+        let mut known = self.tool_headers.clone();
+        let unknown = known.missing(messages);
+        if !unknown.is_empty()
+            && let Some(client) = &self.session_client
+        {
+            match smol::block_on(client.tool_headers(Some(unknown))) {
+                Ok(headers) => known.extend(headers),
+                Err(error) => tracing::warn!(%error, "tool calls are headed by their names"),
+            }
+        }
+        known
+    }
+
     fn request_bodies(&self, chat: usize, calls: Vec<String>, batch: Option<&Arc<RestoreBatch>>) {
         if !self.lua_event_handle.is_disconnected() {
             self.chats[chat].request_bodies(calls, batch);
@@ -385,19 +370,7 @@ impl App {
     }
 
     pub(super) fn reset_session(&mut self) -> Vec<Action> {
-        let ended_id = self.state.projection.id;
-        let config = self.root_config();
-        let session = AppSession::new(
-            config.model.id.clone(),
-            &config.context.cwd().to_string_lossy(),
-        );
-        vec![Action::ReplaceSession(Box::new(
-            SessionReplacementRequest {
-                session,
-                kind: SessionReplacementKind::Reset { ended_id },
-                provider: None,
-            },
-        ))]
+        vec![Action::ReplaceSession(SessionReplacementKind::Reset)]
     }
 
     pub(crate) fn apply_history_change(&mut self, change: HistoryChange) {
@@ -423,8 +396,10 @@ impl App {
             .get(&change.agent_id)
             .filter(|history| *history.messages == *change.messages)
             .map_or(&[][..], |history| history.ids.as_slice());
+        let headers = self.headings(&change.messages);
         let (display, bodies) = history_to_display_with_notes(
             &change.messages,
+            &headers,
             &projection.tool_outputs,
             &self.ui_config.tool_output_lines,
             &posts_for(&projection.posts, (index != 0).then_some(change.agent_id)),
@@ -613,8 +588,8 @@ mod tests {
             scope: None,
             effect: StoredEffect::Allow,
         }];
-        app.permissions
-            .restore(PermissionSnapshot::from_stored(&rules, Some(true)).unwrap());
+        let permissions = app.fixture_permissions.clone().unwrap();
+        permissions.restore(PermissionSnapshot::from_stored(&rules, Some(true)).unwrap());
         app.input_box.set_input(TRANSCRIPT.into());
         let before = app.session_projection().state.to_vec();
         app.persist_input();
@@ -622,12 +597,12 @@ mod tests {
         assert_eq!(app.session_projection().draft(), Some(TRANSCRIPT));
         assert_eq!(app.session_projection().state.to_vec(), before);
         assert_eq!(
-            app.root_config().thinking,
+            app.root_config().settings.thinking,
             ThinkingConfig::Effort(Effort::High)
         );
         assert!(app.root_config().workflow);
-        assert_eq!(app.permissions.snapshot().stored_rules(), rules);
-        assert_eq!(app.permissions.snapshot().yolo, Some(true));
+        assert_eq!(permissions.snapshot().stored_rules(), rules);
+        assert_eq!(permissions.snapshot().yolo, Some(true));
     }
 
     #[test_case::test_case(false; "folded_config")]
@@ -733,7 +708,7 @@ mod tests {
             generation: 0,
             change: StateChange::Config(config),
         });
-        session.meta.mode = Some(super::StoredMode::Plan);
+        session.meta.mode = Some(makima_storage::sessions::StoredMode::Plan);
         assert!(!session_has_content(
             &SessionJournal::from_session(&session).unwrap().projection()
         ));

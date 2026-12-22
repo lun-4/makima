@@ -23,7 +23,7 @@ fn at_completion_works_while_streaming() {
             .iter()
             .any(|row| row.contains("skill:review"))
     );
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(app.input_box.buffer.value(), "@skill:review");
 }
 
@@ -53,7 +53,7 @@ fn enter_inserts_skill() {
         app.update(Msg::Key(key(KeyCode::Char(c))));
     }
     converge_completion(&mut app);
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(app.input_box.buffer.value(), "@skill:review");
     assert!(!app.file_completion.is_active());
 }
@@ -67,7 +67,7 @@ fn undo_takes_back_an_accepted_completion() {
         app.update(Msg::Key(key(KeyCode::Char(c))));
     }
     converge_completion(&mut app);
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_ne!(app.input_box.buffer.value(), TYPED);
 
     app.update(Msg::Key(kb::UNDO.to_key_event()));
@@ -148,10 +148,6 @@ fn at_completion_insertion_synchronizes_argument_completion() {
                 as Arc<dyn makima_commands::CommandCompletion>)],
         }])
         .unwrap();
-    app.command_palette = CommandPalette::new(
-        app.command_runtime.registry.clone(),
-        app.command_target.clone(),
-    );
     app.input_box.set_input("/deploy @rev".into());
     let _ = app.command_palette.sync("/deploy @rev");
     settle_command_palette(&mut app);
@@ -207,7 +203,7 @@ fn skills_complete_without_prefix() {
         app.update(Msg::Key(key(KeyCode::Char(c))));
     }
     converge_completion(&mut app);
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(app.input_box.buffer.value(), "@skill:review");
 }
 
@@ -219,7 +215,7 @@ fn enter_inserts_file_verbatim() {
         app.update(Msg::Key(key(KeyCode::Char(c))));
     }
     converge_completion(&mut app);
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(app.input_box.buffer.value(), "@\"docs/read me.md\"");
 }
 
@@ -253,7 +249,7 @@ fn parent_path_completion_advances_then_finishes() {
         app.update(Msg::Key(key(KeyCode::Char(character))));
     }
     converge_completion(&mut app);
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert!(app.file_completion.is_active());
     assert_eq!(
         app.input_box.buffer.value(),
@@ -264,7 +260,7 @@ fn parent_path_completion_advances_then_finishes() {
         app.update(Msg::Key(key(KeyCode::Char(character))));
     }
     converge_completion(&mut app);
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(
         app.input_box.buffer.value(),
         format!("@../sibling{}outside.txt", DIRECTORY_SUFFIX)
@@ -288,7 +284,7 @@ fn absolute_path_completion_finds_external_file() {
         app.update(Msg::Key(key(KeyCode::Char(character))));
     }
     converge_completion(&mut app);
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
 
     assert_eq!(app.input_box.buffer.value(), format!("@{}", file.display()));
     assert!(!app.file_completion.is_active());
@@ -309,7 +305,7 @@ fn quoted_explicit_path_advances_then_closes_on_file() {
         app.update(Msg::Key(key(KeyCode::Char(character))));
     }
     converge_completion(&mut app);
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(
         app.input_box.buffer.value(),
         format!("@\"../release notes{}", DIRECTORY_SUFFIX)
@@ -355,14 +351,14 @@ fn cd_completion_filters_directories_and_accepts_before_execution() {
     converge_completion(&mut app);
     let items = app.command_palette.argument_match_items();
     assert_eq!(items.len(), 1);
-    assert_eq!(items[0].label, format!("alpha{}", DIRECTORY_SUFFIX).into());
+    assert_eq!(items[0].label, format!("alpha{}", DIRECTORY_SUFFIX));
 
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(app.input_box.buffer.value(), "/cd alpha/");
     assert!(!app.command_palette.is_active());
     assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
 
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert!(app.input_box.buffer.value().is_empty());
     assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
 }
@@ -377,7 +373,7 @@ fn cd_completion_keeps_paths_raw(directory: &str, query: &str) {
 
     app.update(Msg::Paste(format!("/cd {query}")));
     converge_completion(&mut app);
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     let expected = if directory.chars().any(char::is_whitespace) {
         format!("/cd \"{directory}/\"")
     } else {
@@ -387,7 +383,7 @@ fn cd_completion_keeps_paths_raw(directory: &str, query: &str) {
     assert!(!app.command_palette.is_active());
     assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
 
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert!(app.input_box.buffer.value().is_empty());
     assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
 }
@@ -416,8 +412,8 @@ fn quoted_directory_descent_keeps_cursor_inside_quotes() {
         format!("/cd \"release notes{}draft copy\"", DIRECTORY_SUFFIX)
     );
     converge_completion(&mut app);
-    app.update(Msg::Key(key(KeyCode::Enter)));
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
+    app.press_enter();
 
     assert!(app.input_box.buffer.value().is_empty());
     assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
@@ -501,10 +497,10 @@ fn cd_completion_tab_descends_and_renders_instead_of_slash_rows() {
         assert!(screen.contains(child));
         assert_eq!(screen.matches("/cd").count(), 1);
     }
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(app.input_box.buffer.value(), "/cd alpha/bravo/charlie/");
     assert!(!app.command_palette.is_active());
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert!(app.input_box.buffer.value().is_empty());
     assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
 }
@@ -520,7 +516,7 @@ fn cd_completion_escape_preserves_partial_for_execution() {
     assert_eq!(app.input_box.buffer.value(), "/cd ./alpha");
     let _ = app.tick();
     assert!(!app.command_palette.is_active());
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert!(app.input_box.buffer.value().is_empty());
     assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
 }
@@ -543,7 +539,7 @@ fn cd_completion_closed_popup_preserves_argument_ownership(close: KeyCode, expec
     }
     assert!(!app.command_palette.is_active());
     assert_eq!(rendered(&mut app).matches("/cd").count(), 1);
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert!(app.input_box.buffer.value().is_empty());
     assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
 }
@@ -563,7 +559,7 @@ fn cd_completion_no_match_tab_preserves_input_enter_submits(query: &str) {
     assert_eq!(app.input_box.buffer.value(), input);
     assert_eq!(app.root_mode(), mode);
     assert!(app.command_palette.is_active());
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert!(app.input_box.buffer.value().is_empty());
     assert!(!app.command_palette.is_active());
     assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
@@ -644,7 +640,7 @@ fn cd_completion_does_not_hijack_plugin_override() {
     app.update(Msg::Paste("/cd al".into()));
     settle_command_palette(&mut app);
     assert!(!app.file_completion.is_active());
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let actions = app.press_enter();
     assert!(actions.is_empty(), "{LUA_COMMAND_NOT_SENT}");
     assert!(probe.try_recv().is_some(), "{LUA_COMMAND_RAN}");
     assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
@@ -661,7 +657,7 @@ fn cd_completion_switches_back_to_reference_sources() {
     app.update(Msg::Paste("@skill:rev".into()));
     assert!(app.file_completion.is_active());
     converge_completion(&mut app);
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(app.input_box.buffer.value(), "@skill:review");
     assert!(!app.file_completion.is_active());
 }
@@ -678,7 +674,7 @@ fn cd_completion_cwd_change_refreshes_typed_popup(dismissed: bool) {
     converge_completion(&mut app);
     assert_eq!(
         app.command_palette.argument_match_items()[0].label,
-        "./alpha/".into()
+        "./alpha/"
     );
     if dismissed {
         app.update(Msg::Key(key(KeyCode::Esc)));
@@ -696,7 +692,7 @@ fn cd_completion_cwd_change_refreshes_typed_popup(dismissed: bool) {
     if !dismissed {
         assert_eq!(
             app.command_palette.argument_match_items()[0].label,
-            "./alpine/".into()
+            "./alpine/"
         );
     }
 }
@@ -745,7 +741,7 @@ fn cd_completion_ctrl_a_enter_executes_original_partial() {
     )));
     assert_eq!(app.input_box.buffer.x(), 0);
     assert!(!app.file_completion.is_active());
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert!(app.input_box.buffer.value().is_empty());
     assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
 }
@@ -774,7 +770,7 @@ fn cd_completion_click_command_name_closes_popup_before_enter() {
     assert_eq!(app.input_box.buffer.cursor_byte_offset(), 0);
     assert_eq!(app.input_box.buffer.value(), "/cd ./al");
     assert!(!app.file_completion.is_active());
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert!(app.input_box.buffer.value().is_empty());
     assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
 }
@@ -789,7 +785,7 @@ fn cd_completion_ctrl_left_requeries_before_accepting() {
     converge_completion(&mut app);
     assert_eq!(
         app.command_palette.argument_match_items()[0].label,
-        "./release notes/".into()
+        "./release notes/"
     );
     app.update(Msg::Key(KeyEvent::new(
         KeyCode::Left,
@@ -804,14 +800,14 @@ fn cd_completion_ctrl_left_requeries_before_accepting() {
     assert_eq!(items.len(), 2);
     let quoted = items
         .iter()
-        .find(|item| item.label.as_ref() == "./release apple/")
+        .find(|item| item.label.as_str() == "./release apple/")
         .expect("quoted requery must offer release apple");
-    assert_eq!(quoted.label.as_ref(), "./release apple/");
+    assert_eq!(quoted.label.as_str(), "./release apple/");
     app.command_palette.select_for_test(quoted);
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(app.input_box.buffer.value(), "/cd \"./release apple/\"");
     assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert!(app.input_box.buffer.value().is_empty());
     assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
 }
@@ -843,7 +839,7 @@ fn cd_completion_preserves_text_outside_path(prefix: &str, remainder: &str) {
     app.sync_command_arguments(&input, partial.len());
     app.sync_file_completion();
     converge_completion(&mut app);
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(
         app.input_box.buffer.value(),
         format!("{prefix}\"./日本語 notes/\"{remainder}")
@@ -923,7 +919,7 @@ fn mode_switch_closes_completion_source_snapshot() {
     converge_completion(&mut app);
     assert!(app.file_completion.is_active());
 
-    set_root_mode(&mut app, Mode::from_id("plan"));
+    set_root_mode(&mut app, Mode::from_key("plan"));
     assert!(!app.file_completion.is_active());
 }
 
@@ -931,7 +927,7 @@ fn mode_switch_closes_completion_source_snapshot() {
 fn at_a_prefix_in_plan_mode_hides_general() {
     let (_tmp, mut app, backend) = completion_app();
     bind_root(&mut app, parked_root());
-    set_root_mode(&mut app, Mode::from_id("plan"));
+    set_root_mode(&mut app, Mode::from_key("plan"));
     seed_subagents(&backend, "plan");
     for c in "@a:".chars() {
         app.update(Msg::Key(key(KeyCode::Char(c))));
@@ -946,7 +942,7 @@ fn at_a_prefix_in_plan_mode_hides_general() {
 #[test]
 fn at_m_prefix_lists_models() {
     let (_tmp, mut app, backend) = completion_app();
-    app.available_models.store(Some(Arc::new(vec![
+    app.models.store(Some(Arc::new(vec![
         model_id("ollama/glm-5"),
         model_id("anthropic/claude"),
     ])));
@@ -979,7 +975,7 @@ fn enter_inserts_subagent_reference_with_trailing_space() {
         app.update(Msg::Key(key(KeyCode::Char(c))));
     }
     converge_completion(&mut app);
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(app.input_box.buffer.value(), "@subagent:research ");
 }
 
@@ -988,7 +984,7 @@ fn mixed_list_includes_skills_subagents_and_models() {
     let (_tmp, mut app, backend) = completion_app();
     seed_skill(&backend, "review");
     seed_subagents(&backend, "build");
-    app.available_models
+    app.models
         .store(Some(Arc::new(vec![model_id("ollama/glm-5")])));
     seed_models(&backend, &["ollama/glm-5"]);
     app.update(Msg::Key(key(KeyCode::Char('@'))));

@@ -1,5 +1,6 @@
-use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::{env, fs};
 
 use makima_agent::types::InlineStyle;
 use makima_agent::{SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle};
@@ -15,11 +16,12 @@ use serde_json::{Value, from_value, json};
 use test_case::test_case;
 
 use super::*;
-use crate::test_support::{HANG_GUARD, block_on_bounded};
+use crate::runtime::Request;
+use crate::test_support::{HANG_GUARD, block_on_bounded, hostless_handle};
 use crate::ui_sink::NO_UI_ERR;
 use crate::{
-    Anchor, Border, BuiltinAction, Dimension, FloatConfig, FloatConfigPatch, MessageLabel,
-    NoticeLevel, PickerConfig, PickerItemSpec, PickerResult, ProviderUsageAck,
+    Anchor, Border, BuiltinAction, Dimension, FloatConfig, FloatConfigPatch, HostNotice,
+    MessageLabel, NoticeLevel, PickerConfig, PickerItemSpec, PickerResult, ProviderUsageAck,
     ProviderUsageInvalidation, SessionRequest, Split, TitlePos, UiReply, WinCommand, WinEvent,
     WinView,
 };
@@ -28,13 +30,15 @@ const TITLE: &str = "Title";
 const NOTICE: &str = "saved";
 const REFUSAL: &str = "no such session";
 const FILE_NAME: &str = "plan.md";
+const MISSING: &str = "no-such-directory/plan.md";
 const BEFORE: &str = "before";
 const AFTER: &str = "after";
+const MEANWHILE: &str = "written by an agent";
 const EXIT_CODE: i32 = 3;
+const TOO_LARGE: usize = 8 * 1024 * 1024 + 1;
 const PICKER: u64 = 5;
 const EVENT_CLOSED: &str = "the window's event channel closed";
 const NOT_A_WINDOW: &str = "expected an OpenWin action";
-const NOT_A_LINE: &str = "expected an encoded message";
 
 /// The host's end and the UI's end of a running loopback.
 struct Bridge {
@@ -463,82 +467,23 @@ fn actions_without_a_reply_arrive_in_order() {
     assert!(matches!(next(), UiAction::WinRestView { scroll_top: 12 }));
 }
 
-#[test]
-fn the_loopback_edits_the_same_file() {
-    let bridge = Bridge::start();
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join(FILE_NAME);
-    fs::write(&file, BEFORE).unwrap();
-    let (reply_tx, reply) = flume::bounded(1);
-    let UiAction::OpenEditor { path, reply_tx, .. } = bridge.cross(UiAction::OpenEditor {
-        target: None,
-        path: file.clone(),
-        reply_tx,
-    }) else {
-        panic!("expected an editor");
-    };
-    assert_eq!(path, file);
-    fs::write(&path, AFTER).unwrap();
-    reply_tx.send(EXIT_CODE).unwrap();
-    assert_eq!(reply.recv_timeout(HANG_GUARD), Ok(EXIT_CODE));
-    assert_eq!(fs::read_to_string(file).unwrap(), AFTER);
-}
-
-/// A client that shares no process with the worker, so it gets only what is
-/// encoded.
-fn spawn_remote(
-    host: flume::Receiver<UiAction>,
-) -> (flume::Receiver<UiAction>, flume::Sender<Infallible>) {
-    let (to_client, from_worker) = flume::unbounded();
-    let (to_remote, from_network) = flume::unbounded();
-    let (to_worker, from_client) = flume::unbounded();
-    let (to_ui, ui) = flume::unbounded();
-    let (attached, detached) = flume::bounded(0);
-    thread::spawn(move || {
-        let network = async move {
-            while let Ok(packet) = from_worker.recv_async().await {
-                if matches!(packet, Packet::Line(_)) {
-                    let _ = to_remote.send(packet);
-                }
-            }
-        };
-        smol::block_on(async {
-            join!(
-                Worker::new(host, from_client, to_client).serve(),
-                network,
-                Client::new(from_network, to_worker, to_ui, detached).serve(),
-            )
-        });
-    });
-    (ui, attached)
-}
-
 #[test_case(Some(BEFORE), Some(AFTER), Some(AFTER) ; "edited")]
 #[test_case(Some(BEFORE), None, Some(BEFORE) ; "left_alone")]
 #[test_case(None, Some(AFTER), Some(AFTER) ; "created")]
 #[test_case(None, None, None ; "missing_and_left_alone")]
-fn a_remote_client_edits_the_content(
-    before: Option<&str>,
-    edit: Option<&str>,
-    expected: Option<&str>,
-) {
-    let (host, actions) = flume::unbounded();
-    let (ui, _attached) = spawn_remote(actions);
+fn the_client_edits_a_copy(before: Option<&str>, edit: Option<&str>, expected: Option<&str>) {
+    let bridge = Bridge::start();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join(FILE_NAME);
     if let Some(before) = before {
         fs::write(&file, before).unwrap();
     }
     let (reply_tx, reply) = flume::bounded(1);
-    host.send(UiAction::OpenEditor {
+    let (path, reply_tx) = editor(bridge.cross(UiAction::OpenEditor {
         target: None,
         path: file.clone(),
         reply_tx,
-    })
-    .unwrap();
-    let Ok(UiAction::OpenEditor { path, reply_tx, .. }) = ui.recv_timeout(HANG_GUARD) else {
-        panic!("expected an editor");
-    };
+    }));
     assert_ne!(path, file);
     assert_eq!(path.file_name(), file.file_name());
     assert_eq!(
@@ -553,24 +498,115 @@ fn a_remote_client_edits_the_content(
     assert_eq!(fs::read_to_string(&file).ok().as_deref(), expected);
 }
 
-#[test]
-fn a_file_that_is_not_text_is_refused_by_a_remote_client() {
-    let (host, actions) = flume::unbounded();
-    let (_ui, _attached) = spawn_remote(actions);
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join(FILE_NAME);
-    fs::write(&file, [0xff, 0xfe]).unwrap();
-    let (reply_tx, reply) = flume::bounded(1);
-    host.send(UiAction::OpenEditor {
-        target: None,
-        path: file,
+fn editor(action: UiAction) -> (PathBuf, flume::Sender<i32>) {
+    let UiAction::EditCopy {
+        session_id: None,
+        path,
         reply_tx,
+    } = action
+    else {
+        panic!("expected an editor for no session");
+    };
+    (path, reply_tx)
+}
+
+/// A bridge whose host's notices the test reads.
+fn noticing_bridge() -> (Bridge, flume::Receiver<Request>) {
+    let (tx, requests) = flume::unbounded();
+    let (host, actions) = flume::unbounded();
+    let loopback = Loopback::spawn(HostEnd {
+        events: hostless_handle(tx.clone(), tx),
+        ..HostEnd::from(actions)
     })
     .unwrap();
-    assert_eq!(
-        reply.recv_timeout(HANG_GUARD),
-        Err(flume::RecvTimeoutError::Disconnected)
-    );
+    let bridge = Bridge {
+        host,
+        ui: loopback.actions(),
+        loopback,
+    };
+    (bridge, requests)
+}
+
+fn next_notice(requests: &flume::Receiver<Request>) -> HostNotice {
+    let Ok(Request::Notify { notice, .. }) = requests.recv_timeout(HANG_GUARD) else {
+        panic!("expected a notice");
+    };
+    assert_eq!(notice.level, NoticeLevel::Error);
+    notice
+}
+
+#[test_case(|file| fs::write(file, [0xff, 0xfe]).unwrap(), "UTF-8" ; "not_text")]
+#[test_case(|file| fs::write(file, vec![b' '; TOO_LARGE]).unwrap(), "MiB" ; "too_large")]
+#[test_case(|file| fs::create_dir(file).unwrap(), "regular file" ; "directory")]
+fn a_file_that_cannot_travel_is_refused_with_the_reason(make: fn(&Path), reason: &str) {
+    let (bridge, requests) = noticing_bridge();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(FILE_NAME);
+    make(&file);
+    let (reply_tx, reply) = flume::bounded(1);
+    bridge
+        .host
+        .send(UiAction::OpenEditor {
+            target: None,
+            path: file.clone(),
+            reply_tx,
+        })
+        .unwrap();
+    assert_eq!(reply.recv_timeout(HANG_GUARD), Ok(-1));
+    let notice = next_notice(&requests);
+    assert!(notice.text.contains(reason), "{}", notice.text);
+    assert!(notice.text.contains(file.to_str().unwrap()));
+    assert!(bridge.ui.is_empty(), "no editor opened");
+}
+
+/// The copy is gone by then, so the text must be somewhere.
+#[test]
+fn an_edit_that_cannot_be_saved_is_kept() {
+    let (bridge, requests) = noticing_bridge();
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    let (reply_tx, reply) = flume::bounded(1);
+    let (path, reply_tx) = editor(bridge.cross(UiAction::OpenEditor {
+        target: None,
+        path: folder.join(FILE_NAME),
+        reply_tx,
+    }));
+    fs::write(&path, AFTER).unwrap();
+    fs::remove_dir(&folder).unwrap();
+    reply_tx.send(EXIT_CODE).unwrap();
+    assert_eq!(reply.recv_timeout(HANG_GUARD), Ok(-1));
+    let notice = next_notice(&requests);
+    let kept = notice.text.rsplit(' ').next().unwrap();
+    assert_eq!(fs::read_to_string(kept).unwrap(), AFTER);
+    fs::remove_file(kept).unwrap();
+}
+
+/// An agent may write the file while the user edits it, and its work must not
+/// be lost either.
+#[test_case(|file| fs::write(file, MEANWHILE).unwrap(), Some(MEANWHILE) ; "written")]
+#[test_case(|file| fs::remove_file(file).unwrap(), None ; "removed")]
+fn an_edit_does_not_overwrite_a_change_made_meanwhile(change: fn(&Path), expected: Option<&str>) {
+    let (bridge, requests) = noticing_bridge();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(FILE_NAME);
+    fs::write(&file, BEFORE).unwrap();
+    let (reply_tx, reply) = flume::bounded(1);
+    let (path, reply_tx) = editor(bridge.cross(UiAction::OpenEditor {
+        target: None,
+        path: file.clone(),
+        reply_tx,
+    }));
+    change(&file);
+    fs::write(&path, AFTER).unwrap();
+    reply_tx.send(EXIT_CODE).unwrap();
+    assert_eq!(reply.recv_timeout(HANG_GUARD), Ok(-1));
+    assert_eq!(fs::read_to_string(&file).ok().as_deref(), expected);
+    let notice = next_notice(&requests);
+    assert!(notice.text.contains("changed"), "{}", notice.text);
+    let kept = notice.text.rsplit(' ').next().unwrap();
+    assert_eq!(fs::read_to_string(kept).unwrap(), AFTER);
+    fs::remove_file(kept).unwrap();
 }
 
 /// The reply channels of one request of every kind.
@@ -601,7 +637,7 @@ impl Waiting {
             },
             UiAction::OpenEditor {
                 target: None,
-                path: PathBuf::from(FILE_NAME),
+                path: env::temp_dir().join(MISSING),
                 reply_tx: editor_tx,
             },
         ] {
@@ -710,7 +746,7 @@ fn a_diff_that_does_not_fit_waits_for_a_fresh_snapshot(bad: BufferUpdate) {
     });
     let send = |method: &str, params: Value| {
         let line = encode_notification(method, &params).unwrap();
-        to_client.send(Packet::Line(line)).unwrap();
+        to_client.send(line).unwrap();
     };
     let update = |update: BufferUpdate| {
         let params = WindowUpdate { win: WIN, update };
@@ -749,7 +785,7 @@ fn a_diff_that_does_not_fit_waits_for_a_fresh_snapshot(bad: BufferUpdate) {
     settle(&window);
     assert_eq!(*window.buf.read(), lines(&["fresh", "next"]));
 
-    let asked: Vec<String> = from_client.try_iter().map(line_of).collect();
+    let asked: Vec<String> = from_client.try_iter().collect();
     assert_eq!(
         asked,
         [encode_notification(WIN_RESYNC, &json!({ "win": WIN })).unwrap()],
@@ -757,17 +793,10 @@ fn a_diff_that_does_not_fit_waits_for_a_fresh_snapshot(bad: BufferUpdate) {
     );
 }
 
-fn line_of(packet: ClientPacket) -> String {
-    match packet {
-        ClientPacket::Line { line, .. } => line,
-        ClientPacket::InProcess(_) => panic!("{NOT_A_LINE}"),
-    }
-}
-
 /// A worker whose messages the test reads itself.
 struct WorkerProbe {
-    from_worker: flume::Receiver<Packet>,
-    to_worker: flume::Sender<ClientPacket>,
+    from_worker: flume::Receiver<String>,
+    to_worker: flume::Sender<String>,
 }
 
 impl WorkerProbe {
@@ -784,9 +813,7 @@ impl WorkerProbe {
     }
 
     fn expect<T: DeserializeOwned>(&mut self, method: &str) -> T {
-        let Ok(Packet::Line(line)) = self.from_worker.recv_timeout(HANG_GUARD) else {
-            panic!("{NOT_A_LINE}");
-        };
+        let line = self.from_worker.recv_timeout(HANG_GUARD).unwrap();
         let Ok(Message::Notification(notification)) = Message::decode(&line) else {
             panic!("expected a notification: {line}");
         };
@@ -808,11 +835,7 @@ fn the_worker_answers_a_resync_with_its_current_lines() {
 
     probe
         .to_worker
-        .send(
-            encode_notification(WIN_RESYNC, &json!({ "win": win }))
-                .unwrap()
-                .into(),
-        )
+        .send(encode_notification(WIN_RESYNC, &json!({ "win": win })).unwrap())
         .unwrap();
     let WindowUpdate { update, .. } = probe.expect(WIN_UPDATE);
     assert_eq!(

@@ -73,6 +73,11 @@ impl AnswerRouter {
         self.0.lock_unpoisoned().pending.contains_key(key)
     }
 
+    /// Whether an agent waits for an answer.
+    pub fn has_pending(&self) -> bool {
+        !self.0.lock_unpoisoned().pending.is_empty()
+    }
+
     /// The asks from now on that nobody waits for any more although they got
     /// no answer. One can arrive before the event that asked, so look at
     /// [`Self::is_pending`] when that comes.

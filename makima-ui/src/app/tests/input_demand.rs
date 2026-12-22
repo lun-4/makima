@@ -613,9 +613,6 @@ fn defer_hint_pins_above_the_bottom_bar_until_restored() {
 fn plan_ready_fires_once_per_draft() {
     let mut app = test_app();
     set_root_mode(&mut app, Mode::Plan);
-    let tmp = tempfile::tempdir().unwrap();
-    let state_dir = StateDir::from_path(tmp.path().to_path_buf());
-    app.state.plan = PlanState::Drafting(makima_storage::plans::new_plan_path(&state_dir).unwrap());
     assert!(!app.state.plan.is_ready());
 
     // First WriteDone marks plan ready

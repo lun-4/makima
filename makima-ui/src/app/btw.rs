@@ -1,46 +1,30 @@
-use makima_agent::agent::isolated_turn::IsolatedTurnEvent;
-use makima_agent::{AgentRef, CancelToken};
+use makima_agent::AgentId;
+use makima_agent::manager::AgentIncarnation;
 use makima_providers::ImageSource;
-
-use crate::components::btw_modal::BtwEvent;
 
 use super::{App, Notice};
 
 impl App {
     pub(crate) fn start_btw(&mut self, question: String, images: Vec<ImageSource>) {
-        if let Some(root) = self.root_agent.clone() {
-            self.start_btw_on(&root, question, images);
+        if let Some(root) = self.chats[0].agent_id {
+            self.start_btw_on(root, None, question, images);
         }
     }
 
+    /// Asks {agent}, as long as {incarnation} runs.
     pub(super) fn start_btw_on(
         &mut self,
-        agent: &AgentRef,
+        agent: AgentId,
+        incarnation: Option<AgentIncarnation>,
         question: String,
         images: Vec<ImageSource>,
     ) {
-        let events = match agent.ask_isolated(question.clone(), images, CancelToken::none()) {
-            Ok(events) => events,
-            Err(error) => return self.notify(Notice::error(error.to_string())),
+        let Some(client) = &self.session_client else {
+            return;
         };
-        let (modal_tx, modal_rx) = flume::bounded(64);
-        self.btw_modal.open(&question, modal_rx);
-        smol::spawn(async move {
-            while let Ok(event) = events.recv_async().await {
-                let event = match event {
-                    IsolatedTurnEvent::TextDelta(text) | IsolatedTurnEvent::ThinkingDelta(text) => {
-                        BtwEvent::TextDelta(text)
-                    }
-                    IsolatedTurnEvent::Discard => BtwEvent::Discard,
-                    IsolatedTurnEvent::Done | IsolatedTurnEvent::Cancelled => BtwEvent::Done,
-                    IsolatedTurnEvent::Error(error) => BtwEvent::Error(error),
-                };
-                let terminal = matches!(event, BtwEvent::Done | BtwEvent::Error(_));
-                if modal_tx.send_async(event).await.is_err() || terminal {
-                    break;
-                }
-            }
-        })
-        .detach();
+        match client.ask_aside(agent, incarnation, question.clone(), images) {
+            Ok(news) => self.btw_modal.open(&question, news),
+            Err(error) => self.notify(Notice::error(error)),
+        }
     }
 }
