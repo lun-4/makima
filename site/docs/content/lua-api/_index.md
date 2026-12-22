@@ -8004,6 +8004,34 @@ local ok, err = makima.ui.post(ctx, "review found 3 issues", {
 
 ---
 
+### `makima.ui.call_label()` {#makima-ui-call_label}
+
+```lua
+makima.ui.call_label({tool}, {status})
+```
+
+Returns the spans that open a row for a tool call, the way the transcript
+opens its own. Use it when your tool runs other tools and lists them:
+the label is drawn as a chip in the color of the status, and a running
+call gets the live spinner. Append your own spans after it.
+
+**Parameters:**
+
+- `{tool}` (`string`) Name of the tool.
+- `{status}` (`string`) `"pending"`, `"running"`, `"success"` or `"error"`.
+
+**Returns:** (`table`) A line of spans for a buffer.
+
+**Example:**
+
+```lua
+local line = makima.ui.call_label("bash", "running")
+line[#line + 1] = { "cargo test" }
+buf:line(line)
+```
+
+---
+
 ### `makima.ui.toast()` {#makima-ui-toast}
 
 ```lua

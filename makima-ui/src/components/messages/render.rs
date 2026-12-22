@@ -22,8 +22,10 @@ pub(super) struct RenderCursor {
 
 /// How a segment is drawn, besides its lines.
 #[derive(Clone, Copy, Default)]
-pub(super) struct Decor {
+pub(super) struct Decor<'a> {
     pub mark: Option<Mark>,
+    /// Line and span of the labels of nested calls.
+    pub child_labels: &'a [(usize, usize)],
     pub style: Option<Style>,
     pub highlight: bool,
 }
@@ -99,7 +101,7 @@ impl RenderCursor {
         self.y += visible_rows;
     }
 
-    pub fn render(&mut self, lines: &[Line<'static>], h: u16, decor: Decor, frame: &mut Frame) {
+    pub fn render(&mut self, lines: &[Line<'static>], h: u16, decor: Decor<'_>, frame: &mut Frame) {
         if self.skip >= h {
             self.skip -= h;
             return;
@@ -124,7 +126,12 @@ impl RenderCursor {
         frame.buffer_mut().set_style(gutter, base);
         if let Some(mark) = decor.mark {
             if let Some(line) = lines.first_mut() {
-                mark.paint_label(line);
+                mark.paint_label(line, 0);
+            }
+            for &(line_idx, label_idx) in decor.child_labels {
+                if let Some(line) = lines.get_mut(line_idx) {
+                    mark.paint_child(line, label_idx);
+                }
             }
             if self.skip == 0 {
                 frame.render_widget(mark.gutter(), gutter);

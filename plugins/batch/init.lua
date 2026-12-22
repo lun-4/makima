@@ -38,12 +38,6 @@ local RESETTLE_FMT = "batch: child %s settled twice (%s -> %s)"
 
 local STATUS = { PENDING = "pending", RUNNING = "running", SUCCESS = "success", ERROR = "error" }
 local TERMINAL = { [STATUS.SUCCESS] = true, [STATUS.ERROR] = true }
-local INDICATOR = {
-  [STATUS.PENDING] = { "○ ", "dim" },
-  [STATUS.RUNNING] = { "· ", "spinner" },
-  [STATUS.SUCCESS] = { "● ", "tool_success" },
-  [STATUS.ERROR] = { "● ", "tool_error" },
-}
 
 local description = string.format(
   [[Executes multiple independent tool calls concurrently to reduce round-trips.
@@ -203,8 +197,7 @@ local function append_separator(lines)
 end
 
 local function child_header_line(c)
-  local ind = INDICATOR[c.status]
-  local spans = { { ind[1], ind[2] }, { c.tool .. "> ", "tool_prefix" } }
+  local spans = makima.ui.call_label(c.tool, c.status)
   for _, s in ipairs(c.header or {}) do
     spans[#spans + 1] = s
   end

@@ -23,6 +23,7 @@ use crate::markdown::{should_truncate, text_to_lines, truncate_output, truncatio
 use makima_agent::{
     BufferSnapshot, InstructionBlock, PostLevel, SnapshotSpan, SpanStyle, ToolInput, ToolOutput,
 };
+use makima_lua::{CALL_DONE_GLYPH, CALL_LABEL_STYLE, LABEL_SEPARATOR, SPINNER_STYLE};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
@@ -34,8 +35,6 @@ pub struct RenderCtx<'a> {
     pub tool_output_lines: &'a ToolOutputLines,
 }
 
-pub const TOOL_INDICATOR: &str = "● ";
-pub(crate) const SPINNER_STYLE_NAME: &str = "spinner";
 pub(crate) const SPINNER_STYLE_PREFIX: &str = "spinner:";
 
 const CODE_OUTPUT_DIVIDER: &str = "────────────";
@@ -46,7 +45,6 @@ const UNNAMED_TOOL: &str = "?";
 const THINKING_EXPAND_HINT: &str = " (click to expand)";
 
 const THINKING_LABEL: &str = "thinking";
-pub(crate) const LABEL_SEPARATOR: &str = "> ";
 
 static ASSISTANT_PREFIX: OnceLock<Arc<str>> = OnceLock::new();
 static USER_PREFIX: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("you> "));
@@ -159,6 +157,8 @@ pub struct ToolLines {
     pub lines: Vec<Line<'static>>,
     pub highlight: Option<HighlightRequest>,
     pub spinner_lines: Vec<(usize, usize)>,
+    /// Line and span of every label in the live buffer, see [`CALL_LABEL_STYLE`].
+    pub child_labels: Vec<(usize, usize)>,
     /// Index of the first live-buffer snapshot line, recorded in the same
     /// pass that lays out `lines`, so click rows can never drift from them.
     pub snapshot_base: Option<usize>,
@@ -331,6 +331,7 @@ fn resolve_output<'a>(
 struct ToolLineBuilder {
     lines: Vec<Line<'static>>,
     spinner_lines: Vec<(usize, usize)>,
+    child_labels: Vec<(usize, usize)>,
     snapshot_base: Option<usize>,
     content_range: (usize, usize),
     width: u16,
@@ -351,6 +352,7 @@ impl ToolLineBuilder {
         Self {
             lines: Vec::new(),
             spinner_lines: Vec::new(),
+            child_labels: Vec::new(),
             snapshot_base: None,
             content_range: (0, 0),
             width,
@@ -472,6 +474,12 @@ impl ToolLineBuilder {
         self.lines.extend(lines);
         self.spinner_lines
             .extend(spinners.into_iter().map(|(line, span)| (base + line, span)));
+        let is_label = |span: &SnapshotSpan| matches!(&span.style, SpanStyle::Named(name) if name == CALL_LABEL_STYLE);
+        self.child_labels
+            .extend(snapshot.lines.iter().enumerate().filter_map(|(i, line)| {
+                let label = line.spans.iter().position(is_label)?;
+                Some((base + i, label))
+            }));
     }
 
     fn finish(self, input: Option<Arc<ToolInput>>, output: Option<Arc<ToolOutput>>) -> ToolLines {
@@ -480,6 +488,7 @@ impl ToolLineBuilder {
             lines: self.lines,
             highlight,
             spinner_lines: self.spinner_lines,
+            child_labels: self.child_labels,
             snapshot_base: self.snapshot_base,
             status: self.status,
             truncation: self.truncation,
@@ -507,12 +516,12 @@ fn bake_spans(
     mut on_spinner: impl FnMut(usize),
 ) {
     for span in src {
-        if matches!(&span.style, SpanStyle::Named(n) if n == SPINNER_STYLE_NAME) {
+        if matches!(&span.style, SpanStyle::Named(n) if n == SPINNER_STYLE) {
             let glyph = if status == ToolStatus::InProgress {
                 on_spinner(out.len());
                 spinner_frame
             } else {
-                TOOL_INDICATOR
+                CALL_DONE_GLYPH
             };
             out.push(Span::styled(glyph, status_style(status)));
         } else {
@@ -1177,7 +1186,7 @@ mod tests {
             },
             SnapshotSpan {
                 text: "· ".into(),
-                style: SpanStyle::Named(SPINNER_STYLE_NAME.into()),
+                style: SpanStyle::Named(SPINNER_STYLE.into()),
             },
         ]]);
         let msg = DisplayMessage {
@@ -1673,7 +1682,7 @@ mod tests {
                 },
                 SnapshotSpan {
                     text: "· ".into(),
-                    style: SpanStyle::Named(SPINNER_STYLE_NAME.into()),
+                    style: SpanStyle::Named(SPINNER_STYLE.into()),
                 },
             ],
         ]);
@@ -1693,7 +1702,7 @@ mod tests {
             },
             SnapshotSpan {
                 text: "· ".into(),
-                style: SpanStyle::Named(SPINNER_STYLE_NAME.into()),
+                style: SpanStyle::Named(SPINNER_STYLE.into()),
             },
         ]]);
         let tl = build_tool_lines(
@@ -1705,7 +1714,7 @@ mod tests {
         assert_eq!(tl.spinner_lines, vec![]);
         let body = tl.lines.get(1).expect("snapshot body line");
         let dot = body.spans.last().expect("baked dot span");
-        assert_eq!(dot.content.as_ref(), TOOL_INDICATOR);
+        assert_eq!(dot.content.as_ref(), CALL_DONE_GLYPH);
     }
 
     #[test]
@@ -1717,7 +1726,7 @@ mod tests {
             },
             SnapshotSpan {
                 text: "· ".into(),
-                style: SpanStyle::Named(SPINNER_STYLE_NAME.into()),
+                style: SpanStyle::Named(SPINNER_STYLE.into()),
             },
         ]]);
         let msg = DisplayMessage {
@@ -1734,6 +1743,6 @@ mod tests {
         assert_eq!(tl.spinner_lines, vec![]);
         let header_line = tl.lines.first().expect("header line");
         let dot = header_line.spans.last().expect("baked dot span");
-        assert_eq!(dot.content.as_ref(), TOOL_INDICATOR);
+        assert_eq!(dot.content.as_ref(), CALL_DONE_GLYPH);
     }
 }

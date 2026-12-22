@@ -377,6 +377,40 @@ fn tool_agent_link_only_on_header_row(linked: bool) {
     }
 }
 
+/// The body {tool}'s own plugin draws for a call that finished earlier.
+fn restored_body(
+    host: &PluginHost,
+    tool: &str,
+    input: Value,
+    output: &str,
+    state: Option<Value>,
+) -> BufferSnapshot {
+    let (tx, rx) = flume::unbounded();
+    let handle = host.event_handle();
+    handle.request_restore(
+        RestoreItem {
+            tool: tool.into(),
+            tool_use_id: "restored".into(),
+            output: output.into(),
+            input,
+            is_error: false,
+            tool_output_lines: ToolOutputLines::DEFAULT,
+            theme_gen: None,
+            clicks: Vec::new(),
+            state,
+            state_target: None,
+        },
+        EventSender::new(tx),
+    );
+    handle.wait_restore_complete_for_test();
+    rx.drain()
+        .find_map(|envelope| match envelope.event {
+            AgentEvent::ToolSnapshot { snapshot, .. } => Some(snapshot),
+            _ => None,
+        })
+        .expect("restore draws a body")
+}
+
 /// A table laid out wider than its body wraps its right border onto the next
 /// row. Draws the same call standalone and as a batch child, whose body is
 /// narrower.
@@ -398,31 +432,7 @@ fn task_markdown_table_fits_the_transcript(tool: &str) {
         .unwrap();
     }
     let top_border = |tool: &str, input: Value, output: &str, state: Option<Value>| {
-        let (tx, rx) = flume::unbounded();
-        let handle = host.event_handle();
-        handle.request_restore(
-            RestoreItem {
-                tool: tool.into(),
-                tool_use_id: TOOL_ID.into(),
-                output: output.into(),
-                input,
-                is_error: false,
-                tool_output_lines: ToolOutputLines::DEFAULT,
-                theme_gen: None,
-                clicks: Vec::new(),
-                state,
-                state_target: None,
-            },
-            EventSender::new(tx),
-        );
-        handle.wait_restore_complete_for_test();
-        let body = rx
-            .drain()
-            .find_map(|envelope| match envelope.event {
-                AgentEvent::ToolSnapshot { snapshot, .. } => Some(snapshot),
-                _ => None,
-            })
-            .expect("restore draws a body");
+        let body = restored_body(&host, tool, input, output, state);
         let mut panel = panel_with_tools(&[(TOOL_ID, BATCH_TOOL_NAME)]);
         panel.tool_snapshot(TOOL_ID, body, None);
         let text = buffer_text(&render(&mut panel, WIDTH, HEIGHT));
@@ -3353,4 +3363,56 @@ fn chip_glyphs_are_not_copied(powerline_arrows: bool) {
         line_text(&panel, 0),
         format!("{}hello", user_style().prefix)
     );
+}
+
+/// The batch plugin draws its children itself, so this runs the real one. A
+/// child wears its own status, even inside a batch that went another way.
+#[test]
+fn batch_children_get_chips_in_their_own_status_color() {
+    const TOOL_ID: &str = "t1";
+    let _guard = theme::theme_test_guard();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let source = BUNDLE.file(BATCH_TOOL_NAME, "init.lua").unwrap();
+    host.load_source(BATCH_TOOL_NAME, source).unwrap();
+    let theme = theme::current();
+    let children = [
+        ("one", "success", theme.tool_success),
+        ("two", "error", theme.tool_error),
+        // A child that never finished is restored as a failure.
+        ("three", "pending", theme.tool_error),
+    ];
+    let calls: Vec<_> = children
+        .iter()
+        .map(|(tool, ..)| json!({ "tool": tool, "parameters": {} }))
+        .collect();
+    let states: Vec<_> = children
+        .iter()
+        .map(|(tool, status, _)| json!({ "tool": tool, "status": status, "output": "out" }))
+        .collect();
+    let body = restored_body(
+        &host,
+        BATCH_TOOL_NAME,
+        json!({ "tool_calls": calls }),
+        "",
+        Some(json!({ "children": states })),
+    );
+    let mut panel = panel_with_tools(&[(TOOL_ID, BATCH_TOOL_NAME)]);
+    panel.tool_snapshot(TOOL_ID, body, None);
+    let terminal = render(&mut panel, 80, 24);
+
+    let buf = terminal.backend().buffer();
+    let text = buffer_text(&terminal);
+    for (tool, _, style) in children {
+        let color = style.fg.expect("a color");
+        let row = text
+            .lines()
+            .position(|row| row.contains(tool))
+            .expect(&text) as u16;
+        let label_end = GUTTER * 2 + tool.len() as u16;
+        for x in GUTTER..label_end {
+            assert_eq!(buf[(x, row)].bg, color, "{tool} (x={x})");
+        }
+        assert_eq!(buf[(label_end, row)].fg, color, "{tool} arrow");
+        assert!(line_text(&panel, row.into()).contains(&format!("{tool}> ")));
+    }
 }

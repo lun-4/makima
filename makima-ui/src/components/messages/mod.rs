@@ -1318,6 +1318,7 @@ impl MessagesPanel {
             };
             let decor = Decor {
                 mark,
+                child_labels: &seg.child_labels,
                 style,
                 highlight,
             };
