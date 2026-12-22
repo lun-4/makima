@@ -223,7 +223,24 @@ impl SessionWriter {
     }
 
     fn spawn(stall_after: Duration, initial_backoff: Duration, target: Target) -> Self {
-        let session_id = target.session.id;
+        let Target {
+            store,
+            state,
+            session,
+        } = target;
+        let (writer, actor) =
+            Self::unstarted(stall_after, initial_backoff, store, state, session.id);
+        thread::spawn(move || smol::block_on(actor.run(session)));
+        writer
+    }
+
+    fn unstarted(
+        stall_after: Duration,
+        initial_backoff: Duration,
+        store: Arc<dyn Store>,
+        state: Option<StateDir>,
+        session_id: MakimaId,
+    ) -> (Self, Actor) {
         let (tx, rx) = flume::unbounded();
         let status = Arc::new(Mutex::new(WriterStatus::default()));
         let journals = Arc::new(Mutex::new(Vec::new()));
@@ -231,8 +248,8 @@ impl SessionWriter {
             session_id,
             stall_after,
             initial_backoff,
-            store: Arc::clone(&target.store),
-            state: target.state,
+            store,
+            state,
             rx,
             status: Arc::clone(&status),
             journals: Arc::clone(&journals),
@@ -241,14 +258,14 @@ impl SessionWriter {
             next_seq: 0,
             head_unknown: false,
         };
-        thread::spawn(move || smol::block_on(actor.run(target.session)));
-        Self(Arc::new(WriterHandle {
+        let writer = Self(Arc::new(WriterHandle {
             session_id,
             tx,
             status,
             journals,
             publication_guard: Mutex::new(None),
-        }))
+        }));
+        (writer, actor)
     }
 
     pub fn bind_publication_guard(&self, guard: Option<SessionPublicationGuard>) {
@@ -549,7 +566,9 @@ impl Actor {
         !self.close_if_requested()
     }
 
-    /// A close discards whatever is still queued, wherever it sits.
+    /// A close discards whatever is still queued, wherever it sits. The queue
+    /// disconnects under the lock `enqueue` sends under: flume keeps what is
+    /// sent between a drain and a disconnect, and nobody would ever answer it.
     fn close_if_requested(&mut self) -> bool {
         let Some(index) = self
             .pending
@@ -561,7 +580,9 @@ impl Actor {
         let close = self.pending.remove(index).expect("close request");
         self.pending.clear();
         let mut status = self.status.lock_unpoisoned();
-        drop(self.rx.drain());
+        let rx = mem::replace(&mut self.rx, flume::bounded(0).1);
+        drop(rx.drain());
+        drop(rx);
         status.unsaved_records = 0;
         drop(status);
         let _ = close.reply.send(Ok(AppendAck {
