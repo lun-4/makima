@@ -573,7 +573,9 @@ async fn compact(
         }
     });
     let result = cancel.race(strategy.run(call)).await;
-    drop(watcher);
+    // Waits for an invalidation under way, whose closers would otherwise still
+    // run after the report.
+    watcher.cancel().await;
     if cancel.is_cancelled() {
         invocation.invalidate();
         return report(CompactionOutcome::Cancelled);
