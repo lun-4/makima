@@ -278,7 +278,13 @@ fn nested_calls_show_the_same_live_and_after_a_restart() {
     plugins.run(harness, session, |event_loop| {
         plugins.settle(event_loop);
         assert_eq!(outline(&event_loop.sessions[0].app.chats[0]), MIXED);
-        for text in ["passed", "no luck", "cannot nest", "provide at least"] {
+        for text in [
+            "3 tools",
+            "passed",
+            "no luck",
+            "cannot nest",
+            "provide at least",
+        ] {
             assert!(live.contains(text), "{live}");
             assert!(screen(event_loop).contains(text), "{}", screen(event_loop));
         }

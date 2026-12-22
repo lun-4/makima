@@ -814,6 +814,7 @@ fn task_wait_presentation_matches_standalone_restore(
     handle.request_restore(
         RestoreItem {
             state_target: None,
+            header_only: false,
             tool: Arc::from(TASK_WAIT_TOOL),
             tool_use_id: WAIT_TOOL_USE_ID.to_owned(),
             input,
@@ -891,6 +892,7 @@ fn task_send_presentation_shows_message_and_matches_restore(scenario: &str, fail
     handle.request_restore(
         RestoreItem {
             state_target: None,
+            header_only: false,
             tool: Arc::from(TASK_SEND_TOOL),
             tool_use_id: SEND_TOOL_USE_ID.to_owned(),
             input,
@@ -990,6 +992,7 @@ fn task_lifecycle_presentation_matches_restore(
     handle.request_restore(
         RestoreItem {
             state_target: None,
+            header_only: false,
             tool: Arc::from(tool),
             tool_use_id: LIFECYCLE_TOOL_USE_ID.to_owned(),
             input,
@@ -1051,6 +1054,7 @@ fn task_stop_links_only_a_resolved_task(known: bool) {
     handle.request_restore(
         RestoreItem {
             state_target: None,
+            header_only: false,
             tool: Arc::from(TASK_STOP_TOOL),
             tool_use_id: LIFECYCLE_TOOL_USE_ID.to_owned(),
             input,

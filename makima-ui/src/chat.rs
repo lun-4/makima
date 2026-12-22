@@ -1915,23 +1915,9 @@ mod tests {
         assert_eq!(item.input, serde_json::json!({ "q": "bash" }));
     }
 
-    #[test]
-    fn restore_item_for_skips_structured_outputs_rust_renders() {
-        let mut msg = tool_msg_with_input("edit");
-        msg.tool_output = Some(Arc::new(edit_output("/src/main.rs")));
-        assert!(
-            restore_item_for(
-                &msg,
-                ToolOutputLines::default(),
-                Some(RESTORE_THEME_GEN),
-                None
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn history_structured_output_produces_no_restore_item() {
+    #[test_case(edit_output("a"), true ; "rust_draws_a_diff")]
+    #[test_case(ToolOutput::Plain("edited a".into()), false ; "lua_draws_text")]
+    fn only_text_is_drawn_again_by_its_tool(output: ToolOutput, header_only: bool) {
         let msgs = tool_use_pair(
             "edit",
             serde_json::json!({"path": "a", "old_string": "x", "new_string": "y"}),
@@ -1939,13 +1925,10 @@ mod tests {
             false,
         );
         let mut outputs = empty_outputs();
-        outputs.insert_output("t1", edit_output("a"));
+        outputs.insert_output("t1", output);
         let (_, items) = history_to_display(&msgs, &outputs, &ToolOutputLines::default(), &[]);
-        assert!(items.is_empty(), "Rust owns Diff rendering on restore");
-
-        let (_, items) =
-            history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default(), &[]);
-        assert_eq!(items.len(), 1, "text-only history still restores via Lua");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].header_only, header_only);
     }
 
     #[test]

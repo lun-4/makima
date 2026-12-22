@@ -45,6 +45,8 @@ pub struct RestoreItem {
     /// Structured state the tool persisted alongside its output.
     pub state: Option<Value>,
     pub state_target: Option<makima_agent::AgentRef>,
+    /// The frontend draws the body itself, from the structured output.
+    pub header_only: bool,
 }
 
 pub(crate) struct ClickFallback {
@@ -52,6 +54,7 @@ pub(crate) struct ClickFallback {
     pub event_tx: makima_agent::EventSender,
 }
 
+#[derive(Default)]
 pub(crate) struct RestoreReply {
     pub body: Option<BufferSnapshot>,
     pub header: Option<BufferSnapshot>,
@@ -150,19 +153,40 @@ impl Drop for RestoreGuard {
     }
 }
 
+/// How the call of {item} looked. `None` when its tool is gone. A tool that has
+/// no `restore`, or declines, still gets its header back.
 pub(super) async fn restore_item(
     lua: &Lua,
     plugins: &PluginMap,
     item: RestoreItem,
 ) -> Option<RestoreReply> {
-    let (func, plugin_name) = {
+    let (restore, plugin) = {
         let plugins = plugins.borrow();
-        let (pname, tk) = plugins.iter().find_map(|(pname, owner)| {
-            owner.tools.get(&*item.tool).map(|tk| (pname.clone(), tk))
+        let (plugin, keys) = plugins.iter().find_map(|(plugin, owner)| {
+            owner
+                .tools
+                .get(&*item.tool)
+                .map(|keys| (plugin.clone(), keys))
         })?;
-        let key = tk.restore.as_ref()?;
-        (lua.registry_value::<Function>(key).ok()?, pname)
+        let restore = keys.restore.as_ref().filter(|_| !item.header_only);
+        (
+            restore.and_then(|key| lua.registry_value::<Function>(key).ok()),
+            plugin,
+        )
     };
+    let (tool, input) = (Arc::clone(&item.tool), item.input.clone());
+    let mut reply = match restore {
+        Some(restore) => run_restore(lua, restore, item).await.unwrap_or_default(),
+        None => RestoreReply::default(),
+    };
+    if reply.header.is_none() {
+        let header = compute_header(lua, plugins, &plugin, &tool, input).await;
+        reply.header = Some(header.into_snapshot());
+    }
+    Some(reply)
+}
+
+async fn run_restore(lua: &Lua, func: Function, item: RestoreItem) -> Option<RestoreReply> {
     let input_lua = json_to_lua(lua, &item.input).ok()?;
 
     let cell = TaskCell::new(
@@ -214,15 +238,7 @@ pub(super) async fn restore_item(
 
     drop(scope);
 
-    let mut reply = RestoreReply::from_lua(ret, lua).ok()?;
-    if reply.header.is_none() {
-        reply.header = Some(
-            compute_header(lua, plugins, &plugin_name, &item.tool, item.input)
-                .await
-                .into_snapshot(),
-        );
-    }
-    Some(reply)
+    RestoreReply::from_lua(ret, lua).ok()
 }
 
 /// Runs `makima.async.run` tasks queued during restore inline, so their

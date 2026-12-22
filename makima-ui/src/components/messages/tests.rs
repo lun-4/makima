@@ -409,6 +409,7 @@ fn restored_body(
             clicks: Vec::new(),
             state,
             state_target: None,
+            header_only: false,
         },
         EventSender::new(tx),
     );

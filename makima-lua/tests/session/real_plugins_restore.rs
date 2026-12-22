@@ -845,6 +845,7 @@ fn restore_as(
         host,
         makima_lua::RestoreItem {
             state_target: None,
+            header_only: false,
             tool: Arc::from(tool),
             tool_use_id: "restore_id".to_owned(),
             output: output.to_owned(),
@@ -897,6 +898,7 @@ fn restore_with_capped_grep(host: &PluginHost, tool: &str, output: &str) -> Rest
         host,
         makima_lua::RestoreItem {
             state_target: None,
+            header_only: false,
             tool: Arc::from(tool),
             tool_use_id: "restore_id".to_owned(),
             output: output.to_owned(),
@@ -1392,6 +1394,37 @@ fn multiedit_restore_shows_full_numbered_diff() {
         !text.contains("3 + n1"),
         "added lines get a blank gutter: {text}"
     );
+}
+
+/// Rust draws the diff, and a batch has only its calls to show, but both say in
+/// their header what they were asked to do.
+#[test_case::test_case("edit", json!({ "path": "src/a.rs", "old_string": "a", "new_string": "b" }), true, "src/a.rs"; "structured_output")]
+#[test_case::test_case("batch", json!({ "tool_calls": [{ "tool": "read", "path": "a" }] }), false, "1 tools"; "no_restore_function")]
+fn restore_without_a_body_keeps_the_header(
+    tool: &str,
+    input: Value,
+    header_only: bool,
+    header: &str,
+) {
+    let host = PluginHost::with_all_builtins(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let restored = restore_item(
+        &host,
+        makima_lua::RestoreItem {
+            state_target: None,
+            header_only,
+            tool: Arc::from(tool),
+            tool_use_id: "restore_id".to_owned(),
+            output: "done".to_owned(),
+            input,
+            is_error: false,
+            tool_output_lines: view_lines(),
+            theme_gen: None,
+            clicks: Vec::new(),
+            state: None,
+        },
+    );
+    assert_eq!(restored.body, "");
+    assert_eq!(restored.header, header);
 }
 
 const INDEX_TOOL: &str = "index";

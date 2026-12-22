@@ -454,6 +454,7 @@ fn start_and_restore_read_only_migrate_copies_of_captured_target() {
                 clicks: Vec::new(),
                 state: None,
                 state_target: captured,
+                header_only: false,
             },
             EventSender::new(tx),
         );

@@ -924,7 +924,8 @@ impl MessagesPanel {
                 .entry(tool_id.to_owned())
                 .or_default()
                 .push(buf_row);
-            let item = self.lua_restore_item(tool_id).map(|mut item| {
+            let item = self.lua_restore_item(tool_id);
+            let item = item.filter(|item| !item.header_only).map(|mut item| {
                 item.clicks = self.lua_clicks[tool_id].clone();
                 item
             });

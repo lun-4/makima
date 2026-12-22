@@ -205,6 +205,7 @@ fn restore_snapshot_text(
     handle.request_restore(
         makima_lua::RestoreItem {
             state_target: None,
+            header_only: false,
             tool: Arc::from(tool),
             tool_use_id: "restore_id".to_owned(),
             output: "ok".to_owned(),
@@ -676,6 +677,7 @@ fn restore_tool_async_ordering_and_delivery() {
 
     let bash_item = |id: &str| makima_lua::RestoreItem {
         state_target: None,
+        header_only: false,
         tool: Arc::from("bash"),
         tool_use_id: id.to_owned(),
         output: "tool bash timed out after 1s".to_owned(),
@@ -688,6 +690,7 @@ fn restore_tool_async_ordering_and_delivery() {
     };
     let unknown_item = makima_lua::RestoreItem {
         state_target: None,
+        header_only: false,
         tool: Arc::from("definitely_not_a_tool"),
         tool_use_id: "unknown_id".to_owned(),
         output: "ignored".to_owned(),
@@ -756,6 +759,7 @@ fn restore_rebuilds_body_from_input_content(
     handle.request_restore(
         makima_lua::RestoreItem {
             state_target: None,
+            header_only: false,
             tool: Arc::from(tool),
             tool_use_id: "restore_id".to_owned(),
             output: summary.to_owned(),

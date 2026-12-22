@@ -171,6 +171,7 @@ fn barrier(host: &PluginHost) {
 fn warm_restore_item(id: &str, clicks: Vec<usize>) -> makima_lua::RestoreItem {
     makima_lua::RestoreItem {
         state_target: None,
+        header_only: false,
         tool: Arc::from(WARM_TOOL_NAME),
         tool_use_id: id.to_owned(),
         output: "done".to_owned(),

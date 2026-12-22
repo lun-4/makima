@@ -558,6 +558,7 @@ fn restore_snapshot(
     eh.request_restore(
         makima_lua::RestoreItem {
             state_target: None,
+            header_only: false,
             tool: Arc::from("code_execution"),
             tool_use_id: SCRIPT_TOOL_ID.into(),
             output: output.into(),

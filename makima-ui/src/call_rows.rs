@@ -230,8 +230,8 @@ fn collect_restore_items(
     }
 }
 
-/// `None` for a call that Rust draws from its structured output, with more
-/// fidelity than the text view of its tool, and for one with nothing to draw.
+/// `None` for a call with nothing to draw. Rust draws a structured output, with
+/// more fidelity than the text view of its tool, so just the header is missing.
 pub(crate) fn restore_item_for(
     msg: &DisplayMessage,
     tool_output_lines: ToolOutputLines,
@@ -246,9 +246,6 @@ pub(crate) fn restore_item_for(
     }
     let input = msg.tool_raw_input.as_deref()?;
     let stored = msg.tool_output.as_deref()?;
-    if stored.structured_display_text().is_some() {
-        return None;
-    }
     Some(makima_lua::RestoreItem {
         tool: Arc::clone(&role.name),
         tool_use_id: role.id.clone(),
@@ -260,5 +257,6 @@ pub(crate) fn restore_item_for(
         clicks: Vec::new(),
         state: stored.state().cloned(),
         state_target,
+        header_only: stored.structured_display_text().is_some(),
     })
 }
