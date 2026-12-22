@@ -219,6 +219,12 @@ fn segments(over_tasks: bool) -> BarEntry {
     entry
 }
 
+/// How soon the app owes a frame. Its whole cadence also covers the command
+/// matcher, which can still be running after a tick and owes none.
+fn owed_frame(app: &App) -> Option<Duration> {
+    app.cadence().paint()
+}
+
 fn click_top_row(app: &mut App, x: u16) {
     render_app(app, FRAME_WIDTH, FRAME_HEIGHT);
     for kind in [MouseEventKind::Down, MouseEventKind::Up] {
@@ -376,12 +382,16 @@ fn spinner_claims_cadence_only_when_visible() {
         vec![spinner(BarScope::Agent(AgentId::generate()))],
     );
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
-    assert_eq!(app.cadence(), Cadence::IDLE, "another chat's spinner");
+    assert_eq!(
+        owed_frame(&app),
+        Cadence::IDLE.paint(),
+        "another chat's spinner"
+    );
 
     writer.publish(vec![spinner(BarScope::Agent(root))]);
     assert_eq!(app.tick(), Dirty::YES, "{OWED}");
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
-    assert_eq!(app.cadence(), Cadence::SPINNER);
+    assert_eq!(owed_frame(&app), Cadence::SPINNER.paint());
 
     let mut provider_scoped = spinner(BarScope::Global);
     provider_scoped.item.provider_scoped = true;
@@ -389,10 +399,14 @@ fn spinner_claims_cadence_only_when_visible() {
     assert_eq!(app.tick(), Dirty::YES, "{OWED}");
     app.suppress_provider_items.store(true, Ordering::Release);
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
-    assert_eq!(app.cadence(), Cadence::IDLE, "a suppressed spinner");
+    assert_eq!(
+        owed_frame(&app),
+        Cadence::IDLE.paint(),
+        "a suppressed spinner"
+    );
     app.suppress_provider_items.store(false, Ordering::Release);
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
-    assert_eq!(app.cadence(), Cadence::SPINNER);
+    assert_eq!(owed_frame(&app), Cadence::SPINNER.paint());
 }
 
 /// A spinner the frame leaves out, hidden by the fit or in a top bar
@@ -410,7 +424,7 @@ fn hidden_spinner_requests_no_frames(bar: BarRow, height: u16) {
     render_app(&mut app, FRAME_WIDTH, height);
     assert_eq!(app.bar_item_rect(PLAIN), None, "the spinner is left out");
     assert!(app.bar_item_rect(CLICKABLE).is_some(), "the fill shows");
-    assert_eq!(app.cadence(), Cadence::IDLE);
+    assert_eq!(owed_frame(&app), Cadence::IDLE.paint());
 }
 
 /// A spinner in the `shorter` contents turns while the bar shows them.
@@ -423,7 +437,7 @@ fn spinner_in_shorter_contents_turns_only_when_shown(width: u16, expected: Caden
     show_bar(&mut app, vec![busy]);
 
     render_app(&mut app, width, FRAME_HEIGHT);
-    assert_eq!(app.cadence(), expected);
+    assert_eq!(owed_frame(&app), expected.paint());
 }
 
 #[test]
@@ -431,7 +445,7 @@ fn idle_bar_requests_no_frames() {
     let mut app = app_without_splash();
     show_bar(&mut app, vec![entry(PLAIN, GLOBAL_TEXT, BarScope::Global)]);
     assert!(bottom_row(&mut app).contains(GLOBAL_TEXT));
-    assert_eq!(app.cadence(), Cadence::IDLE);
+    assert_eq!(owed_frame(&app), Cadence::IDLE.paint());
     assert_eq!(app.tick(), Dirty::NO, "{QUIET}");
 }
 
