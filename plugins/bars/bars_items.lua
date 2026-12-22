@@ -220,7 +220,7 @@ function M.breadcrumb(session, agents)
     return nil, nil
   end
   local shown = session.displayed_agent
-  local lit = #ancestors > 0 and open.agent == shown
+  local lit = open.agent == shown
   local current = item("current", { segment(open, open.name, lit) })
   current.shorter = {}
   for width = makima.ui.display_width(open.name) - 1, MIN_CURRENT, -1 do

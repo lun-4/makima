@@ -710,6 +710,7 @@ fn breadcrumb_segments_switch_chats() {
             assert_eq!(state(event_loop), (false, 0));
             assert_eq!(event_loop.sessions[0].app.active_chat, 0);
             assert!(!row(&buffer, 0).contains(&child_name));
+            assert_eq!(lit(&buffer), MAIN_NAME);
         },
     );
 }
