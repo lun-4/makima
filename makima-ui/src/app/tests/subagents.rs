@@ -529,6 +529,21 @@ fn subagent_end_adds_a_row_only_on_failure(
     assert_eq!(row.snippet, expected_text);
 }
 
+/// The row shows the reply on one line: a line break takes a column when
+/// measured but none when drawn.
+#[test_case("\n\n## Findings\n\tThe parser", "x ## Findings The parser".into() ; "line_breaks")]
+#[test_case(&"\na".repeat(100), format!("x {}…", "a ".repeat(31)) ; "cut")]
+fn task_snippet_is_one_line(reply: &str, expected: String) {
+    let mut app = app_with_subagent();
+    app.update(subagent_msg(
+        AgentEvent::TextDelta { text: reply.into() },
+        TASK_ID,
+        None,
+    ));
+    app.chats[1].flush();
+    assert_eq!(app.task_entries()[1].snippet, expected);
+}
+
 #[test_case(error_app  as fn(&mut App) ; "error")]
 #[test_case(cancel_app as fn(&mut App) ; "cancel")]
 fn subagent_already_done_not_double_marked(terminate: fn(&mut App)) {

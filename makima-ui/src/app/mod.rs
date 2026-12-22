@@ -345,8 +345,12 @@ impl PickerItem for TaskEntry {
     }
 }
 
+/// {text} on one line, cut to `SNIPPET_CHARS`. Each word takes at least one of
+/// them, so a long reply is not read past that many words.
 fn truncate_snippet(text: &str) -> String {
-    let mut chars = text.chars();
+    let words: Vec<&str> = text.split_whitespace().take(SNIPPET_CHARS).collect();
+    let line = words.join(" ");
+    let mut chars = line.chars();
     let truncated: String = chars.by_ref().take(SNIPPET_CHARS).collect();
     if chars.next().is_some() {
         format!("{truncated}…")
