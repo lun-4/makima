@@ -1,4 +1,5 @@
 use crate::BUNDLE;
+use std::collections::HashSet;
 use std::fmt::Display;
 use std::io::{self, BufRead, ErrorKind, IsTerminal, Write};
 use std::path::Path;
@@ -319,15 +320,42 @@ pub fn models(
     let (_host, providers, config) =
         provider_host(cwd, no_plugins, no_jit, trust_mode, ModelTiers::default())?;
 
-    smol::block_on(providers.fetch_all(refresh, |batch| {
-        for warning in batch.warnings {
-            eprintln!("warning: {warning}");
-        }
-    }));
-    let listed = providers.listed_models(&config.provider.model_policy);
-    print_lines(&mut io::stdout(), listed)
-        .map(drop)
+    let policy = &config.provider.model_policy;
+    smol::block_on(print_models(&providers, policy, refresh, &mut io::stdout()))
         .context("print models")
+}
+
+/// Writes each provider's listed models to {out} as soon as the provider has
+/// answered and is known to be logged in, so one that is slow or down holds
+/// back only its own.
+async fn print_models(
+    providers: &ProviderRegistry,
+    policy: &ModelPolicy,
+    refresh: bool,
+    out: &mut (impl Write + Send),
+) -> io::Result<()> {
+    let mut unprinted = HashSet::new();
+    let mut reading = Ok(true);
+    providers
+        .fetch_all(refresh, |batch| {
+            for warning in batch.warnings {
+                eprintln!("warning: {warning}");
+            }
+            if batch.answered {
+                unprinted.insert(Arc::clone(&batch.provider));
+            }
+            if !matches!(reading, Ok(true)) || !unprinted.contains(&batch.provider) {
+                return;
+            }
+            let mut listed = providers.listed_models(policy);
+            listed.retain(|model| model.provider == batch.provider);
+            if !listed.is_empty() {
+                unprinted.remove(&batch.provider);
+                reading = print_lines(out, listed);
+            }
+        })
+        .await;
+    reading.map(drop)
 }
 
 /// Writes each of `lines` to `out`. False once the reader went away, as
@@ -572,12 +600,16 @@ mod tests {
     use super::*;
     use makima_lua::test_support::InMemoryFs;
     use makima_lua::test_support::PluginHostTestExt;
+    use makima_lua::test_support::offline_registry;
+    use makima_providers::ModelInfo;
     use makima_providers::login::ChoiceOption;
+    use makima_providers::test_util::{FakeAuth, unchecked_registry};
     use makima_storage::auth::{load_credentials, save_credentials};
     use makima_storage::sessions::SessionSummary;
     use serde_json::json;
     use std::collections::BTreeSet;
     use std::io::Cursor;
+    use std::sync::Mutex;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -618,6 +650,60 @@ mod tests {
         let printed = print_lines(&mut out, LINES);
         assert_eq!(out.written, b"a/one\n");
         printed
+    }
+
+    /// Logs a provider in only once something was written.
+    struct ReleasesOnWrite {
+        written: Vec<u8>,
+        auth: FakeAuth,
+    }
+
+    impl Write for ReleasesOnWrite {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.auth.release();
+            self.written.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The slow provider is registered first and answers only after the
+    /// other one's models were written.
+    #[test]
+    fn slow_provider_holds_back_only_its_own_models() {
+        let slow = FakeAuth::new(AuthState::Saved);
+        slow.hold();
+        let models = || vec![ModelInfo::id_only("model".into())];
+        let providers = unchecked_registry(
+            vec![
+                ("slow", slow.clone(), models()),
+                ("logged-out", FakeAuth::new(AuthState::Missing), models()),
+                ("quick", FakeAuth::new(AuthState::Saved), models()),
+            ],
+            ModelTiers::default(),
+        );
+        let mut out = ReleasesOnWrite {
+            written: Vec::new(),
+            auth: slow,
+        };
+        let policy = ModelPolicy::default();
+        smol::block_on(print_models(&providers, &policy, false, &mut out)).unwrap();
+        assert_eq!(out.written, b"quick/model\nslow/model\n");
+    }
+
+    /// The provider is already known to be logged in, so both its check and
+    /// its discovery land with models to list.
+    #[test]
+    fn discovered_models_print_once() {
+        let models = Arc::new(Mutex::new(vec![ModelInfo::id_only("curated".into())]));
+        let providers = offline_registry("discovering", Arc::clone(&models));
+        *models.lock().unwrap() = vec![ModelInfo::id_only("discovered".into())];
+        let mut out = Vec::new();
+        let policy = ModelPolicy::default();
+        smol::block_on(print_models(&providers, &policy, false, &mut out)).unwrap();
+        assert_eq!(out, b"discovering/discovered\n");
     }
 
     /// `storage serve` logs by the user's storage settings from the global
