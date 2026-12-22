@@ -19,6 +19,7 @@ mod runtime;
 pub mod session_snapshot;
 mod splash;
 pub mod ui_sink;
+mod wire;
 
 pub use api::keymap::{KeymapEntry, KeymapReader, KeymapSnapshot, normalize_key};
 pub use api::options::{OptionSpec, OptionType, PluginOptionSpecs};
@@ -53,6 +54,7 @@ pub use runtime::{CommandArgumentContext, CommandArgumentLifecycle, RestoreItem,
 pub use splash::{
     SPLASH_PULL_TIMEOUT, SplashFrame, SplashPull, SplashRow, SplashStyle, VersionInfo,
 };
+pub use wire::Loopback;
 
 pub use api::completion::{
     ActiveAtToken, AtToken, AtTokenStatus, CompletionCtx, ItemSpec, active_at_token,

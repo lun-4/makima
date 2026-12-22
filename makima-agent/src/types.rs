@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use event_listener::Event;
+use event_listener::{Event, EventListener};
 use flume::{Receiver, Sender, TrySendError};
 use makima_config::ToolKey;
 use makima_domain::add_cost;
@@ -1024,6 +1024,7 @@ pub struct SharedBuf {
     committed: Mutex<Arc<Vec<SnapshotLine>>>,
     dirty: AtomicBool,
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    changed: Event,
     /// Opaque click handler owned by the Lua layer. It lives on the buffer
     /// itself, not on any one handle, so every handle wrapping this buf,
     /// even a foreign wrapper in another task, reaches the same handler.
@@ -1037,6 +1038,7 @@ impl SharedBuf {
             committed: Mutex::new(Arc::new(Vec::new())),
             dirty: AtomicBool::new(false),
             on_change: Mutex::new(None),
+            changed: Event::new(),
             click: Mutex::new(None),
             notifying: AtomicBool::new(false),
         }
@@ -1068,7 +1070,15 @@ impl SharedBuf {
         *self.on_change.lock_unpoisoned() = None;
     }
 
+    /// Wakes on the next change. Listen before `read_if_dirty`, so a change
+    /// between the two is not missed. Unlike `set_on_change`, which plugins
+    /// use, any number of tasks may listen.
+    pub fn changed(&self) -> EventListener {
+        self.changed.listen()
+    }
+
     fn notify_change(&self) {
+        self.changed.notify(usize::MAX);
         if self.notifying.swap(true, Ordering::AcqRel) {
             return;
         }

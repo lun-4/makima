@@ -17,8 +17,8 @@ use makima_config::project::{self, ProjectDecision, TrustAnswer};
 use makima_config::{Config, ProjectConfig, load_env_files};
 use makima_domain::Timeouts;
 use makima_domain::id::MakimaId;
-use makima_lua::PluginHost;
 use makima_lua::ui_sink::{HeadlessUi, HostUi};
+use makima_lua::{Loopback, PluginHost};
 use makima_providers::model::{Model, ModelTier};
 use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::StateDir;
@@ -404,6 +404,8 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     let mut warnings = startup_warnings;
     let mut teardown = Teardown::default();
     loop {
+        let ui_wire = Loopback::spawn(stack.plugin_host.ui_action_rx())
+            .context("start the UI's worker protocol loopback")?;
         let outcome = makima_ui::run(
             makima_ui::EventLoopParams {
                 cwd: cwd.clone(),
@@ -432,7 +434,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                 hint_reader: stack.plugin_host.hint_reader(),
                 bar_reader: stack.plugin_host.bar_reader(),
                 toast_reader: stack.plugin_host.attach_toast_renderer(),
-                ui_action_rx: stack.plugin_host.ui_action_rx(),
+                ui_action_rx: ui_wire.actions(),
                 lua_event_handle: stack.plugin_host.event_handle(),
                 model_policy: Arc::new(stack.config.provider.model_policy.clone()),
                 providers: Arc::clone(&stack.providers),
@@ -446,6 +448,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
             initial_prompt.take(),
         )
         .context("run UI")?;
+        drop(ui_wire);
 
         match outcome {
             RunOutcome::Exit { session, code } => {
