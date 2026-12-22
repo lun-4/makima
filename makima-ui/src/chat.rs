@@ -65,7 +65,7 @@ struct CompactionRow {
 
 fn compaction_row_event(id: String, header: String) -> ToolStartEvent {
     ToolStartEvent {
-        id,
+        call: id.into(),
         tool: Arc::from(COMPACTION_TOOL),
         summary: header,
         render_header: None,
@@ -185,7 +185,9 @@ impl Chat {
                 self.messages_panel.clear_prompt_progress();
                 self.messages_panel.text_delta(&text);
             }
-            AgentEvent::ToolPending { id, name } => self.messages_panel.tool_pending(id, &name),
+            AgentEvent::ToolPending { call, name } => {
+                self.messages_panel.tool_pending(call.id, &name)
+            }
             AgentEvent::ToolStart(e) => self.messages_panel.tool_start(*e),
             AgentEvent::ToolExecutionStart { .. } => {}
             AgentEvent::ToolDone(e) => {
@@ -281,20 +283,21 @@ impl Chat {
                 return ChatEventResult::AuthRequired { ask };
             }
             AgentEvent::ToolSnapshot {
-                id,
+                call,
                 snapshot,
                 theme_gen,
             } => {
-                self.messages_panel.tool_snapshot(&id, snapshot, theme_gen);
+                self.messages_panel
+                    .tool_snapshot(&call.id, snapshot, theme_gen);
             }
             AgentEvent::ToolHeaderSnapshot {
-                id,
+                call,
                 snapshot,
                 theme_gen,
                 agent,
             } => {
                 self.messages_panel.tool_header_snapshot(
-                    &id,
+                    &call.id,
                     snapshot,
                     theme_gen,
                     parse_agent_link(agent.as_deref()),
@@ -309,18 +312,17 @@ impl Chat {
                     ));
                 }
             }
-            AgentEvent::BackgroundDone(e) => self.messages_panel.tool_done(*e),
             AgentEvent::SubagentHistory { .. }
             | AgentEvent::SubagentClosed
             | AgentEvent::ToolMoved { .. }
             | AgentEvent::Post(_)
             | AgentEvent::StreamClosed => {}
-            AgentEvent::LiveToolBuf { id, body } => {
-                self.messages_panel.register_live_buf(id, body);
+            AgentEvent::LiveToolBuf { call, body } => {
+                self.messages_panel.register_live_buf(call.id, body);
             }
-            AgentEvent::ToolAgentLink { id, agent } => {
+            AgentEvent::ToolAgentLink { call, agent } => {
                 if let Some(link) = parse_agent_link(Some(&agent)) {
-                    self.messages_panel.tool_agent_link(&id, link);
+                    self.messages_panel.tool_agent_link(&call.id, link);
                 }
             }
             AgentEvent::PromptProgress {
@@ -609,13 +611,9 @@ impl Chat {
         self.messages_panel
             .tool_start(compaction_row_event(id.clone(), header));
         self.messages_panel.tool_done(ToolDoneEvent {
-            id,
-            tool: Arc::from(COMPACTION_TOOL),
             output: ToolOutput::Markdown(summary.unwrap_or_default().into()),
             is_error: status != CompactionStatus::Completed,
-            annotation: None,
-            written_path: None,
-            run: None,
+            ..ToolDoneEvent::failed(id, Arc::from(COMPACTION_TOOL), "")
         });
     }
 
@@ -1359,7 +1357,7 @@ mod tests {
 
     fn tool_start(id: &str, tool: &str) -> AgentEvent {
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: id.into(),
+            call: id.into(),
             tool: tool.into(),
             summary: String::new(),
             annotation: None,
@@ -1381,13 +1379,14 @@ mod tests {
         written_path: Option<String>,
     ) -> AgentEvent {
         AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-            id: id.into(),
+            call: id.into(),
             tool: tool.into(),
             output,
             is_error: false,
             annotation: None,
             written_path,
             run: None,
+            answers: Default::default(),
         }))
     }
 

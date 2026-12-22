@@ -938,7 +938,7 @@ fn subagent_msg_with_model(event: AgentEvent, parent_id: &str, name: &str, model
 
 fn tool_start(id: &str, tool: &str) -> AgentEvent {
     AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: id.into(),
+        call: id.into(),
         tool: tool.into(),
         summary: id.into(),
         annotation: None,
@@ -1278,13 +1278,14 @@ fn sub_usage_text() -> String {
 
 fn finish_subagent(app: &mut App, id: &str, is_error: bool) {
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: id.into(),
+        call: id.into(),
         tool: TASK_SPAWN_TOOL_NAME.into(),
         output: ToolOutput::Plain("result".into()),
         is_error,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     }))));
 }
 
@@ -2210,13 +2211,14 @@ fn plan_app() -> App {
     makima_agent::plan_state::set_written(&root, Path::new("test-plan.md"), true).unwrap();
     app.state.plan = PlanState::Drafting(PathBuf::from("test-plan.md"));
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "write".into(),
         output: ToolOutput::Plain("wrote 42 bytes to test-plan.md".into()),
         is_error: false,
         annotation: None,
         written_path: Some("test-plan.md".into()),
         run: None,
+        answers: Default::default(),
     }))));
     app.update(done_event());
     app
@@ -2241,13 +2243,14 @@ fn rendered_plan_rows(app: &mut App) -> Vec<String> {
 
 fn rewrite_plan(app: &mut App) {
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: "t2".into(),
+        call: "t2".into(),
         tool: "write".into(),
         output: ToolOutput::Plain("wrote 99 bytes to test-plan.md".into()),
         is_error: false,
         annotation: None,
         written_path: Some("test-plan.md".into()),
         run: None,
+        answers: Default::default(),
     }))));
 }
 
@@ -2682,8 +2685,10 @@ const BELL_TOOL_NAME: &str = "bash";
 
 fn permission_request_event(ask: AnswerKey) -> AgentEvent {
     AgentEvent::PermissionRequest {
-        id: "perm-1".into(),
+        call: "perm-1".into(),
         ask,
+        called: BELL_TOOL_NAME.into(),
+        input: Default::default(),
         tool: makima_config::ToolKey::native(BELL_TOOL_NAME),
         scopes: vec!["execute".into()],
     }

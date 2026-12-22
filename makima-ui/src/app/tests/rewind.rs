@@ -7,7 +7,7 @@ fn double_esc_cancels_flushes_and_fails_tools() {
         text: "partial".into(),
     }));
     app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "bash".into(),
         summary: "running".into(),
         annotation: None,

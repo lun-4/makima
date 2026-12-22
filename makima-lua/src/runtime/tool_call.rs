@@ -5,7 +5,7 @@ use super::task::{
     DelegatedTool, KillReason, LiveTasks, TaskCell, TaskHandle, TaskScope, WarmTool, WarmTools,
     fire_cancel_hooks, lock_cell, resolve_root_buf, run_callback, with_jobs,
 };
-use super::{CANCELLED_MSG, DISPATCH_POLL_INTERVAL, HANDLER_TIMEOUT_MSG, LiveCtx, WARM_TOOL_CAP};
+use super::{CANCELLED_MSG, DISPATCH_POLL_INTERVAL, HANDLER_TIMEOUT_MSG, WARM_TOOL_CAP};
 use crate::api::r#fn::{JobOwner, deliver_job_event};
 use crate::api::tool::ToolCallReply;
 use crate::api::ui::buf::BufHandle;
@@ -15,7 +15,7 @@ use crate::api::util::lua_serde::into_lua_serde;
 use makima_agent::cancel::CancelToken;
 use makima_agent::tools::offload::OutputLimits;
 use makima_agent::tools::{HeaderResult, ToolLive};
-use makima_agent::{SnapshotLine, SnapshotSpan, SpanStyle};
+use makima_agent::{CallFeed, SnapshotLine, SnapshotSpan, SpanStyle};
 use makima_domain::id::MakimaId;
 use mlua::{Function, Lua, RegistryKey, Value as LuaValue};
 use serde::Serialize;
@@ -350,7 +350,7 @@ pub(super) async fn run_tool_start(
     func: Function,
     tool: &str,
     input: Value,
-    live: LiveCtx,
+    live: Arc<CallFeed>,
     mut ctx: Box<LuaCtx>,
 ) {
     let mut cell = TaskCell::new(ctx.cancel.clone(), None, Some(live));
@@ -378,7 +378,7 @@ pub(super) async fn run_tool_call(
     input: Value,
     mut ctx: Box<LuaCtx>,
     worker_cancel: CancelToken,
-    live: Option<LiveCtx>,
+    live: Option<Arc<CallFeed>>,
     live_tasks: LiveTasks,
     warm_tools: WarmTools,
     plugins: PluginMap,
@@ -418,7 +418,7 @@ pub(super) async fn run_tool_call(
     let output_limits = OutputLimits::from_config(&agent.config);
     let live_sink = ctx.agent().and_then(|agent| agent.live_sink.clone());
     let managed_turn = ctx.agent().and_then(|agent| agent.managed_turn.clone());
-    let live_id = live.as_ref().map(|l| l.tool_use_id.clone());
+    let live_id = live.as_ref().map(|live| live.call().id.clone());
     let mut cell = TaskCell::new(cancel.clone(), None, live);
     *cell.deadline.get_mut() = agent.deadline.clone();
     cell.worker_cancel = Some(worker_cancel);
@@ -457,10 +457,7 @@ pub(super) async fn run_tool_call(
                 };
                 if let Some(buf) = resolve_root_buf(&handle) {
                     if let Some(live) = live {
-                        let _ = live.event_tx.send(makima_agent::AgentEvent::LiveToolBuf {
-                            id: live.tool_use_id.clone(),
-                            body: Arc::clone(&buf),
-                        });
+                        live.show_body(Arc::clone(&buf));
                     }
                     if let Some(sink) = sink {
                         let _ = sink.send(ToolLive::Buf(buf));

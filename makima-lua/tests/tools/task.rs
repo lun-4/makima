@@ -690,21 +690,21 @@ fn tool_snapshots(rx: &flume::Receiver<Envelope>, tool_use_id: &str) -> ToolView
     let mut link = None;
     for env in rx.drain() {
         match env.event {
-            AgentEvent::ToolSnapshot { id, snapshot, .. } => {
-                assert_eq!(id, tool_use_id);
+            AgentEvent::ToolSnapshot { call, snapshot, .. } => {
+                assert_eq!(call.id, tool_use_id);
                 body = Some(snapshot);
             }
-            AgentEvent::LiveToolBuf { id, body } => {
-                assert_eq!(id, tool_use_id);
+            AgentEvent::LiveToolBuf { call, body } => {
+                assert_eq!(call.id, tool_use_id);
                 live_body = Some(body);
             }
             AgentEvent::ToolHeaderSnapshot {
-                id,
+                call,
                 snapshot,
                 agent,
                 ..
             } => {
-                assert_eq!(id, tool_use_id);
+                assert_eq!(call.id, tool_use_id);
                 header = Some(snapshot);
                 link = agent;
             }
@@ -2196,6 +2196,7 @@ fn task_wait_same_turn_includes_later_send(explicit_turn: bool, cancel_wait: boo
         wait_ctx.event_tx = EventSender::new(wait_tx);
         wait_ctx.call = Some(makima_agent::tools::test_support::stub_call(
             WAIT_TOOL_USE_ID,
+            &wait_ctx.event_tx,
         ));
         let wait = invocation.execute(&wait_ctx);
         futures_lite::pin!(wait);
@@ -2208,10 +2209,10 @@ fn task_wait_same_turn_includes_later_send(explicit_turn: bool, cancel_wait: boo
         .await;
         let pending = bounded(async {
             loop {
-                if let AgentEvent::LiveToolBuf { id, body } =
+                if let AgentEvent::LiveToolBuf { call, body } =
                     wait_rx.recv_async().await.unwrap().event
                 {
-                    assert_eq!(id, WAIT_TOOL_USE_ID);
+                    assert_eq!(call.id, WAIT_TOOL_USE_ID);
                     break body;
                 }
             }

@@ -53,7 +53,7 @@ pub(crate) use self::commands::{
 pub(crate) mod test_util;
 pub(crate) use self::gate::{MutationGuard, under_inflight_slot, validate_fs_mutation};
 pub use self::restore::RestoreItem;
-pub(crate) use self::restore::{ClickFallback, RestoreReply, send_render_event};
+pub(crate) use self::restore::{ClickFallback, RestoreReply};
 
 pub const COMMAND_HANDLER_UNAVAILABLE: &str = "command handler is unavailable";
 const INTERRUPT_DEADLINE_MSG: &str = "plugin interrupted: deadline exceeded";
@@ -130,12 +130,6 @@ pub(crate) struct PreToolHookRun {
 
 /// Names this host to the graphs it observes, so each graph feeds it once.
 pub(crate) struct HostId(pub(crate) u64);
-
-#[derive(Clone)]
-pub struct LiveCtx {
-    pub event_tx: makima_agent::EventSender,
-    pub tool_use_id: String,
-}
 
 #[cfg(test)]
 mod tests;

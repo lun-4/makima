@@ -328,6 +328,7 @@ pub(super) async fn activate_agent_with_guard(
                             state.parent_event_tx.clone(),
                             state.subagent_info.clone(),
                             None,
+                            None,
                             state.silent,
                             Some(Arc::downgrade(&state)),
                         ))

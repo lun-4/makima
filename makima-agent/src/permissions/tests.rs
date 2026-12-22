@@ -1047,7 +1047,7 @@ fn asking_ctx(answers: &AnswerRouter) -> (ToolContext, Receiver<Envelope>) {
     ctx.event_tx = EventSender::new(tx);
     ctx.answers = Some(answers.clone());
     ctx.execution_agent_id = Some(AgentId::generate());
-    ctx.call = Some(stub_call(ASKING_CALL));
+    ctx.call = Some(stub_call(ASKING_CALL, &ctx.event_tx));
     (ctx, events)
 }
 

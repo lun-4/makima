@@ -477,13 +477,14 @@ fn tool_lifecycle_events_name_the_tool() {
     assert_eq!(data["tool"], "bash");
 
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: "tool-1".into(),
+        call: "tool-1".into(),
         tool: "bash".into(),
         output: ToolOutput::Plain("done".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     }))));
 
     let (event, data) = probe.try_recv_autocmd().expect("ToolDone fired");
@@ -697,7 +698,7 @@ fn focused_retry_tracks_only_target_until_request_progress(child: bool) {
 fn retry_clears_in_progress_tools() {
     let mut app = streaming_app();
     app.update(agent_msg(AgentEvent::ToolPending {
-        id: "t1".into(),
+        call: "t1".into(),
         name: "bash".into(),
     }));
     assert_eq!(app.chats[0].in_progress_count(), 1);
@@ -788,13 +789,14 @@ fn search_reaches_output_that_lands_in_an_existing_segment() {
     app.update(Msg::Key(kb::SEARCH.to_key_event()));
 
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: "tool-1".into(),
+        call: "tool-1".into(),
         tool: "bash".into(),
         output: ToolOutput::Plain(LATE_TEXT.into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     }))));
     rendered(&mut app);
     for c in LATE_TEXT.chars() {

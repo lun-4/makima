@@ -164,7 +164,10 @@ makima.api.register_tool({{
     .unwrap();
     let mut ctx = makima_agent::tools::test_support::stub_ctx(&AgentMode::Build);
     ctx.registry = Arc::clone(&reg);
-    ctx.call = Some(makima_agent::tools::test_support::stub_call(TOOL));
+    ctx.call = Some(makima_agent::tools::test_support::stub_call(
+        TOOL,
+        &ctx.event_tx,
+    ));
     ctx.turn_bindings = Arc::new(TurnToolBindings::capture(
         &reg,
         &ctx.local_tools,

@@ -1,4 +1,5 @@
 use crate::support::BUNDLE;
+use makima_agent::Answers;
 use makima_agent::SubmitWhen;
 use makima_agent::test_util::poll_until;
 use makima_providers::PreparedProvider;
@@ -1762,7 +1763,7 @@ fn backgrounding_task_wait_resumes_parent_with_queued_prompt(wait_tool: &'static
         handles.child_release.send(()).unwrap();
         while !matches!(
             run.events.recv_async().await.unwrap().event,
-            AgentEvent::BackgroundDone(_)
+            AgentEvent::ToolDone(done) if done.answers == Answers::Background
         ) {}
         handles.parent_release.send(()).unwrap();
         let late = next_request().await.unwrap();

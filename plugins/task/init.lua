@@ -740,6 +740,10 @@ local activity_feeds = {}
 local activity_autocmd = makima.api.create_autocmd(ACTIVITY_EVENTS, {
   paused = true,
   callback = function(ev)
+    -- A call that another call made is a detail of that one.
+    if ev.data.parent_tool_id then
+      return
+    end
     for feed in pairs(activity_feeds[ev.data.agent_id] or {}) do
       feed(ev)
     end

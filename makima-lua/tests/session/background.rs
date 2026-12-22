@@ -8,7 +8,7 @@ use makima_agent::agent::RESTART_TOOL_INTERRUPTION;
 use makima_agent::manager::AgentResidency;
 use makima_agent::session::coordinator::SessionCoordinatorHandle;
 use makima_agent::test_util::poll_until;
-use makima_agent::{AgentEvent, AgentId, ToolDoneEvent};
+use makima_agent::{AgentEvent, AgentId, Answers, ToolDoneEvent};
 use makima_domain::id::SessionRef;
 use makima_lua::test_support::{HANG_GUARD, InMemoryFs, bounded_at, run_command};
 use makima_providers::{
@@ -242,7 +242,9 @@ impl Session {
         bounded_at("end of the background call", async {
             loop {
                 let envelope = self.host.events.recv_async().await.unwrap();
-                if let AgentEvent::BackgroundDone(done) = envelope.event {
+                if let AgentEvent::ToolDone(done) = envelope.event
+                    && done.answers == Answers::Background
+                {
                     return done;
                 }
             }
@@ -305,7 +307,7 @@ fn a_result_joins_the_turn_of_the_busy_subagent_that_made_the_call() {
                 .unwrap();
         }
         session.run("release first").await;
-        assert_eq!(session.background_done().await.id, CALL);
+        assert_eq!(session.background_done().await.call.id, CALL);
         assert!(turn.is_empty());
         session.run("release second").await;
 
@@ -454,7 +456,7 @@ fn closing_a_subagent_cancels_its_call_and_tells_nobody() {
 
         session.run("close owner").await;
         let done = session.background_done().await;
-        assert_eq!(done.id, CALL);
+        assert_eq!(done.call.id, CALL);
         assert!(done.is_error, "nothing opened the gate of the call");
         session.assert_settled_without_the_root().await;
         assert!(session.requests.is_empty());

@@ -22,6 +22,7 @@ use tracing::warn;
 
 use super::defaults;
 use crate::actor::PreparedTransactionSnapshot;
+use crate::calls::CallScope;
 use crate::cancel::SessionCancellation;
 use crate::command::SessionCommandHost;
 use crate::headless::{
@@ -159,6 +160,11 @@ impl SessionHandle {
         if let Some(start) = self.start.lock_unpoisoned().take() {
             let _ = start.try_send(());
         }
+    }
+
+    /// See [`AgentManagerHandle::running_calls`].
+    pub fn running_calls(&self) -> Vec<(AgentId, Arc<CallScope>)> {
+        self.manager.running_calls()
     }
 
     pub fn runner_start_is_pending(&self) -> bool {

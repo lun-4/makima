@@ -342,8 +342,8 @@ fn start_batch_with(child_src: String, tool_calls: Value) -> RunningBatch {
 fn recv_live_buf(rx: &flume::Receiver<makima_agent::Envelope>) -> Arc<makima_agent::SharedBuf> {
     let deadline = Instant::now() + PAINT_TIMEOUT;
     while let Ok(env) = rx.recv_deadline(deadline) {
-        if let AgentEvent::LiveToolBuf { id, body } = env.event
-            && id == BATCH_ID
+        if let AgentEvent::LiveToolBuf { call, body } = env.event
+            && call.id == BATCH_ID
         {
             return body;
         }
@@ -655,8 +655,8 @@ fn barrier(host: &PluginHost) {
 fn drain_snapshots(rx: &flume::Receiver<Envelope>) -> Vec<BufferSnapshot> {
     rx.drain()
         .filter_map(|env| match env.event {
-            AgentEvent::ToolSnapshot { id, snapshot, .. } => {
-                assert_eq!(id, BATCH_ID);
+            AgentEvent::ToolSnapshot { call, snapshot, .. } => {
+                assert_eq!(call.id, BATCH_ID);
                 Some(snapshot)
             }
             _ => None,

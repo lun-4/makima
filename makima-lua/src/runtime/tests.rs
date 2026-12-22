@@ -46,7 +46,9 @@ use include_dir::Dir;
 use makima_agent::cancel::{CancelToken, CancelTrigger};
 use makima_agent::tools::hook::{HOOK_FAILED_REJECTION, PreToolVerdict};
 use makima_agent::tools::{Deadline, ToolRegistry};
-use makima_agent::{AgentId, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle};
+use makima_agent::{
+    AgentId, CallFeed, EventSender, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle,
+};
 use makima_commands::{
     CommandArguments, CommandBehavior, CommandCompletion, CommandDocs, CommandError, CommandFuture,
     CommandInvocation, CommandOutcome, CommandRegistry, CommandSpec, CompletionContext,
@@ -890,7 +892,7 @@ fn task_scope_drop_clears_buf_handler_slots() {
     assert!(handle.click_fn().is_none());
 }
 
-fn task_cell(live: Option<LiveCtx>) -> TaskCell {
+fn task_cell(live: Option<Arc<CallFeed>>) -> TaskCell {
     TaskCell::new(CancelToken::none(), None, live)
 }
 
@@ -898,11 +900,11 @@ fn task_cell(live: Option<LiveCtx>) -> TaskCell {
 fn with_live_ctx_follows_task_live_field() {
     let lua = Lua::new();
 
-    let (tx, _rx) = flume::unbounded();
-    let with_live = task_cell(Some(LiveCtx {
-        event_tx: makima_agent::EventSender::new(tx),
-        tool_use_id: "tool_abc".into(),
-    }));
+    let with_live = task_cell(Some(Arc::new(CallFeed::of_ended(
+        "tool_abc",
+        "tool".into(),
+        EventSender::unheard(),
+    ))));
 
     let scope = TaskScope::new(&lua, task_cell(None));
     assert!(with_live_ctx(&lua, |_| ()).is_none());
@@ -910,7 +912,7 @@ fn with_live_ctx_follows_task_live_field() {
 
     let _scope = TaskScope::new(&lua, with_live);
     assert_eq!(
-        with_live_ctx(&lua, |ctx| ctx.tool_use_id.clone()).unwrap(),
+        with_live_ctx(&lua, |live| live.call().id.clone()).unwrap(),
         "tool_abc"
     );
 }
@@ -2387,7 +2389,7 @@ fn defer_queue_cancels_only_the_doomed_plugins_timers() {
     );
 }
 
-fn with_live_ctx<R>(lua: &Lua, f: impl FnOnce(&LiveCtx) -> R) -> Option<R> {
+fn with_live_ctx<R>(lua: &Lua, f: impl FnOnce(&CallFeed) -> R) -> Option<R> {
     let handle = lua.app_data_ref::<TaskHandle>()?;
-    lock_cell(&handle).live.as_ref().map(f)
+    lock_cell(&handle).live.as_deref().map(f)
 }

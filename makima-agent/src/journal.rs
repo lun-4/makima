@@ -1275,9 +1275,6 @@ impl SessionJournal {
 
     pub(crate) fn record_tool_output(&self, id: &str, output: &ToolOutput) {
         let mut state = self.lock();
-        if state.ready.tool_outputs.contains_key(id) {
-            return;
-        }
         let snapshot = Arc::make_mut(&mut state.ready);
         snapshot.updated_at = now_epoch();
         Arc::make_mut(&mut snapshot.tool_outputs).insert(id.to_owned(), Arc::new(output.clone()));

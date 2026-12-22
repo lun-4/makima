@@ -18,6 +18,7 @@ use makima_agent::ActorWorkKind;
 use makima_agent::CompactionStatus;
 use makima_agent::TurnFailureKind;
 use makima_agent::TurnOutcome;
+use makima_agent::calls::CallRef;
 use makima_agent::session::AnswerRouter;
 use makima_agent::session::SessionEvent;
 use makima_agent::session::SessionEventPump;
@@ -26,7 +27,6 @@ use makima_agent::types::AgentEvent;
 use makima_domain::LockExt;
 use makima_domain::id::SessionRef;
 use serde_json::Value;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -57,7 +57,6 @@ pub(super) fn start_event_pump(
         let mut cost_total = initial_cost;
         let mut context_window = None;
         let mut context_used = None;
-        let mut tool_inputs: HashMap<String, Value> = HashMap::new();
         let mut stopping = false;
         loop {
             let next = if stopping {
@@ -101,6 +100,13 @@ pub(super) fn start_event_pump(
                 _ => {}
             }
             let is_root = subagent.is_none();
+            let asks = matches!(
+                &event,
+                AgentEvent::PermissionRequest { .. } | AgentEvent::Question { .. }
+            );
+            if !asks && event.call().is_some_and(CallRef::is_nested) {
+                continue;
+            }
             if !is_root && !matches!(&event, AgentEvent::PermissionRequest { .. }) {
                 if let AgentEvent::Question { ask, .. } = event {
                     let _ = answers.answer(ask, elicitation::DISMISSED.into());
@@ -112,35 +118,33 @@ pub(super) fn start_event_pump(
                 AgentEvent::TextDelta { text } => translate::text_delta(&text),
                 AgentEvent::ThinkingDelta { text } => translate::thinking_delta(&text),
                 AgentEvent::ThinkingBlockEnd => translate::thinking_block_end(),
-                AgentEvent::ToolPending { id, name } => translate::tool_pending(&id, &name),
+                AgentEvent::ToolPending { call, name } => translate::tool_pending(&call.id, &name),
                 AgentEvent::ToolStart(event) => {
-                    let update =
-                        translate::tool_start(&event, session.cwd().as_deref(), home.as_deref());
-                    if let Some(raw_input) = &event.raw_input {
-                        tool_inputs.insert(event.id.clone(), raw_input.clone());
-                    }
-                    update
+                    translate::tool_start(&event, session.cwd().as_deref(), home.as_deref())
                 }
-                AgentEvent::ToolExecutionStart { id } => translate::tool_execution_start(&id),
+                AgentEvent::ToolExecutionStart { call } => {
+                    translate::tool_execution_start(&call.id)
+                }
                 AgentEvent::ToolDone(event) => {
                     translate::tool_done(&event, session.cwd().as_deref(), home.as_deref())
                 }
                 AgentEvent::TurnComplete(event) => translate::usage_update(&event, cost_total),
                 AgentEvent::PermissionRequest {
-                    id,
+                    call,
                     ask,
                     tool,
                     scopes,
+                    called,
+                    input,
                 } => {
-                    let raw_input = is_root.then(|| tool_inputs.get(&id)).flatten();
                     let request =
                         AgentRequest::RequestPermissionRequest(RequestPermissionRequest::new(
                             sid.clone(),
                             translate::permission_request(
-                                &id,
+                                &call.id,
                                 format!("{tool}: {}", scopes.join(", ")),
-                                &tool.to_string(),
-                                raw_input,
+                                &called,
+                                (!input.is_null()).then_some(&input),
                                 session.cwd().as_deref(),
                                 home.as_deref(),
                             ),
@@ -173,7 +177,11 @@ pub(super) fn start_event_pump(
                     }
                     continue;
                 }
-                AgentEvent::Question { id, ask, questions } => {
+                AgentEvent::Question {
+                    call,
+                    ask,
+                    questions,
+                } => {
                     let mut pending = pending.lock_unpoisoned();
                     if let Some(turn_id) = turn_id
                         && !pending.operation.as_ref().is_some_and(|operation| {
@@ -185,7 +193,7 @@ pub(super) fn start_event_pump(
                             .any(|ticket| ticket.turn_id() == turn_id)
                     {
                         let form = (elicitation && !pending.input_closed)
-                            .then(|| elicitation::build_form(&questions, &sid, &id))
+                            .then(|| elicitation::build_form(&questions, &sid, &call.id))
                             .flatten();
                         let request_id = pending
                             .with_live_root_turn(turn_id, || {
@@ -218,7 +226,6 @@ pub(super) fn start_event_pump(
                     continue;
                 }
                 AgentEvent::TurnOutcome(outcome) => {
-                    tool_inputs.clear();
                     finish_primary_run(&pending, run_id, Some(outcome.turn_id()), |request_id| {
                         match &outcome {
                             TurnOutcome::Completed { reason, .. } => {
@@ -251,14 +258,12 @@ pub(super) fn start_event_pump(
                     continue;
                 }
                 AgentEvent::ControlComplete { .. } => {
-                    tool_inputs.clear();
                     finish_primary_run(&pending, run_id, None, |request_id| {
                         respond_prompt(&out_tx, request_id, StopReason::EndTurn)
                     });
                     continue;
                 }
                 AgentEvent::ControlError { message } => {
-                    tool_inputs.clear();
                     finish_primary_run(&pending, run_id, None, |request_id| {
                         let error = AcpError::internal_error().data(Value::String(message.clone()));
                         send(
@@ -275,7 +280,6 @@ pub(super) fn start_event_pump(
                     cost,
                     ..
                 } if standalone_compaction => {
-                    tool_inputs.clear();
                     // A completed compaction moves the gauge; a paid one that
                     // did not still shows its charge at the size it left.
                     if context_size.is_some() {

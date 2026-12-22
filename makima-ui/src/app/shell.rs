@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use makima_agent::{AgentId, CancelTrigger, ToolDoneEvent, ToolInput, ToolOutput, ToolStartEvent};
+use makima_agent::{AgentId, CancelTrigger, ToolDoneEvent, ToolInput, ToolStartEvent};
 
 use super::App;
 
@@ -121,7 +121,7 @@ impl App {
         match event {
             ShellEvent::Start { id, command } => {
                 self.chats[chat_idx].shell_tool_start(ToolStartEvent {
-                    id,
+                    call: id.into(),
                     tool: "bash".into(),
                     summary: command.clone(),
                     annotation: None,
@@ -143,13 +143,8 @@ impl App {
                 is_error,
             } => {
                 self.chats[chat_idx].shell_tool_done(ToolDoneEvent {
-                    id,
-                    tool: "bash".into(),
-                    output: ToolOutput::Plain(output.into()),
                     is_error,
-                    annotation: None,
-                    written_path: None,
-                    run: None,
+                    ..ToolDoneEvent::failed(id, "bash".into(), output)
                 });
             }
         }

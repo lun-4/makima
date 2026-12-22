@@ -1,6 +1,7 @@
 use crate::support;
 use crate::support::BUNDLE;
 use crossterm::event::{KeyCode, KeyModifiers};
+use makima_agent::calls::ModelCall;
 use makima_agent::context::RootContext;
 use makima_agent::permissions::{PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager};
 use makima_agent::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
@@ -30,8 +31,8 @@ use makima_config::{
 };
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::agent_errors::AgentApiError;
-use makima_lua::test_support::EventHandleTestExt;
 use makima_lua::test_support::bounded;
+use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use makima_lua::test_support::{HANG_GUARD, poll_until_within};
 use makima_lua::test_support::{InMemoryFs, InMemoryOffloadBackend, run_command, wait_for_buf};
 use makima_lua::test_support::{MAX_INFLIGHT_TOOLS, RESERVED_STRATEGY_ERROR};
@@ -462,7 +463,7 @@ fn recv_live_buf(
     id: &str,
 ) -> Option<Arc<makima_agent::SharedBuf>> {
     rx.drain().find_map(|env| match env.event {
-        makima_agent::AgentEvent::LiveToolBuf { id: got, body } if got == id => Some(body),
+        makima_agent::AgentEvent::LiveToolBuf { call, body } if call.id == id => Some(body),
         _ => None,
     })
 }

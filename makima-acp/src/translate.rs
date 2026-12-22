@@ -201,7 +201,7 @@ pub fn tool_start(
     }
 
     SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-        ToolCallId::from(event.id.clone()),
+        ToolCallId::from(event.call.id.clone()),
         fields,
     ))
 }
@@ -373,7 +373,7 @@ pub fn tool_done(event: &ToolDoneEvent, cwd: Option<&Path>, home: Option<&Path>)
     }
 
     SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-        ToolCallId::from(event.id.clone()),
+        ToolCallId::from(event.call.id.clone()),
         fields,
     ))
 }
@@ -715,7 +715,7 @@ mod tests {
 
     fn start_event(tool: &str, raw_input: Option<serde_json::Value>) -> ToolStartEvent {
         ToolStartEvent {
-            id: "t-1".into(),
+            call: "t-1".into(),
             tool: Arc::from(tool),
             summary: String::new(),
             render_header: None,
@@ -806,13 +806,14 @@ mod tests {
         written: Option<&str>,
     ) -> ToolDoneEvent {
         ToolDoneEvent {
-            id: "t-1".into(),
+            call: "t-1".into(),
             tool: Arc::from(tool),
             output,
             is_error,
             annotation: None,
             written_path: written.map(str::to_owned),
             run: None,
+            answers: Default::default(),
         }
     }
 

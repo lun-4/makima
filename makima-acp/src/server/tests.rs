@@ -2753,10 +2753,12 @@ fn cancel_during_permission_allows_the_next_prompt() {
         event_tx
             .send_async(Envelope {
                 event: AgentEvent::PermissionRequest {
-                    id: "tool-1".to_string(),
+                    call: "tool-1".into(),
                     ask: answer_rx.key(),
                     tool: makima_config::ToolKey::Native(Arc::from("bash")),
                     scopes: vec!["echo first".to_string()],
+                    called: "tool".into(),
+                    input: Default::default(),
                 },
                 subagent: None,
                 identity: None,
@@ -2787,10 +2789,12 @@ fn cancel_during_permission_allows_the_next_prompt() {
         event_tx
             .send_async(Envelope {
                 event: AgentEvent::PermissionRequest {
-                    id: "tool-stale".to_string(),
+                    call: "tool-stale".into(),
                     ask: stale_answer.key(),
                     tool: makima_config::ToolKey::Native(Arc::from("bash")),
                     scopes: vec!["echo stale".to_string()],
+                    called: "tool".into(),
+                    input: Default::default(),
                 },
                 subagent: None,
                 identity: None,
@@ -3524,7 +3528,7 @@ fn test_question(turn_id: TurnId, ask: AnswerKey) -> Envelope {
     let identity = question_identity(ask.agent_id(), turn_id);
     Envelope {
         event: AgentEvent::Question {
-            id: QUESTION_ID.into(),
+            call: QUESTION_ID.into(),
             ask,
             questions: serde_json::json!([{ "question": QUESTION_TEXT }]),
         },
@@ -3730,10 +3734,12 @@ fn cancelled_operation_drops_queued_ask(permission: bool) {
         let (mut ask, answer) = parked_question(session, &turns);
         if permission {
             ask.event = AgentEvent::PermissionRequest {
-                id: QUESTION_TOOL.into(),
+                call: QUESTION_TOOL.into(),
                 ask: answer.key(),
                 tool: ToolKey::native(QUESTION_TOOL),
                 scopes: Vec::new(),
+                called: "tool".into(),
+                input: Default::default(),
             };
         }
         let events = session.command_root.template.event_tx.clone();
@@ -3787,7 +3793,10 @@ fn expired_waiter_cannot_answer_the_next_ask_in_the_same_turn() {
         context.event_tx = context
             .event_tx
             .with_identity_of(Some(parked_turn_identity(session, &turns)));
-        context.call = Some(makima_agent::tools::test_support::stub_call(QUESTION_TOOL));
+        context.call = Some(makima_agent::tools::test_support::stub_call(
+            QUESTION_TOOL,
+            &context.event_tx,
+        ));
         context.question_mode = QuestionMode::Elicitation;
 
         let respond = |id, answer| {
@@ -4214,11 +4223,11 @@ fn event_pump_projects_tool_permission_lifecycle_in_wire_order() {
 
     for event in [
         AgentEvent::ToolPending {
-            id: tool_id.to_string(),
+            call: tool_id.into(),
             name: "bash".to_string(),
         },
         AgentEvent::ToolStart(Box::new(makima_agent::ToolStartEvent {
-            id: tool_id.to_string(),
+            call: tool_id.into(),
             tool: Arc::from("bash"),
             summary: "Run command".to_string(),
             render_header: None,
@@ -4228,13 +4237,15 @@ fn event_pump_projects_tool_permission_lifecycle_in_wire_order() {
             output: None,
         })),
         AgentEvent::PermissionRequest {
-            id: tool_id.to_string(),
+            call: tool_id.into(),
             ask: answer.key(),
             tool: makima_config::ToolKey::native("bash"),
             scopes: vec!["true".to_string()],
+            called: "tool".into(),
+            input: Default::default(),
         },
         AgentEvent::ToolExecutionStart {
-            id: tool_id.to_string(),
+            call: tool_id.into(),
         },
     ] {
         event_tx
@@ -5040,7 +5051,7 @@ fn btw_tool_call_is_separate_from_primary_chunks() {
         send(
             &srv,
             AgentEvent::ToolPending {
-                id: PRIMARY_TOOL_ID.into(),
+                call: PRIMARY_TOOL_ID.into(),
                 name: PRIMARY_TOOL_NAME.into(),
             },
         );
@@ -6967,32 +6978,16 @@ fn permission_request_carries_file_context_and_diff() {
 
         event_tx
             .send_async(Envelope {
-                event: AgentEvent::ToolStart(Box::new(makima_agent::ToolStartEvent {
-                    id: "call_write".to_string(),
-                    tool: Arc::from("write"),
-                    summary: String::new(),
-                    render_header: None,
-                    annotation: None,
-                    input: None,
-                    raw_input: Some(serde_json::json!({
-                        "path": "/project/file.txt",
-                        "content": "new text",
-                    })),
-                    output: None,
-                })),
-                subagent: None,
-                identity: None,
-            })
-            .await
-            .unwrap();
-
-        event_tx
-            .send_async(Envelope {
                 event: AgentEvent::PermissionRequest {
-                    id: "call_write".to_string(),
+                    call: "call_write".into(),
                     ask: answer.key(),
                     tool: makima_config::ToolKey::Native(Arc::from("write")),
                     scopes: vec!["/project/file.txt".to_string()],
+                    called: "write".into(),
+                    input: Arc::new(serde_json::json!({
+                        "path": "/project/file.txt",
+                        "content": "new text",
+                    })),
                 },
                 subagent: None,
                 identity: None,

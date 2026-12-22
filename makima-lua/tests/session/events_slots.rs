@@ -5,6 +5,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use makima_agent::calls::CallRef;
 use makima_agent::cancel::CancelToken;
 use makima_agent::mcp::test_support::stub_session_with_result;
 use makima_agent::tools::hook::{self, Authority, HookCall, HookStage, Verdict};
@@ -1742,7 +1743,7 @@ fn envelope(event: AgentEvent) -> Envelope {
 
 fn tool_done() -> AgentEvent {
     AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: EVENT_TOOL_ID.into(),
+        call: EVENT_TOOL_ID.into(),
         tool: "bash".into(),
         output: ToolOutput::Plain(TOOL_TEXT.into()),
         is_error: false,
@@ -1752,6 +1753,7 @@ fn tool_done() -> AgentEvent {
             input: Arc::new(serde_json::json!({ "command": TOOL_COMMAND })),
             duration: TOOL_DURATION,
         }),
+        answers: Default::default(),
     }))
 }
 
@@ -1788,6 +1790,39 @@ fn tool_done_payload_carries_the_call() {
             TOOL_DURATION.as_millis()
         )
     );
+}
+
+/// Every agent event names the parent of the agent, so a call has to name its
+/// own under another key to get through.
+#[test]
+fn a_nested_call_names_the_call_that_made_it() {
+    const PARENT_TOOL_ID: &str = "outer_call";
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let root = event_root(&host);
+    load(
+        &host,
+        "nested_tool_done",
+        r#"
+        makima.api.create_autocmd("ToolDone", { callback = function(ev)
+            makima.notify(tostring(ev.data.parent_tool_id) .. "|" .. tostring(ev.data.parent_id))
+        end })
+        "#,
+    );
+    let notices = host.ui_action_rx();
+    let AgentEvent::ToolDone(mut nested) = tool_done() else {
+        unreachable!()
+    };
+    nested.call = CallRef::outermost(PARENT_TOOL_ID).child(EVENT_TOOL_ID.into());
+    for (event, expected) in [
+        (
+            AgentEvent::ToolDone(nested),
+            format!("{PARENT_TOOL_ID}|nil"),
+        ),
+        (tool_done(), "nil|nil".to_owned()),
+    ] {
+        makima_lua::agent_autocmd::dispatch(&host.event_handle(), &root, &envelope(event));
+        assert_eq!(next_notice(&notices), expected);
+    }
 }
 
 /// A headless driver answers `session.messages` from the history mirror it

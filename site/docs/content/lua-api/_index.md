@@ -998,15 +998,19 @@ mailbox started it), `origin` and `selection`; `"TurnEnd"` carries the same fiel
 a compaction) settled, not after a config change alone, and adds `settled`;
 `"ConfigChanged"` adds `generation`, `selection` and `mode` (a `selection`
 is the model as `Agent:config` reports it);
-`"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`;
+`"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`, and
+`parent_tool_id` for a call that another call made, such as one in a `batch`
+(so `if ev.data.parent_tool_id then return end` keeps a listener on the calls
+of the model);
 `"ToolStart"` adds `summary`, the tool's header summary, which may span
 several lines (a one-line header takes the first);
 `"ToolDone"` adds `is_error` and `bytes`, the size of the text the model
 reads. A call that ran also has `input` (the input the tool received) and
 `duration_ms` (the execution alone, without the wait for a permission or a
 file lock). A call that never started, like a denied one, has neither.
-A call moved to the background fires no `"ToolDone"`, and neither does one
-that a cancel interrupts in the TUI.
+`background` is true for a call that ended in the background, after its turn
+went on without it. A call that a cancel interrupts in the TUI fires no
+`"ToolDone"`.
 `"CompactionStarted"` fires when any compaction begins (manual, automatic
 or before a turn; it replaces `"AutoCompacting"`) and adds `strategy`,
 `context_size` and `context_window`.
@@ -9627,11 +9631,9 @@ return M
 -- A view that can collapse wires its buf's click to `toggle`; a caller with
 -- its own click targets registers its handler after `new`, which replaces
 -- it. Click handlers get `ev.row`, a 1-based line in this buf; 0 means the
--- click landed outside it (the header). The handler lives on the buf
--- itself, so any wrapper of the same buf (a batch child's foreign handle)
--- reaches the same toggle. Expansion is never stored: the UI records
--- clicked rows and replays them through `restore` in order, so `toggle`
--- stays a pure flag flip + re-render, deterministic across replays.
+-- click landed outside it (the header). Expansion is never stored: the UI
+-- records clicked rows and replays them through `restore` in order, so
+-- `toggle` stays a pure flag flip + re-render, deterministic across replays.
 -- Async highlighting goes through `makima.async.run`; during restore the
 -- runtime runs those tasks inline before snapshotting.
 

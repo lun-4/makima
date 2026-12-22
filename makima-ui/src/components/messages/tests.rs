@@ -32,7 +32,7 @@ fn snap_line(text: &str) -> SnapshotLine {
 
 fn start(id: &str, tool: &str) -> ToolStartEvent {
     ToolStartEvent {
-        id: id.into(),
+        call: id.into(),
         tool: tool.into(),
         summary: id.into(),
         annotation: None,
@@ -57,13 +57,14 @@ fn panel_with_tools(ids: &[(&str, &'static str)]) -> MessagesPanel {
 
 fn done(id: &str) -> ToolDoneEvent {
     ToolDoneEvent {
-        id: id.into(),
+        call: id.into(),
         tool: BASH_TOOL_NAME.into(),
         output: ToolOutput::Plain("output".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     }
 }
 
@@ -112,13 +113,14 @@ fn tool_done_updates_start_status(is_error: bool, expected: ToolStatus) {
     );
     panel.tool_start(start("t1", "bash"));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "bash".into(),
         output: ToolOutput::Plain("output".into()),
         is_error,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
 
     assert_eq!(panel.messages.len(), 1);
@@ -140,13 +142,14 @@ fn tool_done_sets_annotation(tool: &'static str, output: ToolOutput, expected: O
     );
     panel.tool_start(start("t1", tool));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: tool.into(),
         output,
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     assert_eq!(panel.messages[0].annotation.as_deref(), expected);
 }
@@ -163,13 +166,14 @@ fn tool_done_annotation_merge(output: &str, expected: Option<&str>) {
     event.annotation = Some("2m timeout".into());
     panel.tool_start(event);
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
         output: ToolOutput::Plain(output.into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     assert_eq!(panel.messages[0].annotation.as_deref(), expected);
 }
@@ -194,13 +198,14 @@ fn tool_done_grep_shows_matches() {
     );
     panel.tool_start(start("t1", GREP_TOOL_NAME));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: GREP_TOOL_NAME.into(),
         output: grep_output(2),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     let text = &panel.messages[0].text;
     assert!(!text.contains('\n'), "grep body should not be in msg.text");
@@ -484,13 +489,14 @@ fn unknown_tool_id_is_noop() {
     );
     panel.tool_output("ghost", "data");
     panel.tool_done(ToolDoneEvent {
-        id: "orphan".into(),
+        call: "orphan".into(),
         tool: "bash".into(),
         output: ToolOutput::Plain("output".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     assert!(panel.messages.is_empty());
 }
@@ -514,24 +520,26 @@ fn in_progress_tracking() {
     assert_eq!(panel.in_progress_count(), 2);
 
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "bash".into(),
         output: ToolOutput::Plain("ok".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     assert_eq!(panel.in_progress_count(), 1);
 
     panel.tool_done(ToolDoneEvent {
-        id: "t2".into(),
+        call: "t2".into(),
         tool: "read".into(),
         output: ToolOutput::Plain("ok".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     assert_eq!(panel.in_progress_count(), 0);
 }
@@ -597,13 +605,14 @@ fn events_before_cache_built_render_correctly() {
     let mut panel = panel_with_tools(&[("t1", "bash"), ("t2", "bash")]);
     panel.tool_output("t1", "early output");
     panel.tool_done(ToolDoneEvent {
-        id: "t2".into(),
+        call: "t2".into(),
         tool: "bash".into(),
         output: ToolOutput::Plain("result".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     rebuild(&mut panel);
     assert!(seg_text(&panel, "t1").contains("early output"));
@@ -613,7 +622,7 @@ fn events_before_cache_built_render_correctly() {
 
 fn bash_code_start(panel: &mut MessagesPanel, id: &str, code: &str) {
     panel.tool_start(ToolStartEvent {
-        id: id.into(),
+        call: id.into(),
         tool: BASH_TOOL_NAME.into(),
         summary: code.into(),
         annotation: None,
@@ -641,13 +650,14 @@ fn bash_live_output_with_code_input() {
     assert!(seg_text(&panel, "t1").contains("streaming"));
 
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
         output: ToolOutput::Plain("done".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     let text = seg_text(&panel, "t1");
     assert!(text.contains("echo hello") && text.contains("done"));
@@ -659,13 +669,14 @@ fn bash_live_output_with_code_input() {
 fn cancel_in_progress_marks_pending_as_error(cache_built: bool) {
     let mut panel = panel_with_tools(&[("t1", "bash"), ("t2", "read")]);
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "bash".into(),
         output: ToolOutput::Plain("ok".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     if cache_built {
         rebuild(&mut panel);
@@ -826,7 +837,7 @@ fn tick_drains_the_highlight_worker() {
     );
     panel.tool_start(start("t1", "read"));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "read".into(),
         output: ToolOutput::ReadCode {
             path: "file.rs".into(),
@@ -839,6 +850,7 @@ fn tick_drains_the_highlight_worker() {
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     rebuild(&mut panel);
 
@@ -873,13 +885,14 @@ fn tool_done_after_cancel_in_progress_does_not_underflow() {
     assert_eq!(panel.in_progress_count(), 0);
 
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "bash".into(),
         output: ToolOutput::Plain("late".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     assert_eq!(panel.in_progress_count(), 0);
     assert_eq!(msg_status(&panel, "t1"), ToolStatus::Success);
@@ -927,13 +940,14 @@ fn search_text_grep_result_includes_structured_output() {
     );
     panel.tool_start(start("t1", "grep"));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "grep".into(),
         output: grep_output(2),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     rebuild(&mut panel);
     let text = seg_search(&panel, "t1");
@@ -949,7 +963,7 @@ fn search_text_diff_output_includes_hunks() {
     );
     panel.tool_start(start("t1", "edit"));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "edit".into(),
         output: ToolOutput::Diff {
             path: "src/main.rs".into(),
@@ -961,6 +975,7 @@ fn search_text_diff_output_includes_hunks() {
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     rebuild(&mut panel);
     let text = seg_search(&panel, "t1");
@@ -976,13 +991,14 @@ fn search_text_bash_with_code_input() {
     );
     bash_code_start(&mut panel, "t1", "echo hello");
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
         output: ToolOutput::Plain("hello".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     rebuild(&mut panel);
     let text = seg_search(&panel, "t1");
@@ -1310,7 +1326,7 @@ fn panel_with_long_tool(line_count: usize) -> MessagesPanel {
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(ToolStartEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
         summary: "cmd".into(),
         annotation: None,
@@ -1320,13 +1336,14 @@ fn panel_with_long_tool(line_count: usize) -> MessagesPanel {
         render_header: None,
     });
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
         output: ToolOutput::Plain(body.into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     render(&mut panel, 80, 24);
     panel
@@ -1598,7 +1615,7 @@ fn panel_with_grep_tool(match_count: usize) -> MessagesPanel {
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(ToolStartEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: GREP_TOOL_NAME.into(),
         summary: "grep pattern".into(),
         annotation: None,
@@ -1608,13 +1625,14 @@ fn panel_with_grep_tool(match_count: usize) -> MessagesPanel {
         render_header: None,
     });
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: GREP_TOOL_NAME.into(),
         output: ToolOutput::GrepResult { entries },
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     render(&mut panel, 80, 24);
     panel
@@ -1688,13 +1706,14 @@ fn search_text_includes_truncated_bash_output() {
     );
     bash_code_start(&mut panel, "t1", "echo lines");
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
         output: ToolOutput::Plain(full_output.clone().into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     rebuild(&mut panel);
     assert!(seg_search(&panel, "t1").contains(&full_output));
@@ -1731,13 +1750,14 @@ fn instruction_segment_has_spacer_before_it() {
     );
     panel.tool_start(start("t1", "read"));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "read".into(),
         output: read_code_with_instructions(instruction_blocks()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     rebuild(&mut panel);
 
@@ -1769,13 +1789,14 @@ fn toggle_instruction_segment_expands_and_collapses() {
     }];
     panel.tool_start(start("t1", "read"));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "read".into(),
         output: read_code_with_instructions(blocks),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     rebuild(&mut panel);
 
@@ -1810,13 +1831,14 @@ fn handle_click_on_done_tool_records_click_row() {
     );
     panel.tool_start(start("t1", BASH_TOOL_NAME));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
         output: ToolOutput::Plain("output".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     panel.tool_snapshot(
         "t1",
@@ -1884,13 +1906,14 @@ fn tool_done_removes_live_buf_and_snapshots_dirty() {
     panel.register_live_buf("t1".into(), Arc::clone(&buf));
     panel.tool_start(start("t1", BASH_TOOL_NAME));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
         output: ToolOutput::Plain("output".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
 
     let msg = panel.find_tool_msg_mut("t1").unwrap();
@@ -2207,13 +2230,14 @@ fn tool_done_without_live_buf_preserves_existing_snapshot() {
         None,
     );
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
         output: ToolOutput::Plain("output".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
 
     let msg = panel.find_tool_msg_mut("t1").unwrap();
@@ -2235,13 +2259,14 @@ fn tool_done_clean_live_buf_does_not_snapshot() {
     panel.register_live_buf("t1".into(), Arc::clone(&buf));
     panel.tool_start(start("t1", BASH_TOOL_NAME));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
         output: ToolOutput::Plain("output".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
 
     let msg = panel.find_tool_msg_mut("t1").unwrap();
@@ -2266,13 +2291,14 @@ fn bash_tool_with_snapshot(id: &str) -> MessagesPanel {
     );
     panel.tool_start(start(id, BASH_TOOL_NAME));
     panel.tool_done(ToolDoneEvent {
-        id: id.into(),
+        call: id.into(),
         tool: BASH_TOOL_NAME.into(),
         output: ToolOutput::Plain("output".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     panel.tool_snapshot(
         id,
@@ -2931,13 +2957,14 @@ fn resize_reflows_tool_segment_and_keeps_instruction_segment() {
     );
     panel.tool_start(start("t1", "read"));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "read".into(),
         output: read_code_with_instructions(instruction_blocks()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     render(&mut panel, 80, 10);
 
@@ -3138,7 +3165,7 @@ fn theme_switch_repaints_highlighted_code() {
     );
     panel.tool_start(start("t1", "read"));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "read".into(),
         output: ToolOutput::ReadCode {
             path: "file.rs".into(),
@@ -3151,6 +3178,7 @@ fn theme_switch_repaints_highlighted_code() {
         annotation: None,
         written_path: None,
         run: None,
+        answers: Default::default(),
     });
     render(&mut panel, 80, 20);
     drain_highlight_worker(&mut panel);

@@ -1,18 +1,17 @@
 use super::gate::{GateGuard, InflightGate, covered, drain_mutations};
-use super::restore::send_render_event;
 use super::task::{
     CommandTaskInvocation, DelegatedTool, TaskCell, TaskHandle, TaskScope, bind_plugin_owner,
     lock_cell, resolve_root_buf, run_detached,
 };
 use super::tool_call::strip_traceback;
-use super::{CANCELLED_MSG, HANDLER_TIMEOUT_MSG, LiveCtx, committed_plugin_generation};
+use super::{CANCELLED_MSG, HANDLER_TIMEOUT_MSG, committed_plugin_generation};
 use crate::agent_errors::AgentApiError;
 use crate::api::registry::release_keys;
 use crate::api::util::ctx::LuaCtx;
 use crate::orchestration::{PluginAuthority, TrustedTarget, plugin_authority};
 use makima_agent::cancel::CancelToken;
 use makima_agent::manager::AgentIncarnation;
-use makima_agent::{CurrentManagedTurn, SharedBuf};
+use makima_agent::{CallFeed, CurrentManagedTurn, SharedBuf};
 use makima_domain::LockExt;
 use mlua::{Function, Lua, RegistryKey, Value as LuaValue};
 use std::future::Future;
@@ -30,7 +29,7 @@ pub(crate) struct PendingAsyncTask {
     pub work_fn: RegistryKey,
     pub cancel: CancelToken,
     pub deadline: Option<Instant>,
-    pub live_ctx: Option<LiveCtx>,
+    pub live_ctx: Option<Arc<CallFeed>>,
     pub owner: Option<Arc<BufsClaim>>,
     pub plugin_grant: Option<(Arc<str>, Arc<PluginAuthority>)>,
     pub managed_turn: Option<CurrentManagedTurn>,
@@ -286,7 +285,7 @@ pub(super) fn spawn_async_task(
 ) {
     if task.cancel.is_cancelled() {
         tracing::debug!(
-            tool_id = task.live_ctx.as_ref().map(|l| l.tool_use_id.as_str()),
+            tool_id = task.live_ctx.as_ref().map(|live| live.call().id.as_str()),
             "async.run: cancelled before spawn"
         );
         release_keys(lua, [task.work_fn]);
@@ -356,7 +355,7 @@ pub(super) fn spawn_async_task(
                     tracing::warn!(error = %e, %plugin, reason, "toast on_close failed");
                 }
                 _ => {
-                    let tool_id = task.live_ctx.as_ref().map(|l| l.tool_use_id.as_str());
+                    let tool_id = task.live_ctx.as_ref().map(|live| live.call().id.as_str());
                     tracing::debug!(error = %e, tool_id, "async.run: task failed");
                 }
             }
@@ -367,16 +366,7 @@ pub(super) fn spawn_async_task(
         {
             // Not `read_if_dirty`: the consume-once flag races the UI's
             // per-frame poll.
-            send_render_event(
-                &live.event_tx,
-                &live.tool_use_id,
-                "async_snapshot",
-                makima_agent::AgentEvent::ToolSnapshot {
-                    id: live.tool_use_id.clone(),
-                    snapshot: makima_agent::BufferSnapshot::from_arc(buf.read()),
-                    theme_gen: None,
-                },
-            );
+            live.show_snapshot(makima_agent::BufferSnapshot::from_arc(buf.read()), None);
         }
 
         drop(scope);

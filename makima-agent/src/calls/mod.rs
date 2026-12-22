@@ -1,13 +1,18 @@
-//! A tool call's life outside the turn: its cancel scope and move to the
-//! background, the child processes it must not outlive, and the session mailbox
-//! for what plugins tell the main agent.
+//! Tool calls, whoever makes them: their life from the first event to their
+//! outcome, their move to the background, and the child processes they must not
+//! outlive. Also the session mailbox for what plugins tell the main agent.
 
+mod call_feed;
 mod call_ids;
 mod call_scope;
 mod child_guard;
 mod mailbox;
 
+pub use call_feed::{Answers, CallFeed, CallRef, CallStatus, CallView};
+pub(crate) use call_feed::{CallStart, pending};
 pub(crate) use call_ids::{CallIdSource, CallIds, uses_call_id};
-pub use call_scope::{CallGuard, CallHome, CallOrigin, CallScope, MoveError, MovedBy};
+pub use call_scope::{
+    CallGuard, CallHome, CallOrigin, CallScope, CallSpec, ModelCall, MoveError, MovedBy,
+};
 pub use child_guard::ChildGuard;
 pub use mailbox::{MailboxError, PreparedSessionMailbox, SessionMailbox};

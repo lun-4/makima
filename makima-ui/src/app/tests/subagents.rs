@@ -125,12 +125,12 @@ fn linked_tool_header_opens_its_agent(click: HeaderClick, restored: bool) {
     ));
     for event in [
         AgentEvent::ToolSnapshot {
-            id: TOOL_ID.into(),
+            call: TOOL_ID.into(),
             snapshot: body,
             theme_gen: None,
         },
         AgentEvent::ToolHeaderSnapshot {
-            id: TOOL_ID.into(),
+            call: TOOL_ID.into(),
             snapshot: BufferSnapshot::plain_text(HEADER_TEXT.into()),
             theme_gen: None,
             agent: Some(target.to_string()),
@@ -435,7 +435,7 @@ fn cancel_preserves_descendant_chats_and_indices() {
     open_tasks_picker(&mut app);
     app.update(subagent_msg(
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: "sub_t1".into(),
+            call: "sub_t1".into(),
             tool: "bash".into(),
             summary: "running".into(),
             annotation: None,
@@ -450,7 +450,7 @@ fn cancel_preserves_descendant_chats_and_indices() {
     let buf = Arc::new(makima_agent::SharedBuf::new());
     app.update(subagent_msg(
         AgentEvent::LiveToolBuf {
-            id: "sub_t1".into(),
+            call: "sub_t1".into(),
             body: buf,
         },
         "task1",
@@ -793,7 +793,7 @@ fn tick_drains_live_bufs_of_background_chats() {
     let buf = Arc::new(makima_agent::SharedBuf::new());
     app.update(subagent_msg(
         AgentEvent::LiveToolBuf {
-            id: SUB_TOOL_ID.into(),
+            call: SUB_TOOL_ID.into(),
             body: Arc::clone(&buf),
         },
         TASK_ID,
@@ -811,7 +811,7 @@ fn retry_clears_subagent_in_progress_tools() {
     let mut app = streaming_app();
     app.update(subagent_msg(
         AgentEvent::ToolPending {
-            id: "st1".into(),
+            call: "st1".into(),
             name: "bash".into(),
         },
         TASK_ID,
@@ -885,7 +885,7 @@ fn expired_subagent_auth_retry_does_not_fall_back() {
 fn parent_done_preserves_unresolved_children_and_reconciles_own_tools() {
     let mut app = streaming_app_with_history();
     app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: "task1".into(),
+        call: "task1".into(),
         tool: TASK_SPAWN_TOOL_NAME.into(),
         summary: "research".into(),
         annotation: None,
@@ -896,7 +896,7 @@ fn parent_done_preserves_unresolved_children_and_reconciles_own_tools() {
     }))));
     app.update(subagent_msg(
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: "child-tool".into(),
+            call: "child-tool".into(),
             tool: "read".into(),
             summary: "reading".into(),
             annotation: None,
@@ -911,7 +911,7 @@ fn parent_done_preserves_unresolved_children_and_reconciles_own_tools() {
     let buf = Arc::new(makima_agent::SharedBuf::new());
     app.update(subagent_msg(
         AgentEvent::LiveToolBuf {
-            id: "child-tool".into(),
+            call: "child-tool".into(),
             body: buf,
         },
         "task1",

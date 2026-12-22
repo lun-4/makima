@@ -1951,15 +1951,15 @@ fn exec_verdict_prompt(
                 async {
                     loop {
                         let event = rx.recv_async().await.unwrap().event;
-                        let answered = if let AgentEvent::PermissionRequest { id, ask, .. } = &event
-                        {
-                            assert_eq!(id, CLASSIFIER_TOOL_USE_ID);
-                            assert_eq!(ask.agent_id(), agent_id);
-                            answers.answer(ask.clone(), answer.encode()).unwrap();
-                            true
-                        } else {
-                            false
-                        };
+                        let answered =
+                            if let AgentEvent::PermissionRequest { call, ask, .. } = &event {
+                                assert_eq!(call.id, CLASSIFIER_TOOL_USE_ID);
+                                assert_eq!(ask.agent_id(), agent_id);
+                                answers.answer(ask.clone(), answer.encode()).unwrap();
+                                true
+                            } else {
+                                false
+                            };
                         events.push(event);
                         if answered {
                             break;

@@ -3,14 +3,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_lite::future::poll_once;
 use makima_agent::actor::ActorLifecycle;
-use makima_agent::calls::MovedBy;
+use makima_agent::calls::{CallRef, MovedBy};
 use makima_agent::cancel::CancelToken;
 use makima_agent::permissions::{PermissionAnswer, PermissionError, PermissionManager};
 use makima_agent::session::AnswerRouter;
 use makima_agent::tools::test_support::{stub_call, stub_ctx};
 use makima_agent::{
-    AgentId, AgentParams, DoneReason, TurnCompleteEvent, TurnId, TurnOutcome, TurnResult,
-    TurnTicket,
+    AgentId, AgentParams, DoneReason, ToolDoneEvent, TurnCompleteEvent, TurnId, TurnOutcome,
+    TurnResult, TurnTicket,
 };
 use makima_config::{PermissionsConfig, ProjectConfig};
 use makima_domain::ModelId;
@@ -51,7 +51,7 @@ use makima_agent::{
 use mlua::{Function, Lua, Table, Value as LuaValue};
 use serde_json::Value as JsonValue;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::test_support::{HANG_GUARD, block_on_bounded, bounded};
@@ -81,7 +81,7 @@ fn set_deadline_is_paused_by_permission_prompt(moves: bool) {
     tctx.event_tx = EventSender::new(event_tx);
     tctx.answers = Some(answers.clone());
     tctx.execution_agent_id = Some(AgentId::generate());
-    let outermost = stub_call(PROMPT_CALL);
+    let outermost = stub_call(PROMPT_CALL, &tctx.event_tx);
     tctx.call = Some(Arc::clone(&outermost));
     tctx.call = Some(tool_dispatch::nested_call(&tctx, PROMPT_CALL, &json!({})));
     tctx.deadline = Deadline::after(PROMPT_CALL_BUDGET);
@@ -592,6 +592,7 @@ fn session_fixture(
                 )),
             ),
             Arc::clone(&state.subagent_info),
+            None,
             None,
             false,
             None,
@@ -1444,6 +1445,7 @@ fn relay_session_events_reports_live_usage_and_done_total() {
         sub_rx,
         EventSender::new(parent_raw_tx),
         subagent_info,
+        None,
         Some(live_tx),
         false,
         None,
@@ -1475,6 +1477,55 @@ fn relay_session_events_reports_live_usage_and_done_total() {
         &forwarded.last().unwrap().event,
         AgentEvent::TurnOutcome(forwarded_outcome) if forwarded_outcome == &outcome
     ));
+}
+
+/// Closing an agent cancels its background calls, so their end, and that of the
+/// calls under them, comes when the agent has left. Nothing else gets through.
+#[test]
+fn relay_lets_the_background_calls_of_a_detached_agent_end() {
+    const MOVED: &str = "moved";
+    const OTHER: &str = "other";
+    let (sub_tx, sub_rx) = flume::unbounded();
+    let (parent_raw_tx, parent_rx) = flume::unbounded();
+    let moved = CallRef::outermost(MOVED);
+    let done =
+        |call: CallRef| AgentEvent::ToolDone(Box::new(ToolDoneEvent::error(call, String::new())));
+    for event in [
+        AgentEvent::ToolMoved {
+            call: moved.clone(),
+            tool: MOVED.into(),
+            summary: String::new(),
+        },
+        done(OTHER.into()),
+        done(moved.child("child".into())),
+        done(moved),
+        turn(tokens(1, 1), 0.0),
+    ] {
+        sub_tx.send(envelope(event)).unwrap();
+    }
+    drop(sub_tx);
+
+    // A state that is gone reads as a detached agent.
+    let gone = Some(Weak::new());
+    smol::block_on(relay_session_events_scoped(
+        sub_rx,
+        EventSender::new(parent_raw_tx),
+        Arc::default(),
+        None,
+        None,
+        false,
+        gone,
+    ));
+
+    let ended: Vec<_> = parent_rx
+        .drain()
+        .filter_map(|envelope| match envelope.event {
+            AgentEvent::ToolDone(done) => Some(done.call.id),
+            AgentEvent::ToolMoved { .. } => None,
+            other => panic!("unexpected event: {other:?}"),
+        })
+        .collect();
+    assert_eq!(ended, ["child", MOVED]);
 }
 
 #[test]
@@ -1523,6 +1574,7 @@ fn relay_session_events_preserves_nested_subagent_identity_and_history() {
         sub_rx,
         EventSender::new(parent_raw_tx),
         parent_info,
+        None,
         None,
         false,
         None,

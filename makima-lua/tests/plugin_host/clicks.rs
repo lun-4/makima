@@ -228,9 +228,7 @@ fn warm_restore_item(id: &str, clicks: Vec<usize>) -> makima_lua::RestoreItem {
 fn snapshot_texts(rx: &flume::Receiver<makima_agent::Envelope>, id: &str) -> Vec<String> {
     rx.drain()
         .filter_map(|env| match env.event {
-            makima_agent::AgentEvent::ToolSnapshot {
-                id: got, snapshot, ..
-            } if got == id => Some(
+            makima_agent::AgentEvent::ToolSnapshot { call, snapshot, .. } if call.id == id => Some(
                 snapshot
                     .lines
                     .iter()

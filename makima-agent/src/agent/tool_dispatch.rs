@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 use tracing::{debug, error, warn};
 
 use crate::actor::ActorHistory;
-use crate::calls::{CallGuard, CallScope, MovedBy};
+use crate::actor::calls::RegisteredCall;
+use crate::calls::{Answers, CallFeed, CallScope, CallSpec, CallStart, ModelCall, MovedBy};
 use crate::mcp::{McpSession, TOOL_SEARCH_TOOL_NAME, UNKNOWN_MCP};
 use crate::tools::hook::{
     Authority, HOOK_FAILED_REJECTION, HookCall, HookStage, OUTPUT_IS_ERROR, OUTPUT_TEXT,
@@ -28,7 +29,6 @@ use crate::tools::{
 };
 use crate::{
     AgentError, AgentEvent, EventSender, ReasonedCancelToken, ToolDoneEvent, ToolOutput, ToolRun,
-    ToolStartEvent,
 };
 use makima_config::ToolKey;
 use makima_domain::id::SessionRef;
@@ -118,29 +118,31 @@ fn trim_strings(value: &mut Value) {
 /// place [hooks] fire.
 ///
 /// [hooks]: crate::tools::hook
+///
+/// This runs what a tool or a plugin calls, and settles it. The model's own
+/// calls go through [`process_tool_calls`], because they can leave their turn.
 pub async fn run(name: &str, input: &Value, ctx: &ToolContext) -> ToolDoneEvent {
-    run_call(name, input, ctx, false).await
+    let done = run_call(name, input, ctx, false).await;
+    if let Some(call) = &ctx.call {
+        call.settle(done.clone());
+    }
+    done
 }
 
 /// A call that a tool or a plugin makes from {ctx}.
 pub fn nested_call(ctx: &ToolContext, name: &str, input: &Value) -> Arc<CallScope> {
-    Arc::new(CallScope::nested(
-        ctx.call.as_ref(),
-        Arc::from(name),
-        call_summary(&ctx.registry, name, input),
-        &ctx.cancel,
-    ))
+    let spec = call_spec(&ctx.registry, name, input);
+    CallScope::nested(ctx.call.as_ref(), spec, &ctx.event_tx, &ctx.cancel)
 }
 
 /// The agent's pre-tool-call hook on {input}: the input to go on with, or
 /// why the call is rejected. An abort also stops the calls that follow.
 async fn judge<'a>(
     ctx: &ToolContext,
-    id: &str,
     name: &str,
     input: &'a Value,
 ) -> Result<Cow<'a, Value>, String> {
-    match pre_tool_call(ctx, id, name, input).await {
+    match pre_tool_call(ctx, name, input).await {
         PreToolVerdict::Run => Ok(Cow::Borrowed(input)),
         PreToolVerdict::Replace(value) => Ok(Cow::Owned(value)),
         PreToolVerdict::Reject(reason) => {
@@ -157,11 +159,10 @@ async fn judge<'a>(
 /// A doom-loop repeat still reaches the agent's own hook, which has to see
 /// every call the agent makes; only a call it lets through is then stopped.
 async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) -> ToolDoneEvent {
-    let id = ctx.call_id().unwrap_or_default().to_owned();
     let resolved = resolve(ctx, name);
     let name = resolved.name;
     if let Some(reason) = ctx.tool_abort.get() {
-        return rejected(id, name, reason.clone());
+        return rejected(ctx, name, reason.clone());
     }
     let unavailable = matches!(resolved.route, Route::Unknown);
     let denied = if unavailable {
@@ -169,27 +170,27 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
     } else {
         authorize_mode(&resolved, ctx).err()
     };
-    let input = match judge(ctx, &id, name, input).await {
+    let input = match judge(ctx, name, input).await {
         Ok(input) => input,
-        Err(reason) => return rejected(id, name, reason),
+        Err(reason) => return rejected(ctx, name, reason),
     };
     // The agent's hook judges every call it makes, so a budget it keeps
     // holds for calls that cannot run too; the gate still stops them.
     if unavailable {
-        return run_inner(resolved, id, &input, ctx).await;
+        return run_inner(resolved, &input, ctx).await;
     }
     if let Some(reason) = denied {
         warn!(tool = %name, reason = %reason, "tool blocked by mode");
-        return rejected(id, name, reason);
+        return rejected(ctx, name, reason);
     }
     if repeated {
         warn!(tool = %name, "doom loop detected, skipping execution");
-        return rejected(id, name, doom_loop_message());
+        return rejected(ctx, name, doom_loop_message());
     }
     let hook = Hook::of(ctx, &resolved);
 
     let verdict = match &hook {
-        Some(hook) => hook.filter_input(&id, &input).await,
+        Some(hook) => hook.filter_input(&input).await,
         None => Verdict::Unchanged,
     };
     let input = match verdict {
@@ -200,23 +201,15 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
         }
         Verdict::Denied(reason) => {
             warn!(tool = %name, reason = %reason, "input hook stopped the call");
-            return ToolDoneEvent {
-                id,
-                tool: Arc::from(name),
-                output: ToolOutput::Plain(reason.into()),
-                is_error: true,
-                annotation: None,
-                written_path: None,
-                run: None,
-            };
+            return rejected(ctx, name, reason);
         }
     };
 
     if let Err(reason) = authorize_mode(&resolved, ctx) {
-        return rejected(id, name, reason);
+        return rejected(ctx, name, reason);
     }
     if let Some(reason) = ctx.tool_abort.get() {
-        return rejected(id, name, reason.clone());
+        return rejected(ctx, name, reason.clone());
     }
     let is_mcp = matches!(resolved.route, Route::Mcp(..));
     let mut execution_ctx = ctx.clone();
@@ -225,7 +218,7 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
         .as_ref()
         .filter(|hook| hook.installed.wraps(name, HookStage::Output))
         .map(|_| Arc::new(Mutex::new(None)));
-    let mut done = run_inner(resolved, id, &input, &execution_ctx).await;
+    let mut done = run_inner(resolved, &input, &execution_ctx).await;
     let mcp_succeeded = is_mcp && !done.is_error;
     let finalization = execution_ctx
         .pending_output_limits
@@ -337,12 +330,7 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
 }
 
 /// The executing agent's own hook. Fails closed: no answer in time rejects.
-async fn pre_tool_call(
-    ctx: &ToolContext,
-    tool_id: &str,
-    tool: &str,
-    input: &Value,
-) -> PreToolVerdict {
+async fn pre_tool_call(ctx: &ToolContext, tool: &str, input: &Value) -> PreToolVerdict {
     let (Some(hook), Some(agent_id)) = (ctx.pre_tool_call.as_ref(), ctx.execution_agent_id) else {
         return PreToolVerdict::Run;
     };
@@ -354,7 +342,7 @@ async fn pre_tool_call(
     let run = hook.run(PreToolCall {
         agent_id,
         tool,
-        tool_id,
+        tool_id: ctx.call_id().unwrap_or_default(),
         input,
         origin: ctx.origin(),
         ctx,
@@ -403,9 +391,6 @@ async fn finalize_output(
 
 /// The hook installed on this registry, bound to one call. `None` when nobody
 /// installed one, or when the name routes nowhere to run.
-///
-/// The call id is handed to each stage instead of held, because `run_inner`
-/// owns it in between.
 struct Hook<'a> {
     installed: InstalledHook,
     ctx: &'a ToolContext,
@@ -423,12 +408,12 @@ impl<'a> Hook<'a> {
         })
     }
 
-    async fn filter_input(&self, tool_id: &str, input: &Value) -> Verdict {
+    async fn filter_input(&self, input: &Value) -> Verdict {
         if !self.installed.wraps(self.tool, HookStage::Input) {
             return Verdict::Unchanged;
         }
         let cancelled = Verdict::Denied(ERROR_CANCELLED.to_owned());
-        self.fire(HookStage::Input, tool_id, input.clone(), cancelled, None)
+        self.fire(HookStage::Input, input.clone(), cancelled, None)
             .await
     }
 
@@ -458,7 +443,6 @@ impl<'a> Hook<'a> {
         let (rewritten, is_error, denied) = match self
             .fire(
                 HookStage::Output,
-                &done.id,
                 value,
                 Verdict::Denied(ERROR_CANCELLED.to_owned()),
                 deadline,
@@ -506,7 +490,6 @@ impl<'a> Hook<'a> {
     async fn fire(
         &self,
         stage: HookStage,
-        tool_id: &str,
         value: Value,
         on_cancel: Verdict,
         deadline: Option<Instant>,
@@ -516,7 +499,7 @@ impl<'a> Hook<'a> {
         }
         let call = HookCall {
             tool: self.tool,
-            tool_id,
+            tool_id: self.ctx.call_id().unwrap_or_default(),
             session_id: self.ctx.session_id.as_ref().map(SessionRef::as_str),
             origin: self.ctx.origin(),
             output_mode: self.ctx.output_mode,
@@ -627,16 +610,8 @@ fn finished_run(input: &Value, started: Instant) -> Option<ToolRun> {
     })
 }
 
-fn rejected(id: String, name: &str, reason: String) -> ToolDoneEvent {
-    ToolDoneEvent {
-        id,
-        tool: Arc::from(name),
-        output: ToolOutput::Plain(reason.into()),
-        is_error: true,
-        annotation: None,
-        written_path: None,
-        run: None,
-    }
+fn rejected(ctx: &ToolContext, name: &str, reason: impl Into<String>) -> ToolDoneEvent {
+    ToolDoneEvent::failed(ctx.call_ref(), Arc::from(name), reason)
 }
 
 fn binding_matches(resolved: &Resolved<'_>, ctx: &ToolContext) -> bool {
@@ -819,29 +794,16 @@ fn identifier_alias(name: &str) -> Option<String> {
 
 /// Pure router: every arm owns its own start event, permission gate and
 /// telemetry, so adding a source never means editing another one's path.
-async fn run_inner(
-    resolved: Resolved<'_>,
-    id: String,
-    input: &Value,
-    ctx: &ToolContext,
-) -> ToolDoneEvent {
+async fn run_inner(resolved: Resolved<'_>, input: &Value, ctx: &ToolContext) -> ToolDoneEvent {
     let name = resolved.name;
     match resolved.route {
-        Route::Local(local) => run_local_tool(&local.handler, id, name, input, ctx).await,
-        Route::Native(entry) => run_native_tool(entry, id, name, input, ctx).await,
-        Route::ToolSearch(mcp) => run_tool_search(mcp, id, input, ctx),
-        Route::Mcp(mcp, qualified) => execute_mcp_tool(ctx, mcp, &id, qualified, input).await,
+        Route::Local(local) => run_local_tool(&local.handler, name, input, ctx).await,
+        Route::Native(entry) => run_native_tool(entry, name, input, ctx).await,
+        Route::ToolSearch(mcp) => run_tool_search(mcp, input, ctx),
+        Route::Mcp(mcp, qualified) => execute_mcp_tool(ctx, mcp, qualified, input).await,
         Route::Unknown => {
             warn!(tool = %name, "unknown tool");
-            ToolDoneEvent {
-                id,
-                tool: Arc::from(UNKNOWN_MCP),
-                output: ToolOutput::Plain(format!("{UNKNOWN_TOOL_PREFIX}: {name}").into()),
-                is_error: true,
-                annotation: None,
-                written_path: None,
-                run: None,
-            }
+            rejected(ctx, UNKNOWN_MCP, format!("{UNKNOWN_TOOL_PREFIX}: {name}"))
         }
     }
 }
@@ -865,7 +827,6 @@ fn restricted_mutation_target(
 
 async fn run_native_tool(
     entry: RegisteredTool,
-    id: String,
     name: &str,
     input: &Value,
     ctx: &ToolContext,
@@ -873,15 +834,7 @@ async fn run_native_tool(
     let tool_id: Arc<str> = Arc::from(entry.tool.name());
     let started = Instant::now();
 
-    let done_error = |msg: String| ToolDoneEvent {
-        id: id.clone(),
-        tool: Arc::clone(&tool_id),
-        output: ToolOutput::Plain(msg.into()),
-        is_error: true,
-        annotation: None,
-        written_path: None,
-        run: None,
-    };
+    let done_error = |msg: String| ToolDoneEvent::failed(ctx.call_ref(), Arc::clone(&tool_id), msg);
 
     if !entry.tool.audience().contains(ctx.audience) {
         warn!(tool = %name, audience = ?ctx.audience, "tool blocked by audience");
@@ -920,18 +873,15 @@ async fn run_native_tool(
     }
 
     let header_result = invocation.start_header().await;
-    let start = ToolStartEvent {
-        id: id.clone(),
-        tool: Arc::clone(&tool_id),
-        summary: header_result.text(),
-        render_header: header_result.snapshot(),
-        annotation: invocation.start_annotation(),
-        input: None,
-        raw_input: Some(input.clone()),
-        output: invocation.start_output(ctx),
-    };
-    if ctx.origin().is_model() {
-        let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
+    if let Some(call) = &ctx.call {
+        call.feed().start(CallStart {
+            tool: Arc::clone(&tool_id),
+            summary: header_result.text(),
+            input: Arc::new(input.clone()),
+            header: header_result.snapshot(),
+            annotation: invocation.start_annotation(),
+            output: invocation.start_output(ctx),
+        });
     }
 
     invocation.start(ctx).await;
@@ -997,10 +947,8 @@ async fn run_native_tool(
     if let Some(reason) = ctx.tool_abort.get() {
         return done_error(reason.clone());
     }
-    if ctx.origin().is_model() {
-        let _ = ctx
-            .event_tx
-            .send(AgentEvent::ToolExecutionStart { id: id.clone() });
+    if let Some(call) = &ctx.call {
+        call.feed().execute();
     }
 
     let claim = if ctx.origin().is_model() && !entry.tool.enabled_by_default() {
@@ -1056,13 +1004,12 @@ async fn run_native_tool(
                 "tool ok"
             );
             ToolDoneEvent {
-                id,
-                tool: tool_id,
                 output,
                 is_error: false,
                 annotation: result.annotation,
                 written_path: result.written_path,
                 run,
+                ..done_error(String::new())
             }
         }
         Err(message) => {
@@ -1097,63 +1044,48 @@ async fn execute_caught(invocation: Box<dyn ToolInvocation>, ctx: &ToolContext) 
 
 /// MCP, local, and search tools never go through invocation parsing,
 /// so there is no parsed input to show; the UI gets the raw JSON instead.
-fn emit_raw_start(ctx: &ToolContext, id: &str, tool: &Arc<str>, summary: String, input: &Value) {
-    if !ctx.origin().is_model() {
-        return;
+fn start_raw(ctx: &ToolContext, tool: &Arc<str>, summary: String, input: &Value) {
+    if let Some(call) = &ctx.call {
+        call.feed().start(CallStart {
+            tool: Arc::clone(tool),
+            summary,
+            input: Arc::new(input.clone()),
+            header: None,
+            annotation: None,
+            output: None,
+        });
     }
-    let start = ToolStartEvent {
-        id: id.to_owned(),
-        tool: Arc::clone(tool),
-        summary,
-        render_header: None,
-        annotation: None,
-        input: None,
-        raw_input: Some(input.clone()),
-        output: None,
-    };
-    let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
 }
 
 /// Runs without a permission gate: search only reveals names the deferred
 /// catalog already showed the model.
-fn run_tool_search(
-    mcp: &McpSession,
-    id: String,
-    input: &Value,
-    ctx: &ToolContext,
-) -> ToolDoneEvent {
+fn run_tool_search(mcp: &McpSession, input: &Value, ctx: &ToolContext) -> ToolDoneEvent {
     let tool_id: Arc<str> = Arc::from(TOOL_SEARCH_TOOL_NAME);
     let query = input["query"].as_str().unwrap_or_default();
-    emit_raw_start(ctx, &id, &tool_id, query.to_owned(), input);
+    start_raw(ctx, &tool_id, query.to_owned(), input);
     let started = Instant::now();
     let (output, is_error) = match ctx.turn_bindings.search_mcp_tools(mcp, query, ctx.origin()) {
         Ok(out) => (out, false),
         Err(e) => (e, true),
     };
     ToolDoneEvent {
-        id,
-        tool: tool_id,
         output: ToolOutput::Markdown(output.into()),
         is_error,
-        annotation: None,
-        written_path: None,
         run: finished_run(input, started),
+        ..ToolDoneEvent::failed(ctx.call_ref(), tool_id, String::new())
     }
 }
 
 async fn run_local_tool(
     local: &LocalToolFn,
-    id: String,
     name: &str,
     input: &Value,
     ctx: &ToolContext,
 ) -> ToolDoneEvent {
     let tool_id: Arc<str> = Arc::from(name);
-    emit_raw_start(ctx, &id, &tool_id, name.to_owned(), input);
-    if ctx.origin().is_model() {
-        let _ = ctx
-            .event_tx
-            .send(AgentEvent::ToolExecutionStart { id: id.clone() });
+    start_raw(ctx, &tool_id, name.to_owned(), input);
+    if let Some(call) = &ctx.call {
+        call.feed().execute();
     }
     let started = Instant::now();
     let (output, is_error) = match local(input.clone(), ctx.clone()).await {
@@ -1164,13 +1096,9 @@ async fn run_local_tool(
         }
     };
     ToolDoneEvent {
-        id,
-        tool: tool_id,
-        output: ToolOutput::Plain(output.into()),
         is_error,
-        annotation: None,
-        written_path: None,
         run: finished_run(input, started),
+        ..ToolDoneEvent::failed(ctx.call_ref(), tool_id, output)
     }
 }
 
@@ -1215,19 +1143,13 @@ async fn enforce_permission(
 async fn execute_mcp_tool(
     ctx: &ToolContext,
     mcp: &McpSession,
-    id: &str,
     tool: Arc<str>,
     input: &Value,
 ) -> ToolDoneEvent {
-    emit_raw_start(ctx, id, &tool, format!("mcp: {tool}"), input);
+    start_raw(ctx, &tool, format!("mcp: {tool}"), input);
     let done = |output: String, is_error: bool| ToolDoneEvent {
-        id: id.to_owned(),
-        tool: Arc::clone(&tool),
-        output: ToolOutput::Plain(output.into()),
         is_error,
-        annotation: None,
-        written_path: None,
-        run: None,
+        ..ToolDoneEvent::failed(ctx.call_ref(), Arc::clone(&tool), output)
     };
 
     let perm_tool = match ToolKey::parse(&tool) {
@@ -1249,10 +1171,8 @@ async fn execute_mcp_tool(
         return done(reason.clone(), true);
     }
 
-    if ctx.origin().is_model() {
-        let _ = ctx
-            .event_tx
-            .send(AgentEvent::ToolExecutionStart { id: id.to_owned() });
+    if let Some(call) = &ctx.call {
+        call.feed().execute();
     }
 
     // A permitted call counts as loading the tool, so its definition joins the
@@ -1352,8 +1272,9 @@ async fn execute_tool_calls(
         if restarting
             && !matches!(resolve(ctx, &name).route, Route::Native(ref entry) if entry.tool.resumable())
         {
-            immediate_errors.push(ToolDoneEvent::error(
+            immediate_errors.push(ToolDoneEvent::failed(
                 id.clone(),
+                Arc::from(name.as_str()),
                 super::history::RESTART_TOOL_INTERRUPTION,
             ));
         } else {
@@ -1366,9 +1287,10 @@ async fn execute_tool_calls(
     let journal = history.journal().cloned();
     for err in &immediate_errors {
         if let Some(journal) = &journal {
-            journal.record_tool_output(&err.id, &err.output);
+            journal.record_tool_output(&err.call.id, &err.output);
         }
-        event_tx.try_send(AgentEvent::ToolDone(Box::new(err.clone())));
+        CallFeed::of_ended(err.call.clone(), Arc::clone(&err.tool), event_tx.clone())
+            .end(err.clone());
     }
 
     let owner = ctx.managed_turn.as_ref().and_then(|turn| {
@@ -1382,84 +1304,57 @@ async fn execute_tool_calls(
     let (move_tx, move_rx) = flume::unbounded::<String>();
     let (result_tx, result_rx) = flume::unbounded::<ToolDoneEvent>();
     let mut pending: HashMap<String, smol::Task<()>> = HashMap::new();
-    let mut scopes: HashMap<String, Arc<CallScope>> = HashMap::new();
+    let mut calls: HashMap<String, Arc<DispatchedCall>> = HashMap::new();
 
     for (id, name, input, repeated) in runnable {
-        let tool_name: Arc<str> = Arc::from(name.as_str());
         let scope = Arc::new(CallScope::new(
-            id.clone(),
-            Arc::clone(&tool_name),
-            call_summary(&ctx.registry, &name, &input),
-            owner.as_ref().map(|(actor, _)| actor.agent_id()),
+            ModelCall {
+                id: id.clone(),
+                spec: call_spec(&ctx.registry, &name, &input),
+                agent: owner.as_ref().map(|(actor, _)| actor.agent_id()),
+                journal: journal.clone(),
+                events: ctx.event_tx.clone(),
+                moves: Some(move_tx.clone()),
+            },
             &ctx.cancel,
-            Some(move_tx.clone()),
         ));
+        if restarting {
+            scope.feed().announce();
+        }
         let registered = owner
             .as_ref()
             .map(|(actor, turn)| actor.register_call(*turn, Arc::clone(&scope)));
+        let call = Arc::new(DispatchedCall {
+            scope: Arc::clone(&scope),
+            registered: Mutex::new(registered),
+            results: result_tx.clone(),
+            cancel: cancel_reason.cloned(),
+        });
         let mut tool_ctx = ToolContext {
             live_sink: ctx.live_sink.clone(),
             ..ctx.for_child(Arc::clone(&scope))
         };
         if let Some(turn) = &mut tool_ctx.managed_turn {
-            turn.tool_call = Some(Arc::clone(&scope));
+            turn.tool_call = Some(scope);
         }
-        let guard = CallGuard::new(Arc::clone(&scope));
-        let event_tx_clone = ctx.event_tx.clone();
-        let result_tx_clone = result_tx.clone();
-        let task_scope = Arc::clone(&scope);
-        let cancel_reason = cancel_reason.cloned();
-        let journal = journal.clone();
+        let guard = DispatchGuard(Arc::clone(&call));
         let task = smol::spawn(async move {
-            let _guard = guard;
+            let call = &guard.0;
             let outcome = AssertUnwindSafe(run_call(&name, &input, &tool_ctx, repeated))
                 .catch_unwind()
                 .await;
-            let lost = outcome.is_err();
-            let done = match outcome {
-                Ok(done) => done,
+            match outcome {
+                Ok(done) => call.settle(done, false),
                 Err(payload) => {
                     let message = panic_to_string(payload);
                     error!(error = %message, "tool task panicked");
-                    ToolDoneEvent::error(
-                        task_scope.id().to_owned(),
-                        format!("internal error: tool panicked: {message}"),
-                    )
+                    let message = format!("internal error: tool panicked: {message}");
+                    call.settle(rejected(&tool_ctx, &name, message), true);
                 }
-            };
-            if let Some(journal) = journal {
-                journal.record_tool_output(&done.id, &done.output);
-            }
-            if task_scope.claim_foreground() {
-                drop(registered);
-                let publish = || {
-                    let _ = result_tx_clone.send(done.clone());
-                };
-                if let Some(cancel) = cancel_reason {
-                    cancel.unless_suspended(publish);
-                } else {
-                    publish();
-                }
-                event_tx_clone.try_send(AgentEvent::ToolDone(Box::new(done)));
-            } else {
-                // A move took the call, or the dispatcher already claimed the
-                // receipt. Either way the result arrives as a message.
-                let _ = task_scope.claim_receipt();
-                if let Some(registered) = registered {
-                    registered.settle(StoredCallResult {
-                        status: match (lost, done.is_error) {
-                            (true, _) => StoredCallStatus::Lost,
-                            (false, true) => StoredCallStatus::Failed,
-                            (false, false) => StoredCallStatus::Finished,
-                        },
-                        text: done.output.as_text().to_string(),
-                    });
-                }
-                event_tx_clone.try_send(AgentEvent::BackgroundDone(Box::new(done)));
             }
         });
         pending.insert(id.clone(), task);
-        scopes.insert(id, scope);
+        calls.insert(id, call);
     }
 
     enum Next {
@@ -1506,20 +1401,23 @@ async fn execute_tool_calls(
                     // No result reaches the history, receipts included, and
                     // the calls stay pending for the next resume to run again.
                     if let Some((actor, _)) = &owner {
-                        actor.end_calls(&scopes.into_values().collect::<Vec<_>>());
+                        let scopes: Vec<_> =
+                            calls.values().map(|call| Arc::clone(&call.scope)).collect();
+                        actor.end_calls(&scopes);
                     }
+                    calls.values().for_each(|call| call.abandon());
                     return Err(AgentError::Cancelled);
                 }
                 results.extend(result_rx.try_iter());
                 break;
             }
             Next::Result(done) => {
-                if pending.remove(&done.id).is_some() {
+                if pending.remove(&done.call.id).is_some() {
                     results.push(*done);
                 }
             }
             Next::Moved(id) => {
-                let Some(scope) = scopes.get(&id) else {
+                let Some(scope) = calls.get(&id).map(|call| &call.scope) else {
                     continue;
                 };
                 if !pending.contains_key(&id) {
@@ -1531,20 +1429,14 @@ async fn execute_tool_calls(
                 if let Some(task) = pending.remove(&id) {
                     task.detach();
                 }
-                event_tx.try_send(AgentEvent::ToolMoved {
-                    id: id.clone(),
-                    tool: Arc::from(scope.tool()),
-                    summary: scope.summary().to_owned(),
-                });
+                let tool: Arc<str> = Arc::from(scope.tool());
+                scope
+                    .feed()
+                    .moved(Arc::clone(&tool), scope.summary().to_owned());
                 moved.push(Arc::clone(scope));
                 results.push(ToolDoneEvent {
-                    id,
-                    tool: Arc::from(scope.tool()),
-                    output: ToolOutput::Plain(moved_receipt(scope).into()),
                     is_error: false,
-                    annotation: None,
-                    written_path: None,
-                    run: None,
+                    ..ToolDoneEvent::failed(id, tool, moved_receipt(scope))
                 });
             }
             Next::Closed => {
@@ -1574,22 +1466,84 @@ async fn execute_tool_calls(
         }
     }
     if suspended {
+        for id in pending.keys() {
+            calls[id].abandon();
+        }
         return Err(AgentError::Cancelled);
     }
     Ok(())
 }
 
-fn call_summary(
+/// A call of the model on its way to its turn, or to its agent once it moved.
+struct DispatchedCall {
+    scope: Arc<CallScope>,
+    registered: Mutex<Option<RegisteredCall>>,
+    results: flume::Sender<ToolDoneEvent>,
+    cancel: Option<ReasonedCancelToken>,
+}
+
+impl DispatchedCall {
+    /// {lost} says that the tool did not get to answer.
+    fn settle(&self, done: ToolDoneEvent, lost: bool) {
+        self.scope.settle_with(done, |done| {
+            let registered = self.registered.lock_unpoisoned().take();
+            if done.answers == Answers::Background {
+                if let Some(registered) = registered {
+                    registered.settle(StoredCallResult {
+                        status: match (lost, done.is_error) {
+                            (true, _) => StoredCallStatus::Lost,
+                            (false, true) => StoredCallStatus::Failed,
+                            (false, false) => StoredCallStatus::Finished,
+                        },
+                        text: done.output.as_text().to_string(),
+                    });
+                }
+                return;
+            }
+            // Its agent has to forget the call before the turn can go on.
+            drop(registered);
+            let publish = || {
+                let _ = self.results.send(done.clone());
+            };
+            match &self.cancel {
+                Some(cancel) => cancel.unless_suspended(publish),
+                None => publish(),
+            }
+        });
+    }
+
+    /// Ends a call that nobody waits for anymore. It can run again later.
+    fn abandon(&self) {
+        self.scope.end();
+        self.settle(self.scope.cancelled(), true);
+    }
+}
+
+/// Ends the call with the task that runs it.
+struct DispatchGuard(Arc<DispatchedCall>);
+
+impl Drop for DispatchGuard {
+    fn drop(&mut self) {
+        self.0.abandon();
+    }
+}
+
+fn call_spec(
     registry: &crate::tools::registry::ToolRegistry,
     name: &str,
     input: &Value,
-) -> String {
-    input
+) -> CallSpec {
+    let summary = input
         .get("command")
         .and_then(Value::as_str)
         .or_else(|| input.get("description").and_then(Value::as_str))
         .map(str::to_owned)
-        .unwrap_or_else(|| registry.resolve_header(name, input))
+        .unwrap_or_else(|| registry.resolve_header(name, input));
+    CallSpec {
+        tool: Arc::from(name),
+        summary,
+        input: Arc::new(input.clone()),
+    }
 }
 
 fn moved_receipt(scope: &CallScope) -> &'static str {
@@ -1609,5 +1563,7 @@ fn panic_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+#[cfg(test)]
+mod lifecycle_tests;
 #[cfg(test)]
 mod tests;

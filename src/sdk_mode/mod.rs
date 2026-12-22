@@ -627,7 +627,6 @@ impl SdkRuntime {
             answers: self.handle.answers.clone(),
             include_partial_messages: params.cli.include_partial_messages,
             synth: StreamSynth::new(),
-            tool_inputs: HashMap::new(),
             result_text: String::new(),
             cost: None,
             outside_turns_cost: None,
@@ -1697,7 +1696,6 @@ struct EventPump {
     answers: AnswerRouter,
     include_partial_messages: bool,
     synth: StreamSynth,
-    tool_inputs: HashMap<String, (String, Value)>,
     result_text: String,
     /// Summed as the turns land: rates move mid-prompt, and only a turn knows
     /// the rate it paid.
@@ -1819,7 +1817,6 @@ impl EventPump {
 
     fn reset_turn(&mut self) {
         self.synth.reset();
-        self.tool_inputs.clear();
         self.result_text.clear();
         self.cost = None;
     }
@@ -1908,7 +1905,7 @@ impl EventPump {
                     self.emit_stream(events)?;
                 }
             }
-            AgentEvent::ToolStart(ts) => {
+            AgentEvent::ToolStart(ts) if !ts.call.is_nested() => {
                 let name = ts.tool.to_string();
                 let input = ts.raw_input.clone().unwrap_or(Value::Null);
 
@@ -1916,13 +1913,12 @@ impl EventPump {
                     let model = self.model_id();
                     let events = self.synth.tool_use(
                         &model,
-                        &ts.id,
+                        &ts.call.id,
                         makima_to_claude_tool_name(&name),
                         &serde_json::to_string(&input)?,
                     );
                     self.emit_stream(events)?;
                 }
-                self.tool_inputs.insert(ts.id.clone(), (name, input));
             }
             AgentEvent::Retry {
                 attempt,
@@ -1969,19 +1965,19 @@ impl EventPump {
                     parent_tool_use_id,
                 }))?;
             }
-            AgentEvent::PermissionRequest { ask, id, tool, .. } => {
+            AgentEvent::PermissionRequest {
+                call,
+                ask,
+                called,
+                input,
+                ..
+            } => {
                 if self.permissions.is_yolo() {
                     let _ = self
                         .answers
                         .answer(ask.clone(), PermissionAnswer::AllowSession.encode());
                     return Ok(());
                 }
-
-                let (tool_name, input) = self
-                    .tool_inputs
-                    .get(id)
-                    .cloned()
-                    .unwrap_or_else(|| (tool.to_string(), Value::Null));
 
                 let req_id = wire_uuid();
                 {
@@ -1999,9 +1995,9 @@ impl EventPump {
                         request_id: req_id,
                         request: ControlRequestInner {
                             subtype: "can_use_tool",
-                            tool_name: Some(makima_to_claude_tool_name(&tool_name).into()),
-                            input: Some(input),
-                            tool_use_id: Some(id.clone()),
+                            tool_name: Some(makima_to_claude_tool_name(called).into()),
+                            input: Some(Value::clone(input)),
+                            tool_use_id: Some(call.id.clone()),
                         },
                     }))?;
             }

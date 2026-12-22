@@ -710,7 +710,7 @@ fn restore_tool_async_ordering_and_delivery() {
     let tool_ids: Vec<&str> = snapshots
         .iter()
         .filter_map(|env| match &env.event {
-            makima_agent::AgentEvent::ToolSnapshot { id, .. } => Some(id.as_str()),
+            makima_agent::AgentEvent::ToolSnapshot { call, .. } => Some(call.id.as_str()),
             _ => None,
         })
         .collect();

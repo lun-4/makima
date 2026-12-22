@@ -433,7 +433,7 @@ fn start_preview_text_with(reg: &Arc<ToolRegistry>, code: &str) -> String {
     let body = rx
         .drain()
         .find_map(|env| match env.event {
-            makima_agent::AgentEvent::LiveToolBuf { id, body } if id == SCRIPT_TOOL_ID => {
+            makima_agent::AgentEvent::LiveToolBuf { call, body } if call.id == SCRIPT_TOOL_ID => {
                 Some(body)
             }
             _ => None,
@@ -480,10 +480,12 @@ fn start_preview_caps_script_at_max_lines(total: usize, truncated: bool) {
 fn final_body_text(rx: &flume::Receiver<makima_agent::Envelope>) -> String {
     rx.drain()
         .filter_map(|env| match env.event {
-            makima_agent::AgentEvent::ToolSnapshot { id, snapshot, .. } if id == SCRIPT_TOOL_ID => {
+            makima_agent::AgentEvent::ToolSnapshot { call, snapshot, .. }
+                if call.id == SCRIPT_TOOL_ID =>
+            {
                 Some(snapshot.text())
             }
-            makima_agent::AgentEvent::LiveToolBuf { id, body } if id == SCRIPT_TOOL_ID => {
+            makima_agent::AgentEvent::LiveToolBuf { call, body } if call.id == SCRIPT_TOOL_ID => {
                 Some(body.take().text())
             }
             _ => None,
@@ -572,8 +574,8 @@ fn restore_snapshot(
         let env = rx
             .recv_timeout(RESTORE_SNAPSHOT_TIMEOUT)
             .expect("restore must emit a snapshot");
-        if let makima_agent::AgentEvent::ToolSnapshot { id, snapshot, .. } = env.event
-            && id == SCRIPT_TOOL_ID
+        if let makima_agent::AgentEvent::ToolSnapshot { call, snapshot, .. } = env.event
+            && call.id == SCRIPT_TOOL_ID
         {
             return snapshot;
         }

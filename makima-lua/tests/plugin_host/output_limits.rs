@@ -100,7 +100,7 @@ fn await_live_buf<T: std::fmt::Debug>(
     loop {
         let published = flume::Selector::new()
             .recv(events, |env| match env.expect("event sender alive").event {
-                makima_agent::AgentEvent::LiveToolBuf { id: got, body } if got == id => Some(body),
+                makima_agent::AgentEvent::LiveToolBuf { call, body } if call.id == id => Some(body),
                 _ => None,
             })
             .recv(result, |settled| {
@@ -899,6 +899,7 @@ fn code_execution_cancel_deferred_output_offloads() {
     ctx.event_tx = makima_agent::EventSender::new(events_tx);
     ctx.call = Some(makima_agent::tools::test_support::stub_call(
         "interpreter-cancel-output",
+        &ctx.event_tx,
     ));
     let invocation = reg.get("code_execution").unwrap().tool.parse(&json!({
         "code": format!("print({})\nawait {CODE_EXECUTION_BLOCKED_TOOL}()", json!(CODE_EXECUTION_CANCEL_BODY)),

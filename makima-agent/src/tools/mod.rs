@@ -51,7 +51,7 @@ use serde_json::Value;
 
 use crate::agent::LoadedInstructions;
 pub use crate::calls::CallOrigin;
-use crate::calls::CallScope;
+use crate::calls::{CallRef, CallScope};
 use crate::cancel::{CancelMap, CancelToken};
 use crate::context::RootContext;
 use crate::mcp::{
@@ -612,6 +612,14 @@ impl ToolContext {
         self.call.as_deref().map(CallScope::id)
     }
 
+    /// Names the call in an event about it.
+    pub fn call_ref(&self) -> CallRef {
+        self.call
+            .as_deref()
+            .map(|call| call.feed().call().clone())
+            .unwrap_or_default()
+    }
+
     pub fn origin(&self) -> CallOrigin {
         self.call
             .as_deref()
@@ -841,7 +849,7 @@ pub mod test_support {
     use std::env;
     use std::path::Path;
 
-    use crate::{Envelope, EventSender, ToolOutput};
+    use crate::{EventSender, ToolOutput};
 
     use super::*;
 
@@ -970,7 +978,7 @@ pub mod test_support {
         let event_tx = match event_tx {
             Some(tx) => tx,
             None => {
-                fallback_tx = EventSender::new(flume::unbounded::<Envelope>().0);
+                fallback_tx = EventSender::unheard();
                 &fallback_tx
             }
         };
@@ -981,21 +989,15 @@ pub mod test_support {
             Arc::new(ToolRegistry::new()),
             env::current_dir().expect(TEST_CWD_ERR),
         );
-        ctx.call = tool_use_id.map(stub_call);
+        ctx.call = tool_use_id.map(|id| stub_call(id, event_tx));
         ctx.output_mode = ToolOutputMode::Compact;
         ctx
     }
 
     /// A call the model made, with nobody to give its result to.
-    pub fn stub_call(id: &str) -> Arc<CallScope> {
-        Arc::new(CallScope::new(
-            id.to_owned(),
-            Arc::from(id),
-            String::new(),
-            None,
-            &crate::CancelToken::none(),
-            None,
-        ))
+    pub fn stub_call(id: &str, events: &EventSender) -> Arc<CallScope> {
+        let run = crate::CancelToken::none();
+        CallScope::stub(id, id, CallOrigin::Model, events, &run)
     }
 
     /// Dispatches a call under {id}, as the model makes it or as a tool does.
@@ -1006,8 +1008,8 @@ pub mod test_support {
         ctx: &ToolContext,
         origin: CallOrigin,
     ) -> crate::ToolDoneEvent {
-        let call = CallScope::stub(id, name, origin, &ctx.cancel);
-        crate::agent::tool_dispatch::run(name, input, &ctx.for_child(Arc::new(call))).await
+        let call = CallScope::stub(&id, name, origin, &ctx.event_tx, &ctx.cancel);
+        crate::agent::tool_dispatch::run(name, input, &ctx.for_child(call)).await
     }
 
     pub fn stub_ctx_with_session(

@@ -596,12 +596,12 @@ fn restore_snapshots_update_only_the_chat_with_the_tool_row() {
     let header = BufferSnapshot::plain_text(HEADER.into());
     for event in [
         AgentEvent::ToolSnapshot {
-            id: SUB_TOOL_ID.into(),
+            call: SUB_TOOL_ID.into(),
             snapshot: body.clone(),
             theme_gen: Some(THEME_GEN),
         },
         AgentEvent::ToolHeaderSnapshot {
-            id: SUB_TOOL_ID.into(),
+            call: SUB_TOOL_ID.into(),
             snapshot: header.clone(),
             theme_gen: Some(THEME_GEN),
             agent: None,

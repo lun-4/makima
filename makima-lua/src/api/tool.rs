@@ -19,7 +19,7 @@ use makima_agent::tools::{
     ToolExecResult, ToolFilter, ToolInvocation, ToolOutputMode, is_tool_enabled,
     timeout_annotation,
 };
-use makima_agent::{AgentEvent, TextOutput, ToolOutput};
+use makima_agent::{TextOutput, ToolOutput};
 use makima_config::{Effect, Permission, ToolOutputLines};
 use makima_domain::id::SessionRef;
 use makima_lua_macro::{lua_fn, lua_table};
@@ -41,7 +41,7 @@ use crate::api::util::ctx::LuaCtx;
 use crate::api::util::lua_serde::{
     LuaJson, from_lua_data, from_lua_serde, into_lua_serde, table_expected, to_lua,
 };
-use crate::runtime::{LiveCtx, Request};
+use crate::runtime::Request;
 
 mod command;
 mod hint;
@@ -493,8 +493,7 @@ impl ToolInvocation for LuaToolInvocation {
     }
 
     fn start<'a>(&'a self, ctx: &'a ToolContext) -> BoxFuture<'a, ()> {
-        let id = ctx.call_id().filter(|_| self.has_start_fn);
-        let Some(id) = id else {
+        let Some(call) = ctx.call.as_ref().filter(|_| self.has_start_fn) else {
             return Box::pin(std::future::ready(()));
         };
         let (reply_tx, reply_rx) = flume::bounded::<()>(1);
@@ -502,10 +501,7 @@ impl ToolInvocation for LuaToolInvocation {
             plugin: Arc::clone(&self.plugin),
             tool: Arc::clone(&self.tool),
             input: self.input.clone(),
-            live: LiveCtx {
-                event_tx: ctx.event_tx.clone(),
-                tool_use_id: id.to_owned(),
-            },
+            live: Arc::clone(call.feed()),
             ctx: Box::new(LuaCtx::start(ctx)),
             reply: reply_tx,
             nested: self.nested,
@@ -600,10 +596,7 @@ impl ToolInvocation for LuaToolInvocation {
             invocation_ctx.deadline = invocation;
             let ctx = &invocation_ctx;
             let (reply_tx, reply_rx) = flume::bounded::<ToolCallReply>(1);
-            let live = ctx.call_id().map(|id| LiveCtx {
-                event_tx: ctx.event_tx.clone(),
-                tool_use_id: id.to_owned(),
-            });
+            let live = ctx.call.as_ref().map(|call| Arc::clone(call.feed()));
             let lua_ctx = LuaCtx::handler(ctx);
 
             if tx
@@ -674,24 +667,16 @@ impl ToolInvocation for LuaToolInvocation {
                             };
                         }
                     }
-                    if let Some(id) = ctx.call_id() {
+                    if let Some(call) = &ctx.call {
                         if let Some(live_buf) = reply.live_buf {
-                            crate::runtime::send_render_event(
-                                &ctx.event_tx,
-                                id,
-                                "live_buf",
-                                AgentEvent::LiveToolBuf {
-                                    id: id.to_owned(),
-                                    body: live_buf,
-                                },
-                            );
+                            call.feed().show_body(live_buf);
                         }
                         crate::runtime::RestoreReply {
                             body: reply.snapshot,
                             header: reply.header,
                             agent: reply.agent,
                         }
-                        .emit(id, None, &ctx.event_tx);
+                        .emit(call.feed(), None);
                     }
                     let format = reply.format;
                     let instructions = reply.instructions;

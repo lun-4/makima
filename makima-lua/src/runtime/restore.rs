@@ -1,16 +1,16 @@
+use super::RESTORE_ITEM_TIMEOUT;
 use super::async_task::run_work_fn;
 use super::gate::{InflightGate, covered};
 use super::plugins::{LuaRuntime, PluginMap};
 use super::task::{TaskCell, TaskScope, lock_cell, resolve_root_buf};
 use super::tool_call::compute_header;
-use super::{LiveCtx, RESTORE_ITEM_TIMEOUT};
 use crate::api::registry::release_keys;
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::lua_serde::{table_expected, to_lua};
-use makima_agent::BufferSnapshot;
 use makima_agent::cancel::CancelToken;
+use makima_agent::{BufferSnapshot, CallFeed, EventSender};
 use mlua::{FromLua, Function, Lua, Value as LuaValue};
 use serde::Serialize;
 use serde_json::Value;
@@ -91,50 +91,13 @@ struct ReplayedClick {
     row: usize,
 }
 
-/// The UI restores tool bodies from these events; a send can only fail when
-/// the receiver is gone, but that still loses the snapshot, so it gets a log.
-pub(crate) fn send_render_event(
-    event_tx: &makima_agent::EventSender,
-    tool_id: &str,
-    what: &str,
-    event: makima_agent::AgentEvent,
-) {
-    if event_tx.send(event).is_err() {
-        tracing::warn!(tool_id, what, "tool render event dropped: channel closed");
-    }
-}
-
 impl RestoreReply {
-    pub(crate) fn emit(
-        self,
-        tool_use_id: &str,
-        theme_gen: Option<u64>,
-        event_tx: &makima_agent::EventSender,
-    ) {
+    pub(crate) fn emit(self, feed: &CallFeed, theme_gen: Option<u64>) {
         if let Some(snapshot) = self.body {
-            send_render_event(
-                event_tx,
-                tool_use_id,
-                "body_snapshot",
-                makima_agent::AgentEvent::ToolSnapshot {
-                    id: tool_use_id.to_owned(),
-                    snapshot,
-                    theme_gen,
-                },
-            );
+            feed.show_snapshot(snapshot, theme_gen);
         }
         if let Some(snapshot) = self.header {
-            send_render_event(
-                event_tx,
-                tool_use_id,
-                "header_snapshot",
-                makima_agent::AgentEvent::ToolHeaderSnapshot {
-                    id: tool_use_id.to_owned(),
-                    snapshot,
-                    theme_gen,
-                    agent: self.agent,
-                },
-            );
+            feed.show_header(snapshot, theme_gen, self.agent);
         }
     }
 }
@@ -202,14 +165,14 @@ pub(super) async fn restore_item(
     };
     let input_lua = json_to_lua(lua, &item.input).ok()?;
 
-    let (dummy_tx, _) = flume::unbounded();
     let cell = TaskCell::new(
         CancelToken::none(),
         Some(Instant::now() + RESTORE_ITEM_TIMEOUT),
-        Some(LiveCtx {
-            event_tx: makima_agent::EventSender::new(dummy_tx),
-            tool_use_id: item.tool_use_id.clone(),
-        }),
+        Some(Arc::new(CallFeed::of_ended(
+            item.tool_use_id.clone(),
+            Arc::clone(&item.tool),
+            EventSender::unheard(),
+        ))),
     );
 
     let scope = TaskScope::new(lua, cell);
@@ -320,6 +283,7 @@ pub(super) fn spawn_restore(
         let id = item.tool_use_id.clone();
         let theme_gen = item.theme_gen;
         let tool = Arc::clone(&item.tool);
+        let feed = CallFeed::of_ended(id, Arc::clone(&tool), event_tx);
         let res = covered(
             slot,
             futures_lite::future::race(restore_item(&lua, &plugins, item), async {
@@ -330,7 +294,7 @@ pub(super) fn spawn_restore(
         )
         .await;
         if let Some(reply) = res {
-            reply.emit(&id, theme_gen, &event_tx);
+            reply.emit(&feed, theme_gen);
         }
     })
     .detach();

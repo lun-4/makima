@@ -24,6 +24,7 @@ use serde_json::Value;
 use strum::Display;
 use tracing::warn;
 
+use crate::calls::{Answers, CallRef};
 use crate::paths::relative_path;
 use crate::session::AnswerKey;
 
@@ -454,7 +455,8 @@ impl ToolOutput {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolStartEvent {
-    pub id: String,
+    #[serde(flatten)]
+    pub call: CallRef,
     pub tool: Arc<str>,
     pub summary: String,
     pub render_header: Option<BufferSnapshot>,
@@ -466,7 +468,8 @@ pub struct ToolStartEvent {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolDoneEvent {
-    pub id: String,
+    #[serde(flatten)]
+    pub call: CallRef,
     pub tool: Arc<str>,
     pub output: ToolOutput,
     pub is_error: bool,
@@ -475,6 +478,8 @@ pub struct ToolDoneEvent {
     /// `None` for a call that never started executing, like a denied one.
     #[serde(skip)]
     pub run: Option<ToolRun>,
+    /// Known once the call has settled.
+    pub answers: Answers,
 }
 
 /// What a call executed with and how long the execution alone took, without
@@ -488,16 +493,21 @@ pub struct ToolRun {
 const UNKNOWN_TOOL: &str = "unknown";
 
 impl ToolDoneEvent {
-    pub fn error(id: String, message: impl Into<String>) -> Self {
+    pub fn error(call: impl Into<CallRef>, message: impl Into<String>) -> Self {
+        Self::failed(call, Arc::from(UNKNOWN_TOOL), message)
+    }
+
+    pub fn failed(call: impl Into<CallRef>, tool: Arc<str>, message: impl Into<String>) -> Self {
         let message: String = message.into();
         Self {
-            id,
-            tool: Arc::from(UNKNOWN_TOOL),
+            call: call.into(),
+            tool,
             output: ToolOutput::Plain(message.into()),
             is_error: true,
             annotation: None,
             written_path: None,
             run: None,
+            answers: Answers::default(),
         }
     }
 
@@ -521,7 +531,7 @@ pub fn tool_results(results: Vec<ToolDoneEvent>) -> Message {
     let mut images = Vec::new();
     for r in results {
         content.push(ContentBlock::ToolResult {
-            tool_use_id: r.id,
+            tool_use_id: r.call.id,
             content: r.output.as_text(),
             is_error: r.is_error,
         });
@@ -861,24 +871,26 @@ pub enum AgentEvent {
     /// belongs to a new block.
     ThinkingBlockEnd,
     ToolPending {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
         name: String,
     },
     ToolStart(Box<ToolStartEvent>),
     ToolExecutionStart {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
     },
+    /// The one end of a call, whoever made it. A call that left its turn ends
+    /// apart from it, so frontends handle that before the run filter.
     ToolDone(Box<ToolDoneEvent>),
     /// A running call moved off its turn. The row stays in the chat and a
     /// `/tasks` entry appears under `summary`.
     ToolMoved {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
         tool: Arc<str>,
         summary: String,
     },
-    /// The final result of a moved call. It travels apart from the turn that
-    /// took the receipt, so frontends handle it before the run filter.
-    BackgroundDone(Box<ToolDoneEvent>),
     TurnComplete(Box<TurnCompleteEvent>),
     ToolResultsSubmitted {
         message: Box<Message>,
@@ -943,15 +955,22 @@ pub enum AgentEvent {
         message: String,
     },
     PermissionRequest {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
         ask: AnswerKey,
+        /// What the rules know the permission by. A tool can ask on behalf of
+        /// another one.
         tool: ToolKey,
         scopes: Vec<String>,
+        /// The tool that was called, and what it was called with.
+        called: Arc<str>,
+        input: Arc<serde_json::Value>,
     },
     /// The `question` tool needs structured input from the user through the
     /// host (e.g. an ACP elicitation form) instead of the makima TUI.
     Question {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
         ask: AnswerKey,
         questions: serde_json::Value,
     },
@@ -970,14 +989,16 @@ pub enum AgentEvent {
     SubagentClosed,
     Post(Post),
     ToolSnapshot {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
         snapshot: BufferSnapshot,
         /// Which theme baked these colors. `None` for live output.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         theme_gen: Option<u64>,
     },
     ToolHeaderSnapshot {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
         snapshot: BufferSnapshot,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         theme_gen: Option<u64>,
@@ -986,13 +1007,15 @@ pub enum AgentEvent {
         agent: Option<String>,
     },
     LiveToolBuf {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
         body: Arc<SharedBuf>,
     },
     /// A running tool's header links to this durable agent's chat before
     /// its reply arrives.
     ToolAgentLink {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
         agent: String,
     },
     PromptProgress {
@@ -1004,6 +1027,26 @@ pub enum AgentEvent {
     /// [`EventStreamGuard::drop`] and swallowed by [`SessionEvents::next`], so
     /// a consumer sees `None` and never this variant.
     StreamClosed,
+}
+
+impl AgentEvent {
+    /// The call this event is about.
+    pub fn call(&self) -> Option<&CallRef> {
+        match self {
+            Self::ToolStart(start) => Some(&start.call),
+            Self::ToolDone(done) => Some(&done.call),
+            Self::ToolPending { call, .. }
+            | Self::ToolExecutionStart { call }
+            | Self::ToolMoved { call, .. }
+            | Self::PermissionRequest { call, .. }
+            | Self::Question { call, .. }
+            | Self::ToolSnapshot { call, .. }
+            | Self::ToolHeaderSnapshot { call, .. }
+            | Self::LiveToolBuf { call, .. }
+            | Self::ToolAgentLink { call, .. } => Some(call),
+            _ => None,
+        }
+    }
 }
 
 /// Append-only buffer for streaming tool output to the UI. Writers append
@@ -1412,6 +1455,11 @@ impl EventSender {
     /// actor admission.
     pub fn new(tx: Sender<Envelope>) -> Self {
         Self::with_identity(tx, None)
+    }
+
+    /// A sender nobody listens to.
+    pub fn unheard() -> Self {
+        Self::new(flume::unbounded().0)
     }
 
     pub fn with_identity(tx: Sender<Envelope>, identity: Option<ActorWorkIdentity>) -> Self {
@@ -1958,22 +2006,24 @@ mod tests {
     fn tool_results_builds_message_with_tool_result_blocks() {
         let msg = tool_results(vec![
             ToolDoneEvent {
-                id: "t1".into(),
+                call: "t1".into(),
                 tool: Arc::from("bash"),
                 output: ToolOutput::Plain("ok".into()),
                 is_error: false,
                 annotation: None,
                 written_path: None,
                 run: None,
+                answers: Default::default(),
             },
             ToolDoneEvent {
-                id: "t2".into(),
+                call: "t2".into(),
                 tool: Arc::from("read"),
                 output: ToolOutput::Plain("fail".into()),
                 is_error: true,
                 annotation: None,
                 written_path: None,
                 run: None,
+                answers: Default::default(),
             },
         ]);
         assert!(matches!(msg.role, Role::User));
@@ -1996,13 +2046,14 @@ mod tests {
             text: "[image: pic.png 1KB]".into(),
         };
         let done = |id: &str, output: ToolOutput| ToolDoneEvent {
-            id: id.into(),
+            call: id.into(),
             tool: Arc::from("t"),
             output,
             is_error: false,
             annotation: None,
             written_path: None,
             run: None,
+            answers: Default::default(),
         };
 
         let msg = tool_results(vec![
@@ -2124,13 +2175,14 @@ mod tests {
     #[test]
     fn wrote_to_checks_path_and_error_flag() {
         let ok_event = ToolDoneEvent {
-            id: "id".into(),
+            call: "id".into(),
             tool: Arc::from("write"),
             output: ToolOutput::Plain("wrote 10 bytes".into()),
             is_error: false,
             annotation: None,
             written_path: Some("/plans/slug.md".into()),
             run: None,
+            answers: Default::default(),
         };
         assert!(!ok_event.wrote_to(Path::new("/plans/other.md")));
 
@@ -2249,13 +2301,14 @@ mod tests {
         expected: Option<&str>,
     ) {
         let event = ToolDoneEvent {
-            id: "id".into(),
+            call: "id".into(),
             tool: Arc::from("tool"),
             output,
             is_error,
             annotation: None,
             written_path,
             run: None,
+            answers: Default::default(),
         };
         assert_eq!(event.written_path(), expected);
     }

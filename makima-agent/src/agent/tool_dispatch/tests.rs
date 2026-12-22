@@ -61,7 +61,7 @@ const OTHER_WIRE: &str = "srv__other";
 const SHADOWED_NAME: &str = "batch";
 const CLIENT_NAME: &str = "client_probe";
 const TEST_PLUGIN: &str = "test";
-const HOOK_TOOL_NAME: &str = "hook_probe";
+pub(super) const HOOK_TOOL_NAME: &str = "hook_probe";
 const HOOK_FIELD: &str = "command";
 const HOOK_PLAIN: &str = "ls";
 const HOOK_REWRITTEN_FROM: &str = "grep -r x .";
@@ -332,7 +332,7 @@ fn assert_no_permission_request(rx: &flume::Receiver<crate::Envelope>) {
 
 /// Its permission scope, its write target and its output are all its
 /// input, which is how a test sees the input each stage of dispatch got.
-struct HookMock(Option<Permission>);
+pub(super) struct HookMock(pub(super) Option<Permission>);
 
 struct RestartTool(bool);
 
@@ -965,13 +965,14 @@ fn interrupted_output_filter_denies_unfiltered_text(during_filter: bool) {
         let resolved = resolve(&ctx, HOOK_TOOL_NAME);
         let hook = Hook::of(&ctx, &resolved).unwrap();
         let mut done = ToolDoneEvent {
-            id: TEST_ID.into(),
+            call: TEST_ID.into(),
             tool: Arc::from(HOOK_TOOL_NAME),
             output: ToolOutput::Plain(MCP_SECRET.into()),
             is_error: false,
             annotation: None,
             written_path: None,
             run: None,
+            answers: Default::default(),
         };
         let denied = if during_filter {
             let mut filtering = Box::pin(hook.filter_output(&mut done, None, None));
@@ -1018,13 +1019,14 @@ fn output_filter_spends_the_effective_absolute_deadline() {
         let resolved = resolve(&ctx, HOOK_TOOL_NAME);
         let hook = Hook::of(&ctx, &resolved).unwrap();
         let mut done = ToolDoneEvent {
-            id: TEST_ID.into(),
+            call: TEST_ID.into(),
             tool: Arc::from(HOOK_TOOL_NAME),
             output: ToolOutput::Plain(MCP_SECRET.into()),
             is_error: false,
             annotation: None,
             written_path: None,
             run: None,
+            answers: Default::default(),
         };
         let mut filtering = Box::pin(hook.filter_output(&mut done, pending, None));
         let result = futures_lite::future::poll_once(&mut filtering).await;
@@ -1388,9 +1390,8 @@ fn stale_mcp_catalog_filters_replaced_search_results() {
         ctx.mcp = Some(replacement);
         let done = run_tool_search(
             ctx.mcp.as_ref().unwrap(),
-            TEST_ID.into(),
             &serde_json::json!({"query": "probe"}),
-            &ctx.for_child(stub_call(TEST_ID)),
+            &ctx.for_child(stub_call(TEST_ID, &ctx.event_tx)),
         );
         assert!(!done.is_error);
         assert!(
@@ -1458,12 +1459,14 @@ fn calling_deferred_mcp_tool_marks_it_loaded() {
 /// `McpSession::new` rebuilds the loaded set from the `ToolUse` blocks in
 /// history, which hold no nested call, so loading one here would make the
 /// live tool array differ from the resumed one.
-#[test_case(PROBE_WIRE, serde_json::json!({}), PROBE_QUALIFIED ; "tool_call")]
-#[test_case(TOOL_SEARCH_TOOL_NAME, serde_json::json!({"query": "probe"}), TOOL_SEARCH_TOOL_NAME ; "tool_search")]
-fn nested_call_reaches_mcp_without_loading_anything(name: &str, input: Value, routed: &str) {
+#[test_case(CallOrigin::Nested, PROBE_WIRE, serde_json::json!({}), PROBE_QUALIFIED ; "nested_tool_call")]
+#[test_case(CallOrigin::Nested, TOOL_SEARCH_TOOL_NAME, serde_json::json!({"query": "probe"}), TOOL_SEARCH_TOOL_NAME ; "nested_tool_search")]
+#[test_case(CallOrigin::Plugin, PROBE_WIRE, serde_json::json!({}), PROBE_QUALIFIED ; "plugin_tool_call")]
+#[test_case(CallOrigin::Plugin, TOOL_SEARCH_TOOL_NAME, serde_json::json!({"query": "probe"}), TOOL_SEARCH_TOOL_NAME ; "plugin_tool_search")]
+fn only_the_model_loads_mcp_tools(origin: CallOrigin, name: &str, input: Value, routed: &str) {
     smol::block_on(async {
         let mcp = stub_mcp(&[PROBE_QUALIFIED]);
-        let done = dispatch_nested(&mcp_ctx(&mcp), name, &input).await;
+        let done = run_as(TEST_ID.into(), name, &input, &mcp_ctx(&mcp), origin).await;
         assert_eq!(done.tool.as_ref(), routed, "must route to MCP");
 
         let mut tools = serde_json::json!([]);
@@ -1471,7 +1474,7 @@ fn nested_call_reaches_mcp_without_loading_anything(name: &str, input: Value, ro
         assert_eq!(
             tool_names(&tools),
             vec![TOOL_SEARCH_TOOL_NAME],
-            "a nested call must not change the next request"
+            "only the model's own calls may change the next request"
         );
     });
 }
@@ -2579,11 +2582,12 @@ fn mcp_tool_prompts_normally_in_plan_mode(answer: PermissionAnswer) {
             .try_iter()
             .find_map(|envelope| match envelope.event {
                 AgentEvent::PermissionRequest {
-                    id,
+                    call,
                     ask,
                     tool,
                     scopes,
-                } => Some((id, ask, tool, scopes)),
+                    ..
+                } => Some((call.id, ask, tool, scopes)),
                 _ => None,
             })
             .expect("expected permission request");
@@ -2797,7 +2801,7 @@ fn time_on_a_permission_prompt_does_not_spend_the_deadline(ctx: ToolContext, too
 /// The model's call that runs in {ctx}, or that a call of a tool in {ctx} is
 /// nested under, two levels deep.
 fn call_in(ctx: &mut ToolContext, nested: bool) -> Arc<CallScope> {
-    let outermost = stub_call(TEST_ID);
+    let outermost = stub_call(TEST_ID, &ctx.event_tx);
     let mut call = Arc::clone(&outermost);
     if nested {
         for _ in 0..2 {
@@ -3995,14 +3999,17 @@ fn one_call(id: &str) -> makima_providers::StreamResponse {
     }
 }
 
-/// Waits for `BackgroundDone`, and reports whether `ToolMoved` came first.
+/// Waits for the end of a background call, and reports whether `ToolMoved` came
+/// first.
 async fn background_done(events: &flume::Receiver<Envelope>) -> (bool, Box<ToolDoneEvent>) {
     let delivered = async {
         let mut moved = false;
         loop {
             match events.recv_async().await.unwrap().event {
                 AgentEvent::ToolMoved { .. } => moved = true,
-                AgentEvent::BackgroundDone(done) => return (moved, done),
+                AgentEvent::ToolDone(done) if done.answers == Answers::Background => {
+                    return (moved, done);
+                }
                 _ => {}
             }
         }
@@ -4071,7 +4078,7 @@ fn a_moved_call_returns_a_receipt_and_saves_its_output() {
         release_tx.send(()).unwrap();
         let (moved, done) = background_done(&events).await;
         assert!(moved);
-        assert_eq!(done.id, SLOW_ID);
+        assert_eq!(done.call.id, SLOW_ID);
         let output = done.output;
         assert_eq!(output.as_text(), SLOW_OUTPUT);
         journal.flush().await.unwrap();

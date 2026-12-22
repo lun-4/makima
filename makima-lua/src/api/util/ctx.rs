@@ -77,10 +77,7 @@ fn send_live_buf(lua: &mlua::Lua, buf: &mlua::AnyUserData) -> mlua::Result<()> {
         (cell.live.clone(), cell.live_sink.clone())
     };
     if let Some(live) = live {
-        let _ = live.event_tx.send(makima_agent::AgentEvent::LiveToolBuf {
-            id: live.tool_use_id.clone(),
-            body: Arc::clone(&shared),
-        });
+        live.show_body(Arc::clone(&shared));
     }
     if let Some(sink) = sink {
         let _ = sink.send(ToolLive::Buf(shared));
@@ -89,18 +86,9 @@ fn send_live_buf(lua: &mlua::Lua, buf: &mlua::AnyUserData) -> mlua::Result<()> {
 }
 
 fn send_agent_link(lua: &mlua::Lua, agent: String) {
-    let Some(live) = lock_cell(&active_task(lua)).live.clone() else {
-        return;
-    };
-    crate::runtime::send_render_event(
-        &live.event_tx,
-        &live.tool_use_id,
-        "agent_link",
-        AgentEvent::ToolAgentLink {
-            id: live.tool_use_id.clone(),
-            agent,
-        },
-    );
+    if let Some(live) = lock_cell(&active_task(lua)).live.clone() {
+        live.link_agent(agent);
+    }
 }
 
 /// Captured snapshot of the parent `ToolContext`. Per-call state that must
@@ -895,7 +883,7 @@ impl UserData for LuaCtx {
             };
             let pending = answers.register(agent_id);
             if let Err(e) = agent.event_tx.send(AgentEvent::Question {
-                id: agent.call_id().unwrap_or_default().to_owned(),
+                call: agent.call_ref(),
                 ask: pending.key(),
                 questions: questions_value,
             }) {

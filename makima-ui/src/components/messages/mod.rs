@@ -369,20 +369,33 @@ impl MessagesPanel {
         self.streaming_text.push(text);
     }
 
+    /// A call that is already known runs again, and starts from an empty row.
     pub fn tool_pending(&mut self, id: String, name: &str) {
-        self.flush();
+        let known = self
+            .messages
+            .iter()
+            .rposition(|msg| matches!(&msg.role, DisplayRole::Tool(tool) if tool.id == id));
+        if known.is_none() {
+            self.flush();
+        }
         let role = DisplayRole::Tool(Box::new(ToolRole {
-            id,
+            id: id.clone(),
             status: ToolStatus::InProgress,
             name: Arc::from(name),
         }));
         let mut msg = DisplayMessage::new(role, String::new());
         msg.timestamp = Some(format_timestamp_now(self.clock_format));
-        self.messages.push(msg);
+        match known {
+            Some(index) => {
+                self.messages[index] = msg;
+                self.rebuild_tool_segment(&id);
+            }
+            None => self.messages.push(msg),
+        }
     }
 
     pub fn tool_start(&mut self, event: ToolStartEvent) {
-        if let Some(msg) = self.find_tool_msg_mut(&event.id) {
+        if let Some(msg) = self.find_tool_msg_mut(&event.call.id) {
             if let DisplayRole::Tool(t) = &mut msg.role {
                 t.name = Arc::clone(&event.tool);
             }
@@ -392,13 +405,13 @@ impl MessagesPanel {
             msg.tool_output = event.output.map(Arc::new);
             msg.annotation = event.annotation;
             msg.render_header = event.render_header;
-            self.rebuild_tool_segment(&event.id);
+            self.rebuild_tool_segment(&event.call.id);
             return;
         }
         self.flush();
         let mut msg = DisplayMessage::new(
             DisplayRole::Tool(Box::new(ToolRole {
-                id: event.id,
+                id: event.call.id,
                 status: ToolStatus::InProgress,
                 name: Arc::clone(&event.tool),
             })),
@@ -432,12 +445,12 @@ impl MessagesPanel {
     }
 
     pub fn tool_done(&mut self, event: ToolDoneEvent) {
-        let had_live_buf = self.retire_live_buf(&event.id);
-        self.backgrounded_tools.remove(&event.id);
+        let had_live_buf = self.retire_live_buf(&event.call.id);
+        self.backgrounded_tools.remove(&event.call.id);
         let Some(msg) = self
             .messages
             .iter_mut()
-            .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == event.id))
+            .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == event.call.id))
         else {
             return;
         };
@@ -466,7 +479,7 @@ impl MessagesPanel {
                     // The plugin streamed a body buf but no snapshot ever
                     // landed: this is the raw llm_output glitch users report.
                     warn!(
-                        tool_id = %event.id,
+                        tool_id = %event.call.id,
                         tool = %event.tool,
                         is_error = event.is_error,
                         "live buf had no snapshot at tool_done; falling back to llm_output"
@@ -485,7 +498,7 @@ impl MessagesPanel {
         }
         msg.tool_output = Some(Arc::new(event.output));
         msg.live_output = None;
-        self.rebuild_tool_segment(&event.id);
+        self.rebuild_tool_segment(&event.call.id);
     }
 
     pub fn mark_backgrounded(&mut self, tool_id: &str) {
@@ -609,15 +622,7 @@ impl MessagesPanel {
             })
             .collect();
         for (id, tool) in ids {
-            self.tool_done(ToolDoneEvent {
-                id,
-                tool,
-                output: ToolOutput::Plain(message.clone().into()),
-                is_error: true,
-                annotation: None,
-                written_path: None,
-                run: None,
-            });
+            self.tool_done(ToolDoneEvent::failed(id, tool, message.clone()));
         }
     }
 

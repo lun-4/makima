@@ -3,7 +3,7 @@ use super::gate::{ActiveMutationTask, GateGuard, InflightGate, MUTATION_TASK, co
 use super::tool_call::strip_traceback;
 use super::{
     ASYNC_RUN_DEFAULT_DEADLINE, CANCELLED_MSG, DISPATCH_POLL_INTERVAL, HANDLER_TIMEOUT_MSG,
-    KILL_GRACE, LiveCtx,
+    KILL_GRACE,
 };
 use crate::api::autocmd::{self, EventData};
 use crate::api::r#fn::{JobOwner, JobStore, deliver_job_event};
@@ -15,7 +15,7 @@ use crate::orchestration::TrustedTarget;
 use event_listener::Event;
 use makima_agent::cancel::{CancelToken, CancelTrigger, PublicationRegistration};
 use makima_agent::tools::{Deadline, ToolLive};
-use makima_agent::{AgentRef, CurrentManagedTurn, MoveError, MovedBy, SharedBuf};
+use makima_agent::{AgentRef, CallFeed, CurrentManagedTurn, MoveError, MovedBy, SharedBuf};
 use makima_commands::CommandInvocation;
 use makima_domain::LockExt;
 use makima_domain::id::{MakimaId, SessionRef};
@@ -80,7 +80,7 @@ pub(crate) struct TaskCell {
     /// new deadline instead of staying parked on the one it started with.
     pub(crate) deadline_changed: Event,
     pub(crate) bufs: BufferStore,
-    pub(crate) live: Option<LiveCtx>,
+    pub(crate) live: Option<Arc<CallFeed>>,
     /// The buf that owns click routing for this task: the last one passed
     /// to `ctx:live_buf` or returned as a reply/restore `body`. Fallback is
     /// the first buf the task created (`bufs.live_buf()`).
@@ -192,7 +192,7 @@ impl TaskCell {
     pub(crate) fn new(
         cancel: CancelToken,
         deadline: Option<Instant>,
-        live: Option<LiveCtx>,
+        live: Option<Arc<CallFeed>>,
     ) -> Self {
         let (publication_trigger, publication_cancel) = CancelToken::new();
         Self {

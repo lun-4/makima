@@ -1164,6 +1164,11 @@ pub(super) async fn open_session(
         sub_rx,
         parent.context.event_tx.clone(),
         Arc::clone(&state.subagent_info),
+        parent
+            .context
+            .call
+            .as_ref()
+            .map(|call| Arc::clone(call.feed())),
         parent.context.live_sink.clone(),
         silent,
         Some(Arc::downgrade(&state)),

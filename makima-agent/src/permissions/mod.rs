@@ -950,12 +950,21 @@ impl PermissionManager {
         };
         let pending = answers.register(agent_id);
         let prompt_binding = self.session().binding.clone();
+        let (called, input) = match &ctx.call {
+            Some(call) => {
+                let view = call.feed().view();
+                (view.tool, view.input)
+            }
+            None => (tool.to_string().into(), Arc::default()),
+        };
         event_tx
             .send(AgentEvent::PermissionRequest {
-                id: ctx.call_id().unwrap_or_default().to_owned(),
+                call: ctx.call_ref(),
                 ask: pending.key(),
                 tool: t2.clone(),
                 scopes: s2.clone(),
+                called,
+                input,
             })
             .map_err(|_| deny(None))?;
         let answered = async { Some(cancel.race(pending.recv()).await) };

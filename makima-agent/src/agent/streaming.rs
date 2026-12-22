@@ -14,7 +14,7 @@ use makima_providers::{
 use serde_json::Value;
 use tracing::warn;
 
-use crate::calls::CallIdSource;
+use crate::calls::{CallIdSource, pending};
 use crate::cancel::CancelToken;
 use crate::tools::canonical_tool_name;
 use crate::{AgentError, AgentEvent, EventSender};
@@ -135,10 +135,7 @@ async fn forward_provider_events(
                     provider: id,
                     unique: unique.clone(),
                 });
-                AgentEvent::ToolPending {
-                    id: unique,
-                    name: canonical_tool_name(&name).to_owned(),
-                }
+                pending(unique.into(), canonical_tool_name(&name))
             }
             ProviderEvent::PromptProgress {
                 processed,
@@ -438,7 +435,7 @@ mod tests {
         let events: Vec<_> = event_rx
             .drain()
             .filter_map(|envelope| match envelope.event {
-                AgentEvent::ToolPending { id, .. } => Some(id),
+                AgentEvent::ToolPending { call, .. } => Some(call.id),
                 _ => None,
             })
             .collect();

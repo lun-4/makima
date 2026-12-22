@@ -74,6 +74,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind as CrosstermKeyEventKind, KeyModifiers, MouseEvent,
 };
 use makima_agent::actor::EffectiveAgentConfig;
+use makima_agent::calls::{Answers, CallRef};
 use makima_agent::permissions::PermissionManager;
 #[cfg(test)]
 use makima_agent::permissions::PermissionSnapshot;
@@ -1923,15 +1924,12 @@ impl App {
     }
 
     fn settle_background_call(&mut self, chat_idx: usize, done: &ToolDoneEvent) {
-        self.chats[chat_idx].handle_event(AgentEvent::BackgroundDone(Box::new(done.clone())), None);
-        if self.background_calls.iter().all(|call| call.id != done.id) {
-            self.track_background_call(chat_idx, &done.id, &done.tool, "");
+        let id = &done.call.id;
+        self.chats[chat_idx].handle_event(AgentEvent::ToolDone(Box::new(done.clone())), None);
+        if self.background_calls.iter().all(|call| call.id != *id) {
+            self.track_background_call(chat_idx, id, &done.tool, "");
         }
-        if let Some(call) = self
-            .background_calls
-            .iter_mut()
-            .find(|call| call.id == done.id)
-        {
+        if let Some(call) = self.background_calls.iter_mut().find(|call| call.id == *id) {
             call.finished = Some(done.is_error);
         }
         self.sync_task_picker();
@@ -3098,22 +3096,48 @@ impl App {
         }
     }
 
+    fn fire_autocmd(&self, envelope: &Envelope) {
+        if let Some(root) = &self.root_agent {
+            makima_lua::agent_autocmd::dispatch(&self.lua_event_handle, root, envelope);
+        }
+    }
+
+    fn chat_of(&mut self, envelope: &Envelope) -> usize {
+        envelope
+            .subagent
+            .as_ref()
+            .map_or(0, |subagent| self.resolve_or_create_chat(subagent))
+    }
+
+    /// Whether {event} draws a call that left its turn, or a call under one.
+    fn is_from_background(&self, event: &AgentEvent) -> bool {
+        match event {
+            AgentEvent::PermissionRequest { .. } | AgentEvent::Question { .. } => false,
+            AgentEvent::ToolDone(done) if done.answers == Answers::Background => true,
+            event => event.call().is_some_and(|call| {
+                self.background_calls
+                    .iter()
+                    .any(|background| background.id == call.root)
+            }),
+        }
+    }
+
     fn handle_agent_event(&mut self, envelope: Envelope) -> Vec<Action> {
         // Re-bake replies belong to no run and arrive on the restore channel,
         // so they skip the staleness filter outright.
         if envelope.presentation() == Some(RESTORE_PRESENTATION) {
             let (id, snapshot, theme_gen, header_agent) = match envelope.event {
                 AgentEvent::ToolSnapshot {
-                    id,
+                    call,
                     snapshot,
                     theme_gen,
-                } => (id, snapshot, theme_gen, None),
+                } => (call.id, snapshot, theme_gen, None),
                 AgentEvent::ToolHeaderSnapshot {
-                    id,
+                    call,
                     snapshot,
                     theme_gen,
                     agent,
-                } => (id, snapshot, theme_gen, Some(agent)),
+                } => (call.id, snapshot, theme_gen, Some(agent)),
                 _ => return vec![],
             };
             let is_header = header_agent.is_some();
@@ -3137,30 +3161,31 @@ impl App {
             self.display_post(envelope.subagent.as_ref(), &post);
             return vec![];
         }
-        // A moved call reports after the turn that took its receipt is gone,
-        // so these skip the run filter like posts do.
-        match &envelope.event {
-            AgentEvent::ToolMoved { id, tool, summary } => {
-                let chat_idx = envelope
-                    .subagent
-                    .as_ref()
-                    .map(|subagent| self.resolve_or_create_chat(subagent))
-                    .unwrap_or(0);
-                self.track_background_call(chat_idx, id, tool, summary);
-                self.chats[chat_idx].mark_tool_backgrounded(id);
-                self.sync_task_picker();
-                return vec![];
+        if let AgentEvent::ToolMoved {
+            call,
+            tool,
+            summary,
+        } = &envelope.event
+        {
+            let chat_idx = self.chat_of(&envelope);
+            self.track_background_call(chat_idx, &call.id, tool, summary);
+            self.chats[chat_idx].mark_tool_backgrounded(&call.id);
+            self.sync_task_picker();
+            return vec![];
+        }
+        // A moved call goes on after the turn that took its receipt is gone, so
+        // what it reports skips the run filter like posts do.
+        if self.is_from_background(&envelope.event) {
+            self.fire_autocmd(&envelope);
+            let chat_idx = self.chat_of(&envelope);
+            match envelope.event {
+                event if event.call().is_some_and(CallRef::is_nested) => {}
+                AgentEvent::ToolDone(done) => self.settle_background_call(chat_idx, &done),
+                event => {
+                    self.chats[chat_idx].handle_event(event, None);
+                }
             }
-            AgentEvent::BackgroundDone(done) => {
-                let chat_idx = envelope
-                    .subagent
-                    .as_ref()
-                    .map(|subagent| self.resolve_or_create_chat(subagent))
-                    .unwrap_or(0);
-                self.settle_background_call(chat_idx, done);
-                return vec![];
-            }
-            _ => {}
+            return vec![];
         }
         self.adopt_actor_presentation(&envelope);
         let presentation = envelope.presentation();
@@ -3171,13 +3196,13 @@ impl App {
                 add_cost(&mut self.chats[0].cost, *cost);
             }
             // A snapshot dropped here degrades the tool body to llm_output.
-            if let AgentEvent::ToolSnapshot { id, .. }
-            | AgentEvent::ToolHeaderSnapshot { id, .. }
-            | AgentEvent::LiveToolBuf { id, .. }
-            | AgentEvent::ToolAgentLink { id, .. } = &envelope.event
+            if let AgentEvent::ToolSnapshot { call, .. }
+            | AgentEvent::ToolHeaderSnapshot { call, .. }
+            | AgentEvent::LiveToolBuf { call, .. }
+            | AgentEvent::ToolAgentLink { call, .. } = &envelope.event
             {
                 tracing::debug!(
-                    tool_id = %id,
+                    tool_id = %call.id,
                     ?presentation,
                     current_run_id = self.run_id,
                     "tool render event dropped: stale presentation"
@@ -3282,8 +3307,13 @@ impl App {
             return vec![];
         }
 
-        if let Some(root) = &self.root_agent {
-            makima_lua::agent_autocmd::dispatch(&self.lua_event_handle, root, &envelope);
+        self.fire_autocmd(&envelope);
+        let asks = matches!(
+            envelope.event,
+            AgentEvent::PermissionRequest { .. } | AgentEvent::Question { .. }
+        );
+        if !asks && envelope.event.call().is_some_and(CallRef::is_nested) {
+            return vec![];
         }
 
         let subagent_id = envelope
@@ -3326,7 +3356,7 @@ impl App {
             }
             let sub_idx = subagent_agent_id
                 .is_none()
-                .then(|| self.chat_index.get(&e.id).copied())
+                .then(|| self.chat_index.get(&e.call.id).copied())
                 .flatten();
             if let Some(sub_idx) = sub_idx {
                 let (role, text) = if e.is_error {

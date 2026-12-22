@@ -680,7 +680,7 @@ fn a_running_tool_hints_the_background_key_until_it_moves() {
     );
 
     app.update(agent_msg(AgentEvent::ToolMoved {
-        id: "call_hint".into(),
+        call: "call_hint".into(),
         tool: "bash".into(),
         summary: "call_hint".into(),
     }));
@@ -694,7 +694,7 @@ fn a_running_tool_hints_the_background_key_until_it_moves() {
 fn a_moved_call_appears_in_tasks_until_it_finishes() {
     let mut app = test_app();
     app.update(agent_msg(AgentEvent::ToolMoved {
-        id: "call_moved".into(),
+        call: "call_moved".into(),
         tool: "bash".into(),
         summary: "cargo test".into(),
     }));
@@ -707,17 +707,16 @@ fn a_moved_call_appears_in_tasks_until_it_finishes() {
     assert_eq!(entry.name, "cargo test");
     assert_eq!(entry.finished, Some(false), "a running call spins");
 
-    app.update(agent_msg(AgentEvent::BackgroundDone(Box::new(
-        ToolDoneEvent {
-            id: "call_moved".into(),
-            tool: "bash".into(),
-            output: ToolOutput::Plain("done".into()),
-            is_error: false,
-            annotation: None,
-            written_path: None,
-            run: None,
-        },
-    ))));
+    app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+        call: "call_moved".into(),
+        tool: "bash".into(),
+        output: ToolOutput::Plain("done".into()),
+        is_error: false,
+        annotation: None,
+        written_path: None,
+        run: None,
+        answers: Answers::Background,
+    }))));
 
     let entry = app
         .task_entries()
@@ -731,15 +730,15 @@ fn a_moved_call_appears_in_tasks_until_it_finishes() {
 fn a_lost_background_call_reads_as_failed() {
     let mut app = test_app();
     app.update(agent_msg(AgentEvent::ToolMoved {
-        id: "call_lost".into(),
+        call: "call_lost".into(),
         tool: "bash".into(),
         summary: "cargo test".into(),
     }));
     let lost = ToolDoneEvent {
-        tool: "bash".into(),
-        ..ToolDoneEvent::error("call_lost".into(), "worker died")
+        answers: Answers::Background,
+        ..ToolDoneEvent::failed("call_lost", "bash".into(), "worker died")
     };
-    app.update(agent_msg(AgentEvent::BackgroundDone(Box::new(lost))));
+    app.update(agent_msg(AgentEvent::ToolDone(Box::new(lost))));
 
     let entry = app
         .task_entries()
@@ -765,7 +764,7 @@ fn background_calls_nest_under_their_agent() {
         info.parent_agent_id = Some(root);
         app.update(Msg::Agent(Box::new(Envelope {
             event: AgentEvent::ToolMoved {
-                id: format!("call_{index}"),
+                call: format!("call_{index}").into(),
                 tool: "bash".into(),
                 summary: command.into(),
             },
@@ -796,7 +795,7 @@ fn background_calls_nest_under_their_agent() {
 fn selecting_a_background_task_row_renders_its_chat() {
     let mut app = test_app();
     app.update(agent_msg(AgentEvent::ToolMoved {
-        id: "call_moved".into(),
+        call: "call_moved".into(),
         tool: "bash".into(),
         summary: "cargo test".into(),
     }));
