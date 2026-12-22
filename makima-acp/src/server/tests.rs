@@ -27,9 +27,10 @@ use makima_domain::{Effort, ModelId, ModelSelectionPatch, ModelSettingsPatch, St
 use makima_lua::orchestration::{OrchestrationServices, TurnCompletion};
 use makima_lua::session_snapshot::HeadlessObserver;
 use makima_lua::{Bundle, PluginHost};
-use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
+use makima_providers::login::{AuthSpec, AuthState, AuthStatus, InteractionService};
 use makima_providers::model::Model;
 use makima_providers::provider::Provider;
+use makima_providers::test_util::{FakeAuth, unchecked_registry};
 use makima_providers::{
     AgentError, ModelTiers, PreparedProvider, ProviderBackend, ProviderRegistry, RegisteredProvider,
 };
@@ -103,6 +104,9 @@ const DISCOVERY_PROVIDER: &str = "acp-test";
 const DISCOVERY_MODEL_ID: &str = "acp-discovery-refresh-test";
 const DISCOVERED_WINDOW: u32 = 524_000;
 const NEW_SESSION_REQUEST: i64 = 91;
+const CURRENT_SPEC: &str = "acp-test/current";
+const OTHER_SPEC: &str = "acp-test/other";
+const NO_OPTION_UPDATE: &str = "the client never got the new model options";
 const RESET_STATE_KEY: &str = "acp/reset-state";
 const RESET_STATE_VALUE: &str = "previous session value";
 static MANAGED_PLUGIN_TEST: Mutex<()> = Mutex::new(());
@@ -519,13 +523,8 @@ async fn managed_test_session(
             }),
             None => persist,
         };
-        makima_lua::orchestration::frontend_root(
-            &ModelCatalog::default(),
-            root.clone(),
-            child_config,
-            coordinator.clone(),
-        )
-        .with_completion(completion)
+        makima_lua::orchestration::frontend_root(root.clone(), child_config, coordinator.clone())
+            .with_completion(completion)
     });
     let observer = HeadlessObserver::new(host.event_handle(), id.id());
     observer.install(root.target.clone(), Arc::default());
@@ -1010,9 +1009,14 @@ impl ProviderBackend for FixedProviderBackend {
     }
     fn auth_status(
         &self,
-        _: Value,
-    ) -> Option<BoxFuture<'static, Result<AuthStatus, makima_agent::AgentError>>> {
-        None
+        _: Option<Value>,
+    ) -> BoxFuture<'static, Result<AuthStatus, makima_agent::AgentError>> {
+        Box::pin(async {
+            Ok(AuthStatus {
+                state: AuthState::Configured,
+                detail: None,
+            })
+        })
     }
     fn logout(&self) -> Option<BoxFuture<'static, Result<(), makima_agent::AgentError>>> {
         None
@@ -5626,10 +5630,7 @@ fn discovery_reaches_the_root_its_catalog_and_the_client() {
         assert_ne!(model.context_window, DISCOVERED_WINDOW);
         let mut params = test_params(model, cwd.clone());
         params.providers = Arc::clone(&providers);
-        srv.catalog = ModelCatalog::offline(
-            Arc::clone(&providers),
-            &makima_domain::ModelPolicy::default(),
-        );
+        srv.catalog = ModelCatalog::new(Arc::clone(&providers), Arc::default());
         handle_request(
             &mut srv,
             "session/new",
@@ -5648,20 +5649,16 @@ fn discovery_reaches_the_root_its_catalog_and_the_client() {
         let read = session.coordinator().read();
         let actor = root.actor().unwrap();
         let commits = actor.subscribe_config_commits();
-        *models.lock().unwrap() = vec![ModelInfo {
-            context_window: Some(DISCOVERED_WINDOW),
-            ..ModelInfo::id_only(DISCOVERY_MODEL_ID.into())
-        }];
-        providers
-            .fetch_all(&makima_domain::ModelPolicy::default(), false, |_| {})
-            .await;
+        *models.lock().unwrap() = vec![
+            ModelInfo {
+                context_window: Some(DISCOVERED_WINDOW),
+                ..ModelInfo::id_only(DISCOVERY_MODEL_ID.into())
+            },
+            ModelInfo::id_only(model_id(DISCOVERED_SPEC).id.to_string()),
+        ];
+        providers.fetch_all(false, |_| {}).await;
 
-        srv.catalog
-            .apply(
-                vec![model_id(DISCOVERED_SPEC)],
-                Some(DISCOVERY_PROVIDER.into()),
-            )
-            .await;
+        srv.catalog.apply(DISCOVERY_PROVIDER).await;
 
         let commit = commits.recv_async().await.unwrap();
         assert_eq!(commit.config.model.context_window, DISCOVERED_WINDOW);
@@ -5675,28 +5672,138 @@ fn discovery_reaches_the_root_its_catalog_and_the_client() {
                 .iter()
                 .any(|model| model.id == model_id(DISCOVERED_SPEC))
         );
-        let options = loop {
-            let update = out_rx.recv_async().await.unwrap();
-            if let Some(options) = update["params"]["update"]["configOptions"].as_array() {
-                break options.clone();
-            }
-        };
         assert!(
-            options[0]["options"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|option| option["value"] == DISCOVERED_SPEC)
+            updated_models(&out_rx)
+                .await
+                .1
+                .contains(&DISCOVERED_SPEC.to_owned())
         );
         let version = read.options().version;
-        srv.catalog
-            .apply(
-                vec![model_id(DISCOVERED_SPEC)],
-                Some(DISCOVERY_PROVIDER.into()),
-            )
-            .await;
+        srv.catalog.apply(DISCOVERY_PROVIDER).await;
         assert_eq!(read.options().version, version);
         close_session(&mut srv).await;
+    });
+}
+
+/// The current model and the offered ones in a message's `configOptions`.
+fn offered_models(options: &Value) -> Option<(String, Vec<String>)> {
+    let model = options
+        .as_array()?
+        .iter()
+        .find(|option| option["id"] == MODEL_OPTION_ID)?;
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    let offered = model["options"].as_array()?.iter();
+    Some((
+        text(&model["currentValue"]),
+        offered.map(|option| text(&option["value"])).collect(),
+    ))
+}
+
+/// The next models the client is told about after its session opened.
+async fn updated_models(out_rx: &Receiver<Value>) -> (String, Vec<String>) {
+    loop {
+        let update = within(out_rx.recv_async(), NO_OPTION_UPDATE).await.unwrap();
+        if let Some(models) = offered_models(&update["params"]["update"]["configOptions"]) {
+            return models;
+        }
+    }
+}
+
+/// A server whose client opened a session on [`CURRENT_SPEC`], of a provider
+/// that also lists [`OTHER_SPEC`] while {auth} says it is logged in.
+struct AuthSession {
+    srv: Server,
+    providers: Arc<ProviderRegistry>,
+    out_rx: Receiver<Value>,
+    /// What the `session/new` answer offered.
+    offered: Vec<String>,
+    _cwd: TempDir,
+}
+
+impl AuthSession {
+    async fn open(auth: &FakeAuth) -> Self {
+        configure_test_paths();
+        let cwd = TempDir::new().unwrap();
+        let (mut srv, _, out_rx, _) = server_awaiting_answer();
+        let infos = [CURRENT_SPEC, OTHER_SPEC]
+            .map(|spec| ModelInfo::id_only(model_id(spec).id.to_string()));
+        let providers = Arc::new(unchecked_registry(
+            vec![(DISCOVERY_PROVIDER, auth.clone(), infos.to_vec())],
+            ModelTiers::default(),
+        ));
+        let mut params = test_params(
+            providers.model(&model_id(CURRENT_SPEC)).unwrap(),
+            cwd.path().to_path_buf(),
+        );
+        params.providers = Arc::clone(&providers);
+        srv.catalog = ModelCatalog::new(Arc::clone(&providers), Arc::default());
+        handle_request(
+            &mut srv,
+            "session/new",
+            RequestId::Number(NEW_SESSION_REQUEST),
+            &serde_json::json!({ "params": { "cwd": cwd.path(), "mcpServers": [] } }),
+            &params,
+        )
+        .await;
+        let answer = out_rx.recv_async().await.unwrap();
+        assert_eq!(answer["id"], NEW_SESSION_REQUEST);
+        let (current, offered) = offered_models(&answer["result"]["configOptions"]).unwrap();
+        assert_eq!(current, CURRENT_SPEC);
+        Self {
+            srv,
+            providers,
+            out_rx,
+            offered,
+            _cwd: cwd,
+        }
+    }
+}
+
+#[test]
+fn lost_credentials_shrink_the_client_catalog() {
+    smol::block_on(async {
+        let auth = FakeAuth::new(AuthState::Saved);
+        let mut session = AuthSession::open(&auth).await;
+        assert_eq!(session.offered, [CURRENT_SPEC, OTHER_SPEC]);
+
+        auth.set(AuthState::Missing);
+        session.srv.catalog.check_auth(HANG_GUARD).await;
+        assert_eq!(
+            updated_models(&session.out_rx).await,
+            (CURRENT_SPEC.to_owned(), vec![CURRENT_SPEC.to_owned()])
+        );
+        close_session(&mut session.srv).await;
+    });
+}
+
+#[test]
+fn a_round_publishes_changes_it_did_not_make() {
+    smol::block_on(async {
+        let auth = FakeAuth::new(AuthState::Missing);
+        let mut session = AuthSession::open(&auth).await;
+        assert_eq!(session.offered, [CURRENT_SPEC]);
+
+        auth.set(AuthState::Saved);
+        session.providers.check_auth(|| {}).await;
+        session.srv.catalog.check_auth(HANG_GUARD).await;
+        let (_, offered) = updated_models(&session.out_rx).await;
+        assert_eq!(offered, [CURRENT_SPEC, OTHER_SPEC]);
+        close_session(&mut session.srv).await;
+    });
+}
+
+#[test]
+fn late_check_reaches_the_open_session() {
+    smol::block_on(async {
+        let auth = FakeAuth::new(AuthState::Saved);
+        auth.hold();
+        let mut session = AuthSession::open(&auth).await;
+        assert_eq!(session.offered, [CURRENT_SPEC]);
+
+        auth.release();
+        let (_, offered) = updated_models(&session.out_rx).await;
+        assert_eq!(offered, [CURRENT_SPEC, OTHER_SPEC]);
+        close_session(&mut session.srv).await;
     });
 }
 
@@ -6547,7 +6654,10 @@ fn load_uses_explicit_model_over_folded_root_model_and_options() {
         let (out_tx, _out_rx) = flume::unbounded();
         let mut srv = Server {
             out_tx,
-            catalog: ModelCatalog::offline(Arc::clone(&params.providers), &params.model_policy),
+            catalog: ModelCatalog::new(
+                Arc::clone(&params.providers),
+                Arc::clone(&params.model_policy),
+            ),
             session: None,
             elicitation: false,
             supports_boolean: false,
@@ -6592,7 +6702,10 @@ fn next_new_session_starts_on_the_saved_defaults(explicit: bool, expected: &str)
         let (out_tx, _out_rx) = flume::unbounded();
         let mut srv = Server {
             out_tx,
-            catalog: ModelCatalog::offline(Arc::clone(&params.providers), &params.model_policy),
+            catalog: ModelCatalog::new(
+                Arc::clone(&params.providers),
+                Arc::clone(&params.model_policy),
+            ),
             session: None,
             elicitation: false,
             supports_boolean: false,

@@ -42,8 +42,8 @@ use makima_config::{PermissionsConfig, ProjectConfig, TrustConfig};
 use makima_domain::LockExt;
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::orchestration::{
-    AgentOrchestration, BoundHeadless, HeadlessServices, ModelCatalog, PinnedCommandHost,
-    PinnedCommandTarget, TrustedTarget,
+    AUTH_CHECK_BOUND, AgentOrchestration, BoundHeadless, HeadlessServices, ModelCatalog,
+    PinnedCommandHost, PinnedCommandTarget, TrustedTarget,
 };
 use makima_providers::provider::BoxFuture;
 use makima_providers::{Message, TokenUsage};
@@ -360,7 +360,10 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
 
     let mut server = Server {
         out_tx,
-        catalog: ModelCatalog::offline(Arc::clone(&params.providers), &params.model_policy),
+        catalog: ModelCatalog::new(
+            Arc::clone(&params.providers),
+            Arc::clone(&params.model_policy),
+        ),
         session: None,
         elicitation: false,
         supports_boolean: false,
@@ -368,11 +371,9 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
         dispatch: None,
     };
 
-    let _discovery = server.catalog.discover(
-        Arc::clone(&params.model_policy),
-        params.model.id.provider.to_string(),
-        |_| {},
-    );
+    let _discovery = server
+        .catalog
+        .discover(params.model.id.provider.to_string(), |_| {});
     let (in_tx, in_rx) = flume::unbounded::<String>();
     let _reader_task = smol::spawn(read_stdin(in_tx));
     let next_line = || async {
@@ -769,6 +770,8 @@ async fn open_acp_session(
     servers: &[McpServer],
     validated_project: Option<(ProjectConfig, PermissionsConfig)>,
 ) -> Result<(SessionOptionsSnapshot, String), AcpError> {
+    // The server outlives logins and logouts made elsewhere.
+    srv.catalog.check_auth(AUTH_CHECK_BOUND).await;
     let mut services = AcpServices {
         lua: HeadlessServices::new("ACP", &srv.catalog, srv.lua_event_handle.clone()),
         params,
@@ -787,7 +790,7 @@ async fn open_acp_session(
                 skip_startup_if_children_continue: true,
             },
             options: srv.lua_event_handle.session_option_catalog(),
-            model_options: srv.catalog.snapshot(),
+            model_options: srv.catalog.listed(),
             prepare: headless::default_preparation(Arc::clone(&params.providers)),
             services: &mut services,
         },
@@ -824,6 +827,15 @@ async fn open_acp_session(
     // Keep the active session until the replacement is ready to publish.
     close_session(srv).await;
     bound.activate();
+    // A check can land after `model_options` was read and before the root was
+    // attached, and then no round publishes it here.
+    if let Err(error) = handle
+        .coordinator
+        .update_model_values(srv.catalog.listed())
+        .await
+    {
+        warn!(session = %id, %error, "failed to publish the listed models");
+    }
     let snapshot = install_session(srv, params, handle, bound);
     Ok((snapshot, mode))
 }

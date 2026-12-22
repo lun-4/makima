@@ -245,14 +245,10 @@ pub fn auth_logout(provider: &str, storage: &StateDir, registry: &ProviderRegist
     Ok(())
 }
 
-pub fn auth_status(storage: &StateDir, registry: &ProviderRegistry) -> Result<()> {
+pub fn auth_status(registry: &ProviderRegistry) -> Result<()> {
     println!();
     let mut section = None;
-    let statuses = smol::block_on(login::auth_status(
-        registry,
-        storage,
-        &providers::file_path(),
-    ));
+    let statuses = smol::block_on(login::auth_status(registry));
     for provider in statuses.iter().filter(|provider| provider.offers_models) {
         if let Some(heading) = provider.section.as_deref()
             && section != Some(heading.to_owned())
@@ -323,18 +319,15 @@ pub fn models(
     let (_host, providers, config) =
         provider_host(cwd, no_plugins, no_jit, trust_mode, ModelTiers::default())?;
 
-    let mut reading = Ok(true);
-    smol::block_on(
-        providers.fetch_all(&config.provider.model_policy, refresh, |batch| {
-            if matches!(reading, Ok(true)) {
-                reading = print_lines(&mut io::stdout(), batch.models);
-            }
-            for warning in batch.warnings {
-                eprintln!("warning: {warning}");
-            }
-        }),
-    );
-    reading.map(drop).context("print models")
+    smol::block_on(providers.fetch_all(refresh, |batch| {
+        for warning in batch.warnings {
+            eprintln!("warning: {warning}");
+        }
+    }));
+    let listed = providers.listed_models(&config.provider.model_policy);
+    print_lines(&mut io::stdout(), listed)
+        .map(drop)
+        .context("print models")
 }
 
 /// Writes each of `lines` to `out`. False once the reader went away, as
@@ -753,15 +746,11 @@ mod tests {
             .unwrap();
         save_credentials(&storage, PROVIDER, &json!({ "api_key": KEY })).unwrap();
         let status = || {
-            smol::block_on(login::auth_status(
-                &registry,
-                &storage,
-                &providers::file_path(),
-            ))
-            .iter()
-            .map(status_line)
-            .find(|line| line.contains(DISPLAY_NAME))
-            .unwrap()
+            smol::block_on(login::auth_status(&registry))
+                .iter()
+                .map(status_line)
+                .find(|line| line.contains(DISPLAY_NAME))
+                .unwrap()
         };
         assert!(status().contains(SAVED_MARK));
 
