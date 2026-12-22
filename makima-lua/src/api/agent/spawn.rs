@@ -284,7 +284,7 @@ impl SessionParent {
                 .await
                 .map_err(|error| error.to_string())?;
             self.revalidate(lua, ctx)?;
-            let mut template = self.context.to_tool_context();
+            let mut template = self.context.for_template();
             template.root_context = Some(recorded);
             self.context = AgentContext::from(&template);
         }
@@ -307,7 +307,7 @@ impl SessionParent {
     /// The parent's callable tool context, with turn bindings captured fresh
     /// for trusted parents, and the names it may call.
     pub(super) fn callable_tools(&self) -> (ToolContext, HashSet<String>) {
-        let mut context = self.context.to_tool_context();
+        let mut context = self.context.for_template();
         if self.trusted.is_some() {
             context.turn_bindings = Arc::new(TurnToolBindings::capture(
                 &context.registry,
@@ -413,7 +413,7 @@ impl SessionOptions {
             Err(AgentApiError::ShowTemporaryAgent.message())
         } else if silent {
             Err(AgentApiError::ShowSilentAgent.message())
-        } else if parent.context.tool_use_id.is_some() {
+        } else if parent.context.call.is_some() {
             Err(AgentApiError::ShowToolAgent.message())
         } else if parent.trusted.is_none() {
             Err(AgentApiError::ShowUntrustedParent.message())
@@ -731,7 +731,7 @@ impl ChildSettings {
         commit: &Arc<Mutex<Option<JsonValue>>>,
     ) -> ToolContext {
         let context = &parent.context;
-        let mut template = context.to_tool_context();
+        let mut template = context.for_template();
         template.clear_request_attachments();
         template.model = Arc::new(self.model.clone());
         template.provider = Arc::clone(&self.provider);
@@ -866,7 +866,7 @@ pub(super) async fn spawn_session_actor(
     let metadata = makima_agent::AgentMetadata {
         transcript_key: Some(state.ui_id.clone()),
         label: (!state.name.is_empty()).then_some(state.name.clone()),
-        spawned_by_tool_use_id: parent.context.tool_use_id.clone(),
+        spawned_by_tool_use_id: parent.context.call_id().map(str::to_owned),
     };
     let child = if let Some(current) = &parent.managed_turn {
         current
@@ -1109,14 +1109,16 @@ pub(super) async fn open_session(
     let show = options.show.take();
     let ui_id = parent
         .context
-        .tool_use_id
-        .clone()
+        .call_id()
         .filter(|key| {
             parent
                 .manager()
                 .is_none_or(|manager| !manager.transcript_key_in_use(key))
         })
-        .unwrap_or_else(|| format!("session-{}", MakimaId::generate()));
+        .map_or_else(
+            || format!("session-{}", MakimaId::generate()),
+            str::to_owned,
+        );
     let (state, cancel_slot, sub_rx) = SessionBlueprint {
         options,
         tools,

@@ -459,7 +459,7 @@ fn builtin_output_hook_precedes_offload(deny: bool) {
     reg.set_hook(OffloadOutputHook { deny });
     ctx.registry = Arc::clone(&reg);
     ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
-    let done = smol::block_on(tool_dispatch::run(
+    let done = smol::block_on(run_as(
         OFFLOAD_HOOK_ID.to_owned(),
         "glob",
         &json!({ "pattern": "*", "path": work_dir.path() }),
@@ -608,7 +608,7 @@ fn cancelled_output_hook_does_not_offload_raw_output() {
     ctx.cancel = token;
     let done = smol::block_on(async {
         let caller = smol::spawn(async move {
-            tool_dispatch::run(
+            run_as(
                 OFFLOAD_HOOK_ID.to_owned(),
                 CANCEL_OFFLOAD_DISPATCH_TOOL,
                 &json!({}),
@@ -677,7 +677,7 @@ fn timed_out_bash_keeps_hooked_partial_output_offloaded() {
     ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
     let command = format!("printf '%s\\n' '{BASH_TIMEOUT_SENTINEL}'; kill -STOP $$");
     let done = smol::block_on(futures_lite::future::race(
-        tool_dispatch::run(
+        run_as(
             OFFLOAD_HOOK_ID.to_owned(),
             "bash",
             &json!({ "command": command, "timeout": BASH_TIMEOUT_SECS }),
@@ -897,7 +897,9 @@ fn code_execution_cancel_deferred_output_offloads() {
     ctx.cancel = token;
     let (events_tx, events_rx) = flume::unbounded();
     ctx.event_tx = makima_agent::EventSender::new(events_tx);
-    ctx.tool_use_id = Some("interpreter-cancel-output".to_owned());
+    ctx.call = Some(makima_agent::tools::test_support::stub_call(
+        "interpreter-cancel-output",
+    ));
     let invocation = reg.get("code_execution").unwrap().tool.parse(&json!({
         "code": format!("print({})\nawait {CODE_EXECUTION_BLOCKED_TOOL}()", json!(CODE_EXECUTION_CANCEL_BODY)),
         "timeout": 10,

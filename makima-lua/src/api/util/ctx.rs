@@ -127,19 +127,6 @@ impl Deref for AgentContext {
     }
 }
 
-impl AgentContext {
-    /// Drops `tool_use_id` so an inner tool never emits UI events under the
-    /// outer call's id, and `live_sink` so a grandchild never streams into
-    /// a sink meant for its parent.
-    pub(crate) fn to_tool_context(&self) -> ToolContext {
-        let mut c = self.0.clone();
-        c.tool_use_id = None;
-        c.live_sink = None;
-        c.call = None;
-        c
-    }
-}
-
 /// One ctx type for handler, `start`, and restore invocations. Each kind's
 /// capabilities live in its `Caps` variant, so a capability exists exactly
 /// when its data does. Methods a kind lacks return `(nil, err)` instead of
@@ -781,7 +768,7 @@ impl UserData for LuaCtx {
                 return Ok(this.cap_err_pair("background"));
             };
             try_pair!(this.validate_origin(lua));
-            let Some(call) = &agent.call else {
+            let Some(call) = agent.call.as_ref().filter(|call| call.origin().is_model()) else {
                 return Ok(err_pair(NOT_A_MODEL_CALL_MSG));
             };
             if call.agent().is_none() {
@@ -908,7 +895,7 @@ impl UserData for LuaCtx {
             };
             let pending = answers.register(agent_id);
             if let Err(e) = agent.event_tx.send(AgentEvent::Question {
-                id: agent.tool_use_id.clone().unwrap_or_default(),
+                id: agent.call_id().unwrap_or_default().to_owned(),
                 ask: pending.key(),
                 questions: questions_value,
             }) {
@@ -984,10 +971,11 @@ mod tests {
     use std::thread;
     use std::time::Instant;
 
-    use makima_agent::AgentMode;
+    use makima_agent::agent::tool_dispatch;
     use makima_agent::tools::Deadline;
     use makima_agent::tools::test_support::stub_ctx_with;
     use makima_agent::tools::{LocalTool, ToolAudience};
+    use makima_agent::{AgentMode, CallOrigin};
 
     use super::*;
 
@@ -1255,9 +1243,9 @@ mod tests {
     }
 
     #[test]
-    fn agent_context_keeps_tool_use_id_and_resets_per_call_state() {
+    fn agent_context_keeps_its_call_and_resets_per_call_state() {
         let agent = AgentContext::from(&populated_ctx());
-        assert_eq!(agent.tool_use_id.as_deref(), Some(TOOL_USE_ID));
+        assert_eq!(agent.call_id(), Some(TOOL_USE_ID));
         assert_eq!(
             agent.session_id,
             Some(session_ref()),
@@ -1281,21 +1269,24 @@ mod tests {
     }
 
     #[test]
-    fn agent_context_to_tool_context_drops_tool_use_id_and_sink() {
+    fn a_child_context_serves_its_own_call_and_a_template_serves_none() {
         let agent = AgentContext::from(&populated_ctx());
         assert!(
             agent.live_sink.is_some(),
             "the sink set by the caller must survive into AgentContext"
         );
-        let inner = agent.to_tool_context();
-        assert_eq!(inner.tool_use_id, None);
-        assert!(inner.live_sink.is_none(), "sink must not be inherited");
-        assert_eq!(agent.tool_use_id.as_deref(), Some(TOOL_USE_ID));
-        assert_eq!(
-            inner.session_id,
-            Some(session_ref()),
-            "a dispatched child runs in the same session, unlike tool_use_id"
-        );
+        let call = tool_dispatch::nested_call(&agent, LOCAL_TOOL_NAME, &serde_json::Value::Null);
+        let child = agent.for_child(Arc::clone(&call));
+        let template = agent.for_template();
+
+        assert_eq!(child.call_id(), Some(call.id()));
+        assert_eq!(call.parent().unwrap().id(), TOOL_USE_ID);
+        assert_eq!(child.origin(), CallOrigin::Nested);
+        assert_eq!(template.call_id(), None);
+        for ctx in [child, template] {
+            assert!(ctx.live_sink.is_none(), "sink must not be inherited");
+            assert_eq!(ctx.session_id, Some(session_ref()));
+        }
     }
 
     #[test]

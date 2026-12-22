@@ -20,7 +20,7 @@ use test_case::test_case;
 use super::*;
 use crate::AgentMode;
 use crate::agent::history::History;
-use crate::calls::CallHome;
+use crate::calls::{CallHome, CallOrigin};
 use crate::cancel::CancelToken;
 use crate::journal::SessionJournal;
 use crate::mcp::test_support::{stub_session, stub_session_with_result};
@@ -33,7 +33,7 @@ use crate::tools::offload::{OFFLOAD_FOOTER_PREFIX, OffloadBackend, OffloadStore}
 use crate::tools::registry::{ToolRegistry, ToolSource};
 use crate::tools::schema::{JsonPath, ToolInputErrorKind};
 use crate::tools::test_support::{
-    GUARDED_TOOL_NAME, GuardedMock, ScriptedPreToolHook, mock_tool, stub_ctx,
+    GUARDED_TOOL_NAME, GuardedMock, ScriptedPreToolHook, mock_tool, run_as, stub_call, stub_ctx,
     stub_ctx_with_permissions,
 };
 use crate::tools::{
@@ -229,7 +229,7 @@ async fn dispatch(ctx: &ToolContext, name: &str, input: &Value) -> ToolDoneEvent
 async fn dispatch_nested(ctx: &ToolContext, name: &str, input: &Value) -> ToolDoneEvent {
     let mut ctx = ctx.clone();
     pin(&mut ctx);
-    run(TEST_ID.into(), name, input, &ctx, CallOrigin::Nested).await
+    run_as(TEST_ID.into(), name, input, &ctx, CallOrigin::Nested).await
 }
 
 fn with_mcp(mut ctx: ToolContext, mcp: &McpSession) -> ToolContext {
@@ -257,7 +257,10 @@ fn pin(ctx: &mut ToolContext) {
 }
 
 async fn dispatch_pinned(ctx: &ToolContext, name: &str, input: &Value) -> ToolDoneEvent {
-    run(TEST_ID.into(), name, input, ctx, CallOrigin::Model).await
+    if ctx.call.is_some() {
+        return run(name, input, ctx).await;
+    }
+    run_as(TEST_ID.into(), name, input, ctx, CallOrigin::Model).await
 }
 
 async fn dispatch_rebound(ctx: &ToolContext, name: &str, input: &Value) -> ToolDoneEvent {
@@ -958,7 +961,7 @@ fn interrupted_output_filter_denies_unfiltered_text(during_filter: bool) {
             trigger.take().unwrap().cancel();
         }
         let resolved = resolve(&ctx, HOOK_TOOL_NAME);
-        let hook = Hook::of(&ctx, &resolved, CallOrigin::Model).unwrap();
+        let hook = Hook::of(&ctx, &resolved).unwrap();
         let mut done = ToolDoneEvent {
             id: TEST_ID.into(),
             tool: Arc::from(HOOK_TOOL_NAME),
@@ -1011,7 +1014,7 @@ fn output_filter_spends_the_effective_absolute_deadline() {
             RecordingHook::never_answering(&[HookStage::Output]),
         );
         let resolved = resolve(&ctx, HOOK_TOOL_NAME);
-        let hook = Hook::of(&ctx, &resolved, CallOrigin::Model).unwrap();
+        let hook = Hook::of(&ctx, &resolved).unwrap();
         let mut done = ToolDoneEvent {
             id: TEST_ID.into(),
             tool: Arc::from(HOOK_TOOL_NAME),
@@ -1385,8 +1388,7 @@ fn stale_mcp_catalog_filters_replaced_search_results() {
             ctx.mcp.as_ref().unwrap(),
             TEST_ID.into(),
             &serde_json::json!({"query": "probe"}),
-            &ctx,
-            CallOrigin::Model,
+            &ctx.for_child(stub_call(TEST_ID)),
         );
         assert!(!done.is_error);
         assert!(
@@ -1498,7 +1500,7 @@ fn mcp_output_hook_redacts_before_offload() {
         )));
         let hook = RecordingHook::answering(redact_mcp_output);
         ctx.registry.set_hook(hook.clone());
-        let done = run(
+        let done = run_as(
             TEST_ID.into(),
             PROBE_WIRE,
             &json!({}),
@@ -1539,7 +1541,7 @@ fn mcp_output_hook_denial_does_not_persist() {
         )));
         ctx.registry
             .set_hook(RecordingHook::answering(deny_mcp_output));
-        let done = run(
+        let done = run_as(
             TEST_ID.into(),
             PROBE_WIRE,
             &json!({}),
@@ -1641,7 +1643,7 @@ fn mcp_offload_deadline_returns_while_worker_is_blocked() {
         let store = Arc::downgrade(ctx.offload.as_ref().unwrap());
         ctx.deadline = Deadline::after(HOOK_CALL_DEADLINE);
         let input = json!({});
-        let mut call = Box::pin(run(
+        let mut call = Box::pin(run_as(
             TEST_ID.into(),
             PROBE_WIRE,
             &input,
@@ -1683,7 +1685,7 @@ fn mcp_offload_cancellation_returns_while_worker_is_blocked() {
         let (cancel, token) = crate::CancelToken::new();
         ctx.cancel = token;
         let input = json!({});
-        let mut call = Box::pin(run(
+        let mut call = Box::pin(run_as(
             TEST_ID.into(),
             PROBE_WIRE,
             &input,
@@ -1762,7 +1764,7 @@ fn mcp_hook_cannot_offload_a_failed_execution() {
         )));
         ctx.registry
             .set_hook(RecordingHook::answering(replace_mcp_large));
-        let done = run(
+        let done = run_as(
             TEST_ID.into(),
             PROBE_WIRE,
             &json!({}),
@@ -3069,7 +3071,7 @@ async fn dispatch_gated(
 ) -> ToolDoneEvent {
     ctx.registry = registry;
     pin(&mut ctx);
-    run(
+    run_as(
         id,
         &name,
         &serde_json::json!({ "path": path }),
@@ -3725,7 +3727,7 @@ impl ToolInvocation for RecursiveWriteInvocation {
     }
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
         Box::pin(async move {
-            let inner = run(
+            let inner = run_as(
                 "inner".into(),
                 INNER_WRITE_NAME,
                 &self.input,
@@ -3890,7 +3892,7 @@ fn same_path_reentry_returns_error() {
             .unwrap();
         pin(&mut ctx);
 
-        let done = run(
+        let done = run_as(
             "outer".into(),
             RECURSIVE_WRITE_NAME,
             &serde_json::json!({ "path": "/reentrant" }),

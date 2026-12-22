@@ -2,7 +2,7 @@ use super::{InvocationGuard, LuaActorState};
 use crate::api::ui::buf::BufHandle;
 use futures::future::{Either, select};
 use makima_agent::agent::tool_dispatch;
-use makima_agent::tools::{CallOrigin, ToolContext, ToolLive};
+use makima_agent::tools::{ToolContext, ToolLive};
 use makima_agent::{AgentEvent, Envelope, EventSender, SubagentInfo, ToolDoneEvent};
 use makima_domain::add_cost;
 use makima_providers::TokenUsage;
@@ -111,7 +111,7 @@ pub(super) async fn dispatch_racing_live(
     rx: Option<flume::Receiver<ToolLive>>,
     cbs: &LiveCallbacks<'_>,
 ) -> ToolDoneEvent {
-    let run = tool_dispatch::run(String::new(), name, input, tctx, CallOrigin::Nested);
+    let run = tool_dispatch::run(name, input, tctx);
     let Some(rx) = rx else {
         return run.await;
     };

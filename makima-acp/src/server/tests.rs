@@ -3787,7 +3787,7 @@ fn expired_waiter_cannot_answer_the_next_ask_in_the_same_turn() {
         context.event_tx = context
             .event_tx
             .with_identity_of(Some(parked_turn_identity(session, &turns)));
-        context.tool_use_id = Some(QUESTION_TOOL.into());
+        context.call = Some(makima_agent::tools::test_support::stub_call(QUESTION_TOOL));
         context.question_mode = QuestionMode::Elicitation;
 
         let respond = |id, answer| {

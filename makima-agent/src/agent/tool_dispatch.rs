@@ -22,7 +22,7 @@ use crate::tools::hook::{
 use crate::tools::offload::{OutputLimitOptions, OutputLimits, PreviewShape};
 use crate::tools::registry::{InstalledHook, RegisteredTool, ToolExecResult, ToolInvocation};
 use crate::tools::{
-    BATCH_TOOL_NAME, CallOrigin, DEADLINE_EXCEEDED, Deadline, LocalTool, LocalToolFn, ToolAudience,
+    BATCH_TOOL_NAME, DEADLINE_EXCEEDED, Deadline, LocalTool, LocalToolFn, ToolAudience,
     ToolContext, ToolOutputMode, TurnToolRoute, canonical_tool_name, is_file_write_tool,
     truncate_scope,
 };
@@ -119,14 +119,18 @@ fn trim_strings(value: &mut Value) {
 /// place [hooks] fire.
 ///
 /// [hooks]: crate::tools::hook
-pub async fn run(
-    id: String,
-    name: &str,
-    input: &Value,
-    ctx: &ToolContext,
-    origin: CallOrigin,
-) -> ToolDoneEvent {
-    run_call(id, name, input, ctx, origin, false).await
+pub async fn run(name: &str, input: &Value, ctx: &ToolContext) -> ToolDoneEvent {
+    run_call(name, input, ctx, false).await
+}
+
+/// A call that a tool or a plugin makes from {ctx}.
+pub fn nested_call(ctx: &ToolContext, name: &str, input: &Value) -> Arc<CallScope> {
+    Arc::new(CallScope::nested(
+        ctx.call.as_ref(),
+        Arc::from(name),
+        call_summary(&ctx.registry, name, input),
+        &ctx.cancel,
+    ))
 }
 
 /// The agent's pre-tool-call hook on {input}: the input to go on with, or
@@ -136,9 +140,8 @@ async fn judge<'a>(
     id: &str,
     name: &str,
     input: &'a Value,
-    origin: CallOrigin,
 ) -> Result<Cow<'a, Value>, String> {
-    match pre_tool_call(ctx, id, name, input, origin).await {
+    match pre_tool_call(ctx, id, name, input).await {
         PreToolVerdict::Run => Ok(Cow::Borrowed(input)),
         PreToolVerdict::Replace(value) => Ok(Cow::Owned(value)),
         PreToolVerdict::Reject(reason) => {
@@ -154,14 +157,8 @@ async fn judge<'a>(
 
 /// A doom-loop repeat still reaches the agent's own hook, which has to see
 /// every call the agent makes; only a call it lets through is then stopped.
-async fn run_call(
-    id: String,
-    name: &str,
-    input: &Value,
-    ctx: &ToolContext,
-    origin: CallOrigin,
-    repeated: bool,
-) -> ToolDoneEvent {
+async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) -> ToolDoneEvent {
+    let id = ctx.call_id().unwrap_or_default().to_owned();
     let resolved = resolve(ctx, name);
     let name = resolved.name;
     if let Some(reason) = ctx.tool_abort.get() {
@@ -173,14 +170,14 @@ async fn run_call(
     } else {
         authorize_mode(&resolved, ctx).err()
     };
-    let input = match judge(ctx, &id, name, input, origin).await {
+    let input = match judge(ctx, &id, name, input).await {
         Ok(input) => input,
         Err(reason) => return rejected(id, name, reason),
     };
     // The agent's hook judges every call it makes, so a budget it keeps
     // holds for calls that cannot run too; the gate still stops them.
     if unavailable {
-        return run_inner(resolved, id, &input, ctx, origin).await;
+        return run_inner(resolved, id, &input, ctx).await;
     }
     if let Some(reason) = denied {
         warn!(tool = %name, reason = %reason, "tool blocked by mode");
@@ -190,7 +187,7 @@ async fn run_call(
         warn!(tool = %name, "doom loop detected, skipping execution");
         return rejected(id, name, doom_loop_message());
     }
-    let hook = Hook::of(ctx, &resolved, origin);
+    let hook = Hook::of(ctx, &resolved);
 
     let verdict = match &hook {
         Some(hook) => hook.filter_input(&id, &input).await,
@@ -229,7 +226,7 @@ async fn run_call(
         .as_ref()
         .filter(|hook| hook.installed.wraps(name, HookStage::Output))
         .map(|_| Arc::new(Mutex::new(None)));
-    let mut done = run_inner(resolved, id, &input, &execution_ctx, origin).await;
+    let mut done = run_inner(resolved, id, &input, &execution_ctx).await;
     let mcp_succeeded = is_mcp && !done.is_error;
     let finalization = execution_ctx
         .pending_output_limits
@@ -251,7 +248,6 @@ async fn run_call(
         installed: hook.installed.clone(),
         ctx: &output_ctx,
         tool: hook.tool,
-        origin: hook.origin,
         authority: hook.authority,
     });
     let mut pending = finalization.and_then(|metadata| metadata.limits);
@@ -347,7 +343,6 @@ async fn pre_tool_call(
     tool_id: &str,
     tool: &str,
     input: &Value,
-    origin: CallOrigin,
 ) -> PreToolVerdict {
     let (Some(hook), Some(agent_id)) = (ctx.pre_tool_call.as_ref(), ctx.execution_agent_id) else {
         return PreToolVerdict::Run;
@@ -362,7 +357,7 @@ async fn pre_tool_call(
         tool,
         tool_id,
         input,
-        origin,
+        origin: ctx.origin(),
         ctx,
         deadline,
     });
@@ -416,17 +411,15 @@ struct Hook<'a> {
     installed: InstalledHook,
     ctx: &'a ToolContext,
     tool: &'a str,
-    origin: CallOrigin,
     authority: Authority,
 }
 
 impl<'a> Hook<'a> {
-    fn of(ctx: &'a ToolContext, resolved: &Resolved<'a>, origin: CallOrigin) -> Option<Self> {
+    fn of(ctx: &'a ToolContext, resolved: &Resolved<'a>) -> Option<Self> {
         Some(Self {
             installed: ctx.registry.hook()?,
             ctx,
             tool: resolved.name,
-            origin,
             authority: resolved.route.authority()?,
         })
     }
@@ -526,7 +519,7 @@ impl<'a> Hook<'a> {
             tool: self.tool,
             tool_id,
             session_id: self.ctx.session_id.as_ref().map(SessionRef::as_str),
-            origin: self.origin,
+            origin: self.ctx.origin(),
             output_mode: self.ctx.output_mode,
             authority: self.authority,
             cancel: &self.ctx.cancel,
@@ -832,16 +825,13 @@ async fn run_inner(
     id: String,
     input: &Value,
     ctx: &ToolContext,
-    origin: CallOrigin,
 ) -> ToolDoneEvent {
     let name = resolved.name;
     match resolved.route {
-        Route::Local(local) => run_local_tool(&local.handler, id, name, input, ctx, origin).await,
-        Route::Native(entry) => run_native_tool(entry, id, name, input, ctx, origin).await,
-        Route::ToolSearch(mcp) => run_tool_search(mcp, id, input, ctx, origin),
-        Route::Mcp(mcp, qualified) => {
-            execute_mcp_tool(ctx, mcp, &id, qualified, input, origin).await
-        }
+        Route::Local(local) => run_local_tool(&local.handler, id, name, input, ctx).await,
+        Route::Native(entry) => run_native_tool(entry, id, name, input, ctx).await,
+        Route::ToolSearch(mcp) => run_tool_search(mcp, id, input, ctx),
+        Route::Mcp(mcp, qualified) => execute_mcp_tool(ctx, mcp, &id, qualified, input).await,
         Route::Unknown => {
             warn!(tool = %name, "unknown tool");
             ToolDoneEvent {
@@ -880,7 +870,6 @@ async fn run_native_tool(
     name: &str,
     input: &Value,
     ctx: &ToolContext,
-    origin: CallOrigin,
 ) -> ToolDoneEvent {
     let tool_id: Arc<str> = Arc::from(entry.tool.name());
     let started = Instant::now();
@@ -942,7 +931,7 @@ async fn run_native_tool(
         raw_input: Some(input.clone()),
         output: invocation.start_output(ctx),
     };
-    if origin.is_model() {
+    if ctx.origin().is_model() {
         let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
     }
 
@@ -1009,13 +998,13 @@ async fn run_native_tool(
     if let Some(reason) = ctx.tool_abort.get() {
         return done_error(reason.clone());
     }
-    if origin.is_model() {
+    if ctx.origin().is_model() {
         let _ = ctx
             .event_tx
             .send(AgentEvent::ToolExecutionStart { id: id.clone() });
     }
 
-    let claim = if origin.is_model() && !entry.tool.enabled_by_default() {
+    let claim = if ctx.origin().is_model() && !entry.tool.enabled_by_default() {
         ctx.advertised_attachment(&entry)
             .zip(ctx.managed_turn.as_ref())
             .map(|(activation, turn)| crate::tools::ToolClaim {
@@ -1109,15 +1098,8 @@ async fn execute_caught(invocation: Box<dyn ToolInvocation>, ctx: &ToolContext) 
 
 /// MCP, local, and search tools never go through invocation parsing,
 /// so there is no parsed input to show; the UI gets the raw JSON instead.
-fn emit_raw_start(
-    ctx: &ToolContext,
-    origin: CallOrigin,
-    id: &str,
-    tool: &Arc<str>,
-    summary: String,
-    input: &Value,
-) {
-    if !origin.is_model() {
+fn emit_raw_start(ctx: &ToolContext, id: &str, tool: &Arc<str>, summary: String, input: &Value) {
+    if !ctx.origin().is_model() {
         return;
     }
     let start = ToolStartEvent {
@@ -1140,13 +1122,12 @@ fn run_tool_search(
     id: String,
     input: &Value,
     ctx: &ToolContext,
-    origin: CallOrigin,
 ) -> ToolDoneEvent {
     let tool_id: Arc<str> = Arc::from(TOOL_SEARCH_TOOL_NAME);
     let query = input["query"].as_str().unwrap_or_default();
-    emit_raw_start(ctx, origin, &id, &tool_id, query.to_owned(), input);
+    emit_raw_start(ctx, &id, &tool_id, query.to_owned(), input);
     let started = Instant::now();
-    let (output, is_error) = match ctx.turn_bindings.search_mcp_tools(mcp, query, origin) {
+    let (output, is_error) = match ctx.turn_bindings.search_mcp_tools(mcp, query, ctx.origin()) {
         Ok(out) => (out, false),
         Err(e) => (e, true),
     };
@@ -1167,21 +1148,16 @@ async fn run_local_tool(
     name: &str,
     input: &Value,
     ctx: &ToolContext,
-    origin: CallOrigin,
 ) -> ToolDoneEvent {
     let tool_id: Arc<str> = Arc::from(name);
-    emit_raw_start(ctx, origin, &id, &tool_id, name.to_owned(), input);
-    if origin.is_model() {
+    emit_raw_start(ctx, &id, &tool_id, name.to_owned(), input);
+    if ctx.origin().is_model() {
         let _ = ctx
             .event_tx
             .send(AgentEvent::ToolExecutionStart { id: id.clone() });
     }
-    let tool_ctx = ToolContext {
-        tool_use_id: Some(id.clone()),
-        ..ctx.clone()
-    };
     let started = Instant::now();
-    let (output, is_error) = match local(input.clone(), tool_ctx).await {
+    let (output, is_error) = match local(input.clone(), ctx.clone()).await {
         Ok(output) => (output, false),
         Err(e) => {
             warn!(tool = %name, error = %e, "local tool failed");
@@ -1265,9 +1241,8 @@ async fn execute_mcp_tool(
     id: &str,
     tool: Arc<str>,
     input: &Value,
-    origin: CallOrigin,
 ) -> ToolDoneEvent {
-    emit_raw_start(ctx, origin, id, &tool, format!("mcp: {tool}"), input);
+    emit_raw_start(ctx, id, &tool, format!("mcp: {tool}"), input);
     let done = |output: String, is_error: bool| ToolDoneEvent {
         id: id.to_owned(),
         tool: Arc::clone(&tool),
@@ -1320,7 +1295,7 @@ async fn execute_mcp_tool(
         return done(reason.clone(), true);
     }
 
-    if origin.is_model() {
+    if ctx.origin().is_model() {
         let _ = ctx
             .event_tx
             .send(AgentEvent::ToolExecutionStart { id: id.to_owned() });
@@ -1331,7 +1306,7 @@ async fn execute_mcp_tool(
     let Some(TurnToolRoute::Mcp(binding)) = ctx.resolve_turn_route(&tool) else {
         return done(format!("{UNAVAILABLE_TOOL_PREFIX}: {tool}"), true);
     };
-    mcp.mark_loaded(&tool, origin);
+    mcp.mark_loaded(&tool, ctx.origin());
     let started = Instant::now();
     let result = mcp.call_bound_tool(binding, input).await;
     let run = finished_run(input, started);
@@ -1469,10 +1444,8 @@ async fn execute_tool_calls(
             .as_ref()
             .map(|(actor, turn)| actor.register_call(*turn, Arc::clone(&scope)));
         let mut tool_ctx = ToolContext {
-            tool_use_id: Some(id.clone()),
-            call: Some(Arc::clone(&scope)),
-            cancel: scope.cancel().clone(),
-            ..ctx.clone()
+            live_sink: ctx.live_sink.clone(),
+            ..ctx.for_child(Arc::clone(&scope))
         };
         if let Some(turn) = &mut tool_ctx.managed_turn {
             turn.tool_call = Some(Arc::clone(&scope));
@@ -1485,20 +1458,9 @@ async fn execute_tool_calls(
         let journal = journal.clone();
         let task = smol::spawn(async move {
             let _guard = guard;
-            let run_id = task_scope.id().to_owned();
-            let outcome = AssertUnwindSafe(async {
-                run_call(
-                    run_id,
-                    &name,
-                    &input,
-                    &tool_ctx,
-                    CallOrigin::Model,
-                    repeated,
-                )
-                .await
-            })
-            .catch_unwind()
-            .await;
+            let outcome = AssertUnwindSafe(run_call(&name, &input, &tool_ctx, repeated))
+                .catch_unwind()
+                .await;
             let lost = outcome.is_err();
             let done = match outcome {
                 Ok(done) => done,

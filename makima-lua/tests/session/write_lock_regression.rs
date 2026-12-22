@@ -15,9 +15,9 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use makima_agent::agent::tool_dispatch;
 use makima_agent::mcp::test_support::stub_session_with_result;
 use makima_agent::tools::offload::OffloadStore;
+use makima_agent::tools::test_support::run_as;
 use makima_agent::tools::{CallOrigin, ToolContext, ToolRegistry, TurnToolBindings};
 use makima_agent::{AgentMode, ToolDoneEvent};
 use makima_config::PluginsConfig;
@@ -75,13 +75,7 @@ fn shared_ctx(registry: &Arc<ToolRegistry>) -> ToolContext {
 }
 
 fn dispatch(ctx: &ToolContext, id: &str, name: &str, input: Value) -> ToolDoneEvent {
-    smol::block_on(tool_dispatch::run(
-        id.into(),
-        name,
-        &input,
-        ctx,
-        CallOrigin::Nested,
-    ))
+    smol::block_on(run_as(id.into(), name, &input, ctx, CallOrigin::Nested))
 }
 
 /// The fs API makes a rooted path absolute against the cwd, and on Windows a
@@ -565,7 +559,7 @@ fn dispatch_async(
 ) -> impl std::future::Future<Output = ToolDoneEvent> {
     let ctx = ctx.clone();
     let input = input.clone();
-    async move { tool_dispatch::run(id.into(), name, &input, &ctx, CallOrigin::Nested).await }
+    async move { run_as(id.into(), name, &input, &ctx, CallOrigin::Nested).await }
 }
 
 /// Records the order of backend operations and can park the first `read`
@@ -876,13 +870,10 @@ makima.api.register_tool({{
     smol::block_on(async {
         let running = smol::spawn({
             let ctx = ctx.clone();
-            async move {
-                tool_dispatch::run(TOOL.into(), TOOL, &json!({}), &ctx, CallOrigin::Nested).await
-            }
+            async move { run_as(TOOL.into(), TOOL, &json!({}), &ctx, CallOrigin::Nested).await }
         });
         fs.wait_read().await;
-        let probe =
-            tool_dispatch::run(PROBE.into(), PROBE, &json!({}), &ctx, CallOrigin::Nested).await;
+        let probe = run_as(PROBE.into(), PROBE, &json!({}), &ctx, CallOrigin::Nested).await;
         assert!(!probe.is_error, "{}", probe.output.as_text());
         assert_eq!(probe.output.as_text(), "[0,0]");
         if abandon {
@@ -896,8 +887,7 @@ makima.api.register_tool({{
         host.drain_tasks_for_test();
         fs.release_read_gate();
         let fresh = shared_ctx(&registry);
-        let probe =
-            tool_dispatch::run(PROBE.into(), PROBE, &json!({}), &fresh, CallOrigin::Nested).await;
+        let probe = run_as(PROBE.into(), PROBE, &json!({}), &fresh, CallOrigin::Nested).await;
         assert!(!probe.is_error, "{}", probe.output.as_text());
         assert_eq!(probe.output.as_text(), "[0,0]");
     });
@@ -929,7 +919,7 @@ makima.api.register_tool({{
     fs.arm_read_gate();
     smol::block_on(async {
         let running = smol::spawn(async move {
-            tool_dispatch::run(TOOL.into(), TOOL, &json!({}), &ctx, CallOrigin::Nested).await
+            run_as(TOOL.into(), TOOL, &json!({}), &ctx, CallOrigin::Nested).await
         });
         fs.wait_read().await;
         if reload {

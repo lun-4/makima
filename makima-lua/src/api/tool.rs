@@ -493,7 +493,7 @@ impl ToolInvocation for LuaToolInvocation {
     }
 
     fn start<'a>(&'a self, ctx: &'a ToolContext) -> BoxFuture<'a, ()> {
-        let id = ctx.tool_use_id.as_ref().filter(|_| self.has_start_fn);
+        let id = ctx.call_id().filter(|_| self.has_start_fn);
         let Some(id) = id else {
             return Box::pin(std::future::ready(()));
         };
@@ -504,7 +504,7 @@ impl ToolInvocation for LuaToolInvocation {
             input: self.input.clone(),
             live: LiveCtx {
                 event_tx: ctx.event_tx.clone(),
-                tool_use_id: id.clone(),
+                tool_use_id: id.to_owned(),
             },
             ctx: Box::new(LuaCtx::start(ctx)),
             reply: reply_tx,
@@ -600,9 +600,9 @@ impl ToolInvocation for LuaToolInvocation {
             invocation_ctx.deadline = invocation;
             let ctx = &invocation_ctx;
             let (reply_tx, reply_rx) = flume::bounded::<ToolCallReply>(1);
-            let live = ctx.tool_use_id.clone().map(|id| LiveCtx {
+            let live = ctx.call_id().map(|id| LiveCtx {
                 event_tx: ctx.event_tx.clone(),
-                tool_use_id: id,
+                tool_use_id: id.to_owned(),
             });
             let lua_ctx = LuaCtx::handler(ctx);
 
@@ -674,14 +674,14 @@ impl ToolInvocation for LuaToolInvocation {
                             };
                         }
                     }
-                    if let Some(ref id) = ctx.tool_use_id {
+                    if let Some(id) = ctx.call_id() {
                         if let Some(live_buf) = reply.live_buf {
                             crate::runtime::send_render_event(
                                 &ctx.event_tx,
                                 id,
                                 "live_buf",
                                 AgentEvent::LiveToolBuf {
-                                    id: id.clone(),
+                                    id: id.to_owned(),
                                     body: live_buf,
                                 },
                             );

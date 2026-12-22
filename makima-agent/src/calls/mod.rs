@@ -8,6 +8,6 @@ mod child_guard;
 mod mailbox;
 
 pub(crate) use call_ids::{CallIdSource, CallIds, uses_call_id};
-pub use call_scope::{CallGuard, CallHome, CallScope, MoveError, MovedBy};
+pub use call_scope::{CallGuard, CallHome, CallOrigin, CallScope, MoveError, MovedBy};
 pub use child_guard::ChildGuard;
 pub use mailbox::{MailboxError, PreparedSessionMailbox, SessionMailbox};

@@ -46,7 +46,9 @@ use makima_agent::tools::{
     Deadline, DescriptionContext, PermissionScopes, ToolAudience, ToolContext, ToolFilter,
     ToolLive, ToolOutputMode,
 };
-use makima_agent::{AgentActorHandle, AgentEvent, AgentId, AgentRef, Envelope, Post, SubagentInfo};
+use makima_agent::{
+    AgentActorHandle, AgentEvent, AgentId, AgentRef, CallGuard, Envelope, Post, SubagentInfo,
+};
 use makima_config::ToolKey;
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_providers::model::ModelTier;
@@ -468,7 +470,7 @@ async fn callable_tools(
 ) -> LuaResult<Pair<Vec<CallableTool>>> {
     compaction_guard(&ctx, None)?;
     let agent = try_pair!(dispatch_ctx(&lua, &ctx, "callable_tools"));
-    let tools = tool_dispatch::callable(&agent.to_tool_context())
+    let tools = tool_dispatch::callable(agent)
         .into_iter()
         .map(|tool| CallableTool {
             name: tool.name,
@@ -533,7 +535,9 @@ async fn call_tool(
         Ok(a) => a,
         Err(e) => return Ok((None, Some(e.to_string()), LuaValue::Nil)),
     };
-    let mut tctx = agent.to_tool_context();
+    let call = tool_dispatch::nested_call(agent, &name, &input_json);
+    let mut tctx = agent.for_child(Arc::clone(&call));
+    let _guard = CallGuard::new(call);
     tctx.output_mode = ToolOutputMode::Full;
     let CallToolOpts {
         timeout,
@@ -640,7 +644,7 @@ async fn permission_prompt(
     // Clone the ToolContext and drop the ctx borrow before awaiting: the
     // prompt wait must not hold the LuaCtx userdata's shared lock, or a
     // cancel hook firing meanwhile would deadlock on `ctx:finish`. A plain
-    // clone (not `to_tool_context`, which clears it) keeps `tool_use_id` so
+    // clone (not `for_child`) keeps the call, so
     // the TUI/ACP binds the prompt to the outer tool call.
     let tctx: ToolContext = (**agent).clone();
     drop(ctx);
@@ -664,7 +668,7 @@ async fn permission_prompt(
             &perm_scopes,
             &tctx.event_tx,
             tctx.answer_scope(),
-            tctx.tool_use_id.as_deref().unwrap_or(""),
+            tctx.call_id().unwrap_or_default(),
             &tctx.cancel,
             tctx.restrict_write_to().as_deref(),
         ))

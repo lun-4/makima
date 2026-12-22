@@ -49,7 +49,7 @@ pub(crate) fn compaction_arguments(
         .managed_turn()
         .ok_or(COMPACTION_NEEDS_MANAGED_AGENT)?;
     let agent = authority::lookup(current.manager(), invocation.agent_id(), lua)?;
-    let mut template = authority::destination_template(lua, &agent)?.to_tool_context();
+    let mut template = authority::destination_template(lua, &agent)?.for_template();
     template.managed_turn = Some(current.clone());
     template.execution_agent_id = Some(invocation.agent_id());
     template.cancel = invocation.cancel().clone();

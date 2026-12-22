@@ -1134,7 +1134,7 @@ async fn agent_set_model(
                 .as_ref()
                 .and_then(SessionCoordinatorHandle::order_default_choice);
             let claim = ctx.agent_publication_claim(&lua, &target, &publication)?;
-            let mut captured = template.to_tool_context();
+            let mut captured = template.for_template();
             captured.apply_effective_config(&predecessor);
             let template = AgentContext::from(&captured);
             let prepare = lua

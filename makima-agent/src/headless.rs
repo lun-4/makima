@@ -768,7 +768,6 @@ impl HeadlessBackend {
             interactive_reauth: self.params.interactive_reauth,
             session_id: self.params.session_id.clone(),
             cwd: config.context.cwd().to_path_buf(),
-            tool_use_id: None,
             call: None,
             answers: self.answers.clone(),
             loaded_instructions: Default::default(),

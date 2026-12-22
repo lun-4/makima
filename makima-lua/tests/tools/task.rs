@@ -2194,7 +2194,9 @@ fn task_wait_same_turn_includes_later_send(explicit_turn: bool, cancel_wait: boo
         wait_ctx.cancel = wait_cancel;
         let (wait_tx, wait_rx) = flume::unbounded();
         wait_ctx.event_tx = EventSender::new(wait_tx);
-        wait_ctx.tool_use_id = Some(WAIT_TOOL_USE_ID.to_owned());
+        wait_ctx.call = Some(makima_agent::tools::test_support::stub_call(
+            WAIT_TOOL_USE_ID,
+        ));
         let wait = invocation.execute(&wait_ctx);
         futures_lite::pin!(wait);
         assert!(futures_lite::future::poll_once(&mut wait).await.is_none());

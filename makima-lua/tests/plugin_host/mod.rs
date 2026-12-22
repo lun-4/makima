@@ -1,7 +1,6 @@
 use crate::support;
 use crate::support::BUNDLE;
 use crossterm::event::{KeyCode, KeyModifiers};
-use makima_agent::agent::tool_dispatch;
 use makima_agent::context::RootContext;
 use makima_agent::permissions::{PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager};
 use makima_agent::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
@@ -11,6 +10,7 @@ use makima_agent::tools::hook::{
     HookCall, HookStage, OUTPUT_TEXT, OUTPUT_TRAILER, ToolHook, Verdict,
 };
 use makima_agent::tools::offload::OffloadStore;
+use makima_agent::tools::test_support::run_as;
 use makima_agent::tools::truncation::LINE_CUT_PREFIX;
 use makima_agent::tools::{
     BoxFuture, CallOrigin, Deadline, DescriptionContext, ExecFuture, FILE_TRUNCATED_MARKER,
@@ -381,7 +381,7 @@ fn configured_shell_is_used_when_builtins_load(
             ProjectConfig::for_project(&ctx.cwd),
             Arc::default(),
         ));
-        let done = smol::block_on(tool_dispatch::run(
+        let done = smol::block_on(run_as(
             SHELL_PROBE_ID.to_owned(),
             "bash",
             &input,
@@ -416,7 +416,7 @@ fn configured_shell_is_used_when_builtins_load(
             ProjectConfig::for_project(&ctx.cwd),
             Arc::default(),
         ));
-        let done = smol::block_on(tool_dispatch::run(
+        let done = smol::block_on(run_as(
             SHELL_PROBE_ID.to_owned(),
             "bash",
             &json!({ "command": ALIAS }),
@@ -641,7 +641,7 @@ mod nested_bash {
     }
 
     fn dispatch_bash_probe(ctx: &ToolContext, tool: &str) -> String {
-        let done = smol::block_on(tool_dispatch::run(
+        let done = smol::block_on(run_as(
             NESTED_BASH_ID.to_owned(),
             tool,
             &json!({ "command": seq_command(1) }),

@@ -50,6 +50,8 @@ use humantime::format_duration;
 use serde_json::Value;
 
 use crate::agent::LoadedInstructions;
+pub use crate::calls::CallOrigin;
+use crate::calls::CallScope;
 use crate::cancel::{CancelMap, CancelToken};
 use crate::context::RootContext;
 use crate::mcp::{
@@ -339,31 +341,6 @@ pub fn timeout_annotation(secs: u64) -> String {
     format!("{formatted} timeout")
 }
 
-/// Who made a tool call. A resumed session rebuilds its state from the `ToolUse`
-/// blocks in history, and those hold the model's own calls only, so a nested
-/// call must never change what the next request carries.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum CallOrigin {
-    /// Emitted by the model and recorded in history under its own id.
-    Model,
-    /// Made on the model's behalf and invisible to history: batch children,
-    /// `code_execution` scripts, Lua `call_tool`.
-    Nested,
-}
-
-impl CallOrigin {
-    pub fn is_model(self) -> bool {
-        matches!(self, Self::Model)
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Model => "model",
-            Self::Nested => "nested",
-        }
-    }
-}
-
 /// Result presentation, independent of tool visibility and history ownership.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ToolOutputMode {
@@ -550,10 +527,9 @@ pub struct ToolContext {
     /// when there is no session at all, like the `makima index` one-shot.
     pub session_id: Option<SessionRef>,
     pub cwd: PathBuf,
-    pub tool_use_id: Option<String>,
-    /// The model call this context serves, shared by nested calls. `None`
-    /// outside a model call and for calls a batch started.
-    pub call: Option<Arc<crate::calls::CallScope>>,
+    /// The call this context serves. `None` outside of one, as in what an
+    /// agent keeps to spawn others from.
+    pub call: Option<Arc<CallScope>>,
     pub answers: Option<AnswerRouter>,
     pub loaded_instructions: LoadedInstructions,
     pub cancel: CancelToken,
@@ -612,6 +588,36 @@ pub struct ToolContext {
 }
 
 impl ToolContext {
+    /// What {call}, made from this context, runs in.
+    pub fn for_child(&self, call: Arc<CallScope>) -> Self {
+        Self {
+            cancel: call.cancel().clone(),
+            call: Some(call),
+            live_sink: None,
+            ..self.clone()
+        }
+    }
+
+    /// What outlives the call this context serves, such as the context a new
+    /// agent spawns its own agents from.
+    pub fn for_template(&self) -> Self {
+        Self {
+            call: None,
+            live_sink: None,
+            ..self.clone()
+        }
+    }
+
+    pub fn call_id(&self) -> Option<&str> {
+        self.call.as_deref().map(CallScope::id)
+    }
+
+    pub fn origin(&self) -> CallOrigin {
+        self.call
+            .as_deref()
+            .map_or(CallOrigin::Plugin, CallScope::origin)
+    }
+
     /// Removes handler-only provenance while preserving the answering request's
     /// dispatch allowlist for nested calls within that request.
     pub fn clear_tool_claim(&mut self) {
@@ -762,7 +768,6 @@ fn modelless_ctx(
         interactive_reauth: false,
         session_id: None,
         cwd,
-        tool_use_id: None,
         call: None,
         answers: None,
         loaded_instructions: LoadedInstructions::new(),
@@ -976,9 +981,33 @@ pub mod test_support {
             Arc::new(ToolRegistry::new()),
             env::current_dir().expect(TEST_CWD_ERR),
         );
-        ctx.tool_use_id = tool_use_id.map(String::from);
+        ctx.call = tool_use_id.map(stub_call);
         ctx.output_mode = ToolOutputMode::Compact;
         ctx
+    }
+
+    /// A call the model made, with nobody to give its result to.
+    pub fn stub_call(id: &str) -> Arc<CallScope> {
+        Arc::new(CallScope::new(
+            id.to_owned(),
+            Arc::from(id),
+            String::new(),
+            None,
+            &crate::CancelToken::none(),
+            None,
+        ))
+    }
+
+    /// Dispatches a call under {id}, as the model makes it or as a tool does.
+    pub async fn run_as(
+        id: String,
+        name: &str,
+        input: &Value,
+        ctx: &ToolContext,
+        origin: CallOrigin,
+    ) -> crate::ToolDoneEvent {
+        let call = CallScope::stub(id, name, origin, &ctx.cancel);
+        crate::agent::tool_dispatch::run(name, input, &ctx.for_child(Arc::new(call))).await
     }
 
     pub fn stub_ctx_with_session(
@@ -1014,7 +1043,6 @@ pub mod test_support {
             Arc::new(ToolRegistry::new()),
             env::current_dir().expect(TEST_CWD_ERR),
         );
-        ctx.tool_use_id = None;
         ctx.output_mode = ToolOutputMode::Compact;
         ctx
     }

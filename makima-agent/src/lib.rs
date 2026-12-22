@@ -32,7 +32,7 @@ pub use agent::{
     find_subdirectory_instructions, is_instruction_file, remove_orphaned_tool_results,
 };
 pub use calls::{
-    CallGuard, CallHome, CallScope, ChildGuard, MailboxError, MoveError, MovedBy,
+    CallGuard, CallHome, CallOrigin, CallScope, ChildGuard, MailboxError, MoveError, MovedBy,
     PreparedSessionMailbox, SessionMailbox,
 };
 pub use cancel::{

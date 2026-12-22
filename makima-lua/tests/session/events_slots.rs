@@ -5,11 +5,11 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use makima_agent::agent::tool_dispatch;
 use makima_agent::cancel::CancelToken;
 use makima_agent::mcp::test_support::stub_session_with_result;
 use makima_agent::tools::hook::{self, Authority, HookCall, HookStage, Verdict};
 use makima_agent::tools::offload::{OFFLOAD_FOOTER_PREFIX, OffloadStore};
+use makima_agent::tools::test_support::run_as;
 use makima_agent::tools::test_support::stub_ctx;
 use makima_agent::tools::{CallOrigin, Deadline, ToolOutputMode, ToolRegistry, TurnToolBindings};
 use makima_agent::{
@@ -582,7 +582,6 @@ fn output(reg: &ToolRegistry, tool: &str, text: &str, is_error: bool) -> Option<
 #[test_case(false ; "selected_plugin_read")]
 #[test_case(true ; "selected_plugin_mutation")]
 fn custom_restricted_mode_dispatches_plugin_and_checks_hook_target(mutation: bool) {
-    use makima_agent::agent::tool_dispatch;
     use makima_agent::tools::{TurnToolBindings, test_support::stub_ctx};
     use makima_agent::{AgentMode, ModeDef, ModeId};
 
@@ -622,7 +621,7 @@ fn custom_restricted_mode_dispatches_plugin_and_checks_hook_target(mutation: boo
         ctx.mcp.as_ref(),
     ));
     let input = serde_json::json!({ "path": allowed });
-    let done = within(tool_dispatch::run(
+    let done = within(run_as(
         TOOL_ID.into(),
         TOOL,
         &input,
@@ -643,7 +642,7 @@ fn custom_restricted_mode_dispatches_plugin_and_checks_hook_target(mutation: boo
     "#
         ),
     );
-    let done = within(tool_dispatch::run(
+    let done = within(run_as(
         TOOL_ID.into(),
         TOOL,
         &input,
@@ -898,7 +897,7 @@ makima.api.register_tool({{
         ctx.mcp.as_ref(),
     ));
 
-    let done = within(tool_dispatch::run(
+    let done = within(run_as(
         TOOL_ID.into(),
         MCP_WIRE_TOOL,
         &serde_json::json!({}),
@@ -918,7 +917,7 @@ makima.api.register_tool({{
         .map(|(path, _)| path.trim_end_matches(','))
         .unwrap_or_else(|| panic!("no saved artifact path in: {output}"));
 
-    let observed = within(tool_dispatch::run(
+    let observed = within(run_as(
         TOOL_ID.into(),
         MCP_ARTIFACT_PROBE,
         &serde_json::json!({ "path": artifact_path }),
@@ -1140,7 +1139,7 @@ end)
 
     within(async {
         let dispatch = smol::spawn(async move {
-            tool_dispatch::run(
+            run_as(
                 TOOL_ID.into(),
                 SLOT_TOOL,
                 &serde_json::json!({}),

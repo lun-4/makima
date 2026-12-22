@@ -2,7 +2,7 @@
 //! call still answers its turn or has moved to the background.
 
 use makima_domain::LockExt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use event_listener::Event;
 use makima_domain::id::MakimaId;
@@ -11,6 +11,34 @@ use thiserror::Error;
 
 use crate::cancel::{CancelToken, CancelTrigger};
 use crate::types::AgentId;
+
+/// Who made a tool call. A resumed session rebuilds its state from the `ToolUse`
+/// blocks in history, and those hold the model's own calls only, so no other
+/// call may change what the next request carries.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CallOrigin {
+    /// Emitted by the model and recorded in history under its own id.
+    Model,
+    /// Made by a tool that itself runs as part of a call: batch children,
+    /// `code_execution` scripts, Lua `call_tool`.
+    Nested,
+    /// Made by a plugin with no call around it, such as a compaction strategy.
+    Plugin,
+}
+
+impl CallOrigin {
+    pub fn is_model(self) -> bool {
+        matches!(self, Self::Model)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Nested => "nested",
+            Self::Plugin => "plugin",
+        }
+    }
+}
 
 /// Why a call left its turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +67,8 @@ pub enum MoveError {
     AlreadyMoved,
     #[error("call already ended")]
     Cancelled,
+    #[error("only a call the model made can move to the background")]
+    NotAModelCall,
 }
 
 struct CallState {
@@ -50,10 +80,21 @@ struct CallState {
     receipt: bool,
 }
 
+/// The call a nested one was made from. Weak, because a caller owns its
+/// children for as long as it runs.
+struct Caller {
+    parent: Weak<CallScope>,
+    root: Weak<CallScope>,
+}
+
+/// One tool call, whoever made it.
 pub struct CallScope {
-    /// Orders calls by their start and stays unique when providers repeat `id`.
+    /// Orders calls by their start.
     key: MakimaId,
+    /// Unique in the session.
     id: String,
+    origin: CallOrigin,
+    caller: Option<Caller>,
     tool: Arc<str>,
     summary: String,
     agent: Option<AgentId>,
@@ -65,7 +106,8 @@ pub struct CallScope {
 }
 
 impl CallScope {
-    /// {agent} gets the result of the call if it moves; without one it cannot.
+    /// A call the model made. {agent} gets its result if it moves; without one
+    /// it cannot.
     pub fn new(
         id: String,
         tool: Arc<str>,
@@ -78,6 +120,8 @@ impl CallScope {
         Self {
             key: MakimaId::generate(),
             id,
+            origin: CallOrigin::Model,
+            caller: None,
             tool,
             summary,
             agent,
@@ -92,6 +136,54 @@ impl CallScope {
             moved: Event::new(),
             move_tx,
         }
+    }
+
+    /// A call a tool makes while it serves {caller}, or a plugin makes on its
+    /// own when there is none. {run} cancels it.
+    pub fn nested(
+        caller: Option<&Arc<Self>>,
+        tool: Arc<str>,
+        summary: String,
+        run: &CancelToken,
+    ) -> Self {
+        let scope = Self::new(String::new(), tool, summary, None, run, None);
+        Self {
+            id: scope.key.to_string(),
+            origin: match caller {
+                Some(_) => CallOrigin::Nested,
+                None => CallOrigin::Plugin,
+            },
+            caller: caller.map(|parent| Caller {
+                parent: Arc::downgrade(parent),
+                root: match &parent.caller {
+                    Some(caller) => Weak::clone(&caller.root),
+                    None => Arc::downgrade(parent),
+                },
+            }),
+            ..scope
+        }
+    }
+
+    /// A call with the {origin} a test asks for.
+    pub fn stub(id: String, tool: &str, origin: CallOrigin, run: &CancelToken) -> Self {
+        Self {
+            origin,
+            ..Self::new(id, tool.into(), String::new(), None, run, None)
+        }
+    }
+
+    pub fn origin(&self) -> CallOrigin {
+        self.origin
+    }
+
+    /// The call this one was made from, while that still runs.
+    pub fn parent(&self) -> Option<Arc<Self>> {
+        self.caller.as_ref()?.parent.upgrade()
+    }
+
+    /// The outermost call around a nested one, while that still runs.
+    pub fn root(&self) -> Option<Arc<Self>> {
+        self.caller.as_ref()?.root.upgrade()
     }
 
     pub(crate) fn key(&self) -> MakimaId {
@@ -156,8 +248,13 @@ impl CallScope {
         }
     }
 
-    /// Detaches the call from its turn, which no longer cancels it.
+    /// Detaches the call from its turn, which no longer cancels it. Only the
+    /// model can be told of a move, and a nested call would leave its caller
+    /// without a result.
     pub fn move_to(&self, home: CallHome) -> Result<(), MoveError> {
+        if !self.origin.is_model() {
+            return Err(MoveError::NotAModelCall);
+        }
         {
             let mut state = self.state.lock_unpoisoned();
             if state.home.is_some() {
@@ -361,6 +458,43 @@ mod tests {
         scope.move_to(home()).unwrap();
         assert!(scope.claim_receipt());
         assert!(!scope.claim_foreground());
+    }
+
+    #[test]
+    fn a_nested_call_knows_its_callers_and_cannot_move() {
+        let (_run_trigger, run) = CancelToken::new();
+        let (outer, _guard) = scope_under(&run);
+        let nested = |caller: &Arc<CallScope>| {
+            let run = caller.cancel();
+            Arc::new(CallScope::nested(
+                Some(caller),
+                TOOL.into(),
+                String::new(),
+                run,
+            ))
+        };
+        let middle = nested(&outer);
+        let inner = nested(&middle);
+
+        assert_eq!(inner.origin(), CallOrigin::Nested);
+        assert_eq!(inner.parent().unwrap().id(), middle.id());
+        assert_eq!(inner.root().unwrap().id(), CALL_ID);
+        assert_ne!(inner.id(), middle.id());
+        assert_eq!(
+            inner.move_home(MovedBy::User),
+            Err(MoveError::NotAModelCall)
+        );
+
+        outer.end();
+        assert!(inner.cancel().is_cancelled());
+    }
+
+    #[test]
+    fn a_call_without_a_caller_belongs_to_a_plugin() {
+        let run = CancelToken::none();
+        let scope = CallScope::nested(None, TOOL.into(), String::new(), &run);
+        assert_eq!(scope.origin(), CallOrigin::Plugin);
+        assert!(scope.root().is_none());
     }
 
     #[test]

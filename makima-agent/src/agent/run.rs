@@ -1275,7 +1275,6 @@ impl<'h> Agent<'h> {
             interactive_reauth: self.interactive_reauth,
             session_id: self.session_id.clone(),
             cwd,
-            tool_use_id: None,
             call: None,
             // Nobody sees a temporary agent's prompts: a call that needs one
             // is denied instead of waiting forever.
