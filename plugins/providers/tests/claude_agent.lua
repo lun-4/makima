@@ -705,12 +705,18 @@ t.case("an_error_in_the_initialize_callback_closes_the_process", function()
   end)
 end)
 
-t.case("an_error_while_querying_context_windows_closes_the_probe", function()
-  local fake = fake_claude({}, { models = { false } })
-  with_fakes({ fake }, function()
-    local ok = pcall(claude_agent.provider().discover, t.provider_ctx({}), {})
-    t.eq(ok, false)
-    t.eq(fake.killed, true)
+t.case("an_error_while_querying_a_context_window_closes_its_probe", function()
+  local listing = fake_claude({}, { models = { { value = "opus" }, { value = "haiku" } } })
+  local broken, haiku = fake_claude({}), fake_claude({}, { context_window = 200000 })
+  function broken.process:read_line()
+    error("read failed", 0)
+  end
+  with_fakes({ listing, broken, haiku }, function()
+    local models = claude_agent.provider().discover(t.provider_ctx({}), {})
+    t.eq(broken.killed, true)
+    t.eq(models[1].id, "opus")
+    t.eq(models[1].context_window, anthropic.CONTEXT_WINDOW)
+    t.eq(models[2].context_window, 200000)
   end)
 end)
 
@@ -1125,48 +1131,110 @@ t.case("aliases_can_think_before_any_discovery", function()
 end)
 
 t.case("discovery_shares_one_deadline_across_models_and_unrelated_output", function()
-  local fake = fake_claude({}, { models = { { value = "opus" }, { value = "haiku" } } })
-  with_fakes({ fake }, function()
+  local listing = fake_claude({}, { models = { { value = "opus" }, { value = "haiku" } } })
+  local opus = fake_claude({}, { context_window = 1000000 })
+  -- No process starts for `haiku`: the deadline has passed by then.
+  with_fakes({ listing, opus }, function()
     local now = 0
     claude_code.clock = function()
       return now
     end
-    local read = fake.process.read_line
     local waits = {}
-    function fake.process:read_line(timeout)
-      waits[#waits + 1] = timeout
-      now = now + 6
-      if #waits == 4 then
-        return '{"type":"system"}'
+    for _, fake in ipairs({ listing, opus }) do
+      local read = fake.process.read_line
+      function fake.process:read_line(timeout)
+        waits[#waits + 1] = timeout
+        now = now + 6
+        if #waits == 3 then
+          return '{"type":"system"}'
+        end
+        return read(self)
       end
-      return read(self)
     end
     local models = claude_agent.provider().discover(t.provider_ctx({}), {})
-    t.same(waits, { 30, 24, 18, 12, 6 })
-    t.eq(#fake:requests("get_context_usage"), 1)
+    -- The second is the stop's own, shorter limit.
+    t.same(waits, { 30, claude_code.STOP_TIMEOUT_SECS, 18, 12, 6 })
     t.same(models, claude_agent.MODELS)
-    t.eq(fake.killed, true)
+    t.eq(listing.killed, true)
+    t.eq(opus.killed, true)
   end)
 end)
 
 t.case("discovery_lists_each_model_once_with_its_context_window", function()
-  local fake = fake_claude({}, {
+  local listing = fake_claude({}, {
     models = {
       { value = "default", resolvedModel = "claude-opus-5-5" },
       { value = "opus", resolvedModel = "claude-opus-5-5" },
       { value = "haiku", resolvedModel = "claude-haiku-5-5" },
     },
-    context_window = 1000000,
   })
-  with_fakes({ fake }, function()
+  local opus, haiku = fake_claude({}, { context_window = 1000000 }), fake_claude({}, { context_window = 200000 })
+  with_fakes({ listing, opus, haiku }, function(spawned)
     local models = claude_agent.provider().discover(t.provider_ctx({}), {})
     t.eq(#models, 2)
     t.eq(models[1].id, "claude-opus-5-5")
     t.eq(models[1].context_window, 1000000)
     t.eq(models[2].tier, "weak")
-    t.eq(has_arg(fake, "--no-session-persistence"), true)
-    t.eq(fake.killed, true)
+    t.eq(models[2].context_window, 200000)
+    t.eq(has_arg(opus, "--model=opus"), true)
+    t.eq(has_arg(haiku, "--model=haiku"), true)
+    for _, fake in ipairs(spawned) do
+      -- Claude Code answers a switch to a full model id with a real request.
+      t.eq(#fake:requests("set_model"), 0)
+      t.eq(has_arg(fake, "--no-session-persistence"), true)
+      t.eq(fake.killed, true)
+    end
   end)
+end)
+
+t.case("every_model_gets_its_window_with_more_models_than_workers", function()
+  local rows, fakes = {}, {}
+  for i = 1, claude_agent.WINDOW_WORKERS + 2 do
+    rows[i] = { value = "model-" .. i }
+    fakes[i] = fake_claude({}, { context_window = i * 1000 })
+  end
+  table.insert(fakes, 1, fake_claude({}, { models = rows }))
+  with_fakes(fakes, function()
+    local models = claude_agent.provider().discover(t.provider_ctx({}), {})
+    t.eq(#models, #rows)
+    for i, model in ipairs(models) do
+      t.eq(model.id, "model-" .. i)
+      t.eq(model.context_window, i * 1000)
+    end
+  end)
+end)
+
+t.case("saved_context_windows_are_reused_while_they_still_apply", function()
+  local path = makima.fs.joinpath(t.mktmpdir("claude_agent"), claude_agent.WINDOWS_FILE)
+  local OTHER_ACCOUNT = table.clone(ACCOUNT)
+  OTHER_ACCOUNT.subscriptionType = "other"
+  local rows = { { value = "opus", resolvedModel = "claude-opus-5-5" } }
+  -- One window per process that was started to measure it, nil for a reuse.
+  local function discover(opts, window, refresh)
+    opts.models = opts.models or rows
+    local fakes = { fake_claude({}, opts) }
+    if window then
+      fakes[2] = fake_claude({}, { context_window = window })
+    end
+    local models
+    with_fakes(fakes, function()
+      models = claude_agent.provider(nil, path).discover(t.provider_ctx({}), {}, refresh)
+      t.eq(#fakes, 0)
+    end)
+    return models
+  end
+
+  t.eq(discover({}, 1000)[1].context_window, 1000)
+  t.eq(discover({})[1].context_window, 1000)
+  t.eq(makima.fs.read(path):find(ACCOUNT.email, 1, true), nil)
+  t.eq(discover({ version = "2.9.0" }, 2000)[1].context_window, 2000)
+  t.eq(discover({ version = "2.9.0", account = OTHER_ACCOUNT }, 3000)[1].context_window, 3000)
+  t.eq(discover({ version = "2.9.0", account = OTHER_ACCOUNT }, 4000, true)[1].context_window, 4000)
+
+  local added = { rows[1], { value = "claude-new" } }
+  local models = discover({ version = "2.9.0", account = OTHER_ACCOUNT, models = added }, 5000)
+  t.eq(models[1].context_window, 4000)
+  t.eq(models[2].context_window, 5000)
 end)
 
 t.case("auth_status_follows_the_login", function()

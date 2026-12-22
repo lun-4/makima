@@ -77,7 +77,7 @@ local function empty_list()
 end
 local NULL = makima.state.null
 
-local function hex(bytes)
+function M.hex(bytes)
   return (bytes:gsub(".", function(byte)
     return string.format("%02x", byte:byte())
   end))
@@ -90,7 +90,7 @@ function M.short_name(name)
   if #name <= limit and name:match("^[%w_%-]+$") then
     return name
   end
-  local hash = hex(makima.crypto.sha256(name)):sub(1, HASH_LENGTH)
+  local hash = M.hex(makima.crypto.sha256(name)):sub(1, HASH_LENGTH)
   return name:gsub("[^%w_%-]", "_"):sub(1, limit - HASH_LENGTH - 1) .. "_" .. hash
 end
 
