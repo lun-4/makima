@@ -1,0 +1,188 @@
+//! Actions the worker asks a client's UI to run.
+
+use makima_domain::id::{AgentId, MakimaId};
+use serde::{Deserialize, Serialize};
+
+use crate::key::KeyEvent;
+use crate::session::SessionRequest;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageLabel {
+    Assistant,
+    Thinking,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltinAction {
+    FilePicker,
+    Search,
+    Tasks,
+    Help,
+    PlanToggle,
+    PlanEditor,
+    PlanSubmit,
+    EditInput,
+    PopQueue,
+    PrevChat,
+    NextChat,
+    ModelPicker,
+    ShowAllThinking,
+    CollapseAllThinking,
+    ModeMenu,
+    ThinkingMenu,
+    PermissionMenu,
+    ResumeAutoScroll,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum UiAction {
+    Notice {
+        text: String,
+        level: NoticeLevel,
+    },
+    SetWindowTitle {
+        title: String,
+    },
+    /// Labels the client cached for this kind of message are stale.
+    MessageLabelChanged {
+        label: MessageLabel,
+    },
+    Builtin {
+        action: BuiltinAction,
+        /// Handle of the bar item a menu opens next to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor: Option<u32>,
+    },
+    WinRestView {
+        scroll_top: u16,
+    },
+    /// Answered with a [`WinView`].
+    WinSaveView,
+    /// Answered with a [`PickerResult`].
+    OpenListPicker(ListPicker),
+    /// Answered with an [`EditorResult`].
+    OpenEditor(OpenEditor),
+    /// Answered with a [`SessionReply`](crate::session::SessionReply).
+    Session {
+        request: SessionRequest,
+    },
+}
+
+impl UiAction {
+    /// Whether the action travels as a request rather than a notification.
+    pub fn expects_reply(&self) -> bool {
+        match self {
+            Self::Notice { .. }
+            | Self::SetWindowTitle { .. }
+            | Self::MessageLabelChanged { .. }
+            | Self::Builtin { .. } => false,
+            Self::WinRestView { .. }
+            | Self::WinSaveView
+            | Self::OpenListPicker(_)
+            | Self::OpenEditor(_)
+            | Self::Session { .. } => true,
+        }
+    }
+}
+
+/// Viewport of the focused chat transcript, zero-based.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WinView {
+    pub scroll_top: u16,
+    pub line_count: u16,
+    pub height: u16,
+    pub auto_scroll: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListPicker {
+    /// Names the picker in [`PickerEventParams`].
+    pub picker: u64,
+    pub items: Vec<PickerItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// `(key, label)` pairs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footer: Option<Vec<(String, String)>>,
+    /// The item selected at first, 0-based.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<usize>,
+    #[serde(default)]
+    pub submit_keys: Vec<KeyEvent>,
+    #[serde(default)]
+    pub notify_initial: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PickerItem {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_detail: Option<String>,
+    /// Unix time in milliseconds that the client shows as a live age.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<u64>,
+}
+
+/// How a picker closed. Indices are 0-based into the items as sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PickerResult {
+    Choice { index: usize },
+    Delete { index: usize },
+    Close,
+}
+
+/// What happens while a picker stays open. Its close is the reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PickerEvent {
+    Change { index: usize },
+    Timeout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PickerEventParams {
+    pub picker: u64,
+    pub event: PickerEvent,
+}
+
+/// Carries the content, not a path: the client may run on another machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenEditor {
+    /// Absent when no live agent asked, which a client may refuse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<MakimaId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentId>,
+    /// File name without directories, so an editor can pick a syntax.
+    pub file_name: String,
+    /// Empty for a file that does not exist yet, absent for one that cannot
+    /// travel as text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorResult {
+    pub exit_code: i32,
+    /// Absent when the content did not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+}

@@ -1,0 +1,19 @@
+[package]
+name = "luau-check"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Luau's type checker, linked against the Luau that mlua embeds"
+license = "MIT"
+
+[dependencies]
+mlua-sys = { workspace = true }
+thiserror = { workspace = true }
+
+[build-dependencies]
+cc = { workspace = true }
+luau0-src = { workspace = true }
+
+[dev-dependencies]
+mlua = { workspace = true }
+test-case = { workspace = true }

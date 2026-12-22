@@ -1022,6 +1022,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cordis-runtime"
+version = "0.7.0"
+dependencies = [
+ "cordis-graph",
+ "test-case",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "core-foundation"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3026,6 +3035,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "luau-check"
+version = "0.7.0"
+dependencies = [
+ "cc",
+ "luau0-src",
+ "mlua",
+ "mlua-sys",
+ "test-case",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "luau0-src"
 version = "0.18.3+luau709"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3398,6 +3419,18 @@ name = "makima-plugins"
 version = "0.7.0"
 dependencies = [
  "include_dir",
+]
+
+[[package]]
+name = "makima-protocol"
+version = "0.7.0"
+dependencies = [
+ "makima-domain",
+ "proptest",
+ "serde",
+ "serde_json",
+ "test-case",
+ "thiserror 2.0.20",
 ]
 
 [[package]]

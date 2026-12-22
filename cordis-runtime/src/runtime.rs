@@ -1,0 +1,1004 @@
+//! Fibers: entries in motion, the effects they hold, and the steps the host runs for them.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    time::{Duration, Instant},
+};
+
+use cordis_graph::{
+    Action, ActivationId, Binding, ContractKey, Diagnostic, Graph, GraphError, InstanceId, Intent,
+    LifecycleState, LoadOutcome, LoadResolution, Slot,
+};
+use thiserror::Error;
+
+use crate::{
+    composition::{Composition, Declaration, Resolved},
+    narrowing::Narrowing,
+};
+
+const LOAD_TIMED_OUT: &str = "setup did not finish before its deadline";
+const DRAIN_TIMED_OUT: &str = "a drain did not finish before its deadline";
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub load: Duration,
+    pub drain: Duration,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct EffectId(u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EffectKind {
+    /// Awaited work that ends before any inverse runs.
+    Drain,
+    /// Undoes one acquisition, synchronously, newest first.
+    Inverse,
+}
+
+/// Work for the host. It runs a step without holding the runtime and reports the result.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Step {
+    /// Run `init`, then call [`Runtime::finish_load`], at once or when async setup ends.
+    Load {
+        instance: InstanceId,
+        activation: ActivationId,
+        bindings: Vec<Binding>,
+    },
+    /// Stop async setup. Nothing more is expected from this load.
+    CancelLoad { activation: ActivationId },
+    /// Point the activation's services at these providers, or call [`Runtime::reload`].
+    Rebind {
+        instance: InstanceId,
+        activation: ActivationId,
+        bindings: Vec<Binding>,
+    },
+    /// Start a drain, then call [`Runtime::finish_effect`].
+    Drain {
+        activation: ActivationId,
+        effect: EffectId,
+    },
+    /// Stop a drain that missed its deadline. Nothing more is expected from it.
+    CancelDrain {
+        activation: ActivationId,
+        effect: EffectId,
+    },
+    /// Run an inverse, then call [`Runtime::finish_effect`].
+    Invert {
+        activation: ActivationId,
+        effect: EffectId,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Event {
+    Active {
+        entry: String,
+    },
+    Stopped {
+        entry: String,
+    },
+    LoadFailed {
+        entry: String,
+        reason: String,
+        /// The entry keeps running, or goes back to, its previous source.
+        fell_back: bool,
+    },
+    CleanupFailed {
+        entry: String,
+        reason: String,
+    },
+    Blocked {
+        entry: String,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EntryState {
+    pub instance: InstanceId,
+    pub state: LifecycleState,
+    /// Force-released, and idle until its source or place in the composition changes.
+    pub released: bool,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum RuntimeError {
+    #[error("no entry '{0}' is running")]
+    UnknownEntry(String),
+    #[error("the activation has ended")]
+    ActivationEnded,
+    #[error(transparent)]
+    Graph(#[from] GraphError),
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("{contract} has no active provider in {realm}{}", .cause.as_ref().map(|cause| format!(": {cause}")).unwrap_or_default())]
+pub struct ResolveError {
+    pub contract: ContractKey,
+    pub realm: String,
+    pub cause: Option<String>,
+}
+
+#[derive(Debug)]
+struct Fiber<P, C> {
+    /// What the composition asks for.
+    wanted: Resolved<P, C>,
+    /// What runs, or what a replacement falls back to.
+    current: Installed<P, C>,
+    successor: Option<Installed<P, C>>,
+    released: bool,
+    last_error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct Installed<P, C> {
+    instance: InstanceId,
+    spec: Resolved<P, C>,
+    /// Started in turn if this one fails and nothing else serves the entry.
+    previous: Option<Box<Resolved<P, C>>>,
+}
+
+#[derive(Clone, Debug)]
+struct Other {
+    label: String,
+    entry: String,
+}
+
+impl Other {
+    fn leaving(entry: &str) -> Self {
+        Self {
+            label: entry.to_owned(),
+            entry: entry.to_owned(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Activation {
+    instance: InstanceId,
+    effects: BTreeMap<EffectId, EffectKind>,
+    phase: Phase,
+}
+
+#[derive(Debug)]
+enum Phase {
+    Loading { deadline: Instant },
+    Active,
+    Ending(Ending),
+}
+
+#[derive(Debug)]
+struct Ending {
+    outcome: Outcome,
+    draining: BTreeSet<EffectId>,
+    deadline: Instant,
+    inverting: Option<EffectId>,
+    failed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Outcome {
+    Unload,
+    Rollback(LoadOutcome),
+}
+
+#[derive(Debug)]
+pub struct Runtime<P, C> {
+    graph: Graph,
+    composition: Composition<P, C>,
+    fibers: BTreeMap<String, Fiber<P, C>>,
+    /// Instances that are not an entry's own: children, and activations on their way out.
+    others: BTreeMap<InstanceId, Other>,
+    /// Installed instances whose contracts another entry has yet to give up.
+    waiting: BTreeSet<InstanceId>,
+    activations: BTreeMap<ActivationId, Activation>,
+    steps: VecDeque<Step>,
+    events: Vec<Event>,
+    limits: Limits,
+    next_effect: u64,
+}
+
+impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
+    #[must_use]
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            graph: Graph::new(),
+            composition: Composition::default(),
+            fibers: BTreeMap::new(),
+            others: BTreeMap::new(),
+            waiting: BTreeSet::new(),
+            activations: BTreeMap::new(),
+            steps: VecDeque::new(),
+            events: Vec::new(),
+            limits,
+            next_effect: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn composition(&self) -> &Composition<P, C> {
+        &self.composition
+    }
+
+    /// Moves to a composition that passed preflight, touching only the entries that differ.
+    pub fn reconcile(&mut self, next: Composition<P, C>) -> Result<(), RuntimeError> {
+        let kept: BTreeSet<&str> = next
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        let removed: Vec<String> = self
+            .fibers
+            .keys()
+            .filter(|path| !kept.contains(path.as_str()))
+            .cloned()
+            .collect();
+        for path in removed {
+            if let Some(fiber) = self.fibers.remove(&path) {
+                for installed in [Some(fiber.current), fiber.successor].into_iter().flatten() {
+                    self.others
+                        .insert(installed.instance, Other::leaving(&path));
+                    self.retire(installed.instance)?;
+                }
+            }
+        }
+        let entries = next.entries.clone();
+        self.composition = next;
+        for spec in entries {
+            self.place(spec)?;
+        }
+        Ok(())
+    }
+
+    fn place(&mut self, spec: Resolved<P, C>) -> Result<(), RuntimeError> {
+        let Some(fiber) = self.fibers.get_mut(&spec.path) else {
+            let current = self.install(spec.clone(), None)?;
+            self.waiting.insert(current.instance);
+            self.fibers.insert(
+                spec.path.clone(),
+                Fiber {
+                    wanted: spec,
+                    current,
+                    successor: None,
+                    released: false,
+                    last_error: None,
+                },
+            );
+            return Ok(());
+        };
+        let unchanged =
+            fiber.wanted.same_activation(&spec) && fiber.wanted.fallback == spec.fallback;
+        fiber.wanted = spec.clone();
+        if unchanged {
+            return Ok(());
+        }
+        fiber.released = false;
+        self.replace(spec)
+    }
+
+    /// Starts `spec` in place of whatever serves its entry now.
+    fn replace(&mut self, spec: Resolved<P, C>) -> Result<(), RuntimeError> {
+        let path = spec.path.clone();
+        let Some(abandoned) = self
+            .fibers
+            .get_mut(&path)
+            .map(|fiber| fiber.successor.take())
+        else {
+            return Err(RuntimeError::UnknownEntry(path));
+        };
+        if let Some(abandoned) = abandoned {
+            self.others
+                .insert(abandoned.instance, Other::leaving(&path));
+            self.retire(abandoned.instance)?;
+        }
+        let Some(fiber) = self.fibers.get(&path) else {
+            return Err(RuntimeError::UnknownEntry(path));
+        };
+        if fiber.current.spec.same_activation(&spec) && self.serves(fiber.current.instance) {
+            return Ok(());
+        }
+        let old = fiber.current.instance;
+        let previous = self
+            .serves(old)
+            .then(|| Box::new(fiber.current.spec.clone()));
+        let overlap = !spec.exclusive && !fiber.current.spec.exclusive;
+        let new = self.install(spec, previous)?;
+        match self.graph.request(Intent::Replace {
+            old,
+            new: new.instance,
+            overlap,
+        }) {
+            Ok(()) => {}
+            Err(
+                GraphError::ContractConflict { .. }
+                | GraphError::ContractQuarantined { .. }
+                | GraphError::Quarantined(_),
+            ) => {
+                self.retire(old)?;
+                self.waiting.insert(new.instance);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        if let Some(fiber) = self.fibers.get_mut(&path) {
+            fiber.successor = Some(new);
+        }
+        Ok(())
+    }
+
+    fn serves(&self, instance: InstanceId) -> bool {
+        self.graph.state(instance) == Ok(LifecycleState::Active)
+            && self
+                .graph
+                .intent(instance)
+                .is_ok_and(|intent| intent.enabled && !intent.retired)
+    }
+
+    fn install(
+        &mut self,
+        spec: Resolved<P, C>,
+        previous: Option<Box<Resolved<P, C>>>,
+    ) -> Result<Installed<P, C>, RuntimeError> {
+        let instance = self
+            .graph
+            .install(spec.requires.clone(), spec.provides.clone(), None)?;
+        Ok(Installed {
+            instance,
+            spec,
+            previous,
+        })
+    }
+
+    fn retire(&mut self, instance: InstanceId) -> Result<(), RuntimeError> {
+        self.waiting.remove(&instance);
+        match self.graph.request(Intent::Dispose(instance)) {
+            Ok(()) | Err(GraphError::UnknownInstance(_)) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Starts a child of a live activation. It ends before its parent does.
+    pub fn install_child(
+        &mut self,
+        parent: ActivationId,
+        name: &str,
+        declaration: Declaration,
+    ) -> Result<InstanceId, RuntimeError> {
+        let owner = self.live_instance(parent)?;
+        let entry = self.entry_of(owner);
+        let realms = self.spec_of(owner).map(|spec| {
+            spec.requires
+                .iter()
+                .chain(&spec.provides)
+                .map(|slot| (slot.contract.name().to_owned(), slot.realm.clone()))
+                .collect::<BTreeMap<_, _>>()
+        });
+        let slots = |contracts: Vec<ContractKey>| -> Vec<Slot> {
+            contracts
+                .into_iter()
+                .map(|contract| {
+                    let realm = realms
+                        .as_ref()
+                        .and_then(|realms| realms.get(contract.name()))
+                        .cloned();
+                    Slot::new(realm.unwrap_or_default(), contract)
+                })
+                .collect()
+        };
+        let instance = self.graph.install(
+            slots(declaration.requires),
+            slots(declaration.provides),
+            Some(owner),
+        )?;
+        self.others.insert(
+            instance,
+            Other {
+                label: format!("{entry}.{name}"),
+                entry,
+            },
+        );
+        self.waiting.insert(instance);
+        Ok(instance)
+    }
+
+    /// Records an effect of a live activation. Its inverse or drain runs when the activation ends.
+    pub fn add_effect(
+        &mut self,
+        activation: ActivationId,
+        kind: EffectKind,
+    ) -> Result<EffectId, RuntimeError> {
+        self.live_instance(activation)?;
+        let effect = EffectId(self.next_effect);
+        self.next_effect += 1;
+        self.activation_mut(activation)?
+            .effects
+            .insert(effect, kind);
+        Ok(effect)
+    }
+
+    /// Takes an effect the plugin disposes of early, also while its activation is ending.
+    ///
+    /// Returns whether the caller must run it now. `false` means it already ran or is running.
+    pub fn take_effect(&mut self, activation: ActivationId, effect: EffectId) -> bool {
+        self.activations.get_mut(&activation).is_some_and(|live| {
+            let running = matches!(&live.phase, Phase::Ending(ending)
+                if ending.inverting == Some(effect) || ending.draining.contains(&effect));
+            !running && live.effects.remove(&effect).is_some()
+        })
+    }
+
+    /// Fails for an activation that ended, was cancelled, or is no longer wanted.
+    fn live_instance(&self, activation: ActivationId) -> Result<InstanceId, RuntimeError> {
+        let instance = self
+            .activations
+            .get(&activation)
+            .ok_or(RuntimeError::ActivationEnded)?
+            .instance;
+        if self.graph.activation_is_valid(instance, activation)? {
+            Ok(instance)
+        } else {
+            Err(RuntimeError::ActivationEnded)
+        }
+    }
+
+    fn activation_mut(
+        &mut self,
+        activation: ActivationId,
+    ) -> Result<&mut Activation, RuntimeError> {
+        self.activations
+            .get_mut(&activation)
+            .ok_or(RuntimeError::ActivationEnded)
+    }
+
+    /// The next piece of work, or `None` until a report, a request or [`Self::next_deadline`].
+    pub fn next_step(&mut self, now: Instant) -> Result<Option<Step>, RuntimeError> {
+        loop {
+            if let Some(step) = self.steps.pop_front() {
+                return Ok(Some(step));
+            }
+            if self.expire(now)? {
+                continue;
+            }
+            let action = self.graph.next_action();
+            self.report_diagnostics();
+            match action {
+                Some(action) => self.start(action, now)?,
+                None if self.enable_waiting()? => {}
+                None => {
+                    self.forget_removed();
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    /// When [`Self::next_step`] has to run again even if nothing is reported.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.activations
+            .values()
+            .filter_map(|activation| match &activation.phase {
+                Phase::Loading { deadline } => Some(*deadline),
+                Phase::Ending(ending) if !ending.draining.is_empty() => Some(ending.deadline),
+                Phase::Active | Phase::Ending(_) => None,
+            })
+            .min()
+    }
+
+    fn expire(&mut self, now: Instant) -> Result<bool, RuntimeError> {
+        let expired =
+            self.activations
+                .iter()
+                .find_map(|(id, activation)| match &activation.phase {
+                    Phase::Loading { deadline } if *deadline <= now => Some((*id, true)),
+                    Phase::Ending(ending)
+                        if !ending.draining.is_empty() && ending.deadline <= now =>
+                    {
+                        Some((*id, false))
+                    }
+                    _ => None,
+                });
+        let Some((activation, loading)) = expired else {
+            return Ok(false);
+        };
+        let live = self.activation_mut(activation)?;
+        let instance = live.instance;
+        if loading {
+            self.graph.expire_load(instance, activation)?;
+            self.steps.push_back(Step::CancelLoad { activation });
+            self.end(
+                activation,
+                Outcome::Rollback(LoadOutcome::Failed),
+                now,
+                Some(LOAD_TIMED_OUT.to_owned()),
+            )?;
+            return Ok(true);
+        }
+        let late = match &mut live.phase {
+            Phase::Ending(ending) => std::mem::take(&mut ending.draining),
+            Phase::Loading { .. } | Phase::Active => BTreeSet::new(),
+        };
+        live.effects.retain(|effect, _| !late.contains(effect));
+        self.steps.extend(
+            late.into_iter()
+                .map(|effect| Step::CancelDrain { activation, effect }),
+        );
+        self.cleanup_failed(activation, DRAIN_TIMED_OUT.to_owned())?;
+        self.advance(activation)?;
+        Ok(true)
+    }
+
+    fn start(&mut self, action: Action, now: Instant) -> Result<(), RuntimeError> {
+        match action {
+            Action::BeginLoad {
+                instance,
+                activation,
+            } => {
+                let bindings = self
+                    .graph
+                    .live(instance, activation)
+                    .map(|(_, bindings)| bindings.to_vec())
+                    .unwrap_or_default();
+                self.activations.insert(
+                    activation,
+                    Activation {
+                        instance,
+                        effects: BTreeMap::new(),
+                        phase: Phase::Loading {
+                            deadline: now + self.limits.load,
+                        },
+                    },
+                );
+                self.steps.push_back(Step::Load {
+                    instance,
+                    activation,
+                    bindings,
+                });
+            }
+            Action::CancelLoad { activation, .. } => {
+                if matches!(
+                    self.activation_mut(activation)?.phase,
+                    Phase::Loading { .. }
+                ) {
+                    self.steps.push_back(Step::CancelLoad { activation });
+                    self.end(
+                        activation,
+                        Outcome::Rollback(LoadOutcome::Cancelled),
+                        now,
+                        None,
+                    )?;
+                }
+            }
+            Action::Rebind {
+                instance,
+                activation,
+                bindings,
+            } => self.steps.push_back(Step::Rebind {
+                instance,
+                activation,
+                bindings,
+            }),
+            Action::BeginUnload { activation, .. } => {
+                self.end(activation, Outcome::Unload, now, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reports `init`. A result for a load that was cancelled or timed out is refused.
+    pub fn finish_load(
+        &mut self,
+        activation: ActivationId,
+        result: Result<(), String>,
+        now: Instant,
+    ) -> Result<(), RuntimeError> {
+        let live = self.activation_mut(activation)?;
+        let instance = live.instance;
+        if !matches!(live.phase, Phase::Loading { .. }) {
+            return Err(RuntimeError::ActivationEnded);
+        }
+        if let Err(reason) = result {
+            return self.end(
+                activation,
+                Outcome::Rollback(LoadOutcome::Failed),
+                now,
+                Some(reason),
+            );
+        }
+        match self
+            .graph
+            .complete_load(instance, activation, LoadOutcome::Success)?
+        {
+            LoadResolution::Published(_) => {
+                self.activation_mut(activation)?.phase = Phase::Active;
+                self.published(instance);
+            }
+            LoadResolution::Rejected => {
+                self.end(
+                    activation,
+                    Outcome::Rollback(LoadOutcome::Cancelled),
+                    now,
+                    None,
+                )?;
+            }
+            LoadResolution::Ended(_) => {
+                self.activations.remove(&activation);
+            }
+        }
+        Ok(())
+    }
+
+    fn published(&mut self, instance: InstanceId) {
+        let entry = self.entry_of(instance);
+        if let Some(fiber) = self.fibers.get_mut(&entry) {
+            if let Some(successor) = fiber
+                .successor
+                .take_if(|successor| successor.instance == instance)
+            {
+                self.others
+                    .insert(fiber.current.instance, Other::leaving(&entry));
+                fiber.current = successor;
+            }
+            fiber.current.previous = None;
+            fiber.last_error = None;
+        }
+        self.events.push(Event::Active { entry });
+    }
+
+    /// Reports a drain or an inverse.
+    pub fn finish_effect(
+        &mut self,
+        activation: ActivationId,
+        effect: EffectId,
+        result: Result<(), String>,
+    ) -> Result<(), RuntimeError> {
+        let live = self.activation_mut(activation)?;
+        let Phase::Ending(ending) = &mut live.phase else {
+            return Err(RuntimeError::ActivationEnded);
+        };
+        if ending.inverting == Some(effect) {
+            ending.inverting = None;
+        } else if !ending.draining.remove(&effect) {
+            return Err(RuntimeError::ActivationEnded);
+        }
+        live.effects.remove(&effect);
+        if let Err(reason) = result {
+            self.cleanup_failed(activation, reason)?;
+        }
+        self.advance(activation)
+    }
+
+    fn cleanup_failed(
+        &mut self,
+        activation: ActivationId,
+        reason: String,
+    ) -> Result<(), RuntimeError> {
+        let live = self.activation_mut(activation)?;
+        let instance = live.instance;
+        if let Phase::Ending(ending) = &mut live.phase {
+            ending.failed = true;
+        }
+        self.graph.mark_cleanup_failed(instance, activation)?;
+        let entry = self.entry_of(instance);
+        if let Some(fiber) = self.fibers.get_mut(&entry) {
+            fiber.last_error = Some(reason.clone());
+        }
+        self.events.push(Event::CleanupFailed { entry, reason });
+        Ok(())
+    }
+
+    fn end(
+        &mut self,
+        activation: ActivationId,
+        outcome: Outcome,
+        now: Instant,
+        failure: Option<String>,
+    ) -> Result<(), RuntimeError> {
+        let deadline = now + self.limits.drain;
+        let live = self.activation_mut(activation)?;
+        let instance = live.instance;
+        let draining: BTreeSet<EffectId> = live
+            .effects
+            .iter()
+            .filter_map(|(effect, kind)| (*kind == EffectKind::Drain).then_some(*effect))
+            .collect();
+        let drains: Vec<Step> = draining
+            .iter()
+            .map(|effect| Step::Drain {
+                activation,
+                effect: *effect,
+            })
+            .collect();
+        live.phase = Phase::Ending(Ending {
+            outcome,
+            draining,
+            deadline,
+            inverting: None,
+            failed: false,
+        });
+        self.steps.extend(drains);
+        if let Some(reason) = failure {
+            self.load_failed(instance, reason);
+        }
+        self.advance(activation)
+    }
+
+    /// Runs the newest remaining inverse, or tells the graph the activation is gone.
+    ///
+    /// Effects stay in the ledger until their turn, so an inverse can dispose of another one.
+    fn advance(&mut self, activation: ActivationId) -> Result<(), RuntimeError> {
+        let live = self.activation_mut(activation)?;
+        let Phase::Ending(ending) = &mut live.phase else {
+            return Ok(());
+        };
+        if !ending.draining.is_empty() || ending.inverting.is_some() {
+            return Ok(());
+        }
+        if let Some(effect) = live.effects.keys().next_back().copied() {
+            ending.inverting = Some(effect);
+            self.steps.push_back(Step::Invert { activation, effect });
+            return Ok(());
+        }
+        let (outcome, failed, instance) = (ending.outcome, ending.failed, live.instance);
+        self.activations.remove(&activation);
+        let entry = self.entry_of(instance);
+        match outcome {
+            Outcome::Unload => {
+                self.graph.complete_unload(instance, activation, !failed)?;
+                self.events.push(Event::Stopped { entry });
+            }
+            Outcome::Rollback(outcome) => {
+                self.graph.complete_load(instance, activation, outcome)?;
+                self.settle_failed(&entry, instance)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn load_failed(&mut self, instance: InstanceId, reason: String) {
+        let entry = self.entry_of(instance);
+        let mut fell_back = false;
+        if let Some(fiber) = self.fibers.get_mut(&entry) {
+            fiber.last_error = Some(reason.clone());
+            fell_back = [Some(&fiber.current), fiber.successor.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|installed| installed.instance == instance && installed.previous.is_some());
+        }
+        self.events.push(Event::LoadFailed {
+            entry,
+            reason,
+            fell_back,
+        });
+    }
+
+    /// Gives up on a replacement that failed: the old instance still serves, or its source runs
+    /// again.
+    fn settle_failed(&mut self, entry: &str, instance: InstanceId) -> Result<(), RuntimeError> {
+        let failed = matches!(
+            self.graph.state(instance),
+            Ok(LifecycleState::Failed | LifecycleState::Quarantined)
+        );
+        let Some(fiber) = self.fibers.get_mut(entry) else {
+            return Ok(());
+        };
+        if !failed {
+            return Ok(());
+        }
+        let Some(mut successor) = fiber
+            .successor
+            .take_if(|successor| successor.instance == instance && successor.previous.is_some())
+        else {
+            return Ok(());
+        };
+        let old = fiber.current.instance;
+        if self.serves(old) {
+            self.others.insert(instance, Other::leaving(entry));
+            return self.retire(instance);
+        }
+        let Some(previous) = successor.previous.take() else {
+            return Ok(());
+        };
+        self.others.insert(instance, Other::leaving(entry));
+        self.others.insert(old, Other::leaving(entry));
+        self.retire(instance)?;
+        let current = self.install(*previous, None)?;
+        self.waiting.insert(current.instance);
+        if let Some(fiber) = self.fibers.get_mut(entry) {
+            fiber.current = current;
+        }
+        Ok(())
+    }
+
+    /// Enables installed instances once nothing else reserves their contracts.
+    fn enable_waiting(&mut self) -> Result<bool, RuntimeError> {
+        let mut progressed = false;
+        for instance in self.waiting.clone() {
+            match self.graph.request(Intent::Enable(instance)) {
+                Ok(()) => {
+                    self.waiting.remove(&instance);
+                    progressed = true;
+                }
+                Err(GraphError::ContractConflict { .. }) => {}
+                Err(error @ GraphError::ContractQuarantined { .. }) => {
+                    self.blocked(instance, error.to_string());
+                }
+                Err(GraphError::UnknownInstance(_) | GraphError::Retired(_)) => {
+                    self.waiting.remove(&instance);
+                }
+                Err(GraphError::ShuttingDown) => {
+                    self.waiting.clear();
+                    return Ok(false);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(progressed)
+    }
+
+    fn report_diagnostics(&mut self) {
+        for Diagnostic { instance, kind } in self.graph.take_diagnostics() {
+            let reason = kind.describe(&|id| self.entry_of(id));
+            self.blocked(instance, reason);
+        }
+    }
+
+    fn blocked(&mut self, instance: InstanceId, reason: String) {
+        let entry = self.entry_of(instance);
+        if let Some(fiber) = self.fibers.get_mut(&entry) {
+            if fiber.last_error.as_ref() == Some(&reason) {
+                return;
+            }
+            fiber.last_error = Some(reason.clone());
+        }
+        self.events.push(Event::Blocked { entry, reason });
+    }
+
+    fn forget_removed(&mut self) {
+        let graph = &self.graph;
+        self.others
+            .retain(|instance, _| graph.state(*instance).is_ok());
+    }
+
+    /// Restarts an entry's activation from its current source.
+    pub fn reload(&mut self, entry: &str) -> Result<(), RuntimeError> {
+        let instance = self.fiber(entry)?.current.instance;
+        Ok(self.graph.request(Intent::Reload(instance))?)
+    }
+
+    /// Clears a quarantined entry. It stays idle until its source or the composition changes, and
+    /// the entry it displaced serves again.
+    pub fn force_release(&mut self, entry: &str) -> Result<(), RuntimeError> {
+        let fiber = self.fiber(entry)?;
+        let stuck = [fiber.successor.as_ref(), Some(&fiber.current)]
+            .into_iter()
+            .flatten()
+            .map(|installed| installed.instance)
+            .chain(
+                self.others
+                    .iter()
+                    .filter_map(|(instance, other)| (other.entry == entry).then_some(*instance)),
+            )
+            .find(|instance| self.graph.state(*instance) == Ok(LifecycleState::Quarantined))
+            .unwrap_or(fiber.current.instance);
+        let fallback = fiber
+            .wanted
+            .fallback
+            .clone()
+            .map(|(package, config)| Resolved {
+                package,
+                config,
+                fallback: None,
+                ..fiber.wanted.clone()
+            });
+        let idle = stuck == fiber.current.instance && fiber.successor.is_none();
+        self.graph.request(Intent::ForceRelease(stuck))?;
+        if let Some(fiber) = self.fibers.get_mut(entry)
+            && idle
+        {
+            fiber.released = true;
+            fiber.last_error = None;
+        }
+        if idle && let Some(spec) = fallback {
+            self.others.insert(stuck, Other::leaving(entry));
+            self.retire(stuck)?;
+            let current = self.install(spec, None)?;
+            self.waiting.insert(current.instance);
+            if let Some(fiber) = self.fibers.get_mut(entry) {
+                fiber.current = current;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops everything. The runtime is done when [`Self::next_step`] returns `None` and
+    /// [`Self::is_empty`] holds.
+    pub fn shutdown(&mut self) -> Result<(), RuntimeError> {
+        self.waiting.clear();
+        Ok(self.graph.request(Intent::Shutdown)?)
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.graph.is_empty()
+    }
+
+    /// The activation that serves `contract` for threads of `project`. It never looks outside the
+    /// project's realm.
+    pub fn resolve(
+        &self,
+        contract: &ContractKey,
+        project: Option<&str>,
+    ) -> Result<ActivationId, ResolveError> {
+        let realm = self.composition.realm_of(project, contract.name());
+        let slot = Slot::new(realm, contract.clone());
+        self.graph
+            .active_provider(&slot)
+            .map(|(_, generation)| generation.activation())
+            .ok_or_else(|| ResolveError {
+                contract: contract.clone(),
+                realm: self.composition.describe_realm(&slot.realm),
+                cause: self
+                    .fibers
+                    .values()
+                    .find(|fiber| fiber.wanted.provides.contains(&slot))
+                    .map(|fiber| match &fiber.last_error {
+                        Some(error) => format!("'{}': {error}", fiber.wanted.path),
+                        None => format!("'{}' is not running", fiber.wanted.path),
+                    }),
+            })
+    }
+
+    /// The limits on an activation's use of a contract, as the composition states them now.
+    #[must_use]
+    pub fn narrowing(&self, activation: ActivationId, contract: &str) -> Narrowing {
+        self.activations
+            .get(&activation)
+            .and_then(|live| {
+                let entry = self
+                    .spec_of(live.instance)
+                    .map(|spec| &spec.path)
+                    .or_else(|| self.others.get(&live.instance).map(|other| &other.entry))?;
+                self.fibers.get(entry)
+            })
+            .and_then(|fiber| fiber.wanted.narrowing.get(contract).cloned())
+            .unwrap_or_default()
+    }
+
+    /// The source and settings an instance runs.
+    #[must_use]
+    pub fn spec_of(&self, instance: InstanceId) -> Option<&Resolved<P, C>> {
+        self.fibers
+            .values()
+            .flat_map(|fiber| [Some(&fiber.current), fiber.successor.as_ref()])
+            .flatten()
+            .find_map(|installed| (installed.instance == instance).then_some(&installed.spec))
+    }
+
+    pub fn entry_state(&self, entry: &str) -> Result<EntryState, RuntimeError> {
+        let fiber = self.fiber(entry)?;
+        let instance = fiber.current.instance;
+        Ok(EntryState {
+            instance,
+            state: self.graph.state(instance)?,
+            released: fiber.released,
+        })
+    }
+
+    pub fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.events)
+    }
+
+    fn fiber(&self, entry: &str) -> Result<&Fiber<P, C>, RuntimeError> {
+        self.fibers
+            .get(entry)
+            .ok_or_else(|| RuntimeError::UnknownEntry(entry.to_owned()))
+    }
+
+    fn entry_of(&self, instance: InstanceId) -> String {
+        self.spec_of(instance)
+            .map(|spec| spec.path.clone())
+            .or_else(|| self.others.get(&instance).map(|other| other.label.clone()))
+            .unwrap_or_else(|| instance.to_string())
+    }
+}

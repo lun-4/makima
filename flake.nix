@@ -60,6 +60,7 @@
             || (builtins.match ".*/prompts/.*" path != null)
             || (builtins.match ".*/themes/.*" path != null)
             || (builtins.match ".*/words/.*" path != null)
+            || (builtins.match ".*/luau-check/.*" path != null)
             || (lib.hasSuffix ".lua" path);
           src = lib.cleanSource ./.;
         };

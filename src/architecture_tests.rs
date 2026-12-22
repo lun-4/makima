@@ -117,6 +117,11 @@ const NON_PROVIDER_HOST_VALUES: &[&str] = &[
 ];
 const URL_SCHEMES: &[&str] = &["https://", "http://"];
 const PLUGIN_BUNDLE_CRATE: &str = "makima-plugins";
+const ROOT_MANIFEST: &str = "Cargo.toml";
+const SHARED_CORDIS_CRATES: &[&str] = &["cordis-graph", "luau-check"];
+const PROTOCOL_MANIFEST: &str = "makima-protocol/Cargo.toml";
+const DOMAIN_CRATE: &str = "makima-domain";
+const WORKSPACE_CRATE_PREFIX: &str = "makima-";
 const STORAGE_CRATE: &str = "makima-storage";
 const STORAGE_SOURCE: &str = "makima-storage/src";
 const STORE_REMOTE_CRATE: &str = "makima-store-remote";
@@ -590,6 +595,33 @@ fn makima_lua_does_not_embed_plugins() {
         "makima-lua must not depend on {PLUGIN_BUNDLE_CRATE} outside [dev-dependencies]; \
          pass the bundle in from the binary instead"
     );
+}
+
+/// Other programs speak the worker protocol, so its types mirror makima's
+/// internal ones instead of importing them.
+#[test]
+fn makima_protocol_depends_only_on_makima_domain() {
+    let manifest = fs::read_to_string(PROTOCOL_MANIFEST).unwrap();
+    let makima_crates: Vec<String> = production_dependencies(&manifest)
+        .into_iter()
+        .filter(|name| name.starts_with(WORKSPACE_CRATE_PREFIX))
+        .collect();
+    assert_eq!(makima_crates, [DOMAIN_CRATE]);
+}
+
+/// These crates are shared with other Cordis hosts and move to their own repository later.
+#[test]
+fn shared_cordis_crates_depend_on_no_workspace_crate() {
+    let workspace = fs::read_to_string(ROOT_MANIFEST).unwrap();
+    for name in SHARED_CORDIS_CRATES {
+        let manifest = fs::read_to_string(format!("{name}/Cargo.toml")).unwrap();
+        for dependency in production_dependencies(&manifest) {
+            assert!(
+                !workspace.contains(&format!("\n{dependency} = {{ path =")),
+                "{name} depends on the workspace crate {dependency}"
+            );
+        }
+    }
 }
 
 /// The crates a manifest depends on outside its dev-dependencies.

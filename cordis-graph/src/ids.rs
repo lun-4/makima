@@ -50,6 +50,12 @@ impl fmt::Display for ActivationId {
 pub struct ProviderGeneration(ActivationId);
 
 impl ProviderGeneration {
+    /// The provider activation that published this generation.
+    #[must_use]
+    pub const fn activation(self) -> ActivationId {
+        self.0
+    }
+
     pub(crate) const fn from_activation(activation: ActivationId) -> Self {
         Self(activation)
     }

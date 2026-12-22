@@ -56,6 +56,8 @@ tree-sitter-rust = { workspace = true }
 [workspace]
 members = [
   "cordis-graph",
+  "cordis-runtime",
+  "luau-check",
   "makima-acp",
   "makima-domain",
   "makima-agent",
@@ -68,6 +70,7 @@ members = [
   "makima-markdown",
   "makima-match",
   "makima-plugins",
+  "makima-protocol",
   "makima-providers",
   "makima-storage",
   "makima-store-remote",
@@ -90,12 +93,14 @@ rust-version = "1.98"
 
 [workspace.dependencies]
 cordis-graph = { path = "cordis-graph" }
+cordis-runtime = { path = "cordis-runtime" }
 makima-agent = { path = "makima-agent" }
 makima-domain = { path = "makima-domain" }
 makima-acp = { path = "makima-acp" }
 makima-config = { path = "makima-config" }
 makima-commands = { path = "makima-commands" }
 makima-interpreter = { path = "makima-interpreter" }
+makima-protocol = { path = "makima-protocol" }
 makima-providers = { path = "makima-providers" }
 makima-storage = { path = "makima-storage" }
 makima-store-remote = { path = "makima-store-remote" }
@@ -179,6 +184,10 @@ dotenvy = "0.15"
 tree-sitter = "0.26"
 include_dir = "0.7"
 mlua = { version = "0.11", features = ["luau", "luau-jit", "async", "send", "serde", "macros"] }
+mlua-sys = { version = "0.10", features = ["luau"] }
+# Exact: luau-check vendors the Analysis library of this same Luau release.
+luau0-src = "=0.18.3"
+cc = "1.2"
 tree-sitter-bash = "0.25"
 tree-sitter-c = "0.24"
 tree-sitter-c-sharp = "0.23"

@@ -1,0 +1,717 @@
+//! Cordis behaviour through the public API: a small host that runs steps and logs what plugins do.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
+
+use cordis_runtime::{
+    ActivationId, Body, Composition, CompositionError, ContractKey, Declaration, EffectId,
+    EffectKind, Entry, Event, IncludeError, Layer, LifecycleState, Limits, ModuleGraph, Patch,
+    Runtime, RuntimeError, Step, apply, expand,
+};
+
+type Plugin = Entry<&'static str, u32>;
+
+const LIMIT: Duration = Duration::from_secs(5);
+const INIT_ERROR: &str = "init raised";
+const INVERSE_ERROR: &str = "inverse raised";
+
+fn contract(name: &str) -> ContractKey {
+    ContractKey::new(name, 1)
+}
+
+fn plugin(id: &str) -> Plugin {
+    let package: &'static str = String::from(id).leak();
+    Entry::plugin(id, package, 0)
+}
+
+struct Host {
+    runtime: Runtime<&'static str, u32>,
+    declarations: BTreeMap<&'static str, Declaration>,
+    names: BTreeMap<ActivationId, String>,
+    log: Vec<String>,
+    now: Instant,
+    /// Packages whose `init` raises after its first effect.
+    broken_init: BTreeSet<&'static str>,
+    /// Packages whose inverses raise.
+    broken_inverse: BTreeSet<&'static str>,
+    /// Packages that finish setup later, and those already waiting.
+    slow: BTreeSet<&'static str>,
+    pending: BTreeMap<&'static str, ActivationId>,
+    draining: Vec<(ActivationId, EffectId)>,
+    drains: BTreeSet<&'static str>,
+}
+
+impl Host {
+    fn new() -> Self {
+        Self {
+            runtime: Runtime::new(Limits {
+                load: LIMIT,
+                drain: LIMIT,
+            }),
+            declarations: BTreeMap::new(),
+            names: BTreeMap::new(),
+            log: Vec::new(),
+            now: Instant::now(),
+            broken_init: BTreeSet::new(),
+            broken_inverse: BTreeSet::new(),
+            slow: BTreeSet::new(),
+            pending: BTreeMap::new(),
+            draining: Vec::new(),
+            drains: BTreeSet::new(),
+        }
+    }
+
+    fn package(&mut self, name: &'static str, requires: &[&str], provides: &[&str]) -> &mut Self {
+        self.declarations.insert(
+            name,
+            Declaration {
+                requires: requires.iter().copied().map(contract).collect(),
+                provides: provides.iter().copied().map(contract).collect(),
+                exclusive: false,
+            },
+        );
+        self
+    }
+
+    fn preflight(
+        &self,
+        entries: &[Plugin],
+    ) -> Result<Composition<&'static str, u32>, CompositionError> {
+        Composition::preflight(entries, self.runtime.composition(), &mut |package, _| {
+            Ok(self.declarations[package].clone())
+        })
+    }
+
+    fn compose(&mut self, entries: &[Plugin]) -> Vec<String> {
+        let next = self.preflight(entries).unwrap();
+        self.runtime.reconcile(next).unwrap();
+        self.settle()
+    }
+
+    /// Runs steps until nothing is left to do, and returns what happened.
+    fn settle(&mut self) -> Vec<String> {
+        while let Some(step) = self.runtime.next_step(self.now).unwrap() {
+            self.run(step);
+        }
+        std::mem::take(&mut self.log)
+    }
+
+    fn package_of(&self, activation: ActivationId) -> &'static str {
+        self.declarations
+            .keys()
+            .find(|package| self.names[&activation] == **package)
+            .copied()
+            .unwrap()
+    }
+
+    fn run(&mut self, step: Step) {
+        match step {
+            Step::Load {
+                instance,
+                activation,
+                ..
+            } => {
+                let package = self.runtime.spec_of(instance).unwrap().package;
+                self.names.insert(activation, package.to_owned());
+                self.log.push(format!("load {package}"));
+                for _ in 0..2 {
+                    self.runtime
+                        .add_effect(activation, EffectKind::Inverse)
+                        .unwrap();
+                }
+                if self.drains.contains(package) {
+                    self.runtime
+                        .add_effect(activation, EffectKind::Drain)
+                        .unwrap();
+                }
+                if self.slow.contains(package) {
+                    self.pending.insert(package, activation);
+                    return;
+                }
+                let result = if self.broken_init.contains(package) {
+                    Err(INIT_ERROR.to_owned())
+                } else {
+                    Ok(())
+                };
+                self.runtime
+                    .finish_load(activation, result, self.now)
+                    .unwrap();
+            }
+            Step::CancelLoad { activation } => {
+                self.log.push(format!("cancel {}", self.names[&activation]));
+            }
+            Step::Rebind { activation, .. } => {
+                self.log.push(format!("rebind {}", self.names[&activation]));
+            }
+            Step::Drain { activation, effect } => {
+                self.log.push(format!("drain {}", self.names[&activation]));
+                self.draining.push((activation, effect));
+            }
+            Step::CancelDrain { activation, .. } => {
+                self.log
+                    .push(format!("cancel drain {}", self.names[&activation]));
+            }
+            Step::Invert { activation, effect } => {
+                let package = self.package_of(activation);
+                self.log.push(format!("undo {package} {effect:?}"));
+                let result = if self.broken_inverse.contains(package) {
+                    Err(INVERSE_ERROR.to_owned())
+                } else {
+                    Ok(())
+                };
+                self.runtime
+                    .finish_effect(activation, effect, result)
+                    .unwrap();
+            }
+        }
+    }
+
+    fn state(&self, entry: &str) -> LifecycleState {
+        self.runtime.entry_state(entry).unwrap().state
+    }
+
+    fn serving(&self, name: &str, project: Option<&str>) -> Option<&str> {
+        let activation = self.runtime.resolve(&contract(name), project).ok()?;
+        Some(&self.names[&activation])
+    }
+}
+
+/// The order packages load and stop in, without the individual effects.
+fn order(log: &[String]) -> Vec<&str> {
+    let mut order: Vec<&str> = log
+        .iter()
+        .map(|line| match line.strip_prefix("undo ") {
+            Some(undo) => undo.split(' ').next().unwrap(),
+            None => line,
+        })
+        .collect();
+    order.dedup();
+    order
+}
+
+fn isolated(mut entry: Plugin, contract: &str, name: Option<&str>) -> Plugin {
+    entry
+        .isolate
+        .insert(contract.to_owned(), name.map(str::to_owned));
+    entry
+}
+
+fn selecting(id: &str, project: &str, entries: Vec<Plugin>) -> Plugin {
+    Entry::new(
+        id,
+        Body::Group {
+            projects: vec![project.to_owned()],
+            entries,
+        },
+    )
+}
+
+#[test]
+fn providers_load_first_and_dependents_stop_first() {
+    let mut host = Host::new();
+    host.package("clock", &[], &["clock"])
+        .package("uptime", &["clock"], &[]);
+    let started = host.compose(&[plugin("uptime"), plugin("clock")]);
+    assert_eq!(started, ["load clock", "load uptime"]);
+    let stopped = host.compose(&[plugin("uptime")]);
+    assert_eq!(order(&stopped), ["uptime", "clock"]);
+    assert_eq!(host.state("uptime"), LifecycleState::Inactive);
+}
+
+#[test]
+fn inverses_run_newest_first_after_every_drain() {
+    let mut host = Host::new();
+    host.package("clock", &[], &["clock"]);
+    host.drains.insert("clock");
+    host.compose(&[plugin("clock")]);
+    assert_eq!(host.compose(&[]), ["drain clock"]);
+    let (activation, effect) = host.draining.pop().unwrap();
+    host.runtime
+        .finish_effect(activation, effect, Ok(()))
+        .unwrap();
+    let undone = host.settle();
+    assert_eq!(undone.len(), 2);
+    assert!(undone[0] > undone[1], "{undone:?}");
+}
+
+#[test]
+fn an_inverse_can_dispose_of_another_effect() {
+    let mut host = Host::new();
+    host.package("clock", &[], &[]);
+    host.compose(&[plugin("clock")]);
+    host.runtime.reconcile(Composition::default()).unwrap();
+    let Some(Step::Invert { activation, effect }) = host.runtime.next_step(host.now).unwrap()
+    else {
+        panic!("the newest inverse runs first");
+    };
+    assert!(!host.runtime.take_effect(activation, effect));
+    let older = host.runtime.next_step(host.now).unwrap();
+    assert_eq!(older, None, "inverses run one at a time");
+    host.runtime
+        .finish_effect(activation, effect, Ok(()))
+        .unwrap();
+    let Some(Step::Invert { effect: last, .. }) = host.runtime.next_step(host.now).unwrap() else {
+        panic!("the older inverse runs next");
+    };
+    assert_ne!(last, effect);
+}
+
+#[test]
+fn a_drain_past_its_deadline_quarantines_the_entry() {
+    let mut host = Host::new();
+    host.package("clock", &[], &["clock"]);
+    host.drains.insert("clock");
+    host.compose(&[plugin("clock")]);
+    host.runtime.reload("clock").unwrap();
+    assert_eq!(host.settle(), ["drain clock"]);
+    let (activation, effect) = host.draining.pop().unwrap();
+    host.now = host.runtime.next_deadline().unwrap();
+    assert_eq!(order(&host.settle()), ["cancel drain clock", "clock"]);
+    assert_eq!(host.state("clock"), LifecycleState::Quarantined);
+    assert_eq!(
+        host.runtime.finish_effect(activation, effect, Ok(())),
+        Err(RuntimeError::ActivationEnded)
+    );
+}
+
+#[test]
+fn a_replaced_provider_hands_over_with_no_gap() {
+    let mut host = Host::new();
+    host.package("clock", &[], &["clock"])
+        .package("clock-2", &[], &["clock"])
+        .package("uptime", &["clock"], &[]);
+    host.compose(&[plugin("clock"), plugin("uptime")]);
+    let log = host.compose(&[Entry::plugin("clock", "clock-2", 0), plugin("uptime")]);
+    assert_eq!(order(&log), ["load clock-2", "rebind uptime", "clock"]);
+    assert_eq!(host.serving("clock", None), Some("clock-2"));
+}
+
+#[test]
+fn a_replacement_whose_init_raises_keeps_the_previous_source() {
+    let mut host = Host::new();
+    host.package("clock", &[], &["clock"])
+        .package("clock-2", &[], &["clock"]);
+    host.broken_init.insert("clock-2");
+    host.compose(&[plugin("clock")]);
+    host.runtime.take_events();
+    let next = [Entry::plugin("clock", "clock-2", 0)];
+    let log = host.compose(&next);
+    assert_eq!(order(&log), ["load clock-2", "clock-2"]);
+    assert_eq!(host.serving("clock", None), Some("clock"));
+    assert_eq!(
+        host.runtime.take_events(),
+        [Event::LoadFailed {
+            entry: "clock".to_owned(),
+            reason: INIT_ERROR.to_owned(),
+            fell_back: true,
+        }]
+    );
+    assert!(host.compose(&next).is_empty(), "retried a known failure");
+}
+
+#[test]
+fn an_exclusive_replacement_that_fails_starts_the_previous_source_again() {
+    let mut host = Host::new();
+    host.package("port", &[], &["port"])
+        .package("port-2", &[], &["port"]);
+    for package in ["port", "port-2"] {
+        host.declarations.get_mut(package).unwrap().exclusive = true;
+    }
+    host.broken_init.insert("port-2");
+    host.compose(&[plugin("port")]);
+    let log = host.compose(&[Entry::plugin("port", "port-2", 0)]);
+    assert_eq!(order(&log), ["port", "load port-2", "port-2", "load port"]);
+    assert_eq!(host.serving("port", None), Some("port"));
+}
+
+#[test]
+fn a_cancelled_or_late_load_never_publishes() {
+    let mut host = Host::new();
+    host.package("models", &[], &["models"]);
+    host.slow.insert("models");
+    host.compose(&[plugin("models")]);
+    let first = host.pending.remove("models").unwrap();
+    assert_eq!(order(&host.compose(&[])), ["cancel models", "models"]);
+    assert_eq!(
+        host.runtime.finish_load(first, Ok(()), host.now),
+        Err(RuntimeError::ActivationEnded)
+    );
+
+    host.compose(&[plugin("models")]);
+    let second = host.pending.remove("models").unwrap();
+    host.now = host.runtime.next_deadline().unwrap();
+    assert_eq!(order(&host.settle()), ["cancel models", "models"]);
+    assert_eq!(host.state("models"), LifecycleState::Failed);
+    assert!(host.runtime.finish_load(second, Ok(()), host.now).is_err());
+    assert!(
+        host.runtime
+            .add_effect(second, EffectKind::Inverse)
+            .is_err()
+    );
+}
+
+#[test]
+fn realms_bind_one_contract_differently() {
+    let mut host = Host::new();
+    for package in ["native", "container", "shared"] {
+        host.package(package, &[], &["spawner"]);
+    }
+    let infra = isolated(
+        selecting("infra", "prj_1", vec![plugin("container")]),
+        "spawner",
+        None,
+    );
+    let first = isolated(
+        selecting("first", "prj_2", vec![plugin("shared")]),
+        "spawner",
+        Some("pool"),
+    );
+    let second = isolated(
+        selecting("second", "prj_3", vec![]),
+        "spawner",
+        Some("pool"),
+    );
+    host.compose(&[
+        plugin("native"),
+        infra.clone(),
+        first.clone(),
+        second.clone(),
+    ]);
+    assert_eq!(host.serving("spawner", None), Some("native"));
+    assert_eq!(host.serving("spawner", Some("prj_1")), Some("container"));
+    assert_eq!(host.serving("spawner", Some("prj_2")), Some("shared"));
+    assert_eq!(host.serving("spawner", Some("prj_3")), Some("shared"));
+
+    let mut empty = infra;
+    if let Body::Group { entries, .. } = &mut empty.body {
+        entries[0].disabled = true;
+    }
+    host.compose(&[plugin("native"), empty, first, second]);
+    let refused = host
+        .runtime
+        .resolve(&contract("spawner"), Some("prj_1"))
+        .unwrap_err();
+    assert!(refused.to_string().contains("'infra'"), "{refused}");
+    assert_eq!(host.serving("spawner", None), Some("native"));
+}
+
+#[test]
+fn a_nested_group_wins_over_the_group_around_it() {
+    let mut host = Host::new();
+    host.package("outer", &[], &["spawner"])
+        .package("inner", &[], &["spawner"]);
+    let nested = isolated(
+        selecting("nested", "prj_1", vec![plugin("inner")]),
+        "spawner",
+        None,
+    );
+    let group = isolated(
+        selecting("group", "prj_1", vec![nested, plugin("outer")]),
+        "spawner",
+        None,
+    );
+    host.compose(&[group]);
+    assert_eq!(host.serving("spawner", Some("prj_1")), Some("inner"));
+}
+
+#[test]
+fn preflight_refuses_a_broken_composition() {
+    let mut host = Host::new();
+    host.package("a", &["y"], &["x"])
+        .package("b", &["x"], &["y"])
+        .package("c", &[], &["x"]);
+    let path = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+    assert_eq!(
+        host.preflight(&[plugin("a"), plugin("b")]).unwrap_err(),
+        CompositionError::Cycle(path(&["a", "b", "a"]))
+    );
+    assert!(matches!(
+        host.preflight(&[plugin("a"), plugin("c")]).unwrap_err(),
+        CompositionError::DuplicateProvider { .. }
+    ));
+    assert_eq!(
+        host.preflight(&[plugin("c"), plugin("c")]).unwrap_err(),
+        CompositionError::DuplicateEntry("c".to_owned())
+    );
+    assert_eq!(
+        host.preflight(&[
+            selecting("one", "prj_1", vec![]),
+            selecting("two", "prj_1", vec![]),
+        ])
+        .unwrap_err(),
+        CompositionError::DuplicateProject {
+            project: "prj_1".to_owned(),
+            first: "one".to_owned(),
+            second: "two".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn reconcile_touches_only_what_changed() {
+    let mut host = Host::new();
+    host.package("clock", &[], &["clock"])
+        .package("log", &[], &[])
+        .package("audit", &[], &[]);
+    let group = |config| {
+        Entry::group(
+            "tools",
+            vec![plugin("log"), Entry::plugin("audit", "audit", config)],
+        )
+    };
+    host.compose(&[plugin("clock"), group(0)]);
+    assert_eq!(
+        order(&host.compose(&[plugin("clock"), group(1)])),
+        ["load audit", "audit"]
+    );
+    let mut disabled = group(1);
+    disabled.disabled = true;
+    let stopped = host.compose(&[plugin("clock"), disabled]);
+    assert_eq!(order(&stopped).len(), 2);
+    assert!(host.runtime.entry_state("tools/log").is_err());
+
+    let mut fresh = Host::new();
+    fresh.declarations = host.declarations.clone();
+    let target = [plugin("clock"), group(2)];
+    host.compose(&target);
+    fresh.compose(&target);
+    assert_eq!(
+        host.runtime.composition().entries(),
+        fresh.runtime.composition().entries()
+    );
+    for entry in ["clock", "tools/log", "tools/audit"] {
+        assert_eq!(host.state(entry), LifecycleState::Active);
+        assert_eq!(fresh.state(entry), LifecycleState::Active);
+    }
+}
+
+#[test]
+fn a_contract_moves_between_entries_in_one_reconcile() {
+    let mut host = Host::new();
+    host.package("both", &[], &["x", "y"])
+        .package("only-x", &[], &["x"])
+        .package("only-y", &[], &["y"]);
+    host.compose(&[Entry::plugin("first", "both", 0)]);
+    host.compose(&[
+        Entry::plugin("second", "only-y", 0),
+        Entry::plugin("first", "only-x", 0),
+    ]);
+    assert_eq!(host.serving("x", None), Some("only-x"));
+    assert_eq!(host.serving("y", None), Some("only-y"));
+}
+
+#[test]
+fn narrowing_changes_a_running_entry_in_place() {
+    let mut host = Host::new();
+    host.package("workers", &[], &["workers"])
+        .package("builder", &["workers"], &[]);
+    let limited = |commands: &[&str]| {
+        let mut entry = plugin("builder");
+        let allowed = commands.iter().map(|command| (*command).to_owned());
+        entry.narrow.insert(
+            "workers".to_owned(),
+            Layer(BTreeMap::from([("commands".to_owned(), allowed.collect())])),
+        );
+        let mut group = Entry::group("tools", vec![entry]);
+        let outer = ["git", "cargo"].map(str::to_owned);
+        group.narrow.insert(
+            "workers".to_owned(),
+            Layer(BTreeMap::from([("commands".to_owned(), outer.into())])),
+        );
+        group
+    };
+    host.compose(&[plugin("workers"), limited(&["git", "rm"])]);
+    let activation = *host
+        .names
+        .iter()
+        .find_map(|(activation, name)| (name == "builder").then_some(activation))
+        .unwrap();
+    let permits = |host: &Host, command: &str| {
+        host.runtime
+            .narrowing(activation, "workers")
+            .permits("commands", |allowed| allowed == command)
+    };
+    assert!(permits(&host, "git"));
+    assert!(!permits(&host, "cargo"));
+    assert!(!permits(&host, "rm"), "an entry widened its group's limit");
+    assert!(
+        host.compose(&[plugin("workers"), limited(&["cargo"])])
+            .is_empty()
+    );
+    assert!(permits(&host, "cargo"));
+    assert!(!permits(&host, "git"));
+}
+
+#[test]
+fn force_release_brings_back_the_displaced_entry() {
+    let mut host = Host::new();
+    host.package("native", &[], &["spawner"])
+        .package("bwrap", &[], &["spawner"]);
+    let patched = apply(
+        vec![Entry::plugin("spawner", "native", 0)],
+        vec![Patch::Replace {
+            entry: "spawner".to_owned(),
+            package: "bwrap",
+            config: 0,
+        }],
+    )
+    .unwrap();
+    host.compose(&patched);
+    assert_eq!(host.serving("spawner", None), Some("bwrap"));
+    host.broken_inverse.insert("bwrap");
+    host.runtime.reload("spawner").unwrap();
+    host.settle();
+    let refused = host
+        .runtime
+        .resolve(&contract("spawner"), None)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("'spawner'"), "{refused}");
+    host.runtime.force_release("spawner").unwrap();
+    host.settle();
+    assert_eq!(host.serving("spawner", None), Some("native"));
+    assert!(host.runtime.entry_state("spawner").unwrap().released);
+    assert!(
+        host.compose(&patched).is_empty(),
+        "a released entry came back"
+    );
+    host.package("bwrap-2", &[], &["spawner"]);
+    host.compose(&[Entry::plugin("spawner", "bwrap-2", 0)]);
+    assert_eq!(host.serving("spawner", None), Some("bwrap-2"));
+}
+
+#[test]
+fn force_release_without_a_fallback_leaves_the_contract_unserved() {
+    let mut host = Host::new();
+    host.package("container", &[], &["spawner"]);
+    host.broken_inverse.insert("container");
+    host.compose(&[plugin("container")]);
+    host.runtime.reload("container").unwrap();
+    host.settle();
+    host.runtime.force_release("container").unwrap();
+    assert!(host.settle().is_empty());
+    assert_eq!(host.state("container"), LifecycleState::Inactive);
+    assert_eq!(host.serving("spawner", None), None);
+}
+
+#[test]
+fn children_stop_before_their_parent() {
+    let mut host = Host::new();
+    host.package("parent", &[], &[]);
+    host.compose(&[plugin("parent")]);
+    let parent = *host.names.keys().next().unwrap();
+    host.runtime
+        .install_child(parent, "optional", Declaration::default())
+        .unwrap();
+    let Some(Step::Load { activation, .. }) = host.runtime.next_step(host.now).unwrap() else {
+        panic!("the child loads");
+    };
+    host.declarations.insert("child", Declaration::default());
+    host.names.insert(activation, "child".to_owned());
+    host.runtime
+        .add_effect(activation, EffectKind::Inverse)
+        .unwrap();
+    host.runtime
+        .finish_load(activation, Ok(()), host.now)
+        .unwrap();
+    assert_eq!(order(&host.compose(&[])), ["child", "parent"]);
+}
+
+#[test]
+fn includes_expand_into_groups_and_report_cycles() {
+    let include = |id: &str, source: &str| -> Plugin {
+        Entry::new(
+            id,
+            Body::Include {
+                source: source.to_owned(),
+                projects: vec![],
+            },
+        )
+    };
+    let expanded = expand(vec![include("work", "work.luau")], &mut |_| {
+        Ok::<_, String>(vec![plugin("log")])
+    })
+    .unwrap();
+    let patched = apply(
+        expanded,
+        vec![Patch::Configure {
+            entry: "work/log".to_owned(),
+            config: 7,
+        }],
+    )
+    .unwrap();
+    let mut host = Host::new();
+    host.package("log", &[], &[]);
+    host.compose(&patched);
+    assert_eq!(host.runtime.composition().entries()[0].config, 7);
+
+    let cycle = expand(vec![include("a", "a.luau")], &mut |source| {
+        let other = if source == "a.luau" {
+            "b.luau"
+        } else {
+            "a.luau"
+        };
+        Ok::<_, String>(vec![include("next", other)])
+    });
+    let names = ["a.luau", "b.luau", "a.luau"].map(str::to_owned);
+    assert_eq!(cycle, Err(IncludeError::Cycle(names.into())));
+}
+
+#[test]
+fn a_changed_module_reaches_only_its_importers() {
+    let mut modules = ModuleGraph::default();
+    modules.record("spawner", "paths");
+    modules.record("paths", "strings");
+    modules.record("routing", "strings");
+    modules.record("strings", "paths");
+    let affected = |changed| Vec::from_iter(modules.affected([changed]));
+    assert_eq!(affected("spawner"), ["spawner"]);
+    assert_eq!(
+        affected("strings"),
+        ["paths", "routing", "spawner", "strings"]
+    );
+}
+
+#[test]
+fn shutdown_stops_everything_in_order() {
+    let mut host = Host::new();
+    host.package("clock", &[], &["clock"])
+        .package("uptime", &["clock"], &[]);
+    host.compose(&[plugin("clock"), plugin("uptime")]);
+    host.runtime.shutdown().unwrap();
+    assert_eq!(order(&host.settle()), ["uptime", "clock"]);
+    assert!(host.runtime.is_empty());
+}
+
+#[test]
+fn a_load_cannot_finish_while_its_rollback_drains() {
+    let mut host = Host::new();
+    host.package("models", &[], &["models"]);
+    host.slow.insert("models");
+    host.drains.insert("models");
+    host.compose(&[plugin("models")]);
+    let activation = host.pending.remove("models").unwrap();
+    assert_eq!(host.compose(&[]), ["cancel models", "drain models"]);
+    assert_eq!(
+        host.runtime.finish_load(activation, Ok(()), host.now),
+        Err(RuntimeError::ActivationEnded)
+    );
+    let (activation, effect) = host.draining.pop().unwrap();
+    host.runtime
+        .finish_effect(activation, effect, Ok(()))
+        .unwrap();
+    assert_eq!(order(&host.settle()), ["models"]);
+}
+
+#[test]
+fn a_private_realm_survives_a_new_group_beside_it() {
+    let mut host = Host::new();
+    host.package("container", &[], &["spawner"])
+        .package("other", &[], &["spawner"]);
+    let private = |id, package| isolated(Entry::group(id, vec![plugin(package)]), "spawner", None);
+    host.compose(&[private("infra", "container")]);
+    let log = host.compose(&[private("extra", "other"), private("infra", "container")]);
+    assert_eq!(log, ["load other"]);
+}

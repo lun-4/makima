@@ -1,0 +1,478 @@
+//! The declarative composition: entries, groups and includes, checked before anything runs.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use cordis_graph::{ContractKey, Realm, Slot};
+use thiserror::Error;
+
+use crate::narrowing::{Layer, Narrowing};
+
+const PATH_SEPARATOR: char = '/';
+
+/// What a package says about itself before it runs.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Declaration {
+    pub requires: Vec<ContractKey>,
+    pub provides: Vec<ContractKey>,
+    /// Two activations of this entry cannot run at once, so a replacement stops the old one first.
+    pub exclusive: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry<P, C> {
+    pub id: String,
+    pub disabled: bool,
+    /// Contracts private to this subtree. A name shares the realm with every subtree that uses it.
+    pub isolate: BTreeMap<String, Option<String>>,
+    /// Limits per contract name.
+    pub narrow: BTreeMap<String, Layer>,
+    pub body: Body<P, C>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Body<P, C> {
+    Plugin {
+        package: P,
+        config: C,
+        /// The entry this one displaced, started again when this one is force-released.
+        fallback: Option<(P, C)>,
+    },
+    Group {
+        /// Project ids whose threads run in this group's realm.
+        projects: Vec<String>,
+        entries: Vec<Entry<P, C>>,
+    },
+    /// A group whose entries come from another file.
+    Include {
+        source: String,
+        projects: Vec<String>,
+    },
+}
+
+impl<P, C> Entry<P, C> {
+    pub fn new(id: impl Into<String>, body: Body<P, C>) -> Self {
+        Self {
+            id: id.into(),
+            disabled: false,
+            isolate: BTreeMap::new(),
+            narrow: BTreeMap::new(),
+            body,
+        }
+    }
+
+    pub fn plugin(id: impl Into<String>, package: P, config: C) -> Self {
+        Self::new(
+            id,
+            Body::Plugin {
+                package,
+                config,
+                fallback: None,
+            },
+        )
+    }
+
+    pub fn group(id: impl Into<String>, entries: Vec<Self>) -> Self {
+        Self::new(
+            id,
+            Body::Group {
+                projects: Vec::new(),
+                entries,
+            },
+        )
+    }
+}
+
+#[derive(Debug, Error, PartialEq)]
+pub enum IncludeError<E> {
+    #[error("includes form a cycle: {}", .0.join(" -> "))]
+    Cycle(Vec<String>),
+    #[error("cannot include '{source_name}': {error}")]
+    Load { source_name: String, error: E },
+}
+
+/// Reads the entries of an include by its source.
+pub type IncludeLoader<'a, P, C, E> = dyn FnMut(&str) -> Result<Vec<Entry<P, C>>, E> + 'a;
+
+/// Replaces every include with a group of the entries `load` returns for its source.
+pub fn expand<P, C, E>(
+    entries: Vec<Entry<P, C>>,
+    load: &mut IncludeLoader<'_, P, C, E>,
+) -> Result<Vec<Entry<P, C>>, IncludeError<E>> {
+    expand_within(entries, load, &mut Vec::new())
+}
+
+fn expand_within<P, C, E>(
+    entries: Vec<Entry<P, C>>,
+    load: &mut IncludeLoader<'_, P, C, E>,
+    including: &mut Vec<String>,
+) -> Result<Vec<Entry<P, C>>, IncludeError<E>> {
+    entries
+        .into_iter()
+        .map(|mut entry| {
+            entry.body = match entry.body {
+                Body::Include { source, projects } => {
+                    if let Some(start) = including.iter().position(|open| *open == source) {
+                        let mut cycle = including[start..].to_vec();
+                        cycle.push(source);
+                        return Err(IncludeError::Cycle(cycle));
+                    }
+                    let entries = load(&source).map_err(|error| IncludeError::Load {
+                        source_name: source.clone(),
+                        error,
+                    })?;
+                    including.push(source);
+                    let entries = expand_within(entries, load, including)?;
+                    including.pop();
+                    Body::Group { projects, entries }
+                }
+                Body::Group { projects, entries } => Body::Group {
+                    projects,
+                    entries: expand_within(entries, load, including)?,
+                },
+                plugin @ Body::Plugin { .. } => plugin,
+            };
+            Ok(entry)
+        })
+        .collect()
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum CompositionError {
+    #[error("entry '{0}' appears twice")]
+    DuplicateEntry(String),
+    #[error("entry id '{0}' is empty or contains '{PATH_SEPARATOR}'")]
+    InvalidId(String),
+    #[error("'{first}' and '{second}' both provide {slot}")]
+    DuplicateProvider {
+        slot: Slot,
+        first: String,
+        second: String,
+    },
+    #[error("groups '{first}' and '{second}' both select project '{project}'")]
+    DuplicateProject {
+        project: String,
+        first: String,
+        second: String,
+    },
+    #[error("entries depend on each other: {}", .0.join(" -> "))]
+    Cycle(Vec<String>),
+    #[error("include '{0}' was not expanded")]
+    UnexpandedInclude(String),
+    #[error("entry '{entry}': {reason}")]
+    Declaration { entry: String, reason: String },
+}
+
+/// One enabled plugin entry with its place in the composition worked out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resolved<P, C> {
+    pub path: String,
+    pub package: P,
+    pub config: C,
+    pub requires: Vec<Slot>,
+    pub provides: Vec<Slot>,
+    pub exclusive: bool,
+    pub narrowing: BTreeMap<String, Narrowing>,
+    pub fallback: Option<(P, C)>,
+}
+
+impl<P: PartialEq, C: PartialEq> Resolved<P, C> {
+    /// Whether both can share an activation. Narrowing applies to a running one, and a fallback
+    /// matters only after it.
+    pub(crate) fn same_activation(&self, other: &Self) -> bool {
+        self.package == other.package
+            && self.config == other.config
+            && self.requires == other.requires
+            && self.provides == other.provides
+            && self.exclusive == other.exclusive
+    }
+}
+
+/// Isolated contracts and the realm each one resolves in. Anything else uses the root realm.
+type Realms = BTreeMap<String, Realm>;
+
+#[derive(Clone, Debug, Default)]
+struct Selection {
+    realms: Realms,
+    depth: usize,
+}
+
+/// A composition that passed preflight.
+#[derive(Clone, Debug)]
+pub struct Composition<P, C> {
+    pub(crate) entries: Vec<Resolved<P, C>>,
+    projects: BTreeMap<String, Selection>,
+    pub(crate) realm_owners: BTreeMap<u64, String>,
+}
+
+impl<P, C> Default for Composition<P, C> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            projects: BTreeMap::new(),
+            realm_owners: BTreeMap::new(),
+        }
+    }
+}
+
+impl<P: Clone + PartialEq, C: Clone + PartialEq> Composition<P, C> {
+    /// Checks a composition without starting anything.
+    ///
+    /// `previous` keeps the private realms of entries that stay, so they are not rebuilt.
+    pub fn preflight(
+        entries: &[Entry<P, C>],
+        previous: &Self,
+        declare: &mut dyn FnMut(&P, &C) -> Result<Declaration, String>,
+    ) -> Result<Self, CompositionError> {
+        let mut flattening = Flattening {
+            composition: Self::default(),
+            next_realm: previous
+                .realm_owners
+                .keys()
+                .next_back()
+                .map_or(0, |id| id + 1),
+            previous,
+            declare,
+        };
+        flattening.walk(entries, "", &Place::default())?;
+        let composition = flattening.composition;
+        composition.check_providers()?;
+        composition.check_cycles()?;
+        Ok(composition)
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> &[Resolved<P, C>] {
+        &self.entries
+    }
+
+    /// The realm in which threads of `project` resolve `contract`.
+    #[must_use]
+    pub fn realm_of(&self, project: Option<&str>, contract: &str) -> Realm {
+        project
+            .and_then(|project| self.projects.get(project))
+            .and_then(|selection| selection.realms.get(contract))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Names a realm the way the composition file does.
+    #[must_use]
+    pub fn describe_realm(&self, realm: &Realm) -> String {
+        match realm {
+            Realm::Local(id) => match self.realm_owners.get(id) {
+                Some(owner) => format!("the private realm of '{owner}'"),
+                None => realm.to_string(),
+            },
+            Realm::Root | Realm::Named(_) => realm.to_string(),
+        }
+    }
+
+    fn check_providers(&self) -> Result<(), CompositionError> {
+        let mut providers: BTreeMap<&Slot, &str> = BTreeMap::new();
+        for entry in &self.entries {
+            for slot in &entry.provides {
+                if let Some(first) = providers.insert(slot, &entry.path) {
+                    return Err(CompositionError::DuplicateProvider {
+                        slot: slot.clone(),
+                        first: first.to_owned(),
+                        second: entry.path.clone(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_cycles(&self) -> Result<(), CompositionError> {
+        let providers: BTreeMap<&Slot, usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .flat_map(|(index, entry)| entry.provides.iter().map(move |slot| (slot, index)))
+            .collect();
+        let mut done = BTreeSet::new();
+        for start in 0..self.entries.len() {
+            self.visit(start, &providers, &mut Vec::new(), &mut done)?;
+        }
+        Ok(())
+    }
+
+    fn visit(
+        &self,
+        index: usize,
+        providers: &BTreeMap<&Slot, usize>,
+        path: &mut Vec<usize>,
+        done: &mut BTreeSet<usize>,
+    ) -> Result<(), CompositionError> {
+        if let Some(start) = path.iter().position(|open| *open == index) {
+            let names = path[start..].iter().chain([&index]);
+            return Err(CompositionError::Cycle(
+                names
+                    .map(|index| self.entries[*index].path.clone())
+                    .collect(),
+            ));
+        }
+        if done.contains(&index) {
+            return Ok(());
+        }
+        path.push(index);
+        for slot in &self.entries[index].requires {
+            if let Some(provider) = providers.get(slot) {
+                self.visit(*provider, providers, path, done)?;
+            }
+        }
+        path.pop();
+        done.insert(index);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct Place {
+    realms: Realms,
+    narrowing: BTreeMap<String, Narrowing>,
+    depth: usize,
+}
+
+struct Flattening<'a, P, C> {
+    composition: Composition<P, C>,
+    previous: &'a Composition<P, C>,
+    next_realm: u64,
+    declare: &'a mut dyn FnMut(&P, &C) -> Result<Declaration, String>,
+}
+
+impl<P: Clone + PartialEq, C: Clone + PartialEq> Flattening<'_, P, C> {
+    fn walk(
+        &mut self,
+        entries: &[Entry<P, C>],
+        parent: &str,
+        outer: &Place,
+    ) -> Result<(), CompositionError> {
+        let mut ids = BTreeSet::new();
+        let mut selected: BTreeMap<&str, String> = BTreeMap::new();
+        for entry in entries {
+            if entry.id.is_empty() || entry.id.contains(PATH_SEPARATOR) {
+                return Err(CompositionError::InvalidId(entry.id.clone()));
+            }
+            let path = if parent.is_empty() {
+                entry.id.clone()
+            } else {
+                format!("{parent}{PATH_SEPARATOR}{}", entry.id)
+            };
+            if !ids.insert(&entry.id) {
+                return Err(CompositionError::DuplicateEntry(path));
+            }
+            if entry.disabled {
+                continue;
+            }
+            let place = self.enter(entry, &path, outer);
+            match &entry.body {
+                Body::Plugin {
+                    package,
+                    config,
+                    fallback,
+                } => self.plugin(path, package, config, fallback.clone(), &place)?,
+                Body::Group { projects, entries } => {
+                    for project in projects {
+                        if let Some(first) = selected.insert(project, path.clone()) {
+                            return Err(CompositionError::DuplicateProject {
+                                project: project.clone(),
+                                first,
+                                second: path,
+                            });
+                        }
+                        self.select(project, &place);
+                    }
+                    self.walk(entries, &path, &place)?;
+                }
+                Body::Include { source, .. } => {
+                    return Err(CompositionError::UnexpandedInclude(source.clone()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn enter(&mut self, entry: &Entry<P, C>, path: &str, outer: &Place) -> Place {
+        let mut place = outer.clone();
+        place.depth += 1;
+        for (contract, shared) in &entry.isolate {
+            let realm = match shared {
+                Some(name) => Realm::Named(name.clone()),
+                None => self.local_realm(path),
+            };
+            place.realms.insert(contract.clone(), realm);
+        }
+        for (contract, layer) in &entry.narrow {
+            let narrowing = place.narrowing.entry(contract.clone()).or_default();
+            *narrowing = narrowing.within(Some(layer));
+        }
+        place
+    }
+
+    fn local_realm(&mut self, path: &str) -> Realm {
+        let owned = |owners: &BTreeMap<u64, String>| {
+            owners
+                .iter()
+                .find_map(|(id, owner)| (owner == path).then_some(*id))
+        };
+        let id = owned(&self.composition.realm_owners)
+            .or_else(|| owned(&self.previous.realm_owners))
+            .unwrap_or_else(|| {
+                let id = self.next_realm;
+                self.next_realm += 1;
+                id
+            });
+        self.composition.realm_owners.insert(id, path.to_owned());
+        Realm::Local(id)
+    }
+
+    /// The innermost group that names a project wins.
+    fn select(&mut self, project: &str, place: &Place) {
+        let selection = Selection {
+            realms: place.realms.clone(),
+            depth: place.depth,
+        };
+        let current = self.composition.projects.get(project);
+        if current.is_none_or(|current| current.depth < selection.depth) {
+            self.composition
+                .projects
+                .insert(project.to_owned(), selection);
+        }
+    }
+
+    fn plugin(
+        &mut self,
+        path: String,
+        package: &P,
+        config: &C,
+        fallback: Option<(P, C)>,
+        place: &Place,
+    ) -> Result<(), CompositionError> {
+        let declaration =
+            (self.declare)(package, config).map_err(|reason| CompositionError::Declaration {
+                entry: path.clone(),
+                reason,
+            })?;
+        let slots = |contracts: Vec<ContractKey>| {
+            contracts
+                .into_iter()
+                .map(|contract| {
+                    let realm = place.realms.get(contract.name()).cloned();
+                    Slot::new(realm.unwrap_or_default(), contract)
+                })
+                .collect()
+        };
+        self.composition.entries.push(Resolved {
+            path,
+            package: package.clone(),
+            config: config.clone(),
+            requires: slots(declaration.requires),
+            provides: slots(declaration.provides),
+            exclusive: declaration.exclusive,
+            narrowing: place.narrowing.clone(),
+            fallback,
+        });
+        Ok(())
+    }
+}
