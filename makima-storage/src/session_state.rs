@@ -115,6 +115,23 @@ pub enum StateChange {
     },
 }
 
+impl StateChange {
+    /// The turn this record admits. A turn that consumes preambles is admitted
+    /// by its input record alone.
+    pub fn admitted_turn(&self) -> Option<TurnId> {
+        match self {
+            Self::Admitted { turn, .. } => Some(*turn),
+            Self::TurnInput {
+                turn,
+                input: Some(_),
+                preambles,
+                ..
+            } if !preambles.is_empty() => Some(*turn),
+            _ => None,
+        }
+    }
+}
+
 fn plugin_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(deserializer).map(Some)
 }
