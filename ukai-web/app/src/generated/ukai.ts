@@ -73,7 +73,7 @@ export type NewThread = { machine: string | null; project: string | null; cwd: s
 
 export type StartedThread = { machine: string; thread: string };
 
-export type ThreadInfo = { id: string; machine: string; project: string | null; cwd: string; title: string; updated_at: number; state: ThreadState; attached: number; online: boolean; folder_missing: boolean };
+export type ThreadInfo = { id: string; machine: string; project: string | null; cwd: string; title: string; updated_at: number; state: ThreadState; attached: number; jobs: number; online: boolean; folder_missing: boolean };
 
 export type ThreadState =
   | { state: "copying"; bytes: number; total: number }

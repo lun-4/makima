@@ -1,6 +1,7 @@
 //! Spawners of the user, and what they cannot do to threads that run.
 
 use serde::de::DeserializeOwned;
+use test_case::test_case;
 use ukai_daemon::{Client as Ukai, ClientError};
 use ukai_protocol::{EntryInfo, EntryState, Event, PluginsInfo, ProjectInfo, Request};
 
@@ -35,6 +36,14 @@ return plugin.provider<<Settings, spawner.Service>> {
       spec = function(_self: spawner.Service, request: spawner.Request): spawner.Spec
         if settings.wrong == 'hang' then
           while true do
+          end
+        elseif settings.wrong == 'raise' then
+          error 'no idea how'
+        elseif settings.wrong == 'shape' then
+          return {} :: any
+        elseif settings.wrong == 'wait' then
+          while true do
+            coroutine.yield()
           end
         end
         local launcher = if settings.wrong == 'launcher' then 'nice' else 'env'
@@ -96,6 +105,14 @@ fn replaced(settings: &str, rest: &str) -> String {
     )
 }
 
+/// As the marking one, but it needs what nobody granted.
+fn greedy() -> String {
+    let threads = "local rules = require './rules-contract'\nlocal threads = require '@ukai-contracts/threads'";
+    SPAWNER
+        .replace("local rules = require './rules-contract'", threads)
+        .replace("{ rules }", "{ rules, threads } :: any")
+}
+
 struct Cli(Ukai);
 
 impl Cli {
@@ -119,8 +136,12 @@ impl Cli {
         self.ask::<Value>(&Request::ForceRelease { entry }).unwrap();
     }
 
+    fn info(&mut self) -> PluginsInfo {
+        self.ask(&Request::ListPlugins {}).unwrap()
+    }
+
     fn entry(&mut self, path: &str) -> EntryInfo {
-        let info: PluginsInfo = self.ask(&Request::ListPlugins {}).unwrap();
+        let info = self.info();
         let mut entries = info.entries.into_iter();
         entries.find(|entry| entry.path == path).unwrap()
     }
@@ -175,7 +196,11 @@ fn spawner_swap() {
     // One that fails when it starts leaves the one before it in place.
     compose(&home, &replaced("wrong = 'build'", ""));
     let _ = cli.reload();
-    assert!(cli.entry("spawner").diagnostic.is_some());
+    let said = cli.entry("spawner").diagnostic.unwrap();
+    assert!(
+        said.contains("cannot start") && said.contains("previous source still runs"),
+        "{said}"
+    );
     still_works();
 
     compose(&home, &replaced("stuck = true", ""));
@@ -196,11 +221,15 @@ fn spawner_swap() {
     cli.release("spawner");
     let released = cli.entry("spawner");
     assert!(
-        released.released && released.state == EntryState::Active,
+        released.released && released.state == EntryState::Inactive,
         "{released:?}"
     );
-    let third = host.thread(&home);
-    assert_eq!(mark(&host, &third), None);
+    let refused = host.try_thread(&home.place).unwrap_err().to_string();
+    assert!(
+        refused.contains("'spawner': it was force-released"),
+        "{refused}"
+    );
+    still_works();
     cli.reload().unwrap();
     assert!(cli.entry("spawner").released, "it came back by itself");
 
@@ -225,6 +254,128 @@ fn spawner_swap() {
     let fifth = host.thread(&home);
     assert_eq!(mark(&host, &fifth).as_deref(), Some("again"));
     assert_eq!(host.pid(&first), pid);
+    host.stop();
+}
+
+/// Makima's own spawner runs until the file names another one that does not work. No reload tells
+/// the daemon of the file: what is saved counts at once.
+#[test_case(&replaced("wrong = 'build'", ""), "cannot start" ; "it does not start")]
+#[test_case(&replaced("", "disable = { 'rules' }"), "test/rules" ; "what it needs is not there")]
+#[test_case(&replaced("", "").replace("'marking'", "'greedy'"), "not granted" ; "it lacks a grant")]
+#[test_case(&replaced("wrong = 'raise'", ""), "no idea how" ; "its answer is an error")]
+#[test_case(&replaced("wrong = 'wait'", ""), "too long" ; "it never answers")]
+#[test_case(&replaced("wrong = 'shape'", ""), "not as declared" ; "its answer has the wrong shape")]
+#[test_case(&replaced("wrong = 'mounts'", ""), "leaves out" ; "its answer lacks a folder")]
+#[test_case(&replaced("", "").replace("'marking'", "'torn'"), "could not be applied" ; "it does not parse")]
+#[test_case(&replaced("", "").replace("'marking'", "'unknown'"), "no plugin" ; "it does not exist")]
+#[test_case("return {", "could not be applied" ; "the file does not parse")]
+#[test_case("error 'no composition'", "no composition" ; "the file does not evaluate")]
+fn no_worker_starts_without_the_spawner_of_the_user(text: &str, why: &str) {
+    let home = home();
+    write(&home, "ukai/greedy.luau", &greedy());
+    write(&home, "ukai/torn.luau", "return {");
+    let host = Host::start(&home.place);
+    let (resting, turn) = host.asking(&home);
+    turn.finish(ANSWER);
+    host.wait_idle(&resting);
+    host.pass(IDLE_LIMIT);
+    host.wait_resting(&resting);
+    let (runs, turn) = host.asking(&home);
+    let pid = host.pid(&runs);
+
+    compose(&home, text);
+
+    let check = |what: &str, refused: ThreadError| {
+        let refused = refused.to_string();
+        assert!(
+            refused.contains("'spawner'") && refused.contains(why),
+            "{what}: {refused}"
+        );
+    };
+    let prompt = |session: &str| {
+        let prompted = host.threads.prompt(session, PROMPT.to_owned());
+        smol::block_on(prompted).unwrap_err()
+    };
+    check("a new thread", host.try_thread(&home.place).unwrap_err());
+    check("a thread that rested", prompt(&resting));
+    let models = smol::block_on(host.threads.models(true));
+    check("the list of models", models.unwrap_err());
+    turn.finish(ANSWER);
+    host.wait_idle(&runs);
+    assert_eq!(host.pid(&runs), pid, "what runs goes on");
+    signal(pid, libc::SIGKILL);
+    host.wait_for(&runs, "the crash", |state| {
+        matches!(state, ThreadState::Failed { .. })
+    });
+    check("a thread that crashed", prompt(&runs));
+
+    compose(&home, "return {}");
+    assert_eq!(mark(&host, &host.thread(&home)), None);
+    host.stop();
+}
+
+#[test]
+fn recovery_waits_for_the_spawner_of_the_user() {
+    let home = home();
+    compose(&home, &replaced("", ""));
+    let host = Host::start(&home.place);
+    let (session, turn) = host.asking(&home);
+    assert_eq!(mark(&host, &session).as_deref(), Some("plugin"));
+    host.stop();
+    turn.assert_cancelled();
+
+    compose(&home, &replaced("wrong = 'build'", ""));
+    let host = Host::start(&home.place);
+    host.wait_for(&session, "the refusal", |state| {
+        matches!(state, ThreadState::Failed { reason }
+            if reason.contains("'spawner'") && reason.contains("cannot start"))
+    });
+    compose(&home, &replaced("", ""));
+    let phone = host.attach(&session);
+    home.provider.next_turn().finish(ANSWER);
+    phone.wait_for_record(ANSWER);
+    assert_eq!(mark(&host, &session).as_deref(), Some("plugin"));
+    host.stop();
+}
+
+/// The spawner of the user is known then, so it goes on as it was.
+#[test]
+fn a_file_that_breaks_or_goes_away_leaves_the_spawner_of_the_user() {
+    let home = home();
+    let good = replaced("", "");
+    compose(&home, &good);
+    let host = Host::start(&home.place);
+    let mut cli = Cli::new(&home);
+    let starts = |spawned_by: Option<&str>| {
+        assert_eq!(mark(&host, &host.thread(&home)).as_deref(), spawned_by);
+    };
+    // By then the daemon has read the file.
+    starts(Some("plugin"));
+    for text in ["return {", "error 'no composition'"] {
+        compose(&home, text);
+        starts(Some("plugin"));
+        assert!(cli.info().problem.is_some());
+    }
+    compose(&home, &good);
+    starts(Some("plugin"));
+    assert_eq!(cli.info().problem, None);
+
+    let file = home.place.config().join("ukai.luau");
+    let mut lose = || {
+        fs::remove_file(&file).unwrap();
+        poll_until("the daemon to miss the file", || {
+            let problem = cli.info().problem;
+            problem.is_some_and(|problem| problem.contains("it is gone"))
+        });
+        starts(Some("plugin"));
+    };
+    lose();
+    compose(&home, &good);
+    starts(Some("plugin"));
+    lose();
+    // Asked for now, so this is what the user wants.
+    cli.reload().unwrap();
+    starts(None);
     host.stop();
 }
 
@@ -270,6 +421,25 @@ fn realm_spawner() {
     cli.reload().unwrap();
     refused(&host);
     assert_eq!(mark(&host, &host.thread(&home)), None);
+
+    let failing = group("infra", "wrong = 'build'", false);
+    compose(&home, &with(&failing, ""));
+    cli.reload().unwrap();
+    refused(&host);
+    let (before, entries) = failing.split_once("entries = ").unwrap();
+    let entries = entries.strip_suffix(" }").unwrap();
+    write(&home, "infra.luau", &format!("return {entries}"));
+    compose(
+        &home,
+        &with(&format!("{before} include = 'infra.luau' }}"), ""),
+    );
+    cli.reload().unwrap();
+    refused(&host);
+    assert_eq!(mark(&host, &host.thread(&home)), None);
+    // Nobody can tell what the file has to say about the threads outside.
+    write(&home, "infra.luau", "return {");
+    let outside = host.try_thread(&home.place).unwrap_err().to_string();
+    assert!(outside.contains("could not be applied"), "{outside}");
 
     let stuck = with(&group("infra", "stuck = true", false), "");
     compose(&home, &stuck);

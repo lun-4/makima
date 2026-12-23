@@ -112,6 +112,16 @@ Several of your machines can look at one thread. A permission or a question show
 
 When the connection breaks, the row at the top says so, and for how long. What you see is how it was before. The thread goes on meanwhile, and once the connection is back you get everything you missed. Until then you cannot send anything.
 
+## Jobs in the background
+
+A thread that nobody watches keeps running while it has something to do. A turn counts, and so does a [call in the background](/docs/agent-work/#background-calls), such as a dev server or a long build. Once neither is left and nobody watches, the thread rests after 15 minutes. The next message wakes it.
+
+A thread that only has calls in the background shows `1 job running` instead of `idle`. A dev server never ends by itself, so such a thread keeps running until one of these happens:
+
+- You ask the agent to stop the job. It has the `task_stop` tool for that.
+- You stop the thread: `s` in the list, **Stop** in the browser, or `makima ukai thread stop <ID>`. That also cuts off a turn. With your next message the agent hears that the job was cut off.
+- The daemon stops. A turn goes on when the daemon is back, but a job does not.
+
 ## The lists
 
 Hints at the bottom show the keys of each list. `1` to `4` or `Tab` switch between them, and `q` quits.

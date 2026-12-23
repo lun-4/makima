@@ -15,7 +15,7 @@ use ukai_plugins::{
     COMPOSITION_FILE, GRANTS_IN_INCLUDE, GUARD, MAKIMA_LAUNCHER, PLUGIN_DIR, PROTECTED, Sources,
     allowed_launchers, bundled, check,
     contracts::{Version, all},
-    outline, recompose,
+    fail_safe, outline, recompose,
 };
 
 const CONTRACTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/luau/contracts");
@@ -130,6 +130,22 @@ fn the_default_composition_runs() {
         assert!(config.is_active(name), "{:?}", config.entry(name));
     }
     assert_eq!(allowed_launchers(&config.host), [MAKIMA_LAUNCHER]);
+}
+
+#[test]
+fn a_composition_that_never_ran_permits_nothing() {
+    let mut config = Config::new(&[]);
+    let plan = fail_safe("why");
+    config.host.reload(bundled(), |_| Ok(plan)).unwrap();
+    config.host.settle(Instant::now()).unwrap();
+    for name in ["spawner", "transfer-policy"] {
+        let entry = config.entry(name);
+        assert_eq!(
+            (entry.state, entry.diagnostic.as_deref()),
+            (None, Some("why"))
+        );
+    }
+    assert!(config.is_active("routing"));
 }
 
 /// Uses every field that the facade declares, so the types there cannot drift from what Rust reads.

@@ -644,6 +644,58 @@ fn a_replaced_transfer_policy_decides() {
     laptop_up.stop();
 }
 
+const GRANT: &str = "'ukai/transfer'";
+
+/// Whatever becomes of a policy of the user, the one that came with makima permits nothing for it.
+#[test]
+fn copies_wait_for_a_policy_that_breaks_at_run_time() {
+    let (desk, laptop) = (Machine::new(), Machine::new());
+    let refusing = POLICY.replace(
+        "return { folder = '../mine/' .. receiving.name, confirm = 'sure?' }",
+        "return { reject = 'not here' }",
+    );
+    laptop.plugin("mine", &refusing);
+    let (desk_up, mut at_desk) = desk.up();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    let project = add(&mut at_desk, &repository(&desk)).unwrap();
+    join(&mut at_desk, &mut at_laptop);
+    knows(&mut at_laptop, &project);
+    let laptop_id = at_laptop.welcome.node.clone();
+    plan(&mut at_laptop, &project.id, &laptop_id).unwrap();
+    let mut refused = |why: &str| {
+        let planned = plan(&mut at_laptop, &project.id, &laptop_id);
+        let planned = planned.unwrap_err().to_string();
+        assert!(planned.contains(why), "{planned}");
+        let id = copy(&mut at_laptop, &project.id, &laptop_id, None).unwrap();
+        let failed = failure(&mut at_laptop, &id);
+        assert!(failed.contains(why), "{failed}");
+    };
+    let policy = |config: &str, grants: &str| {
+        format!(
+            "return {{ replace = {{ ['transfer-policy'] = {{ package = 'mine', config = {config} }} }}, grants = {{ ['transfer-policy'] = {{ {grants} }} }} }}"
+        )
+    };
+    laptop.compose("return {");
+    refused("could not be applied");
+    laptop.compose(&policy("{ broken = true }", GRANT));
+    refused("the policy is broken");
+    laptop.compose(&policy("{}", ""));
+    refused("not granted");
+    laptop.compose(&policy("{}", GRANT));
+    refused("not here");
+    laptop.compose(&policy("{ broken = true }", GRANT));
+    refused("not here");
+    laptop.compose("return {");
+    refused("not here");
+
+    laptop.compose("return {}");
+    let id = copy(&mut at_laptop, &project.id, &laptop_id, None).unwrap();
+    copied(&mut at_laptop, &id);
+    drop((at_desk, at_laptop));
+    desk_up.stop();
+    laptop_up.stop();
+}
+
 /// Files with holes are as big as they say.
 #[test]
 fn transfer_guards_ask_before_more_than_a_gigabyte() {

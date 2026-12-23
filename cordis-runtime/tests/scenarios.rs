@@ -10,6 +10,7 @@ use cordis_runtime::{
     EffectKind, Entry, Event, IdleReason, IncludeError, Layer, LifecycleState, Limits, ModuleGraph,
     Patch, Runtime, RuntimeError, Step, apply, expand,
 };
+use test_case::test_case;
 
 type Plugin = Entry<&'static str, u32>;
 
@@ -594,6 +595,140 @@ fn force_release_without_a_fallback_leaves_the_contract_unserved() {
     assert!(host.settle().is_empty());
     assert_eq!(host.state("container"), LifecycleState::Inactive);
     assert_eq!(host.serving("spawner", None), None);
+}
+
+fn descends(host: &mut Host, package: &'static str, lineage: &str) {
+    let declaration = host.declarations.get_mut(package).unwrap();
+    declaration.lineage = Some(lineage.to_owned());
+}
+
+fn displacing(package: &'static str) -> Vec<Plugin> {
+    let replaced = Patch::Replace {
+        entry: "spawner".to_owned(),
+        package,
+        config: 0,
+    };
+    let native = Entry::plugin("spawner", "native", 0);
+    apply(vec![plugin("clock"), native], vec![replaced]).unwrap()
+}
+
+/// A native spawner that runs, and packages of the user that may replace it.
+fn guarded() -> Host {
+    let mut host = Host::new();
+    host.package("clock", &[], &["clock"])
+        .package("native", &[], &["spawner"])
+        .package("bwrap", &["clock"], &["spawner"])
+        .package("bwrap-2", &["clock"], &["spawner"])
+        .package("docker", &[], &["spawner"]);
+    descends(&mut host, "native", "native");
+    descends(&mut host, "bwrap", "bwrap");
+    descends(&mut host, "bwrap-2", "bwrap");
+    descends(&mut host, "docker", "docker");
+    host.compose(&[plugin("clock"), Entry::plugin("spawner", "native", 0)]);
+    assert_eq!(host.serving("spawner", None), Some("native"));
+    host
+}
+
+fn refusal(host: &Host) -> String {
+    let refused = host.runtime.resolve(&contract("spawner"), None);
+    refused.unwrap_err().to_string()
+}
+
+#[test]
+fn another_lineage_never_serves_while_a_replacement_starts_or_after_it_failed() {
+    let mut host = guarded();
+    host.slow.insert("bwrap");
+    host.compose(&displacing("bwrap"));
+    assert_eq!(host.serving("spawner", None), None);
+    assert!(host.runtime.is_moving());
+    let activation = host.pending["bwrap"];
+    let failed = Err(INIT_ERROR.to_owned());
+    host.runtime.take_events();
+    host.runtime
+        .finish_load(activation, failed, host.now)
+        .unwrap();
+    host.settle();
+    assert_eq!(host.state("spawner"), LifecycleState::Failed);
+    let refused = refusal(&host);
+    assert!(
+        refused.contains("'spawner'") && refused.contains(INIT_ERROR),
+        "{refused}"
+    );
+    let events = host.runtime.take_events();
+    assert!(
+        matches!(
+            events[..],
+            [Event::LoadFailed {
+                fell_back: false,
+                ..
+            }]
+        ),
+        "{events:?}"
+    );
+
+    host.compose(&[plugin("clock"), Entry::plugin("spawner", "native", 0)]);
+    assert_eq!(host.serving("spawner", None), Some("native"), "asked for");
+}
+
+#[test]
+fn another_lineage_never_serves_for_a_replacement_that_waits() {
+    let mut host = guarded();
+    host.compose(&displacing("bwrap")[1..]);
+    assert_eq!(host.serving("spawner", None), None);
+    assert!(refusal(&host).contains("clock"), "{}", refusal(&host));
+}
+
+#[test]
+fn a_released_replacement_brings_no_other_lineage_back() {
+    let mut host = guarded();
+    host.broken_inverse.insert("bwrap");
+    host.compose(&displacing("bwrap"));
+    host.runtime.reload("spawner").unwrap();
+    host.settle();
+    assert_eq!(host.state("spawner"), LifecycleState::Quarantined);
+    host.runtime.force_release("spawner").unwrap();
+    host.settle();
+    assert_eq!(host.state("spawner"), LifecycleState::Inactive);
+    let refused = refusal(&host);
+    assert!(
+        refused.contains("'spawner': it was force-released"),
+        "{refused}"
+    );
+    host.compose(&displacing("bwrap-2"));
+    assert_eq!(host.serving("spawner", None), Some("bwrap-2"));
+}
+
+#[test_case(false ; "beside the old one")]
+#[test_case(true ; "after the old one")]
+fn the_same_lineage_goes_on_from_its_previous_source_and_says_so(exclusive: bool) {
+    let mut host = guarded();
+    for package in ["bwrap", "bwrap-2"] {
+        host.declarations.get_mut(package).unwrap().exclusive = exclusive;
+    }
+    host.compose(&displacing("bwrap"));
+    host.broken_init.insert("bwrap-2");
+    host.compose(&displacing("bwrap-2"));
+    assert_eq!(host.serving("spawner", None), Some("bwrap"));
+    let diagnostic = |host: &Host| {
+        let mut entries = host.runtime.entries().into_iter();
+        let found = entries.find(|entry| entry.path == "spawner").unwrap();
+        found.diagnostic
+    };
+    let said = diagnostic(&host).unwrap();
+    assert!(
+        said.contains(INIT_ERROR) && said.contains("previous source still runs"),
+        "{said}"
+    );
+    host.compose(&displacing("bwrap"));
+    assert_eq!(diagnostic(&host), None, "what runs is what is asked for");
+
+    host.broken_init.insert("docker");
+    host.compose(&displacing("docker"));
+    assert_eq!(
+        host.serving("spawner", None),
+        None,
+        "another package is no way back"
+    );
 }
 
 #[test]

@@ -40,7 +40,7 @@ use crate::{
     activity::{Activity, Attached},
     channel::{Incoming, Outgoing, Pipe},
     launch::{LaunchRequest, Spawner, SpecError, check},
-    plugins::Plugins,
+    plugins::{Plugins, Served},
     projects,
     state::{State, StateError},
     worker::{Channel, Socket, Worker, WorkerError},
@@ -72,8 +72,8 @@ pub enum ThreadError {
     ModelsTimeout(String),
     #[error("the spawner failed: {0}")]
     Spawner(String),
-    #[error(transparent)]
-    Spec(#[from] SpecError),
+    #[error("the spawner '{entry}' cannot be used: {error}")]
+    Spec { entry: String, error: SpecError },
     #[error(transparent)]
     Worker(#[from] WorkerError),
     #[error(transparent)]
@@ -136,6 +136,8 @@ pub enum ThreadState {
         pid: u32,
         /// An agent runs a turn, or waits for the user in one.
         working: bool,
+        /// How many calls run in the background. They keep the worker, as a turn does.
+        jobs: usize,
     },
     /// Like `Resting`, but not as it should be.
     Failed { reason: String },
@@ -235,6 +237,7 @@ impl Thread {
                 || ThreadState::Running {
                     pid: worker.pid,
                     working: self.activity.is_working(),
+                    jobs: self.activity.jobs(),
                 },
                 failed,
             ),
@@ -680,11 +683,12 @@ impl Threads {
         let workers = &self.0.workers;
         let plugins = &self.0.plugins;
         let request = launch_request(workers, cwd, session_id, project);
-        let spec = plugins
+        let Served { entry, value: spec } = plugins
             .launch_spec(&request)
             .await
             .map_err(ThreadError::Spawner)?;
-        check(&spec, &request, &plugins.allowed_launchers())?;
+        check(&spec, &request, &plugins.allowed_launchers())
+            .map_err(|error| ThreadError::Spec { entry, error })?;
         Ok(Worker::launch(&spec, &workers.store.token, activity).await?)
     }
 
@@ -831,7 +835,8 @@ impl Threads {
         self.0.changed.notify(usize::MAX);
     }
 
-    /// Stops every worker. Those with a turn under way go on with it when the daemon is back.
+    /// Stops every worker. Those with a turn under way go on with it when the daemon is back. A job
+    /// in the background is over: its agent hears so when somebody uses the thread again.
     pub(crate) async fn shut_down(&self) {
         self.0.closing.store(true, Ordering::Release);
         let stops: Vec<_> = self

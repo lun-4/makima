@@ -130,7 +130,7 @@ impl Backing {
                 permits(caller, PROJECTS, project.as_deref().unwrap_or_default())
             };
             let workers = threads.filter_map(|info| match info.state {
-                ThreadState::Running { pid, working } if mine(&info.project) => Some(Worker {
+                ThreadState::Running { pid, working, .. } if mine(&info.project) => Some(Worker {
                     thread: info.session_id,
                     pid: pid.into(),
                     working,

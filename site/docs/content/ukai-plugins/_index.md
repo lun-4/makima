@@ -75,15 +75,15 @@ ukai starts with a default composition, a list of entries. `ukai.luau` returns c
 | `add` | Adds entries: a plugin, a group, or an include |
 | `enable`, `disable` | Switches entries on and off by path |
 | `configure` | Gives an entry other settings |
-| `replace` | Runs another package for an entry, and keeps the old one as the fallback |
+| `replace` | Runs another package for an entry, and keeps the old one as the fallback, except for [a spawner and a transfer policy](#your-sandbox-has-no-stand-in) |
 | `narrow` | Limits what an entry may do with a contract |
 | `grants` | Lets an entry of yours use `ukai/` contracts |
 
 A package is a file in `~/.config/makima/ukai/` without its ending, or the name of a bundled entry. Entries in a group are named by path, as in `work/audit`. The [reference](/docs/ukai-contracts/) lists the bundled entries, their settings, and every contract.
 
-The daemon looks at `ukai.luau` and its includes every second and applies what changed. It only touches entries that differ. A file that does not parse, or a composition that cannot run, changes nothing: `makima ukai plugins` shows the problem, and everything goes on as before.
+The daemon looks at `ukai.luau` and its includes every second and applies what changed. It only touches entries that differ. A file that does not parse, or a composition that cannot run, changes nothing: `makima ukai plugins` shows the problem, and the entries go on as before.
 
-One case is different. If the daemon *starts* with a composition that cannot run, it starts no worker until you fix it. It cannot know whether you had a sandbox in there.
+One thing does stop. While `ukai.luau`, or a plugin file that it uses, has such a problem, ukai cannot know whether you want a sandbox. So the spawner and the transfer policy that came with ukai do nothing until you fix it: no worker starts, and copies wait. Workers that run already go on. A spawner of your own that runs already keeps starting workers, as it was before the change.
 
 ### Grants
 
@@ -222,7 +222,7 @@ return plugin.compose {
 makima ukai reload-plugins --watch
 ```
 
-This reloads whenever a file in the plugin folder changes. ukai knows which module requires which, and restarts only the entries that a change reaches. The new source starts before the old one stops. If the new one fails in `init`, the old one goes on.
+This reloads whenever a file in the plugin folder changes. ukai knows which module requires which, and restarts only the entries that a change reaches. The new source starts before the old one stops. If the new one fails in `init`, the old one goes on, and `makima ukai plugins` says that the previous source still runs.
 
 ## When something goes wrong
 
@@ -234,12 +234,17 @@ If a plugin fails while it cleans up, ukai cannot know what is left of it. The e
 makima ukai force-release spawner
 ```
 
-If you replaced a bundled entry, that one serves again. Your plugin stays off until you change its source or its entry. In a group with an isolated contract there is no fallback, so new threads of its projects keep failing until a spawner runs there.
+Your plugin then stays off until you change its source or its entry. If it replaced a bundled entry such as `routing`, that one serves again. A spawner or a transfer policy of yours gets no such replacement.
 
-Two things to know about replacing `spawner` and `transfer-policy`:
+### Your sandbox has no stand-in
 
-- If your spawner fails the first time it starts, the one before it goes on, and that may be the one without a sandbox. `makima ukai plugins` shows it. Look there after you change a spawner.
-- Copies wait for you while an entry that requires `ukai/transfer` does not run, since nobody knows what it would have refused. Disable the entry to copy without it.
+Once `ukai.luau` names a spawner of yours, no worker starts without it. It may fail to load, lack a grant, raise an error, answer too late, or be force-released. Each time the start fails, and the error names the entry and the reason. That goes for new threads, for threads that need a new worker, for threads that the daemon continues when it starts, and for the worker that lists models. Workers that run already go on.
+
+Only an older source of the same plugin may go on in its place, after a reload that failed.
+
+To go back to workers without a sandbox, take the replacement out of `ukai.luau`. If you delete the whole file while the daemon runs, it asks you to confirm that with `makima ukai reload-plugins`, because a file can also go missing by accident. A daemon that starts without the file has no way to know, and uses the defaults.
+
+A transfer policy works the same way. Copies wait while an entry that requires `ukai/transfer` does not run, since nobody knows what it would have refused. Disable the entry to copy without it.
 
 ## Other machines
 

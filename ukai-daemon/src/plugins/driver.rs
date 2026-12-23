@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cordis_runtime::{ContractKey, Event as Happened, LifecycleState, Limits};
+use cordis_runtime::{ContractKey, EntryStatus, Event as Happened, LifecycleState, Limits};
 use futures::{
     StreamExt,
     future::{LocalBoxFuture, pending},
@@ -19,19 +19,20 @@ use serde_json::{Value as Json, json};
 use smol::Timer;
 use ukai_lua::{Handler, Host, Options, Package};
 use ukai_plugins::{
-    COMPOSITION_FILE, GUARD, Sources, allowed_launchers,
+    COMPOSITION_FILE, DAEMON_ENTRIES, GUARD, Sources, allowed_launchers,
     contracts::{MACHINES, NodeEvent, PROJECTS, ThreadEvent, Warning, named},
     fail_safe, recompose,
 };
 use ukai_protocol::{CommandInfo, EntryInfo, EntryState, Event, PluginsInfo};
 
 use super::{
-    Command, News, PluginOptions, Reply, Unstarted,
+    Command, News, PluginOptions, Reply, Served, Unstarted,
     backing::{self, Backing},
 };
 
 const MEMORY_LIMIT: usize = 256 << 20;
 const CALL_TIMED_OUT: &str = "it took too long";
+const GONE: &str = "it is gone, and it may have named a spawner or a transfer policy of yours. Put it back, or run `makima ukai reload-plugins` to go on without it";
 const LEFT_OVER: &str = "left the composition and could not be cleaned up; force-release it";
 
 /// What a handler did wrong, by entry.
@@ -67,6 +68,7 @@ pub(super) fn run(unstarted: Unstarted, backing: Backing) {
         allowed,
         seen: BTreeMap::new(),
         went_missing: false,
+        gone: false,
         composed: false,
         started: false,
         problem: None,
@@ -79,7 +81,7 @@ pub(super) fn run(unstarted: Unstarted, backing: Backing) {
         options,
     };
     driver.online = driver.backing.online();
-    if let Err(error) = driver.apply() {
+    if let Err(error) = driver.apply(false) {
         tracing::error!(error, "the plugins of ukai.luau do not run");
     }
     smol::block_on(driver.drive(&commands));
@@ -94,6 +96,8 @@ struct Driver {
     seen: BTreeMap<PathBuf, Result<Option<String>, String>>,
     /// An editor that saves may take a file away for a moment.
     went_missing: bool,
+    /// The last look found no `ukai.luau`, and nobody said yet that this is meant.
+    gone: bool,
     /// Whether the user's own composition ever ran.
     composed: bool,
     started: bool,
@@ -128,7 +132,7 @@ impl Driver {
             }
             if stop.is_none() && Instant::now() >= next_poll {
                 next_poll = Instant::now() + self.options.poll;
-                self.look_at_files();
+                self.look_at_files(true);
                 continue;
             }
             match self.wake(commands, next_poll).await {
@@ -139,7 +143,15 @@ impl Driver {
                     let limit = self.options.limits.drain * 2;
                     stop = Some((reply, Instant::now() + limit));
                 }
-                Wake::Command(command) if stop.is_none() => self.answer(command),
+                Wake::Command(command) if stop.is_none() => {
+                    if matches!(command, Command::Call { .. } | Command::Govern { .. }) {
+                        // What was saved a moment ago counts. It has to start before the answer.
+                        self.look_at_files(false);
+                        self.waiting.push(command);
+                    } else {
+                        self.answer(command);
+                    }
+                }
                 Wake::Answered(complaint) => self.note(complaint),
                 Wake::Command(_) | Wake::Moved => {}
                 Wake::Closed => break,
@@ -218,7 +230,10 @@ impl Driver {
                 ref project,
                 ..
             } if self.host.is_moving()
-                && !self.host.is_served(&key(contract), project.as_deref()) =>
+                && self
+                    .host
+                    .provider(&key(contract), project.as_deref())
+                    .is_err() =>
             {
                 self.waiting.push(command);
             }
@@ -229,10 +244,23 @@ impl Driver {
                 argument,
                 reply,
             } => {
+                let entry = match self.provider(contract, project.as_deref()) {
+                    Ok(entry) => entry,
+                    Err(error) => return drop(reply.send(Err(error))),
+                };
                 let host = &self.host;
                 let called = host.call(&key(contract), project.as_deref(), method, &argument);
                 let call = async move { called.await.map_err(|error| error.to_string()) };
-                self.reply_with(self.options.limits.call, call.boxed_local(), reply);
+                let limit = self.options.limits.call;
+                let answer = async move {
+                    let answer = match within(limit, call.boxed_local()).await {
+                        Ok(value) => Ok(Served { entry, value }),
+                        Err(error) => Err(format!("'{entry}': {error}")),
+                    };
+                    let _ = reply.send(answer);
+                    None
+                };
+                self.running.push(answer.boxed_local());
             }
             Command::Govern { .. } | Command::Run { .. } if self.host.is_moving() => {
                 self.waiting.push(command);
@@ -267,7 +295,7 @@ impl Driver {
                 let _ = reply.send(commands.into_iter().map(info).collect());
             }
             Command::List(reply) => drop(reply.send(self.list())),
-            Command::Reload(reply) => match self.apply() {
+            Command::Reload(reply) => match self.apply(true) {
                 Ok(()) => self.settling.push(reply),
                 Err(error) => drop(reply.send(Err(error))),
             },
@@ -278,6 +306,35 @@ impl Driver {
             Command::News(news) => self.spread(news),
             Command::Stop(_) => {}
         }
+    }
+
+    /// The entry that answers for a contract, or why none does.
+    fn provider(&self, contract: &str, project: Option<&str>) -> Result<String, String> {
+        let provider = self.host.provider(&key(contract), project);
+        let provider = provider.map_err(|error| error.to_string())?;
+        let entries = self.host.entries();
+        let entry = entries.iter().find(|entry| entry.path == provider);
+        match entry.and_then(|entry| self.doubt(entry)) {
+            Some(doubt) => Err(doubt),
+            None => Ok(provider),
+        }
+    }
+
+    /// Why an entry that came with makima and decides what is allowed is not asked, though it runs:
+    /// the user may have named another one in a file that nobody can read now.
+    fn doubt(&self, entry: &EntryStatus<Package>) -> Option<String> {
+        let problem = self.problem.as_ref()?;
+        let path = &entry.path;
+        (decides(entry) && GUARD.trusts(&entry.package)).then(|| {
+            format!("'{path}' came with makima and does not stand in for one of yours: {COMPOSITION_FILE} could not be applied: {problem}")
+        })
+    }
+
+    /// Whether the files name something of the user that decides what is allowed, or may do so.
+    fn counts_on_files(&self) -> bool {
+        let of_the_user =
+            |entry: &EntryStatus<Package>| decides(entry) && !GUARD.trusts(&entry.package);
+        self.problem.is_some() || self.host.entries().iter().any(of_the_user)
     }
 
     /// Polls a call beside everything else, and never longer than `limit`.
@@ -344,7 +401,10 @@ impl Driver {
         self.host.entries().into_iter().find_map(|entry| {
             let governs = entry.requires.iter().any(|slot| slot.contract == transfer);
             let runs = entry.state == Some(LifecycleState::Active);
-            (governs && !runs).then(|| {
+            if governs && runs {
+                return self.doubt(&entry);
+            }
+            governs.then(|| {
                 let why = entry.diagnostic.unwrap_or_default();
                 format!(
                     "'{}' decides about copies and does not run: {why}",
@@ -355,21 +415,25 @@ impl Driver {
     }
 
     fn list(&self) -> PluginsInfo {
-        let running = self.host.entries().into_iter().map(|entry| EntryInfo {
-            package: match entry.package {
-                Package::Native(name) => format!("native {name}"),
-                Package::Luau { module, .. } => module,
-            },
-            state: match (entry.state, &entry.diagnostic) {
-                (Some(state), _) => state_of(state),
-                (None, Some(_)) => EntryState::Refused,
-                (None, None) => EntryState::Disabled,
-            },
-            released: entry.released,
-            diagnostic: entry
-                .diagnostic
-                .or_else(|| self.complaints.get(&entry.path).cloned()),
-            path: entry.path,
+        let running = self.host.entries().into_iter().map(|entry| {
+            let doubt = self.doubt(&entry);
+            EntryInfo {
+                package: match entry.package {
+                    Package::Native(name) => format!("native {name}"),
+                    Package::Luau { module, .. } => module,
+                },
+                state: match (entry.state, &entry.diagnostic) {
+                    _ if doubt.is_some() => EntryState::Refused,
+                    (Some(state), _) => state_of(state),
+                    (None, Some(_)) => EntryState::Refused,
+                    (None, None) => EntryState::Disabled,
+                },
+                released: entry.released,
+                diagnostic: doubt
+                    .or(entry.diagnostic)
+                    .or_else(|| self.complaints.get(&entry.path).cloned()),
+                path: entry.path,
+            }
         });
         let left_over = self.host.stuck().into_iter().map(|path| EntryInfo {
             path,
@@ -449,12 +513,23 @@ impl Driver {
     }
 
     /// Reads everything again and moves to what it says. An error leaves what runs as it is.
-    fn apply(&mut self) -> Result<(), String> {
+    ///
+    /// A `ukai.luau` that is gone is an error too when somebody may count on what it said, until
+    /// the user asks for a reload once more.
+    fn apply(&mut self, asked: bool) -> Result<(), String> {
         self.went_missing = false;
+        let may_be_gone = (asked && self.gone) || !self.counts_on_files();
+        self.gone = false;
+        let root = self.options.config.join(COMPOSITION_FILE);
         let mut seen = BTreeMap::new();
+        let gone = &mut self.gone;
         let read = &mut |path: &Path| {
             let text = read(path);
             seen.insert(path.to_owned(), text.clone());
+            if path == root && text == Ok(None) && !may_be_gone {
+                *gone = true;
+                return Err(GONE.to_owned());
+            }
             text
         };
         let config = &self.options.config;
@@ -465,7 +540,7 @@ impl Driver {
             });
         if composed.is_err() {
             // So that a file that was never reached is looked at too.
-            read(&config.join(COMPOSITION_FILE)).ok();
+            read(&root).ok();
         }
         self.seen = seen;
         match &composed {
@@ -488,14 +563,15 @@ impl Driver {
         }
     }
 
-    fn look_at_files(&mut self) {
+    /// A look that is not `regular` says nothing about how long a file is gone.
+    fn look_at_files(&mut self, regular: bool) {
         let now: BTreeMap<PathBuf, _> = self
             .seen
             .keys()
             .map(|path| (path.clone(), read(path)))
             .collect();
         if now == self.seen {
-            self.went_missing = false;
+            self.went_missing &= !regular;
             return;
         }
         let gone = |path| matches!(now.get(path), Some(Ok(None)));
@@ -503,16 +579,23 @@ impl Driver {
             .seen
             .iter()
             .any(|(path, text)| gone(path) && !matches!(text, Ok(None)));
-        if vanished && !std::mem::replace(&mut self.went_missing, true) {
+        if vanished && (!regular || !std::mem::replace(&mut self.went_missing, true)) {
             return;
         }
-        if let Err(error) = self.apply() {
+        if let Err(error) = self.apply(false) {
             tracing::warn!(
                 error,
                 "the changed composition does not run, going on as before"
             );
         }
     }
+}
+
+/// Whether an entry decides what is allowed. The daemon's own are not the user's to replace.
+fn decides(entry: &EntryStatus<Package>) -> bool {
+    let slots = entry.requires.iter().chain(&entry.provides);
+    !DAEMON_ENTRIES.contains(&entry.path.as_str())
+        && GUARD.is_exact(slots.map(|slot| &slot.contract))
 }
 
 fn key(contract: &str) -> ContractKey {

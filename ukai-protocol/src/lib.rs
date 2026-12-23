@@ -258,6 +258,9 @@ pub struct ThreadInfo {
     pub state: ThreadState,
     /// How many clients follow it.
     pub attached: u64,
+    /// How many tool calls run in the background. They keep its worker, also when it is idle.
+    #[serde(default)]
+    pub jobs: u64,
     /// Whether its machine is. The rest is as last heard otherwise.
     pub online: bool,
     /// Its folder is gone, so it can only be read. See [`Self::remedy`].
@@ -275,6 +278,16 @@ pub enum Remedy<'a> {
 }
 
 impl ThreadInfo {
+    /// What to say of a thread that is idle but for its calls in the background.
+    #[must_use]
+    pub fn jobs_only(&self) -> Option<String> {
+        match (&self.state, self.jobs) {
+            (ThreadState::Idle, 1) => Some("1 job running".to_owned()),
+            (ThreadState::Idle, 2..) => Some(format!("{} jobs running", self.jobs)),
+            _ => None,
+        }
+    }
+
     /// `None` also for a thread whose folder belongs to no project.
     #[must_use]
     pub fn remedy<'a>(&self, projects: &'a [ProjectInfo]) -> Option<Remedy<'a>> {
@@ -441,7 +454,8 @@ pub struct EntryInfo {
     pub package: String,
     pub state: EntryState,
     /// Force-released. Its package stays off until its source or its place in the composition
-    /// changes, and the package shown is the one that stands in, if there is one.
+    /// changes, and the package shown is the one that stands in, if there is one. For a spawner or a
+    /// transfer policy of the user there is none.
     pub released: bool,
     pub diagnostic: Option<String>,
 }

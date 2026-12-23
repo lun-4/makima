@@ -99,6 +99,12 @@ pub(crate) enum News {
     },
 }
 
+/// An answer, and the entry that gave it.
+pub(crate) struct Served<T> {
+    pub(crate) entry: String,
+    pub(crate) value: T,
+}
+
 enum Command {
     /// Of what serves the contract for the project's threads.
     Call {
@@ -106,7 +112,7 @@ enum Command {
         method: &'static str,
         project: Option<String>,
         argument: Json,
-        reply: Reply<Json>,
+        reply: Reply<Served<Json>>,
     },
     Govern {
         hook: &'static str,
@@ -201,10 +207,13 @@ impl Plugins {
     }
 
     /// Asks the spawner that is in charge of the request's project.
-    pub(crate) async fn launch_spec(&self, request: &LaunchRequest) -> Result<LaunchSpec, String> {
+    pub(crate) async fn launch_spec(
+        &self,
+        request: &LaunchRequest,
+    ) -> Result<Served<LaunchSpec>, String> {
         let project = request.project.clone();
         let request = json(&Request::from(request))?;
-        let spec = self
+        let Served { entry, value } = self
             .ask(|reply| Command::Call {
                 contract: SPAWNER,
                 method: "spec",
@@ -213,7 +222,12 @@ impl Plugins {
                 reply,
             })
             .await??;
-        Ok(parsed::<Spec>(spec, "the spec")?.into())
+        let spec = parsed::<Spec>(value, "the spec");
+        let spec = spec.map_err(|error| format!("'{entry}': {error}"))?;
+        Ok(Served {
+            entry,
+            value: spec.into(),
+        })
     }
 
     /// Where a client suggests to run a thread of `project`.
@@ -231,7 +245,7 @@ impl Plugins {
                 reply,
             })
             .await??;
-        parsed(defaults, "the answer of `routing`")
+        parsed(defaults.value, "the answer of `routing`")
     }
 
     /// Programs that may start workers, as the composition says now.

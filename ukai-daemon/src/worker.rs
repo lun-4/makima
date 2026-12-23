@@ -54,7 +54,7 @@ use thiserror::Error;
 use ukai_protocol::Ask;
 
 use crate::{
-    activity::{Activity, is_work},
+    activity::{Activity, Work},
     launch::LaunchSpec,
     process::{Stranger, detach},
 };
@@ -680,7 +680,7 @@ impl Waiting {
             Message::Notification(Notification { method, params, .. }) => match method.as_str() {
                 SESSION_INPUT => {
                     let input: InputState = serde_json::from_value(params)?;
-                    activity.agent(input.agent, is_work(&input));
+                    activity.agent(input.agent, Work::of(&input));
                 }
                 CLIENTS => {
                     let ClientsParams { clients } = serde_json::from_value(params)?;

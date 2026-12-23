@@ -216,7 +216,10 @@ pub(super) fn state_of(thread: &ThreadInfo) -> (&'static str, String, Style) {
             (spinner_str(animation_elapsed_ms()), text, t.active)
         }
         ThreadState::Resting => (" ", "resting".to_owned(), t.tool_dim),
-        ThreadState::Idle => ("●", "idle".to_owned(), t.tool_dim),
+        ThreadState::Idle => match thread.jobs_only() {
+            Some(jobs) => ("●", jobs, t.active),
+            None => ("●", "idle".to_owned(), t.tool_dim),
+        },
         ThreadState::Working => (
             spinner_str(animation_elapsed_ms()),
             "working".to_owned(),

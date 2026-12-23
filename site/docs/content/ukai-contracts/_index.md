@@ -106,7 +106,8 @@ The worker processes of this machine. Starting a thread starts one.
 export type Worker = {
   read thread: string,
   read pid: number,
-  -- Whether an agent runs a turn, or waits for the user in one.
+  -- Whether an agent runs a turn, or waits for the user in one. Without that a call may still
+  -- run in the background.
   read working: boolean,
 }
 

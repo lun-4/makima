@@ -50,6 +50,7 @@ fn thread(id: &str, title: &str, machine: &str, state: ThreadState) -> ThreadInf
         updated_at: 0,
         state,
         attached: 0,
+        jobs: 0,
         online: true,
         folder_missing: false,
     }
@@ -151,6 +152,17 @@ fn a_thread_shows_its_state_project_and_machine(size: (u16, u16)) {
             .map(|at| row(title)[..at].chars().count())
     };
     assert_eq!(column("fix the tests"), column("rename things"));
+}
+
+#[test_case(ThreadState::Idle, 1 => "1 job running")]
+#[test_case(ThreadState::Idle, 2 => "2 jobs running")]
+#[test_case(ThreadState::Working, 1 => "working")]
+fn a_thread_says_what_runs_in_the_background(state: ThreadState, jobs: u64) -> String {
+    let thread = ThreadInfo {
+        jobs,
+        ..thread("one", "x", DESK, state)
+    };
+    super::views::state_of(&thread).1
 }
 
 #[test_case(ThreadState::Copying { bytes: 1, total: 4 } => "copying 25%")]

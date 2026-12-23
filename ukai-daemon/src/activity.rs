@@ -1,7 +1,7 @@
 //! Whether anybody needs a thread's worker.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
     time::Duration,
 };
@@ -17,8 +17,8 @@ use ukai_protocol::Ask;
 
 use crate::state::Now;
 
-/// Counted from the moment that nobody is attached and no agent works. An agent that waits for an
-/// approval or an answer works.
+/// Counted from the moment that nobody is attached and no agent has work. An agent that waits for
+/// an approval or an answer has some.
 pub(crate) struct Activity {
     now: Now,
     doing: Mutex<Doing>,
@@ -31,15 +31,36 @@ pub(crate) struct Activity {
 /// Hears what happens in the session it is told.
 type Tell = dyn Fn(&str, Happening) + Send + Sync;
 
-/// What keeps a worker that nobody is attached to. Calls in the background do not: one that has
-/// nothing but those leaves in the end.
-pub(crate) fn is_work(input: &InputState) -> bool {
-    let queued = !input.held && !input.queue.is_empty();
-    (input.status != TurnStatus::Idle || queued) && !input.lifecycle.is_over()
+/// What an agent needs its worker for, also while nobody is attached.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Work {
+    /// It runs a turn or is about to. Only this makes a thread look busy, tells the user when it is
+    /// over, and goes on under the next daemon.
+    turn: bool,
+    /// Its calls in the background, which end with the worker.
+    jobs: usize,
+}
+
+impl Work {
+    pub(crate) fn of(input: &InputState) -> Self {
+        if input.lifecycle.is_over() {
+            return Self::default();
+        }
+        let queued = !input.held && !input.queue.is_empty();
+        Self {
+            turn: input.status != TurnStatus::Idle || queued,
+            jobs: input.background_calls,
+        }
+    }
+
+    fn is_some(self) -> bool {
+        self.turn || self.jobs > 0
+    }
 }
 
 struct Doing {
-    working: HashSet<AgentId>,
+    /// Every agent that has some.
+    work: HashMap<AgentId, Work>,
     attached: usize,
     /// The connections that the daemon made to the worker itself.
     ours: HashSet<ClientId>,
@@ -53,16 +74,20 @@ struct Doing {
 impl Doing {
     /// A makima that handed its session over is connected to the worker without the daemon.
     fn is_idle(&self) -> bool {
-        self.working.is_empty()
+        self.work.is_empty()
             && self.attached == 0
             && self.clients.iter().all(|client| self.ours.contains(client))
+    }
+
+    fn has_turn(&self) -> bool {
+        self.work.values().any(|work| work.turn)
     }
 }
 
 impl Activity {
     pub(crate) fn new(now: Now, changed: Arc<Event>) -> Self {
         let doing = Doing {
-            working: HashSet::new(),
+            work: HashMap::new(),
             attached: 0,
             ours: HashSet::new(),
             clients: Vec::new(),
@@ -111,16 +136,19 @@ impl Activity {
         self.changed.notify(usize::MAX);
     }
 
-    pub(crate) fn agent(&self, agent: AgentId, works: bool) {
+    pub(crate) fn agent(&self, agent: AgentId, work: Work) {
         let mut finished = false;
         self.change(|doing| {
-            if works {
-                doing.working.insert(agent);
+            let had_turn = doing.has_turn();
+            if work.is_some() {
+                doing.work.insert(agent, work);
             } else {
-                finished = doing.working.remove(&agent) && doing.working.is_empty();
-                if doing.working.is_empty() {
-                    doing.asks.clear();
-                }
+                doing.work.remove(&agent);
+            }
+            finished = had_turn && !doing.has_turn();
+            // A call in the background may ask too.
+            if doing.work.is_empty() {
+                doing.asks.clear();
             }
         });
         if finished {
@@ -130,7 +158,7 @@ impl Activity {
 
     pub(crate) fn worker_ended(&self) {
         self.change(|doing| {
-            doing.working.clear();
+            doing.work.clear();
             doing.asks.clear();
             // The next worker counts from the start again.
             doing.clients.clear();
@@ -158,8 +186,14 @@ impl Activity {
         Attached(Arc::clone(self))
     }
 
+    /// Whether an agent runs a turn, or waits for the user in one.
     pub(crate) fn is_working(&self) -> bool {
-        !self.doing().working.is_empty()
+        self.doing().has_turn()
+    }
+
+    /// How many calls run in the background.
+    pub(crate) fn jobs(&self) -> usize {
+        self.doing().work.values().map(|work| work.jobs).sum()
     }
 
     /// An agent asks the user something. A worker that is asked again to tell says it again.
@@ -213,16 +247,118 @@ impl Drop for Attached {
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use makima_protocol::input::AgentLifecycle;
+
     use super::*;
 
     const LIMIT: Duration = Duration::from_millis(100);
+    const NOTHING: Work = Work {
+        turn: false,
+        jobs: 0,
+    };
+    const A_TURN: Work = Work {
+        turn: true,
+        jobs: 0,
+    };
+    const A_JOB: Work = Work {
+        turn: false,
+        jobs: 1,
+    };
 
-    #[test]
-    fn time_counts_only_while_nobody_needs_the_worker() {
+    fn clocked() -> (Arc<AtomicU64>, Activity) {
         let clock = Arc::new(AtomicU64::new(0));
         let now = Arc::clone(&clock);
         let now: Now = Arc::new(move || now.load(Ordering::Relaxed));
-        let activity = Arc::new(Activity::new(now, Arc::default()));
+        (clock, Activity::new(now, Arc::default()))
+    }
+
+    fn input(change: impl FnOnce(&mut InputState)) -> Work {
+        let mut input = InputState {
+            session_id: String::new(),
+            agent: AgentId::generate(),
+            lifecycle: AgentLifecycle::Live,
+            incarnation: None,
+            status: TurnStatus::Idle,
+            held: false,
+            compaction_pending: false,
+            presentation: 0,
+            queue: Vec::new(),
+            background_calls: 0,
+        };
+        change(&mut input);
+        Work::of(&input)
+    }
+
+    #[test]
+    fn a_call_in_the_background_is_work_but_no_turn() {
+        let job = input(|input| input.background_calls = 2);
+        assert!(!job.turn && job.is_some());
+        let turn = input(|input| input.status = TurnStatus::Running);
+        assert!(turn.turn && turn.is_some());
+        assert!(!input(|_| ()).is_some());
+        let over = input(|input| {
+            input.background_calls = 1;
+            input.lifecycle = AgentLifecycle::Closed;
+        });
+        assert!(!over.is_some());
+    }
+
+    #[test]
+    fn a_job_keeps_the_worker_after_its_turn() {
+        let (clock, activity) = clocked();
+        let (told, happened) = flume::unbounded();
+        let activity = activity.telling(move |_, kind| told.send(kind).unwrap());
+        activity.belongs_to("session");
+        let (agent, other) = (AgentId::generate(), AgentId::generate());
+        activity.agent(
+            agent,
+            Work {
+                turn: true,
+                jobs: 1,
+            },
+        );
+        activity.agent(other, A_JOB);
+        assert_eq!((activity.is_working(), activity.jobs()), (true, 2));
+
+        activity.agent(agent, A_JOB);
+        assert_eq!((activity.is_working(), activity.jobs()), (false, 2));
+        assert!(matches!(happened.try_recv(), Ok(Happening::Finished)));
+        clock.fetch_add(1000, Ordering::Relaxed);
+        activity.agent(other, NOTHING);
+        assert!(!activity.idle_for(LIMIT), "one job is left");
+        activity.agent(agent, NOTHING);
+        assert!(!activity.idle_for(LIMIT), "the time starts now");
+        clock.fetch_add(100, Ordering::Relaxed);
+        assert!(activity.idle_for(LIMIT));
+        assert!(happened.is_empty(), "the end of a job is no end of a turn");
+
+        activity.agent(agent, A_JOB);
+        activity.worker_ended();
+        assert_eq!(activity.jobs(), 0);
+    }
+
+    #[test]
+    fn a_job_that_asks_goes_on_asking_after_its_turn() {
+        let (_clock, activity) = clocked();
+        let agent = AgentId::generate();
+        activity.agent(
+            agent,
+            Work {
+                turn: true,
+                jobs: 1,
+            },
+        );
+        activity.asked("ask".to_owned(), Ask::Permission);
+        activity.agent(agent, A_JOB);
+        assert_eq!(activity.waiting(), Some(Ask::Permission));
+        activity.agent(agent, NOTHING);
+        assert_eq!(activity.waiting(), None);
+    }
+
+    #[test]
+    fn time_counts_only_while_nobody_needs_the_worker() {
+        let (clock, activity) = clocked();
+        let activity = Arc::new(activity);
         let pass = |time| clock.fetch_add(time, Ordering::Relaxed);
         pass(99);
         assert!(!activity.idle_for(LIMIT));
@@ -230,15 +366,15 @@ mod tests {
         assert!(activity.idle_for(LIMIT));
 
         let agent = AgentId::generate();
-        activity.agent(agent, true);
+        activity.agent(agent, A_TURN);
         let client = activity.attach();
         pass(1000);
-        activity.agent(agent, false);
+        activity.agent(agent, NOTHING);
         assert!(!activity.idle_for(LIMIT), "a client is there");
         pass(1000);
         drop(client);
         pass(99);
-        activity.agent(agent, false);
+        activity.agent(agent, NOTHING);
         assert!(!activity.idle_for(LIMIT));
         pass(1);
         assert!(activity.idle_for(LIMIT));
@@ -248,10 +384,7 @@ mod tests {
 
     #[test]
     fn a_client_that_came_without_the_daemon_counts() {
-        let clock = Arc::new(AtomicU64::new(0));
-        let now = Arc::clone(&clock);
-        let now: Now = Arc::new(move || now.load(Ordering::Relaxed));
-        let activity = Activity::new(now, Arc::default());
+        let (clock, activity) = clocked();
         let (tui, phone) = (ClientId(0), ClientId(7));
         activity.connected(phone);
         activity.clients(vec![tui, phone]);

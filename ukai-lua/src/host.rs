@@ -61,6 +61,33 @@ pub struct Guard {
     pub contracts: &'static str,
     /// What the names of trusted modules begin with.
     pub trusted: &'static str,
+    /// Contracts that decide what is allowed. An entry that uses or serves one runs what the
+    /// composition names or an older source of that, and never another package instead.
+    pub exact: &'static [&'static str],
+}
+
+impl Guard {
+    /// Whether a package came with the program.
+    #[must_use]
+    pub fn trusts(&self, package: &Package) -> bool {
+        match package {
+            Package::Native(_) => true,
+            Package::Luau { module, .. } => module.starts_with(self.trusted),
+        }
+    }
+
+    pub fn is_exact<'a>(&self, contracts: impl IntoIterator<Item = &'a ContractKey>) -> bool {
+        let mut contracts = contracts.into_iter();
+        contracts.any(|contract| self.exact.contains(&contract.name()))
+    }
+
+    fn lineage(&self, package: &Package, declaration: &Declaration) -> Option<String> {
+        let contracts = declaration.requires.iter().chain(&declaration.provides);
+        self.is_exact(contracts).then(|| match package {
+            Package::Native(name) => format!("native {name}"),
+            Package::Luau { module, .. } => module.clone(),
+        })
+    }
 }
 
 /// Contracts that the user granted, by entry.
@@ -410,6 +437,19 @@ impl Host {
         config: &Json,
         evaluated: &mut BTreeMap<(String, u64), Definition>,
     ) -> Result<Declaration, String> {
+        let mut declaration = self.declared(plan, path, package, config, evaluated)?;
+        declaration.lineage = self.options.guard.lineage(package, &declaration);
+        Ok(declaration)
+    }
+
+    fn declared(
+        &self,
+        plan: &Plan,
+        path: &str,
+        package: &Package,
+        config: &Json,
+        evaluated: &mut BTreeMap<(String, u64), Definition>,
+    ) -> Result<Declaration, String> {
         let refused = plan.refused.get(path).cloned();
         let (module, revision) = match package {
             Package::Native(name) => {
@@ -444,7 +484,7 @@ impl Host {
             .map_err(|error| error.to_string())?;
         let mut declaration = definition.declaration;
         declaration.refused = refused;
-        if !module.starts_with(self.options.guard.trusted) {
+        if !self.options.guard.trusts(package) {
             let granted = plan.grants.get(path).cloned().unwrap_or_default();
             let missing = ungranted(self.options.guard, &granted, &declaration.requires);
             declaration.refused = declaration.refused.or(missing);
@@ -871,10 +911,15 @@ impl Host {
         Ok(table)
     }
 
-    /// Whether somebody serves `contract` for `project` right now.
-    #[must_use]
-    pub fn is_served(&self, contract: &ContractKey, project: Option<&str>) -> bool {
-        lock(&self.state).runtime.resolve(contract, project).is_ok()
+    /// The entry that serves `contract` for `project` right now.
+    pub fn provider(
+        &self,
+        contract: &ContractKey,
+        project: Option<&str>,
+    ) -> Result<String, ResolveError> {
+        let state = lock(&self.state);
+        let provider = state.runtime.resolve(contract, project)?;
+        Ok(state.runtime.owner(provider).unwrap_or_default().to_owned())
     }
 
     /// Whether something starts or stops.

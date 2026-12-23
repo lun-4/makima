@@ -192,7 +192,7 @@ A call that waits for your approval counts, so answer it. A call in the backgrou
 What to know once the daemon has the session:
 
 - Its questions and approvals wait until somebody answers. Run [`makima ukai`](/docs/ukai/) on any of your machines to look at it and answer.
-- To get it back into a makima of its own, open it with `makima -c <ID>`. That works once the daemon let go of it, which is after 15 minutes without work and without anybody watching, or when you stop the daemon.
+- To get it back into a makima of its own, open it with `makima -c <ID>`. That works once the daemon let go of it, which is after 15 minutes without a turn, without a call in the background and without anybody watching, or when you stop the daemon.
 - While the daemon has it, no other makima can open or delete it, and `/reload` asks you to close its tab first. `/new` in its tab leaves it to the daemon and starts a fresh session.
 - If the daemon stops, the session stops with it, and goes on when the daemon starts again. A tool call that was cut off is reported to the model as interrupted.
 - When the daemon starts a session again, it does so with its own environment. API keys that only your shell has are missing there, so save them with `makima auth login`, or start the daemon with them.
@@ -245,7 +245,7 @@ A thread that asks for approval waits, and `list` says `waits for you`. Run `mak
 
 #### Plugins of the daemon
 
-`plugins` lists the entries that the daemon runs, with their state and what is wrong with them. `check` looks at `ukai.luau` and your plugins without a daemon, and exits with 1 if it finds a problem. `reload-plugins` reads all of it again, and with `--watch` whenever a file changes. `command` lists the commands that plugins registered, and with a name it runs one. `force-release` lets go of an entry that could not clean up. See [ukai Plugins](/docs/ukai-plugins/).
+`plugins` lists the entries that the daemon runs, with their state and what is wrong with them. `check` looks at `ukai.luau` and your plugins without a daemon, and exits with 1 if it finds a problem. `reload-plugins` reads all of it again, and with `--watch` whenever a file changes. `command` lists the commands that plugins registered, and with a name it runs one. `force-release` lets go of an entry that could not clean up. It does not bring back workers without a sandbox if you have a spawner of your own. See [ukai Plugins](/docs/ukai-plugins/).
 
 ### `makima mcp`
 

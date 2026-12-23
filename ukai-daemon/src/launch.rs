@@ -52,13 +52,13 @@ pub enum NetworkAccess {
 
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum SpecError {
-    #[error("the spawner names no program to start")]
+    #[error("it names no program to start")]
     Empty,
-    #[error("the spawner wants to start '{0}', which `allowed_launchers` does not list")]
+    #[error("it wants to start '{0}', which `allowed_launchers` does not list")]
     Launcher(String),
-    #[error("the spawner leaves out {}, which the worker needs", .0.display())]
+    #[error("it leaves out {}, which the worker needs", .0.display())]
     Mount(PathBuf),
-    #[error("the spawner gives the worker no network, which it needs for the daemon and the model")]
+    #[error("it gives the worker no network, which it needs for the daemon and the model")]
     Network,
 }
 

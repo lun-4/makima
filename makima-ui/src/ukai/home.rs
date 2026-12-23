@@ -997,6 +997,7 @@ impl Home {
                         entry.clone(),
                         "It could not clean up. It stays off until its source or ukai.luau changes."
                             .to_owned(),
+                        "Without your own spawner no worker starts.".to_owned(),
                     ],
                     deed: Deed::Send {
                         done: format!("Released {entry}"),
@@ -1052,7 +1053,8 @@ impl Home {
                     title: " Stop the thread? ",
                     text: vec![
                         title,
-                        "What it does now is cut off. The next message goes on from there.".into(),
+                        "What it does now is cut off, jobs in the background too.".into(),
+                        "The next message goes on from there.".into(),
                     ],
                     deed: Deed::Send {
                         request,

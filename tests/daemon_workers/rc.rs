@@ -28,8 +28,8 @@ use ukai_daemon::{DaemonFile, IDLE_LIMIT, NoDaemon, ThreadState};
 
 use super::terminal::Tui;
 use super::{
-    ANSWER, Client, HOME_ENV, Home, Host, PERMISSION, PORT_ENV, PROMPT, Place, READY, Turn, YOLO,
-    has_database_open, is_running, poll_until, signal, until_there,
+    ANSWER, Client, HOME_ENV, Home, Host, PERMISSION, PORT_ENV, PROMPT, Place, READY, Turn, WAITS,
+    YOLO, has_database_open, is_running, poll_until, signal, until_there,
 };
 
 pub(super) const MODEL_ARG: &str = "--model=mock/slow";
@@ -38,9 +38,6 @@ const RC: &str = "/rc";
 const DAEMON_FILE: &str = "daemon.json";
 const ELSEWHERE: &str = "elsewhere";
 const NEWER_PROTOCOL: u32 = 99;
-/// Says that it runs with the file `started`, until the test makes the file `go`.
-const WAITS: &str =
-    "touch started; for i in $(seq 6000); do [ -e go ] && break; sleep 0.01; done; echo went";
 pub(super) const ENTER: &[u8] = b"\r";
 pub(super) const INTERRUPT: &[u8] = b"\x03";
 const PROMPT_MARK: &str = "❯";

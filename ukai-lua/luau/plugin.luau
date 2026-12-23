@@ -304,7 +304,7 @@ export type Composition = {
   read enable: { string }?,
   read disable: { string }?,
   read configure: { [string]: unknown }?,
-  -- Another package for an entry, which stays as the fallback.
+  -- Another package for an entry, which stays as the fallback. A spawner and a transfer policy have none.
   read replace: { [string]: string | { read package: string, read config: unknown } }?,
   read narrow: { [string]: Narrow }?,
   -- The `ukai/` contracts that each entry of yours may use.

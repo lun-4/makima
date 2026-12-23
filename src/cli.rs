@@ -566,7 +566,8 @@ pub enum UkaiAction {
     },
     /// Check ukai.luau and your plugins without running them; needs no daemon
     Check,
-    /// Let go of an entry that could not clean up. It stays off until its source or ukai.luau changes
+    /// Let go of an entry that could not clean up. It stays off until its source or ukai.luau changes,
+    /// and no other spawner stands in for one of yours
     ForceRelease {
         /// As `makima ukai plugins` shows it, for example group/child
         entry: String,

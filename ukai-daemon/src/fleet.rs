@@ -111,6 +111,7 @@ fn lasting(threads: &[ThreadInfo]) -> Vec<ThreadInfo> {
     let resting = |thread: &ThreadInfo| ThreadInfo {
         state: ThreadState::Resting,
         attached: 0,
+        jobs: 0,
         ..thread.clone()
     };
     threads.iter().map(resting).collect()
@@ -800,6 +801,10 @@ fn threads_here(
             attached,
             waiting,
         } = info;
+        let jobs = match state {
+            threads::ThreadState::Running { jobs, .. } => jobs,
+            _ => 0,
+        };
         let state = match state {
             threads::ThreadState::Resting => ThreadState::Resting,
             threads::ThreadState::Failed { reason } => ThreadState::Failed { reason },
@@ -819,6 +824,7 @@ fn threads_here(
             updated_at,
             state,
             attached: attached as u64,
+            jobs: jobs as u64,
             online: true,
             folder_missing: folder.is_none(),
         }
@@ -836,6 +842,7 @@ fn threads_here(
                 updated_at: since,
                 state: state_of,
                 attached: 0,
+                jobs: 0,
                 online: true,
                 folder_missing: false,
             });
@@ -880,6 +887,7 @@ mod tests {
             folder_missing: false,
             state,
             attached: 0,
+            jobs: 0,
             online: true,
         });
         Snapshot {

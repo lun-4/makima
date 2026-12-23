@@ -27,6 +27,9 @@ export function stateOf(thread: ThreadInfo): [text: string, look: string] {
       return [`failed: ${state.reason}`, "bad"];
     case "working":
       return ["working", "works"];
+    case "idle":
+      if (!thread.jobs) return ["idle", ""];
+      return [thread.jobs === 1 ? "1 job running" : `${thread.jobs} jobs running`, ""];
     default:
       return [state.state, ""];
   }
@@ -43,7 +46,7 @@ export function Threads(props: {
   const stop = (thread: ThreadInfo) =>
     ask({
       title: "Stop the thread?",
-      text: [thread.title, "What it does now is cut off. The next message goes on from there."],
+      text: [thread.title, "What it does now is cut off, jobs in the background too. The next message goes on from there."],
       yes: "Stop",
       then: () =>
         void daemon.tell("_ukai/threads/stop", { machine: thread.machine, thread: thread.id }, "Stopped"),

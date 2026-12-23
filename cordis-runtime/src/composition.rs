@@ -21,6 +21,9 @@ pub struct Declaration {
     pub authority: Option<BTreeSet<String>>,
     /// Why the entry may not run. The rest of the composition does not mind.
     pub refused: Option<String>,
+    /// Whatever ran in the entry before stops first and does not come back, unless it has the same
+    /// lineage. For contracts that must not be served by something else than what was asked for.
+    pub lineage: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -178,6 +181,7 @@ pub struct Resolved<P, C> {
     pub exclusive: bool,
     pub authority: Option<BTreeSet<String>>,
     pub narrowing: BTreeMap<String, Narrowing>,
+    pub lineage: Option<String>,
     /// What serves the entry after a force-release, with a declaration of its own.
     pub fallback: Option<Box<Self>>,
 }
@@ -209,6 +213,11 @@ impl<P: PartialEq, C: PartialEq> Resolved<P, C> {
             && self.provides == other.provides
             && self.exclusive == other.exclusive
             && self.authority == other.authority
+    }
+
+    /// Whether `other` may run in its place.
+    pub(crate) fn accepts(&self, other: &Self) -> bool {
+        self.lineage == other.lineage
     }
 }
 
@@ -519,7 +528,8 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Flattening<'_, P, C> {
         // A displaced entry that cannot run is no way back, and no reason to stop the rest.
         spec.fallback = fallback
             .and_then(|(package, config)| self.resolve(&path, &package, &config, place).ok())
-            .and_then(|(fallback, refused)| refused.is_none().then(|| Box::new(fallback)));
+            .filter(|(fallback, refused)| refused.is_none() && spec.accepts(fallback))
+            .map(|(fallback, _)| Box::new(fallback));
         self.composition.entries.push(spec);
         Ok(())
     }
@@ -537,6 +547,7 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Flattening<'_, P, C> {
             exclusive,
             authority,
             refused,
+            lineage,
         } = (self.declare)(path, package, config)?;
         let slots = |contracts: Vec<ContractKey>| {
             contracts
@@ -556,6 +567,7 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Flattening<'_, P, C> {
             exclusive,
             authority,
             narrowing: place.narrowing.clone(),
+            lineage,
             fallback: None,
         };
         Ok((spec, refused))

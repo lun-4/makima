@@ -8,7 +8,7 @@ use ukai_lua::{ComposeError, Guard, Host, NativeEntry};
 
 use crate::{
     composition::{DAEMON_ENTRIES, SPAWNER, evaluate},
-    contracts::{AUTHORITY, named},
+    contracts::{AUTHORITY, EXACT, named},
     files::{BUNDLED, Sources},
     luau::List,
 };
@@ -18,6 +18,7 @@ pub const MAKIMA_LAUNCHER: &str = "makima";
 pub const GUARD: Guard = Guard {
     contracts: AUTHORITY,
     trusted: BUNDLED,
+    exact: &EXACT,
 };
 const WORKERS: &str = "workers";
 

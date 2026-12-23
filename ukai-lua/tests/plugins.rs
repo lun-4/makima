@@ -155,6 +155,7 @@ impl Fixture {
             guard: Guard {
                 contracts: "guarded/",
                 trusted: "@bundled/",
+                exact: &["guarded/thing"],
             },
         };
         Self {
@@ -532,6 +533,38 @@ fn an_entry_without_its_grant_stays_out_and_says_so() {
     fixture.settle();
     assert_eq!(diagnostic(&fixture, "needy"), None);
     assert!(active(&mut fixture).contains(&"needy".to_owned()));
+}
+
+/// Only what the composition names, or an older source of that, serves an exact contract.
+#[test]
+fn nothing_stands_in_for_an_exact_contract() {
+    let broken = THING.replace("return {} end", "error 'no thing' end");
+    let mut fixture = Fixture::new(sources(&[
+        ("@test/guarded", GUARDED),
+        ("@bundled/thing", THING),
+        ("@test/thing", &broken),
+    ]));
+    let served = |fixture: &Fixture| {
+        let thing = ContractKey::new("guarded/thing", 1);
+        fixture.host.provider(&thing, None).is_ok()
+    };
+    let bundled = Entry::plugin("thing", Package::luau("@bundled/thing"), json!({}));
+    fixture.compose(&[bundled]);
+    assert!(served(&fixture));
+    fixture.compose(&[plugin("thing")]);
+    assert!(!served(&fixture));
+    assert!(diagnostic(&fixture, "thing").unwrap().contains("no thing"));
+
+    let mut reload = |thing: &str| {
+        let changed = sources(&[("@test/guarded", GUARDED), ("@test/thing", thing)]);
+        let entries = plan(&[plugin("thing")]);
+        fixture.host.reload(changed, |_| Ok(entries)).unwrap();
+        fixture.settle();
+        (served(&fixture), diagnostic(&fixture, "thing"))
+    };
+    assert_eq!(reload(THING), (true, None));
+    let (served, said) = reload(&broken);
+    assert!(served && said.unwrap().contains("previous source still runs"));
 }
 
 #[test]

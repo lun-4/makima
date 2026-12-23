@@ -69,6 +69,9 @@ const BROKEN_INIT: &str = "error('init is broken')";
 const PERMISSION: &str = "session/request_permission";
 const PROMPT: &str = "a question for the model";
 const ANSWER: &str = "the answer of the model";
+/// Says so once it runs, and ends when there is a file `go`.
+const WAITS: &str =
+    "touch started; for i in $(seq 6000); do [ -e go ] && break; sleep 0.01; done; echo went";
 const PHONE: &str = "phone";
 const HOME_ENV: &str = "MAKIMA_TEST_DAEMON_HOME";
 const PORT_ENV: &str = "MAKIMA_TEST_DAEMON_PORT";
@@ -553,6 +556,31 @@ impl Host {
         (session, home.provider.next_turn())
     }
 
+    /// A thread whose turn is over and that still runs a call, until there is a file `go`.
+    fn with_a_job(&self, home: &Home) -> String {
+        let (session, turn) = self.asking(home);
+        turn.call("bash", &json!({ "command": WAITS, "background": true }));
+        home.provider.next_turn().finish(ANSWER);
+        self.wait_for(&session, "a job without a turn", |state| {
+            matches!(
+                state,
+                ThreadState::Running {
+                    working: false,
+                    jobs: 1,
+                    ..
+                }
+            )
+        });
+        session
+    }
+
+    fn jobs(&self, session: &str) -> usize {
+        match self.info(session).state {
+            ThreadState::Running { jobs, .. } => jobs,
+            state => panic!("no worker: {state:?}"),
+        }
+    }
+
     fn info(&self, session: &str) -> ThreadInfo {
         let mut threads = self.threads.list().into_iter();
         threads.find(|info| info.session_id == session).unwrap()
@@ -952,6 +980,77 @@ fn idle_exit() {
     host.stop();
 }
 
+/// Nobody is there and no turn runs, but a dev server or a long build must not end for that.
+#[test]
+fn a_job_in_the_background_keeps_its_worker() {
+    let home = Home::new();
+    home.set_init(YOLO);
+    let host = Host::start(&home.place);
+    let session = host.with_a_job(&home);
+    let worker = host.pid(&session);
+    // By the end of the second one the thread with the job was looked at.
+    for _ in 0..2 {
+        let idle = host.thread(&home);
+        host.pass(IDLE_LIMIT);
+        host.wait_resting(&idle);
+    }
+    assert_eq!(host.jobs(&session), 1);
+    let listed = home.command().args(["ukai", "thread", "list"]).output();
+    let listed = String::from_utf8(listed.unwrap().stdout).unwrap();
+    assert!(listed.contains("1 job running"), "{listed}");
+
+    fs::write(home.place.project().join("go"), "").unwrap();
+    let told = home.provider.next_turn();
+    assert!(told.request.contains("went"), "{}", told.request);
+    told.finish(ANSWER);
+    host.wait_for(&session, "the end of the job", |state| {
+        matches!(
+            state,
+            ThreadState::Running {
+                working: false,
+                jobs: 0,
+                ..
+            }
+        )
+    });
+    assert_eq!(host.pid(&session), worker);
+    host.pass(IDLE_LIMIT);
+    host.wait_resting(&session);
+    host.stop();
+}
+
+/// Only a turn goes on by itself under the next daemon.
+#[test_case(false ; "with its daemon")]
+#[test_case(true ; "with its thread")]
+fn a_job_in_the_background_ends(on_request: bool) {
+    let home = Home::new();
+    home.set_init(YOLO);
+    let mut host = Host::start(&home.place);
+    let session = host.with_a_job(&home);
+    let worker = host.pid(&session);
+    if on_request {
+        let mut stop = home.command();
+        stop.args(["ukai", "thread", "stop", &session]);
+        assert!(stop.output().unwrap().status.success());
+    } else {
+        host.stop();
+        host = Host::start(&home.place);
+    }
+    assert!(!is_running(worker));
+    assert_eq!(home.place.lease(&session), None);
+    assert_eq!(host.info(&session).state, ThreadState::Resting);
+    host.prompt(&session, "how is it?");
+    let turn = home.provider.next_turn();
+    assert!(
+        turn.request.contains(RESTART_TOOL_INTERRUPTION),
+        "{}",
+        turn.request
+    );
+    turn.finish(ANSWER);
+    host.wait_idle(&session);
+    host.stop();
+}
+
 /// Without its daemon a worker stops at once, with everything that it runs.
 #[test]
 fn daemon_death() {
@@ -1205,7 +1304,7 @@ fn a_thread_that_cannot_start_says_why() {
     let home = Home::new();
     let host = Host::start_with(&home.place, NetworkAccess::None);
     let refused = host.try_thread(&home.place).unwrap_err();
-    assert!(matches!(refused, ThreadError::Spec(_)), "{refused}");
+    assert!(matches!(refused, ThreadError::Spec { .. }), "{refused}");
     host.stop();
 
     let host = Host::start(&home.place);

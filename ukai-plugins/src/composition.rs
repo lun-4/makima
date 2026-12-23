@@ -32,7 +32,8 @@ pub const DAEMON_ENTRIES: [&str; 9] = [
     "models",
     "state",
 ];
-const LUAU_ENTRIES: [&str; 3] = ["routing", "transfer-policy", "notifications"];
+const TRANSFER_POLICY: &str = "transfer-policy";
+const LUAU_ENTRIES: [&str; 3] = ["routing", TRANSFER_POLICY, "notifications"];
 pub const PROTECTED: &str = "belongs to the daemon: it can be configured, not replaced or disabled";
 pub const GRANTS_IN_INCLUDE: &str =
     "an included file returns a list of entries. Only ukai.luau itself can grant";
@@ -122,12 +123,14 @@ fn default_entries() -> Vec<Item> {
 }
 
 /// What runs while the user's composition cannot be worked out and none ran before. Nothing starts
-/// workers, since the user may have asked for a sandbox.
+/// workers and nothing permits copies, since the user may have asked for a sandbox or for a policy.
 #[must_use]
 pub fn fail_safe(reason: &str) -> Plan {
     Plan {
         entries: default_entries(),
-        refused: BTreeMap::from([(SPAWNER.to_owned(), reason.to_owned())]),
+        refused: [SPAWNER, TRANSFER_POLICY]
+            .map(|entry| (entry.to_owned(), reason.to_owned()))
+            .into(),
         ..Plan::default()
     }
 }

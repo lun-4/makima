@@ -488,7 +488,7 @@ fn thread_line(thread: &ThreadInfo, nodes: &[NodeInfo]) -> String {
             format!("copying {percent}%")
         }
         ThreadState::Resting => "resting".to_owned(),
-        ThreadState::Idle => "idle".to_owned(),
+        ThreadState::Idle => thread.jobs_only().unwrap_or_else(|| "idle".to_owned()),
         ThreadState::Working => "working".to_owned(),
         ThreadState::Waiting { .. } => "waits for you".to_owned(),
         ThreadState::Failed { reason } => format!("failed: {reason}"),

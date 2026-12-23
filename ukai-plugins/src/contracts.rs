@@ -51,7 +51,8 @@ shared! {
     pub struct Worker {
         thread: String,
         pid: u64,
-        /// Whether an agent runs a turn, or waits for the user in one.
+        /// Whether an agent runs a turn, or waits for the user in one. Without that a call may still
+        /// run in the background.
         working: bool,
     }
 }
@@ -355,6 +356,10 @@ macro_rules! methods {
         }),*]
     };
 }
+
+/// Contracts that decide what is allowed: how a worker is locked up, and which copies are made.
+/// Where the user named a package for that, nothing else does it in its place.
+pub const EXACT: [&str; 2] = ["ukai/spawner", "ukai/transfer"];
 
 const FIRST: Version = Version { major: 1, minor: 0 };
 

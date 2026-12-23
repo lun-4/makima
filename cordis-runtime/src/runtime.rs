@@ -18,6 +18,9 @@ use crate::{
 
 const LOAD_TIMED_OUT: &str = "setup did not finish before its deadline";
 const DRAIN_TIMED_OUT: &str = "a drain did not finish before its deadline";
+const OLD_SOURCE_RUNS: &str = "its previous source still runs";
+const RELEASED: &str =
+    "it was force-released, and stays idle until its source or the composition changes";
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -323,7 +326,13 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
             return Err(RuntimeError::UnknownEntry(path));
         };
         if fiber.current.spec.same_activation(&spec) && self.serves(fiber.current.instance) {
+            if let Some(fiber) = self.fibers.get_mut(&path) {
+                fiber.last_error = None;
+            }
             return Ok(());
+        }
+        if !spec.accepts(&fiber.current.spec) {
+            return self.supersede(&path, spec);
         }
         let old = fiber.current.instance;
         let previous = self
@@ -351,6 +360,19 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
             fiber.successor = Some(new);
         }
         Ok(())
+    }
+
+    /// Ends what runs in an entry before `spec` starts, with no way back to it.
+    fn supersede(&mut self, entry: &str, spec: Resolved<P, C>) -> Result<(), RuntimeError> {
+        let new = self.install(spec, None)?;
+        self.waiting.insert(new.instance);
+        let Some(fiber) = self.fibers.get_mut(entry) else {
+            return Err(RuntimeError::UnknownEntry(entry.to_owned()));
+        };
+        fiber.last_error = None;
+        let old = std::mem::replace(&mut fiber.current, new).instance;
+        self.others.insert(old, Other::leaving(entry));
+        self.retire(old)
     }
 
     fn serves(&self, instance: InstanceId) -> bool {
@@ -683,7 +705,10 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
                 fiber.current = successor;
             }
             fiber.current.previous = None;
-            fiber.last_error = None;
+            // An older source that is back does not make up for the one that failed.
+            if fiber.released || fiber.current.spec.same_activation(&fiber.wanted) {
+                fiber.last_error = None;
+            }
         }
         self.events.push(Event::Active { entry });
     }
@@ -910,7 +935,7 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
     }
 
     /// Clears a quarantined entry. It stays idle until its source or the composition changes, and
-    /// the entry it displaced serves again.
+    /// the entry it displaced serves again, if that may run in its place.
     pub fn force_release(&mut self, entry: &str) -> Result<(), RuntimeError> {
         if !self.fibers.contains_key(entry) {
             return self.release_removed(entry);
@@ -936,16 +961,10 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
             fiber.released = true;
             fiber.last_error = None;
         }
-        if idle && let Some(spec) = fallback {
-            self.others.insert(stuck, Other::leaving(entry));
-            self.retire(stuck)?;
-            let current = self.install(spec, None)?;
-            self.waiting.insert(current.instance);
-            if let Some(fiber) = self.fibers.get_mut(entry) {
-                fiber.current = current;
-            }
+        match fallback {
+            Some(spec) if idle => self.supersede(entry, spec),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// An entry that left the composition may still hold its contracts.
@@ -992,6 +1011,7 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
                     .find(|fiber| fiber.wanted.provides.contains(&slot))
                     .map(|fiber| match &fiber.last_error {
                         Some(error) => format!("'{}': {error}", fiber.wanted.path),
+                        None if fiber.released => format!("'{}': {RELEASED}", fiber.wanted.path),
                         None => format!("'{}' is not running", fiber.wanted.path),
                     })
                     .or_else(|| self.refusal(&slot)),
@@ -1030,7 +1050,7 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
                 released: fiber.released,
                 requires: fiber.wanted.requires.clone(),
                 provides: fiber.wanted.provides.clone(),
-                diagnostic: fiber.last_error.clone(),
+                diagnostic: self.diagnostic(fiber),
             }
         });
         let idle = self.composition.idle.iter().map(|idle| EntryStatus {
@@ -1050,6 +1070,16 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
         entries
     }
 
+    fn diagnostic(&self, fiber: &Fiber<P, C>) -> Option<String> {
+        let error = fiber.last_error.as_ref()?;
+        let older = !fiber.current.spec.same_activation(&fiber.wanted);
+        Some(if older && self.serves(fiber.current.instance) {
+            format!("{error}; {OLD_SOURCE_RUNS}")
+        } else {
+            error.clone()
+        })
+    }
+
     /// Instances outside the composition that hold on to their contracts, by entry.
     #[must_use]
     pub fn stuck(&self) -> BTreeSet<&str> {
@@ -1060,7 +1090,19 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
             .collect()
     }
 
-    /// The entry that an activation belongs to, also for a child.
+    /// The path of the entry that an activation belongs to, also for a child.
+    #[must_use]
+    pub fn owner(&self, activation: ActivationId) -> Option<&str> {
+        let instance = self.activations.get(&activation)?.instance;
+        self.spec_of(instance)
+            .map(|spec| spec.path.as_str())
+            .or_else(|| {
+                let other = self.others.get(&instance)?;
+                Some(other.entry.as_str())
+            })
+    }
+
+    /// How messages name what an activation runs, which tells a child from its entry.
     #[must_use]
     pub fn entry_name(&self, activation: ActivationId) -> Option<String> {
         self.activations
@@ -1071,15 +1113,8 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
     /// The limits on an activation's use of a contract, as the composition states them now.
     #[must_use]
     pub fn narrowing(&self, activation: ActivationId, contract: &str) -> Narrowing {
-        self.activations
-            .get(&activation)
-            .and_then(|live| {
-                let entry = self
-                    .spec_of(live.instance)
-                    .map(|spec| &spec.path)
-                    .or_else(|| self.others.get(&live.instance).map(|other| &other.entry))?;
-                self.fibers.get(entry)
-            })
+        self.owner(activation)
+            .and_then(|entry| self.fibers.get(entry))
             .and_then(|fiber| fiber.wanted.narrowing.get(contract).cloned())
             .unwrap_or_default()
     }
