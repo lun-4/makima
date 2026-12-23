@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 pub use makima_domain::ThinkingConfig;
 pub use makima_domain::conversation::{ConversationLink, ConversationRelation};
@@ -18,7 +18,7 @@ use serde_json::Value;
 use strum::{Display, IntoStaticStr};
 
 use crate::TokenUsage;
-use crate::image::{Fix, MAX_IMAGES, fix_for_wire};
+use crate::image::{Findings, Fix, fix_for_wire};
 use crate::model::Model;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,10 +67,8 @@ pub struct ImageSource {
     pub media_type: ImageMediaType,
     pub data: Arc<str>,
     /// What [`adapt_images_for_model`] has to do with `data` before a provider
-    /// will take it, decided at most once. It describes the payload, so it
-    /// rides with it: every clone shares one verdict, and it dies with the
-    /// pixels instead of outliving them in a side table.
-    pub(crate) verdict: Arc<OnceLock<Fix>>,
+    /// will take it, decided at most once for the same limits.
+    pub(crate) findings: Arc<Findings>,
 }
 
 /// The payload is the largest string a session holds, and a verdict can carry
@@ -126,7 +124,7 @@ impl ImageSource {
         Self {
             media_type,
             data,
-            verdict: Arc::default(),
+            findings: Arc::default(),
         }
     }
 
@@ -139,8 +137,8 @@ pub const IMAGE_OMITTED_NOTE: &str =
     "[image omitted: the current model does not support image input]";
 /// A broken payload has to leave the request, or every turn after it fails.
 pub const IMAGE_UNUSABLE_NOTE: &str = "[image omitted: the image could not be decoded]";
-/// Past [`MAX_IMAGES`] the request itself is refused, so the oldest pixels
-/// make way rather than taking the whole session down.
+/// Past the model's `max_images` the request itself is refused, so the oldest
+/// pixels make way rather than taking the whole session down.
 pub const IMAGE_EVICTED_NOTE: &str = "[image omitted: too many images in this conversation]";
 /// Stands in for the text of a message that carries only images, both in model
 /// context and in the transcript. One const so the two can never drift apart.
@@ -152,9 +150,9 @@ pub const EMPTY_RESPONSE_MARKER: &str = "(empty)";
 /// it there. For models without vision, image blocks become a text note
 /// instead of a block the API would reject, and history keeps the pixels, so
 /// switching back to a vision-capable model restores them. For the rest,
-/// oversized payloads are rewritten to fit provider limits, because one image
-/// a provider refuses would otherwise fail every later request in the session
-/// too.
+/// oversized payloads are rewritten to fit the model's limits, because one
+/// image a provider refuses would otherwise fail every later request in the
+/// session too.
 pub async fn adapt_images_for_model<'a>(
     model: &Model,
     messages: &'a [Message],
@@ -188,10 +186,10 @@ pub async fn adapt_images_for_model<'a>(
     for (m, b, source) in images {
         if !vision {
             edits.push((m, b, note(IMAGE_OMITTED_NOTE)));
-        } else if kept == MAX_IMAGES {
+        } else if kept == model.image_limits.max_images {
             edits.push((m, b, note(IMAGE_EVICTED_NOTE)));
         } else {
-            match fix_for_wire(&source).await {
+            match fix_for_wire(&source, &model.image_limits).await {
                 Fix::Keep => kept += 1,
                 Fix::Replace(source) => {
                     kept += 1;
@@ -632,11 +630,13 @@ pub struct UsageLimit {
 #[cfg(test)]
 mod tests {
 
+    use std::num::NonZeroUsize;
     use std::sync::Arc;
 
     use super::*;
     use crate::Effort;
-    use crate::model::ThinkingSupport as Support;
+    use crate::model::{ModelInfo, ThinkingSupport as Support};
+    use crate::model_tiers::ModelTiers;
     use crate::{ModelId, ModelSettings};
     use serde_json::json;
     use test_case::test_case;
@@ -820,17 +820,53 @@ mod tests {
         };
         let (width, height) = crate::image::dimensions(source);
         assert!(
-            width.max(height) <= crate::image::MAX_EDGE,
+            width.max(height) <= model.image_limits.max_image_edge,
             "{width}x{height}"
         );
     }
 
+    /// History keeps what it received, so a model with higher limits gets the
+    /// pixels a model with lower ones was not sent.
     #[test]
-    fn adapt_images_evicts_the_oldest_past_the_request_cap() {
+    fn adapt_images_starts_from_the_original_for_every_model() {
+        const RECEIVED: u32 = 3000;
+        let history = [Message {
+            content: vec![ContentBlock::Image {
+                source: ImageSource::new(
+                    ImageMediaType::Png,
+                    Arc::from(crate::image::png_base64(RECEIVED, 30)),
+                ),
+            }],
+            ..Default::default()
+        }];
+        for edge in [512, 2576, 1568] {
+            let mut model = test_model();
+            model.image_limits.max_image_edge = edge;
+            let sent = smol::block_on(adapt_images_for_model(&model, &history));
+            let ContentBlock::Image { source } = &sent[0].content[0] else {
+                panic!("an image block must stay an image block");
+            };
+            assert_eq!(crate::image::dimensions(source).0, edge);
+        }
+        let ContentBlock::Image { source } = &history[0].content[0] else {
+            panic!("history must keep its image block");
+        };
+        assert_eq!(crate::image::dimensions(source).0, RECEIVED);
+    }
+
+    #[test_case(None, 100 ; "undeclared")]
+    #[test_case(Some(1), 1 ; "single_image")]
+    #[test_case(Some(120), 120 ; "more_than_undeclared")]
+    fn adapt_images_evicts_the_oldest_past_the_request_cap(declared: Option<usize>, cap: usize) {
         const EXTRA: usize = 3;
-        let model = test_model();
-        let blocks = adapt(&model, (1..=MAX_IMAGES + EXTRA).map(png_block).collect());
-        assert_eq!(image_count(&blocks), MAX_IMAGES);
+        let info = ModelInfo {
+            supports_vision: Some(true),
+            max_images: declared.and_then(NonZeroUsize::new),
+            ..ModelInfo::id_only("test-model".into())
+        };
+        let model = Model::from_info("test", &info, &ModelTiers::default());
+        let blocks = adapt(&model, (1..=cap + EXTRA).map(png_block).collect());
+        assert_eq!(image_count(&blocks), cap);
         assert!(
             matches!(&blocks[EXTRA - 1], ContentBlock::Text { text } if text == IMAGE_EVICTED_NOTE),
             "the oldest images are the ones that make way"
@@ -841,10 +877,11 @@ mod tests {
     #[test]
     fn adapt_images_drops_what_it_cannot_read_without_spending_the_cap() {
         let model = test_model();
+        let max_images = model.image_limits.max_images;
         let mut content = vec![png_block(1), unreadable_block()];
-        content.extend((2..=MAX_IMAGES).map(png_block));
+        content.extend((2..=max_images).map(png_block));
         let blocks = adapt(&model, content);
-        assert_eq!(image_count(&blocks), MAX_IMAGES);
+        assert_eq!(image_count(&blocks), max_images);
         assert!(matches!(&blocks[1], ContentBlock::Text { text } if text == IMAGE_UNUSABLE_NOTE));
     }
 

@@ -15,11 +15,12 @@ pub mod test_util;
 pub mod tokens;
 pub(crate) mod types;
 
+pub use crate::image::ImageLimits;
 pub use error::{AUTH_FAILED_MESSAGE, AgentError};
 pub use makima_domain::{Effort, ThinkingConfig};
 pub use model::{
-    FastPricing, FastSupport, Model, ModelError, ModelInfo, ModelPricing, ModelReport,
-    ModelResolved, ModelTier, ThinkingSupport, TokenUsage, format_tokens,
+    FastPricing, FastSupport, Model, ModelDefaults, ModelError, ModelInfo, ModelPricing,
+    ModelReport, ModelResolved, ModelTier, ThinkingSupport, TokenUsage, format_tokens,
 };
 pub use model_tiers::{ModelTiers, TierOverrides};
 pub use pricing::{model_cost, settle_session};

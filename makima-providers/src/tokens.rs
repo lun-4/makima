@@ -6,43 +6,71 @@
 
 use serde_json::Value;
 
-use crate::types::{ContentBlock, Message};
+use crate::image::{ImageLimits, longest_side};
+use crate::types::{ContentBlock, ImageSource, Message};
 
 const CHARS_PER_TOKEN: usize = 4;
-/// Flat per image, because all we have is the encoded blob, and its size
-/// tracks compression rather than the tile count the provider bills. A
-/// screenshot at the sizes [`crate::adapt_images_for_model`] allows lands near
-/// this. Counting nothing understated exactly the transcripts most likely to
+/// Flat per image under [`ImageLimits::default`], because the size of the
+/// encoded blob tracks compression rather than the tile count the provider
+/// bills. A screenshot at the sizes those limits allow lands near this.
+/// Counting nothing understated exactly the transcripts most likely to
 /// overflow.
 const TOKENS_PER_IMAGE: u32 = 1_500;
 
-/// Counts message content only. The system prompt and the tool schemas, a five
-/// figure baseline on a full tool set, are not in here, so this must never
-/// replace a context size the provider measured.
-pub fn estimate_message_tokens(messages: &[Message]) -> u32 {
+/// Counts message content only, with the images as a model with {limits} is
+/// sent them. The system prompt and the tool schemas, a five figure baseline on
+/// a full tool set, are not in here, so this must never replace a context size
+/// the provider measured.
+pub fn estimate_message_tokens(messages: &[Message], limits: &ImageLimits) -> u32 {
     if messages.is_empty() {
         return 0;
     }
-    let (total_bytes, images) =
-        messages
-            .iter()
-            .flat_map(|m| &m.content)
-            .fold((0usize, 0u32), |(bytes, images), block| match block {
-                ContentBlock::Text { text } => (bytes + text.len(), images),
-                ContentBlock::ToolResult { content, .. } => (bytes + content.len(), images),
-                ContentBlock::ToolUse { input, .. } => (bytes + json_len(input), images),
-                ContentBlock::Thinking { thinking, .. } => (bytes + thinking.len(), images),
-                ContentBlock::Image { .. } => (bytes, images + 1),
-                ContentBlock::RedactedThinking { .. } => (bytes, images),
-            });
-    (total_bytes.max(CHARS_PER_TOKEN) / CHARS_PER_TOKEN) as u32 + images * TOKENS_PER_IMAGE
+    let blocks = || messages.iter().rev().flat_map(|m| m.content.iter().rev());
+    let bytes: usize = blocks()
+        .map(|block| match block {
+            ContentBlock::Text { text } => text.len(),
+            ContentBlock::ToolResult { content, .. } => content.len(),
+            ContentBlock::ToolUse { input, .. } => json_len(input),
+            ContentBlock::Thinking { thinking, .. } => thinking.len(),
+            ContentBlock::Image { .. } | ContentBlock::RedactedThinking { .. } => 0,
+        })
+        .sum();
+    // Newest first, as a request keeps them.
+    let images = blocks()
+        .filter_map(|block| match block {
+            ContentBlock::Image { source } => Some(image_tokens(source, limits)),
+            _ => None,
+        })
+        .take(limits.max_images)
+        .fold(0, u32::saturating_add);
+    ((bytes.max(CHARS_PER_TOKEN) / CHARS_PER_TOKEN) as u32).saturating_add(images)
+}
+
+/// Providers bill by area, so the flat charge scales with the square of the
+/// longest side an image is sent at. Past the default side that is the image's
+/// own while it fits, or a small icon would cost what the largest image may.
+fn image_tokens(source: &ImageSource, limits: &ImageLimits) -> u32 {
+    let flat_edge = ImageLimits::default().max_image_edge;
+    let edge = if limits.max_image_edge > flat_edge {
+        longest_side(source).clamp(flat_edge, limits.max_image_edge)
+    } else {
+        limits.max_image_edge
+    };
+    let scale = f64::from(edge) / f64::from(flat_edge);
+    (f64::from(TOKENS_PER_IMAGE) * scale * scale) as u32
 }
 
 /// [`estimate_message_tokens`] plus the system prompt and the serialized tool
 /// schemas, which a server checking `prompt + max_tokens <= context_window`
 /// counts too.
-pub fn estimate_prompt_tokens(messages: &[Message], system: &str, tools: &Value) -> u32 {
-    estimate_message_tokens(messages).saturating_add(estimate_overhead_tokens(system, tools))
+pub fn estimate_prompt_tokens(
+    messages: &[Message],
+    system: &str,
+    tools: &Value,
+    limits: &ImageLimits,
+) -> u32 {
+    estimate_message_tokens(messages, limits)
+        .saturating_add(estimate_overhead_tokens(system, tools))
 }
 
 /// The system prompt and tool schemas every request carries on top of its
@@ -117,10 +145,10 @@ impl ContextGauge {
 
     /// Messages appended since the last measurement, estimated until the next
     /// response measures them along with the rest.
-    pub fn append(&mut self, messages: &[Message]) {
+    pub fn append(&mut self, messages: &[Message], limits: &ImageLimits) {
         self.appended = self
             .appended
-            .saturating_add(estimate_message_tokens(messages));
+            .saturating_add(estimate_message_tokens(messages, limits));
     }
 
     /// Starts over from a transcript nobody has sent yet, as compaction leaves
@@ -131,19 +159,31 @@ impl ContextGauge {
     /// touch. Sized from the messages alone, a freshly compacted session reads
     /// as having a five figure baseline of room it does not have, and spends it
     /// on a provider overflow instead of the next scheduled compaction.
-    pub fn reset(&mut self, messages: &[Message], system: &str, tools: &Value) {
+    pub fn reset(
+        &mut self,
+        messages: &[Message],
+        system: &str,
+        tools: &Value,
+        limits: &ImageLimits,
+    ) {
         *self = Self {
             measured: 0,
-            appended: estimate_prompt_tokens(messages, system, tools),
+            appended: estimate_prompt_tokens(messages, system, tools, limits),
         };
     }
 
     /// A resumed session can already fill the window, and the gauge only learns
     /// the real size from a response, so without this its first request goes
     /// out unguarded.
-    pub fn seed_if_empty(&mut self, messages: &[Message], system: &str, tools: &Value) {
+    pub fn seed_if_empty(
+        &mut self,
+        messages: &[Message],
+        system: &str,
+        tools: &Value,
+        limits: &ImageLimits,
+    ) {
         if self.size() == 0 {
-            self.reset(messages, system, tools);
+            self.reset(messages, system, tools, limits);
         }
     }
 }
@@ -151,8 +191,10 @@ impl ContextGauge {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use test_case::test_case;
 
     use super::*;
+    use crate::image::png_base64;
     use crate::types::{ContentBlock, ImageMediaType, ImageSource, Role};
 
     const MEASURED: u32 = 10_000;
@@ -172,7 +214,7 @@ mod tests {
     #[test]
     fn a_measurement_replaces_the_estimate_and_later_appends_stack_on_it() {
         let mut gauge = ContextGauge::default();
-        gauge.append(&[text_message(TEXT_BYTES)]);
+        gauge.append(&[text_message(TEXT_BYTES)], &ImageLimits::default());
         assert_eq!(gauge.size(), TEXT_TOKENS);
 
         gauge.record(MEASURED);
@@ -189,7 +231,7 @@ mod tests {
             "a provider that reports no usage overwrites nothing"
         );
 
-        gauge.append(&[text_message(TEXT_BYTES)]);
+        gauge.append(&[text_message(TEXT_BYTES)], &ImageLimits::default());
         assert_eq!(gauge.size(), MEASURED + TEXT_TOKENS);
     }
 
@@ -198,7 +240,12 @@ mod tests {
     #[test]
     fn a_reset_drops_the_measurement_with_the_transcript() {
         let mut gauge = ContextGauge::restored(MEASURED);
-        gauge.reset(&[text_message(TEXT_BYTES)], "", &json!([]));
+        gauge.reset(
+            &[text_message(TEXT_BYTES)],
+            "",
+            &json!([]),
+            &ImageLimits::default(),
+        );
         assert_eq!(gauge.size(), TEXT_TOKENS);
     }
 
@@ -211,15 +258,25 @@ mod tests {
         let tools = json!([{"name": "read", "input_schema": {"path": "string"}}]);
 
         let mut bare = ContextGauge::default();
-        bare.reset(&messages, "", &json!([]));
+        bare.reset(&messages, "", &json!([]), &ImageLimits::default());
 
         let mut with_baseline = ContextGauge::default();
-        with_baseline.reset(&messages, &"s".repeat(TEXT_BYTES), &tools);
+        with_baseline.reset(
+            &messages,
+            &"s".repeat(TEXT_BYTES),
+            &tools,
+            &ImageLimits::default(),
+        );
 
         assert_eq!(bare.size(), TEXT_TOKENS);
         assert_eq!(
             with_baseline.size(),
-            estimate_prompt_tokens(&messages, &"s".repeat(TEXT_BYTES), &tools)
+            estimate_prompt_tokens(
+                &messages,
+                &"s".repeat(TEXT_BYTES),
+                &tools,
+                &ImageLimits::default()
+            )
         );
         assert!(
             with_baseline.size() > bare.size() + TEXT_TOKENS,
@@ -236,9 +293,9 @@ mod tests {
         let tools = json!([{"name": "read"}]);
 
         let mut reset = ContextGauge::restored(MEASURED);
-        reset.reset(&messages, &system, &tools);
+        reset.reset(&messages, &system, &tools, &ImageLimits::default());
         let mut seeded = ContextGauge::default();
-        seeded.seed_if_empty(&messages, &system, &tools);
+        seeded.seed_if_empty(&messages, &system, &tools, &ImageLimits::default());
 
         assert_eq!(reset.size(), seeded.size());
     }
@@ -247,10 +304,15 @@ mod tests {
     fn seeding_only_fills_an_empty_gauge() {
         let messages = [text_message(TEXT_BYTES)];
         let mut gauge = ContextGauge::default();
-        gauge.seed_if_empty(&messages, "", &json!([]));
+        gauge.seed_if_empty(&messages, "", &json!([]), &ImageLimits::default());
         assert_eq!(gauge.size(), TEXT_TOKENS);
 
-        gauge.seed_if_empty(&[text_message(TEXT_BYTES * 10)], "", &json!([]));
+        gauge.seed_if_empty(
+            &[text_message(TEXT_BYTES * 10)],
+            "",
+            &json!([]),
+            &ImageLimits::default(),
+        );
         assert_eq!(gauge.size(), TEXT_TOKENS, "a seeded gauge is not reseeded");
     }
 
@@ -258,25 +320,55 @@ mod tests {
     fn the_prompt_estimate_covers_the_system_prompt_and_the_tool_schemas() {
         let messages = [text_message(TEXT_BYTES)];
         let system = "s".repeat(TEXT_BYTES);
+        let limits = ImageLimits::default();
         assert!(
-            estimate_prompt_tokens(&messages, &system, &json!([{"name": "read"}]))
-                > estimate_message_tokens(&messages) + TEXT_TOKENS
+            estimate_prompt_tokens(&messages, &system, &json!([{"name": "read"}]), &limits)
+                > estimate_message_tokens(&messages, &limits) + TEXT_TOKENS
         );
     }
 
-    #[test]
-    fn images_are_charged_even_though_their_bytes_are_not() {
-        let with_image = [Message {
+    /// What {count} images {side} pixels wide add to the estimate.
+    fn image_charge(side: u32, count: usize, limits: &ImageLimits) -> u32 {
+        let source = ImageSource::new(ImageMediaType::Png, png_base64(side, 8).into());
+        let with_images = [Message {
             role: Role::User,
-            content: vec![ContentBlock::Image {
-                source: ImageSource::new(ImageMediaType::Png, "".into()),
-            }],
+            content: vec![ContentBlock::Image { source }; count],
             ..Default::default()
         }];
-        let empty_text = [text_message(0)];
+        estimate_message_tokens(&with_images, limits)
+            - estimate_message_tokens(&[text_message(0)], limits)
+    }
+
+    #[test_case(16 ; "icon")]
+    #[test_case(3000 ; "oversized")]
+    fn every_image_costs_the_same_on_a_model_that_declares_nothing(side: u32) {
         assert_eq!(
-            estimate_message_tokens(&with_image) - estimate_message_tokens(&empty_text),
+            image_charge(side, 1, &ImageLimits::default()),
             TOKENS_PER_IMAGE
         );
+    }
+
+    #[test_case(3136, 3136, 4 * TOKENS_PER_IMAGE ; "twice_the_default_side_is_four_times_the_area")]
+    #[test_case(3136, 16, TOKENS_PER_IMAGE ; "an_icon_costs_what_it_always_did")]
+    #[test_case(784, 3136, TOKENS_PER_IMAGE / 4 ; "half_the_default_side")]
+    fn the_charge_follows_the_side_an_image_is_sent_at(
+        max_image_edge: u32,
+        side: u32,
+        expected: u32,
+    ) {
+        let limits = ImageLimits {
+            max_image_edge,
+            ..ImageLimits::default()
+        };
+        assert_eq!(image_charge(side, 1, &limits), expected);
+    }
+
+    #[test]
+    fn only_the_images_a_request_keeps_are_charged() {
+        let limits = ImageLimits {
+            max_images: 2,
+            ..ImageLimits::default()
+        };
+        assert_eq!(image_charge(16, 5, &limits), 2 * TOKENS_PER_IMAGE);
     }
 }

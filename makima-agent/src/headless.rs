@@ -836,7 +836,7 @@ impl HeadlessBackend {
         let call = CompactionCall {
             strategy: compaction::strategy_name(config.compaction.as_deref(), &self.params.config),
             instructions: compaction::compaction_instructions(&self.params.config, instructions),
-            context_size: estimate_message_tokens(&previous.messages),
+            context_size: estimate_message_tokens(&previous.messages, &config.model.image_limits),
             context_window: Some(config.model.context_window),
             invocation: CompactionInvocation::new(
                 context.agent_id,

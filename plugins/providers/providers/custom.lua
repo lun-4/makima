@@ -35,6 +35,9 @@ local MODEL_FIELDS = {
   "supports_thinking",
   "requires_thinking",
   "supports_vision",
+  "max_image_edge",
+  "max_image_bytes",
+  "max_images",
 }
 local PRICING_FIELDS = { "input", "output", "cache_write", "cache_read" }
 local THINKING_MODES = { "off", "adaptive", table.unpack(thinking.LEVELS) }
@@ -72,7 +75,16 @@ pricing_output = 1.5
 | `discover_models` | Also list the server's models (default false) |
 | `models` | Declared models, which win over discovered metadata field by field |
 
-Model fields: `id` (required), `tier` (`weak`, `medium`, `strong` or `compaction`, default `medium`), `context_window`, `max_output_tokens`, `supports_tool_examples`, `supports_thinking`, `requires_thinking` (for APIs that refuse thinking off; raises it to minimal effort, compaction included), `thinking_fields` (how the model spells each thinking mode, see below), `supports_vision` (false turns off image input and `view_image`), and `pricing_input`, `pricing_output`, `pricing_cache_write`, `pricing_cache_read`, `pricing_fast_input`, `pricing_fast_output` in USD per 1M tokens.
+Model fields: `id` (required), `tier` (`weak`, `medium`, `strong` or `compaction`, default `medium`), `context_window`, `max_output_tokens`, `supports_tool_examples`, `supports_thinking`, `requires_thinking` (for APIs that refuse thinking off; raises it to minimal effort, compaction included), `thinking_fields` (how the model spells each thinking mode, see below), `supports_vision` (false turns off image input and `view_image`), `max_image_edge`, `max_image_bytes` and `max_images` (the images one request may carry, see below), and `pricing_input`, `pricing_output`, `pricing_cache_write`, `pricing_cache_read`, `pricing_fast_input`, `pricing_fast_output` in USD per 1M tokens.
+
+`max_image_edge` is the longest side of an image in pixels (1568 when you leave it out), `max_image_bytes` its size in bytes before base64 (3145728, or 3 MiB) and `max_images` the number of images in one request (100). Makima scales a larger image down and leaves out the oldest images past `max_images`. Only the request changes: the session keeps every image as it came, so a switch to another model starts from the original again. A local server that takes one small image at a time looks like this:
+
+```toml
+[[my-proxy.models]]
+id = "qwen-3-vl"
+max_image_edge = 1024
+max_images = 1
+```
 
 An `openai` model is sent `reasoning_effort`, plus `thinking = { type = "disabled" }` when thinking is off. When an endpoint wants something else, `thinking_fields` replaces both. Each key is a thinking mode, and its table is merged into the request body:
 

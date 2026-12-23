@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use makima_domain::conversation::{ConversationLink, ConversationRelation};
 use makima_providers::provider::{BoxFuture, Provider};
-use makima_providers::{Message, Model, ModelId, ModelSettings, estimate_overhead_tokens};
+use makima_providers::{
+    ImageLimits, Message, Model, ModelId, ModelSettings, estimate_overhead_tokens,
+};
 use makima_storage::session_state::{
     StoredForkTool, StoredToolDescriptor, StoredToolRoute, stable_digest,
 };
@@ -102,13 +104,15 @@ pub struct RequestInputs {
 }
 
 /// The model and options as they reach the provider: images become notes
-/// without vision, and options are clamped to what the model supports.
+/// without vision and are held to the model's limits with it, and options are
+/// clamped to what the model supports.
 #[derive(PartialEq, Serialize)]
 struct ProviderView {
     model: ModelId,
     context_window: u32,
     max_output_tokens: Option<u32>,
     vision: bool,
+    image_limits: ImageLimits,
     options: ModelSettings,
 }
 
@@ -274,6 +278,7 @@ impl RequestInputs {
             context_window: self.model.context_window,
             max_output_tokens: self.model.max_output_tokens,
             vision: self.model.supports_vision(),
+            image_limits: self.model.image_limits.clone(),
             options: self.model.clamp(self.options),
         }
     }
@@ -461,6 +466,10 @@ mod tests {
         model.vision = Some(false);
     }
 
+    fn lower_image_limits(model: &mut Model) {
+        model.image_limits.max_images = 1;
+    }
+
     fn drop_thinking(model: &mut Model) {
         model.thinking_support = Some(ThinkingSupport::No);
     }
@@ -478,6 +487,7 @@ mod tests {
     #[test_case(widen_window, false ; "refreshed_context_window_uses_current")]
     #[test_case(raise_output_limit, false ; "refreshed_output_limit_uses_current")]
     #[test_case(drop_vision, false ; "refreshed_vision_uses_current")]
+    #[test_case(lower_image_limits, false ; "refreshed_image_limits_use_current")]
     #[test_case(drop_thinking, false ; "refreshed_thinking_support_uses_current")]
     fn fork_reuses_baseline_only_for_same_model(refresh: fn(&mut Model), exact: bool) {
         smol::block_on(async {

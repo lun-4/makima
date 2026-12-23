@@ -1316,12 +1316,20 @@ an id another plugin already owns fails and names both plugins.
   `context_window`, `max_output_tokens`, `pricing`, `pricing_schedule`
   (`{ windows = { { start, end } }, weekdays_only?, multiplier }`, whole
   UTC hours that scale `pricing` by `multiplier`), `supports_thinking`,
-  `requires_thinking`, `supports_vision`, `supports_fast`,
+  `requires_thinking`, `supports_vision`, `max_image_edge` (the longest
+  side of an image, in pixels), `max_image_bytes` (its size before
+  base64), `max_images` (images in one request), `supports_fast`,
   `supports_tool_examples`, `tier`, `free` (offered at no charge, marked
   in the model picker) and `provider_data`. The first descriptor with a
   tier is that tier's default. `supports_fast` may be `"pending"` while
   the provider cannot tell before its discovery answers: a saved or typed
   `/fast` then waits for the model prepared after discovery.
+  `defaults` (table) Optional. `max_image_edge`, `max_image_bytes` and
+  `max_images` for every model whose descriptor leaves them out. What
+  neither declares is 1568 pixels, 3 MiB and 100 images. The host shrinks
+  an image over the limits and leaves out the oldest images past
+  `max_images`, in the request alone: the session keeps every image as it
+  came, so another model gets its own limits from the original.
   `prepare` (function) Required. `prepare(ctx, model, config)` returns an
   instance for one model descriptor, optionally followed by an adjusted
   descriptor with the same id, or nil plus an error. `config` is the
@@ -5015,12 +5023,13 @@ an error.
 
 
 **Returns:** (`table|nil`, `string|nil`) The model: `{provider, id, tier,
-  thinking_support, vision, fast_support, tool_examples, pricing,
-  pricing_schedule, context_window, max_output_tokens, free}`, or nil and
-  an error. `thinking_support` is `"no"`, `"yes"` or `"required"`;
-  `fast_support` is a boolean or `"pending"`. Fields the provider leaves
-  unknown are nil. `pricing` is `{input, output, cache_write, cache_read,
-  fast}` in USD per million tokens.
+  thinking_support, vision, max_image_edge, max_image_bytes, max_images,
+  fast_support, tool_examples, pricing, pricing_schedule, context_window,
+  max_output_tokens, free}`, or nil and an error. `thinking_support` is
+  `"no"`, `"yes"` or `"required"`; `fast_support` is a boolean or
+  `"pending"`. Fields the provider leaves unknown are nil. `pricing` is
+  `{input, output, cache_write, cache_read, fast}` in USD per million
+  tokens.
 
 **Example:**
 
