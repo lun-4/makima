@@ -16,20 +16,18 @@ use makima_protocol::input::{
 };
 use makima_protocol::login::{LoginNews, LoginNewsParams, LoginParams};
 use makima_protocol::method::{
-    ASIDE, ASIDE_CANCEL, COMMANDS_COMPLETE, COMMANDS_RUN, JOURNAL_REPLAY, LOGIN, PLAN_APPROVE,
-    SESSION_HOLD, SHELL_RUN, TOOL_BUF_RESYNC,
+    ASIDE, ASIDE_CANCEL, COMMANDS_COMPLETE, COMMANDS_RUN, JOURNAL_REPLAY, LOGIN, Method,
+    PLAN_APPROVE, RequestMethod, SESSION_HOLD, SHELL_RUN, TOOL_BUF_RESYNC,
 };
 use makima_protocol::plan::{ApproveParams, Approved};
 use makima_protocol::rpc::{CodecError, Message, Request, RequestId, Response, RpcError};
 use makima_protocol::subscribe::{SessionParams, SubscribeResult};
 use makima_protocol::tool::ToolBufResync;
-use serde::Serialize;
 use serde_json::{Value, to_value};
 
 use super::convert::input::wire_prompt;
 use super::encode_notification;
 
-/// What the user sends an agent.
 pub struct Prompt {
     pub agent: AgentId,
     /// Refuses the prompt when another activation of the agent took over.
@@ -106,19 +104,15 @@ enum Expects {
 }
 
 impl SessionCall {
-    pub(super) fn notify(
-        method: &'static str,
-        params: &impl Serialize,
-    ) -> Result<Self, CodecError> {
-        Self::new(method, params, Expects::Nothing)
+    pub(super) fn notify<M: Method>(params: &M::Params) -> Result<Self, CodecError> {
+        Self::new::<M>(params, Expects::Nothing)
     }
 
-    pub(super) fn request(
-        method: &'static str,
-        params: &impl Serialize,
+    pub(super) fn request<M: RequestMethod>(
+        params: &M::Params,
         reply: Reply<Value>,
     ) -> Result<Self, CodecError> {
-        Self::new(method, params, Expects::Answer(reply))
+        Self::new::<M>(params, Expects::Answer(reply))
     }
 
     pub(super) fn prompt(
@@ -127,7 +121,7 @@ impl SessionCall {
         reply: Reply<Admission>,
     ) -> Result<Self, CodecError> {
         let params = wire_prompt(session_id, prompt);
-        Self::new(SESSION_PROMPT, &params, Expects::Admission(reply))
+        Self::new::<SESSION_PROMPT>(&params, Expects::Admission(reply))
     }
 
     pub(super) fn cancel(
@@ -143,7 +137,7 @@ impl SessionCall {
                 displayed,
             },
         };
-        Self::new(SESSION_CANCEL, &params, Expects::Cancelled(agent, reply))
+        Self::new::<SESSION_CANCEL>(&params, Expects::Cancelled(agent, reply))
     }
 
     /// What comes of the question goes to {news}.
@@ -157,7 +151,7 @@ impl SessionCall {
             news,
             taken,
         };
-        Self::new(ASIDE, params, expects)
+        Self::new::<ASIDE>(params, expects)
     }
 
     pub(super) fn login(
@@ -165,7 +159,7 @@ impl SessionCall {
         news: flume::Sender<LoginNews>,
     ) -> Result<Self, CodecError> {
         let login = params.login;
-        Self::new(LOGIN, params, Expects::Login { login, news })
+        Self::new::<LOGIN>(params, Expects::Login { login, news })
     }
 
     pub(super) fn complete(
@@ -177,37 +171,29 @@ impl SessionCall {
             question: params.question,
             updates,
         };
-        Self::new(COMMANDS_COMPLETE, params, expects)
+        Self::new::<COMMANDS_COMPLETE>(params, expects)
     }
 
     pub(super) fn run_command(params: &CommandRunParams) -> Result<Self, CodecError> {
-        Self::new(COMMANDS_RUN, params, Expects::Command)
+        Self::new::<COMMANDS_RUN>(params, Expects::Command)
     }
 
     pub(super) fn approve(params: &ApproveParams) -> Result<Self, CodecError> {
-        Self::new(PLAN_APPROVE, params, Expects::Approval(params.approval))
+        Self::new::<PLAN_APPROVE>(params, Expects::Approval(params.approval))
     }
 
     pub(super) fn resync(params: &ToolBufResync) -> Result<Self, CodecError> {
-        Self::notify(TOOL_BUF_RESYNC, params)
+        Self::notify::<TOOL_BUF_RESYNC>(params)
     }
 
     /// Asks for the whole journal again.
     pub(super) fn replay(session_id: String) -> Result<Self, CodecError> {
-        Self::new(
-            JOURNAL_REPLAY,
-            &SessionParams { session_id },
-            Expects::Replay,
-        )
+        Self::new::<JOURNAL_REPLAY>(&SessionParams { session_id }, Expects::Replay)
     }
 
-    fn new(
-        method: &'static str,
-        params: &impl Serialize,
-        expects: Expects,
-    ) -> Result<Self, CodecError> {
+    fn new<M: Method>(params: &M::Params, expects: Expects) -> Result<Self, CodecError> {
         Ok(Self {
-            method,
+            method: M::NAME,
             params: to_value(params)?,
             expects,
         })
@@ -242,7 +228,6 @@ pub(super) struct LostCalls {
     pub(super) shells: HashSet<String>,
 }
 
-/// A call as it goes to the worker.
 pub(super) struct Outgoing {
     pub(super) line: String,
     /// A response will come.
@@ -314,7 +299,6 @@ impl OpenCalls {
         })
     }
 
-    /// Drops every call that waits.
     pub(super) fn lose(&mut self) -> LostCalls {
         let lost = mem::replace(
             self,
@@ -371,7 +355,7 @@ impl OpenCalls {
             self.asides.remove(&aside);
         }
         (!over && !read)
-            .then(|| SessionCall::notify(ASIDE_CANCEL, &AsideCancel { session_id, aside }))
+            .then(|| SessionCall::notify::<ASIDE_CANCEL>(&AsideCancel { session_id, aside }))
             .transpose()
     }
 

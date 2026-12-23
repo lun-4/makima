@@ -28,9 +28,8 @@ use makima_commands::CommandError;
 use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
 use makima_domain::{ModelId, ModelSelectionPatch};
-use makima_protocol::acp::{SESSION_CANCEL, SESSION_PROMPT};
 use makima_protocol::aside::{AsideNews, AsideParams};
-use makima_protocol::ask::{AnswerKey, Answered, Withdrawn};
+use makima_protocol::ask::{AnswerKey, Withdrawn};
 use makima_protocol::buffer::{BufferSnapshot, BufferUpdate};
 use makima_protocol::command::{
     CommandNewsParams, CommandRunParams, CompleteParams, CompletionEvent, CompletionEventParams,
@@ -47,15 +46,15 @@ use makima_protocol::input::{
 };
 use makima_protocol::login::{LoginAnswer, LoginNews, LoginParams};
 use makima_protocol::method::{
-    ANSWERED, ASIDE, ASIDE_CANCEL, ASIDE_NEWS, ASK_WITHDRAWN, COMMANDS_COMPLETE,
-    COMMANDS_COMPLETE_EVENT, COMMANDS_COMPLETE_UPDATE, COMMANDS_FRONTEND, COMMANDS_NEWS,
-    COMMANDS_RUN, JOURNAL, JOURNAL_REPLAY, JOURNAL_SAVED, JOURNAL_START, LOGIN, LOGIN_ANSWER,
-    LOGIN_CANCEL, LOGIN_NEWS, MODELS_ASSIGN, MODELS_CAPABILITIES, MODELS_LIST, PLAN_APPROVE,
-    PLAN_APPROVE_CANCEL, PLAN_READ, QUEUE_LIST, QUEUE_REMOVE, REWIND, REWIND_CANCEL, REWIND_COMMIT,
-    SESSION_ADMITTED, SESSION_BACKGROUND, SESSION_CANCELLED, SESSION_COMPACT, SESSION_CONFIG,
-    SESSION_CONFIGURE, SESSION_DRAFT, SESSION_EVENT, SESSION_HOLD, SESSION_INPUT,
+    ANSWERED, ASIDE_NEWS, ASK_WITHDRAWN, COMMANDS_COMPLETE_EVENT, COMMANDS_COMPLETE_UPDATE,
+    COMMANDS_FRONTEND, COMMANDS_NEWS, JOURNAL, JOURNAL_REPLAY, JOURNAL_SAVED, JOURNAL_START,
+    LOGIN_ANSWER, LOGIN_CANCEL, LOGIN_NEWS, MODELS_ASSIGN, MODELS_CAPABILITIES, MODELS_LIST,
+    Method, PLAN_APPROVE_CANCEL, PLAN_READ, QUEUE_REMOVE, REWIND, REWIND_CANCEL, REWIND_COMMIT,
+    RequestMethod, SESSION_ADMITTED, SESSION_BACKGROUND, SESSION_CANCELLED, SESSION_COMPACT,
+    SESSION_CONFIG, SESSION_CONFIGURE, SESSION_DRAFT, SESSION_EVENT, SESSION_HOLD, SESSION_INPUT,
     SESSION_INTERRUPTED, SESSION_PLAN, SESSION_ROOT, SESSION_STATE, SESSION_SYNC, SESSION_TITLE,
     SESSION_WAKE, SHELL_CANCEL, SHELL_NEWS, SHELL_RUN, TOOL_BUF, TOOL_BUF_RESYNC, TOOL_HEADERS,
+    notice, read,
 };
 use makima_protocol::model::{AssignTierParams, CapabilitiesParams, TierAssignment};
 use makima_protocol::plan::{
@@ -79,8 +78,6 @@ use makima_protocol::tool::{
     ToolBufResync, ToolBufUpdate, ToolHeader, ToolHeaders, ToolHeadersParams, ToolPart,
 };
 use makima_providers::{ModelCapabilities, ModelTier};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use serde_json::{Value, from_value};
 use smol::Timer;
@@ -382,8 +379,7 @@ impl SessionStream {
             },
             Message::Notification(notification) => {
                 let told = match notification.method.as_str() {
-                    TOOL_BUF_RESYNC => from_value(notification.params)
-                        .map_err(CodecError::from)
+                    TOOL_BUF_RESYNC => read::<TOOL_BUF_RESYNC>(notification.params)
                         .and_then(|resync| self.resync(resync)),
                     _ => self.with_input(|input, told| input.notify(notification, told)),
                 };
@@ -444,7 +440,6 @@ impl SessionStream {
         Ok(())
     }
 
-    /// Sends everything that happened so far.
     fn catch_up(&mut self) -> Result<(), CodecError> {
         while let Some(envelope) = self.next_envelope() {
             self.push_envelope(envelope)?;
@@ -567,15 +562,13 @@ impl SessionStream {
             }
         };
         let subagent = subagent.map(|subagent| self.subagent_entry(subagent));
-        self.ready.push_back(encode_notification(
-            SESSION_EVENT,
-            &SessionEventParams {
+        self.ready
+            .push_back(notice::<SESSION_EVENT>(&SessionEventParams {
                 session_id: self.session_id.clone(),
                 event,
                 work: identity.map(wire_work),
                 subagent,
-            },
-        )?);
+            })?);
         Ok(())
     }
 
@@ -589,13 +582,11 @@ impl SessionStream {
         }
         if let Some(news) = root_news(event)? {
             self.push_changes()?;
-            self.ready.push_back(encode_notification(
-                SESSION_ROOT,
-                &RootNewsParams {
+            self.ready
+                .push_back(notice::<SESSION_ROOT>(&RootNewsParams {
                     session_id: self.session_id.clone(),
                     news,
-                },
-            )?);
+                })?);
         }
         Ok(())
     }
@@ -615,15 +606,13 @@ impl SessionStream {
         if !self.input.root_is_free() {
             return Ok(());
         }
-        self.ready.push_back(encode_notification(
-            SESSION_EVENT,
-            &SessionEventParams {
+        self.ready
+            .push_back(notice::<SESSION_EVENT>(&SessionEventParams {
                 session_id: self.session_id.clone(),
                 event: SessionEvent::QueueSettled,
                 work: Some(wire_work(settled)),
                 subagent: None,
-            },
-        )?);
+            })?);
         Ok(())
     }
 
@@ -654,16 +643,13 @@ impl SessionStream {
 
     fn push_update(&mut self, key: &BufKey, update: BufferUpdate) -> Result<(), CodecError> {
         let (agent, id) = key.clone();
-        self.ready.push_back(encode_notification(
-            TOOL_BUF,
-            &ToolBufUpdate {
-                session_id: self.session_id.clone(),
-                id,
-                agent,
-                part: ToolPart::Body,
-                update,
-            },
-        )?);
+        self.ready.push_back(notice::<TOOL_BUF>(&ToolBufUpdate {
+            session_id: self.session_id.clone(),
+            id,
+            agent,
+            part: ToolPart::Body,
+            update,
+        })?);
         Ok(())
     }
 }
@@ -727,13 +713,10 @@ fn merge_delta(envelope: &mut Envelope, next: Envelope) -> Option<Envelope> {
 fn encode_journal(session_id: &str, message: JournalMessage) -> Result<Option<String>, CodecError> {
     let session_id = session_id.to_owned();
     Ok(Some(match message {
-        JournalMessage::Start { after_ord } => encode_notification(
-            JOURNAL_START,
-            &JournalStart {
-                session_id,
-                after_ord,
-            },
-        )?,
+        JournalMessage::Start { after_ord } => notice::<JOURNAL_START>(&JournalStart {
+            session_id,
+            after_ord,
+        })?,
         JournalMessage::Stored { ord, record } => encode_notification(
             JOURNAL,
             &JournalEvent {
@@ -753,7 +736,7 @@ fn encode_journal(session_id: &str, message: JournalMessage) -> Result<Option<St
             },
         )?,
         JournalMessage::Saved { ord } => {
-            encode_notification(JOURNAL_SAVED, &JournalSaved { session_id, ord })?
+            notice::<JOURNAL_SAVED>(&JournalSaved { session_id, ord })?
         }
         JournalMessage::CaughtUp(_) => return Ok(None),
     }))
@@ -791,7 +774,6 @@ impl<T> CallBufs<T> {
         self.bufs.insert(key, CallBuf { buf, moved: false });
     }
 
-    /// Follows what {event} of {agent} says about its calls.
     fn observe(&mut self, agent: Option<AgentId>, event: &AgentEvent) {
         match event {
             AgentEvent::ToolDone(done) | AgentEvent::BackgroundDone(done) => {
@@ -1254,7 +1236,6 @@ impl SessionReceiver {
         Ok(())
     }
 
-    /// The worker asks the user something.
     pub(super) fn asked(&mut self, request: Request) -> Result<(), RpcError> {
         // The new stream asks again.
         if !self.started {
@@ -1268,7 +1249,7 @@ impl SessionReceiver {
             let FrontendParams {
                 session_id: _,
                 request,
-            } = from_value(params).map_err(|error| invalid(error.to_string()))?;
+            } = read::<COMMANDS_FRONTEND>(params).map_err(|error| invalid(error.to_string()))?;
             self.command(CommandEvent::Frontend(id, request));
             return Ok(());
         }
@@ -1348,29 +1329,29 @@ impl SessionReceiver {
             return Ok(None);
         }
         match method {
-            JOURNAL_START => return Ok(self.start(from_value(params)?)),
-            JOURNAL => return Ok(self.record(from_value(params)?)),
-            JOURNAL_SAVED => return Ok(self.saved(&from_value(params)?)),
-            SESSION_EVENT => self.event(from_value(params)?)?,
-            SESSION_ROOT => self.root(from_value(params)?)?,
+            JOURNAL_START => return Ok(self.start(read::<JOURNAL_START>(params)?)),
+            JOURNAL => return Ok(self.record(read::<JOURNAL>(params)?)),
+            JOURNAL_SAVED => return Ok(self.saved(&read::<JOURNAL_SAVED>(params)?)),
+            SESSION_EVENT => self.event(read::<SESSION_EVENT>(params)?)?,
+            SESSION_ROOT => self.root(read::<SESSION_ROOT>(params)?)?,
             TOOL_BUF => {
                 return self
-                    .buffer(from_value(params)?)
+                    .buffer(read::<TOOL_BUF>(params)?)
                     .map(|resync| SessionCall::resync(&resync))
                     .transpose();
             }
-            SESSION_INPUT => self.input(from_value(params)?),
-            SESSION_CONFIG => self.config(from_value(params)?),
-            SESSION_STATE => self.state(from_value(params)?),
+            SESSION_INPUT => self.input(read::<SESSION_INPUT>(params)?),
+            SESSION_CONFIG => self.config(read::<SESSION_CONFIG>(params)?),
+            SESSION_STATE => self.state(read::<SESSION_STATE>(params)?),
             MODELS_LIST => {
                 *self.mirror.models.lock_unpoisoned() =
-                    Some(Arc::new(model_listing(from_value(params)?)));
+                    Some(Arc::new(model_listing(read::<MODELS_LIST>(params)?)));
                 self.wake();
             }
-            SESSION_ADMITTED => self.calls.admitted(from_value(params)?),
-            SESSION_CANCELLED => self.calls.cancelled(from_value(params)?),
+            SESSION_ADMITTED => self.calls.admitted(read::<SESSION_ADMITTED>(params)?),
+            SESSION_CANCELLED => self.calls.cancelled(read::<SESSION_CANCELLED>(params)?),
             SHELL_NEWS => {
-                let news: ShellNewsParams = from_value(params)?;
+                let news = read::<SHELL_NEWS>(params)?;
                 self.calls.shell(&news);
                 let _ = self.shell.send(news);
             }
@@ -1378,18 +1359,20 @@ impl SessionReceiver {
                 let CommandNewsParams {
                     session_id: _,
                     news,
-                } = from_value(params)?;
+                } = read::<COMMANDS_NEWS>(params)?;
                 self.command(CommandEvent::News(news));
             }
-            ASIDE_NEWS => return self.calls.aside(from_value(params)?),
-            LOGIN_NEWS => self.calls.login(from_value(params)?),
-            COMMANDS_COMPLETE_UPDATE => self.calls.completed(from_value(params)?),
+            ASIDE_NEWS => return self.calls.aside(read::<ASIDE_NEWS>(params)?),
+            LOGIN_NEWS => self.calls.login(read::<LOGIN_NEWS>(params)?),
+            COMMANDS_COMPLETE_UPDATE => self
+                .calls
+                .completed(read::<COMMANDS_COMPLETE_UPDATE>(params)?),
             ANSWERED => {
-                let answered: Answered = from_value(params)?;
+                let answered = read::<ANSWERED>(params)?;
                 self.close(answered.ask, AskNews::Answered(answered));
             }
             ASK_WITHDRAWN => {
-                let Withdrawn { session_id: _, ask } = from_value(params)?;
+                let Withdrawn { session_id: _, ask } = read::<ASK_WITHDRAWN>(params)?;
                 self.close(ask, AskNews::Withdrawn(ask));
             }
             _ => tracing::warn!(%method, "unknown session notification"),
@@ -1398,79 +1381,12 @@ impl SessionReceiver {
     }
 }
 
-pub(super) fn is_session_method(method: &str) -> bool {
-    matches!(
-        method,
-        JOURNAL_START
-            | JOURNAL
-            | JOURNAL_SAVED
-            | SESSION_EVENT
-            | SESSION_ROOT
-            | SESSION_INPUT
-            | SESSION_CONFIG
-            | SESSION_STATE
-            | SESSION_ADMITTED
-            | SESSION_CANCELLED
-            | SHELL_NEWS
-            | ASIDE_NEWS
-            | COMMANDS_NEWS
-            | LOGIN_NEWS
-            | MODELS_LIST
-            | COMMANDS_COMPLETE_UPDATE
-            | TOOL_BUF
-            | ANSWERED
-            | ASK_WITHDRAWN
-    )
-}
-
 /// ACP's own methods spell it their way.
 pub(super) fn named_session(params: &Value) -> Option<&str> {
     params
         .get("session_id")
         .or_else(|| params.get("sessionId"))?
         .as_str()
-}
-
-/// What the stream of a session performs for its client.
-pub(super) fn is_session_call(method: &str) -> bool {
-    matches!(
-        method,
-        JOURNAL_REPLAY
-            | SESSION_SYNC
-            | SESSION_PROMPT
-            | SESSION_CANCEL
-            | SESSION_COMPACT
-            | SESSION_BACKGROUND
-            | SESSION_WAKE
-            | SESSION_DRAFT
-            | SESSION_TITLE
-            | SHELL_RUN
-            | SHELL_CANCEL
-            | QUEUE_LIST
-            | QUEUE_REMOVE
-            | TOOL_BUF_RESYNC
-            | SESSION_CONFIGURE
-            | SESSION_PLAN
-            | PLAN_READ
-            | PLAN_APPROVE
-            | PLAN_APPROVE_CANCEL
-            | SESSION_INTERRUPTED
-            | SESSION_HOLD
-            | REWIND
-            | REWIND_COMMIT
-            | REWIND_CANCEL
-            | ASIDE
-            | ASIDE_CANCEL
-            | COMMANDS_RUN
-            | LOGIN
-            | LOGIN_ANSWER
-            | LOGIN_CANCEL
-            | MODELS_ASSIGN
-            | MODELS_CAPABILITIES
-            | TOOL_HEADERS
-            | COMMANDS_COMPLETE
-            | COMMANDS_COMPLETE_EVENT
-    )
 }
 
 /// The client's end of a login. Dropping it cancels the login.
@@ -1494,7 +1410,7 @@ impl LoginTalk {
             question,
             answer,
         };
-        self.client.tell(LOGIN_ANSWER, &params);
+        self.client.tell::<LOGIN_ANSWER>(&params);
     }
 }
 
@@ -1504,7 +1420,7 @@ impl Drop for LoginTalk {
             session_id: self.client.0.session_id.clone(),
             login: self.login,
         };
-        self.client.tell(LOGIN_CANCEL, &params);
+        self.client.tell::<LOGIN_CANCEL>(&params);
     }
 }
 
@@ -1960,10 +1876,9 @@ impl SessionClient {
             session_id: self.0.session_id.clone(),
             ids,
         };
-        let answer = self.request(TOOL_HEADERS, &params);
-        let client = self.clone();
+        let answer = self.request::<TOOL_HEADERS>(&params);
         async move {
-            let ToolHeaders { headers } = client.answered(answer).await?;
+            let ToolHeaders { headers } = answer.await?;
             Ok(headers)
         }
     }
@@ -1977,7 +1892,7 @@ impl SessionClient {
             session_id: self.0.session_id.clone(),
             ids: Some(ids),
         };
-        self.ask_for(TOOL_HEADERS, &params, |ToolHeaders { headers }| headers)
+        self.ask_for::<TOOL_HEADERS, _>(&params, |ToolHeaders { headers }| headers)
     }
 
     pub fn session_id(&self) -> &str {
@@ -2006,13 +1921,13 @@ impl SessionClient {
     /// What an earlier process left unfinished, as the worker counts it.
     pub fn interrupted(&self) -> Result<Interrupted, Unanswered<Interrupted>> {
         let session_id = self.0.session_id.clone();
-        self.ask(SESSION_INTERRUPTED, &SessionParams { session_id })
+        self.ask::<SESSION_INTERRUPTED>(&SessionParams { session_id })
     }
 
     /// Whether this client keeps tools from going on once the root is idle.
     pub fn hold(&self, held: bool) {
         let session_id = self.0.session_id.clone();
-        self.tell(SESSION_HOLD, &HoldParams { session_id, held });
+        self.tell::<SESSION_HOLD>(&HoldParams { session_id, held });
     }
 
     /// Makes {change} to {agent}'s plan at {path}. Once answered, the projection
@@ -2023,15 +1938,12 @@ impl SessionClient {
         path: &Path,
         change: PlanChange,
     ) -> Result<(), Unanswered<()>> {
-        self.ask(
-            SESSION_PLAN,
-            &PlanParams {
-                session_id: self.0.session_id.clone(),
-                agent,
-                path: path.to_string_lossy().into_owned(),
-                change,
-            },
-        )
+        self.ask::<SESSION_PLAN>(&PlanParams {
+            session_id: self.0.session_id.clone(),
+            agent,
+            path: path.to_string_lossy().into_owned(),
+            change,
+        })
     }
 
     /// Runs what the user typed on {target}, or on no agent. What comes of it
@@ -2092,8 +2004,7 @@ impl SessionClient {
             session_id: self.0.session_id.clone(),
             agent,
         };
-        let answer = self.request(PLAN_READ, &params);
-        self.clone().answered(answer)
+        self.request::<PLAN_READ>(&params)
     }
 
     /// Has {agent} implement its plan. What comes of it is
@@ -2122,13 +2033,10 @@ impl SessionClient {
     /// The approval still reports what came of it.
     pub fn cancel_approval(&self, approval: u64) {
         let session_id = self.0.session_id.clone();
-        self.tell(
-            PLAN_APPROVE_CANCEL,
-            &ApproveCancel {
-                session_id,
-                approval,
-            },
-        );
+        self.tell::<PLAN_APPROVE_CANCEL>(&ApproveCancel {
+            session_id,
+            approval,
+        });
     }
 
     /// Hands {prompt} to the worker, which takes it or says why not.
@@ -2172,7 +2080,7 @@ impl SessionClient {
             agent,
             id: entry,
         };
-        self.ask(QUEUE_REMOVE, &params)
+        self.ask::<QUEUE_REMOVE>(&params)
             .inspect_err(|error| tracing::warn!(?error, "queued input was not removed"))
             .ok()
             .and_then(|QueueRemoveResult { removed }| removed)
@@ -2184,15 +2092,12 @@ impl SessionClient {
         incarnation: AgentIncarnation,
         instructions: Option<String>,
     ) -> Result<(), Unanswered<()>> {
-        self.ask(
-            SESSION_COMPACT,
-            &CompactParams {
-                session_id: self.0.session_id.clone(),
-                agent: incarnation.agent_id,
-                incarnation: Some(wire_incarnation(incarnation)),
-                instructions,
-            },
-        )
+        self.ask::<SESSION_COMPACT>(&CompactParams {
+            session_id: self.0.session_id.clone(),
+            agent: incarnation.agent_id,
+            incarnation: Some(wire_incarnation(incarnation)),
+            instructions,
+        })
     }
 
     /// Moves the call that started last to the background, and answers its id.
@@ -2201,7 +2106,7 @@ impl SessionClient {
             session_id: self.0.session_id.clone(),
             agent,
         };
-        self.ask_for(SESSION_BACKGROUND, &params, |BackgroundResult { id }| id)
+        self.ask_for::<SESSION_BACKGROUND, _>(&params, |BackgroundResult { id }| id)
     }
 
     /// Resolves once {agent} takes input again.
@@ -2213,8 +2118,7 @@ impl SessionClient {
             session_id: self.0.session_id.clone(),
             agent,
         };
-        let answer = self.request(SESSION_WAKE, &params);
-        self.clone().answered(answer)
+        self.request::<SESSION_WAKE>(&params)
     }
 
     /// Changes what {agent} runs with, as long as {incarnation} runs. Its place
@@ -2232,8 +2136,7 @@ impl SessionClient {
             incarnation: incarnation.map(wire_incarnation),
             change,
         };
-        let answer = self.request(SESSION_CONFIGURE, &params);
-        self.clone().answered(answer)
+        self.request::<SESSION_CONFIGURE>(&params)
     }
 
     /// Keeps {agent} idle and offers where its conversation can go back to.
@@ -2250,7 +2153,7 @@ impl SessionClient {
             targets,
             open: true,
         };
-        self.ask_for(REWIND, &params, offer)
+        self.ask_for::<REWIND, _>(&params, offer)
     }
 
     /// Asks {agent} next to its conversation, as long as {incarnation} runs. A
@@ -2319,7 +2222,7 @@ impl SessionClient {
             completion,
             event,
         };
-        self.tell(COMMANDS_COMPLETE_EVENT, &params);
+        self.tell::<COMMANDS_COMPLETE_EVENT>(&params);
     }
 
     /// Has the user log in with a provider of their choice.
@@ -2349,7 +2252,7 @@ impl SessionClient {
             session_id: self.0.session_id.clone(),
             model,
         };
-        CapabilitiesAnswer(self.request(MODELS_CAPABILITIES, &params))
+        CapabilitiesAnswer(self.send_request::<MODELS_CAPABILITIES>(&params))
     }
 
     /// `None` while there is no answer. An error leaves nothing to know.
@@ -2374,51 +2277,52 @@ impl SessionClient {
             },
             assigned,
         };
-        self.tell(MODELS_ASSIGN, &params);
+        self.tell::<MODELS_ASSIGN>(&params);
     }
 
-    fn request(
+    fn send_request<M: RequestMethod>(
         &self,
-        method: &'static str,
-        params: &impl Serialize,
+        params: &M::Params,
     ) -> flume::Receiver<Result<Value, String>> {
         let (reply, answer) = flume::bounded(1);
-        self.call(SessionCall::request(method, params, reply));
+        self.call(SessionCall::request::<M>(params, reply));
         answer
     }
 
-    /// Resolves with {answer}, after everything that led to it.
-    async fn answered<T: DeserializeOwned>(
-        self,
-        answer: flume::Receiver<Result<Value, String>>,
-    ) -> Result<T, String> {
-        let value = or(async { answer.recv_async().await.ok() }, async {
-            self.drive_on().await;
-            None
-        })
-        .await
-        .unwrap_or_else(|| Err(WORKER_GONE.into()))?;
-        from_value(value).map_err(|error| error.to_string())
+    /// Sends the request at once, and resolves with its answer after everything
+    /// that led to it.
+    fn request<M: RequestMethod>(
+        &self,
+        params: &M::Params,
+    ) -> impl Future<Output = Result<M::Result, String>> + Send + 'static + use<M> {
+        let answer = self.send_request::<M>(params);
+        let client = self.clone();
+        async move {
+            let value = or(async { answer.recv_async().await.ok() }, async {
+                client.drive_on().await;
+                None
+            })
+            .await
+            .unwrap_or_else(|| Err(WORKER_GONE.into()))?;
+            from_value(value).map_err(|error| error.to_string())
+        }
     }
 
     /// Runs {command} for the user where {agent} works. What it prints comes
     /// as news under {id}.
     pub fn run_shell(&self, agent: AgentId, id: String, command: String, visible: bool) {
-        self.tell(
-            SHELL_RUN,
-            &ShellParams {
-                session_id: self.0.session_id.clone(),
-                agent,
-                id,
-                command,
-                visible,
-            },
-        );
+        self.tell::<SHELL_RUN>(&ShellParams {
+            session_id: self.0.session_id.clone(),
+            agent,
+            id,
+            command,
+            visible,
+        });
     }
 
     pub fn cancel_shell(&self, id: String) {
         let session_id = self.0.session_id.clone();
-        self.tell(SHELL_CANCEL, &ShellCancel { session_id, id });
+        self.tell::<SHELL_CANCEL>(&ShellCancel { session_id, id });
     }
 
     /// {images} is `None` for those that were given to the draft {id} last.
@@ -2429,13 +2333,13 @@ impl SessionClient {
             draft,
             images,
         };
-        self.tell(SESSION_DRAFT, &params);
+        self.tell::<SESSION_DRAFT>(&params);
     }
 
     /// The projection has {title} after this, unless the worker is busy.
     pub fn set_title(&self, title: String) {
         let session_id = self.0.session_id.clone();
-        self.tell(SESSION_TITLE, &TitleParams { session_id, title });
+        self.tell::<SESSION_TITLE>(&TitleParams { session_id, title });
         let _ = self.sync().recv_timeout(PATIENCE);
     }
 
@@ -2465,27 +2369,25 @@ impl SessionClient {
         }
     }
 
-    fn tell(&self, method: &'static str, params: &impl Serialize) {
-        self.call(SessionCall::notify(method, params));
+    fn tell<M: Method>(&self, params: &M::Params) {
+        self.call(SessionCall::notify::<M>(params));
     }
 
-    fn ask<T: DeserializeOwned + 'static>(
+    fn ask<M: RequestMethod>(
         &self,
-        method: &'static str,
-        params: &impl Serialize,
-    ) -> Result<T, Unanswered<T>> {
-        self.ask_for(method, params, |answer| answer)
+        params: &M::Params,
+    ) -> Result<M::Result, Unanswered<M::Result>> {
+        self.ask_for::<M, _>(params, |answer| answer)
     }
 
-    /// Asks for what {read} makes of the answer.
-    fn ask_for<A: DeserializeOwned, T>(
+    /// As [`Self::ask`], for what {read} makes of the answer.
+    fn ask_for<M: RequestMethod, T>(
         &self,
-        method: &'static str,
-        params: &impl Serialize,
-        read: impl Fn(A) -> T + Send + 'static,
+        params: &M::Params,
+        read: impl Fn(M::Result) -> T + Send + 'static,
     ) -> Result<T, Unanswered<T>> {
         self.outcome(
-            |reply| SessionCall::request(method, params, reply),
+            |reply| SessionCall::request::<M>(params, reply),
             move |value: Value| {
                 let answer = from_value(value).map_err(|error| error.to_string())?;
                 Ok(read(answer))
@@ -2619,8 +2521,7 @@ impl RewindOffer {
             rewind: self.rewind,
             target,
         };
-        let answer = self.client.request(REWIND_COMMIT, &commit);
-        self.client.clone().answered(answer)
+        self.client.request::<REWIND_COMMIT>(&commit)
     }
 }
 
@@ -2630,7 +2531,7 @@ impl Drop for RewindOffer {
             let session_id = self.client.0.session_id.clone();
             let rewind = self.rewind;
             self.client
-                .tell(REWIND_CANCEL, &RewindCancel { session_id, rewind });
+                .tell::<REWIND_CANCEL>(&RewindCancel { session_id, rewind });
         }
     }
 }

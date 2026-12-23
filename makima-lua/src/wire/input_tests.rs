@@ -1,6 +1,7 @@
 //! Input over the loopback and over the direct link that fixtures use.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -28,7 +29,11 @@ use makima_config::{PermissionsConfig, ProjectConfig};
 use makima_domain::ModelId;
 use makima_domain::id::MakimaId;
 use makima_protocol::acp::SESSION_PROMPT;
-use makima_protocol::method::{SESSION_ADMITTED, SESSION_EVENT, SESSION_INPUT, SUBSCRIBE};
+use makima_protocol::method::{
+    HELLO, METHODS, Route, SESSION_ADMITTED, SESSION_EVENT, SESSION_INPUT, SUBSCRIBE,
+    TOOL_BUF_RESYNC,
+};
+use makima_protocol::rpc::{METHOD_NOT_FOUND, Notification, Outcome};
 use makima_providers::provider::{BoxFuture, unconfigured};
 use makima_providers::{Model, TokenUsage};
 use makima_storage::StateDir;
@@ -39,7 +44,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 
-use super::input::{NOT_CONFIGURABLE, REWIND_OVER};
+use super::input::{NOT_CONFIGURABLE, REWIND_OVER, SessionInput, Shared};
 use super::socket_tests::Cable;
 use super::*;
 use crate::test_support::{HANG_GUARD, hostless_handle};
@@ -1181,6 +1186,50 @@ impl Lines {
 
 pub(super) fn request(id: i64, method: &str, params: Value) -> String {
     json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string()
+}
+
+/// The connection answers the hello itself.
+#[test]
+fn every_request_to_a_worker_is_known_to_it() {
+    let requests = METHODS.iter().filter(|method| {
+        method.is_request && matches!(method.route, Route::ToWorker | Route::ToSession)
+    });
+    for method in requests.filter(|method| method.name != HELLO) {
+        let fixture = Fixture::new(false);
+        let (_stream, raw) = flume::unbounded();
+        let lines = Lines::follow(source(&fixture.root, raw));
+        let line = request(2, method.name, json!({ "session_id": SESSION }));
+        lines.client.send(line).unwrap();
+        let outcome = loop {
+            if let Message::Response(response) = lines.next() {
+                break response.outcome;
+            }
+        };
+        let is_unknown =
+            matches!(&outcome, Outcome::Error(error) if error.code == METHOD_NOT_FOUND);
+        assert!(!is_unknown, "{}", method.name);
+    }
+}
+
+/// A notification has no answer. One without its params is refused by whoever
+/// knows it, and passed over by whoever does not.
+#[test]
+fn every_notification_to_a_session_is_known_to_it() {
+    let fixture = Fixture::new(false);
+    let mut input = SessionInput::new(
+        SESSION.into(),
+        fixture.root.clone(),
+        SessionServices::default(),
+        Shared::default(),
+    );
+    let told = METHODS.iter().filter(|method| {
+        !method.is_request && method.route == Route::ToSession && method.name != TOOL_BUF_RESYNC
+    });
+    for method in told {
+        let empty = Notification::new(method.name, &()).unwrap();
+        let known = input.notify(empty, &mut VecDeque::new());
+        assert!(known.is_err(), "{}", method.name);
+    }
 }
 
 #[test]

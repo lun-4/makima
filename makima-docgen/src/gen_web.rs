@@ -129,6 +129,7 @@ fn generate(files: &[syn::File], preamble: &str, left_out: &[&str]) -> Result<St
             Item::Enum(item) if is_data(&item.attrs) => enumeration(item),
             Item::Const(item) => constant(item),
             Item::Macro(item) if item.mac.path.is_ident("requests") => requests(item),
+            Item::Macro(item) if item.mac.path.is_ident("methods") => methods(item),
             _ => continue,
         };
         let name = match item {
@@ -463,6 +464,46 @@ fn constant(item: &ItemConst) -> Result<String> {
         true => format!("\nexport const {} = {value};\n", item.ident),
         false => String::new(),
     })
+}
+
+/// A method of the worker protocol: `"method" => NAME: Route(Params) -> Result, by_user;`.
+struct WorkerMethod {
+    text: String,
+    name: syn::Ident,
+}
+
+impl syn::parse::Parse for WorkerMethod {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        Attribute::parse_outer(input)?;
+        let text: syn::LitStr = input.parse()?;
+        input.parse::<Token![=>]>()?;
+        let name = input.parse()?;
+        input.parse::<Token![:]>()?;
+        input.parse::<syn::Ident>()?;
+        let params;
+        syn::parenthesized!(params in input);
+        params.parse::<Type>()?;
+        input.parse::<syn::ReturnType>()?;
+        if input.parse::<Option<Token![,]>>()?.is_some() {
+            input.parse::<syn::Ident>()?;
+        }
+        Ok(Self {
+            text: text.value(),
+            name,
+        })
+    }
+}
+
+/// The text of each method, by its name.
+fn methods(item: &ItemMacro) -> Result<String> {
+    let methods = item
+        .mac
+        .parse_body_with(Punctuated::<WorkerMethod, Token![;]>::parse_terminated)?;
+    let mut out = String::new();
+    for WorkerMethod { text, name } in methods {
+        write!(out, "\nexport const {name} = {text:?};\n")?;
+    }
+    Ok(out)
 }
 
 /// A request in the macro: `"method" => Name { field: Type, .. }`.

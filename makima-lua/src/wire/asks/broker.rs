@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use makima_protocol::ask::{Answered, Withdrawn};
 use makima_protocol::hello::ClientId;
-use makima_protocol::method::{ANSWERED, ASK_WITHDRAWN};
-use makima_protocol::rpc::{CodecError, RequestId, encode_notification};
+use makima_protocol::method::{ANSWERED, ASK_WITHDRAWN, notice};
+use makima_protocol::rpc::{CodecError, RequestId};
 use thiserror::Error;
 
 use super::Ask;
@@ -50,8 +50,8 @@ impl Effect {
     pub(in crate::wire) fn encode(self) -> Result<String, CodecError> {
         match self {
             Self::Send { request, ask, .. } => ask.request(request),
-            Self::Answered { answered, .. } => encode_notification(ANSWERED, &answered),
-            Self::Withdrawn { withdrawn, .. } => encode_notification(ASK_WITHDRAWN, &withdrawn),
+            Self::Answered { answered, .. } => notice::<ANSWERED>(&answered),
+            Self::Withdrawn { withdrawn, .. } => notice::<ASK_WITHDRAWN>(&withdrawn),
         }
     }
 }

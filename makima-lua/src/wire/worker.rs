@@ -15,18 +15,15 @@ use futures::stream::StreamExt;
 use makima_agent::journal::{Cursor, Pace};
 use makima_agent::{AgentId, AgentRef, SharedBuf, SnapshotLine};
 use makima_domain::id::MakimaId;
-use makima_protocol::acp::{SESSION_CANCEL, SESSION_PROMPT};
 use makima_protocol::buffer::{BufferSnapshot, BufferUpdate};
 use makima_protocol::files::FilesCancel;
 use makima_protocol::frontend::WorkerNotice;
 use makima_protocol::hello::{ClientId, ClientsParams};
 use makima_protocol::method::{
-    APPEARANCE, BAR_CLICK, CLIENTS, CLOCK_FORMAT, COMMANDS_RUN, EDITOR_SAVE, FILES_CANCEL,
-    FILES_LIST, KEYMAP_PRESS, PLAN_APPROVE, PLAN_EDIT, REWIND, SESSION_CLOSE, SESSION_COMPACT,
-    SESSION_CONFIGURE, SESSION_DELETE, SESSION_OPEN, SESSION_SYNC, SHELL_RUN, SHUTDOWN,
-    SPLASH_HIDE, SPLASH_SHOW, SPLASH_TAKEN, SUBSCRIBE, TOOL_CLICK, TOOL_REDRAWN, UI_ACTION,
-    UNSUBSCRIBE, UNSUBSCRIBED, VIEWS, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
-    WORKER_NOTICE,
+    self, APPEARANCE, CLIENTS, CLOCK_FORMAT, EDITOR_SAVE, FILES_CANCEL, FILES_LIST, PLAN_EDIT,
+    Route, SESSION_CLOSE, SESSION_DELETE, SESSION_OPEN, SESSION_SYNC, SHUTDOWN, SPLASH_HIDE,
+    SPLASH_SHOW, SPLASH_TAKEN, SUBSCRIBE, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE, UNSUBSCRIBED,
+    VIEWS, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE, WORKER_NOTICE, read,
 };
 use makima_protocol::plan::PlanEditParams;
 use makima_protocol::rpc::{
@@ -34,7 +31,7 @@ use makima_protocol::rpc::{
     PARSE_ERROR, Request, RequestId, Response, RpcError,
 };
 use makima_protocol::session::SessionReply;
-use makima_protocol::splash::{SplashHide, SplashShow};
+use makima_protocol::splash::SplashHide;
 use makima_protocol::subscribe::{SessionParams, SubscribeParams};
 use makima_protocol::ui;
 use makima_protocol::window::{
@@ -43,7 +40,7 @@ use makima_protocol::window::{
 };
 use makima_storage::paths::canonical_key;
 use serde::Serialize;
-use serde_json::{Value, from_value};
+use serde_json::Value;
 use smol::Timer;
 use smol::future::or;
 use thiserror::Error;
@@ -58,9 +55,7 @@ use super::input::Shared;
 #[cfg(test)]
 use super::link::raw;
 use super::link::{Connection, Lines, Outbound};
-use super::session::{
-    FollowedSources, SessionSources, SessionStream, is_session_call, named_session,
-};
+use super::session::{FollowedSources, SessionSources, SessionStream, named_session};
 use super::shown::advance;
 use super::splash::{SplashScreen, painted};
 use super::surface::{AttachedRenderer, Pushed, any_changed};
@@ -1156,7 +1151,8 @@ impl Worker {
             Message::Notification(notification) => (Some(&notification.method), None),
             Message::Response(_) => (None, None),
         };
-        if method.is_some_and(|method| is_user_action(method)) {
+        let method = method.and_then(|method| method::find(method));
+        if method.is_some_and(|method| method.is_by_user) {
             self.mark_active(id);
         }
         if let Err(error) = self.on_message(id, message) {
@@ -1171,7 +1167,7 @@ impl Worker {
 
     fn on_message(&mut self, id: ClientId, message: Message) -> Result<(), CodecError> {
         match message {
-            Message::Notification(notification) if is_session_call(&notification.method) => {
+            Message::Notification(notification) if is_for_session(&notification.method) => {
                 self.forward(id, Message::Notification(notification))
             }
             Message::Notification(notification) => self.on_notification(id, notification),
@@ -1180,19 +1176,19 @@ impl Worker {
                 Ok(())
             }
             Message::Request(request) => match request.method.as_str() {
-                SUBSCRIBE => self.subscribe(id, request.id, from_value(request.params)?),
+                SUBSCRIBE => self.subscribe(id, request.id, read::<SUBSCRIBE>(request.params)?),
                 PLAN_EDIT => {
-                    let params = from_value(request.params)?;
+                    let params = read::<PLAN_EDIT>(request.params)?;
                     if let Some(client) = self.clients.iter().find(|client| client.id == id) {
                         self.edit_plan(client, request.id, params);
                     }
                     Ok(())
                 }
                 EDITOR_SAVE => {
-                    self.save_edit(id, request.id, from_value(request.params)?);
+                    self.save_edit(id, request.id, read::<EDITOR_SAVE>(request.params)?);
                     Ok(())
                 }
-                method if is_session_call(method) => self.forward(id, Message::Request(request)),
+                method if is_for_session(method) => self.forward(id, Message::Request(request)),
                 _ => self.on_request(id, request),
             },
         }
@@ -1261,7 +1257,7 @@ impl Worker {
             return Ok(());
         }
         if method == FILES_LIST {
-            let answer = client.walks.list(id, from_value(request.params)?);
+            let answer = client.walks.list(id, read::<FILES_LIST>(request.params)?);
             self.feeds.push(Box::pin(answered(method, answer, out)));
             return Ok(());
         }
@@ -1395,35 +1391,35 @@ impl Worker {
         };
         match notification.method.as_str() {
             WIN_EVENT => {
-                let WindowEventParams { win, event } = from_value(notification.params)?;
+                let WindowEventParams { win, event } = read::<WIN_EVENT>(notification.params)?;
                 self.on_window_event(id, win, event);
             }
             WIN_RESYNC => {
-                let WindowResync { win } = from_value(notification.params)?;
+                let WindowResync { win } = read::<WIN_RESYNC>(notification.params)?;
                 if let Some(window) = self.windows.get(&win) {
                     let _ = window.orders.send(FeedOrder::Resync(id));
                 }
             }
             SPLASH_SHOW => {
-                let show: SplashShow = from_value(notification.params)?;
+                let show = read::<SPLASH_SHOW>(notification.params)?;
                 let out = client.out.clone();
                 client.splash = Some(SplashScreen::open(show, host, move |line| out.send(line)));
             }
             SPLASH_TAKEN => {
                 if let Some(splash) = &client.splash {
-                    splash.taken(&from_value(notification.params)?);
+                    splash.taken(&read::<SPLASH_TAKEN>(notification.params)?);
                 }
             }
             SPLASH_HIDE => {
-                let SplashHide { show } = from_value(notification.params)?;
+                let SplashHide { show } = read::<SPLASH_HIDE>(notification.params)?;
                 client.splash.take_if(|splash| splash.is(show));
             }
             FILES_CANCEL => {
-                let FilesCancel { walk } = from_value(notification.params)?;
+                let FilesCancel { walk } = read::<FILES_CANCEL>(notification.params)?;
                 client.walks.cancel(walk);
             }
             UNSUBSCRIBE => {
-                let SessionParams { session_id } = from_value(notification.params)?;
+                let SessionParams { session_id } = read::<UNSUBSCRIBE>(notification.params)?;
                 client.sessions.remove(&session_id);
                 self.asks.detach(id, &session_id);
             }
@@ -1521,25 +1517,9 @@ impl Worker {
 /// What a client shows, which plugins see of one client at a time.
 const SHOWN_METHODS: [&str; 3] = [APPEARANCE, CLOCK_FORMAT, VIEWS];
 
-/// Whether only something the user did makes a client send {method}.
-fn is_user_action(method: &str) -> bool {
-    matches!(
-        method,
-        SESSION_PROMPT
-            | SESSION_CANCEL
-            | SESSION_COMPACT
-            | SESSION_CONFIGURE
-            | SESSION_OPEN
-            | SHELL_RUN
-            | COMMANDS_RUN
-            | PLAN_APPROVE
-            | PLAN_EDIT
-            | EDITOR_SAVE
-            | REWIND
-            | KEYMAP_PRESS
-            | BAR_CLICK
-            | TOOL_CLICK
-    )
+/// Whether the stream of a session performs {method} for its client.
+fn is_for_session(method: &str) -> bool {
+    method::find(method).is_some_and(|method| method.route == Route::ToSession)
 }
 
 /// The first client that has something, polled in order, with its index.

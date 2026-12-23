@@ -27,23 +27,22 @@ use futures_lite::{
 use makima_domain::id::AgentId;
 use makima_protocol::{
     acp::{ContentBlock, PromptMeta, PromptParams, SESSION_PROMPT, SESSION_REQUEST_PERMISSION},
-    config::{ConfigureChange, ConfigureParams, Configured},
+    config::{ConfigureChange, ConfigureParams},
     frontend::ClientNotice,
     hello::{ClientId, ClientsParams, HelloParams, HelloResult, PROTOCOL_VERSION, WorkerToken},
-    input::{AdmissionOutcome, Admitted, InputState, TitleParams},
+    input::{AdmissionOutcome, TitleParams},
     launch::{Launched, Listening},
     method::{
-        ANSWERED, ASK_WITHDRAWN, CLIENTS, HELLO, NOTIFY, QUESTION, SESSION_ACTIVATE,
-        SESSION_ADMITTED, SESSION_CONFIGURE, SESSION_INPUT, SESSION_OPEN, SESSION_STATE,
-        SESSION_SYNC, SESSION_TITLE, SHUTDOWN, SUBSCRIBE,
+        ANSWERED, ASK_WITHDRAWN, CLIENTS, HELLO, Method, NOTIFY, QUESTION, RequestMethod,
+        SESSION_ACTIVATE, SESSION_ADMITTED, SESSION_CONFIGURE, SESSION_INPUT, SESSION_OPEN,
+        SESSION_STATE, SESSION_SYNC, SESSION_TITLE, SHUTDOWN, SUBSCRIBE, notice, read,
     },
-    rpc::{CodecError, Message, Notification, Request, RequestId, RpcError, encode_notification},
-    session::{OpenParams, OpenedSession, SessionState, ShutdownResult},
-    subscribe::{SessionParams, SubscribeParams, SubscribeResult},
+    rpc::{CodecError, Message, Notification, Request, RequestId, RpcError},
+    session::{OpenParams, OpenedSession, ShutdownResult},
+    subscribe::{SessionParams, SubscribeParams},
     ui::NoticeLevel,
 };
 use makima_store_remote::discovery::STORAGE_TOKEN_ENV;
-use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use smol::{
     Timer,
@@ -221,7 +220,7 @@ impl Worker {
     }
 
     pub(crate) async fn open(&self, params: &OpenParams) -> Result<OpenedSession, WorkerError> {
-        self.control.request(SESSION_OPEN, params).await
+        self.control.request::<SESSION_OPEN>(params).await
     }
 
     /// Follows the session, and lets its agents run.
@@ -232,8 +231,9 @@ impl Worker {
             log_version: None,
             held: false,
         };
-        let _: SubscribeResult = self.control.request(SUBSCRIBE, &subscribe).await?;
-        self.control.notify(SESSION_ACTIVATE, &named(session_id))?;
+        self.control.request::<SUBSCRIBE>(&subscribe).await?;
+        self.control
+            .notify::<SESSION_ACTIVATE>(&named(session_id))?;
         self.settle(session_id).await
     }
 
@@ -252,13 +252,15 @@ impl Worker {
                 path: folder.to_string_lossy().into_owned(),
             },
         };
-        let _: Configured = self.control.request(SESSION_CONFIGURE, &params).await?;
+        self.control.request::<SESSION_CONFIGURE>(&params).await?;
         Ok(())
     }
 
     /// Returns once everything that happened in the session so far is known here.
     pub(crate) async fn settle(&self, session_id: &str) -> Result<(), WorkerError> {
-        self.control.request(SESSION_SYNC, &named(session_id)).await
+        self.control
+            .request::<SESSION_SYNC>(&named(session_id))
+            .await
     }
 
     /// Returns once an agent has the prompt.
@@ -274,12 +276,11 @@ impl Worker {
         }
     }
 
-    pub(crate) async fn request<T: DeserializeOwned>(
+    pub(crate) async fn request<M: RequestMethod>(
         &self,
-        method: &str,
-        params: &impl Serialize,
-    ) -> Result<T, WorkerError> {
-        self.control.request(method, params).await
+        params: &M::Params,
+    ) -> Result<M::Result, WorkerError> {
+        self.control.request::<M>(params).await
     }
 
     /// Clients of the worker show this until the user takes it away.
@@ -292,7 +293,7 @@ impl Worker {
             agent_id: None,
             timeout_ms: Some(0),
         };
-        self.control.notify(NOTIFY, &notice)
+        self.control.notify::<NOTIFY>(&notice)
     }
 
     pub(crate) async fn rename(&self, session_id: &str, title: String) -> Result<(), WorkerError> {
@@ -300,7 +301,7 @@ impl Worker {
             session_id: session_id.to_owned(),
             title,
         };
-        self.control.notify(SESSION_TITLE, &renamed)?;
+        self.control.notify::<SESSION_TITLE>(&renamed)?;
         self.settle(session_id).await
     }
 
@@ -319,7 +320,7 @@ impl Worker {
     pub(crate) async fn stop(&self) {
         self.stopping.store(true, Ordering::Release);
         let saved = within(EXIT_TIMEOUT, async {
-            self.control.request::<ShutdownResult>(SHUTDOWN, &()).await
+            self.control.request::<SHUTDOWN>(&()).await
         });
         match saved.await {
             Ok(ShutdownResult { unsaved, .. }) => {
@@ -610,26 +611,24 @@ impl Control {
         })
     }
 
-    fn notify(&self, method: &str, params: &impl Serialize) -> Result<(), WorkerError> {
-        self.send(encode_notification(method, params)?)
+    fn notify<M: Method>(&self, params: &M::Params) -> Result<(), WorkerError> {
+        self.send(notice::<M>(params)?)
     }
 
-    fn encode(
+    fn encode<M: RequestMethod>(
         &self,
-        method: &str,
-        params: &impl Serialize,
+        params: &M::Params,
     ) -> Result<(RequestId, String), WorkerError> {
         let id = RequestId::Number(self.last_request.fetch_add(1, Ordering::Relaxed) + 1);
-        let request = Request::new(id.clone(), method, params).map_err(CodecError::from)?;
+        let request = Request::new(id.clone(), M::NAME, params).map_err(CodecError::from)?;
         Ok((id, Message::Request(request).encode()?))
     }
 
-    async fn request<T: DeserializeOwned>(
+    async fn request<M: RequestMethod>(
         &self,
-        method: &str,
-        params: &impl Serialize,
-    ) -> Result<T, WorkerError> {
-        let (id, line) = self.encode(method, params)?;
+        params: &M::Params,
+    ) -> Result<M::Result, WorkerError> {
+        let (id, line) = self.encode::<M>(params)?;
         let answer = self.waiting.wait_for(&self.waiting.answers, id)?;
         self.send(line)?;
         let value = answer.recv_async().await.map_err(|_| WorkerError::Gone)??;
@@ -638,7 +637,7 @@ impl Control {
 
     /// The answer to a prompt comes at the end of its turn, so nobody waits for that.
     async fn prompt(&self, params: &PromptParams) -> Result<AdmissionOutcome, WorkerError> {
-        let (id, line) = self.encode(SESSION_PROMPT, params)?;
+        let (id, line) = self.encode::<SESSION_PROMPT>(params)?;
         let admitted = self.waiting.wait_for(&self.waiting.admissions, id)?;
         self.send(line)?;
         admitted.recv_async().await.map_err(|_| WorkerError::Gone)
@@ -686,11 +685,11 @@ impl Waiting {
         match Message::decode(line)? {
             Message::Notification(Notification { method, params, .. }) => match method.as_str() {
                 SESSION_INPUT => {
-                    let input: InputState = serde_json::from_value(params)?;
+                    let input = read::<SESSION_INPUT>(params)?;
                     activity.agent(input.agent, Work::of(&input));
                 }
                 CLIENTS => {
-                    let ClientsParams { clients } = serde_json::from_value(params)?;
+                    let ClientsParams { clients } = read::<CLIENTS>(params)?;
                     activity.clients(clients);
                 }
                 ANSWERED | ASK_WITHDRAWN => {
@@ -699,13 +698,13 @@ impl Waiting {
                     }
                 }
                 SESSION_ADMITTED => {
-                    let admitted: Admitted = serde_json::from_value(params)?;
+                    let admitted = read::<SESSION_ADMITTED>(params)?;
                     if let Some(reply) = lock(&self.admissions).remove(&admitted.request) {
                         let _ = reply.send(admitted.outcome);
                     }
                 }
                 SESSION_STATE => {
-                    let state: SessionState = serde_json::from_value(params)?;
+                    let state = read::<SESSION_STATE>(params)?;
                     if let Some(end) = state.ended {
                         tracing::warn!(session = state.session_id, ?end, "a thread was stopped");
                         // The worker saves nothing any more, so it goes.

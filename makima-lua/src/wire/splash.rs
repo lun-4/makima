@@ -7,13 +7,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use makima_protocol::buffer::{BufferDiff, BufferSnapshot, BufferUpdate};
-use makima_protocol::method::{SPLASH_HIDE, SPLASH_SHOW, SPLASH_TAKEN, SPLASH_UPDATE};
+#[cfg(debug_assertions)]
+use makima_protocol::method::read;
+use makima_protocol::method::{SPLASH_HIDE, SPLASH_SHOW, SPLASH_TAKEN, SPLASH_UPDATE, notice};
+use makima_protocol::rpc::CodecError;
 #[cfg(debug_assertions)]
 use makima_protocol::rpc::Message;
-use makima_protocol::rpc::{CodecError, encode_notification};
 use makima_protocol::splash::{SplashHide, SplashShow, SplashTaken, SplashUpdate};
-#[cfg(debug_assertions)]
-use serde_json::from_value;
 use smol::Timer;
 
 use super::convert::wire_lines;
@@ -118,7 +118,7 @@ impl SplashPainter {
                 return Ok(());
             };
             if let Ok(frame) = answer.recv_async().await {
-                send(encode_notification(SPLASH_UPDATE, &self.drawn(frame))?);
+                send(notice::<SPLASH_UPDATE>(&self.drawn(frame))?);
                 let Ok(version) = taken.recv_async().await else {
                     return Ok(());
                 };
@@ -240,7 +240,7 @@ impl SplashReceiver {
                     shown: ShownSplash::default(),
                     frames,
                 });
-                encode_notification(SPLASH_SHOW, &show).map(Some)
+                notice::<SPLASH_SHOW>(&show).map(Some)
             }
             SplashCall::Taken { show } => self
                 .current(show)
@@ -251,7 +251,7 @@ impl SplashReceiver {
                     return Ok(None);
                 }
                 self.0 = None;
-                encode_notification(SPLASH_HIDE, &SplashHide { show }).map(Some)
+                notice::<SPLASH_HIDE>(&SplashHide { show }).map(Some)
             }
         }
     }
@@ -262,7 +262,7 @@ impl SplashReceiver {
             return Ok(None);
         };
         current.shown = ShownSplash::default();
-        encode_notification(SPLASH_SHOW, &current.asked).map(Some)
+        notice::<SPLASH_SHOW>(&current.asked).map(Some)
     }
 
     /// Hands a frame to the UI. Answers what to tell the worker right away.
@@ -286,7 +286,7 @@ impl SplashReceiver {
 }
 
 fn encode_taken(show: u64, version: Option<u64>) -> Result<String, CodecError> {
-    encode_notification(SPLASH_TAKEN, &SplashTaken { show, version })
+    notice::<SPLASH_TAKEN>(&SplashTaken { show, version })
 }
 
 /// The frames of a splash that a UI shows. Dropping it hides the splash.
@@ -427,9 +427,9 @@ impl DirectSplash {
 
 #[cfg(debug_assertions)]
 fn cross(update: &SplashUpdate) -> SplashUpdate {
-    let line = encode_notification(SPLASH_UPDATE, update).expect("a frame encodes");
+    let line = notice::<SPLASH_UPDATE>(update).expect("a frame encodes");
     let Ok(Message::Notification(received)) = Message::decode(&line) else {
         panic!("a frame is a notification");
     };
-    from_value(received.params).expect("a frame survives the codec")
+    read::<SPLASH_UPDATE>(received.params).expect("a frame survives the codec")
 }

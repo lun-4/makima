@@ -626,7 +626,7 @@ impl Threads {
         let listed = if worker.needs_login {
             Err(ThreadError::NoProvider(self.machine()))
         } else {
-            let asked = async { Ok(worker.request(MODELS_CATALOG, &()).await?) };
+            let asked = async { Ok(worker.request::<MODELS_CATALOG>(&()).await?) };
             asked
                 .or(async {
                     Timer::after(MODELS_TIMEOUT).await;

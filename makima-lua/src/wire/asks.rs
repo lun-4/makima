@@ -25,12 +25,12 @@ use makima_protocol::ask::{
 use makima_protocol::command::STALE_TARGET_CODE;
 use makima_protocol::event::Subagent;
 use makima_protocol::hello::ClientId;
-use makima_protocol::method::{AUTH_REQUIRED, COMMANDS_FRONTEND, QUESTION};
+use makima_protocol::method::{self, AUTH_REQUIRED, QUESTION, Route, read};
 use makima_protocol::rpc::{
     CodecError, INVALID_PARAMS, Message, Request, RequestId, Response, RpcError,
 };
 use serde::de::Error as _;
-use serde_json::{Error, Value, from_value};
+use serde_json::{Error, Value};
 
 use super::convert::ask::{OPTIONS, agent_key, permission_answer, permission_result, wire_key};
 use super::convert::event::{subagent_info, wire_subagent};
@@ -576,11 +576,10 @@ impl AskAnswer {
     }
 }
 
+/// Whether a session asks the user with {method}.
 pub(super) fn is_ask(method: &str) -> bool {
-    matches!(
-        method,
-        SESSION_REQUEST_PERMISSION | QUESTION | AUTH_REQUIRED | COMMANDS_FRONTEND
-    )
+    method::find(method)
+        .is_some_and(|method| method.is_request && method.route == Route::FromSession)
 }
 
 fn frontend_error(error: RpcError) -> CommandError {
@@ -600,7 +599,7 @@ pub(super) fn asked(method: &str, params: Value) -> Result<Asked, CodecError> {
                 tool,
                 scopes,
                 subagent,
-            } = from_value::<PermissionParams>(params)?.meta;
+            } = read::<SESSION_REQUEST_PERMISSION>(params)?.meta;
             let tool = ToolKey::parse(&tool).map_err(Error::custom)?;
             (ask, subagent, AskedFor::Permission { tool, scopes })
         }
@@ -611,7 +610,7 @@ pub(super) fn asked(method: &str, params: Value) -> Result<Asked, CodecError> {
                 subagent,
                 id: _,
                 questions,
-            } = from_value(params)?;
+            } = read::<QUESTION>(params)?;
             (ask, subagent, AskedFor::Answers(questions))
         }
         AUTH_REQUIRED => {
@@ -619,7 +618,7 @@ pub(super) fn asked(method: &str, params: Value) -> Result<Asked, CodecError> {
                 session_id: _,
                 ask,
                 subagent,
-            } = from_value(params)?;
+            } = read::<AUTH_REQUIRED>(params)?;
             (ask, subagent, AskedFor::Login)
         }
         _ => return Err(Error::custom(format!("{method} asks nothing")).into()),

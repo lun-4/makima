@@ -8,21 +8,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::ask::{PermissionAnswer, PermissionMeta};
 use crate::input::Incarnation;
+use crate::method::methods;
 
-/// Client request: [`PromptParams`], answered with a [`PromptResult`] once the
-/// turn that took the prompt ends. [`SESSION_ADMITTED`] tells at once whether
-/// it was taken.
-///
-/// [`SESSION_ADMITTED`]: crate::method::SESSION_ADMITTED
-pub const SESSION_PROMPT: &str = "session/prompt";
-/// Client notification: [`CancelParams`]. [`SESSION_CANCELLED`] tells when it
-/// is done.
-///
-/// [`SESSION_CANCELLED`]: crate::method::SESSION_CANCELLED
-pub const SESSION_CANCEL: &str = "session/cancel";
-/// Worker request to every client: [`PermissionParams`], answered with a
-/// [`PermissionResult`].
-pub const SESSION_REQUEST_PERMISSION: &str = "session/request_permission";
+methods! {
+    /// Answered once the turn that took the prompt ends. [`SESSION_ADMITTED`]
+    /// tells at once whether it was taken.
+    ///
+    /// [`SESSION_ADMITTED`]: crate::method::SESSION_ADMITTED
+    "session/prompt" => SESSION_PROMPT: ToSession(PromptParams) -> PromptResult, by_user;
+    /// [`SESSION_CANCELLED`] tells when it is done.
+    ///
+    /// [`SESSION_CANCELLED`]: crate::method::SESSION_CANCELLED
+    "session/cancel" => SESSION_CANCEL: ToSession(CancelParams), by_user;
+    /// To every client.
+    "session/request_permission" => SESSION_REQUEST_PERMISSION: FromSession(PermissionParams) -> PermissionResult;
+}
 
 /// The code of the error that answers a refused prompt.
 pub const PROMPT_REFUSED_CODE: i64 = -32013;

@@ -43,10 +43,11 @@ use makima_protocol::method::{
     ASIDE, ASIDE_CANCEL, ASIDE_NEWS, COMMANDS_COMPLETE, COMMANDS_COMPLETE_EVENT,
     COMMANDS_COMPLETE_UPDATE, COMMANDS_NEWS, COMMANDS_RUN, LOGIN, LOGIN_ANSWER, LOGIN_CANCEL,
     LOGIN_NEWS, MODELS_ASSIGN, MODELS_CAPABILITIES, MODELS_LIST, PLAN_APPROVE, PLAN_APPROVE_CANCEL,
-    PLAN_READ, QUEUE_LIST, QUEUE_REMOVE, REWIND, REWIND_CANCEL, REWIND_COMMIT, SESSION_ADMITTED,
-    SESSION_BACKGROUND, SESSION_CANCELLED, SESSION_COMPACT, SESSION_CONFIG, SESSION_CONFIGURE,
-    SESSION_DRAFT, SESSION_HOLD, SESSION_INPUT, SESSION_INTERRUPTED, SESSION_PLAN, SESSION_STATE,
-    SESSION_TITLE, SESSION_WAKE, SHELL_CANCEL, SHELL_NEWS, SHELL_RUN, TOOL_HEADERS,
+    PLAN_READ, QUEUE_LIST, QUEUE_REMOVE, REWIND, REWIND_CANCEL, REWIND_COMMIT, RequestMethod,
+    SESSION_ADMITTED, SESSION_BACKGROUND, SESSION_CANCELLED, SESSION_COMPACT, SESSION_CONFIG,
+    SESSION_CONFIGURE, SESSION_DRAFT, SESSION_HOLD, SESSION_INPUT, SESSION_INTERRUPTED,
+    SESSION_PLAN, SESSION_STATE, SESSION_TITLE, SESSION_WAKE, SHELL_CANCEL, SHELL_NEWS, SHELL_RUN,
+    TOOL_HEADERS, notice, read,
 };
 use makima_protocol::model::{AssignTierParams, CapabilitiesParams, TierAssignment};
 use makima_protocol::plan::{ApproveCancel, ApproveParams, PlanChange, PlanParams, PlanReadParams};
@@ -61,8 +62,6 @@ use makima_protocol::rpc::{
 };
 use makima_protocol::session::{HoldParams, Interrupted, SessionState};
 use makima_protocol::tool::{ToolHeaders, ToolHeadersParams};
-use serde::Serialize;
-use serde_json::from_value;
 
 use super::config::ShownConfig;
 use super::convert::input::{
@@ -70,7 +69,7 @@ use super::convert::input::{
     wire_entry, wire_incarnation, wire_input, wire_lifecycle, wire_message,
 };
 use super::convert::model::{model_tier, wire_capabilities, wire_models};
-use super::{encode_error, encode_notification, encode_result, unknown_method};
+use super::{encode_error, encode_result, unknown_method};
 use crate::command_completions::{CommandCompletions, Offer};
 use crate::orchestration::{AgentOrchestration, CatalogMark, ModelCatalog, PinnedCommandTarget};
 use crate::plan_approval::{Approval, HeldTurn, PlanEdits, plan_of};
@@ -124,7 +123,6 @@ impl Drop for Hold {
     }
 }
 
-/// What the clients of one worker have in common.
 #[derive(Clone, Default)]
 pub(super) struct Shared {
     pub(super) edits: PlanEdits,
@@ -172,7 +170,6 @@ pub(super) struct SessionInput {
     shown_models: Option<ShownModels>,
 }
 
-/// The state of the models that the client has.
 struct ShownModels {
     mark: CatalogMark,
     registrations: u64,
@@ -388,7 +385,7 @@ impl SessionInput {
         let shown = run.as_ref().and_then(|run| run.shown);
         let came_to = carry_out(pinned.as_deref(), outcome, shown);
         match (run, came_to) {
-            (Some(run), came_to) => self.answer(run.request, came_to, ready),
+            (Some(run), came_to) => self.answer::<COMMANDS_RUN>(run.request, came_to, ready),
             (None, came_to) => {
                 self.push_changes(ready)?;
                 let news = match came_to {
@@ -406,10 +403,10 @@ impl SessionInput {
         ready: &mut VecDeque<String>,
     ) -> Result<(), CodecError> {
         let session_id = self.session_id.clone();
-        ready.push_back(encode_notification(
-            COMMANDS_NEWS,
-            &CommandNewsParams { session_id, news },
-        )?);
+        ready.push_back(notice::<COMMANDS_NEWS>(&CommandNewsParams {
+            session_id,
+            news,
+        })?);
         Ok(())
     }
 
@@ -470,7 +467,7 @@ impl SessionInput {
             let _ = news.send(SideNews::Completion(offer));
         });
         if let Some(update) = answered {
-            ready.push_back(encode_notification(COMMANDS_COMPLETE_UPDATE, &update)?);
+            ready.push_back(notice::<COMMANDS_COMPLETE_UPDATE>(&update)?);
         }
         Ok(())
     }
@@ -489,19 +486,19 @@ impl SessionInput {
                 if matches!(news.news, ShellNews::Done { .. }) {
                     self.shells.remove(&news.id);
                 }
-                encode_notification(SHELL_NEWS, &news)?
+                notice::<SHELL_NEWS>(&news)?
             }
             SideNews::Aside(news) => {
                 if news.news.is_over() {
                     self.asides.remove(&news.aside);
                 }
-                encode_notification(ASIDE_NEWS, &news)?
+                notice::<ASIDE_NEWS>(&news)?
             }
             SideNews::Login(news) => {
                 if news.news.is_over() {
                     self.logins.remove(&news.login);
                 }
-                encode_notification(LOGIN_NEWS, &news)?
+                notice::<LOGIN_NEWS>(&news)?
             }
             SideNews::Completion(offer) => {
                 let update = self
@@ -509,7 +506,7 @@ impl SessionInput {
                     .as_mut()
                     .and_then(|open| open.update(offer));
                 match update {
-                    Some(update) => encode_notification(COMMANDS_COMPLETE_UPDATE, &update)?,
+                    Some(update) => notice::<COMMANDS_COMPLETE_UPDATE>(&update)?,
                     None => return Ok(()),
                 }
             }
@@ -544,7 +541,7 @@ impl SessionInput {
             save_error,
             ended,
         });
-        ready.push_back(encode_notification(SESSION_STATE, state)?);
+        ready.push_back(notice::<SESSION_STATE>(state)?);
         Ok(())
     }
 
@@ -580,7 +577,7 @@ impl SessionInput {
             registrations,
             limits,
         });
-        ready.push_back(encode_notification(MODELS_LIST, &list)?);
+        ready.push_back(notice::<MODELS_LIST>(&list)?);
         Ok(())
     }
 
@@ -639,7 +636,7 @@ impl SessionInput {
             if self.sent.get(&agent) == Some(&state) {
                 continue;
             }
-            let line = encode_notification(SESSION_INPUT, &state)?;
+            let line = notice::<SESSION_INPUT>(&state)?;
             if state.lifecycle != AgentLifecycle::Removed {
                 self.sent.insert(agent, state);
             } else if self.sent.remove(&agent).is_none() {
@@ -673,14 +670,11 @@ impl SessionInput {
                 None
             }
         };
-        ready.push_back(encode_notification(
-            SESSION_CONFIG,
-            &ConfigState {
-                session_id: self.session_id.clone(),
-                agent,
-                config,
-            },
-        )?);
+        ready.push_back(notice::<SESSION_CONFIG>(&ConfigState {
+            session_id: self.session_id.clone(),
+            agent,
+            config,
+        })?);
         Ok(())
     }
 
@@ -749,32 +743,35 @@ impl SessionInput {
             id, method, params, ..
         } = request;
         match method.as_str() {
-            SESSION_PROMPT => self.prompt(id, from_value(params)?, ready),
+            SESSION_PROMPT => self.prompt(id, read::<SESSION_PROMPT>(params)?, ready),
             SESSION_COMPACT => {
-                let compacted = self.compact(from_value(params)?);
-                self.answer(id, compacted, ready)
+                let compacted = self.compact(read::<SESSION_COMPACT>(params)?);
+                self.answer::<SESSION_COMPACT>(id, compacted, ready)
             }
             SESSION_BACKGROUND => {
                 let BackgroundParams {
                     session_id: _,
                     agent,
-                } = from_value(params)?;
+                } = read::<SESSION_BACKGROUND>(params)?;
                 let moved = self
                     .root
                     .manager()
                     .move_latest_call(agent)
                     .map(|id| BackgroundResult { id })
                     .map_err(|error| error.to_string());
-                self.answer(id, moved, ready)
+                self.answer::<SESSION_BACKGROUND>(id, moved, ready)
             }
             SESSION_WAKE => {
                 let WakeParams {
                     session_id: _,
                     agent,
-                } = from_value(params)?;
+                } = read::<SESSION_WAKE>(params)?;
                 let agent = self.root.manager().reference(agent);
                 self.answer_later(async move {
-                    encode_outcome(id, agent.wake().await.map_err(|error| error.to_string()))
+                    encode_outcome::<SESSION_WAKE>(
+                        id,
+                        agent.wake().await.map_err(|error| error.to_string()),
+                    )
                 });
                 Ok(())
             }
@@ -782,88 +779,97 @@ impl SessionInput {
                 let QueueListParams {
                     session_id: _,
                     agent,
-                } = from_value(params)?;
+                } = read::<QUEUE_LIST>(params)?;
                 let state = self.root.manager().input_state(agent);
                 let entries = wire_input(&self.session_id, agent, state).queue;
-                self.answer(id, Ok(QueueList { entries }), ready)
+                self.answer::<QUEUE_LIST>(id, Ok(QueueList { entries }), ready)
             }
             QUEUE_REMOVE => {
                 let QueueRemoveParams {
                     session_id: _,
                     agent,
                     id: entry,
-                } = from_value(params)?;
+                } = read::<QUEUE_REMOVE>(params)?;
                 let removed = self.remove_queued(agent, entry);
-                self.answer(id, Ok(QueueRemoveResult { removed }), ready)
+                self.answer::<QUEUE_REMOVE>(id, Ok(QueueRemoveResult { removed }), ready)
             }
             REWIND => {
                 let RewindParams {
                     session_id: _,
                     agent,
-                } = from_value(params)?;
+                } = read::<REWIND>(params)?;
                 let offer = self.offer_rewind(agent);
-                self.answer(id, offer, ready)
+                self.answer::<REWIND>(id, offer, ready)
             }
             REWIND_COMMIT => {
-                let commit = from_value(params)?;
+                let commit = read::<REWIND_COMMIT>(params)?;
                 match self.commit_rewind(id.clone(), commit) {
                     Ok(()) => Ok(()),
-                    Err(error) => self.answer::<()>(id, Err(error), ready),
+                    Err(error) => self.answer::<REWIND_COMMIT>(id, Err(error), ready),
                 }
             }
-            SESSION_CONFIGURE => match self.configure(id.clone(), from_value(params)?) {
-                Ok(()) => Ok(()),
-                Err(error) => self.answer::<()>(id, Err(error), ready),
-            },
+            SESSION_CONFIGURE => {
+                match self.configure(id.clone(), read::<SESSION_CONFIGURE>(params)?) {
+                    Ok(()) => Ok(()),
+                    Err(error) => self.answer::<SESSION_CONFIGURE>(id, Err(error), ready),
+                }
+            }
             SESSION_PLAN => {
-                let changed = self.change_plan(from_value(params)?);
-                self.answer(id, changed, ready)
+                let changed = self.change_plan(read::<SESSION_PLAN>(params)?);
+                self.answer::<SESSION_PLAN>(id, changed, ready)
             }
             PLAN_READ => {
                 let PlanReadParams {
                     session_id: _,
                     agent,
-                } = from_value(params)?;
+                } = read::<PLAN_READ>(params)?;
                 match plan_of(&self.root.manager().reference(agent)) {
                     Ok(reading) => {
-                        self.answer_later(async move { encode_outcome(id, reading.await) });
+                        self.answer_later(
+                            async move { encode_outcome::<PLAN_READ>(id, reading.await) },
+                        );
                         Ok(())
                     }
-                    Err(error) => self.answer::<()>(id, Err(error), ready),
+                    Err(error) => self.answer::<PLAN_READ>(id, Err(error), ready),
                 }
             }
             PLAN_APPROVE => {
                 // Later also when refused: the answer is an event for the
                 // client, so it goes after those before it.
-                if let Err(error) = self.approve_plan(id.clone(), from_value(params)?) {
-                    self.answer_later(async move { encode_outcome::<()>(id, Err(error)) });
+                if let Err(error) = self.approve_plan(id.clone(), read::<PLAN_APPROVE>(params)?) {
+                    self.answer_later(
+                        async move { encode_outcome::<PLAN_APPROVE>(id, Err(error)) },
+                    );
                 }
                 Ok(())
             }
-            COMMANDS_RUN => match self.run_command(id.clone(), from_value(params)?) {
+            COMMANDS_RUN => match self.run_command(id.clone(), read::<COMMANDS_RUN>(params)?) {
                 Ok(()) => Ok(()),
-                Err(error) => self.answer::<()>(id, Err(error), ready),
+                Err(error) => self.answer::<COMMANDS_RUN>(id, Err(error), ready),
             },
             MODELS_CAPABILITIES => {
                 let CapabilitiesParams {
                     session_id: _,
                     model,
-                } = from_value(params)?;
+                } = read::<MODELS_CAPABILITIES>(params)?;
                 let Some(models) = &self.models else {
-                    return self.answer::<()>(id, Err(NO_MODELS.into()), ready);
+                    return self.answer::<MODELS_CAPABILITIES>(id, Err(NO_MODELS.into()), ready);
                 };
                 let cache = models.capabilities();
                 self.answer_later(async move {
-                    encode_outcome(id, Ok(wire_capabilities(cache.resolve(&model).await)))
+                    encode_outcome::<MODELS_CAPABILITIES>(
+                        id,
+                        Ok(wire_capabilities(cache.resolve(&model).await)),
+                    )
                 });
                 Ok(())
             }
             SESSION_INTERRUPTED => {
                 let interrupted = self.interrupted();
-                self.answer(id, Ok(interrupted), ready)
+                self.answer::<SESSION_INTERRUPTED>(id, Ok(interrupted), ready)
             }
             TOOL_HEADERS => {
-                let ToolHeadersParams { session_id: _, ids } = from_value(params)?;
+                let ToolHeadersParams { session_id: _, ids } = read::<TOOL_HEADERS>(params)?;
                 let journal = self.root.manager().journal().projection();
                 let tools = self.tools.clone();
                 self.answer_later(async move {
@@ -871,7 +877,7 @@ impl SessionInput {
                         let ids = ids.map(HashSet::from_iter);
                         tool_headers(tools.as_deref(), &journal, ids)
                     });
-                    encode_outcome(
+                    encode_outcome::<TOOL_HEADERS>(
                         id,
                         Ok(ToolHeaders {
                             headers: headers.await,
@@ -881,8 +887,8 @@ impl SessionInput {
                 Ok(())
             }
             ASIDE => {
-                let asked = self.ask_aside(from_value(params)?);
-                self.answer(id, asked, ready)
+                let asked = self.ask_aside(read::<ASIDE>(params)?);
+                self.answer::<ASIDE>(id, asked, ready)
             }
             _ => {
                 ready.push_back(encode_error(id, unknown_method(&method))?);
@@ -891,14 +897,14 @@ impl SessionInput {
         }
     }
 
-    fn answer<T: Serialize>(
+    fn answer<M: RequestMethod>(
         &mut self,
         id: RequestId,
-        result: Result<T, String>,
+        result: Result<M::Result, String>,
         ready: &mut VecDeque<String>,
     ) -> Result<(), CodecError> {
         self.push_changes(ready)?;
-        ready.push_back(encode_outcome(id, result)?);
+        ready.push_back(encode_outcome::<M>(id, result)?);
         Ok(())
     }
 
@@ -913,30 +919,27 @@ impl SessionInput {
                 let CancelParams {
                     session_id: _,
                     meta: CancelMeta { agent, displayed },
-                } = from_value(params)?;
+                } = read::<SESSION_CANCEL>(params)?;
                 let agent = agent.unwrap_or_else(|| self.root.id());
                 let outcome = match self.root.manager().local_cancel(agent, displayed) {
                     Ok((_, fence)) => CancelOutcome::Fence(fence),
                     Err(error) => CancelOutcome::Refused(error.to_string()),
                 };
                 self.push_changes(ready)?;
-                ready.push_back(encode_notification(
-                    SESSION_CANCELLED,
-                    &Cancelled {
-                        session_id: self.session_id.clone(),
-                        agent,
-                        outcome,
-                    },
-                )?);
+                ready.push_back(notice::<SESSION_CANCELLED>(&Cancelled {
+                    session_id: self.session_id.clone(),
+                    agent,
+                    outcome,
+                })?);
             }
-            LOGIN => self.log_in(from_value(params)?),
+            LOGIN => self.log_in(read::<LOGIN>(params)?),
             LOGIN_ANSWER => {
                 let LoginAnswer {
                     session_id: _,
                     login,
                     question,
                     answer,
-                } = from_value(params)?;
+                } = read::<LOGIN_ANSWER>(params)?;
                 if let Some(open) = self.logins.get(&login) {
                     open.answer(question, answer);
                 }
@@ -945,7 +948,7 @@ impl SessionInput {
                 let LoginParams {
                     session_id: _,
                     login,
-                } = from_value(params)?;
+                } = read::<LOGIN_CANCEL>(params)?;
                 self.logins.remove(&login);
             }
             MODELS_ASSIGN => {
@@ -953,49 +956,50 @@ impl SessionInput {
                     session_id: _,
                     assignment: TierAssignment { tier, model },
                     assigned,
-                } = from_value(params)?;
+                } = read::<MODELS_ASSIGN>(params)?;
                 if let Some(models) = &self.models {
                     models.assign_tier(model, model_tier(tier), assigned);
                 }
                 self.push_changes(ready)?;
             }
-            COMMANDS_COMPLETE => self.complete(from_value(params)?, ready)?,
+            COMMANDS_COMPLETE => self.complete(read::<COMMANDS_COMPLETE>(params)?, ready)?,
             COMMANDS_COMPLETE_EVENT => {
+                let event = read::<COMMANDS_COMPLETE_EVENT>(params)?;
                 if let Some(completions) = &mut self.completions {
-                    completions.tell(from_value(params)?);
+                    completions.tell(event);
                 }
             }
-            SHELL_RUN => self.run_shell(from_value(params)?),
+            SHELL_RUN => self.run_shell(read::<SHELL_RUN>(params)?),
             SHELL_CANCEL => {
-                let ShellCancel { session_id: _, id } = from_value(params)?;
+                let ShellCancel { session_id: _, id } = read::<SHELL_CANCEL>(params)?;
                 self.shells.remove(&id);
             }
             REWIND_CANCEL => {
                 let RewindCancel {
                     session_id: _,
                     rewind,
-                } = from_value(params)?;
+                } = read::<REWIND_CANCEL>(params)?;
                 self.rewind.take_if(|(open, _)| *open == rewind);
             }
             PLAN_APPROVE_CANCEL => {
                 let ApproveCancel {
                     session_id: _,
                     approval,
-                } = from_value(params)?;
+                } = read::<PLAN_APPROVE_CANCEL>(params)?;
                 self.approval.take_if(|(open, _)| *open == approval);
             }
             ASIDE_CANCEL => {
                 let AsideCancel {
                     session_id: _,
                     aside,
-                } = from_value(params)?;
+                } = read::<ASIDE_CANCEL>(params)?;
                 self.asides.remove(&aside);
             }
             SESSION_HOLD => {
                 let HoldParams {
                     session_id: _,
                     held,
-                } = from_value(params)?;
+                } = read::<SESSION_HOLD>(params)?;
                 self.hold(held);
             }
             SESSION_DRAFT => {
@@ -1004,7 +1008,7 @@ impl SessionInput {
                     id,
                     draft,
                     images,
-                } = from_value(params)?;
+                } = read::<SESSION_DRAFT>(params)?;
                 let journal = self.root.manager().journal();
                 journal.set_draft(id, draft, images);
             }
@@ -1012,7 +1016,7 @@ impl SessionInput {
                 let TitleParams {
                     session_id: _,
                     title,
-                } = from_value(params)?;
+                } = read::<SESSION_TITLE>(params)?;
                 self.root.manager().journal().set_title(title);
             }
             _ => tracing::warn!(%method, "unknown session call"),
@@ -1058,15 +1062,12 @@ impl SessionInput {
             }
             Err(error) => (AdmissionOutcome::Refused(error.clone()), Some(error)),
         };
-        ready.push_back(encode_notification(
-            SESSION_ADMITTED,
-            &Admitted {
-                session_id: self.session_id.clone(),
-                request: id.clone(),
-                agent,
-                outcome,
-            },
-        )?);
+        ready.push_back(notice::<SESSION_ADMITTED>(&Admitted {
+            session_id: self.session_id.clone(),
+            request: id.clone(),
+            agent,
+            outcome,
+        })?);
         if let Some(error) = refused {
             ready.push_back(encode_error(id, RpcError::new(PROMPT_REFUSED_CODE, error))?);
         }
@@ -1206,7 +1207,7 @@ impl SessionInput {
                 Err(error) => (Err(error), None),
             };
             Ok(Answer {
-                line: encode_outcome(id, result)?,
+                line: encode_outcome::<PLAN_APPROVE>(id, result)?,
                 turn,
             })
         }));
@@ -1256,7 +1257,7 @@ impl SessionInput {
                 Ok(changed) => changed.map_err(|error| error.to_string()),
                 Err(_) => Err(NOT_CONFIGURABLE.to_owned()),
             };
-            encode_outcome(id, result)
+            encode_outcome::<SESSION_CONFIGURE>(id, result)
         });
         Ok(())
     }
@@ -1325,7 +1326,7 @@ impl SessionInput {
                 Ok(Err(error)) => Err(error.to_string()),
                 Err(_) => Err(REWIND_OVER.to_owned()),
             };
-            encode_outcome(id, result)
+            encode_outcome::<REWIND_COMMIT>(id, result)
         });
         Ok(())
     }
@@ -1445,9 +1446,9 @@ fn carry_out(
     })
 }
 
-fn encode_outcome<T: Serialize>(
+fn encode_outcome<M: RequestMethod>(
     id: RequestId,
-    result: Result<T, String>,
+    result: Result<M::Result, String>,
 ) -> Result<String, CodecError> {
     match result {
         Ok(result) => encode_result(id, &result),

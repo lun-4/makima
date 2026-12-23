@@ -62,7 +62,7 @@ Rust workspace, key crates in root dir:
 - makima-plugins: embeds ./plugins (minus `tests/` dirs and READMEs) as `PLUGINS`. Only the binaries (`makima`, `makima-docgen`) depend on it, and other crates only as a dev-dependency, so a plugin edit recompiles just this crate and the binaries; `src/architecture_tests.rs` keeps makima-lua off it
 - makima-match: shared fuzzy matching (nucleo): `fuzzy_match`/`fuzzy_resolve` used by command-argument resolution and the `makima.match` Lua API
 - makima-acp: ACP ndjson stdio server
-- makima-protocol: serde types of the worker protocol (`_makima/*`), between a frontend and the process that runs its agents. The TUI and its workers speak it over a loopback socket through `makima-lua/src/wire*`; `Loopback`, both ends in one process, is for tests only
+- makima-protocol: serde types of the worker protocol (`_makima/*`), between a frontend and the process that runs its agents. The TUI and its workers speak it over a loopback socket through `makima-lua/src/wire*`; `Loopback`, both ends in one process, is for tests only. The table in `makima-protocol/src/method.rs` says of every method what it carries, what answers it, who takes it and whether only the user causes it; routing and the TypeScript of the web client come from there
 - luau-host: creates sandboxed Luau VMs with a memory limit and a watchdog, for makima-lua and ukai-lua
 - luau-check: Luau's strict type checker, linked against mlua's Luau (see its README before bumping mlua)
 - cordis-graph, cordis-runtime: the plugin lifecycle of ukai, with no Lua and no I/O. The runtime hands out steps and the host reports back. After a change to the graph, run its model test with many seeds

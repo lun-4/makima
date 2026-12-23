@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 use makima_agent::journal::Cursor;
 use makima_domain::id::MakimaId;
 use makima_protocol::method::{
-    BAR, COMMANDS_LIST, EDITOR_SAVE, HANDOVER, HINTS, KEYMAPS, MCP_LIST, MODES_LIST, SESSION_SYNC,
-    SPLASH_UPDATE, STORAGE, SUBSCRIBE, SYNC, TOAST, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE,
-    UNSUBSCRIBED, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE, WORKER_NOTICE,
+    self, BAR, COMMANDS_LIST, EDITOR_SAVE, HANDOVER, HINTS, KEYMAPS, MCP_LIST, MODES_LIST, Route,
+    SESSION_SYNC, SPLASH_UPDATE, STORAGE, SUBSCRIBE, SYNC, TOAST, TOOL_REDRAWN, UI_ACTION,
+    UNSUBSCRIBE, UNSUBSCRIBED, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
+    WORKER_NOTICE, notice, read,
 };
 use makima_protocol::mode::ModeList;
 use makima_protocol::rpc::{
@@ -21,13 +22,13 @@ use makima_protocol::rpc::{
 };
 use makima_protocol::session::{SESSION_REFUSED_CODE, SessionReply};
 use makima_protocol::subscribe::{SessionParams, SubscribeParams, SubscribeResult};
+use makima_protocol::ui;
 use makima_protocol::window::{
     WindowCommandParams, WindowEvent, WindowEventParams, WindowId, WindowOpen, WindowResync,
     WindowUpdate,
 };
-use makima_protocol::{key, status, ui};
 use serde::Serialize;
-use serde_json::{Value, from_value};
+use serde_json::Value;
 use smol::Timer;
 use smol::future::{or, pending};
 
@@ -38,13 +39,13 @@ use super::convert::{list_picker, win_command, wire_event};
 use super::editor_copy::EditorCopy;
 use super::link::{Outbound, Peer};
 use super::port::{CallInbox, LuaPort, PortMessage};
-use super::session::{SessionReceiver, Subscribing, is_session_method, named_session};
+use super::session::{SessionReceiver, Subscribing, named_session};
 use super::session_call::{Outgoing, SessionCall};
 use super::shown::ShownBuffer;
 use super::socket::{DialError, Dialer};
 use super::splash::SplashReceiver;
 use super::surface::Surfaces;
-use super::{Tasks, encode_error, encode_notification, encode_result, next_done, unknown_method};
+use super::{Tasks, encode_error, encode_result, next_done, unknown_method};
 use crate::command_menu::MenuSource;
 use crate::published::Published;
 use crate::{UiAction, WinCommand, WinEvent};
@@ -614,10 +615,7 @@ impl Client {
                     .is_some_and(|(current, _)| *current == subscription)
                 {
                     self.end_session(&session_id);
-                    self.send(encode_notification(
-                        UNSUBSCRIBE,
-                        &SessionParams { session_id },
-                    )?);
+                    self.send(notice::<UNSUBSCRIBE>(&SessionParams { session_id })?);
                 }
             }
         }
@@ -736,41 +734,41 @@ impl Client {
         let Notification { method, params, .. } = notification;
         match method.as_str() {
             BAR => {
-                let bars: status::BarSnapshot = from_value(params)?;
+                let bars = read::<BAR>(params)?;
                 self.surfaces.bars.0.store(bars.into());
             }
             TOAST => {
-                let toasts: status::ToastSnapshot = from_value(params)?;
+                let toasts = read::<TOAST>(params)?;
                 self.surfaces.toasts.snapshot.store(toasts.into());
             }
             KEYMAPS => {
-                let keymaps: key::KeymapSnapshot = from_value(params)?;
+                let keymaps = read::<KEYMAPS>(params)?;
                 self.surfaces.keymaps.0.store(keymaps.into());
             }
             HINTS => {
-                let hints: status::HintSnapshot = from_value(params)?;
+                let hints = read::<HINTS>(params)?;
                 self.surfaces.hints.0.store(hints.into());
             }
-            MODES_LIST => self.modes.store(from_value(params)?),
-            MCP_LIST => self.surfaces.mcp.0.store(from_value(params)?),
-            STORAGE => self.show(UiAction::Storage(from_value(params)?)),
-            HANDOVER => self.show(UiAction::Handover(from_value(params)?)),
-            WORKER_NOTICE => self.show(UiAction::WorkerNotice(from_value(params)?)),
+            MODES_LIST => self.modes.store(read::<MODES_LIST>(params)?),
+            MCP_LIST => self.surfaces.mcp.0.store(read::<MCP_LIST>(params)?),
+            STORAGE => self.show(UiAction::Storage(read::<STORAGE>(params)?)),
+            HANDOVER => self.show(UiAction::Handover(read::<HANDOVER>(params)?)),
+            WORKER_NOTICE => self.show(UiAction::WorkerNotice(read::<WORKER_NOTICE>(params)?)),
             COMMANDS_LIST => {
                 if let MenuSource::Sent(commands) = &self.surfaces.commands.0 {
-                    commands.store(menu(from_value(params)?));
+                    commands.store(menu(read::<COMMANDS_LIST>(params)?));
                 }
             }
-            TOOL_REDRAWN => self.clicked.redrawn(from_value(params)?),
+            TOOL_REDRAWN => self.clicked.redrawn(read::<TOOL_REDRAWN>(params)?),
             SPLASH_UPDATE => {
-                if let Some(line) = self.splash.receive(from_value(params)?)? {
+                if let Some(line) = self.splash.receive(read::<SPLASH_UPDATE>(params)?)? {
                     self.send(line);
                 }
             }
-            WIN_OPEN => self.open_window(from_value(params)?),
-            WIN_UPDATE => self.update_window(from_value(params)?)?,
+            WIN_OPEN => self.open_window(read::<WIN_OPEN>(params)?),
+            WIN_UPDATE => self.update_window(read::<WIN_UPDATE>(params)?)?,
             WIN_COMMAND => {
-                let WindowCommandParams { win, command } = from_value(params)?;
+                let WindowCommandParams { win, command } = read::<WIN_COMMAND>(params)?;
                 if let Some(window) = self.windows.get(&win)
                     && let Some(command) = win_command(command)
                 {
@@ -778,10 +776,10 @@ impl Client {
                 }
             }
             UNSUBSCRIBED => {
-                let SessionParams { session_id } = from_value(params)?;
+                let SessionParams { session_id } = read::<UNSUBSCRIBED>(params)?;
                 self.end_session(&session_id);
             }
-            UI_ACTION => match from_value(params)? {
+            UI_ACTION => match read::<UI_ACTION>(params)? {
                 ui::UiAction::Notice { text, level } => self.show(UiAction::Notice {
                     text,
                     level: level.into(),
@@ -804,10 +802,10 @@ impl Client {
                     tracing::warn!(?action, "action needs a request to answer");
                 }
             },
-            session if is_session_method(session) => {
-                return self.on_session_notification(session, params);
-            }
-            _ => tracing::warn!(%method, "unknown worker notification"),
+            name => match method::find(name).map(|method| method.route) {
+                Some(Route::FromSession) => return self.on_session_notification(name, params),
+                _ => tracing::warn!(%method, "unknown worker notification"),
+            },
         }
         Ok(())
     }
@@ -823,7 +821,7 @@ impl Client {
             self.send(encode_error(id, unknown_method(&method))?);
             return Ok(());
         }
-        match from_value(params)? {
+        match read::<UI_ACTION>(params)? {
             ui::UiAction::WinRestView { scroll_top } => {
                 self.show(UiAction::WinRestView { scroll_top });
                 self.send(encode_result(id, &())?);
@@ -1015,7 +1013,7 @@ impl Client {
         };
         if let Err(error) = window.shown.update(update) {
             tracing::warn!(%error, ?win, "asking for a fresh snapshot");
-            let resync = encode_notification(WIN_RESYNC, &WindowResync { win })?;
+            let resync = notice::<WIN_RESYNC>(&WindowResync { win })?;
             self.send(resync);
         }
         Ok(())
@@ -1067,7 +1065,7 @@ async fn forward_events(
             continue;
         };
         let closed = event == WindowEvent::Close;
-        match encode_notification(WIN_EVENT, &WindowEventParams { win, event }) {
+        match notice::<WIN_EVENT>(&WindowEventParams { win, event }) {
             Ok(line) => out.send(line),
             Err(error) => tracing::error!(%error, ?win, "window event did not encode"),
         }

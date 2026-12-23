@@ -19,9 +19,8 @@ use makima_protocol::files::{
 use makima_protocol::method::{FILES_COMPLETE, FILES_EXIST, FILES_LIST};
 use makima_protocol::rpc::{CodecError, INTERNAL_ERROR, RequestId, RpcError};
 use makima_storage::paths::home;
-use serde_json::to_value;
 #[cfg(debug_assertions)]
-use serde_json::{Value, from_value};
+use serde_json::{Value, from_value, to_value};
 use smol::future::{block_on, or};
 use thiserror::Error;
 
@@ -372,7 +371,7 @@ impl LuaPort {
                 dir: dir.clone(),
                 limit: WALK_PAGE,
             };
-            let page: FilesList = self.ask_host(FILES_LIST, to_value(params)).await?;
+            let page = self.ask_host::<FILES_LIST>(&params).await?;
             take(page.paths);
             if page.done {
                 return Ok(());
@@ -387,7 +386,7 @@ impl LuaPort {
             dir: dir.to_owned(),
             query: query.to_owned(),
         };
-        match block_on(self.ask_host(FILES_COMPLETE, to_value(params))) {
+        match block_on(self.ask_host::<FILES_COMPLETE>(&params)) {
             Ok(FilesCompletion { candidates }) => candidates,
             Err(refusal) => {
                 tracing::warn!(error = refusal.message, "a path was not completed");
@@ -405,7 +404,7 @@ impl LuaPort {
             dir: dir.to_owned(),
             paths,
         };
-        let mut exist = match block_on(self.ask_host(FILES_EXIST, to_value(params))) {
+        let mut exist = match block_on(self.ask_host::<FILES_EXIST>(&params)) {
             Ok(FilesExist { exist }) => exist,
             Err(refusal) => {
                 tracing::warn!(error = refusal.message, "files were not looked up");

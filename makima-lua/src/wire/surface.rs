@@ -9,7 +9,7 @@ use makima_agent::{McpHandle, McpServerStatus, ModeRegistry};
 use makima_commands::{CommandMenu, CommandRegistry, RegistrySubscription};
 use makima_protocol::mcp::{McpList, McpServer, McpStatus};
 use makima_protocol::method::{
-    BAR, COMMANDS_LIST, HANDOVER, HINTS, KEYMAPS, MCP_LIST, MODES_LIST, STORAGE, TOAST,
+    BAR, COMMANDS_LIST, HANDOVER, HINTS, KEYMAPS, MCP_LIST, MODES_LIST, STORAGE, TOAST, notice,
 };
 use makima_protocol::mode::{ModeInfo, ModeList};
 use makima_protocol::rpc::CodecError;
@@ -195,7 +195,7 @@ impl Pushed for BarPush {
             provider_stale: stale,
             ..current.as_ref().into()
         };
-        encode_notification(BAR, &wire).map(Some)
+        notice::<BAR>(&wire).map(Some)
     }
 
     fn for_client(&self) -> Box<dyn Pushed> {
@@ -312,7 +312,7 @@ impl Pushed for ModePush {
             return Ok(None);
         }
         let modes = self.seen.insert(modes);
-        encode_notification(MODES_LIST, modes).map(Some)
+        notice::<MODES_LIST>(modes).map(Some)
     }
 
     fn for_client(&self) -> Box<dyn Pushed> {
@@ -403,7 +403,7 @@ impl Pushed for McpPush {
             return Ok(None);
         }
         let list = self.seen.insert(list);
-        encode_notification(MCP_LIST, list).map(Some)
+        notice::<MCP_LIST>(list).map(Some)
     }
 
     fn for_client(&self) -> Box<dyn Pushed> {

@@ -9,8 +9,8 @@ use futures::future::BoxFuture;
 use makima_domain::id::MakimaId;
 use makima_domain::{LockExt, ModelId};
 use makima_protocol::method::{
-    FILES_COMPLETE, FILES_EXIST, MODELS_CATALOG, SESSION_CLOSE, SESSION_DELETE, SESSION_LIST,
-    SESSION_OPEN, SESSION_RETITLE, SHUTDOWN, STATE_GET, STATE_SET,
+    FILES_COMPLETE, FILES_EXIST, MODELS_CATALOG, RequestMethod, SESSION_CLOSE, SESSION_DELETE,
+    SESSION_LIST, SESSION_OPEN, SESSION_RETITLE, SHUTDOWN, STATE_GET, STATE_SET, read,
 };
 use makima_protocol::rpc::{CodecError, RpcError};
 use makima_protocol::session::{
@@ -18,8 +18,6 @@ use makima_protocol::session::{
     OpenedSession, RetitleParams, SESSION_REFUSED_CODE, SessionRow, ShutdownResult,
 };
 use makima_protocol::state::{StateGetParams, StateSetParams, StateValue};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use serde_json::{Value, from_value, to_value};
 
 use super::call::HostRequest;
@@ -38,7 +36,7 @@ pub(super) type HostAnswer = BoxFuture<'static, Result<Value, RpcError>>;
 /// The saves that the worker has not answered yet. Each closes once it did.
 pub(super) type OpenSaves = Arc<Mutex<Vec<flume::Receiver<Infallible>>>>;
 
-fn value(result: impl Serialize) -> Result<Value, RpcError> {
+fn value<M: RequestMethod>(result: M::Result) -> Result<Value, RpcError> {
     to_value(result).map_err(|error| RpcError::new(SESSION_REFUSED_CODE, error.to_string()))
 }
 
@@ -57,55 +55,57 @@ pub(super) fn answer_host(
 ) -> Result<Option<HostAnswer>, CodecError> {
     Ok(Some(match method {
         SESSION_OPEN => {
-            let opened = host.open(from_value(params)?);
-            Box::pin(async move { value(opened.await?) })
+            let opened = host.open(read::<SESSION_OPEN>(params)?);
+            Box::pin(async move { value::<SESSION_OPEN>(opened.await?) })
         }
         SESSION_CLOSE => {
-            let CloseParams { session_id, reason } = from_value(params)?;
+            let CloseParams { session_id, reason } = read::<SESSION_CLOSE>(params)?;
             let closed = host.close(session_id, reason, settled);
             Box::pin(async move {
                 closed.await.map_err(refused)?;
-                value(Closed::default())
+                value::<SESSION_CLOSE>(Closed::default())
             })
         }
         SESSION_DELETE => {
-            let DeleteParams { session_id } = from_value(params)?;
+            let DeleteParams { session_id } = read::<SESSION_DELETE>(params)?;
             let deleted = host.delete(session_id);
-            Box::pin(async move { value(deleted.await.map_err(refused)?) })
+            Box::pin(async move { value::<SESSION_DELETE>(deleted.await.map_err(refused)?) })
         }
         SESSION_LIST => {
-            let rows = host.list(from_value(params)?);
-            Box::pin(async move { value(rows.await?) })
+            let rows = host.list(read::<SESSION_LIST>(params)?);
+            Box::pin(async move { value::<SESSION_LIST>(rows.await?) })
         }
         SESSION_RETITLE => {
-            let titled = host.retitle(from_value(params)?);
-            Box::pin(async move { value(titled.await?) })
+            let titled = host.retitle(read::<SESSION_RETITLE>(params)?);
+            Box::pin(async move { value::<SESSION_RETITLE>(titled.await?) })
         }
         MODELS_CATALOG => {
             let listed = host.list_models();
-            Box::pin(async move { value(wire_models(String::new(), listed.await?).models) })
+            Box::pin(async move {
+                value::<MODELS_CATALOG>(wire_models(String::new(), listed.await?).models)
+            })
         }
         SHUTDOWN => {
             let ended = host.shutdown(settled);
-            Box::pin(async move { value(ended.await) })
+            Box::pin(async move { value::<SHUTDOWN>(ended.await) })
         }
         FILES_COMPLETE => {
-            let params = from_value(params)?;
+            let params = read::<FILES_COMPLETE>(params)?;
             let found = smol::unblock(move || files::complete(params));
-            Box::pin(async move { value(found.await) })
+            Box::pin(async move { value::<FILES_COMPLETE>(found.await) })
         }
         FILES_EXIST => {
-            let params = from_value(params)?;
+            let params = read::<FILES_EXIST>(params)?;
             let found = smol::unblock(move || files::exist(params));
-            Box::pin(async move { value(found.await) })
+            Box::pin(async move { value::<FILES_EXIST>(found.await) })
         }
         STATE_GET => {
-            let read = host.state_get(from_value(params)?);
-            Box::pin(async move { value(read.await?) })
+            let read = host.state_get(read::<STATE_GET>(params)?);
+            Box::pin(async move { value::<STATE_GET>(read.await?) })
         }
         STATE_SET => {
-            let stored = host.state_set(from_value(params)?);
-            Box::pin(async move { value(stored.await.map_err(refused)?) })
+            let stored = host.state_set(read::<STATE_SET>(params)?);
+            Box::pin(async move { value::<STATE_SET>(stored.await.map_err(refused)?) })
         }
         _ => return Ok(None),
     }))
@@ -119,8 +119,8 @@ pub(super) fn answer_guest(
     params: &Value,
 ) -> Option<Result<Value, RpcError>> {
     match method {
-        SESSION_CLOSE => Some(value(Closed { kept: true })),
-        SHUTDOWN => Some(value(ShutdownResult {
+        SESSION_CLOSE => Some(value::<SESSION_CLOSE>(Closed { kept: true })),
+        SHUTDOWN => Some(value::<SHUTDOWN>(ShutdownResult {
             kept: true,
             ..ShutdownResult::default()
         })),
@@ -141,15 +141,14 @@ pub(super) fn answer_guest(
 
 /// Every call is made at once; the future only waits for the answer.
 impl LuaPort {
-    pub(super) fn ask_host<T: DeserializeOwned>(
+    pub(super) fn ask_host<M: RequestMethod>(
         &self,
-        method: &'static str,
-        params: Result<Value, serde_json::Error>,
-    ) -> impl Future<Output = Result<T, Refusal>> + Send + 'static + use<T> {
+        params: &M::Params,
+    ) -> impl Future<Output = Result<M::Result, Refusal>> + Send + 'static + use<M> {
         let (reply, answer) = flume::bounded(1);
-        let sent = params.map(|params| {
+        let sent = to_value(params).map(|params| {
             self.request_host(HostRequest::Host {
-                method,
+                method: M::NAME,
                 params,
                 reply,
             });
@@ -165,7 +164,7 @@ impl LuaPort {
         &self,
         params: OpenParams,
     ) -> impl Future<Output = Result<OpenedSession, Refusal>> + Send + 'static + use<> {
-        self.ask_host(SESSION_OPEN, to_value(params))
+        self.ask_host::<SESSION_OPEN>(&params)
     }
 
     /// Resolves once the session is saved and released, which goes on whether
@@ -175,21 +174,21 @@ impl LuaPort {
         session_id: MakimaId,
         reason: CloseReason,
     ) -> impl Future<Output = Result<Closed, Refusal>> + Send + 'static + use<> {
-        self.ask_host(SESSION_CLOSE, to_value(CloseParams { session_id, reason }))
+        self.ask_host::<SESSION_CLOSE>(&CloseParams { session_id, reason })
     }
 
     pub fn delete_session(
         &self,
         session_id: MakimaId,
     ) -> impl Future<Output = Result<(), Refusal>> + Send + 'static + use<> {
-        self.ask_host(SESSION_DELETE, to_value(DeleteParams { session_id }))
+        self.ask_host::<SESSION_DELETE>(&DeleteParams { session_id })
     }
 
     pub fn list_sessions(
         &self,
         all: bool,
     ) -> impl Future<Output = Result<Vec<SessionRow>, Refusal>> + Send + 'static + use<> {
-        self.ask_host(SESSION_LIST, to_value(ListParams { all }))
+        self.ask_host::<SESSION_LIST>(&ListParams { all })
     }
 
     /// Retitles a session that is not open.
@@ -198,17 +197,14 @@ impl LuaPort {
         session_id: MakimaId,
         title: String,
     ) -> impl Future<Output = Result<(), Refusal>> + Send + 'static + use<> {
-        self.ask_host(
-            SESSION_RETITLE,
-            to_value(RetitleParams { session_id, title }),
-        )
+        self.ask_host::<SESSION_RETITLE>(&RetitleParams { session_id, title })
     }
 
     /// Has the worker save and release every session.
     pub fn shutdown(
         &self,
     ) -> impl Future<Output = Result<ShutdownResult, Refusal>> + Send + 'static + use<> {
-        self.ask_host(SHUTDOWN, to_value(()))
+        self.ask_host::<SHUTDOWN>(&())
     }
 
     /// The newest {limit} prompts that were submitted, oldest first.
@@ -216,8 +212,7 @@ impl LuaPort {
         &self,
         limit: usize,
     ) -> impl Future<Output = Result<Vec<String>, Refusal>> + Send + 'static + use<> {
-        let read = self
-            .ask_host::<StateValue>(STATE_GET, to_value(StateGetParams::InputHistory { limit }));
+        let read = self.ask_host::<STATE_GET>(&StateGetParams::InputHistory { limit });
         async move {
             match read.await? {
                 StateValue::InputHistory { entries } => Ok(entries),
@@ -230,7 +225,7 @@ impl LuaPort {
     pub fn recent_models(
         &self,
     ) -> impl Future<Output = Result<Vec<ModelId>, Refusal>> + Send + 'static + use<> {
-        let read = self.ask_host::<StateValue>(STATE_GET, to_value(StateGetParams::RecentModels));
+        let read = self.ask_host::<STATE_GET>(&StateGetParams::RecentModels);
         async move {
             match read.await? {
                 StateValue::RecentModels { models } => Ok(models),
@@ -244,7 +239,7 @@ impl LuaPort {
         &self,
         params: StateSetParams,
     ) -> impl Future<Output = Result<(), Refusal>> + Send + 'static + use<> {
-        self.ask_host(STATE_SET, to_value(params))
+        self.ask_host::<STATE_SET>(&params)
     }
 
     /// Like [`Self::set_state`] when nobody waits for the answer. A refusal is
