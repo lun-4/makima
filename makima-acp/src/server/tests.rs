@@ -3829,6 +3829,8 @@ fn expired_waiter_cannot_answer_the_next_ask_in_the_same_turn() {
 }
 
 #[test_case(serde_json::json!({"action": "accept", "content": {"q1": "a", "q2": ["x", "y"]}}), r#"{"answers":[["a"],["x","y"]]}"#; "accepted")]
+#[test_case(serde_json::json!({"action": "accept", "content": {"q1": "a", (elicitation::FEEDBACK_KEY): null}}), r#"{"answers":[["a"]]}"#; "null_feedback")]
+#[test_case(serde_json::json!({"action": "accept", "content": {"q1": null, "q2": "b"}}), elicitation::DISMISSED; "null_answer_does_not_shift_the_next_one")]
 #[test_case(serde_json::json!({"nonsense": true}), elicitation::DISMISSED; "malformed")]
 fn elicitation_answer_is_routed_by_id_and_decoded(result: Value, expected: &str) {
     smol::block_on(async {

@@ -12,7 +12,7 @@ pub const DISMISSED: &str = r#"{"dismissed":true}"#;
 const FORM_TITLE: &str = "Makima question";
 const FORM_MESSAGE: &str = "Makima needs your input";
 /// The form is sent sorted by key, so this one has to sort after `q1..qN`.
-const FEEDBACK_KEY: &str = "user_feedback";
+pub const FEEDBACK_KEY: &str = "user_feedback";
 const FEEDBACK_TITLE: &str = "Feedback for the model (optional)";
 
 fn labels(options: Option<&Vec<Value>>) -> Vec<String> {
