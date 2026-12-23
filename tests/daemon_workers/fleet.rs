@@ -11,7 +11,7 @@ use ukai_client::{Client as Ukai, ClientError, LocalDoor, News, Thread, answer_s
 use ukai_protocol::{
     Ask, CONFIRM_CODE, CopyInfo, CopyPlan, Enrolled, Event, Hello, Message, ModelInfo,
     NewThread as New, NodeInfo, PRIMARY_OFFLINE_CODE, PROTOCOL_VERSION as UKAI_VERSION, Placement,
-    ProjectInfo, Push, Records, Refusal, Request, Route, StartedThread, ThreadInfo as Info,
+    ProjectInfo, Push, Records, Refusal, Remedy, Request, Route, StartedThread, ThreadInfo as Info,
     ThreadState as State,
 };
 
@@ -19,6 +19,8 @@ use super::*;
 
 #[path = "tui.rs"]
 mod tui;
+#[path = "web.rs"]
+mod web;
 
 const TABLET: &str = "tablet";
 const QUESTION_TEXT: &str = "Which one?";
@@ -38,6 +40,10 @@ impl Machine {
 
     fn with(home: Home) -> Self {
         let host = Host::start(&home.place);
+        Self::on(home, host)
+    }
+
+    fn on(home: Home, host: Host) -> Self {
         let cli = connect(&home.place, "test");
         let node = host.daemon.node();
         Self {
@@ -527,6 +533,13 @@ fn project_lifecycle() {
     };
     let refused = desk.try_ask::<Value>(&prompt).unwrap_err().to_string();
     assert!(refused.contains(&copy), "{refused}");
+    let gone = desk.thread(&started.thread).unwrap();
+    assert!(gone.folder_missing);
+    let projects = desk.projects();
+    assert_eq!(
+        gone.remedy(&projects),
+        Some(Remedy::CopyAgain(&projects[0]))
+    );
     let read: Records = desk.ask(&Request::ReadThread {
         machine: laptop.node.clone(),
         thread: started.thread.clone(),
@@ -543,6 +556,20 @@ fn project_lifecycle() {
     desk.ask::<Value>(&prompt);
     laptop.home.provider.next_turn().finish(ANSWER);
 
+    let at_home = New {
+        project: Some(id.clone()),
+        prompt: Some(PROMPT.to_owned()),
+        ..on(&desk.node)
+    };
+    let at_home = laptop.start(at_home).unwrap().thread;
+    desk.home.provider.next_turn().finish(ANSWER);
+    desk.wait_state(&at_home, "the turn to end", |thread| {
+        thread.state == State::Idle
+    });
+    desk.ask::<Value>(&Request::StopThread {
+        machine: desk.node.clone(),
+        thread: at_home.clone(),
+    });
     let moved = desk.home.place.0.join("moved");
     fs::rename(desk.home.place.project(), &moved).unwrap();
     fs::create_dir_all(desk.home.place.0.join("elsewhere")).unwrap();
@@ -564,6 +591,24 @@ fn project_lifecycle() {
         path: moved.to_string_lossy().into_owned(),
     });
     assert_eq!(Path::new(&relocated.primary.path), moved);
+    // The thread that began in the old folder goes on in the new one.
+    assert!(!desk.thread(&at_home).unwrap().folder_missing);
+    desk.ask::<Value>(&Request::PromptThread {
+        machine: desk.node.clone(),
+        thread: at_home.clone(),
+        text: "where are you?".to_owned(),
+    });
+    let mut follower = desk.follow(&desk.node, &at_home, "desk");
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains(ANSWER));
+    turn.call("bash", &json!({ "command": "echo now in $PWD" }));
+    let (asked, params) = follower.wait_method(PERMISSION);
+    let answer = allow(&params);
+    follower.thread.answer(asked.unwrap(), &answer).unwrap();
+    let turn = desk.home.provider.next_turn();
+    let told = format!("now in {}", moved.display());
+    assert!(turn.request.contains(&told), "{}", turn.request);
+    turn.finish(ANSWER);
     laptop.start(on_desk).unwrap();
 
     let promoted: ProjectInfo = desk.ask(&Request::MakePrimary {

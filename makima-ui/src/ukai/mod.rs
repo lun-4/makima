@@ -10,9 +10,13 @@
 mod compose;
 mod daemon;
 mod home;
+mod look;
 mod parts;
+mod qr;
+mod reader;
 #[cfg(test)]
 mod tests;
+mod transcript;
 mod views;
 
 use std::path::PathBuf;
@@ -29,6 +33,9 @@ use crate::terminal::{self, TerminalGuard};
 
 use daemon::Daemon;
 use home::{Departure, Go, Home, Wake};
+pub use look::web_look;
+pub use qr::qr_code;
+pub use transcript::{Said, transcript};
 
 const WINDOW_TITLE: &str = "ukai";
 

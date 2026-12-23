@@ -2,6 +2,8 @@
 //! ukai sees only flume channels and blocking streams.
 
 mod streams;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 
 use std::{io, net::SocketAddr, time::Duration};
 
@@ -10,6 +12,7 @@ use iroh::{
     address_lookup::memory::MemoryLookup,
     endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, VarInt, presets},
 };
+use iroh_mdns_address_lookup::MdnsAddressLookup;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
@@ -29,6 +32,7 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a closing link waits for the peer to have read its last line.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const RELAY_TIMEOUT: Duration = Duration::from_secs(15);
 const DONE: u32 = 0;
 /// A link that is silent for so long is gone. A node says something every 5 seconds.
 const SILENCE_LIMIT_MS: u32 = 15_000;
@@ -48,6 +52,8 @@ pub struct Options {
     pub relay: Relay,
     /// Publishes this node's address and looks others up by id.
     pub discovery: bool,
+    /// Finds other nodes on the local network, and lets them find this one.
+    pub local_discovery: bool,
     /// Every interface when `None`.
     pub bind: Option<SocketAddr>,
 }
@@ -64,6 +70,10 @@ pub enum NetError {
     Unreachable(String),
     #[error("networking has stopped")]
     Stopped,
+    #[error("this machine uses no relay, and a phone's browser can reach it through nothing else")]
+    NoRelay,
+    #[error("no relay answers, and a phone's browser can reach this machine through nothing else")]
+    RelayAway,
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -97,6 +107,7 @@ pub struct Net {
     endpoint: Endpoint,
     known: MemoryLookup,
     links: flume::Receiver<Link>,
+    uses_relay: bool,
 }
 
 impl Net {
@@ -107,6 +118,7 @@ impl Net {
             .enable_all()
             .build()?;
         let known = MemoryLookup::new();
+        let uses_relay = options.relay != Relay::Off;
         let endpoint = runtime.block_on(bind(options, known.clone()))?;
         let (accepted, links) = flume::unbounded();
         runtime.spawn(accept(endpoint.clone(), accepted));
@@ -115,6 +127,7 @@ impl Net {
             endpoint,
             known,
             links,
+            uses_relay,
         })
     }
 
@@ -127,6 +140,21 @@ impl Net {
     #[must_use]
     pub fn address(&self) -> Address {
         Address(self.endpoint.addr())
+    }
+
+    /// The url of the relay that this node is behind. Blocks until there is one: a node that just
+    /// started takes a few seconds to choose.
+    pub fn relay(&self) -> Result<String, NetError> {
+        if !self.uses_relay {
+            return Err(NetError::NoRelay);
+        }
+        let runtime = self.runtime.as_ref().ok_or(NetError::Stopped)?;
+        let online =
+            runtime.block_on(async { timeout(RELAY_TIMEOUT, self.endpoint.online()).await });
+        online.map_err(|_| NetError::RelayAway)?;
+        let address = self.endpoint.addr();
+        let relay = address.relay_urls().next().ok_or(NetError::RelayAway)?;
+        Ok(relay.to_string())
     }
 
     /// Remembers an address, for when discovery does not know it.
@@ -176,6 +204,7 @@ async fn bind(options: Options, known: MemoryLookup) -> Result<Endpoint, NetErro
         secret,
         relay,
         discovery,
+        local_discovery,
         bind,
     } = options;
     let relay = match relay {
@@ -196,6 +225,9 @@ async fn bind(options: Options, known: MemoryLookup) -> Result<Endpoint, NetErro
         .relay_mode(relay);
     if !discovery {
         builder = builder.clear_address_lookup();
+    }
+    if local_discovery {
+        builder = builder.address_lookup(MdnsAddressLookup::builder());
     }
     if let Some(address) = bind {
         builder = builder

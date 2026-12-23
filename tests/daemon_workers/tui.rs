@@ -264,6 +264,59 @@ fn ui_bridge() {
     laptop.stop();
 }
 
+/// A thread whose folder is gone can still be read, and goes on once the folder is back.
+#[test]
+fn a_thread_without_its_folder_is_read_in_the_tui() {
+    let mut desk = Machine::new();
+    let project = desk.add_project("app");
+    let id = desk
+        .start(New {
+            project: Some(project.id.clone()),
+            prompt: Some(PROMPT.to_owned()),
+            ..New::default()
+        })
+        .unwrap()
+        .thread;
+    desk.home.provider.next_turn().finish(ANSWER);
+    desk.host.wait_idle(&id);
+    desk.ask::<Value>(&Request::StopThread {
+        machine: desk.node.clone(),
+        thread: id.clone(),
+    });
+    let folder = desk.home.place.project();
+    let moved = desk.home.place.0.join("moved");
+    fs::rename(&folder, &moved).unwrap();
+    // The TUI and the command need some folder to start in.
+    let mut command = desk.home.command();
+    command.current_dir(&desk.home.place.0);
+    let shown = command.args(["ukai", "thread", "show", &id]).output();
+    let shown = String::from_utf8(shown.unwrap().stdout).unwrap();
+    assert!(shown.contains(PROMPT) && shown.contains(ANSWER), "{shown}");
+    assert!(
+        shown.contains(&format!("project relocate {}", project.id)),
+        "{shown}"
+    );
+
+    let mut command = desk.home.command();
+    command.current_dir(&desk.home.place.0);
+    command.env("TERM", "xterm-256color").arg("ukai");
+    let mut tui = Tui::open(command);
+    tui.wait_for_text("folder is gone");
+    tui.type_keys(ENTER);
+    tui.wait_for_text("Press l to say where it is now");
+    tui.wait_for_text(ANSWER);
+    tui.type_keys(b"l");
+    tui.wait_for_text("Its new folder there");
+    tui.type_keys(b"\x01\x0b");
+    tui.type_keys(moved.to_str().unwrap().as_bytes());
+    tui.type_keys(ENTER);
+    // It opens by itself, with a worker.
+    tui.wait_for_text(BACK);
+    tui.type_keys(LEAVE);
+    quit(tui);
+    desk.stop();
+}
+
 /// The daemon goes and comes back under the list and under a thread.
 #[test]
 fn a_daemon_that_is_gone_is_said_and_found_again() {

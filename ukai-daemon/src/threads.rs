@@ -416,7 +416,7 @@ impl Threads {
     pub(crate) async fn open(&self, session_id: &str, client: &str) -> Result<Pipe, ThreadError> {
         let (Socket { reader, writer }, attached) = self.connect(session_id, client).await?;
         Ok(Pipe {
-            incoming: Incoming::Socket(reader),
+            incoming: Incoming::socket(reader),
             outgoing: Outgoing::Socket(writer),
             attached: Some(attached),
         })
@@ -684,9 +684,14 @@ impl Threads {
         let unknown = || ThreadError::Unknown(session_id.clone());
         let id: MakimaId = session_id.parse().map_err(|_| unknown())?;
         let activity = Arc::clone(&thread.activity);
+        let began_in = PathBuf::from(&owned.cwd);
+        let folder = projects::folder_of_thread(&self.0.state, owned.project.as_deref(), &began_in)
+            .ok_or_else(|| ThreadError::MissingFolder(began_in.clone()))?;
+        let moved = folder != began_in;
+        owned.cwd = folder.to_string_lossy().into_owned();
         let worker = self
             .launch(
-                Path::new(&owned.cwd),
+                &folder,
                 Some(&session_id),
                 owned.project.as_deref(),
                 activity,
@@ -712,7 +717,11 @@ impl Threads {
             self.store(owned.clone()).await?;
             *lock(&thread.owned) = owned;
             thread.activity.touch();
-            Ok(worker.follow(&session_id).await?)
+            worker.follow(&session_id).await?;
+            if moved {
+                worker.work_in(&session_id, opened.root, &folder).await?;
+            }
+            Ok(())
         };
         if let Err(error) = opened.await {
             worker.stop().await;

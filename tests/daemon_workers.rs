@@ -7,6 +7,8 @@
 //! Linux only: the tests look at the workers in `/proc`.
 #![cfg(target_os = "linux")]
 
+#[path = "support/browser.rs"]
+mod browser;
 #[path = "daemon_workers/fleet.rs"]
 mod fleet;
 #[path = "daemon_workers/plugins.rs"]
@@ -51,7 +53,7 @@ use test_case::test_case;
 use ukai_daemon::{
     Attachment, Daemon, IDLE_LIMIT, LaunchRequest, LaunchSpec, MODELS_LIFETIME, NO_PROVIDER,
     NativeSpawner, Network, NetworkAccess, NewThread, Options, PluginOptions, Relay, Spawner,
-    ThreadError, ThreadInfo, ThreadState, Threads, WorkerOptions, now_ms,
+    ThreadError, ThreadInfo, ThreadState, Threads, Web, WorkerOptions, now_ms,
 };
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_makima");
@@ -224,10 +226,10 @@ fn reserve(port: u16) -> bool {
     TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
 }
 
-/// Where one makima keeps everything, and the port of its store. A daemon that
-/// comes back has the same one, so an old worker could reach it.
+/// Where one makima keeps everything, and the ports of its store and its web client. A daemon that
+/// comes back has the same ones, so an old worker or page could reach it.
 #[derive(Clone)]
-struct Place(PathBuf, u16);
+struct Place(PathBuf, u16, u16);
 
 impl Place {
     fn new(root: PathBuf) -> Self {
@@ -236,16 +238,16 @@ impl Place {
         let home = HOMES.fetch_add(1, Ordering::Relaxed);
         let first =
             (process::id() % u32::from(PORTS / HOMES_PER_TEST)) as u16 * HOMES_PER_TEST + home;
-        let port = (0..PORTS)
+        let mut free = (0..PORTS)
             .map(|next| FIRST_PORT + (first + next) % PORTS)
-            .find(|port| reserve(*port));
-        Self(root, port.unwrap())
+            .filter(|port| reserve(*port));
+        Self(root, free.next().unwrap(), free.next().unwrap())
     }
 
     /// That of the test which started this process.
     fn from_env() -> Self {
         let port = env::var(PORT_ENV).unwrap().parse().unwrap();
-        Self(env::var_os(HOME_ENV).unwrap().into(), port)
+        Self(env::var_os(HOME_ENV).unwrap().into(), port, 0)
     }
 
     fn state(&self) -> StateDir {
@@ -395,6 +397,15 @@ impl Host {
     }
 
     fn start_with(place: &Place, network: NetworkAccess) -> Self {
+        Self::start_behind(place, network, Relay::Off, None)
+    }
+
+    fn start_behind(
+        place: &Place,
+        network: NetworkAccess,
+        relay: Relay,
+        phone_page: Option<String>,
+    ) -> Self {
         let state = place.state();
         let store = Arc::new(SqliteStore::open(state.path()).unwrap());
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, place.1)).unwrap();
@@ -410,8 +421,9 @@ impl Host {
             store: Arc::clone(&store) as Arc<dyn Store>,
             migration_poll: NEVER,
             network: Network {
-                relay: Relay::Off,
+                relay,
                 discovery: false,
+                local_discovery: false,
                 bind: Some((Ipv4Addr::LOCALHOST, 0).into()),
                 redial: REDIAL,
             },
@@ -431,6 +443,10 @@ impl Host {
                 idle_poll: OFTEN,
             },
             plugins: place.plugins(),
+            web: Web {
+                listen: Some((Ipv4Addr::LOCALHOST, place.2).into()),
+                phone_page,
+            },
             now: Arc::new(move || now.load(Ordering::Relaxed)),
             state,
         })

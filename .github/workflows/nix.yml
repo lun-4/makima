@@ -30,6 +30,7 @@ jobs:
               - "prompts/**"
               - "themes/**"
               - "words/**"
+              - "ukai-web/**"
               - ".github/workflows/nix.yml"
 
   build:

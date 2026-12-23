@@ -249,7 +249,8 @@ impl Copies {
             | Ask::Delete { .. }
             | Ask::Read { .. }
             | Ask::Models { .. }
-            | Ask::Open { .. } => Ok(()),
+            | Ask::Open { .. }
+            | Ask::Client => Ok(()),
             Ask::Send { project } => {
                 match self.source(&project) {
                     Ok(source) => source.send(out),

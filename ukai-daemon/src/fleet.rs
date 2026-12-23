@@ -488,7 +488,7 @@ impl Fleet {
         answer.ok_or_else(|| failed("the other machine hung up"))??;
         let (reader, read) = lines.into_parts();
         Ok(Pipe {
-            incoming: Incoming::Node(reader, read),
+            incoming: Incoming::node(reader, read),
             outgoing: Outgoing::Node(writer),
             attached: None,
         })
@@ -510,7 +510,7 @@ impl Fleet {
                     Ok(worker) => {
                         if send_line(&writer, &Ok::<_, RpcError>(())).await.is_ok() {
                             let node = Pipe {
-                                incoming: Incoming::Node(reader, read),
+                                incoming: Incoming::node(reader, read),
                                 outgoing: Outgoing::Node(writer),
                                 attached: None,
                             };
@@ -596,6 +596,7 @@ impl Fleet {
             warning,
             machines: nodes
                 .iter()
+                .filter(|node| !node.client_only)
                 .map(|node| MachineChoice {
                     machine: node.id.clone(),
                     name: node.name.clone(),
@@ -606,11 +607,15 @@ impl Fleet {
         })
     }
 
-    /// Hears an [`Ask`] on a stream and answers it.
-    pub(crate) async fn hear(self: Arc<Self>, stream: ByteStream) {
+    /// Hears an [`Ask`] on a stream and answers it, or hands the stream back for a client.
+    pub(crate) async fn hear(self: Arc<Self>, stream: ByteStream) -> Option<(Incoming, Outgoing)> {
         let ByteStream { reader, writer } = stream;
         let mut lines = LineReader::new(reader);
         match lines.next().await {
+            Ok(Some(Ask::Client)) => {
+                let (reader, read) = lines.into_parts();
+                return Some((Incoming::node(reader, read), Outgoing::Node(writer)));
+            }
             Ok(Some(ask)) => {
                 let (reader, read) = lines.into_parts();
                 self.answer(ask, ByteStream { reader, writer }, read).await;
@@ -618,6 +623,7 @@ impl Fleet {
             Ok(None) => {}
             Err(error) => tracing::info!(%error, "another node asked for something unknown"),
         }
+        None
     }
 }
 
@@ -705,6 +711,8 @@ fn threads_here(
 ) -> Vec<ThreadInfo> {
     let here = state.node.to_string();
     let running = threads.list().into_iter().map(|info| {
+        let folder =
+            projects::folder_of_thread(state, info.project.as_deref(), Path::new(&info.cwd));
         let threads::ThreadInfo {
             session_id,
             project,
@@ -733,6 +741,7 @@ fn threads_here(
             state,
             attached: attached as u64,
             online: true,
+            folder_missing: folder.is_none(),
         }
     });
     let mut all: Vec<ThreadInfo> = running.collect();
@@ -749,6 +758,7 @@ fn threads_here(
                 state: state_of,
                 attached: 0,
                 online: true,
+                folder_missing: false,
             });
         }
     }
@@ -788,6 +798,7 @@ mod tests {
             cwd: String::new(),
             title: String::new(),
             updated_at: 0,
+            folder_missing: false,
             state,
             attached: 0,
             online: true,

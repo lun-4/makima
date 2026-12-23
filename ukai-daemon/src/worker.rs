@@ -10,6 +10,7 @@ use std::{
     future::{Future, pending},
     io,
     net::Ipv4Addr,
+    path::Path,
     process::Stdio,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -23,14 +24,17 @@ use futures_lite::{
     AsyncBufReadExt, AsyncWriteExt, FutureExt, StreamExt,
     io::{AsyncRead, BufReader},
 };
+use makima_domain::id::AgentId;
 use makima_protocol::{
     acp::{ContentBlock, PromptMeta, PromptParams, SESSION_PROMPT, SESSION_REQUEST_PERMISSION},
+    config::{ConfigureChange, ConfigureParams, Configured},
     hello::{ClientId, ClientsParams, HelloParams, HelloResult, PROTOCOL_VERSION, WorkerToken},
     input::{AdmissionOutcome, Admitted, InputState},
     launch::{Launched, Listening},
     method::{
         ANSWERED, ASK_WITHDRAWN, CLIENTS, HELLO, QUESTION, SESSION_ACTIVATE, SESSION_ADMITTED,
-        SESSION_INPUT, SESSION_OPEN, SESSION_STATE, SESSION_SYNC, SHUTDOWN, SUBSCRIBE,
+        SESSION_CONFIGURE, SESSION_INPUT, SESSION_OPEN, SESSION_STATE, SESSION_SYNC, SHUTDOWN,
+        SUBSCRIBE,
     },
     rpc::{CodecError, Message, Notification, Request, RequestId, RpcError, encode_notification},
     session::{OpenParams, OpenedSession, SessionState, ShutdownResult},
@@ -230,6 +234,25 @@ impl Worker {
         let _: SubscribeResult = self.control.request(SUBSCRIBE, &subscribe).await?;
         self.control.notify(SESSION_ACTIVATE, &named(session_id))?;
         self.settle(session_id).await
+    }
+
+    /// The main agent works in another folder from now on.
+    pub(crate) async fn work_in(
+        &self,
+        session_id: &str,
+        agent: AgentId,
+        folder: &Path,
+    ) -> Result<(), WorkerError> {
+        let params = ConfigureParams {
+            session_id: session_id.to_owned(),
+            agent,
+            incarnation: None,
+            change: ConfigureChange::Cwd {
+                path: folder.to_string_lossy().into_owned(),
+            },
+        };
+        let _: Configured = self.control.request(SESSION_CONFIGURE, &params).await?;
+        Ok(())
     }
 
     /// Returns once everything that happened in the session so far is known here.

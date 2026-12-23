@@ -21,6 +21,8 @@ const DAY: u64 = 24 * HOUR;
 const WIDE: u16 = 120;
 const UNTITLED: &str = "(nothing said yet)";
 const MISSING: &str = "its folder is gone";
+/// As wide as its column.
+const THREAD_MISSING: &str = "folder is gone";
 const SHORT_ID: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -72,7 +74,12 @@ impl Tab {
                 ("l", "relocate"),
                 ("x", "remove"),
             ],
-            Self::Machines => &[("t", "ticket"), ("e", "enroll"), ("r", "revoke")],
+            Self::Machines => &[
+                ("t", "ticket"),
+                ("p", "phone"),
+                ("e", "enroll"),
+                ("r", "revoke"),
+            ],
             Self::Plugins => &[
                 ("Enter", "details"),
                 ("r", "reload"),
@@ -87,7 +94,7 @@ impl Tab {
         match self {
             Self::Threads => "No threads yet. Press n to start one.",
             Self::Projects => "No projects yet. Press a to add a folder.",
-            Self::Machines => "Only this machine so far. Press t for a ticket.",
+            Self::Machines => "Only this machine so far. Press t for a ticket, or p for a phone.",
             Self::Plugins => "The daemon runs no plugins.",
         }
     }
@@ -203,6 +210,7 @@ pub(super) fn state_of(thread: &ThreadInfo) -> (&'static str, String, Style) {
     let t = theme::current();
     match &thread.state {
         _ if !thread.online => ("○", "offline".to_owned(), t.tool_dim),
+        _ if thread.folder_missing => ("✖", THREAD_MISSING.to_owned(), t.error),
         ThreadState::Copying { bytes, total } => {
             let text = format!("copying {}%", percent(*bytes, *total));
             (spinner_str(animation_elapsed_ms()), text, t.active)
@@ -321,6 +329,8 @@ fn machine_rows(world: &World, width: u16) -> Vec<Line<'static>> {
         .map(|node| {
             let (state, style) = match (node.this, node.online) {
                 (true, _) => ("this machine", t.item_desc),
+                (_, true) if node.client_only => ("phone, online", t.todo_completed),
+                (_, false) if node.client_only => ("phone, away", t.tool_dim),
                 (_, true) => ("online", t.todo_completed),
                 (_, false) => ("offline", t.tool_dim),
             };
@@ -333,7 +343,7 @@ fn machine_rows(world: &World, width: u16) -> Vec<Line<'static>> {
             row(
                 vec![
                     Cell::rest(node.name.clone(), t.item),
-                    Cell::fixed(state, style, 12),
+                    Cell::fixed(state, style, 14),
                     Cell::fixed(id, t.tool_dim, id_width),
                 ],
                 width,

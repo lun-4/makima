@@ -39,6 +39,9 @@ pub struct Welcome {
     pub protocol_version: u32,
     pub makima_version: String,
     pub node: String,
+    /// For a browser whose hello had a login code, which this used up. It shows this from now on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_token: Option<String>,
 }
 
 /// Why a daemon turns a client away.
@@ -70,6 +73,9 @@ macro_rules! requests {
 requests! {
     "_ukai/nodes/list" => ListNodes {},
     "_ukai/nodes/ticket" => CreateTicket {},
+    // A ticket for a phone, once this machine can be reached from anywhere. Answered with an
+    // [`Invitation`].
+    "_ukai/nodes/invite" => InvitePhone {},
     "_ukai/nodes/enroll" => Enroll { ticket: String },
     "_ukai/nodes/impact" => RevocationImpactOf { node: String },
     "_ukai/nodes/revoke" => RevokeNode {
@@ -111,6 +117,11 @@ requests! {
     // Whether the daemon would take a session over, answered with [`Takeover`].
     "_ukai/threads/offer" => OfferThread { session: String },
     "_ukai/threads/adopt" => AdoptThread { thread: Box<OfferedThread> },
+    // Answered with an address that opens the web client in a browser of this machine. It works
+    // once, and not for long.
+    "_ukai/web/login" => LogInBrowser {},
+    // Every browser of this machine has to log in again.
+    "_ukai/web/logout" => LogOutBrowsers {},
     "_ukai/plugins/list" => ListPlugins {},
     // Fails, and changes nothing, when what the files say cannot run.
     "_ukai/plugins/reload" => ReloadPlugins {},
@@ -171,6 +182,18 @@ pub struct NodeInfo {
     pub online: bool,
     /// The daemon that answers.
     pub this: bool,
+    /// A phone or a browser. It shows threads and runs none.
+    #[serde(default)]
+    pub client_only: bool,
+}
+
+/// What a phone needs to become one of the user's devices.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Invitation {
+    pub ticket: String,
+    /// Opens the web client on the phone with the ticket. Without one, the user has not said where
+    /// phones find the page.
+    pub url: Option<String>,
 }
 
 /// What revoking a node takes with it unless the user decides otherwise.
@@ -235,6 +258,34 @@ pub struct ThreadInfo {
     pub attached: u64,
     /// Whether its machine is. The rest is as last heard otherwise.
     pub online: bool,
+    /// Its folder is gone, so it can only be read. See [`Self::remedy`].
+    #[serde(default)]
+    pub folder_missing: bool,
+}
+
+/// What brings back a thread whose folder is gone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Remedy<'a> {
+    /// It worked in a copy, which can be made again with [`Request::StartCopy`].
+    CopyAgain(&'a ProjectInfo),
+    /// It worked in the primary, and [`Request::RelocatePrimary`] says where that is now.
+    Relocate(&'a ProjectInfo),
+}
+
+impl ThreadInfo {
+    /// `None` also for a thread whose folder belongs to no project.
+    #[must_use]
+    pub fn remedy<'a>(&self, projects: &'a [ProjectInfo]) -> Option<Remedy<'a>> {
+        let id = self.project.as_ref().filter(|_| self.folder_missing)?;
+        let project = projects.iter().find(|project| project.id == *id)?;
+        if project.primary.machine == self.machine {
+            return Some(Remedy::Relocate(project));
+        }
+        let mut copies = project.copies.iter();
+        copies
+            .any(|copy| copy.place.machine == self.machine)
+            .then_some(Remedy::CopyAgain(project))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

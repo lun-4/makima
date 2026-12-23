@@ -87,6 +87,9 @@ pub enum Key {
 pub struct Node {
     pub name: String,
     pub introduced_by: NodeId,
+    /// A phone or a browser: nobody can dial it, and it runs no threads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub client_only: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

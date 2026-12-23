@@ -64,6 +64,7 @@ impl State {
             let entry = Node {
                 name: name.to_owned(),
                 introduced_by: node,
+                client_only: false,
             };
             state.write(vec![(Key::Node { node }, Body::Node(entry))])?;
         }
@@ -136,6 +137,11 @@ impl State {
     /// Lets a device say hello without being a node on the network.
     pub(crate) fn add_device_token(&self, token: &str, node: NodeId) -> Result<(), StateError> {
         Ok(self.store.add_device_token(token, &node.to_string())?)
+    }
+
+    /// Every browser of this machine has to log in again.
+    pub(crate) fn forget_browsers(&self) -> Result<(), StateError> {
+        Ok(self.store.revoke_device_tokens(&self.node.to_string())?)
     }
 
     /// The node that a device token was given to.

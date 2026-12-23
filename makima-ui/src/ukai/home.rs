@@ -17,8 +17,9 @@ use serde_json::{Value, from_value};
 use smol::Timer;
 use ukai_client::ClientError;
 use ukai_protocol::{
-    CONFIRM_CODE, CommandInfo, CopyInfo, CopyPlan, EntryState, Message, ModelInfo, NewThread,
-    PRIMARY_OFFLINE_CODE, Request, RevocationImpact, Route, StartedThread, ThreadInfo, ThreadState,
+    CONFIRM_CODE, CommandInfo, CopyInfo, CopyPlan, EntryState, Invitation, Message, ModelInfo,
+    NewThread, PRIMARY_OFFLINE_CODE, ProjectInfo, Remedy, Request, RevocationImpact, Route,
+    StartedThread, ThreadInfo, ThreadState,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -33,12 +34,15 @@ use crate::theme;
 use super::compose::{self, Compose, Field, Wish};
 use super::daemon::{Contact, Daemon, Heard, World, text_of};
 use super::parts::{Above, Choice, Deed, Purpose, Rows, Wanted, date, size};
+use super::reader::{self, Reader};
+use super::transcript::Said;
 use super::views::{self, Spot, Tab};
 
 const TITLE: &str = " ukai ";
 /// Ages are in minutes, and the daemon may be gone for a while.
 const REFRESH: Duration = Duration::from_secs(1);
 const OPENING: &str = "ukai-open";
+const READING: &str = "Reading the thread...";
 const FORM_HINTS: &[(&str, &str)] = &[
     ("Enter", "send"),
     ("Tab", "fields"),
@@ -72,6 +76,7 @@ pub(super) enum Answer {
         text: Vec<String>,
     },
     Ticket(String),
+    Invitation(Invitation),
     Impact {
         node: String,
         impact: RevocationImpact,
@@ -86,6 +91,11 @@ pub(super) enum Answer {
         project: String,
         machine: String,
         size: Result<u64, String>,
+    },
+    /// What was said in a thread whose folder is gone.
+    Read {
+        thread: Box<ThreadInfo>,
+        said: Vec<Said>,
     },
     /// What {machine} can run, or this one if there is none.
     Models {
@@ -149,6 +159,7 @@ pub(super) struct Home {
     lists: [Rows; Tab::ALL.len()],
     above: Option<Above>,
     form: Option<Compose>,
+    reader: Option<Reader>,
     /// Counts the questions of the form, whose last answer alone counts.
     asked: u64,
     /// Opens once it can be: it may not be listed yet, or its project may still
@@ -186,6 +197,7 @@ impl Home {
             lists: Default::default(),
             above: None,
             form: None,
+            reader: None,
             asked: 0,
             awaited: None,
             opening: None,
@@ -274,8 +286,25 @@ impl Home {
         }
         let was_up = matches!(self.world.contact, Contact::Up);
         self.world = world;
+        self.follow_reader();
         if !was_up && matches!(self.world.contact, Contact::Up) {
             self.route();
+        }
+    }
+
+    /// The thread on screen goes on once its folder is back.
+    fn follow_reader(&mut self) {
+        let Some(reader) = &mut self.reader else {
+            return;
+        };
+        let Some(thread) = self.world.thread(&reader.thread.id) else {
+            self.reader = None;
+            return;
+        };
+        reader.thread = thread.clone();
+        if thread.online && !thread.folder_missing {
+            self.awaited = Some(thread.id.clone());
+            self.reader = None;
         }
     }
 
@@ -356,6 +385,9 @@ impl Home {
                 "{machine} is offline, and the thread's history is there"
             ));
         }
+        if thread.folder_missing {
+            return self.read(thread);
+        }
         let (tell, opened) = flume::bounded(1);
         let link = Arc::<Link>::default();
         let (daemon, known, connection) = (self.daemon.clone(), thread.clone(), Arc::clone(&link));
@@ -375,6 +407,54 @@ impl Home {
     }
 
     /// Asks the daemon, and says {done} or what went wrong.
+    fn read(&mut self, thread: ThreadInfo) {
+        self.say(READING);
+        let (daemon, tell) = (self.daemon.clone(), self.tell.clone());
+        let reads = move || {
+            tell.send(match daemon.read(&thread) {
+                Ok(said) => Answer::Read {
+                    thread: Box::new(thread),
+                    said,
+                },
+                Err(error) => Answer::Failed(error),
+            });
+        };
+        if let Err(error) = thread::Builder::new().name(OPENING.to_owned()).spawn(reads) {
+            self.complain(error.to_string());
+        }
+    }
+
+    fn reader_key(&mut self, key: KeyEvent) {
+        let Some(reader) = &mut self.reader else {
+            return;
+        };
+        if reader.handle_key(key) {
+            return;
+        }
+        let world = Arc::clone(&self.world);
+        let machine = reader.thread.machine.clone();
+        match (key.code, reader.thread.remedy(&world.projects)) {
+            (KeyCode::Esc | KeyCode::Char('q'), _) => self.reader = None,
+            (KeyCode::Char('c'), Some(Remedy::CopyAgain(project))) => {
+                self.copy(project.id.clone(), machine, None);
+            }
+            (KeyCode::Char('l'), Some(Remedy::Relocate(project))) => self.ask_where(project),
+            _ => {}
+        }
+    }
+
+    fn ask_where(&mut self, project: &ProjectInfo) {
+        let machine = self.world.machine(&project.primary.machine);
+        self.above = Some(Above::prompt(
+            format!(" {} moved on {machine} ", project.name),
+            "Its new folder there",
+            project.primary.path.clone(),
+            Wanted::MovedTo {
+                project: project.id.clone(),
+            },
+        ));
+    }
+
     fn send(&self, request: Request, done: String) {
         let tell = self.tell.clone();
         self.daemon.ask::<Value>(request, move |answer| {
@@ -410,6 +490,12 @@ impl Home {
                 let text = vec![TICKET_HELP.to_owned(), String::new(), command.clone()];
                 self.note(" Let a machine in ".to_owned(), text, Some(command));
             }
+            Answer::Invitation(Invitation { ticket, url }) => {
+                self.said = None;
+                let opens = url.is_some();
+                let text = url.unwrap_or(ticket);
+                self.above = Some(Above::Code { text, opens });
+            }
             Answer::Impact { node, impact } => self.confirm_revocation(node, &impact),
             Answer::Routed {
                 asked,
@@ -426,6 +512,11 @@ impl Home {
                 {
                     form.take_copy(size);
                 }
+            }
+            Answer::Read { thread, said } => {
+                self.said = None;
+                self.reader = Some(Reader::new(*thread, said));
+                self.follow_reader();
             }
             Answer::Models { machine, models } => {
                 self.said = None;
@@ -686,7 +777,7 @@ impl Home {
                 };
                 let nodes = world.nodes.iter();
                 let choices: Vec<Choice> = nodes
-                    .filter(|node| node.online && !has(&node.id))
+                    .filter(|node| node.online && !node.client_only && !has(&node.id))
                     .map(|node| Choice {
                         label: node.name.clone(),
                         detail: None,
@@ -722,15 +813,7 @@ impl Home {
                 });
             }
             ('p', _) => self.say("Select a copy to make it the primary"),
-            ('l', _) => {
-                let machine = world.machine(&project.primary.machine);
-                self.above = Some(Above::prompt(
-                    format!(" {} moved on {machine} ", project.name),
-                    "Its new folder there",
-                    project.primary.path.clone(),
-                    Wanted::MovedTo { project: id },
-                ));
-            }
+            ('l', _) => self.ask_where(project),
             ('x', Spot::Project(_)) => {
                 self.above = Some(Above::Confirm {
                     title: " Forget the project? ",
@@ -808,6 +891,10 @@ impl Home {
     fn machine_key(&mut self, key: char) {
         match key {
             't' => self.ask(Request::CreateTicket {}, Answer::Ticket),
+            'p' => {
+                self.say("Asking for a way to reach this machine...");
+                self.ask(Request::InvitePhone {}, Answer::Invitation);
+            }
             'e' => {
                 self.above = Some(Above::prompt(
                     " Join your other machines ".to_owned(),
@@ -976,6 +1063,16 @@ impl Home {
                 }
                 _ => {}
             },
+            Event::Mouse(mouse) if self.above.is_none() && self.reader.is_some() => {
+                let rows = match mouse.kind {
+                    MouseEventKind::ScrollUp => -WHEEL_ROWS,
+                    MouseEventKind::ScrollDown => WHEEL_ROWS,
+                    _ => 0,
+                };
+                if let Some(reader) = &mut self.reader {
+                    reader.scroll(rows as i32);
+                }
+            }
             Event::Mouse(mouse) if self.above.is_none() && self.form.is_none() => {
                 let position = Position::new(mouse.column, mouse.row);
                 self.handle_mouse(mouse.kind, position);
@@ -1027,6 +1124,14 @@ impl Home {
             }
             let wish = form.handle_key(key, &self.world);
             self.grant(wish);
+            return None;
+        }
+        if self.reader.is_some() {
+            if quits {
+                self.reader = None;
+            } else {
+                self.reader_key(key);
+            }
             return None;
         }
         self.said = None;
@@ -1106,6 +1211,15 @@ impl Home {
                 KeyCode::Char('n') => {}
                 _ => self.above = Some(Above::Confirm { title, text, deed }),
             },
+            Some(Above::Code { text, opens }) => {
+                if key.code == KeyCode::Char('c') {
+                    match self.clipboard.copy_text(&text) {
+                        Ok(_) => self.say("Copied"),
+                        Err(error) => self.complain(error),
+                    }
+                    self.above = Some(Above::Code { text, opens });
+                }
+            }
             Some(Above::Note {
                 title,
                 text,
@@ -1342,6 +1456,10 @@ impl Home {
         if let Some(form) = &mut self.form {
             form.draw(frame, area, &world);
             return FORM_HINTS;
+        }
+        if let Some(reader) = &mut self.reader {
+            reader.draw(frame, area, &world);
+            return reader::HINTS;
         }
         let mut notes: Vec<Line> = Vec::new();
         if let Some(warning) = &world.warning {

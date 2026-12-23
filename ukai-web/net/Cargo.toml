@@ -1,0 +1,33 @@
+[package]
+name = "ukai-web-net"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "iroh for the web client, compiled to wasm by `just web-net`"
+
+[lib]
+name = "net"
+crate-type = ["cdylib"]
+
+[dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+# As in ukai-net: nodes of one mesh must speak the same wire protocol.
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
+tokio = { version = "1", default-features = false, features = ["sync"] }
+# The version of the wasm-bindgen program has to be the same.
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+
+# The macro of wasm-bindgen uses the one, and the other is there for its feature.
+[package.metadata.cargo-machete]
+ignored = ["getrandom", "wasm-bindgen-futures"]
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "z"
+panic = "abort"
+strip = "debuginfo"
+
+# It is built for browsers only, so makima's workspace leaves it out.
+[workspace]

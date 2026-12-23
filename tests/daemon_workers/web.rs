@@ -1,0 +1,591 @@
+//! The web client in a real browser: on loopback, and as a phone behind a relay.
+
+use std::fs::OpenOptions;
+use std::io::{BufReader as IoReader, Write as _};
+use std::net::TcpStream;
+
+use makima_protocol::method::BAR;
+use ukai_daemon::{CONTENT_POLICY, REVOKED, Relay, WRONG_HOST, WRONG_ORIGIN};
+use ukai_net::test_support::TestRelay;
+use ukai_protocol::Invitation;
+
+use super::super::browser::{Browser, Page, Screen};
+use super::*;
+
+const NOT_CONNECTED: &str = "Not connected for";
+const WORKING: &str = "Working";
+const SWITCHED: &[u8] = b"HTTP/1.1 101";
+/// A red pixel.
+const PICTURE: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+    0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+impl Machine {
+    /// A page that logged in with the address the daemon gave.
+    fn browse(&mut self, browser: &Browser, screen: Screen) -> Page {
+        let address: String = self.ask(&Request::LogInBrowser {});
+        let page = browser.open(&address, screen);
+        page.wait_for_text("Threads");
+        page
+    }
+
+    fn web(&self) -> String {
+        format!("127.0.0.1:{}", self.home.place.2)
+    }
+}
+
+/// Nothing broke, and nothing was blocked that the page needs.
+fn assert_quiet(page: &Page) {
+    assert_eq!(page.complaints(), Vec::<String>::new());
+}
+
+fn send(page: &Page, text: &str) {
+    page.click("Message");
+    page.write(text);
+    page.click("Send");
+}
+
+/// Lists the threads of two machines, starts one on the other, and answers what it asks.
+#[test]
+fn web_client() {
+    let (mut desk, mut laptop) = pair();
+    let project = desk.add_project("app");
+    let browser = Browser::start();
+    let page = laptop.browse(&browser, Screen::Desktop);
+    assert_eq!(
+        page.eval("location.href"),
+        format!("http://{}/", laptop.web())
+    );
+    assert_eq!(page.eval("history.length <= 2"), true);
+
+    page.click("New");
+    page.wait_for_text("No project");
+    page.click("Message");
+    page.write("@project:app ");
+    page.wait_for_text("primary");
+    page.write(PROMPT);
+    page.picture("new-desktop");
+    page.click("Start");
+    let turn = desk.home.provider.next_turn();
+    assert!(!turn.request.contains("@project"));
+    page.wait_for_text("app on ");
+    turn.call("bash", &json!({ "command": "echo printed there" }));
+    page.wait_for_text("echo printed there");
+    page.picture("permission-desktop");
+    page.click("Allow");
+    let turn = desk.home.provider.next_turn();
+    page.wait_for_text("printed there");
+    turn.call("question", &a_question());
+    page.wait_for_text(QUESTION_TEXT);
+    page.picture("question-desktop");
+    page.click("○ right");
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains("right"));
+    let id = laptop.threads()[0].id.clone();
+    assert_eq!(laptop.threads()[0].project.as_ref(), Some(&project.id));
+
+    // Somebody else is faster.
+    turn.call("bash", &json!({ "command": "true" }));
+    page.wait_for_text("Permission");
+    let mut near = desk.follow(&desk.node, &id, "desk");
+    let (asked, params) = near.wait_method(PERMISSION);
+    near.thread.answer(asked.unwrap(), &allow(&params)).unwrap();
+    page.wait_for_text("answered on desk");
+
+    let turn = desk.home.provider.next_turn();
+    let picture = laptop.home.place.0.join("pixel.png");
+    fs::write(&picture, PICTURE).unwrap();
+    page.attach(&picture);
+    page.wait_for_text("This model takes no images");
+    page.wait_for_text(WORKING);
+    send(&page, "one more thing");
+    turn.finish(ANSWER);
+    page.wait_for_text(ANSWER);
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains("one more thing"));
+    page.click("Stop the turn");
+    page.wait_until_gone(WORKING);
+    desk.host.wait_idle(&id);
+    // Too late, and nobody hears it.
+    turn.finish("said after the end");
+    send(&page, "go on");
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains("go on") && !turn.request.contains("said after the end"));
+    turn.finish("the end");
+    page.wait_for_text("the end");
+    assert!(!page.text().contains("said after the end"));
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+    laptop.stop();
+}
+
+const PLUGIN: &str = r#"
+makima.setup({ always_yolo = true })
+makima.api.register_command({
+  name = "board", tui_only = true, description = "Opens a window",
+  handler = function(_, ctx)
+    local buf = makima.ui.buf()
+    buf:line("a window of the worker")
+    local win = makima.ui.open_win(buf, { title = " Board ", width = 40, height = 6, footer = { { "q", "go on" } } })
+    while true do
+      local ev = win:recv()
+      if not ev or ev.type == "close" then return end
+      if ev.type == "key" then
+        if ev.key == "q" then win:close() break end
+        buf:set_lines({ "it got " .. ev.key })
+      end
+    end
+    local picked = makima.ui.open_list_picker({ "alpha", "beta" }, { title = "Choose one" })
+    makima.ui.toast({ title = "Picked", body = "number " .. picked.index })
+  end,
+})
+makima.api.register_command({
+  name = "paint", tui_only = false, description = "Takes a colour",
+  arguments = { { name = "colour", type = "enum", choices = { "crimson", "teal" } } },
+  handler = function(opts) makima.notify("painted " .. opts.values.colour) end,
+})
+makima.api.register_command({
+  name = "note", tui_only = true, description = "Edits a file",
+  handler = function(_, ctx)
+    makima.ui.open_editor(makima.uv.cwd() .. "/note.txt")
+  end,
+})
+"#;
+
+/// What the thread's worker draws and asks on the other machine works in a browser, on a phone's
+/// screen.
+#[test]
+fn ui_bridge() {
+    let (desk, mut laptop) = pair();
+    desk.home.set_init(PLUGIN);
+    let providers = desk.home.place.config().join("providers.toml");
+    let mut providers = OpenOptions::new().append(true).open(providers).unwrap();
+    writeln!(providers, "supports_vision = true").unwrap();
+    let mut new = on(&desk.node);
+    new.prompt = Some(PROMPT.to_owned());
+    let started = laptop.start(new).unwrap();
+    let info = laptop.wait_for("the thread", |laptop| laptop.thread(&started.thread));
+    let folder = Path::new(&info.cwd);
+    fs::write(folder.join("needle-in-there"), "").unwrap();
+    fs::write(folder.join("note.txt"), "before").unwrap();
+    let mut other = laptop.follow(&desk.node, &started.thread, "other");
+    let browser = Browser::start();
+    let page = laptop.browse(&browser, Screen::Phone);
+    page.picture("list-phone");
+    page.click(PROMPT);
+    page.wait_for_text("Send");
+    let command = "echo live one; until [ -e go ]; do sleep 0.01; done; echo live two";
+    desk.home
+        .provider
+        .next_turn()
+        .call("bash", &json!({ "command": command }));
+    page.wait_for_text("live one");
+    fs::write(folder.join("go"), "").unwrap();
+    let turn = desk.home.provider.next_turn();
+    page.wait_for_text("live two");
+    turn.finish("**bold** and `code`");
+    page.wait_until("document.querySelector('.markdown strong')?.textContent === 'bold'");
+    send(&page, "/board");
+    page.wait_for_text("a window of the worker");
+    // This client acted last, so plugins fill the bars from what it says that it shows.
+    other.wait_method(BAR);
+    page.wait_until("document.querySelector('.bar.bottom')?.innerText.includes('slow') ?? false");
+    page.picture("window-phone");
+    page.press("k");
+    page.wait_for_text("it got k");
+    page.click("ArrowDown");
+    page.wait_for_text("it got down");
+    page.click("q");
+    page.wait_for_text("Choose one");
+    page.click("beta");
+    page.wait_for_text("number 2");
+    page.picture("toast-phone");
+    page.click("Dismiss");
+    page.wait_until_gone("number 2");
+
+    page.click("Message");
+    page.write("/paint ");
+    page.wait_for_text("crimson");
+    page.click("teal");
+    page.click("Send");
+    page.wait_for_text("painted teal");
+
+    page.click("Message");
+    page.write("see @need");
+    page.wait_for_text("needle-in-there");
+    page.click("needle-in-there");
+    let picture = laptop.home.place.0.join("pixel.png");
+    fs::write(&picture, PICTURE).unwrap();
+    page.attach(&picture);
+    page.wait_until("document.querySelector('.pictures img')?.naturalWidth === 1");
+    page.click("Send");
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains("see @needle-in-there"));
+    assert!(turn.request.contains("data:image/png;base64,iVBOR"));
+    page.wait_until("document.querySelector('.user img')?.naturalWidth === 1");
+    turn.finish(ANSWER);
+    page.wait_for_text(ANSWER);
+    // Whoever did not scroll up sees what is new.
+    page.wait_until(
+        "(({ scrollHeight, scrollTop, clientHeight }) => scrollHeight - scrollTop - clientHeight < 2)(document.querySelector('.conversation'))",
+    );
+
+    send(&page, "/note");
+    page.wait_for_text("Save");
+    page.eval("document.querySelector('.editor').select()");
+    page.write("after");
+    page.picture("editor-phone");
+    page.click("Save");
+    poll_until("the file to be saved", || {
+        fs::read_to_string(folder.join("note.txt")).unwrap() == "after"
+    });
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+    laptop.stop();
+}
+
+/// Models, tools and repositories write whatever they like.
+#[test]
+fn what_others_wrote_stays_text() {
+    const HOSTILE: &str = "<img src=x onerror=\"window.pwned=1\"><script>window.pwned=1</script>";
+    let mut desk = Machine::new();
+    desk.home.set_init(YOLO);
+    let new = New {
+        prompt: Some(format!("{HOSTILE} title")),
+        ..New::default()
+    };
+    desk.start(new).unwrap();
+    let turn = desk.home.provider.next_turn();
+    let command = format!("printf '%s' '{HOSTILE}'");
+    turn.call("bash", &json!({ "command": command }));
+    let links =
+        "[bad](javascript:window.pwned=1) [data](data:text/html,x) [good](https://example.org/a)";
+    let answer =
+        format!("{HOSTILE}\n\n# {HOSTILE}\n\n{links}\n\n| {HOSTILE} |\n|---|\n| {HOSTILE} |");
+    desk.home.provider.next_turn().finish(&answer);
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    page.wait_for_text("<img src=x");
+    page.click("<img src=x");
+    page.wait_for_text("good");
+    page.wait_for_text("printf");
+    page.wait_until("document.querySelectorAll('.tool .lines, .tool .output').length === 1");
+    page.picture("hostile-desktop");
+    assert_eq!(page.eval("window.pwned ?? null"), Value::Null);
+    let inside = "document.querySelectorAll('#root img, #root script, #root iframe').length";
+    assert_eq!(page.eval(inside), 0);
+    let links = page.eval(
+        "[...document.querySelectorAll('a')].map((a) => [a.textContent, a.href, a.rel, a.target])",
+    );
+    let safe = "noopener noreferrer";
+    assert_eq!(
+        links,
+        json!([["good", "https://example.org/a", safe, "_blank"]])
+    );
+    assert_quiet(&page);
+
+    // Even a mistake in the page itself could not make HTML or run what is not its own.
+    let html = "try { document.body.innerHTML = '<b>x</b>'; 'made' } catch (e) { e.name }";
+    assert_eq!(page.eval(html), "TypeError");
+    let elsewhere = "fetch('http://localhost:1/').then(() => 'sent', () => 'blocked')";
+    assert_eq!(page.eval(elsewhere), "blocked");
+    drop(browser);
+    desk.stop();
+}
+
+/// The answer to one request, as another program or a page that found the port would send it. A
+/// socket that was let in stays open, so of that only the head is read.
+fn ask_raw(address: &str, request: &str) -> String {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .write_all(request.replace('\n', "\r\n").as_bytes())
+        .unwrap();
+    let mut answer = Vec::new();
+    let mut reader = IoReader::new(stream);
+    while !answer.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        match reader.read(&mut byte) {
+            Ok(1) => answer.push(byte[0]),
+            _ => break,
+        }
+    }
+    if !answer.starts_with(SWITCHED) {
+        reader.read_to_end(&mut answer).unwrap();
+    }
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// Other pages in the same browser, and names that were made to point at this machine.
+#[test]
+fn the_web_server_answers_nobody_else() {
+    let desk = Machine::new();
+    let web = desk.web();
+    let page = ask_raw(&web, &format!("GET / HTTP/1.1\nhost: {web}\n\n"));
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    for header in [
+        &format!("content-security-policy: {CONTENT_POLICY}"),
+        "referrer-policy: no-referrer",
+        "x-content-type-options: nosniff",
+    ] {
+        assert!(page.contains(header), "{page}");
+    }
+    assert!(!page.contains("access-control-allow"), "{page}");
+    let rebound = ask_raw(&web, "GET / HTTP/1.1\nhost: evil.example\n\n");
+    assert!(rebound.starts_with("HTTP/1.1 421"), "{rebound}");
+    assert!(rebound.ends_with(WRONG_HOST), "{rebound}");
+
+    let socket = |origin: &str| {
+        ask_raw(
+            &web,
+            &format!(
+                "GET /socket HTTP/1.1\nhost: {web}\norigin: {origin}\nupgrade: websocket\nconnection: Upgrade\nsec-websocket-version: 13\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\n\n"
+            ),
+        )
+    };
+    let own = socket(&format!("http://{web}"));
+    assert!(own.as_bytes().starts_with(SWITCHED), "{own}");
+    let foreign = socket("http://evil.example");
+    assert!(foreign.starts_with("HTTP/1.1 403"), "{foreign}");
+    assert!(foreign.ends_with(WRONG_ORIGIN), "{foreign}");
+
+    // The same from a real page of another origin.
+    let browser = Browser::start();
+    let other = browser.open(
+        &format!("http://localhost:{}/", desk.home.place.2),
+        Screen::Desktop,
+    );
+    other.wait_for_text("not logged in");
+    let tries = format!(
+        "new Promise((done) => {{
+            const socket = new WebSocket('ws://{web}/socket');
+            socket.onopen = () => done('open'); socket.onerror = () => done('refused');
+        }})"
+    );
+    assert_eq!(other.eval(&tries), "refused");
+    drop(browser);
+    desk.stop();
+}
+
+/// A login address works once, what a browser gets for it lasts, and logging out ends it at once.
+#[test]
+fn a_browser_is_let_in_once_and_stays_until_it_is_logged_out() {
+    let mut desk = Machine::new();
+    let address: String = desk.ask(&Request::LogInBrowser {});
+    let (first, second) = (Browser::start(), Browser::start());
+    let page = first.open(&address, Screen::Desktop);
+    page.wait_for_text("No threads yet");
+    let late = second.open(&address, Screen::Desktop);
+    late.wait_for_text("makima ukai web");
+    drop(second);
+
+    page.reload();
+    page.wait_for_text("No threads yet");
+    // The daemon goes and comes back under the page.
+    let Machine {
+        home, host, cli, ..
+    } = desk;
+    drop(cli);
+    host.stop();
+    page.wait_for_text("No connection to your daemon");
+    let host = Host::start(&home.place);
+    let mut desk = Machine::on(home, host);
+    page.wait_until_gone("No connection to your daemon");
+    page.wait_for_text("No threads yet");
+
+    desk.ask::<Value>(&Request::LogOutBrowsers {});
+    page.wait_for_text("makima ukai web");
+    page.reload();
+    page.wait_for_text("makima ukai web");
+    drop(first);
+    desk.stop();
+}
+
+/// A thread whose folder is gone can be read, and goes on once the folder is back.
+#[test]
+fn a_thread_without_its_folder_is_read_in_the_browser() {
+    let mut desk = Machine::new();
+    let project = desk.add_project("app");
+    let new = New {
+        project: Some(project.id),
+        prompt: Some(PROMPT.to_owned()),
+        ..New::default()
+    };
+    let id = desk.start(new).unwrap().thread;
+    desk.home.provider.next_turn().finish(ANSWER);
+    desk.host.wait_idle(&id);
+    desk.ask::<Value>(&Request::StopThread {
+        machine: desk.node.clone(),
+        thread: id,
+    });
+    let moved = desk.home.place.0.join("moved");
+    fs::rename(desk.home.place.project(), &moved).unwrap();
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    page.wait_for_text("its folder is gone");
+    page.click(PROMPT);
+    page.wait_for_text(ANSWER);
+    page.wait_for_text("nothing can run here");
+    assert_eq!(
+        page.eval("document.querySelector('.composer')"),
+        Value::Null
+    );
+    page.click("Relocate the project");
+    page.wait_for_text("Where is app now?");
+    page.eval("document.querySelector('.dialog input').select()");
+    page.write(moved.to_str().unwrap());
+    page.click("Relocate");
+    page.wait_until("document.querySelector('.composer') !== null");
+    send(&page, "go on");
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains("go on"));
+    turn.finish("the second answer");
+    page.wait_for_text("the second answer");
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
+/// The web client as a web server elsewhere would send it to a phone.
+fn page_elsewhere() -> String {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            thread::spawn(move || {
+                let mut stream = stream.unwrap();
+                let mut reader = IoReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap_or(0);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    line.clear();
+                }
+                let path = first.split(' ').nth(1).unwrap_or_default();
+                let name = path.trim_start_matches('/');
+                let name = if name.is_empty() { "index.html" } else { name };
+                let head = match ukai_web::asset(name) {
+                    Some(asset) => format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: {}\r\ncontent-encoding: gzip\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
+                        asset.kind,
+                        asset.gzip.len()
+                    ),
+                    None => {
+                        "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            .to_owned()
+                    }
+                };
+                let _ = stream.write_all(head.as_bytes());
+                if let Some(asset) = ukai_web::asset(name) {
+                    let _ = stream.write_all(asset.gzip);
+                }
+            });
+        }
+    });
+    format!("http://{address}/")
+}
+
+/// A phone is let in with a code, uses the threads of every machine through a relay, finds another
+/// machine when the one it knows is away, and is shut out for good.
+#[test]
+fn phone_client() {
+    let relay = TestRelay::start();
+    let behind = |phone_page: Option<String>| {
+        let home = Home::new();
+        let relay = Relay::Custom(relay.url());
+        let host = Host::start_behind(&home.place, NetworkAccess::Host, relay, phone_page);
+        Machine::on(home, host)
+    };
+    let (mut desk, mut laptop) = (behind(Some(page_elsewhere())), behind(None));
+    join(&mut desk, &mut laptop);
+    let id = desk
+        .start(New {
+            prompt: Some(PROMPT.to_owned()),
+            ..on(&laptop.node)
+        })
+        .unwrap()
+        .thread;
+    let turn = laptop.home.provider.next_turn();
+    let Invitation { url, .. } = desk.ask(&Request::InvitePhone {});
+
+    let browser = Browser::start();
+    let page = browser.open(&url.unwrap(), Screen::Phone);
+    page.wait_for_text("one of your devices");
+    assert_eq!(page.eval("location.hash"), "");
+    page.click("Connect");
+    page.wait_for_text(PROMPT);
+    let phone = desk.wait_for("the phone", |desk| {
+        let nodes: Vec<NodeInfo> = desk.ask(&Request::ListNodes {});
+        nodes
+            .into_iter()
+            .find(|node| node.client_only && node.online)
+    });
+    assert_eq!(phone.name, PHONE);
+    // Nothing runs there, so nobody is offered to run something there.
+    let route = Request::RouteMessage {
+        message: Box::default(),
+    };
+    let Route { machines, .. } = desk.ask(&route);
+    assert_eq!(machines.len(), 2);
+
+    page.click(PROMPT);
+    turn.call("bash", &json!({ "command": "true" }));
+    page.wait_for_text("Permission");
+    page.picture("permission-phone");
+    let mut near = laptop.follow(&laptop.node, &id, "laptop");
+    near.wait_method(PERMISSION);
+    page.click("Allow");
+    let (_, answered) = near.wait_method(ANSWERED);
+    assert_eq!(answered["client"], PHONE);
+    laptop.home.provider.next_turn().finish(ANSWER);
+    page.wait_for_text(ANSWER);
+
+    // The phone brought the directory along, and another machine answers in place of the first.
+    let Machine {
+        home: desk_home,
+        host,
+        cli,
+        ..
+    } = desk;
+    drop(cli);
+    host.stop();
+    laptop.wait_for("the phone to come here", |laptop| {
+        let nodes: Vec<NodeInfo> = laptop.ask(&Request::ListNodes {});
+        nodes
+            .into_iter()
+            .find(|node| node.id == phone.id && node.online)
+    });
+    page.wait_until_gone(NOT_CONNECTED);
+    page.wait_until("document.querySelector('.composer') !== null");
+    send(&page, "still there?");
+    let turn = laptop.home.provider.next_turn();
+    assert!(turn.request.contains("still there?"));
+    turn.finish("yes, still here");
+    page.wait_for_text("yes, still here");
+    assert_quiet_but_for_the_link(&page);
+
+    laptop.ask::<Value>(&Request::RevokeNode {
+        node: phone.id,
+        keep_nodes: Vec::new(),
+        decline_revocations: Vec::new(),
+    });
+    page.wait_for_text(REVOKED);
+    page.reload();
+    page.wait_for_text(REVOKED);
+    page.picture("revoked-phone");
+    drop(browser);
+    drop(desk_home);
+    laptop.stop();
+}
+
+/// A browser logs a connection that broke as an error, which the page cannot prevent.
+fn assert_quiet_but_for_the_link(page: &Page) {
+    let mut others = page.complaints();
+    others.retain(|complaint| !complaint.contains("WebSocket") && !complaint.contains("ERR_"));
+    assert_eq!(others, Vec::<String>::new());
+}

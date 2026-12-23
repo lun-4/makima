@@ -23,6 +23,8 @@ use ukai_protocol::{
 use crate::event_loop::{Link, OpenedThread};
 use crate::workers::{TabWorker, WorkerProcess, WorkerSetup};
 
+use super::transcript::{Said, transcript};
+
 /// Until the daemon told what this machine is called.
 const NAMELESS: &str = "ukai";
 const RETRY: Duration = Duration::from_millis(500);
@@ -323,6 +325,17 @@ impl Daemon {
         let answer = answer_session(&mut client, thread, &request.into())?;
         // Whatever the client has to do itself is done before.
         Ok(answer.unwrap_or(Value::Bool(true)))
+    }
+
+    /// Gets what was said in a thread without a worker of it. Blocks.
+    pub(super) fn read(&self, thread: &ThreadInfo) -> Result<Vec<Said>, String> {
+        let read = || {
+            let mut client = Client::connect(&self.state, &self.name())?;
+            client.wait_forever()?;
+            client.read_thread(&thread.machine, &thread.id)
+        };
+        let records = read().map_err(|error| error.to_string())?;
+        transcript(&records).map_err(|error| error.to_string())
     }
 
     /// Connects to a thread and gets all that was said in it. Blocks.

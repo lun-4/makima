@@ -332,6 +332,7 @@ impl Puppet {
             secret: PUPPET_KEY,
             relay: Relay::Off,
             discovery: false,
+            local_discovery: false,
             bind: Some((Ipv4Addr::LOCALHOST, 0).into()),
         })
         .unwrap();

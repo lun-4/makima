@@ -152,6 +152,28 @@ pub(crate) fn copy_on(state: &State, id: &str, machine: NodeId) -> Option<Copy> 
     }
 }
 
+/// The folder that a project has on this machine, whether it is there or not.
+pub(crate) fn folder_here(state: &State, id: &str) -> Option<PathBuf> {
+    let project = find(state, id).ok()?;
+    if project.primary.machine == state.node {
+        return Some(project.primary.path.into());
+    }
+    copy_on(state, id, state.node).map(|copy| copy.path.into())
+}
+
+/// Where a thread works: the folder it began in or, once that is gone, the one its project has by
+/// now. `None` when neither is there.
+pub(crate) fn folder_of_thread(
+    state: &State,
+    project: Option<&str>,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    if cwd.is_dir() {
+        return Some(cwd.to_owned());
+    }
+    folder_here(state, project?).filter(|folder| folder.is_dir())
+}
+
 /// What a copy's folder is called: readable, unique, and one plain path component whatever the
 /// project is called.
 pub(crate) fn folder_name(project: &Project, id: &str) -> String {

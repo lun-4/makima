@@ -84,6 +84,9 @@ pub(crate) enum Ask {
         /// What the other clients call this one.
         client: String,
     },
+    /// From a node that only shows threads. The stream goes on as the connection of a local client
+    /// does, from its hello on, which needs no token here.
+    Client,
 }
 
 impl Ask {
@@ -103,7 +106,8 @@ impl Ask {
             | Self::Stop { .. }
             | Self::Delete { .. }
             | Self::Read { .. }
-            | Self::Open { .. } => THREADS,
+            | Self::Open { .. }
+            | Self::Client => THREADS,
         }
     }
 }

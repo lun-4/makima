@@ -193,6 +193,7 @@ const WORKSPACE_CRATE_PREFIX: &str = "makima-";
 const STORAGE_CRATE: &str = "makima-storage";
 const STORAGE_SOURCE: &str = "makima-storage/src";
 const STORE_REMOTE_CRATE: &str = "makima-store-remote";
+const UKAI_DAEMON_CRATE: &str = "ukai-daemon";
 const SQLITE_CRATE: &str = "rusqlite";
 const WEBSOCKET_CRATES: &[&str] = &["async-tungstenite", "tungstenite"];
 /// Stores that are always the same one.
@@ -934,11 +935,11 @@ fn workspace_manifests() -> Vec<(String, String)> {
     manifests
 }
 
-fn assert_only_owner_depends_on(owner: &str, dependencies: &[&str]) {
+fn assert_only_owners_depend_on(owners: &[&str], dependencies: &[&str]) {
     let offenders: Vec<String> = workspace_manifests()
         .into_iter()
         .filter(|(name, manifest)| {
-            name != owner
+            !owners.contains(&name.as_str())
                 && production_dependencies(manifest)
                     .iter()
                     .any(|dependency| dependencies.contains(&dependency.as_str()))
@@ -947,18 +948,18 @@ fn assert_only_owner_depends_on(owner: &str, dependencies: &[&str]) {
         .collect();
     assert!(
         offenders.is_empty(),
-        "only {owner} may depend on {dependencies:?}; also found in {offenders:?}"
+        "only {owners:?} may depend on {dependencies:?}; also found in {offenders:?}"
     );
 }
 
 #[test]
 fn only_makima_storage_depends_on_rusqlite() {
-    assert_only_owner_depends_on(STORAGE_CRATE, &[SQLITE_CRATE]);
+    assert_only_owners_depend_on(&[STORAGE_CRATE], &[SQLITE_CRATE]);
 }
 
 #[test]
-fn only_makima_store_remote_depends_on_websocket() {
-    assert_only_owner_depends_on(STORE_REMOTE_CRATE, WEBSOCKET_CRATES);
+fn only_the_store_and_the_web_client_use_websockets() {
+    assert_only_owners_depend_on(&[STORE_REMOTE_CRATE, UKAI_DAEMON_CRATE], WEBSOCKET_CRATES);
 }
 
 /// Everybody else gets the swappable store of a state directory, so that `/rc`

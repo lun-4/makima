@@ -32,7 +32,7 @@ pub(crate) mod terminal_image;
 mod trust_card;
 mod ukai;
 pub use trust_card::ask_trust;
-pub use ukai::{UkaiParams, run_ukai};
+pub use ukai::{Said, UkaiParams, qr_code, run_ukai, transcript, web_look};
 mod update;
 mod workers;
 pub mod wrap;

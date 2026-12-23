@@ -17,6 +17,7 @@ fn node(seed: u8) -> Net {
         secret: [seed; 32],
         relay: Relay::Off,
         discovery: false,
+        local_discovery: false,
         bind: Some((Ipv4Addr::LOCALHOST, 0).into()),
     })
     .unwrap()

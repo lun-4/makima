@@ -46,6 +46,18 @@ pylint:
 gen-contracts:
     cargo run -p ukai-plugins --example gen-contracts
 
+# The page of ukai's web client. Needs node and, the first time, the network. Commit ukai-web/dist.
+web:
+    cd ukai-web/app && npm ci && npm run build
+
+# iroh for that page. Only needed when ukai-web/net changes; build.sh says what it needs.
+web-net:
+    ukai-web/net/build.sh
+
+# What the page does without a browser. Needs node and nothing installed.
+web-test:
+    node --test ukai-web/app/tests/*.test.ts
+
 gen-docs:
     cargo run -p makima-docgen
 
@@ -61,4 +73,5 @@ bench *ARGS:
     cargo bench -p makima-lua {{ARGS}}
 
 # Full CI check (`test` covers `gen-docs-check` through makima-docgen's `committed_docs_match_sources`)
-ci: fmt-check lint pylint test test-socket machete
+# The tests of the web client need an installed Chromium or Chrome, and fail without one.
+ci: fmt-check lint pylint web-test test test-socket machete

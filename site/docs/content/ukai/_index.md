@@ -69,8 +69,55 @@ Hints at the bottom show the keys of each list. `1` to `4` or `Tab` switch betwe
 
 - **Threads**, newest first. `!` marks one that waits for you. Threads on a machine that is offline are grey, and open once it is back.
 - **Projects**, with their folders on each machine. If you moved the primary, press `l` and say where it is now. If the folder of a copy is gone, press `c` on it to copy it again. `x` on a copy shows the folder and asks before it deletes it. `x` on a project only forgets it.
-- **Machines**. `r` revokes one for good, for example a stolen laptop. It tells you first which others go with it.
+- **Machines**. `r` revokes one for good, for example a stolen laptop or a lost phone. It tells you first which others go with it.
 - **Plugins** of this machine's daemon, with what is wrong with them. See [ukai Plugins](/docs/ukai-plugins/).
+
+If the folder of a thread is gone, you can still open the thread and read it, but nothing can run there. The thread says what helps: `l` if you moved the project, `c` to copy it again. After that it goes on where it stopped.
+
+## In a browser
+
+On the machine itself, no setup is needed. Run this and open the address it prints:
+
+```bash
+makima ukai web
+```
+
+The address works once and for two minutes. After that this browser stays logged in, and `http://127.0.0.1:7745` is enough. You get the same threads, permissions, commands and plugin windows as in the TUI. `makima ukai web --log-out` ends all browser sessions of this machine at once.
+
+Only this machine can open the page. There is no way to serve it to your network: for that, make your phone one of your devices.
+
+## On your phone
+
+You wait for a train, and the thread at home wants to know whether it may run the migration. With your phone enrolled, you tap `Allow`.
+
+```
+   phone                     iroh relay                  desk
+ ┌─────────┐                ┌──────────┐            ┌──────────┐
+ │ browser ┼── encrypted ───┼──────────┼────────────┼─ daemon  │
+ └─────────┘                └──────────┘            └──────────┘
+```
+
+A phone's browser needs the page from an `https://` address, so put it on any web server that has one. These are plain files with no secrets in them, and the server never sees your threads:
+
+```bash
+makima ukai web --export site/       # copy this folder to your web server
+makima daemon --phone-page https://example.org/ukai/
+```
+
+Then show the code and scan it with the phone's camera:
+
+```bash
+makima ukai phone
+```
+
+In the TUI, `p` under **Machines** does the same. The code works once and for 10 minutes. The phone gets a key of its own, which never leaves its browser, and from then on it reaches all your machines. If one is off, it goes through another. Export the files again after you update makima.
+
+A few things to know about it:
+
+- Whoever holds the unlocked phone can run commands on your machines. If you lose it, revoke it like any other machine. Its connection ends at once, and it cannot come back.
+- Whoever controls the web server controls the page, and with it what your phone may do. Use a server you trust.
+- The phone needs a relay, so it does not work with `--relay off`. The relay sees who talks to whom and how much, but not what.
+- If the browser's data is deleted, the key is gone too. Revoke the old entry and scan a new code.
 
 ## Good to know
 

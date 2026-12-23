@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -15,6 +15,7 @@ use crate::print::OutputFormat;
 use crate::storage_setup::{StorageServer, parse_storage_server, select_from_env};
 
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:7744";
+pub const DEFAULT_WEB: &str = "127.0.0.1:7745";
 
 #[derive(Clone, ValueEnum, Default)]
 pub enum PromptVariant {
@@ -450,6 +451,15 @@ pub enum Command {
         /// Do not publish this machine's address or look others up by id
         #[arg(long)]
         no_discovery: bool,
+        /// Do not look for your other machines on the local network, or answer them there
+        #[arg(long)]
+        no_local_discovery: bool,
+        /// Where browsers of this machine find the web client, on 127.0.0.1, or `off`
+        #[arg(long, value_name = "ADDR|off", default_value = DEFAULT_WEB, value_parser = parse_web)]
+        web: WebAddress,
+        /// Where phones find the web client: the https:// address of the files that `makima ukai web --export` wrote
+        #[arg(long, value_name = "URL", value_parser = parse_phone_page)]
+        phone_page: Option<String>,
         /// Where copies of projects land on this machine (default: `projects` in makima's data directory)
         #[arg(long, value_name = "DIR")]
         projects_dir: Option<PathBuf>,
@@ -520,6 +530,17 @@ pub enum UkaiAction {
     },
     /// List your machines
     Nodes,
+    /// Print an address that opens the web client in a browser of this machine; it works once
+    Web {
+        /// End every browser session of this machine instead
+        #[arg(long)]
+        log_out: bool,
+        /// Write the web client's files to a folder, to put on a web server for your phone
+        #[arg(long, value_name = "DIR", conflicts_with = "log_out")]
+        export: Option<PathBuf>,
+    },
+    /// Show a QR code that makes a phone one of your devices; it works once, for 10 minutes
+    Phone,
     /// Start and use threads on any of your machines
     Thread {
         #[command(subcommand)]
@@ -576,6 +597,8 @@ pub enum ThreadAction {
     },
     /// Send a message to a thread
     Send { thread: String, message: String },
+    /// Print what was said in a thread, also when its folder is gone
+    Show { thread: String },
     /// End the worker of a thread; the next message starts another one
     Stop { thread: String },
     /// Delete a thread and everything said in it
@@ -651,6 +674,35 @@ pub enum StorageAction {
         #[arg(long)]
         yes: bool,
     },
+}
+
+/// `None` serves no web client.
+#[derive(Clone, Copy, Debug)]
+pub struct WebAddress(pub Option<SocketAddr>);
+
+fn parse_web(value: &str) -> Result<WebAddress, String> {
+    if value == "off" {
+        return Ok(WebAddress(None));
+    }
+    let address: SocketAddr = value
+        .parse()
+        .map_err(|_| format!("expected an address like {DEFAULT_WEB} or off, got '{value}'"))?;
+    if address.ip() != Ipv4Addr::LOCALHOST {
+        return Err("the web client is served on 127.0.0.1 only".to_owned());
+    }
+    Ok(WebAddress(Some(address)))
+}
+
+/// A browser gives a page the keys and the network that this needs on https alone, and on the
+/// machine itself.
+fn parse_phone_page(value: &str) -> Result<String, String> {
+    let is_local = value.starts_with("http://127.0.0.1") || value.starts_with("http://localhost");
+    if (value.starts_with("https://") || is_local) && !value.contains(['#', '?']) {
+        return Ok(value.to_owned());
+    }
+    Err(format!(
+        "expected an https:// address without ? and #, got '{value}'"
+    ))
 }
 
 fn parse_advertise(value: &str) -> Result<String, String> {

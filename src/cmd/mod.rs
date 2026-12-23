@@ -27,8 +27,10 @@ use makima_storage::StateDir;
 use makima_ui::UkaiParams;
 use tracing::warn;
 
+use ukai_daemon::Web;
+
 use crate::cli::{
-    AuthAction, Cli, Command, McpAction, StorageAction, TrustAction, tool_name_forms,
+    AuthAction, Cli, Command, McpAction, StorageAction, TrustAction, WebAddress, tool_name_forms,
 };
 use crate::project_trust;
 use crate::storage_setup::open_store_or_warn;
@@ -258,6 +260,9 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             advertise,
             relay,
             no_discovery,
+            no_local_discovery,
+            web: WebAddress(web),
+            phone_page,
             projects_dir,
             action: None,
         }) => {
@@ -268,7 +273,13 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
                 &storage,
                 listen,
                 advertise,
-                ukai::network(relay, no_discovery),
+                ukai::Reach {
+                    network: ukai::network(relay, no_discovery, no_local_discovery),
+                    web: Web {
+                        listen: web,
+                        phone_page,
+                    },
+                },
                 projects_dir,
             )?;
         }

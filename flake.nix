@@ -61,6 +61,7 @@
             || (builtins.match ".*/themes/.*" path != null)
             || (builtins.match ".*/words/.*" path != null)
             || (builtins.match ".*/luau-check/.*" path != null)
+            || (builtins.match ".*/ukai-web/.*" path != null)
             || (lib.hasSuffix ".lua" path)
             || (lib.hasSuffix ".luau" path);
           src = lib.cleanSource ./.;

@@ -209,7 +209,9 @@ impl Backing {
         let listed = self.clone();
         let list = NativeMethod::sync(move |caller, _| {
             let nodes = listed.mesh.nodes().into_iter();
-            let online = nodes.filter(|node| node.online && permits(caller, MACHINES, &node.id));
+            let online = nodes.filter(|node| {
+                node.online && !node.client_only && permits(caller, MACHINES, &node.id)
+            });
             json(&online.map(node).collect::<Vec<_>>())
         });
         vec![("list", list), ("subscribe", listen(NODES))]
@@ -452,6 +454,7 @@ fn node(info: NodeInfo) -> Node {
         name,
         online,
         this,
+        client_only: _,
     } = info;
     Node {
         id,

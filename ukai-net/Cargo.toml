@@ -6,9 +6,15 @@ rust-version.workspace = true
 description = "Links between ukai nodes over iroh"
 license.workspace = true
 
+[features]
+# A relay in this process, for tests.
+test-support = ["dep:iroh-relay"]
+
 [dependencies]
 flume = { workspace = true }
 iroh = { workspace = true }
+iroh-mdns-address-lookup = { workspace = true }
+iroh-relay = { workspace = true, optional = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

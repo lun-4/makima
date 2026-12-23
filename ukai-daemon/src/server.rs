@@ -11,10 +11,7 @@ use std::{
     time::Duration,
 };
 
-use futures_lite::{
-    AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, FutureExt,
-    io::{AsyncBufRead, BufReader},
-};
+use futures_lite::{FutureExt, io::BufReader};
 use makima_protocol::{
     hello::PROTOCOL_VERSION as WORKER_PROTOCOL_VERSION,
     rpc::{
@@ -27,7 +24,10 @@ use makima_storage::{
     lock::LockError,
     store::{Store, StoreError, UkaiStore, sqlite::supported_schema},
 };
-use makima_store_remote::{discovery::HostId, protocol::token_matches};
+use makima_store_remote::{
+    discovery::HostId,
+    protocol::{generate_token, token_matches},
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use smol::{
@@ -54,12 +54,13 @@ use crate::{
     starting::Starter,
     state::{Now, State, StateError},
     threads::{AdoptionError, ThreadError, Threads, WorkerOptions},
+    web::{self, Logins},
 };
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// A client that has not shown the token may not make the daemon buffer much.
-const MAX_HELLO_BYTES: u64 = 16 * 1024;
-const MAX_MESSAGE_BYTES: u64 = 64 << 20;
+const MAX_HELLO_BYTES: usize = 16 * 1024;
+const MAX_MESSAGE_BYTES: usize = 64 << 20;
 /// Events a client may leave unread before it is dropped.
 const MAX_QUEUED: usize = 1024;
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
@@ -86,6 +87,7 @@ pub struct Options {
     pub network: Network,
     pub workers: WorkerOptions,
     pub plugins: PluginOptions,
+    pub web: Web,
     pub now: Now,
 }
 
@@ -94,10 +96,21 @@ pub struct Network {
     pub relay: Relay,
     /// Publishes this node's address and looks others up by id.
     pub discovery: bool,
+    /// Finds other nodes on the local network, and lets them find this one.
+    pub local_discovery: bool,
     /// Every interface when `None`.
     pub bind: Option<SocketAddr>,
     /// How often nodes that are away are dialed again.
     pub redial: Duration,
+}
+
+/// The web client.
+#[derive(Clone, Debug, Default)]
+pub struct Web {
+    /// Where browsers of this machine find it, on 127.0.0.1. Nobody serves it when `None`.
+    pub listen: Option<SocketAddr>,
+    /// Where phones find it, as the user put it on some web server.
+    pub phone_page: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -130,6 +143,10 @@ enum RequestError {
     Thread(#[from] ThreadError),
     #[error(transparent)]
     Adoption(#[from] AdoptionError),
+    #[error(transparent)]
+    State(#[from] StateError),
+    #[error("{0}")]
+    Web(Arc<str>),
     #[error("{0}")]
     Plugins(String),
     #[error("{0}")]
@@ -155,6 +172,7 @@ pub struct Daemon {
     plugins: Plugins,
     fleet: Arc<Fleet>,
     listener: std::net::TcpListener,
+    web: Option<std::net::TcpListener>,
     store: Arc<dyn Store>,
     migration_poll: Duration,
     _announcement: Announcement,
@@ -171,6 +189,9 @@ struct Shared {
     fleet: Arc<Fleet>,
     token: Arc<str>,
     makima_version: Arc<str>,
+    logins: Arc<Logins>,
+    /// Where the web client is, or why it is nowhere.
+    web: Result<SocketAddr, Arc<str>>,
 }
 
 #[derive(Default)]
@@ -228,6 +249,11 @@ impl Clients {
         devices.retain(|(_, open)| !open.is_disconnected());
         devices.push((node, open));
         closed
+    }
+
+    /// Ends the connections of a device.
+    fn cut_device(&self, node: NodeId) {
+        lock(&self.devices).retain(|(other, _)| *other != node);
     }
 
     /// Ends the connections of revoked devices.
@@ -292,6 +318,7 @@ impl Daemon {
             network,
             workers,
             plugins,
+            web,
             now,
         } = options;
         let mut announcement = Announcement::lock(&state).map_err(|error| match error {
@@ -316,6 +343,7 @@ impl Daemon {
             secret: node.secret(),
             relay: network.relay,
             discovery: network.discovery,
+            local_discovery: network.local_discovery,
             bind: network.bind,
         })?;
         let clients = Arc::new(Clients {
@@ -327,6 +355,7 @@ impl Daemon {
             Arc::clone(&clients),
             net,
             network.redial,
+            web.phone_page,
         ));
         let copies = Arc::new(Copies::new(
             Arc::clone(&node),
@@ -336,6 +365,13 @@ impl Daemon {
             projects,
         ));
         let listener = std::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+        let (web, web_address) = match serve_web(web.listen) {
+            Ok((listener, address)) => (Some(listener), Ok(address)),
+            Err(error) => {
+                tracing::warn!(%error, "no web client");
+                (None, Err(error.to_string().into()))
+            }
+        };
         let token = token(&state)?;
         announcement.publish(
             &state,
@@ -387,11 +423,14 @@ impl Daemon {
                 fleet: Arc::clone(&fleet),
                 token: token.into(),
                 makima_version: makima_version.into(),
+                logins: Arc::default(),
+                web: web_address,
             },
             threads,
             plugins,
             fleet,
             listener,
+            web,
             store,
             migration_poll,
             _announcement: announcement,
@@ -430,30 +469,33 @@ impl Daemon {
     /// has to outlive this. The daemon's file goes away with it.
     pub fn run(&self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
         let listener = TcpListener::try_from(self.listener.try_clone()?)?;
+        let web = self.web.as_ref().map(std::net::TcpListener::try_clone);
+        let web = web.transpose()?.map(TcpListener::try_from).transpose()?;
         let executor = LocalExecutor::new();
-        let accept = async {
-            loop {
-                match listener.accept().await {
-                    Ok((stream, _)) => {
-                        let shared = self.shared.clone();
-                        executor
-                            .spawn(async move {
-                                if let Err(error) = serve(stream, shared).await {
-                                    tracing::debug!(%error, "ukai client connection ended");
-                                }
-                            })
-                            .detach();
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "ukai accept failed");
-                        Timer::after(ACCEPT_RETRY).await;
-                    }
+        let accept = accept_all(&listener, |stream| {
+            let shared = self.shared.clone();
+            executor.spawn(ended(serve(stream, shared))).detach();
+        });
+        let accept_browsers = async {
+            match (&web, &self.shared.web) {
+                (Some(web), Ok(address)) => {
+                    accept_all(web, |stream| {
+                        let browsing = browse(stream, *address, self.shared.clone());
+                        executor.spawn(ended(browsing)).detach();
+                    })
+                    .await;
                 }
+                _ => std::future::pending().await,
             }
         };
         let answer_nodes = async {
             while let Ok(stream) = self.shared.mesh.asks().recv_async().await {
-                let hearing = Arc::clone(&self.fleet).hear(stream);
+                let (fleet, shared) = (Arc::clone(&self.fleet), self.shared.clone());
+                let hearing = async move {
+                    if let Some((incoming, outgoing)) = fleet.hear(stream).await {
+                        ended(attend(incoming, outgoing, Door::Node, shared)).await;
+                    }
+                };
                 smol::spawn(hearing).detach();
             }
         };
@@ -461,6 +503,7 @@ impl Daemon {
             executor.run(
                 accept
                     .or(self.shared.mesh.run())
+                    .or(accept_browsers)
                     .or(answer_nodes)
                     .or(self.watch_migrations())
                     .or(self.threads.run())
@@ -509,21 +552,68 @@ impl Drop for Daemon {
     }
 }
 
-/// The next line, or `None` at the end or after an oversized one.
-async fn read_line(
-    reader: &mut (impl AsyncBufRead + Unpin),
-    limit: u64,
-) -> io::Result<Option<String>> {
-    let mut line = String::new();
-    reader.take(limit).read_line(&mut line).await?;
-    Ok(line.ends_with('\n').then_some(line))
+fn serve_web(listen: Option<SocketAddr>) -> io::Result<(std::net::TcpListener, SocketAddr)> {
+    let listen = listen.ok_or_else(|| io::Error::other("the web client is switched off"))?;
+    let listener = std::net::TcpListener::bind(listen).map_err(|error| {
+        io::Error::other(format!(
+            "the web client cannot be served on {listen}: {error}"
+        ))
+    })?;
+    let address = web::address_of(&listener)?;
+    Ok((listener, address))
+}
+
+async fn accept_all(listener: &TcpListener, take: impl Fn(TcpStream)) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => take(stream),
+            Err(error) => {
+                tracing::warn!(%error, "ukai accept failed");
+                Timer::after(ACCEPT_RETRY).await;
+            }
+        }
+    }
+}
+
+async fn ended(connection: impl Future<Output = io::Result<()>>) {
+    if let Err(error) = connection.await {
+        tracing::debug!(%error, "ukai client connection ended");
+    }
+}
+
+/// How a client got here, which says what lets it in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Door {
+    /// The daemon's token, from a file that only the user reads, or that of a device.
+    Local,
+    /// A login code, or the token that one was exchanged for.
+    Browser,
+    /// It is a node, and its link ends with its welcome.
+    Node,
 }
 
 async fn serve(stream: TcpStream, shared: Shared) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    let mut reader = BufReader::with_capacity(READ_BYTES, stream.clone());
-    let mut writer = stream;
-    let hello = async { read_line(&mut reader, MAX_HELLO_BYTES).await }
+    let reader = BufReader::with_capacity(READ_BYTES, stream.clone());
+    let (incoming, outgoing) = (Incoming::socket(reader), Outgoing::Socket(stream));
+    attend(incoming, outgoing, Door::Local, shared).await
+}
+
+async fn browse(stream: TcpStream, address: SocketAddr, shared: Shared) -> io::Result<()> {
+    match web::greet(stream, address).await? {
+        Some((incoming, outgoing)) => attend(incoming, outgoing, Door::Browser, shared).await,
+        None => Ok(()),
+    }
+}
+
+/// Hears a client's hello, and then whatever it asks.
+async fn attend(
+    mut incoming: Incoming,
+    mut outgoing: Outgoing,
+    door: Door,
+    shared: Shared,
+) -> io::Result<()> {
+    let hello = async { incoming.next_line(MAX_HELLO_BYTES).await }
         .or(async {
             Timer::after(HELLO_TIMEOUT).await;
             Ok(None)
@@ -533,10 +623,10 @@ async fn serve(stream: TcpStream, shared: Shared) -> io::Result<()> {
         return Ok(());
     };
     let known = shared.clone();
-    let (greeting, guest) = smol::unblock(move || greet(&hello, &known)).await;
-    writer.write_all(greeting.as_bytes()).await?;
+    let (greeting, guest) = smol::unblock(move || greet(&hello, door, &known)).await;
+    outgoing.send(greeting.into_bytes()).await?;
     let Some(Guest { name, device }) = guest else {
-        return writer.close().await;
+        return outgoing.finish().await;
     };
     let revoked = async {
         match &device {
@@ -547,13 +637,15 @@ async fn serve(stream: TcpStream, shared: Shared) -> io::Result<()> {
             None => std::future::pending().await,
         }
     };
-    revoked.or(converse(reader, writer, &name, &shared)).await
+    revoked
+        .or(converse(incoming, outgoing, &name, &shared))
+        .await
 }
 
 /// Answers requests until the client leaves, or makes the connection a channel.
 async fn converse(
-    mut reader: BufReader<TcpStream>,
-    mut writer: TcpStream,
+    mut incoming: Incoming,
+    mut outgoing: Outgoing,
     client: &str,
     shared: &Shared,
 ) -> io::Result<()> {
@@ -562,12 +654,12 @@ async fn converse(
     let opened = {
         let mut write = pin!(async {
             while let Ok(line) = queue.recv_async().await {
-                writer.write_all(line.as_bytes()).await?;
+                outgoing.send(line.into_bytes()).await?;
             }
             Ok(())
         });
         let read = async {
-            while let Some(line) = read_line(&mut reader, MAX_MESSAGE_BYTES).await? {
+            while let Some(line) = incoming.next_line(MAX_MESSAGE_BYTES).await? {
                 let answer = match asks_for_channel(&line) {
                     Some((id, machine, thread)) => {
                         match shared.fleet.open(&machine, &thread, client).await {
@@ -600,12 +692,11 @@ async fn converse(
         opened
     };
     let (id, pipe) = opened;
-    writer
-        .write_all(respond(Some(id), Ok(Value::Null)).as_bytes())
-        .await?;
+    let opened = respond(Some(id), Ok(Value::Null));
+    outgoing.send(opened.into_bytes()).await?;
     let client = Pipe {
-        incoming: Incoming::Socket(reader),
-        outgoing: Outgoing::Socket(writer),
+        incoming,
+        outgoing,
         attached: None,
     };
     channel::join(client, pipe).await;
@@ -637,7 +728,17 @@ struct Guest {
     device: Option<flume::Receiver<()>>,
 }
 
-fn greet(line: &str, shared: &Shared) -> (String, Option<Guest>) {
+/// Exchanges a login code for a token that lasts.
+fn log_in(code: &str, shared: &Shared) -> Result<Option<String>, StateError> {
+    if !shared.logins.redeem(code, (shared.state.now)()) {
+        return Ok(None);
+    }
+    let token = generate_token();
+    shared.state.add_device_token(&token, shared.state.node)?;
+    Ok(Some(token))
+}
+
+fn greet(line: &str, door: Door, shared: &Shared) -> (String, Option<Guest>) {
     let request = match Message::decode(line) {
         Ok(Message::Request(request)) if request.method == HELLO => request,
         _ => return (refuse(None, &Refusal::HelloRequired), None),
@@ -646,12 +747,25 @@ fn greet(line: &str, shared: &Shared) -> (String, Option<Guest>) {
     let Ok(hello) = serde_json::from_value::<Hello>(request.params) else {
         return (refuse(id, &Refusal::HelloRequired), None);
     };
-    let device = if token_matches(&shared.token, &hello.token) {
+    let device_token = match door {
+        Door::Browser => log_in(&hello.token, shared).unwrap_or_else(|error| {
+            tracing::error!(%error, "a browser was not logged in");
+            None
+        }),
+        Door::Local | Door::Node => None,
+    };
+    let token = device_token.as_ref().unwrap_or(&hello.token);
+    let is_known = match door {
+        Door::Node => true,
+        Door::Local => token_matches(&shared.token, token),
+        Door::Browser => false,
+    };
+    let device = if is_known {
         None
     } else {
         // Under the directory's lock, so that a revocation comes before or cuts it off.
         let directory = shared.state.directory();
-        match shared.state.device_of(&hello.token) {
+        match shared.state.device_of(token) {
             Ok(Some(node)) if !directory.is_revoked(node) => Some(shared.clients.device(node)),
             Ok(_) => return (refuse(id, &Refusal::WrongToken), None),
             Err(error) => {
@@ -671,6 +785,7 @@ fn greet(line: &str, shared: &Shared) -> (String, Option<Guest>) {
         protocol_version: PROTOCOL_VERSION,
         makima_version: shared.makima_version.to_string(),
         node: shared.state.node.to_string(),
+        device_token,
     };
     let guest = Guest {
         name: hello.client,
@@ -727,6 +842,19 @@ fn perform(request: Request, shared: &Shared) -> Result<Value, RequestError> {
     let value = match request {
         Request::ListNodes {} => return Ok(json!(mesh.nodes())),
         Request::CreateTicket {} => return Ok(json!(mesh.create_ticket()?)),
+        Request::InvitePhone {} => return Ok(json!(mesh.invite_phone()?)),
+        Request::LogInBrowser {} => {
+            let address = shared.web.as_ref();
+            let address = address.map_err(|error| RequestError::Web(Arc::clone(error)))?;
+            let code = shared.logins.issue((state.now)());
+            // A browser sends what is behind the `#` to nobody, and the page takes it away at once.
+            return Ok(json!(format!("http://{address}/#login={code}")));
+        }
+        Request::LogOutBrowsers {} => {
+            state.forget_browsers()?;
+            shared.clients.cut_device(state.node);
+            return Ok(Value::Null);
+        }
         Request::RevocationImpactOf { node } => return Ok(json!(mesh.impact(&node)?)),
         Request::PlanCopy { project, to, from } => {
             return Ok(json!(copies.plan(&project, &to, from)?));

@@ -17,7 +17,7 @@ use thiserror::Error;
 use ukai_directory::{Body, Choices, Digest, Key, Node, NodeId, SignedEntry};
 use ukai_net::{Address, ByteStream, Link, Net, NetError, Streams};
 use ukai_plugins::contracts::{Version, crossing};
-use ukai_protocol::{Enrolled, Event, NodeInfo, RevocationImpact};
+use ukai_protocol::{Enrolled, Event, Invitation, NodeInfo, RevocationImpact};
 
 use crate::{
     server::Clients,
@@ -27,6 +27,10 @@ use crate::{
 const PEER_PROTOCOL_VERSION: u32 = 1;
 pub const TICKET_LIFETIME: Duration = Duration::from_secs(600);
 const TICKET_PREFIX: &str = "ukai1";
+/// Then the node, a secret, and the url of its relay. It is short, to fit a QR code.
+const PHONE_TICKET_PREFIX: &str = "phone1";
+/// 128 bits, for something that works once and for 10 minutes.
+const PHONE_SECRET_CHARS: usize = 32;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub const REVOKED: &str = "this node was revoked";
@@ -61,6 +65,8 @@ pub enum MeshError {
     UnknownNode(String),
     #[error("{0} is offline")]
     Offline(String),
+    #[error("{0} only shows threads and runs none")]
+    ClientOnly(String),
     #[error(transparent)]
     Net(#[from] NetError),
     #[error(transparent)]
@@ -107,6 +113,9 @@ enum Peer {
         /// The contracts that other nodes may use. One that is not named is at its first version.
         #[serde(default)]
         contracts: Contracts,
+        /// As in [`Node::client_only`].
+        #[serde(default)]
+        client_only: bool,
     },
     Welcome {
         /// For a newcomer, whose ticket this used up.
@@ -172,6 +181,8 @@ pub(crate) struct Mesh {
     /// Nodes that a link was just made to.
     joined: (flume::Sender<NodeId>, flume::Receiver<NodeId>),
     redial: Duration,
+    /// Where phones find the web client.
+    phone_page: Option<String>,
     /// See [`Self::set_reachable`].
     unreachable: AtomicBool,
 }
@@ -188,6 +199,7 @@ impl Mesh {
         clients: Arc<Clients>,
         net: Net,
         redial: Duration,
+        phone_page: Option<String>,
     ) -> Self {
         Self {
             state,
@@ -199,6 +211,7 @@ impl Mesh {
             asks: flume::unbounded(),
             joined: flume::unbounded(),
             redial,
+            phone_page,
             unreachable: AtomicBool::new(false),
         }
     }
@@ -248,8 +261,21 @@ impl Mesh {
         }
     }
 
+    fn is_client_only(&self, node: NodeId) -> bool {
+        matches!(
+            self.state.directory().get(&Key::Node { node }),
+            Some(Body::Node(Node {
+                client_only: true,
+                ..
+            }))
+        )
+    }
+
     /// Opens a stream to a node. Blocks until it is open.
     pub(crate) fn open(&self, node: NodeId) -> Result<ByteStream, MeshError> {
+        if self.is_client_only(node) {
+            return Err(MeshError::ClientOnly(self.name(node)));
+        }
         let streams = lock(&self.connected)
             .iter()
             .rev()
@@ -294,6 +320,7 @@ impl Mesh {
                     name: entry.name.clone(),
                     online: *node == self.state.node || online.contains(node),
                     this: *node == self.state.node,
+                    client_only: entry.client_only,
                 }),
                 _ => None,
             })
@@ -345,7 +372,7 @@ impl Mesh {
         let missing: Vec<NodeId> = self
             .nodes()
             .into_iter()
-            .filter(|node| !node.online)
+            .filter(|node| !node.online && !node.client_only)
             .filter_map(|node| NodeId::try_from(node.id).ok())
             .collect();
         for node in missing {
@@ -404,7 +431,9 @@ impl Mesh {
             drop(connected);
             let digest = self.state.directory().digest();
             send(&link.outgoing, &Peer::Digest { digest });
-            let _ = self.joined.0.send(node);
+            if !self.is_client_only(node) {
+                let _ = self.joined.0.send(node);
+            }
             self.clients.broadcast(&Event::DirectoryChanged);
         }
         if let Some(report) = report {
@@ -458,6 +487,7 @@ impl Mesh {
                 name: self.state.name.clone(),
                 secret,
                 contracts: crossing(),
+                client_only: false,
             },
         );
         let Peer::Hello {
@@ -465,6 +495,7 @@ impl Mesh {
             name,
             secret,
             contracts,
+            client_only,
         } = receive(&link.incoming).await?
         else {
             return Err(MeshError::Version);
@@ -473,7 +504,10 @@ impl Mesh {
             return Err(MeshError::Version);
         }
         let newcomer = secret.is_some();
-        if let Err(reason) = self.admit(node, name, secret, enrolling).await? {
+        if let Err(reason) = self
+            .admit(node, name, client_only, secret, enrolling)
+            .await?
+        {
             let refused = Peer::Refused {
                 reason: reason.to_owned(),
             };
@@ -503,6 +537,7 @@ impl Mesh {
         &self,
         node: NodeId,
         name: String,
+        client_only: bool,
         secret: Option<String>,
         enrolling: bool,
     ) -> Result<Result<(), &'static str>, StateError> {
@@ -522,6 +557,7 @@ impl Mesh {
                 let entry = Node {
                     name,
                     introduced_by: self.state.node,
+                    client_only,
                 };
                 let state = Arc::clone(&self.state);
                 smol::unblock(move || state.write(vec![(Key::Node { node }, Body::Node(entry))]))
@@ -579,13 +615,35 @@ impl Mesh {
         self.clients.cut_revoked(&directory);
     }
 
-    pub(crate) fn create_ticket(&self) -> Result<String, MeshError> {
+    /// Answers when it expires.
+    fn issue(&self, secret: &str) -> u64 {
         let now = (self.state.now)();
         let expires_ms = now + TICKET_LIFETIME.as_millis() as u64;
-        let secret = generate_token();
         let mut tickets = lock(&self.tickets);
         tickets.retain(|_, expires| *expires > now);
-        tickets.insert(secret.clone(), expires_ms);
+        tickets.insert(secret.to_owned(), expires_ms);
+        expires_ms
+    }
+
+    /// A phone reaches this node through its relay only. Blocks until there is one.
+    pub(crate) fn invite_phone(&self) -> Result<Invitation, MeshError> {
+        let relay = self.net.relay()?;
+        let mut secret = generate_token();
+        secret.truncate(PHONE_SECRET_CHARS);
+        self.issue(&secret);
+        let node = self.state.node;
+        let ticket = format!("{PHONE_TICKET_PREFIX}{node}{secret}{relay}");
+        let url = self.phone_page.as_ref();
+        Ok(Invitation {
+            // Nobody but the page itself sees what is behind the `#`.
+            url: url.map(|page| format!("{page}#{ticket}")),
+            ticket,
+        })
+    }
+
+    pub(crate) fn create_ticket(&self) -> Result<String, MeshError> {
+        let secret = generate_token();
+        let expires_ms = self.issue(&secret);
         Ok(Ticket {
             address: self.address(),
             secret,

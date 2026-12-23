@@ -28,7 +28,7 @@ use test_case::test_case;
 use ukai_daemon::{
     Address, BAD_SECRET, Client, ClientError, Daemon, DaemonFile, NOT_ENROLLED, NativeSpawner,
     Network, NoDaemon, Options, PluginLimits, PluginOptions, REVOKED, Relay, StartError,
-    TICKET_LIFETIME, WorkerOptions, find,
+    TICKET_LIFETIME, Web, WorkerOptions, find,
 };
 use ukai_net::Net;
 use ukai_protocol::{Event, Hello, NodeInfo, PROTOCOL_VERSION, ProjectInfo, Refusal, Request};
@@ -106,6 +106,7 @@ impl Machine {
             network: Network {
                 relay: Relay::Off,
                 discovery: false,
+                local_discovery: false,
                 bind: Some((Ipv4Addr::LOCALHOST, 0).into()),
                 redial: REDIAL,
             },
@@ -119,6 +120,7 @@ impl Machine {
                 },
                 ..PluginOptions::new(self.config())
             },
+            web: Web::default(),
             now: {
                 let clock = Arc::clone(&self.clock);
                 Arc::new(move || clock.fetch_add(1, Ordering::Relaxed))
@@ -458,6 +460,7 @@ fn a_stranger_learns_nothing() {
         secret: [9; 32],
         relay: Relay::Off,
         discovery: false,
+        local_discovery: false,
         bind: Some((Ipv4Addr::LOCALHOST, 0).into()),
     })
     .unwrap();

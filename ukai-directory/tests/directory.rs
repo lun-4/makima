@@ -68,6 +68,7 @@ impl Device {
         let entry = Body::Node(Node {
             name: format!("device {seed}"),
             introduced_by: id(self.seed),
+            client_only: false,
         });
         self.write(node(seed), entry, NOW);
     }
@@ -169,6 +170,7 @@ fn a_revoked_node_is_out_everywhere_and_cannot_come_back() {
     let comeback = Body::Node(Node {
         name: "me again".to_owned(),
         introduced_by: id(2),
+        client_only: false,
     });
     phone.write(node(2), comeback, NOW * 9);
     phone.write(project("p"), at(2, "/evil"), NOW * 9);
@@ -382,6 +384,7 @@ fn forged_entries_are_refused() {
         body: Body::Node(Node {
             name: "tablet".to_owned(),
             introduced_by: id(1),
+            client_only: false,
         }),
         stamp: Stamp::default(),
         author: id(1),

@@ -417,6 +417,7 @@ fn candidates(token: &str, world: &World) -> Vec<String> {
     let nodes = world
         .nodes
         .iter()
+        .filter(|node| !node.client_only)
         .map(|node| (&node.name, mentions::node(&node.name)));
     let wanted = token.to_lowercase();
     let name = wanted.trim_start_matches(MARK);

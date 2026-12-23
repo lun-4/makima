@@ -145,11 +145,14 @@ makima storage serve [--listen ADDR] [--advertise URL]
 ### `makima daemon` and `makima ukai`
 
 ```bash
-makima daemon [--listen ADDR] [--advertise URL] [--relay URL|off] [--no-discovery] [--projects-dir DIR]
+makima daemon [--listen ADDR] [--advertise URL] [--relay URL|off] [--no-discovery] [--no-local-discovery]
+              [--web ADDR|off] [--phone-page URL] [--projects-dir DIR]
 makima daemon enroll --print-ticket
 makima daemon enroll <TICKET>
 makima daemon revoke <NODE> [--keep NODE]... [--decline NODE]... [--yes]
 makima ukai
+makima ukai web [--log-out | --export DIR]
+makima ukai phone
 makima ukai nodes
 makima ukai project add [PATH] [--name NAME]
 makima ukai project list
@@ -160,6 +163,7 @@ makima ukai project remove-copy <ID> --on <NODE>
 makima ukai thread list
 makima ukai thread start <MESSAGE> [--project ID] [--on NODE] [--model PROVIDER/MODEL] [--from NODE] [--yes]
 makima ukai thread send <ID> <MESSAGE>
+makima ukai thread show <ID>
 makima ukai thread stop <ID>
 makima ukai thread delete <ID>
 makima ukai models [--on NODE] [--refresh]
@@ -195,7 +199,7 @@ If the daemon goes away before it has the session, the session stays with your m
 
 #### Machines and projects
 
-To join two machines, run `enroll --print-ticket` on one and `enroll <TICKET>` on the other, with a daemon running on both. A ticket works once and for 10 minutes. Machines connect directly where they can and through [iroh](https://www.iroh.computer/) relays where they cannot; the traffic is encrypted end to end either way. `--relay` picks your own relay, and `--no-discovery` keeps this machine's address out of iroh's public lookup.
+To join two machines, run `enroll --print-ticket` on one and `enroll <TICKET>` on the other, with a daemon running on both. A ticket works once and for 10 minutes. Machines connect directly where they can and through [iroh](https://www.iroh.computer/) relays where they cannot; the traffic is encrypted end to end either way. `--relay` picks your own relay, and `--no-discovery` keeps this machine's address out of iroh's public lookup. On the local network, daemons find each other by mDNS, without the internet; `--no-local-discovery` turns that off.
 
 Every enrolled machine is fully trusted. `revoke` shuts one out for good, for example a stolen laptop. It lists the machines the revoked one had let in, which go with it unless you `--keep` them, and the ones it had revoked, which stay out unless you `--decline` that.
 
@@ -224,6 +228,16 @@ If the machine has no copy of the project, the copy comes first, as with `projec
 `list` shows the threads of all your machines and what they are doing. A machine that is away shows up as `offline`, with its threads as last heard; a lost connection takes about 20 seconds to notice. `stop` ends the process behind a thread, and the next message starts it again. `models` lists what the providers of a machine offer.
 
 A thread that asks for approval waits, and `list` says `waits for you`. Run `makima ukai` without an action to open threads, answer them and do all of this on screen. The [ukai guide](/docs/ukai/) shows how.
+
+`show` prints what was said in a thread. It needs no process behind the thread, so it also works when the thread's folder is gone, and then it says how to get the folder back.
+
+#### Browsers and phones
+
+`daemon` serves the web client on `127.0.0.1:7745`. `--web 127.0.0.1:8000` picks another port, and `--web off` serves none. If the port is taken, the daemon runs without the web client and `makima ukai web` tells you why.
+
+`web` prints an address that logs one browser in, once and within two minutes. `--log-out` ends all browser sessions of this machine.
+
+`phone` prints a QR code that makes a phone one of your devices, once and within 10 minutes. The phone needs the page from an `https://` server: `web --export` writes the files, and `daemon --phone-page` says where you put them, so that the code opens them by itself. The [ukai guide](/docs/ukai/#on-your-phone) goes through it.
 
 #### Plugins of the daemon
 

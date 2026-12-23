@@ -20,6 +20,8 @@ use crate::components::{hint_line, is_ctrl};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
 
+use super::qr;
+
 const DATE_FORMAT: &str = "%Y-%m-%d %H:%M";
 const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
 const UNIT: f64 = 1024.0;
@@ -303,6 +305,12 @@ pub(super) enum Above {
         /// What a key copies, if there is something to copy.
         copies: Option<String>,
     },
+    /// Something for a phone to scan.
+    Code {
+        text: String,
+        /// Whether it opens the web client, or is only the ticket.
+        opens: bool,
+    },
 }
 
 impl Above {
@@ -368,6 +376,7 @@ impl Above {
             Self::Pick { picker, .. } => {
                 picker.view(frame, area);
             }
+            Self::Code { text, opens } => qr::draw(frame, area, text, *opens),
         }
     }
 }

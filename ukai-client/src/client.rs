@@ -12,7 +12,7 @@ use makima_storage::StateDir;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use thiserror::Error;
-use ukai_protocol::{Event, HELLO, Hello, PROTOCOL_VERSION, Request, Welcome};
+use ukai_protocol::{Event, HELLO, Hello, PROTOCOL_VERSION, Records, Request, Welcome};
 
 use crate::discovery::{NoDaemon, OtherVersion, find};
 
@@ -70,6 +70,7 @@ impl Client {
                 protocol_version: 0,
                 makima_version: String::new(),
                 node: String::new(),
+                device_token: None,
             },
         };
         client.welcome = client.exchange(HELLO, json!(hello))?;
@@ -154,6 +155,27 @@ impl Client {
             thread: thread.to_owned(),
         })?;
         Ok((self.reader, self.writer))
+    }
+
+    /// Everything that a thread has stored, without a worker: every record with its ord, as JSON.
+    pub fn read_thread(
+        &mut self,
+        machine: &str,
+        thread: &str,
+    ) -> Result<Vec<(u64, String)>, ClientError> {
+        let mut all: Vec<(u64, String)> = Vec::new();
+        loop {
+            let Records { records, more } = self.request(&Request::ReadThread {
+                machine: machine.to_owned(),
+                thread: thread.to_owned(),
+                after_ord: all.last().map(|(ord, _)| *ord),
+            })?;
+            let done = !more || records.is_empty();
+            all.extend(records);
+            if done {
+                return Ok(all);
+            }
+        }
     }
 
     /// Waits for the next event.

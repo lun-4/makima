@@ -27,6 +27,7 @@ fn node(id: &str, name: &str, this: bool, online: bool) -> NodeInfo {
         name: name.to_owned(),
         online,
         this,
+        client_only: false,
     }
 }
 
@@ -48,6 +49,7 @@ fn thread(id: &str, title: &str, machine: &str, state: ThreadState) -> ThreadInf
         state,
         attached: 0,
         online: true,
+        folder_missing: false,
     }
 }
 

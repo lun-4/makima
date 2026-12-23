@@ -1,6 +1,7 @@
 //! `makima daemon` and `makima ukai`.
 
 use std::collections::BTreeMap;
+use std::fs::{self, File};
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -11,23 +12,25 @@ use std::time::Duration;
 use async_signal::Signals;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
+use flate2::read::GzDecoder;
 use futures_lite::StreamExt;
 use jiff::{Timestamp, tz::TimeZone};
 use makima_storage::auth::AUTH_DIR;
 use makima_storage::plans::PLANS_DIR;
 use makima_storage::{StateDir, paths};
+use makima_ui::{Said, qr_code, transcript};
 use serde_json::Value;
 use smol::channel;
 use tracing::error;
 use ukai_daemon::{
-    Client, ClientError, Daemon, NativeSpawner, Network, Options, PluginOptions, Relay,
+    Client, ClientError, Daemon, NativeSpawner, Network, Options, PluginOptions, Relay, Web,
     WorkerOptions, now_ms,
 };
 use ukai_plugins::{Sources, check_config};
 use ukai_protocol::{
-    CONFIRM_CODE, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, Message, ModelInfo, NewThread,
-    NodeInfo, PRIMARY_OFFLINE_CODE, Place, PluginsInfo, ProjectInfo, Request, RevocationImpact,
-    Route, StartedThread, ThreadInfo, ThreadState, TransferState,
+    CONFIRM_CODE, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, Invitation, Message, ModelInfo,
+    NewThread, NodeInfo, PRIMARY_OFFLINE_CODE, Place, PluginsInfo, ProjectInfo, Remedy, Request,
+    RevocationImpact, Route, StartedThread, ThreadInfo, ThreadState, TransferState,
 };
 
 use super::storage::{SHUTDOWN_SIGNALS, Serving, format_size, is_yes, prepare_serve};
@@ -54,6 +57,12 @@ pub const RELOADED_MSG: &str = "reloaded";
 pub const RELEASED_MSG: &str = "released";
 pub const NO_THREADS_MSG: &str = "no threads yet; start one with `makima ukai thread start`";
 pub const DELETE_THREAD_PROMPT: &str = "delete it for good? [y/N] ";
+pub const LOGGED_OUT_MSG: &str = "every browser of this machine has to log in again";
+pub const SCAN_MSG: &str = "scan it with your phone; it works once, for 10 minutes";
+pub const NO_PHONE_PAGE_MSG: &str = "open the web client on your phone and scan or paste this; it works once, for 10 minutes. With `makima daemon --phone-page <URL>` the code opens the page by itself";
+pub const EXPORTED_MSG: &str =
+    "put these on an https:// server, and tell the daemon where with --phone-page";
+pub const FOLDER_GONE_MSG: &str = "the folder is gone, so the thread can only be read";
 pub const THREAD_KEPT_ERR: &str = "the thread stays";
 pub const CHECKED_MSG: &str = "no problems in";
 pub const PROBLEMS_ERR: &str = "problems found:";
@@ -81,7 +90,13 @@ fn ukai_dir(state: &StateDir) -> PathBuf {
     state.path().with_file_name(APP_DIR)
 }
 
-pub fn network(relay: Option<String>, no_discovery: bool) -> Network {
+/// How others reach the daemon.
+pub struct Reach {
+    pub network: Network,
+    pub web: Web,
+}
+
+pub fn network(relay: Option<String>, no_discovery: bool, no_local_discovery: bool) -> Network {
     Network {
         relay: match relay {
             None => Relay::Public,
@@ -89,6 +104,7 @@ pub fn network(relay: Option<String>, no_discovery: bool) -> Network {
             Some(url) => Relay::Custom(url),
         },
         discovery: !no_discovery,
+        local_discovery: !no_local_discovery,
         bind: None,
         redial: REDIAL,
     }
@@ -99,7 +115,7 @@ pub fn daemon(
     state: &StateDir,
     listen: SocketAddr,
     advertise: Option<String>,
-    network: Network,
+    reach: Reach,
     projects_dir: Option<PathBuf>,
 ) -> Result<()> {
     let projects = match projects_dir {
@@ -111,7 +127,7 @@ pub fn daemon(
     let mut signals = Signals::new(SHUTDOWN_SIGNALS).context("listen for shutdown signals")?;
     let config = paths::config_dir().context("resolve the config directory")?;
     let folders = Folders { projects, config };
-    run_daemon(state, listen, advertise, network, folders, async move {
+    run_daemon(state, listen, advertise, reach, folders, async move {
         signals.next().await;
     })?;
     eprintln!("{DAEMON_STOPPED_MSG}");
@@ -160,7 +176,7 @@ fn run_daemon(
     state: &StateDir,
     listen: SocketAddr,
     advertise: Option<String>,
-    network: Network,
+    reach: Reach,
     folders: Folders,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
@@ -173,7 +189,8 @@ fn run_daemon(
         makima_version: env!("CARGO_PKG_VERSION").to_owned(),
         store: serving.store() as Arc<_>,
         migration_poll: MIGRATION_POLL,
-        network,
+        network: reach.network,
+        web: reach.web,
         workers: worker_options(state, &serving)?,
         plugins: PluginOptions::new(folders.config),
         now: Arc::new(now_ms),
@@ -203,12 +220,37 @@ pub fn run(
     input: &mut dyn BufRead,
     mut out: &mut dyn Write,
 ) -> Result<()> {
-    if let UkaiAction::Check = action {
-        return check(&paths::config_dir()?, out);
+    match action {
+        UkaiAction::Check => return check(&paths::config_dir()?, out),
+        UkaiAction::Web {
+            export: Some(folder),
+            ..
+        } => return export_web(&folder, out),
+        _ => {}
     }
     let mut client = Client::connect(state, CLIENT_NAME)?;
     match action {
         UkaiAction::Check => {}
+        UkaiAction::Web { log_out: true, .. } => {
+            client.request::<Value>(&Request::LogOutBrowsers {})?;
+            writeln!(out, "{LOGGED_OUT_MSG}")?;
+        }
+        UkaiAction::Web { .. } => {
+            let address: String = client.request(&Request::LogInBrowser {})?;
+            writeln!(out, "{address}")?;
+        }
+        UkaiAction::Phone => {
+            let Invitation { ticket, url } = client.request(&Request::InvitePhone {})?;
+            let text = url.as_ref().unwrap_or(&ticket);
+            print_lines(&mut out, qr_code(text).unwrap_or_default())?;
+            writeln!(out, "{text}")?;
+            let help = if url.is_some() {
+                SCAN_MSG
+            } else {
+                NO_PHONE_PAGE_MSG
+            };
+            writeln!(out, "{help}")?;
+        }
         UkaiAction::Thread { action } => threads(&mut client, action, input, out)?,
         UkaiAction::Models { on, refresh } => {
             // The providers may take their time.
@@ -306,6 +348,15 @@ fn threads(
                 text,
             })?;
         }
+        ThreadAction::Show { thread } => {
+            let known = machine_of(client, &thread)?;
+            let records = client.read_thread(&known.machine, &thread)?;
+            print_lines(&mut out, transcript(&records)?.iter().flat_map(said_lines))?;
+            if known.folder_missing {
+                let projects: Vec<ProjectInfo> = client.request(&Request::ListProjects {})?;
+                writeln!(out, "{}", remedy_line(&known, &projects))?;
+            }
+        }
         ThreadAction::Stop { thread } => {
             let machine = machine_of(client, &thread)?.machine;
             client.request::<Value>(&Request::StopThread { machine, thread })?;
@@ -322,6 +373,35 @@ fn threads(
         }
     }
     Ok(())
+}
+
+fn said_lines(said: &Said) -> Vec<String> {
+    let (first, rest, text) = match said {
+        Said::User(text) => ("you> ", "", text),
+        Said::Agent(text) => ("agent> ", "", text),
+        Said::Tool { name, input } => return vec![format!("{name}> {input}")],
+        Said::Output { text, .. } => ("  ", "  ", text),
+    };
+    let mut lines = text.lines();
+    let first = lines.next().map(|line| format!("{first}{line}"));
+    let rest = lines.map(|line| format!("{rest}{line}"));
+    first.into_iter().chain(rest).collect()
+}
+
+/// What to do about a thread whose folder is gone.
+fn remedy_line(thread: &ThreadInfo, projects: &[ProjectInfo]) -> String {
+    let help = match thread.remedy(projects) {
+        Some(Remedy::CopyAgain(project)) => format!(
+            "; copy the project again with `makima ukai project copy {} --to {}`",
+            project.id, thread.machine
+        ),
+        Some(Remedy::Relocate(project)) => format!(
+            "; say where the project is now with `makima ukai project relocate {} <PATH>` on its machine",
+            project.id
+        ),
+        None => String::new(),
+    };
+    format!("{}: {FOLDER_GONE_MSG}{help}", thread.cwd)
 }
 
 /// Starts a thread, and asks the user about the copy that it may need.
@@ -375,6 +455,7 @@ fn machine_of(client: &mut Client, thread: &str) -> Result<ThreadInfo> {
 fn thread_line(thread: &ThreadInfo, nodes: &[NodeInfo]) -> String {
     let state = match &thread.state {
         _ if !thread.online => "offline".to_owned(),
+        _ if thread.folder_missing => "folder gone".to_owned(),
         ThreadState::Copying { bytes, total } => {
             let percent = (bytes * 100).checked_div(*total).unwrap_or(0).min(100);
             format!("copying {percent}%")
@@ -657,6 +738,20 @@ fn project(
     Ok(())
 }
 
+/// Writes the web client as any web server can send it.
+fn export_web(folder: &Path, out: &mut dyn Write) -> Result<()> {
+    fs::create_dir_all(folder).with_context(|| format!("create {}", folder.display()))?;
+    for asset in ukai_web::ASSETS {
+        let path = folder.join(asset.name);
+        let mut file = File::create(&path).with_context(|| format!("create {}", path.display()))?;
+        io::copy(&mut GzDecoder::new(asset.gzip), &mut file)
+            .with_context(|| format!("write {}", path.display()))?;
+        writeln!(out, "{}", path.display())?;
+    }
+    writeln!(out, "{EXPORTED_MSG}")?;
+    Ok(())
+}
+
 /// Prints how a copy goes until it is over.
 fn follow(client: &mut Client, id: &str, out: &mut dyn Write) -> Result<()> {
     let mut printed = 0;
@@ -727,7 +822,8 @@ fn node_line(node: &NodeInfo) -> String {
         (false, true) => "online",
         (false, false) => "offline",
     };
-    format!("{}  {}  {status}", node.id, node.name)
+    let kind = if node.client_only { ", a phone" } else { "" };
+    format!("{}  {}  {status}{kind}", node.id, node.name)
 }
 
 fn project_lines(project: &ProjectInfo, nodes: &[NodeInfo]) -> Vec<String> {
@@ -763,7 +859,6 @@ fn copy_line(copy: &CopyInfo, nodes: &[NodeInfo]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::thread;
     use std::time::Instant;
 
@@ -780,7 +875,7 @@ mod tests {
     fn offline() -> Network {
         Network {
             bind: Some(LOOPBACK.parse().unwrap()),
-            ..network(Some(RELAY_OFF.to_owned()), true)
+            ..network(Some(RELAY_OFF.to_owned()), true, true)
         }
     }
 
@@ -820,7 +915,10 @@ mod tests {
                     &state,
                     LOOPBACK.parse().unwrap(),
                     None,
-                    offline(),
+                    Reach {
+                        network: offline(),
+                        web: Web::default(),
+                    },
                     Folders {
                         projects: root.join(PROJECTS_DIR),
                         config: root.join(CONFIG_DIR),

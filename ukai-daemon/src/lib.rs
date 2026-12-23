@@ -17,6 +17,7 @@ mod server;
 mod starting;
 mod state;
 mod threads;
+mod web;
 mod worker;
 
 pub use self::{
@@ -27,12 +28,13 @@ pub use self::{
     plugins::{Clock, PLUGINS_GONE, PLUGINS_STUCK, PluginLimits, PluginOptions},
     process::detach,
     projects::ProjectError,
-    server::{Daemon, Network, Options, StartError},
+    server::{Daemon, Network, Options, StartError, Web},
     state::{Now, now_ms},
     threads::{
         Attachment, IDLE_LIMIT, MODELS_LIFETIME, NO_PROVIDER, NewThread, SHUTTING_DOWN,
         ThreadError, ThreadInfo, ThreadState, Threads, WorkerOptions,
     },
+    web::{CONTENT_POLICY, LOGIN_LIFETIME, WRONG_HOST, WRONG_ORIGIN},
     worker::WorkerError,
 };
 pub use starting::{STILL_COPYING, TOO_MANY_PROMPTS};

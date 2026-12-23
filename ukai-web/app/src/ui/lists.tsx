@@ -1,0 +1,328 @@
+import type { Daemon } from "../daemon.ts";
+import type {
+  CopyInfo,
+  Invitation,
+  NodeInfo,
+  ProjectInfo,
+  RevocationImpact,
+  ThreadInfo,
+} from "../generated/ukai.ts";
+import { type Question, age } from "./parts.tsx";
+import { relocation } from "./thread.tsx";
+
+type Ask = (question: Question) => void;
+
+export function stateOf(thread: ThreadInfo): [text: string, look: string] {
+  const { state } = thread;
+  if (!thread.online) return ["offline", "away"];
+  if (thread.folder_missing) return ["its folder is gone", "bad"];
+  switch (state.state) {
+    case "copying":
+      return [`copying ${state.total ? Math.floor((state.bytes * 100) / state.total) : 0}%`, "works"];
+    case "waiting":
+      return [state.on === "permission" ? "asks permission" : "asks a question", "waits"];
+    case "failed":
+      return [`failed: ${state.reason}`, "bad"];
+    case "working":
+      return ["working", "works"];
+    default:
+      return [state.state, ""];
+  }
+}
+
+export function Threads(props: {
+  daemon: Daemon;
+  open: (id: string) => void;
+  shown: string | undefined;
+  ask: Ask;
+}) {
+  const { daemon, ask } = props;
+  if (!daemon.threads.length) return <p className="empty">No threads yet.</p>;
+  const stop = (thread: ThreadInfo) =>
+    ask({
+      title: "Stop the thread?",
+      text: [thread.title, "What it does now is cut off. The next message goes on from there."],
+      yes: "Stop",
+      then: () =>
+        void daemon.tell("_ukai/threads/stop", { machine: thread.machine, thread: thread.id }, "Stopped"),
+    });
+  const remove = (thread: ThreadInfo) =>
+    ask({
+      title: "Delete the thread?",
+      text: [thread.title, "Everything that was said in it is gone for good. The files it worked on stay."],
+      yes: "Delete",
+      bad: true,
+      then: () =>
+        void daemon.tell("_ukai/threads/delete", { machine: thread.machine, thread: thread.id }, "Deleted"),
+    });
+  return (
+    <ul className="rows">
+      {daemon.threads.map((thread) => {
+        const [state, look] = stateOf(thread);
+        const project = daemon.project(thread.project)?.name;
+        const runs = ["idle", "working", "waiting"].includes(thread.state.state);
+        return (
+          <li key={thread.id} className={[look, thread.id === props.shown && "at"].filter(Boolean).join(" ")}>
+            <button type="button" className="row-main" disabled={!thread.online} onClick={() => props.open(thread.id)}>
+              <span className="name">{thread.title.trim() || "(nothing said yet)"}</span>
+              <span className="dim">
+                {[project, daemon.machine(thread.machine)].filter(Boolean).join(" · ")}
+              </span>
+              <span className="state">{state}</span>
+              <span className="dim age">{age(thread.updated_at)}</span>
+            </button>
+            {thread.online && (
+              <span className="actions">
+                {runs && (
+                  <button type="button" className="quiet" onClick={() => stop(thread)}>
+                    Stop
+                  </button>
+                )}
+                <button type="button" className="quiet" onClick={() => remove(thread)}>
+                  Delete
+                </button>
+              </span>
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function date(ms: number): string {
+  return new Date(ms).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+}
+
+export function Projects(props: {
+  daemon: Daemon;
+  ask: Ask;
+  copyTo: (project: ProjectInfo) => void;
+  start: (project: string) => void;
+}) {
+  const { daemon, ask } = props;
+  const add = () =>
+    ask({
+      title: "Add a project",
+      text: [`A folder on ${daemon.machine(daemon.welcome?.node ?? "")}:`],
+      input: "",
+      yes: "Add",
+      then: (path) => void daemon.tell("_ukai/projects/add", { path, name: null }, `${path} is a project now`),
+    });
+  const promote = (project: ProjectInfo, copy: CopyInfo) => {
+    const { machine, path } = copy.place;
+    const name = daemon.machine(machine);
+    ask({
+      title: "Make it the primary?",
+      text: [
+        `${name}:${path}`,
+        `New threads and copies of ${project.name} start from there. The folder on ${daemon.machine(project.primary.machine)} becomes a copy and stays as it is.`,
+      ],
+      yes: "Make primary",
+      then: () => void daemon.tell("_ukai/projects/make_primary", { project: project.id, machine }),
+    });
+  };
+  const remove = (project: ProjectInfo, copy: CopyInfo) => {
+    const { machine, path } = copy.place;
+    ask({
+      title: "Remove the copy?",
+      text: [
+        `${daemon.machine(machine)}:${path}`,
+        copy.created_by_ukai
+          ? "This folder and everything in it is deleted."
+          : "ukai did not make this folder, so it stays.",
+      ],
+      yes: "Remove",
+      bad: true,
+      then: () => void daemon.tell("_ukai/projects/remove_copy", { project: project.id, machine, path }),
+    });
+  };
+  const forget = (project: ProjectInfo) =>
+    ask({
+      title: "Forget the project?",
+      text: [project.name, "Every folder stays where it is, on all machines."],
+      yes: "Forget",
+      bad: true,
+      then: () => void daemon.tell("_ukai/projects/remove", { project: project.id }),
+    });
+  return (
+    <div className="cards">
+      {daemon.projects.map((project) => {
+        const { primary, copies, missing } = project;
+        const gone = (machine: string) => missing.includes(machine);
+        const coming = [...daemon.copies.values()].filter((copy) => copy.project === project.id);
+        const again = (to: string) =>
+          void daemon.tell("_ukai/transfer/start", { project: project.id, to, from: null });
+        return (
+          <article key={project.id} className="card">
+            <header>
+              <h3>{project.name}</h3>
+              <span className="actions">
+                <button type="button" onClick={() => props.start(project.id)}>
+                  New thread
+                </button>
+                <button type="button" onClick={() => props.copyTo(project)}>
+                  Copy to…
+                </button>
+                <button type="button" className="quiet" onClick={() => forget(project)}>
+                  Forget
+                </button>
+              </span>
+            </header>
+            <div className="place">
+              <span>
+                <strong>{daemon.machine(primary.machine)}</strong> primary
+              </span>
+              <span className="path dim">{primary.path}</span>
+              {gone(primary.machine) && <span className="bad-text">its folder is gone</span>}
+              <span className="actions">
+                <button type="button" className="quiet" onClick={() => ask(relocation(daemon, project))}>
+                  Relocate
+                </button>
+              </span>
+            </div>
+            {copies.map((copy) => {
+              const { machine, path } = copy.place;
+              return (
+                <div key={machine} className="place">
+                  <span>
+                    <strong>{daemon.machine(machine)}</strong> copied {date(copy.copied_at_ms)} from{" "}
+                    {daemon.machine(copy.from)}
+                  </span>
+                  <span className="path dim">{path}</span>
+                  {gone(machine) && <span className="bad-text">its folder is gone</span>}
+                  <span className="actions">
+                    {gone(machine) && (
+                      <button type="button" onClick={() => again(machine)}>
+                        Copy again
+                      </button>
+                    )}
+                    <button type="button" className="quiet" onClick={() => promote(project, copy)}>
+                      Make primary
+                    </button>
+                    <button type="button" className="quiet" onClick={() => remove(project, copy)}>
+                      Remove
+                    </button>
+                  </span>
+                </div>
+              );
+            })}
+            {coming.map(({ machine, text }) => (
+              <div key={machine} className="place">
+                <span>
+                  <strong>{daemon.machine(machine)}</strong> {text}
+                </span>
+              </div>
+            ))}
+          </article>
+        );
+      })}
+      {!daemon.projects.length && <p className="empty">No projects yet.</p>}
+      <button type="button" onClick={add}>
+        Add a folder
+      </button>
+    </div>
+  );
+}
+
+export function Machines({ daemon, ask }: { daemon: Daemon; ask: Ask }) {
+  const revoke = async (node: NodeInfo) => {
+    try {
+      const impact = await daemon.ask<RevocationImpact>("_ukai/nodes/impact", { node: node.id });
+      const names = (ids: string[]) => ids.map((id) => daemon.machine(id)).join(", ");
+      ask({
+        title: `Revoke ${node.name}?`,
+        text: [
+          "It is shut out of all your machines for good. What it has open ends at once.",
+          ...(impact.introduced.length ? [`These came in through it and go with it: ${names(impact.introduced)}.`] : []),
+          ...(impact.revoked.length ? [`It revoked ${names(impact.revoked)}, which stays so.`] : []),
+        ],
+        yes: "Revoke",
+        bad: true,
+        then: () =>
+          void daemon.tell(
+            "_ukai/nodes/revoke",
+            { node: node.id, keep_nodes: [], decline_revocations: [] },
+            `${node.name} is shut out`,
+          ),
+      });
+    } catch (error) {
+      daemon.complain(error);
+    }
+  };
+  const show = (title: string, text: string, help: string) =>
+    ask({ title, text: [help], input: text, yes: "Done", then: () => {} });
+  const ticket = async () => {
+    try {
+      const text = await daemon.ask<string>("_ukai/nodes/ticket", {});
+      show(
+        "Let a machine in",
+        `makima daemon enroll ${text}`,
+        "Run this on the other machine, with a daemon running there. It works once, for 10 minutes:",
+      );
+    } catch (error) {
+      daemon.complain(error);
+    }
+  };
+  const phone = async () => {
+    try {
+      const { ticket: text, url } = await daemon.ask<Invitation>("_ukai/nodes/invite", {});
+      show(
+        "Let a phone in",
+        url ?? text,
+        "Open this on the phone. It works once, for 10 minutes. `makima ukai phone` shows it as a QR code:",
+      );
+    } catch (error) {
+      daemon.complain(error);
+    }
+  };
+  const forget = () =>
+    ask({
+      title: "Forget everything here?",
+      text: ["This browser needs a new address or ticket after that. To shut a lost phone out, revoke it on another device."],
+      yes: "Forget",
+      bad: true,
+      then: () => daemon.forget(),
+    });
+  return (
+    <div className="cards">
+      <ul className="rows">
+        {daemon.nodes.map((node) => (
+          <li key={node.id} className={node.online ? "" : "away"}>
+            <span className="row-main">
+              <span className="name">{node.name}</span>
+              <span className="dim path">{node.id.slice(0, 16)}</span>
+              <span className="state">
+                {[node.client_only && "phone", node.this ? "answers here" : node.online ? "online" : "offline"]
+                  .filter(Boolean)
+                  .join(", ")}
+              </span>
+            </span>
+            {!node.this && (
+              <span className="actions">
+                <button type="button" className="quiet" onClick={() => void revoke(node)}>
+                  Revoke
+                </button>
+              </span>
+            )}
+          </li>
+        ))}
+      </ul>
+      <div className="choices">
+        <button type="button" onClick={() => void ticket()}>
+          Add a machine
+        </button>
+        <button type="button" onClick={() => void phone()}>
+          Add a phone
+        </button>
+        <button type="button" className="quiet" onClick={forget}>
+          Forget this browser
+        </button>
+      </div>
+      <label className="line">
+        Others see this browser as
+        <input defaultValue={daemon.name} onBlur={(event) => daemon.rename(event.target.value)} />
+      </label>
+    </div>
+  );
+}
