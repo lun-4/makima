@@ -39,10 +39,28 @@ local MATCH_STRATEGY_CASES = {
     want = R,
   },
   {
+    name = "block_anchor_first_of_equally_similar_blocks",
+    content = "fn a() {\n    log(abcd);\n}\nfn a() {\n    log(abcdXY);\n}",
+    old = "fn a() {\n    log(abcdef);\n}",
+    want = R .. "\nfn a() {\n    log(abcdXY);\n}",
+  },
+  {
     name = "context_aware_partial_middle",
     content = "fn h() {\n    validate();\n    process();\n    save();\n    respond();\n}",
     old = "fn h() {\n    validate();\n    WRONG();\n    save();\n    respond();\n}",
     want = R,
+  },
+  {
+    name = "backslash_at_a_line_end_escapes_the_newline",
+    content = 'x \\\ny = "q"',
+    old = 'x \ny = \\"q\\"',
+    want = R,
+  },
+  {
+    name = "unique_spelling_after_ambiguous_ones",
+    content = "  a();\n  a();\n\ta();",
+    old = " a();",
+    want = "  a();\n  a();\n" .. R,
   },
 }
 
@@ -51,6 +69,26 @@ for _, c in ipairs(MATCH_STRATEGY_CASES) do
     eq(fr.replace(c.content, c.old, R, false), c.want)
   end)
 end
+
+local SPACES = " \t\v\f\r\u{85}\u{A0}\u{1680}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}"
+  .. "\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}"
+-- Their UTF-8 bytes overlap with those of the spaces above.
+local SPACE_LOOKALIKES = "\u{84}\u{A1}à\u{1681}\u{200B}…\u{2060}、あ"
+
+case("every_space_character_counts_as_whitespace", function()
+  for space in SPACES:gmatch(utf8.charpattern) do
+    local content = "let" .. space .. "x" .. space .. space .. "= 1;"
+    eq(fr.replace(content, "let x = 1;", R, false), R, ("%q"):format(space))
+  end
+end)
+
+case("space_lookalikes_count_as_text", function()
+  for char in SPACE_LOOKALIKES:gmatch(utf8.charpattern) do
+    local result, err = fr.replace("let" .. char .. "x = 1;", "let x = 1;", R, false)
+    eq(result, nil, char)
+    eq(err, NO_MATCH, char)
+  end
+end)
 
 case("fuzzy_match_reindents_new_string", function()
   local content = "class Foo\n  def bar\n    baz(\n      a,\n    )\n  end\nend\n"
@@ -449,6 +487,25 @@ case("block_anchor_rejects_duplicate_long_line_collapse", function()
   local old = "BEGIN\n" .. LONG .. "\nEND"
   has(fr.replace(content, old, R, false), R)
   local result, err = fr.replace(content, old, R, false, CAP)
+  eq(result, nil)
+  eq(err, NO_MATCH)
+end)
+
+-- Whitespace drifts on every line of the block but the first, which is long.
+local MIXED_BLOCK = "// " .. LONG .. "\n\tlet  x\t=\u{A0}1;\n \t\n  \tlet y  =\t2; "
+
+case("long_first_line_above_mixed_whitespace_matches", function()
+  local content = "// " .. LONG .. "\n\tlet x = 3;\n" .. MIXED_BLOCK .. "\nrest"
+  local old = "// " .. LONG .. "\n\tlet x = 1;\n\n\tlet y = 2;"
+  local want = "// " .. LONG .. "\n\tlet x = 3;\n" .. R .. "\nrest"
+  eq(fr.replace(content, old, R, false), want)
+  eq(fr.replace(content, old, R, false, CAP), want)
+end)
+
+case("long_first_line_with_drifted_whitespace_is_rejected", function()
+  local old = "//\t" .. LONG .. "\n\tlet x = 1;\n\n\tlet y = 2;"
+  eq(fr.replace(MIXED_BLOCK, old, R, false), R)
+  local result, err = fr.replace(MIXED_BLOCK, old, R, false, CAP)
   eq(result, nil)
   eq(err, NO_MATCH)
 end)

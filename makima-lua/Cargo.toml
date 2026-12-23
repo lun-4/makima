@@ -123,6 +123,10 @@ name = "splash_perf"
 harness = false
 
 [[bench]]
+name = "fuzzy_replace_perf"
+harness = false
+
+[[bench]]
 name = "provider_perf"
 harness = false
 
