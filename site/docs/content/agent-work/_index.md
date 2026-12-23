@@ -48,6 +48,16 @@ The viewed chat marks the fork and shows a system note with the current mode, a 
 
 After plan approval with clear context, the root picker also offers Back to planning session. This action switches sessions without rewinding either conversation. It suspends the implementation session as a quit would and opens the planning session. Files changed during implementation stay changed. See [Restart](#restart) for what happens when the implementation session is reopened.
 
+## Resend
+
+In the terminal UI, `/resend` or `Alt+R` sends the viewed agent's last model request again, with the model, thinking level and fast mode the agent has now. It adds no message, so the model gets the conversation exactly as that request sent it. It works after a reply you did not like and after one you cancelled. To change the prompt first, use [Rewind](#rewind).
+
+The new answer takes the place of the old one, in the conversation and in the chat. The session log keeps the old one, and the session cost counts both.
+
+A turn with tool calls sends a request after each round of calls, and a resend repeats only the last request. Calls that finished stay in the conversation and do not run again. If you cancelled while calls were running, that round is dropped and the request before it goes out again. What those calls already changed stays changed.
+
+The agent must be idle with an empty queue, so [held messages](#messages-and-turns) block a resend until you send or cancel them. After the next turn, a rewind or a compaction, the earlier request cannot be sent again. It survives a restart. When you change the model and there is a request to send again, a short notice points to `/resend`. A conversation that is too long for the new model is compacted first.
+
 ## Messages and turns
 
 An ordinary message starts work on an idle agent or joins compatible work that still accepts instructions. The agent consumes pending messages in order before its next model request, after the current request and tools finish. Sending a message does not interrupt a request or tool already in progress.

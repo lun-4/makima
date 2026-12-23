@@ -353,6 +353,7 @@ The TUI coordinates tab replacement and teardown and schedules session lease hea
 
 - Spawn creates a child through the manager and returns an `Agent` handle.
 - `Agent:send` requires `opts.when`: `idle` admits only when no work is active, preparing, or queued; `join` joins compatible work or starts a turn; `queue` admits a distinct queued turn.
+- `Agent:resend` sends the last request of the turn it names again. `Agent:status` reports that turn as `resend_turn` while a [resend](#resend) is possible.
 - Accepted sends return an exact `AgentTurn`. `Agent:turn(id)` and `Agent:latest_turn()` resolve retained results without following future turns.
 - `Agent:close` permanently closes the managed subtree.
 - Interactive child cancellation uses reusable actor cancellation and keeps the agent available for later turns.

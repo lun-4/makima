@@ -50,6 +50,7 @@ Bundled Lua plugins register these commands at startup. Plugin commands have hig
 | `/options` | Browse and change session options | none |  | TUI only |
 | `/plan` | Switch to plan mode (analyse and write only the plan file) | none |  | all |
 | `/rename` | Rename the current session | raw (required) |  | TUI only |
+| `/resend` | Send the last request again with the current model and options | none |  | TUI only |
 | `/sessions` | Browse and switch sessions | typed | [query] | TUI only |
 | `/splash` | Preview and select a splash renderer | typed | [splash] | TUI only |
 | `/splash-fps` | Toggle the splash fps overlay: live fps and per-frame render time. | none |  | TUI only |
@@ -100,6 +101,7 @@ Sessions run concurrently. `/new` starts a fresh session while the old one keeps
 - **Plan / build**: not a slash command. Press `Shift+Tab` in the input to toggle plan mode (plan-file writes only).
 - **`/reload`**: rebuild plugins and config without leaving the app.
 - **`/btw`**: one-shot side question that never runs tools and leaves no trace in the history.
+- **`/resend`** (`Alt+R`): get a new answer to the last request, for example after a model change. See [Resend](/docs/agent-work/#resend).
 - **`/memory`**: open the memory file picker (view / edit / delete). See the `memory` tool under [Tools](/docs/tools/).
 
 ## Custom commands

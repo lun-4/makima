@@ -1377,7 +1377,7 @@ isolated turn. `purpose` is `compaction` for the requests of the temporary
 agents a compaction strategy runs, `isolated` for an isolated turn and
 `agent` otherwise. `previous` is `{ id, relation, shared }` on every request of
 a conversation started from another: `relation` is `continues` (after a
-cancel or rewind) or `branches` (a fork, isolated turn or compaction
+cancel, rewind or resend) or `branches` (a fork, isolated turn or compaction
 summary), and the first `shared` messages equal those of the last request
 sent under `id`. `max_output_tokens` is what the model declares. `reason`
 is `cancelled`, `closed`, `compacted` or `rewound`; the host never uses an
@@ -2122,7 +2122,7 @@ Read lifecycle, active turn, queue size, and cumulative usage.
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
 
-**Returns:** (`table?`, `string?`) Fields: id (string), live (boolean, whether an open resident actor exists), status ("idle", "working", or "closed", the vocabulary `makima.session` uses, which adds "needs_input"), queued (integer), active_turn (string or nil), input_tokens and output_tokens (cumulative integers). Dormant agents report live=false without reactivation. Authorized held managed handles retain a closed snapshot after graph removal.
+**Returns:** (`table?`, `string?`) Fields: id (string), live (boolean, whether an open resident actor exists), status ("idle", "working", or "closed", the vocabulary `makima.session` uses, which adds "needs_input"), queued (integer), active_turn (string or nil), resend_turn (string or nil, the turn `Agent:resend` accepts now), input_tokens and output_tokens (cumulative integers). Dormant agents report live=false without reactivation. Authorized held managed handles retain a closed snapshot after graph removal.
 
 ---
 
@@ -2313,6 +2313,32 @@ A failed reactivation admits no turn.
 - `{opts}` (`table`) Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest terminal turn, including failure or cancellation.
 
 **Returns:** ([`AgentTurn?`](#makima-agent-AgentTurn), `string?`) Exact-turn ticket, or an admission error. Bounded inbox rejection does not cancel accepted work.
+
+---
+
+### `Agent:resend()` {#Agent-resend}
+
+```lua
+Agent:resend({ctx}, {turn_id})
+```
+
+Send the last model request of a turn again, under the configuration the
+agent has now and without a new message. The new turn starts from the
+transcript as that request sent it: the answer it got leaves the context,
+with what a cancellation added after it. A turn sends a request after
+each round of tool calls, and only the last one is sent again, so tool
+calls that finished stay in the transcript and do not run again. A round
+that a cancellation cut short is dropped, and what its calls already did
+is not undone.
+Only the last request of an idle agent can be sent again. A later turn, a
+rewind or a compaction takes that away.
+
+**Parameters:**
+
+- `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
+- `{turn_id}` (`string`) The turn that sent the request, `resend_turn` of `Agent:status`.
+
+**Returns:** ([`AgentTurn?`](#makima-agent-AgentTurn), `string?`) Ticket of the new turn, or an admission error.
 
 ---
 

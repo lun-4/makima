@@ -79,6 +79,7 @@ struct AgentStatus {
     status: &'static str,
     queued: usize,
     active_turn: Option<String>,
+    resend_turn: Option<String>,
     input_tokens: u32,
     output_tokens: u32,
 }
@@ -242,7 +243,7 @@ fn agent_is_live(_lua: &Lua, this: &LuaAgent) -> mlua::Result<Pair<bool>> {
 
 /// Read lifecycle, active turn, queue size, and cumulative usage.
 /// @param ctx LuaCtx Invocation context.
-/// @return (table?, string?) Fields: id (string), live (boolean, whether an open resident actor exists), status ("idle", "working", or "closed", the vocabulary `makima.session` uses, which adds "needs_input"), queued (integer), active_turn (string or nil), input_tokens and output_tokens (cumulative integers). Dormant agents report live=false without reactivation. Authorized held managed handles retain a closed snapshot after graph removal.
+/// @return (table?, string?) Fields: id (string), live (boolean, whether an open resident actor exists), status ("idle", "working", or "closed", the vocabulary `makima.session` uses, which adds "needs_input"), queued (integer), active_turn (string or nil), resend_turn (string or nil, the turn `Agent:resend` accepts now), input_tokens and output_tokens (cumulative integers). Dormant agents report live=false without reactivation. Authorized held managed handles retain a closed snapshot after graph removal.
 #[lua_fn(name = "status")]
 fn agent_status(
     lua: &Lua,
@@ -258,6 +259,10 @@ fn agent_status(
             .or_else(|error| { this.held.as_ref().map_or(Err(error), AgentRef::snapshot) })
     );
     let live = this.manager.is_live(this.id);
+    let resend_turn = this
+        .manager
+        .resendable_turn(this.id)
+        .map(|turn| turn.to_string());
     let Some(snapshot) = node.actor else {
         let record = try_pair!(
             this.manager
@@ -278,6 +283,7 @@ fn agent_status(
                 status,
                 queued: 0,
                 active_turn: None,
+                resend_turn,
                 input_tokens: record.usage.total_input(),
                 output_tokens: record.usage.output,
             }),
@@ -298,6 +304,7 @@ fn agent_status(
             status,
             queued: snapshot.queued,
             active_turn: snapshot.active_turn.map(|id| id.to_string()),
+            resend_turn,
             input_tokens: snapshot.cumulative_usage.total_input(),
             output_tokens: snapshot.cumulative_usage.output,
         }),
@@ -999,6 +1006,16 @@ async fn agent_send(
     opts: SendOptions,
 ) -> mlua::Result<Pair<AnyUserData>> {
     let options = opts.admission()?;
+    start_turn(lua, this, ctx, message, options).await
+}
+
+async fn start_turn(
+    lua: Lua,
+    this: UserDataRef<LuaAgent>,
+    ctx: UserDataRef<LuaCtx>,
+    message: String,
+    options: TurnAdmissionOptions,
+) -> mlua::Result<Pair<AnyUserData>> {
     compaction_guard(&ctx, Some(this.id))?;
     try_pair!(authorize(&lua, &ctx, &this));
     let agent = (*this).clone();
@@ -1010,6 +1027,31 @@ async fn agent_send(
     let turn = lua.create_userdata(turn)?;
     raise_cancelled_as_table(&lua, &turn)?;
     Ok((Some(turn), None))
+}
+
+/// Send the last model request of a turn again, under the configuration the
+/// agent has now and without a new message. The new turn starts from the
+/// transcript as that request sent it: the answer it got leaves the context,
+/// with what a cancellation added after it. A turn sends a request after
+/// each round of tool calls, and only the last one is sent again, so tool
+/// calls that finished stay in the transcript and do not run again. A round
+/// that a cancellation cut short is dropped, and what its calls already did
+/// is not undone.
+/// Only the last request of an idle agent can be sent again. A later turn, a
+/// rewind or a compaction takes that away.
+/// @param ctx LuaCtx Invocation context.
+/// @param turn_id string The turn that sent the request, `resend_turn` of `Agent:status`.
+/// @return (AgentTurn?, string?) Ticket of the new turn, or an admission error.
+#[lua_fn(name = "resend")]
+async fn agent_resend(
+    lua: Lua,
+    this: UserDataRef<LuaAgent>,
+    ctx: UserDataRef<LuaCtx>,
+    turn_id: String,
+) -> mlua::Result<Pair<AnyUserData>> {
+    let turn = try_pair!(turn_id.parse());
+    let options = SubmitWhen::Resend { turn }.into();
+    start_turn(lua, this, ctx, String::new(), options).await
 }
 
 /// Queue a compaction of this agent, run by its selected strategy, and get
@@ -1364,7 +1406,7 @@ lua_class! {
     /// A held managed handle retains authorized closed-status reads, not mutation rights.
     "makima.agent.Agent" => LuaAgent, AGENT_DOCS [
         agent_id, agent_is_live, agent_turn, agent_latest_turn, agent_status, agent_config, agent_available_models,
-        agent_transcript, agent_history, agent_replace_history, agent_fork, agent_state, agent_ref, agent_send, agent_compact, agent_add_tool, agent_remove_tool, agent_set_model,
+        agent_transcript, agent_history, agent_replace_history, agent_fork, agent_state, agent_ref, agent_send, agent_resend, agent_compact, agent_add_tool, agent_remove_tool, agent_set_model,
         agent_set_mode, agent_set_option, agent_set_pre_tool_call_hook, agent_cancel, agent_cancel_subtree, agent_close, agent_retire, agent_defer_close,
         on_turn_start, on_turn_end, on_idle, on_config_change, on_close,
         manual tool_transition, manual wake_with_tool, manual new_revision_id,

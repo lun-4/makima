@@ -1321,5 +1321,6 @@ mod attachments;
 mod authority;
 mod compactions;
 mod goal;
+mod resend;
 mod spawn;
 mod tickets;
