@@ -308,7 +308,7 @@ fn splash_picker_repairs_unknown_selection() {
 #[test]
 fn splash_picker_repairs_malformed_selection() {
     let fs = Arc::new(InMemoryFs::new());
-    // Non-UTF8: the load-time read throws and must be treated as invalid.
+    // Non-UTF8: the load-time read fails on a file that exists, so it is invalid.
     fs.seed(&selection_path(), SELECTION_INVALID.to_vec());
     let (handle, guard) = makima_lua::test_support::spawn_host_with_fs_for_tests(
         BUNDLE,
