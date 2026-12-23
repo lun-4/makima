@@ -106,7 +106,7 @@ The bundled `compaction` plugin ships three strategies:
 
 | Strategy | What it does |
 |---|---|
-| `summary` | A fresh helper agent with no tools reads the history (images, thinking and old tool results trimmed) and writes a summary. If the history is too long even for that, it drops the oldest round and tries again, up to three times. This is the default. |
+| `summary` | A fresh helper agent with no tools reads the history and writes a summary. It sees no images or thinking, and only the newest 64 KiB of tool results. If the history is too long even for that, it tries again without tool results, then without the oldest round, up to three tries in all. This is the default. |
 | `instruct` | The agent itself writes a handoff note on a fork of its own conversation: same system prompt, tools and history, so the provider can reuse its prompt cache. Tool calls are refused, and a reply without the required sections gets up to two reminders. |
 | `auto` | `instruct` first, `summary` if `instruct` fails. Cancelling the compaction stops both. |
 
