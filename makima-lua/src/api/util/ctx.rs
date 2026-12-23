@@ -820,6 +820,12 @@ impl UserData for LuaCtx {
             }
         });
 
+        methods.add_method("output_hooked", |_, this, ()| {
+            Ok(this
+                .agent()
+                .is_some_and(|agent| agent.pending_output_limits.is_some()))
+        });
+
         methods.add_method("offload_log", |lua, this, ()| {
             let Some(agent) = this.agent() else {
                 return Ok(this.cap_err_pair("offload_log"));

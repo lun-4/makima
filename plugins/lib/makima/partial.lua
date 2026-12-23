@@ -14,13 +14,15 @@ local replies = setmetatable({}, { __mode = "k" })
 
 --- Close {view} once and return raw output with a deferred marker trailer.
 --- {reason} is a cancel-hook reason ("cancelled" | "timeout") and {started_at}
---- the `os.time()` the tool began at. Without {limits}, {out} is already
---- within its limits and the marker goes right after it.
+--- the `os.time()` the tool began at. {out} is the text so far, or an
+--- `output_limits` collector, which brings its own limits.
 function M.cut(view, out, reason, timeout_secs, started_at, limits)
   if replies[view] then
     return replies[view]
   end
-  local tail = out ~= "" and SOME_OUTPUT or NO_OUTPUT
+  local collected = type(out) == "table" and out
+  local empty = out == "" or collected and collected:empty()
+  local tail = empty and NO_OUTPUT or SOME_OUTPUT
   local marker
   if reason == "timeout" then
     marker = TIMEOUT_FMT:format(timeout_secs, tail)
@@ -28,22 +30,27 @@ function M.cut(view, out, reason, timeout_secs, started_at, limits)
     marker = CANCELLED_FMT:format(makima.ui.humantime(math.max(os.time() - started_at, 0)), tail)
   end
 
-  if out == "" then
+  if empty then
     view:clear()
   end
   view:append({ { marker, "dim" } })
   view:finish()
 
-  local reply = { llm_output = out, is_error = true, body = view.buf }
-  if limits then
-    reply.output_limits = {}
-    for key, value in pairs(limits) do
-      reply.output_limits[key] = value
-    end
-    reply.output_limits.trailer = marker
+  local output, output_limits = out, {}
+  if collected then
+    output, output_limits = collected:reply(marker)
   else
-    reply.llm_output = out == "" and marker or out .. "\n" .. marker
+    for key, value in pairs(limits or {}) do
+      output_limits[key] = value
+    end
+    output_limits.trailer = marker
   end
+  local reply = {
+    llm_output = output,
+    output_limits = output_limits,
+    is_error = true,
+    body = view.buf,
+  }
   replies[view] = reply
   return reply
 end

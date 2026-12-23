@@ -652,11 +652,11 @@ const BASH_TIMEOUT_SECS: u64 = 5;
 #[cfg(unix)]
 const BASH_CANCEL_OUTPUT_BYTES: usize = 60 * 1024;
 
-/// An output hook filters the reply before anything is saved, so a cut run
-/// keeps no log of its raw output: the reply says why instead.
+/// Only the text the hook returned is saved. A hook that threw would leave
+/// the sentinel in it.
 #[cfg(unix)]
 #[test]
-fn timed_out_hooked_bash_saves_no_raw_output() {
+fn timed_out_bash_keeps_hooked_partial_output_offloaded() {
     let (reg, host) = builtins_host_with_zero_output_limit("bash", ZERO_LINES_OPTION);
     host.load_source(
         "timeout_redactor",
@@ -695,9 +695,93 @@ fn timed_out_hooked_bash_saves_no_raw_output() {
     assert!(done.is_error, "{output}");
     let trailer = format!("[timed out after {BASH_TIMEOUT_SECS}s, output above is partial]");
     assert!(output.ends_with(&trailer), "{output}");
-    assert!(!output.contains(BASH_TIMEOUT_SENTINEL), "{output}");
-    assert!(output.contains(OUTPUT_HOOKED_MSG), "{output}");
+    let saved = only_offloaded(dir.path());
+    assert!(saved.contains(BASH_TIMEOUT_REDACTED), "{saved}");
+    assert!(!saved.contains(BASH_TIMEOUT_SENTINEL), "{saved}");
+}
+
+const HOOK_NEEDLE: &str = "needle-in-the-middle";
+const HOOK_FOUND: &str = "the hook found it";
+const HOOK_MISSED: &str = "the hook missed it";
+
+/// The limits apply to what an output hook returns, so the hook itself gets
+/// every line whole, and none of the raw output is saved on the way.
+#[cfg(unix)]
+#[test_case::test_case("bash", json!({ "command": format!("seq 1 {SEQ_LINES}; echo {HOOK_NEEDLE}; seq 1 {SEQ_LINES}") }) ; "bash_middle_line")]
+#[test_case::test_case("bash", json!({ "command": format!("head -c 2000000 /dev/zero | tr '\\0' x; echo {HOOK_NEEDLE}") }) ; "bash_end_of_a_long_line")]
+#[test_case::test_case("code_execution", json!({ "code": format!("for half in range(2):\n    for i in range({SEQ_LINES}):\n        print(i)\n    print('{HOOK_NEEDLE}' if half == 0 else 'end')") }) ; "code_execution_middle_line")]
+fn output_hook_gets_the_whole_output(tool: &str, input: Value) {
+    let (reg, host) = builtins_host();
+    host.load_source(
+        "needle_hook",
+        &format!(
+            r#"
+            makima.api.set_slot("tool.{tool}.output", function(prev, out, ctx)
+                local found = out.text:find("{HOOK_NEEDLE}", 1, true)
+                out.text = found and "{HOOK_FOUND}" or "{HOOK_MISSED}"
+                return prev(out, ctx)
+            end)
+        "#
+        ),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+    ctx.registry = Arc::clone(&reg);
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+
+    let done = block_on(tool_dispatch::run(
+        OFFLOAD_HOOK_ID.to_owned(),
+        tool,
+        &input,
+        &ctx,
+        CallOrigin::Nested,
+    ));
+
+    assert_eq!(done.output.as_text(), HOOK_FOUND);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+const HOOK_PROBE_TOOL: &str = "hook_probe";
+const HOOK_PROBE_LAYER: &str = r#"
+    makima.api.set_slot("tool.hook_probe.output", function(prev, out, ctx)
+        return prev(out, ctx)
+    end)
+"#;
+
+#[test_case::test_case("", "false, nil" ; "unhooked")]
+#[test_case::test_case(HOOK_PROBE_LAYER, &format!("true, {OUTPUT_HOOKED_MSG}") ; "hooked")]
+fn a_call_knows_its_output_hook_and_may_not_log_past_it(layer: &str, expected: &str) {
+    let reg = fresh_registry();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"makima.api.register_tool({{
+            name = "{HOOK_PROBE_TOOL}",
+            description = "reports its output hook",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function(_, ctx)
+                local _, err = ctx:offload_log()
+                return tostring(ctx:output_hooked()) .. ", " .. tostring(err)
+            end,
+        }})
+        {layer}"#
+    );
+    host.load_source("hook_probe", &src).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+    ctx.registry = Arc::clone(&reg);
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+
+    let done = block_on(tool_dispatch::run(
+        OFFLOAD_HOOK_ID.to_owned(),
+        HOOK_PROBE_TOOL,
+        &json!({}),
+        &ctx,
+        CallOrigin::Nested,
+    ));
+
+    assert_eq!(done.output.as_text(), expected);
 }
 
 #[test]

@@ -30,12 +30,12 @@ use makima_config::{
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::agent_errors::AgentApiError;
 use makima_lua::test_support::EventHandleTestExt;
-#[cfg(unix)]
-use makima_lua::test_support::OUTPUT_HOOKED_MSG;
 use makima_lua::test_support::bounded;
 use makima_lua::test_support::{HANG_GUARD, poll_until_within};
 use makima_lua::test_support::{InMemoryFs, InMemoryOffloadBackend, run_command, wait_for_buf};
-use makima_lua::test_support::{MAX_INFLIGHT_TOOLS, NO_OFFLOAD_STORE_MSG, RESERVED_STRATEGY_ERROR};
+use makima_lua::test_support::{
+    MAX_INFLIGHT_TOOLS, NO_OFFLOAD_STORE_MSG, OUTPUT_HOOKED_MSG, RESERVED_STRATEGY_ERROR,
+};
 use makima_lua::{
     PluginError, PluginHost, SessionRequest, UiAction, WARM_TOOL_CAP, WinCommand, WinEvent,
 };

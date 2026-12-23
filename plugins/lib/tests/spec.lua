@@ -1812,6 +1812,9 @@ local function log_ctx(err, close_err)
     return true
   end
   local ctx = {}
+  function ctx:output_hooked()
+    return false
+  end
   function ctx:offload_log()
     if err then
       return nil, err
@@ -1906,11 +1909,44 @@ case("collector_names_a_log_it_could_not_open", function()
   eq(collector:result(), "a\n\n[truncated 1 lines, 2 bytes; full output not saved: " .. err .. "]")
 end)
 
-case("partial_cut_without_limits_appends_the_marker", function()
+case("collector_keeps_everything_for_an_output_hook", function()
+  local ctx, log = log_ctx()
+  function ctx:output_hooked()
+    return true
+  end
+  local collector = collect(2, 3, { "aaaa", "bbbb", "cccc" }, ctx)
+  local output, limits = collector:reply("trailer")
+  eq(output, "aaaa\nbbbb\ncccc")
+  eq(limits.max_lines, 2, "the host limits what the hook returns")
+  eq(limits.max_bytes, 3)
+  eq(limits.trailer, "trailer")
+  eq(collector.max_line_bytes, nil, "the hook gets its lines whole")
+  eq(#log.written, 0)
+end)
+
+local TIMEOUT_MARKER = "[timed out after 30s, output above is partial]"
+
+case("partial_cut_leaves_an_uncut_collector_to_the_host_limits", function()
   local partial = require("makima.partial")
-  local reply = partial.cut(partial_view(), "kept", "timeout", 30, os.time())
-  eq(reply.llm_output, "kept\n[timed out after 30s, output above is partial]")
-  eq(reply.output_limits, nil)
+  local reply = partial.cut(partial_view(), collect(5, 1000, { "a", "b" }), "timeout", 30, os.time())
+  eq(reply.llm_output, "a\nb")
+  eq(reply.output_limits.trailer, TIMEOUT_MARKER)
+  eq(reply.output_limits.max_lines, 5)
+end)
+
+case("partial_cut_appends_the_marker_to_a_cut_collector", function()
+  local partial = require("makima.partial")
+  local collector = collect(2, 1000, { "a", "b", "c" })
+  local cut = collector:result()
+  local reply = partial.cut(partial_view(), collector, "timeout", 30, os.time())
+  eq(reply.llm_output, cut .. "\n" .. TIMEOUT_MARKER)
+  eq(reply.output_limits, nil, "limiting it again would save the cut text")
+end)
+
+case("partial_cut_of_an_empty_collector_claims_no_output", function()
+  local partial = require("makima.partial")
+  local reply = partial.cut(partial_view(), collect(5, 1000, {}), "timeout", 30, os.time())
+  eq(reply.output_limits.trailer, "[timed out after 30s, no output before the cut]")
 end)
 
 if #failures > 0 then

@@ -9,6 +9,10 @@ local DEFAULT_MAX_LINE_BYTES = 1000
 -- line count cap.
 local FULL_OUTPUT_MAX_BYTES = 64 * 1024 * 1024
 local FULL_OUTPUT_MAX_LINES = 1024 * 1024
+-- Lines up to this size reach the collector whole, so the offload log keeps
+-- long JSON or minified code intact. A line that never ends still stays out
+-- of the shared heap.
+local LOG_LINE_BYTES = 1024 * 1024
 local UTF8_CONTINUATION = "^[\128-\191]"
 -- `format_line_cut` in makima-agent/src/tools/truncation.rs, so mutation
 -- guards reject a cut head line pasted back as file content.
@@ -99,11 +103,19 @@ Collector.__index = Collector
 --- then a fixed head and a sliding tail window. nil limits (full mode) fall
 --- back to the full-mode ceilings. With {ctx}, the collector opens
 --- `ctx:offload_log()` right before it drops its first line, writes every
---- line to it from the start, and the cut reply names it.
+--- line to it from the start, and the cut reply names it. When an output hook
+--- filters {ctx}'s call, the collector keeps the whole output up to the
+--- full-mode ceilings, and the host limits what the hook returns.
+---
+--- Its `max_line_bytes` is the option of that name for `jobstart`.
 function M.collector(max_lines, max_bytes, ctx)
+  local hooked = ctx ~= nil and ctx:output_hooked()
   return setmetatable({
-    max_lines = max_lines or FULL_OUTPUT_MAX_LINES,
-    max_bytes = max_bytes or FULL_OUTPUT_MAX_BYTES,
+    max_lines = not hooked and max_lines or FULL_OUTPUT_MAX_LINES,
+    max_bytes = not hooked and max_bytes or FULL_OUTPUT_MAX_BYTES,
+    max_line_bytes = not hooked and max_bytes and math.max(max_bytes, LOG_LINE_BYTES) or nil,
+    host_limits = { preview = "head_tail", max_lines = max_lines, max_bytes = max_bytes },
+    hooked = hooked,
     ctx = ctx,
     lines = {},
     line_count = 0,
@@ -194,6 +206,11 @@ function Collector:append(line, bytes)
   end
 end
 
+--- Whether nothing was printed.
+function Collector:empty()
+  return self.byte_count == 0
+end
+
 --- Whether the collector has dropped anything.
 function Collector:truncated()
   return self.head ~= nil
@@ -243,6 +260,20 @@ function Collector:result()
     parts[#parts + 1] = tail
   end
   return table.concat(parts, "\n\n")
+end
+
+--- Closes the log and returns the reply's text, with {trailer} as its last
+--- line, and the `output_limits` to return with it. The limits are nil once
+--- the collector has cut the text: the host would save the cut text instead of
+--- the full log.
+function Collector:reply(trailer)
+  self:close()
+  local output = self:result()
+  if self.head and not self.hooked then
+    return trailer and output .. "\n" .. trailer or output, nil
+  end
+  self.host_limits.trailer = trailer
+  return output, self.host_limits
 end
 
 return M

@@ -20,10 +20,6 @@ local RTK_UNSUPPORTED_FLAGS = {
   " -fls ",
   " -fprintf ",
 }
--- Lines up to this size reach bash whole, so the offload log keeps long JSON
--- or minified code intact. A line that never ends still stays out of the
--- shared heap.
-local LOG_LINE_BYTES = 1024 * 1024
 local SHELL = makima.env.shell()
 local IS_BASH = SHELL == "bash"
 
@@ -552,39 +548,25 @@ makima.api.register_tool({
     local has_output = false
     local finished = false
 
-    -- Presentation limits for a reply the collector kept whole. A cut reply
-    -- is already within them, and limiting it again would save the cut
-    -- text instead of the full log.
-    local function limits_for(output, trailer)
-      if output == "" or collected:truncated() then
-        return nil
-      end
-      return { preview = "head_tail", trailer = trailer, max_lines = max_lines, max_bytes = max_bytes }
-    end
-
     local function finish(exit_code)
       if finished then
         return
       end
       finished = true
-      collected:close()
-      local output = collected:result()
       -- Full mode promises the whole output, so a cut there is an error.
       local over_full_limit = not max_bytes and collected:truncated()
       local is_error = exit_code ~= 0 or over_full_limit
-      local trailer = exit_code ~= 0 and "Exit code: " .. exit_code or nil
-      local limits = limits_for(output, trailer)
-      local llm_output = output ~= "" and output or "Exit code: " .. exit_code
-      if not limits and output ~= "" then
-        if trailer then
-          llm_output = llm_output .. "\n" .. trailer
-        end
-        if over_full_limit then
-          llm_output = llm_output .. "\n" .. output_limits.FULL_LIMIT_NOTE
-        end
+      local trailer = {}
+      if exit_code ~= 0 then
+        trailer[#trailer + 1] = "Exit code: " .. exit_code
       end
+      if over_full_limit then
+        trailer[#trailer + 1] = output_limits.FULL_LIMIT_NOTE
+      end
+      local llm_output, limits = collected:reply(#trailer > 0 and table.concat(trailer, "\n") or nil)
 
-      if output == "" then
+      if collected:empty() then
+        llm_output, limits = "Exit code: " .. exit_code, nil
         view:clear()
         view:append({ { "No output", "dim" } })
       end
@@ -619,7 +601,7 @@ makima.api.register_tool({
     makima.fn.jobstart(script, {
       cwd = workdir,
       env = { GIT_TERMINAL_PROMPT = "0" },
-      max_line_bytes = max_bytes and math.max(max_bytes, LOG_LINE_BYTES),
+      max_line_bytes = collected.max_line_bytes,
       on_stdout = function(_, line, _, bytes)
         capture(line, bytes)
       end,
@@ -638,9 +620,7 @@ makima.api.register_tool({
         return
       end
       finished = true
-      collected:close()
-      local output = collected:result()
-      ctx:finish(partial.cut(view, output, reason, timeout_secs, started_at, limits_for(output)))
+      ctx:finish(partial.cut(view, collected, reason, timeout_secs, started_at))
     end)
 
     return nil

@@ -200,6 +200,18 @@ Read attribution for a direct model call to an attached tool. Nested, named, and
 
 ---
 
+### `LuaCtx:output_hooked()` {#LuaCtx-output_hooked}
+
+```lua
+LuaCtx:output_hooked()
+```
+
+Whether an output hook filters this call's reply. The hook is promised the whole output, so a tool that would cut its own output returns all of it with `output_limits` instead, and the host limits what the hook returns. False outside a handler.
+
+**Returns:** (`boolean`)
+
+---
+
 ### `LuaCtx:offload_log()` {#LuaCtx-offload_log}
 
 ```lua
@@ -208,7 +220,7 @@ LuaCtx:offload_log()
 
 Open a log in the session's offload store for output that outgrows a tool's reply, so the model can read it later. Writes are batched off the Lua thread and count against the offload limits: 8 MiB per file and 256 MiB per session. The write that passes a limit ends the file with a line that says where it was cut. Handler contexts only.
 
-**Returns:** ([`makima.tool.OffloadLog?`](#makima-tool-OffloadLog), `string?`) The log, or nil and an error when the call has no offload store.
+**Returns:** ([`makima.tool.OffloadLog?`](#makima-tool-OffloadLog), `string?`) The log, or nil and an error when the call has no offload store or an output hook, which raw output must not bypass.
 
 **Example:**
 
@@ -9470,13 +9482,20 @@ function M.resolve(opts, ctx)
 --- then a fixed head and a sliding tail window. nil limits (full mode) fall
 --- back to the full-mode ceilings. With {ctx}, the collector opens
 --- `ctx:offload_log()` right before it drops its first line, writes every
---- line to it from the start, and the cut reply names it.
+--- line to it from the start, and the cut reply names it. When an output hook
+--- filters {ctx}'s call, the collector keeps the whole output up to the
+--- full-mode ceilings, and the host limits what the hook returns.
+---
+--- Its `max_line_bytes` is the option of that name for `jobstart`.
 function M.collector(max_lines, max_bytes, ctx)
 
 --- Adds {line}. {bytes} is its length before a reader cut it, the fourth
 --- argument of a `jobstart` line callback, so the marker counts what the cut
 --- dropped too. Defaults to `#line`.
 function Collector:append(line, bytes)
+
+--- Whether nothing was printed.
+function Collector:empty()
 
 --- Whether the collector has dropped anything.
 function Collector:truncated()
@@ -9487,6 +9506,12 @@ function Collector:close()
 --- The collected text: every line while it fit, else the head, a marker
 --- naming what was dropped and where to find it, and the tail.
 function Collector:result()
+
+--- Closes the log and returns the reply's text, with {trailer} as its last
+--- line, and the `output_limits` to return with it. The limits are nil once
+--- the collector has cut the text: the host would save the cut text instead of
+--- the full log.
+function Collector:reply(trailer)
 ```
 
 ### `require("makima.partial")`
@@ -9498,8 +9523,8 @@ function Collector:result()
 
 --- Close {view} once and return raw output with a deferred marker trailer.
 --- {reason} is a cancel-hook reason ("cancelled" | "timeout") and {started_at}
---- the `os.time()` the tool began at. Without {limits}, {out} is already
---- within its limits and the marker goes right after it.
+--- the `os.time()` the tool began at. {out} is the text so far, or an
+--- `output_limits` collector, which brings its own limits.
 function M.cut(view, out, reason, timeout_secs, started_at, limits)
 ```
 
