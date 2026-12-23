@@ -3,8 +3,8 @@ use crate::SubmitWhen;
 use crate::test_util::{GateCall, HANG_GUARD, gated_writer};
 use crate::{
     AgentInput, AgentLimits, AgentManagerHandle, AgentMetadata, AgentMode, AgentRef, BackendResult,
-    DoneReason, HistorySnapshot, RunSettings, TurnCancellationReason, TurnOutcome, TurnProvenance,
-    TurnResult,
+    DoneReason, HistorySnapshot, Post, RunSettings, TurnCancellationReason, TurnOutcome,
+    TurnProvenance, TurnResult,
     actor::{EffectiveAgentConfig, TurnAdmissionOptions},
     journal::{JournalChange, JournalCommit, SessionJournal},
     session::writer::{SessionWriter, StoredSession},
@@ -708,6 +708,36 @@ fn rewind_to_prompt_retained_by_compaction(case: Retained) {
         assert_eq!(texts[..2], [CHECKPOINT_QUESTION, CHECKPOINT]);
         assert_eq!(texts.len(), 2 + copies_before + 1);
         assert_eq!(draft, REPLACEMENT);
+        root.actor().unwrap().close();
+    });
+}
+
+#[test]
+fn rewind_to_the_first_prompt_empties_the_session_until_a_redo() {
+    smol::block_on(async {
+        let (manager, root, session) = fixture(None).await;
+        let journal = manager.journal();
+        journal.record_post(
+            root.id(),
+            Post {
+                text: REPORT.into(),
+                level: Default::default(),
+                agent: None,
+            },
+        );
+        let (first, second) = (
+            session.message_id(0).unwrap(),
+            session.message_id(2).unwrap(),
+        );
+        assert!(!journal.emptied());
+        for (target, emptied) in [(second, false), (first, true), (second, false)] {
+            root.begin_rewind()
+                .unwrap()
+                .commit(RewindTargetId::Message(target))
+                .await
+                .unwrap();
+            assert_eq!(journal.emptied(), emptied);
+        }
         root.actor().unwrap().close();
     });
 }

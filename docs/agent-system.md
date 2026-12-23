@@ -135,6 +135,8 @@ History epochs are opaque identities with an order within one history namespace.
 
 `AgentRef::begin_rewind` acquires the selected agent's idle guard. Any idle agent can be rewound. The guard prevents new work from starting on that agent while the picker is open. Dropping the guard without committing makes no log change. Selecting a prompt appends a `Fork` with a stable context target and a stored note, then installs the rebuilt conversation for that agent. The picker returns the selected prompt to the draft and drops the selected agent's pending messages. The fork does not change other agents, files, non-conversation state, or child-report delivery dispositions.
 
+A rewind to the first root prompt can leave the session without content (`SessionJournal::emptied`). The TUI then deletes the session when its tab is replaced or makima quits, after the writer drained and under the session's lease. A planning session that the replacing session links to is kept. The TUI does not delete at the rewind, because the tab still uses the lease, and the log still holds the branches the picker can return to.
+
 Context replay applies the agent's `Msg`, `Compaction`, and `Fork` records in log order. A fork selects the context prefix ending at its target, then adds its note. An earlier branch or pre-compaction context remains selectable because the log retains those events.
 
 Clear-context plan approval creates a separate implementation session with a durable `ParentLink`. The root picker can follow that link as a separate navigation action. It suspends the implementation session and opens the planning session without appending a fork to either log.

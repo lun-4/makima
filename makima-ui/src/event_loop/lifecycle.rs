@@ -35,8 +35,8 @@ use super::runtime::{StoreFailure, disconnected_flash, session_store_disconnecte
 use super::{
     AGENT_SHUTDOWN_TIMEOUT, EventLoop, InternalEvent, LOCK_LOST_REPLACEMENT_ERR, RuntimeTarget,
     SessionRuntime, SpawnCtx, assign_session_focus, bounded_session_op, close_coordinator,
-    drain_session_tool_lifecycles, ensure_replacement_lock_available, release_when_saved,
-    replace_session_runtime,
+    discard_session, drain_session_tool_lifecycles, ensure_replacement_lock_available,
+    release_when_saved, replace_session_runtime,
 };
 
 pub(super) const RUNTIME_GONE_ERR: &str = "session closed while its model was preparing";
@@ -764,9 +764,18 @@ impl EventLoop<'_> {
             ..
         } = old;
         drain_session_tool_lifecycles(std::iter::once(&handles));
-        handles.manager_and_root().0.retire_plugin_session();
+        let manager = handles.manager_and_root().0;
+        manager.retire_plugin_session();
+        let journal = manager.journal();
+        let offload = handles.offload.clone();
+        let storage = self.ctx.storage.clone();
         let retired_id = app.state.projection.id;
-        let replaced_session = retired_id != self.sessions[idx].id();
+        let successor = &self.sessions[idx].app.state.projection;
+        let replaced_session = retired_id != successor.id;
+        // An approved plan's implementation links back to its planning session.
+        let linked = successor
+            .parent()
+            .is_some_and(|parent| parent.session == retired_id);
         if replaced_session && !lock_lost {
             app.persist_input();
         }
@@ -794,7 +803,12 @@ impl EventLoop<'_> {
             {
                 warn!(%error, "old session writer drain failed");
             }
-            if let Err(error) = release_when_saved(&checkpoint, session_lock).await {
+            if replaced_session && !linked && !lock_lost && journal.emptied() {
+                let discarded = discard_session(storage, retired_id, session_lock, offload);
+                if let Err(error) = discarded.await {
+                    warn!(id = %retired_id, %error, "emptied session could not be deleted");
+                }
+            } else if let Err(error) = release_when_saved(&checkpoint, session_lock).await {
                 warn!(%error, "old session lock release failed");
             }
             drop(held);

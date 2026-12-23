@@ -1,3 +1,4 @@
+use super::lock::reset_request;
 use super::*;
 use crate::BUNDLE;
 use crate::model_id;
@@ -719,6 +720,120 @@ fn applied_rewind_matches_reopened_session() {
             );
         },
     );
+}
+
+fn rewind_to_the_first_prompt(event_loop: &mut EventLoop<'_>) {
+    event_loop.sessions[0].activate_deferred();
+    event_loop.dispatch(0, vec![Action::BeginRewind]);
+    let completion = select_rewind(event_loop);
+    event_loop.handle_internal(completion);
+}
+
+/// A rewind to the first prompt leaves nothing worth keeping once the user
+/// quits. A reload opens the tab again, so it keeps the session.
+#[test_case(ExitRequest::Success, false; "quit")]
+#[test_case(ExitRequest::Reload, true; "reload")]
+fn exit_removes_a_session_rewound_to_its_first_prompt(exit: ExitRequest, kept: bool) {
+    let mut harness = RuntimeHarness::new();
+    let storage = harness.ctx().storage.clone();
+    let runtime = rewind_runtime(&mut harness, false);
+    let id = runtime.id();
+    let mut terminal = test_tty();
+    let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
+    rewind_to_the_first_prompt(&mut event_loop);
+    assert!(AppSession::load(id, &storage).is_ok());
+    event_loop.sessions[0].app.exit_request = exit;
+
+    let report = event_loop.shutdown();
+
+    assert_eq!(report.resumable(), None);
+    assert_eq!(AppSession::load(id, &storage).is_ok(), kept);
+    assert!(session_lock::claim(&storage, &id).unwrap().is_some());
+}
+
+/// The prompt a rewind to the first one puts back can be edited and sent, as
+/// the session kept its lease. Without that, `/new` leaves nothing behind.
+#[test_case(false; "abandoned")]
+#[test_case(true; "sent_again")]
+fn new_removes_a_session_rewound_to_its_first_prompt_unless_sent_again(sent_again: bool) {
+    const EDITED: &str = "edited rewind target";
+    with_event_loop_runtime(
+        |harness| rewind_runtime(harness, false),
+        |event_loop| {
+            let storage = event_loop.ctx.storage.clone();
+            let id = event_loop.sessions[0].id();
+            let offload = event_loop.sessions[0].handles.offload.clone().unwrap();
+            let is_edited = |message: &Message| message.user_text() == Some(EDITED);
+            rewind_to_the_first_prompt(event_loop);
+            if sent_again {
+                event_loop.submit_text(0, EDITED.into()).unwrap();
+                pump_until(event_loop, |event_loop| {
+                    let history = event_loop.sessions[0].handles.history.load_full();
+                    history.messages.iter().any(is_edited)
+                });
+            }
+
+            event_loop.request_replacement(0, reset_request(event_loop));
+            pump_until(event_loop, |event_loop| event_loop.sessions[0].id() != id);
+            event_loop.join_retiring(Instant::now() + RETIREMENT_TIMEOUT);
+
+            let saved = AppSession::load(id, &storage);
+            assert_eq!(saved.is_ok(), sent_again);
+            assert_eq!(
+                saved.is_ok_and(|saved| saved.messages().iter().any(is_edited)),
+                sent_again
+            );
+            // A tool that outlives its turn cannot put files back.
+            assert_eq!(offload.put(EDITED).is_ok(), sent_again);
+            assert!(session_lock::claim(&storage, &id).unwrap().is_some());
+        },
+    );
+}
+
+/// An approved plan's implementation links to the planning session, so the
+/// user can go back to it even if they had rewound it to its first prompt.
+#[test]
+fn approved_plan_keeps_a_planning_session_rewound_to_its_first_prompt() {
+    with_event_loop_runtime(
+        |harness| rewind_runtime(harness, false),
+        |event_loop| {
+            let storage = event_loop.ctx.storage.clone();
+            let id = event_loop.sessions[0].id();
+            rewind_to_the_first_prompt(event_loop);
+            let mut request = reset_request(event_loop);
+            request.kind = SessionReplacementKind::Linked;
+            request.session.set_parent(Some(ParentLink {
+                session: id,
+                message: None,
+            }));
+
+            event_loop.request_replacement(0, request);
+            pump_until(event_loop, |event_loop| event_loop.sessions[0].id() != id);
+            event_loop.join_retiring(Instant::now() + RETIREMENT_TIMEOUT);
+
+            assert!(AppSession::load(id, &storage).is_ok());
+        },
+    );
+}
+
+/// Only a rewind removes a session: one an earlier version saved without a
+/// message survives being opened and left.
+#[test]
+fn exit_keeps_a_stored_session_without_a_message() {
+    let mut harness = RuntimeHarness::new();
+    let storage = harness.ctx().storage.clone();
+    let mut session = harness.session();
+    let id = session.id;
+    session.meta.input_draft = Some(REWIND_DRAFT.into());
+    session.save(&storage).unwrap();
+    let runtime = harness.runtime(session);
+    let mut terminal = test_tty();
+
+    let report = event_loop_on(&mut harness, runtime, &mut terminal).shutdown();
+
+    assert_eq!(report.resumable(), None);
+    let kept = AppSession::load(id, &storage).unwrap();
+    assert_eq!(kept.meta.input_draft.as_deref(), Some(REWIND_DRAFT));
 }
 
 #[test_case(false; "submit_releases_held_input")]

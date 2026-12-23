@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use color_eyre::eyre::eyre;
 use makima_agent::tools::offload::OffloadStore;
 use makima_domain::id::MakimaId;
@@ -9,8 +11,9 @@ use serde_json::json;
 use tracing::warn;
 
 use super::{
-    AGENT_SHUTDOWN_TIMEOUT, LOCK_LOST_MSG, LOCK_LOST_REPLACEMENT_ERR, LockSettlement,
-    SessionRuntime, bounded_session_op, claim_lock, settle_lock_state,
+    AGENT_SHUTDOWN_TIMEOUT, LOCK_LOST_MSG, LOCK_LOST_REPLACEMENT_ERR,
+    LOCK_UNAVAILABLE_REPLACEMENT_ERR, LockSettlement, SessionLockState, SessionRuntime,
+    bounded_session_op, claim_lock, settle_lock_state,
 };
 
 /// Deletes session {id}, stopping {runtime} first when it is open here. The
@@ -68,6 +71,25 @@ pub(super) async fn delete_session(
     reply
 }
 
+/// Deletes session {id}, which a rewind emptied, once its tab is done with it.
+pub(super) async fn discard_session(
+    storage: StateDir,
+    id: MakimaId,
+    session_lock: Option<SessionLockState>,
+    offload: Option<Arc<OffloadStore>>,
+) -> Result<(), String> {
+    smol::unblock(move || {
+        let LockSettlement::Held(lease) = settle_lock_state(session_lock, AGENT_SHUTDOWN_TIMEOUT)
+        else {
+            return Err(LOCK_UNAVAILABLE_REPLACEMENT_ERR.into());
+        };
+        let guard = lease.publication_guard();
+        let _lease = renew_during_deletion(lease);
+        delete_stored_session(&storage, id, &guard, offload.as_deref())
+    })
+    .await
+}
+
 /// Keeps {lease} fresh on a background thread while a deletion runs; the
 /// first beat lands now, as the lease may be close to stale already.
 fn renew_during_deletion(mut lease: ClaimedSessionLock) -> LockHeartbeat {
@@ -80,7 +102,7 @@ fn renew_during_deletion(mut lease: ClaimedSessionLock) -> LockHeartbeat {
 /// Forgets session {id} and deletes it from the store, as long as {guard}'s
 /// lease still owns the session. One that is open here has an {offload} store,
 /// which closes, and need not be saved yet. Blocks on the store.
-fn delete_stored_session(
+pub(super) fn delete_stored_session(
     storage: &StateDir,
     id: MakimaId,
     guard: &SessionPublicationGuard,
