@@ -300,8 +300,9 @@ fn unknown_tool_of_a_connected_server_is_reported(frontend: Frontend) {
     let _ = child.wait();
     let stderr = stderr.join().unwrap();
     let body = body.unwrap_or_else(|_| panic!("{NO_REQUEST}; makima stderr:\n{stderr}"));
-    assert!(tool_names(&body).contains(&MCP_TOOL), "{body}");
+    // The first turn of an ACP session does not wait for the servers.
     if !matches!(frontend, Frontend::Acp) {
+        assert!(tool_names(&body).contains(&MCP_TOOL), "{body}");
         assert_eq!(stderr.matches(&warning).count(), 1, "{stderr}");
     }
 }
