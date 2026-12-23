@@ -508,6 +508,33 @@ case("tool_view_max_line_bytes_utf8_safe", function()
   eq(buf.lines[1], string.rep("é", 5) .. "[line truncated]")
 end)
 
+-- Distinct lines, since equal strings are stored once.
+case("tool_view_keeps_long_lines_cut_in_memory", function()
+  local line_bytes, lines = 1024 * 1024, 200
+  local view = ToolView.new(mock_buf(), { max_lines = 80, keep = "tail", max_line_bytes = 1000 })
+  local before = gcinfo()
+  for i = 1, lines do
+    view:append(i .. string.rep("x", line_bytes))
+  end
+  local grown_kib = gcinfo() - before
+  assert(grown_kib < lines * line_bytes / 1024 / 2, grown_kib .. " KiB held for a view of cut lines")
+end)
+
+-- A cut line is longer than the cap by its marker, so it must be cut once.
+case("tool_view_cuts_a_stored_line_once", function()
+  local cut = string.rep("é", 4) .. "[line truncated]"
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = 1, keep = "head", max_line_bytes = 9 })
+  view:append(string.rep("é", 10))
+  view:append("short")
+  view:toggle()
+  eq(buf.lines[1], cut)
+  view:update_line(1, { { string.rep("é", 10), "keyword" } })
+  view:toggle()
+  eq(buf.lines[1][1][1], cut)
+  eq(buf.lines[1][1][2], "keyword")
+end)
+
 case("tool_view_max_line_bytes_default_off", function()
   local buf = mock_buf()
   local view = ToolView.new(buf, { max_lines = 3, keep = "tail" })

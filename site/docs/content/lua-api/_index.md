@@ -9759,7 +9759,8 @@ function ToolView.line_nr_fmt(max_line_nr)
 
 -- opts: max_lines (default 80) shown while collapsed, keep "head"|"tail"
 -- (default "tail"), max_expand_lines (default 2000) kept for expansion,
--- max_line_bytes (optional) per-line byte cap applied at render time.
+-- max_line_bytes (optional) per-line byte cap. Lines are cut before they are
+-- stored, so a view holds no more of them than it can show.
 function ToolView.new(buf, opts)
 
 -- Options for a view sized by the `[tool_output_lines]` setting {key} of
