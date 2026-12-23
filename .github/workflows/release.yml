@@ -79,7 +79,7 @@ jobs:
     needs: create-release
     # Tag pushes only; the macOS targets build on the self-hosted ci-luna Mac
     # (x86_64 is cross-compiled from arm64).
-    if: github.repository == 'lun-4/maki'
+    if: github.repository == 'lun-4/makima'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -130,7 +130,7 @@ jobs:
 
   test-macos:
     name: Test (macOS)
-    if: github.repository == 'lun-4/maki'
+    if: github.repository == 'lun-4/makima'
     runs-on: [self-hosted, macOS, ARM64, sandboxed]
     permissions:
       contents: read

@@ -158,12 +158,12 @@ jobs:
   # covered by its push run. This if: only keeps other runs from queueing:
   # a PR can edit its own workflow file, so the runner enforces the same
   # rule itself (macos-ci-supervisor's job-started hook fails anything that
-  # is not a push to lun-4/maki).
+  # is not a push to lun-4/makima).
   macos:
     name: Lint + Test (macOS)
     needs: changes
     if: >-
-      github.repository == 'lun-4/maki' &&
+      github.repository == 'lun-4/makima' &&
       github.event_name == 'push' &&
       needs.changes.outputs.code == 'true'
     runs-on: [self-hosted, macOS, ARM64, sandboxed]
