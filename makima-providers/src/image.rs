@@ -28,7 +28,7 @@ const DEFAULT_MAX_BYTES: usize = 3 * 1024 * 1024;
 const DEFAULT_MAX_IMAGES: usize = 100;
 /// Decode-bomb guard: a tiny header can declare gigabytes of RGBA. No declared
 /// limit moves it.
-const MAX_PIXELS: u64 = 50_000_000;
+pub const MAX_PIXELS: u64 = 50_000_000;
 /// How much base64 a header probe may look at. Every format a provider takes
 /// puts its dimensions in the first bytes, so this only has to cover what can
 /// sit in front of them: a JPEG carrying an EXIF thumbnail is the fat case, and

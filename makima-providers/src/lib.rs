@@ -15,7 +15,7 @@ pub mod test_util;
 pub mod tokens;
 pub(crate) mod types;
 
-pub use crate::image::{ImageLimits, compress_image};
+pub use crate::image::{ImageLimits, MAX_PIXELS as MAX_IMAGE_PIXELS, compress_image};
 pub use error::{AUTH_FAILED_MESSAGE, AgentError};
 pub use makima_domain::{Effort, ThinkingConfig};
 pub use model::{
