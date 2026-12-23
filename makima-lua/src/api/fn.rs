@@ -629,7 +629,8 @@ impl JobQueue {
             .update(Ordering::AcqRel, Ordering::Acquire, |bytes| {
                 bytes.saturating_sub(cost)
             });
-        if before.saturating_sub(cost) <= JOB_QUEUE_RESUME {
+        // Only the pop that crosses into the resume zone can free a reader.
+        if before > JOB_QUEUE_RESUME && before.saturating_sub(cost) <= JOB_QUEUE_RESUME {
             self.drained.notify(usize::MAX);
         }
     }

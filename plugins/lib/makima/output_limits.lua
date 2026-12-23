@@ -201,8 +201,12 @@ end
 
 --- Writes out and closes the offload log, if one opened.
 function Collector:close()
-  if self.log then
-    self.log:close()
+  if not self.log then
+    return
+  end
+  local ok, err = self.log:close()
+  if not ok and not self.log_err then
+    self.log_err = err
   end
 end
 

@@ -1760,8 +1760,9 @@ local function collect(max_lines, max_bytes, lines, ctx)
   return collector
 end
 
--- A ctx whose offload log keeps its writes in memory.
-local function log_ctx(err)
+-- A ctx whose offload log keeps its writes in memory. {close_err} fails
+-- its close.
+local function log_ctx(err, close_err)
   local log = { path = "/offload/log.txt", written = {}, closed = false }
   function log:write(text)
     self.written[#self.written + 1] = text
@@ -1769,6 +1770,10 @@ local function log_ctx(err)
   end
   function log:close()
     self.closed = true
+    if close_err then
+      return nil, close_err
+    end
+    return true
   end
   local ctx = {}
   function ctx:offload_log()
@@ -1845,6 +1850,17 @@ case("collector_logs_every_line_once_it_cuts", function()
   eq(
     collector:result(),
     "a\n\n[truncated 2 lines, 5 bytes; full output in " .. log.path .. ", read it with read or grep]\n\nd"
+  )
+end)
+
+case("collector_reports_a_log_that_failed_on_close", function()
+  local close_err = "session offload quota reached"
+  local ctx, log = log_ctx(nil, close_err)
+  local collector = collect(1, 1000, { "a", "b" }, ctx)
+  collector:close()
+  eq(
+    collector:result(),
+    "a\n\n[truncated 1 lines, 2 bytes; output log " .. log.path .. " is incomplete: " .. close_err .. "]"
   )
 end)
 

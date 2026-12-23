@@ -6080,10 +6080,12 @@ Write out what is queued and close the file, waiting until it is on disk,
 so the path can go into a reply. Later writes fail. Safe to call more
 than once.
 
+**Returns:** (`boolean?`, `string?`) true, or nil and the error that left the log incomplete.
+
 **Example:**
 
 ```lua
-log:close()
+local ok, err = log:close()
 ```
 
 

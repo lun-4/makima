@@ -320,6 +320,7 @@ local function handler(input, ctx)
   })
 
   if err then
+    collected:close()
     if err == tool_text.CANCELLED then
       return cut("cancelled")
     end

@@ -340,6 +340,11 @@ impl OffloadLog {
                 .then(|| cut_footer(self.written + kept.len(), &reason));
             (kept, footer)
         };
+        if cut && footer.is_none() {
+            // Nothing could say where the log stops, so it reports the cut.
+            self.capped = true;
+            return Err(OffloadError::Quota);
+        }
         let file = match self.file.take() {
             Some(file) => file,
             None => store.backend.create_writer(&self.name)?,
@@ -1669,12 +1674,18 @@ mod tests {
     }
 
     #[test]
-    fn log_without_room_for_its_footer_stops_silently() {
+    fn log_without_room_for_its_footer_reports_the_quota() {
         let (backend, store) = memory_store(MAX_OFFLOAD_SESSION_BYTES - TINY_QUOTA_ROOM);
         let mut log = Arc::new(store).log().unwrap();
-        log.append(&[b'x'; QUOTA_ROOM]).unwrap();
+        assert!(matches!(
+            log.append(&[b'x'; QUOTA_ROOM]),
+            Err(OffloadError::Quota)
+        ));
         log.append(LOG_LINE).unwrap();
-        assert!(log_file(&backend).is_empty());
+        assert!(
+            backend.files.lock().unwrap().is_empty(),
+            "no empty log is left"
+        );
     }
 
     #[test]

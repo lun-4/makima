@@ -125,10 +125,11 @@ fn write(_lua: &Lua, this: &LuaOffloadLog, text: LuaString) -> LuaResult<Pair<bo
 /// so the path can go into a reply. Later writes fail. Safe to call more
 /// than once.
 ///
+/// @return (boolean?, string?) true, or nil and the error that left the log incomplete.
 /// @example
-/// log:close()
+/// local ok, err = log:close()
 #[lua_fn]
-fn close(_lua: &Lua, this: &LuaOffloadLog) -> LuaResult<()> {
+fn close(_lua: &Lua, this: &LuaOffloadLog) -> LuaResult<Pair<bool>> {
     {
         let mut state = this.shared.state.lock_unpoisoned();
         state.closed = true;
@@ -137,9 +138,14 @@ fn close(_lua: &Lua, this: &LuaOffloadLog) -> LuaResult<()> {
     loop {
         // Listen before looking, so a flush that ends in between still wakes us.
         let finished = this.shared.finished.listen();
-        if this.shared.state.lock_unpoisoned().finished {
-            return Ok(());
+        let state = this.shared.state.lock_unpoisoned();
+        if state.finished {
+            return Ok(match &state.error {
+                Some(error) => err_pair(error),
+                None => (Some(true), None),
+            });
         }
+        drop(state);
         finished.wait();
     }
 }
