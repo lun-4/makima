@@ -9,6 +9,9 @@ local ANSWER_INDENT = string.rep(" ", utf8.len(ANSWER_PREFIX))
 local DESC_INDENT = "        "
 local NO_ANSWER = "(no answer)"
 local DISMISSED = "Dismissed by user"
+local FEEDBACK_INTRO = "The user sent this message along with the answers:"
+local FEEDBACK_PREFIX = "Feedback: "
+local FEEDBACK_INDENT = string.rep(" ", #FEEDBACK_PREFIX)
 local EXPAND_HINT = " (+)"
 local COLLAPSE_HINT = " (−)"
 
@@ -16,12 +19,15 @@ local QuestionHelpers = {}
 
 -- The questions sit in the tool input right above this result, and inputs
 -- outlive outputs through compaction, so only the picked labels are sent.
-function QuestionHelpers.format_answers(questions, answers)
+function QuestionHelpers.format_answers(questions, answers, feedback)
   local lines = {}
   for i, q in ipairs(questions) do
     local ans = answers[i] or {}
     local label = (q.header and q.header ~= "") and q.header or ("Q" .. i)
     lines[#lines + 1] = label .. ": " .. (#ans > 0 and table.concat(ans, ", ") or NO_ANSWER)
+  end
+  if feedback then
+    lines[#lines + 1] = "\n" .. FEEDBACK_INTRO .. "\n" .. feedback
   end
   return table.concat(lines, "\n")
 end
@@ -54,7 +60,7 @@ end
 -- and the options passed over are spent information. A nil {answers} means the
 -- form was dismissed. Returns the lines, plus a row -> option key map covering
 -- the rows that toggle a description.
-local function card_lines(questions, answers, width, expanded)
+local function card_lines(questions, answers, feedback, width, expanded)
   local lines, keys = {}, {}
   local function emit(line)
     lines[#lines + 1] = line
@@ -99,10 +105,17 @@ local function card_lines(questions, answers, width, expanded)
     end
   end
 
+  if feedback then
+    emit({})
+    for i, piece in ipairs(makima.split(feedback, "\n")) do
+      emit({ { i == 1 and FEEDBACK_PREFIX or FEEDBACK_INDENT, "bold" }, { piece, "success" } })
+    end
+  end
+
   return lines, keys
 end
 
-function QuestionHelpers.render_card(questions, answers, opts)
+function QuestionHelpers.render_card(questions, answers, opts, feedback)
   local buf = makima.ui.buf()
   local view = ToolView.new(buf, opts)
   local expanded = {}
@@ -110,7 +123,7 @@ function QuestionHelpers.render_card(questions, answers, opts)
 
   local function render()
     local lines
-    lines, keys = card_lines(questions, answers, opts.width, expanded)
+    lines, keys = card_lines(questions, answers, feedback, opts.width, expanded)
     view:clear()
     for _, line in ipairs(lines) do
       view:append(line)

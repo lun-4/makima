@@ -105,6 +105,12 @@ local function confirming_multi()
   return s
 end
 
+local function editing_feedback_multi()
+  local s = confirming_multi()
+  press(s, "down")
+  return s
+end
+
 case("dismiss_keys_per_mode", function()
   local cases = {
     { build = selecting_single, key = "esc" },
@@ -112,6 +118,7 @@ case("dismiss_keys_per_mode", function()
     { build = editing_custom_single, key = "ctrl+c" },
     { build = confirming_multi, key = "esc" },
     { build = confirming_multi, key = "ctrl+c" },
+    { build = editing_feedback_multi, key = "ctrl+c" },
   }
   for i, c in ipairs(cases) do
     local s = c.build()
@@ -982,6 +989,152 @@ case("custom_editor_click_places_caret_on_the_rendered_row", function()
     end
   end
   error("missing custom input row")
+end)
+
+case("review_submits_on_one_enter_when_no_feedback_was_typed", function()
+  for _, keys in ipairs({ {}, { "down", "enter" }, { "space", "esc" } }) do
+    local s = confirming_multi()
+    press_many(s, keys)
+    eq(s.done, nil, "leaving the empty field must not submit")
+    press(s, "enter")
+    eq(s.done.type, "submit")
+    eq(s.done.feedback, nil, "blank text is no feedback")
+  end
+end)
+
+case("typing_on_review_opens_the_feedback_and_leaving_it_does_not_submit", function()
+  for _, leave in ipairs({ "enter", "esc" }) do
+    local s = confirming_multi()
+    type_text(s, "wait")
+    eq(s.mode, MODE.EDITING_FEEDBACK, "the first key must already land in the field")
+    press(s, leave)
+    eq(s.mode, MODE.CONFIRMING, leave .. " leaves the field")
+    eq(s.done, nil, leave .. " must not end the form")
+    press(s, "enter")
+    eq(s.done.feedback, "wait", leave .. " must keep the text")
+  end
+end)
+
+case("feedback_newline_shortcuts_insert_not_leave", function()
+  for _, newline in ipairs({ { "shift+enter" }, { "\\", "enter" } }) do
+    local s = editing_feedback_multi()
+    press(s, "a")
+    press_many(s, newline)
+    press(s, "b")
+    eq(s.mode, MODE.EDITING_FEEDBACK)
+    eq(s.feedback_input:value(), "a\nb")
+  end
+end)
+
+case("feedback_stays_when_the_user_goes_back_to_a_question", function()
+  local s = confirming_multi()
+  type_text(s, "wait")
+  press_many(s, { "enter", "left" })
+  eq(s.mode, MODE.SELECTING)
+  press_many(s, { "down", "down", "enter", "x", "enter" })
+  eq(s.mode, MODE.CONFIRMING, "answering the last question returns to review")
+  type_text(s, "!")
+  click_form(s, 1, 2)
+  eq(s.mode, MODE.SELECTING, "another tab can be clicked while typing")
+  press_many(s, { "tab", "tab", "enter" })
+  eq(s.done.answers[2][1], "x")
+  eq(s.done.feedback, "wait!")
+end)
+
+case("feedback_field_keeps_the_caret_in_view_and_takes_clicks", function()
+  local width = 40
+  local s = confirming_multi()
+  click_form(s, find_row(QuestionForm._render(s, width).lines, "Type feedback"), 5, width)
+  eq(s.mode, MODE.EDITING_FEEDBACK, "a click opens the field")
+
+  s.feedback_input:insert_text(string.rep("long word ", 10) .. "\nlast")
+  local rendered = QuestionForm._render(s, width)
+  eq(find_span_containing(rendered.lines, REVIEW)[2], "active", "typing stays on the Review tab")
+  eq(rendered.focus_row, find_row(rendered.lines, "last"), "the caret row stays in view")
+  assert_all_within(rendered.lines, width, "typing")
+  click_form(s, rendered.focus_row, 6, width)
+  eq(s.feedback_input.col, 1, "a click places the caret")
+
+  press(s, "enter")
+  rendered = QuestionForm._render(s, width)
+  eq(rendered.focus_row, find_row(rendered.lines, "last"), "the text stays in view after typing")
+  assert_all_within(rendered.lines, width, "review")
+end)
+
+local question_tool
+makima.api.register_tool = function(spec)
+  question_tool = spec
+end
+load_plugin()
+
+local FEEDBACK = "Do not start yet.\nShow me the plan first."
+local PASTE = { type = "paste", text = FEEDBACK .. "\n" }
+
+-- Runs the tool in the real form, where a string in {events} is a key press, and
+-- restores its card from the saved state. Returns the output for the model, the
+-- live card and the restored one.
+local function run_question_tool(events)
+  local function ignore() end
+  makima.ui.open_win = function()
+    return {
+      width = 80,
+      set_config = ignore,
+      set_cursor = ignore,
+      close = ignore,
+      recv = function()
+        local ev = table.remove(events, 1)
+        return type(ev) == "string" and { type = "key", key = ev } or ev
+      end,
+    }
+  end
+  local input = { questions = multi_questions() }
+  local ctx = {
+    tool_output_lines = ignore,
+    question_mode = function()
+      return "tui"
+    end,
+  }
+  local output, live, restored
+  with_mock_ui(function(buf)
+    local function card()
+      local rows = {}
+      for i, line in ipairs(buf.get_lines()) do
+        rows[i] = line_text(line)
+      end
+      return table.concat(rows, "\n")
+    end
+    local result = question_tool.handler(input, ctx)
+    output, live = result.llm_output, card()
+    ctx.state = function()
+      return makima.json.decode(makima.json.encode(result.state))
+    end
+    question_tool.restore(input, output, false, ctx)
+    restored = card()
+  end)
+  return output, live, restored
+end
+
+case("feedback_reaches_the_model_and_the_card_only_when_typed", function()
+  local to_model = "\n\nThe user sent this message along with the answers:\n" .. FEEDBACK
+  local on_card = "\n\nFeedback: Do not start yet.\n          Show me the plan first."
+  for _, c in ipairs({
+    { events = { "enter", "enter", "enter" }, output = "a: a1\nb: b1" },
+    {
+      events = { "enter", "enter", PASTE, "enter", "enter" },
+      output = "a: a1\nb: b1" .. to_model,
+      card = on_card,
+    },
+    {
+      events = { "tab", "tab", PASTE, "enter", "enter" },
+      output = "a: (no answer)\nb: (no answer)" .. to_model,
+      card = on_card,
+    },
+  }) do
+    local output, live, restored = run_question_tool(c.events)
+    eq(output, c.output)
+    eq(live:match("\n\nFeedback.*$"), c.card)
+    eq(restored, live, "a restored card must look like the live one")
+  end
 end)
 
 if #failures > 0 then
