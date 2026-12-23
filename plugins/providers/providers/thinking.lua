@@ -13,12 +13,16 @@ M.OFF = "none"
 local BUDGET_FIELD = "thinking_budget_tokens"
 local PERCENT = { minimal = 10, low = 20, medium = 40, high = 60, xhigh = 80, max = 100 }
 local RANK = {}
+local SETTINGS = { off = { kind = "off" }, adaptive = { kind = "adaptive" } }
 for rank, level in ipairs(M.LEVELS) do
   RANK[level] = rank
+  SETTINGS[level] = { kind = "effort", level = level }
 end
 
--- How an API spells effort: the levels it accepts (ascending), what adaptive
--- maps to (nil sends nothing and lets the API decide), and an explicit off.
+-- How an API spells thinking: the levels it accepts (ascending; nil when it
+-- names none), what adaptive maps to (nil sends nothing and lets the API
+-- decide), and an explicit off (nil sends nothing, false when that leaves the
+-- model thinking). With `budget` every level is sent as a token count.
 M.dialects = {
   standard = { supported = { "minimal", "low", "medium", "high" }, adaptive = "medium" },
   prefer_high = { supported = { "low", "medium", "high" }, adaptive = "high" },
@@ -26,7 +30,10 @@ M.dialects = {
   glm = { supported = { "high", "xhigh" }, adaptive = "high", off = "none" },
   deepseek = { supported = { "max" } },
   anthropic_adaptive = { supported = { "low", "medium", "high" } },
+  anthropic_budget = { budget = true, adaptive = "high" },
   tensorx = { supported = { "low", "medium", "high" }, adaptive = "high", off = "none" },
+  tokens = { budget = true },
+  toggle = {},
 }
 
 -- The most thinking one request may spend: half the model's declared output
@@ -93,7 +100,9 @@ end
 function M.effort(thinking, dialect, max)
   local level
   if thinking.kind == "off" then
-    return dialect.off
+    return dialect.off or nil
+  elseif not dialect.supported then
+    return nil
   elseif thinking.kind == "adaptive" then
     level = dialect.adaptive
     if not level then
@@ -107,6 +116,33 @@ function M.effort(thinking, dialect, max)
   return M.snap(level, dialect.supported)
 end
 
+-- What a request for {thinking} says in {dialect}: "off", "adaptive" when it
+-- leaves the level to the API, a level, or a token count.
+function M.sends(thinking, dialect, max)
+  if dialect.budget then
+    if thinking.kind == "adaptive" and dialect.adaptive then
+      thinking = SETTINGS[dialect.adaptive]
+    end
+    return M.budget(thinking, max)
+  end
+  local level = M.effort(thinking, dialect, max)
+  if level == M.OFF or (thinking.kind == "off" and dialect.off == nil) then
+    return "off"
+  end
+  return level or "adaptive"
+end
+
+-- A descriptor's `thinking_levels`: what {dialect} sends for each setting. It
+-- runs the resolver requests are built with, so it cannot promise a level they
+-- do not send.
+function M.levels(dialect, max)
+  local out = { max_budget = max or not dialect.budget and M.FALLBACK_MAX_BUDGET or nil }
+  for name, thinking in pairs(SETTINGS) do
+    out[name] = M.sends(thinking, dialect, max)
+  end
+  return out
+end
+
 -- Merges {fragment} into {body}, recursing into tables both sides hold.
 function M.merge(body, fragment)
   for key, value in pairs(fragment) do
@@ -118,25 +154,25 @@ function M.merge(body, fragment)
   end
 end
 
--- The body fragment a model's `thinking_fields` declare for {thinking}, or
--- nil. {fields} hold one for `off`, `adaptive` and each effort level the
--- model accepts. Effort and budgets snap to the declared levels, or take
--- `adaptive` when there are none; the second result says a budget did.
-function M.fragment(thinking, fields, max)
-  if thinking.kind == "off" or thinking.kind == "adaptive" then
-    return fields[thinking.kind]
-  end
+-- The dialect of a model's `thinking_fields`: the levels they declare, or only
+-- on and off without any.
+function M.fields_dialect(fields)
   local declared = {}
   for _, level in ipairs(M.LEVELS) do
     if fields[level] then
       declared[#declared + 1] = level
     end
   end
-  if #declared == 0 then
-    return fields.adaptive, thinking.kind == "budget"
-  end
-  local level = thinking.level or M.budget_level(thinking.tokens, max or M.FALLBACK_MAX_BUDGET)
-  return fields[M.snap(level, declared)]
+  return #declared > 0 and { supported = declared } or M.dialects.toggle
+end
+
+-- The body fragment a model's `thinking_fields` declare for {thinking}, or
+-- nil. {fields} hold one for `off`, `adaptive` and each effort level the
+-- model accepts. Effort and budgets snap to the declared levels, or take
+-- `adaptive` when there are none; the second result says a budget did.
+function M.fragment(thinking, fields, max)
+  local dialect = M.fields_dialect(fields)
+  return fields[M.sends(thinking, dialect, max)], thinking.kind == "budget" and not dialect.supported
 end
 
 -- Merges a local model's fragment for {thinking} into {body}. Without one,

@@ -23,6 +23,8 @@ local UNPARSED_ERROR_STATUS = 400
 local OPUS = "opus"
 local ADAPTIVE_SINCE = { 5, 0 }
 local ADAPTIVE_SINCE_OPUS = { 4, 7 }
+local ADAPTIVE_OPTIONAL_SINCE = { 4, 6 }
+local MAX_MINOR_DIGITS = 2
 local STOP_REASONS = { end_turn = "end_turn", tool_use = "tool_use", max_tokens = "max_tokens" }
 local DELTA_USAGE_FIELDS = {
   "input_tokens",
@@ -115,39 +117,53 @@ local function at_least(version, minimum)
   return version[1] > minimum[1] or (version[1] == minimum[1] and version[2] >= minimum[2])
 end
 
--- Claude 5 models, and Opus from 4.7, take adaptive thinking and reject
--- `type = "enabled"`. Legacy ids put the version first, and gateway ids keep
--- a vendor prefix.
-function M.requires_adaptive(model_id)
+-- The version and family of a Claude id, or nil for another model. Legacy ids
+-- put the version first, gateway ids keep a vendor prefix, and a longer number
+-- where the minor version goes is a release date.
+local function claude_version(model_id)
   local bare = model_id:match("([^/]+)$")
   local family, major, minor = bare:match("^claude%-(%a+)[%-%.](%d+)[%-%.]?(%d*)")
   if not family then
-    return false
+    major, minor = bare:match("^claude%-(%d+)[%-%.]?(%d*)")
   end
-  local version = { tonumber(major), tonumber(minor) or 0 }
-  return at_least(version, family == OPUS and ADAPTIVE_SINCE_OPUS or ADAPTIVE_SINCE)
+  if major then
+    return { tonumber(major), #minor <= MAX_MINOR_DIGITS and tonumber(minor) or 0 }, family
+  end
+end
+
+-- Claude 5 models, and Opus from 4.7, take adaptive thinking and reject
+-- `type = "enabled"`.
+function M.requires_adaptive(model_id)
+  local version, family = claude_version(model_id)
+  return family ~= nil and at_least(version, family == OPUS and ADAPTIVE_SINCE_OPUS or ADAPTIVE_SINCE)
+end
+
+-- How {model} takes thinking: an effort when it only thinks adaptively, else a
+-- token budget. Claude before 4.6 also rejects `type = "adaptive"`.
+function M.dialect(model)
+  if M.requires_adaptive(model.id) then
+    return thinking.dialects.anthropic_adaptive
+  end
+  local version = claude_version(model.id)
+  if version and not at_least(version, ADAPTIVE_OPTIONAL_SINCE) then
+    return thinking.dialects.anthropic_budget
+  end
+  return thinking.dialects.tokens
 end
 
 local function apply_thinking(body, request)
-  local setting = request.thinking
-  local max = thinking.max_budget(request.model)
-  if M.requires_adaptive(request.model.id) then
-    if setting.kind == "off" then
-      return
-    end
+  local dialect = M.dialect(request.model)
+  local sent = thinking.sends(request.thinking, dialect, thinking.max_budget(request.model))
+  if sent == "off" then
+    return
+  elseif not dialect.budget then
     -- These models omit thinking text unless asked for the summary.
     body.thinking = { type = "adaptive", display = "summarized" }
-    local effort = thinking.effort(setting, thinking.dialects.anthropic_adaptive, max)
-    if effort then
-      body.output_config = { effort = effort }
-    end
-    return
-  end
-  local budget = thinking.budget(setting, max)
-  if budget == "adaptive" then
+    body.output_config = sent ~= "adaptive" and { effort = sent } or nil
+  elseif sent == "adaptive" then
     body.thinking = { type = "adaptive" }
-  elseif budget ~= "off" then
-    body.thinking = { type = "enabled", budget_tokens = budget }
+  else
+    body.thinking = { type = "enabled", budget_tokens = sent }
   end
 end
 

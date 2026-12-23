@@ -1,6 +1,7 @@
 local catalog = require("providers.catalog")
 local http = require("providers.http")
 local t = require("makima.test_helpers")
+local thinking = require("providers.thinking")
 
 local CHAT_API = "https://chat.example.invalid/v1"
 local MESSAGES_API = "https://messages.example.invalid/v1"
@@ -91,15 +92,16 @@ end)
 t.case("descriptor_reads_limits_pricing_and_capabilities", function()
   local cache = seeded()
   local entry = cache:entry("chatty")
-  t.same(catalog.descriptor("vendor/big", entry.models["vendor/big"]), {
+  t.same(catalog.descriptor("vendor/big", entry.models["vendor/big"], entry), {
     id = "vendor/big",
     context_window = 1000000,
     max_output_tokens = 32000,
     pricing = { input = 1.5, output = 6, cache_write = 0, cache_read = 0.1 },
     supports_thinking = true,
+    thinking_levels = thinking.levels(thinking.dialects.prefer_high, 16000),
     supports_vision = true,
   })
-  t.same(catalog.descriptor("small", entry.models.small), {
+  t.same(catalog.descriptor("small", entry.models.small, entry), {
     id = "small",
     context_window = 128000,
     max_output_tokens = 64000,

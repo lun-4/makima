@@ -282,7 +282,7 @@ pub mod thinking {
     }
 }
 
-mod optional_thinking {
+pub mod optional_thinking {
     use super::{Deserialize, Deserializer, Serializer, ThinkingConfig, thinking};
 
     pub fn serialize<S: Serializer>(

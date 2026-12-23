@@ -127,13 +127,18 @@ function M.max_thinking(model)
   return max and math.min(max, cap) or cap
 end
 
+-- Gemini takes a token budget, or picks one itself, and caps it per family.
+function M.dialect(model)
+  return thinking.dialects.tokens, M.max_thinking(model)
+end
+
 function M.build_request(request)
   local body = { contents = M.convert_messages(request.messages) }
   if request.system and request.system ~= "" then
     body.systemInstruction = { parts = { { text = request.system } } }
   end
   local config = {}
-  local budget = thinking.budget(request.thinking, M.max_thinking(request.model))
+  local budget = thinking.sends(request.thinking, M.dialect(request.model))
   if budget == "adaptive" then
     config.thinkingConfig = { includeThoughts = true }
   elseif budget ~= "off" then

@@ -14,8 +14,11 @@
 
 local claude_code = require("providers.claude_code")
 local convert = require("providers.claude_agent_convert")
+local levels = require("providers.thinking")
 
 local M = {}
+
+M.DIALECT = { supported = { "low", "medium", "high", "xhigh", "max" } }
 
 M.LIMITS = {
   -- A process stops after this long without a step, unless tools are waiting.
@@ -40,7 +43,6 @@ local NEXT = "next"
 local AGENT = "agent"
 local CONTINUES = "continues"
 local DENIED = "Makima offers Claude only its own tools."
-local EFFORTS = { minimal = "low", low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
 local ENDS_FOR_GOOD = { compacted = true, closed = true }
 local API_RETRY = "api_retry"
 local RETRY_LOG = "Claude Code is retrying a failed request: attempt %s of %s in %sms after %s %s"
@@ -78,7 +80,7 @@ end
 
 function M.effort(request)
   local thinking = request.thinking
-  return thinking and thinking.kind == "effort" and EFFORTS[thinking.level] or nil
+  return thinking and thinking.kind == "effort" and levels.effort(thinking, M.DIALECT) or nil
 end
 
 -- What a running process cannot change: the system prompt, the tools and the

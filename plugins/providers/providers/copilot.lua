@@ -434,6 +434,16 @@ local function model_data(ctx, state, auth, model)
   return state.listing[model.id] or { route = M.guess_route(model.id) }
 end
 
+-- How {model} takes thinking on its route. Unknown until discovery, which
+-- names the route.
+function M.def.thinking(model)
+  local data = model.provider_data
+  if type(data) ~= "table" then
+    return nil
+  end
+  return data.route == "messages" and anthropic.dialect(model) or M.dialect(data)
+end
+
 -- The Responses dialect a model declares; without declared levels it is
 -- low to high with adaptive at high.
 function M.dialect(data)

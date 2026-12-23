@@ -133,6 +133,14 @@ M.def = {
     supports_vision = true,
     supports_tool_examples = true,
   },
+  -- The levels a ChatGPT plan's listing declares, else the platform API's.
+  thinking = function(model)
+    local plan = model.provider_data
+    if type(plan) ~= "table" then
+      return thinking.dialects.standard
+    end
+    return { supported = plan.efforts or {}, adaptive = plan.adaptive, off = plan.off and thinking.OFF or false }
+  end,
   models = {
     row("gpt-6.2-sol", "strong", pricing(2.00, 10.00, 2.50, 0.10), GPT_5_6_MAX_OUTPUT, GPT_6_WINDOW),
     row("gpt-6.3-astra", "strong", pricing(8.00, 40.00, 10.00, 0.40), GPT_5_6_MAX_OUTPUT, GPT_6_WINDOW),
@@ -540,20 +548,15 @@ end
 -- Plan models and models the backend declared speak Responses, with the
 -- declared effort levels; everything else speaks Chat Completions.
 local function stream(state, config, model, ctx, request, emit)
-  local max = thinking.max_budget(request.model)
-  local plan = model.provider_data
-  if not M.plan_window(model.id) and type(plan) ~= "table" then
+  if not M.plan_window(model.id) and type(model.provider_data) ~= "table" then
     local body = chat.build_request(request, { max_tokens_field = MAX_TOKENS_FIELD, include_stream_usage = true })
-    body.reasoning_effort = thinking.effort(request.thinking, thinking.dialects.standard, max)
+    body.reasoning_effort = compat.effort(M.def, request, model)
     return authorized(ctx, config, state, function()
       return http.post_stream(ctx, state.base .. CHAT_PATH, headers(state), body, chat.stream, emit)
     end)
   end
-  local dialect = thinking.dialects.standard
-  if type(plan) == "table" then
-    dialect = { supported = plan.efforts or {}, adaptive = plan.adaptive, off = plan.off and thinking.OFF or nil }
-  end
-  local body = responses.build_request(request, responses.reasoning(request.thinking, dialect, max))
+  local max = thinking.max_budget(request.model)
+  local body = responses.build_request(request, responses.reasoning(request.thinking, M.def.thinking(model), max))
   return authorized(ctx, config, state, function()
     -- Checked against the live tokens, which may have changed accounts since
     -- the model was prepared.

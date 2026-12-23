@@ -2,6 +2,7 @@ local anthropic = require("providers.anthropic_provider")
 local codec = require("providers.anthropic")
 local http = require("providers.http")
 local t = require("makima.test_helpers")
+local thinking = require("providers.thinking")
 
 local KEY_ENV = "ANTHROPIC_API_KEY"
 local ORIGIN = "https://api.anthropic.com"
@@ -193,6 +194,7 @@ t.case("prepare_describes_snapshots_long_context_and_unknown_models", function()
     context_window = 200000,
     max_output_tokens = 128000,
     supports_thinking = true,
+    thinking_levels = thinking.levels(thinking.dialects.tokens, 64000),
     supports_vision = true,
     supports_tool_examples = true,
     supports_fast = false,

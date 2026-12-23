@@ -1,5 +1,5 @@
 use crate::SubmitWhen;
-use makima_domain::ModelId;
+use makima_domain::{ModelId, ThinkingLevels};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -1778,9 +1778,11 @@ fn rediscovered_refreshes_only_changed_models(model_id: &str, expected: Option<u
 
 /// The prepared instance stays across a refresh, so what its requests need
 /// has to arrive with the model.
+#[test_case(|model| model.thinking_levels = None ; "thinking_levels")]
 #[test_case(|model| model.provider_data = None ; "provider_data")]
 fn rediscovered_refreshes_what_requests_carry(forget: fn(&mut Model)) {
     let info = ModelInfo {
+        thinking_levels: Some(ThinkingLevels::default()),
         provider_data: Some(Value::from(DISCOVERED_WINDOW)),
         ..ModelInfo::id_only(DISCOVERED_MODEL_ID.into())
     };
@@ -1796,6 +1798,10 @@ fn rediscovered_refreshes_what_requests_carry(forget: fn(&mut Model)) {
     else {
         panic!("the forgotten field must be refreshed");
     };
+    assert_eq!(
+        replacement.model.thinking_levels,
+        discovered.thinking_levels
+    );
     assert_eq!(replacement.model.provider_data, discovered.provider_data);
 }
 

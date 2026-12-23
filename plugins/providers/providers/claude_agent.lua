@@ -10,6 +10,7 @@ local claude_code = require("providers.claude_code")
 local codec = require("providers.anthropic")
 local conversations = require("providers.claude_agent_conversations")
 local convert = require("providers.claude_agent_convert")
+local thinking = require("providers.thinking")
 local usage = require("providers.usage")
 
 local M = {}
@@ -29,6 +30,9 @@ local LONG_CONTEXT_SUFFIX = "[1m]"
 local CLAUDE_DEFAULT = "default"
 local TIERS = { { "opus", "strong" }, { "sonnet", "medium" }, { "haiku", "weak" } }
 local LOGIN_COMMAND = { "claude", "auth", "login" }
+local THINKING_LEVELS = thinking.levels(conversations.DIALECT)
+-- A typed budget goes out as a token count, which nothing caps.
+THINKING_LEVELS.max_budget = nil
 
 local function alias(id, tier)
   return {
@@ -36,6 +40,7 @@ local function alias(id, tier)
     tier = tier,
     context_window = codec.CONTEXT_WINDOW,
     supports_thinking = true,
+    thinking_levels = THINKING_LEVELS,
     supports_vision = true,
   }
 end
@@ -91,6 +96,7 @@ function M.describe(row, context_window)
     tier = not long and tier or nil,
     context_window = reported or (long and codec.LONG_CONTEXT_WINDOW or codec.CONTEXT_WINDOW),
     supports_thinking = row.supportsAdaptiveThinking ~= false,
+    thinking_levels = THINKING_LEVELS,
     supports_vision = true,
   }
 end

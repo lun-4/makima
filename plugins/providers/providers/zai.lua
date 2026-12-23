@@ -160,6 +160,7 @@ M.def = {
       pricing = pricing(0.60, 2.20, 0.11),
     },
   },
+  thinking = thinking.dialects.glm,
   adjust = function(model)
     if thinks(model.id) then
       model.supports_thinking = true
@@ -169,8 +170,7 @@ M.def = {
   api_error = M.api_error,
   encode = function(body, request, model)
     if model.supports_thinking then
-      body.reasoning_effort =
-        thinking.effort(request.thinking, thinking.dialects.glm, thinking.max_budget(request.model))
+      body.reasoning_effort = compat.effort(M.def, request, model)
     end
   end,
   fetch_usage = function(ctx, client)

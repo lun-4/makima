@@ -4,6 +4,8 @@
 -- Claude Agent SDK speaks, without the SDK; the Python SDK
 -- (anthropics/claude-agent-sdk-python) is the reference for it.
 
+local levels = require("providers.thinking")
+
 local M = {}
 
 M.SERVER_NAME = "makima"
@@ -138,7 +140,7 @@ local function thinking_args(thinking, args)
     return
   end
   if kind == "budget" then
-    args[#args + 1] = "--max-thinking-tokens=" .. math.floor(thinking.tokens)
+    args[#args + 1] = "--max-thinking-tokens=" .. levels.budget(thinking)
   else
     args[#args + 1] = "--thinking=adaptive"
   end

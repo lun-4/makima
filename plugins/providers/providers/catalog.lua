@@ -49,6 +49,8 @@ local PROTOCOLS = {
   ["@ai-sdk/openai-compatible"] = M.CHAT,
   ["@ai-sdk/anthropic"] = M.MESSAGES,
 }
+-- How each protocol takes thinking (see `openai_compat.lua`).
+local THINKING = { [M.CHAT] = thinking.dialects.prefer_high, [M.MESSAGES] = anthropic.dialect }
 -- Priced per subscription, so every model reads as free; `zai` carries the
 -- pay as you go rates for the same models.
 local BLOCKED = { ["zai-coding-plan"] = true }
@@ -230,8 +232,8 @@ function M.is_free(row)
   return not cost or (number(cost.input) == 0 and number(cost.output) == 0)
 end
 
--- A descriptor for catalog model {id}.
-function M.descriptor(id, row)
+-- A descriptor for catalog model {id} of {entry}.
+function M.descriptor(id, row, entry)
   local limit, cost, modalities = object(row.limit) or {}, object(row.cost) or {}, object(row.modalities)
   local vision
   if modalities then
@@ -239,7 +241,7 @@ function M.descriptor(id, row)
   elseif type(row.attachment) == "boolean" then
     vision = row.attachment
   end
-  return {
+  local model = {
     id = id,
     context_window = positive(limit.context) or DEFAULT_CONTEXT,
     max_output_tokens = positive(limit.output) or DEFAULT_OUTPUT,
@@ -252,15 +254,17 @@ function M.descriptor(id, row)
     supports_thinking = util.flag(row.reasoning),
     supports_vision = vision,
   }
+  model.thinking_levels = compat.thinking_levels({ thinking = THINKING[M.protocol(entry)] }, model)
+  return model
 end
 
--- Descriptors from {describe} (default `M.descriptor`) for the {models} that
--- {keep}`(row)` accepts, sorted.
-function M.descriptors(models, keep, describe)
+-- Descriptors from {describe} (default `M.descriptor`) for the {models} of
+-- {entry} that {keep}`(row)` accepts, sorted.
+function M.descriptors(entry, models, keep, describe)
   local out = {}
   for id, row in pairs(models) do
     if object(row) and keep(row) then
-      out[#out + 1] = (describe or M.descriptor)(id, row)
+      out[#out + 1] = (describe or M.descriptor)(id, row, entry)
     end
   end
   table.sort(out, function(a, b)
@@ -327,8 +331,7 @@ function M.stream(client, ctx, request, emit, extra)
     return http.post_stream(ctx, client.base .. MESSAGES_PATH, headers, body, anthropic.stream, emit)
   end
   local body = chat.build_request(request, { max_tokens_field = "max_tokens", include_stream_usage = true })
-  body.reasoning_effort =
-    thinking.effort(request.thinking, thinking.dialects.prefer_high, thinking.max_budget(request.model))
+  body.reasoning_effort = thinking.effort(request.thinking, THINKING[M.CHAT], thinking.max_budget(request.model))
   return http.post_stream(ctx, client.base .. CHAT_PATH, client.headers(extra), body, chat.stream, emit)
 end
 
@@ -358,7 +361,7 @@ function M.provider(cache, id)
     if not entry or not M.api_keys(ctx, config, entry) then
       return {}
     end
-    return M.descriptors(cache:models(id) or {}, function()
+    return M.descriptors(entry, cache:models(id) or {}, function()
       return true
     end)
   end
@@ -390,7 +393,7 @@ function M.provider(cache, id)
         return M.stream(client, call_ctx, request, emit)
       end,
     },
-      M.descriptor(info.id, row)
+      M.descriptor(info.id, row, entry)
   end
 
   return spec

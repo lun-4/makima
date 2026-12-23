@@ -1,6 +1,7 @@
 local google = require("providers.google")
 local http = require("providers.http")
 local t = require("makima.test_helpers")
+local thinking = require("providers.thinking")
 
 local KEY_ENV = "GEMINI_API_KEY"
 local BASE = "https://generativelanguage.googleapis.com/v1beta"
@@ -130,6 +131,7 @@ t.case("prepare_describes_curated_prefixes_and_unknown_models", function()
     context_window = 1000000,
     max_output_tokens = 65536,
     supports_thinking = true,
+    thinking_levels = thinking.levels(thinking.dialects.tokens, 32768),
     supports_vision = true,
     supports_tool_examples = false,
   })

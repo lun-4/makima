@@ -442,6 +442,7 @@ pub(crate) fn test_model() -> makima_providers::Model {
         tier: makima_providers::ModelTier::Medium,
         tool_examples: None,
         thinking_support: Some(makima_providers::ThinkingSupport::Yes),
+        thinking_levels: None,
         vision: Some(true),
         fast_support: None,
         pricing: test_pricing(),

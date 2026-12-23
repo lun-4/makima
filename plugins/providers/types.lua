@@ -21,6 +21,25 @@ export type PricingSchedule = {
   multiplier: number,
 }
 
+export type Effort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+
+-- What a request carries for a thinking setting: "adaptive" leaves the level
+-- to the model, a number is a token count.
+export type SentThinking = "off" | "adaptive" | Effort | number
+
+-- `max_budget` caps a typed token budget, or ranks it among named levels.
+export type ThinkingLevels = {
+  off: SentThinking,
+  adaptive: SentThinking,
+  minimal: SentThinking,
+  low: SentThinking,
+  medium: SentThinking,
+  high: SentThinking,
+  xhigh: SentThinking,
+  max: SentThinking,
+  max_budget: number?,
+}
+
 -- Absent fields stay unknown.
 export type ModelDescriptor = {
   id: string,
@@ -30,6 +49,7 @@ export type ModelDescriptor = {
   pricing_schedule: PricingSchedule?,
   supports_thinking: boolean?,
   requires_thinking: boolean?,
+  thinking_levels: ThinkingLevels?,
   supports_vision: boolean?,
   -- "pending" while discovery has not said yet; the host keeps a /fast wish.
   supports_fast: (boolean | "pending")?,
@@ -48,8 +68,6 @@ export type ContentBlock =
   | { type: "image", source: { media_type: string, data: string } }
 
 export type Message = { role: "user" | "assistant", content: { ContentBlock } }
-
-export type Effort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
 
 export type Thinking =
   { kind: "off" }

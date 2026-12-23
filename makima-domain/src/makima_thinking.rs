@@ -5,6 +5,8 @@ use serde::de::Deserializer;
 use serde::{Deserialize, Serialize, Serializer};
 use thiserror::Error;
 
+use crate::selection::{optional_thinking, thinking as setting};
+
 pub const MIN_THINKING_BUDGET: u32 = 1_024;
 pub const FALLBACK_MAX_THINKING_BUDGET: u32 = 32_768;
 
@@ -288,6 +290,119 @@ impl StoredThinking {
     }
 }
 
+/// What requests to a model go out as for each named setting, as its provider
+/// declares it: `Adaptive` leaves the level to the model, and a budget is the
+/// token count a level is sent as.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThinkingLevels {
+    #[serde(with = "setting")]
+    pub off: ThinkingConfig,
+    #[serde(with = "setting")]
+    pub adaptive: ThinkingConfig,
+    #[serde(with = "setting")]
+    pub minimal: ThinkingConfig,
+    #[serde(with = "setting")]
+    pub low: ThinkingConfig,
+    #[serde(with = "setting")]
+    pub medium: ThinkingConfig,
+    #[serde(with = "setting")]
+    pub high: ThinkingConfig,
+    #[serde(with = "setting")]
+    pub xhigh: ThinkingConfig,
+    #[serde(with = "setting")]
+    pub max: ThinkingConfig,
+    /// The most tokens a request may think for. It caps a typed budget, or
+    /// ranks it among named levels. `None` sends a budget as typed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_budget: Option<u32>,
+}
+
+impl ThinkingLevels {
+    pub fn sends(&self, setting: ThinkingConfig) -> ThinkingConfig {
+        match setting {
+            ThinkingConfig::Off => self.off,
+            ThinkingConfig::Adaptive => self.adaptive,
+            ThinkingConfig::Effort(effort) => self.level(effort),
+            ThinkingConfig::Budget(tokens) => match (self.max, self.max_budget) {
+                (ThinkingConfig::Off, _) => ThinkingConfig::Off,
+                (ThinkingConfig::Adaptive | ThinkingConfig::Effort(_), Some(max)) => {
+                    self.level(Effort::from_budget(tokens, max))
+                }
+                (_, max) => setting.budget(max).map_or(setting, ThinkingConfig::Budget),
+            },
+        }
+    }
+
+    fn level(&self, effort: Effort) -> ThinkingConfig {
+        match effort {
+            Effort::Minimal => self.minimal,
+            Effort::Low => self.low,
+            Effort::Medium => self.medium,
+            Effort::High => self.high,
+            Effort::XHigh => self.xhigh,
+            Effort::Max => self.max,
+        }
+    }
+}
+
+/// A named setting a model offers, and what a request for it goes out as when
+/// the provider says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ThinkingRow {
+    pub name: &'static str,
+    #[serde(skip)]
+    pub setting: ThinkingConfig,
+    #[serde(skip_serializing_if = "Option::is_none", with = "optional_thinking")]
+    pub sends: Option<ThinkingConfig>,
+}
+
+impl ThinkingRow {
+    /// The settings a model has: those that go out as themselves, and levels
+    /// its API takes as token counts. All of [`THINKING_OPTIONS`] when the
+    /// provider declares no `levels`.
+    pub fn offered(levels: Option<&ThinkingLevels>) -> Vec<Self> {
+        THINKING_OPTIONS
+            .into_iter()
+            .filter_map(|name| {
+                let setting = name.parse().ok()?;
+                let sends = levels.map(|levels| levels.sends(setting));
+                let offered = match (setting, sends) {
+                    (ThinkingConfig::Effort(_), Some(ThinkingConfig::Budget(_))) => true,
+                    _ => sends.is_none_or(|sent| sent == setting),
+                };
+                offered.then_some(Self {
+                    name,
+                    setting,
+                    sends,
+                })
+            })
+            .collect()
+    }
+
+    /// The one of `rows` that `setting` takes effect as: its own, else the
+    /// first that goes out the same. A token budget may match none.
+    pub fn effective<'a>(
+        rows: &'a [Self],
+        setting: ThinkingConfig,
+        levels: Option<&ThinkingLevels>,
+    ) -> Option<&'a Self> {
+        rows.iter().find(|row| row.setting == setting).or_else(|| {
+            let sent = levels?.sends(setting);
+            rows.iter().find(|row| row.sends == Some(sent))
+        })
+    }
+}
+
+impl fmt::Display for ThinkingRow {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.name)?;
+        match self.sends {
+            Some(ThinkingConfig::Budget(tokens)) => write!(formatter, " ({tokens} tokens)"),
+            _ => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThinkingMetadata {
     pub name: &'static str,
@@ -335,7 +450,50 @@ impl<'de> Deserialize<'de> for ThinkingConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
     use test_case::test_case;
+
+    const MAX_BUDGET: u32 = 32_000;
+    const HIGH_BUDGET: u32 = 19_200;
+
+    /// Names low and high, and has no adaptive mode.
+    fn low_and_high() -> Value {
+        json!({
+            "off": "off", "adaptive": "high", "minimal": "low", "low": "low", "medium": "low",
+            "high": "high", "xhigh": "high", "max": "high", "max_budget": MAX_BUDGET,
+        })
+    }
+
+    /// Takes every level as a token count, besides an adaptive mode.
+    fn tokens() -> Value {
+        json!({
+            "off": "off", "adaptive": "adaptive", "minimal": 3_200, "low": 6_400, "medium": 12_800,
+            "high": HIGH_BUDGET, "xhigh": 25_600, "max": MAX_BUDGET, "max_budget": MAX_BUDGET,
+        })
+    }
+
+    /// Thinks or not, at a level of its own.
+    fn on_or_off() -> Value {
+        json!({
+            "off": "off", "adaptive": "adaptive", "minimal": "adaptive", "low": "adaptive",
+            "medium": "adaptive", "high": "adaptive", "xhigh": "adaptive", "max": "adaptive",
+            "max_budget": MAX_BUDGET,
+        })
+    }
+
+    fn never_off() -> Value {
+        let mut levels = low_and_high();
+        levels["off"] = json!("low");
+        levels
+    }
+
+    fn always_off() -> Value {
+        json!(ThinkingLevels::default())
+    }
+
+    fn declared(levels: Value) -> ThinkingLevels {
+        serde_json::from_value(levels).unwrap()
+    }
 
     #[test]
     fn thinking_config_parses_aliases_and_budgets() {
@@ -375,6 +533,59 @@ mod tests {
             ThinkingConfig::Budget(20_000).snap(&[Effort::Low, Effort::High], Some(32_768)),
             ThinkingConfig::Effort(Effort::High)
         );
+    }
+
+    #[test_case(low_and_high(), "medium", "low" ; "a_level_the_model_lacks")]
+    #[test_case(low_and_high(), "30000", "high" ; "a_budget_ranked_among_levels")]
+    #[test_case(tokens(), "high", "19200" ; "a_level_as_tokens")]
+    #[test_case(tokens(), "8192", "8192" ; "a_budget_as_typed")]
+    #[test_case(tokens(), "90000", "32000" ; "a_budget_over_the_most")]
+    #[test_case(tokens(), "10", "1024" ; "a_budget_under_the_least")]
+    #[test_case(on_or_off(), "8192", "adaptive" ; "a_budget_without_levels")]
+    #[test_case(always_off(), "8192", "off" ; "a_budget_on_a_model_that_does_not_think")]
+    fn a_setting_goes_out_as_the_model_takes_it(levels: Value, setting: &str, sent: &str) {
+        let sends = declared(levels).sends(setting.parse().unwrap());
+        assert_eq!(sends.to_string(), sent);
+    }
+
+    #[test]
+    fn a_budget_goes_out_as_typed_where_nothing_caps_it() {
+        let mut levels = declared(low_and_high());
+        levels.max_budget = None;
+        let typed = ThinkingConfig::Budget(MAX_BUDGET * 2);
+        assert_eq!(levels.sends(typed), typed);
+    }
+
+    #[test_case(None, &THINKING_OPTIONS ; "undeclared")]
+    #[test_case(Some(low_and_high()), &["off", "low", "high"] ; "named_levels_without_adaptive")]
+    #[test_case(Some(tokens()), &THINKING_OPTIONS ; "token_counts")]
+    #[test_case(Some(on_or_off()), &["off", "adaptive"] ; "only_on_and_off")]
+    #[test_case(Some(never_off()), &["low", "high"] ; "cannot_turn_off")]
+    fn a_model_offers_only_what_it_has(levels: Option<Value>, names: &[&str]) {
+        let levels = levels.map(declared);
+        let offered: Vec<_> = ThinkingRow::offered(levels.as_ref())
+            .into_iter()
+            .map(|row| row.name)
+            .collect();
+        assert_eq!(offered, names);
+    }
+
+    #[test_case(Some(low_and_high()), "high", Some("high") ; "its_own_row")]
+    #[test_case(Some(low_and_high()), "max", Some("high") ; "a_level_the_model_lacks")]
+    #[test_case(Some(low_and_high()), "adaptive", Some("high") ; "adaptive_without_the_mode")]
+    #[test_case(Some(tokens()), "19200", Some("high") ; "a_budget_equal_to_a_level")]
+    #[test_case(Some(tokens()), "8192", None ; "a_budget_of_its_own")]
+    #[test_case(None, "max", Some("max") ; "undeclared_level")]
+    #[test_case(None, "8192", None ; "undeclared_budget")]
+    fn a_held_setting_takes_effect_as_one_row(
+        levels: Option<Value>,
+        held: &str,
+        name: Option<&str>,
+    ) {
+        let levels = levels.map(declared);
+        let rows = ThinkingRow::offered(levels.as_ref());
+        let row = ThinkingRow::effective(&rows, held.parse().unwrap(), levels.as_ref());
+        assert_eq!(row.map(|row| row.name), name);
     }
 
     #[test]

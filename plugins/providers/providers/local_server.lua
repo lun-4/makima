@@ -9,7 +9,8 @@
 --   `default_host` (offered at login).
 --   `cloud_url`: the base URL used with a key but no host.
 --   `defaults`: descriptor fields every model starts from.
---   `local_thinking`: Chat requests carry the local thinking fields.
+--   `thinking`: the dialect of Chat requests, which then carry the local
+--   thinking fields.
 --   `list_models(ctx, client)`: the discovered descriptors, sorted by id.
 --   `notes`: Markdown for the providers reference page.
 
@@ -77,19 +78,29 @@ function M.client(ctx, def, config)
   return client
 end
 
+-- How {def}'s server takes thinking over the protocol {config} asks for.
+local function dialect(def, config)
+  return config.protocol == RESPONSES_PROTOCOL and thinking.dialects.standard or def.thinking
+end
+
+local function describe(def, config, info)
+  local served = table.clone(def)
+  served.thinking = dialect(def, config)
+  return compat.describe(served, info)
+end
+
 -- Streams {request} through {client} (`base` and `headers(extra)`), with
 -- the Responses API when {config} asks for it. {fields} are the model's
 -- local thinking fields, if it declares any.
 function M.stream(def, client, config, ctx, request, emit, fields)
   local max = thinking.max_budget(request.model)
   if config.protocol == RESPONSES_PROTOCOL then
-    local body =
-      responses.build_request(request, responses.reasoning(request.thinking, thinking.dialects.standard, max))
+    local body = responses.build_request(request, responses.reasoning(request.thinking, dialect(def, config), max))
     body.return_progress = true
     return responses.post_stream(ctx, client.base .. RESPONSES_PATH, client.headers(), body, emit)
   end
   local body = chat.build_request(request, { max_tokens_field = MAX_TOKENS_FIELD, include_stream_usage = true })
-  if def.local_thinking then
+  if def.thinking then
     thinking.apply_local(body, request.thinking, fields, max)
   end
   return http.post_stream(ctx, client.base .. CHAT_PATH, client.headers(), body, chat.stream, emit)
@@ -127,7 +138,7 @@ function M.provider(def)
     end
     local out = {}
     for i, row in ipairs(rows) do
-      out[i] = compat.describe(def, row)
+      out[i] = describe(def, config, row)
     end
     return out
   end
@@ -148,7 +159,7 @@ function M.provider(def)
         return client.pool.rotate()
       end
     end
-    return instance, compat.describe(def, info)
+    return instance, describe(def, config, info)
   end
 
   return spec

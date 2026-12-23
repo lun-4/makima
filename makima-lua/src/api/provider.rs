@@ -250,12 +250,21 @@ fn spec_error(message: impl fmt::Display) -> mlua::Error {
 ///   `context_window`, `max_output_tokens`, `pricing`, `pricing_schedule`
 ///   (`{ windows = { { start, end } }, weekdays_only?, multiplier }`, whole
 ///   UTC hours that scale `pricing` by `multiplier`), `supports_thinking`,
-///   `requires_thinking`, `supports_vision`, `supports_fast`,
-///   `supports_tool_examples`, `tier`, `free` (offered at no charge, marked
-///   in the model picker) and `provider_data`. The first descriptor with a
-///   tier is that tier's default. `supports_fast` may be `"pending"` while
-///   the provider cannot tell before its discovery answers: a saved or typed
-///   `/fast` then waits for the model prepared after discovery.
+///   `requires_thinking`, `thinking_levels`, `supports_vision`,
+///   `supports_fast`, `supports_tool_examples`, `tier`, `free` (offered at no
+///   charge, marked in the model picker) and `provider_data`. The first
+///   descriptor with a tier is that tier's default. `supports_fast` may be
+///   `"pending"` while the provider cannot tell before its discovery answers:
+///   a saved or typed `/fast` then waits for the model prepared after
+///   discovery.
+///   `thinking_levels` says what `stream` sends for each thinking setting:
+///   `off`, `adaptive`, `minimal`, `low`, `medium`, `high`, `xhigh` and
+///   `max`, every one required, each `"off"`, `"adaptive"` (the request
+///   leaves the level to the model), a level or a token count. Its
+///   `max_budget` caps a token budget the user types, or is what the budget
+///   is ranked against where levels go out by name; without it a budget goes
+///   out as typed. Frontends offer the settings that go out as themselves or
+///   as a token count, and every setting without `thinking_levels`.
 ///   `prepare` (function) Required. `prepare(ctx, model, config)` returns an
 ///   instance for one model descriptor, optionally followed by an adjusted
 ///   descriptor with the same id, or nil plus an error. `config` is the

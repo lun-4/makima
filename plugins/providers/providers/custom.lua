@@ -37,6 +37,8 @@ local MODEL_FIELDS = {
   "supports_vision",
 }
 local PRICING_FIELDS = { "input", "output", "cache_write", "cache_read" }
+local CHAT_DIALECT = { supported = { "minimal", "low", "medium", "high" }, adaptive = "medium", off = thinking.OFF }
+local RESPONSES_DIALECT = thinking.dialects.standard
 local THINKING_MODES = { "off", "adaptive", table.unpack(thinking.LEVELS) }
 local BAD_THINKING_FIELDS = "%s/%s: thinking_fields must be a table, with a table under each key and only these keys: "
   .. table.concat(THINKING_MODES, ", ")
@@ -101,24 +103,26 @@ local function thinking_fields(model)
   return model.provider_data and model.provider_data.thinking_fields
 end
 
+local function chat_dialect(model)
+  local fields = thinking_fields(model)
+  return type(fields) == "table" and thinking.fields_dialect(fields) or CHAT_DIALECT
+end
+
 local function chat_stream(client, model, ctx, request, emit)
   local body = chat.build_request(request, { max_tokens_field = "max_tokens", include_stream_usage = true })
   local max = thinking.max_budget(request.model)
   local fields = thinking_fields(model)
   if fields then
     thinking.merge(body, thinking.fragment(request.thinking, fields, max) or {})
-  elseif request.thinking.kind == "off" then
-    body.thinking = { type = "disabled" }
-    body.reasoning_effort = thinking.OFF
   else
-    body.reasoning_effort = thinking.effort(request.thinking, thinking.dialects.standard, max)
+    body.thinking = request.thinking.kind == "off" and { type = "disabled" } or nil
+    body.reasoning_effort = thinking.effort(request.thinking, CHAT_DIALECT, max)
   end
   return http.post_stream(ctx, client.base .. CHAT_PATH, client.headers(), body, chat.stream, emit)
 end
 
 local function responses_stream(client, _, ctx, request, emit)
-  local reasoning =
-    responses.reasoning(request.thinking, thinking.dialects.standard, thinking.max_budget(request.model))
+  local reasoning = responses.reasoning(request.thinking, RESPONSES_DIALECT, thinking.max_budget(request.model))
   local body = responses.build_request(request, reasoning)
   return responses.post_stream(ctx, client.base .. RESPONSES_PATH, client.headers(), body, emit)
 end
@@ -126,10 +130,11 @@ end
 local OPENAI_DEFAULTS = { context_window = 200000, max_output_tokens = 100000 }
 local OPENAI_LIST_MODELS = compat.list_models({})
 
-local function openai_protocol(stream)
+local function openai_protocol(stream, dialect)
   return {
     base_url = openai.def.base_url,
     defaults = OPENAI_DEFAULTS,
+    thinking = dialect,
     stream = stream,
     list_models = OPENAI_LIST_MODELS,
   }
@@ -138,14 +143,20 @@ end
 -- A protocol served by the route to built-in provider {id}.
 local function routed_protocol(id, defaults)
   local route = routes.ROUTES[id]
-  return { base_url = route.def.base_url, defaults = defaults, stream = route.stream, list_models = route.list_models }
+  return {
+    base_url = route.def.base_url,
+    defaults = defaults,
+    thinking = route.def.thinking,
+    stream = route.stream,
+    list_models = route.list_models,
+  }
 end
 
 -- Each protocol's default base URL, limits for models nothing describes,
--- stream and listing.
+-- thinking dialect (see `openai_compat.lua`), stream and listing.
 M.PROTOCOLS = {
-  openai = openai_protocol(chat_stream),
-  ["openai-responses"] = openai_protocol(responses_stream),
+  openai = openai_protocol(chat_stream, chat_dialect),
+  ["openai-responses"] = openai_protocol(responses_stream, RESPONSES_DIALECT),
   anthropic = routed_protocol(
     "anthropic",
     { context_window = anthropic.CONTEXT_WINDOW, max_output_tokens = anthropic.MAX_OUTPUT_TOKENS }
@@ -237,13 +248,15 @@ function M.merge(declared, rows)
 end
 
 -- {info} with the declared fields over it and the protocol's limits under
--- it. Thinking counts as supported unless something says otherwise.
+-- it, plus its thinking levels. Thinking counts as supported unless something
+-- says otherwise.
 function M.describe(protocol, section, info)
   local out = table.clone(protocol.defaults)
   out.supports_thinking = true
   for key, value in pairs(over(info, declared_models(section))) do
     out[key] = value
   end
+  out.thinking_levels = compat.thinking_levels(protocol, out)
   return out
 end
 

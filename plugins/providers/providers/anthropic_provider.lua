@@ -90,6 +90,7 @@ M.def = {
       pricing = pricing(15.00, 75.00, 18.75, 1.50),
     },
   },
+  thinking = codec.dialect,
   -- A `-1m` id is its base row with the long context window.
   adjust = function(model)
     if select(2, codec.strip_long_context(model.id)) then

@@ -137,12 +137,12 @@ M.def = {
     supports_vision = false,
   },
   list_models = M.list_models,
+  thinking = thinking.dialects.prefer_high,
   encode = function(body, request, model)
     -- Requesty only adds Anthropic cache breakpoints when asked.
     body.requesty = { auto_cache = true }
     if model.supports_thinking then
-      body.reasoning_effort =
-        thinking.effort(request.thinking, thinking.dialects.prefer_high, thinking.max_budget(request.model))
+      body.reasoning_effort = compat.effort(M.def, request, model)
     end
     return { ["HTTP-Referer"] = REFERER, ["X-Title"] = APP_TITLE }
   end,

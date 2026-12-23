@@ -455,6 +455,7 @@ t.case("args_name_the_session_and_thinking", function()
   t.has(args({ model = "haiku", persist = true }), "--thinking=adaptive --thinking-display=summarized --model=haiku")
   t.has(args({ thinking = { kind = "off" } }), "--thinking=disabled --no-session-persistence")
   t.has(args({ thinking = { kind = "budget", tokens = 2048 } }), "--max-thinking-tokens=2048")
+  t.has(args({ thinking = { kind = "budget", tokens = 1 } }), "--max-thinking-tokens=1024")
   t.has(args({ session = { resume = SESSION } }), "--resume=" .. SESSION)
   t.has(
     args({ session = { fork = SESSION, at = "u1" } }),
@@ -1105,6 +1106,7 @@ t.case("aliases_are_named_by_the_model_they_resolve_to", function()
       tier = "strong",
       context_window = anthropic.CONTEXT_WINDOW,
       supports_thinking = true,
+      thinking_levels = claude_agent.MODELS[1].thinking_levels,
       supports_vision = true,
     }
   )
@@ -1217,6 +1219,7 @@ t.case("an_id_discovery_no_longer_lists_is_described_at_prepare", function()
     id = "claude-opus-5-5",
     context_window = anthropic.CONTEXT_WINDOW,
     supports_thinking = true,
+    thinking_levels = claude_agent.MODELS[1].thinking_levels,
     supports_vision = true,
   })
   t.eq(claude_agent.undescribed({ id = "claude-opus-5-5[1m]" }).context_window, anthropic.LONG_CONTEXT_WINDOW)

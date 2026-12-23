@@ -91,9 +91,19 @@ local function row(id, tier, pricing, context_window, max_output_tokens, free)
   }
 end
 
+local function has_prefix(id, prefix)
+  return id:sub(1, #prefix) == prefix
+end
+
 -- The public fallback roster, until `/v1/models` answers.
 M.def = {
   id = M.ID,
+  thinking = function(model)
+    if has_prefix(model.id, ANTHROPIC_PREFIX) then
+      return anthropic.dialect(model)
+    end
+    return has_prefix(model.id, OPENAI_PREFIX) and OPENAI_DIALECT or CHAT_DIALECT
+  end,
   models = {
     row("anthropic/claude-opus-5-5", "strong", price(4, 20, 5, 0.2), 1000000, 128000),
     row("openai/gpt-6.2-sol", "medium", price(2, 10, 2.5, 0.1), 1050000, 128000),
@@ -436,8 +446,8 @@ end
 local function stream(state, ctx, request, emit)
   local id = request.model.id
   local extra = request.session_id and { [M.SESSION_HEADER] = request.session_id } or nil
-  local max = thinking.max_budget(request.model)
-  if id:sub(1, #ANTHROPIC_PREFIX) == ANTHROPIC_PREFIX then
+  local dialect, max = M.def.thinking(request.model), thinking.max_budget(request.model)
+  if has_prefix(id, ANTHROPIC_PREFIX) then
     local body = anthropic.build_request(request)
     return authorized(ctx, state, function()
       local out = headers(state, anthropic.headers(extra))
@@ -445,14 +455,14 @@ local function stream(state, ctx, request, emit)
       return http.post_stream(ctx, state.base .. MESSAGES_PATH, out, body, anthropic.stream, emit)
     end)
   end
-  if id:sub(1, #OPENAI_PREFIX) == OPENAI_PREFIX then
-    local body = responses.build_request(request, responses.reasoning(request.thinking, OPENAI_DIALECT, max))
+  if has_prefix(id, OPENAI_PREFIX) then
+    local body = responses.build_request(request, responses.reasoning(request.thinking, dialect, max))
     return authorized(ctx, state, function()
       return responses.post_stream(ctx, state.base .. RESPONSES_PATH, headers(state, extra), body, emit)
     end)
   end
   local body = chat.build_request(request, { max_tokens_field = "max_tokens", include_stream_usage = true })
-  body.reasoning_effort = thinking.effort(request.thinking, CHAT_DIALECT, max)
+  body.reasoning_effort = thinking.effort(request.thinking, dialect, max)
   return authorized(ctx, state, function()
     return http.post_stream(ctx, state.base .. CHAT_PATH, headers(state, extra), body, chat.stream, emit)
   end)

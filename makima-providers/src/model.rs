@@ -10,6 +10,7 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use makima_domain::{
     Effort, ModelId, ModelSelection, ModelSettings, StoredTokenUsage, ThinkingConfig,
+    ThinkingLevels,
 };
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -66,6 +67,8 @@ pub struct ModelInfo {
     pub supports_thinking: Option<bool>,
     #[serde(default)]
     pub requires_thinking: Option<bool>,
+    #[serde(default)]
+    pub thinking_levels: Option<ThinkingLevels>,
     #[serde(default)]
     pub supports_vision: Option<bool>,
     /// `true`, `false`, or `"pending"` while the provider cannot tell yet.
@@ -218,6 +221,22 @@ impl ThinkingSupport {
     }
 }
 
+/// {declared} with what [`Model::reconcile`] does first: every setting is off on
+/// a model that does not think, and off is minimal effort on one that must.
+fn thinking_levels(
+    support: Option<ThinkingSupport>,
+    declared: Option<ThinkingLevels>,
+) -> Option<ThinkingLevels> {
+    match support {
+        Some(ThinkingSupport::No) => Some(ThinkingLevels::default()),
+        Some(ThinkingSupport::Required) => declared.map(|levels| ThinkingLevels {
+            off: levels.minimal,
+            ..levels
+        }),
+        Some(ThinkingSupport::Yes) | None => declared,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FastSupport {
     /// The provider learns it from discovery, which has not answered yet.
@@ -278,6 +297,9 @@ pub struct Model {
     /// for a request; a saved level waits for discovery.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_support: Option<ThinkingSupport>,
+    /// `None` when the provider does not say what it sends for each setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_levels: Option<ThinkingLevels>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vision: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -303,14 +325,16 @@ impl Model {
     /// unsupported.
     pub fn from_info(provider: &str, info: &ModelInfo, tiers: &ModelTiers) -> Self {
         let id = ModelId::new(provider, info.id.as_str());
+        let thinking_support = ThinkingSupport::from_flags(
+            info.supports_thinking,
+            info.requires_thinking == Some(true),
+        );
         Self {
             tier: tiers.tier_for(&id, info.tier),
             id,
             tool_examples: info.supports_tool_examples,
-            thinking_support: ThinkingSupport::from_flags(
-                info.supports_thinking,
-                info.requires_thinking == Some(true),
-            ),
+            thinking_support,
+            thinking_levels: thinking_levels(thinking_support, info.thinking_levels.clone()),
             vision: info.supports_vision,
             fast_support: info.supports_fast,
             pricing: info.pricing.clone().unwrap_or_default(),
@@ -945,5 +969,35 @@ mod tests {
         assert_eq!(model.supports_thinking(), None);
         model.thinking_support = Some(ThinkingSupport::No);
         assert_eq!(model.supports_thinking(), Some(false));
+    }
+
+    /// The levels a model reports hold for what the host sends, so they count
+    /// the settings it changes before the provider sees them.
+    #[test_case(Some(true), false, ThinkingConfig::Off, ThinkingConfig::Off ; "off_on_a_model_that_can_turn_off")]
+    #[test_case(Some(true), true, ThinkingConfig::Off, ThinkingConfig::Effort(Effort::Low) ; "off_on_a_model_that_must_think")]
+    #[test_case(Some(false), false, ThinkingConfig::Effort(Effort::Max), ThinkingConfig::Off ; "a_level_on_a_model_that_does_not_think")]
+    #[test_case(None, false, ThinkingConfig::Effort(Effort::Max), ThinkingConfig::Effort(Effort::High) ; "a_level_before_the_descriptor_answers")]
+    fn thinking_levels_count_what_the_host_changes(
+        supports_thinking: Option<bool>,
+        requires_thinking: bool,
+        setting: ThinkingConfig,
+        sent: ThinkingConfig,
+    ) {
+        let low = ThinkingConfig::Effort(Effort::Low);
+        let high = ThinkingConfig::Effort(Effort::High);
+        let info = ModelInfo {
+            supports_thinking,
+            requires_thinking: Some(requires_thinking),
+            thinking_levels: Some(ThinkingLevels {
+                minimal: low,
+                low,
+                high,
+                max: high,
+                ..ThinkingLevels::default()
+            }),
+            ..ModelInfo::id_only("m".into())
+        };
+        let model = Model::from_info("p", &info, &ModelTiers::default());
+        assert_eq!(model.thinking_levels.unwrap().sends(setting), sent);
     }
 }
