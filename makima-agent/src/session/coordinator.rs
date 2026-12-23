@@ -46,7 +46,7 @@ use crate::session::options::{
     SessionOptionCategory, SessionOptionDefinition, SessionOptionError, SessionOptionOwner,
     SessionOptionValue, SessionOptions, SessionOptionsCandidate, SessionOptionsReservation,
     SessionOptionsSnapshot, SessionOptionsSubscription, THINKING_OPTION_ID, WORKFLOW_OPTION_ID,
-    YOLO_OPTION_ID,
+    YOLO_OPTION_ID, thinking_values,
 };
 use crate::{AgentActorHandle, SessionMailbox};
 
@@ -530,6 +530,7 @@ fn actor_options(
         .prepare_actor_config(
             &config.model.id,
             boolean(config.fast),
+            config.model.thinking_levels.as_ref(),
             &config.thinking.to_string(),
             boolean(config.workflow),
         )?
@@ -2731,22 +2732,16 @@ fn workflow_definition(workflow: bool) -> SessionOptionDefinition {
 }
 
 fn thinking_definition(thinking: ThinkingConfig) -> SessionOptionDefinition {
+    let thinking = thinking.to_string();
     SessionOptionDefinition {
         id: Arc::from(THINKING_OPTION_ID),
         owner: SessionOptionOwner::Builtin,
         name: Arc::from("Thinking"),
         description: Arc::from("Reasoning effort used for future requests"),
         category: SessionOptionCategory::Mode,
-        values: ThinkingConfig::options()
-            .iter()
-            .map(|value| SessionOptionValue {
-                value: Arc::from(*value),
-                name: Arc::from(*value),
-            })
-            .collect::<Vec<_>>()
-            .into(),
+        values: thinking_values(None, &thinking),
         free_value: Some(FreeValueDomain::ThinkingSetting),
-        initial_value: Arc::from(thinking.to_string()),
+        initial_value: Arc::from(thinking),
         persistent: true,
     }
 }

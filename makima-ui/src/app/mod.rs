@@ -96,6 +96,7 @@ use makima_commands::{
 use makima_config::project::{self, GatedFile, TrustQuestion};
 use makima_config::{ToolKey, UiConfig};
 use makima_domain::ModelPolicy;
+use makima_domain::ThinkingRow;
 use makima_domain::add_cost;
 use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
 use makima_lua::orchestration::PinnedCommandTarget;
@@ -108,7 +109,7 @@ use makima_lua::{
 use makima_providers::Model;
 use makima_providers::{
     ContentBlock, Message, ModelCapabilities, ModelId, ModelSelectionPatch, ModelSettingsPatch,
-    ProviderRegistry, ThinkingConfig, format_tokens,
+    ProviderRegistry, format_tokens,
 };
 use makima_storage::StateDir;
 use makima_storage::input_history::InputHistory;
@@ -1839,19 +1840,21 @@ impl App {
             self.menu.close();
             return;
         }
-        let current = self.displayed_config(self.active_chat).options().thinking;
-        let items = ThinkingConfig::options()
+        let config = self.displayed_config(self.active_chat);
+        let held = config.options().thinking;
+        let levels = config.thinking_levels();
+        let rows = ThinkingRow::offered(levels);
+        let effective = ThinkingRow::effective(&rows, held, levels);
+        let items = rows
             .iter()
-            .filter_map(|option| {
-                option
-                    .parse::<ThinkingConfig>()
-                    .ok()
-                    .map(|thinking| (*option, thinking))
-            })
-            .map(|(label, thinking)| MenuItem {
-                current: thinking == current,
-                label: label.to_string(),
-                action: MenuAction::Thinking(thinking),
+            .map(|row| {
+                let current = effective == Some(row);
+                MenuItem {
+                    label: row.to_string(),
+                    current,
+                    // Confirming keeps a held setting the model lacks.
+                    action: MenuAction::Thinking(if current { held } else { row.setting }),
+                }
             })
             .collect();
         self.menu.open(MenuKind::Thinking, anchor, items);

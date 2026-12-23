@@ -12,7 +12,7 @@ use crate::test_util::HANG_GUARD;
 use crate::test_util::MockBackend;
 use crate::tools::{LocalTools, NullProvider, ToolRegistry};
 use crate::{AgentInput, AgentMode, ModeRegistry, RunSettings, TurnContext};
-use makima_domain::{ModelSelectionPatch, ModelSettingsPatch};
+use makima_domain::{ModelSelectionPatch, ModelSettingsPatch, ThinkingLevels};
 use makima_providers::Effort;
 use makima_providers::PreparedProvider;
 use makima_providers::model::FastSupport;
@@ -49,6 +49,7 @@ fn test_model(spec: &str) -> Model {
     }
     if spec != CAPABLE_MODEL && spec != FAST_TIER_TARGET {
         model.thinking_support = Some(ThinkingSupport::No);
+        model.thinking_levels = Some(ThinkingLevels::default());
     }
     model
 }
@@ -3069,6 +3070,13 @@ fn model_change_clamps_unsupported_settings(
             assert!(!settings.fast);
         } else {
             assert_eq!(settings.thinking, ThinkingConfig::Off);
+            assert!(
+                value(id)
+                    .definition
+                    .values
+                    .iter()
+                    .all(|value| value.value.as_ref() == THINKING_OFF)
+            );
         }
         coordinator.close().await.unwrap();
     });

@@ -97,6 +97,7 @@ fn open_with_draft(event_loop: &mut EventLoop<'_>, current: &str, draft: ModelSe
         current_selection(current),
         ModelCapabilities {
             thinking: ThinkingSupport::Yes,
+            thinking_levels: None,
             fast: true,
         },
         &draft,

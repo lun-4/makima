@@ -321,14 +321,14 @@ impl CommandCompletion for ModelArgSource {
                 None => current,
             };
             for option in candidates {
-                let supported = match capabilities {
-                    Some(capabilities) => capabilities.supports(option),
-                    None => unconstrained,
+                let presets = match &capabilities {
+                    Some(capabilities) if capabilities.supports(option) => {
+                        capabilities.presets(option)
+                    }
+                    None if unconstrained => option.presets().to_vec(),
+                    _ => continue,
                 };
-                if !supported {
-                    continue;
-                }
-                items.extend(option.presets().iter().map(|value| {
+                items.extend(presets.into_iter().map(|value| {
                     let insertion: Arc<str> = Arc::from(format!("{}={value}", option.key()));
                     CompletionItem {
                         label: Arc::clone(&insertion),
@@ -491,7 +491,7 @@ mod tests {
     use std::future::Future;
     use std::pin::Pin;
 
-    use crate::model_capabilities::test_support::{ALL_OPTIONS, THINKING_ONLY, seeded};
+    use crate::model_capabilities::test_support::{ALL_OPTIONS, THINKING_ONLY, high_only, seeded};
     use crate::model_id;
 
     const THINKING_ONLY_MODEL: &str = "zai/glm-5";
@@ -707,7 +707,7 @@ mod tests {
                 seeded(
                     &[
                         ("openai/gpt-5", ALL_OPTIONS),
-                        (THINKING_ONLY_MODEL, THINKING_ONLY),
+                        (THINKING_ONLY_MODEL, high_only()),
                     ],
                     &[],
                 ),
@@ -828,16 +828,9 @@ mod tests {
                 "policy-filtered spec leaked for {arguments:?}"
             );
         }
-        // Named thinking-only model must not offer fast presets.
+        // A named thinking-only model offers its own levels and no fast presets.
         let named = complete_insertions(&session_b, "zai/glm-5 ", "", 0);
-        assert!(
-            !named.iter().any(|item| item.starts_with("fast=")),
-            "{named:?}"
-        );
-        assert!(
-            named.iter().any(|item| item.starts_with("thinking=")),
-            "{named:?}"
-        );
+        assert_eq!(named, ["thinking=high", "thinking=off"]);
     }
 
     #[test]

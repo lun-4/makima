@@ -2,6 +2,8 @@ use super::*;
 use crate::components::menu::MenuKind;
 use crate::components::split_layout::MIN_CHAT_ROWS;
 use makima_agent::SpanStyle;
+use makima_agent::actor::{ConfigChange, ConfigPatch};
+use makima_domain::ThinkingLevels;
 use makima_lua::test_support::{
     BarWriterHandle, RequestProbe, bar_writer_pair, probed_event_handle,
 };
@@ -300,6 +302,38 @@ fn bar_action_opens_anchored_menu(action: BuiltinAction, kind: MenuKind) {
         (anchor.x, anchor.bottom()),
         "below the item"
     );
+}
+
+#[test]
+fn thinking_menu_offers_the_levels_of_the_model_and_keeps_the_held_one() {
+    let high = ThinkingConfig::Effort(Effort::High);
+    let held = ThinkingConfig::Effort(Effort::Max);
+    let mut model = test_model();
+    model.thinking_levels = Some(ThinkingLevels {
+        low: ThinkingConfig::Budget(6_400),
+        high,
+        max: high,
+        ..ThinkingLevels::default()
+    });
+    let mut app = app_without_splash();
+    commit_root_model(&app, model);
+    commit_config(
+        &root_actor(&app),
+        ConfigChange::Patch(ConfigPatch {
+            thinking: Some(held),
+            ..Default::default()
+        }),
+    );
+
+    app.run_anchored_builtin(BuiltinAction::ThinkingMenu, None);
+    let screen = rendered_rows(&mut app, FRAME_WIDTH, FRAME_HEIGHT).join("\n");
+    assert!(screen.contains("low (6400 tokens)"), "{screen}");
+    assert!(!screen.contains("medium"), "{screen}");
+    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    assert!(matches!(
+        &actions[..],
+        [Action::SelectModel { selection, .. }] if selection.settings.thinking == Some(held)
+    ));
 }
 
 #[test_case(BuiltinAction::ModeMenu ; "mode")]
