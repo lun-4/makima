@@ -700,8 +700,11 @@ fn timed_out_bash_keeps_hooked_partial_output_offloaded() {
     assert!(!saved.contains(BASH_TIMEOUT_SENTINEL), "{saved}");
 }
 
+#[cfg(unix)]
 const HOOK_NEEDLE: &str = "needle-in-the-middle";
+#[cfg(unix)]
 const HOOK_FOUND: &str = "the hook found it";
+#[cfg(unix)]
 const HOOK_MISSED: &str = "the hook missed it";
 
 /// The limits apply to what an output hook returns, so the hook itself gets
