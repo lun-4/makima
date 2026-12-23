@@ -203,6 +203,13 @@ case("long_fragment_of_a_line_matches_across_spacing", function()
   eq(fr.replace(content, words, R, false), "start " .. R .. " end")
 end)
 
+-- By bytes, one character that takes three of them looks close enough.
+case("block_anchor_compares_characters_not_bytes", function()
+  local result, err = fr.replace("S\nb\nE\nS\na\nE", "S\nい\nE", R, false)
+  eq(result, nil)
+  eq(err, NO_MATCH)
+end)
+
 case("ambiguous_multiple_matches", function()
   local result, err = fr.replace("let x = 1;\nlet x = 1;", "let x = 1;", "x", false)
   eq(result, nil)
