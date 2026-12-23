@@ -629,19 +629,25 @@ fn quote_line(mut line: Line, width: usize, depth: usize) -> Vec<Line> {
 /// Where the row that starts at `start` ends, and where the next one starts. `None` if no text
 /// is left.
 ///
-/// Rows end at a space, which is on neither row. A word too long for any row is cut where a
-/// span starts, if the rest of it fits on a row, or else where the row is full.
+/// Rows end at a space, and the next one starts at the word after it, however many spaces are
+/// between them. A word too long for any row is cut where a span starts, if the rest of it fits
+/// on a row, or else where the row is full.
 fn row_end(spans: &[Span], start: Place, width: usize) -> Option<(Place, Place)> {
     let mut clusters = clusters_from(spans, start);
     let ((first_span, _), _, mut used) = clusters.next()?;
+    let text_end = (spans.len(), 0);
     let mut last_space = None;
     for ((i, at), cluster, columns) in clusters {
         if cluster == " " {
-            last_space = Some(((i, at), (i, at + 1)));
+            last_space = Some((i, at));
         }
         used += columns;
         if used > width {
-            return last_space.or_else(|| {
+            let break_at_space = last_space.map(|space| {
+                let next_word = clusters_from(spans, space).find(|(_, cluster, _)| *cluster != " ");
+                (space, next_word.map_or(text_end, |(place, ..)| place))
+            });
+            return break_at_space.or_else(|| {
                 let later_spans = (first_span + 1..=i).rev();
                 let cut = later_spans
                     .take_while(|&i| word_fits(&spans[i..], width))
@@ -651,8 +657,7 @@ fn row_end(spans: &[Span], start: Place, width: usize) -> Option<(Place, Place)>
             });
         }
     }
-    let end = (spans.len(), 0);
-    Some((end, end))
+    Some((text_end, text_end))
 }
 
 /// Whether the word that `spans` start with, which can go on over several of them, fits.
@@ -1535,7 +1540,9 @@ mod tests {
     #[test_case("path/`names` one", &["path/", "names", "one"]; "code_in_a_long_word")]
     #[test_case("path/`na`**mes** one", &["path/", "names", "one"]; "spans_in_a_long_word")]
     #[test_case("(`abcdefghijk`)", &["(abcdefg", "hijk)"]; "long_code_in_a_long_word")]
-    #[test_case("`abcdefgh ` ijklmnop", &["abcdefgh", "ijklmno", "p"]; "second_space_in_the_next_span")]
+    #[test_case("abcdefgh  ijklmnop", &["abcdefgh", "ijklmnop"]; "two_spaces")]
+    #[test_case("abcdefgh  **ijklmnop**", &["abcdefgh", "ijklmnop"]; "two_spaces_before_a_span")]
+    #[test_case("`abcdefgh ` ijklmnop", &["abcdefgh", "ijklmnop"]; "second_space_in_the_next_span")]
     #[test_case("one 1234\u{26a0}\u{fe0f}", &["one", "1234\u{26a0}\u{fe0f}"]; "emoji_presentation")]
     #[test_case("abcd\tefghijkl", &["abcd\tefgh", "ijkl"]; "tab")]
     fn text_wraps_between_words(text: &str, expected: &[&str]) {
