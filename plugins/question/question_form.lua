@@ -12,6 +12,9 @@ local DESC_SEP_WIDTH = 3
 local ARROW_PREFIX = "    → "
 local ARROW_PREFIX_W = 6
 local SEPARATOR_CHAR = "─"
+local TAB_SEPARATOR = "│"
+local ELLIPSIS = "…"
+local ELLIPSIS_WIDTH = 1
 local LABEL_MAX_RATIO = 0.5
 
 local MODE = {
@@ -348,33 +351,60 @@ local function handle_key(state, key)
   return state
 end
 
-local function render_tab_bar(state)
-  local spans, ranges = {}, {}
+-- Shows the {active} tab and the neighbours that fit in {width} with it, the
+-- next one first. An ellipsis stands in for the tabs hidden on each side.
+local function fit_tabs(tabs, ranges, active, width)
+  local function fits(from, to)
+    local ellipses = (from > 1 and ELLIPSIS_WIDTH or 0) + (to < #tabs and ELLIPSIS_WIDTH or 0)
+    return from >= 1 and to <= #tabs and ranges[to].last - ranges[from].first + 1 + ellipses <= width
+  end
+  local first, last = active, active
+  for _ = 1, #tabs do
+    last = fits(first, last + 1) and last + 1 or last
+    first = fits(first - 1, last) and first - 1 or first
+  end
+
+  local spans = {}
+  local shift = ranges[first].first - 1
+  if first > 1 then
+    spans[1] = { ELLIPSIS, "dim" }
+    shift = shift - ELLIPSIS_WIDTH
+  end
+  for i = first, last do
+    spans[#spans + 1] = tabs[i]
+    if i < #tabs then
+      spans[#spans + 1] = { i < last and TAB_SEPARATOR or ELLIPSIS, "dim" }
+    end
+    ranges[i].first = ranges[i].first - shift
+    ranges[i].last = ranges[i].last - shift
+  end
+  return spans, table.move(ranges, first, last, 1, {})
+end
+
+local function render_tab_bar(state, width)
+  local active = state.mode == MODE.CONFIRMING and #state.questions + 1 or state.tab
+  local tabs, ranges = {}, {}
   local col = 1
   for i, q in ipairs(state.questions) do
     local label = q.header ~= "" and q.header or ("Q" .. i)
     local answered = state.answers[i] and #state.answers[i] > 0
-    if i == state.tab and state.mode ~= MODE.CONFIRMING then
-      spans[#spans + 1] = { " " .. label .. " ", "active" }
+    if i == active then
+      -- The active tab is never hidden, so a label wider than the form is cut.
+      local max_cells = math.max(0, width - 2 * ELLIPSIS_WIDTH)
+      tabs[i] = { split_at(" " .. label .. " ", max_cells), "active" }
     elseif answered then
-      spans[#spans + 1] = { " " .. label .. " ✓ ", "success" }
+      tabs[i] = { " " .. label .. " ✓ ", "success" }
     else
-      spans[#spans + 1] = { " " .. label .. " ", "dim" }
+      tabs[i] = { " " .. label .. " ", "dim" }
     end
-    local cells = display_width(spans[#spans][1])
-    ranges[#ranges + 1] = { first = col, last = col + cells - 1, tab = i }
-    col = col + cells
-    spans[#spans + 1] = { "│", "dim" }
-    col = col + display_width("│")
+    local cells = display_width(tabs[i][1])
+    ranges[i] = { first = col, last = col + cells - 1, tab = i }
+    col = col + cells + display_width(TAB_SEPARATOR)
   end
   local confirm_label = " Review "
-  if state.mode == MODE.CONFIRMING then
-    spans[#spans + 1] = { confirm_label, "active" }
-  else
-    spans[#spans + 1] = { confirm_label, "dim" }
-  end
+  tabs[#tabs + 1] = { confirm_label, active > #state.questions and "active" or "dim" }
   ranges[#ranges + 1] = { first = col, last = col + display_width(confirm_label) - 1, review = true }
-  return spans, ranges
+  return fit_tabs(tabs, ranges, active, width)
 end
 
 local function separator_row(width)
@@ -468,7 +498,7 @@ local function render_selecting(state, width)
   local q = state.questions[state.tab]
 
   if has_confirm(state) then
-    local tabs, ranges = render_tab_bar(state)
+    local tabs, ranges = render_tab_bar(state, width)
     lines[#lines + 1] = tabs
     row_actions[1] = { tabs = ranges }
     lines[#lines + 1] = {}
@@ -578,7 +608,7 @@ end
 local function render_confirming(state, width)
   local lines = {}
   local row_actions = {}
-  local tabs, ranges = render_tab_bar(state)
+  local tabs, ranges = render_tab_bar(state, width)
   lines[#lines + 1] = tabs
   row_actions[1] = { tabs = ranges }
   lines[#lines + 1] = {}

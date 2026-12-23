@@ -233,6 +233,14 @@ local function line_width(line)
   return w
 end
 
+local function line_text(line)
+  local parts = {}
+  for _, span in ipairs(line) do
+    parts[#parts + 1] = span[1]
+  end
+  return table.concat(parts)
+end
+
 local function assert_all_within(lines, max_width, label)
   for i, line in ipairs(lines) do
     assert(line_width(line) <= max_width, label .. " line " .. i .. " exceeds width " .. max_width)
@@ -246,14 +254,6 @@ case("render_selecting_wraps_long_question_within_width", function()
 end)
 
 case("render_selecting_uses_radio_for_single_and_check_for_multiple", function()
-  local function line_text(line)
-    local parts = {}
-    for _, span in ipairs(line) do
-      parts[#parts + 1] = span[1]
-    end
-    return table.concat(parts)
-  end
-
   local function contains(lines, text)
     for _, line in ipairs(lines) do
       if line_text(line):find(text, 1, true) then
@@ -858,6 +858,91 @@ case("tabs_use_rendered_display_ranges_including_answer_marks", function()
   eq(state.tab, 1, "blank tab-bar space does nothing")
   click_form(state, 0, 2)
   eq(state.tab, 1, "chrome does nothing")
+end)
+
+local REVIEW = "Review"
+local HEADERS = {}
+for i = 1, 16 do
+  HEADERS[i] = i % 2 == 0 and "界面" .. i or "Topic " .. i
+end
+
+local function tabbed_form(headers)
+  local questions = {}
+  for i, header in ipairs(headers) do
+    questions[i] = { question = "?", header = header, multiple = false, options = { { label = "x" } } }
+  end
+  return QuestionForm._initial_state(questions)
+end
+
+local function tab_bar(state, width)
+  return QuestionForm._render(state, width).lines[1]
+end
+
+local function shown_tab(state)
+  return state.mode == MODE.CONFIRMING and REVIEW or state.questions[state.tab].header
+end
+
+case("tab_bar_keeps_the_active_tab_in_view_in_both_directions", function()
+  for _, width in ipairs({ 13, 14, 40, 81 }) do
+    local state = tabbed_form(HEADERS)
+    local function assert_active_in_view()
+      local bar = tab_bar(state, width)
+      assert(line_width(bar) <= width, line_text(bar) .. " exceeds width " .. width)
+      local active = find_span_with_text({ bar }, " " .. shown_tab(state) .. " ")
+      assert(active, shown_tab(state) .. " missing from " .. line_text(bar))
+      eq(active[2], "active", shown_tab(state) .. " at width " .. width)
+    end
+    for _, key in ipairs({ "enter", "left" }) do
+      for _ = 1, #HEADERS do
+        assert_active_in_view()
+        press(state, key)
+      end
+    end
+    assert_active_in_view()
+    eq(state.tab, 1, "the walk must come back to the first tab")
+  end
+end)
+
+case("tab_bar_puts_an_ellipsis_where_tabs_are_hidden", function()
+  for _, c in ipairs({
+    { headers = { "a", "b" }, tab = 1, width = 16, want = " a │ b │ Review " },
+    { headers = { "a", "b" }, tab = 1, width = 15, want = " a │ b …" },
+    { headers = { "a", "b" }, tab = 2, width = 15, want = "… b │ Review " },
+    { headers = { "a", "b" }, tab = 2, width = 12, want = " a │ b …" },
+    { headers = { "a", "b", "c" }, tab = 2, width = 11, want = "… b │ c …" },
+    { headers = { "a", "too wide" }, tab = 2, width = 8, want = "… too w…" },
+    { headers = { "a", "界界界界" }, tab = 2, width = 8, want = "… 界界…" },
+    { headers = { "a", "界界界界" }, tab = 2, width = 9, want = "… 界界界…" },
+  }) do
+    local state = tabbed_form(c.headers)
+    state.tab = c.tab
+    eq(line_text(tab_bar(state, c.width)), c.want, "tab " .. c.tab .. " at width " .. c.width)
+  end
+end)
+
+case("clicks_select_the_tab_drawn_under_them_after_scrolling", function()
+  local width = 40
+  for presses = 0, #HEADERS do
+    local function open()
+      local state = tabbed_form(HEADERS)
+      for _ = 1, presses do
+        press(state, "right")
+      end
+      return state
+    end
+    local active = shown_tab(open())
+    local drawn = {}
+    for _, span in ipairs(tab_bar(open(), width)) do
+      for _ = 1, makima.ui.display_width(span[1]) do
+        drawn[#drawn + 1] = span[1]:match("^ (.*) $") or active
+      end
+    end
+    for col = 1, width do
+      local state = open()
+      click_form(state, 1, col, width)
+      eq(shown_tab(state), drawn[col] or active, "column " .. col .. " while on " .. active)
+    end
+  end
 end)
 
 case("every_wrapped_option_row_selects_the_option_not_the_custom_editor", function()
