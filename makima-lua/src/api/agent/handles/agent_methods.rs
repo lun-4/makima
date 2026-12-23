@@ -53,6 +53,7 @@ use crate::api::env::host_state_dir;
 use crate::api::session_option::{ensure_validation_not_in_progress, validate_option_value};
 use crate::api::util::convert::{json_to_lua, messages_from_lua};
 use crate::api::util::ctx::{AgentContext, LuaCtx};
+use crate::api::util::image::LuaImage;
 use crate::api::util::lua_serde::{LuaJson, from_lua, from_lua_serde, into_lua_serde, to_lua};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::api::util::selection::selection_from_lua;
@@ -151,6 +152,8 @@ struct SendOptions {
     when: Option<SendWhen>,
     existing_only: Option<bool>,
     after_turn: Option<TurnId>,
+    #[serde(default)]
+    images: Vec<LuaImage>,
 }
 
 #[derive(Deserialize)]
@@ -803,8 +806,10 @@ async fn agent_replace_history(
 }
 
 /// Spawn a child, like `spawn`, that continues this agent's conversation on a
-/// copy of its history (`Agent:history` rules for {ctx}), with dangling tool
-/// calls closed on the copy only. Its requests send this agent's system
+/// copy of its history, with dangling tool calls closed on the copy only. The
+/// copy holds what `Agent:history` returns for {ctx}, and with a trusted ctx
+/// (command, keymap, autocmd) also what a running turn has added so far, which
+/// leaves out a reply still streaming. Its requests send this agent's system
 /// prompt, tools, model and options verbatim: the ones of its last request
 /// when they are still what its next turn would send and that request's
 /// messages still begin the copy, so the provider can reuse its cache;
@@ -845,7 +850,9 @@ async fn agent_fork(
     try_pair!(validate_plugin_effect(&lua));
     let (_, parent) = try_pair!(context_graph(&lua, &ctx));
     try_pair!(scope(&lua, &ctx, parent));
-    let live = active.filter(|active| active.agent_id() == this.id);
+    let live = active
+        .as_ref()
+        .is_none_or(|active| active.agent_id() == this.id);
     let snapshot = compacting(&ctx, this.id).cloned();
     let owner = ctx
         .trusted(&lua)
@@ -868,7 +875,10 @@ async fn agent_fork(
                 )
                 .await
         ),
-        None => try_pair!(agent.manager.fork_seed(agent.id, live).await),
+        None => {
+            let turn = active.filter(|_| live);
+            try_pair!(agent.manager.fork_seed(agent.id, live, turn).await)
+        }
     };
     let source = agent.manager.reference(agent.id);
     let session = try_pair!(build_fork(&lua, &context, &source, seed, temporary).await);
@@ -895,7 +905,7 @@ fn admit(
     lua: &Lua,
     agent: &LuaAgent,
     ctx: &LuaCtx,
-    message: String,
+    input: AgentInput,
     admission: TurnAdmissionOptions,
 ) -> Result<LuaAgentTurn, String> {
     authorize(lua, ctx, agent)?;
@@ -905,12 +915,6 @@ fn admit(
         .map_err(|error| error.to_string())?
         .effective_config()
         .ok_or(AgentApiError::AgentConfigUnavailable)?;
-    let input = AgentInput {
-        message,
-        images: Vec::new(),
-        preamble: Vec::new(),
-        prompt: None,
-    };
     let provenance = if let Ok(trusted) = ctx.trusted(lua) {
         TurnProvenance {
             origin: TurnOrigin::Plugin,
@@ -948,7 +952,7 @@ fn admit(
 
 impl SendOptions {
     /// A malformed combination is a programmer error.
-    fn admission(self) -> mlua::Result<TurnAdmissionOptions> {
+    fn admission(&self) -> mlua::Result<TurnAdmissionOptions> {
         let when = match self.when {
             Some(SendWhen::Idle) => SubmitWhen::Idle,
             Some(SendWhen::Join) => SubmitWhen::Join,
@@ -986,8 +990,8 @@ impl SendOptions {
 /// `mcp_unavailable`, or `tool_completion_pending` while earlier writes settle.
 /// A failed reactivation admits no turn.
 /// @param ctx LuaCtx Invocation context.
-/// @param message string User message (text only).
-/// @param opts table Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest terminal turn, including failure or cancellation.
+/// @param message string User message text.
+/// @param opts table Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest terminal turn, including failure or cancellation. `images` is a list of `{ media_type, data }` images to send with the text, `data` in base64.
 /// @return (AgentTurn?, string?) Exact-turn ticket, or an admission error. Bounded inbox rejection does not cancel accepted work.
 #[lua_fn(name = "send")]
 async fn agent_send(
@@ -1000,12 +1004,19 @@ async fn agent_send(
     let options = opts.admission()?;
     compaction_guard(&ctx, Some(this.id))?;
     try_pair!(authorize(&lua, &ctx, &this));
+    let images = try_pair!(
+        opts.images
+            .into_iter()
+            .map(LuaImage::into_source)
+            .collect::<Result<_, _>>()
+    );
     let agent = (*this).clone();
     drop(this);
     let context = (*ctx).clone();
     drop(ctx);
     try_pair!(ensure_agent_resident(&lua, &context, &agent).await);
-    let turn = try_pair!(admit(&lua, &agent, &context, message, options));
+    let input = AgentInput::new(message, images);
+    let turn = try_pair!(admit(&lua, &agent, &context, input, options));
     let turn = lua.create_userdata(turn)?;
     raise_cancelled_as_table(&lua, &turn)?;
     Ok((Some(turn), None))

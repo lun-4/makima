@@ -150,6 +150,25 @@ fn ticket_result(
     }
 }
 
+/// Read the reply's text without waiting, as far as it has streamed. Once the
+/// turn settles this is the result's `text`.
+/// @param ctx LuaCtx Invocation context.
+/// @return (string?, string?) The text, empty before the first word arrives, or nil and an error.
+#[lua_fn(name = "text")]
+fn ticket_text(
+    lua: &Lua,
+    this: &LuaAgentTurn,
+    ctx: UserDataRef<LuaCtx>,
+) -> mlua::Result<Pair<String>> {
+    compaction_guard(&ctx, None)?;
+    try_pair!(observe(lua, &ctx, &this.agent));
+    let ticket = try_pair!(this.current_ticket(lua));
+    Ok((
+        Some(ticket.map(|ticket| ticket.text()).unwrap_or_default()),
+        None,
+    ))
+}
+
 /// A wait in the parent's own turn hands the result to its model, which makes
 /// the queued delivery redundant. Plain result reads leave the delivery alone.
 fn withdraw_delivery(active: Option<&CurrentManagedTurn>, turn_id: TurnId) {
@@ -402,7 +421,7 @@ lua_class! {
     /// origin contains kind ("user", "plugin", or "internal"), plugin?,
     /// plugin_generation?, source_agent?, source_turn?. It conveys provenance only.
     "makima.agent.AgentTurn" => LuaAgentTurn, TURN_DOCS [
-        turn_id, turn_agent_id, ticket_result, ticket_wait, ticket_cancel,
+        turn_id, turn_agent_id, ticket_result, ticket_text, ticket_wait, ticket_cancel,
     ]
 }
 

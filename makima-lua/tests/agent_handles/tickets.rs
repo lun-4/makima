@@ -1,4 +1,5 @@
 use super::*;
+use makima_agent::test_util::TINY_PNG;
 
 const SYSTEM: &str = "deterministic child system";
 
@@ -107,6 +108,29 @@ fn turn_wait_timeout_keeps_the_ticket_recoverable(timeout: u64) {
             .reply
             .send(support::canned_reply(SECOND_REPLY))
             .unwrap();
+        fixture.finish().await;
+    });
+}
+
+#[test_case::test_case("image/bmp", TINY_PNG, "unsupported image media_type"; "unsupported_media_type")]
+#[test_case::test_case("image/png", "!!!not base64!!!", "not valid base64"; "data_not_base64")]
+fn send_admits_no_turn_with_a_bad_image(media_type: &str, data: &str, expected: &str) {
+    smol::block_on(async {
+        let fixture = Fixture::start(
+            "bad_image",
+            &format!(
+                r#"
+            local child = assert(makima.agent.spawn(ctx, {{ inherit_provider = true, silent = true, tools = {{}} }}))
+            local turn, err = child:send(ctx, "what is this?", {{
+                when = "idle", images = {{ {{ media_type = "{media_type}", data = "{data}" }} }},
+            }})
+            assert(turn == nil and err:find("{expected}", 1, true), err)
+            local status = assert(child:status(ctx))
+            assert(status.queued == 0 and status.active_turn == nil)
+            assert(child:close(ctx))
+        "#
+            ),
+        );
         fixture.finish().await;
     });
 }

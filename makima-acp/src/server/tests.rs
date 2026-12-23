@@ -50,7 +50,7 @@ use super::mcp_servers::injected_servers;
 use super::*;
 use makima_agent::mcp::config::RawTransport;
 use makima_agent::session::SessionEventPump;
-use makima_agent::test_util::{GateCall, HANG_GUARD, gated_writer};
+use makima_agent::test_util::{GateCall, HANG_GUARD, TINY_PNG, gated_writer};
 use makima_agent::types::AgentEvent;
 use makima_agent::{AgentInput, CompactionStatus, ImageSource, TurnFailureKind};
 use makima_storage::store::{CwdKey, NewSession, RecordIn, StoreError};
@@ -136,8 +136,6 @@ const TEST_AUTH_STATUS: u16 = 401;
 const SAVE_FAILED: &str = "save failed";
 const COMPACTED_HISTORY: &str = "compacted history";
 const STANDALONE_FAILURE: &str = "standalone compaction failed";
-const TINY_PNG: &str =
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYIIA";
 
 /// A prompt from start to its dispatched command's outcome, the way the
 /// input loop drives it.

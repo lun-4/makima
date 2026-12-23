@@ -1693,6 +1693,7 @@ mod tests {
         emit(AgentEvent::TextDelta {
             text: SECOND.into(),
         });
+        assert_eq!(ticket.text(), EXPECTED);
         ticket.resolve(TurnOutcome::cancelled(
             AgentId::generate(),
             ticket.turn_id(),
@@ -1709,6 +1710,7 @@ mod tests {
             delay_ms: 0,
         });
         assert_eq!(ticket.peek_result().unwrap().text, EXPECTED);
+        assert_eq!(ticket.text(), EXPECTED);
     }
 
     #[test_case(false; "full_channel")]

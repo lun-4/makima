@@ -547,18 +547,18 @@ impl AgentManagerHandle {
 
     /// What a fork of the resident {agent_id} starts from: its history and
     /// the request its next turn would send, or its last request when that
-    /// is still exactly what it would send. A fork from the agent's running
-    /// {turn} includes that turn, as `full_history`, and assembles under it,
-    /// so it sees the turn's attachments.
+    /// is still exactly what it would send. {live} includes a running turn,
+    /// as `full_history`. A fork from the agent's own running {turn}
+    /// assembles under it, so it sees the turn's attachments.
     pub async fn fork_seed(
         &self,
         agent_id: AgentId,
+        live: bool,
         turn: Option<CurrentManagedTurn>,
     ) -> Result<ForkSeed, ActorError> {
         let actor = self
             .open_resident_actor(agent_id)?
             .ok_or_else(|| ActorError::InvalidConfig(FORK_SOURCE_NOT_RESIDENT.into()))?;
-        let live = turn.is_some();
         let current = actor.assemble_request_inputs(turn).await?;
         Ok(self
             .seed_fork(agent_id, &actor.history_view(live), current)

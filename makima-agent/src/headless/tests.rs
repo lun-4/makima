@@ -304,6 +304,38 @@ fn isolated_control_initializes_nonpersistent_context_without_coordinator() {
     });
 }
 
+#[test_case(true ; "live")]
+#[test_case(false ; "committed")]
+fn fork_seed_includes_a_running_turn_only_when_live(live: bool) {
+    smol::block_on(async {
+        let (entered, received) = flume::bounded(1);
+        let (release, released) = flume::bounded(1);
+        let provider = Arc::new(GatedHeadlessProvider {
+            entered,
+            release: released,
+            exit: ProviderExit::Success,
+        });
+        let (handle, coordinator) = fixture(Vec::new(), checkpoint(), provider);
+        let primary = handle.input_tx.admit(first_input()).await.unwrap();
+        bounded(received.recv_async()).await.unwrap();
+        let root = bounded(handle.root.get()).await.unwrap();
+        let seed = bounded(root.manager().fork_seed(root.id(), live, None))
+            .await
+            .unwrap();
+        let input = first_input().message;
+        assert_eq!(
+            seed.messages
+                .iter()
+                .any(|message| message.first_text_content() == Some(input.as_str())),
+            live
+        );
+        release.send_async(()).await.unwrap();
+        bounded(primary.wait()).await;
+        bounded(handle.task.cancel()).await;
+        bounded(coordinator.close()).await.unwrap();
+    });
+}
+
 #[test]
 fn isolated_question_completes_during_primary_turn() {
     smol::block_on(async {

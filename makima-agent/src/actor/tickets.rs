@@ -171,6 +171,16 @@ impl TurnTicket {
         self.output.0.lock_unpoisoned().result.clone()
     }
 
+    /// The settled result's text, or what the current reply streamed so far.
+    pub fn text(&self) -> String {
+        let state = self.output.0.lock_unpoisoned();
+        state
+            .result
+            .as_ref()
+            .map_or(&state.text, |result| &result.text)
+            .clone()
+    }
+
     pub async fn wait_result(&self) -> TurnResult {
         self.wait().await;
         self.peek_result()

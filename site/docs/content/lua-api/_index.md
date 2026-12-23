@@ -2230,8 +2230,10 @@ Agent:fork({ctx}, {opts?})
 ```
 
 Spawn a child, like `spawn`, that continues this agent's conversation on a
-copy of its history (`Agent:history` rules for {ctx}), with dangling tool
-calls closed on the copy only. Its requests send this agent's system
+copy of its history, with dangling tool calls closed on the copy only. The
+copy holds what `Agent:history` returns for {ctx}, and with a trusted ctx
+(command, keymap, autocmd) also what a running turn has added so far, which
+leaves out a reply still streaming. Its requests send this agent's system
 prompt, tools, model and options verbatim: the ones of its last request
 when they are still what its next turn would send and that request's
 messages still begin the copy, so the provider can reuse its cache;
@@ -2309,8 +2311,8 @@ A failed reactivation admits no turn.
 **Parameters:**
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
-- `{message}` (`string`) User message (text only).
-- `{opts}` (`table`) Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest terminal turn, including failure or cancellation.
+- `{message}` (`string`) User message text.
+- `{opts}` (`table`) Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest terminal turn, including failure or cancellation. `images` is a list of `{ media_type, data }` images to send with the text, `data` in base64.
 
 **Returns:** ([`AgentTurn?`](#makima-agent-AgentTurn), `string?`) Exact-turn ticket, or an admission error. Bounded inbox rejection does not cancel accepted work.
 
@@ -2783,6 +2785,23 @@ Read a retained result without waiting or consuming it.
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
 
 **Returns:** (`table?`, `string?`) Nil without error while pending.
+
+---
+
+### `AgentTurn:text()` {#AgentTurn-text}
+
+```lua
+AgentTurn:text({ctx})
+```
+
+Read the reply's text without waiting, as far as it has streamed. Once the
+turn settles this is the result's `text`.
+
+**Parameters:**
+
+- `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
+
+**Returns:** (`string?`, `string?`) The text, empty before the first word arrives, or nil and an error.
 
 ---
 
