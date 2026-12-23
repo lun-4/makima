@@ -7,8 +7,8 @@ use event_listener::{Event, EventListener};
 use makima_domain::LockExt;
 
 use super::{
-    AppendAck, CwdKey, JournalHead, LeaseToken, ListFilter, LockBeat, NewSession, RecordIn,
-    RecordPage, SessionSummary, Setting, Store, StoreError, StoreStatus, TrustedFolder,
+    AppendAck, CwdKey, HistoryEntry, JournalHead, LeaseToken, ListFilter, LockBeat, NewSession,
+    RecordIn, RecordPage, SessionSummary, Setting, Store, StoreError, StoreStatus, TrustedFolder,
 };
 
 pub struct FaultStore {
@@ -195,12 +195,16 @@ impl Store for FaultStore {
         self.read()?.recent_models(limit)
     }
 
-    fn push_input_history(&self, entry: &str, cap: usize) -> Result<(), StoreError> {
+    fn push_input_history(&self, entry: &str, cap: usize) -> Result<u64, StoreError> {
         self.write()?.push_input_history(entry, cap)
     }
 
-    fn input_history(&self, limit: usize) -> Result<Vec<String>, StoreError> {
+    fn input_history(&self, limit: usize) -> Result<Vec<HistoryEntry>, StoreError> {
         self.read()?.input_history(limit)
+    }
+
+    fn remove_input_history(&self, id: u64) -> Result<bool, StoreError> {
+        self.write()?.remove_input_history(id)
     }
 
     fn trusted_folders(&self) -> Result<Vec<TrustedFolder>, StoreError> {

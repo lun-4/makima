@@ -6,8 +6,8 @@ use makima_domain::LockExt;
 use makima_storage::session_lock::LockBeat;
 use makima_storage::sessions::SessionSummary;
 use makima_storage::store::{
-    AppendAck, CwdKey, JournalHead, LeaseToken, ListFilter, NewSession, RecordIn, RecordPage,
-    Setting, Store, StoreError, StoreStatus, TrustedFolder,
+    AppendAck, CwdKey, HistoryEntry, JournalHead, LeaseToken, ListFilter, NewSession, RecordIn,
+    RecordPage, Setting, Store, StoreError, StoreStatus, TrustedFolder,
 };
 
 pub const STORE_CALL_ON_FORBIDDEN_THREAD: &str =
@@ -239,14 +239,19 @@ impl Store for GateStore {
         self.inner.recent_models(limit)
     }
 
-    fn push_input_history(&self, entry: &str, cap: usize) -> Result<(), StoreError> {
+    fn push_input_history(&self, entry: &str, cap: usize) -> Result<u64, StoreError> {
         check_thread();
         self.inner.push_input_history(entry, cap)
     }
 
-    fn input_history(&self, limit: usize) -> Result<Vec<String>, StoreError> {
+    fn input_history(&self, limit: usize) -> Result<Vec<HistoryEntry>, StoreError> {
         check_thread();
         self.inner.input_history(limit)
+    }
+
+    fn remove_input_history(&self, id: u64) -> Result<bool, StoreError> {
+        check_thread();
+        self.inner.remove_input_history(id)
     }
 
     fn trusted_folders(&self) -> Result<Vec<TrustedFolder>, StoreError> {

@@ -10,10 +10,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
 
-use super::clock::Clock;
+use super::clock::{Clock, epoch_ms};
 use super::{
-    AppendAck, CwdKey, FolderDecision, LeaseToken, ListFilter, LockBeat, NewSession, RecordIn,
-    Setting, Store, StoreError, TrustedFolder,
+    AppendAck, CwdKey, FolderDecision, HistoryEntry, LeaseToken, ListFilter, LockBeat, NewSession,
+    RecordIn, Setting, Store, StoreError, TrustedFolder,
 };
 use crate::paths::normalize_path;
 use crate::plugin_session::PLUGIN_STATE_DIR;
@@ -37,6 +37,7 @@ const SETTING_VALUE: &str = r#"{"value":true}"#;
 const OTHER_VALUE: &str = r#"{"value":false}"#;
 const RECENT_MAX: usize = 4;
 const HISTORY_CAP: usize = 3;
+const HISTORY_GAP: Duration = Duration::from_millis(1);
 const INIT_LUA: &str = "init.lua";
 const MCP_TOML: &str = "mcp.toml";
 const ENV_FILE: &str = ".env";
@@ -110,6 +111,8 @@ macro_rules! store_contract_tests {
             settings_write_only_while_expected_holds,
             recent_models_trimmed,
             input_history_trimmed,
+            input_history_keeps_the_time_of_each_entry,
+            input_history_removed_entry_stays_gone,
             trusted_folders_round_trip,
             plugin_state_fenced_by_lease,
         );
@@ -990,6 +993,12 @@ pub fn recent_models_trimmed(make: &MakeStore) {
     assert_eq!(store.recent_models(1).unwrap(), ["c"]);
 }
 
+/// The text of the newest `limit` input history entries, oldest first.
+pub fn history_texts(store: &dyn Store, limit: usize) -> Vec<String> {
+    let entries = store.input_history(limit).unwrap();
+    entries.into_iter().map(|entry| entry.text).collect()
+}
+
 pub fn input_history_trimmed(make: &MakeStore) {
     let h = make(ManualClock::default().clock());
     let store = &*h.store;
@@ -997,13 +1006,51 @@ pub fn input_history_trimmed(make: &MakeStore) {
         store.push_input_history(entry, HISTORY_CAP).unwrap();
     }
 
-    assert_eq!(
-        store.input_history(HISTORY_CAP + 1).unwrap(),
-        ["3", "4", "5"]
-    );
-    assert_eq!(store.input_history(2).unwrap(), ["4", "5"]);
+    assert_eq!(history_texts(store, HISTORY_CAP + 1), ["3", "4", "5"]);
+    assert_eq!(history_texts(store, 2), ["4", "5"]);
     store.push_input_history("4", HISTORY_CAP).unwrap();
-    assert_eq!(store.input_history(HISTORY_CAP).unwrap(), ["4", "5", "4"]);
+    assert_eq!(history_texts(store, HISTORY_CAP), ["4", "5", "4"]);
+}
+
+pub fn input_history_keeps_the_time_of_each_entry(make: &MakeStore) {
+    let clock = ManualClock::default();
+    let h = make(clock.clock());
+    let store = &*h.store;
+    let mut pushed = Vec::new();
+    for text in ["a", "b"] {
+        clock.advance(HISTORY_GAP);
+        pushed.push(HistoryEntry {
+            id: store.push_input_history(text, HISTORY_CAP).unwrap(),
+            text: text.to_owned(),
+            sent_at_ms: Some(epoch_ms(clock.clock()())),
+        });
+    }
+
+    clock.advance(HISTORY_GAP);
+    let repeated = store.push_input_history("b", HISTORY_CAP).unwrap();
+
+    assert_eq!(repeated, pushed[1].id);
+    assert!(pushed[0].id < pushed[1].id);
+    assert_eq!(store.input_history(HISTORY_CAP).unwrap(), pushed);
+}
+
+pub fn input_history_removed_entry_stays_gone(make: &MakeStore) {
+    let clock = ManualClock::default();
+    let h = make(clock.clock());
+    let store = &*h.store;
+    store.push_input_history("kept", HISTORY_CAP).unwrap();
+    clock.advance(HISTORY_GAP);
+    let removed = store.push_input_history("removed", HISTORY_CAP).unwrap();
+
+    assert!(store.remove_input_history(removed).unwrap());
+    assert!(!store.remove_input_history(removed).unwrap());
+    assert_eq!(history_texts(store, HISTORY_CAP), ["kept"]);
+
+    clock.advance(HISTORY_GAP);
+    let next = store.push_input_history("next", HISTORY_CAP).unwrap();
+    assert_ne!(next, removed);
+    assert!(!store.remove_input_history(removed).unwrap());
+    assert_eq!(history_texts(store, HISTORY_CAP), ["kept", "next"]);
 }
 
 fn normalized(path: &str) -> String {

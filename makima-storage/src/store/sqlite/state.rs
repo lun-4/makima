@@ -2,14 +2,14 @@
 //! trusted folders and per-session plugin state.
 
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::journal::fence;
 use crate::paths::normalize_path;
 use crate::store::clock::epoch_ms;
-use crate::store::{FolderDecision, LeaseToken, Setting, StoreError, TrustedFolder};
+use crate::store::{FolderDecision, HistoryEntry, LeaseToken, Setting, StoreError, TrustedFolder};
 
 const TRUSTED: &str = "trusted";
 const REJECTED: &str = "rejected";
@@ -46,12 +46,15 @@ impl<'a> StateTx<'a> {
         Ok(())
     }
 
+    /// The imported file kept no times, so the entry gets none either.
     pub(crate) fn push_input_history(&self, entry: &str, cap: usize) -> Result<(), StoreError> {
-        push_input_history(self.tx, entry, cap, self.now)
+        push_input_history(self.tx, entry, cap, UNIX_EPOCH)?;
+        Ok(())
     }
 
     pub(crate) fn input_history(&self, limit: usize) -> Result<Vec<String>, StoreError> {
-        input_history(self.tx, limit)
+        let entries = input_history(self.tx, limit)?;
+        Ok(entries.into_iter().map(|entry| entry.text).collect())
     }
 
     pub(crate) fn trust_folder(&self, path: &str, files: &[String]) -> Result<(), StoreError> {
@@ -142,43 +145,67 @@ pub(super) fn recent_models(conn: &Connection, limit: usize) -> Result<Vec<Strin
     Ok(models)
 }
 
+/// Ids follow the clock, so the id of a removed newest entry is not given to
+/// the next one, as SQLite's own choice would.
 pub(super) fn push_input_history(
     conn: &Connection,
     entry: &str,
     cap: usize,
     now: SystemTime,
-) -> Result<(), StoreError> {
-    let newest: Option<String> = conn
+) -> Result<u64, StoreError> {
+    let newest: Option<(u64, String)> = conn
         .query_row(
-            "SELECT entry FROM input_history ORDER BY id DESC LIMIT 1",
+            "SELECT id, entry FROM input_history ORDER BY id DESC LIMIT 1",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    if newest.as_deref() == Some(entry) {
-        return Ok(());
-    }
+    let sent_at = epoch_ms(now);
+    let id = match newest {
+        Some((id, newest)) if newest == entry => return Ok(id),
+        Some((id, _)) => sent_at.max(id + 1),
+        None => sent_at,
+    };
     conn.execute(
-        "INSERT INTO input_history (entry, created_at_ms) VALUES (?1, ?2)",
-        params![entry, epoch_ms(now)],
+        "INSERT INTO input_history (id, entry, created_at_ms) VALUES (?1, ?2, ?3)",
+        params![id, entry, sent_at],
     )?;
     conn.execute(
         "DELETE FROM input_history WHERE id NOT IN
            (SELECT id FROM input_history ORDER BY id DESC LIMIT ?1)",
         [cap],
     )?;
-    Ok(())
+    Ok(id)
 }
 
-pub(super) fn input_history(conn: &Connection, limit: usize) -> Result<Vec<String>, StoreError> {
+/// Imported entries are stamped 0. makima 0.7.0 gave all of them the time of
+/// the import instead, so a time that entries share is not when they were sent.
+pub(super) fn input_history(
+    conn: &Connection,
+    limit: usize,
+) -> Result<Vec<HistoryEntry>, StoreError> {
     let mut statement = conn.prepare(
-        "SELECT entry FROM (SELECT id, entry FROM input_history ORDER BY id DESC LIMIT ?1)
+        "SELECT id, entry, sent_at_ms FROM
+           (SELECT id, entry,
+                   CASE COUNT(*) OVER (PARTITION BY created_at_ms)
+                     WHEN 1 THEN NULLIF(created_at_ms, 0) END AS sent_at_ms
+            FROM input_history ORDER BY id DESC LIMIT ?1)
          ORDER BY id",
     )?;
     let entries = statement
-        .query_map([limit], |row| row.get(0))?
+        .query_map([limit], |row| {
+            Ok(HistoryEntry {
+                id: row.get(0)?,
+                text: row.get(1)?,
+                sent_at_ms: row.get(2)?,
+            })
+        })?
         .collect::<Result<_, _>>()?;
     Ok(entries)
+}
+
+pub(super) fn remove_input_history(conn: &Connection, id: u64) -> Result<bool, StoreError> {
+    Ok(conn.execute("DELETE FROM input_history WHERE id = ?1", [id])? > 0)
 }
 
 fn decision_name(decision: FolderDecision) -> &'static str {

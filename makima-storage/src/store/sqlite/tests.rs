@@ -10,7 +10,7 @@ use test_case::test_case;
 use super::*;
 use crate::session_lock::STALE_AFTER;
 use crate::sessions::LOG_FORMAT_VERSION;
-use crate::store::contract::{ContractStore, ManualClock};
+use crate::store::contract::{ContractStore, ManualClock, history_texts};
 use crate::store::sqlite::checkpointer::WalFrames;
 use crate::store::sqlite::connection::{AUTOCHECKPOINT_OFF, BULK_CHECKPOINT_PAGES};
 
@@ -22,6 +22,7 @@ const PLUGIN_VALUE: &str = "{}";
 const VACUUM_RECORDS: usize = 64;
 const VACUUM_RECORD_BYTES: usize = 16 * 1024;
 const HISTORY_CAP: usize = 10;
+const HISTORY_GAP: Duration = Duration::from_millis(1);
 const IMPORTED_SHA: &str = "imported-log-digest";
 const BEAT_STEP: Duration = Duration::from_secs(1);
 const LEGACY_VERSION: u32 = 2;
@@ -264,9 +265,32 @@ fn input_history_concurrent_pushes_keep_both() {
         }
     });
 
-    let mut entries = stores[0].input_history(HISTORY_CAP).unwrap();
+    let mut entries = history_texts(&stores[0], HISTORY_CAP);
     entries.sort();
     assert_eq!(entries, ["0", "1"]);
+}
+
+/// The import of makima 0.7.0 stamped every entry of the old file with the
+/// time it ran.
+#[test]
+fn input_history_time_of_an_old_import_is_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    for entry in ["first", "second"] {
+        store.push_input_history(entry, HISTORY_CAP).unwrap();
+    }
+    clock.advance(HISTORY_GAP);
+    store.push_input_history("sent", HISTORY_CAP).unwrap();
+
+    let times: Vec<_> = store
+        .input_history(HISTORY_CAP)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.sent_at_ms)
+        .collect();
+
+    assert_eq!(times, [None, None, Some(epoch_ms(clock.clock()()))]);
 }
 
 #[test]
