@@ -87,14 +87,5 @@ pub(super) async fn start_mcp(
     if !errors.is_empty() {
         warn!(%errors, "MCP config errors");
     }
-    if let Some(handle) = handle.clone() {
-        let blocked = blocked.to_vec();
-        smol::spawn(async move {
-            handle
-                .warn_unknown_blocked_tools(&blocked, ToolRegistry::global())
-                .await;
-        })
-        .detach();
-    }
     Ok(handle)
 }

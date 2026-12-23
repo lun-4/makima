@@ -40,6 +40,11 @@ pub fn blocked_mcp_key(name: &str) -> Option<String> {
     is_mcp_pair(server, tool).then(|| format!("{server}{SEPARATOR}{tool}"))
 }
 
+/// The one line that names `tools` as unknown to their servers.
+pub fn unknown_tools_warning(tools: &[&str]) -> String {
+    format!("{UNKNOWN_TOOL_WARNING}: '{}'", tools.join("', '"))
+}
+
 fn is_mcp_pair(server: &str, tool: &str) -> bool {
     !server.is_empty()
         && (tool == WHOLE_SERVER || is_valid_wire_name(tool))
@@ -171,13 +176,20 @@ impl McpHandle {
         unknown
     }
 
-    /// Logs the unknown blocked tools once the first connect pass is over,
-    /// for front ends that have nowhere else to show them.
-    pub async fn warn_unknown_blocked_tools(&self, blocked: &[String], registry: &ToolRegistry) {
+    /// Waits for the first connect pass to end, then logs and returns the
+    /// warning about the unknown blocked tools, if there are any.
+    pub async fn blocked_tools_warning(
+        &self,
+        blocked: &[String],
+        registry: &ToolRegistry,
+    ) -> Option<String> {
         self.ready().await;
-        for tool in self.unknown_blocked_tools(blocked, registry) {
-            warn!(tool, "{UNKNOWN_TOOL_WARNING}");
+        let unknown = self.unknown_blocked_tools(blocked, registry);
+        if unknown.is_empty() {
+            return None;
         }
+        warn!(tools = ?unknown, "{UNKNOWN_TOOL_WARNING}");
+        Some(unknown_tools_warning(&unknown))
     }
 }
 

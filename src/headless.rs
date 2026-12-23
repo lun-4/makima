@@ -42,8 +42,8 @@ pub struct HeadlessParams {
 }
 
 /// Starts the project's MCP servers and waits until their tools are listed.
-/// Logs the names in `blocked` (the config's `disabled_tools`) that a server
-/// turned out not to publish.
+/// Warns on stderr about the names in `blocked` (the config's
+/// `disabled_tools`) that a server turned out not to publish.
 pub(crate) async fn start_mcp(
     cwd: &Path,
     project_config: ProjectConfig,
@@ -52,10 +52,12 @@ pub(crate) async fn start_mcp(
 ) -> Option<McpHandle> {
     let (handle, errors) =
         makima_agent::mcp::start_with_commands(cwd, project_config, commands).await;
-    if let Some(handle) = &handle {
-        handle
-            .warn_unknown_blocked_tools(blocked, ToolRegistry::global())
-            .await;
+    if let Some(handle) = &handle
+        && let Some(warning) = handle
+            .blocked_tools_warning(blocked, ToolRegistry::global())
+            .await
+    {
+        eprintln!("warning: {warning}");
     }
     if !errors.is_empty() {
         eprintln!("MCP config error: {errors}");

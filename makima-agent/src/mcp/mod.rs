@@ -52,7 +52,7 @@ use self::config::{
 pub(crate) use self::disallowed::is_blocked;
 pub use self::disallowed::{
     MCP_CONFIG_ERR, UNKNOWN_SERVER_ERR, UNKNOWN_TOOL_WARNING, blocked_mcp_key,
-    check_configured_servers,
+    check_configured_servers, unknown_tools_warning,
 };
 use self::error::McpError;
 use self::http::HttpTransport;

@@ -4,7 +4,7 @@ use std::sync::{Arc, Once};
 use color_eyre::Result;
 use color_eyre::eyre::{Report, eyre};
 use makima_agent::McpConfigErrors;
-use makima_agent::mcp::UNKNOWN_TOOL_WARNING;
+use makima_agent::mcp::{UNKNOWN_TOOL_WARNING, unknown_tools_warning};
 use makima_agent::session::PrepareOptions;
 use makima_providers::{Model, PreparedProvider};
 use tracing::warn;
@@ -193,10 +193,7 @@ pub(super) fn notice_unknown_blocked_tools(
         reported.insert((*tool).to_owned());
         warn!(tool, "{UNKNOWN_TOOL_WARNING}");
     }
-    app.notify(
-        Notice::warn(format!("{UNKNOWN_TOOL_WARNING}: '{}'", fresh.join("', '")))
-            .key(MCP_UNKNOWN_DISALLOWED_KEY),
-    );
+    app.notify(Notice::warn(unknown_tools_warning(&fresh)).key(MCP_UNKNOWN_DISALLOWED_KEY));
     true
 }
 

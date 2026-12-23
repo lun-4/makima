@@ -2899,6 +2899,7 @@ fn new_session_response_precedes_available_commands() {
         "session/new",
         RequestId::Number(43),
         Ok(AgentResponse::NewSessionResponse(response)),
+        &[],
     );
 
     let response = out_rx.recv().unwrap();
