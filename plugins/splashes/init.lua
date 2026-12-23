@@ -137,9 +137,9 @@ local function load_preference()
   if not path then
     return nil
   end
-  local ok, content = pcall(makima.fs.read, path)
+  local content = makima.fs.read(path)
   if not content then
-    return nil, not ok
+    return nil, makima.fs.metadata(path) ~= nil
   end
   local decoded, value = pcall(makima.json.decode, content)
   if decoded and type(value) == "table" and type(value.name) == "string" then

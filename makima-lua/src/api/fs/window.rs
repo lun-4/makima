@@ -1,0 +1,348 @@
+//! Bounded, windowed reads over any `Read + Seek`, shared by every
+//! [`FsBackend`](super::FsBackend) so the cap and the window semantics live
+//! in one place.
+
+use std::io::{
+    BufRead, BufReader, Error as IoError, ErrorKind, Read, Result as IoResult, Seek, SeekFrom,
+};
+
+use crate::runtime::LUA_MEMORY_LIMIT;
+
+/// Luau allows strings and buffers up to 1 GiB, but the VM budget binds
+/// first: a read the VM cannot hold would die with a Lua memory error.
+pub(crate) const MAX_READ_BYTES: u64 = LUA_MEMORY_LIMIT as u64;
+pub(crate) const READ_LIMIT_ERR: &str = "file exceeds the 536870912-byte read limit";
+pub(crate) const NON_UTF8_CONTENT_ERR: &str = "non-utf8 content; use read_bytes";
+const TAIL_SCAN_CHUNK: usize = 64 * 1024;
+
+const _: () = assert!(
+    MAX_READ_BYTES == 536_870_912,
+    "READ_LIMIT_ERR names the cap"
+);
+
+/// Lines to read: `offset` is a 1-based line number, a negative one counts
+/// back from the last line. `limit` caps the line count; `None` reads to
+/// the end.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LineWindow {
+    pub offset: i64,
+    pub limit: Option<u64>,
+}
+
+impl Default for LineWindow {
+    fn default() -> Self {
+        Self {
+            offset: 1,
+            limit: None,
+        }
+    }
+}
+
+/// Bytes to read: `offset` is 0-based, a negative one counts back from the
+/// end. `len` caps the byte count; `None` reads to the end.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ByteWindow {
+    pub offset: i64,
+    pub len: Option<u64>,
+}
+
+/// Reads the lines in `window` as UTF-8 from a source of `size` bytes.
+pub(crate) fn read_text(
+    source: impl Read + Seek,
+    size: u64,
+    window: &LineWindow,
+) -> IoResult<String> {
+    read_line_window(source, size, window, MAX_READ_BYTES, TAIL_SCAN_CHUNK)
+}
+
+/// Reads the bytes in `window` from a source of `size` bytes.
+pub(crate) fn read_binary(
+    source: impl Read + Seek,
+    size: u64,
+    window: &ByteWindow,
+) -> IoResult<Vec<u8>> {
+    read_byte_window(source, size, window, MAX_READ_BYTES)
+}
+
+fn too_large() -> IoError {
+    IoError::new(ErrorKind::FileTooLarge, READ_LIMIT_ERR)
+}
+
+fn utf8(bytes: Vec<u8>) -> IoResult<String> {
+    String::from_utf8(bytes).map_err(|_| IoError::new(ErrorKind::InvalidData, NON_UTF8_CONTENT_ERR))
+}
+
+/// The size is checked first, and again after reading, since files grow and
+/// some streams report a size of zero.
+fn read_whole(source: impl Read, size: u64, max_bytes: u64) -> IoResult<Vec<u8>> {
+    if size > max_bytes {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    source.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+fn read_byte_window(
+    mut source: impl Read + Seek,
+    size: u64,
+    window: &ByteWindow,
+    max_bytes: u64,
+) -> IoResult<Vec<u8>> {
+    if *window == ByteWindow::default() {
+        return read_whole(source, size, max_bytes);
+    }
+    let start = match u64::try_from(window.offset) {
+        Ok(offset) => offset,
+        Err(_) => size.saturating_sub(window.offset.unsigned_abs()),
+    };
+    source.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    source
+        .take(window.len.unwrap_or(u64::MAX).min(max_bytes + 1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+/// Byte offset where the last `lines` lines start, found by scanning back
+/// from the end in `chunk_size` reads. A trailing newline does not open a
+/// new line, so the last line of `a\nb\n` is `b\n`.
+fn tail_start(
+    source: &mut (impl Read + Seek),
+    size: u64,
+    lines: u64,
+    chunk_size: usize,
+) -> IoResult<u64> {
+    let mut buf = vec![0; chunk_size];
+    let mut remaining = lines;
+    let mut end = size;
+    while end > 0 {
+        let len = end.min(chunk_size as u64) as usize;
+        let pos = end - len as u64;
+        source.seek(SeekFrom::Start(pos))?;
+        source.read_exact(&mut buf[..len])?;
+        let mut chunk = &buf[..len];
+        if end == size {
+            chunk = chunk.strip_suffix(b"\n").unwrap_or(chunk);
+        }
+        while let Some(newline) = chunk.iter().rposition(|&b| b == b'\n') {
+            remaining -= 1;
+            if remaining == 0 {
+                return Ok(pos + newline as u64 + 1);
+            }
+            chunk = &chunk[..newline];
+        }
+        end = pos;
+    }
+    Ok(0)
+}
+
+/// Reads up to `limit` lines, failing once the text passes `max_bytes`.
+fn read_lines(mut reader: impl BufRead, limit: Option<u64>, max_bytes: u64) -> IoResult<String> {
+    let mut out = Vec::new();
+    let mut taken = 0u64;
+    while limit.is_none_or(|limit| taken < limit) {
+        let budget = max_bytes + 1 - out.len() as u64;
+        if reader.by_ref().take(budget).read_until(b'\n', &mut out)? == 0 {
+            break;
+        }
+        if out.len() as u64 > max_bytes {
+            return Err(too_large());
+        }
+        taken += 1;
+    }
+    utf8(out)
+}
+
+/// Skipped lines never count toward `max_bytes`, so tailing a huge log works.
+fn read_line_window(
+    mut source: impl Read + Seek,
+    size: u64,
+    window: &LineWindow,
+    max_bytes: u64,
+    tail_chunk: usize,
+) -> IoResult<String> {
+    if *window == LineWindow::default() {
+        return utf8(read_whole(source, size, max_bytes)?);
+    }
+    if window.offset < 0 {
+        let start = tail_start(&mut source, size, window.offset.unsigned_abs(), tail_chunk)?;
+        source.seek(SeekFrom::Start(start))?;
+        return read_lines(
+            BufReader::new(source.take(size - start)),
+            window.limit,
+            max_bytes,
+        );
+    }
+    let mut reader = BufReader::new(source);
+    for _ in 1..window.offset {
+        if reader.skip_until(b'\n')? == 0 {
+            break;
+        }
+    }
+    read_lines(reader, window.limit, max_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use test_case::test_case;
+
+    use super::*;
+
+    const TEST_READ_LIMIT: u64 = 4;
+    const SMALL_TAIL_CHUNK: usize = 4;
+    const LINE_SIZED_TAIL_CHUNK: usize = 6;
+    const LOG: &str = "alpha\nbravo\ncharlie\ndelta";
+    const TAIL_LOG: &str = "line1\nline2\nline3\nline4\n";
+    const TAIL_LOG_UNTERMINATED: &str = "line1\nline2\nline3\nline4";
+
+    fn lines(
+        content: &[u8],
+        offset: i64,
+        limit: Option<u64>,
+        max_bytes: u64,
+        chunk: usize,
+    ) -> IoResult<String> {
+        let window = LineWindow { offset, limit };
+        read_line_window(
+            Cursor::new(content),
+            content.len() as u64,
+            &window,
+            max_bytes,
+            chunk,
+        )
+    }
+
+    fn bytes(content: &[u8], offset: i64, len: Option<u64>, max_bytes: u64) -> IoResult<Vec<u8>> {
+        let window = ByteWindow { offset, len };
+        read_byte_window(
+            Cursor::new(content),
+            content.len() as u64,
+            &window,
+            max_bytes,
+        )
+    }
+
+    #[test_case(1, None, LOG; "whole_file")]
+    #[test_case(1, Some(1), "alpha\n"; "first_line")]
+    #[test_case(4, None, "delta"; "last_line")]
+    #[test_case(2, Some(2), "bravo\ncharlie\n"; "offset_and_limit_read_a_window")]
+    #[test_case(3, Some(10), "charlie\ndelta"; "limit_past_the_end")]
+    #[test_case(-2, None, "charlie\ndelta"; "negative_offset_reads_from_the_end")]
+    #[test_case(-1, None, "delta"; "negative_one_is_the_last_line")]
+    #[test_case(-100, None, LOG; "offset_before_the_start_reads_everything")]
+    #[test_case(99, None, ""; "offset_past_the_end_reads_nothing")]
+    fn line_window(offset: i64, limit: Option<u64>, expected: &str) {
+        let text = lines(
+            LOG.as_bytes(),
+            offset,
+            limit,
+            MAX_READ_BYTES,
+            TAIL_SCAN_CHUNK,
+        )
+        .unwrap();
+        assert_eq!(text, expected);
+    }
+
+    #[test_case(TAIL_LOG, -2, None, SMALL_TAIL_CHUNK, "line3\nline4\n"; "across_chunks_with_trailing_newline")]
+    #[test_case(TAIL_LOG_UNTERMINATED, -2, None, SMALL_TAIL_CHUNK, "line3\nline4"; "across_chunks_without_trailing_newline")]
+    #[test_case(TAIL_LOG, -3, None, LINE_SIZED_TAIL_CHUNK, "line2\nline3\nline4\n"; "chunks_ending_on_newlines")]
+    #[test_case(TAIL_LOG, -10, None, SMALL_TAIL_CHUNK, TAIL_LOG; "more_lines_than_exist")]
+    #[test_case(TAIL_LOG_UNTERMINATED, -10, None, SMALL_TAIL_CHUNK, TAIL_LOG_UNTERMINATED; "more_lines_than_exist_unterminated")]
+    #[test_case(TAIL_LOG, -3, Some(1), SMALL_TAIL_CHUNK, "line2\n"; "limit_caps_the_tail")]
+    #[test_case("\n", -1, None, SMALL_TAIL_CHUNK, "\n"; "lone_newline")]
+    #[test_case("", -1, None, SMALL_TAIL_CHUNK, ""; "empty_file")]
+    fn tail_line_window(
+        content: &str,
+        offset: i64,
+        limit: Option<u64>,
+        chunk: usize,
+        expected: &str,
+    ) {
+        let text = lines(content.as_bytes(), offset, limit, MAX_READ_BYTES, chunk).unwrap();
+        assert_eq!(text, expected);
+    }
+
+    #[test_case(b"", 1, None; "empty")]
+    #[test_case(b"abc", 1, None; "below_limit")]
+    #[test_case(b"abcd", 1, None; "at_limit")]
+    #[test_case(b"a\nbc", 1, Some(5); "limit_past_the_end_at_limit")]
+    #[test_case(b"a\nb\nxyz", 1, Some(2); "window_at_limit")]
+    #[test_case(b"xyzzy\na\nbc", 2, None; "skipped_lines_do_not_count")]
+    #[test_case(b"xyzzy\na\nbc", -2, None; "tail_at_limit")]
+    fn line_window_within_the_cap(content: &[u8], offset: i64, limit: Option<u64>) {
+        assert!(lines(content, offset, limit, TEST_READ_LIMIT, SMALL_TAIL_CHUNK).is_ok());
+    }
+
+    #[test_case(b"abcde", 1, None; "whole_file")]
+    #[test_case(b"ab\ncde", 1, Some(2); "line_window")]
+    #[test_case(b"x\nabcde", -1, None; "tail")]
+    fn line_window_over_the_cap(content: &[u8], offset: i64, limit: Option<u64>) {
+        let err = lines(content, offset, limit, TEST_READ_LIMIT, SMALL_TAIL_CHUNK).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FileTooLarge);
+        assert_eq!(err.to_string(), READ_LIMIT_ERR);
+    }
+
+    #[test_case(1, None; "whole_file")]
+    #[test_case(2, None; "line_window")]
+    fn non_utf8_text_is_an_error(offset: i64, limit: Option<u64>) {
+        let err = lines(
+            b"alpha\n\xff\n",
+            offset,
+            limit,
+            MAX_READ_BYTES,
+            TAIL_SCAN_CHUNK,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), NON_UTF8_CONTENT_ERR);
+    }
+
+    const BYTE_CONTENT: &[u8] = b"0123456789";
+
+    #[test_case(0, None, b"0123456789"; "whole_file")]
+    #[test_case(0, Some(1), b"0"; "first_byte")]
+    #[test_case(2, Some(3), b"234"; "offset_and_len_read_a_window")]
+    #[test_case(-3, None, b"789"; "negative_offset_reads_from_the_end")]
+    #[test_case(-100, None, b"0123456789"; "offset_before_the_start_reads_everything")]
+    #[test_case(8, Some(10), b"89"; "len_past_the_end")]
+    #[test_case(20, None, b""; "offset_past_the_end_reads_nothing")]
+    fn byte_window(offset: i64, len: Option<u64>, expected: &[u8]) {
+        assert_eq!(
+            bytes(BYTE_CONTENT, offset, len, MAX_READ_BYTES).unwrap(),
+            expected
+        );
+    }
+
+    const CAPPED_CONTENT: &[u8] = b"abcdefgh";
+
+    #[test_case(b"abcd", 0, None; "whole_file_at_limit")]
+    #[test_case(CAPPED_CONTENT, 0, Some(4); "window_at_limit")]
+    #[test_case(CAPPED_CONTENT, -4, None; "tail_at_limit")]
+    fn byte_window_within_the_cap(content: &[u8], offset: i64, len: Option<u64>) {
+        assert!(bytes(content, offset, len, TEST_READ_LIMIT).is_ok());
+    }
+
+    #[test_case(0, None; "whole_file")]
+    #[test_case(0, Some(5); "window")]
+    #[test_case(-5, None; "tail")]
+    fn byte_window_over_the_cap(offset: i64, len: Option<u64>) {
+        let err = bytes(CAPPED_CONTENT, offset, len, TEST_READ_LIMIT).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FileTooLarge);
+        assert_eq!(err.to_string(), READ_LIMIT_ERR);
+    }
+
+    #[test]
+    fn whole_read_checks_the_size_after_reading() {
+        let err = read_whole(Cursor::new(b"abcdefgh"), 0, TEST_READ_LIMIT).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FileTooLarge);
+    }
+}

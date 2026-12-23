@@ -55,7 +55,9 @@ use crate::{
     PluginHost, SplashFrame,
 };
 
-pub use crate::api::fs::{FsBackend, FsError, FsMeta, InMemoryFs, InMemoryOffloadBackend, RealFs};
+pub use crate::api::fs::{
+    ByteWindow, FsBackend, FsError, FsMeta, InMemoryFs, InMemoryOffloadBackend, LineWindow, RealFs,
+};
 
 /// Synthetic state dir for hosts booted by [`spawn_host_for_tests`].
 /// Never created on the real disk; hosts run on the in-memory backend.
