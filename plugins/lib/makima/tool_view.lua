@@ -212,14 +212,18 @@ function ToolView:changed()
   if self.redraw_scheduled then
     return
   end
+  -- A wait that fails clears the flag too, so later appends schedule again.
   self.redraw_scheduled = true
-  makima.async.run(function()
-    makima.async.sleep(math.ceil(self.flush_interval * 1000))
+  local started = pcall(makima.async.run, function()
+    local slept = pcall(makima.async.sleep, math.ceil(self.flush_interval * 1000))
     self.redraw_scheduled = false
-    if self.dirty then
+    if slept and self.dirty then
       self:flush()
     end
   end)
+  if not started then
+    self.redraw_scheduled = false
+  end
 end
 
 function ToolView:append_text(text)
@@ -337,6 +341,7 @@ end
 
 -- Call once after the last append so the collapsed notice renders.
 function ToolView:finish()
+  self.redraw_scheduled = false
   if self.dirty or (self.keep == "head" and self.skipped > 0) then
     self:flush()
   end

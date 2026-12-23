@@ -9738,6 +9738,13 @@ function ToolView.tool_opts(ctx, key, extra)
 function ToolView:set_header(lines)
 function ToolView:clear()
 function ToolView:append(line)
+
+-- A redraw costs every visible line, so a view fed by a running command
+-- redraws at most once per STREAM_FLUSH_INTERVAL instead of on every append,
+-- and one trailing redraw shows the lines that came after the last. Call it
+-- from a handler, not from restore, which redraws once at `finish`.
+function ToolView:stream()
+function ToolView:changed()
 function ToolView:append_text(text)
 
 -- Append {content} with line numbers, then syntax-highlight it for {ext}

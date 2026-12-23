@@ -305,14 +305,32 @@ case("tool_view_stream_redraws_less_than_once_per_line", function()
     redraws = redraws + 1
     set_lines(self, lines)
   end
-  local view = ToolView.new(buf, { max_lines = 5, keep = "tail" })
-  view:stream()
-  for i = 1, appends do
-    view:append("line " .. i)
+  local run, sleep = makima.async.run, makima.async.sleep
+  local scheduled = {}
+  makima.async.run = function(fn)
+    scheduled[#scheduled + 1] = fn
   end
-  assert(redraws < appends / 2, redraws .. " redraws for " .. appends .. " lines")
-  view:finish()
-  eq(buf.lines[#buf.lines], "line " .. appends, "finish shows the last line")
+  makima.async.sleep = function() end
+  local ok, err = pcall(function()
+    local view = ToolView.new(buf, { max_lines = 5, keep = "tail" })
+    view:stream()
+    for i = 1, appends do
+      view:append("line " .. i)
+    end
+    assert(redraws < appends / 2, redraws .. " redraws for " .. appends .. " lines")
+    assert(#scheduled >= 1, "a trailing redraw is scheduled")
+    local before = redraws
+    scheduled[#scheduled]()
+    eq(redraws, before + 1, "the trailing redraw runs")
+    eq(buf.lines[#buf.lines], "line " .. appends, "the trailing redraw shows the last line")
+    local queued = #scheduled
+    view:append("after")
+    assert(#scheduled == queued + 1 or redraws > before + 1, "a later line schedules again")
+    view:finish()
+    eq(buf.lines[#buf.lines], "after", "finish shows the last line")
+  end)
+  makima.async.run, makima.async.sleep = run, sleep
+  assert(ok, err)
 end)
 
 case("tool_view_toggle_expands_all_lines", function()
