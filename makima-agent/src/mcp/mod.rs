@@ -1583,6 +1583,14 @@ pub mod test_support {
         stub_session_answering(tools, Some(Arc::from(text)))
     }
 
+    /// Like `stub_session_with_result`, but its tools are sent upfront instead
+    /// of deferred behind `tool_search`.
+    pub fn stub_upfront_session_with_result(tools: &[(&str, &str)], text: &str) -> McpSession {
+        let mut session = stub_session_with_result(tools, text);
+        session.handle.defer_tools = usize::MAX;
+        session
+    }
+
     /// Serves one prompt, `server.prompt`, whose `prompts/get` answers one
     /// user message with `text`.
     pub fn stub_prompt_session(qualified: &str, text: &str) -> McpSession {

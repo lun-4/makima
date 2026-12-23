@@ -53,8 +53,8 @@ use crate::agent::LoadedInstructions;
 use crate::cancel::{CancelMap, CancelToken};
 use crate::context::RootContext;
 use crate::mcp::{
-    McpPublishedBinding, McpSession, McpToolBinding, TOOL_SEARCH_TOOL_NAME, is_blocked,
-    wire_tool_name,
+    McpPublishedBinding, McpSession, McpToolBinding, TOOL_SEARCH_TOOL_NAME, blocked_mcp_key,
+    is_blocked, wire_tool_name,
 };
 use crate::paths;
 use crate::permissions::PermissionManager;
@@ -118,6 +118,16 @@ impl ToolFilter {
             Self::Only { blocked, .. } | Self::AllExcept(blocked) => {
                 !is_blocked(blocked, qualified)
             }
+        }
+    }
+
+    /// Whether an exclusion can concern MCP: a tool, a server or `tool_search`.
+    pub fn excludes_mcp(&self) -> bool {
+        match self {
+            Self::All => false,
+            Self::Only { blocked, .. } | Self::AllExcept(blocked) => blocked
+                .iter()
+                .any(|name| name == TOOL_SEARCH_TOOL_NAME || blocked_mcp_key(name).is_some()),
         }
     }
 

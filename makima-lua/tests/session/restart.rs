@@ -11,7 +11,10 @@ use makima_agent::session::writer::forget;
 use makima_agent::{
     AgentActorHandle, AgentConfig, AgentId, AgentRef, McpSession, WakeError,
     manager::{AgentIncarnation, ReactivationError},
-    mcp::{TOOL_SEARCH_TOOL_NAME, test_support::stub_session_with_result},
+    mcp::{
+        TOOL_SEARCH_TOOL_NAME,
+        test_support::{stub_session_with_result, stub_upfront_session_with_result},
+    },
     permissions::{PermissionCheck, PermissionSnapshot},
     session::coordinator::SessionCoordinatorHandle,
     tools::{BASH_TOOL_NAME, BATCH_TOOL_NAME, CODE_EXECUTION_TOOL_NAME, ToolContext},
@@ -87,6 +90,15 @@ const ALLOWED_SCOPE: &str = "allowed";
 const DENIED_SCOPE: &str = "denied";
 const MCP_TOOL: &str = "server__lookup";
 const SPAWN_MCP_GRANDCHILD_TOOL: &str = "spawn_mcp_grandchild";
+const MCP_KEY: &str = "server.lookup";
+const MCP_SERVER_KEY: &str = "server.*";
+/// How a `tool_search` catalog names {MCP_TOOL}.
+const MCP_CATALOG_NAME: &str = "lookup";
+const OTHER_MCP_TOOL: &str = "server__other";
+const OTHER_MCP_KEY: &str = "server.other";
+const OTHER_MCP_CATALOG_NAME: &str = "other";
+const OTHER_MCP_DESCRIPTION: &str = "a second MCP definition";
+const MCP_REFUSED: &str = "tool not available for this agent: server__lookup";
 const MCP_DESCRIPTION: &str = "saved MCP lookup definition";
 const MCP_OLD_REPLY: &str = "MCP before restart";
 const MCP_FRESH_REPLY: &str = "fresh MCP transport after restart";
@@ -219,7 +231,7 @@ makima.api.register_command({
         local input = assert(makima.json.decode(opts.args))
         if input.action == "create" then
             local options = {
-                model = input.model, silent = true, mcp = input.kind == "mcp", auto_deliver = false,
+                model = input.model, silent = true, mcp = input.mcp or input.kind == "mcp", auto_deliver = false,
                 system = "Persist this exact child system prompt.",
                 tools = { { name = "restart_echo", description = "frozen echo definition", input_schema = { type = "object", properties = {} } } },
             }
@@ -1998,5 +2010,170 @@ fn restart_with_blocked_tool_withholds_it_from_saved_child(
         if !blocked {
             assert_eq!(resumed[0].tools, requests[0].tools);
         }
+    }
+}
+
+/// Whether {request} shows the model an MCP tool, as a schema of its own or
+/// by its name in the `tool_search` catalog.
+fn shows_mcp_tool(request: &Request, wire_name: &str, catalog_name: &str) -> bool {
+    request.tools.as_array().unwrap().iter().any(|tool| {
+        tool["name"] == wire_name
+            || tool["name"] == TOOL_SEARCH_TOOL_NAME
+                && tool["description"].as_str().unwrap().contains(catalog_name)
+    })
+}
+
+#[derive(Clone, Copy)]
+enum McpOffer {
+    Upfront,
+    Deferred,
+}
+
+/// A fork sends its saved schemas as they are, so a blocked MCP tool has to
+/// leave them, and the saved `tool_search` catalog too. Its record keeps both,
+/// so the next run without the block gives the tool back.
+#[test_case("fork", McpOffer::Upfront, MCP_KEY, true; "fork_upfront")]
+#[test_case("fork", McpOffer::Deferred, MCP_KEY, true; "fork_deferred")]
+#[test_case("fork", McpOffer::Deferred, MCP_SERVER_KEY, false; "fork_deferred_whole_server")]
+#[test_case("mcp", McpOffer::Deferred, MCP_KEY, true; "subagent_with_saved_definition")]
+#[test_case("all_tools", McpOffer::Deferred, MCP_KEY, true; "subagent_deferred")]
+#[test_case("all_tools", McpOffer::Upfront, MCP_KEY, true; "subagent_upfront")]
+fn restart_with_blocked_mcp_tool_withholds_it_from_saved_child(
+    kind: &str,
+    offer: McpOffer,
+    blocked: &str,
+    offers_other: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let runs =
+        resume_with_and_without_block(dir.path(), kind, offer, blocked, (MCP_TOOL, json!({})));
+    for request in &runs.blocked {
+        assert!(
+            !shows_mcp_tool(request, MCP_TOOL, MCP_CATALOG_NAME),
+            "{}",
+            request.tools
+        );
+        assert_eq!(
+            shows_mcp_tool(request, OTHER_MCP_TOOL, OTHER_MCP_CATALOG_NAME),
+            offers_other,
+            "{}",
+            request.tools
+        );
+    }
+    let refused: Vec<_> = runs.blocked.iter().flat_map(tool_results).collect();
+    assert_eq!(refused, [MCP_REFUSED]);
+    assert_eq!(runs.unblocked[0].tools, runs.saved[0].tools);
+    assert_eq!(
+        tool_results(runs.unblocked.last().unwrap()).last(),
+        Some(MCP_FRESH_REPLY)
+    );
+}
+
+/// Without `tool_search` nothing may stay deferred, or a tool would be hidden
+/// and still callable, so the fork gets the schemas, as a new agent does.
+#[test]
+fn restart_with_blocked_tool_search_sends_a_saved_fork_its_tools_upfront() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = resume_with_and_without_block(
+        dir.path(),
+        "fork",
+        McpOffer::Deferred,
+        TOOL_SEARCH_TOOL_NAME,
+        (TOOL_SEARCH_TOOL_NAME, json!({ "query": MCP_CATALOG_NAME })),
+    );
+    for request in &runs.blocked {
+        let offered = support::tool_names(&request.tools);
+        assert!(
+            !offered.iter().any(|name| name == TOOL_SEARCH_TOOL_NAME),
+            "{offered:?}"
+        );
+        for tool in [MCP_TOOL, OTHER_MCP_TOOL] {
+            assert!(offered.iter().any(|name| name == tool), "{offered:?}");
+        }
+    }
+    let refused: Vec<_> = runs.blocked.iter().flat_map(tool_results).collect();
+    let [refused] = refused.as_slice() else {
+        panic!("{refused:?}");
+    };
+    assert!(refused.ends_with(TOOL_SEARCH_TOOL_NAME), "{refused}");
+    assert_eq!(runs.unblocked[0].tools, runs.saved[0].tools);
+}
+
+/// The requests of a child with MCP tools: before it was saved, in a run that
+/// blocks a tool, and in a later run that does not.
+struct BlockedRuns {
+    saved: Vec<Request>,
+    blocked: Vec<Request>,
+    unblocked: Vec<Request>,
+}
+
+/// Saves a child of {kind}, then restarts and resumes it twice, first with
+/// {blocked} in the denylist. Each time it calls {tool} with {input}. Its saved
+/// specification must not change.
+fn resume_with_and_without_block(
+    dir: &Path,
+    kind: &str,
+    offer: McpOffer,
+    blocked: &str,
+    (tool, input): (&str, Value),
+) -> BlockedRuns {
+    const MODE: &str = "build";
+    let path = dir.join(SAVED_IDS);
+    let call = || support::canned_tool_use(tool, input.clone());
+    let reply = || support::canned_reply(REPLY);
+    let provider = RestartProvider::new(vec![reply(), call(), reply(), call(), reply()]);
+    let stub = match offer {
+        McpOffer::Upfront => stub_upfront_session_with_result,
+        McpOffer::Deferred => stub_session_with_result,
+    };
+    let tools = [
+        (MCP_KEY, MCP_DESCRIPTION),
+        (OTHER_MCP_KEY, OTHER_MCP_DESCRIPTION),
+    ];
+    let mut host = agent_host_with_options(
+        dir,
+        provider.clone(),
+        &[],
+        RestartOptions {
+            mcp: Some(stub(&tools, MCP_FRESH_REPLY)),
+            // A fork reports to the root, whose turns must end for a restart.
+            root_turn: Some(Arc::new(|_| Box::pin(async {}))),
+            ..Default::default()
+        },
+    );
+    command(
+        &host,
+        json!({ "action": "create", "kind": kind, "mcp": true, "model": CHILD_MODEL, "mode": MODE, "path": path }),
+    );
+    let child_id = saved(&host, &path)["agent_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let saved_spec = |host: &RestartHost| {
+        serde_json::to_value(host.manager.journal().agent(child_id).unwrap().spec).unwrap()
+    };
+    let spec = saved_spec(&host);
+    let take_requests = || std::mem::take(&mut *provider.requests.lock().unwrap());
+    let mut runs = vec![take_requests()];
+    for disabled_tools in [vec![blocked.to_owned()], Vec::new()] {
+        let config = AgentConfig {
+            disabled_tools,
+            ..AgentConfig::default()
+        };
+        host = host.restart_host_with_config(dir, config);
+        command(
+            &host,
+            json!({ "action": "resume", "kind": "recovery_read_only", "reply": REPLY,
+                "model": CHILD_MODEL, "mode": MODE, "path": path }),
+        );
+        assert_eq!(saved_spec(&host), spec);
+        runs.push(take_requests());
+    }
+    let [saved, blocked, unblocked] = runs.try_into().ok().unwrap();
+    BlockedRuns {
+        saved,
+        blocked,
+        unblocked,
     }
 }
