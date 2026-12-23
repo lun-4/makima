@@ -151,6 +151,7 @@ function M.collector(max_lines, max_bytes, ctx)
     lines = {},
     line_count = 0,
     byte_count = 0,
+    blank = true,
     -- Bytes given to the log, and bytes a reader skipped before that.
     logged = 0,
     skipped = 0,
@@ -246,6 +247,7 @@ function Collector:append(line, bytes)
     self.first_bytes = bytes
   end
   self.last_bytes, self.last_side = bytes, cut_by_reader and "first" or "last"
+  self.blank = self.blank and not line:find("%S")
   self.skipped = self.skipped + (cut_by_reader and bytes - reader_cap or 0)
   local fits = not self.head
     and self.line_count < self.max_lines
@@ -266,9 +268,9 @@ function Collector:append(line, bytes)
   end
 end
 
---- Whether nothing was printed.
+--- Whether nothing visible was printed: no line, or a few blank ones.
 function Collector:empty()
-  return self.byte_count == 0
+  return self.blank and not self.head
 end
 
 --- Whether the collector has dropped anything.

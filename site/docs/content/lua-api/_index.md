@@ -9496,7 +9496,7 @@ function M.collector(max_lines, max_bytes, ctx)
 --- dropped too. It counts only when it is over `max_line_bytes`.
 function Collector:append(line, bytes)
 
---- Whether nothing was printed.
+--- Whether nothing visible was printed: no line, or a few blank ones.
 function Collector:empty()
 
 --- Whether the collector has dropped anything.

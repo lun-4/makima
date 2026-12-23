@@ -201,6 +201,18 @@ fn bash_reply_counts_what_the_log_misses(command: String, saved: usize, missing:
     );
 }
 
+/// Blank lines alone would reach the model as an empty reply.
+#[test_case::test_case("code_execution", json!({ "code": "print()\nprint('  ')" }), Ok("(no output)") ; "script")]
+#[test_case::test_case("bash", json!({ "command": "echo; echo" }), Ok("Exit code: 0") ; "command")]
+#[test_case::test_case("bash", json!({ "command": "echo; echo; exit 3" }), Err("Exit code: 3") ; "failed_command")]
+fn blank_output_counts_as_none(tool: &str, input: Value, expected: Result<&str, &str>) {
+    let (reg, host) = builtins_host();
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+    let reply = exec_with_ctx(&reg, tool, input, &ctx);
+    assert_eq!(reply.as_deref().map_err(String::as_str), expected);
+}
+
 /// The value a script returns arrives as one long line after its prints, and
 /// is what the model asked for.
 #[test]
