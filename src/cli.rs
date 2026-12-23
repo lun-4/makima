@@ -577,6 +577,10 @@ pub enum UkaiAction {
         /// Go on, and reload whenever a file changes
         #[arg(long)]
         watch: bool,
+        /// Go on without a ukai.luau that is gone. Workers then start without a sandbox of yours,
+        /// and copies without your transfer policy
+        #[arg(long, conflicts_with = "watch")]
+        use_defaults: bool,
     },
 }
 

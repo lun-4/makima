@@ -14,8 +14,8 @@ use std::{
 use tempfile::TempDir;
 use test_case::test_case;
 use ukai_transfer::{
-    INSIDE_REPOSITORY, Incoming, KEPT_CHANGING, NO_GIT, ReceiveError, SendError, Source, WORKTREE,
-    clean, remove,
+    CUT_OFF, INSIDE_REPOSITORY, Incoming, KEPT_CHANGING, NO_GIT, ReceiveError, SendError, Source,
+    WORKTREE, clean, incoming_folder, leaving_folder, remove,
 };
 
 const GIT: &str = "git";
@@ -262,6 +262,30 @@ fn submodules_and_nested_repositories_bring_their_own_history() {
 }
 
 #[test]
+fn a_nested_worktree_of_another_repository_is_named() {
+    let desk = Desk::new();
+    let library = desk.temp.path().join("library");
+    fs::create_dir(&library).unwrap();
+    git(&library, &["init", "-q"]);
+    git(&library, &["commit", "-qm", "lib", "--allow-empty"]);
+    desk.write(&[("a", "a"), ("jj/.jj/repo", "../../../elsewhere/.jj/repo")]);
+    desk.repository("");
+    let library = library.to_str().unwrap();
+    git(&desk.app(), &["submodule", "add", "-q", library, "sub"]);
+    let warnings = || {
+        let source = Source::open(&desk.app(), OsStr::new(GIT)).unwrap();
+        source.plan().unwrap().warnings
+    };
+    let cut_off = |folder: &str| format!("{folder} {CUT_OFF}");
+    assert_eq!(warnings(), [cut_off("jj")]);
+    let tree = desk.app().join("tree");
+    let tree = tree.to_str().unwrap();
+    git(library.as_ref(), &["worktree", "add", "-q", tree]);
+    assert_eq!(warnings(), [cut_off("jj"), cut_off("tree")]);
+    assert!(desk.copy().join("tree/.git").is_file());
+}
+
+#[test]
 fn locks_that_git_holds_are_not_copied() {
     const LOCKS: [&str; 2] = [".git/index.lock", ".git/objects/maintenance.lock"];
     let desk = Desk::new();
@@ -477,7 +501,7 @@ fn folders_closed_to_writing_are_copied_and_can_be_deleted() {
     let copy = desk.copy();
     assert_eq!(tree(&copy), tree(&desk.app()));
     fs::rename(&copy, desk.root().join(".incoming-old")).unwrap();
-    clean(&desk.root()).unwrap();
+    clean(&incoming_folder(&desk.root(), "old")).unwrap();
     assert!(names(&desk.root()).is_empty());
     remove(&desk.copy(), ID).unwrap();
     assert!(names(&desk.root()).is_empty());
@@ -490,14 +514,21 @@ fn cleaning_and_removing_follow_no_symlink() {
     let desk = Desk::new();
     desk.write(&[("a", "a")]);
     let root = desk.root();
-    clean(&root).unwrap();
-    fs::create_dir_all(root.join(".incoming-1/x")).unwrap();
-    fs::create_dir_all(root.join(".removing-1")).unwrap();
-    fs::create_dir_all(root.join("app-1")).unwrap();
-    symlink(desk.app(), root.join(".incoming-1/x/link")).unwrap();
+    let app = root.join("app-1");
+    let (incoming, leaving) = (incoming_folder(&root, "1"), leaving_folder(&app, "1"));
+    clean(&incoming).unwrap();
+    for folder in [&incoming.join("x"), &leaving, &app] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    symlink(desk.app(), incoming.join("x/link")).unwrap();
     symlink(desk.app(), root.join("link")).unwrap();
-    clean(&root).unwrap();
-    assert_eq!(names(&root), ["app-1", "link"]);
+    symlink(desk.app(), root.join(".incoming-link")).unwrap();
+    for folder in ["app-1", "link", ".incoming-link"].map(|name| root.join(name)) {
+        clean(&folder).unwrap();
+    }
+    clean(&incoming).unwrap();
+    clean(&leaving).unwrap();
+    assert_eq!(names(&root), [".incoming-link", "app-1", "link"]);
     assert!(remove(&root.join("link"), ID).is_err());
     assert_eq!(names(&desk.app()), ["a"]);
 }

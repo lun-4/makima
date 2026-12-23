@@ -7,6 +7,7 @@ use makima_agent::AgentConfig;
 #[cfg(test)]
 use makima_agent::session::coordinator::ModelPreparer;
 use makima_config::UiConfig;
+use makima_config::env::ClientEnv;
 use makima_config::project::TrustQuestion;
 use makima_domain::{ModelId, ModelPolicy};
 #[cfg(test)]
@@ -40,6 +41,7 @@ pub(super) struct TabCtx {
     pub(super) storage: StateDir,
     pub(super) config: AgentConfig,
     pub(super) ui_config: UiConfig,
+    pub(super) env: ClientEnv,
     pub(super) input_history_size: usize,
     pub(super) keymap_reader: KeymapReader,
     pub(super) hint_reader: HintReader,
@@ -95,6 +97,7 @@ impl TabCtx {
             config,
             ui_config,
             input_history_size,
+            env,
             model_policy,
             trust_question,
             needs_login,
@@ -114,6 +117,7 @@ impl TabCtx {
             storage,
             config,
             ui_config,
+            env,
             input_history_size,
             keymap_reader: surfaces.keymaps,
             hint_reader: surfaces.hints,

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use makima_agent::AgentConfig;
 use makima_config::UiConfig;
+use makima_config::env::ClientEnv;
 use makima_config::project::TrustQuestion;
 use makima_domain::{LockExt, ModelPolicy};
 use makima_lua::session_host::SHUTDOWN_LIMIT;
@@ -48,6 +49,7 @@ pub struct WorkerSetup {
     pub config: AgentConfig,
     pub ui_config: UiConfig,
     pub input_history_size: usize,
+    pub env: ClientEnv,
     pub model_policy: ModelPolicy,
     pub trust_question: Option<TrustQuestion>,
     pub needs_login: bool,

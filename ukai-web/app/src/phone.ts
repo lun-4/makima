@@ -11,6 +11,8 @@ const PREFIX = "phone1";
 const NODE_CHARS = 64;
 const SECRET_CHARS = 32;
 const STORED = "ukai.phone";
+/** The key that a ticket is being used with, until that is done. */
+const ENROLLING = "ukai.phone.enrolling";
 const DIAL_LIMIT_MS = 15_000;
 
 export type Ticket = { node: string; secret: string; relay: string };
@@ -95,6 +97,16 @@ async function within<T>(work: Promise<T>, what: string): Promise<T> {
   }
 }
 
+/** The machine lets a key in with a ticket, and may do so without this page hearing of it. So the same
+ * ticket goes with the same key again, also after a reload. */
+export function enrollingKey(secret: string): string {
+  const known = JSON.parse(localStorage.getItem(ENROLLING) ?? "{}") as { secret?: string; key?: string };
+  if (known.secret === secret && known.key) return known.key;
+  const key = hex(crypto.getRandomValues(new Uint8Array(32)));
+  localStorage.setItem(ENROLLING, JSON.stringify({ secret, key }));
+  return key;
+}
+
 type Line = { link: Link; peer: Stream; machine: string };
 
 export class Phone {
@@ -115,15 +127,17 @@ export class Phone {
 
   static forget(): void {
     localStorage.removeItem(STORED);
+    localStorage.removeItem(ENROLLING);
   }
 
   /** Makes this browser one of the user's devices. It gets a key of its own, which stays here. */
   static async enroll(ticket: Ticket, name: string): Promise<Phone> {
-    const key = hex(crypto.getRandomValues(new Uint8Array(32)));
     const { node, relay, secret } = ticket;
+    const key = enrollingKey(secret);
     const phone = new Phone({ key, relay, machines: [node], directory: {} }, name);
     await phone.#hold(phone.#dial(node, secret));
     phone.#keep();
+    localStorage.removeItem(ENROLLING);
     return phone;
   }
 

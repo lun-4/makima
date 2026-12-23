@@ -80,8 +80,10 @@ pub(super) enum Answer {
     },
     Ticket(String),
     Invitation(Invitation),
+    /// What revoking {node} means while {kept} stay.
     Impact {
         node: String,
+        kept: Vec<String>,
         impact: RevocationImpact,
     },
     /// Where the message goes that the form had at question {asked}.
@@ -500,7 +502,9 @@ impl Home {
                 let text = url.unwrap_or(ticket);
                 self.above = Some(Above::Code { text, opens });
             }
-            Answer::Impact { node, impact } => self.confirm_revocation(node, &impact),
+            Answer::Impact { node, kept, impact } => {
+                self.confirm_revocation(node, &kept, &impact);
+            }
             Answer::Routed {
                 asked,
                 route,
@@ -916,7 +920,15 @@ impl Home {
 
     // Machines and plugins
 
-    fn confirm_revocation(&mut self, node: String, impact: &RevocationImpact) {
+    fn ask_impact(&mut self, node: String, kept: Vec<String>) {
+        let request = Request::RevocationImpactOf {
+            node: node.clone(),
+            keep_nodes: kept.clone(),
+        };
+        self.ask(request, move |impact| Answer::Impact { node, kept, impact });
+    }
+
+    fn confirm_revocation(&mut self, node: String, kept: &[String], impact: &RevocationImpact) {
         let world = &self.world;
         let name = world.machine(&node).to_owned();
         let done = format!("Revoked {name}");
@@ -929,6 +941,15 @@ impl Home {
         let let_in = impact.introduced.iter().map(|id| fate(id, true));
         let revoked = impact.revoked.iter().map(|id| fate(id, false));
         let fates: Vec<Fate> = let_in.chain(revoked).collect();
+        if let Some(Above::Revoke { revocation, .. }) = &mut self.above
+            && revocation.node() == node
+        {
+            return revocation.update(kept, fates);
+        }
+        if !kept.is_empty() {
+            // The question was taken back meanwhile.
+            return;
+        }
         if !fates.is_empty() {
             let revocation = Revocation::new(node, &name, fates);
             self.above = Some(Above::Revoke { revocation, done });
@@ -971,9 +992,7 @@ impl Home {
                 if node.this {
                     return self.say("Revoke this machine from another one");
                 }
-                let node = node.id.clone();
-                let request = Request::RevocationImpactOf { node: node.clone() };
-                self.ask(request, move |impact| Answer::Impact { node, impact });
+                self.ask_impact(node.id.clone(), Vec::new());
             }
             _ => {}
         }
@@ -1282,10 +1301,12 @@ impl Home {
                 mut revocation,
                 done,
             }) => {
-                if key.code == KeyCode::Enter {
+                if key.code == KeyCode::Enter && !revocation.is_outdated() {
                     return self.send(revocation.request(), done);
                 }
-                revocation.handle_key(key);
+                if key.code != KeyCode::Enter && revocation.handle_key(key) {
+                    self.ask_impact(revocation.node().to_owned(), revocation.kept_nodes());
+                }
                 self.above = Some(Above::Revoke { revocation, done });
             }
             Some(Above::Confirm { title, text, deed }) => match key.code {

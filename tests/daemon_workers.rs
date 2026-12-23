@@ -46,7 +46,7 @@ use makima_protocol::method::{HELLO, JOURNAL, QUESTION, SUBSCRIBE};
 use makima_storage::StateDir;
 use makima_storage::session_lock::{self, STALE_AFTER};
 use makima_storage::store::sqlite::DB_FILE;
-use makima_storage::store::{LeaseToken, SqliteStore, Store, UkaiStore};
+use makima_storage::store::{LeaseToken, SqliteStore, Store, StoreError, UkaiStore};
 use makima_store_remote::protocol::STORE_PATH;
 use makima_store_remote::{Endpoint, serve_blocking};
 use serde_json::{Value, json};
@@ -445,8 +445,18 @@ impl Host {
         relay: Relay,
         phone_page: Option<String>,
     ) -> Self {
+        let store = Arc::new(SqliteStore::open(place.state().path()).unwrap());
+        Self::start_on(store, place, network, relay, phone_page)
+    }
+
+    fn start_on(
+        store: Arc<SqliteStore>,
+        place: &Place,
+        network: NetworkAccess,
+        relay: Relay,
+        phone_page: Option<String>,
+    ) -> Self {
         let state = place.state();
-        let store = Arc::new(SqliteStore::open(state.path()).unwrap());
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, place.1)).unwrap();
         let token = STORE_TOKEN.to_owned();
         let address = listener.local_addr().unwrap();
@@ -1002,6 +1012,8 @@ fn a_job_in_the_background_keeps_its_worker() {
     fs::write(home.place.project().join("go"), "").unwrap();
     let told = home.provider.next_turn();
     assert!(told.request.contains("went"), "{}", told.request);
+    // The job is over a moment before its result starts a turn, and the daemon hears of both.
+    host.wait_working(&session);
     told.finish(ANSWER);
     host.wait_for(&session, "the end of the job", |state| {
         matches!(
@@ -1198,6 +1210,61 @@ fn a_turn_goes_on_after_an_orderly_restart() {
     turn.finish(ANSWER);
     host.wait_idle(&session);
     assert_eq!(host.info(&resting).state, ThreadState::Resting);
+    host.stop();
+}
+
+/// A store that is out of order for a while says nothing about whose the session is.
+#[test]
+fn a_thread_that_could_not_be_continued_is_tried_again() {
+    let home = Home::new();
+    let host = Host::start(&home.place);
+    let (session, turn) = host.asking(&home);
+    host.stop();
+    turn.assert_cancelled();
+    let lease = home.place.lease(&session);
+    assert!(lease.is_some());
+
+    let failing = || {
+        let store = Arc::new(SqliteStore::open(home.place.state().path()).unwrap());
+        store.fail_claims(Some(StoreError::Io("the disk is out of order".to_owned())));
+        let kept = Arc::clone(&store);
+        let host = Host::start_on(kept, &home.place, NetworkAccess::Host, Relay::Off, None);
+        host.wait_for(&session, "the refusal", |state| {
+            // The worker runs and says no.
+            matches!(state, ThreadState::Failed { reason } if reason.contains("out of order"))
+        });
+        (host, store)
+    };
+    let (host, _) = failing();
+    host.stop();
+    assert_eq!(home.place.lease(&session), lease);
+
+    let (host, store) = failing();
+    store.fail_claims(None);
+    let turn = home.provider.next_turn();
+    assert!(turn.request.contains(PROMPT), "{}", turn.request);
+    turn.finish(ANSWER);
+    host.wait_idle(&session);
+    host.stop();
+}
+
+/// Stopping a thread also ends the wait for a worker that does not come.
+#[test]
+fn a_thread_that_is_not_continued_can_be_stopped() {
+    let home = Home::new();
+    let host = Host::start(&home.place);
+    let (session, _turn) = host.asking(&home);
+    host.stop();
+    home.set_init(BROKEN_INIT);
+    let host = Host::start(&home.place);
+    host.wait_for(&session, "the failure", |state| {
+        matches!(state, ThreadState::Failed { .. })
+    });
+    let mut stop = home.command();
+    stop.args(["ukai", "thread", "stop", &session]);
+    assert!(stop.output().unwrap().status.success());
+    host.wait_resting(&session);
+    assert_eq!(home.place.lease(&session), None);
     host.stop();
 }
 

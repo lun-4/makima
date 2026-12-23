@@ -8,24 +8,32 @@ use std::{
 const INCOMING: &str = ".incoming-";
 const REMOVING: &str = ".removing-";
 
-/// Removes what a daemon that died left in `root`: unfinished copies and unfinished removals.
-pub fn clean(root: &Path) -> io::Result<()> {
-    let entries = match fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        let left_over = [INCOMING, REMOVING]
+/// Where an unfinished copy with this id is.
+#[must_use]
+pub fn incoming_folder(root: &Path, id: &str) -> PathBuf {
+    root.join(format!("{INCOMING}{id}"))
+}
+
+/// Where a folder is while it is deleted.
+#[must_use]
+pub fn leaving_folder(folder: &Path, id: &str) -> PathBuf {
+    folder.with_file_name(format!("{REMOVING}{id}"))
+}
+
+/// Deletes an unfinished copy or an unfinished removal that a daemon left when it died. Only the
+/// caller can know that the folder is one: a user may have named another one like it.
+pub fn clean(folder: &Path) -> io::Result<()> {
+    let has_our_name = folder.file_name().is_some_and(|name| {
+        let name = name.as_encoded_bytes();
+        [INCOMING, REMOVING]
             .iter()
-            .any(|prefix| name.as_encoded_bytes().starts_with(prefix.as_bytes()));
-        if left_over && entry.file_type()?.is_dir() {
-            remove_tree(&entry.path())?;
-        }
+            .any(|prefix| name.starts_with(prefix.as_bytes()))
+    });
+    match fs::symlink_metadata(folder) {
+        Ok(found) if has_our_name && found.is_dir() => remove_tree(folder),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        Ok(_) | Err(_) => Ok(()),
     }
-    Ok(())
 }
 
 /// Deletes a folder. It leaves its place in one step first, so half of it never passes for a copy.
@@ -34,14 +42,18 @@ pub fn remove(folder: &Path, id: &str) -> io::Result<()> {
     if !fs::symlink_metadata(folder)?.is_dir() {
         return Err(io::ErrorKind::NotADirectory.into());
     }
-    let leaving = folder.with_file_name(format!("{REMOVING}{id}"));
+    let leaving = leaving_folder(folder, id);
+    // A rename would replace an empty folder.
+    if fs::symlink_metadata(&leaving).is_ok() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
     fs::rename(folder, &leaving)?;
     remove_tree(&leaving)
 }
 
 /// A new folder in `root` that only its owner can look into.
 pub(crate) fn create_incoming(root: &Path, id: &str) -> io::Result<PathBuf> {
-    let folder = root.join(format!("{INCOMING}{id}"));
+    let folder = incoming_folder(root, id);
     #[cfg_attr(not(unix), expect(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]

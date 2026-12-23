@@ -2,7 +2,7 @@
 //! fits on the disk, and a snapshot where the file system makes one for free.
 //! A full copy is never made, since a database can be larger than what is free.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -118,6 +118,19 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
+/// Whether [`snapshot`] made a file for the database {prefix} belongs to. One that the user named
+/// after it, such as `makima.db.schema-4.backup`, is theirs.
+fn is_snapshot(name: &OsStr, prefix: &OsStr) -> bool {
+    let name = name.as_encoded_bytes();
+    let Some(version) = name.strip_prefix(prefix.as_encoded_bytes()) else {
+        return false;
+    };
+    let version = version
+        .strip_suffix(WAL_SUFFIX.as_bytes())
+        .unwrap_or(version);
+    !version.is_empty() && version.iter().all(u8::is_ascii_digit)
+}
+
 fn remove_snapshots(database: &Path) {
     let (Some(dir), Some(name)) = (database.parent(), database.file_name()) else {
         return;
@@ -125,10 +138,7 @@ fn remove_snapshots(database: &Path) {
     let mut prefix = name.to_owned();
     prefix.push(SNAPSHOT_SUFFIX);
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let name = entry.file_name();
-        if name
-            .as_encoded_bytes()
-            .starts_with(prefix.as_encoded_bytes())
+        if is_snapshot(&entry.file_name(), &prefix)
             && let Err(error) = fs::remove_file(entry.path())
         {
             warn!(%error, path = %entry.path().display(), "old snapshot not removed");
@@ -196,6 +206,7 @@ mod migration_space {
 
     use rusqlite::Connection;
     use tempfile::TempDir;
+    use test_case::test_case;
 
     use super::super::connection::{DB_FILE, Role, open};
     use super::super::migrations::{migrate, migrate_on, user_version};
@@ -281,6 +292,35 @@ mod migration_space {
         assert_eq!(user_version(&before).unwrap(), 1);
         assert_eq!(rows(&before), ROWS);
         assert!(before.prepare("SELECT more FROM big").is_err());
+    }
+
+    #[test_case(copying() ; "with a new snapshot")]
+    #[test_case(Disk { clone_file: |_, _| Err(io::ErrorKind::Unsupported.into()), ..copying() } ; "without reflinks")]
+    fn files_that_the_user_named_after_a_snapshot_stay(disk: Disk) {
+        const THEIRS: [&str; 5] = [
+            ".schema-4.backup",
+            ".schema-0-wal.old",
+            ".schema-",
+            ".schema--wal",
+            ".schema-old",
+        ];
+        const OURS: [&str; 2] = [".schema-0", ".schema-0-wal"];
+        let (dir, mut conn) = old_database();
+        let path = |suffix: &str| dir.path().join(format!("{DB_FILE}{suffix}"));
+        for suffix in THEIRS.iter().chain(&OURS) {
+            fs::write(path(suffix), "kept").unwrap();
+        }
+        migrate_on(&mut conn, &[V1, V2], &disk).unwrap();
+        for suffix in THEIRS {
+            assert_eq!(
+                fs::read_to_string(path(suffix)).unwrap(),
+                "kept",
+                "{suffix}"
+            );
+        }
+        for suffix in OURS {
+            assert!(!path(suffix).exists(), "{suffix}");
+        }
     }
 
     #[test]

@@ -15,6 +15,7 @@ use futures_lite::StreamExt;
 use futures_lite::future::{or, pending};
 use futures_lite::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use makima_config::StorageConfig;
+use makima_config::env::ClientEnv;
 use makima_config::project::{TrustAnswer, TrustQuestion};
 use makima_domain::id::MakimaId;
 use makima_domain::{LockExt, ModelPolicy};
@@ -56,6 +57,7 @@ pub(super) struct FirstWorker {
     pub(super) resumed: Option<MakimaId>,
     pub(super) cwd: PathBuf,
     pub(super) storage: StorageConfig,
+    pub(super) env: ClientEnv,
 }
 
 /// A worker process. A task of its own waits for its end.
@@ -96,12 +98,14 @@ impl ProcessLauncher {
         }
         let (ready, process) = self.start(command, ask_trust)?;
         let (resumed, cwd, storage) = (ready.resumed, ready.cwd.clone(), ready.storage);
+        let env = ready.env.clone();
         self.cwd.lock_unpoisoned().clone_from(&cwd);
         Ok(FirstWorker {
             worker: attach(ready, process)?,
             resumed,
             cwd,
             storage,
+            env,
         })
     }
 
@@ -265,6 +269,7 @@ fn attach(ready: Ready, process: Arc<Process>) -> Result<TabWorker> {
         agent,
         ui,
         storage,
+        env,
         allowed_models,
         excluded_models,
         trust_question,
@@ -287,6 +292,7 @@ fn attach(ready: Ready, process: Arc<Process>) -> Result<TabWorker> {
             config: agent,
             ui_config: ui,
             input_history_size: storage.input_history_size,
+            env,
             model_policy: ModelPolicy::new(&allowed_models, &excluded_models)?,
             trust_question,
             needs_login,

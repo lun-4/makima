@@ -56,6 +56,7 @@ pub const COPY_REMOVED_MSG: &str = "removed the copy";
 pub const COPY_KEPT_ERR: &str = "nothing was removed";
 pub const RELOADED_MSG: &str = "reloaded";
 pub const RELEASED_MSG: &str = "released";
+pub const DEFAULTS_MSG: &str = "going on without ukai.luau; workers start without a sandbox";
 pub const NO_THREADS_MSG: &str = "no threads yet; start one with `makima ukai thread start`";
 pub const DELETE_THREAD_PROMPT: &str = "delete it for good? [y/N] ";
 pub const LOGGED_OUT_MSG: &str = "every browser of this machine has to log in again";
@@ -285,14 +286,24 @@ pub fn run(
             writeln!(out, "{RELEASED_MSG}")?;
             plugins(&mut client, out)?;
         }
-        UkaiAction::ReloadPlugins { watch } => {
+        UkaiAction::ReloadPlugins {
+            use_defaults: true, ..
+        } => {
             client.wait_forever()?;
-            let reloaded = reload(&mut client, out);
+            client.request::<Value>(&Request::UseDefaultPlugins {})?;
+            writeln!(out, "{DEFAULTS_MSG}")?;
+            plugins(&mut client, out)?;
+        }
+        UkaiAction::ReloadPlugins { watch, .. } => {
+            client.wait_forever()?;
             if !watch {
-                return reloaded;
+                return reload(&mut client, out);
             }
-            reloaded.or_else(|error| writeln!(out, "{error}"))?;
-            watch_plugins(&mut client, &paths::config_dir()?, out)?;
+            let config = paths::config_dir()?;
+            // First, or what changes during the reload would never be noticed.
+            let known = Sources::read(&config)?;
+            reload(&mut client, out).or_else(|error| writeln!(out, "{error}"))?;
+            watch_plugins(&mut client, &config, known, out)?;
         }
         UkaiAction::Nodes => {
             let nodes: Vec<NodeInfo> = client.request(&Request::ListNodes {})?;
@@ -514,8 +525,12 @@ fn reload(client: &mut Client, out: &mut dyn Write) -> Result<()> {
 }
 
 /// Returns only with an error.
-fn watch_plugins(client: &mut Client, config: &Path, out: &mut dyn Write) -> Result<()> {
-    let mut known = Sources::read(config)?;
+fn watch_plugins(
+    client: &mut Client,
+    config: &Path,
+    mut known: Sources,
+    out: &mut dyn Write,
+) -> Result<()> {
     loop {
         thread::sleep(WATCH_POLL);
         // An editor may be halfway through.
@@ -600,8 +615,10 @@ pub fn membership(
             decline,
             yes,
         } => {
-            let impact: RevocationImpact =
-                client.request(&Request::RevocationImpactOf { node: node.clone() })?;
+            let impact: RevocationImpact = client.request(&Request::RevocationImpactOf {
+                node: node.clone(),
+                keep_nodes: keep.clone(),
+            })?;
             let nodes: Vec<NodeInfo> = client.request(&Request::ListNodes {})?;
             for line in impact_lines(&node, &impact, &keep, &decline, &nodes) {
                 writeln!(out, "{line}")?;
@@ -643,7 +660,7 @@ fn impact_lines(
         } else {
             "is revoked too (--keep to spare it)"
         };
-        format!("  it introduced {}: {fate}", named(id))
+        format!("  it let in {}: {fate}", named(id))
     }));
     lines.extend(impact.revoked.iter().map(|id| {
         let fate = if decline.contains(id) {
@@ -651,7 +668,7 @@ fn impact_lines(
         } else {
             "stays revoked (--decline to bring it back)"
         };
-        format!("  it revoked {}: {fate}", named(id))
+        format!("  revoked by what goes: {}: {fate}", named(id))
     }));
     lines
 }
@@ -1116,7 +1133,13 @@ mod tests {
         with_daemon(laptop.path(), |state| {
             let shown = output(UkaiAction::Plugins, state).unwrap();
             assert!(shown.contains("spawner  active  native spawner"), "{shown}");
-            let reload = || output(UkaiAction::ReloadPlugins { watch: false }, state);
+            let reload = || {
+                let action = UkaiAction::ReloadPlugins {
+                    watch: false,
+                    use_defaults: false,
+                };
+                output(action, state)
+            };
             assert!(reload().unwrap().starts_with(RELOADED_MSG));
             write(
                 laptop.path().join("config/ukai.luau"),

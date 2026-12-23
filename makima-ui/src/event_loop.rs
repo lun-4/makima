@@ -10,6 +10,7 @@ use futures::future::join_all;
 use futures_lite::future::or;
 use makima_agent::AgentEvent;
 use makima_agent::journal::SessionJournalSnapshot;
+use makima_config::env::ClientEnv;
 use makima_domain::id::MakimaId;
 use makima_lua::session_host::{SHUTDOWN_LIMIT, session_has_content};
 use makima_lua::{AskNews, Handover, ShutdownResult, ToastEvent};
@@ -111,6 +112,19 @@ pub enum StartupSessions {
     New(TabWorker),
     Resume(TabWorker, MakimaId),
     Reload(Reloaded),
+}
+
+impl StartupSessions {
+    /// What the first worker found for this terminal.
+    pub(crate) fn env(&self) -> ClientEnv {
+        match self {
+            Self::New(worker) | Self::Resume(worker, _) => worker.setup.env.clone(),
+            Self::Reload(Reloaded { tabs, .. }) => tabs
+                .first()
+                .map(|(_, ctx, _)| ctx.env.clone())
+                .unwrap_or_default(),
+        }
+    }
 }
 
 /// The tabs of a loop that ended to reload, each with its new worker.

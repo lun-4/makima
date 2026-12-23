@@ -11,8 +11,8 @@ mod receive;
 mod send;
 
 pub use self::{
-    files::{INSIDE_REPOSITORY, NO_GIT, Plan, WORKTREE, is_worktree},
-    folders::{clean, remove},
+    files::{CUT_OFF, INSIDE_REPOSITORY, NO_GIT, Plan, WORKTREE, is_worktree},
+    folders::{clean, incoming_folder, leaving_folder, remove},
     receive::{Incoming, ReceiveError},
     send::{KEPT_CHANGING, SendError, Source, refuse},
 };

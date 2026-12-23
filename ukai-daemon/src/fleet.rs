@@ -477,7 +477,9 @@ impl Fleet {
         if let Some(node) = self.elsewhere(machine)? {
             return self.ask(node, Ask::Delete { thread }).await;
         }
-        if self.starter.forget(&thread).await.map_err(failed)? {
+        let waited = self.starter.forget(&thread).await.map_err(failed)?;
+        // One whose messages wait may have begun all the same.
+        if waited && self.threads.check_known(&thread).is_err() {
             return Ok(());
         }
         self.threads.forget(&thread).await.map_err(failed)?;
@@ -831,8 +833,12 @@ fn threads_here(
     });
     let mut all: Vec<ThreadInfo> = running.collect();
     for (id, project, since, state_of) in starter.pending() {
-        // One that has just begun is among the others already.
-        if all.iter().all(|thread| thread.id != id) {
+        if let Some(thread) = all.iter_mut().find(|thread| thread.id == id) {
+            // It has begun, and did not take every message that waited for it.
+            if let ThreadState::Failed { .. } = state_of {
+                thread.state = state_of;
+            }
+        } else {
             all.push(ThreadInfo {
                 id,
                 machine: here.clone(),

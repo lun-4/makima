@@ -1,6 +1,9 @@
 //! The declarative composition: entries, groups and includes, checked before anything runs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    iter,
+};
 
 use cordis_graph::{ContractKey, Realm, Slot};
 use thiserror::Error;
@@ -201,6 +204,12 @@ pub enum IdleReason {
     /// It was not asked for its declaration, so nobody knows what it would provide.
     Disabled,
     Refused(String),
+}
+
+impl<P, C> Resolved<P, C> {
+    pub(crate) fn with_fallback(&self) -> impl Iterator<Item = &Self> {
+        iter::once(self).chain(self.fallback.as_deref())
+    }
 }
 
 impl<P: PartialEq, C: PartialEq> Resolved<P, C> {

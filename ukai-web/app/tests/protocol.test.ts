@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { updated } from "../src/buffer.ts";
 import { Cursor, Journal, type JournalRecord, type StoredMessage } from "../src/journal.ts";
-import { merged, readTicket } from "../src/phone.ts";
+import { Draft, type Picture } from "../src/draft.ts";
+import { enrollingKey, merged, readTicket } from "../src/phone.ts";
 import { Lines, chunks } from "../src/wire.ts";
 
 const ROOT = "root";
@@ -145,4 +146,98 @@ test("a message keeps the setup of its turn, also when the agent changes later",
     .items(ROOT)
     .map((item) => item.kind === "agent" && journal.config(ROOT, item.generation ?? 0)?.model.id);
   assert.deepEqual(writers, ["one", "one", "two"]);
+});
+
+/** An image that is read once the test says so. */
+function slowly(name: string): { file: File; read(): void; fail(): void } {
+  const file = new File(["x"], name, { type: "image/png" });
+  let read = (_: ArrayBuffer) => {};
+  let fail = (_: Error) => {};
+  const bytes = new Promise<ArrayBuffer>((done, failed) => {
+    read = done;
+    fail = failed;
+  });
+  file.arrayBuffer = () => bytes;
+  return { file, read: () => read(new ArrayBuffer(1)), fail: () => fail(new Error("gone")) };
+}
+
+function writing(isConnected = true) {
+  const sent: [string, string[]][] = [];
+  const said: string[] = [];
+  const draft = new Draft({
+    say: (text) => said.push(text),
+    changed: () => {},
+    send: (text: string, pictures: Picture[]) => {
+      if (isConnected) sent.push([text, pictures.map(({ name }) => name)]);
+      return isConnected;
+    },
+  });
+  return { draft, sent, said };
+}
+
+test("a message waits for the images that are still being read", async () => {
+  const { draft, sent } = writing();
+  const [one, two] = [slowly("one"), slowly("two")];
+  const added = draft.add([one.file, two.file]);
+  draft.send("look");
+  draft.send("look");
+  one.read();
+  await new Promise(setImmediate);
+  assert.deepEqual([sent, draft.held, draft.reading], [[], "look", 1]);
+  two.read();
+  await added;
+  assert.deepEqual(sent, [["look", ["one", "two"]]]);
+  assert.deepEqual([draft.held, draft.pictures, draft.sent], [undefined, [], 1]);
+});
+
+test("an image alone is a message too", async () => {
+  const { draft, sent } = writing();
+  const one = slowly("one");
+  const added = draft.add([one.file]);
+  draft.send("");
+  one.read();
+  await added;
+  assert.deepEqual(sent, [["", ["one"]]]);
+});
+
+test("a message does not go out without an image that cannot be read", async () => {
+  for (const left of [false, true]) {
+    const { draft, sent, said } = writing();
+    const [bad, good] = [slowly("bad"), slowly("good")];
+    const added = draft.add([bad.file, good.file]);
+    draft.send("look");
+    draft.left = left;
+    bad.fail();
+    good.read();
+    await added;
+    assert.deepEqual([sent, draft.sent, draft.held], [[], 0, undefined]);
+    assert.deepEqual(draft.pictures.map(({ name }) => name), ["good"]);
+    assert.match(said[0] ?? "", /bad cannot be read: gone. The message was not sent/);
+    // Nobody could copy it out of a field that is gone.
+    assert.equal(said[0]?.includes("look"), left);
+  }
+});
+
+test("a message that cannot go out any more stays", async () => {
+  const { draft, said } = writing(false);
+  const one = slowly("one");
+  const added = draft.add([one.file]);
+  draft.send("look");
+  one.read();
+  await added;
+  assert.deepEqual([draft.sent, draft.held, draft.pictures.length], [0, undefined, 1]);
+  assert.match(said[0] ?? "", /not connected/);
+});
+
+test("a ticket is used with one key until it worked", () => {
+  const kept = new Map<string, string>();
+  const localStorage = {
+    getItem: (key: string) => kept.get(key) ?? null,
+    setItem: (key: string, value: string) => void kept.set(key, value),
+  };
+  Object.assign(globalThis, { localStorage });
+  const key = enrollingKey("a");
+  assert.match(key, /^[0-9a-f]{64}$/);
+  assert.equal(enrollingKey("a"), key);
+  assert.notEqual(enrollingKey("b"), key);
 });

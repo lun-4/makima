@@ -81,7 +81,7 @@ impl From<StartError> for RpcError {
     }
 }
 
-/// A thread whose copy is on the way, or failed.
+/// A thread whose copy is on the way or failed, or whose messages were not taken.
 struct Pending {
     project: String,
     model: Option<ModelId>,
@@ -119,12 +119,12 @@ impl Pending {
         Ok(true)
     }
 
-    /// Whether the last copy failed. Another one is on its way after this.
-    fn tries_again(&self) -> bool {
-        let mut state = lock(&self.state);
-        let failed = matches!(*state, ThreadState::Failed { .. });
+    /// Whether the last try failed. Another one is on its way after this, as `state` says.
+    fn tries_again(&self, state: ThreadState) -> bool {
+        let mut now = lock(&self.state);
+        let failed = matches!(*now, ThreadState::Failed { .. });
         if failed {
-            *state = ThreadState::Copying { bytes: 0, total: 0 };
+            *now = state;
         }
         failed
     }
@@ -200,8 +200,8 @@ impl Starter {
     pub(crate) async fn resume(self: &Arc<Self>) {
         let all = lock(&self.pending).clone();
         for (id, pending) in all {
-            if pending.resumes.load(Ordering::Acquire) && pending.tries_again() {
-                let copied = self.copy_again(&id, &pending).await;
+            if pending.resumes.load(Ordering::Acquire) && self.tries_again(&id, &pending) {
+                let copied = self.go_on(&id, &pending).await;
                 let waits = matches!(copied, Err(StartError::Offline { .. }));
                 pending.resumes.store(waits, Ordering::Release);
                 if waits {
@@ -385,6 +385,37 @@ impl Starter {
         Ok(news)
     }
 
+    /// Whether the thread itself is there, and only messages wait for it.
+    fn has_begun(&self, id: &str) -> bool {
+        self.threads.check_known(id).is_ok()
+    }
+
+    fn tries_again(&self, id: &str, pending: &Pending) -> bool {
+        pending.tries_again(match self.has_begun(id) {
+            true => ThreadState::Working,
+            false => ThreadState::Copying { bytes: 0, total: 0 },
+        })
+    }
+
+    /// Tries again what failed: the copy, or only the messages if the thread is there.
+    async fn go_on(self: &Arc<Self>, id: &str, pending: &Arc<Pending>) -> Result<(), StartError> {
+        if !self.has_begun(id) {
+            return self.copy_again(id, pending).await;
+        }
+        self.changed.notify(usize::MAX);
+        let delivered = self.deliver(id, pending).await;
+        if let Err(error) = &delivered {
+            self.fail(id, pending, error.to_string());
+        }
+        Ok(delivered?)
+    }
+
+    fn fail(&self, id: &str, pending: &Pending, reason: String) {
+        tracing::warn!(thread = id, reason, "a thread does not go on");
+        *lock(&pending.state) = ThreadState::Failed { reason };
+        self.changed.notify(usize::MAX);
+    }
+
     fn wait_for_copy(
         self: &Arc<Self>,
         id: String,
@@ -413,9 +444,7 @@ impl Starter {
                     }
                 }
             }
-            tracing::warn!(thread = id, failure, "a thread was not started");
-            *lock(&pending.state) = ThreadState::Failed { reason: failure };
-            starter.changed.notify(usize::MAX);
+            starter.fail(&id, &pending, failure);
         })
         .detach();
     }
@@ -445,6 +474,12 @@ impl Starter {
             let id = known.map_err(|_| ThreadError::Unknown(id.to_owned()))?;
             self.threads.start_as(id, new).await?;
         }
+        self.deliver(id, pending).await
+    }
+
+    /// Gives a thread the messages that waited for it, in order. One that it does not take stays
+    /// first, for the next try.
+    async fn deliver(&self, id: &str, pending: &Arc<Pending>) -> Result<(), ThreadError> {
         loop {
             let prompt = {
                 let mut waiting = lock(&pending.prompts);
@@ -457,9 +492,7 @@ impl Starter {
             };
             let is_last = prompt.is_none();
             if let Some(prompt) = prompt {
-                if let Err(error) = self.threads.prompt(id, prompt).await {
-                    tracing::error!(%error, thread = id, "a message that waited is lost");
-                }
+                self.threads.prompt(id, prompt).await?;
                 lock(&pending.prompts).as_mut().map(VecDeque::pop_front);
             }
             // A daemon that dies right before this sends the message twice, and never not at all.
@@ -485,8 +518,12 @@ impl Starter {
             return Ok(self.threads.prompt(id, text).await?);
         }
         let mut taken = self.keep(id, &pending).await.map_err(StartError::from);
-        if taken.is_ok() && pending.tries_again() {
-            taken = self.copy_again(id, &pending).await;
+        if taken.is_ok() && self.tries_again(id, &pending) {
+            taken = self.go_on(id, &pending).await;
+            // The message waits with the others, and the thread says why.
+            if self.has_begun(id) {
+                return Ok(());
+            }
         }
         if taken.is_err() {
             lock(&pending.prompts).as_mut().map(VecDeque::pop_back);
@@ -521,8 +558,16 @@ impl Starter {
     }
 
     /// Waits for a thread whose copy is there and whose worker starts. Refuses one that nobody can
-    /// follow yet.
-    pub(crate) async fn started(&self, id: &str) -> Result<(), StartError> {
+    /// follow yet. To look at a thread is also a reason to try its messages again.
+    pub(crate) async fn started(self: &Arc<Self>, id: &str) -> Result<(), StartError> {
+        let pending = lock(&self.pending).get(id).cloned();
+        if let Some(pending) = pending
+            && self.has_begun(id)
+            && self.tries_again(id, &pending)
+            && let Err(error) = self.go_on(id, &pending).await
+        {
+            tracing::debug!(%error, thread = id, "opened while its messages wait");
+        }
         loop {
             let changed = self.changed.listen();
             let state = lock(&self.pending)
@@ -531,6 +576,7 @@ impl Starter {
             match state {
                 None => return Ok(()),
                 Some(ThreadState::Working) => changed.await,
+                Some(_) if self.has_begun(id) => return Ok(()),
                 Some(_) => return Err(StartError::StillCopying),
             }
         }

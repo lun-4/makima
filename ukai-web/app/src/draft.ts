@@ -1,0 +1,111 @@
+// The images of the message that is being written. To read one takes a moment, and a message that is
+// sent meanwhile waits for it.
+
+import { textOf } from "./rpc.ts";
+
+const PICTURES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+const MOST_BYTES = 20 * 1024 * 1024;
+
+export type Picture = { id: number; name: string; type: string; data: string; url: string };
+
+export type Desk = {
+  say(text: string, bad: boolean): void;
+  changed(): void;
+  /** `false` when it cannot go out now. */
+  send(text: string, pictures: Picture[]): boolean;
+};
+
+function base64(bytes: Uint8Array): string {
+  let text = "";
+  for (let at = 0; at < bytes.length; at += 0x8000) {
+    text += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+  }
+  return btoa(text);
+}
+
+export class Draft {
+  static readonly types = PICTURES;
+  pictures: Picture[] = [];
+  /** The text of a message that goes out once every image is read. */
+  held: string | undefined;
+  /** How many messages went out, for the field to know when it is to be empty. */
+  sent = 0;
+  /** How many images are still being read. */
+  reading = 0;
+  /** Nobody sees the field any more. */
+  left = false;
+  #count = 0;
+  #desk: Desk;
+
+  constructor(desk: Desk) {
+    this.#desk = desk;
+  }
+
+  async add(files: Iterable<File>): Promise<void> {
+    const all = [...files];
+    this.reading += all.length;
+    this.#desk.changed();
+    for (const file of all) {
+      try {
+        const picture = await this.#read(file);
+        this.pictures = [...this.pictures, picture];
+      } catch (error) {
+        this.#keep(textOf(error));
+      }
+      this.reading -= 1;
+      if (!this.reading && this.held !== undefined) this.#deliver(this.held);
+      this.#desk.changed();
+    }
+  }
+
+  async #read(file: File): Promise<Picture> {
+    const { name, type, size } = file;
+    if (!PICTURES.includes(type)) throw new Error(`${name} is no PNG, JPEG, GIF or WebP image`);
+    if (size > MOST_BYTES) throw new Error(`${name} is larger than 20 MB`);
+    let bytes: ArrayBuffer;
+    try {
+      bytes = await file.arrayBuffer();
+    } catch (error) {
+      throw new Error(`${name} cannot be read: ${textOf(error)}`);
+    }
+    const data = base64(new Uint8Array(bytes));
+    return { id: ++this.#count, name, type, data, url: URL.createObjectURL(file) };
+  }
+
+  remove(gone: Picture): void {
+    URL.revokeObjectURL(gone.url);
+    this.pictures = this.pictures.filter((picture) => picture !== gone);
+    this.#desk.changed();
+  }
+
+  /** Sends the message, now or once its images are read. */
+  send(text: string): void {
+    if (this.held !== undefined) return;
+    if (this.reading) this.held = text;
+    else if (text || this.pictures.length) this.#deliver(text);
+    this.#desk.changed();
+  }
+
+  /** The user wants to go on writing instead. */
+  release(): void {
+    this.held = undefined;
+    this.#desk.changed();
+  }
+
+  #deliver(text: string): void {
+    if (!this.#desk.send(text, this.pictures)) return this.#keep("not connected");
+    this.held = undefined;
+    this.sent += 1;
+    for (const picture of this.pictures) URL.revokeObjectURL(picture.url);
+    this.pictures = [];
+  }
+
+  /** A message that waited does not go out without what belongs to it. It stays in the field. */
+  #keep(reason: string): void {
+    const { held } = this;
+    this.held = undefined;
+    if (held === undefined) return this.#desk.say(reason, true);
+    const lost = this.left ? `:\n${held}` : "";
+    this.#desk.say(`${reason}. The message was not sent${lost}`, true);
+  }
+}

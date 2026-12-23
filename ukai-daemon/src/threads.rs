@@ -22,7 +22,9 @@ use makima_protocol::{
     launch::Listening,
     method::MODELS_CATALOG,
     model::ModelEntry,
-    session::{OpenParams, OpenReason, OpenSession, OpenedSession, SessionLease},
+    session::{
+        OpenParams, OpenReason, OpenSession, OpenedSession, SESSION_BUSY_CODE, SessionLease,
+    },
 };
 use makima_storage::{
     halt::halt_at,
@@ -50,6 +52,9 @@ use crate::{
 pub const IDLE_LIMIT: Duration = Duration::from_secs(15 * 60);
 /// How long a list of models is good for.
 pub const MODELS_LIFETIME: Duration = Duration::from_secs(60 * 60);
+/// How long a thread that was not continued waits for the next try at most. It starts with the time
+/// between two looks for idle workers.
+const LONGEST_RETRY: Duration = Duration::from_secs(10 * 60);
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(40);
 /// Some providers take their time to list what they have.
 const MODELS_TIMEOUT: Duration = Duration::from_secs(60);
@@ -78,6 +83,13 @@ pub enum ThreadError {
     Worker(#[from] WorkerError),
     #[error(transparent)]
     State(#[from] StateError),
+}
+
+impl ThreadError {
+    /// Whether another makima runs the session. Nothing else is a reason to give it up.
+    fn is_held_elsewhere(&self) -> bool {
+        matches!(self, Self::Worker(WorkerError::Refused(refusal)) if refusal.code == SESSION_BUSY_CODE)
+    }
 }
 
 /// Why the daemon did not take a session over.
@@ -569,14 +581,12 @@ impl Threads {
         // The worker answers nothing about the session before it hears of this, so the rest comes
         // after the answer. Nobody stops or uses the thread meanwhile.
         smol::spawn(async move {
-            let _gate = gate;
             let Err(error) = worker.follow(&session).await else {
                 return;
             };
             tracing::warn!(%error, session, "an adopted worker left, continuing in another one");
-            if let Err(error) = threads.ensure(&thread).await {
-                tracing::error!(%error, session, "a thread was not continued");
-            }
+            drop(gate);
+            threads.go_on(&thread).await;
         })
         .detach();
         Ok(())
@@ -647,6 +657,8 @@ impl Threads {
         }
         let (state, id) = (Arc::clone(&self.0.state), session_id.to_owned());
         smol::unblock(move || state.disown_session(&id)).await?;
+        // Whoever still tries to continue it stops.
+        lock(&thread.owned).lease = None;
         lock(&thread.worker).take();
         lock(&self.0.threads).remove(session_id);
         self.0.changed.notify(usize::MAX);
@@ -657,12 +669,18 @@ impl Threads {
     pub(crate) async fn end_worker(&self, session_id: &str) -> Result<(), ThreadError> {
         let thread = self.find(session_id)?;
         let _gate = thread.gate.lock().await;
-        if let Some(worker) = thread.running() {
-            worker.stop().await;
-            self.rest(&thread).await;
-            lock(&thread.worker).take();
-            self.0.changed.notify(usize::MAX);
+        let running = thread.running();
+        // One that waits to be continued is not to be continued any more.
+        if running.is_none() && lock(&thread.owned).lease.is_none() {
+            return Ok(());
         }
+        if let Some(worker) = running {
+            worker.stop().await;
+        }
+        self.rest(&thread).await;
+        lock(&thread.worker).take();
+        lock(&thread.failure).take();
+        self.0.changed.notify(usize::MAX);
         Ok(())
     }
 
@@ -779,6 +797,32 @@ impl Threads {
         }
     }
 
+    /// Starts a worker for a thread that was in the middle of something, and tries again until there
+    /// is one. Its lease on record is what tells a later daemon to do the same.
+    async fn go_on(&self, thread: &Thread) {
+        let mut pause = self.0.workers.idle_poll;
+        loop {
+            {
+                let _gate = thread.gate.lock().await;
+                // The user stopped or deleted it, or this daemon ends.
+                if lock(&thread.owned).lease.is_none() || self.0.closing.load(Ordering::Acquire) {
+                    return;
+                }
+                let Err(error) = self.ensure(thread).await else {
+                    return;
+                };
+                let session = thread.session_id();
+                tracing::error!(%error, session, "a thread was not continued");
+                if error.is_held_elsewhere() {
+                    // Another makima has it, so it is no longer ours to continue.
+                    return self.rest(thread).await;
+                }
+            }
+            Timer::after(pause).await;
+            pause = (pause * 2).min(LONGEST_RETRY);
+        }
+    }
+
     /// Continues what a daemon before this one left, then stops workers that nobody needs.
     pub(crate) async fn run(&self) {
         for thread in self.all() {
@@ -786,19 +830,7 @@ impl Threads {
                 continue;
             }
             let threads = self.clone();
-            smol::spawn(async move {
-                let _gate = thread.gate.lock().await;
-                let Err(error) = threads.ensure(&thread).await else {
-                    return;
-                };
-                let session = thread.session_id();
-                tracing::error!(%error, session, "a thread was not continued");
-                // Another makima has it, so it is no longer ours to continue.
-                if matches!(error, ThreadError::Worker(WorkerError::Refused(_))) {
-                    threads.rest(&thread).await;
-                }
-            })
-            .detach();
+            smol::spawn(async move { threads.go_on(&thread).await }).detach();
         }
         loop {
             Timer::after(self.0.workers.idle_poll).await;

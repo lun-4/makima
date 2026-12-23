@@ -1,7 +1,10 @@
 use std::io;
 use std::iter;
+use std::process::Stdio;
+use std::thread;
 
 use crossterm::event::{KeyCode, KeyEvent};
+use makima_config::env::ClientEnv;
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
@@ -57,6 +60,8 @@ impl RunningLogin for LoginTalk {
     }
 }
 
+const BROWSER_ENV: &str = "BROWSER";
+
 type Begin = Box<dyn Fn() -> Box<dyn RunningLogin> + Send>;
 
 enum Step {
@@ -102,6 +107,26 @@ fn open_in_browser(url: &str) -> io::Result<()> {
     open::that_detached(url)
 }
 
+/// As [`open_in_browser`], for a browser that only a `.env` file names.
+fn open_in(browser: &str, url: &str) -> io::Result<()> {
+    let mut failure = io::ErrorKind::NotFound.into();
+    for mut opener in open::commands(url) {
+        opener
+            .env(BROWSER_ENV, browser)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match opener.spawn() {
+            Ok(mut child) => {
+                thread::spawn(move || child.wait());
+                return Ok(());
+            }
+            Err(error) => failure = error,
+        }
+    }
+    Err(failure)
+}
+
 impl LoginPicker {
     fn open_browser(&self, url: &str) {
         if let Err(error) = (self.browser)(url) {
@@ -117,6 +142,14 @@ impl LoginPicker {
             notes: Vec::new(),
             browser: Box::new(open_in_browser),
             input_area: Rect::default(),
+        }
+    }
+
+    /// Takes the browser of the user from what the worker read.
+    pub(crate) fn use_browser_of(&mut self, env: &ClientEnv) {
+        if let Some(browser) = env.unset_in_process(BROWSER_ENV) {
+            let browser = browser.to_owned();
+            self.browser = Box::new(move |url| open_in(&browser, url));
         }
     }
 

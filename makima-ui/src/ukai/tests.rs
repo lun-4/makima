@@ -266,6 +266,7 @@ fn a_revocation_asks_what_happens_to_the_others() {
     let mut screen = Screen::of(world());
     screen.home.take(Answer::Impact {
         node: "stolen".to_owned(),
+        kept: Vec::new(),
         impact: RevocationImpact {
             introduced: vec![DESK.to_owned()],
             revoked: vec!["tablet".to_owned()],
@@ -280,6 +281,27 @@ fn a_revocation_asks_what_happens_to_the_others() {
     assert!(!shown.contains("is revoked too"), "{shown}");
     assert!(screen.row("comes back").contains("tablet"));
     screen.key(KeyCode::Enter);
+    assert!(
+        screen.text().contains("comes back"),
+        "sent before it was all known"
+    );
+
+    // With the desk kept, somebody else turns up. An answer about another choice comes too late.
+    for (kept, revoked) in [(vec![], "late"), (vec![DESK.to_owned()], "camera")] {
+        screen.home.take(Answer::Impact {
+            node: "stolen".to_owned(),
+            kept,
+            impact: RevocationImpact {
+                introduced: vec![DESK.to_owned()],
+                revoked: vec!["tablet".to_owned(), revoked.to_owned()],
+            },
+        });
+    }
+    assert!(!screen.text().contains("late"));
+    assert!(screen.row("stays out").contains("camera"));
+    assert!(screen.row("comes back").contains("tablet"));
+    assert!(screen.row("stays ").contains("desk"));
+    screen.key(KeyCode::Enter);
     assert!(!screen.text().contains("comes back"));
 }
 
@@ -288,6 +310,7 @@ fn a_revocation_without_consequences_only_asks_for_a_yes() {
     let mut screen = Screen::of(world());
     screen.home.take(Answer::Impact {
         node: DESK.to_owned(),
+        kept: Vec::new(),
         impact: RevocationImpact {
             introduced: Vec::new(),
             revoked: Vec::new(),

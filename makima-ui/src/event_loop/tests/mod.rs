@@ -5,6 +5,7 @@ use super::input::route_terminal_lifecycle;
 use super::notify::{PendingCompletion, select_notification};
 use super::runtime::install_runtime;
 use super::*;
+use makima_config::env::ClientEnv;
 use makima_lua::session_control::{
     CONFIG_EXPIRED_ERR, SessionControl, checkpoint_deadline, prepare_config_change,
     reserve_config_change,
@@ -1054,6 +1055,7 @@ impl RuntimeHarness {
             storage,
             config: AgentConfig::default(),
             ui_config: UiConfig::default(),
+            env: ClientEnv::default(),
             input_history_size: 100,
             keymap_reader: KeymapReader::empty(),
             hint_reader: HintReader::empty(),

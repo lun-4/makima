@@ -306,6 +306,19 @@ fn encode(message: Result<Message, serde_json::Error>) -> Option<String> {
         .ok()
 }
 
+/// Deletes the unfinished copies and removals of a daemon that died.
+fn clean_up(state: &State) -> Result<(), StateError> {
+    for folder in state.temporary_folders()? {
+        match ukai_transfer::clean(&folder) {
+            Ok(()) => state.forget_temporary_folder(&folder)?,
+            Err(error) => {
+                tracing::warn!(%error, folder = %folder.display(), "left over, and not deleted");
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Daemon {
     /// Opens `ukai.db`, listens on loopback and writes `daemon.json`. Blocks on the disk.
     pub fn start(options: Options) -> Result<Self, StartError> {
@@ -327,15 +340,13 @@ impl Daemon {
             LockError::Held { .. } => StartError::AlreadyRunning,
             error => StartError::Lock(error),
         })?;
-        if let Err(error) = ukai_transfer::clean(&projects) {
-            tracing::warn!(%error, folder = %projects.display(), "unfinished copies not removed");
-        }
         let host_id = HostId::current()?;
         let node = Arc::new(State::load(
             UkaiStore::open(&ukai)?,
             &host_id.hostname,
             now,
         )?);
+        clean_up(&node)?;
         let (plugins, unstarted) = Plugins::new(plugins);
         let spawner = Arc::clone(&workers.spawner);
         let poll = workers.idle_poll;
@@ -862,7 +873,9 @@ fn perform(request: Request, shared: &Shared) -> Result<Value, RequestError> {
             shared.clients.cut_device(state.node);
             return Ok(Value::Null);
         }
-        Request::RevocationImpactOf { node } => return Ok(json!(mesh.impact(&node)?)),
+        Request::RevocationImpactOf { node, keep_nodes } => {
+            return Ok(json!(mesh.impact(&node, &keep_nodes)?));
+        }
         Request::PlanCopy { project, to, from } => {
             return Ok(json!(copies.plan(&project, &to, from)?));
         }
@@ -929,6 +942,10 @@ fn perform(request: Request, shared: &Shared) -> Result<Value, RequestError> {
         }
         Request::ReloadPlugins {} => {
             smol::block_on(plugins.reload()).map_err(of_plugins)?;
+            return Ok(Value::Null);
+        }
+        Request::UseDefaultPlugins {} => {
+            smol::block_on(plugins.use_defaults()).map_err(of_plugins)?;
             return Ok(Value::Null);
         }
         Request::ForceRelease { entry } => {

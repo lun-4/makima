@@ -1,7 +1,7 @@
 //! Which files of a project are sent.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs, io,
     path::{Component, Path, PathBuf},
@@ -16,6 +16,8 @@ use crate::send::SendError;
 
 const GIT_DIR: &str = ".git";
 const GIT_HEAD: &str = "HEAD";
+/// What a `.git` file starts with.
+const GIT_POINTER: &str = "gitdir:";
 const JJ_DIR: &str = ".jj";
 const JJ_REPO: &str = "repo";
 /// Git allows no ref with this ending, so in history it is always a lock.
@@ -43,6 +45,8 @@ const INHERITED_GIT_ENV: [&str; 7] = [
 pub const WORKTREE: &str = "primary is a worktree. Make the main checkout the primary";
 pub const INSIDE_REPOSITORY: &str =
     "the project is inside a repository: make the repository root the project";
+/// Said of a folder in the project. Its files are sent, and git finds no history for them there.
+pub const CUT_OFF: &str = "is a linked worktree. Its history is not part of the project, so git does not work there in the copy";
 pub const NO_GIT: &str =
     "git is not installed, so tracked files that match an ignore pattern are not sent";
 
@@ -79,6 +83,8 @@ pub(crate) struct FileSet {
     /// Everything in `.git` and `.jj`, which must not change while it is sent.
     pub(crate) history: Listing,
     history_roots: Vec<PathBuf>,
+    /// Folders in the project whose history is somewhere that the copy does not have.
+    cut_off: BTreeSet<PathBuf>,
     git_missing: bool,
 }
 
@@ -97,6 +103,11 @@ impl FileSet {
                 .git_missing
                 .then(|| NO_GIT.to_owned())
                 .into_iter()
+                .chain(
+                    self.cut_off
+                        .iter()
+                        .map(|folder| format!("{} {CUT_OFF}", folder.display())),
+                )
                 .collect(),
         }
     }
@@ -175,6 +186,44 @@ pub fn is_worktree(folder: &Path) -> bool {
     elsewhere(folder.join(GIT_DIR)) || elsewhere(folder.join(JJ_DIR).join(JJ_REPO))
 }
 
+/// Whether the `.git` or `.jj` in a folder of the project names a place that means nothing in a
+/// copy: one outside, or an absolute one. That of a submodule leads to the project's own `.git`.
+fn is_cut_off(root: &Path, dir: &Path) -> bool {
+    let jj = dir.join(JJ_DIR);
+    let git = named_in(&root.join(dir).join(GIT_DIR), Some(GIT_POINTER)).map(|path| dir.join(path));
+    let repo = named_in(&root.join(&jj).join(JJ_REPO), None).map(|path| jj.join(path));
+    [git, repo]
+        .into_iter()
+        .flatten()
+        .any(|path| path.is_absolute() || leaves(&path))
+}
+
+/// The path that a pointer file has, after `label`. `None` for a folder.
+fn named_in(pointer: &Path, label: Option<&str>) -> Option<PathBuf> {
+    if is_real_dir(pointer) {
+        return None;
+    }
+    let text = fs::read_to_string(pointer).ok()?;
+    let path = match label {
+        Some(label) => text.strip_prefix(label)?,
+        None => &text,
+    };
+    Some(PathBuf::from(path.trim()))
+}
+
+/// Whether a relative path goes above where it starts.
+fn leaves(path: &Path) -> bool {
+    let mut depth = 0_i32;
+    path.components().any(|component| {
+        depth += match component {
+            Component::ParentDir => -1,
+            Component::Normal(_) => 1,
+            _ => 0,
+        };
+        depth < 0
+    })
+}
+
 /// Refuses a part of a repository, whose history is above it.
 pub(crate) fn check_root(folder: &Path) -> Result<(), SendError> {
     if !is_repository(folder) && folder.ancestors().skip(1).any(is_repository) {
@@ -242,6 +291,9 @@ impl Lister<'_> {
         };
         self.set.tree.insert(dir.to_owned(), found);
         self.set.git_missing |= self.git.is_none() && is_git(&folder);
+        if dir != Path::new("") && is_cut_off(self.root, dir) {
+            self.set.cut_off.insert(dir.to_owned());
+        }
         for name in [GIT_DIR, JJ_DIR] {
             let path = dir.join(name);
             if exists(&self.root.join(&path)) {

@@ -7,6 +7,7 @@ use makima_protocol::method::{ANSWERED, COMMANDS_LIST, FILES_COMPLETE, JOURNAL_S
 use makima_protocol::rpc::Message as Rpc;
 use makima_protocol::rpc::RequestId;
 use serde::de::DeserializeOwned;
+use test_case::test_case;
 use ukai_client::{Client as Ukai, ClientError, answer_session};
 use ukai_protocol::{
     Ask, CONFIRM_CODE, CopyInfo, CopyPlan, Enrolled, Event, Hello, Message, ModelInfo,
@@ -1287,6 +1288,87 @@ fn a_thread_that_waits_for_its_copy_outlives_the_daemon() {
     assert_eq!(ids.collect::<Vec<_>>(), [started.thread]);
     desk.stop();
     laptop.stop();
+}
+
+/// An earlier daemon began the thread and stopped before its messages were out, and now no worker
+/// starts.
+#[test_case(false ; "and goes on")]
+#[test_case(true ; "and is deleted")]
+fn a_message_that_is_not_taken_waits(deletes: bool) {
+    let mut machine = Machine::with(plugins::home());
+    let project = machine.add_project("app");
+    let new = New {
+        project: Some(project.id.clone()),
+        prompt: Some("begin".to_owned()),
+        ..on(&machine.node)
+    };
+    let thread = machine.start(new).unwrap().thread;
+    machine.home.provider.next_turn().finish(ANSWER);
+    machine.host.wait_idle(&thread);
+    let Machine {
+        home, host, cli, ..
+    } = machine;
+    drop(cli);
+    host.stop();
+    let waiting = json!({
+        "project": project.id, "model": null, "from": null, "since": 1, "prompts": ["first"],
+    });
+    let store = UkaiStore::open(&home.place.ukai()).unwrap();
+    store
+        .set_waiting_thread(&thread, Some(&waiting.to_string()))
+        .unwrap();
+    plugins::compose(&home, &plugins::replaced("wrong = 'build'", ""));
+
+    let host = Host::start(&home.place);
+    let mut machine = Machine::on(home, host);
+    let fails = |machine: &mut Machine| {
+        machine.wait_for("the reason", |machine| {
+            let state = machine.thread(&thread)?.state;
+            matches!(state, State::Failed { reason } if reason.contains("cannot start"))
+                .then_some(())
+        });
+    };
+    fails(&mut machine);
+    let node = machine.node.clone();
+    let say = |machine: &mut Machine, text: &str| {
+        machine.ask::<Value>(&Request::PromptThread {
+            machine: node.clone(),
+            thread: thread.clone(),
+            text: text.to_owned(),
+        });
+    };
+    say(&mut machine, "second");
+    fails(&mut machine);
+    assert_eq!(store.waiting_threads().unwrap().len(), 1);
+    if deletes {
+        machine.ask::<Value>(&Request::DeleteThread {
+            machine: machine.node.clone(),
+            thread: thread.clone(),
+        });
+        assert!(machine.threads().is_empty());
+        assert!(store.waiting_threads().unwrap().is_empty());
+        assert!(store.owned_sessions().unwrap().is_empty());
+        machine.stop();
+        return;
+    }
+
+    plugins::compose(&machine.home, &plugins::replaced("", ""));
+    say(&mut machine, "third");
+    let mut rest = vec!["first", "second", "third"];
+    while !rest.is_empty() {
+        // Later ones may join the turn of the first.
+        let turn = machine.home.provider.next_turn();
+        let came = rest.iter().take_while(|text| turn.request.contains(**text));
+        let came = came.count();
+        assert!(came > 0, "{rest:?} is not next in {}", turn.request);
+        rest.drain(..came);
+        turn.finish(ANSWER);
+    }
+    machine.host.wait_idle(&thread);
+    machine.wait_for("the last message to be out", |_| {
+        store.waiting_threads().unwrap().is_empty().then_some(())
+    });
+    machine.stop();
 }
 
 /// A copy that fails leaves the thread failed. The next message tries again.

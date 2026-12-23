@@ -106,11 +106,12 @@ impl SessionRuntime {
     pub(super) fn new(
         id: MakimaId,
         ctx: TabCtx,
-        app: App,
+        mut app: App,
         handles: RuntimeChannels,
         resumed: bool,
         warnings: Vec<String>,
     ) -> Self {
+        app.login_picker.use_browser_of(&ctx.env);
         Self {
             id,
             generation: NEXT_RUNTIME_GENERATION.fetch_add(1, Ordering::Relaxed),

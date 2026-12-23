@@ -777,3 +777,24 @@ fn keys_that_come_with_a_resize_arrive() {
         tui.wait_for_text(&typed);
     }
 }
+
+/// Another makima took the session while the daemon was away, so it is not the daemon's to go on.
+#[test]
+fn a_session_that_a_makima_took_meanwhile_is_given_up() {
+    let home = Home::new();
+    let host = Host::start(&home.place);
+    let (session, turn) = host.asking(&home);
+    host.stop();
+    turn.assert_cancelled();
+    let tab = Tab::resume(&home, &session);
+    let turn = home.provider.next_turn();
+
+    let host = Host::start(&home.place);
+    poll_until("the daemon to give it up", || {
+        home.place.lease(&session).is_none()
+    });
+    turn.finish(ANSWER);
+    tab.client.wait_for_record(ANSWER);
+    tab.leave();
+    host.stop();
+}

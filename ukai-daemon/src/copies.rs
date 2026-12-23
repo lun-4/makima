@@ -475,6 +475,28 @@ impl Copies {
     }
 
     fn receive(&self, project: &str, id: &str, route: &Route) -> Result<String, CopyError> {
+        let folder = ukai_transfer::incoming_folder(&self.root, id);
+        self.temporarily(&folder, || self.receive_into(project, id, route))?
+    }
+
+    /// Does `work`, which makes `folder` and deletes it again or moves it away. If this daemon dies
+    /// meanwhile, the next one knows the folder for ukai's own.
+    fn temporarily<T>(&self, folder: &Path, work: impl FnOnce() -> T) -> Result<T, CopyError> {
+        let is_there = || fs::symlink_metadata(folder).is_ok();
+        if is_there() {
+            return Err(ReceiveError::Exists(folder.to_owned()).into());
+        }
+        self.state.add_temporary_folder(folder)?;
+        let done = work();
+        if !is_there()
+            && let Err(error) = self.state.forget_temporary_folder(folder)
+        {
+            tracing::warn!(%error, folder = %folder.display(), "a folder that is gone is still on record");
+        }
+        Ok(done)
+    }
+
+    fn receive_into(&self, project: &str, id: &str, route: &Route) -> Result<String, CopyError> {
         let (name, _) = self.decide(project, route, None)?;
         let ask = Ask::Send {
             project: project.to_owned(),
@@ -503,7 +525,7 @@ impl Copies {
         };
         let key = projects::copy_key(project, self.state.node);
         if let Err(error) = self.state.write(vec![(key, Body::Copy(copy))]) {
-            if let Err(error) = ukai_transfer::remove(&folder, id) {
+            if let Err(error) = self.delete_folder(&folder, id) {
                 tracing::error!(%error, path, "copy without a record not deleted");
             }
             return Err(error.into());
@@ -526,6 +548,15 @@ impl Copies {
         removed
     }
 
+    fn delete_folder(&self, folder: &Path, id: &str) -> Result<(), CopyError> {
+        let leaving = ukai_transfer::leaving_folder(folder, id);
+        let deleted = self.temporarily(&leaving, || ukai_transfer::remove(folder, id))?;
+        deleted.map_err(|error| CopyError::Delete {
+            path: folder.display().to_string(),
+            error,
+        })
+    }
+
     /// Deletes a copy's folder, but only one that ukai made itself, then its record.
     fn delete(&self, project: &str, expected: &str) -> Result<(), CopyError> {
         let here = self.state.node;
@@ -541,10 +572,7 @@ impl Copies {
                 return Err(CopyError::InUse(other.name));
             }
             let id = &generate_token()[..TRANSFER_ID_CHARS];
-            ukai_transfer::remove(folder, id).map_err(|error| CopyError::Delete {
-                path: copy.path.clone(),
-                error,
-            })?;
+            self.delete_folder(folder, id)?;
         }
         let key = projects::copy_key(project, here);
         Ok(self.state.write(vec![(key, Body::Tombstone)])?)

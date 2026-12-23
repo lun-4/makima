@@ -105,7 +105,8 @@ impl EventLoop<'_> {
     /// Exits with the editor's status code; `-1` (flashed on the session's
     /// app) when the editor could not be launched.
     pub(super) fn open_editor(&mut self, idx: usize, path: &Path) -> i32 {
-        match self.hand_off_terminal(|terminal| terminal::open_in_editor(path, terminal)) {
+        let env = self.sessions[idx].ctx.env.clone();
+        match self.hand_off_terminal(|terminal| terminal::open_in_editor(path, &env, terminal)) {
             Ok(code) => code,
             Err(e) => {
                 self.sessions[idx].app.notify(Notice::error(e));
@@ -299,8 +300,9 @@ impl EventLoop<'_> {
             }
             Action::EditInputInEditor => {
                 let current_text = self.sessions[idx].app.input_box.buffer.value();
+                let env = self.sessions[idx].ctx.env.clone();
                 match self.hand_off_terminal(|terminal| {
-                    terminal::edit_temp_content(&current_text, terminal)
+                    terminal::edit_temp_content(&current_text, &env, terminal)
                 }) {
                     Ok(edited) => {
                         self.sessions[idx].app.refresh_at_ref_labels(&edited);

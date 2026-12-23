@@ -23,6 +23,7 @@ use std::path::PathBuf;
 
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
+use makima_config::env::ClientEnv;
 use makima_storage::StateDir;
 use ratatui::DefaultTerminal;
 
@@ -49,7 +50,7 @@ pub struct UkaiParams {
 pub fn run_ukai(params: UkaiParams) -> Result<()> {
     let UkaiParams { state, cwd } = params;
     let (_guard, mut terminal) = TerminalGuard::init()?;
-    color_compat::init();
+    color_compat::init(&ClientEnv::of_global_file());
     EventLoop::prepare_theme();
     let input = InputReader::spawn();
     let (daemon, heard) = Daemon::watch(state).context("watch the daemon")?;

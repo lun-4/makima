@@ -19,6 +19,7 @@ use makima_agent::command::StandardCommands;
 use makima_agent::model_tiers;
 use makima_agent::permissions::PermissionManager;
 use makima_agent::tools::ToolRegistry;
+use makima_config::env::ClientEnv;
 use makima_config::project::{TrustAnswer, TrustQuestion};
 use makima_domain::LockExt;
 use makima_lua::session_host::{
@@ -327,6 +328,7 @@ fn serve(cli: &Cli, launch: Launch, launcher: &LauncherEnd) -> Result<()> {
         agent: config.agent,
         ui: config.ui,
         storage: config.storage,
+        env: ClientEnv::of_process(),
         allowed_models: config.provider.allowed_models,
         excluded_models: config.provider.excluded_models,
         trust_question: trust.state.question().cloned(),

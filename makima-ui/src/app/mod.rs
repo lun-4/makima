@@ -145,6 +145,7 @@ pub(crate) use queue::{
 use session_state::{ConfigSource, SessionState};
 
 const CANCEL_MSG: &str = "Cancelled.";
+const IMAGE_NOT_READ: &str = "The image is still being read. Send the message once it is attached";
 const EXIT_COMMAND: &str = "exit";
 const WORKER_LOST_MSG: &str = "The worker of this session is gone";
 const RESTART_HINT: &str = "Press Enter to go on with the session in a new one";
@@ -3062,6 +3063,11 @@ impl App {
             return self.quit();
         }
         if self.input_wake_pending {
+            return vec![];
+        }
+        // It belongs to this message, and would end up in the next one.
+        if !self.image_paste_rx.is_empty() {
+            self.notify(Notice::warn(IMAGE_NOT_READ));
             return vec![];
         }
         let class = classify_input(&sub.text);

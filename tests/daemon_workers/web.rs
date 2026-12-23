@@ -9,6 +9,8 @@ use ukai_net::test_support::TestRelay;
 use ukai_protocol::Invitation;
 
 use super::super::browser::{Browser, Page, Screen};
+use test_case::test_case;
+
 use super::*;
 
 const NOT_CONNECTED: &str = "Not connected for";
@@ -124,6 +126,58 @@ fn web_client() {
     drop(browser);
     desk.stop();
     laptop.stop();
+}
+
+/// Enter comes right after the picture, and then the user may be off to another thread.
+#[test_case(false ; "and the user stays")]
+#[test_case(true ; "and the user goes")]
+fn a_message_waits_for_its_picture(leaves: bool) {
+    const SLOW_FILES: &str = "void (window.read = [], File.prototype.arrayBuffer = function () {
+        return new Promise((done) => read.push(() => new Response(this).arrayBuffer().then(done)));
+    })";
+    let mut desk = Machine::new();
+    let providers = desk.home.place.config().join("providers.toml");
+    let config = fs::read_to_string(&providers).unwrap();
+    fs::write(providers, format!("{config}supports_vision = true\n")).unwrap();
+    for title in ["alpha", "beta"] {
+        let new = New {
+            prompt: Some(title.to_owned()),
+            ..on(&desk.node)
+        };
+        let thread = desk.start(new).unwrap().thread;
+        desk.home.provider.next_turn().finish(ANSWER);
+        desk.host.wait_idle(&thread);
+    }
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    page.eval(SLOW_FILES);
+    page.click("beta");
+    page.wait_until("document.querySelector('.composer') !== null");
+    page.wait_for_text(ANSWER);
+    let picture = desk.home.place.0.join("pixel.png");
+    fs::write(&picture, PICTURE).unwrap();
+    page.attach(&picture);
+    page.wait_for_text("Reading an image");
+    page.click("Message");
+    page.write("look at it");
+    page.press("Enter");
+    page.wait_for_text("goes out after that");
+    if leaves {
+        page.click("alpha");
+        page.wait_until_gone("goes out after that");
+    }
+    page.eval("void read.forEach((it) => it())");
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains("look at it"), "{}", turn.request);
+    assert!(turn.request.contains("data:image/png;base64,"));
+    if !leaves {
+        page.wait_until("document.querySelector('.composer textarea').value === ''");
+        page.wait_until("document.querySelector('.composer .pictures') === null");
+    }
+    turn.finish("seen");
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
 }
 
 const PLUGIN: &str = r##"

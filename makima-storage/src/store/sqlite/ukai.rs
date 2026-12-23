@@ -4,11 +4,15 @@
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
 use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use makima_domain::LockExt;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use tracing::warn;
 
 use super::commit;
 use super::connection::{Role, open, set_durable};
@@ -19,8 +23,11 @@ pub const UKAI_DB_FILE: &str = "ukai.db";
 const MIGRATIONS: &[Migration] = &[
     Migration::new(initial_schema),
     Migration::new(threads_of_the_fleet),
+    Migration::new(what_outlives_a_crash),
 ];
 const NODE_KEY: &str = "node_key";
+/// The user's composition has a say in what is allowed, or may have.
+const GUARDED: &str = "guarded";
 const NODE_KEY_BYTES: usize = 32;
 
 const INITIAL_SCHEMA: &str = "
@@ -76,6 +83,17 @@ fn threads_of_the_fleet(tx: &Transaction) -> rusqlite::Result<()> {
     )
 }
 
+fn what_outlives_a_crash(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE temporary_folders (
+           path TEXT PRIMARY KEY
+         ) STRICT, WITHOUT ROWID;
+         CREATE TABLE facts (
+           name TEXT PRIMARY KEY
+         ) STRICT, WITHOUT ROWID;",
+    )
+}
+
 /// A session whose worker belongs to the daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedSession {
@@ -98,6 +116,8 @@ impl UkaiStore {
         create_private_dir(root)?;
         let path = root.join(UKAI_DB_FILE);
         create_private_file(&path)?;
+        // Before SQLite opens its other files, which get the mode of the database.
+        keep_private(root)?;
         let mut conn = open(&path, Role::Read)?;
         migrate(&mut conn, MIGRATIONS)?;
         set_durable(&conn, true)?;
@@ -280,6 +300,50 @@ impl UkaiStore {
         })
     }
 
+    /// Records a folder that the daemon is about to make and will not keep, so that it is known for
+    /// its own after a crash.
+    pub fn add_temporary_folder(&self, path: &str) -> Result<(), StoreError> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO temporary_folders VALUES (?1)",
+                [path],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn forget_temporary_folder(&self, path: &str) -> Result<(), StoreError> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM temporary_folders WHERE path = ?1", [path])
+                .map(drop)
+        })
+    }
+
+    pub fn temporary_folders(&self) -> Result<Vec<String>, StoreError> {
+        self.rows("SELECT path FROM temporary_folders", |row| row.get(0))
+    }
+
+    /// Remembers whether the user's composition decides what is allowed, for a daemon that starts
+    /// and cannot find it.
+    pub fn set_guarded(&self, guarded: bool) -> Result<(), StoreError> {
+        self.write(|tx| {
+            match guarded {
+                true => tx.execute("INSERT OR IGNORE INTO facts VALUES (?1)", [GUARDED]),
+                false => tx.execute("DELETE FROM facts WHERE name = ?1", [GUARDED]),
+            }
+            .map(drop)
+        })
+    }
+
+    pub fn guarded(&self) -> Result<bool, StoreError> {
+        let conn = self.conn.lock_unpoisoned();
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM facts WHERE name = ?1)",
+            [GUARDED],
+            |row| row.get(0),
+        )?)
+    }
+
     /// `None` removes the value.
     pub fn set_plugin_state(
         &self,
@@ -350,6 +414,38 @@ fn create_private_file(path: &Path) -> Result<(), StoreError> {
     }
 }
 
+/// Takes away what others may do with the folder and the files of the database. A restored backup
+/// may have come back readable for everybody, and the node's key is in there.
+#[cfg(unix)]
+fn keep_private(root: &Path) -> Result<(), StoreError> {
+    use std::os::unix::fs::PermissionsExt;
+    const OTHERS: u32 = 0o077;
+    let files = ["", "-wal", "-shm"].map(|suffix| root.join(format!("{UKAI_DB_FILE}{suffix}")));
+    for path in [root].into_iter().chain(files.iter().map(PathBuf::as_path)) {
+        let mode = match fs::metadata(path) {
+            Ok(metadata) => metadata.permissions().mode(),
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if mode & OTHERS == 0 {
+            continue;
+        }
+        warn!(path = %path.display(), "others could read what only you may, closing it");
+        fs::set_permissions(path, fs::Permissions::from_mode(mode & !OTHERS)).map_err(|error| {
+            StoreError::Io(format!(
+                "{} is open to other users, and that cannot be changed: {error}",
+                path.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn keep_private(_root: &Path) -> Result<(), StoreError> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -398,9 +494,20 @@ mod tests {
         store.set_waiting_thread("t", Some("new")).unwrap();
         store.set_heard_threads("t", "old").unwrap();
         store.set_heard_threads("t", "new").unwrap();
+        assert!(!store.guarded().unwrap());
+        store.set_guarded(true).unwrap();
+        store.set_guarded(true).unwrap();
+        for path in ["/a", "/a", "/b"] {
+            store.add_temporary_folder(path).unwrap();
+        }
+        store.forget_temporary_folder("/b").unwrap();
 
         let store = reopen(&dir, store);
         assert_eq!(store.node_key().unwrap(), key);
+        assert_eq!(store.temporary_folders().unwrap(), ["/a"]);
+        assert!(store.guarded().unwrap());
+        store.set_guarded(false).unwrap();
+        assert!(!store.guarded().unwrap());
         assert_eq!(store.entries().unwrap(), ["new"]);
         assert_eq!(store.owned_sessions().unwrap(), [owned(Some("lease"))]);
         assert_eq!(store.plugin_state("e", "k").unwrap().as_deref(), Some("1"));
@@ -442,6 +549,31 @@ mod tests {
         drop(store);
         let refused = UkaiStore::open(&dir.path().join("ukai")).err();
         assert!(matches!(refused, Some(StoreError::SchemaTooNew { found, .. }) if found == newer));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_database_that_others_could_read_is_closed_to_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, store) = store();
+        let key = store.node_key().unwrap();
+        let root = dir.path().join("ukai");
+        // With its WAL in place, as after a crash.
+        let copy = dir.path().join("restored");
+        fs::create_dir(&copy).unwrap();
+        for file in fs::read_dir(&root).unwrap().map(Result::unwrap) {
+            let to = copy.join(file.file_name());
+            fs::copy(file.path(), &to).unwrap();
+            fs::set_permissions(&to, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
+        let restored = UkaiStore::open(&copy).unwrap();
+        assert_eq!(restored.node_key().unwrap(), key);
+        let open = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o077;
+        assert_eq!(open(&copy), 0);
+        for file in fs::read_dir(&copy).unwrap().map(Result::unwrap) {
+            assert_eq!(open(&file.path()), 0, "{:?}", file.path());
+        }
     }
 
     #[cfg(unix)]

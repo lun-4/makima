@@ -711,6 +711,11 @@ legend {
   white-space: nowrap;
 }
 
+.reading {
+  margin: 0;
+  font-size: 0.9em;
+}
+
 .pictures {
   display: flex;
   gap: 0.5rem;

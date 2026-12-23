@@ -535,6 +535,48 @@ fn an_entry_without_its_grant_stays_out_and_says_so() {
     assert!(active(&mut fixture).contains(&"needy".to_owned()));
 }
 
+/// Somebody who works on a plugin reloads it all day. What was replaced goes, whether it ran, failed
+/// or never came that far.
+#[test_case("return {}", true ; "that works")]
+#[test_case("error('no' .. #ballast)", true ; "whose setup fails")]
+#[test_case("return {} end, end", false ; "that does not parse")]
+fn a_plugin_can_be_reloaded_any_number_of_times(build: &str, composes: bool) {
+    // The VM has room for half of them.
+    const BALLAST: &str = "local ballast = string.rep('x', 2 * 1024 * 1024)";
+    const TIMES: usize = 64;
+    let mut fixture = Fixture::new(sources(&[("@test/guarded", GUARDED)]));
+    let thing = |time: usize, build: &str| {
+        let build = build.replace("return {}", "return { ballast = #ballast }");
+        let thing = THING.replace("return {} end", &format!("{build} end"));
+        let helper = format!("{BALLAST} .. '{time}' return #ballast");
+        let thing = format!("{BALLAST} .. '{time}' local _ = require './helper'\n{thing}");
+        sources(&[
+            ("@test/guarded", GUARDED),
+            ("@test/thing", &thing),
+            ("@test/helper", &helper),
+        ])
+    };
+    let entries = || plan(&[plugin("thing")]);
+    fixture
+        .host
+        .reload(thing(0, "return {}"), |_| Ok(entries()))
+        .unwrap();
+    fixture.settle();
+    for time in 1..=TIMES {
+        let reloaded = fixture.host.reload(thing(time, build), |_| Ok(entries()));
+        assert_eq!(reloaded.is_ok(), composes, "{time}: {reloaded:?}");
+        fixture.settle();
+        let served = fixture
+            .host
+            .provider(&ContractKey::new("guarded/thing", 1), None);
+        assert!(
+            served.is_ok(),
+            "{time}: {:?}",
+            diagnostic(&fixture, "thing")
+        );
+    }
+}
+
 /// Only what the composition names, or an older source of that, serves an exact contract.
 #[test]
 fn nothing_stands_in_for_an_exact_contract() {

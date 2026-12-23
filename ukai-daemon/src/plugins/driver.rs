@@ -32,7 +32,9 @@ use super::{
 
 const MEMORY_LIMIT: usize = 256 << 20;
 const CALL_TIMED_OUT: &str = "it took too long";
-const GONE: &str = "it is gone, and it may have named a spawner or a transfer policy of yours. Put it back, or run `makima ukai reload-plugins` to go on without it";
+const GONE: &str = "it is gone, and it may have named a spawner or a transfer policy of yours. Put it back, or run `makima ukai reload-plugins --use-defaults` to go on without them";
+pub(super) const STILL_THERE: &str =
+    "ukai.luau is there, so it decides. Take the entry out of it instead";
 const LEFT_OVER: &str = "left the composition and could not be cleaned up; force-release it";
 
 /// What a handler did wrong, by entry.
@@ -68,7 +70,11 @@ pub(super) fn run(unstarted: Unstarted, backing: Backing) {
         allowed,
         seen: BTreeMap::new(),
         went_missing: false,
-        gone: false,
+        // Rather no worker than one without its sandbox.
+        guarded: backing.state.guarded().unwrap_or_else(|error| {
+            tracing::error!(%error, "not known whether there was a spawner of the user");
+            true
+        }),
         composed: false,
         started: false,
         problem: None,
@@ -96,8 +102,9 @@ struct Driver {
     seen: BTreeMap<PathBuf, Result<Option<String>, String>>,
     /// An editor that saves may take a file away for a moment.
     went_missing: bool,
-    /// The last look found no `ukai.luau`, and nobody said yet that this is meant.
-    gone: bool,
+    /// The user's own composition decides what is allowed, or may do so for all that is known. Kept
+    /// in `ukai.db`, for a daemon that does not find the file when it starts.
+    guarded: bool,
     /// Whether the user's own composition ever ran.
     composed: bool,
     started: bool,
@@ -295,7 +302,7 @@ impl Driver {
                 let _ = reply.send(commands.into_iter().map(info).collect());
             }
             Command::List(reply) => drop(reply.send(self.list())),
-            Command::Reload(reply) => match self.apply(true) {
+            Command::Reload { defaults, reply } => match self.reload(defaults) {
                 Ok(()) => self.settling.push(reply),
                 Err(error) => drop(reply.send(Err(error))),
             },
@@ -330,11 +337,31 @@ impl Driver {
         })
     }
 
-    /// Whether the files name something of the user that decides what is allowed, or may do so.
-    fn counts_on_files(&self) -> bool {
+    /// Remembers whether the files name something of the user that decides what is allowed, or may
+    /// do so. Only a file that can be read and names nothing like that is an answer, or the user.
+    fn note_guards(&mut self) {
         let of_the_user =
             |entry: &EntryStatus<Package>| decides(entry) && !GUARD.trusts(&entry.package);
-        self.problem.is_some() || self.host.entries().iter().any(of_the_user)
+        let guarded = self.problem.is_some() || self.host.entries().iter().any(of_the_user);
+        if guarded == self.guarded {
+            return;
+        }
+        match self.backing.state.set_guarded(guarded) {
+            Ok(()) => self.guarded = guarded,
+            // Asks for more than it has to, at worst.
+            Err(error) => {
+                self.guarded = true;
+                tracing::error!(%error, guarded, "not recorded whether there is a spawner of the user");
+            }
+        }
+    }
+
+    /// With `defaults`, the user goes on without a file that is gone.
+    fn reload(&mut self, defaults: bool) -> Result<(), String> {
+        if defaults && read(&self.options.config.join(COMPOSITION_FILE)) != Ok(None) {
+            return Err(STILL_THERE.to_owned());
+        }
+        self.apply(defaults)
     }
 
     /// Polls a call beside everything else, and never longer than `limit`.
@@ -514,20 +541,17 @@ impl Driver {
 
     /// Reads everything again and moves to what it says. An error leaves what runs as it is.
     ///
-    /// A `ukai.luau` that is gone is an error too when somebody may count on what it said, until
-    /// the user asks for a reload once more.
-    fn apply(&mut self, asked: bool) -> Result<(), String> {
+    /// A `ukai.luau` that is gone is an error too when somebody may count on what it said, unless
+    /// the user says that it `may_be_gone`.
+    fn apply(&mut self, may_be_gone: bool) -> Result<(), String> {
         self.went_missing = false;
-        let may_be_gone = (asked && self.gone) || !self.counts_on_files();
-        self.gone = false;
+        let may_be_gone = may_be_gone || !self.guarded;
         let root = self.options.config.join(COMPOSITION_FILE);
         let mut seen = BTreeMap::new();
-        let gone = &mut self.gone;
         let read = &mut |path: &Path| {
             let text = read(path);
             seen.insert(path.to_owned(), text.clone());
             if path == root && text == Ok(None) && !may_be_gone {
-                *gone = true;
                 return Err(GONE.to_owned());
             }
             text
@@ -551,6 +575,7 @@ impl Driver {
         *self.allowed.lock().unwrap_or_else(PoisonError::into_inner) =
             allowed_launchers(&self.host);
         self.problem = composed.clone().err();
+        self.note_guards();
         self.tell_clients();
         composed
     }

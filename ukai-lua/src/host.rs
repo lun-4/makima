@@ -791,8 +791,18 @@ impl Host {
             effects,
             children,
             registrations,
+            definitions,
             ..
         } = &mut *state;
+        // Every reload of a module gives it another revision.
+        let needed: BTreeSet<(&str, u64)> = runtime
+            .specs()
+            .filter_map(|spec| match &spec.package {
+                Package::Native(_) => None,
+                Package::Luau { module, revision } => Some((module.as_str(), *revision)),
+            })
+            .collect();
+        definitions.retain(|(module, revision), _| needed.contains(&(module.as_str(), *revision)));
         activations.retain(|_, (id, _)| runtime.is_live(*id));
         let live: BTreeSet<ActivationId> = activations.values().map(|(id, _)| *id).collect();
         effects.retain(|(id, _), _| live.contains(id));

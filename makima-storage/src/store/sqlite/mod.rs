@@ -170,6 +170,8 @@ pub struct SqliteStore {
     /// Fails every rewrite step while set, as a failing disk would.
     #[cfg(any(test, feature = "test-support"))]
     rewrite_fault: Mutex<Option<StoreError>>,
+    #[cfg(any(test, feature = "test-support"))]
+    claim_fault: Mutex<Option<StoreError>>,
     #[cfg(test)]
     durable_hook: Mutex<Option<ChunkHook>>,
     /// The `synchronous` level each durable commit ran at.
@@ -207,6 +209,8 @@ impl SqliteStore {
             chunk_hook: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             rewrite_fault: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            claim_fault: Mutex::new(None),
             #[cfg(test)]
             durable_hook: Mutex::new(None),
             #[cfg(test)]
@@ -284,6 +288,10 @@ impl SqliteStore {
         previous: Option<&LeaseToken>,
         holder: &str,
     ) -> Result<Option<LeaseToken>, StoreError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(error) = self.claim_fault.lock_unpoisoned().clone() {
+            return Err(error);
+        }
         self.finish_if_rewriting(session_id)?;
         self.write(|tx| journal::claim(tx, session_id, pid, previous, holder, self.now()))
     }
@@ -489,6 +497,11 @@ impl SqliteStore {
     #[cfg(any(test, feature = "test-support"))]
     pub fn fail_rewrite_steps(&self, error: Option<StoreError>) {
         *self.rewrite_fault.lock_unpoisoned() = error;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_claims(&self, error: Option<StoreError>) {
+        *self.claim_fault.lock_unpoisoned() = error;
     }
 
     /// Runs a begun rewrite to its end in chunk transactions.

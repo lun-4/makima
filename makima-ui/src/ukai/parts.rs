@@ -43,7 +43,7 @@ const REVOKE_HELP: &[&str] = &[
     "  It can only come back as a new machine.",
 ];
 const LET_IN: &str = "Machines it let in";
-const REVOKED: &str = "Machines it revoked";
+const REVOKED: &str = "Machines revoked by what goes";
 const TICKET_HINT: &[(&str, &str)] = &[("c", "copy the command"), ("Esc", "close")];
 
 pub(super) fn size(bytes: u64) -> String {
@@ -328,6 +328,8 @@ impl PickerItem for Fate {
 pub(super) struct Revocation {
     node: String,
     picker: Box<ListPicker<Fate>>,
+    /// Who leaves changed, and what that means for the others is not known yet.
+    outdated: bool,
 }
 
 impl Revocation {
@@ -338,10 +340,12 @@ impl Revocation {
         Self {
             node,
             picker: Box::new(picker),
+            outdated: false,
         }
     }
 
-    pub(super) fn handle_key(&mut self, key: KeyEvent) {
+    /// Whether somebody stays or goes now who did not before. Then the daemon has to be asked again.
+    pub(super) fn handle_key(&mut self, key: KeyEvent) -> bool {
         let key = match key.code {
             KeyCode::Char(' ') => KeyCode::Enter.into(),
             _ => key,
@@ -349,9 +353,53 @@ impl Revocation {
         if let PickerAction::Toggle(at, kept) = self.picker.handle_key(key) {
             let mut fates = self.fates().to_vec();
             fates[at].kept = kept;
-            let kept = fates.iter().map(|fate| fate.kept).collect();
-            self.picker.replace_toggleable(fates, kept);
+            self.outdated |= fates[at].was_let_in;
+            self.show(fates);
         }
+        self.outdated
+    }
+
+    fn show(&mut self, fates: Vec<Fate>) {
+        let kept = fates.iter().map(|fate| fate.kept).collect();
+        self.picker.replace_toggleable(fates, kept);
+    }
+
+    pub(super) fn node(&self) -> &str {
+        &self.node
+    }
+
+    pub(super) fn is_outdated(&self) -> bool {
+        self.outdated
+    }
+
+    /// Takes what the revocation means while `kept` stay, unless the user went on meanwhile. What was
+    /// decided so far stays decided.
+    pub(super) fn update(&mut self, kept: &[String], mut fates: Vec<Fate>) {
+        if self.kept_nodes() != kept {
+            return;
+        }
+        for fate in &mut fates {
+            let known = self
+                .fates()
+                .iter()
+                .find(|known| known.node == fate.node && known.was_let_in == fate.was_let_in);
+            fate.kept = known.map_or(fate.kept, |known| known.kept);
+        }
+        self.outdated = false;
+        self.show(fates);
+    }
+
+    /// The machines that the user keeps although they would go too.
+    pub(super) fn kept_nodes(&self) -> Vec<String> {
+        self.nodes(true, true)
+    }
+
+    fn nodes(&self, was_let_in: bool, kept: bool) -> Vec<String> {
+        let fates = self.fates().iter();
+        fates
+            .filter(|fate| fate.was_let_in == was_let_in && fate.kept == kept)
+            .map(|fate| fate.node.clone())
+            .collect()
     }
 
     fn fates(&self) -> &[Fate] {
@@ -359,17 +407,10 @@ impl Revocation {
     }
 
     pub(super) fn request(&self) -> Request {
-        let nodes = |was_let_in: bool, kept: bool| {
-            let fates = self.fates().iter();
-            fates
-                .filter(|fate| fate.was_let_in == was_let_in && fate.kept == kept)
-                .map(|fate| fate.node.clone())
-                .collect()
-        };
         Request::RevokeNode {
             node: self.node.clone(),
-            keep_nodes: nodes(true, true),
-            decline_revocations: nodes(false, false),
+            keep_nodes: self.kept_nodes(),
+            decline_revocations: self.nodes(false, false),
         }
     }
 }

@@ -206,7 +206,7 @@ fn refusal_tells_an_outage_apart(wire: bool) {
     let storage = &client.worker.storage;
     let foreign = session_lock::claim(storage, &id).unwrap().unwrap();
     let busy = client.open(stored(id)).unwrap_err();
-    assert!(!busy.disconnected, "{busy:?}");
+    assert!(busy.busy && !busy.disconnected, "{busy:?}");
     foreign.release().unwrap();
     let fault = Arc::new(FaultStore::new(storage.store().unwrap()));
     install(storage, fault.clone());
@@ -215,7 +215,7 @@ fn refusal_tells_an_outage_apart(wire: bool) {
 
     let refusal = client.open(stored(id)).unwrap_err();
 
-    assert!(refusal.disconnected, "{refusal:?}");
+    assert!(refusal.disconnected && !refusal.busy, "{refusal:?}");
     fault.fail_reads(None);
     fault.set_status(None);
 }

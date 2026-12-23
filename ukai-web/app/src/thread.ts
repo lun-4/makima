@@ -3,6 +3,7 @@
 
 import { updated } from "./buffer.ts";
 import type { Daemon } from "./daemon.ts";
+import { Draft, type Picture } from "./draft.ts";
 import look from "./generated/look.json" with { type: "json" };
 import {
   type Admitted,
@@ -228,6 +229,8 @@ export class Thread extends Store {
   history: string[] = [];
   /** The conversation on screen, which counts in lines as a terminal does. */
   view: { save(): WinView; restore(top: number): void } | undefined;
+  /** What is being written here. */
+  draft: Draft;
   /** Puts text where the user types the next message. */
   insert: ((text: string) => void) | undefined;
   files: string[] = [];
@@ -249,6 +252,14 @@ export class Thread extends Store {
     super();
     this.daemon = daemon;
     this.id = info.id;
+    this.draft = new Draft({
+      say: (text, bad) => daemon.say(text, bad),
+      changed: () => {
+        this.changed();
+        this.#closeOnceSent();
+      },
+      send: (text, pictures) => this.#send(text, pictures),
+    });
     void this.#run();
   }
 
@@ -265,10 +276,31 @@ export class Thread extends Store {
     return input !== undefined && input.status !== "idle";
   }
 
+  /** Nobody looks at it any more. What was sent goes out first. */
   leave(): void {
+    this.draft.left = true;
+    this.#closeOnceSent();
+  }
+
+  #closeOnceSent(): void {
+    const isUnsent = this.draft.held !== undefined || this.#sent.size > 0;
+    if (!this.draft.left || this.#left || (isUnsent && !this.lost)) return;
     this.#left = true;
     this.#wake?.();
     this.#rpc?.close();
+  }
+
+  #send(text: string, pictures: Picture[]): boolean {
+    if (!this.#rpc || this.lost) return false;
+    const blocks: ContentBlock[] = [
+      ...pictures.map(({ type, data }) => ({ type: "image" as const, data, mimeType: type })),
+      ...(text ? [{ type: "text" as const, text }] : []),
+    ];
+    const name = /^\/(\S+)/.exec(text)?.[1];
+    this.remember(text);
+    if (this.commands.some((info) => info.name.replace(/^\//, "") === name)) void this.run(blocks);
+    else this.prompt(blocks);
+    return true;
   }
 
   nudge(): void {
@@ -290,6 +322,7 @@ export class Thread extends Store {
       }
       if (this.#left) return;
       this.lost = { since: this.lost?.since ?? Date.now(), reason };
+      this.#closeOnceSent();
       // Whatever was asked is void, and comes again.
       this.asks = [];
       this.menu = undefined;
@@ -462,7 +495,7 @@ export class Thread extends Store {
         break;
       case SESSION_ADMITTED: {
         const { outcome, request } = params as Admitted;
-        this.#sent.delete(request as number);
+        this.#confirm(request as number);
         if ("refused" in outcome) this.daemon.say(outcome.refused, true);
         break;
       }
@@ -811,6 +844,11 @@ export class Thread extends Store {
 
   // What the user does
 
+  /** The worker has the prompt, or never will. */
+  #confirm(id: number): void {
+    if (this.#sent.delete(id)) this.#closeOnceSent();
+  }
+
   prompt(blocks: ContentBlock[]): void {
     const agent = this.shown;
     if (!this.#rpc || this.lost) return this.daemon.say("not connected", true);
@@ -829,7 +867,7 @@ export class Thread extends Store {
       else if (this.#sent.has(id)) {
         this.daemon.say(`The link broke, and this may not have arrived. Look before you send it again:\n${text}`, true);
       }
-    }).finally(() => this.#sent.delete(id));
+    }).finally(() => this.#confirm(id));
   }
 
   async run(blocks: ContentBlock[]): Promise<void> {

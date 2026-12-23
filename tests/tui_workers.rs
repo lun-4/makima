@@ -37,6 +37,8 @@ const CATALOG_CACHE_FILE: &str = "models-dev-catalog.json";
 const LOG_FILE: &str = "makima.log";
 const PROMPT: &str = "never finish";
 const ENTER: &[u8] = b"\r";
+/// Alt+O.
+const EDIT_INPUT: &[u8] = b"\x1bo";
 const PROMPT_MARK: &str = "❯";
 const WORKER_GONE: &str = "The worker of this session is gone";
 const NOT_SAVED: &str = "may not be saved";
@@ -331,6 +333,27 @@ fn stuck_worker_is_killed_when_the_tui_quits() {
     tui.wait_for_word(NOT_SAVED);
     assert!(tui.wait().success());
     assert!(!is_worker(worker), "the worker outlived its TUI");
+}
+
+/// Only the worker reads the `.env` file, and the TUI starts the editor.
+#[test_case("EDITOR")]
+#[test_case("VISUAL")]
+fn the_editor_of_a_dotenv_file_opens(variable: &str) {
+    const SECRET: &str = "ONLY_FOR_THE_WORKER";
+    let home = Home::new();
+    let (editor, seen) = (home.path().join("editor"), home.path().join("seen"));
+    let script = format!("env > '{}'\nprintf rewritten > \"$1\"\n", seen.display());
+    fs::write(&editor, script).unwrap();
+    let config = home.path().join(".config").join(APP_DIR);
+    let dotenv = format!("{variable}=\"sh {}\"\n{SECRET}=hush\n", editor.display());
+    fs::write(config.join(".env"), dotenv).unwrap();
+    let mut tui = open_tui(&home, &[]);
+    tui.wait_for_word(PROMPT_MARK);
+    tui.type_keys(EDIT_INPUT);
+    // The cursor is on the first letter.
+    tui.wait_for_word("ewritten");
+    let seen = fs::read_to_string(seen).unwrap();
+    assert!(!seen.contains(SECRET), "{seen}");
 }
 
 /// The TUI prints why its worker did not start, and exits.

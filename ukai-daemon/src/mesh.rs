@@ -6,7 +6,7 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures_lite::{FutureExt, future::pending};
@@ -61,6 +61,8 @@ pub enum MeshError {
     },
     #[error("the other node went away")]
     Closed,
+    #[error("the other node went away before both knew each other; use the same ticket again")]
+    Unfinished,
     #[error("no node {0}")]
     UnknownNode(String),
     #[error("{0} is offline")]
@@ -174,7 +176,7 @@ pub(crate) struct Mesh {
     net: Net,
     connected: Mutex<Vec<Connected>>,
     /// Secrets of unused tickets and when they expire.
-    tickets: Mutex<BTreeMap<String, u64>>,
+    tickets: Arc<Mutex<BTreeMap<String, u64>>>,
     arrivals: (flume::Sender<Arrival>, flume::Receiver<Arrival>),
     /// Streams that welcomed nodes opened.
     asks: (flume::Sender<ByteStream>, flume::Receiver<ByteStream>),
@@ -206,7 +208,7 @@ impl Mesh {
             clients,
             net,
             connected: Mutex::default(),
-            tickets: Mutex::default(),
+            tickets: Arc::default(),
             arrivals: flume::unbounded(),
             asks: flume::unbounded(),
             joined: flume::unbounded(),
@@ -438,12 +440,14 @@ impl Mesh {
             }
             self.clients.broadcast(&Event::DirectoryChanged);
         }
-        if let Some(report) = report {
-            let _ = report.send(greeted);
-        }
+        let mut enrolling = report.zip(Some(greeted));
         if !welcome {
+            if let Some((report, greeted)) = enrolling {
+                let _ = report.send(greeted);
+            }
             return;
         }
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         let next = || {
             let forgotten = async {
                 let _ = closed.recv_async().await;
@@ -451,11 +455,30 @@ impl Mesh {
             };
             forgotten.or(receive(&link.incoming))
         };
+        // Without the entry of the other node on the disk, it would be refused here the next time.
         let hear = async {
-            while let Ok(message) = next().await {
+            loop {
+                if let Some((report, greeted)) =
+                    enrolling.take_if(|_| self.state.directory().trusts(node))
+                {
+                    let _ = report.send(greeted);
+                }
+                let late = async {
+                    if enrolling.is_none() {
+                        return pending().await;
+                    }
+                    Timer::at(deadline).await;
+                    Err(MeshError::Closed)
+                };
+                let Ok(message) = next().or(late).await else {
+                    break;
+                };
                 if !self.hear(message, &link.outgoing).await {
                     break;
                 }
+            }
+            if let Some((report, _)) = enrolling.take() {
+                let _ = report.send(Err(MeshError::Unfinished));
             }
         };
         let accepted = link.streams.accept();
@@ -550,22 +573,30 @@ impl Mesh {
         if revoked {
             return Ok(Err(REVOKED));
         }
-        if let Some(secret) = secret {
-            let expires = lock(&self.tickets).remove(&secret);
-            if expires.is_none_or(|expires| expires <= (self.state.now)()) {
-                return Ok(Err(BAD_SECRET));
-            }
-            if !trusted {
-                let entry = Node {
-                    name,
-                    introduced_by: self.state.node,
-                    client_only,
+        // One that was let in and never heard of it comes back with the ticket that it used up.
+        if let Some(secret) = secret.filter(|_| !trusted) {
+            let entry = Node {
+                name,
+                introduced_by: self.state.node,
+                client_only,
+            };
+            let (state, tickets) = (Arc::clone(&self.state), Arc::clone(&self.tickets));
+            // In one step, however the link ends: the ticket is spent only once the node is let in.
+            let admitted = smol::unblock(move || {
+                let expires = lock(&tickets).remove(&secret);
+                let Some(expires) = expires.filter(|expires| *expires > (state.now)()) else {
+                    return Ok(Err(BAD_SECRET));
                 };
-                let state = Arc::clone(&self.state);
-                smol::unblock(move || state.write(vec![(Key::Node { node }, Body::Node(entry))]))
-                    .await?;
-            }
-            return Ok(Ok(()));
+                let written = state.write(vec![(Key::Node { node }, Body::Node(entry))]);
+                if written.is_err() {
+                    lock(&tickets).insert(secret, expires);
+                }
+                written.map(Ok)
+            })
+            .await;
+            // It is a machine of the user now, also if it goes away before it has greeted us.
+            self.clients.broadcast(&Event::DirectoryChanged);
+            return admitted;
         }
         // The ticket named this node, so the newcomer trusts it before knowing its entry.
         Ok(if trusted || enrolling {
@@ -687,10 +718,19 @@ impl Mesh {
         NodeId::try_from(id.to_owned()).map_err(|_| MeshError::UnknownNode(id.to_owned()))
     }
 
-    pub(crate) fn impact(&self, id: &str) -> Result<RevocationImpact, MeshError> {
+    fn nodes_of(&self, ids: &[String]) -> Result<BTreeSet<NodeId>, MeshError> {
+        ids.iter().map(|id| self.node(id)).collect()
+    }
+
+    pub(crate) fn impact(
+        &self,
+        id: &str,
+        keep_nodes: &[String],
+    ) -> Result<RevocationImpact, MeshError> {
         let node = self.node(id)?;
+        let kept = self.nodes_of(keep_nodes)?;
         let directory = self.state.directory();
-        let impact = directory.impact(node, self.state.node);
+        let impact = directory.impact(node, self.state.node, &kept);
         let ids = |nodes: Vec<NodeId>| nodes.iter().map(ToString::to_string).collect();
         Ok(RevocationImpact {
             introduced: ids(impact.introduced),
@@ -705,10 +745,9 @@ impl Mesh {
         decline_revocations: &[String],
     ) -> Result<(), MeshError> {
         let node = self.node(id)?;
-        let ids = |ids: &[String]| ids.iter().map(|id| self.node(id)).collect::<Result<_, _>>();
         let choices = Choices {
-            keep_nodes: ids(keep_nodes)?,
-            decline_revocations: ids(decline_revocations)?,
+            keep_nodes: self.nodes_of(keep_nodes)?,
+            decline_revocations: self.nodes_of(decline_revocations)?,
         };
         Ok(self.state.revoke(node, &choices)?)
     }

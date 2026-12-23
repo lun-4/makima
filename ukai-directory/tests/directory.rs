@@ -222,7 +222,10 @@ fn what_the_user_keeps_outlives_the_node_that_wrote_it() {
     phone.write(project("p"), at(2, "/kept"), NOW);
     phone.write(project("gone"), Body::Tombstone, NOW);
     sync(&mut desk, &mut phone);
-    let mut introduced = desk.directory.impact(id(2), id(1)).introduced;
+    let mut introduced = desk
+        .directory
+        .impact(id(2), id(1), &BTreeSet::new())
+        .introduced;
     introduced.sort();
     let mut expected = [id(3), id(4)];
     expected.sort();
@@ -251,7 +254,12 @@ fn a_node_cannot_claim_that_nobody_introduced_it() {
     tablet.write(node(3), itself, NOW * 9);
     sync(&mut desk, &mut phone);
     sync(&mut desk, &mut tablet);
-    assert_eq!(desk.directory.impact(id(2), id(1)).introduced, [id(3)]);
+    assert_eq!(
+        desk.directory
+            .impact(id(2), id(1), &BTreeSet::new())
+            .introduced,
+        [id(3)]
+    );
     desk.revoke(2, &Choices::default());
     assert!(desk.directory.is_revoked(id(3)));
 }
@@ -274,7 +282,7 @@ fn revoking_a_revoker_keeps_its_revocations_unless_declined() {
     laptop.write(project("old"), Body::Tombstone, NOW);
     sync(&mut desk, &mut laptop);
     assert!(!desk.directory.trusts(id(3)) && !desk.directory.trusts(id(4)));
-    let impact = desk.directory.impact(id(2), id(1));
+    let impact = desk.directory.impact(id(2), id(1), &BTreeSet::new());
     assert_eq!(BTreeSet::from_iter(impact.revoked), [id(3), id(4)].into());
     let choices = Choices {
         decline_revocations: [id(4)].into(),
@@ -288,6 +296,70 @@ fn revoking_a_revoker_keeps_its_revocations_unless_declined() {
         assert!(device.directory.trusts(id(4)), "a declined revocation held");
         assert_eq!(device.directory.get(&project("old")), None);
     }
+}
+
+/// The desk let the laptop in, and the phone the tablet, which threw the laptop and the camera out.
+fn revoked_by_a_tablet_that_a_phone_let_in() -> Device {
+    let mut desk = Device::founder(1);
+    let mut phone = desk.enroll(2);
+    desk.introduce(4);
+    sync(&mut desk, &mut phone);
+    let mut tablet = phone.enroll(3);
+    phone.introduce(5);
+    sync(&mut phone, &mut tablet);
+    tablet.write(project("p"), at(4, "/kept"), NOW);
+    tablet.revoke(4, &Choices::default());
+    tablet.revoke(5, &Choices::default());
+    sync(&mut phone, &mut tablet);
+    sync(&mut desk, &mut phone);
+    assert!(desk.directory.is_revoked(id(4)) && desk.directory.is_revoked(id(5)));
+    desk
+}
+
+#[test]
+fn an_impact_names_what_everybody_who_leaves_had_revoked() {
+    let mut desk = revoked_by_a_tablet_that_a_phone_let_in();
+    let impact = desk.directory.impact(id(2), id(1), &BTreeSet::new());
+    // The camera came in through the phone, so it goes with it like the tablet.
+    assert_eq!(
+        BTreeSet::from_iter(impact.introduced),
+        [id(3), id(5)].into()
+    );
+    assert_eq!(impact.revoked, [id(4)]);
+
+    let choices = Choices {
+        decline_revocations: [id(4)].into(),
+        ..Choices::default()
+    };
+    desk.revoke(2, &choices);
+    let newcomer = desk.enroll(6);
+    for device in [&desk, &newcomer] {
+        assert!(device.directory.trusts(id(4)), "declined, and still out");
+        for gone in [2, 3, 5] {
+            assert!(device.directory.is_revoked(id(gone)));
+        }
+        assert_eq!(device.directory.get(&project("p")), Some(&at(4, "/kept")));
+    }
+}
+
+#[test]
+fn whoever_is_kept_changes_what_is_left_to_decide() {
+    let mut desk = revoked_by_a_tablet_that_a_phone_let_in();
+    // The tablet stays, and so does what it revoked.
+    let impact = desk.directory.impact(id(2), id(1), &[id(3)].into());
+    assert_eq!(impact.introduced, [id(3)]);
+    assert!(impact.revoked.is_empty(), "{impact:?}");
+    // The camera was let in by the phone and thrown out by the tablet. To keep it is enough.
+    let kept = [id(5)];
+    let impact = desk.directory.impact(id(2), id(1), &kept.into());
+    assert_eq!(
+        BTreeSet::from_iter(impact.introduced),
+        [id(3), id(5)].into()
+    );
+    assert_eq!(impact.revoked, [id(4)]);
+    desk.revoke(2, &keeping(&[5]));
+    assert!(desk.directory.trusts(id(5)));
+    assert!(desk.directory.is_revoked(id(3)) && desk.directory.is_revoked(id(4)));
 }
 
 #[test]
@@ -321,7 +393,12 @@ fn a_stolen_phone_that_threw_everyone_out_is_the_one_that_leaves() {
     sync(&mut desk, &mut phone);
     assert!(desk.directory.is_revoked(id(1)) && desk.directory.is_revoked(id(3)));
 
-    assert_eq!(desk.directory.impact(id(2), id(1)).revoked, [id(3)]);
+    assert_eq!(
+        desk.directory
+            .impact(id(2), id(1), &BTreeSet::new())
+            .revoked,
+        [id(3)]
+    );
     let choices = Choices {
         decline_revocations: [id(3)].into(),
         ..Choices::default()
@@ -492,7 +569,16 @@ proptest! {
                         decline_revocations: keep.iter().map(|seed| id(*seed)).collect(),
                         ..keeping(&keep)
                     };
+                    let before = devices[by].directory.impact(id(seed), id(devices[by].seed), &choices.keep_nodes);
                     devices[by].revoke(seed, &choices);
+                    // What a revoked node decides does not count.
+                    let counts = !devices[by].directory.is_revoked(id(devices[by].seed));
+                    let decided = before.introduced.iter().chain(&before.revoked);
+                    for node in decided {
+                        let spared = choices.keep_nodes.contains(node)
+                            || choices.decline_revocations.contains(node);
+                        prop_assert!(!counts || spared || devices[by].directory.is_revoked(*node));
+                    }
                 }
                 Op::Pull { to, from } if to != from => {
                     let entries = devices[from].directory.newer_than(&devices[to].directory.digest());

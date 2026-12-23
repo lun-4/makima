@@ -11,6 +11,7 @@
 
 use std::sync::OnceLock;
 
+use makima_config::env::ClientEnv;
 use ratatui::buffer::Buffer;
 use ratatui::style::Color;
 
@@ -43,12 +44,12 @@ static TRUECOLOR: OnceLock<bool> = OnceLock::new();
 /// Call in raw mode and before the input reader thread spawns: the DECRQSS
 /// probe reads replies straight from the tty, and a running reader thread
 /// would eat them.
-pub(crate) fn init() {
-    TRUECOLOR.get_or_init(detect);
+pub(crate) fn init(env: &ClientEnv) {
+    TRUECOLOR.get_or_init(|| detect(env));
 }
 
 pub(crate) fn downgrade_if_needed(buf: &mut Buffer) {
-    if *TRUECOLOR.get_or_init(detect) {
+    if *TRUECOLOR.get_or_init(|| detect(&ClientEnv::default())) {
         return;
     }
     for cell in &mut buf.content {
@@ -61,8 +62,8 @@ pub(crate) fn downgrade_if_needed(buf: &mut Buffer) {
     }
 }
 
-fn detect() -> bool {
-    let (supported, source) = match truecolor_from_env(|var| std::env::var(var).ok()) {
+fn detect(env: &ClientEnv) -> bool {
+    let (supported, source) = match truecolor_from_env(|name| env.var(name)) {
         Some(v) => (v, "env"),
         None if terminfo_advertises() => (true, "terminfo"),
         None if is_kitty_graphics() => (true, "kitty_graphics"),

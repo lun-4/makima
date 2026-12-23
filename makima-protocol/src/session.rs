@@ -236,6 +236,9 @@ pub struct HoldParams {
 /// The client understood a [`SessionRequest`] and said no; the error message
 /// is for the plugin.
 pub const SESSION_REFUSED_CODE: i64 = -32011;
+/// Another process holds the lease of the session. Every other refusal says nothing about whose it
+/// is.
+pub const SESSION_BUSY_CODE: i64 = -32016;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

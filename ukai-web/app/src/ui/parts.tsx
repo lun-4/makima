@@ -1,4 +1,5 @@
 import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
+import { textOf } from "../rpc.ts";
 
 const DAY = 86_400;
 
@@ -67,6 +68,8 @@ export function Dialog(props: {
   );
 }
 
+export type Check = { key: string; label: string; on: boolean };
+
 export type Question = {
   title: string;
   text: string[];
@@ -75,17 +78,39 @@ export type Question = {
   input?: string;
   /** That line may stay empty. */
   optional?: boolean;
-  checks?: { key: string; label: string; on: boolean }[];
+  checks?: Check[];
+  /** What there is to check once these keys are on, when that depends on them. */
+  recheck?(checked: string[]): Promise<Check[]>;
   bad?: boolean;
   /** Gets the line, and the keys of the checks that are on. */
   then(text: string, checked: string[]): void;
 };
 
 export function Confirm({ ask, close }: { ask: Question; close: () => void }) {
-  const { checks = [] } = ask;
+  const [checks, setChecks] = useState(ask.checks ?? []);
+  /** Whether what the checks mean is still asked for, or why nobody knows. */
+  const [unsure, setUnsure] = useState<boolean | string>(false);
+  const turn = useRef(0);
   const [text, setText] = useState(ask.input ?? "");
   const [checked, setChecked] = useState(checks.flatMap(({ key, on }) => (on ? [key] : [])));
+  const check = async (key: string, on: boolean) => {
+    const next = on ? [...checked, key] : checked.filter((other) => other !== key);
+    setChecked(next);
+    if (!ask.recheck) return;
+    const mine = ++turn.current;
+    setUnsure(true);
+    try {
+      const now = await ask.recheck(next);
+      if (mine !== turn.current) return;
+      setChecks(now);
+      setChecked(now.flatMap(({ key, on }) => (on ? [key] : [])));
+      setUnsure(false);
+    } catch (error) {
+      if (mine === turn.current) setUnsure(textOf(error));
+    }
+  };
   const go = () => {
+    if (unsure) return;
     if (ask.input !== undefined && !ask.optional && !text.trim()) return;
     close();
     ask.then(text.trim(), checked);
@@ -110,20 +135,19 @@ export function Confirm({ ask, close }: { ask: Question; close: () => void }) {
               <input
                 type="checkbox"
                 checked={checked.includes(key)}
-                onChange={(event) =>
-                  setChecked(event.target.checked ? [...checked, key] : checked.filter((other) => other !== key))
-                }
+                onChange={(event) => void check(key, event.target.checked)}
               />
               {label}
             </label>
           ))}
         </div>
       )}
+      {typeof unsure === "string" && <p>{unsure}</p>}
       <footer>
         <button type="button" onClick={close}>
           Cancel
         </button>
-        <button type="button" className={ask.bad ? "bad" : "good"} onClick={go}>
+        <button type="button" className={ask.bad ? "bad" : "good"} disabled={unsure !== false} onClick={go}>
           {ask.yes}
         </button>
       </footer>

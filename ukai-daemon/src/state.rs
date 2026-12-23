@@ -1,6 +1,7 @@
 //! This node's identity and its directory, kept in `ukai.db`.
 
 use std::{
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -154,6 +155,31 @@ impl State {
 
     pub(crate) fn set_heard_threads(&self, node: NodeId, told: &str) -> Result<(), StateError> {
         Ok(self.store.set_heard_threads(&node.to_string(), told)?)
+    }
+
+    /// Makes a folder known as temporary before it is there. See [`UkaiStore::add_temporary_folder`].
+    pub(crate) fn add_temporary_folder(&self, path: &Path) -> Result<(), StateError> {
+        Ok(self.store.add_temporary_folder(&path.to_string_lossy())?)
+    }
+
+    pub(crate) fn forget_temporary_folder(&self, path: &Path) -> Result<(), StateError> {
+        Ok(self
+            .store
+            .forget_temporary_folder(&path.to_string_lossy())?)
+    }
+
+    pub(crate) fn temporary_folders(&self) -> Result<Vec<PathBuf>, StateError> {
+        let folders = self.store.temporary_folders()?.into_iter();
+        Ok(folders.map(PathBuf::from).collect())
+    }
+
+    /// Whether the user's composition decides what is allowed, as far as anybody knew last.
+    pub(crate) fn guarded(&self) -> Result<bool, StateError> {
+        Ok(self.store.guarded()?)
+    }
+
+    pub(crate) fn set_guarded(&self, guarded: bool) -> Result<(), StateError> {
+        Ok(self.store.set_guarded(guarded)?)
     }
 
     /// What an entry of the composition keeps under {key}, `null` for nothing.

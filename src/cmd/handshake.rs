@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use color_eyre::Report;
 use color_eyre::eyre::eyre;
+use makima_config::env::ClientEnv;
 use makima_config::project::{TrustAnswer, TrustQuestion};
 use makima_config::{AgentConfig, StorageConfig, UiConfig};
 use makima_domain::id::MakimaId;
@@ -35,6 +36,7 @@ pub(super) struct Ready {
     pub(super) agent: AgentConfig,
     pub(super) ui: UiConfig,
     pub(super) storage: StorageConfig,
+    pub(super) env: ClientEnv,
     pub(super) allowed_models: Vec<String>,
     pub(super) excluded_models: Vec<String>,
     pub(super) trust_question: Option<TrustQuestion>,

@@ -204,3 +204,27 @@ fn paste_routing(setup: fn(&mut App), expected_input: &str) {
     app.update(Msg::Paste("pasted".into()));
     assert_eq!(app.input_box.buffer.value(), expected_input);
 }
+
+/// It would turn up in the message after that.
+#[test]
+fn a_message_stays_until_its_image_is_read() {
+    let mut app = test_app();
+    let (tx, rx) = flume::bounded(1);
+    app.image_paste_rx.push(rx);
+    app.update(Msg::Paste("look at it".into()));
+    assert!(app.press_enter().is_empty());
+    assert_eq!(app.input_box.buffer.value(), "look at it");
+
+    tx.send(Ok(ImageSource::new(
+        ImageMediaType::Png,
+        Arc::from(TEST_IMAGE_DATA),
+    )))
+    .unwrap();
+    assert_eq!(app.poll_image_paste(), Dirty::YES);
+    app.press_enter();
+    assert_eq!(app.input_box.buffer.value(), "");
+    assert!(
+        app.input_box.take_pending_images().is_empty(),
+        "it went along"
+    );
+}

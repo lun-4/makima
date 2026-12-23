@@ -127,7 +127,10 @@ enum Command {
     },
     Commands(flume::Sender<Vec<CommandInfo>>),
     List(flume::Sender<PluginsInfo>),
-    Reload(Reply<()>),
+    Reload {
+        defaults: bool,
+        reply: Reply<()>,
+    },
     Release {
         entry: String,
         reply: Reply<()>,
@@ -333,7 +336,20 @@ impl Plugins {
     /// Reads every file again. Returns once what changed has started, or with an error when
     /// nothing changed because of it.
     pub(crate) async fn reload(&self) -> Result<(), String> {
-        self.ask(Command::Reload).await?
+        self.ask(|reply| Command::Reload {
+            defaults: false,
+            reply,
+        })
+        .await?
+    }
+
+    /// Goes on without a `ukai.luau` that is gone, as the user said in so many words.
+    pub(crate) async fn use_defaults(&self) -> Result<(), String> {
+        self.ask(|reply| Command::Reload {
+            defaults: true,
+            reply,
+        })
+        .await?
     }
 
     pub(crate) async fn force_release(&self, entry: String) -> Result<(), String> {

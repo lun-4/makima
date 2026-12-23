@@ -169,6 +169,13 @@ struct Installed<P, C> {
     previous: Option<Box<Resolved<P, C>>>,
 }
 
+impl<P, C> Installed<P, C> {
+    fn specs(&self) -> impl Iterator<Item = &Resolved<P, C>> {
+        let previous = self.previous.iter().flat_map(|spec| spec.with_fallback());
+        self.spec.with_fallback().chain(previous)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Other {
     label: String,
@@ -1117,6 +1124,16 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
             .and_then(|entry| self.fibers.get(entry))
             .and_then(|fiber| fiber.wanted.narrowing.get(contract).cloned())
             .unwrap_or_default()
+    }
+
+    /// Everything that an entry runs, is to run, or may go back to. What is not among them is never
+    /// started again.
+    pub fn specs(&self) -> impl Iterator<Item = &Resolved<P, C>> {
+        self.fibers.values().flat_map(|fiber| {
+            let installed = [Some(&fiber.current), fiber.successor.as_ref()];
+            let installed = installed.into_iter().flatten().flat_map(Installed::specs);
+            installed.chain(fiber.wanted.with_fallback())
+        })
     }
 
     /// The source and settings an instance runs.

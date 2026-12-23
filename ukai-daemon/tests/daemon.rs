@@ -9,6 +9,7 @@ use std::{
     io::{Read, Seek, Write},
     net::Ipv4Addr,
     path::PathBuf,
+    slice,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -17,9 +18,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ed25519_dalek::SigningKey;
 use makima_storage::{
     StateDir,
-    store::{SqliteStore, Store},
+    store::{SqliteStore, Store, UkaiStore},
 };
 use makima_store_remote::{Endpoint, discovery::HostId};
 use serde_json::{Value, json};
@@ -30,8 +32,11 @@ use ukai_daemon::{
     Network, NoDaemon, Options, PluginLimits, PluginOptions, REVOKED, Relay, StartError,
     TICKET_LIFETIME, Web, WorkerOptions, find,
 };
-use ukai_net::Net;
-use ukai_protocol::{Event, Hello, NodeInfo, PROTOCOL_VERSION, ProjectInfo, Refusal, Request};
+use ukai_directory::{Body, Directory, Key, Node, NodeId, SignedEntry};
+use ukai_net::{Link, Net};
+use ukai_protocol::{
+    Event, Hello, NodeInfo, PROTOCOL_VERSION, ProjectInfo, Refusal, Request, RevocationImpact,
+};
 
 const ELSEWHERE: &str = "elsewhere";
 const CLIENT: &str = "test";
@@ -459,6 +464,198 @@ fn enroll_spends_a_ticket_and_projects_spread() {
     );
     drop((at_desk, at_laptop, at_tablet));
     for running in [desk_up, laptop_up, tablet_up] {
+        running.stop();
+    }
+}
+
+/// The other end of a link, as a machine that says only what a test tells it to.
+struct Actor {
+    net: Net,
+    key: SigningKey,
+}
+
+impl Actor {
+    fn new(seed: u8) -> Self {
+        let secret = [seed; 32];
+        let options = ukai_net::Options {
+            secret,
+            relay: Relay::Off,
+            discovery: false,
+            local_discovery: false,
+            bind: Some((Ipv4Addr::LOCALHOST, 0).into()),
+        };
+        Self {
+            net: Net::start(options).unwrap(),
+            key: SigningKey::from_bytes(&secret),
+        }
+    }
+
+    fn node(&self) -> String {
+        NodeId::of(&self.key).to_string()
+    }
+
+    fn dial(&self, to: &Running) -> Link {
+        self.net.learn(to.address.clone());
+        self.net.dial(to.address.node()).recv().unwrap().unwrap()
+    }
+
+    /// A ticket as a daemon would print it.
+    fn ticket(&self) -> String {
+        let ticket =
+            json!({ "address": self.net.address(), "secret": "s", "expires_ms": u64::MAX });
+        let bytes = ticket.to_string().into_bytes();
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("ukai1{hex}")
+    }
+
+    /// What it says about itself, as the first entry of its directory.
+    fn entry(&self) -> SignedEntry {
+        let node = NodeId::of(&self.key);
+        let body = Body::Node(Node {
+            name: "actor".to_owned(),
+            introduced_by: node,
+            client_only: false,
+        });
+        let mut directory = Directory::default();
+        directory
+            .write(Key::Node { node }, body, &self.key, 1)
+            .unwrap()
+    }
+}
+
+fn say(link: &Link, line: &Value) {
+    link.outgoing.send(format!("{line}\n")).unwrap();
+}
+
+fn hear(link: &Link) -> Value {
+    let line = link.incoming.recv_timeout(Duration::from_secs(20)).unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+fn hello(secret: Option<&str>) -> Value {
+    json!({ "type": "hello", "version": 1, "name": "actor", "secret": secret })
+}
+
+/// Wherever the newcomer is cut off, it gets in with the ticket that it has.
+#[test_case(0 ; "before its hello was answered")]
+#[test_case(1 ; "before it was welcomed")]
+#[test_case(2 ; "before it knew the directory")]
+fn an_enrollment_that_broke_off_goes_on_with_the_same_ticket(heard: usize) {
+    let desk = Machine::new();
+    let (desk_up, mut at_desk) = desk.up();
+    let ticket = ticket(&mut at_desk);
+    let secret = copies::secret_of(&ticket);
+    let secret = secret.as_str().unwrap();
+    let newcomer = Actor::new(9);
+    let link = newcomer.dial(&desk_up);
+    say(&link, &hello(Some(secret)));
+    for _ in 0..heard {
+        hear(&link);
+    }
+    let id = newcomer.node();
+    // By now the ticket is spent.
+    wait_until(&mut at_desk, |client| {
+        nodes(client).iter().any(|node| node.id == id)
+    });
+    link.streams.cut();
+    drop(link);
+
+    let link = newcomer.dial(&desk_up);
+    say(&link, &hello(Some(secret)));
+    assert_eq!(hear(&link)["type"], "hello");
+    let welcome = hear(&link);
+    assert_eq!(welcome["type"], "welcome", "{welcome}");
+    let other = Actor::new(8);
+    let refused = other.dial(&desk_up);
+    say(&refused, &hello(Some(secret)));
+    assert_eq!(hear(&refused)["type"], "hello");
+    assert_eq!(hear(&refused)["reason"], BAD_SECRET);
+    drop((link, refused, newcomer, other, at_desk));
+    desk_up.stop();
+}
+
+/// To be welcomed is not enough: only what is on the disk lets the issuer in the next time.
+#[test_case(0, false ; "after the hello")]
+#[test_case(1, false ; "after the welcome")]
+#[test_case(2, true ; "after the directory")]
+fn an_enrollment_is_reported_once_it_lasts(says: usize, enrolls: bool) {
+    let laptop = Machine::new();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    let issuer = Actor::new(9);
+    let ticket = issuer.ticket();
+    let (enrolled, mut at_laptop) = thread::scope(|scope| {
+        let enrolling = scope.spawn(|| {
+            let enrolled = enroll(&mut at_laptop, &ticket).map_err(|error| error.to_string());
+            (enrolled, at_laptop)
+        });
+        let link = issuer.net.links().recv().unwrap();
+        assert_eq!(hear(&link)["secret"], "s");
+        say(&link, &hello(None));
+        assert_eq!(hear(&link)["type"], "welcome");
+        let rest = [
+            json!({ "type": "welcome", "device_token": "t" }),
+            json!({ "type": "entries", "entries": [issuer.entry()] }),
+        ];
+        for line in &rest[..says] {
+            say(&link, line);
+        }
+        if says == rest.len() {
+            // Its answer to the digest of nobody comes after it has taken the entries.
+            say(&link, &json!({ "type": "digest", "digest": [] }));
+            while hear(&link)["type"] != "entries" {}
+        } else if says > 0 {
+            assert_eq!(hear(&link)["type"], "digest");
+        }
+        link.streams.cut();
+        drop(link);
+        enrolling.join().unwrap()
+    });
+    assert_eq!(enrolled.is_ok(), enrolls, "{enrolled:?}");
+    let id = issuer.node();
+    let knows = |client: &mut Client| nodes(client).iter().any(|node| node.id == id);
+    assert_eq!(knows(&mut at_laptop), enrolls);
+    drop(at_laptop);
+    laptop_up.stop();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    assert_eq!(knows(&mut at_laptop), enrolls);
+    drop((at_laptop, issuer));
+    laptop_up.stop();
+}
+
+/// The tablet goes with the phone that let it in, so what the tablet did is part of the question.
+#[test]
+fn an_impact_covers_everybody_who_leaves() {
+    let (desk, phone, tablet) = (Machine::new(), Machine::new(), Machine::new());
+    let laptop = Machine::new();
+    let (desk_up, mut at_desk) = desk.up();
+    let (phone_up, mut at_phone) = phone.up();
+    let (tablet_up, mut at_tablet) = tablet.up();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    join(&mut at_desk, &mut at_laptop);
+    join(&mut at_desk, &mut at_phone);
+    join(&mut at_phone, &mut at_tablet);
+    let [phone_id, tablet_id, laptop_id] =
+        [&at_phone, &at_tablet, &at_laptop].map(|client| client.welcome.node.clone());
+    wait_until(&mut at_tablet, |client| nodes(client).len() == 4);
+    revoke(&mut at_tablet, &laptop_id);
+    wait_until(&mut at_desk, |client| {
+        nodes(client).iter().all(|node| node.id != laptop_id)
+    });
+    let mut impact = |kept: &[&String]| -> RevocationImpact {
+        let request = Request::RevocationImpactOf {
+            node: phone_id.clone(),
+            keep_nodes: kept.iter().map(|id| (*id).clone()).collect(),
+        };
+        at_desk.request(&request).unwrap()
+    };
+    let all = impact(&[]);
+    assert_eq!(all.introduced, slice::from_ref(&tablet_id));
+    assert_eq!(all.revoked, [laptop_id]);
+    let kept = impact(&[&tablet_id]);
+    assert_eq!(kept.introduced, [tablet_id]);
+    assert!(kept.revoked.is_empty(), "{kept:?}");
+    drop((at_desk, at_phone, at_tablet, at_laptop));
+    for running in [desk_up, phone_up, tablet_up, laptop_up] {
         running.stop();
     }
 }

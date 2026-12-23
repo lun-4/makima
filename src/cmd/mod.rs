@@ -18,6 +18,7 @@ use color_eyre::eyre::{Context, bail};
 use makima_agent::mcp::{TOOL_SEARCH_TOOL_NAME, internal_tool_name};
 use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
+use makima_config::env::ClientEnv;
 use makima_config::project::ProjectConfig;
 use makima_config::{
     Config, PermissionsConfig, StorageConfig, is_valid_server_name, load_permissions,
@@ -105,7 +106,7 @@ fn start_logging_and_load_builtins(
     plugin_host: &mut PluginHost,
     config: &Config,
 ) -> Result<(), PluginError> {
-    logging::init(&config.storage);
+    logging::init(&config.storage, &ClientEnv::default());
     plugin_host.load_configured_builtins(config)
 }
 
@@ -268,7 +269,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
         }) => {
             let storage = StateDir::resolve().context("resolve state directory")?;
             let config = subcmd::global_config(&startup_cwd()?, cli.no_plugins, cli.no_jit)?;
-            logging::init(&config.storage);
+            logging::init(&config.storage, &ClientEnv::default());
             ukai::daemon(
                 &storage,
                 listen,
@@ -285,7 +286,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
         }
         Some(Command::Ukai { action: None }) => {
             let state = select_store(&cli)?;
-            logging::init(&StorageConfig::default());
+            logging::init(&StorageConfig::default(), &ClientEnv::default());
             let cwd = startup_cwd()?;
             makima_ui::run_ukai(UkaiParams { state, cwd }).context("run the ukai TUI")?;
         }
@@ -369,7 +370,7 @@ fn storage_command(action: StorageAction, cli: &Cli, storage: &StateDir) -> Resu
     match action {
         StorageAction::Serve { listen, advertise } => {
             let config = subcmd::global_config(&startup_cwd()?, cli.no_plugins, cli.no_jit)?;
-            logging::init(&config.storage);
+            logging::init(&config.storage, &ClientEnv::default());
             storage::serve(storage, listen, advertise)
         }
         StorageAction::Export { session_id } => {

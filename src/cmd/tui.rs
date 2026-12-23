@@ -125,8 +125,9 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
         resumed,
         cwd,
         storage: log_limits,
+        env,
     } = launcher.launch_first(&cli, can_ask.then_some(makima_ui::ask_trust))?;
-    logging::init(&log_limits);
+    logging::init(&log_limits, &env);
     env::set_current_dir(&cwd).with_context(|| format!("enter {}", cwd.display()))?;
     let mut initial_prompt =
         read_initial_prompt(cli.prompt.take(), io::stdin(), !io::stdin().is_terminal())?;

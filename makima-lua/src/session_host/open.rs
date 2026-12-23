@@ -16,7 +16,7 @@ use makima_domain::{LockExt, ModelId, StoredThinking};
 use makima_protocol::rpc::RpcError;
 use makima_protocol::session::{
     CloseReason, ListParams, OpenParams, OpenReason, OpenSession, OpenedSession, RetitleParams,
-    SESSION_REFUSED_CODE, STORE_DISCONNECTED_CODE, SessionLease, SessionRow,
+    SESSION_BUSY_CODE, SESSION_REFUSED_CODE, STORE_DISCONNECTED_CODE, SessionLease, SessionRow,
 };
 use makima_providers::PreparedProvider;
 use makima_providers::provider::Provider;
@@ -58,6 +58,8 @@ pub struct Refusal {
     pub message: String,
     /// The store is out of reach.
     pub disconnected: bool,
+    /// Somebody else holds the lease of the session.
+    pub busy: bool,
 }
 
 impl Refusal {
@@ -66,6 +68,7 @@ impl Refusal {
         Self {
             message: disconnected_message(action),
             disconnected: true,
+            busy: false,
         }
     }
 }
@@ -75,6 +78,7 @@ impl From<String> for Refusal {
         Self {
             message,
             disconnected: false,
+            busy: false,
         }
     }
 }
@@ -87,10 +91,12 @@ impl From<&str> for Refusal {
 
 impl From<Refusal> for RpcError {
     fn from(refusal: Refusal) -> Self {
-        let code = if refusal.disconnected {
-            STORE_DISCONNECTED_CODE
-        } else {
-            SESSION_REFUSED_CODE
+        let code = match refusal {
+            Refusal {
+                disconnected: true, ..
+            } => STORE_DISCONNECTED_CODE,
+            Refusal { busy: true, .. } => SESSION_BUSY_CODE,
+            Refusal { .. } => SESSION_REFUSED_CODE,
         };
         Self::new(code, refusal.message)
     }
@@ -100,6 +106,7 @@ impl From<RpcError> for Refusal {
     fn from(error: RpcError) -> Self {
         Self {
             disconnected: error.code == STORE_DISCONNECTED_CODE,
+            busy: error.code == SESSION_BUSY_CODE,
             message: error.message,
         }
     }
@@ -145,7 +152,11 @@ fn load_failure(storage: &StateDir, reason: OpenReason, error: OpenSessionError)
     if open_disconnected(&error) {
         return Refusal::disconnected(action);
     }
-    match error {
+    let busy = matches!(
+        error,
+        OpenSessionError::Busy(_) | OpenSessionError::ExistingBlocked(ResumeBlock::OpenElsewhere)
+    );
+    let refusal = match error {
         OpenSessionError::Busy(_) if reason == OpenReason::Tab => {
             ResumeBlock::OpenElsewhere.to_string().into()
         }
@@ -153,6 +164,10 @@ fn load_failure(storage: &StateDir, reason: OpenReason, error: OpenSessionError)
             format!("Failed to load session: {error}").into()
         }
         error => open_failure(storage, OPEN_SESSION_ACTION, error.to_string()),
+    };
+    Refusal {
+        busy: busy && !refusal.disconnected,
+        ..refusal
     }
 }
 

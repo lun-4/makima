@@ -26,7 +26,7 @@ export type Requests = {
   "_ukai/nodes/ticket": Record<string, never>;
   "_ukai/nodes/invite": Record<string, never>;
   "_ukai/nodes/enroll": { ticket: string };
-  "_ukai/nodes/impact": { node: string };
+  "_ukai/nodes/impact": { node: string; keep_nodes: Array<string> };
   "_ukai/nodes/revoke": { node: string; keep_nodes: Array<string>; decline_revocations: Array<string> };
   "_ukai/projects/list": Record<string, never>;
   "_ukai/projects/add": { path: string; name: string | null };
@@ -52,6 +52,7 @@ export type Requests = {
   "_ukai/web/logout": Record<string, never>;
   "_ukai/plugins/list": Record<string, never>;
   "_ukai/plugins/reload": Record<string, never>;
+  "_ukai/plugins/use_defaults": Record<string, never>;
   "_ukai/plugins/force_release": { entry: string };
   "_ukai/commands/list": Record<string, never>;
   "_ukai/commands/run": { name: string; arguments: string };

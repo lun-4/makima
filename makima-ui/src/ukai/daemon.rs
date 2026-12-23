@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use makima_config::env::ClientEnv;
 use makima_config::{AgentConfig, StorageConfig, UiConfig};
 use makima_domain::id::MakimaId;
 use makima_domain::{LockExt, ModelPolicy};
@@ -405,6 +406,7 @@ fn setup() -> WorkerSetup {
             ..UiConfig::default()
         },
         input_history_size: StorageConfig::default().input_history_size,
+        env: ClientEnv::of_global_file(),
         model_policy: ModelPolicy::default(),
         trust_question: None,
         needs_login: false,

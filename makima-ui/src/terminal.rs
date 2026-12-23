@@ -18,6 +18,7 @@ use crossterm::event::{
 };
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use makima_config::NotificationMethod;
+use makima_config::env::ClientEnv;
 
 use crate::terminal_da::Da1Feature;
 
@@ -429,6 +430,7 @@ fn pop_keyboard_enhancement() {
 
 pub(crate) fn edit_temp_content(
     content: &str,
+    env: &ClientEnv,
     terminal: &mut ratatui::DefaultTerminal,
 ) -> Result<String, String> {
     let tmp = tempfile::Builder::new()
@@ -439,18 +441,20 @@ pub(crate) fn edit_temp_content(
 
     std::fs::write(tmp.path(), content).map_err(|e| format!("Failed to write temp file: {e}"))?;
 
-    open_in_editor(tmp.path(), terminal)?;
+    open_in_editor(tmp.path(), env, terminal)?;
 
     std::fs::read_to_string(tmp.path()).map_err(|e| format!("Failed to read edited content: {e}"))
 }
 
 pub(crate) fn open_in_editor(
     path: &Path,
+    env: &ClientEnv,
     terminal: &mut ratatui::DefaultTerminal,
 ) -> Result<i32, String> {
-    let editor = std::env::var("VISUAL")
-        .or_else(|_| std::env::var("EDITOR"))
-        .map_err(|_| "Set $VISUAL or $EDITOR to open files".to_string())?;
+    let editor = env
+        .var("VISUAL")
+        .or_else(|| env.var("EDITOR"))
+        .ok_or("Set $VISUAL or $EDITOR to open files")?;
 
     let args = split(&editor).map_err(|e| format!("Failed to parse $VISUAL or $EDITOR: {e}"))?;
 

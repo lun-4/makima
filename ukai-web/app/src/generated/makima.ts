@@ -912,6 +912,8 @@ export type HoldParams = { session_id: string; held: boolean };
 
 export const SESSION_REFUSED_CODE = -32011;
 
+export const SESSION_BUSY_CODE = -32016;
+
 export type SessionRequest =
   | { type: "list" }
   | { type: "list_all" }

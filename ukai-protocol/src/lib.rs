@@ -77,7 +77,8 @@ requests! {
     // [`Invitation`].
     "_ukai/nodes/invite" => InvitePhone {},
     "_ukai/nodes/enroll" => Enroll { ticket: String },
-    "_ukai/nodes/impact" => RevocationImpactOf { node: String },
+    // What a revocation would do while the user keeps some of the nodes that would go too.
+    "_ukai/nodes/impact" => RevocationImpactOf { node: String, keep_nodes: Vec<String> },
     "_ukai/nodes/revoke" => RevokeNode {
         node: String,
         keep_nodes: Vec<String>,
@@ -127,6 +128,9 @@ requests! {
     "_ukai/plugins/list" => ListPlugins {},
     // Fails, and changes nothing, when what the files say cannot run.
     "_ukai/plugins/reload" => ReloadPlugins {},
+    // Goes on without a `ukai.luau` that is gone, although it had a spawner or a transfer policy of
+    // the user. Nothing else brings back workers without a sandbox.
+    "_ukai/plugins/use_defaults" => UseDefaultPlugins {},
     "_ukai/plugins/force_release" => ForceRelease { entry: String },
     "_ukai/commands/list" => ListCommands {},
     // Answered with what to show, if anything.
@@ -201,9 +205,10 @@ pub struct Invitation {
 /// What revoking a node takes with it unless the user decides otherwise.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RevocationImpact {
-    /// Nodes it introduced. They are revoked too unless kept.
+    /// Nodes it introduced, directly or through others that leave. They are revoked too unless
+    /// kept.
     pub introduced: Vec<String>,
-    /// Nodes it revoked. They stay revoked unless declined.
+    /// Nodes that it or the others that leave revoked. They stay revoked unless declined.
     pub revoked: Vec<String>,
 }
 

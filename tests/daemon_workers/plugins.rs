@@ -86,7 +86,7 @@ fn write(home: &Home, path: &str, text: &str) {
     fs::rename(partial, path).unwrap();
 }
 
-fn home() -> Home {
+pub(super) fn home() -> Home {
     let home = Home::new();
     write(&home, "ukai/marking.luau", SPAWNER);
     write(&home, "ukai/rules.luau", RULES);
@@ -94,12 +94,12 @@ fn home() -> Home {
     home
 }
 
-fn compose(home: &Home, text: &str) {
+pub(super) fn compose(home: &Home, text: &str) {
     write(home, "ukai.luau", text);
 }
 
 /// The spawner replaced by the marking one with these settings.
-fn replaced(settings: &str, rest: &str) -> String {
+pub(super) fn replaced(settings: &str, rest: &str) -> String {
     format!(
         "return {{ add = {{ {RULES_ENTRY} }}, replace = {{ spawner = {{ package = 'marking', config = {{ {settings} }} }} }}, {LAUNCHERS}, {rest} }}"
     )
@@ -373,9 +373,83 @@ fn a_file_that_breaks_or_goes_away_leaves_the_spawner_of_the_user() {
     compose(&home, &good);
     starts(Some("plugin"));
     lose();
-    // Asked for now, so this is what the user wants.
-    cli.reload().unwrap();
-    starts(None);
+    // Neither a reload nor the change of a plugin says that this is meant.
+    let mut watch = home.command();
+    watch.args(["ukai", "reload-plugins", "--watch"]);
+    let mut watch = watch.stdout(Stdio::piped()).spawn().unwrap();
+    let mut lines = BufReader::new(watch.stdout.take().unwrap()).lines();
+    let mut hears_refusal = || {
+        let line = lines.next().unwrap().unwrap();
+        assert!(line.contains("it is gone"), "{line}");
+    };
+    hears_refusal();
+    write(&home, "ukai/rules.luau", &format!("{RULES}-- changed"));
+    hears_refusal();
+    watch.kill().unwrap();
+    watch.wait().unwrap();
+    for _ in 0..2 {
+        assert!(cli.reload().is_err());
+    }
+    starts(Some("plugin"));
+    host.stop();
+}
+
+/// The folder with the configuration may not be there yet when the daemon starts.
+#[test]
+fn a_daemon_that_misses_the_file_starts_no_worker() {
+    let home = home();
+    let good = replaced("", "");
+    compose(&home, &good);
+    let host = Host::start(&home.place);
+    host.thread(&home);
+    host.stop();
+    let file = home.place.config().join("ukai.luau");
+    let missing = || {
+        fs::remove_file(&file).unwrap();
+        let host = Host::start(&home.place);
+        let refused = host.try_thread(&home.place).unwrap_err().to_string();
+        for part in ["'spawner'", "it is gone", "--use-defaults"] {
+            assert!(refused.contains(part), "{refused}");
+        }
+        host
+    };
+    let host = missing();
+    compose(&home, &good);
+    assert_eq!(mark(&host, &host.thread(&home)).as_deref(), Some("plugin"));
+    let use_defaults = |home: &Home| {
+        let mut command = home.command();
+        command.args(["ukai", "reload-plugins", "--use-defaults"]);
+        command.output().unwrap()
+    };
+    let refused = use_defaults(&home);
+    assert!(!refused.status.success(), "the file is there");
+    host.stop();
+
+    let host = missing();
+    let mut cli = Cli::new(&home);
+    assert!(cli.reload().is_err());
+    let accepted = use_defaults(&home);
+    assert!(accepted.status.success(), "{accepted:?}");
+    assert_eq!(mark(&host, &host.thread(&home)), None);
+    host.stop();
+    let host = Host::start(&home.place);
+    assert_eq!(
+        mark(&host, &host.thread(&home)),
+        None,
+        "said once is enough"
+    );
+    host.stop();
+
+    // A file that names no spawner is as good as saying so.
+    compose(&home, &good);
+    let host = Host::start(&home.place);
+    host.thread(&home);
+    compose(&home, "return {}");
+    assert_eq!(mark(&host, &host.thread(&home)), None);
+    fs::remove_file(&file).unwrap();
+    host.stop();
+    let host = Host::start(&home.place);
+    assert_eq!(mark(&host, &host.thread(&home)), None);
     host.stop();
 }
 

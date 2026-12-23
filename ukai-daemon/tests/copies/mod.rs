@@ -386,7 +386,7 @@ impl Puppet {
     }
 }
 
-fn secret_of(ticket: &str) -> Value {
+pub(crate) fn secret_of(ticket: &str) -> Value {
     let hex = ticket.strip_prefix("ukai1").unwrap();
     let bytes: Vec<u8> = (0..hex.len())
         .step_by(2)
@@ -555,15 +555,30 @@ fn a_daemon_that_stops_or_dies_leaves_no_unfinished_copy() {
         ..
     } = Halfway::new();
     drop(client);
+    let store = || UkaiStore::open(&host.root.path().join("ukai")).unwrap();
+    // This is how the next daemon would know, had this one been killed now.
+    let recorded = store().temporary_folders().unwrap();
+    let incoming = host.projects().join(names(&host.projects()).remove(0));
+    assert_eq!(recorded, [incoming.to_str().unwrap()]);
     up.stop();
     assert!(names(&host.projects()).is_empty());
+    assert!(store().temporary_folders().unwrap().is_empty());
     drop((writer, puppet));
 
+    // The user's own, in a folder that was theirs before it was given to ukai.
+    const THEIRS: [&str; 3] = [".incoming-0123abcd", ".incoming-photos", ".removing-soon"];
     let root = host.projects();
-    fs::create_dir_all(root.join(".incoming-dead/app")).unwrap();
-    fs::create_dir_all(root.join("app-12345678")).unwrap();
+    let dead = root.join(".incoming-dead");
+    let dead_path = dead.to_str().unwrap();
+    store().add_temporary_folder(dead_path).unwrap();
+    fs::create_dir_all(dead.join("app")).unwrap();
+    for name in THEIRS.iter().chain(&["app-12345678"]) {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
     host.start().unwrap().stop();
-    assert_eq!(names(&root), ["app-12345678"]);
+    let mut left = names(&root);
+    left.sort();
+    assert_eq!(left, [&THEIRS[..], &["app-12345678"]].concat());
 }
 
 #[test]

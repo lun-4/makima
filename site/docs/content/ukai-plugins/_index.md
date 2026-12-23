@@ -242,7 +242,13 @@ Once `ukai.luau` names a spawner of yours, no worker starts without it. It may f
 
 Only an older source of the same plugin may go on in its place, after a reload that failed.
 
-To go back to workers without a sandbox, take the replacement out of `ukai.luau`. If you delete the whole file while the daemon runs, it asks you to confirm that with `makima ukai reload-plugins`, because a file can also go missing by accident. A daemon that starts without the file has no way to know, and uses the defaults.
+To go back to workers without a sandbox, take the replacement out of `ukai.luau`. That edit is all it takes.
+
+If the whole file is gone, no worker starts, because a file can also go missing by accident, or its folder may not be mounted yet. This also holds for a daemon that starts without the file, since it remembers that you had a spawner. A reload does not change that, and neither does `--watch`. If you meant to delete the file, say so:
+
+```bash
+makima ukai reload-plugins --use-defaults
+```
 
 A transfer policy works the same way. Copies wait while an entry that requires `ukai/transfer` does not run, since nobody knows what it would have refused. Disable the entry to copy without it.
 
