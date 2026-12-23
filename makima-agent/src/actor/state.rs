@@ -79,6 +79,8 @@ pub(crate) struct ActorState {
     pub(crate) policy: Option<Arc<EffectiveAgentConfig>>,
     pub(crate) latest: Option<TurnOutcome>,
     pub(super) latest_history_turn: Option<(TurnId, u64, usize)>,
+    /// The turn that sent the last request, and that request's last message.
+    pub(super) last_request: Option<(TurnId, MakimaId)>,
     /// The committed history when the running turn started, before its
     /// input; readers outside the turn see it even after the turn compacts.
     pub(super) turn_base: Option<Arc<crate::HistorySnapshot>>,
@@ -322,7 +324,8 @@ impl ActorState {
             turn_id,
             text: input.message.clone(),
             images: input.images.clone(),
-            already_displayed: presentation.already_displayed,
+            // A resend has no message of its own to show.
+            already_displayed: presentation.already_displayed || input.resend.is_some(),
             mcp_startup_notice: presentation.mcp_startup_notice,
         }
     }
@@ -506,6 +509,7 @@ impl ActorState {
             policy,
             latest: None,
             latest_history_turn: None,
+            last_request: None,
             turn_base: None,
             retained_order: VecDeque::new(),
             presentation: 0,

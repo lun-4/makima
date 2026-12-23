@@ -1007,6 +1007,7 @@ pub fn bind_parked_root(
                 images: Vec::new(),
                 preamble: Vec::new(),
                 prompt: None,
+                resend: None,
             },
             None,
             PARKED_ROOT_PROMPT.into(),

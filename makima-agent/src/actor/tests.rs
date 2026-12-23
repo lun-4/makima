@@ -1242,6 +1242,7 @@ pub(super) fn input(message: &str) -> AgentInput {
         images: Vec::new(),
         preamble: Vec::new(),
         prompt: None,
+        resend: None,
     }
 }
 

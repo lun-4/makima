@@ -574,6 +574,18 @@ impl History {
         }
     }
 
+    /// Drops what follows {end}, and carries on from there in a new
+    /// conversation. Returns the outgoing id when a request under it was
+    /// delivered.
+    pub fn rewind_to(&mut self, end: MakimaId) -> Option<Arc<str>> {
+        let len = self.snapshot.ids.iter().rposition(|id| *id == end)? + 1;
+        if len == self.len() {
+            return None;
+        }
+        self.truncate(len);
+        self.continue_conversation(false)
+    }
+
     pub fn truncate(&mut self, len: usize) {
         self.rewrite(|msgs| msgs.truncate(len));
     }

@@ -179,9 +179,11 @@ fn walk(
                         .map(|RetainedMessage { id, origin }| (id, origin))
                         .collect();
                 for id in &ids {
-                    let owner = retained.get(id).map_or(Owner::NoTurn, |origin| {
-                        owners.get(origin).copied().unwrap_or_default()
-                    });
+                    let owner = match retained.get(id) {
+                        Some(origin) => owners.get(origin).copied().unwrap_or_default(),
+                        // A message that a cut kept has its id and its turn.
+                        None => owners.get(id).copied().unwrap_or(Owner::NoTurn),
+                    };
                     owners.insert(*id, owner);
                 }
                 if let Some(last) = ids.last() {
@@ -361,6 +363,32 @@ mod tests {
         assert_eq!(
             projected.config(agent, 3).unwrap().model.id.as_ref(),
             SECOND_MODEL
+        );
+    }
+
+    /// The messages a resend keeps stay with their turns, and the new answer
+    /// belongs to the turn that sent the request again.
+    #[test]
+    fn a_resent_request_keeps_its_turn_and_the_new_answer_has_its_own() {
+        let journal = Arc::new(SessionJournal::default());
+        let agent = AgentId::generate();
+        let mut history = History::new(Vec::new()).with_journal(agent, Arc::clone(&journal));
+        let [first, last, resend] = [(); 3].map(|_| TurnId::generate());
+        for (generation, turn) in [(1, first), (2, last), (3, resend)] {
+            commit(&journal, agent, generation, admitted(turn));
+        }
+        history.append_turn_input(first, vec![Message::user("one".into())]);
+        history.push(reply("one"));
+        history.append_turn_input(last, vec![Message::user("two".into())]);
+        let request_end = history.snapshot().ids[2];
+        history.push(reply("two"));
+
+        history.rewind_to(request_end);
+        history.append_turn_input(resend, Vec::new());
+        history.push(reply("two again"));
+        assert_eq!(
+            generations(&journal, agent, &ids(&journal, agent)),
+            [1, 1, 2, 3].map(Some)
         );
     }
 

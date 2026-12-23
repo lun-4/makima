@@ -3081,6 +3081,7 @@ impl App {
             && matches!(
                 envelope.event,
                 AgentEvent::QueueItemConsumed { .. }
+                    | AgentEvent::HistoryRewound { .. }
                     | AgentEvent::ModelSwitched { .. }
                     | AgentEvent::CompactionStarted { .. }
                     | AgentEvent::CompactionDone { .. }
@@ -3375,6 +3376,12 @@ impl App {
                 message,
                 Duration::from_millis(delay_ms),
             ));
+            return vec![];
+        }
+
+        if let AgentEvent::HistoryRewound { history } = &envelope.event {
+            self.refresh_session_projection();
+            self.show_history(chat_idx, history);
             return vec![];
         }
 
@@ -3918,6 +3925,7 @@ impl App {
                         .collect(),
                 })
             }),
+            resend: None,
         };
         let actor = match admission.actor() {
             Ok(actor) => actor,

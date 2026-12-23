@@ -150,6 +150,12 @@ pub struct Agent<'h> {
     /// The final reply crossed the threshold; a request that still follows
     /// in this turn compacts first.
     compaction_pending: bool,
+    /// The last message of the last request, or of the next one once the
+    /// history holds all that one sends.
+    request_end: Option<MakimaId>,
+    /// The next request repeats an earlier one, so what waits for this turn
+    /// comes with the one after it.
+    repeat_request: bool,
 }
 
 impl<'h> Agent<'h> {
@@ -300,6 +306,8 @@ impl<'h> Agent<'h> {
             measurement: None,
             measured: None,
             compaction_pending: false,
+            request_end: None,
+            repeat_request: false,
         }
     }
 
@@ -412,6 +420,8 @@ impl<'h> Agent<'h> {
         self.tool_abort = ToolAbort::default();
         self.measured = None;
         self.compaction_pending = false;
+        self.request_end = input.resend;
+        self.repeat_request = input.resend.is_some();
         self.bind_admission();
 
         // A call still waiting for its result is answered first, before
@@ -421,11 +431,18 @@ impl<'h> Agent<'h> {
             Ok(()) => self.prepare_turn().await,
             Err(error) => Err(error),
         };
+        if prepared.is_ok()
+            && let Some(end) = input.resend
+        {
+            self.rewind_to_request(end).await;
+        }
         let mut keep_accepted = false;
         let loop_result = match prepared {
             Ok(()) => match self.compact_before_turn().await {
                 Ok(()) => {
-                    self.rollback_len = self.history.len();
+                    // The message a resend repeats counts as its input.
+                    let repeated = usize::from(input.resend.is_some());
+                    self.rollback_len = self.history.len().saturating_sub(repeated);
                     self.take_input(turn_id, input).await;
                     self.run_loop().await
                 }
@@ -477,6 +494,7 @@ impl<'h> Agent<'h> {
                 context_size,
                 context_window,
                 measured_tip: measured.map(|measured| measured.measured()),
+                request_end: self.request_end,
             },
             Err(AgentError::Cancelled) => {
                 if !self.is_suspended() {
@@ -505,6 +523,7 @@ impl<'h> Agent<'h> {
                     list_cost: totals.list_cost,
                     context_size,
                     context_window,
+                    request_end: self.request_end,
                 }
             }
             Err(error) => TurnOutcome::Failed {
@@ -517,10 +536,27 @@ impl<'h> Agent<'h> {
                 list_cost: totals.list_cost,
                 context_size,
                 context_window,
+                request_end: self.request_end,
             },
         };
         self.emit_outcome(&outcome);
         outcome
+    }
+
+    /// The history holds all the next request sends.
+    fn mark_request(&mut self) {
+        self.request_end = self.history.snapshot().ids.last().copied();
+    }
+
+    /// Drops what followed the request a resend repeats: its answer, and
+    /// what a cancel appended.
+    async fn rewind_to_request(&mut self, end: MakimaId) {
+        if let Some(ended) = self.history.input_batch().await.rewind_to(end) {
+            end_conversation_detached(&self.provider, ended, ConversationEnd::Rewound);
+        }
+        self.event_tx.try_send(AgentEvent::HistoryRewound {
+            history: self.history.snapshot().clone(),
+        });
     }
 
     /// Journals the turn's input after any compaction it waited for, so the
@@ -531,10 +567,13 @@ impl<'h> Agent<'h> {
             images,
             preamble,
             prompt: _,
+            resend,
         } = input;
         let mut initial = self.history.input_batch().await;
         let mut messages = preamble;
-        if let Some(mailbox) = &self.mailbox {
+        if resend.is_none()
+            && let Some(mailbox) = &self.mailbox
+        {
             messages.extend(mailbox.drain());
         }
         if !message.trim().is_empty() || !images.is_empty() {
@@ -560,6 +599,9 @@ impl<'h> Agent<'h> {
         }
         initial.append_turn_input(turn_id, messages);
         drop(initial);
+        if resend.is_none() {
+            self.mark_request();
+        }
         // Observers read this event as "the turn has taken its input", so the
         // preamble has to be in the history they read before it goes out.
         if let Some(submission) = self
@@ -610,9 +652,12 @@ impl<'h> Agent<'h> {
             context_size = self.context_size,
             "compacting before the turn"
         );
-        self.do_compact(None, None, None, CompactionMode::Standalone)
-            .await
-            .map(drop)
+        let mode = if self.repeat_request {
+            CompactionMode::InTurn
+        } else {
+            CompactionMode::Standalone
+        };
+        self.do_compact(None, None, None, mode).await.map(drop)
     }
 
     fn bind_admission(&mut self) {
@@ -919,7 +964,10 @@ impl<'h> Agent<'h> {
             return Err(AgentError::Cancelled);
         }
         self.compact_if_pending().await?;
-        self.consume_turn_inbox().await?;
+        if !std::mem::take(&mut self.repeat_request) {
+            self.consume_turn_inbox().await?;
+        }
+        self.mark_request();
         self.pending_instruction_request = false;
         self.reconcile_request_tools().await;
         let mut inputs = self.assemble_request_inputs()?;
@@ -1052,6 +1100,11 @@ impl<'h> Agent<'h> {
             // A plugin's note can land between tool rounds; the model gets it
             // with the results instead of waiting for the next turn.
             self.land_mailbox().await;
+            // No request carries a round that a cancel cut short, so a
+            // resend drops it with the rest of what the cancel left.
+            if !self.cancel.is_cancelled() {
+                self.mark_request();
+            }
             self.context_size +=
                 estimate_message_tokens(&self.history.as_slice()[history_len_before..]);
             // Tools the round changed reach the next request: count them
@@ -1487,6 +1540,7 @@ impl<'h> Agent<'h> {
                 self.compaction_pending = false;
                 self.context_size = context_size;
                 self.rollback_len = self.history.len();
+                self.mark_request();
                 Ok(true)
             }
             CompactionOutcome::Failed { message } => Err(AgentError::Compaction { message }),
@@ -1554,6 +1608,9 @@ impl<'h> Agent<'h> {
                 }
             },
         )?;
+        if consumed {
+            self.mark_request();
+        }
         compacted?;
         Ok(consumed)
     }

@@ -113,6 +113,7 @@ These invariants cover the actor, manager and agent frontends as they are curren
 
 77. One `SessionWriter` per open saved session appends records in sequence order and acknowledges durability after fsync. Write failures retain pending records for retry. A torn final line is discarded before appending again. Compaction and forks cannot rewrite complete message records.
 78. Rewind requires the selected agent to be idle. It holds that agent's idle guard and appends a fork with a stable target and a stored note. The fork changes only that agent's conversation and pending input. Other agents are unaffected. Non-conversation state retains its latest revision, and child-report delivery dispositions do not roll back.
+    - A [resend](agent-system.md#resend) requires an idle agent too. Its turn drops only what follows the last request, and only once its model is prepared. It never drops accepted input, never reruns a finished tool round, and never adds a message to the request it repeats.
 
 ## Frontend boundary
 

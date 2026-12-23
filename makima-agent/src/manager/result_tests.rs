@@ -248,6 +248,7 @@ fn latest_ticket_survives_close_before_terminal_result_is_published() {
                     images: Vec::new(),
                     preamble: Vec::new(),
                     prompt: None,
+                    resend: None,
                 },
                 None,
                 HISTORY_TEXT.into(),

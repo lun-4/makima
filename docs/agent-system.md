@@ -137,6 +137,12 @@ Context replay applies the agent's `Msg`, `Compaction`, and `Fork` records in lo
 
 Clear-context plan approval creates a separate implementation session with a durable `ParentLink`. The root picker can follow that link as a separate navigation action. It suspends the implementation session and opens the planning session without appending a fork to either log.
 
+### Resend
+
+`SubmitWhen::Resend { turn }` admits a turn that sends the last request of `turn` again under the current configuration. Every `TurnOutcome` names its last request with `request_end`, the ID of the last message that request carried. Message IDs are unique, survive a restart, and leave the active history on a rewind or compaction. The request can therefore be repeated exactly while its last message is in the active history and no later turn has started. A turn that stopped between requests names the request it would have sent next, so a resend never drops input the turn accepted or a tool round it finished.
+
+The run cuts the history, not the admission. It does so once the model is prepared, so a resend that fails or is cancelled before that keeps the old answer and can be tried again. The cut is a `Compaction` record that keeps the IDs of the remaining messages, and it starts a new provider conversation as a rewind does. The journaled turn input carries the marker (`AgentInput::resend`), so a turn that a crash interrupts repeats the same request when it continues. `AgentEvent::HistoryRewound` tells a frontend to redraw the chat from the remaining history.
+
 ## The actor
 
 The actor API is exported from `makima-agent::actor` and re-exported from `makima-agent`.
@@ -172,7 +178,7 @@ TUI input, child input, Lua `Agent:send` with `when = "join"`, and print, SDK, a
 
 The actor orders submissions with configuration, working-directory changes, controls, and explicit turns. Those operations prevent later messages from joining earlier work across the operation. Every backend consumes pending inputs before an eligible model request, preserving separate messages, images, preambles, and presentation metadata. Admission and finish share actor-state synchronization so an input joins the open turn or receives a new ticket.
 
-`SubmitWhen::Queue` queues a distinct turn. `SubmitWhen::Idle` and `SubmitWhen::After` reject a busy actor. Compact requests and history edits use the FIFO but never become turns. `AgentRef::ask_isolated` takes a history snapshot and runs outside the queue, even during an active turn. It does not change conversation history.
+`SubmitWhen::Queue` queues a distinct turn. `SubmitWhen::Idle`, `SubmitWhen::After`, and [`SubmitWhen::Resend`](#resend) reject a busy actor. Compact requests and history edits use the FIFO but never become turns. `AgentRef::ask_isolated` takes a history snapshot and runs outside the queue, even during an active turn. It does not change conversation history.
 
 If the profile enables input hold and user input is pending after a failed turn or compaction, the actor records `StateChange::InputHold`. Held input does not continue on wake or recovery. The next accepted user submission releases the hold and queues a separate turn behind the held work. Cancellation can discard held input. `AgentRef::run_shell` runs in the selected agent's working directory. The `!` form records a `StateChange::Preamble` for that agent's next accepted user submission. Previously held turns and mailbox wakes do not consume it. `!!` records no preamble.
 

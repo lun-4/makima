@@ -1,4 +1,5 @@
 use super::*;
+use test_case::test_case;
 
 #[test]
 fn double_esc_cancels_flushes_and_fails_tools() {
@@ -146,6 +147,38 @@ fn committed_rewind_rebuilds_only_root_context_and_restores_input() {
     assert_eq!(app.chats[0].message_at(0).unwrap().text, FIRST);
     assert_eq!(app.chats[0].message_at(1).unwrap().role, DisplayRole::Done);
     assert_eq!(app.chats[0].last_message_text(), NOTE);
+}
+
+/// A resend redraws the chat of its agent from the history it kept, streams
+/// the new answer below, and leaves the other chats alone.
+#[test_case(None ; "root")]
+#[test_case(Some(TASK_ID) ; "child")]
+fn a_resend_redraws_only_the_chat_of_its_agent(child: Option<&str>) {
+    const PROMPT: &str = "prompt whose request goes out again";
+    const OLD_ANSWER: &str = "old answer";
+    const NEW_ANSWER: &str = "new answer";
+    let mut app = app_with_subagent();
+    for chat in &mut app.chats {
+        chat.flush();
+        chat.push_user_message(PROMPT);
+        chat.push_user_message(OLD_ANSWER);
+    }
+    let message = |event| match child {
+        Some(id) => subagent_msg(event, id, None),
+        None => agent_msg(event),
+    };
+    app.update(message(AgentEvent::HistoryRewound {
+        history: HistorySnapshot::new(vec![Message::user(PROMPT.into())]),
+    }));
+    app.update(message(AgentEvent::TextDelta {
+        text: NEW_ANSWER.into(),
+    }));
+    let redrawn = usize::from(child.is_some());
+    app.chats[redrawn].flush();
+    assert_eq!(app.chats[redrawn].message_count(), 2);
+    assert_eq!(app.chats[redrawn].message_at(0).unwrap().text, PROMPT);
+    assert_eq!(app.chats[redrawn].last_message_text(), NEW_ANSWER);
+    assert_eq!(app.chats[1 - redrawn].last_message_text(), OLD_ANSWER);
 }
 
 #[test]

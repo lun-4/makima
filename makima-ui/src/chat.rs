@@ -313,7 +313,8 @@ impl Chat {
                 }
             }
             AgentEvent::BackgroundDone(e) => self.messages_panel.tool_done(*e),
-            AgentEvent::SubagentHistory { .. }
+            AgentEvent::HistoryRewound { .. }
+            | AgentEvent::SubagentHistory { .. }
             | AgentEvent::SubagentClosed
             | AgentEvent::ToolMoved { .. }
             | AgentEvent::BackgroundLost { .. }

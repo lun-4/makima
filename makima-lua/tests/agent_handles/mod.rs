@@ -1023,6 +1023,7 @@ impl Fixture {
                     images: Vec::new(),
                     preamble: Vec::new(),
                     prompt: None,
+                    resend: None,
                 },
                 None,
                 tool.into(),

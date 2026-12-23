@@ -1528,6 +1528,7 @@ fn push_turn_result(app: &mut App, agent_id: AgentId, turn_id: TurnId, context_s
             context_size,
             context_window: 0,
             measured_tip: None,
+            request_end: None,
             status: StoredTurnStatus::Completed {
                 reason: StoredDoneReason::EndTurn,
             },

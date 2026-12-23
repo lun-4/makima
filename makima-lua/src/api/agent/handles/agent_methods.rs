@@ -910,6 +910,7 @@ fn admit(
         images: Vec::new(),
         preamble: Vec::new(),
         prompt: None,
+        resend: None,
     };
     let provenance = if let Ok(trusted) = ctx.trusted(lua) {
         TurnProvenance {
