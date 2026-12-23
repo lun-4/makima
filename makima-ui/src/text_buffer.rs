@@ -240,6 +240,11 @@ impl TextBuffer {
         self.last_edit = None;
     }
 
+    /// Whether `text` is what [`Self::value`] would build.
+    pub fn holds(&self, text: &str) -> bool {
+        text.split('\n').eq(self.lines.iter().map(String::as_str))
+    }
+
     pub fn value(&self) -> String {
         self.lines.join("\n")
     }

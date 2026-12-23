@@ -79,13 +79,12 @@ impl App {
         if self.restore_in_progress || self.rewind_pending {
             return;
         }
-        let lines = self.input_box.buffer.lines();
-        let draft = self.state.projection.draft().unwrap_or("");
-        if !draft.split('\n').eq(lines.iter().map(String::as_str))
+        let saved = self.state.projection.draft().unwrap_or_default();
+        let draft = self.input_box.unsaved_draft(saved);
+        if draft.is_some()
             && let Some(journal) = self.journal()
         {
-            let draft = lines.join("\n");
-            journal.set_draft((!draft.is_empty()).then_some(draft));
+            journal.set_draft(draft);
         }
     }
 
@@ -171,8 +170,7 @@ impl App {
 
     fn finish_rewind_input(&mut self, draft: String) {
         self.refresh_at_ref_labels(&draft);
-        self.input_box.set_input(draft);
-        self.input_box.buffer.move_to_end();
+        self.input_box.set_draft(draft);
         self.pending_dirty |= Dirty::YES;
     }
 
@@ -203,8 +201,7 @@ impl App {
         }
         if let Some(draft) = self.state.projection.draft().map(str::to_owned) {
             self.refresh_at_ref_labels(&draft);
-            self.input_box.set_input(draft);
-            self.input_box.buffer.move_to_end();
+            self.input_box.set_draft(draft);
         }
 
         let mut children: Vec<_> = view

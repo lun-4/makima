@@ -357,13 +357,33 @@ impl InputBox {
         self.discard();
     }
 
-    pub(crate) fn holds_recalled_command(&self) -> bool {
+    /// The history entry on screen, until it is edited.
+    fn untouched_recall(&self) -> Option<&str> {
         self.history_index
             .and_then(|index| self.history.get(index))
-            .is_some_and(|entry| {
-                matches!(classify_input(entry), SlashClass::Command(_))
-                    && entry == self.buffer.value()
-            })
+            .filter(|entry| self.buffer.holds(entry))
+    }
+
+    pub(crate) fn holds_recalled_command(&self) -> bool {
+        self.untouched_recall()
+            .is_some_and(|entry| matches!(classify_input(entry), SlashClass::Command(_)))
+    }
+
+    /// The draft, unless it is `saved` already. An untouched recall is still in
+    /// the history, so the draft is what it covers.
+    pub(crate) fn unsaved_draft(&self, saved: &str) -> Option<String> {
+        if self.untouched_recall().is_some() {
+            return (self.draft != saved).then(|| self.draft.clone());
+        }
+        (!self.buffer.holds(saved)).then(|| self.buffer.value())
+    }
+
+    /// Puts `draft` in place of what was typed or recalled.
+    pub(crate) fn set_draft(&mut self, draft: String) {
+        self.history_index = None;
+        self.draft.clear();
+        self.set_input(draft);
+        self.buffer.move_to_end();
     }
 
     #[cfg(test)]
@@ -1378,6 +1398,20 @@ abcdef"
 
         assert!(matches!(action, InputAction::None));
         assert_eq!(input.buffer.value(), replaced);
+    }
+
+    /// A rewind can return the very prompt that was just recalled.
+    #[test]
+    fn returned_prompt_is_not_taken_for_a_recall() {
+        const PROMPT: &str = "prompt";
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        submit_text(&mut input, PROMPT);
+        input.history_up();
+        assert_eq!(input.unsaved_draft(""), None);
+
+        input.set_draft(PROMPT.into());
+
+        assert_eq!(input.unsaved_draft("").as_deref(), Some(PROMPT));
     }
 
     /// Up on the first row has nothing to move over, so Shift+Up must not fall

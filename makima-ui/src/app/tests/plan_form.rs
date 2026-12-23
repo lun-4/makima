@@ -5,6 +5,7 @@ use test_case::test_case;
 
 /// Long enough that a second Esc always lands in the double-Esc window.
 const LONG_FLASH_MS: u64 = 3_600_000;
+const EDITED_STORED_PROMPT: &str = "a prompt from an earlier run!";
 
 #[test_case(Mode::Plan,  true  ; "plan_mode_tooldone_opens_form")]
 #[test_case(Mode::Build, false ; "build_mode_tooldone_no_form")]
@@ -2291,6 +2292,22 @@ fn saved_draft_follows_ctrl_c_and_its_undo() {
         app.refresh_session_projection();
         assert_eq!(app.session_projection().draft(), expected);
     }
+}
+
+#[test_case(None, TYPED_DRAFT; "untouched")]
+#[test_case(Some('!'), EDITED_STORED_PROMPT; "edited")]
+fn recalled_prompt_is_the_draft_only_once_edited(edit: Option<char>, draft: &str) {
+    let mut app = test_app();
+    app.input_box.record_and_discard(STORED_PROMPT.into());
+    app.update(Msg::Paste(TYPED_DRAFT.into()));
+    app.update(Msg::Key(key(KeyCode::Up)));
+    assert_eq!(app.input_box.buffer.value(), STORED_PROMPT);
+    if let Some(edit) = edit {
+        app.update(Msg::Key(key(KeyCode::Char(edit))));
+    }
+    app.persist_input();
+    app.refresh_session_projection();
+    assert_eq!(app.session_projection().draft(), Some(draft));
 }
 
 #[test]
