@@ -1360,7 +1360,7 @@ fn empty_history_replacement_restores_and_checkpoints_draft() {
     runtime.activate_deferred();
     assert_eq!(runtime.app.input_box.buffer.value(), DRAFT);
 
-    assert_eq!(runtime.app.state.projection.draft(), Some(DRAFT));
+    assert_eq!(runtime.app.state.projection.draft(None), Some(DRAFT));
     smol::block_on(runtime.handles.manager_and_root().0.journal().flush()).unwrap();
     let stored = AppSession::load(runtime.id(), &harness.ctx().storage).unwrap();
     assert_eq!(stored.meta.input_draft.as_deref(), Some(DRAFT));

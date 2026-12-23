@@ -56,6 +56,7 @@ pub enum EditKind {
 }
 
 /// What the chat input holds besides its text. Undoing a clear hands it back.
+#[derive(Default)]
 pub struct ClearedInput {
     pub images: Vec<ImageSource>,
     pub history_index: Option<usize>,

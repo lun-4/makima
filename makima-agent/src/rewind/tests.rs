@@ -196,7 +196,7 @@ fn durable_fork_restores_history_and_input(redo: bool) {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let journal = manager.journal();
         journal.bind_writer(writer.clone()).unwrap();
-        journal.set_draft(Some(OLD_DRAFT.into()));
+        journal.set_draft(None, Some(OLD_DRAFT.into()));
         journal.flush().await.unwrap();
         let root = manager
             .create_root(
@@ -282,7 +282,7 @@ fn durable_fork_restores_history_and_input(redo: bool) {
             Some(if redo { REPLACEMENT } else { SECOND })
         );
         assert_eq!(
-            journal.projection().draft(),
+            journal.projection().draft(None),
             reopened.meta.input_draft.as_deref()
         );
         assert_eq!(

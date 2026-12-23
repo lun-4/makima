@@ -55,10 +55,10 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
         let journal = SessionJournal::from_session(&stored).unwrap();
         journal.bind_writer(writer).unwrap();
         let before = journal.projection();
-        journal.set_draft(Some(FIRST.into()));
+        journal.set_draft(None, Some(FIRST.into()));
         let typed = journal.projection();
-        assert!(before.draft().is_none());
-        journal.set_draft(Some(FIRST.into()));
+        assert!(before.draft(None).is_none());
+        journal.set_draft(None, Some(FIRST.into()));
         assert!(Arc::ptr_eq(&typed, &journal.projection()));
         let mut history = before.root_history().unwrap().clone();
         history.messages = Arc::new(vec![Message::user(SECOND.into())]);
@@ -122,10 +122,11 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
             },
         );
         if clear_draft {
-            journal.set_draft(None);
+            journal.set_draft(None, None);
         }
         let live = journal.projection();
-        assert_eq!(live.draft(), if clear_draft { None } else { Some(FIRST) });
+        let draft = if clear_draft { None } else { Some(FIRST) };
+        assert_eq!(live.draft(None), draft);
         journal.flush().await.unwrap();
         let loaded = StoredSession::load(stored.id, &storage).unwrap();
         let replayed = SessionJournal::from_session(&loaded).unwrap().projection();
@@ -156,7 +157,7 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
             live.root_history().unwrap().messages,
             replayed.root_history().unwrap().messages
         );
-        assert_eq!(live.draft(), replayed.draft());
+        assert_eq!(live.draft(None), replayed.draft(None));
         assert_eq!(live.usage(), replayed.usage());
         assert_eq!(live.posts, replayed.posts);
         assert_eq!(
@@ -211,7 +212,7 @@ fn content_is_what_cannot_be_entered_again(holding: Holding, expected: bool) {
     };
     match holding {
         Holding::Nothing => {}
-        Holding::Draft => journal.set_draft(Some(FIRST.into())),
+        Holding::Draft => journal.set_draft(None, Some(FIRST.into())),
         Holding::QueuedPrompt => commit.changes.push(admitted(root)),
         Holding::PlanSlot => commit.changes.push(plugin(PLAN_STATE_KEY, Some(json!({})))),
         Holding::ClearedPluginState => {
@@ -258,7 +259,7 @@ fn held_records_are_saved_before_a_child_agent() {
         let journal = SessionJournal::from_session(&session).unwrap();
         journal.hold(Vec::new());
         journal.bind_writer(writer.clone()).unwrap();
-        journal.set_draft(Some(FIRST.into()));
+        journal.set_draft(None, Some(FIRST.into()));
         assert_eq!(writer.status().unsaved_records, 0);
         let (revision, saved) = journal
             .begin_agent_revision(JournalCommit {
@@ -278,6 +279,46 @@ fn held_records_are_saved_before_a_child_agent() {
             kinds.ends_with(&[json!("draft"), json!("agent")]),
             "{kinds:?}"
         );
+        writer.close().await.unwrap();
+    });
+}
+
+/// Drafts wait in the journal until it has a writer, the last one of each
+/// chat standing in for those typed before it.
+#[test]
+fn drafts_waiting_for_the_writer_are_kept_per_chat() {
+    smol::block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(dir.path().to_path_buf());
+        let mut session = StoredSession::new(ModelId::new("test", "test"), "/test");
+        let root = AgentId::generate();
+        let child = AgentId::generate();
+        session.bind_root_id(root).unwrap();
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
+        let journal = SessionJournal::from_session(&session).unwrap();
+        journal
+            .commit(JournalCommit {
+                agents: vec![test_record(child, Some(root))],
+                ..Default::default()
+            })
+            .unwrap();
+        for (agent, draft) in [(None, FIRST), (Some(child), SECOND)] {
+            for typed in 1..=draft.len() {
+                journal.set_draft(agent, Some(draft[..typed].into()));
+            }
+        }
+        journal.bind_writer(writer.clone()).unwrap();
+        journal.flush().await.unwrap();
+
+        let records = stored_records(&*storage.store().unwrap(), &session, 0);
+        let drafts = records.iter().filter(|record| record["t"] == "draft");
+        assert_eq!(drafts.count(), 2);
+        let saved = StoredSession::load(session.id, &storage).unwrap();
+        let replayed = SessionJournal::from_session(&saved).unwrap().projection();
+        for projection in [journal.projection(), replayed] {
+            assert_eq!(projection.draft(None), Some(FIRST));
+            assert_eq!(projection.draft(Some(child)), Some(SECOND));
+        }
         writer.close().await.unwrap();
     });
 }

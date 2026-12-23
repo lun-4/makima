@@ -43,7 +43,7 @@ use crate::components::file_completion::{
 };
 use crate::components::file_picker::{FilePickerModal, FilePickerModalAction};
 use crate::components::help_modal::HelpModal;
-use crate::components::input::{InputAction, InputBox, Submission};
+use crate::components::input::{ImagePaste, InputAction, InputBox, ParkedInput, Submission};
 use crate::components::keybindings::key;
 use crate::components::list_picker::{ClockSample, ListPicker, PickerAction, PickerItem};
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
@@ -429,8 +429,11 @@ pub struct App {
     pub(super) file_completion: FileCompletionMenu,
     pub(super) permission_prompt: PermissionPrompt,
     pub(super) plan_form: PlanForm,
-    plan_form_target: Option<AgentId>,
+    /// Whose plan form and input are up, `None` for the main chat. Follows
+    /// `active_chat` in [`Self::sync_loaded_chat`].
+    loaded_chat: Option<AgentId>,
     plan_forms: HashMap<Option<AgentId>, (PlanForm, bool)>,
+    parked_inputs: HashMap<Option<AgentId>, ParkedInput>,
     pub(crate) git_branch: GitBranch,
     pub(crate) storage_status: StoreStatus,
     pub(crate) storage_refusal: Option<String>,
@@ -491,7 +494,7 @@ pub struct App {
     pub(crate) available_models: Arc<ArcSwapOption<Vec<ModelId>>>,
     model_picker_models: Arc<ArcSwapOption<Vec<ModelId>>>,
     pub(crate) shared_history: Option<SharedMessages>,
-    pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
+    pub(crate) image_paste_rx: Vec<ImagePaste>,
     /// The stored recent models while they load off the UI thread.
     stored_recents: Option<flume::Receiver<Vec<ModelId>>>,
     /// A `/trust` grant while it is stored off the UI thread.
@@ -679,8 +682,9 @@ impl App {
             file_completion: FileCompletionMenu::new(),
             permission_prompt: PermissionPrompt::new(),
             plan_form: PlanForm::new(),
-            plan_form_target: None,
+            loaded_chat: None,
             plan_forms: HashMap::new(),
+            parked_inputs: HashMap::new(),
             git_branch: GitBranch::new(config.context.cwd().to_path_buf()),
             storage_status: StoreStatus::Connected,
             storage_refusal: None,
@@ -1021,13 +1025,15 @@ impl App {
         }
     }
 
-    fn sync_plan_form_target(&mut self) {
-        let target = if self.is_main_chat() {
+    /// Brings up the plan form and the input of the chat in front, and keeps
+    /// those of the chat that was there.
+    fn sync_loaded_chat(&mut self) {
+        let chat = if self.is_main_chat() {
             None
         } else {
             self.selected_agent_id()
         };
-        if target == self.plan_form_target {
+        if chat == self.loaded_chat {
             return;
         }
         if self.model_picker_purpose == ModelPickerPurpose::PlanImplementation {
@@ -1035,19 +1041,33 @@ impl App {
         }
         let (form, pending) = self
             .plan_forms
-            .remove(&target)
+            .remove(&chat)
             .unwrap_or_else(|| (PlanForm::new(), false));
         let previous = std::mem::replace(&mut self.plan_form, form);
         let previous_pending = std::mem::replace(&mut self.plan_approval_pending, pending);
         self.plan_forms
-            .insert(self.plan_form_target, (previous, previous_pending));
-        self.plan_form_target = target;
+            .insert(self.loaded_chat, (previous, previous_pending));
+        self.swap_input(chat);
+        self.loaded_chat = chat;
+    }
+
+    fn swap_input(&mut self, chat: Option<AgentId>) {
+        let mut input = self.parked_inputs.remove(&chat).unwrap_or_else(|| {
+            let saved = self.state.projection.draft(chat);
+            ParkedInput::new(saved.unwrap_or_default().to_owned())
+        });
+        self.input_box.swap(&mut input);
+        std::mem::swap(&mut self.image_paste_rx, &mut input.image_pastes);
+        self.parked_inputs.insert(self.loaded_chat, input);
+        self.close_command_palette();
+        self.file_completion.close();
+        self.refresh_at_ref_labels(&self.input_box.buffer.value());
     }
 
     /// Brings the focused plan form forward, and retires its staging once
     /// the focused agent's plan is gone or replaced.
     pub(crate) fn sync_focused_plan_form(&mut self) {
-        self.sync_plan_form_target();
+        self.sync_loaded_chat();
         let path = if self.is_main_chat() {
             self.focused_plan_path()
         } else if let Some(config) = self.focused_config() {
@@ -1055,7 +1075,7 @@ impl App {
         } else {
             return;
         };
-        self.sync_plan_form_path(self.plan_form_target, path.as_deref());
+        self.sync_plan_form_path(self.loaded_chat, path.as_deref());
         if let Some(target) = self.focused_plan_agent() {
             let access = target.state_access();
             if let Ok(slot) = makima_agent::plan_state::slot(&access)
@@ -1081,7 +1101,7 @@ impl App {
                 self.plan_form.restore_ready(entry.written);
             }
         }
-        if path.is_none() && self.plan_picker_edits(self.plan_form_target) {
+        if path.is_none() && self.plan_picker_edits(self.loaded_chat) {
             self.close_model_picker();
             self.pending_dirty |= Dirty::YES;
         }
@@ -1097,7 +1117,7 @@ impl App {
             .keys()
             .copied()
             .flatten()
-            .chain(self.plan_form_target)
+            .chain(self.loaded_chat)
             .collect::<Vec<_>>();
         for target in targets {
             self.sync_plan_form_path(Some(target), path_for(target).as_deref());
@@ -1126,7 +1146,7 @@ impl App {
         &mut self,
         key: Option<AgentId>,
     ) -> Option<(&mut PlanForm, &mut bool)> {
-        if self.plan_form_target == key {
+        if self.loaded_chat == key {
             Some((&mut self.plan_form, &mut self.plan_approval_pending))
         } else {
             self.plan_forms
@@ -1137,7 +1157,7 @@ impl App {
 
     pub(super) fn plan_picker_edits(&self, key: Option<AgentId>) -> bool {
         self.model_picker_purpose == ModelPickerPurpose::PlanImplementation
-            && self.plan_form_target == key
+            && self.loaded_chat == key
     }
 
     fn plan_form_active(&self) -> bool {
@@ -1377,7 +1397,7 @@ impl App {
             }
             Msg::Agent(envelope) => self.handle_agent_event(*envelope),
         };
-        self.sync_plan_form_target();
+        self.sync_loaded_chat();
         // A modal-closing key or an answered permission yields the next demand
         // immediately, rather than waiting for the next 100ms tick.
         let dirty = self.promote_deferred_if_ready();
@@ -2533,6 +2553,9 @@ impl App {
             BuiltinAction::PermissionMenu => self.toggle_permission_menu(anchor),
             BuiltinAction::ResumeAutoScroll => self.active_chat().enable_auto_scroll(),
         }
+        // A script may switch the chat and go on with its input, with no
+        // `update` in between.
+        self.sync_loaded_chat();
         vec![]
     }
 
@@ -2944,7 +2967,7 @@ impl App {
             .eq([""])
             && let Some(journal) = self.journal()
         {
-            journal.set_draft(None);
+            journal.set_draft(self.loaded_chat, None);
         }
     }
 
@@ -4533,7 +4556,7 @@ impl App {
         parallel: bool,
     ) -> bool {
         let key = self.plan_form_key(target);
-        let (form, pending) = if self.plan_form_target == key {
+        let (form, pending) = if self.loaded_chat == key {
             (&self.plan_form, self.plan_approval_pending)
         } else {
             match self.plan_forms.get(&key) {

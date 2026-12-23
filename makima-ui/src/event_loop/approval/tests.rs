@@ -2319,7 +2319,7 @@ fn typed_draft_append_preserves_committed_selection(fresh: bool) {
         app.input_box.set_input(DRAFT.into());
         checkpoint(event_loop, index);
         assert_eq!(
-            event_loop.sessions[index].app.state.projection.draft(),
+            event_loop.sessions[index].app.state.projection.draft(None),
             Some(DRAFT)
         );
         assert_eq!(event_loop.sessions[index].id(), id);

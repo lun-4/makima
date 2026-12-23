@@ -876,7 +876,7 @@ fn session_without_a_message_is_written_only_when_stored(stored: bool) {
             })
             .unwrap();
         for typed in 1..=DRAFT.len() {
-            journal.set_draft(Some(DRAFT[..typed].into()));
+            journal.set_draft(None, Some(DRAFT[..typed].into()));
         }
         journal.flush().await.unwrap();
         let load = || StoredSession::load(id, &storage);

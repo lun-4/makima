@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::iter;
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -60,7 +61,7 @@ impl App {
     /// draft, and the default mode.
     pub(crate) fn is_blank(&self) -> bool {
         !self.state.projection.has_content()
-            && self.state.projection.draft().is_none()
+            && self.state.projection.draft(None).is_none()
             && self.root_mode() == Mode::Build
     }
 
@@ -75,16 +76,24 @@ impl App {
         Dirty::YES
     }
 
+    /// Saves every chat's draft that changed. A parked one can still be
+    /// unsaved, as its chat may be left right after an edit.
     pub(crate) fn persist_input(&mut self) {
         if self.restore_in_progress || self.rewind_pending {
             return;
         }
-        let saved = self.state.projection.draft().unwrap_or_default();
-        let draft = self.input_box.unsaved_draft(saved);
-        if draft.is_some()
-            && let Some(journal) = self.journal()
-        {
-            journal.set_draft(draft);
+        let saved = |chat| self.state.projection.draft(chat).unwrap_or_default();
+        let typed = self.input_box.unsaved_draft(saved(self.loaded_chat));
+        let parked = self
+            .parked_inputs
+            .iter()
+            .map(|(chat, input)| (*chat, input.unsaved_draft(saved(*chat))));
+        for (chat, draft) in iter::once((self.loaded_chat, typed)).chain(parked) {
+            if draft.is_some()
+                && let Some(journal) = self.journal()
+            {
+                journal.set_draft(chat, draft);
+            }
         }
     }
 
@@ -131,8 +140,8 @@ impl App {
         draft: String,
     ) {
         self.refresh_session_projection();
-        self.finish_rewind_input(draft);
         let id = agent.id();
+        self.finish_rewind_input(Some(id), draft);
         let Some(&index) = self.agent_chat_index.get(&id) else {
             return;
         };
@@ -165,12 +174,17 @@ impl App {
         );
         self.chats[0].load_messages(display);
         self.fire_restore_items(items);
-        self.finish_rewind_input(draft);
+        self.finish_rewind_input(None, draft);
     }
 
-    fn finish_rewind_input(&mut self, draft: String) {
-        self.refresh_at_ref_labels(&draft);
-        self.input_box.set_draft(draft);
+    /// Another chat may have come to the front while the rewind was saved.
+    fn finish_rewind_input(&mut self, chat: Option<AgentId>, draft: String) {
+        if chat == self.loaded_chat {
+            self.refresh_at_ref_labels(&draft);
+            self.input_box.set_draft(draft);
+        } else if let Some(input) = self.parked_inputs.get_mut(&chat) {
+            input.set_draft(draft);
+        }
         self.pending_dirty |= Dirty::YES;
     }
 
@@ -199,7 +213,7 @@ impl App {
         if let Some(id) = main.agent_id {
             self.agent_chat_index.insert(id, 0);
         }
-        if let Some(draft) = self.state.projection.draft().map(str::to_owned) {
+        if let Some(draft) = self.state.projection.draft(None).map(str::to_owned) {
             self.refresh_at_ref_labels(&draft);
             self.input_box.set_draft(draft);
         }
@@ -584,7 +598,7 @@ mod tests {
         let before = app.session_projection().state.to_vec();
         app.persist_input();
         assert!(app.refresh_session_projection());
-        assert_eq!(app.session_projection().draft(), Some(TRANSCRIPT));
+        assert_eq!(app.session_projection().draft(None), Some(TRANSCRIPT));
         assert_eq!(app.session_projection().state.to_vec(), before);
         assert_eq!(
             app.root_config().thinking,

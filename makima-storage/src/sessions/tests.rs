@@ -286,7 +286,9 @@ fn replay_child_fork(target_root: bool) {
     }
     let loaded = loaded.unwrap();
     assert_eq!(loaded.messages(), session.messages());
-    assert_eq!(loaded.meta.input_draft.as_deref(), Some(CHILD_DRAFT));
+    let child_drafts = [(child, CHILD_DRAFT.to_owned())].into();
+    assert_eq!(loaded.meta.input_draft.as_deref(), Some(PENDING_DRAFT));
+    assert_eq!(loaded.meta.child_drafts, child_drafts);
     assert_eq!(loaded.meta.conversation, session.meta.conversation);
     let history = loaded.subagent_history_snapshot(CHILD).unwrap();
     assert_eq!(history.ids.as_slice(), [first_id, note_id]);
@@ -294,6 +296,36 @@ fn replay_child_fork(target_root: bool) {
     assert_eq!(history.messages[1]["content"][0]["text"], NOTE);
     assert_eq!(history.conversation, Some(conversation));
     assert!(!history.compacted);
+    let mut rewritten = loaded;
+    rewritten.save(&dir).unwrap();
+    let rewritten = TestSession::load(session.id, &dir).unwrap();
+    assert_eq!(rewritten.meta.input_draft.as_deref(), Some(PENDING_DRAFT));
+    assert_eq!(rewritten.meta.child_drafts, child_drafts);
+}
+
+#[test_case(false; "root_chat")]
+#[test_case(true; "child_chat")]
+fn sending_a_draft_clears_it_in_its_own_chat(in_child: bool) {
+    const CHILD_DRAFT: &str = "typed for the child";
+    let (_tmp, dir) = state_dir();
+    let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
+    session.push_message(user_message("root prompt"));
+    let child = register_child(&mut session, LIVE_CHILD);
+    session.save(&dir).unwrap();
+    let draft = |agent, text: Option<&str>| SessionRecord::<Value, Value, Value>::Draft {
+        agent,
+        text: text.map(str::to_owned),
+    };
+    let records = [
+        draft(None, Some(PENDING_DRAFT)),
+        draft(Some(child), Some(CHILD_DRAFT)),
+        draft(in_child.then_some(child), None),
+    ];
+    append_jsonl(&dir, session.id, &encode_records(&records).unwrap());
+
+    let meta = TestSession::load(session.id, &dir).unwrap().meta;
+    assert_eq!(meta.input_draft.is_some(), in_child);
+    assert_eq!(meta.child_drafts.contains_key(&child), !in_child);
 }
 
 #[test]
@@ -1887,6 +1919,7 @@ fn compacted_history_metadata_round_trips_and_survives_draft_update() {
     session.save(&dir).unwrap();
 
     let draft = SessionRecord::<Value, Value, Value>::Draft {
+        agent: None,
         text: Some(PENDING_DRAFT.into()),
     };
     append_jsonl(&dir, session.id, &encode_records(&[draft]).unwrap());
@@ -2633,6 +2666,7 @@ fn ui_records_restore_independent_fields_and_refresh_session_listing(clear: bool
     let before = TestSession::list(CWD, &dir).unwrap();
     let mut updates: Vec<SessionRecord<Value, Value, Value>> = vec![
         SessionRecord::Draft {
+            agent: None,
             text: Some(DRAFT.into()),
         },
         SessionRecord::Title {
@@ -2640,7 +2674,10 @@ fn ui_records_restore_independent_fields_and_refresh_session_listing(clear: bool
         },
     ];
     if clear {
-        updates.push(SessionRecord::Draft { text: None });
+        updates.push(SessionRecord::Draft {
+            agent: None,
+            text: None,
+        });
     }
     append_jsonl(&dir, session.id, &encode_records(&updates).unwrap());
     let restored = TestSession::load(session.id, &dir).unwrap();

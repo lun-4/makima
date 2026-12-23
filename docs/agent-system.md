@@ -81,7 +81,7 @@ An actor commit publishes its identity, generation, and full configuration to fr
 | Plugin options | All current values belong to Config history. Resume applies values whose current definitions declare persistence. |
 | Permission grants and explicit YOLO intent | Session-scoped `Rules` records. Invocation-only YOLO, config/project/plugin rules and cwd-derived boundary checks are rebuilt. Allow-once answers and pending prompts are discarded. |
 | Plan path, written status, approved content and staged implementation selection | The session-scoped `plan/state` slot records per-agent entries. Legacy metadata migrates into this slot. Approval that clears context creates an implementation session with a durable parent link. |
-| Title, draft and billed usage | Journal records and the shared projection. Draft attachments and pending compaction requests are not retained. |
+| Title, drafts and billed usage | Journal records and the shared projection. Every chat has its own draft: a `Draft` record names the agent, with no agent ID for the main chat. Draft attachments and pending compaction requests are not retained. |
 | Held input and pending `!` results | Journal state retains input holds and shell preambles per agent. See [Messages and turns](#shared-ordinary-message-submission). |
 | Provider sessions, MCP transports, running tool calls and session locks | Rebuilt or interrupted. No live resource handle is deserialized. |
 | Plugin registrations, callbacks, timers and VM tables | Rebuilt when plugins load. `makima.state` stores registered, versioned JSON values in agent or session scope. VM tables, callbacks, timers and registrations are not stored. |
@@ -133,7 +133,7 @@ History epochs are opaque identities with an order within one history namespace.
 
 ### Rewind
 
-`AgentRef::begin_rewind` acquires the selected agent's idle guard. Any idle agent can be rewound. The guard prevents new work from starting on that agent while the picker is open. Dropping the guard without committing makes no log change. Selecting a prompt appends a `Fork` with a stable context target and a stored note, then installs the rebuilt conversation for that agent. The picker returns the selected prompt to the draft and drops the selected agent's pending messages. The fork does not change other agents, files, non-conversation state, or child-report delivery dispositions.
+`AgentRef::begin_rewind` acquires the selected agent's idle guard. Any idle agent can be rewound. The guard prevents new work from starting on that agent while the picker is open. Dropping the guard without committing makes no log change. Selecting a prompt appends a `Fork` with a stable context target and a stored note, then installs the rebuilt conversation for that agent. The picker returns the selected prompt to the selected agent's draft and drops that agent's pending messages. The fork does not change other agents, files, non-conversation state, or child-report delivery dispositions.
 
 A rewind to the first root prompt can leave the session without content (`SessionJournal::emptied`). The TUI then deletes the session when its tab is replaced or makima quits, after the writer drained and under the session's lease. A planning session that the replacing session links to is kept. The TUI does not delete at the rewind, because the tab still uses the lease, and the log still holds the branches the picker can return to.
 

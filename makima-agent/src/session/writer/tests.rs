@@ -1453,6 +1453,7 @@ fn journal_round_trip_all_record_kinds() {
                     title: "round trip".into(),
                 },
                 Record::Draft {
+                    agent: None,
                     text: Some("draft".into()),
                 },
                 Record::Usage {

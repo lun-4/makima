@@ -574,23 +574,31 @@ fn rewind_picker_targets_viewed_child_after_navigation(navigate: bool) {
             let rt = &mut event_loop.sessions[0];
             let app = &mut rt.app;
             assert_eq!(app.main_chat().last_message_text(), REWIND_TARGET);
-            assert_eq!(app.state.projection.draft(), Some(CHILD_PROMPT));
+            assert_eq!(app.state.projection.draft(None), Some(REWIND_DRAFT));
+            assert_eq!(
+                app.state.projection.draft(Some(child.id())),
+                Some(CHILD_PROMPT)
+            );
             assert!(ticket.peek_result().is_none());
             assert!(child_ticket.peek_result().is_some());
             assert!(child_actor.pending_queue().is_empty());
-            assert_eq!(app.input_box.buffer.value(), CHILD_PROMPT);
+            let child_chat = app.agent_chat_index[&child.id()];
             assert!(
-                app.chats[app.agent_chat_index[&child.id()]]
+                app.chats[child_chat]
                     .last_message_text()
                     .contains(REWIND_NOTE)
             );
+            for (chat, input) in [(0, REWIND_DRAFT), (child_chat, CHILD_PROMPT)] {
+                app.active_chat = chat;
+                app.sync_focused_queue();
+                assert_eq!(app.input_box.buffer.value(), input);
+            }
             app.input_box.set_input(EDITED_PROMPT.into());
             app.persist_input();
-            app.active_chat = 0;
-            assert_eq!(app.input_box.buffer.value(), EDITED_PROMPT);
             smol::block_on(rt.checkpoint.drain()).unwrap();
             let reopened = AppSession::load(rt.id(), &event_loop.ctx.storage).unwrap();
-            assert_eq!(reopened.meta.input_draft.as_deref(), Some(EDITED_PROMPT));
+            assert_eq!(reopened.meta.input_draft.as_deref(), Some(REWIND_DRAFT));
+            assert_eq!(reopened.meta.child_drafts[&child.id()], EDITED_PROMPT);
             drop(root_idle);
         },
     );
@@ -636,7 +644,7 @@ fn rewind_persistence_failure_preserves_chat_draft_and_queue() {
             );
             assert_eq!(rt.app.main_chat().last_message_text(), REWIND_TARGET);
             assert_eq!(rt.app.input_box.buffer.value(), REWIND_DRAFT);
-            assert_eq!(rt.app.state.projection.draft(), Some(REWIND_DRAFT));
+            assert_eq!(rt.app.state.projection.draft(None), Some(REWIND_DRAFT));
             assert_eq!(rt.app.queue.focus(), Some(0));
             assert_eq!(rt.app.queue.text_messages(), [REWIND_QUEUED]);
             assert_eq!(actor.snapshot().queued, 1);

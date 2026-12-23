@@ -89,6 +89,44 @@ impl Submission {
     }
 }
 
+fn draft_buffer(draft: String) -> TextBuffer {
+    let mut buffer = TextBuffer::new(draft);
+    buffer.move_to_end();
+    buffer
+}
+
+/// An image on its way from the clipboard or a file.
+pub(crate) type ImagePaste = flume::Receiver<Result<ImageSource, String>>;
+
+/// The input of a chat while another chat is in front.
+pub(crate) struct ParkedInput {
+    buffer: TextBuffer,
+    rest: ClearedInput,
+    pub(crate) image_pastes: Vec<ImagePaste>,
+}
+
+impl ParkedInput {
+    pub(crate) fn new(draft: String) -> Self {
+        Self {
+            buffer: draft_buffer(draft),
+            rest: ClearedInput::default(),
+            image_pastes: Vec::new(),
+        }
+    }
+
+    /// Like [`InputBox::set_draft`].
+    pub(crate) fn set_draft(&mut self, draft: String) {
+        self.buffer = draft_buffer(draft);
+        self.rest.history_index = None;
+        self.rest.draft.clear();
+    }
+
+    /// Like [`InputBox::unsaved_draft`]. An untouched recall is never parked.
+    pub(crate) fn unsaved_draft(&self, saved: &str) -> Option<String> {
+        (!self.buffer.holds(saved)).then(|| self.buffer.value())
+    }
+}
+
 pub struct InputBox {
     pub(crate) buffer: TextBuffer,
     /// How the buffer's lines break into rows at the last width drawn. Every
@@ -384,6 +422,20 @@ impl InputBox {
         self.draft.clear();
         self.set_input(draft);
         self.buffer.move_to_end();
+    }
+
+    /// Takes the input of another chat, and leaves the draft of this one.
+    pub(crate) fn swap(&mut self, parked: &mut ParkedInput) {
+        if self.untouched_recall().is_some() {
+            let draft = mem::take(&mut self.draft);
+            self.set_draft(draft);
+        }
+        mem::swap(&mut self.buffer, &mut parked.buffer);
+        mem::swap(&mut self.pending_images, &mut parked.rest.images);
+        mem::swap(&mut self.history_index, &mut parked.rest.history_index);
+        mem::swap(&mut self.draft, &mut parked.rest.draft);
+        self.preferred_column = None;
+        self.follow_cursor = true;
     }
 
     #[cfg(test)]
