@@ -15,6 +15,9 @@ local tool_text = require("makima.tool_text")
 local ToolView = {}
 ToolView.__index = ToolView
 
+-- How often a streaming view redraws, in seconds: often enough to look live.
+local STREAM_FLUSH_INTERVAL = 0.05
+
 local function format_line_nr(fmt, idx)
   return { string.format(fmt, idx), "line_nr" }
 end
@@ -167,7 +170,7 @@ function ToolView:append(line)
       if all_idx then
         self.ring_map[self.ring_count] = all_idx
       end
-      self:flush()
+      self:changed()
     else
       self.skipped = self.skipped + 1
     end
@@ -186,8 +189,37 @@ function ToolView:append(line)
       self.ring_start = (self.ring_start % self.max) + 1
       self.skipped = self.skipped + 1
     end
-    self:flush()
+    self:changed()
   end
+end
+
+-- A redraw costs every visible line, so a view fed by a running command
+-- redraws at most once per STREAM_FLUSH_INTERVAL instead of on every append,
+-- and one trailing redraw shows the lines that came after the last. Call it
+-- from a handler, not from restore, which redraws once at `finish`.
+function ToolView:stream()
+  self.flush_interval = STREAM_FLUSH_INTERVAL
+end
+
+function ToolView:changed()
+  if not self.flush_interval then
+    return self:flush()
+  end
+  self.dirty = true
+  if os.clock() - (self.flushed_at or -math.huge) >= self.flush_interval then
+    return self:flush()
+  end
+  if self.redraw_scheduled then
+    return
+  end
+  self.redraw_scheduled = true
+  makima.async.run(function()
+    makima.async.sleep(math.ceil(self.flush_interval * 1000))
+    self.redraw_scheduled = false
+    if self.dirty then
+      self:flush()
+    end
+  end)
 end
 
 function ToolView:append_text(text)
@@ -289,6 +321,8 @@ function ToolView:flush()
   end
 
   self.buf:set_lines(lines)
+  self.dirty = false
+  self.flushed_at = os.clock()
 end
 
 function ToolView:update_line(all_idx, line)
@@ -303,7 +337,7 @@ end
 
 -- Call once after the last append so the collapsed notice renders.
 function ToolView:finish()
-  if self.keep == "head" and self.skipped > 0 then
+  if self.dirty or (self.keep == "head" and self.skipped > 0) then
     self:flush()
   end
 end

@@ -255,6 +255,7 @@ local function handler(input, ctx)
 
   local buf, view, highlight = build_body(ctx, input.code)
   ctx:live_buf(buf)
+  view:stream()
   makima.async.run(highlight)
 
   view:append({ { "Waiting for output...", "dim" } })

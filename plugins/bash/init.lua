@@ -539,6 +539,7 @@ makima.api.register_tool({
     end
 
     local buf, view = create_bash_view(command, ctx, auto_annotation)
+    view:stream()
 
     if input.background then
       local ok, err = ctx:background()

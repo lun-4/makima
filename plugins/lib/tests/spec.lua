@@ -297,6 +297,24 @@ case("tool_view_no_truncation_within_limit", function()
   eq(buf.lines[5], "line5")
 end)
 
+case("tool_view_stream_redraws_less_than_once_per_line", function()
+  local appends = 1000
+  local buf, redraws = mock_buf(), 0
+  local set_lines = buf.set_lines
+  function buf:set_lines(lines)
+    redraws = redraws + 1
+    set_lines(self, lines)
+  end
+  local view = ToolView.new(buf, { max_lines = 5, keep = "tail" })
+  view:stream()
+  for i = 1, appends do
+    view:append("line " .. i)
+  end
+  assert(redraws < appends / 2, redraws .. " redraws for " .. appends .. " lines")
+  view:finish()
+  eq(buf.lines[#buf.lines], "line " .. appends, "finish shows the last line")
+end)
+
 case("tool_view_toggle_expands_all_lines", function()
   local buf = mock_buf()
   local view = ToolView.new(buf, { max_lines = 3, keep = "tail" })
