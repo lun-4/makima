@@ -28,6 +28,7 @@ use crate::storage_setup::open_store_or_warn;
 use crate::{logging, update};
 
 const CWD_ERR: &str = "cannot read the current directory (was it deleted?)";
+const MCP_CONFIG_ERR: &str = "MCP config error";
 const UNMATCHED_RULE_WARNING: &str = "permission rule matches no tool in this project";
 const UNKNOWN_DISALLOWED_ERR: &str =
     "--disallowed-tools names a tool that no loaded plugin provides";
@@ -150,15 +151,23 @@ fn check_disallowed_tools(cli: &Cli, registry: &ToolRegistry) -> Result<()> {
 
 /// Fails on an MCP tool in `disabled_tools` whose server no `mcp.toml` for
 /// `cwd` configures, disabled servers included. The tools of a server are
-/// known only once it connects, so they are checked in the session.
+/// known only once it connects, so they are checked in the session. A broken
+/// `mcp.toml` may be why a server is missing, so its errors come along.
 fn check_disallowed_servers(
     agent: &AgentConfig,
     cwd: &Path,
     project_config: &ProjectConfig,
 ) -> Result<()> {
-    let (config, _) = load_mcp_config(cwd, project_config.clone());
-    check_blocked_servers(&agent.disabled_tools, config.mcp.keys().map(String::as_str))
-        .map_err(|error| eyre!(error))
+    let (config, config_errors) = load_mcp_config(cwd, project_config.clone());
+    check_blocked_servers(&agent.disabled_tools, config.mcp.keys().map(String::as_str)).map_err(
+        |error| {
+            if config_errors.is_empty() {
+                eyre!(error)
+            } else {
+                eyre!("{error}\n{MCP_CONFIG_ERR}: {config_errors}")
+            }
+        },
+    )
 }
 
 pub fn dispatch(mut cli: Cli) -> Result<()> {
@@ -349,6 +358,7 @@ mod tests {
     const BACKGROUND_TIMEOUT_VALUE: u64 = 0;
     const INVALID_STORAGE_SERVER: &str = "http://not-a-ws-url";
     const MCP_SERVER: &str = "srv";
+    const BROKEN_MCP: &str = "[mcp.srv\n";
     const PROJECT_MCP: &str =
         "[mcp.srv]\ncommand = [\"srv\"]\n\n[mcp.off]\ncommand = [\"off\"]\nenabled = false\n";
 
@@ -568,11 +578,15 @@ mod tests {
     /// Runs the server check with a project `mcp.toml` that configures
     /// {MCP_SERVER} and, turned off, `off`.
     fn check_servers(names: &str) -> Result<()> {
+        check_servers_with(PROJECT_MCP, names)
+    }
+
+    fn check_servers_with(mcp_source: &str, names: &str) -> Result<()> {
         let dir = tempfile::tempdir().expect("tempdir");
         fs::create_dir(dir.path().join(PROJECT_DIR)).expect("project dir");
         let project = ProjectConfig::for_project(dir.path());
         let mcp_file = project.gated_path(GatedFile::Mcp).expect("trusted project");
-        fs::write(&mcp_file, PROJECT_MCP).expect("mcp.toml");
+        fs::write(&mcp_file, mcp_source).expect("mcp.toml");
         let config = overridden(&[], &[], &["--disallowed-tools", names]);
         check_disallowed_servers(&config.agent, dir.path(), &project)
     }
@@ -595,6 +609,21 @@ mod tests {
             "{message}"
         );
         assert!(message.contains(MCP_SERVER), "{message}");
+    }
+
+    #[test]
+    fn unknown_server_error_carries_the_mcp_config_error() {
+        let message = check_servers_with(BROKEN_MCP, "srv.get")
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains(UNKNOWN_SERVER_ERR), "{message}");
+        assert!(message.contains(MCP_CONFIG_ERR), "{message}");
+    }
+
+    #[test]
+    fn unknown_server_error_leaves_out_a_clean_mcp_config() {
+        let message = check_servers("nope.get").unwrap_err().to_string();
+        assert!(!message.contains(MCP_CONFIG_ERR), "{message}");
     }
 
     #[test]

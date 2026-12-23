@@ -33,11 +33,15 @@ pub fn blocked_mcp_key(name: &str) -> Option<String> {
             .split_once(SEPARATOR)
             .or_else(|| name.split_once(WIRE_SEPARATOR))?,
     };
-    let server_like = server
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    (server_like && !server.is_empty() && !tool.is_empty())
-        .then(|| format!("{server}{SEPARATOR}{tool}"))
+    is_mcp_pair(server, tool).then(|| format!("{server}{SEPARATOR}{tool}"))
+}
+
+fn is_mcp_pair(server: &str, tool: &str) -> bool {
+    !server.is_empty()
+        && !tool.is_empty()
+        && server
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Whether `blocked` holds the key of `qualified` (`server.tool`, or
@@ -53,8 +57,12 @@ fn whole_server(key: &str) -> Option<&str> {
     key.strip_suffix(WHOLE_SERVER)?.strip_suffix(SEPARATOR)
 }
 
+/// The server of an MCP key. `disabled_tools` holds other names too, some
+/// with a dot, and those have none.
 fn key_server(key: &str) -> Option<&str> {
-    key.split_once(SEPARATOR).map(|(server, _)| server)
+    key.split_once(SEPARATOR)
+        .filter(|(server, tool)| is_mcp_pair(server, tool))
+        .map(|(server, _)| server)
 }
 
 /// Fails on a key in `blocked` whose server is not one of `servers`. A
@@ -183,6 +191,7 @@ mod tests {
 
     #[test_case(&["srv.get", "srv.*", "bash"] ; "known_server")]
     #[test_case(&["other.get"] ; "second_server")]
+    #[test_case(&["Bash(./run.sh:*)", ".hidden", "my srv.get"] ; "dotted_names_that_are_no_mcp_key")]
     fn known_servers_pass(blocked: &[&str]) {
         let blocked: Vec<String> = blocked.iter().map(|key| (*key).to_owned()).collect();
         check_blocked_servers(&blocked, [SERVER, OTHER_SERVER]).unwrap();
