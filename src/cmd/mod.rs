@@ -337,7 +337,7 @@ mod tests {
     use clap::Parser;
     use test_case::test_case;
 
-    use makima_agent::mcp::{MCP_CONFIG_ERR, UNKNOWN_SERVER_ERR};
+    use makima_agent::mcp::{AMBIGUOUS_NAME_ERR, MCP_CONFIG_ERR, UNKNOWN_SERVER_ERR};
     use makima_agent::tools::registry::ToolSource;
     use makima_agent::tools::test_support::mock_tool;
     use makima_agent::tools::{ToolAudience, is_tool_enabled};
@@ -363,6 +363,8 @@ mod tests {
     const INVALID_STORAGE_SERVER: &str = "http://not-a-ws-url";
     const MCP_SERVER: &str = "srv";
     const NO_MCP: &str = "";
+    const MCP_NAMED_MCP: &str =
+        "[mcp.mcp]\ncommand = [\"mcp\"]\n\n[mcp.srv]\ncommand = [\"srv\"]\n";
     const SEPARATOR_TOOL: &str = "srv__native";
     const SEPARATOR_TOOL_KEY: &str = "srv.native";
     const BROKEN_MCP: &str = "[mcp.srv\n";
@@ -653,6 +655,25 @@ mod tests {
             "{message}"
         );
         assert!(message.contains(MCP_SERVER), "{message}");
+    }
+
+    #[test_case("mcp__srv__get", "'mcp__srv__get' means 'srv.get' or 'mcp.srv__get'" ; "tool")]
+    #[test_case("mcp__srv__getAll", "'mcp__srv__getAll' means 'srv.getAll' or 'mcp.srv__getAll'." ; "tool_with_capitals")]
+    #[test_case("mcp__get", "'mcp__get' means 'get.*' or 'mcp.get'" ; "whole_server")]
+    fn claude_code_spelling_beside_a_server_named_mcp_fails(name: &str, meanings: &str) {
+        let message = check_servers_with(MCP_NAMED_MCP, name)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains(&format!("{AMBIGUOUS_NAME_ERR}: {meanings}")),
+            "{message}"
+        );
+    }
+
+    #[test_case("mcp.get,mcp.*,mcp.srv__get" ; "tools_of_that_server")]
+    #[test_case("srv.get,srv__get,mcp__srv__*" ; "names_with_one_meaning")]
+    fn other_spellings_beside_a_server_named_mcp_pass(names: &str) {
+        check_servers_with(MCP_NAMED_MCP, names).unwrap();
     }
 
     #[test]

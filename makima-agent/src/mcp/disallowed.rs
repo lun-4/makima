@@ -12,12 +12,16 @@ use crate::tools::ToolRegistry;
 
 /// Claude Code's spelling: `mcp__server__tool`, or `mcp__server` for the whole server.
 const CLAUDE_CODE_PREFIX: &str = "mcp__";
+/// The server whose own tools have wire names that start like Claude Code's.
+const CLAUDE_CODE_SERVER: &str = "mcp";
 const WHOLE_SERVER: &str = "*";
 const NO_SERVERS: &str = "none";
 const SERVER_NAME_HINT: &str = "Server names hold only ASCII letters, digits and '-'";
 pub const MCP_CONFIG_ERR: &str = "MCP config error";
 pub const UNKNOWN_SERVER_ERR: &str =
     "--disallowed-tools names an MCP server that is not configured";
+pub const AMBIGUOUS_NAME_ERR: &str =
+    "--disallowed-tools has a name with two meanings, because an MCP server is named 'mcp'";
 pub const UNKNOWN_TOOL_WARNING: &str =
     "--disallowed-tools names a tool that its MCP server does not publish";
 
@@ -91,13 +95,17 @@ fn server_keys<'a>(blocked: &'a [String], registry: &ToolRegistry) -> Vec<&'a st
 
 /// Fails on a key in `blocked` whose server `config` does not configure. A
 /// broken `mcp.toml` may be why a server is missing, so `config_errors`
-/// come along in the error.
+/// come along in the error. Also fails on an ambiguous name, see
+/// [`check_claude_code_names`].
 pub fn check_configured_servers(
     blocked: &[String],
     registry: &ToolRegistry,
     config: &McpConfig,
     config_errors: &McpConfigErrors,
 ) -> Result<(), String> {
+    if config.mcp.contains_key(CLAUDE_CODE_SERVER) {
+        check_claude_code_names(blocked, registry)?;
+    }
     let keys = server_keys(blocked, registry);
     check_blocked_servers(&keys, config.mcp.keys().map(String::as_str)).map_err(|error| {
         if config_errors.is_empty() {
@@ -106,6 +114,33 @@ pub fn check_configured_servers(
             format!("{error}\n{MCP_CONFIG_ERR}: {config_errors}")
         }
     })
+}
+
+/// Fails on a name in Claude Code's spelling that is also the wire name of a
+/// tool of [`CLAUDE_CODE_SERVER`]: `mcp__srv__get` is `srv.get` in the one and
+/// `mcp.srv__get` in the other. For use when that server is configured.
+fn check_claude_code_names(blocked: &[String], registry: &ToolRegistry) -> Result<(), String> {
+    let mut ambiguous: Vec<String> = blocked
+        .iter()
+        .filter(|name| !registry.has(name))
+        .filter_map(|name| {
+            let tool = name.strip_prefix(CLAUDE_CODE_PREFIX)?;
+            // The snake_case form of a name is in `blocked` without its key.
+            let key = blocked_mcp_key(name).filter(|key| blocked.contains(key))?;
+            is_valid_wire_name(tool).then(|| {
+                format!("'{name}' means '{key}' or '{CLAUDE_CODE_SERVER}{SEPARATOR}{tool}'")
+            })
+        })
+        .collect();
+    if ambiguous.is_empty() {
+        return Ok(());
+    }
+    ambiguous.sort_unstable();
+    ambiguous.dedup();
+    Err(format!(
+        "{AMBIGUOUS_NAME_ERR}: {}. Name the intended one with a dot",
+        ambiguous.join(", ")
+    ))
 }
 
 /// Fails on one of `keys` whose server is not one of `servers`. A disabled

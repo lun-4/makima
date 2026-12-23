@@ -51,7 +51,7 @@ use self::config::{
 };
 pub(crate) use self::disallowed::is_blocked;
 pub use self::disallowed::{
-    MCP_CONFIG_ERR, UNKNOWN_SERVER_ERR, UNKNOWN_TOOL_WARNING, blocked_mcp_key,
+    AMBIGUOUS_NAME_ERR, MCP_CONFIG_ERR, UNKNOWN_SERVER_ERR, UNKNOWN_TOOL_WARNING, blocked_mcp_key,
     check_configured_servers, unknown_tools_warning,
 };
 use self::error::McpError;
@@ -923,7 +923,8 @@ async fn start_inner(
 ///
 /// Fails before starting anything when `blocked` (the config's
 /// `disabled_tools`) names a server that is neither configured nor declared,
-/// unless the name is a tool in `tools`.
+/// or has a name that a server named `mcp` makes ambiguous. A name that is a
+/// tool in `tools` passes.
 pub async fn start_with_extra_and_commands(
     cwd: &Path,
     project_config: ProjectConfig,
