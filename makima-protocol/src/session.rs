@@ -30,9 +30,6 @@ pub enum SessionEnd {
     LockLost,
     /// It was deleted by another process.
     Deleted,
-    Failed {
-        message: String,
-    },
 }
 
 /// Which session to open.
@@ -84,7 +81,7 @@ pub struct OpenParams {
     #[serde(default)]
     pub reason: OpenReason,
     /// The session whose place the new one takes. It goes on until the client
-    /// closes it, unless both are the same session.
+    /// closes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_place_of: Option<MakimaId>,
     /// The session the user looks at.

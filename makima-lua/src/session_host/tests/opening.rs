@@ -1,22 +1,17 @@
 //! What a session comes back with, and that one which does not open leaves
 //! nothing behind.
 
+use std::fs;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::{fs, io, path::PathBuf};
 
-use makima_agent::actor::{ActorLifecycle, ConfigChange};
+use makima_agent::actor::ConfigChange;
 use makima_agent::permissions::{PermissionAnswer, PermissionCheck};
 use makima_agent::plan_state::content_sha256;
-use makima_agent::session::coordinator::SessionCoordinatorHandle;
 use makima_agent::session::writer::StoredSession;
-use makima_agent::tools::offload::{
-    MAX_OFFLOAD_SESSION_BYTES, OffloadBackend, OffloadError, OffloadStore,
-};
 use makima_agent::{AgentId, AgentMode, ModeDef, ModeId, SessionMailbox, TurnId};
 use makima_config::{DEFAULT_COMPACTION_STRATEGY, ToolKey};
 use makima_domain::{LockExt, ThinkingConfig};
-use makima_protocol::session::{OpenParams, OpenReason, OpenSession, SessionEnd};
+use makima_protocol::session::{OpenParams, OpenReason, OpenSession};
 use makima_providers::model::FastSupport;
 use makima_providers::{ContentBlock, Message, ModelId, Role};
 use makima_storage::StorageError;
@@ -30,20 +25,13 @@ use makima_storage::store::{RecordIn, StoreError, StoreStatus, install};
 use serde_json::json;
 use test_case::test_case;
 
-use super::super::lock::{
-    LOCK_LOST_REPLACEMENT_ERR, SessionLockState, claim_lock, stop_runtime_after_recovery_failure,
-};
+use super::super::lock::claim_lock;
 use super::super::open::OPEN_PANICKED;
-use super::super::runtime::{
-    ProviderSource, SessionRuntime, publish_claimed, replace_same_session,
-};
-use super::{
-    Fixture, PROVIDER, STARTUP_MODEL, current_seed, hand_lease_to_another_process, prepared,
-    push_root_config, release, root_config,
-};
+use super::super::runtime::{ProviderSource, SessionRuntime, publish_claimed};
+use super::{Fixture, PROVIDER, STARTUP_MODEL, prepared, push_root_config, release, root_config};
 use crate::provider_usage::ProviderSlot;
 use crate::session_control::reserve_config_change;
-use crate::test_support::{HANG_GUARD, block_on_bounded};
+use crate::test_support::block_on_bounded;
 
 const PROMPT: &str = "must not run";
 
@@ -412,72 +400,6 @@ fn stored_permission_rules_hold_before_the_first_turn() {
     release(current);
 }
 
-struct GatedQuotaBackend {
-    entered: flume::Sender<()>,
-    release: flume::Receiver<()>,
-    created: Arc<AtomicBool>,
-}
-
-impl OffloadBackend for GatedQuotaBackend {
-    fn create_new(&self, _name: &str, _bytes: &[u8]) -> io::Result<bool> {
-        self.entered.send(()).unwrap();
-        self.release.recv().unwrap();
-        self.created.store(true, Ordering::SeqCst);
-        Ok(true)
-    }
-
-    fn total_bytes(&self) -> io::Result<u64> {
-        Ok(MAX_OFFLOAD_SESSION_BYTES - u64::from(!self.created.load(Ordering::SeqCst)))
-    }
-
-    fn remove_all(&self) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        PathBuf::from(name)
-    }
-}
-
-#[test]
-fn same_session_replacement_shares_the_offload_quota() {
-    const OUTGOING: &str = "a";
-    const INCOMING: &str = "b";
-    let fixture = Fixture::new();
-    let (entered_tx, entered) = flume::unbounded();
-    let (release_tx, released) = flume::unbounded();
-    let created = Arc::new(AtomicBool::new(false));
-    let store = Arc::new(OffloadStore::new(Box::new(GatedQuotaBackend {
-        entered: entered_tx,
-        release: released,
-        created: Arc::clone(&created),
-    })));
-    let prepared = fixture
-        .prepare_seed(fixture.blank(), ProviderSource::default(), |options| {
-            options.offload = Some(Arc::clone(&store));
-        })
-        .unwrap();
-    let mut runtime = publish_claimed(&fixture, prepared).unwrap();
-    let put = |store: Arc<OffloadStore>, text| std::thread::spawn(move || store.put(text));
-    let outgoing = put(runtime.session.offload().unwrap(), OUTGOING);
-    entered.recv_timeout(HANG_GUARD).unwrap();
-    let replacement = fixture
-        .prepare_same_session(current_seed(&runtime), None, &runtime)
-        .unwrap();
-
-    let old = replace_same_session(&fixture, &mut runtime, replacement).unwrap();
-
-    let shared = runtime.session.offload().unwrap();
-    assert!(Arc::ptr_eq(&store, &shared));
-    let incoming = put(shared, INCOMING);
-    release_tx.send(()).unwrap();
-    outgoing.join().unwrap().unwrap();
-    assert!(matches!(incoming.join().unwrap(), Err(OffloadError::Quota)));
-    assert!(created.load(Ordering::SeqCst));
-    release(old);
-    release(runtime);
-}
-
 /// A session whose plan is gone before it opens works on none. While it is
 /// open the plan can go too, and the next client that finds it open hears so.
 #[test]
@@ -526,9 +448,8 @@ fn opened_session_tells_whether_its_plan_file_is_missing() {
     assert!(open().plan_missing);
 }
 
-#[test_case(false; "open")]
-#[test_case(true; "in_place_of_another")]
-fn refused_claim_cannot_rewrite_session_or_approved_plan(replace: bool) {
+#[test]
+fn refused_claim_cannot_rewrite_session_or_approved_plan() {
     const OWNER_CONTENT: &str = "written by lock owner";
     const LOSER_CONTENT: &str = "stale losing snapshot";
     const PLAN: &str = "active-approved-plan.md";
@@ -571,62 +492,32 @@ fn refused_claim_cannot_rewrite_session_or_approved_plan(replace: bool) {
         },
     });
 
-    if replace {
-        let current = fixture.runtime(fixture.blank());
-        assert!(fixture.prepare_same_session(loser, None, &current).is_err());
-        release(current);
-    } else {
-        assert!(fixture.host.open_seed_for_test(loser, None).is_err());
-    }
+    assert!(fixture.host.open_seed_for_test(loser, None).is_err());
 
     assert_eq!(fs::read_to_string(&plan).unwrap(), OWNER_CONTENT);
     assert_eq!(fixture.payloads(id), before);
     lease.release().unwrap();
 }
 
-#[test_case(false; "open")]
-#[test_case(true; "in_its_own_place")]
-fn session_that_failed_to_publish_is_not_exposed(replace: bool) {
+#[test]
+fn session_that_failed_to_publish_is_not_exposed() {
     let fixture = Fixture::new();
-    // Its turn does not go on, so nothing but the failure can change the log.
-    let mut current = replace.then(|| {
-        let prepared = fixture.prepare(interrupted(&fixture).session);
-        publish_claimed(&fixture, prepared).unwrap()
-    });
-    let prepared = match &current {
-        Some(current) => fixture
-            .prepare_same_session(current_seed(current), None, current)
-            .unwrap(),
-        None => fixture.prepare(interrupted(&fixture).session),
-    };
+    let prepared = fixture.prepare(interrupted(&fixture).session);
     let id = prepared.prepared.session().session_id.id();
     let targets = fixture.commands.target_count();
     let before = fixture.payloads(id);
     let writer = prepared.prepared.writer().unwrap();
     block_on_bounded(writer.close()).unwrap();
 
-    if let Some(current) = &mut current {
-        let generation = current.generation;
-        assert!(replace_same_session(&fixture, current, prepared).is_err());
-        assert_eq!(current.generation, generation);
-        assert!(matches!(
-            current.session_lock,
-            Some(SessionLockState::Held(_))
-        ));
-    } else {
-        assert!(publish_claimed(&fixture, prepared).is_err());
-        assert!(SessionMailbox::notify(id, PROMPT.into(), false).is_err());
-        claim_lock(&fixture.storage, &id)
-            .unwrap()
-            .release()
-            .unwrap();
-    }
+    assert!(publish_claimed(&fixture, prepared).is_err());
 
+    assert!(SessionMailbox::notify(id, PROMPT.into(), false).is_err());
+    claim_lock(&fixture.storage, &id)
+        .unwrap()
+        .release()
+        .unwrap();
     assert_eq!(fixture.commands.target_count(), targets);
     assert_eq!(fixture.payloads(id), before);
-    if let Some(current) = current {
-        release(current);
-    }
 }
 
 /// A new session whose activation met an outage stops its writer, so what it
@@ -648,82 +539,6 @@ fn new_session_that_failed_to_publish_stops_its_writer() {
     fault.fail_writes(None);
     fault.fail_reads(None);
     fault.set_status(None);
-}
-
-#[test]
-fn session_that_could_not_go_on_takes_no_work() {
-    const FAILURE: &str = "recovery activation failed";
-    let fixture = Fixture::new();
-    let mut runtime = fixture.runtime(fixture.blank());
-    let actor = runtime.session.root().actor().unwrap();
-
-    stop_runtime_after_recovery_failure(&mut runtime, FAILURE);
-
-    let message = FAILURE.to_owned();
-    assert_eq!(runtime.ended.get(), Some(SessionEnd::Failed { message }));
-    assert!(runtime.session.root().validate_live().is_err());
-    assert!(actor.latest_ticket().is_none());
-    assert_eq!(actor.snapshot().lifecycle, ActorLifecycle::Closed);
-    release(runtime);
-}
-
-#[test]
-fn lease_lost_while_a_replacement_publishes_stops_the_session() {
-    let fixture = Fixture::new();
-    let mut runtime = fixture.runtime(fixture.blank());
-    let (id, generation) = (runtime.id(), runtime.generation);
-    let actor = runtime.session.root().actor().unwrap();
-    let mut replacement = fixture
-        .prepare_same_session(current_seed(&runtime), None, &runtime)
-        .unwrap();
-    let target = replacement.commands.handle().id();
-    let targets = fixture.commands.target_count();
-    let provider = fixture.model_slot.load().provider.identity();
-    let storage = fixture.storage.clone();
-    replacement.before_publish = Some(Box::new(move || {
-        hand_lease_to_another_process(&storage, id);
-        Ok(())
-    }));
-
-    let refused = replace_same_session(&fixture, &mut runtime, replacement);
-
-    let error = refused.err().expect("guard loss must reject the commit");
-    assert!(error.contains(LOCK_LOST_REPLACEMENT_ERR), "{error}");
-    assert_eq!(runtime.generation, generation);
-    assert_ne!(runtime.commands.target_for_test().id(), target);
-    assert_eq!(fixture.commands.target_count(), targets);
-    assert_eq!(fixture.model_slot.load().provider.identity(), provider);
-    assert!(runtime.has_ended());
-    assert_eq!(actor.snapshot().lifecycle, ActorLifecycle::Closed);
-    assert!(SessionCoordinatorHandle::resolve(id).is_err());
-    assert!(SessionMailbox::notify(id, PROMPT.into(), false).is_err());
-    release(runtime);
-}
-
-#[test]
-fn failed_replacement_keeps_the_current_session_going() {
-    const FAILURE: &str = "replacement root activation failed";
-    const DRAFT: &str = "saved after the failure";
-    let fixture = Fixture::new();
-    let mut runtime = fixture.runtime(fixture.blank());
-    let generation = runtime.generation;
-    let mut replacement = fixture
-        .prepare_same_session(current_seed(&runtime), None, &runtime)
-        .unwrap();
-    replacement.before_publish = Some(Box::new(|| Err(FAILURE.into())));
-
-    let refused = replace_same_session(&fixture, &mut runtime, replacement);
-
-    let error = refused.err().expect("initialization must fail");
-    assert!(error.contains(FAILURE), "{error}");
-    assert_eq!(runtime.generation, generation);
-    assert!(!runtime.has_ended());
-    let journal = runtime.session.manager.journal();
-    journal.set_draft(Some(DRAFT.into()));
-    block_on_bounded(journal.flush()).unwrap();
-    let stored = fixture.load(runtime.id());
-    assert_eq!(stored.meta.input_draft.as_deref(), Some(DRAFT));
-    release(runtime);
 }
 
 /// An open that panics still answers, so the session can be opened again.

@@ -5,6 +5,7 @@
 
 mod btw;
 mod image_paste;
+mod late;
 pub(crate) mod mode;
 mod mouse;
 mod notice;
@@ -98,8 +99,8 @@ use makima_lua::{
     BuiltinAction, CommandNews, CommandOutcome, CompletionCtx, FloatConfig, FrontendAnswer,
     FrontendRequest, Handover, HintReader, HintSnapshot, InputState, ItemSpec, KeymapReader,
     LuaPort, PlanChange, PlanContent, RewindOffer, SessionClient, ShownConfig, Split,
-    StateSetParams, ToastEntry, ToastEvent, ToastReader, ToastSnapshot, TurnStatus, WinCommand,
-    WinEvent, WinView, activation, normalize_key,
+    StateSetParams, ToastEntry, ToastEvent, ToastReader, ToastSnapshot, TurnStatus, Unanswered,
+    WinCommand, WinEvent, WinView, activation, normalize_key,
 };
 use makima_lua::{BodySink, McpReader};
 #[cfg(test)]
@@ -466,6 +467,7 @@ pub struct App {
     #[cfg(test)]
     pub(crate) root_actor: Option<AgentActorHandle>,
     pending_auth: VecDeque<AnswerKey>,
+    late: late::LateAnswers,
     pub(crate) run_id: u64,
     /// The root runs already, and its next event says which run that is.
     joining: bool,
@@ -712,6 +714,7 @@ impl App {
             #[cfg(test)]
             root_actor: None,
             pending_auth: VecDeque::new(),
+            late: late::LateAnswers::default(),
             run_id: 0,
             joining: false,
             partly_seen: false,
@@ -1008,16 +1011,27 @@ impl App {
         }
     }
 
-    /// Has the worker change {agent}'s plan at {path}.
+    /// Has the worker change {agent}'s plan at {path}. One that is busy may
+    /// still refuse, which the user is told then.
     fn change_plan(
-        &self,
+        &mut self,
         agent: Option<AgentId>,
         path: &Path,
         change: PlanChange,
     ) -> Result<(), String> {
-        match (self.queue.session(), agent) {
-            (Some(session), Some(agent)) => session.change_plan(agent, path, change),
-            _ => Ok(()),
+        let (Some(session), Some(agent)) = (self.queue.session(), agent) else {
+            return Ok(());
+        };
+        match session.change_plan(agent, path, change) {
+            Err(Unanswered::Refused(error)) => Err(error),
+            answer => {
+                self.once_answered(answer, |app, changed| {
+                    if let Err(error) = changed {
+                        app.notify(Notice::error(error));
+                    }
+                });
+                Ok(())
+            }
         }
     }
 
@@ -2859,7 +2873,9 @@ impl App {
         let items = self
             .lua_event_handle
             .collect_completion_items(&self.completion_ctx());
-        self.store_at_ref_labels(&items);
+        self.once_answered(items, |app, items| {
+            app.store_at_ref_labels(&items.unwrap_or_default());
+        });
     }
 
     fn typed_path_completion_context(
@@ -2899,7 +2915,32 @@ impl App {
         let items = self
             .lua_event_handle
             .collect_completion_items(&self.completion_ctx());
+        let items = match items {
+            // Files are offered meanwhile, and the rest once it is known.
+            Err(late @ Unanswered::Late(_)) => {
+                self.once_answered(Err(late), |app, items| {
+                    app.store_at_ref_labels(items.as_deref().unwrap_or_default());
+                    if app.file_completion.is_active() {
+                        app.offer_completions(items.unwrap_or_default());
+                    }
+                });
+                Vec::new()
+            }
+            items => items.unwrap_or_default(),
+        };
         self.store_at_ref_labels(&items);
+        self.file_completion.open(&cwd, items, &query, range);
+    }
+
+    /// Opens the popup again for what is typed by now, with {items} too.
+    fn offer_completions(&mut self, items: Vec<ItemSpec>) {
+        let cwd = self.focused_cwd().to_string_lossy().into_owned();
+        let buf = &self.input_box.buffer;
+        let line = &buf.lines()[buf.y()];
+        let Some(range) = at_token_range(line, buf.x()) else {
+            return;
+        };
+        let query = at_token_query(line, buf.x()).unwrap_or_default();
         self.file_completion.open(&cwd, items, &query, range);
     }
 
@@ -3065,12 +3106,14 @@ impl App {
         if self.input_wake_pending {
             return vec![];
         }
+        let class = classify_input(&sub.text);
+        let is_message = !matches!(class, SlashClass::Command(_))
+            && shell::parse_shell_prefix(&sub.text).is_none();
         // It belongs to this message, and would end up in the next one.
-        if !self.image_paste_rx.is_empty() {
+        if is_message && !self.image_paste_rx.is_empty() {
             self.notify(Notice::warn(IMAGE_NOT_READ));
             return vec![];
         }
-        let class = classify_input(&sub.text);
         if !matches!(class, SlashClass::Command(_)) {
             if self.active_subagent_closed() {
                 self.notify(Notice::error(queue::NO_SUBAGENT_ERR));
@@ -3125,22 +3168,38 @@ impl App {
             self.notify(Notice::error(queue::NO_SUBAGENT_ERR));
             return Vec::new();
         };
-        let fence = match session.cancel(target, self.run_id) {
-            Ok(fence) => fence,
-            Err(error) => {
+        match session.cancel(target, self.run_id) {
+            Ok(fence) => self.stopped(target, fence),
+            Err(Unanswered::Refused(error)) => {
                 self.notify(Notice::error(error));
                 return Vec::new();
             }
-        };
-        for command in self.shell.running(target) {
-            session.cancel_shell(command);
+            late => self.once_answered(late, move |app, fence| match fence {
+                Ok(fence) if app.selected_agent_id() == Some(target) => app.stopped(target, fence),
+                Ok(_) => {}
+                Err(error) => app.notify(Notice::error(error)),
+            }),
+        }
+        match self.is_main_chat() {
+            true => vec![Action::CancelAgent],
+            false => Vec::new(),
+        }
+    }
+
+    /// Shows that the work of {target}, which is on screen, was cut. {fence} is
+    /// the last presentation of it.
+    fn stopped(&mut self, target: AgentId, fence: u64) {
+        if let Some(session) = self.queue.session() {
+            for command in self.shell.running(target) {
+                session.cancel_shell(command);
+            }
         }
         self.active_chat().flush();
         self.active_chat().cancel_in_progress();
         self.active_chat().retry_info = None;
         self.queue.unfocus();
         if !self.is_main_chat() {
-            return Vec::new();
+            return;
         }
         self.run_id = fence;
         self.queue.fence_cancelled_presentations(fence);
@@ -3152,7 +3211,6 @@ impl App {
         self.main_chat()
             .push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
         self.status = Status::Idle;
-        vec![Action::CancelAgent]
     }
 
     pub(crate) fn adopt_actor_presentation(&mut self, envelope: &Envelope) {

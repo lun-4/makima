@@ -235,31 +235,26 @@ fn client_hears_why_a_session_stopped(wire: bool) {
     assert_eq!(ended, SessionEnd::LockLost);
 }
 
-/// Whoever followed the session before it was reopened in its own place hears
-/// nothing of it any more, and what it still asks is answered.
+/// To open a session in place of itself is to find it open. Whoever follows it
+/// goes on.
 #[test]
-fn late_answer_for_a_replaced_session_does_not_reach_the_new_one() {
+fn session_opened_in_its_own_place_goes_on_as_it_is() {
     let client = Connected::over(true);
     let id = client.saved();
-    client.open(stored(id)).unwrap();
+    let before = client.open(stored(id)).unwrap();
     client.port.activate_session(id.to_string());
-    let old = client.subscribe(id).unwrap();
+    let session = client.subscribe(id).unwrap();
     let in_its_place = OpenParams {
         in_place_of: Some(id),
         ..stored(id)
     };
 
-    let opened = client.open(in_its_place).unwrap();
-    let new = client.subscribe(id).unwrap();
-    let late = old.sync();
-    old.set_title(TITLE.into());
+    let after = client.open(in_its_place).unwrap();
 
-    assert!(late.recv_timeout(HANG_GUARD).is_ok() || late.is_disconnected());
-    new.sync().recv_timeout(HANG_GUARD).unwrap();
-    let projection = new.projection().unwrap();
-    assert_eq!(projection.root_agent_id(), Some(opened.root));
-    assert_ne!(projection.title(), TITLE);
-    assert!(new.is_empty());
+    assert_eq!(after.root, before.root);
+    session.set_title(TITLE.into());
+    session.sync().recv_timeout(HANG_GUARD).unwrap();
+    assert_eq!(session.projection().unwrap().title(), TITLE);
 }
 
 /// Nobody is left to close what opens for a client that went away.

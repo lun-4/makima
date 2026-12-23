@@ -124,7 +124,7 @@ fn wait_for(client: &mut Client, what: &str, mut check: impl FnMut(&mut Client) 
             "waiting for {what}: {:#?}",
             info(client)
         );
-        thread::yield_now();
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -410,6 +410,26 @@ fn pending_deadlines() {
         .request::<Value>(&Request::ForceRelease { entry })
         .unwrap();
     assert_eq!(state(&mut client, "tasks"), EntryState::Disabled);
+    drop(client);
+    up.stop();
+}
+
+/// Nobody touches `ukai.luau`, which was right all along.
+#[test]
+fn a_plugin_that_was_missing_runs_once_it_is_there() {
+    let machine = Machine::new();
+    machine.compose(&added(
+        ONE,
+        "grants = { one = { 'ukai/commands', 'ukai/directory' } }",
+    ));
+    let (up, mut client) = machine.up();
+    assert!(info(&mut client).problem.is_some());
+    machine.plugin("words", WORDS);
+    machine.plugin("counter", COUNTER);
+    wait_for(&mut client, "the plugin to run", |client| {
+        info(client).problem.is_none()
+    });
+    assert_eq!(state(&mut client, "one"), EntryState::Active);
     drop(client);
     up.stop();
 }

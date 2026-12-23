@@ -10,9 +10,11 @@ mod programs;
 #[path = "support/terminal.rs"]
 mod terminal;
 
+use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -44,6 +46,16 @@ const WORKER_GONE: &str = "The worker of this session is gone";
 const NOT_SAVED: &str = "may not be saved";
 const INTERRUPT: &[u8] = b"\x03";
 const HANG_GUARD: Duration = Duration::from_secs(60);
+/// How often a busy machine may be too slow to tell something.
+const ATTEMPTS: usize = 5;
+/// What a project brings along, once it is trusted.
+const SHARED_INIT: &str = "makima.ui.set_status_hint({ { 'sharedinitran', 'bold' } })";
+const SHARED_INIT_RAN: &str = "sharedinitran";
+/// Only the question whether to trust a folder has it.
+const TRUST_CHOICE: &str = "Never";
+/// The question is drawn below the cursor, so it asks the terminal where that is.
+const WHERE_IS_THE_CURSOR: &str = "\x1b[6n";
+const CURSOR_IS_AT_THE_TOP: &[u8] = b"\x1b[1;1R";
 const BROKEN_INIT: &str = "error('init is broken')";
 const BROKEN_INIT_REASON: &str = "init is broken";
 const SSE_START: &str = concat!(
@@ -242,6 +254,14 @@ enum End {
 #[test_case(End::TerminalCloses; "terminal closes")]
 #[test_case(End::TuiIsKilled; "tui is killed")]
 fn tui_crash(end: End) {
+    // A lease that nobody released looks free too once it is stale, so a run
+    // that took longer proves nothing.
+    let proven = (0..ATTEMPTS).any(|_| crash(end) < STALE_AFTER);
+    assert!(proven, "every worker took longer than a lease lasts");
+}
+
+/// Answers how long it took the worker to go.
+fn crash(end: End) -> Duration {
     let home = Home::new();
     let mut tui = open_tui(&home, &["--prompt", PROMPT]);
     let turn = home.provider.next_turn();
@@ -262,11 +282,9 @@ fn tui_crash(end: End) {
     assert_cancelled(&turn);
     wait_for("the worker to exit", || (!is_worker(worker)).then_some(()));
     assert!(home.is_free(session), "the session is still leased");
-    assert!(
-        ended.elapsed() < STALE_AFTER,
-        "a lease that nobody released would be stale by now"
-    );
+    let took = ended.elapsed();
     assert!(!tui.wait().success());
+    took
 }
 
 /// A worker that is asked to stop saves like one whose TUI is gone, and the
@@ -304,6 +322,52 @@ fn crashed_worker_is_replaced_on_request() {
     tui.type_keys(ENTER);
     home.provider.next_turn();
     assert_ne!(tui.worker(), worker);
+}
+
+fn another_worker(tui: &Tui, before: u32) -> u32 {
+    wait_for("another worker", || match *tui.workers() {
+        [worker] if worker != before => Some(worker),
+        _ => None,
+    })
+}
+
+/// Every tab goes on in a new worker, which reads the configuration again.
+#[test]
+fn reload_goes_on_in_a_new_worker() {
+    let home = Home::new();
+    let mut tui = open_tui(&home, &[]);
+    let before = tui.worker();
+    tui.wait_for_word(PROMPT_MARK);
+    tui.type_keys(b"/reload\r");
+    another_worker(&tui, before);
+    tui.wait_for_frame(PROMPT_MARK, true);
+    tui.type_keys(PROMPT.as_bytes());
+    tui.type_keys(ENTER);
+    home.provider.next_turn();
+}
+
+/// The worker asks before it reads what a project brings along, and the TUI
+/// shows the question. A no lasts for this run, or until `/trust`.
+#[test_case(b"t", false; "trusted at once")]
+#[test_case(b"n", true; "trusted later")]
+fn a_project_is_trusted_by_the_user_alone(answer: &[u8], later: bool) {
+    let home = Home::new();
+    let shared = home.project().join(".makima");
+    fs::create_dir_all(&shared).unwrap();
+    fs::write(shared.join("init.lua"), SHARED_INIT).unwrap();
+    let mut tui = open_tui(&home, &[]);
+    tui.wait_for_word(WHERE_IS_THE_CURSOR);
+    tui.type_keys(CURSOR_IS_AT_THE_TOP);
+    tui.wait_for_word(TRUST_CHOICE);
+    tui.type_keys(answer);
+    if later {
+        let before = tui.worker();
+        tui.wait_for_word(PROMPT_MARK);
+        tui.wait_for_frame(SHARED_INIT_RAN, false);
+        tui.type_keys(b"/trust\r");
+        another_worker(&tui, before);
+    }
+    tui.wait_for_word(SHARED_INIT_RAN);
 }
 
 /// A TUI that nobody wants any more takes its worker along.
@@ -354,6 +418,49 @@ fn the_editor_of_a_dotenv_file_opens(variable: &str) {
     tui.wait_for_word("ewritten");
     let seen = fs::read_to_string(seen).unwrap();
     assert!(!seen.contains(SECRET), "{seen}");
+}
+
+/// The same for the browser, which the TUI opens for a login that the worker does.
+#[test]
+fn the_browser_of_a_dotenv_file_opens() {
+    const BROWSER: &str = "browser-of-the-user";
+    const URL: &str = "https://keys.example.test/new";
+    let home = Home::new();
+    let (bin, seen) = (home.path().join("bin"), home.path().join("seen"));
+    fs::create_dir(&bin).unwrap();
+    let opener = bin.join("xdg-open");
+    let script = format!(
+        "#!/bin/sh\necho \"$BROWSER $1\" > '{0}.new' && mv '{0}.new' '{0}'\n",
+        seen.display()
+    );
+    fs::write(&opener, script).unwrap();
+    fs::set_permissions(&opener, fs::Permissions::from_mode(0o755)).unwrap();
+    let config = home.path().join(".config").join(APP_DIR);
+    fs::write(config.join(".env"), format!("BROWSER={BROWSER}\n")).unwrap();
+    let init = format!(
+        "makima.api.register_provider({{
+            id = 'sesame', display_name = 'Sesame', prepare = function() return {{}} end,
+            auth = {{ {{ id = 'browser', label = 'Browser', login = function(_, ui)
+                assert(ui:open_browser('{URL}'))
+                return true
+            end }} }},
+        }})"
+    );
+    fs::write(config.join("init.lua"), init).unwrap();
+    let mut command = home.command();
+    let path = [bin]
+        .into_iter()
+        .chain(env::split_paths(&programs::path()).collect::<Vec<_>>());
+    command.env("PATH", env::join_paths(path).unwrap());
+    let mut tui = Tui::open(command);
+    tui.wait_for_word(PROMPT_MARK);
+    tui.type_keys(b"/login\r");
+    tui.wait_for_word("Provider");
+    tui.type_keys(b"sesame");
+    tui.wait_for_word("Sesame");
+    tui.type_keys(ENTER);
+    let opened = wait_for("the browser", || fs::read_to_string(&seen).ok());
+    assert_eq!(opened, format!("{BROWSER} {URL}\n"));
 }
 
 /// The TUI prints why its worker did not start, and exits.

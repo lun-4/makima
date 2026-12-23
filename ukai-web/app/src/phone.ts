@@ -6,7 +6,7 @@ import type { NodeInfo } from "./generated/ukai.ts";
 import type { Link, Node, Stream } from "./net.d.ts";
 import { type Open, Lines, chunks } from "./wire.ts";
 
-const PEER_VERSION = 1;
+const PEER_VERSION = 2;
 const PREFIX = "phone1";
 const NODE_CHARS = 64;
 const SECRET_CHARS = 32;

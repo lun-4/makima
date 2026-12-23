@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use color_eyre::Result;
@@ -11,6 +10,7 @@ use futures_lite::future::or;
 use makima_agent::AgentEvent;
 use makima_agent::journal::SessionJournalSnapshot;
 use makima_config::env::ClientEnv;
+use makima_domain::ModelId;
 use makima_domain::id::MakimaId;
 use makima_lua::session_host::{SHUTDOWN_LIMIT, session_has_content};
 use makima_lua::{AskNews, Handover, ShutdownResult, ToastEvent};
@@ -76,6 +76,7 @@ const NO_TABS_ERR: &str = "event loop needs at least one session";
 const DAEMON_KEEPS_WORKER: &str =
     "the ukai daemon runs a session of this makima; close that tab before you reload";
 const RELOAD_FAILED: &str = "Reload failed, so everything goes on as it was";
+const RELOADING: &str = "Reloading: the new session workers start";
 const LAUNCH_PANICKED: &str = "starting the session worker failed unexpectedly";
 
 pub(crate) struct ShutdownReport {
@@ -213,8 +214,44 @@ pub(crate) struct EventLoop<'t> {
     views: PublishedViews,
     shown_notices: ShownNotices,
     reloaded: Reloaded,
+    /// The workers that a reload waits for.
+    starting: Option<Starting>,
     /// The one tab is a thread of a ukai daemon.
     visit: Option<Visit>,
+}
+
+/// New workers for a reload, in the order of the tabs they are for.
+struct Starting {
+    ids: Vec<MakimaId>,
+    started: flume::Receiver<Result<Vec<(TabCtx, Greeting)>, String>>,
+}
+
+/// How a reload stands.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Reload {
+    Starting,
+    Ready,
+    Refused,
+}
+
+/// Starts a worker for each of {models}, all at once and off the calling
+/// thread, which draws.
+fn start_workers(
+    start: StartWorker,
+    models: Vec<ModelId>,
+) -> flume::Receiver<Result<Vec<(TabCtx, Greeting)>, String>> {
+    let (reply, started) = flume::bounded(1);
+    let starting = models.into_iter().map(move |model| {
+        let start = Arc::clone(&start);
+        smol::unblock(move || start(Some(model)))
+    });
+    let starting = join_all(starting);
+    smol::spawn(async move {
+        let started = starting.await;
+        let _ = reply.send(started.into_iter().collect());
+    })
+    .detach();
+    started
 }
 
 impl<'t> EventLoop<'t> {
@@ -299,6 +336,7 @@ impl<'t> EventLoop<'t> {
             views: PublishedViews::default(),
             shown_notices,
             reloaded: Reloaded::default(),
+            starting: None,
             visit: None,
         }
     }
@@ -382,21 +420,31 @@ impl<'t> EventLoop<'t> {
             }
             self.expire_toasts();
 
-            if let Some(i) = self.sessions.iter().position(|rt| {
+            let leaving = self.sessions.iter().position(|rt| {
                 rt.app.exit_request != ExitRequest::None && !rt.notifications.waiting_for_drain()
-            }) {
-                if self.visit.is_none()
-                    && self.sessions[i].app.exit_request == ExitRequest::Reload
-                    && !self.start_reload(i)
-                {
-                    dirty = Dirty::YES;
-                    continue;
+            });
+            if let Some(i) = leaving {
+                let reloads = self.visit.is_none()
+                    && self.sessions[i].app.exit_request == ExitRequest::Reload;
+                let reload = match reloads {
+                    true => self.follow_reload(i),
+                    false => Reload::Ready,
+                };
+                match reload {
+                    Reload::Starting => {}
+                    Reload::Refused => {
+                        dirty = Dirty::YES;
+                        continue;
+                    }
+                    Reload::Ready => {
+                        // A backgrounded session can finish an `exit_on_done`
+                        // turn; focus it so shutdown reports its exit code and
+                        // id.
+                        self.set_focused(i);
+                        self.emit_notifications();
+                        break Ok(());
+                    }
                 }
-                // A backgrounded session can finish an `exit_on_done` turn;
-                // focus it so shutdown reports its exit code and id.
-                self.set_focused(i);
-                self.emit_notifications();
-                break Ok(());
             }
 
             // Sleeping a whole frame instead of a fraction of one is what
@@ -450,55 +498,57 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    /// Starts a new worker for every tab, so that a config or plugin that does
-    /// not load leaves the running ones alone. False when one did not start,
-    /// which {asked}, the tab that is to reload, tells the user.
-    fn start_reload(&mut self, asked: usize) -> bool {
+    /// Goes on with a reload that {asked} wants: starts a new worker for every
+    /// tab, off the loop, and tells once they are there. A config or plugin that
+    /// does not load leaves the running ones alone, and the user hears why.
+    fn follow_reload(&mut self, asked: usize) -> Reload {
         let mut tabs = self.sessions.iter();
         if tabs.any(|tab| tab.app.handover == Handover::Done && !tab.worker_lost) {
-            let app = &mut self.sessions[asked].app;
-            app.clear_exit_request();
-            app.notify(Notice::error(DAEMON_KEEPS_WORKER));
-            return false;
+            return self.refuse_reload(asked, DAEMON_KEEPS_WORKER.to_owned());
         }
-        let started: Result<Vec<_>, String> = thread::scope(|scope| {
-            let starting: Vec<_> = self
+        let ids: Vec<_> = self.sessions.iter().map(SessionRuntime::id).collect();
+        // A tab may have come or gone meanwhile.
+        let starting = self.starting.take().filter(|starting| starting.ids == ids);
+        let Some(starting) = starting else {
+            let models: Vec<_> = self
                 .sessions
                 .iter()
-                .map(|runtime| {
-                    let start = &self.start_worker;
-                    let model = runtime.app.root_config().model.id.clone();
-                    scope.spawn(move || start(Some(model)))
-                })
+                .map(|runtime| runtime.app.root_config().model.id.clone())
                 .collect();
-            let started = starting.into_iter();
-            started
-                .map(|worker| {
-                    worker
-                        .join()
-                        .unwrap_or_else(|_| Err(LAUNCH_PANICKED.into()))
-                })
-                .collect()
-        });
+            let started = start_workers(Arc::clone(&self.start_worker), models);
+            self.starting = Some(Starting { ids, started });
+            self.sessions[asked].app.notify(Notice::info(RELOADING));
+            return Reload::Starting;
+        };
+        let started = match starting.started.try_recv() {
+            Err(flume::TryRecvError::Empty) => {
+                self.starting = Some(starting);
+                return Reload::Starting;
+            }
+            Err(flume::TryRecvError::Disconnected) => Err(LAUNCH_PANICKED.to_owned()),
+            Ok(started) => started,
+        };
         match started {
             Ok(workers) => {
-                let ids = self.sessions.iter().map(SessionRuntime::id);
                 self.reloaded = Reloaded {
                     tabs: ids
+                        .into_iter()
                         .zip(workers)
                         .map(|(id, (ctx, greeting))| (id, ctx, greeting))
                         .collect(),
                     focused: self.focused,
                 };
-                true
+                Reload::Ready
             }
-            Err(error) => {
-                let app = &mut self.sessions[asked].app;
-                app.clear_exit_request();
-                app.notify(Notice::error(format!("{RELOAD_FAILED}: {error}")));
-                false
-            }
+            Err(error) => self.refuse_reload(asked, format!("{RELOAD_FAILED}: {error}")),
         }
+    }
+
+    fn refuse_reload(&mut self, asked: usize, why: String) -> Reload {
+        let app = &mut self.sessions[asked].app;
+        app.clear_exit_request();
+        app.notify(Notice::error(why));
+        Reload::Refused
     }
 
     /// Runs the timers of the toasts the focused session drew, so a toast
@@ -537,7 +587,10 @@ impl<'t> EventLoop<'t> {
             Wake::Input(ev) => self.handle_input(ev),
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
             Wake::Ui(i, action) => self.render_in(i, action),
-            Wake::Agent(i, envelope) => self.handle_agent(i, envelope),
+            Wake::Agent(i, envelope) => {
+                self.sessions[i].app.take_late_answers();
+                self.handle_agent(i, envelope);
+            }
             Wake::Ask(i, news) => self.handle_ask(i, news),
             Wake::Approval(i, news) => self.complete_plan_approval(i, news),
             Wake::Actor(i, event) => self.sessions[i].app.handle_actor_event(event),
@@ -596,6 +649,7 @@ impl<'t> EventLoop<'t> {
         let mut login_actions: Vec<(usize, Vec<Action>)> = Vec::new();
         for (i, rt) in self.sessions.iter_mut().enumerate() {
             let mut runtime_dirty = Dirty::from(rt.follow_end());
+            runtime_dirty |= Dirty::from(rt.app.take_late_answers());
             runtime_dirty |= Dirty::from(rt.follow_worker());
             runtime_dirty |= Dirty::from(rt.follow_config());
             let (session_dirty, actions) = tick_session(&mut rt.app, i == self.focused, now);

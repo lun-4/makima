@@ -14,8 +14,8 @@ use std::{
 
 use cordis_runtime::{
     ActivationId, Binding, Body, Composition, CompositionError, ContractKey, Declaration, EffectId,
-    EffectKind, Entry, EntryStatus, Event, InstanceId, Limits, ResolveError, Runtime, RuntimeError,
-    Step,
+    EffectKind, Entry, EntryStatus, Event, InstanceId, Limits, ResolveError, Resolved, Runtime,
+    RuntimeError, Slot, Step,
 };
 use futures::{
     FutureExt,
@@ -42,6 +42,7 @@ const OWNERS: &str = "ukai_owners";
 /// Tells the handlers of a registry apart.
 const NAME_FIELD: &str = "name";
 pub const NOT_GRANTED: &str = "not granted";
+pub const NOT_DECLARED: &str = "its entry does not declare";
 pub const NARROWING_UNKNOWN: &str = "narrows something that does not exist";
 const NOTHING_PUBLISHED: &str = "init returned without publishing, and no task is left to do it";
 
@@ -178,6 +179,45 @@ enum Service {
     Native(NativeEntry),
 }
 
+/// What an entry may, which its children and theirs may at most.
+#[derive(Clone, Default)]
+struct Bounds {
+    /// `None` for an entry that needs no grants.
+    granted: Option<BTreeSet<String>>,
+    requires: BTreeSet<ContractKey>,
+    provides: BTreeSet<ContractKey>,
+}
+
+impl Bounds {
+    fn of(entry: &Resolved<Package, Json>) -> Self {
+        let contracts = |slots: &[Slot]| slots.iter().map(|slot| slot.contract.clone()).collect();
+        Self {
+            granted: entry.authority.clone(),
+            requires: contracts(&entry.requires),
+            provides: contracts(&entry.provides),
+        }
+    }
+
+    /// Why a child may not run. What the composition says about who decides, and who serves what,
+    /// it says about entries, so nothing of that may first turn up in a child.
+    fn refuse(&self, guard: Guard, child: &Declaration) -> Option<String> {
+        let granted = self.granted.as_ref();
+        if let Some(missing) = granted.and_then(|has| ungranted(guard, has, &child.requires)) {
+            return Some(missing);
+        }
+        let is_guarded = |contract: &&ContractKey| contract.name().starts_with(guard.contracts);
+        let used = child
+            .requires
+            .iter()
+            .filter(|contract| guard.is_exact([*contract]));
+        let used = used.filter(|contract| !self.requires.contains(contract));
+        let served = child.provides.iter().filter(is_guarded);
+        let served = served.filter(|contract| !self.provides.contains(contract));
+        let undeclared: Vec<String> = used.chain(served).map(ToString::to_string).collect();
+        (!undeclared.is_empty()).then(|| format!("{NOT_DECLARED} {}", undeclared.join(", ")))
+    }
+}
+
 struct Activation {
     /// Contracts still to be published before the load counts as done.
     unpublished: BTreeSet<String>,
@@ -186,7 +226,7 @@ struct Activation {
     initialising: bool,
     loading: bool,
     tasks: BTreeMap<EffectId, AbortHandle>,
-    authority: Option<BTreeSet<String>>,
+    bounds: Bounds,
     /// Dropped with this, which cancels what it asked for.
     _ends: flume::Sender<Infallible>,
     cancellation: Cancellation,
@@ -196,7 +236,7 @@ struct State {
     runtime: Runtime<Package, Json>,
     natives: BTreeMap<String, NativeEntry>,
     definitions: BTreeMap<(String, u64), Definition>,
-    children: BTreeMap<InstanceId, (Definition, Option<BTreeSet<String>>)>,
+    children: BTreeMap<InstanceId, (Definition, Bounds)>,
     registrations: BTreeMap<(ActivationId, EffectId), Registration>,
     activations: BTreeMap<u64, (ActivationId, Activation)>,
     effects: BTreeMap<(ActivationId, EffectId), Function>,
@@ -545,6 +585,10 @@ impl Host {
             let (abort, registration) = AbortHandle::new_pair();
             {
                 let mut state = lock(&self.state);
+                // One that ends takes it back, and it never ran.
+                if state.runtime.check(activation).is_err() {
+                    continue;
+                }
                 let Ok((_, live)) = state.activation(activation.raw()) else {
                     continue;
                 };
@@ -732,9 +776,9 @@ impl Host {
                 Package::Luau { .. } => None,
             });
             let config = spec.map(|spec| spec.config.clone()).unwrap_or_default();
-            let authority = match state.children.get(&instance) {
-                Some((_, authority)) => authority.clone(),
-                None => spec.and_then(|spec| spec.authority.clone()),
+            let bounds = match state.children.get(&instance) {
+                Some((_, bounds)) => bounds.clone(),
+                None => spec.map(Bounds::of).unwrap_or_default(),
             };
             let unpublished = definition
                 .iter()
@@ -757,7 +801,7 @@ impl Host {
                         initialising: true,
                         loading: true,
                         tasks: BTreeMap::new(),
-                        authority,
+                        bounds,
                         _ends: ends,
                         cancellation: Cancellation(Some(ended)),
                     },
@@ -861,13 +905,24 @@ impl Host {
                 };
             }
         };
-        let function = service
-            .as_table()
-            .and_then(|table| table.get::<Option<Function>>(method).ok().flatten())
-            .ok_or_else(missing)?;
+        let function = match service.as_table() {
+            Some(table) => self.function_of(table, method)?,
+            None => None,
+        };
+        let function = function.ok_or_else(missing)?;
         let argument = to_lua(&self.lua, argument)?;
         let call = self.run_function(function, (service, argument, self.call_value(provider)?));
         Ok(call.map(|result| Ok(result?)).boxed_local())
+    }
+
+    /// A function that a plugin's table has. A metatable may have a say in that, which is Lua that
+    /// runs.
+    fn function_of(&self, table: &Table, name: &str) -> mlua::Result<Option<Function>> {
+        let _slice = Slice::begin(&self.lua, self.options.lua_slice);
+        Ok(match table.get(name)? {
+            Value::Function(function) => Some(function),
+            _ => None,
+        })
     }
 
     fn run_function(
@@ -1016,8 +1071,8 @@ impl Host {
                     Value::Function(function) => {
                         Some(self.run_function(function, (argument, call)))
                     }
-                    Value::Table(table) => table
-                        .get::<Option<Function>>(field)?
+                    Value::Table(table) => self
+                        .function_of(&table, field)?
                         .map(|function| self.run_function(function, (table, argument, call))),
                     _ => None,
                 })
@@ -1276,18 +1331,15 @@ fn native_table(lua: &Lua, state: &Weak<Mutex<State>>, guard: Guard) -> mlua::Re
             let state = upgrade(&shared)?;
             let mut state = lock(&state);
             let (id, live) = state.activation(raw)?;
-            let authority = live.authority.clone();
-            let missing = authority
-                .as_ref()
-                .and_then(|granted| ungranted(guard, granted, &definition.declaration.requires));
-            if let Some(missing) = missing {
-                return Err(mlua::Error::runtime(format!("child: {missing}")));
+            let bounds = live.bounds.clone();
+            if let Some(refusal) = bounds.refuse(guard, &definition.declaration) {
+                return Err(mlua::Error::runtime(format!("child: {refusal}")));
             }
             let instance = state
                 .runtime
                 .install_child(id, &name, definition.declaration.clone())
                 .map_err(mlua::Error::external)?;
-            state.children.insert(instance, (definition, authority));
+            state.children.insert(instance, (definition, bounds));
             Ok(())
         })?,
     )?;

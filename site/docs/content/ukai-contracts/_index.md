@@ -28,7 +28,7 @@ What [ukai plugins](/docs/ukai-plugins/) can use, and the entries that run unles
 | `transfer-policy` | What may be copied between machines, what a copy is called, and when to ask first. |
 | `notifications` | Tells the user when a thread waits for them or is done, and what the daemon warns about. |
 
-`workers` has one setting, `allowed_launchers`: the programs that a spawner may start workers with. `makima` stands for makima itself, and is all that is allowed by default.
+`workers` has one setting, `allowed_launchers`: the programs that a spawner may start workers with. `makima` stands for this very makima, and is all that is allowed by default. A path allows that one program, and a name like `bwrap` allows a program of that name wherever it is.
 
 The built-in entries other than `spawner` can be configured, not replaced or disabled.
 

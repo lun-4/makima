@@ -341,17 +341,23 @@ impl App {
     }
 
     /// How the calls in {messages} are headed. Calls the client has not seen
-    /// yet are asked for, which blocks like every question to the worker; it
-    /// never waits for this client meanwhile.
-    fn headings(&self, messages: &[Message]) -> ToolHeadings {
+    /// yet are asked for. When the worker is busy, they go by their names until
+    /// it answers.
+    fn headings(&mut self, messages: &[Message]) -> ToolHeadings {
         let mut known = self.tool_headers.clone();
         let unknown = known.missing(messages);
         if !unknown.is_empty()
             && let Some(client) = &self.session_client
         {
-            match smol::block_on(client.tool_headers(Some(unknown))) {
+            match client.headers_of(unknown) {
                 Ok(headers) => known.extend(headers),
-                Err(error) => tracing::warn!(%error, "tool calls are headed by their names"),
+                late => self.once_answered(late, |app, headers| match headers {
+                    Ok(headers) => {
+                        app.know_tool_headers(headers);
+                        app.redraw_session();
+                    }
+                    Err(error) => tracing::warn!(%error, "tool calls are headed by their names"),
+                }),
             }
         }
         known

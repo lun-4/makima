@@ -19,6 +19,31 @@ const DOMAIN: &[&str] = &[
     "selection.rs",
     "makima_thinking.rs",
 ];
+/// Types from elsewhere, for what [`HOLDS`] says.
+const HELD: &[(&str, &[&str])] = &[
+    (
+        "makima-agent/src/types.rs",
+        &[
+            "DoneReason",
+            "TurnFailureKind",
+            "TurnFailure",
+            "TurnCancellationReason",
+            "TurnOutcome",
+        ],
+    ),
+    ("makima-providers/src/model.rs", &["TokenUsage"]),
+    (
+        "makima-storage/src/session_state.rs",
+        &["HistoryTip", "MeasuredTip"],
+    ),
+];
+/// What a field that is any JSON for the protocol holds, by what it is in and its name. A client
+/// that reads one that is not here would have to guess.
+const HOLDS: &[(&str, &str, &str)] = &[
+    ("TurnOutcome", "outcome", "TurnOutcome"),
+    ("TurnComplete", "usage", "TokenUsage"),
+    ("ControlComplete", "usage", "TokenUsage"),
+];
 /// Types that serialize themselves by hand.
 const BY_HAND: &str = "export type MakimaId = string;
 export type AgentId = MakimaId;
@@ -47,6 +72,21 @@ pub fn worker_protocol() -> Result<String> {
     let mut files = sources(Path::new("makima-protocol/src"))?;
     for name in DOMAIN {
         files.push(source(&Path::new("makima-domain/src").join(name))?);
+    }
+    for (path, wanted) in HELD {
+        let mut file = source(Path::new(path))?;
+        file.items.retain(|item| {
+            let name = match item {
+                Item::Struct(item) => &item.ident,
+                Item::Enum(item) => &item.ident,
+                _ => return false,
+            };
+            wanted.iter().any(|wanted| name == wanted)
+        });
+        if file.items.len() != wanted.len() {
+            bail!("{path} has not all of {wanted:?}");
+        }
+        files.push(file);
     }
     let mut preamble = BY_HAND.to_owned();
     for (name, written_as) in ALIASES {
@@ -219,7 +259,13 @@ fn structure(item: &ItemStruct) -> Result<String> {
     };
     let body = match &item.fields {
         Fields::Named(fields) if !options.transparent => {
-            object(fields.named.iter(), options.rename_all.as_deref(), None)?
+            let owner = item.ident.to_string();
+            object(
+                &owner,
+                fields.named.iter(),
+                options.rename_all.as_deref(),
+                None,
+            )?
         }
         // A struct around one value is written as that value.
         fields if fields.len() == 1 => typed(
@@ -238,8 +284,9 @@ fn structure(item: &ItemStruct) -> Result<String> {
     ))
 }
 
-/// The fields as an object, after {tag} if there is one.
+/// The fields of {owner} as an object, after {tag} if there is one.
 fn object<'a>(
+    owner: &str,
     fields: impl Iterator<Item = &'a Field>,
     rule: Option<&str>,
     tag: Option<(&str, &str)>,
@@ -264,7 +311,10 @@ fn object<'a>(
             continue;
         }
         let mark = if options.optional { "?" } else { "" };
-        let kind = match (options.written_as, option(&field.ty)) {
+        let mut holds = HOLDS.iter();
+        let held = holds.find(|(of, held, _)| *of == owner && *held == name);
+        let written_as = options.written_as.or(held.map(|(_, _, kind)| *kind));
+        let kind = match (written_as, option(&field.ty)) {
             (Some(kind), _) => kind.to_owned(),
             (None, Some(inner)) if options.optional => typed(inner)?,
             (None, _) => typed(&field.ty)?,
@@ -313,12 +363,15 @@ fn alternative(variant: &Variant, of: &Serde) -> Result<String> {
     }
     Ok(match (&variant.fields, &of.tag) {
         (Fields::Named(fields), Some(tag)) => {
-            object(fields.named.iter(), rule, Some((tag, &name)))?
+            let owner = variant.ident.to_string();
+            object(&owner, fields.named.iter(), rule, Some((tag, &name)))?
         }
         (Fields::Unnamed(_), Some(tag)) => format!("({{ {tag}: \"{name}\" }} & {})", newtype()?),
         (Fields::Unit, Some(tag)) => format!("{{ {tag}: \"{name}\" }}"),
         (Fields::Named(fields), None) => {
-            format!("{{ {name}: {} }}", object(fields.named.iter(), rule, None)?)
+            let owner = variant.ident.to_string();
+            let fields = object(&owner, fields.named.iter(), rule, None)?;
+            format!("{{ {name}: {fields} }}")
         }
         (Fields::Unnamed(_), None) => format!("{{ {name}: {} }}", newtype()?),
         (Fields::Unit, None) => format!("\"{name}\""),
@@ -439,7 +492,11 @@ fn requests(item: &ItemMacro) -> Result<String> {
         .parse_body_with(Punctuated::<Method, Token![,]>::parse_terminated)?;
     let mut out = "\nexport type Requests = {\n".to_owned();
     for Method { name, fields } in methods {
-        writeln!(out, "  {name:?}: {};", object(fields.iter(), None, None)?)?;
+        writeln!(
+            out,
+            "  {name:?}: {};",
+            object(&name, fields.iter(), None, None)?
+        )?;
     }
     out.push_str("};\n");
     Ok(out)

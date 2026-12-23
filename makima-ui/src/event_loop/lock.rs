@@ -26,7 +26,6 @@ impl SessionRuntime {
         let notice = match end {
             SessionEnd::LockLost => LOCK_LOST_MSG,
             SessionEnd::Deleted => SESSION_DELETED_MSG,
-            SessionEnd::Failed { message } => message,
         };
         self.lock_lost = true;
         self.end_plan_approval();

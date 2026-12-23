@@ -25,10 +25,10 @@ use makima_storage::store::{Store, StoreError, StoreStatus, install};
 use test_case::test_case;
 
 use super::super::lock::{
-    HeartbeatCompletion, LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR,
-    LockSettlement, SessionLockState, apply_heartbeat_completion, claim_lock, settle_lock_state,
+    HeartbeatCompletion, LockSettlement, SessionLockState, apply_heartbeat_completion, claim_lock,
+    settle_lock_state,
 };
-use super::super::runtime::{SessionRuntime, replace_same_session};
+use super::super::runtime::SessionRuntime;
 use super::super::shutdown::unsaved_notice;
 use super::{
     Fixture, claim_as_another_process, current_seed, hand_lease_to_another_process,
@@ -89,29 +89,6 @@ fn lost_session_lock_stops_without_saving() {
     assert_eq!(runtime.ended.get(), Some(SessionEnd::LockLost));
     assert!(lifetime.is_cancelled());
     assert!(runtime.session_lock.is_none());
-    release(runtime);
-}
-
-#[test]
-fn prepared_replacement_cannot_reset_lock_lost_or_save() {
-    let fixture = Fixture::new();
-    let mut session = fixture.blank();
-    session.push_message(Message::user("kept".into()));
-    session.push_message(Message::user("truncated".into()));
-    session.save(&fixture.storage).unwrap();
-    let id = session.id;
-    let runtime = fixture.runtime(session.clone());
-    let before = fixture.payloads(id);
-    hand_lease_to_another_process(&fixture.storage, id);
-    runtime.end(SessionEnd::LockLost);
-    session.truncate_messages(1);
-
-    let refused = fixture.prepare_same_session(session, None, &runtime);
-
-    let error = refused.err().expect("lost lease rejects preparation");
-    assert_eq!(error.to_string(), LOCK_LOST_REPLACEMENT_ERR);
-    assert!(runtime.has_ended());
-    assert_eq!(fixture.payloads(id), before);
     release(runtime);
 }
 
@@ -186,14 +163,6 @@ fn settling_joins_an_in_flight_heartbeat_and_keeps_the_lock() {
     let fixture = Fixture::new();
     let id = fixture.open(fixture.blank());
     let beat = hold_beat(&fixture, id, LockBeat::Held);
-    let refused = fixture.live(id, |runtime| {
-        let seed = current_seed(runtime);
-        fixture.prepare_same_session(seed, None, runtime).err()
-    });
-    assert_eq!(
-        refused.unwrap().to_string(),
-        LOCK_UNAVAILABLE_REPLACEMENT_ERR
-    );
     let state = fixture.live(id, |runtime| runtime.session_lock.take());
     let (settled_tx, settled) = flume::bounded(1);
     let settling = std::thread::spawn(move || {
@@ -339,7 +308,8 @@ fn stale_heartbeat_signal_cannot_poison_a_reopened_session() {
     let fixture = Fixture::new();
     let id = fixture.open(fixture.blank());
     let (stale, seed) = fixture.live(id, |runtime| (runtime.generation, current_seed(runtime)));
-    fixture.host.reopen_seed_for_test(seed).unwrap();
+    fixture.host.release_for_test(id);
+    fixture.host.open_seed_for_test(seed, None).unwrap();
     let beat = hold_beat(&fixture, id, LockBeat::Held);
 
     fixture.host.complete_heartbeat(id, stale);
@@ -373,32 +343,6 @@ fn shutdown_releases_the_leases_of_sessions_that_never_ran() {
         assert!(session_lock::held(&fixture.storage, &id).is_none());
         claim_as_another_process(&fixture.storage, id);
     }
-}
-
-#[test]
-fn same_session_replacement_transfers_the_exact_lock() {
-    let fixture = Fixture::new();
-    let mut runtime = fixture.runtime(fixture.blank());
-    let id = runtime.id();
-    let owner = session_lock::held(&fixture.storage, &id).unwrap();
-    let lifetime = |runtime: &SessionRuntime| {
-        let control = runtime.source.services.control.as_ref();
-        control.unwrap().lifetime.clone()
-    };
-    let outgoing = lifetime(&runtime);
-    let prepared = fixture
-        .prepare_same_session(current_seed(&runtime), None, &runtime)
-        .unwrap();
-
-    let old = replace_same_session(&fixture, &mut runtime, prepared).unwrap();
-
-    assert!(old.session_lock.is_none());
-    assert!(is_held(&runtime));
-    assert_eq!(session_lock::held(&fixture.storage, &id), Some(owner));
-    assert!(outgoing.is_cancelled());
-    assert!(!lifetime(&runtime).is_cancelled());
-    release(old);
-    release(runtime);
 }
 
 #[test]

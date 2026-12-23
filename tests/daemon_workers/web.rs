@@ -5,8 +5,6 @@ use std::net::TcpStream;
 
 use makima_protocol::method::BAR;
 use ukai_daemon::{CONTENT_POLICY, REVOKED, Relay, WRONG_HOST, WRONG_ORIGIN};
-use ukai_net::test_support::TestRelay;
-use ukai_protocol::Invitation;
 
 use super::super::browser::{Browser, Page, Screen};
 use test_case::test_case;
@@ -180,6 +178,42 @@ fn a_message_waits_for_its_picture(leaves: bool) {
     desk.stop();
 }
 
+/// Neither leaves the user in front of a page that says nothing.
+#[test]
+fn a_refused_login_is_tried_again_and_a_failed_turn_says_why() {
+    let mut desk = Machine::new();
+    desk.home.provider.refuse_next(401);
+    let new = New {
+        prompt: Some(PROMPT.to_owned()),
+        ..New::default()
+    };
+    desk.start(new).unwrap();
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    page.click(PROMPT);
+    page.wait_for_text("Login needed");
+    page.click("Try again");
+    desk.home.provider.next_turn().finish(ANSWER);
+    page.wait_for_text(ANSWER);
+
+    desk.home.provider.refuse_next(400);
+    send(&page, "one more");
+    let shown = format!(
+        "document.querySelector('.conversation [role=alert]')?.innerText.includes({}) ?? false",
+        json!(REFUSED)
+    );
+    page.wait_until(&shown);
+    send(&page, "and now?");
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains("and now?"));
+    page.wait_until(&format!("!({shown})"));
+    turn.finish("back from holiday");
+    page.wait_for_text("back from holiday");
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
 const PLUGIN: &str = r##"
 makima.setup({ always_yolo = true })
 makima.api.register_command({
@@ -320,11 +354,16 @@ fn ui_bridge() {
 
     send(&page, "/menu");
     page.wait_for_text("Allow everything");
-    page.click("Close");
+    // What is typed filters, and Enter chooses. It does not close the dialog.
+    page.wait_until("document.activeElement?.getAttribute('aria-label') === 'Filter'");
+    page.write("ask before");
     page.wait_until_gone("Allow everything");
+    page.press("Enter");
+    page.wait_until_gone("Ask before a tool runs");
 
     send(&page, "/note");
     page.wait_for_text("Save");
+    page.wait_until("document.activeElement === document.querySelector('.editor')");
     page.eval("document.querySelector('.editor').select()");
     page.write("after");
     page.picture("editor-phone");
@@ -466,6 +505,30 @@ fn a_browser_is_let_in_once_and_stays_until_it_is_logged_out() {
     let mut desk = Machine::new();
     let address: String = desk.ask(&Request::LogInBrowser {});
     let (first, second) = (Browser::start(), Browser::start());
+    let old = first.open(&format!("http://{}/", desk.web()), Screen::Desktop);
+    old.wait_for_text("not logged in");
+    let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": ukai_protocol::HELLO, "params": Hello {
+        protocol_version: UKAI_VERSION + 1,
+        token: address.split("#login=").nth(1).unwrap().to_owned(),
+        client: "an old page".to_owned(),
+    } });
+    let says_hello = format!(
+        "new Promise((done) => {{
+            const socket = new WebSocket(`ws://${{location.host}}/socket`);
+            socket.onopen = () => socket.send(new TextEncoder().encode({} + '\\n'));
+            socket.onmessage = (event) => event.data.text().then(done);
+        }})",
+        json!(hello.to_string())
+    );
+    let refusal = Refusal::ProtocolVersion {
+        daemon: UKAI_VERSION,
+        client: UKAI_VERSION + 1,
+    };
+    let refused = old.eval(&says_hello);
+    let refused = refused.as_str().unwrap();
+    assert!(refused.contains(&refusal.to_string()), "{refused}");
+
+    // The code is still good.
     let page = first.open(&address, Screen::Desktop);
     page.wait_for_text("No threads yet");
     let late = second.open(&address, Screen::Desktop);

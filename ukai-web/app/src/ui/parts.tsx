@@ -32,7 +32,10 @@ export function Dialog(props: {
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const before = document.activeElement;
-    const first = box.current?.querySelector<HTMLElement>("[data-first], input, textarea, button");
+    // The button that closes it comes first in the page, and Enter is not to press that.
+    const all = box.current?.querySelectorAll<HTMLElement>("[data-first], input, textarea, button");
+    const inside = [...(all ?? [])].filter((element) => !element.closest("header"));
+    const first = inside.find((element) => element.matches("[data-first]")) ?? inside[0];
     (first ?? box.current)?.focus();
     return () => (before instanceof HTMLElement ? before.focus() : undefined);
   }, []);

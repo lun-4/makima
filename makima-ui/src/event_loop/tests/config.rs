@@ -1054,10 +1054,9 @@ fn coordinator_directory_adopter_rejects_files() {
     release_runtime(runtime);
 }
 
-#[test_case(false, false; "fresh_startup")]
-#[test_case(true, false; "resumed_startup")]
-#[test_case(true, true; "same_session_replacement")]
-fn startup_publishes_complete_options_before_first_turn(resumed: bool, replace: bool) {
+#[test_case(false; "fresh_startup")]
+#[test_case(true; "resumed_startup")]
+fn startup_publishes_complete_options_before_first_turn(resumed: bool) {
     use makima_storage::session_state::{StateChange, StoredStateRecord};
 
     const PLUGIN: &str = "startup_options";
@@ -1094,8 +1093,8 @@ fn startup_publishes_complete_options_before_first_turn(resumed: bool, replace: 
         })
         .collect();
     smol::block_on(catalog.replace_plugin_options(PLUGIN, definitions)).unwrap();
-    let mut current = (replace || resumed).then(|| harness.runtime(harness.session()));
-    let session = if let Some(current) = current.as_ref().filter(|_| resumed) {
+    let earlier = resumed.then(|| harness.runtime(harness.session()));
+    let session = if let Some(current) = &earlier {
         let mut session = AppSession::load(current.id(), &harness.ctx().storage).unwrap();
         let guard = lease_guard(current);
         let root = session.root_agent_id().unwrap();
@@ -1121,21 +1120,10 @@ fn startup_publishes_complete_options_before_first_turn(resumed: bool, replace: 
     } else {
         harness.session()
     };
-    if !replace && let Some(earlier) = current.take() {
+    if let Some(earlier) = earlier {
         release_runtime(earlier);
     }
-    let runtime = match current.take() {
-        Some(mut current) if session.id == current.id() => {
-            reopen(harness.ctx(), &mut current, session);
-            current
-        }
-        Some(outgoing) => {
-            let runtime = harness.ctx().spawn_active_runtime(session).unwrap();
-            release_runtime(outgoing);
-            runtime
-        }
-        None => harness.ctx().spawn_runtime(session, None).unwrap(),
-    };
+    let runtime = harness.ctx().spawn_runtime(session, None).unwrap();
     let (manager, root) = runtime.handles.manager_and_root();
     assert!(manager.actor(root).unwrap().latest_ticket().is_none());
     let expected = runtime.coordinator.read().options().config_values();
@@ -1293,11 +1281,9 @@ fn startup_yolo_seed_applies_without_marking_session() {
     release_runtime(runtime);
 }
 
-#[test_case(false, true, false ; "same_session_preserves_enabled")]
-#[test_case(true, false, false ; "same_session_preserves_disabled")]
-#[test_case(false, true, true ; "reset_preserves_enabled")]
-#[test_case(true, false, true ; "reset_preserves_disabled")]
-fn replacement_preserves_outgoing_yolo(startup_yolo: bool, current_yolo: bool, reset: bool) {
+#[test_case(false, true ; "enabled")]
+#[test_case(true, false ; "disabled")]
+fn reset_preserves_outgoing_yolo(startup_yolo: bool, current_yolo: bool) {
     let harness = RuntimeHarness::new();
     if startup_yolo {
         harness.ctx().permissions.toggle_yolo();
@@ -1312,11 +1298,7 @@ fn replacement_preserves_outgoing_yolo(startup_yolo: bool, current_yolo: bool, r
         &["outgoing".into()],
         &PermissionAnswer::AllowSession,
     );
-    let mut replacement = if reset {
-        harness.session()
-    } else {
-        current_seed(&runtime)
-    };
+    let mut replacement = harness.session();
     replacement.model = runtime.app.root_config().model.id.clone();
     // Rules in the state would win over the ones in the meta record.
     let state = replacement.state().to_vec();
@@ -1331,21 +1313,17 @@ fn replacement_preserves_outgoing_yolo(startup_yolo: bool, current_yolo: bool, r
         scope: Some("target".into()),
         effect: makima_storage::sessions::StoredEffect::Allow,
     }];
-    if reset {
-        let ctx = harness.ctx();
-        let opened = ctx.host.open_changed_for_test(replacement, |options| {
-            options.permission_base = Some(Arc::clone(&runtime.session.permissions));
-        });
-        let attached = smol::block_on(ctx.clone().attach(opened.unwrap()));
-        let Ok(opened) = attached else {
-            panic!("the session opens");
-        };
-        let old = install_runtime(&mut runtime, *opened);
-        runtime.activate_deferred();
-        release_runtime(old);
-    } else {
-        reopen(harness.ctx(), &mut runtime, replacement);
-    }
+    let ctx = harness.ctx();
+    let opened = ctx.host.open_changed_for_test(replacement, |options| {
+        options.permission_base = Some(Arc::clone(&runtime.session.permissions));
+    });
+    let attached = smol::block_on(ctx.clone().attach(opened.unwrap()));
+    let Ok(opened) = attached else {
+        panic!("the session opens");
+    };
+    let old = install_runtime(&mut runtime, *opened);
+    runtime.activate_deferred();
+    release_runtime(old);
 
     assert_eq!(runtime.app.is_yolo(), current_yolo);
     assert_eq!(

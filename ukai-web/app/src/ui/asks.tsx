@@ -3,14 +3,8 @@
 import { useState } from "react";
 import type { PermissionAnswer, PermissionOptionKind } from "../generated/makima.ts";
 import type { Ask, Thread } from "../thread.ts";
+import { questionsOf } from "../question.ts";
 import { Markdown } from "./text.tsx";
-
-type Asked = {
-  question: string;
-  header?: string;
-  multiSelect?: boolean;
-  options?: { label: string; description?: string }[];
-};
 
 const ANSWERS: [string, PermissionOptionKind, PermissionAnswer["type"], string][] = [
   ["Allow", "allow_once", "allow_once", "good"],
@@ -63,7 +57,7 @@ function Permission({ thread, ask }: { thread: Thread; ask: Extract<Ask, { kind:
 }
 
 function Questions({ thread, ask }: { thread: Thread; ask: Extract<Ask, { kind: "question" }> }) {
-  const questions = (Array.isArray(ask.params.questions) ? ask.params.questions : []) as Asked[];
+  const questions = questionsOf(ask.params.questions);
   const [chosen, setChosen] = useState<string[][]>(() => questions.map(() => []));
   const [own, setOwn] = useState<string[]>(() => questions.map(() => ""));
   const answers = questions.map((_, index) => {
@@ -81,15 +75,16 @@ function Questions({ thread, ask }: { thread: Thread; ask: Extract<Ask, { kind: 
   };
   return (
     <>
+      {!questions.length && <p>This question cannot be shown.</p>}
       {questions.map((question, index) => {
-        const many = question.multiSelect ?? false;
+        const { many } = question;
         return (
           <fieldset key={index}>
             <legend>
               <Markdown text={question.question} />
             </legend>
             <div className="options">
-              {(question.options ?? []).map(({ label, description }) => {
+              {question.options.map(({ label, description }) => {
                 const on = chosen[index]?.includes(label) ?? false;
                 return (
                   <button
@@ -128,13 +123,33 @@ function Questions({ thread, ask }: { thread: Thread; ask: Extract<Ask, { kind: 
         <button
           type="button"
           className="good"
-          disabled={!answers.every((given) => given.length)}
+          disabled={!answers.length || !answers.every((given) => given.length)}
           onClick={() => send(answers)}
         >
           Answer
         </button>
         <button type="button" onClick={() => thread.answer(ask, { answer: { dismissed: true } })}>
           Dismiss
+        </button>
+      </div>
+    </>
+  );
+}
+
+/** The agent waits until the user has logged in, which this page cannot see. */
+function Login({ thread, ask }: { thread: Thread; ask: Extract<Ask, { kind: "login" }> }) {
+  return (
+    <>
+      <p>
+        The provider refused the login of {thread.daemon.machine(thread.info?.machine ?? "")}. Log in
+        again on that machine, with <code>makima auth login</code>. Then try again here.
+      </p>
+      <div className="choices">
+        <button type="button" className="good" onClick={() => thread.answer(ask, null)}>
+          Try again
+        </button>
+        <button type="button" onClick={() => thread.cancel()}>
+          Stop
         </button>
       </div>
     </>
@@ -156,17 +171,12 @@ export function Asks({ thread }: { thread: Thread }) {
     <section className="ask" aria-label={titles[ask.kind]} key={ask.key}>
       <h3>
         {titles[ask.kind]}
-        {ask.kind === "question" && ask.from && ` from ${ask.from}`}
+        {ask.kind !== "permission" && ask.from && ` from ${ask.from}`}
         {more > 0 && <span className="dim"> and {more} more</span>}
       </h3>
       {ask.kind === "permission" && <Permission thread={thread} ask={ask} />}
       {ask.kind === "question" && <Questions thread={thread} ask={ask} />}
-      {ask.kind === "login" && (
-        <p>
-          The provider refused the login of {thread.daemon.machine(thread.info?.machine ?? "")}. Log in
-          again on that machine, with <code>makima auth login</code>.
-        </p>
-      )}
+      {ask.kind === "login" && <Login thread={thread} ask={ask} />}
     </section>
   );
 }

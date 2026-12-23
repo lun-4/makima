@@ -260,16 +260,16 @@ export type SessionEvent =
   | { type: "tool_moved"; id: string; tool: string; summary: string }
   | ({ type: "background_done" } & ToolFinished)
   | { type: "background_lost"; id: string; tool: string; reason: string }
-  | { type: "turn_complete"; message: unknown; usage: unknown; model: ModelId; cost?: number; context_size?: number; context_window: number }
+  | { type: "turn_complete"; message: unknown; usage: TokenUsage; model: ModelId; cost?: number; context_size?: number; context_window: number }
   | { type: "tool_results_submitted"; message: unknown }
   | { type: "queue_item_consumed"; text: string; images: Array<unknown>; mcp_startup_notice?: number; already_displayed: boolean }
   | { type: "queue_settled" }
   | { type: "model_switched"; model: ModelId; context_window: number }
-  | { type: "turn_outcome"; outcome: unknown }
+  | { type: "turn_outcome"; outcome: TurnOutcome }
   | { type: "compaction_started"; strategy: string; context_size: number; context_window: number }
   | { type: "compaction_done"; status: CompactionStatus; context_size?: number; summary?: string; error?: string; cost?: number; reported: boolean }
   | { type: "retry"; attempt: number; message: string; delay_ms: number }
-  | { type: "control_complete"; usage: unknown }
+  | { type: "control_complete"; usage: TokenUsage }
   | { type: "control_error"; message: string }
   | { type: "nudge" }
   | { type: "subagent_history"; tool_call: string; history_epoch: number; conversation_id?: string; messages: Array<unknown> }
@@ -855,8 +855,7 @@ export type SessionState = { session_id: string; yolo: boolean; save_error?: str
 
 export type SessionEnd =
   | { type: "lock_lost" }
-  | { type: "deleted" }
-  | { type: "failed"; message: string };
+  | { type: "deleted" };
 
 export type OpenSession =
   | { type: "new"; model?: ModelId; id?: MakimaId }
@@ -1238,3 +1237,41 @@ export type StoredThinking =
   | { kind: "adaptive" }
   | { kind: "effort"; level: Effort }
   | { kind: "budget"; tokens: number };
+
+export type DoneReason =
+  | "end_turn"
+  | "max_tokens"
+  | "max_turns"
+  | "compact";
+
+export type TurnFailureKind =
+  | "provider"
+  | "authentication"
+  | "timeout"
+  | "tool"
+  | "transport"
+  | "invalid_response"
+  | "internal"
+  | "compaction"
+  | "context_overflow"
+  | "aborted";
+
+export type TurnFailure = { kind: TurnFailureKind; diagnostic: string; user_message: string; retryable: boolean };
+
+export type TurnCancellationReason =
+  | "user"
+  | "closed"
+  | "shutdown"
+  | "interrupted"
+  | "withdrawn";
+
+export type TurnOutcome =
+  | { status: "completed"; agent_id: AgentId; turn_id: TurnId; usage: TokenUsage; num_turns: number; reason: DoneReason; cost?: number; list_cost?: number; context_size: number; context_window: number; measured_tip?: MeasuredTip }
+  | { status: "failed"; agent_id: AgentId; turn_id: TurnId; usage: TokenUsage; num_turns: number; failure: TurnFailure; cost?: number; list_cost?: number; context_size: number; context_window: number }
+  | { status: "cancelled"; agent_id: AgentId; turn_id: TurnId; usage: TokenUsage; num_turns: number; reason: TurnCancellationReason; cost?: number; list_cost?: number; context_size: number; context_window: number };
+
+export type TokenUsage = { input_tokens: number; output_tokens: number; cache_creation_input_tokens: number; cache_read_input_tokens: number };
+
+export type HistoryTip = { len: number; message_id: MakimaId; digest: number };
+
+export type MeasuredTip = { request: number } & HistoryTip;

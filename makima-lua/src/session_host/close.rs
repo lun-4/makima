@@ -137,11 +137,10 @@ impl SessionRuntime {
     }
 
     /// Stops a session that another one took the place of. The lease stays
-    /// until the agents are gone and the writer is drained. {ended} is false
-    /// when the same session goes on in another runtime.
-    async fn retire(mut self, ended: bool, reset: bool) {
+    /// until the agents are gone and the writer is drained.
+    async fn retire(mut self, reset: bool) {
         self.detach().await;
-        let conversation = ended.then(|| self.sent_conversation()).flatten();
+        let conversation = self.sent_conversation();
         if reset {
             self.session.manager.journal().invalidate_state_access();
         }
@@ -150,12 +149,10 @@ impl SessionRuntime {
             self.drain_writer().await;
         }
         self.release_lease().await;
-        if ended {
-            if let Some((provider, conversation)) = conversation {
-                end_conversation_detached(&provider, conversation, ConversationEnd::Closed);
-            }
-            close_coordinator(&self.coordinator).await;
+        if let Some((provider, conversation)) = conversation {
+            end_conversation_detached(&provider, conversation, ConversationEnd::Closed);
         }
+        close_coordinator(&self.coordinator).await;
     }
 
     /// The root's conversation, once its provider heard of it.
@@ -308,15 +305,6 @@ impl SessionHost {
         })
     }
 
-    /// Retires a runtime whose session goes on in another one.
-    pub(super) fn retire_replaced(&self, old: SessionRuntime, reset: bool) {
-        let writer = old.checkpoint.clone();
-        drop(self.retire_in_background(Some(writer), async move {
-            old.retire(false, reset).await;
-            Ok(())
-        }));
-    }
-
     fn take(&self, id: MakimaId) -> Option<SessionRuntime> {
         let runtime = self.0.runtimes.lock_unpoisoned().remove(&id)?;
         self.forget_served(id);
@@ -344,8 +332,8 @@ impl SessionHost {
                 }
                 match reason {
                     CloseReason::Unused | CloseReason::Parked => runtime.park().await,
-                    CloseReason::Replaced => runtime.retire(true, false).await,
-                    CloseReason::Reset => runtime.retire(true, true).await,
+                    CloseReason::Replaced => runtime.retire(false).await,
+                    CloseReason::Reset => runtime.retire(true).await,
                 }
                 Ok(())
             })

@@ -12,7 +12,7 @@ use cordis_graph::{
 use thiserror::Error;
 
 use crate::{
-    composition::{Composition, Declaration, IdleReason, Resolved},
+    composition::{Composition, Declaration, IdleReason, Realms, Resolved},
     narrowing::Narrowing,
 };
 
@@ -179,7 +179,9 @@ impl<P, C> Installed<P, C> {
 #[derive(Clone, Debug)]
 struct Other {
     label: String,
+    /// The path of the entry that it belongs to, however many parents are between them.
     entry: String,
+    realms: Realms,
 }
 
 impl Other {
@@ -187,6 +189,7 @@ impl Other {
         Self {
             label: entry.to_owned(),
             entry: entry.to_owned(),
+            realms: Realms::new(),
         }
     }
 }
@@ -227,6 +230,8 @@ pub struct Runtime<P, C> {
     fibers: BTreeMap<String, Fiber<P, C>>,
     /// Instances that are not an entry's own: children, and activations on their way out.
     others: BTreeMap<InstanceId, Other>,
+    /// The limits of entries that left the composition and are still cleaning up.
+    left: BTreeMap<String, BTreeMap<String, Narrowing>>,
     /// Installed instances whose contracts another entry has yet to give up.
     waiting: BTreeSet<InstanceId>,
     activations: BTreeMap<ActivationId, Activation>,
@@ -244,6 +249,7 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
             composition: Composition::default(),
             fibers: BTreeMap::new(),
             others: BTreeMap::new(),
+            left: BTreeMap::new(),
             waiting: BTreeSet::new(),
             activations: BTreeMap::new(),
             steps: VecDeque::new(),
@@ -273,6 +279,7 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
             .collect();
         for path in removed {
             if let Some(fiber) = self.fibers.remove(&path) {
+                self.left.insert(path.clone(), fiber.wanted.narrowing);
                 for installed in [Some(fiber.current), fiber.successor].into_iter().flatten() {
                     self.others
                         .insert(installed.instance, Other::leaving(&path));
@@ -421,22 +428,17 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
         declaration: Declaration,
     ) -> Result<InstanceId, RuntimeError> {
         let owner = self.live_instance(parent)?;
-        let entry = self.entry_of(owner);
-        let realms = self.spec_of(owner).map(|spec| {
-            spec.requires
-                .iter()
-                .chain(&spec.provides)
-                .map(|slot| (slot.contract.name().to_owned(), slot.realm.clone()))
-                .collect::<BTreeMap<_, _>>()
-        });
+        let label = format!("{}.{name}", self.entry_of(owner));
+        let (entry, realms) = match (self.spec_of(owner), self.others.get(&owner)) {
+            (Some(spec), _) => (spec.path.clone(), spec.realms.clone()),
+            (None, Some(other)) => (other.entry.clone(), other.realms.clone()),
+            (None, None) => return Err(RuntimeError::ActivationEnded),
+        };
         let slots = |contracts: Vec<ContractKey>| -> Vec<Slot> {
             contracts
                 .into_iter()
                 .map(|contract| {
-                    let realm = realms
-                        .as_ref()
-                        .and_then(|realms| realms.get(contract.name()))
-                        .cloned();
+                    let realm = realms.get(contract.name()).cloned();
                     Slot::new(realm.unwrap_or_default(), contract)
                 })
                 .collect()
@@ -449,8 +451,9 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
         self.others.insert(
             instance,
             Other {
-                label: format!("{entry}.{name}"),
+                label,
                 entry,
+                realms,
             },
         );
         self.waiting.insert(instance);
@@ -499,15 +502,16 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
         self.graph.state(instance).is_ok()
     }
 
-    /// Fails for an activation that ended, was cancelled, or is no longer wanted.
+    /// Fails for an activation that ended or is about to, was cancelled, or is no longer wanted.
     fn live_instance(&self, activation: ActivationId) -> Result<InstanceId, RuntimeError> {
-        let instance = self
+        let live = self
             .activations
             .get(&activation)
-            .ok_or(RuntimeError::ActivationEnded)?
-            .instance;
-        if self.graph.activation_is_valid(instance, activation)? {
-            Ok(instance)
+            .ok_or(RuntimeError::ActivationEnded)?;
+        // The graph hears of a load that failed only once it is undone.
+        let is_ending = matches!(live.phase, Phase::Ending(_));
+        if !is_ending && self.graph.activation_is_valid(live.instance, activation)? {
+            Ok(live.instance)
         } else {
             Err(RuntimeError::ActivationEnded)
         }
@@ -933,6 +937,9 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
         let graph = &self.graph;
         self.others
             .retain(|instance, _| graph.state(*instance).is_ok());
+        let others = &self.others;
+        self.left
+            .retain(|entry, _| others.values().any(|other| other.entry == *entry));
     }
 
     /// Restarts an entry's activation from its current source.
@@ -1120,9 +1127,12 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
     /// The limits on an activation's use of a contract, as the composition states them now.
     #[must_use]
     pub fn narrowing(&self, activation: ActivationId, contract: &str) -> Narrowing {
-        self.owner(activation)
-            .and_then(|entry| self.fibers.get(entry))
-            .and_then(|fiber| fiber.wanted.narrowing.get(contract).cloned())
+        let limits = self.owner(activation).and_then(|entry| {
+            let present = self.fibers.get(entry).map(|fiber| &fiber.wanted.narrowing);
+            present.or_else(|| self.left.get(entry))
+        });
+        limits
+            .and_then(|limits| limits.get(contract).cloned())
             .unwrap_or_default()
     }
 

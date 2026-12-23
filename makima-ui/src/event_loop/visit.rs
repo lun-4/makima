@@ -177,7 +177,6 @@ impl<'t> EventLoop<'t> {
             ended: ended.map(|end| match end {
                 SessionEnd::Deleted => SESSION_DELETED_MSG.to_owned(),
                 SessionEnd::LockLost => LOCK_LOST_MSG.to_owned(),
-                SessionEnd::Failed { message } => message,
             }),
         })
     }

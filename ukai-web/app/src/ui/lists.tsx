@@ -9,7 +9,8 @@ import type {
   RevocationImpact,
   ThreadInfo,
 } from "../generated/ukai.ts";
-import { type Check, Pick, type Question, age } from "./parts.tsx";
+import { Pick, type Question, age } from "./parts.tsx";
+import { Fates } from "../revocation.ts";
 import { relocation } from "./thread.tsx";
 
 type Ask = (question: Question) => void;
@@ -233,43 +234,21 @@ export function Projects(props: {
 export function Machines({ daemon, ask }: { daemon: Daemon; ask: Ask }) {
   const [commands, setCommands] = useState<CommandInfo[]>();
   const revoke = async (node: NodeInfo) => {
-    const LET_IN = "in ";
-    const OUT = "out ";
-    const ids = (keys: string[], kind: string) =>
-      keys.flatMap((key) => (key.startsWith(kind) ? [key.slice(kind.length)] : []));
     // A machine that was shut out before may have no name here.
-    const named = (id: string) => `${daemon.machine(id)} (${id.slice(0, 8)})`;
-    let shown: Check[] = [];
+    const fates = new Fates((id) => `${daemon.machine(id)} (${id.slice(0, 8)})`);
     // Whoever stays takes others along, and what those had revoked is no question any more.
-    const checks = async (checked: string[]) => {
-      const keep_nodes = ids(checked, LET_IN);
-      const { introduced, revoked } = await daemon.ask<RevocationImpact>("_ukai/nodes/impact", {
-        node: node.id,
-        keep_nodes,
-      });
-      const known = new Set(shown.map(({ key }) => key));
-      shown = [
-        ...introduced.map((id) => ({
-          key: LET_IN + id,
-          label: `Keep ${named(id)}`,
-          on: keep_nodes.includes(id),
-        })),
-        ...revoked.map((id) => ({
-          key: OUT + id,
-          label: `Keep ${named(id)} out`,
-          on: !known.has(OUT + id) || checked.includes(OUT + id),
-        })),
-      ];
-      return shown;
-    };
+    const checks = (checked: string[]) =>
+      fates.next(checked, (keep_nodes) =>
+        daemon.ask<RevocationImpact>("_ukai/nodes/impact", { node: node.id, keep_nodes }),
+      );
     try {
       const first = await checks([]);
-      const some = (kind: string) => first.some(({ key }) => key.startsWith(kind));
+      const letsIn = fates.introduces;
       ask({
         title: `Revoke ${node.name}?`,
         text: [
           "It is shut out of all your machines for good. What it has open ends at once.",
-          ...(some(LET_IN) ? ["What came in through it goes with it, unless you keep it."] : []),
+          ...(letsIn ? ["What came in through it goes with it, unless you keep it."] : []),
           ...(first.length ? ["What was revoked by those that go stays out, unless you let it back in."] : []),
         ],
         checks: first,
@@ -277,10 +256,8 @@ export function Machines({ daemon, ask }: { daemon: Daemon; ask: Ask }) {
         yes: "Revoke",
         bad: true,
         then: (_, checked) => {
-          const keep_nodes = ids(checked, LET_IN);
-          const out = ids(shown.map(({ key }) => key), OUT);
-          const stay_out = ids(checked, OUT);
-          const decline_revocations = out.filter((id) => !stay_out.includes(id));
+          const keep_nodes = fates.kept(checked);
+          const decline_revocations = fates.declined(checked);
           void daemon.tell(
             "_ukai/nodes/revoke",
             { node: node.id, keep_nodes, decline_revocations },

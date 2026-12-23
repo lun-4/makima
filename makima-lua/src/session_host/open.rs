@@ -29,9 +29,7 @@ use makima_storage::{StateDir, StorageError};
 use super::handover::TOO_LATE;
 use super::lock::SessionLockState;
 use super::pending::PendingProvider;
-use super::runtime::{
-    PreparedSessionRuntime, ProviderSource, SessionRuntime, publish_claimed, replace_same_session,
-};
+use super::runtime::{PreparedSessionRuntime, ProviderSource, SessionRuntime, publish_claimed};
 use super::{HostCtx, NOT_LIVE_ERR, SessionHost};
 use crate::provider_usage::ProviderSlot;
 
@@ -429,9 +427,6 @@ impl SessionHost {
         previous: Option<LeaseToken>,
     ) -> Result<OpenedSession, Refusal> {
         let _opening = self.begin_opening(id)?;
-        if in_place_of == Some(id) {
-            return self.reopen(ctx, id);
-        }
         let open = self.0.runtimes.lock_unpoisoned().get(&id).map(Shown::of);
         if let Some(open) = open {
             return Ok(open.describe(Vec::new()));
@@ -455,32 +450,6 @@ impl SessionHost {
             .map_err(|error| load_failure(&ctx.storage, reason, error))?;
         self.publish(ctx, prepared, None)
             .map_err(|error| open_failure(&ctx.storage, OPEN_SESSION_ACTION, error))
-    }
-
-    /// Opens {id} again in its own place, on the lease it has.
-    fn reopen(&self, ctx: &HostCtx, id: MakimaId) -> Result<OpenedSession, Refusal> {
-        let mut current = self
-            .0
-            .runtimes
-            .lock_unpoisoned()
-            .remove(&id)
-            .ok_or(NOT_LIVE_ERR)?;
-        let seed = current.projection().to_session();
-        let replaced = ctx
-            .prepare_same_session(seed, None, &current)
-            .map_err(|error| error.to_string())
-            .and_then(|prepared| {
-                let warnings = shown_warnings(&prepared, None);
-                Ok((replace_same_session(ctx, &mut current, prepared)?, warnings))
-            });
-        let replaced = replaced.map(|(old, warnings)| {
-            self.retire_replaced(old, false);
-            let opened = Shown::of(&current).describe(warnings);
-            (opened, self.serve_runtime(&current))
-        });
-        self.0.runtimes.lock_unpoisoned().insert(id, current);
-        let (opened, ()) = replaced?;
-        Ok(opened)
     }
 
     fn open_linked(

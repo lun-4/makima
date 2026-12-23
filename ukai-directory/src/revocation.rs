@@ -7,15 +7,20 @@ use crate::entry::NodeId;
 /// The nodes each author declines to see revoked by the target, by author and target.
 pub(crate) type Revocations<'a> = BTreeMap<(NodeId, NodeId), &'a BTreeSet<NodeId>>;
 
-type Edge = (NodeId, NodeId);
+/// Who revoked whom.
+pub(crate) type Edge = (NodeId, NodeId);
 
 /// The nodes that are revoked.
 ///
 /// A revocation counts unless its author is revoked by one that counts, or whoever revoked its
 /// author declined it. Two nodes that revoke each other are both out if neither or both declined:
 /// any tie-break by stamp could be won by backdating.
-pub(crate) fn revoked(revocations: &Revocations<'_>) -> BTreeSet<NodeId> {
-    let edges: BTreeSet<Edge> = revocations.keys().copied().collect();
+///
+/// An `implied` edge counts as long as the one that it follows from does.
+pub(crate) fn revoked(
+    revocations: &Revocations<'_>,
+    implied: &BTreeMap<Edge, Edge>,
+) -> BTreeSet<NodeId> {
     let mut declining: BTreeMap<Edge, NodeId> = BTreeMap::new();
     for ((author, target), declined) in revocations {
         for node in *declined {
@@ -28,10 +33,13 @@ pub(crate) fn revoked(revocations: &Revocations<'_>) -> BTreeSet<NodeId> {
         }
     }
     loop {
-        let counting = edges
-            .iter()
+        let counts = |edge: &&Edge| !declining.contains_key(*edge);
+        let following = implied.iter().filter(|(_, from)| counts(from));
+        let counting = revocations
+            .keys()
+            .filter(counts)
+            .chain(following.map(|(edge, _)| edge))
             .copied()
-            .filter(|edge| !declining.contains_key(edge))
             .collect();
         let revoked = settle(counting);
         let before = declining.len();

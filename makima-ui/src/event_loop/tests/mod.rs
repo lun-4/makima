@@ -427,9 +427,11 @@ pub(super) fn replace_runtime(event_loop: &mut EventLoop<'_>, idx: usize, runtim
     event_loop.finish_replacement(idx, old, None).unwrap();
 }
 
-/// Puts {seed} in place of {current}, whose session it is.
+/// Puts {seed} in place of {current}, whose session it is, as after a worker
+/// that died.
 pub(super) fn reopen(ctx: &TabCtx, current: &mut SessionRuntime, seed: AppSession) {
-    let opened = ctx.host.reopen_seed_for_test(seed).unwrap();
+    ctx.host.release_for_test(seed.id);
+    let opened = ctx.host.open_seed_for_test(seed, None).unwrap();
     let attached = smol::block_on(ctx.clone().attach(opened));
     let runtime = *attached.map_err(|refusal| refusal.message).unwrap();
     drop(install_runtime(current, runtime));
@@ -683,6 +685,7 @@ fn event_loop_on<'t>(
         views: PublishedViews::default(),
         shown_notices: ShownNotices::default(),
         reloaded: Reloaded::default(),
+        starting: None,
         visit: None,
     }
 }

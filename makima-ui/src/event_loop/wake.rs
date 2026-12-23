@@ -199,7 +199,7 @@ impl EventLoop<'_> {
     }
 
     pub(super) async fn wait_for_wake(&self, sources: &[Source]) -> (usize, Wake) {
-        async fn recv<T>(rx: &flume::Receiver<T>, wake: impl FnOnce(T) -> Wake) -> Wake {
+        async fn wake_of<T>(rx: &flume::Receiver<T>, wake: impl FnOnce(T) -> Wake) -> Wake {
             match rx.recv_async().await {
                 Ok(event) => wake(event),
                 Err(_) => pending().await,
@@ -218,11 +218,11 @@ impl EventLoop<'_> {
                             .map_or(Wake::InputGone, Wake::Input)
                     }),
                     Source::Global(GlobalSource::Internal) => {
-                        Box::pin(recv(&self.internal_rx, Wake::Internal))
+                        Box::pin(wake_of(&self.internal_rx, Wake::Internal))
                     }
                     Source::Session(i, TabSource::Ui) => {
                         let actions = &self.sessions[i].ctx.worker.actions;
-                        Box::pin(recv(actions, move |action| Wake::Ui(i, action)))
+                        Box::pin(wake_of(actions, move |action| Wake::Ui(i, action)))
                     }
                     Source::Session(i, TabSource::Agent) => {
                         let events = &self.sessions[i].handles.events;

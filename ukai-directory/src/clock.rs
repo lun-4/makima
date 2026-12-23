@@ -32,12 +32,37 @@ impl Clock {
                     counter,
                     ..self.last
                 },
-                None => Stamp {
-                    wall_ms: self.last.wall_ms.saturating_add(1),
-                    counter: 0,
+                None => match self.last.wall_ms.checked_add(1) {
+                    Some(wall_ms) => Stamp {
+                        wall_ms,
+                        counter: 0,
+                    },
+                    None => self.last,
                 },
             }
         };
         self.last
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_never_runs_backwards_even_at_its_end() {
+        let end = Stamp {
+            wall_ms: u64::MAX,
+            counter: u32::MAX,
+        };
+        let mut clock = Clock::default();
+        let before_end = Stamp {
+            wall_ms: u64::MAX - 1,
+            counter: u32::MAX,
+        };
+        clock.observe(before_end);
+        assert!(clock.tick(0) > before_end);
+        clock.observe(end);
+        assert_eq!(clock.tick(0), end);
     }
 }

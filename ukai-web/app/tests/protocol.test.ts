@@ -7,6 +7,10 @@ import { updated } from "../src/buffer.ts";
 import { Cursor, Journal, type JournalRecord, type StoredMessage } from "../src/journal.ts";
 import { Draft, type Picture } from "../src/draft.ts";
 import { enrollingKey, merged, readTicket } from "../src/phone.ts";
+import { questionsOf } from "../src/question.ts";
+import { Fates } from "../src/revocation.ts";
+import { type Peer, RpcError } from "../src/rpc.ts";
+import { Thread } from "../src/thread.ts";
 import { Lines, chunks } from "../src/wire.ts";
 
 const ROOT = "root";
@@ -169,7 +173,7 @@ function writing(isConnected = true) {
     changed: () => {},
     send: (text: string, pictures: Picture[]) => {
       if (isConnected) sent.push([text, pictures.map(({ name }) => name)]);
-      return isConnected;
+      return isConnected ? undefined : "not connected";
     },
   });
   return { draft, sent, said };
@@ -240,4 +244,122 @@ test("a ticket is used with one key until it worked", () => {
   assert.match(key, /^[0-9a-f]{64}$/);
   assert.equal(enrollingKey("a"), key);
   assert.notEqual(enrollingKey("b"), key);
+});
+
+test("a machine that stays out stays out when the question comes back", async () => {
+  const impact = (kept: string[]) =>
+    Promise.resolve({ introduced: ["tablet"], revoked: kept.includes("tablet") ? [] : ["laptop", "camera"] });
+  const fates = new Fates((id) => id);
+  const on = (all: { key: string; on: boolean }[]) => all.flatMap((fate) => (fate.on ? [fate.key] : []));
+  const first = on(await fates.next([], impact));
+  assert.deepEqual(first, ["out laptop", "out camera"]);
+  // The user lets the camera back in, and keeps the tablet for a moment.
+  await fates.next(["out laptop"], impact);
+  assert.deepEqual(on(await fates.next(["out laptop", "in tablet"], impact)), ["in tablet"]);
+  const again = on(await fates.next([], impact));
+  assert.deepEqual(again, ["out laptop"]);
+  assert.deepEqual(fates.declined(again), ["camera"]);
+  assert.deepEqual(fates.kept(again), []);
+});
+
+test("an answer that comes late decides nothing", async () => {
+  const fates = new Fates((id) => id);
+  await fates.next([], async () => ({ introduced: ["tablet"], revoked: [] }));
+  let late = (_: { introduced: string[]; revoked: string[] }) => {};
+  const slow = fates.next([], () => new Promise((done) => (late = done)));
+  await fates.next(["in tablet"], async () => ({ introduced: ["tablet"], revoked: [] }));
+  late({ introduced: ["tablet"], revoked: ["laptop"] });
+  await slow;
+  assert.deepEqual(fates.declined(["in tablet"]), []);
+});
+
+test("a question is read as the terminal client reads it", () => {
+  const options = [{ label: "a", description: "first" }, { label: 1 }, "b", { label: "c", description: "" }];
+  const [one, two] = questionsOf([{ question: "Q", multiple: true, options }, { multiSelect: false }]);
+  assert.deepEqual(one, { question: "Q", many: true, options: [{ label: "a", description: "first" }, { label: "c" }] });
+  assert.deepEqual(two, { question: "", many: false, options: [] });
+  assert.deepEqual(questionsOf("what?"), []);
+});
+
+/** A thread whose worker does what the test says. */
+function followed() {
+  const said: string[] = [];
+  const asked: { method: string; done(value: unknown): void; failed(error: Error): void }[] = [];
+  let peer: Peer | undefined;
+  const ask = (method: string) => {
+    const answer = new Promise((done, failed) => asked.push({ method, done, failed }));
+    return { id: asked.length, answer };
+  };
+  const rpc = { ask, request: (method: string) => ask(method).answer, notify: () => {}, close: () => peer?.closed("left") };
+  const daemon = {
+    thread: () => ({ id: "t", machine: "m", online: true, folder_missing: false }),
+    machine: () => "desk",
+    say: (text: string) => said.push(text),
+    connect: async (with_: Peer) => {
+      peer = with_;
+      return rpc;
+    },
+  };
+  const thread = new Thread(daemon as never, { id: "t" } as never);
+  const next = async (method: string) => {
+    for (;;) {
+      const found = asked.find((one) => one.method === method);
+      if (found) return found;
+      await new Promise(setImmediate);
+    }
+  };
+  const open = async () => {
+    (await next("_ukai/thread/open")).done(null);
+    (await next("_makima/subscribe")).done({ log_version: 1, next_ord: 0 });
+    while (!thread.ready) await new Promise(setImmediate);
+    peer?.notice("_makima/journal", { session_id: "t", record: { t: "agent", d: { id: ROOT } } });
+  };
+  const event = (event: object) => peer?.notice("_makima/session/event", { session_id: "t", event });
+  return { thread, said, asked, next, open, event, peer: () => peer };
+}
+
+test("a message is kept while the thread is being opened", async () => {
+  const { thread, said, asked, next, open } = followed();
+  await next("_ukai/thread/open");
+  thread.draft.send("early");
+  const prompts = () => asked.filter(({ method }) => method === "session/prompt").length;
+  assert.deepEqual([thread.draft.sent, prompts()], [0, 0]);
+  assert.match(said.join(), /still being opened/);
+  await open();
+  thread.draft.send("early");
+  assert.deepEqual([thread.draft.sent, prompts()], [1, 1]);
+  (await next("session/prompt")).failed(new RpcError(-1000, "no"));
+  await new Promise(setImmediate);
+  assert.match(said.at(-1) ?? "", /no. This was not sent:\nearly/);
+  thread.leave();
+});
+
+test("a turn or a compaction that failed says so until something new begins", async () => {
+  const { thread, open, event } = followed();
+  await open();
+  const failure = () => thread.failures.get(ROOT);
+  const user_message = "the key is not valid";
+  event({ type: "turn_outcome", outcome: { status: "failed", failure: { user_message } } });
+  assert.equal(failure(), user_message);
+  event({ type: "text_delta", text: "x" });
+  assert.equal(failure(), undefined);
+  event({ type: "compaction_done", status: "failed", error: "too long", reported: true });
+  assert.match(failure() ?? "", /compaction failed: too long/);
+  event({ type: "turn_outcome", outcome: { status: "completed" } });
+  assert.equal(failure(), undefined);
+  thread.leave();
+});
+
+test("a login that was renewed is answered with nothing", async () => {
+  const { thread, open, peer } = followed();
+  await open();
+  const answers: unknown[] = [];
+  const reply = { result: (value: unknown) => answers.push(value), error: () => {} };
+  const ask = { agent_id: ROOT, ask_id: "1" };
+  peer()?.request("_makima/auth/required", { session_id: "t", ask, subagent: { name: "scout" } }, reply);
+  const [login] = thread.asks;
+  assert.deepEqual([login?.kind, login?.from], ["login", "scout"]);
+  if (login) thread.answer(login, null);
+  assert.deepEqual([answers, thread.asks], [[null], []]);
+  thread.leave();
 });

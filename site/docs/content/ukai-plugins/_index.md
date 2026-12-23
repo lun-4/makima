@@ -102,6 +102,8 @@ return plugin.compose {
 
 Only `~/.config/makima/ukai.luau` can grant. An included file cannot, and the daemon never reads a composition from a project. `narrow` goes one step further: here `audit` can watch threads, but not start or prompt one. A misspelled contract or dimension in `narrow` is an error, because it would limit nothing.
 
+A child that a plugin starts with `context:child` or `plugin.connectOptional` gets what its entry has, and no more. If it needs `ukai/spawner` or `ukai/transfer`, or serves a `ukai/` contract, the entry has to declare that itself, so that you see in the composition who decides.
+
 **Grants limit mistakes, not malicious code.** All plugins share one VM in the daemon, and the daemon runs as you. A spawner decides which program runs. Read a plugin before you put it in the folder, as you would with a shell script.
 
 ### Groups, includes and projects
@@ -258,6 +260,6 @@ A transfer policy works the same way. Copies wait while an entry that requires `
 
 - `threads:list` answers with what this daemon last heard. It leaves out the threads of machines that are offline, and names those machines under `missing`.
 - Starting a thread on a machine that is offline, or listing its models, raises an error.
-- When a link comes back, you hear of the questions and approvals that came up in between, and of the threads that finished. You hear only of where a thread stands now: if it went from one approval to another during the outage, you do not hear of the second.
+- When a link comes back, you hear of each thread that now waits for something else than before, and of each one that worked or waited before and is done now. What began and ended during the outage is lost: a second approval right after the first, or a whole turn of a thread that was idle.
 
 `notify:push` goes to every client of this daemon. If there is none, the newest push of each thread waits for the next one, up to 50 in all, and a daemon that stops forgets them.

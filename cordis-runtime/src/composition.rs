@@ -184,6 +184,8 @@ pub struct Resolved<P, C> {
     pub exclusive: bool,
     pub authority: Option<BTreeSet<String>>,
     pub narrowing: BTreeMap<String, Narrowing>,
+    /// Where isolated contracts resolve here, also those that only a child will ask for.
+    pub(crate) realms: Realms,
     pub lineage: Option<String>,
     /// What serves the entry after a force-release, with a declaration of its own.
     pub fallback: Option<Box<Self>>,
@@ -222,6 +224,7 @@ impl<P: PartialEq, C: PartialEq> Resolved<P, C> {
             && self.provides == other.provides
             && self.exclusive == other.exclusive
             && self.authority == other.authority
+            && self.realms == other.realms
     }
 
     /// Whether `other` may run in its place.
@@ -231,7 +234,7 @@ impl<P: PartialEq, C: PartialEq> Resolved<P, C> {
 }
 
 /// Isolated contracts and the realm each one resolves in. Anything else uses the root realm.
-type Realms = BTreeMap<String, Realm>;
+pub(crate) type Realms = BTreeMap<String, Realm>;
 
 #[derive(Clone, Debug, Default)]
 struct Selection {
@@ -576,6 +579,7 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Flattening<'_, P, C> {
             exclusive,
             authority,
             narrowing: place.narrowing.clone(),
+            realms: place.realms.clone(),
             lineage,
             fallback: None,
         };

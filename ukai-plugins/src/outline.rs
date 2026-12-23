@@ -13,7 +13,7 @@ use crate::{
     luau::List,
 };
 
-/// How `allowed_launchers` names makima itself, wherever its program is.
+/// How `allowed_launchers` names the makima that the daemon belongs to, wherever its program is.
 pub const MAKIMA_LAUNCHER: &str = "makima";
 pub const GUARD: Guard = Guard {
     contracts: AUTHORITY,

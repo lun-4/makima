@@ -10,6 +10,8 @@ use crate::clock::Stamp;
 
 const HEX_RADIX: u32 = 16;
 const SHORT_ID_BYTES: usize = 5;
+/// The end of the year 9999. One entry from the end of time would leave no later stamp for anybody.
+pub(crate) const LATEST_WALL_MS: u64 = 253_402_300_799_999;
 
 /// A node's public key.
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -77,10 +79,23 @@ fn from_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Key {
-    Node { node: NodeId },
-    Project { project: String },
-    Copy { project: String, machine: NodeId },
-    Revocation { node: NodeId },
+    Node {
+        node: NodeId,
+    },
+    Project {
+        project: String,
+    },
+    Copy {
+        project: String,
+        machine: NodeId,
+    },
+    Revocation {
+        node: NodeId,
+    },
+    /// The author came in with a ticket of `node`, or found back to the others through it.
+    Anchor {
+        node: NodeId,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -127,6 +142,7 @@ pub enum Body {
         #[serde(default)]
         declined: BTreeSet<NodeId>,
     },
+    Anchor,
     /// The key was removed.
     Tombstone,
 }
@@ -148,10 +164,12 @@ impl Entry {
             (Key::Revocation { node }, Body::Revocation { .. }) if *node == self.author => {
                 Err(EntryError::SelfRevocation)
             }
+            _ if self.stamp.wall_ms > LATEST_WALL_MS => Err(EntryError::FarFuture),
             (Key::Node { .. }, Body::Node(_) | Body::Tombstone)
             | (Key::Project { .. }, Body::Project(_) | Body::Tombstone)
             | (Key::Copy { .. }, Body::Copy(_) | Body::Tombstone)
-            | (Key::Revocation { .. }, Body::Revocation { .. }) => Ok(()),
+            | (Key::Revocation { .. }, Body::Revocation { .. })
+            | (Key::Anchor { .. }, Body::Anchor) => Ok(()),
             _ => Err(EntryError::WrongBody),
         }
     }
@@ -196,6 +214,8 @@ pub enum EntryError {
     BadSignature,
     #[error("a node entry must be introduced by the node that signs it")]
     ForgedIntroduction,
+    #[error("the entry was written thousands of years from now")]
+    FarFuture,
     #[error("a node cannot revoke itself")]
     SelfRevocation,
     #[error("the entry's body does not belong to its key")]

@@ -713,11 +713,21 @@ fn parse_web(value: &str) -> Result<WebAddress, String> {
     Ok(WebAddress(Some(address)))
 }
 
+const LOCAL_HOSTS: [&str; 2] = ["127.0.0.1", "localhost"];
+
 /// A browser gives a page the keys and the network that this needs on https alone, and on the
 /// machine itself.
 fn parse_phone_page(value: &str) -> Result<String, String> {
-    let is_local = value.starts_with("http://127.0.0.1") || value.starts_with("http://localhost");
-    if (value.starts_with("https://") || is_local) && !value.contains(['#', '?']) {
+    let is_safe = match value.split_once("://") {
+        Some(("https", rest)) => !rest.is_empty(),
+        Some(("http", rest)) => {
+            let authority = rest.split('/').next().unwrap_or_default();
+            let (host, port) = authority.split_once(':').unwrap_or((authority, "80"));
+            LOCAL_HOSTS.contains(&host) && port.parse::<u16>().is_ok()
+        }
+        _ => false,
+    };
+    if is_safe && !value.contains(['#', '?']) {
         return Ok(value.to_owned());
     }
     Err(format!(
@@ -826,6 +836,19 @@ mod tests {
     const PROMPT: &str = "hello";
     const PROMPT_EQUALS_ARG: &str = "--prompt=hello";
     const SESSION_ID: &str = "abc";
+
+    #[test_case("https://phone.example/ukai/", true)]
+    #[test_case("http://127.0.0.1:8080/ukai", true)]
+    #[test_case("http://localhost", true)]
+    #[test_case("http://127.0.0.1.evil.example/", false)]
+    #[test_case("http://localhost.evil.example", false)]
+    #[test_case("http://localhost:80@evil.example/", false)]
+    #[test_case("http://phone.example/", false)]
+    #[test_case("https://phone.example/?a", false)]
+    #[test_case("https://", false)]
+    fn the_phone_page_is_on_https_or_on_this_machine(page: &str, accepted: bool) {
+        assert_eq!(parse_phone_page(page).is_ok(), accepted);
+    }
 
     #[test_case("Read", "read")]
     #[test_case("Bash", "bash")]

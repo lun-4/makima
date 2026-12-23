@@ -1,5 +1,3 @@
-import { useSyncExternalStore } from "react";
-
 /** Something that changes, and that the screen follows. Many changes at once are drawn once. */
 export class Store {
   #listeners = new Set<() => void>();
@@ -23,9 +21,4 @@ export class Store {
   };
 
   version = (): number => this.#version;
-}
-
-export function useStore<S extends Store>(store: S): S {
-  useSyncExternalStore(store.subscribe, store.version);
-  return store;
 }

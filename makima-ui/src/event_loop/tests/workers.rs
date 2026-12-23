@@ -95,7 +95,7 @@ fn a_session_of_a_daemon_is_neither_reloaded_nor_deleted() {
         event_loop.sessions[0].app.exit_request = ExitRequest::Reload;
         let id = event_loop.sessions[0].id().to_string();
 
-        assert!(!event_loop.start_reload(0));
+        assert_eq!(event_loop.follow_reload(0), Reload::Refused);
         assert!(ask(event_loop, SessionRequest::Delete { id }).is_err());
 
         assert_eq!(event_loop.sessions[0].app.exit_request, ExitRequest::None);
@@ -117,6 +117,37 @@ fn a_tab_whose_worker_does_not_start_is_refused() {
     });
 }
 
+fn finish_reload(event_loop: &mut EventLoop<'_>, asked: usize) -> Reload {
+    smol::block_on(poll_until(HANG_GUARD, || {
+        let reload = event_loop.follow_reload(asked);
+        (reload != Reload::Starting).then_some(reload)
+    }))
+    .unwrap()
+}
+
+/// The loop draws and reads keys meanwhile, however long a plugin takes to load.
+#[test]
+fn a_reload_does_not_hold_up_the_loop() {
+    with_event_loop(|event_loop| {
+        let start = start_same_worker(&event_loop.ctx);
+        let (go, gate) = flume::bounded::<()>(0);
+        event_loop.start_worker = Arc::new(move |beside| {
+            let _ = gate.recv();
+            start(beside)
+        });
+
+        assert_eq!(event_loop.follow_reload(0), Reload::Starting);
+        assert_eq!(event_loop.follow_reload(0), Reload::Starting);
+        // Another tab needs a worker too, so it starts over.
+        push_blank(event_loop);
+        assert_eq!(event_loop.follow_reload(0), Reload::Starting);
+        drop(go);
+
+        assert_eq!(finish_reload(event_loop, 0), Reload::Ready);
+        assert_eq!(event_loop.reloaded.tabs.len(), 2);
+    });
+}
+
 /// A config that does not load any more leaves the running sessions alone.
 #[test]
 fn a_reload_without_new_workers_keeps_the_old_ones() {
@@ -124,7 +155,7 @@ fn a_reload_without_new_workers_keeps_the_old_ones() {
         event_loop.start_worker = Arc::new(|_| Err(NO_WORKER.into()));
         event_loop.sessions[0].app.exit_request = ExitRequest::Reload;
 
-        assert!(!event_loop.start_reload(0));
+        assert_eq!(finish_reload(event_loop, 0), Reload::Refused);
 
         let app = &event_loop.sessions[0].app;
         assert_eq!(app.exit_request, ExitRequest::None);
@@ -140,7 +171,7 @@ fn a_reload_starts_a_worker_for_every_tab() {
         event_loop.focused = 1;
         let workers = count_workers(event_loop);
 
-        assert!(event_loop.start_reload(1));
+        assert_eq!(finish_reload(event_loop, 1), Reload::Ready);
 
         assert_eq!(workers.len(), 2);
         let ids: Vec<_> = event_loop.sessions.iter().map(SessionRuntime::id).collect();

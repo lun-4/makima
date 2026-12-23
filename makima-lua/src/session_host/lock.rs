@@ -71,18 +71,6 @@ pub fn mark_runtime_lock_lost(runtime: &mut SessionRuntime, deleted: bool) {
     warn!(id = %runtime.id(), deleted, "session lock lost; stopping without saving");
 }
 
-pub fn stop_runtime_after_recovery_failure(runtime: &mut SessionRuntime, error: &str) {
-    runtime.cancel_background_work();
-    runtime.end(SessionEnd::Failed {
-        message: error.to_owned(),
-    });
-    runtime.coordinator.retire();
-    let (manager, root) = runtime.manager_and_root();
-    if let Err(close_error) = manager.close_subtree(root) {
-        warn!(%close_error, "closing runtime after recovery activation failed");
-    }
-}
-
 pub fn apply_heartbeat_completion(
     runtime: &mut SessionRuntime,
     mut completion: HeartbeatCompletion,

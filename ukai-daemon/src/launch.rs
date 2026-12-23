@@ -155,15 +155,15 @@ pub(crate) fn check(
     allowed: &[String],
 ) -> Result<(), SpecError> {
     let program = spec.argv.first().ok_or(SpecError::Empty)?;
-    let launcher = if request.argv.first() == Some(program) {
-        MAKIMA_LAUNCHER.into()
-    } else {
-        Path::new(program)
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
+    let is_allowed = |allowed: &String| {
+        if *allowed == MAKIMA_LAUNCHER {
+            return request.argv.first() == Some(program);
+        }
+        // A path means that very program, and a name the program wherever it is.
+        let is_path = Path::new(allowed).components().nth(1).is_some();
+        allowed == program || (!is_path && Path::new(program).file_name() == Some(allowed.as_ref()))
     };
-    if !allowed.iter().any(|allowed| *allowed == launcher) {
+    if !allowed.iter().any(is_allowed) {
         return Err(SpecError::Launcher(program.clone()));
     }
     let mounts: Vec<PathBuf> = spec
@@ -201,7 +201,9 @@ mod tests {
     }
 
     fn allowed() -> Vec<String> {
-        vec![MAKIMA_LAUNCHER.to_owned(), "bwrap".to_owned()]
+        [MAKIMA_LAUNCHER, "bwrap", "/opt/box/run"]
+            .map(str::to_owned)
+            .to_vec()
     }
 
     fn checked(change: impl FnOnce(&mut LaunchSpec)) -> Result<(), SpecError> {
@@ -218,6 +220,7 @@ mod tests {
     #[test_case(|_| {} ; "native")]
     #[test_case(|spec| spec.argv.insert(0, "bwrap".to_owned()) ; "listed_launcher")]
     #[test_case(|spec| spec.argv.insert(0, "/usr/bin/bwrap".to_owned()) ; "listed_launcher_by_path")]
+    #[test_case(|spec| spec.argv.insert(0, "/opt/box/run".to_owned()) ; "listed_path")]
     #[test_case(|spec| spec.mounts = vec![mount("/home/me")] ; "parent_folder")]
     fn a_spec_that_covers_everything_passes(change: fn(&mut LaunchSpec)) {
         assert_eq!(checked(change), Ok(()));
@@ -226,6 +229,9 @@ mod tests {
     #[test_case(|spec| spec.argv.clear(), SpecError::Empty ; "nothing")]
     #[test_case(|spec| spec.argv.insert(0, "docker".to_owned()), SpecError::Launcher("docker".to_owned()) ; "unknown_launcher")]
     #[test_case(|spec| spec.argv[0] = "/tmp/makima2".to_owned(), SpecError::Launcher("/tmp/makima2".to_owned()) ; "another_program")]
+    #[test_case(|spec| spec.argv[0] = "/tmp/makima".to_owned(), SpecError::Launcher("/tmp/makima".to_owned()) ; "another_makima")]
+    #[test_case(|spec| spec.argv[0] = "makima".to_owned(), SpecError::Launcher("makima".to_owned()) ; "whatever_makima_is_found")]
+    #[test_case(|spec| spec.argv.insert(0, "/tmp/run".to_owned()), SpecError::Launcher("/tmp/run".to_owned()) ; "same_name_as_a_listed_path")]
     #[test_case(|spec| drop(spec.mounts.pop()), SpecError::Mount("/home/me/.config/makima".into()) ; "missing_mount")]
     #[test_case(|spec| spec.mounts = vec![mount("/home/me/a"), mount("/home/me/.config")], SpecError::Mount("/home/me/app".into()) ; "same_prefix_of_a_name")]
     #[test_case(|spec| spec.mounts = vec![mount("/home/me/x/../../you")], SpecError::Mount("/home/me/app".into()) ; "mount_that_leads_elsewhere")]

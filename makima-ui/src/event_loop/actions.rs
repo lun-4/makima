@@ -1,7 +1,9 @@
 use std::path::Path;
 
 use makima_agent::AgentId;
-use makima_lua::{AgentLifecycle, ConfigureChange, KeymapTarget, RewindResult, SaveDefaults};
+use makima_lua::{
+    AgentLifecycle, ConfigureChange, KeymapTarget, RewindResult, SaveDefaults, Unanswered,
+};
 
 use crate::app::shell::ShellEvent;
 use crate::app::{Notice, RESTORE_IN_PROGRESS};
@@ -136,12 +138,14 @@ impl EventLoop<'_> {
                 self.sessions[idx].notifications.reset();
             }
             Action::MoveToBackground { agent } => {
-                let moved = self.sessions[idx].handles.events.move_to_background(agent);
-                let notice = match moved {
-                    Ok(id) => Notice::info(format!("{MOVED_BACKGROUND_PREFIX}{id}")),
-                    Err(error) => Notice::error(error),
-                };
-                self.sessions[idx].app.notify(notice);
+                let runtime = &mut self.sessions[idx];
+                let moved = runtime.handles.events.move_to_background(agent);
+                runtime.app.once_answered(moved, |app, moved| {
+                    app.notify(match moved {
+                        Ok(id) => Notice::info(format!("{MOVED_BACKGROUND_PREFIX}{id}")),
+                        Err(error) => Notice::error(error),
+                    });
+                });
             }
             Action::WakeForInput { agent, submission } => {
                 self.wake_agent(idx, agent, WakeOperation::Input(submission));
@@ -157,13 +161,15 @@ impl EventLoop<'_> {
                 let rt = &mut self.sessions[idx];
                 let result = selected
                     .filter(|input| input.lifecycle == AgentLifecycle::Live)
-                    .ok_or_else(|| CLOSED_TARGET_ERR.to_owned())
+                    .ok_or_else(|| Unanswered::Refused(CLOSED_TARGET_ERR.to_owned()))
                     .and_then(|input| rt.handles.events.begin_rewind(input.agent));
-                rt.app.rewind_pending = false;
-                match result {
-                    Ok(offer) => rt.app.show_rewind(offer),
-                    Err(error) => rt.app.notify(Notice::error(error)),
-                }
+                rt.app.once_answered(result, |app, result| {
+                    app.rewind_pending = false;
+                    match result {
+                        Ok(offer) => app.show_rewind(offer),
+                        Err(error) => app.notify(Notice::error(error)),
+                    }
+                });
             }
             Action::CommitRewind(index) => {
                 let rt = &mut self.sessions[idx];

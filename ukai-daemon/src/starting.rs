@@ -52,6 +52,8 @@ pub(crate) enum StartError {
     TooManyPrompts,
     #[error("{STILL_COPYING}")]
     StillCopying,
+    #[error("{0}. Send a message to try again")]
+    NotCopied(String),
     #[error(transparent)]
     Copy(#[from] CopyError),
     #[error(transparent)]
@@ -577,6 +579,7 @@ impl Starter {
                 None => return Ok(()),
                 Some(ThreadState::Working) => changed.await,
                 Some(_) if self.has_begun(id) => return Ok(()),
+                Some(ThreadState::Failed { reason }) => return Err(StartError::NotCopied(reason)),
                 Some(_) => return Err(StartError::StillCopying),
             }
         }

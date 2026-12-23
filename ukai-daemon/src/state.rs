@@ -2,7 +2,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -32,7 +32,10 @@ pub(crate) struct State {
     pub(crate) node: NodeId,
     pub(crate) name: String,
     pub(crate) now: Now,
+    /// Held only to look or to swap: tasks that nothing may hold up look too.
     directory: Mutex<Directory>,
+    /// Held by whoever changes the directory or who may connect, also while the disk is slow.
+    writing: Mutex<()>,
     /// What this node wrote, for the mesh to spread.
     pub(crate) written: flume::Receiver<Vec<SignedEntry>>,
     write_out: flume::Sender<Vec<SignedEntry>>,
@@ -42,7 +45,7 @@ impl State {
     pub(crate) fn load(store: UkaiStore, name: &str, now: Now) -> Result<Self, StateError> {
         let key = SigningKey::from_bytes(&store.node_key()?);
         let node = NodeId::of(&key);
-        let mut directory = Directory::default();
+        let mut directory = Directory::new(node);
         for text in store.entries()? {
             let stored = serde_json::from_str::<SignedEntry>(&text)
                 .map_err(EntryError::from)
@@ -59,6 +62,7 @@ impl State {
             name: name.to_owned(),
             now,
             directory: Mutex::new(directory),
+            writing: Mutex::default(),
             written,
             write_out,
         };
@@ -70,13 +74,28 @@ impl State {
             };
             state.write(vec![(Key::Node { node }, Body::Node(entry))])?;
         }
+        state.anchor_an_old_directory()?;
         Ok(state)
+    }
+
+    /// A directory from before there were anchors trusts nobody that it came in through. This is
+    /// done once, or whoever turns up later would be trusted at the next start.
+    fn anchor_an_old_directory(&self) -> Result<(), StateError> {
+        if self.store.anchored()? {
+            return Ok(());
+        }
+        let missing = self.directory().missing_anchors();
+        let entries = missing
+            .into_iter()
+            .map(|node| (Key::Anchor { node }, Body::Anchor));
+        self.write(entries.collect())?;
+        Ok(self.store.set_anchored()?)
     }
 
     pub(crate) fn directory(&self) -> MutexGuard<'_, Directory> {
         self.directory
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// This node's secret key, which is also its network identity.
@@ -84,41 +103,81 @@ impl State {
         self.key.to_bytes()
     }
 
+    /// Changes the directory. Nobody sees a change that is not on the disk, and nobody waits for
+    /// the disk to see what was before.
+    fn change<T>(
+        &self,
+        change: impl FnOnce(&mut Directory) -> Result<(Vec<SignedEntry>, T), StateError>,
+    ) -> Result<(Vec<SignedEntry>, T), StateError> {
+        let _writing = self.writing();
+        let mut next = self.directory().clone();
+        let (signed, result) = change(&mut next)?;
+        if !signed.is_empty() {
+            self.keep(&signed)?;
+            *self.directory() = next.clone();
+            self.forget_devices(&next)?;
+        }
+        Ok((signed, result))
+    }
+
+    fn writing(&self) -> MutexGuard<'_, ()> {
+        self.writing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Signs and stores entries together.
     pub(crate) fn write(&self, entries: Vec<(Key, Body)>) -> Result<(), StateError> {
-        let mut directory = self.directory();
         let now = (self.now)();
-        let signed = entries
-            .into_iter()
-            .map(|(key, body)| directory.write(key, body, &self.key, now))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.keep(&signed)?;
+        let (signed, ()) = self.change(|directory| {
+            let signed = entries
+                .into_iter()
+                .map(|(key, body)| directory.write(key, body, &self.key, now))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((signed, ()))
+        })?;
         let _ = self.write_out.send(signed);
         Ok(())
+    }
+
+    /// Trusts a node whose ticket this one used, for good.
+    pub(crate) fn anchor(&self, node: NodeId) -> Result<(), StateError> {
+        if self.directory().is_anchored_to(node) {
+            return Ok(());
+        }
+        self.write(vec![(Key::Anchor { node }, Body::Anchor)])
     }
 
     /// Takes entries from a peer and returns the ones that were news. A forged one is dropped and
     /// the others still count.
     pub(crate) fn accept(&self, entries: Vec<SignedEntry>) -> Result<Vec<SignedEntry>, StateError> {
-        let mut directory = self.directory();
-        let mut news = Vec::new();
-        for entry in entries {
-            match directory.accept(entry.clone()) {
-                Ok(true) => news.push(entry),
-                Ok(false) => {}
-                Err(error) => tracing::warn!(%error, "directory entry from a peer refused"),
+        let now = (self.now)();
+        let (_, (news, own)) = self.change(|directory| {
+            let before = directory.clone();
+            let mut news = Vec::new();
+            for entry in entries {
+                match directory.accept(entry.clone()) {
+                    Ok(true) => news.push(entry),
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!(%error, "directory entry from a peer refused"),
+                }
             }
+            let mut own = Vec::new();
+            if let Some(node) = directory.way_back(&before) {
+                tracing::info!(%node, "whoever let this machine in was revoked, going on with another");
+                own.push(directory.write(Key::Anchor { node }, Body::Anchor, &self.key, now)?);
+            }
+            let stored = news.iter().chain(&own).cloned().collect();
+            Ok((stored, (news, own)))
+        })?;
+        if !own.is_empty() {
+            let _ = self.write_out.send(own);
         }
-        self.keep(&news)?;
-        self.forget_revoked_devices(&directory)?;
         Ok(news)
     }
 
     pub(crate) fn revoke(&self, node: NodeId, choices: &Choices) -> Result<(), StateError> {
-        let mut directory = self.directory();
-        let signed = directory.revoke(node, choices, &self.key, (self.now)())?;
-        self.keep(&signed)?;
-        self.forget_revoked_devices(&directory)?;
+        let now = (self.now)();
+        let (signed, ()) =
+            self.change(|directory| Ok((directory.revoke(node, choices, &self.key, now)?, ())))?;
         let _ = self.write_out.send(signed);
         Ok(())
     }
@@ -203,8 +262,15 @@ impl State {
     }
 
     /// Lets a device say hello without being a node on the network.
-    pub(crate) fn add_device_token(&self, token: &str, node: NodeId) -> Result<(), StateError> {
-        Ok(self.store.add_device_token(token, &node.to_string())?)
+    /// `false` when it was revoked meanwhile.
+    pub(crate) fn add_device_token(&self, token: &str, node: NodeId) -> Result<bool, StateError> {
+        // A revocation takes the tokens away, before this or after it.
+        let _writing = self.writing();
+        if !self.directory().trusts(node) {
+            return Ok(false);
+        }
+        self.store.add_device_token(token, &node.to_string())?;
+        Ok(true)
     }
 
     /// Every browser of this machine has to log in again.
@@ -236,7 +302,8 @@ impl State {
         Ok(self.store.put_entries(&rows)?)
     }
 
-    fn forget_revoked_devices(&self, directory: &Directory) -> Result<(), StateError> {
+    /// Takes the tokens of devices away that were revoked.
+    fn forget_devices(&self, directory: &Directory) -> Result<(), StateError> {
         for node in directory.revoked() {
             self.store.revoke_device_tokens(&node.to_string())?;
         }
@@ -250,4 +317,87 @@ pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use super::*;
+
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+
+    fn key(name: &str) -> Key {
+        Key::Project {
+            project: name.to_owned(),
+        }
+    }
+
+    /// The daemon's tasks look at the directory, and one that waits holds all of them up.
+    #[test]
+    fn whoever_looks_does_not_wait_for_the_disk() {
+        let root = tempfile::tempdir().unwrap();
+        let store = UkaiStore::open(root.path()).unwrap();
+        let before_write = Arc::clone(&store.before_write);
+        let state = Arc::new(State::load(store, "desk", Arc::new(|| 1)).unwrap());
+        let node = state.node;
+        let (reached, at_the_disk) = flume::bounded(1);
+        let (go_on, goes_on) = flume::bounded::<()>(0);
+        *before_write.lock().unwrap() = Some(Box::new(move || {
+            reached.send(()).unwrap();
+            let _ = goes_on.recv();
+        }));
+        let writing = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || state.write(vec![(key("p"), Body::Tombstone)]).unwrap())
+        };
+        at_the_disk.recv_timeout(PATIENCE).unwrap();
+        let (looked, looks) = flume::bounded(1);
+        let looking = Arc::clone(&state);
+        let looker = thread::spawn(move || {
+            let directory = looking.directory();
+            looked
+                .send((directory.trusts(node), directory.digest().len()))
+                .unwrap();
+        });
+        let before = looks.recv_timeout(PATIENCE);
+        drop(go_on);
+        writing.join().unwrap();
+        looker.join().unwrap();
+        // Only what this node says about itself: the change is not on the disk.
+        assert_eq!(before, Ok((true, 1)));
+        assert_eq!(state.directory().digest().len(), 2);
+    }
+
+    #[test]
+    fn an_old_directory_is_anchored_once() {
+        let root = tempfile::tempdir().unwrap();
+        let now: Now = Arc::new(|| 1);
+        let load = || {
+            State::load(
+                UkaiStore::open(root.path()).unwrap(),
+                "laptop",
+                Arc::clone(&now),
+            )
+        };
+        let issuer = SigningKey::from_bytes(&[7; 32]);
+        let state = load().unwrap();
+        let mut other = Directory::new(NodeId::of(&issuer));
+        let entry = Node {
+            name: "laptop".to_owned(),
+            introduced_by: NodeId::of(&issuer),
+            client_only: false,
+        };
+        let node = Key::Node { node: state.node };
+        let entry = other.write(node, Body::Node(entry), &issuer, 1).unwrap();
+        state.accept(vec![entry]).unwrap();
+        drop(state);
+        // Whoever claims now to have let this machine in is too late.
+        assert!(!load().unwrap().directory().trusts(NodeId::of(&issuer)));
+
+        let state = load().unwrap();
+        state.store.forget_anchored().unwrap();
+        drop(state);
+        assert!(load().unwrap().directory().trusts(NodeId::of(&issuer)));
+    }
 }

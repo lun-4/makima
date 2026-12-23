@@ -54,7 +54,7 @@ pub fn generate() -> String {
     }
     doc_line!(
         out,
-        "\n`workers` has one setting, `allowed_launchers`: the programs that a spawner may start workers with. `makima` stands for makima itself, and is all that is allowed by default.\n\nThe built-in entries other than `spawner` can be configured, not replaced or disabled."
+        "\n`workers` has one setting, `allowed_launchers`: the programs that a spawner may start workers with. `makima` stands for this very makima, and is all that is allowed by default. A path allows that one program, and a name like `bwrap` allows a program of that name wherever it is.\n\nThe built-in entries other than `spawner` can be configured, not replaced or disabled."
     );
     for (id, settings) in described {
         doc_line!(out, "\n### Settings of `{id}`\n\n```luau\n{settings}\n```");

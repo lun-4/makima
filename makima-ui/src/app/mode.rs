@@ -116,8 +116,9 @@ impl App {
         }
         if matches!(trigger, PlanTrigger::InteractivePrompt)
             && self.state.plan.is_ready()
-            && let Some(path) = self.state.plan.path()
-            && let Err(error) = self.change_plan(self.chats[0].agent_id, path, PlanChange::Reopened)
+            && let Some(path) = self.state.plan.path().map(Path::to_path_buf)
+            && let Err(error) =
+                self.change_plan(self.chats[0].agent_id, &path, PlanChange::Reopened)
         {
             self.notify(Notice::error(error));
             return;

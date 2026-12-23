@@ -9,8 +9,9 @@ use makima_protocol::rpc::RequestId;
 use serde::de::DeserializeOwned;
 use test_case::test_case;
 use ukai_client::{Client as Ukai, ClientError, answer_session};
+use ukai_net::test_support::TestRelay;
 use ukai_protocol::{
-    Ask, CONFIRM_CODE, CopyInfo, CopyPlan, Enrolled, Event, Hello, Message, ModelInfo,
+    Ask, CONFIRM_CODE, CopyInfo, CopyPlan, Enrolled, Event, Hello, Invitation, Message, ModelInfo,
     NewThread as New, NodeInfo, PRIMARY_OFFLINE_CODE, PROTOCOL_VERSION as UKAI_VERSION, Placement,
     ProjectInfo, Push, Records, Refusal, Remedy, Request, Route, StartedThread, ThreadInfo as Info,
     ThreadState as State,
@@ -26,6 +27,8 @@ mod tui;
 #[path = "web.rs"]
 mod web;
 
+/// How long it takes to notice that a node is gone, see `SILENCE_LIMIT_MS` in ukai-net.
+const SILENCE: Duration = Duration::from_secs(15);
 const TABLET: &str = "tablet";
 const QUESTION_TEXT: &str = "Which one?";
 
@@ -423,6 +426,60 @@ fn copy_and_run() {
     assert_eq!(Path::new(&thread.cwd), desk.home.place.project());
     desk.stop();
     laptop.stop();
+}
+
+/// The program itself, with folders and addresses that the user chose.
+#[test]
+fn a_daemon_does_what_its_flags_say() {
+    const PAGE: &str = "https://phone.example/ukai/";
+    let mut desk = Machine::new();
+    let project = desk.add_project("app");
+    let home = Home::new();
+    let (projects, relay) = (home.place.0.join("my copies"), TestRelay::start());
+    let mut daemon = home
+        .command()
+        .args(["daemon", "--listen=127.0.0.1:0", "--web=off"])
+        .args(["--no-discovery", "--no-local-discovery", "--relay"])
+        .arg(relay.url())
+        .arg("--phone-page")
+        .arg(PAGE)
+        .arg("--projects-dir")
+        .arg(&projects)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(daemon.stderr.take().unwrap()).lines();
+    assert!(said.any(|line| line.unwrap().contains("ready")));
+    // Whatever else it says must not fill the pipe.
+    let reads = thread::spawn(move || said.for_each(drop));
+    let mut client = connect(&home.place, "test");
+
+    let invitation: Invitation = client.request(&Request::InvitePhone {}).unwrap();
+    let url = invitation.url.unwrap();
+    assert!(url.starts_with(&format!("{PAGE}#")), "{url}");
+
+    let ticket: String = desk.ask(&Request::CreateTicket {});
+    let _: Enrolled = client.request(&Request::Enroll { ticket }).unwrap();
+    poll_until("the project", || {
+        let known: Vec<ProjectInfo> = client.request(&Request::ListProjects {}).unwrap();
+        !known.is_empty()
+    });
+    let thread = Box::new(New {
+        prompt: Some(PROMPT.to_owned()),
+        project: Some(project.id),
+        ..on(&client.welcome.node)
+    });
+    let _: StartedThread = client.request(&Request::StartThread { thread }).unwrap();
+    home.provider.next_turn().finish(ANSWER);
+    let known: Vec<ProjectInfo> = client.request(&Request::ListProjects {}).unwrap();
+    let copy = Path::new(&known[0].copies[0].place.path);
+    assert!(copy.starts_with(&projects), "{}", copy.display());
+
+    drop(client);
+    signal(daemon.id(), libc::SIGTERM);
+    assert!(daemon.wait().unwrap().success());
+    reads.join().unwrap();
+    desk.stop();
 }
 
 #[test]
@@ -1074,11 +1131,8 @@ fn revoke_ends_open_channels() {
     let revoked = Instant::now();
     far.wait_lost();
     desk.wait_state(&id, "the channel to end", |thread| thread.attached == 0);
-    assert!(
-        revoked.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        revoked.elapsed()
-    );
+    // Cut off, and not only given up on once it was silent for too long.
+    assert!(revoked.elapsed() < SILENCE, "{:?}", revoked.elapsed());
     let over = loop {
         if let Err(over) = device.next_event() {
             break over;
@@ -1393,6 +1447,9 @@ fn a_thread_whose_copy_failed_tries_again_with_the_next_message() {
     laptop.wait_state(&started.thread, "the copy to fail", |thread| {
         matches!(thread.state, State::Failed { .. })
     });
+    let opened = connect(&laptop.home.place, "early").open(&laptop.node, &started.thread);
+    let refused = opened.err().unwrap().to_string();
+    assert!(refused.contains("Send a message to try again"), "{refused}");
     fs::remove_file(&root).unwrap();
     laptop.ask::<Value>(&Request::PromptThread {
         machine: laptop.node.clone(),

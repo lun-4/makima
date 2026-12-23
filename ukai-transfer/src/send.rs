@@ -4,7 +4,7 @@ use std::{
     ffi::{OsStr, OsString},
     fmt::Display,
     fs::{self, File, Metadata},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
@@ -24,6 +24,9 @@ pub(crate) const MAX_RESTARTS: usize = 3;
 /// How tar names the project folder itself.
 pub(crate) const ROOT_ENTRY: &str = ".";
 const LINK_MODE: u32 = 0o777;
+/// Files up to this size are read as a whole before they are sent.
+const MOST_HELD_BYTES: u64 = 16 << 20;
+const STEADY_TRIES: usize = 5;
 /// Longer targets do not fit the header and get an entry of their own.
 const SHORT_TARGET_BYTES: usize = 100;
 
@@ -238,9 +241,18 @@ fn append_file(
     full: &Path,
     path: &Path,
 ) -> Result<Appended, SendError> {
-    let file = read_or_gone!(full, File::open(full));
+    let mut file = read_or_gone!(full, File::open(full));
     let metadata = read_or_gone!(full, file.metadata());
     let size = metadata.len();
+    if size <= MOST_HELD_BYTES {
+        let look = |file: &File| Ok((file.metadata()?.len(), file.metadata()?.modified()?));
+        let bytes = read_or_gone!(full, read_steady(&mut file, look));
+        let mut header = header(EntryType::Regular, mode(&metadata), bytes.len() as u64);
+        archive
+            .append_data(&mut header, path, bytes.as_slice())
+            .map_err(SendError::Peer)?;
+        return Ok(Appended::Sent(bytes.len() as u64));
+    }
     let mut header = header(EntryType::Regular, mode(&metadata), size);
     let mut contents = Contents {
         file,
@@ -256,6 +268,25 @@ fn append_file(
             }
             Some(failure) => Err(SendError::read(full, failure)),
         },
+    }
+}
+
+/// Reads a file so that it is not half of what it was and half of what it is: somebody may write
+/// it right now. One that never holds still, such as a log, is read as it is after a few tries.
+fn read_steady<F: Read + Seek, S: PartialEq>(
+    file: &mut F,
+    look: impl Fn(&F) -> io::Result<S>,
+) -> io::Result<Vec<u8>> {
+    let mut tries = 1;
+    loop {
+        let before = look(file)?;
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        if before == look(file)? || tries == STEADY_TRIES {
+            return Ok(bytes);
+        }
+        tries += 1;
     }
 }
 
@@ -312,5 +343,66 @@ fn mode(metadata: &Metadata) -> u32 {
         DIR_MODE
     } else {
         FILE_MODE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    /// Somebody writes over the file while it is read, `changes` times.
+    struct Written {
+        halves: [&'static [u8]; 2],
+        changes: usize,
+        at: usize,
+    }
+
+    impl Read for Written {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let Some(half) = self.halves.get(self.at).copied() else {
+                return Ok(0);
+            };
+            buffer[..half.len()].copy_from_slice(half);
+            self.at += 1;
+            if self.at == 1 && self.changes > 0 {
+                self.changes -= 1;
+                self.halves = [b"new ", b"new "];
+            }
+            Ok(half.len())
+        }
+    }
+
+    impl Seek for Written {
+        fn seek(&mut self, _: io::SeekFrom) -> io::Result<u64> {
+            self.at = 0;
+            Ok(0)
+        }
+    }
+
+    fn sent(changes: usize) -> (Vec<u8>, usize) {
+        let looks = Cell::new(0);
+        let mut file = Written {
+            halves: [b"old ", b"old "],
+            changes,
+            at: 0,
+        };
+        let bytes = read_steady(&mut file, |file| {
+            looks.set(looks.get() + 1);
+            Ok(file.changes)
+        });
+        (bytes.unwrap(), looks.get() / 2)
+    }
+
+    #[test]
+    fn a_file_that_is_written_meanwhile_is_read_again() {
+        assert_eq!(sent(0), (b"old old ".to_vec(), 1));
+        assert_eq!(sent(1), (b"new new ".to_vec(), 2));
+    }
+
+    #[test]
+    fn a_file_that_never_holds_still_is_sent_all_the_same() {
+        assert_eq!(sent(usize::MAX).1, STEADY_TRIES);
     }
 }

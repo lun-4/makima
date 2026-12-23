@@ -4,6 +4,7 @@
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[cfg(debug_assertions)]
 use makima_agent::AgentEvent;
@@ -34,6 +35,7 @@ use super::convert::wire_appearance;
 #[cfg(debug_assertions)]
 use super::files::FileWalks;
 use super::host::OpenSaves;
+use super::patience::{PATIENCE, Unanswered, wait};
 use super::session::{SessionClient, Subscribing};
 use super::session_call::SessionCall;
 use super::splash::{SplashCall, SplashFeed};
@@ -56,9 +58,11 @@ use crate::{
 
 static NEXT_SUBSCRIPTION: AtomicU64 = AtomicU64::new(1);
 static NEXT_SPLASH: AtomicU64 = AtomicU64::new(1);
+#[cfg(debug_assertions)]
+const DIRECT_PATIENCE: Duration = Duration::from_secs(60);
 
-/// The frontend's end of a plugin host. Calls return at once; the three that
-/// answer a value say how they wait for it.
+/// The frontend's end of a plugin host. Calls return at once, and
+/// one that answers a value waits for [`PATIENCE`] at most.
 #[derive(Clone)]
 pub struct LuaPort {
     route: Route,
@@ -425,24 +429,46 @@ impl LuaPort {
     }
 
     /// `@`-completion candidates from every registered source; empty when no
-    /// host is connected. Blocks until the host answers or is gone.
-    pub fn collect_completion_items(&self, ctx: &CompletionCtx) -> Vec<ItemSpec> {
+    /// host is connected.
+    pub fn collect_completion_items(
+        &self,
+        ctx: &CompletionCtx,
+    ) -> Result<Vec<ItemSpec>, Unanswered<Vec<ItemSpec>>> {
         let ctx = ctx.clone();
-        self.request(|reply| HostRequest::Completions { ctx, reply })
-            .and_then(|answer| answer.recv().ok())
-            .unwrap_or_default()
+        match self.request(|reply| HostRequest::Completions { ctx, reply }) {
+            Some(answer) => wait(answer, self.patience(), Ok, || Ok(Vec::new())),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Rewrites a finished prompt by its registered `@prefix:value`
     /// expanders. Without a host the text passes through unchanged, so plain
-    /// prompts still submit. Blocks until the host answers or is gone.
-    pub fn expand_references(&self, text: &str) -> Result<String, String> {
-        self.request(|reply| HostRequest::Expand {
-            text: text.to_owned(),
+    /// prompts still submit.
+    pub fn expand_references(&self, text: &str) -> Result<String, Unanswered<String>> {
+        let text = text.to_owned();
+        let answer = self.request(|reply| HostRequest::Expand {
+            text: text.clone(),
             reply,
-        })
-        .and_then(|answer| answer.recv().ok())
-        .unwrap_or_else(|| Ok(text.to_owned()))
+        });
+        match answer {
+            Some(answer) => wait(
+                answer,
+                self.patience(),
+                |expanded| expanded,
+                move || Ok(text.clone()),
+            ),
+            None => Ok(text),
+        }
+    }
+
+    /// How long the caller waits, which draws. Only a test's host is
+    /// on another thread of this process.
+    fn patience(&self) -> Duration {
+        match &self.route {
+            Route::Wire(_) => PATIENCE,
+            #[cfg(debug_assertions)]
+            Route::Direct { .. } => DIRECT_PATIENCE,
+        }
     }
 
     /// Asks {label}'s policy for the label of {ctx} without waiting: the

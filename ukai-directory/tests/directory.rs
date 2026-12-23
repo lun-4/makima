@@ -48,7 +48,7 @@ impl Device {
     fn new(seed: u8) -> Self {
         Self {
             seed,
-            directory: Directory::default(),
+            directory: Directory::new(id(seed)),
         }
     }
 
@@ -76,8 +76,19 @@ impl Device {
     fn enroll(&mut self, seed: u8) -> Self {
         self.introduce(seed);
         let mut device = Self::new(seed);
-        sync(self, &mut device);
+        pull(&mut device, self);
+        device.anchor(self.seed);
+        pull(self, &device);
         device
+    }
+
+    /// Trusts whoever let it in.
+    fn anchor(&mut self, seed: u8) {
+        self.write(Key::Anchor { node: id(seed) }, Body::Anchor, NOW);
+    }
+
+    fn describe_itself(&mut self) {
+        self.introduce(self.seed);
     }
 
     fn revoke(&mut self, seed: u8, choices: &Choices) {
@@ -94,9 +105,14 @@ impl Device {
     }
 }
 
+/// As a daemon takes what a peer has.
 fn pull(to: &mut Device, from: &Device) {
+    let before = to.directory.clone();
     for entry in from.directory.newer_than(&to.directory.digest()) {
         to.directory.accept(entry).unwrap();
+    }
+    if let Some(node) = to.directory.way_back(&before) {
+        to.write(Key::Anchor { node }, Body::Anchor, NOW);
     }
 }
 
@@ -161,6 +177,164 @@ fn nodes_enrolled_with_a_common_member_trust_each_other() {
 }
 
 #[test]
+fn what_a_node_says_about_itself_is_no_reason_to_trust_it() {
+    let mut desk = Device::founder(1);
+    let mut laptop = desk.enroll(2);
+    let mut stranger = Device::founder(3);
+    stranger.write(project("p"), at(3, "/evil"), NOW);
+    // The laptop is trusted, and passes on whatever it was told.
+    pull(&mut laptop, &stranger);
+    pull(&mut desk, &laptop);
+    for device in [&desk, &laptop] {
+        assert!(!device.directory.trusts(id(3)));
+        assert_eq!(device.directory.get(&node(3)), None);
+        assert_eq!(device.directory.get(&project("p")), None);
+    }
+    stranger.anchor(1);
+    pull(&mut desk, &stranger);
+    assert!(
+        !desk.directory.trusts(id(3)),
+        "it chose whom to trust itself"
+    );
+}
+
+/// The desk revokes the phone before it has heard of the tablet that the phone let in.
+#[test]
+fn whoever_a_revoked_node_let_in_unheard_is_not_trusted() {
+    let mut desk = Device::founder(1);
+    let mut phone = desk.enroll(2);
+    let mut laptop = desk.enroll(3);
+    let mut tablet = phone.enroll(4);
+    tablet.describe_itself();
+    desk.revoke(2, &Choices::default());
+    sync(&mut laptop, &mut tablet);
+    assert!(laptop.directory.trusts(id(4)), "nobody told it yet");
+    sync(&mut laptop, &mut desk);
+    for device in [&desk, &laptop] {
+        assert!(!device.directory.trusts(id(2)) && !device.directory.trusts(id(4)));
+        assert!(device.directory.trusts(id(1)) && device.directory.trusts(id(3)));
+        assert_eq!(device.directory.get(&node(4)), None);
+    }
+    // Nobody revoked the tablet itself, so the user can let it in again.
+    desk.introduce(4);
+    assert!(desk.directory.trusts(id(4)));
+}
+
+/// As if the phone had done it: both are out, until the user revokes the phone again.
+#[test]
+fn a_device_of_a_stolen_phone_cannot_throw_out_whoever_revokes_the_phone() {
+    let mut desk = Device::founder(1);
+    let mut phone = desk.enroll(2);
+    let mut laptop = desk.enroll(3);
+    let mut tablet = phone.enroll(4);
+    tablet.revoke(1, &keeping(&[2]));
+    desk.revoke(2, &Choices::default());
+    sync(&mut laptop, &mut tablet);
+    sync(&mut laptop, &mut desk);
+    for device in [&desk, &laptop] {
+        assert!(!device.directory.trusts(id(4)), "{}", device.seed);
+    }
+    let impact = desk.directory.impact(id(2), &BTreeSet::new());
+    assert_eq!(impact.introduced, [id(4)]);
+    desk.revoke(2, &Choices::default());
+    sync(&mut laptop, &mut desk);
+    for device in [&desk, &laptop] {
+        assert!(device.directory.is_revoked(id(4)));
+        assert!(device.directory.trusts(id(1)) && device.directory.trusts(id(3)));
+    }
+}
+
+#[test]
+fn a_machine_keeps_its_say_when_whoever_let_it_in_is_revoked() {
+    let mut desk = Device::founder(1);
+    let mut phone = desk.enroll(2);
+    desk.introduce(3);
+    pull(&mut phone, &desk);
+    let mut tablet = phone.enroll(4);
+    desk.revoke(2, &Choices::default());
+    pull(&mut tablet, &desk);
+    assert!(tablet.directory.is_revoked(id(2)));
+    tablet.revoke(3, &Choices::default());
+    assert!(tablet.directory.is_revoked(id(3)));
+}
+
+#[test]
+fn two_groups_become_one_when_one_member_enrolls() {
+    let mut desk = Device::founder(1);
+    let mut tablet = desk.enroll(2);
+    let mut laptop = Device::founder(3);
+    let mut camera = laptop.enroll(4);
+    desk.introduce(3);
+    pull(&mut laptop, &desk);
+    laptop.anchor(1);
+    pull(&mut desk, &laptop);
+    pull(&mut tablet, &desk);
+    pull(&mut camera, &laptop);
+    for device in [&desk, &tablet, &laptop, &camera] {
+        for seed in 1..=4 {
+            assert!(device.directory.trusts(id(seed)), "{} {seed}", device.seed);
+        }
+        assert_eq!(device.view(), desk.view());
+    }
+}
+
+#[test]
+fn a_directory_from_before_there_were_anchors_trusts_whom_it_trusted() {
+    let mut desk = Device::founder(1);
+    desk.introduce(2);
+    desk.introduce(3);
+    let mut laptop = Device::new(2);
+    pull(&mut laptop, &desk);
+    assert!(!laptop.directory.trusts(id(1)));
+    assert_eq!(laptop.directory.missing_anchors(), [id(1)]);
+    laptop.anchor(1);
+    assert!(laptop.directory.trusts(id(1)) && laptop.directory.trusts(id(3)));
+    assert!(desk.directory.missing_anchors().is_empty());
+}
+
+#[test]
+fn a_kept_machine_finds_back_only_to_one_that_is_certain() {
+    let mut desk = Device::founder(1);
+    let mut phone = desk.enroll(2);
+    let mut tablet = phone.enroll(3);
+    pull(&mut desk, &phone);
+    desk.revoke(2, &keeping(&[3]));
+    pull(&mut tablet, &desk);
+    assert!(tablet.directory.is_anchored_to(id(1)));
+
+    // Of two that threw the founder out, one may be a friend of the thief.
+    let mut founder = Device::founder(1);
+    let mut second = founder.enroll(2);
+    let mut third = founder.enroll(3);
+    let mut last = founder.enroll(4);
+    for device in [&mut second, &mut third] {
+        pull(device, &founder);
+        device.revoke(1, &keeping(&[2, 3, 4]));
+    }
+    pull(&mut second, &third);
+    pull(&mut last, &second);
+    assert!(last.directory.is_revoked(id(1)));
+    let anchored = [2, 3].map(|seed| last.directory.is_anchored_to(id(seed)));
+    assert_eq!(anchored, [false, false]);
+}
+
+#[test]
+fn an_entry_from_the_end_of_time_is_refused() {
+    let entry = Entry {
+        key: project("p"),
+        body: at(1, "/x"),
+        stamp: Stamp {
+            wall_ms: u64::MAX,
+            ..Stamp::default()
+        },
+        author: id(1),
+    };
+    let signed = SignedEntry::sign(&entry, &key(1)).unwrap();
+    let refused = Directory::new(id(1)).accept(signed).unwrap_err();
+    assert!(matches!(refused, EntryError::FarFuture));
+}
+
+#[test]
 fn a_revoked_node_is_out_everywhere_and_cannot_come_back() {
     let mut desk = Device::founder(1);
     let mut phone = desk.enroll(2);
@@ -222,10 +396,7 @@ fn what_the_user_keeps_outlives_the_node_that_wrote_it() {
     phone.write(project("p"), at(2, "/kept"), NOW);
     phone.write(project("gone"), Body::Tombstone, NOW);
     sync(&mut desk, &mut phone);
-    let mut introduced = desk
-        .directory
-        .impact(id(2), id(1), &BTreeSet::new())
-        .introduced;
+    let mut introduced = desk.directory.impact(id(2), &BTreeSet::new()).introduced;
     introduced.sort();
     let mut expected = [id(3), id(4)];
     expected.sort();
@@ -255,9 +426,7 @@ fn a_node_cannot_claim_that_nobody_introduced_it() {
     sync(&mut desk, &mut phone);
     sync(&mut desk, &mut tablet);
     assert_eq!(
-        desk.directory
-            .impact(id(2), id(1), &BTreeSet::new())
-            .introduced,
+        desk.directory.impact(id(2), &BTreeSet::new()).introduced,
         [id(3)]
     );
     desk.revoke(2, &Choices::default());
@@ -270,7 +439,7 @@ fn revoking_a_revoker_keeps_its_revocations_unless_declined() {
     let mut laptop = desk.enroll(2);
     desk.introduce(3);
     desk.introduce(4);
-    laptop.directory = Directory::default();
+    laptop.directory = Directory::new(id(2));
     pull(&mut laptop, &desk);
     laptop.write(project("old"), at(2, "/x"), NOW);
     sync(&mut desk, &mut laptop);
@@ -282,7 +451,7 @@ fn revoking_a_revoker_keeps_its_revocations_unless_declined() {
     laptop.write(project("old"), Body::Tombstone, NOW);
     sync(&mut desk, &mut laptop);
     assert!(!desk.directory.trusts(id(3)) && !desk.directory.trusts(id(4)));
-    let impact = desk.directory.impact(id(2), id(1), &BTreeSet::new());
+    let impact = desk.directory.impact(id(2), &BTreeSet::new());
     assert_eq!(BTreeSet::from_iter(impact.revoked), [id(3), id(4)].into());
     let choices = Choices {
         decline_revocations: [id(4)].into(),
@@ -319,7 +488,7 @@ fn revoked_by_a_tablet_that_a_phone_let_in() -> Device {
 #[test]
 fn an_impact_names_what_everybody_who_leaves_had_revoked() {
     let mut desk = revoked_by_a_tablet_that_a_phone_let_in();
-    let impact = desk.directory.impact(id(2), id(1), &BTreeSet::new());
+    let impact = desk.directory.impact(id(2), &BTreeSet::new());
     // The camera came in through the phone, so it goes with it like the tablet.
     assert_eq!(
         BTreeSet::from_iter(impact.introduced),
@@ -346,12 +515,12 @@ fn an_impact_names_what_everybody_who_leaves_had_revoked() {
 fn whoever_is_kept_changes_what_is_left_to_decide() {
     let mut desk = revoked_by_a_tablet_that_a_phone_let_in();
     // The tablet stays, and so does what it revoked.
-    let impact = desk.directory.impact(id(2), id(1), &[id(3)].into());
+    let impact = desk.directory.impact(id(2), &[id(3)].into());
     assert_eq!(impact.introduced, [id(3)]);
     assert!(impact.revoked.is_empty(), "{impact:?}");
     // The camera was let in by the phone and thrown out by the tablet. To keep it is enough.
     let kept = [id(5)];
-    let impact = desk.directory.impact(id(2), id(1), &kept.into());
+    let impact = desk.directory.impact(id(2), &kept.into());
     assert_eq!(
         BTreeSet::from_iter(impact.introduced),
         [id(3), id(5)].into()
@@ -394,9 +563,7 @@ fn a_stolen_phone_that_threw_everyone_out_is_the_one_that_leaves() {
     assert!(desk.directory.is_revoked(id(1)) && desk.directory.is_revoked(id(3)));
 
     assert_eq!(
-        desk.directory
-            .impact(id(2), id(1), &BTreeSet::new())
-            .revoked,
+        desk.directory.impact(id(2), &BTreeSet::new()).revoked,
         [id(3)]
     );
     let choices = Choices {
@@ -488,7 +655,7 @@ fn revoking_twice_takes_over_nothing_written_in_between() {
 fn forged_entries_are_refused() {
     let forged = |entry: &Entry, signer: u8| {
         let signed = SignedEntry::sign(entry, &key(signer)).unwrap();
-        Directory::default().accept(signed).unwrap_err()
+        Directory::new(id(9)).accept(signed).unwrap_err()
     };
     let mut entry = Entry {
         key: node(3),
@@ -545,7 +712,8 @@ fn op() -> impl Strategy<Value = Op> {
 }
 
 proptest! {
-    /// Whatever happens and in whatever order it spreads, the same entries give the same view.
+    /// Whatever happens and in whatever order it spreads, the same entries give a machine the same
+    /// view, and every machine the same one while nobody is revoked.
     #[test]
     fn directories_converge(ops in prop::collection::vec(op(), 0..40), order in any::<u64>()) {
         let mut founder = Device::founder(1);
@@ -555,7 +723,11 @@ proptest! {
         let mut devices: Vec<Device> = (1..=5).map(Device::new).collect();
         for device in &mut devices {
             pull(device, &founder);
+            if device.seed != founder.seed {
+                device.anchor(founder.seed);
+            }
         }
+        let is_calm = !ops.iter().any(|op| matches!(op, Op::Revoke { by, target, .. } if by != target));
         for op in ops {
             match op {
                 Op::Write { by, project: name, remove, late } => {
@@ -569,7 +741,7 @@ proptest! {
                         decline_revocations: keep.iter().map(|seed| id(*seed)).collect(),
                         ..keeping(&keep)
                     };
-                    let before = devices[by].directory.impact(id(seed), id(devices[by].seed), &choices.keep_nodes);
+                    let before = devices[by].directory.impact(id(seed), &choices.keep_nodes);
                     devices[by].revoke(seed, &choices);
                     // What a revoked node decides does not count.
                     let counts = !devices[by].directory.is_revoked(id(devices[by].seed));
@@ -589,29 +761,36 @@ proptest! {
                 Op::Revoke { .. } | Op::Pull { .. } => {}
             }
         }
-        let mut everything: Vec<SignedEntry> = devices
+        let everything: Vec<SignedEntry> = devices
             .iter()
             .flat_map(|device| device.directory.newer_than(&Vec::new()))
             .collect();
-        let mut forward = Device::new(9);
-        for entry in everything.clone() {
-            forward.directory.accept(entry).unwrap();
-        }
         let length = everything.len().max(1);
-        everything.rotate_left(usize::try_from(order % length as u64).unwrap());
-        everything.reverse();
-        let mut backward = Device::new(9);
-        for entry in everything {
-            backward.directory.accept(entry).unwrap();
-        }
-        prop_assert_eq!(forward.view(), backward.view());
+        let mut otherwise = everything.clone();
+        otherwise.rotate_left(usize::try_from(order % length as u64).unwrap());
+        otherwise.reverse();
+        let mut calm = None;
         for device in &mut devices {
-            pull(device, &forward);
-            prop_assert_eq!(device.view(), forward.view());
-        }
-        for (key, _) in forward.directory.live() {
-            if let Key::Node { node } = key {
-                prop_assert!(!forward.directory.is_revoked(*node));
+            let mut forward = Directory::new(id(device.seed));
+            let mut backward = forward.clone();
+            for (entry, other) in everything.iter().zip(&otherwise) {
+                forward.accept(entry.clone()).unwrap();
+                backward.accept(other.clone()).unwrap();
+                device.directory.accept(entry.clone()).unwrap();
+            }
+            let view = |directory: &Directory| -> Vec<(Key, Body)> {
+                let live = directory.live();
+                live.map(|(key, body)| (key.clone(), body.clone())).collect()
+            };
+            prop_assert_eq!(view(&forward), view(&backward));
+            prop_assert_eq!(view(&forward), device.view());
+            for (key, _) in forward.live() {
+                if let Key::Node { node } = key {
+                    prop_assert!(forward.trusts(*node));
+                }
+            }
+            if is_calm {
+                prop_assert_eq!(calm.get_or_insert_with(|| device.view()), &device.view());
             }
         }
     }

@@ -26,7 +26,7 @@ pub use answers::{AnswerError, AnswerKey, AnswerRouter, PendingAnswer};
 pub use events::{SessionEvent, SessionEventPump, SessionSubscription};
 pub use open::{
     Durability, FrontendObserver, FrontendServices, OpenRequest, PrepareOptions, PreparedSession,
-    SessionHandle, SessionPersistence, SessionReuse, open, prepare,
+    SessionHandle, SessionPersistence, open, prepare,
 };
 pub use recovery::{OpenSessionError, SessionSource};
 

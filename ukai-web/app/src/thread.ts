@@ -11,6 +11,7 @@ import {
   APPEARANCE,
   ASK_WITHDRAWN,
   AUTH_REQUIRED,
+  type AuthRequiredParams,
   type AgentId,
   type AgentView,
   type Answered,
@@ -200,6 +201,8 @@ export class Thread extends Store {
   /** The agent on screen, the main one unless the user chose another. */
   shown: AgentId | undefined;
   live = new Map<AgentId, Live>();
+  /** Why the last turn of an agent, or its last compaction, came to nothing. */
+  failures = new Map<AgentId, string>();
   tools = new Map<string, Tool>();
   inputs = new Map<AgentId, InputState>();
   configs = new Map<AgentId, ConfigState["config"]>();
@@ -242,6 +245,8 @@ export class Thread extends Store {
   #completions = 0;
   #cursor = new Cursor();
   #rpc: Rpc | undefined;
+  /** Whether the worker takes prompts over this link: it refuses them before the subscription. */
+  #isOpen = false;
   /** Prompts that the worker did not confirm yet, by request. */
   #sent = new Map<number, string>();
   #left = false;
@@ -290,8 +295,15 @@ export class Thread extends Store {
     this.#rpc?.close();
   }
 
-  #send(text: string, pictures: Picture[]): boolean {
-    if (!this.#rpc || this.lost) return false;
+  /** Why nothing can be sent right now. */
+  get #closedFor(): string | undefined {
+    if (this.lost || !this.#rpc) return "not connected";
+    return this.#isOpen ? undefined : "the thread is still being opened";
+  }
+
+  #send(text: string, pictures: Picture[]): string | undefined {
+    const closed = this.#closedFor;
+    if (closed) return closed;
     const blocks: ContentBlock[] = [
       ...pictures.map(({ type, data }) => ({ type: "image" as const, data, mimeType: type })),
       ...(text ? [{ type: "text" as const, text }] : []),
@@ -300,7 +312,7 @@ export class Thread extends Store {
     this.remember(text);
     if (this.commands.some((info) => info.name.replace(/^\//, "") === name)) void this.run(blocks);
     else this.prompt(blocks);
-    return true;
+    return undefined;
   }
 
   nudge(): void {
@@ -320,6 +332,7 @@ export class Thread extends Store {
       } catch (error) {
         reason = textOf(error);
       }
+      this.#isOpen = false;
       if (this.#left) return;
       this.lost = { since: this.lost?.since ?? Date.now(), reason };
       this.#closeOnceSent();
@@ -371,6 +384,7 @@ export class Thread extends Store {
       throw error;
     }
     this.lost = undefined;
+    this.#isOpen = true;
     this.ready = true;
     this.readOnly = false;
     this.#toldViews = "";
@@ -604,6 +618,7 @@ export class Thread extends Store {
     if (!agent) return;
     if (subagent && "new" in subagent) this.journal.labels.set(agent, subagent.new.name);
     const live = (): Live => {
+      this.failures.delete(agent);
       let found = this.live.get(agent);
       if (!found) {
         found = { text: "", thinking: "", coming: new Map(), retry: "" };
@@ -636,10 +651,14 @@ export class Thread extends Store {
         return;
       case "tool_done":
       case "background_done": {
+        this.failures.delete(agent);
         const tool = this.tool(event.id);
         if (event.annotation) tool.annotation = event.annotation;
         return;
       }
+      case "background_lost":
+        this.journal.results.set(event.id, { content: `Background task lost: ${event.reason}`, is_error: true });
+        return;
       case "retry":
         live().retry = `${event.message}. Trying again (${event.attempt}).`;
         return;
@@ -653,12 +672,22 @@ export class Thread extends Store {
       case "control_error":
         this.daemon.say(event.message, true);
         return;
-      case "turn_outcome": {
-        const outcome = event.outcome as { error?: string; message?: string } | string;
-        const text = typeof outcome === "object" ? (outcome.error ?? outcome.message) : undefined;
-        if (text) this.daemon.say(text, true);
+      case "turn_outcome":
+        if (event.outcome.status === "failed") this.failures.set(agent, event.outcome.failure.user_message);
+        else this.failures.delete(agent);
         return;
-      }
+      case "compaction_started":
+        this.failures.delete(agent);
+        return;
+      case "compaction_done":
+        this.cost += event.cost ?? 0;
+        if (agent === this.journal.root && event.context_size !== undefined) {
+          this.context = { ...this.context, size: event.context_size };
+        }
+        if (event.status === "failed") {
+          this.failures.set(agent, `The compaction failed: ${event.error ?? "nobody knows why"}`);
+        }
+        return;
       default:
         return;
     }
@@ -682,8 +711,8 @@ export class Thread extends Store {
         break;
       }
       case AUTH_REQUIRED: {
-        const { ask } = params as { ask: AnswerKey };
-        this.#show({ kind: "login", key: keyOf(ask), from: undefined, reply });
+        const { ask, subagent } = params as AuthRequiredParams;
+        this.#show({ kind: "login", key: keyOf(ask), from: subagent?.name, reply });
         break;
       }
       case COMMANDS_FRONTEND:
@@ -704,7 +733,8 @@ export class Thread extends Store {
     this.answered = "";
   }
 
-  answer(ask: Ask, result: PermissionResult | { answer: unknown }): void {
+  /** `null` tells that the user logged in again. */
+  answer(ask: Ask, result: PermissionResult | { answer: unknown } | null): void {
     ask.reply.result(result);
     this.asks = this.asks.filter((other) => other !== ask);
     this.changed();
@@ -851,7 +881,9 @@ export class Thread extends Store {
 
   prompt(blocks: ContentBlock[]): void {
     const agent = this.shown;
-    if (!this.#rpc || this.lost) return this.daemon.say("not connected", true);
+    const closed = this.#closedFor;
+    if (closed || !this.#rpc) return this.daemon.say(closed ?? "not connected", true);
+    if (agent ?? this.journal.root) this.failures.delete(agent ?? this.journal.root ?? "");
     const { id, answer } = this.#rpc.ask(SESSION_PROMPT, {
       sessionId: this.id,
       prompt: blocks,
@@ -863,7 +895,8 @@ export class Thread extends Store {
     // the prompt was still on its way.
     answer.catch((error) => {
       const isLost = error instanceof RpcError && error.code === LOST;
-      if (!isLost) this.daemon.complain(error);
+      // The field is empty by now, so the text is given back with the refusal.
+      if (!isLost) this.daemon.say(this.#sent.has(id) ? `${textOf(error)}. This was not sent:\n${text}` : textOf(error), true);
       else if (this.#sent.has(id)) {
         this.daemon.say(`The link broke, and this may not have arrived. Look before you send it again:\n${text}`, true);
       }

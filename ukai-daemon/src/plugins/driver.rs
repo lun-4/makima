@@ -28,6 +28,7 @@ use ukai_protocol::{CommandInfo, EntryInfo, EntryState, Event, PluginsInfo};
 use super::{
     Command, News, PluginOptions, Reply, Served, Unstarted,
     backing::{self, Backing},
+    guards::Guards,
 };
 
 const MEMORY_LIMIT: usize = 256 << 20;
@@ -70,11 +71,16 @@ pub(super) fn run(unstarted: Unstarted, backing: Backing) {
         allowed,
         seen: BTreeMap::new(),
         went_missing: false,
-        // Rather no worker than one without its sandbox.
-        guarded: backing.state.guarded().unwrap_or_else(|error| {
-            tracing::error!(%error, "not known whether there was a spawner of the user");
-            true
-        }),
+        guards: Guards::new(
+            backing
+                .state
+                .guarded()
+                .inspect_err(|error| {
+                    tracing::error!(%error, "not known whether there was a spawner of the user");
+                })
+                .ok(),
+        ),
+        broken: None,
         composed: false,
         started: false,
         problem: None,
@@ -102,9 +108,12 @@ struct Driver {
     seen: BTreeMap<PathBuf, Result<Option<String>, String>>,
     /// An editor that saves may take a file away for a moment.
     went_missing: bool,
-    /// The user's own composition decides what is allowed, or may do so for all that is known. Kept
-    /// in `ukai.db`, for a daemon that does not find the file when it starts.
-    guarded: bool,
+    /// Whether the user's own composition decides what is allowed, or may do so for all that is
+    /// known.
+    guards: Guards,
+    /// The plugin folder as it was, or why nobody could read it, when what the files say did not
+    /// run. The mistake may be in there.
+    broken: Option<Result<Sources, String>>,
     /// Whether the user's own composition ever ran.
     composed: bool,
     started: bool,
@@ -140,6 +149,7 @@ impl Driver {
             if stop.is_none() && Instant::now() >= next_poll {
                 next_poll = Instant::now() + self.options.poll;
                 self.look_at_files(true);
+                self.record_guards();
                 continue;
             }
             match self.wake(commands, next_poll).await {
@@ -342,17 +352,15 @@ impl Driver {
     fn note_guards(&mut self) {
         let of_the_user =
             |entry: &EntryStatus<Package>| decides(entry) && !GUARD.trusts(&entry.package);
-        let guarded = self.problem.is_some() || self.host.entries().iter().any(of_the_user);
-        if guarded == self.guarded {
-            return;
-        }
-        match self.backing.state.set_guarded(guarded) {
-            Ok(()) => self.guarded = guarded,
-            // Asks for more than it has to, at worst.
-            Err(error) => {
-                self.guarded = true;
-                tracing::error!(%error, guarded, "not recorded whether there is a spawner of the user");
-            }
+        let named = self.problem.is_some() || self.host.entries().iter().any(of_the_user);
+        self.guards.set(named);
+        self.record_guards();
+    }
+
+    fn record_guards(&mut self) {
+        let state = &self.backing.state;
+        if let Some(error) = self.guards.record(|named| state.set_guarded(named)) {
+            tracing::error!(%error, "not recorded whether there is a spawner of the user; trying again");
         }
     }
 
@@ -545,7 +553,7 @@ impl Driver {
     /// the user says that it `may_be_gone`.
     fn apply(&mut self, may_be_gone: bool) -> Result<(), String> {
         self.went_missing = false;
-        let may_be_gone = may_be_gone || !self.guarded;
+        let may_be_gone = may_be_gone || !self.guards.hold();
         let root = self.options.config.join(COMPOSITION_FILE);
         let mut seen = BTreeMap::new();
         let read = &mut |path: &Path| {
@@ -557,11 +565,11 @@ impl Driver {
             text
         };
         let config = &self.options.config;
-        let composed = Sources::read(config)
-            .map_err(|error| error.to_string())
-            .and_then(|sources| {
-                recompose(&mut self.host, config, &sources, read).map_err(|error| error.to_string())
-            });
+        let sources = Sources::read(config).map_err(|error| error.to_string());
+        let composed = sources.as_ref().map_err(Clone::clone).and_then(|sources| {
+            recompose(&mut self.host, config, sources, read).map_err(|error| error.to_string())
+        });
+        self.broken = composed.is_err().then_some(sources);
         if composed.is_err() {
             // So that a file that was never reached is looked at too.
             read(&root).ok();
@@ -595,7 +603,11 @@ impl Driver {
             .keys()
             .map(|path| (path.clone(), read(path)))
             .collect();
-        if now == self.seen {
+        let is_folder_changed = self.broken.as_ref().is_some_and(|before| {
+            let sources = Sources::read(&self.options.config);
+            sources.map_err(|error| error.to_string()) != *before
+        });
+        if now == self.seen && !is_folder_changed {
             self.went_missing &= !regular;
             return;
         }

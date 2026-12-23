@@ -11,8 +11,8 @@ export type Picture = { id: number; name: string; type: string; data: string; ur
 export type Desk = {
   say(text: string, bad: boolean): void;
   changed(): void;
-  /** `false` when it cannot go out now. */
-  send(text: string, pictures: Picture[]): boolean;
+  /** Tells why it cannot go out now, if it cannot. */
+  send(text: string, pictures: Picture[]): string | undefined;
 };
 
 function base64(bytes: Uint8Array): string {
@@ -93,7 +93,8 @@ export class Draft {
   }
 
   #deliver(text: string): void {
-    if (!this.#desk.send(text, this.pictures)) return this.#keep("not connected");
+    const refusal = this.#desk.send(text, this.pictures);
+    if (refusal !== undefined) return this.#keep(refusal);
     this.held = undefined;
     this.sent += 1;
     for (const picture of this.pictures) URL.revokeObjectURL(picture.url);

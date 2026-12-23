@@ -4,9 +4,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use makima_agent::AgentId;
+use makima_agent::session::recovery::continuation_notice;
 use makima_domain::id::MakimaId;
 use makima_lua::{
-    AgentLifecycle, InputState, Interrupted, Prompt, PromptWhen, ShownConfig, TurnStatus, UiReply,
+    Admission, AgentLifecycle, InputState, Interrupted, Prompt, PromptWhen, SessionClient,
+    ShownConfig, TurnStatus, UiReply, Unanswered,
 };
 use tracing::warn;
 
@@ -190,22 +192,22 @@ impl SessionRuntime {
         if text.trim().is_empty() {
             return Err(EMPTY_PROMPT_ERR.to_owned());
         }
-        let text = self.app.lua_event_handle.expand_references(&text)?;
         let root = self
             .root_input()
             .filter(|input| input.lifecycle == AgentLifecycle::Live)
             .ok_or(NOT_LIVE_ERR)?;
-        // The run is drawn from its events, like any this client did not type.
-        self.handles.events.prompt(Prompt {
-            agent: root.agent,
-            incarnation: None,
-            text,
-            images: Vec::new(),
-            mcp_prompt: None,
-            when: PromptWhen::Join,
-            shown: None,
-            draws: false,
-        })?;
+        let (events, agent) = (self.handles.events.clone(), root.agent);
+        match self.app.lua_event_handle.expand_references(&text) {
+            Ok(text) => tell_late_refusal(&mut self.app, prompt(&events, agent, text))?,
+            Err(Unanswered::Refused(error)) => return Err(error),
+            late => self.app.once_answered(late, move |app, text| {
+                let sent =
+                    text.and_then(|text| tell_late_refusal(app, prompt(&events, agent, text)));
+                if let Err(error) = sent {
+                    app.notify(Notice::error(error));
+                }
+            }),
+        }
         self.reset_run_notifications();
         Ok(if takes_input_now(&root) {
             SubmitOutcome::Started
@@ -227,17 +229,16 @@ impl SessionRuntime {
             self.app.notify(Notice::warn(warning));
         }
         if restores {
-            let Interrupted { turns, calls } = self
-                .handles
-                .events
-                .interrupted()
-                .inspect_err(|error| warn!(%error, "interrupted work could not be counted"))
-                .unwrap_or_default();
-            if let Some(message) =
-                makima_agent::session::recovery::continuation_notice(turns, calls)
-            {
-                self.app.notify(Notice::warn(message));
-            }
+            // The worker counts before it lets them run, also when it is busy.
+            let interrupted = self.handles.events.interrupted();
+            self.app.once_answered(interrupted, |app, interrupted| {
+                let Interrupted { turns, calls } = interrupted
+                    .inspect_err(|error| warn!(%error, "interrupted work could not be counted"))
+                    .unwrap_or_default();
+                if let Some(message) = continuation_notice(turns, calls) {
+                    app.notify(Notice::warn(message));
+                }
+            });
             self.app
                 .lua_event_handle
                 .session_restored(self.id.to_string());
@@ -291,6 +292,42 @@ impl SessionRuntime {
             && SessionStatus::of(&self.app) == SessionStatus::Idle
             && self.root_is_free()
     }
+}
+
+/// Prompts {agent}. The run is drawn from its events, like any this client did
+/// not type.
+fn prompt(
+    events: &SessionClient,
+    agent: AgentId,
+    text: String,
+) -> Result<Admission, Unanswered<Admission>> {
+    events.prompt(Prompt {
+        agent,
+        incarnation: None,
+        text,
+        images: Vec::new(),
+        mcp_prompt: None,
+        when: PromptWhen::Join,
+        shown: None,
+        draws: false,
+    })
+}
+
+/// Fails for a prompt that was refused, and tells the user when that comes
+/// late.
+fn tell_late_refusal(
+    app: &mut App,
+    admission: Result<Admission, Unanswered<Admission>>,
+) -> Result<(), String> {
+    if let Err(Unanswered::Refused(error)) = admission {
+        return Err(error);
+    }
+    app.once_answered(admission, |app, admission| {
+        if let Err(error) = admission {
+            app.notify(Notice::error(error));
+        }
+    });
+    Ok(())
 }
 
 fn takes_input_now(input: &InputState) -> bool {

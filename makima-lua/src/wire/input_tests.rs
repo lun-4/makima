@@ -45,7 +45,7 @@ use crate::test_support::{HANG_GUARD, hostless_handle};
 use crate::{
     Admission, AgentLifecycle, AsideNews, ConfigureChange, InputState, Interrupted, PlanChange,
     PromptWhen, QueueEntryKind, SessionNews, SessionServices, SessionSource, SessionState,
-    ShellNews, TurnStatus,
+    ShellNews, TurnStatus, Unanswered,
 };
 
 const SESSION: &str = "session";
@@ -175,7 +175,7 @@ impl Fixture {
     }
 
     /// Typed by a user whose client showed run {shown} last, or shows one now.
-    fn prompt(&self, text: &str, shown: Option<u64>) -> Result<Admission, String> {
+    fn prompt(&self, text: &str, shown: Option<u64>) -> Result<Admission, Unanswered<Admission>> {
         self.client.prompt(Prompt {
             shown,
             draws: true,
@@ -467,7 +467,10 @@ fn a_prompt_behind_held_input_starts_nothing_and_releases_it() {
 fn a_refused_prompt_says_why(wire: bool) {
     let fixture = Fixture::new(wire);
     let stranger = AgentId::generate();
-    let error = fixture.client.prompt(typed(stranger, FIRST)).unwrap_err();
+    let refused = fixture.client.prompt(typed(stranger, FIRST));
+    let Err(Unanswered::Refused(error)) = refused else {
+        panic!("nobody has this agent: {refused:?}");
+    };
     assert!(error.contains(&stranger.to_string()), "{error}");
     let mut stale = fixture.root.incarnation().unwrap();
     stale.reservation += 1;

@@ -258,9 +258,9 @@ impl Clients {
         lock(&self.devices).retain(|(other, _)| *other != node);
     }
 
-    /// Ends the connections of revoked devices.
-    pub(crate) fn cut_revoked(&self, directory: &Directory) {
-        lock(&self.devices).retain(|(node, _)| !directory.is_revoked(*node));
+    /// Ends the connections of devices that are no longer trusted.
+    pub(crate) fn cut_distrusted(&self, directory: &Directory) {
+        lock(&self.devices).retain(|(node, _)| directory.trusts(*node));
     }
 
     fn tell_plugins(&self, news: News) {
@@ -752,8 +752,23 @@ fn log_in(code: &str, shared: &Shared) -> Result<Option<String>, StateError> {
         return Ok(None);
     }
     let token = generate_token();
-    shared.state.add_device_token(&token, shared.state.node)?;
-    Ok(Some(token))
+    let added = shared.state.add_device_token(&token, shared.state.node)?;
+    Ok(added.then_some(token))
+}
+
+/// Lets a device in that shows its token, until that is taken away.
+///
+/// Whoever takes one away does that first and then cuts what is connected. So this connects first
+/// and then looks whether the token is still good. No lock is held over the disk.
+fn let_device_in(
+    clients: &Clients,
+    trusted_device: impl Fn() -> Result<Option<NodeId>, StateError>,
+) -> Result<Option<flume::Receiver<()>>, StateError> {
+    let Some(node) = trusted_device()? else {
+        return Ok(None);
+    };
+    let connection = clients.device(node);
+    Ok(trusted_device()?.map(|_| connection))
 }
 
 fn greet(line: &str, door: Door, shared: &Shared) -> (String, Option<Guest>) {
@@ -765,6 +780,14 @@ fn greet(line: &str, door: Door, shared: &Shared) -> (String, Option<Guest>) {
     let Ok(hello) = serde_json::from_value::<Hello>(request.params) else {
         return (refuse(id, &Refusal::HelloRequired), None);
     };
+    // First, because a login code works once.
+    if hello.protocol_version != PROTOCOL_VERSION {
+        let refusal = Refusal::ProtocolVersion {
+            daemon: PROTOCOL_VERSION,
+            client: hello.protocol_version,
+        };
+        return (refuse(id, &refusal), None);
+    }
     let device_token = match door {
         Door::Browser => log_in(&hello.token, shared).unwrap_or_else(|error| {
             tracing::error!(%error, "a browser was not logged in");
@@ -781,24 +804,19 @@ fn greet(line: &str, door: Door, shared: &Shared) -> (String, Option<Guest>) {
     let device = if is_known {
         None
     } else {
-        // Under the directory's lock, so that a revocation comes before or cuts it off.
-        let directory = shared.state.directory();
-        match shared.state.device_of(token) {
-            Ok(Some(node)) if !directory.is_revoked(node) => Some(shared.clients.device(node)),
-            Ok(_) => return (refuse(id, &Refusal::WrongToken), None),
+        let trusted_device = || {
+            let device = shared.state.device_of(token)?;
+            Ok(device.filter(|node| shared.state.directory().trusts(*node)))
+        };
+        match let_device_in(&shared.clients, trusted_device) {
+            Ok(Some(connection)) => Some(connection),
+            Ok(None) => return (refuse(id, &Refusal::WrongToken), None),
             Err(error) => {
                 tracing::error!(%error, "a device token was not looked up");
                 return (refuse(id, &Refusal::WrongToken), None);
             }
         }
     };
-    if hello.protocol_version != PROTOCOL_VERSION {
-        let refusal = Refusal::ProtocolVersion {
-            daemon: PROTOCOL_VERSION,
-            client: hello.protocol_version,
-        };
-        return (refuse(id, &refusal), None);
-    }
     let welcome = Welcome {
         protocol_version: PROTOCOL_VERSION,
         makima_version: shared.makima_version.to_string(),
@@ -999,9 +1017,12 @@ fn value(result: impl Serialize) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
+    use ukai_directory::NodeId;
     use ukai_protocol::StartedThread;
 
-    use super::{Clients, KEPT_PUSHES, Push};
+    use super::{Clients, KEPT_PUSHES, Push, let_device_in};
 
     fn push(title: &str, thread: &str) -> Push {
         Push {
@@ -1012,6 +1033,23 @@ mod tests {
                 thread: thread.to_owned(),
             }),
         }
+    }
+
+    /// The connections are cut between the look at the token and the welcome.
+    #[test]
+    fn a_device_that_is_revoked_during_its_hello_is_not_let_in() {
+        let clients = Clients::default();
+        let phone = NodeId::try_from("07".repeat(32)).unwrap();
+        let is_trusted = Cell::new(true);
+        let let_in = let_device_in(&clients, || {
+            let seen = is_trusted.replace(false).then_some(phone);
+            clients.cut_device(phone);
+            Ok(seen)
+        });
+        assert!(let_in.unwrap().is_none());
+
+        let connection = let_device_in(&clients, || Ok(Some(phone))).unwrap();
+        assert!(!connection.unwrap().is_disconnected());
     }
 
     #[test]

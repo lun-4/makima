@@ -5,6 +5,7 @@
 
 mod backing;
 mod driver;
+mod guards;
 
 use std::{
     path::PathBuf,

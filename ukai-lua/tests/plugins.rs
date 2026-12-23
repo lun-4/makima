@@ -11,8 +11,8 @@ use luau_check::{Definitions, Diagnostic, ModuleResolver, check};
 use serde_json::{Value, json};
 use test_case::test_case;
 use ukai_lua::{
-    CallError, ComposeError, FACADE, Guard, Host, NARROWING_UNKNOWN, NOT_GRANTED, NativeEntry,
-    NativeMethod, Options, Package, Plan, SCHEMA, SourceTree, host_modules, resolve,
+    CallError, ComposeError, FACADE, Guard, Host, NARROWING_UNKNOWN, NOT_DECLARED, NOT_GRANTED,
+    NativeEntry, NativeMethod, Options, Package, Plan, SCHEMA, SourceTree, host_modules, resolve,
 };
 
 type Plugin = Entry<Package, Value>;
@@ -287,6 +287,25 @@ fn a_failed_init_rolls_back_and_reports() {
         event,
         Event::LoadFailed { reason, .. } if reason.contains("no luck")
     )));
+}
+
+/// A helper that acquires is also called while its activation is undone.
+#[test]
+fn an_inverse_cannot_begin_something_new() {
+    let body = "
+        context:effect(function() return function()
+          log:note(tostring(context:active()))
+          local kept = pcall(function()
+            context:effect(function() log:note('acquired') return function() end end)
+          end)
+          log:note(tostring(kept))
+        end end)
+        context:spawn(function() log:note('task') end)
+        context:drain(function() log:echo('waits') end)
+        error('no luck')";
+    let mut fixture = Fixture::new(sources(&[("@test/subject", &noting(body))]));
+    fixture.compose(&[journal(), plugin("subject")]);
+    assert_eq!(fixture.lines(), ["false", "false"]);
 }
 
 #[test]
@@ -577,6 +596,36 @@ fn a_plugin_can_be_reloaded_any_number_of_times(build: &str, composes: bool) {
     }
 }
 
+/// The lookup alone may run a plugin's code, before the method does.
+#[test_case("greeter" ; "of a service")]
+#[test_case("watcher" ; "of a handler")]
+fn a_lookup_that_never_ends_is_interrupted(place: &str) {
+    let endless = "setmetatable({ name = 'x' }, { __index = function() while true do end end })";
+    let subject = format!(
+        "
+local plugin = require '@ukai-plugin'
+return plugin.define {{
+  name = 'subject',
+  requires = {{ require '@test/journal' }},
+  provides = {{ require '@test/greeter' }},
+  init = function(context, _settings, publish)
+    local endless: any = {endless}
+    publish(require '@test/greeter', endless)
+    context:require(require '@test/journal'):watch(context.owner, endless)
+  end,
+}}"
+    );
+    let mut fixture = Fixture::new(sources(&[("@test/subject", &subject)]));
+    fixture.compose(&[journal(), plugin("subject")]);
+    let said = if place == "greeter" {
+        fixture.greet("test/greeter").unwrap_err().to_string()
+    } else {
+        let handler = fixture.host.handlers(WATCHERS, &[]).remove(0);
+        smol::block_on(fixture.host.handle(&handler, "run", &json!({}))).unwrap_err()
+    };
+    assert!(said.contains(luau_host::INTERRUPT_DEADLINE_MSG), "{said}");
+}
+
 /// Only what the composition names, or an older source of that, serves an exact contract.
 #[test]
 fn nothing_stands_in_for_an_exact_contract() {
@@ -609,27 +658,72 @@ fn nothing_stands_in_for_an_exact_contract() {
     assert!(served && said.unwrap().contains("previous source still runs"));
 }
 
+const OTHER: &str = "
+local plugin = require '@ukai-plugin'
+return plugin.contract<<{}>> { name = 'guarded/other', version = 1 }
+";
+
+/// Says why the last of a line of children did not come to be.
+fn beginning(child: &str) -> String {
+    noting(&format!(
+        "local function try(inner)
+           local tried, why = pcall(function() inner:child({child}) end)
+           log:note(if tried then 'begun' else tostring(why))
+         end
+         try(context)
+         context:child(plugin.define {{ name = 'between', init = try }})"
+    ))
+}
+
 #[test]
 fn a_child_gets_no_more_than_its_entry_was_granted() {
-    let subject = noting(
-        "local tried, why = pcall(function()
-           plugin.connectOptional(context, require '@test/guarded', function() log:note('connected') end)
-         end)
-         if not tried then log:note(tostring(why)) end",
+    let subject = beginning(
+        "plugin.consumer { name = 'inner', requires = { require '@test/other' }, init = function() log:note('connected') end }",
     );
+    let other = THING.replace("@test/guarded", "@test/other");
     let mut fixture = Fixture::new(sources(&[
-        ("@test/guarded", GUARDED),
-        ("@bundled/thing", THING),
+        ("@test/other", OTHER),
+        ("@bundled/other", &other),
         ("@test/subject", &subject),
     ]));
-    let thing = Entry::plugin("thing", Package::luau("@bundled/thing"), json!({}));
-    let entries = [journal(), thing, plugin("subject")];
+    let other = Entry::plugin("other", Package::luau("@bundled/other"), json!({}));
+    let entries = [journal(), other, plugin("subject")];
     fixture.compose(&entries);
-    assert!(fixture.lines()[0].contains(NOT_GRANTED));
-    let allowed = granted(&entries, "subject", &["guarded/thing"]);
+    let lines = fixture.lines();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines.iter().all(|line| line.contains(NOT_GRANTED)));
+    let allowed = granted(&entries, "subject", &["guarded/other"]);
     fixture.host.compose(&allowed).unwrap();
     fixture.settle();
-    assert_eq!(fixture.lines(), ["connected"]);
+    let mut lines = fixture.lines();
+    lines.sort();
+    assert_eq!(lines, ["begun", "begun", "connected", "connected"]);
+}
+
+/// The composition names who decides, so a child that nobody sees there does not.
+#[test_case("plugin.provider { name = 'inner', contract = require '@test/guarded', build = function() return {} end }" ; "serving what decides")]
+#[test_case("plugin.provider { name = 'inner', contract = require '@test/other', build = function() return {} end }" ; "serving something guarded")]
+#[test_case("plugin.consumer { name = 'inner', requires = { require '@test/guarded' }, init = function() end }" ; "using what decides")]
+fn a_child_does_not_do_what_its_entry_does_not_declare(child: &str) {
+    let mut fixture = Fixture::new(sources(&[
+        ("@test/guarded", GUARDED),
+        ("@test/other", OTHER),
+        ("@test/subject", &beginning(child)),
+    ]));
+    let entries = [journal(), plugin("subject")];
+    let all = granted(&entries, "subject", &["guarded/thing", "guarded/other"]);
+    fixture.host.compose(&all).unwrap();
+    fixture.settle();
+    let lines = fixture.lines();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines.iter().all(|line| line.contains(NOT_DECLARED)),
+        "{lines:?}"
+    );
+    for name in ["guarded/thing", "guarded/other"] {
+        let contract = ContractKey::new(name, 1);
+        assert!(fixture.host.provider(&contract, None).is_err());
+    }
 }
 
 fn narrowed(contract: &str, dimension: &str, allowed: &str) -> Plugin {

@@ -6,7 +6,7 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use futures_lite::{FutureExt, future::pending};
@@ -24,7 +24,8 @@ use crate::{
     state::{State, StateError},
 };
 
-const PEER_PROTOCOL_VERSION: u32 = 1;
+/// 2: a node says whose ticket it came in with.
+const PEER_PROTOCOL_VERSION: u32 = 2;
 pub const TICKET_LIFETIME: Duration = Duration::from_secs(600);
 const TICKET_PREFIX: &str = "ukai1";
 /// Then the node, a secret, and the url of its relay. It is short, to fit a QR code.
@@ -61,8 +62,6 @@ pub enum MeshError {
     },
     #[error("the other node went away")]
     Closed,
-    #[error("the other node went away before both knew each other; use the same ticket again")]
-    Unfinished,
     #[error("no node {0}")]
     UnknownNode(String),
     #[error("{0} is offline")]
@@ -152,6 +151,17 @@ fn send(link: &Outgoing, message: &Peer) -> bool {
 async fn receive(link: &flume::Receiver<String>) -> Result<Peer, MeshError> {
     let line = link.recv_async().await.map_err(|_| MeshError::Closed)?;
     serde_json::from_str(&line).map_err(|_| MeshError::Version)
+}
+
+fn refuse(link: &Link, reason: &str) -> MeshError {
+    let reason = reason.to_owned();
+    send(
+        &link.outgoing,
+        &Peer::Refused {
+            reason: reason.clone(),
+        },
+    );
+    MeshError::Refused(reason)
 }
 
 struct Connected {
@@ -315,18 +325,26 @@ impl Mesh {
 
     pub(crate) fn nodes(&self) -> Vec<NodeInfo> {
         let online: BTreeSet<NodeId> = lock(&self.connected).iter().map(|link| link.node).collect();
-        self.state
-            .directory()
+        let directory = self.state.directory();
+        let known: BTreeMap<NodeId, &Node> = directory
             .live()
             .filter_map(|(key, body)| match (key, body) {
-                (Key::Node { node }, Body::Node(entry)) => Some(NodeInfo {
-                    id: node.to_string(),
-                    name: entry.name.clone(),
-                    online: *node == self.state.node || online.contains(node),
-                    this: *node == self.state.node,
-                    client_only: entry.client_only,
-                }),
+                (Key::Node { node }, Body::Node(entry)) => Some((*node, entry)),
                 _ => None,
+            })
+            .collect();
+        // Also one that was not heard of yet, or nobody could see whom this node trusts.
+        directory
+            .trusted()
+            .map(|node| {
+                let entry = known.get(&node);
+                NodeInfo {
+                    id: node.to_string(),
+                    name: entry.map_or_else(|| node.to_string(), |entry| entry.name.clone()),
+                    online: node == self.state.node || online.contains(&node),
+                    this: node == self.state.node,
+                    client_only: entry.is_some_and(|entry| entry.client_only),
+                }
             })
             .collect()
     }
@@ -414,71 +432,41 @@ impl Mesh {
             tracing::info!(%node, %error, "link refused");
         }
         let (open, closed) = flume::bounded(0);
-        let (greeted, contracts) = match greeted {
-            Ok((contracts, enrolled)) => (Ok(enrolled), Some(contracts)),
-            Err(error) => (Err(error), None),
-        };
-        let welcome = contracts.is_some();
-        if let Some(contracts) = contracts {
-            let mut connected = lock(&self.connected);
-            // It may have been cut off while it was greeted.
-            if self.unreachable.load(Ordering::Acquire) {
-                return link.streams.cut();
-            }
-            connected.push(Connected {
+        let connected = greeted.and_then(|(contracts, enrolled)| {
+            let connected = Connected {
                 node,
                 outgoing: link.outgoing.clone(),
                 streams: link.streams.clone(),
                 contracts,
                 _open: open,
-            });
-            drop(connected);
-            let digest = self.state.directory().digest();
-            send(&link.outgoing, &Peer::Digest { digest });
-            if !self.is_client_only(node) {
-                let _ = self.joined.0.send(node);
-            }
-            self.clients.broadcast(&Event::DirectoryChanged);
+            };
+            self.connect(connected).map(|()| enrolled)
+        });
+        let welcome = connected.is_ok();
+        if let Some(report) = report {
+            let _ = report.send(connected);
         }
-        let mut enrolling = report.zip(Some(greeted));
         if !welcome {
-            if let Some((report, greeted)) = enrolling {
-                let _ = report.send(greeted);
-            }
             return;
         }
-        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-        let next = || {
-            let forgotten = async {
-                let _ = closed.recv_async().await;
-                Err(MeshError::Closed)
-            };
-            forgotten.or(receive(&link.incoming))
-        };
-        // Without the entry of the other node on the disk, it would be refused here the next time.
+        let digest = self.state.directory().digest();
+        send(&link.outgoing, &Peer::Digest { digest });
+        if !self.is_client_only(node) {
+            let _ = self.joined.0.send(node);
+        }
+        self.clients.broadcast(&Event::DirectoryChanged);
         let hear = async {
             loop {
-                if let Some((report, greeted)) =
-                    enrolling.take_if(|_| self.state.directory().trusts(node))
-                {
-                    let _ = report.send(greeted);
-                }
-                let late = async {
-                    if enrolling.is_none() {
-                        return pending().await;
-                    }
-                    Timer::at(deadline).await;
+                let forgotten = async {
+                    let _ = closed.recv_async().await;
                     Err(MeshError::Closed)
                 };
-                let Ok(message) = next().or(late).await else {
+                let Ok(message) = forgotten.or(receive(&link.incoming)).await else {
                     break;
                 };
                 if !self.hear(message, &link.outgoing).await {
                     break;
                 }
-            }
-            if let Some((report, _)) = enrolling.take() {
-                let _ = report.send(Err(MeshError::Unfinished));
             }
         };
         let accepted = link.streams.accept();
@@ -491,10 +479,28 @@ impl Mesh {
         hear.or(take_streams).await;
         lock(&self.connected).retain(|other| !other.outgoing.same_channel(&link.outgoing));
         // Dropping the link would first wait until the node has read everything.
-        if self.state.directory().is_revoked(node) {
+        if !self.state.directory().trusts(node) {
             link.streams.cut();
         }
         self.clients.broadcast(&Event::DirectoryChanged);
+    }
+
+    /// Records a link that both sides want, unless the node lost its trust while it was greeted.
+    /// [`Self::spread`] cuts the links that are there once a revocation counts, and this looks under
+    /// the same locks.
+    fn connect(&self, link: Connected) -> Result<(), MeshError> {
+        let directory = self.state.directory();
+        let mut connected = lock(&self.connected);
+        if self.unreachable.load(Ordering::Acquire) {
+            link.streams.cut();
+            return Err(MeshError::Closed);
+        }
+        if !directory.trusts(link.node) {
+            link.streams.cut();
+            return Err(MeshError::Refused(REVOKED.to_owned()));
+        }
+        connected.push(link);
+        Ok(())
     }
 
     /// Ends well once both sides welcomed each other, with the other side's contracts.
@@ -533,23 +539,27 @@ impl Mesh {
             .admit(node, name, client_only, secret, enrolling)
             .await?
         {
-            let refused = Peer::Refused {
-                reason: reason.to_owned(),
-            };
-            send(&link.outgoing, &refused);
-            return Err(MeshError::Refused(reason.to_owned()));
+            return Err(refuse(link, reason));
         }
         let device_token = if newcomer {
             let (state, token) = (Arc::clone(&self.state), generate_token());
             let given = token.clone();
-            smol::unblock(move || state.add_device_token(&given, node)).await?;
+            if !smol::unblock(move || state.add_device_token(&given, node)).await? {
+                return Err(refuse(link, REVOKED));
+            }
             Some(token)
         } else {
             None
         };
         send(&link.outgoing, &Peer::Welcome { device_token });
         match receive(&link.incoming).await? {
-            Peer::Welcome { device_token } => Ok((contracts, Enrolled { device_token })),
+            Peer::Welcome { device_token } => {
+                if enrolling {
+                    let state = Arc::clone(&self.state);
+                    smol::unblock(move || state.anchor(node)).await?;
+                }
+                Ok((contracts, Enrolled { device_token }))
+            }
             Peer::Refused { reason } => Err(MeshError::Refused(reason)),
             Peer::Hello { .. } | Peer::Digest { .. } | Peer::Entries { .. } => {
                 Err(MeshError::Version)
@@ -598,7 +608,7 @@ impl Mesh {
             self.clients.broadcast(&Event::DirectoryChanged);
             return admitted;
         }
-        // The ticket named this node, so the newcomer trusts it before knowing its entry.
+        // The ticket named this node. The newcomer trusts it for good once it was welcomed.
         Ok(if trusted || enrolling {
             Ok(())
         } else {
@@ -631,21 +641,21 @@ impl Mesh {
         }
     }
 
-    /// Passes entries on, then drops the links of nodes they revoked.
+    /// Passes entries on, then drops the links of nodes that nobody trusts any more.
     fn spread(&self, entries: &[SignedEntry], from: Option<&Outgoing>) {
         let message = Peer::Entries {
             entries: entries.to_vec(),
         };
         let directory = self.state.directory();
         lock(&self.connected).retain(|link| {
-            if directory.is_revoked(link.node) {
+            if !directory.trusts(link.node) {
                 link.streams.cut();
                 return false;
             }
             from.is_some_and(|from| from.same_channel(&link.outgoing))
                 || send(&link.outgoing, &message)
         });
-        self.clients.cut_revoked(&directory);
+        self.clients.cut_distrusted(&directory);
     }
 
     /// Answers when it expires.
@@ -730,7 +740,7 @@ impl Mesh {
         let node = self.node(id)?;
         let kept = self.nodes_of(keep_nodes)?;
         let directory = self.state.directory();
-        let impact = directory.impact(node, self.state.node, &kept);
+        let impact = directory.impact(node, &kept);
         let ids = |nodes: Vec<NodeId>| nodes.iter().map(ToString::to_string).collect();
         Ok(RevocationImpact {
             introduced: ids(impact.introduced),

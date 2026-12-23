@@ -203,7 +203,7 @@ If the daemon goes away before it has the session, the session stays with your m
 
 To join two machines, run `enroll --print-ticket` on one and `enroll <TICKET>` on the other, with a daemon running on both. A ticket lets in one machine, within 10 minutes. If the connection breaks before both know each other, `enroll` says so, and the same ticket works again on that machine. Machines connect directly where they can and through [iroh](https://www.iroh.computer/) relays where they cannot; the traffic is encrypted end to end either way. `--relay` picks your own relay, and `--no-discovery` keeps this machine's address out of iroh's public lookup. On the local network, daemons find each other by mDNS, without the internet; `--no-local-discovery` turns that off.
 
-Every enrolled machine is fully trusted. `revoke` shuts one out for good, for example a stolen laptop. It lists the machines the revoked one had let in, which go with it unless you `--keep` them. It also lists the machines that any of those who go had revoked. These stay out unless you `--decline` that. Whom you keep changes both lists, so they are shown for your choice.
+Every enrolled machine is fully trusted. `revoke` shuts one out for good, for example a stolen laptop. It lists the machines the revoked one had let in, which go with it unless you `--keep` them. It also lists the machines that any of those who go had revoked. These stay out unless you `--decline` that. Whom you keep changes both lists, so they are shown for your choice. A machine that another one of yours let in, before the machine you revoke from heard of it, is shut out too until you enroll it again.
 
 `ukai` talks to the daemon of this machine. A project is a folder your machines share: `add` records one (the current directory by default), `relocate` follows a folder you moved, and `remove` forgets the record and leaves every folder alone.
 
@@ -229,7 +229,7 @@ makima ukai thread start "@project:shop @node:desk run the tests and fix what fa
 
 If the machine has no copy of the project, the copy comes first, as with `project copy`: you are asked before a big one, and if the primary is offline you pick another copy with `--from`. You can send messages in the meantime, and they wait for the copy. If the copy fails, the next message tries again. If the daemon stops during the copy, the thread and its messages wait in its database, and the copy starts over once the daemon and the other machine are back.
 
-`list` shows the threads of all your machines and what they are doing. A machine that is away shows up as `offline`, with its threads as last heard; a lost connection takes about 20 seconds to notice. `stop` ends the process behind a thread, and the next message starts it again. `models` lists what the providers of a machine offer.
+`list` shows the threads of all your machines and what they are doing. A machine that is away shows up as `offline`, with its threads as last heard; a lost connection takes about 15 seconds to notice. `stop` ends the process behind a thread, and the next message starts it again. `models` lists what the providers of a machine offer.
 
 A thread that asks for approval waits, and `list` says `waits for you`. Run `makima ukai` without an action to open threads, answer them and do all of this on screen. The [ukai guide](/docs/ukai/) shows how.
 

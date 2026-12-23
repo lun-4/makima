@@ -754,6 +754,102 @@ fn children_stop_before_their_parent() {
     assert_eq!(order(&host.compose(&[])), ["child", "parent"]);
 }
 
+/// Loads a child of `parent` and returns its activation with whom it got the spawner from.
+fn child(host: &mut Host, parent: ActivationId) -> (ActivationId, Option<&'static str>) {
+    let declaration = Declaration {
+        requires: vec![contract("spawner")],
+        ..Declaration::default()
+    };
+    host.runtime
+        .install_child(parent, "child", declaration)
+        .unwrap();
+    let Some(Step::Load {
+        activation,
+        bindings,
+        ..
+    }) = host.runtime.next_step(host.now).unwrap()
+    else {
+        panic!("the child loads");
+    };
+    host.runtime
+        .finish_load(activation, Ok(()), host.now)
+        .unwrap();
+    let provider = bindings[0].generation.activation();
+    let from = host.names.get(&provider).cloned();
+    let packages = host.declarations.keys().copied();
+    let from = from.and_then(|from| packages.into_iter().find(|package| *package == from));
+    (activation, from)
+}
+
+/// What a child asks for is not among what its entry declares.
+#[test]
+fn a_child_stays_in_the_realms_and_limits_of_its_entry() {
+    let mut host = Host::new();
+    host.package("native", &[], &["spawner"])
+        .package("container", &[], &["spawner"])
+        .package("user", &[], &[]);
+    let mut user = plugin("user");
+    let layer = Layer(BTreeMap::from([(
+        "methods".to_owned(),
+        ["wait".to_owned()].into(),
+    )]));
+    user.narrow.insert("spawner".to_owned(), layer);
+    let inside = Entry::group("infra", vec![plugin("container"), user]);
+    let inside = isolated(inside, "spawner", None);
+    host.compose(&[plugin("native"), inside]);
+    let named = |host: &Host, package: &str| {
+        let mut names = host.names.iter();
+        *names.find(|(_, name)| *name == package).unwrap().0
+    };
+    let user = named(&host, "user");
+    let (first, from) = child(&mut host, user);
+    assert_eq!(from, Some("container"));
+    let (second, from) = child(&mut host, first);
+    assert_eq!(from, Some("container"));
+    let permits = |host: &Host, of: ActivationId, method: &str| {
+        let narrowing = host.runtime.narrowing(of, "spawner");
+        narrowing.permits("methods", |allowed| allowed == method)
+    };
+    for of in [user, first, second] {
+        assert_eq!(host.runtime.owner(of), Some("infra/user"));
+        assert!(permits(&host, of, "wait") && !permits(&host, of, "spawn"));
+    }
+    let name = host.runtime.entry_name(second);
+    assert_eq!(name.as_deref(), Some("infra/user.child.child"));
+
+    // An entry that leaves cleans up within the same limits.
+    let next = host.preflight(&[plugin("native")]).unwrap();
+    host.runtime.reconcile(next).unwrap();
+    for of in [user, first, second] {
+        assert!(
+            !permits(&host, of, "spawn"),
+            "leaving, and free to do anything"
+        );
+    }
+}
+
+#[test]
+fn an_activation_that_is_undone_acquires_nothing_new() {
+    let mut host = Host::new();
+    host.package("models", &[], &[]);
+    host.slow.insert("models");
+    host.compose(&[plugin("models")]);
+    let failed = host.pending.remove("models").unwrap();
+    host.runtime
+        .finish_load(failed, Err(INIT_ERROR.to_owned()), host.now)
+        .unwrap();
+    let step = host.runtime.next_step(host.now).unwrap();
+    assert!(matches!(step, Some(Step::Invert { .. })), "{step:?}");
+    let ended = Err(RuntimeError::ActivationEnded);
+    assert_eq!(host.runtime.check(failed), ended);
+    let effect = host.runtime.add_effect(failed, EffectKind::Inverse);
+    assert_eq!(effect.map(drop), ended);
+    let child = host
+        .runtime
+        .install_child(failed, "child", Declaration::default());
+    assert_eq!(child.map(drop), ended);
+}
+
 #[test]
 fn includes_expand_into_groups_and_report_cycles() {
     let include = |id: &str, source: &str| -> Plugin {

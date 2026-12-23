@@ -164,6 +164,46 @@ const WIRE_CHANNELS: &[(&str, &str, &str)] = &[
     ("Peer", "lines", "Lines"),
     ("Peer", "out", "Outbound"),
 ];
+const ENDLESS_WAITS: &[&str] = &["block_on", "recv", "recv_blocking"];
+/// `(file, call, reason)`: every such call of the TUI.
+const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
+    (
+        "makima-ui/src/event_loop.rs",
+        "block_on",
+        "the last thing it does, with a limit of its own",
+    ),
+    (
+        "makima-ui/src/event_loop/startup.rs",
+        "block_on",
+        "before there is a screen",
+    ),
+    (
+        "makima-ui/src/event_loop/visit.rs",
+        "block_on",
+        "on a thread of its own",
+    ),
+    (
+        "makima-ui/src/event_loop/wake.rs",
+        "block_on",
+        "the wait for the next event, with a limit",
+    ),
+    ("makima-ui/src/input.rs", "recv", "on the thread that reads"),
+    (
+        "makima-ui/src/terminal_image.rs",
+        "recv",
+        "on the thread that decodes",
+    ),
+    (
+        "makima-ui/src/theme.rs",
+        "block_on",
+        "before there is a screen",
+    ),
+    (
+        "makima-ui/src/ukai/mod.rs",
+        "block_on",
+        "the wait for the next event",
+    ),
+];
 const WORKER_SOURCE: &str = "src/cmd/worker.rs";
 const IN_PROCESS_WORKER: &[&str] = &["HostEnd", "Loopback", "ServedWorker", "SessionHost"];
 const WIRE_LINK: &str = "makima-lua/src/wire/link.rs";
@@ -578,6 +618,53 @@ fn makima_ui_holds_no_live_session() {
          through `LuaPort` or its `SessionClient`, with a new protocol message if there is none:\n{}",
         found.join("\n")
     );
+}
+
+/// The thread that draws also reads the keyboard, so it waits for nobody
+/// without a limit. A worker's answer comes as `Unanswered` when it is late.
+#[test]
+fn makima_ui_waits_for_no_worker_without_a_limit() {
+    let mut waits = Vec::new();
+    for source in production_sources(&["makima-ui/src"]).expect(SOURCE_SCAN_ERROR) {
+        let text = fs::read_to_string(&source.path).unwrap();
+        let tree = parse_tree(&source.path, &text).unwrap();
+        let mut called = Vec::new();
+        collect_callees(tree.root_node(), text.as_bytes(), &mut called);
+        for call in called
+            .iter()
+            .filter(|call| ENDLESS_WAITS.contains(&call.as_str()))
+        {
+            waits.push((source.path.to_string_lossy().into_owned(), call.clone()));
+        }
+    }
+    let mut allowed: Vec<(String, String)> = ALLOWED_WAITS
+        .iter()
+        .map(|(path, call, _)| ((*path).to_owned(), (*call).to_owned()))
+        .collect();
+    waits.sort();
+    allowed.sort();
+    assert_eq!(
+        waits, allowed,
+        "whoever waits here holds up the screen; take the answer with `App::once_answered`, or as \
+         an `InternalEvent`, or say in ALLOWED_WAITS why this one cannot"
+    );
+}
+
+/// The functions and methods that {node} calls outside of tests.
+fn collect_callees(node: Node<'_>, text: &[u8], called: &mut Vec<String>) {
+    if is_test_item(node, text) {
+        return;
+    }
+    if node.kind() == "call_expression"
+        && let Some(function) = node.child_by_field_name("function")
+        && let Some(name) = callee_name(function, text)
+    {
+        called.push(name);
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_callees(child, text, called);
+    }
 }
 
 /// The project is on the worker's disk, which may be another machine's.

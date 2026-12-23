@@ -6,6 +6,8 @@ use std::io::ErrorKind;
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::Arc;
 use std::sync::Mutex;
 
 use makima_domain::LockExt;
@@ -28,6 +30,8 @@ const MIGRATIONS: &[Migration] = &[
 const NODE_KEY: &str = "node_key";
 /// The user's composition has a say in what is allowed, or may have.
 const GUARDED: &str = "guarded";
+/// The directory says whom this node came in through.
+const ANCHORED: &str = "anchored";
 const NODE_KEY_BYTES: usize = 32;
 
 const INITIAL_SCHEMA: &str = "
@@ -106,8 +110,14 @@ pub struct OwnedSession {
     pub lease: Option<LeaseToken>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+type BeforeWrite = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
 pub struct UkaiStore {
     conn: Mutex<Connection>,
+    /// The next write runs it first. A test holds the write up with it, as a slow disk would.
+    #[cfg(any(test, feature = "test-support"))]
+    pub before_write: BeforeWrite,
 }
 
 impl UkaiStore {
@@ -123,6 +133,8 @@ impl UkaiStore {
         set_durable(&conn, true)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            #[cfg(any(test, feature = "test-support"))]
+            before_write: Arc::default(),
         })
     }
 
@@ -130,6 +142,11 @@ impl UkaiStore {
         &self,
         change: impl FnOnce(&Transaction) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let held_up = self.before_write.lock_unpoisoned().take();
+            held_up.into_iter().for_each(|wait| wait());
+        }
         commit(&mut self.conn.lock_unpoisoned(), |tx| {
             change(tx).map_err(StoreError::from)
         })
@@ -336,10 +353,34 @@ impl UkaiStore {
     }
 
     pub fn guarded(&self) -> Result<bool, StoreError> {
+        self.is_fact(GUARDED)
+    }
+
+    pub fn anchored(&self) -> Result<bool, StoreError> {
+        self.is_fact(ANCHORED)
+    }
+
+    pub fn set_anchored(&self) -> Result<(), StoreError> {
+        self.write(|tx| {
+            tx.execute("INSERT OR IGNORE INTO facts VALUES (?1)", [ANCHORED])
+                .map(drop)
+        })
+    }
+
+    /// As a directory from before there were anchors.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn forget_anchored(&self) -> Result<(), StoreError> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM facts WHERE name = ?1", [ANCHORED])
+                .map(drop)
+        })
+    }
+
+    fn is_fact(&self, name: &str) -> Result<bool, StoreError> {
         let conn = self.conn.lock_unpoisoned();
         Ok(conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM facts WHERE name = ?1)",
-            [GUARDED],
+            [name],
             |row| row.get(0),
         )?)
     }
@@ -422,7 +463,16 @@ fn keep_private(root: &Path) -> Result<(), StoreError> {
     const OTHERS: u32 = 0o077;
     let files = ["", "-wal", "-shm"].map(|suffix| root.join(format!("{UKAI_DB_FILE}{suffix}")));
     for path in [root].into_iter().chain(files.iter().map(PathBuf::as_path)) {
-        let mode = match fs::metadata(path) {
+        // The folder may be elsewhere. A link in it leads to something that is not ukai's to change.
+        let metadata = match path == root {
+            true => fs::metadata(path),
+            false => fs::symlink_metadata(path),
+        };
+        let mode = match metadata {
+            Ok(metadata) if metadata.is_symlink() => {
+                warn!(path = %path.display(), "this is a link, and who may read what it leads to stays as it is");
+                continue;
+            }
             Ok(metadata) => metadata.permissions().mode(),
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
@@ -574,6 +624,21 @@ mod tests {
         for file in fs::read_dir(&copy).unwrap().map(Result::unwrap) {
             assert_eq!(open(&file.path()), 0, "{:?}", file.path());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_does_not_change_what_it_leads_to() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let (root, other) = (dir.path().join("ukai"), dir.path().join("other"));
+        fs::create_dir(&root).unwrap();
+        fs::write(&other, "").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&other, root.join(UKAI_DB_FILE)).unwrap();
+        keep_private(&root).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&root), mode(&other)), (0o700, 0o644));
     }
 
     #[cfg(unix)]

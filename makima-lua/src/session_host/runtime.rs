@@ -12,7 +12,6 @@ use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::manager::AgentResidency;
 use makima_agent::session::coordinator::SessionCoordinatorHandle;
 use makima_agent::session::recovery::OpenSessionError;
-use makima_agent::session::writer::StoredSession;
 use makima_agent::session::{
     self, Durability, FrontendServices, OpenRequest, PrepareOptions, PreparedSession,
     SessionHandle, SessionPersistence, SessionSource as OpenSource,
@@ -33,7 +32,7 @@ use tracing::warn;
 
 use super::lock::{
     LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR, SessionLockState,
-    release_lock_state, stop_runtime_after_recovery_failure,
+    release_lock_state,
 };
 use super::open::disconnected_message;
 use super::pending::PendingProvider;
@@ -95,8 +94,6 @@ pub struct PreparedSessionRuntime {
     pub(super) model_slot: Arc<ProviderSlot>,
     cwd: Arc<ArcSwap<PathBuf>>,
     pub(super) provider: Option<PreparedProvider>,
-    #[cfg(debug_assertions)]
-    pub before_publish: Option<Box<dyn FnOnce() -> Result<(), String> + Send>>,
 }
 
 /// How a session's provider comes about.
@@ -280,33 +277,7 @@ impl HostCtx {
             model_slot,
             cwd,
             provider,
-            #[cfg(debug_assertions)]
-            before_publish: None,
         })
-    }
-
-    /// Prepares {seed} in place of {current}, whose lease it goes on with
-    /// when both are the same session.
-    pub(super) fn prepare_same_session(
-        &self,
-        seed: StoredSession,
-        provider: Option<PreparedProvider>,
-        current: &SessionRuntime,
-    ) -> Result<PreparedSessionRuntime, OpenSessionError> {
-        if current.has_ended() {
-            return Err(OpenSessionError::Compose(LOCK_LOST_REPLACEMENT_ERR.into()));
-        }
-        let guard = current
-            .session_lock
-            .as_ref()
-            .and_then(SessionLockState::publication_guard)
-            .ok_or_else(|| OpenSessionError::Compose(LOCK_UNAVAILABLE_REPLACEMENT_ERR.into()))?;
-        let options = PrepareOptions {
-            permission_base: Some(Arc::clone(&current.session.permissions)),
-            reuse: Some(current.session.reuse(guard, seed.clone())?),
-            ..Default::default()
-        };
-        self.prepare_runtime(OpenSource::ExistingOrNew(seed), provider.into(), options)
     }
 }
 
@@ -328,12 +299,6 @@ impl PreparedSessionRuntime {
         else {
             return Err((LOCK_UNAVAILABLE_REPLACEMENT_ERR.into(), session_lock));
         };
-        #[cfg(debug_assertions)]
-        if let Some(hook) = self.before_publish
-            && let Err(error) = hook()
-        {
-            return Err((error, session_lock));
-        }
         let prepared = self.prepared;
         let checkpoint = prepared.writer().expect("persistent session");
         let created = !prepared.session().was_existing();
@@ -409,45 +374,6 @@ async fn validate_publication_guard(guard: SessionPublicationGuard) -> Result<()
         Ok(false) => Err(LOCK_LOST_REPLACEMENT_ERR.into()),
         Err(StoreError::Disconnected) => Err(disconnected_message(CONFIRM_OWNERSHIP_ACTION)),
         Err(error) => Err(error.to_string()),
-    }
-}
-
-/// Puts {prepared} in place of {current}, the same session, and hands back the
-/// outgoing runtime. The lease goes over without a gap, and comes back when
-/// publishing fails. Blocks on the store.
-pub(super) fn replace_same_session(
-    ctx: &HostCtx,
-    current: &mut SessionRuntime,
-    prepared: PreparedSessionRuntime,
-) -> Result<SessionRuntime, String> {
-    if current.has_ended() {
-        return Err(LOCK_LOST_REPLACEMENT_ERR.into());
-    }
-    let lease = match current.session_lock.take() {
-        Some(state @ SessionLockState::Held(_)) => Some(state),
-        state => {
-            current.session_lock = state;
-            return Err(LOCK_UNAVAILABLE_REPLACEMENT_ERR.into());
-        }
-    };
-    match prepared.publish(ctx, lease) {
-        Ok(runtime) => {
-            current.cancel_background_work();
-            Ok(std::mem::replace(current, runtime))
-        }
-        Err((error, lease)) => {
-            current.session_lock = lease;
-            if let Some(guard) = current
-                .session_lock
-                .as_ref()
-                .and_then(SessionLockState::publication_guard)
-                && smol::block_on(validate_publication_guard(guard)).is_err()
-            {
-                stop_runtime_after_recovery_failure(current, LOCK_LOST_REPLACEMENT_ERR);
-                return Err(LOCK_LOST_REPLACEMENT_ERR.into());
-            }
-            Err(error)
-        }
     }
 }
 

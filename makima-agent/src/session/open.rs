@@ -53,7 +53,7 @@ use crate::{
 
 use super::{AnswerRouter, ResetSeed, SessionEventPump};
 
-const REUSE_UNAVAILABLE: &str = "session replacement requires the current session writer";
+const WRITER_UNAVAILABLE: &str = "a stored session needs its writer";
 const ROOT_CONFIG_UNAVAILABLE: &str = "session root configuration is unavailable";
 
 pub enum Durability<'a> {
@@ -184,25 +184,6 @@ impl SessionHandle {
         self.checkpoint.clone().map(SessionPersistence)
     }
 
-    pub fn reuse(
-        &self,
-        guard: SessionPublicationGuard,
-        seed: StoredSession,
-    ) -> Result<SessionReuse, OpenSessionError> {
-        let checkpoint = self
-            .checkpoint
-            .as_ref()
-            .filter(|writer| writer.session_id() == seed.id)
-            .ok_or_else(|| OpenSessionError::Compose(REUSE_UNAVAILABLE.into()))?;
-        Ok(SessionReuse {
-            guard,
-            seed,
-            checkpoint: Arc::clone(checkpoint),
-            coordinator: self.coordinator.clone(),
-            offload: self.offload(),
-        })
-    }
-
     pub fn root(&self) -> &AgentRef {
         &self.root
     }
@@ -295,7 +276,6 @@ pub struct PrepareOptions {
     pub permission_base: Option<Arc<PermissionManager>>,
     pub model_prepare: Option<ModelPreparer>,
     pub file_write_locks: Option<Arc<FileWriteLocks>>,
-    pub reuse: Option<SessionReuse>,
     pub reset: Option<ResetSeed>,
     pub expected_cwd: Option<String>,
     pub project_config: Option<ConfigProjector>,
@@ -303,14 +283,6 @@ pub struct PrepareOptions {
     pub startup: Option<PreparedProvider>,
     /// The lease to take over, of a session that a dead process had open.
     pub previous: Option<LeaseToken>,
-}
-
-pub struct SessionReuse {
-    guard: SessionPublicationGuard,
-    seed: StoredSession,
-    checkpoint: Arc<SessionWriter>,
-    coordinator: SessionCoordinatorHandle,
-    offload: Option<Arc<OffloadStore>>,
 }
 
 #[derive(Clone)]
@@ -368,7 +340,6 @@ struct Publication {
     recovery: RecoveryCandidate,
     guard: SessionPublicationGuard,
     lease: Option<ClaimedSessionLock>,
-    replacing: Option<SessionCoordinatorHandle>,
     preferences: StateDir,
 }
 
@@ -409,20 +380,18 @@ impl PreparedSession {
             publication,
             ..
         } = self;
-        let mut replacing = None;
         let mut preferences = None;
         if let Some(Publication {
             recovery,
             guard,
             lease,
-            replacing: current,
             preferences: storage,
         }) = publication
         {
             let writer = session
                 .checkpoint
                 .as_ref()
-                .ok_or_else(|| OpenSessionError::Compose(REUSE_UNAVAILABLE.into()))?;
+                .ok_or_else(|| OpenSessionError::Compose(WRITER_UNAVAILABLE.into()))?;
             let id = session.session_id.id();
             let probe = guard.clone();
             if !smol::unblock(move || probe.owned()).await? {
@@ -434,14 +403,9 @@ impl PreparedSession {
                 *session.lock.lock_unpoisoned() =
                     Some(LockHeartbeat::spawn(lease, move || coordinator.retire()));
             }
-            replacing = current;
             preferences = Some(storage);
         }
-        if let Some(current) = replacing {
-            coordinator.activate_replacing(&current)?;
-        } else {
-            coordinator.activate()?;
-        }
+        coordinator.activate()?;
         if let Some(storage) = preferences {
             session.coordinator.save_defaults_in(&storage);
         }
@@ -474,11 +438,10 @@ pub async fn prepare(
         permission_base,
         model_prepare,
         file_write_locks,
-        reuse,
         reset,
         expected_cwd,
         project_config,
-        mut offload,
+        offload,
         startup,
         previous,
     } = settings;
@@ -511,44 +474,23 @@ pub async fn prepare(
         let expected_cwd = expected_cwd
             .as_deref()
             .or_else(|| require_matching_cwd.then_some(working_dir.as_ref()));
-        let (mut stored, guard, mut lease, writer, replacing) = if let Some(reuse) = reuse {
-            offload = reuse.offload;
-            let (model, warning) = OpenModel {
-                startup: &params.model,
-                explicit: explicit_model,
-                providers: &params.providers,
-                policy: &params.model_policy,
-            }
-            .select(&reuse.seed)?;
-            params.model = model;
-            warnings.extend(warning);
-            (
-                reuse.seed,
-                reuse.guard,
-                None,
-                Some(reuse.checkpoint),
-                Some(reuse.coordinator),
-            )
-        } else {
-            let claiming = (storage.clone(), expected_cwd.map(str::to_owned));
-            let opening = smol::unblock(move || {
-                let (storage, expected_cwd) = claiming;
-                claim_source(&storage, source, expected_cwd.as_deref(), previous.as_ref())
-            })
-            .await?
-            .into_opening(OpenModel {
-                startup: &params.model,
-                explicit: explicit_model,
-                providers: &params.providers,
-                policy: &params.model_policy,
-            })?;
-            was_existing = opening.resumed;
-            warnings.extend(opening.warning.clone());
-            params.model = opening.model.clone();
-            let (stored, lease) = opening.into_claimed();
-            let guard = lease.publication_guard();
-            (stored, guard, Some(lease), None, None)
-        };
+        let claiming = (storage.clone(), expected_cwd.map(str::to_owned));
+        let opening = smol::unblock(move || {
+            let (storage, expected_cwd) = claiming;
+            claim_source(&storage, source, expected_cwd.as_deref(), previous.as_ref())
+        })
+        .await?
+        .into_opening(OpenModel {
+            startup: &params.model,
+            explicit: explicit_model,
+            providers: &params.providers,
+            policy: &params.model_policy,
+        })?;
+        was_existing = opening.resumed;
+        warnings.extend(opening.warning.clone());
+        params.model = opening.model.clone();
+        let (mut stored, mut lease) = opening.into_claimed();
+        let guard = lease.publication_guard();
         let root = stored.root_or_new();
         stored.bind_root_id(root)?;
         adopt_legacy_queue(&mut stored, root)?;
@@ -672,30 +614,20 @@ pub async fn prepare(
         params.journal = Some(Arc::clone(&journal));
         opening_cost = journal.cost();
         history = Some(candidate.session().history_snapshot());
-        let writer = match writer {
-            Some(writer) => writer,
-            None => {
-                let lease = lease
-                    .as_mut()
-                    .ok_or_else(|| OpenSessionError::Compose(REUSE_UNAVAILABLE.into()))?;
-                let writer = Arc::new(SessionWriter::open_leased(storage, &stored, lease)?);
-                if let Err(error) = writer.append(Vec::new()).await {
-                    // A new session that could not publish, as during a
-                    // store outage, must not land empty once it is back.
-                    if !was_existing {
-                        drop(writer.close());
-                    }
-                    return Err(error.into());
-                }
-                writer
+        let writer = Arc::new(SessionWriter::open_leased(storage, &stored, &mut lease)?);
+        if let Err(error) = writer.append(Vec::new()).await {
+            // A new session that could not publish, as during a store outage,
+            // must not land empty once it is back.
+            if !was_existing {
+                drop(writer.close());
             }
-        };
+            return Err(error.into());
+        }
         checkpoint = Some(writer);
         publication = Some(Publication {
             recovery: candidate,
             guard,
-            lease,
-            replacing,
+            lease: Some(lease),
             preferences: storage.clone(),
         });
     }

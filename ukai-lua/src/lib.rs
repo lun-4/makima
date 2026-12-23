@@ -9,8 +9,8 @@ pub use luau_host::HostError;
 
 pub use self::{
     host::{
-        CallError, ComposeError, Grants, Guard, Handler, Host, NARROWING_UNKNOWN, NOT_GRANTED,
-        Options, Package, Plan,
+        CallError, ComposeError, Grants, Guard, Handler, Host, NARROWING_UNKNOWN, NOT_DECLARED,
+        NOT_GRANTED, Options, Package, Plan,
     },
     modules::{FACADE, NATIVE, SCHEMA, SourceTree, host_modules, resolve},
     native::{

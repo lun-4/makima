@@ -351,11 +351,11 @@ impl Puppet {
         let id = Key::Project {
             project: PUPPET_PROJECT.to_owned(),
         };
-        let entry = Directory::default()
+        let entry = Directory::new(node)
             .write(id, Body::Project(project), &key, 1)
             .unwrap();
         for line in [
-            json!({ "type": "hello", "version": 1, "name": "puppet", "secret": secret_of(&ticket(client)), "contracts": contracts }),
+            json!({ "type": "hello", "version": PEER_VERSION, "name": "puppet", "secret": secret_of(&ticket(client)), "contracts": contracts }),
             json!({ "type": "welcome" }),
             json!({ "type": "entries", "entries": [entry] }),
         ] {

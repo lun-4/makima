@@ -25,6 +25,7 @@ mod input;
 #[cfg(test)]
 mod input_tests;
 mod link;
+mod patience;
 mod port;
 #[cfg(test)]
 mod port_tests;
@@ -81,6 +82,7 @@ pub(crate) use convert::input::{wire_content, wire_incarnation};
 #[cfg(debug_assertions)]
 use link::in_process;
 use link::{Connection, Peer};
+pub use patience::{Late, Unanswered};
 pub use port::LuaPort;
 pub use session::{CapabilitiesAnswer, LoginTalk, RewindOffer, SessionClient, SessionNews};
 pub use session_call::{ApprovalNews, CommandEvent, Prompt};

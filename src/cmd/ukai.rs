@@ -955,8 +955,21 @@ mod tests {
                 return found;
             }
             assert!(started.elapsed() < START_LIMIT, "it never happened");
-            thread::yield_now();
+            thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn the_web_client_is_exported_ready_to_be_served() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut out = Vec::new();
+        export_web(&folder.path().join("new"), &mut out).unwrap();
+        let page = fs::read_to_string(folder.path().join("new/index.html")).unwrap();
+        assert!(page.contains("<script"), "{page}");
+        for asset in ukai_web::ASSETS {
+            assert!(folder.path().join("new").join(asset.name).is_file());
+        }
+        assert!(String::from_utf8(out).unwrap().contains(EXPORTED_MSG));
     }
 
     /// Runs `check` while a daemon serves `root`.

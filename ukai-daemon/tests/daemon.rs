@@ -40,6 +40,8 @@ use ukai_protocol::{
 
 const ELSEWHERE: &str = "elsewhere";
 const CLIENT: &str = "test";
+/// How nodes talk to each other.
+const PEER_VERSION: u32 = 2;
 const VERSION: &str = "1.2.3";
 const NEVER: Duration = Duration::from_secs(3600);
 const OFTEN: Duration = Duration::from_millis(50);
@@ -52,6 +54,7 @@ struct Machine {
     /// How much later it is for plugins, in milliseconds.
     late: Arc<AtomicU64>,
     limits: PluginLimits,
+    web: Web,
 }
 
 struct Running {
@@ -75,6 +78,7 @@ impl Machine {
             clock: Arc::new(AtomicU64::new(1_000_000)),
             late: Arc::default(),
             limits: PluginLimits::default(),
+            web: Web::default(),
         }
     }
 
@@ -125,7 +129,7 @@ impl Machine {
                 },
                 ..PluginOptions::new(self.config())
             },
-            web: Web::default(),
+            web: self.web.clone(),
             now: {
                 let clock = Arc::clone(&self.clock);
                 Arc::new(move || clock.fetch_add(1, Ordering::Relaxed))
@@ -225,6 +229,21 @@ fn a_bad_hello_is_refused(token: Option<&str>, protocol_version: u32, refusal: &
     };
     let refused = Client::connect_with(file.port, &hello).err().unwrap();
     assert_eq!(refused.to_string(), refusal.to_string());
+    running.stop();
+}
+
+/// The rest of the daemon is worth having without it.
+#[test]
+fn a_web_client_that_cannot_be_served_says_why() {
+    let taken = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut machine = Machine::new();
+    machine.web.listen = Some(taken.local_addr().unwrap());
+    let (running, mut client) = machine.up();
+    let refused = client.request::<String>(&Request::LogInBrowser {});
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("cannot be served"), "{refused}");
+    assert_eq!(nodes(&mut client).len(), 1);
+    drop(client);
     running.stop();
 }
 
@@ -516,7 +535,7 @@ impl Actor {
             introduced_by: node,
             client_only: false,
         });
-        let mut directory = Directory::default();
+        let mut directory = Directory::new(node);
         directory
             .write(Key::Node { node }, body, &self.key, 1)
             .unwrap()
@@ -533,7 +552,7 @@ fn hear(link: &Link) -> Value {
 }
 
 fn hello(secret: Option<&str>) -> Value {
-    json!({ "type": "hello", "version": 1, "name": "actor", "secret": secret })
+    json!({ "type": "hello", "version": PEER_VERSION, "name": "actor", "secret": secret })
 }
 
 /// Wherever the newcomer is cut off, it gets in with the ticket that it has.
@@ -574,9 +593,9 @@ fn an_enrollment_that_broke_off_goes_on_with_the_same_ticket(heard: usize) {
     desk_up.stop();
 }
 
-/// To be welcomed is not enough: only what is on the disk lets the issuer in the next time.
+/// Only what is on the disk lets the issuer in the next time.
 #[test_case(0, false ; "after the hello")]
-#[test_case(1, false ; "after the welcome")]
+#[test_case(1, true ; "after the welcome")]
 #[test_case(2, true ; "after the directory")]
 fn an_enrollment_is_reported_once_it_lasts(says: usize, enrolls: bool) {
     let laptop = Machine::new();
@@ -620,6 +639,63 @@ fn an_enrollment_is_reported_once_it_lasts(says: usize, enrolls: bool) {
     assert_eq!(knows(&mut at_laptop), enrolls);
     drop((at_laptop, issuer));
     laptop_up.stop();
+}
+
+/// Between the ticket and the end of the greeting.
+#[test]
+fn a_node_that_is_revoked_while_it_is_greeted_stays_out() {
+    let desk = Machine::new();
+    let (desk_up, mut at_desk) = desk.up();
+    let ticket = ticket(&mut at_desk);
+    let secret = copies::secret_of(&ticket);
+    let newcomer = Actor::new(9);
+    let id = newcomer.node();
+    let link = newcomer.dial(&desk_up);
+    say(&link, &hello(secret.as_str()));
+    assert_eq!(hear(&link)["type"], "hello");
+    assert_eq!(hear(&link)["type"], "welcome");
+    wait_until(&mut at_desk, |client| {
+        nodes(client).iter().any(|node| node.id == id)
+    });
+    revoke(&mut at_desk, &id);
+    // The desk may have hung up already.
+    let _ = link
+        .outgoing
+        .send(format!("{}\n", json!({ "type": "welcome" })));
+    let heard: Vec<String> = link.incoming.iter().collect();
+    assert!(heard.is_empty(), "{heard:?}");
+    assert!(nodes(&mut at_desk).iter().all(|node| node.id != id));
+    drop((link, newcomer, at_desk));
+    desk_up.stop();
+}
+
+/// It wrote an entry about itself, and a trusted machine passed that on.
+#[test]
+fn a_stranger_that_a_trusted_node_speaks_of_is_not_let_in() {
+    let desk = Machine::new();
+    let (desk_up, mut at_desk) = desk.up();
+    let ticket = ticket(&mut at_desk);
+    let secret = copies::secret_of(&ticket);
+    let (member, stranger) = (Actor::new(9), Actor::new(8));
+    let link = member.dial(&desk_up);
+    for line in [
+        hello(secret.as_str()),
+        json!({ "type": "welcome" }),
+        json!({ "type": "entries", "entries": [member.entry(), stranger.entry()] }),
+        // The answer to this comes after the entries were taken.
+        json!({ "type": "digest", "digest": [] }),
+    ] {
+        say(&link, &line);
+    }
+    while hear(&link)["type"] != "entries" {}
+    let refused = stranger.dial(&desk_up);
+    say(&refused, &hello(None));
+    assert_eq!(hear(&refused)["type"], "hello");
+    assert_eq!(hear(&refused)["reason"], NOT_ENROLLED);
+    let id = stranger.node();
+    assert!(nodes(&mut at_desk).iter().all(|node| node.id != id));
+    drop((link, refused, member, stranger, at_desk));
+    desk_up.stop();
 }
 
 /// The tablet goes with the phone that let it in, so what the tablet did is part of the question.
@@ -680,7 +756,7 @@ fn a_stranger_learns_nothing() {
         .unwrap()
         .unwrap();
     for line in [
-        json!({ "type": "hello", "version": 1, "name": "x", "secret": null }),
+        json!({ "type": "hello", "version": PEER_VERSION, "name": "x", "secret": null }),
         json!({ "type": "welcome" }),
         json!({ "type": "digest", "digest": [] }),
     ] {

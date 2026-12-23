@@ -161,16 +161,6 @@ fn lost_session_says_why_and_is_resumable_only_if_it_exists(deleted: bool) {
     assert_eq!(resumable, (!deleted).then_some(id));
 }
 
-#[test]
-fn session_that_could_not_go_on_says_why() {
-    const FAILURE: &str = "recovery activation failed";
-    with_event_loop(|event_loop| {
-        let runtime = &mut event_loop.sessions[0];
-        runtime.host.fail_session_for_test(runtime.id(), FAILURE);
-        assert_stopped(runtime, FAILURE);
-    });
-}
-
 /// Holds the first lease claim made after it is installed, so a session
 /// opening off the loop stays in flight; hands back that session's id once
 /// the claim is entered, and a sender that lets the claim go on.

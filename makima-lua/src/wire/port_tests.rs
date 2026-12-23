@@ -310,6 +310,7 @@ fn completions_and_expansions_answer_the_caller() {
         mode: MODE.into(),
         models: vec![model.clone()],
     });
+    let items = items.unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].label, model.to_string());
     assert_eq!(items[0].kind, MODE);
@@ -321,7 +322,7 @@ fn completions_and_expansions_answer_the_caller() {
     );
     assert_eq!(
         fixture.port.expand_references(TEXT),
-        Err(REFUSAL.to_owned())
+        Err(REFUSAL.to_owned().into())
     );
     host.join().unwrap();
 }
@@ -420,6 +421,7 @@ fn calls_fail_at_once_after_the_host_went() {
     assert_eq!(port.expand_references(TEXT).as_deref(), Ok(TEXT));
     assert!(
         port.collect_completion_items(&CompletionCtx::default())
+            .unwrap()
             .is_empty()
     );
     assert!(

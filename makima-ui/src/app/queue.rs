@@ -6,8 +6,8 @@ use std::sync::Arc;
 use makima_agent::{AgentId, AgentInput, ImageSource};
 use makima_commands::COMPACT_COMMAND_NAME;
 use makima_lua::{
-    InputState, Prompt, PromptWhen, QueueEntry as PendingEntry, QueueEntryId, QueueEntryKind,
-    SessionClient,
+    Admission, InputState, Prompt, PromptWhen, QueueEntry as PendingEntry, QueueEntryId,
+    QueueEntryKind, SessionClient, Unanswered,
 };
 
 use super::{Action, App, Notice, Status};
@@ -23,6 +23,7 @@ pub(crate) const RESTORE_IN_PROGRESS: &str = "Session restore is in progress";
 pub(crate) const REPLACEMENT_IN_PROGRESS: &str =
     "This tab is opening another session; your prompt is kept";
 pub(crate) const EMPTY_PROMPT_ERR: &str = "prompt is empty";
+const ANOTHER_CHAT: &str = "You went to another agent meanwhile";
 pub(crate) const NO_SUBAGENT_ERR: &str = "subagent is no longer accepting messages";
 
 pub(crate) struct QueuedMessage {
@@ -223,13 +224,28 @@ impl App {
         // expanders. A rejected expander flashes and aborts the run. The
         // expanded text is stored so `build_agent_input` reuses it without
         // re-expanding.
-        let expanded = match self.lua_event_handle.expand_references(&msg.text) {
-            Ok(text) => text,
-            Err(e) => return SubmitOutcome::Rejected(e),
-        };
-        let mut msg = msg;
-        msg.text = expanded;
-        self.submit_to_focused_actor(msg)
+        let QueuedMessage { text, images } = msg;
+        match self.lua_event_handle.expand_references(&text) {
+            Ok(text) => self.submit_to_focused_actor(QueuedMessage { text, images }),
+            Err(Unanswered::Refused(error)) => SubmitOutcome::Rejected(error),
+            late => {
+                let target = self.selected_agent_id();
+                self.once_answered(late, move |app, expanded| {
+                    let sent = images.clone();
+                    let outcome = match expanded {
+                        Ok(_) if app.selected_agent_id() != target => {
+                            SubmitOutcome::Rejected(ANOTHER_CHAT.into())
+                        }
+                        Ok(text) => app.submit_to_focused_actor(QueuedMessage { text, images }),
+                        Err(error) => SubmitOutcome::Rejected(error),
+                    };
+                    if let SubmitOutcome::Rejected(error) = outcome {
+                        app.give_back(text, sent, &error);
+                    }
+                });
+                SubmitOutcome::Queued
+            }
+        }
     }
 
     pub(super) fn submit_or_queue(&mut self, sub: &Submission, text: String) -> Vec<Action> {
@@ -280,6 +296,7 @@ impl App {
         }
         let session = self.queue.session().ok_or(NO_SUBAGENT_ERR)?;
         let images = input.images.clone();
+        let sent = input.message.clone();
         let AgentInput {
             message,
             images: sent_images,
@@ -295,12 +312,28 @@ impl App {
             when: PromptWhen::Join,
             shown: (self.status != Status::Streaming).then_some(self.run_id),
             draws: true,
-        })?;
+        });
+        match admission {
+            Ok(admission) => {
+                self.admitted(admission, display, images);
+                Ok(admission.starting)
+            }
+            Err(Unanswered::Refused(error)) => Err(error),
+            late => {
+                self.once_answered(late, move |app, admission| match admission {
+                    Ok(admission) => app.admitted(admission, display, images),
+                    Err(error) => app.give_back(sent, images, &error),
+                });
+                Ok(false)
+            }
+        }
+    }
+
+    fn admitted(&mut self, admission: Admission, display: String, images: Vec<ImageSource>) {
         if admission.starting {
             self.record_run_start(admission.presentation);
             self.main_chat().show_user_message(display, images);
         }
-        Ok(admission.starting)
     }
 
     /// The one place a run starts, whoever started it.

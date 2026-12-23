@@ -8,7 +8,7 @@ import look from "./generated/look.json" with { type: "json" };
 import type { CopyPlan, NodeInfo, ProjectInfo } from "./generated/ukai.ts";
 import { Phone, readTicket } from "./phone.ts";
 import { textOf } from "./rpc.ts";
-import { useStore } from "./store.ts";
+import { useStore } from "./ui/store.ts";
 import { Thread } from "./thread.ts";
 import { Machines, Projects, Threads } from "./ui/lists.tsx";
 import { New } from "./ui/new.tsx";

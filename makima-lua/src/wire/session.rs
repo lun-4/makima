@@ -95,6 +95,7 @@ use super::convert::input::{wire_content, wire_incarnation};
 use super::convert::model::{model_capabilities, model_listing, wire_tier};
 use super::convert::wire_lines;
 use super::input::{Answer, InputWoken, SessionInput, Shared};
+use super::patience::{PATIENCE, Unanswered, wait};
 use super::port::{CallQueue, PortMessage};
 use super::session_call::{
     ApprovalNews, CommandEvent, LostCalls, OpenCalls, Outgoing, Prompt, Reply, SessionCall, Settled,
@@ -1964,6 +1965,18 @@ impl SessionClient {
         }
     }
 
+    /// As [`Self::tool_headers`], for a caller that draws.
+    pub fn headers_of(
+        &self,
+        ids: Vec<String>,
+    ) -> Result<Vec<ToolHeader>, Unanswered<Vec<ToolHeader>>> {
+        let params = ToolHeadersParams {
+            session_id: self.0.session_id.clone(),
+            ids: Some(ids),
+        };
+        self.ask_for(TOOL_HEADERS, &params, |ToolHeaders { headers }| headers)
+    }
+
     pub fn session_id(&self) -> &str {
         &self.0.session_id
     }
@@ -1987,9 +2000,8 @@ impl SessionClient {
         Arc::clone(&self.0.mirror.state.lock_unpoisoned())
     }
 
-    /// Blocks until the worker counted what an earlier process left
-    /// unfinished.
-    pub fn interrupted(&self) -> Result<Interrupted, String> {
+    /// What an earlier process left unfinished, as the worker counts it.
+    pub fn interrupted(&self) -> Result<Interrupted, Unanswered<Interrupted>> {
         let session_id = self.0.session_id.clone();
         self.ask(SESSION_INTERRUPTED, &SessionParams { session_id })
     }
@@ -2000,14 +2012,14 @@ impl SessionClient {
         self.tell(SESSION_HOLD, &HoldParams { session_id, held });
     }
 
-    /// Blocks until the projection has {change} to {agent}'s plan at {path},
-    /// or says why not.
+    /// Makes {change} to {agent}'s plan at {path}. Once answered, the projection
+    /// has it.
     pub fn change_plan(
         &self,
         agent: AgentId,
         path: &Path,
         change: PlanChange,
-    ) -> Result<(), String> {
+    ) -> Result<(), Unanswered<()>> {
         self.ask(
             SESSION_PLAN,
             &PlanParams {
@@ -2116,14 +2128,15 @@ impl SessionClient {
         );
     }
 
-    /// Blocks until the worker took {prompt} or refused it, and says why.
-    pub fn prompt(&self, prompt: Prompt) -> Result<Admission, String> {
-        self.outcome(|reply| SessionCall::prompt(self.0.session_id.clone(), prompt, reply))
+    /// Hands {prompt} to the worker, which takes it or says why not.
+    pub fn prompt(&self, prompt: Prompt) -> Result<Admission, Unanswered<Admission>> {
+        let session_id = self.0.session_id.clone();
+        self.outcome(|reply| SessionCall::prompt(session_id, prompt, reply), Ok)
     }
 
-    /// Blocks until {agent}'s own work is cut, and answers the fence: every
-    /// presentation up to it is cancelled. {displayed} is the last one shown.
-    pub fn cancel(&self, agent: AgentId, displayed: u64) -> Result<u64, String> {
+    /// Cuts {agent}'s own work, and answers the fence: every presentation up to
+    /// it is cancelled. {displayed} is the last one shown.
+    pub fn cancel(&self, agent: AgentId, displayed: u64) -> Result<u64, Unanswered<u64>> {
         let (reply, answer) = flume::bounded(1);
         self.call(SessionCall::cancel(
             self.0.session_id.clone(),
@@ -2135,18 +2148,21 @@ impl SessionClient {
             // A notification has no response that could fail, so wait for one
             // that comes after the outcome.
             Link::Wire { .. } => {
-                let _ = self.sync().recv();
-                answer
-                    .try_recv()
-                    .unwrap_or_else(|_| Err(WORKER_GONE.into()))
+                let fence = move || {
+                    answer
+                        .try_recv()
+                        .unwrap_or_else(|_| Err(WORKER_GONE.into()))
+                };
+                let after = fence.clone();
+                wait(self.sync(), PATIENCE, move |()| fence(), after)
             }
             #[cfg(debug_assertions)]
-            Link::Direct { .. } => self.settled(&answer),
+            Link::Direct { .. } => Ok(self.settled(&answer)?),
         }
     }
 
-    /// Blocks until {entry} is out of {agent}'s queue. `None` when it ran
-    /// before.
+    /// Takes {entry} out of {agent}'s queue. `None` when it ran before, or when
+    /// the worker is too busy to say: [`Self::input`] tells what is left.
     pub fn remove_queued(&self, agent: AgentId, entry: QueueEntryId) -> Option<QueueEntry> {
         let params = QueueRemoveParams {
             session_id: self.0.session_id.clone(),
@@ -2154,7 +2170,7 @@ impl SessionClient {
             id: entry,
         };
         self.ask(QUEUE_REMOVE, &params)
-            .inspect_err(|error| tracing::warn!(%error, "queued input was not removed"))
+            .inspect_err(|error| tracing::warn!(?error, "queued input was not removed"))
             .ok()
             .and_then(|QueueRemoveResult { removed }| removed)
     }
@@ -2164,7 +2180,7 @@ impl SessionClient {
         &self,
         incarnation: AgentIncarnation,
         instructions: Option<String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Unanswered<()>> {
         self.ask(
             SESSION_COMPACT,
             &CompactParams {
@@ -2177,13 +2193,12 @@ impl SessionClient {
     }
 
     /// Moves the call that started last to the background, and answers its id.
-    pub fn move_to_background(&self, agent: Option<AgentId>) -> Result<String, String> {
+    pub fn move_to_background(&self, agent: Option<AgentId>) -> Result<String, Unanswered<String>> {
         let params = BackgroundParams {
             session_id: self.0.session_id.clone(),
             agent,
         };
-        self.ask(SESSION_BACKGROUND, &params)
-            .map(|BackgroundResult { id }| id)
+        self.ask_for(SESSION_BACKGROUND, &params, |BackgroundResult { id }| id)
     }
 
     /// Resolves once {agent} takes input again.
@@ -2219,25 +2234,25 @@ impl SessionClient {
     }
 
     /// Keeps {agent} idle and offers where its conversation can go back to.
-    /// Blocks until the worker did, or says why not.
-    pub fn begin_rewind(&self, agent: AgentId) -> Result<RewindOffer, String> {
+    pub fn begin_rewind(&self, agent: AgentId) -> Result<RewindOffer, Unanswered<RewindOffer>> {
         let params = RewindParams {
             session_id: self.0.session_id.clone(),
             agent,
         };
-        let rewind::RewindOffer { rewind, targets } = self.ask(REWIND, &params)?;
-        Ok(RewindOffer {
-            client: self.clone(),
+        let client = self.clone();
+        let offer = move |rewind::RewindOffer { rewind, targets }| RewindOffer {
+            client: client.clone(),
             agent,
             rewind,
             targets,
             open: true,
-        })
+        };
+        self.ask_for(REWIND, &params, offer)
     }
 
-    /// Asks {agent} next to its conversation, as long as {incarnation} runs.
-    /// Blocks until the worker took the question. Dropping the receiver stops
-    /// the answer.
+    /// Asks {agent} next to its conversation, as long as {incarnation} runs. A
+    /// worker that is busy may still refuse the question, as news. Dropping the
+    /// receiver stops the answer.
     pub fn ask_aside(
         &self,
         agent: AgentId,
@@ -2253,7 +2268,24 @@ impl SessionClient {
             question: wire_content(question, images),
         };
         let (sender, news) = flume::unbounded();
-        self.outcome(|taken| SessionCall::aside(&params, sender, taken))?;
+        let (reply, taken) = flume::bounded(1);
+        self.call(SessionCall::aside(&params, sender.clone(), reply));
+        let late = match &self.0.link {
+            Link::Wire { .. } => match taken.recv_timeout(PATIENCE) {
+                Err(flume::RecvTimeoutError::Timeout) => taken,
+                Err(flume::RecvTimeoutError::Disconnected) => return Err(WORKER_GONE.into()),
+                Ok(taken) => return taken.map(|_: Value| news),
+            },
+            #[cfg(debug_assertions)]
+            Link::Direct { .. } => return self.settled(&taken).map(|_: Value| news),
+        };
+        smol::spawn(async move {
+            let taken = late.recv_async().await;
+            if let Err(message) = taken.unwrap_or_else(|_| Err(WORKER_GONE.into())) {
+                let _ = sender.send(AsideNews::Error { message });
+            }
+        })
+        .detach();
         Ok(news)
     }
 
@@ -2391,11 +2423,11 @@ impl SessionClient {
         self.tell(SESSION_DRAFT, &DraftParams { session_id, draft });
     }
 
-    /// Blocks until the projection has {title}.
+    /// The projection has {title} after this, unless the worker is busy.
     pub fn set_title(&self, title: String) {
         let session_id = self.0.session_id.clone();
         self.tell(SESSION_TITLE, &TitleParams { session_id, title });
-        let _ = self.sync().recv();
+        let _ = self.sync().recv_timeout(PATIENCE);
     }
 
     /// Answers {ask} without waiting for anything. Nothing happens when it is
@@ -2428,38 +2460,57 @@ impl SessionClient {
         self.call(SessionCall::notify(method, params));
     }
 
-    /// Blocks like every call that answers a value: the worker never waits for
-    /// the frontend while it performs one.
-    fn ask<T: DeserializeOwned>(
+    fn ask<T: DeserializeOwned + 'static>(
         &self,
         method: &'static str,
         params: &impl Serialize,
-    ) -> Result<T, String> {
-        let value = self.outcome(|reply| SessionCall::request(method, params, reply))?;
-        from_value(value).map_err(|error| error.to_string())
+    ) -> Result<T, Unanswered<T>> {
+        self.ask_for(method, params, |answer| answer)
     }
 
-    fn outcome<T>(
+    /// Asks for what {read} makes of the answer.
+    fn ask_for<A: DeserializeOwned, T>(
         &self,
-        call: impl FnOnce(Reply<T>) -> Result<SessionCall, CodecError>,
-    ) -> Result<T, String> {
+        method: &'static str,
+        params: &impl Serialize,
+        read: impl Fn(A) -> T + Send + 'static,
+    ) -> Result<T, Unanswered<T>> {
+        self.outcome(
+            |reply| SessionCall::request(method, params, reply),
+            move |value: Value| {
+                let answer = from_value(value).map_err(|error| error.to_string())?;
+                Ok(read(answer))
+            },
+        )
+    }
+
+    fn outcome<R: Send + 'static, T>(
+        &self,
+        call: impl FnOnce(Reply<R>) -> Result<SessionCall, CodecError>,
+        read: impl Fn(R) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, Unanswered<T>> {
         let (reply, answer) = flume::bounded(1);
         self.call(call(reply));
-        self.settled(&answer)
+        match &self.0.link {
+            Link::Wire { .. } => {
+                let gone = || Err(WORKER_GONE.into());
+                wait(answer, PATIENCE, move |answer| read(answer?), gone)
+            }
+            #[cfg(debug_assertions)]
+            Link::Direct { .. } => Ok(read(self.settled(&answer)?)?),
+        }
     }
 
+    /// What the session on this very thread answers.
+    #[cfg(debug_assertions)]
     fn settled<T>(&self, answer: &flume::Receiver<Result<T, String>>) -> Result<T, String> {
-        match &self.0.link {
-            Link::Wire { .. } => answer.recv().unwrap_or_else(|_| Err(WORKER_GONE.into())),
-            #[cfg(debug_assertions)]
-            Link::Direct { .. } => loop {
-                self.drive();
-                match answer.recv_timeout(DIRECT_POLL) {
-                    Ok(result) => return result,
-                    Err(flume::RecvTimeoutError::Timeout) => {}
-                    Err(flume::RecvTimeoutError::Disconnected) => return Err(WORKER_GONE.into()),
-                }
-            },
+        loop {
+            self.drive();
+            match answer.recv_timeout(DIRECT_POLL) {
+                Ok(result) => return result,
+                Err(flume::RecvTimeoutError::Timeout) => {}
+                Err(flume::RecvTimeoutError::Disconnected) => return Err(WORKER_GONE.into()),
+            }
         }
     }
 

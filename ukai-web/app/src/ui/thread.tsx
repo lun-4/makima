@@ -3,7 +3,7 @@ import { plain } from "../buffer.ts";
 import type { BufferSnapshot, PickerItem } from "../generated/makima.ts";
 import type { ProjectInfo } from "../generated/ukai.ts";
 import type { Item, Picture, Result } from "../journal.ts";
-import { useStore } from "../store.ts";
+import { useStore } from "./store.ts";
 import type { Thread, Tool } from "../thread.ts";
 import { Asks } from "./asks.tsx";
 import { Composer } from "./composer.tsx";
@@ -166,6 +166,7 @@ function Conversation({ thread, children }: { thread: Thread; children: ReactNod
   const agent = thread.agent;
   const items = thread.journal.items(agent);
   const live = agent ? thread.live.get(agent) : undefined;
+  const failure = agent && thread.failures.get(agent);
   const queue = (agent && thread.inputs.get(agent)?.queue) || [];
   const shown = items.slice(-most);
   const known = new Set(items.flatMap((item) => (item.kind === "tool" ? [item.id] : [])));
@@ -271,6 +272,11 @@ function Conversation({ thread, children }: { thread: Thread; children: ReactNod
         ))}
         {live?.retry && <p className="note">{live.retry}</p>}
         {thread.works && !thread.asks.length && <p className="works">Working</p>}
+        {failure && (
+          <p className="problem pre" role="alert">
+            {failure}
+          </p>
+        )}
         {queue.map((entry, index) => (
           <div key={index} className="queued">
             <span className="pre">{entry.type === "message" ? entry.text : "/compact"}</span>

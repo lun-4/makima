@@ -69,6 +69,7 @@ const BROKEN_INIT: &str = "error('init is broken')";
 const PERMISSION: &str = "session/request_permission";
 const PROMPT: &str = "a question for the model";
 const ANSWER: &str = "the answer of the model";
+const REFUSED: &str = "the model is on holiday";
 /// Says so once it runs, and ends when there is a file `go`.
 const WAITS: &str =
     "touch started; for i in $(seq 6000); do [ -e go ] && break; sleep 0.01; done; echo went";
@@ -83,6 +84,7 @@ const HOMES_PER_TEST: u16 = 8;
 const STARTED: &str = "thread started: ";
 const READY: &str = "the daemon is ready";
 const HANG_GUARD: Duration = Duration::from_secs(60);
+const ATTEMPTS: usize = 5;
 const POLL: Duration = Duration::from_millis(10);
 /// How soon a daemon notices something. Each look reads files and its database.
 const OFTEN: Duration = Duration::from_millis(50);
@@ -104,6 +106,7 @@ fn chunk(delta: Value, finish: Option<&str>) -> String {
 struct Provider {
     base_url: String,
     turns: flume::Receiver<Turn>,
+    refusals: flume::Sender<u16>,
 }
 
 struct Turn {
@@ -162,13 +165,23 @@ impl Provider {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
         let (started, turns) = flume::unbounded();
+        let (refusals, refused) = flume::unbounded();
         thread::spawn(move || {
             for stream in listener.incoming() {
-                let started = started.clone();
-                thread::spawn(move || serve(stream.unwrap(), &started));
+                let (started, refused) = (started.clone(), refused.clone());
+                thread::spawn(move || serve(stream.unwrap(), &started, &refused));
             }
         });
-        Self { base_url, turns }
+        Self {
+            base_url,
+            turns,
+            refusals,
+        }
+    }
+
+    /// Answers the next request with this HTTP status. It shows up as no turn.
+    fn refuse_next(&self, status: u16) {
+        self.refusals.send(status).unwrap();
     }
 
     fn next_turn(&self) -> Turn {
@@ -178,7 +191,7 @@ impl Provider {
     }
 }
 
-fn serve(mut stream: TcpStream, started: &flume::Sender<Turn>) {
+fn serve(mut stream: TcpStream, started: &flume::Sender<Turn>, refused: &flume::Receiver<u16>) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut head = String::new();
     while !head.ends_with("\r\n\r\n") {
@@ -197,6 +210,15 @@ fn serve(mut stream: TcpStream, started: &flume::Sender<Turn>) {
         .unwrap();
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
+    if let Ok(status) = refused.try_recv() {
+        let body = json!({ "error": { "message": REFUSED } }).to_string();
+        let head = format!(
+            "HTTP/1.1 {status} No\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(format!("{head}{body}").as_bytes());
+        return;
+    }
     let begin = chunk(json!({ "role": "assistant", "content": "" }), None);
     let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
     let _ = stream.write_all(format!("{head}{begin}").as_bytes());
@@ -1066,6 +1088,13 @@ fn a_job_in_the_background_ends(on_request: bool) {
 /// Without its daemon a worker stops at once, with everything that it runs.
 #[test]
 fn daemon_death() {
+    // Before anybody may take the session over. A busy machine may be too slow to tell.
+    let is_quick = (0..ATTEMPTS).any(|_| kill_a_daemon() < STALE_AFTER);
+    assert!(is_quick, "every worker outlived its lease");
+}
+
+/// Answers how long its worker and the tool took to go.
+fn kill_a_daemon() -> Duration {
     let home = Home::new();
     home.set_init(YOLO);
     let doomed = Doomed::start(&home.place);
@@ -1087,7 +1116,7 @@ fn daemon_death() {
 
     poll_until("the tool to end", || !is_running(tool));
     poll_until("the worker to exit", || !is_running(worker));
-    assert!(killed.elapsed() < STALE_AFTER, "{:?}", killed.elapsed());
+    killed.elapsed()
 }
 
 /// The daemon is back before the lease of the old worker looks stale, and

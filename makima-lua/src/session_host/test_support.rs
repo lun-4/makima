@@ -25,13 +25,11 @@ use makima_storage::store::{Store, StoreError};
 
 use super::lock::{
     SessionLockState, claim_lock, mark_runtime_lock_lost, release_lock_state,
-    start_runtime_heartbeat_with, stop_runtime_after_recovery_failure,
+    start_runtime_heartbeat_with,
 };
-use super::open::Shown;
 use super::pending::PendingProvider;
 use super::runtime::{
-    PreparedSessionRuntime, ProviderSource, SessionRuntime, replace_same_session,
-    runtime_config_mutations,
+    PreparedSessionRuntime, ProviderSource, SessionRuntime, runtime_config_mutations,
 };
 use super::{HostCtx, Refusal, SessionHost, SystemPromptOverride, follow_store};
 use crate::EventHandle;
@@ -178,23 +176,6 @@ impl SessionHost {
         Ok(self.publish(ctx, prepared, None)?)
     }
 
-    /// Opens {seed} in place of the live session it was made from, and lets go
-    /// of that.
-    pub fn reopen_seed_for_test(&self, seed: StoredSession) -> Result<OpenedSession, Refusal> {
-        let ctx = self.ctx()?;
-        let mut runtimes = self.0.runtimes.lock_unpoisoned();
-        let current = runtimes.get_mut(&seed.id).expect(NOT_OPEN);
-        let prepared = ctx
-            .prepare_same_session(seed, None, current)
-            .map_err(|error| error.to_string())?;
-        let old = replace_same_session(ctx, current, prepared)?;
-        self.serve_runtime(current);
-        let opened = Shown::of(current).describe(Vec::new());
-        drop(runtimes);
-        self.retire_replaced(old, false);
-        Ok(opened)
-    }
-
     /// Lets go of session {id} without saving, as if it had been closed.
     pub fn release_for_test(&self, id: MakimaId) {
         let runtime = self.0.runtimes.lock_unpoisoned().remove(&id);
@@ -271,14 +252,6 @@ impl SessionHost {
             runtime.checkpoint = SessionPersistence::from_writer(Arc::new(writer.clone()));
             let journal = runtime.session.manager.journal();
             journal.replace_writer_for_test(writer);
-        })
-        .expect(NOT_OPEN);
-    }
-
-    /// Stops session {id} as if it could not go on.
-    pub fn fail_session_for_test(&self, id: MakimaId, error: &str) {
-        self.with_runtime(id, |runtime| {
-            stop_runtime_after_recovery_failure(runtime, error);
         })
         .expect(NOT_OPEN);
     }

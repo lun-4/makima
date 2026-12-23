@@ -4,7 +4,7 @@
 import { type KeyboardEvent, type MouseEvent, useEffect, useLayoutEffect, useRef } from "react";
 import type { BarSpan, KeyCode, KeyEvent } from "../generated/makima.ts";
 import type { Thread, Window } from "../thread.ts";
-import { useStore } from "../store.ts";
+import { useStore } from "./store.ts";
 import { useSeconds } from "./parts.tsx";
 import { Styled, css } from "./text.tsx";
 
