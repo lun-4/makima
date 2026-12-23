@@ -486,6 +486,9 @@ pub enum InvocationPurpose {
     Agent,
     Compaction,
     Isolated,
+    /// A temporary agent's own request: its conversation ends with the agent
+    /// and is never resumed.
+    Temporary,
 }
 
 /// Who a stream call belongs to. `(operation_id, attempt)` names one attempt;

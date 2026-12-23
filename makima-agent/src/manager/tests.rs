@@ -21,15 +21,15 @@ use crate::rewind::{RewindError, RewindOutcome, RewindTargetId};
 use crate::session::recovery::tests::for_each_durable_prefix;
 use crate::session::writer::{Record, SessionWriter, StoredSession};
 use crate::subagents::{NO_SUBAGENTS, format_subagents};
-use crate::test_util::{GateCall, gated_writer, poll_until};
+use crate::test_util::{GateCall, MockBackend, gated_writer, poll_until};
 use event_listener::Event;
 use flume::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use futures_lite::future::{or, poll_once, zip};
 use makima_domain::id::SessionRef;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    Invocation, Message, Model, ModelSettings, ProviderEvent, RequestDelivery, StreamResponse,
-    TokenUsage,
+    ConversationEnd, Invocation, Message, Model, ModelSettings, ProviderEvent, RequestDelivery,
+    StreamResponse, TokenUsage,
 };
 use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
@@ -53,6 +53,7 @@ use crate::actor::{
     PreparedTurn, TurnOrigin, TurnProvenance, TurnResult, graph_quiescence_barrier,
 };
 use crate::agent::compaction::{CompactionReport, SETTLEMENT_UNSAVED_ERROR};
+use crate::agent::test_support::{MockProvider, dyn_provider};
 use crate::{
     ActorBackend, ActorError, AgentActorHandle, AgentEvent, AgentId, AgentInput, AgentMode,
     BackendResult, CancelMap, CancelScope, CancelToken, ConfigChange, ConfigPatch,
@@ -1867,6 +1868,62 @@ fn temporary_child_writes_no_journal_records() {
             assert!(!temporaries.contains(&source.id()));
         }
         assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
+/// No turn follows on a closed temporary agent, so the provider can drop what
+/// it keeps for the conversation, if a request ever carried it.
+#[test_case(true; "sent")]
+#[test_case(false; "never sent")]
+fn closed_temporary_agent_ends_its_conversation(sent: bool) {
+    smol::block_on(async {
+        let provider = MockProvider::new(Vec::new());
+        let ended = provider.ended.1.clone();
+        let mut config = config(SPAWN_MODEL, false);
+        config.settings.provider = dyn_provider(&provider);
+        drop(provider);
+        let (conversations, conversation) = flume::bounded(1);
+        let backend = MockBackend::STRICT.with_turn(move |mut history, context, _, _| {
+            if sent {
+                history.mark_sent();
+            }
+            let id = Arc::clone(history.conversation_id());
+            conversations.send(id).unwrap();
+            Box::pin(async move {
+                BackendResult::EnteredRun(TurnOutcome::completed(
+                    context.agent_id,
+                    context.turn_id.unwrap(),
+                    TokenUsage::default(),
+                    1,
+                    crate::DoneReason::EndTurn,
+                ))
+            })
+        });
+        let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
+        let root = plain_root(&manager).await.unwrap();
+        let child = manager
+            .spawn_child_trusted_with_publication(
+                &root,
+                config,
+                AgentMetadata::default(),
+                Vec::new(),
+                None,
+                SpawnPublication::Temporary(UsageLedger::Agent(root.id())),
+                |_| Ok::<_, String>(Box::new(backend) as Box<dyn ActorBackend>),
+            )
+            .await
+            .unwrap();
+        queue(&child.actor().unwrap(), "temporary").wait().await;
+        assert!(ended.is_empty());
+        manager.close_subtree(child.id()).unwrap();
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+        drop((child, root, manager));
+        let conversation = conversation.recv().unwrap();
+        // Closes once nothing holds the provider any more.
+        assert_eq!(
+            ended.recv_async().await.ok(),
+            sent.then_some((conversation, ConversationEnd::Closed))
+        );
     });
 }
 

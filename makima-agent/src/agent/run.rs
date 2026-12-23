@@ -938,10 +938,10 @@ impl<'h> Agent<'h> {
                 &*self.provider,
                 Conversation {
                     id: Arc::clone(self.history.conversation_id()),
-                    purpose: if self.serves_compaction() {
-                        InvocationPurpose::Compaction
-                    } else {
-                        InvocationPurpose::Agent
+                    purpose: match self.temporary_usage() {
+                        None => InvocationPurpose::Agent,
+                        Some(usage) if usage.serves_compaction() => InvocationPurpose::Compaction,
+                        Some(_) => InvocationPurpose::Temporary,
                     },
                     agent_id: Some(self.agent_id.to_string().into()),
                     previous: self.history.conversation().previous.clone(),
