@@ -491,3 +491,75 @@ fn job_callbacks_fire_while_command_handler_parked() {
         .expect("job callbacks starved while command handler was parked");
     assert!(matches!(action, makima_lua::UiAction::Notice { text: msg, .. } if msg == "job:hi"));
 }
+
+#[cfg(unix)]
+const LINE_CAP_REPLY: &str = "abcd...|stdout|8 xy|stderr|2";
+
+#[cfg(unix)]
+#[test]
+fn line_callbacks_get_the_stream_and_the_uncut_length() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"makima.api.register_tool({{
+            name = "job_line_cap",
+            description = "cuts long lines",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function(input, ctx)
+                local seen = {{}}
+                local function note(_, line, stream, bytes)
+                    seen[#seen + 1] = line .. "|" .. stream .. "|" .. bytes
+                end
+                local id = makima.fn.jobstart("echo abcdefgh; echo xy >&2", {{
+                    max_line_bytes = 4, on_stdout = note, on_stderr = note,
+                }})
+                makima.fn.jobwait(id)
+                table.sort(seen)
+                return table.concat(seen, " ")
+            end
+        }})"#,
+    );
+    host.load_source("job_line_cap", &src).unwrap();
+    let out = exec_tool(&reg, "job_line_cap", serde_json::json!({})).unwrap();
+    assert_eq!(out, LINE_CAP_REPLY);
+}
+
+/// 4 KiB lines, so filling a job's 16 MiB queue takes few of them.
+#[cfg(unix)]
+const PADDED_LINE_BYTES: usize = 4096;
+
+/// Twice what a job may queue, so `jobwait` only sees the end if the lines it
+/// takes free the job's readers again.
+#[cfg(unix)]
+const PAST_BOUND_LINES: usize = 2 * 16 * 1024 * 1024 / PADDED_LINE_BYTES;
+
+/// Never reached: a queue that never frees its readers hangs instead, for
+/// nextest's slow-timeout to report. The largest integer a Luau number holds
+/// exactly.
+#[cfg(unix)]
+const PAST_BOUND_WAIT_MS: u64 = 1 << 53;
+
+#[cfg(unix)]
+#[test]
+fn jobwait_drains_a_job_past_its_queue_bound() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"makima.api.register_tool({{
+            name = "wait_past_bound",
+            description = "t",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                local id = makima.fn.jobstart("seq -f %0{PADDED_LINE_BYTES}g 1 {PAST_BOUND_LINES}")
+                local result = makima.fn.jobwait(id, {PAST_BOUND_WAIT_MS})
+                return tostring(#result.stdout)
+            end,
+        }})"#
+    );
+    host.load_source("past_bound_plugin", &src).unwrap();
+    let out = exec_tool(&reg, "wait_past_bound", serde_json::json!({})).unwrap();
+    let expected = PAST_BOUND_LINES * (PADDED_LINE_BYTES + 1) - 1;
+    assert_eq!(out, expected.to_string());
+}

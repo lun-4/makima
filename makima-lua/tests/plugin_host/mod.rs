@@ -13,11 +13,10 @@ use makima_agent::tools::hook::{
 use makima_agent::tools::offload::OffloadStore;
 use makima_agent::tools::truncation::LINE_CUT_PREFIX;
 use makima_agent::tools::{
-    BoxFuture, CallOrigin, Deadline, DescriptionContext, ExecFuture, FILE_TRUNCATED_MARKER,
-    HeaderFuture, HeaderResult, ParseError, QuestionMode, Tool, ToolAudience, ToolContext,
-    ToolExecResult, ToolFilter, ToolInvocation, ToolLive, ToolRegistry, ToolSource,
-    TurnToolBindings, format_line_truncated_marker, test_support::stub_ctx_with,
-    timeout_annotation,
+    BoxFuture, CallOrigin, Deadline, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult,
+    ParseError, QuestionMode, Tool, ToolAudience, ToolContext, ToolExecResult, ToolFilter,
+    ToolInvocation, ToolLive, ToolRegistry, ToolSource, TurnToolBindings,
+    format_line_truncated_marker, test_support::stub_ctx_with, timeout_annotation,
 };
 use makima_agent::{
     AgentEvent, AgentId, AgentMode, CallScope, CancelToken, EventSender, Instructions, SharedBuf,
@@ -34,7 +33,9 @@ use makima_lua::test_support::EventHandleTestExt;
 use makima_lua::test_support::bounded;
 use makima_lua::test_support::{HANG_GUARD, poll_until_within};
 use makima_lua::test_support::{InMemoryFs, InMemoryOffloadBackend, run_command, wait_for_buf};
-use makima_lua::test_support::{MAX_INFLIGHT_TOOLS, RESERVED_STRATEGY_ERROR};
+use makima_lua::test_support::{
+    MAX_INFLIGHT_TOOLS, NO_OFFLOAD_STORE_MSG, OUTPUT_HOOKED_MSG, RESERVED_STRATEGY_ERROR,
+};
 use makima_lua::{
     PluginError, PluginHost, SessionRequest, UiAction, WARM_TOOL_CAP, WinCommand, WinEvent,
 };
@@ -691,8 +692,9 @@ mod nested_bash {
 
         let model = dispatch_bash_probe(&ctx, "bash");
         assert!(model.contains(&RTK_REWRITTEN_START.to_string()), "{model}");
-        let saved = std::fs::read_to_string(only_offloaded_file(model_dir.path())).unwrap();
-        assert!(saved.contains(&seq_output(RTK_REWRITTEN_START)), "{saved}");
+        wait_for_offloaded(model_dir.path(), |saved| {
+            saved.contains(&seq_output(RTK_REWRITTEN_START))
+        });
 
         let nested_dir = tempfile::tempdir().unwrap();
         ctx.offload = Some(disk_store(nested_dir.path()));
@@ -702,12 +704,27 @@ mod nested_bash {
     }
 }
 
+/// Waits until the one file offloaded under {dir} holds content {done}
+/// accepts. An offload log flushes off the Lua thread, so it may still be
+/// filling when the reply lands.
 #[cfg(unix)]
-fn only_offloaded_file(dir: &Path) -> PathBuf {
-    let mut files = std::fs::read_dir(dir).unwrap();
-    let path = files.next().unwrap().unwrap().path();
-    assert!(files.next().is_none(), "expected one offloaded file");
-    path
+fn wait_for_offloaded(dir: &Path, done: impl Fn(&str) -> bool) {
+    poll_until_within(HANG_GUARD, "offload log never held the output", || {
+        let files: Vec<_> = std::fs::read_dir(dir).unwrap().collect();
+        assert!(files.len() <= 1, "expected one offloaded file");
+        let saved = std::fs::read_to_string(files.first()?.as_ref().unwrap().path()).ok()?;
+        done(&saved).then_some(())
+    });
+}
+
+/// [`wait_for_offloaded`] for a store in an `InMemoryFs`.
+fn wait_for_in_memory_offload(fs: &InMemoryFs, expected: &[u8]) -> PathBuf {
+    poll_until_within(HANG_GUARD, "offload log never held the output", || {
+        let files = fs.files();
+        assert!(files.len() <= 1, "expected one offloaded file");
+        let (path, saved) = files.into_iter().next()?;
+        (saved == expected).then_some(path)
+    })
 }
 
 mod bash;

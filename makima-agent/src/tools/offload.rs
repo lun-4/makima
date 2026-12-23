@@ -3,9 +3,7 @@
 use makima_domain::LockExt;
 use std::borrow::Cow;
 use std::fs::File;
-#[cfg(unix)]
-use std::io::Write;
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::path::Component;
 use std::path::{Path, PathBuf};
@@ -34,12 +32,16 @@ mod windows;
 pub const MAX_OFFLOAD_FILE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_OFFLOAD_SESSION_BYTES: u64 = 256 * 1024 * 1024;
 pub const OFFLOAD_FOOTER_PREFIX: &str = "[output truncated: ";
+pub const OFFLOAD_LOG_CUT_PREFIX: &str = "[output log cut after ";
 const CLIPPED_NOTE: &str = "; saved search results also contain clipped lines";
 const INSPECTION_ADVICE: &str = "inspect with read or grep; use bash for long lines";
 const READ_UNSUPPORTED: &str = "secure offload reads are unsupported by this backend";
 const READ_CLOSED: &str = "the session's offload store is closed";
 const READ_NOT_REGULAR: &str = "offload artifact must be a regular file";
 const READ_TOO_LARGE: &str = "offload artifact exceeds the read byte limit";
+const WRITER_UNSUPPORTED: &str = "offload logs are unsupported by this backend";
+const UTF8_CONTINUATION_MASK: u8 = 0xC0;
+const UTF8_CONTINUATION_BITS: u8 = 0x80;
 #[cfg(unix)]
 const DIR_MODE: Mode = Mode::RWXU;
 
@@ -58,6 +60,10 @@ pub trait OffloadBackend: Send + Sync {
     fn create_new(&self, name: &str, bytes: &[u8]) -> io::Result<bool>;
     fn read(&self, _name: &str, _max_bytes: u64) -> io::Result<Vec<u8>> {
         Err(io::Error::new(ErrorKind::Unsupported, READ_UNSUPPORTED))
+    }
+    /// Creates `name`, which must not exist yet, for appending.
+    fn create_writer(&self, _name: &str) -> io::Result<Box<dyn Write + Send>> {
+        Err(io::Error::new(ErrorKind::Unsupported, WRITER_UNSUPPORTED))
     }
     fn total_bytes(&self) -> io::Result<u64>;
     fn remove_all(&self) -> io::Result<()>;
@@ -149,27 +155,30 @@ impl OffloadStore {
         self.backend.read(name, max_bytes)
     }
 
-    fn put_serialized(&self, body: &str, saved_bytes: usize) -> Result<Saved, OffloadError> {
-        let mut usage = self.operation.lock_unpoisoned();
+    /// A log to append output to while it streams. It picks its name now
+    /// and touches the disk only on its first append.
+    pub fn log(self: &Arc<Self>) -> Result<OffloadLog, OffloadError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(OffloadError::Closed);
         }
-        let used = match *usage {
-            Some(used) => used,
-            None => {
-                let used = self.backend.total_bytes()?;
-                *usage = Some(used);
-                used
-            }
-        };
+        Ok(OffloadLog {
+            store: Arc::clone(self),
+            name: artifact_name()?,
+            file: None,
+            written: 0,
+            capped: false,
+        })
+    }
+
+    fn put_serialized(&self, body: &str, saved_bytes: usize) -> Result<Saved, OffloadError> {
+        let mut usage = self.operation.lock_unpoisoned();
+        let used = self.admitted_usage(&mut usage)?;
         let stored = stored_form(body, saved_bytes);
         let total = used.saturating_add(stored.len() as u64);
         if total > MAX_OFFLOAD_SESSION_BYTES {
             return Err(OffloadError::Quota);
         }
-        let mut random = [0; 16];
-        getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
-        let name = format!("{:032x}.txt", u128::from_ne_bytes(random));
+        let name = artifact_name()?;
         if !self.backend.create_new(&name, stored.as_bytes())? {
             return Err(
                 io::Error::new(ErrorKind::AlreadyExists, "offload artifact name occupied").into(),
@@ -181,6 +190,20 @@ impl OffloadStore {
             original_bytes: body.len(),
             saved_bytes,
         })
+    }
+
+    /// The bytes the session's artifacts hold, scanned once and then kept
+    /// up to date under the operation lock.
+    fn admitted_usage(&self, usage: &mut Option<u64>) -> Result<u64, OffloadError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(OffloadError::Closed);
+        }
+        if let Some(used) = *usage {
+            return Ok(used);
+        }
+        let used = self.backend.total_bytes()?;
+        *usage = Some(used);
+        Ok(used)
     }
 
     pub fn request_close(&self) {
@@ -258,6 +281,92 @@ impl OffloadCleanup {
             listener.await;
         }
     }
+}
+
+fn artifact_name() -> io::Result<String> {
+    let mut random = [0; 16];
+    getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(format!("{:032x}.txt", u128::from_ne_bytes(random)))
+}
+
+/// An artifact written while output streams in. It counts against the
+/// per-file cap and the session quota like any other. The append that would
+/// pass either keeps what fits and ends the file with a footer that says
+/// where and why it stopped; later appends do nothing.
+pub struct OffloadLog {
+    store: Arc<OffloadStore>,
+    name: String,
+    file: Option<Box<dyn Write + Send>>,
+    written: usize,
+    capped: bool,
+}
+
+impl OffloadLog {
+    pub fn path(&self) -> PathBuf {
+        self.store.backend.path(&self.name)
+    }
+
+    /// Closes the file. A later append would fail to create it again.
+    pub fn close(&mut self) {
+        self.file = None;
+    }
+
+    pub fn append(&mut self, bytes: &[u8]) -> Result<(), OffloadError> {
+        if self.capped {
+            return Ok(());
+        }
+        let store = Arc::clone(&self.store);
+        let mut usage = store.operation.lock_unpoisoned();
+        let used = store.admitted_usage(&mut usage)?;
+        let file_room = MAX_OFFLOAD_FILE_BYTES.saturating_sub(self.written);
+        let quota_room =
+            usize::try_from(MAX_OFFLOAD_SESSION_BYTES.saturating_sub(used)).unwrap_or(usize::MAX);
+        let room = file_room.min(quota_room);
+        let (kept, footer) = if bytes.len() <= room {
+            (bytes, None)
+        } else {
+            let reason = if file_room <= quota_room {
+                format!("per-file limit of {MAX_OFFLOAD_FILE_BYTES} bytes reached")
+            } else {
+                OffloadError::Quota.to_string()
+            };
+            let kept = &bytes[..char_floor(bytes, room)];
+            let footer = format!(
+                "\n{OFFLOAD_LOG_CUT_PREFIX}{} bytes: {reason}; later output was not saved]\n",
+                self.written + kept.len()
+            );
+            (kept, Some(footer))
+        };
+        let file = match self.file.take() {
+            Some(file) => file,
+            None => store.backend.create_writer(&self.name)?,
+        };
+        let file = self.file.insert(file);
+        file.write_all(kept)?;
+        let mut added = kept.len();
+        if let Some(footer) = footer {
+            file.write_all(footer.as_bytes())?;
+            added += footer.len();
+            self.capped = true;
+        }
+        file.flush()?;
+        self.written += kept.len();
+        *usage = Some(used.saturating_add(added as u64));
+        Ok(())
+    }
+}
+
+/// The longest prefix of {bytes} within {max} that does not split a UTF-8
+/// character.
+fn char_floor(bytes: &[u8], max: usize) -> usize {
+    let mut cut = max.min(bytes.len());
+    while cut > 0
+        && cut < bytes.len()
+        && bytes[cut] & UTF8_CONTINUATION_MASK == UTF8_CONTINUATION_BITS
+    {
+        cut -= 1;
+    }
+    cut
 }
 
 fn stored_form(body: &str, saved_bytes: usize) -> Cow<'_, str> {
@@ -426,6 +535,30 @@ impl OffloadBackend for DiskBackend {
         {
             let _ = bytes;
             Ok(false)
+        }
+    }
+
+    fn create_writer(&self, name: &str) -> io::Result<Box<dyn Write + Send>> {
+        Self::validate_name(name)?;
+        let _dir = self.open_dir(true)?;
+        #[cfg(unix)]
+        {
+            anchored::fchmod(&_dir, DIR_MODE)?;
+            let file = File::from(anchored::openat(
+                &_dir,
+                name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?);
+            Ok(Box::new(file))
+        }
+        #[cfg(windows)]
+        {
+            Ok(Box::new(windows::create_writer(&_dir, name)?))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(io::Error::new(ErrorKind::Unsupported, WRITER_UNSUPPORTED))
         }
     }
 
@@ -790,7 +923,7 @@ mod tests {
     use std::collections::BTreeMap;
     #[cfg(any(unix, windows))]
     use std::fs;
-    use std::io;
+    use std::io::{self, Write};
     #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink as symlink_dir};
     #[cfg(unix)]
@@ -812,9 +945,9 @@ mod tests {
     use super::DiskBackend;
     use super::{
         CLIPPED_NOTE, INSPECTION_ADVICE, LimitOpts, MAX_OFFLOAD_FILE_BYTES,
-        MAX_OFFLOAD_SESSION_BYTES, OFFLOAD_FOOTER_PREFIX, OffloadBackend, OffloadError,
-        OffloadStore, OutputLimitOptions, OutputLimits, PreviewShape, READ_CLOSED, READ_TOO_LARGE,
-        READ_UNSUPPORTED, cut_line, limit_output, line_count,
+        MAX_OFFLOAD_SESSION_BYTES, OFFLOAD_FOOTER_PREFIX, OFFLOAD_LOG_CUT_PREFIX, OffloadBackend,
+        OffloadError, OffloadStore, OutputLimitOptions, OutputLimits, PreviewShape, READ_CLOSED,
+        READ_TOO_LARGE, READ_UNSUPPORTED, char_floor, cut_line, limit_output, line_count,
     };
     use crate::tools::FILE_TRUNCATED_MARKER;
     use crate::tools::truncation::LINE_CUT_PREFIX;
@@ -829,8 +962,13 @@ mod tests {
     const QUOTA_BODY_BYTES: usize = 1024;
     const QUOTA_WRITES: usize = 3;
     const CUT_BYTES: usize = 48;
+    const LOG_LINE: &[u8] = b"line\n";
+    /// Room left under the session quota in the quota test.
+    const QUOTA_ROOM: usize = 3;
     #[cfg(unix)]
     const EXTERNAL_MODE: u32 = 0o755;
+    #[cfg(unix)]
+    const PRIVATE_FILE_MODE: u32 = 0o600;
 
     #[derive(Default)]
     struct MemoryBackend {
@@ -872,6 +1010,40 @@ mod tests {
 
         fn path(&self, name: &str) -> PathBuf {
             PathBuf::from("/offload").join(name)
+        }
+
+        fn create_writer(&self, name: &str) -> io::Result<Box<dyn Write + Send>> {
+            if self.fail.load(Ordering::Relaxed) {
+                return Err(io::Error::other(CREATE_ERROR));
+            }
+            self.files
+                .lock()
+                .unwrap()
+                .insert(name.to_owned(), Vec::new());
+            Ok(Box::new(MemoryWriter {
+                backend: Arc::clone(self),
+                name: name.to_owned(),
+            }))
+        }
+    }
+
+    struct MemoryWriter {
+        backend: Arc<MemoryBackend>,
+        name: String,
+    }
+
+    impl Write for MemoryWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut files = self.backend.files.lock().unwrap();
+            files
+                .entry(self.name.clone())
+                .or_default()
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
         }
     }
 
@@ -1423,5 +1595,103 @@ mod tests {
         store.close_and_remove().unwrap();
         assert!(!store_dir.exists());
         assert_eq!(fs::read(external.join("sentinel")).unwrap(), b"untouched");
+    }
+
+    fn log_file(backend: &MemoryBackend) -> Vec<u8> {
+        let files = backend.files.lock().unwrap();
+        files.values().next().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn log_creates_its_file_on_the_first_append() {
+        let (backend, store) = memory_store(0);
+        let mut log = Arc::new(store).log().unwrap();
+        assert!(backend.files.lock().unwrap().is_empty());
+
+        log.append(LOG_LINE).unwrap();
+        log.append(LOG_LINE).unwrap();
+
+        assert_eq!(log_file(&backend), [LOG_LINE, LOG_LINE].concat());
+        assert!(
+            log.path()
+                .ends_with(backend.files.lock().unwrap().keys().next().unwrap())
+        );
+    }
+
+    enum LogCap {
+        File,
+        Quota,
+    }
+
+    /// The append that passes a cap keeps what fits, ends the file with a
+    /// footer, and every later append is a no-op.
+    #[test_case(LogCap::File ; "per_file_limit")]
+    #[test_case(LogCap::Quota ; "session_quota")]
+    fn log_stops_at_a_cap_with_a_footer(cap: LogCap) {
+        let (reserved, kept, reason) = match cap {
+            LogCap::File => (
+                0,
+                MAX_OFFLOAD_FILE_BYTES,
+                format!("per-file limit of {MAX_OFFLOAD_FILE_BYTES} bytes"),
+            ),
+            LogCap::Quota => (
+                MAX_OFFLOAD_SESSION_BYTES - QUOTA_ROOM as u64,
+                QUOTA_ROOM,
+                OffloadError::Quota.to_string(),
+            ),
+        };
+        let (backend, store) = memory_store(reserved);
+        let mut log = Arc::new(store).log().unwrap();
+
+        log.append(&vec![b'x'; MAX_OFFLOAD_FILE_BYTES + 1]).unwrap();
+        let file = log_file(&backend);
+        log.append(LOG_LINE).unwrap();
+
+        assert_eq!(log_file(&backend), file, "a capped log must not grow");
+        assert!(file[..kept].iter().all(|byte| *byte == b'x'));
+        let footer = String::from_utf8(file[kept..].to_vec()).unwrap();
+        assert!(footer.starts_with(&format!("\n{OFFLOAD_LOG_CUT_PREFIX}{kept} bytes")));
+        assert!(footer.contains(&reason), "{footer}");
+    }
+
+    #[test]
+    fn log_bytes_count_against_the_session_quota() {
+        let (_, store) = memory_store(MAX_OFFLOAD_SESSION_BYTES - LOG_LINE.len() as u64);
+        let store = Arc::new(store);
+        store.log().unwrap().append(LOG_LINE).unwrap();
+        assert!(matches!(store.put(TEST_BODY), Err(OffloadError::Quota)));
+    }
+
+    #[test]
+    fn closed_store_refuses_a_log() {
+        let (_, store) = memory_store(0);
+        let store = Arc::new(store);
+        let mut log = store.log().unwrap();
+        store.request_close();
+        assert!(matches!(store.log(), Err(OffloadError::Closed)));
+        assert!(matches!(log.append(LOG_LINE), Err(OffloadError::Closed)));
+    }
+
+    #[test_case("abc".as_bytes(), 2, 2 ; "ascii")]
+    #[test_case("a\u{e9}".as_bytes(), 2, 1 ; "inside_a_char")]
+    #[test_case("a\u{e9}".as_bytes(), 3, 3 ; "whole_text")]
+    #[test_case("ab".as_bytes(), 5, 2 ; "past_the_end")]
+    fn char_floor_never_splits_a_char(bytes: &[u8], max: usize, expected: usize) {
+        assert_eq!(char_floor(bytes, max), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_log_appends_to_a_private_file() {
+        let root = TempDir::new().unwrap();
+        let store = Arc::new(OffloadStore::on_disk(root.path().join("store")));
+        let mut log = store.log().unwrap();
+        log.append(LOG_LINE).unwrap();
+        log.append(LOG_LINE).unwrap();
+        assert_eq!(fs::read(log.path()).unwrap(), [LOG_LINE, LOG_LINE].concat());
+        assert_eq!(
+            fs::metadata(log.path()).unwrap().permissions().mode() & 0o777,
+            PRIVATE_FILE_MODE
+        );
     }
 }

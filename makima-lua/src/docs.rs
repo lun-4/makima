@@ -87,6 +87,15 @@ const CONTEXT_DOCS: ModuleDoc = ModuleDoc {
             example: "",
             guard: None,
         },
+        FnDoc {
+            name: "offload_log",
+            args: "",
+            desc: "Open a log in the session's offload store for output that outgrows a tool's reply, so the model can read it later. Writes are batched off the Lua thread and count against the offload limits: 8 MiB per file and 256 MiB per session. The write that passes a limit ends the file with a line that says where it was cut. Handler contexts only.",
+            params: &[],
+            returns: "(makima.tool.OffloadLog?, string?) The log, or nil and an error when the call has no offload store.",
+            example: "local log = assert(ctx:offload_log())\nlog:write(line .. \"\\n\")\nlog:close()\nreturn \"full output in \" .. log.path",
+            guard: None,
+        },
     ],
 };
 
@@ -138,6 +147,7 @@ pub fn api_docs() -> Vec<&'static ModuleDoc> {
         &crate::credentials::DOCS,
         &crate::credentials::STORE_DOCS,
         &crate::ctx::CTX_DOCS,
+        &api::util::offload_log::OFFLOAD_LOG_DOCS,
         &crate::login_ui::LOGIN_UI_DOCS,
         &api::usage::DOCS,
         &api::text::DOCS,

@@ -117,6 +117,42 @@ fn completed_bash_reports_plain_output() {
     assert_eq!(output, BASH_PARTIAL_PROBE);
 }
 
+#[cfg(unix)]
+const FLOOD_LINES: usize = 1_000_000;
+
+/// Room the cut marker and the log path take on top of the byte budget.
+#[cfg(unix)]
+const MARKER_SLACK_BYTES: usize = 512;
+
+/// A million lines, about 7 MB: the reply keeps the head and the tail within
+/// the byte budget and names the offload log, which holds every line.
+#[cfg(unix)]
+#[test]
+fn bash_flood_replies_with_head_and_tail_and_logs_every_line() {
+    let (reg, host) = builtins_host();
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+    let command = format!("seq 1 {FLOOD_LINES}");
+
+    let output = exec_with_ctx(&reg, "bash", json!({ "command": command }), &ctx).unwrap();
+
+    assert!(output.starts_with("1\n2\n3\n"), "{}", &output[..64]);
+    assert!(output.ends_with(&format!("\n{FLOOD_LINES}")));
+    assert!(output.len() <= ctx.config.max_output_bytes + MARKER_SLACK_BYTES);
+    let expected: String = (1..=FLOOD_LINES).map(|n| format!("{n}\n")).collect();
+    wait_for_offloaded(dir.path(), |saved| saved == expected);
+    let log = std::fs::read_dir(dir.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(
+        output.contains(&log.display().to_string()),
+        "the reply names the log"
+    );
+}
+
 /// Guards the stale-cancelled-handle bug: `permission_scopes` must call
 /// the plugin callback and return parsed scopes, not fall back to raw JSON.
 /// A leaked `{"command":...}` scope would break allow rules.

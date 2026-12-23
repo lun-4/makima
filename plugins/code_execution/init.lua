@@ -259,25 +259,31 @@ local function handler(input, ctx)
 
   view:append({ { "Waiting for output...", "dim" } })
 
+  local max_lines, max_bytes = output_limits.resolve(opts, ctx)
+
   local waiting = true
-  local output_parts = {}
+  local collected = output_limits.collector(max_lines, max_bytes, ctx)
   local function show(line)
     if waiting then
       waiting = false
       view:clear()
     end
-    output_parts[#output_parts + 1] = line
+    collected:append(line)
     view:append(line)
   end
 
-  local max_lines, max_bytes = output_limits.resolve(opts, ctx)
+  -- A cut reply is already within the limits; limiting it again would save
+  -- the cut text instead of the full log.
+  local function limits()
+    if collected:truncated() then
+      return nil
+    end
+    return { preview = "head_tail", max_lines = max_lines, max_bytes = max_bytes }
+  end
 
   local function cut(reason)
-    return partial.cut(view, table.concat(output_parts, "\n"), reason, timeout, started_at, {
-      preview = "head_tail",
-      max_lines = max_lines,
-      max_bytes = max_bytes,
-    })
+    collected:close()
+    return partial.cut(view, collected:result(), reason, timeout, started_at, limits())
   end
 
   -- Only for a handler still parked when the host gives up on it: normally
@@ -331,24 +337,26 @@ local function handler(input, ctx)
     return { llm_output = err .. hint, is_error = true, body = buf }
   end
 
-  local output = result.stdout or ""
   if result.output then
     show("return: " .. result.output)
-    output = (#output > 0 and output .. "\n" or "") .. "return: " .. result.output
   end
-  if #output == 0 then
+  collected:close()
+
+  -- Every line already went through `show`, so the collector holds the
+  -- reply. Full mode promises the whole output, so a cut there is an error.
+  local over_full_limit = not max_bytes and collected:truncated()
+  local output = collected:result()
+  if output == "" then
     output = NO_OUTPUT
     view:clear()
     view:append({ { "No output", "dim" } })
+  elseif over_full_limit then
+    output = output .. "\n" .. output_limits.FULL_LIMIT_NOTE
   end
 
   view:finish()
 
-  return {
-    llm_output = output,
-    output_limits = { preview = "head_tail", max_lines = max_lines, max_bytes = max_bytes },
-    body = buf,
-  }
+  return { llm_output = output, output_limits = limits(), is_error = over_full_limit, body = buf }
 end
 
 local function header(input)

@@ -652,9 +652,11 @@ const BASH_TIMEOUT_SECS: u64 = 5;
 #[cfg(unix)]
 const BASH_CANCEL_OUTPUT_BYTES: usize = 60 * 1024;
 
+/// An output hook filters the reply before anything is saved, so a cut run
+/// keeps no log of its raw output: the reply says why instead.
 #[cfg(unix)]
 #[test]
-fn timed_out_bash_keeps_hooked_partial_output_offloaded() {
+fn timed_out_hooked_bash_saves_no_raw_output() {
     let (reg, host) = builtins_host_with_zero_output_limit("bash", ZERO_LINES_OPTION);
     host.load_source(
         "timeout_redactor",
@@ -693,11 +695,9 @@ fn timed_out_bash_keeps_hooked_partial_output_offloaded() {
     assert!(done.is_error, "{output}");
     let trailer = format!("[timed out after {BASH_TIMEOUT_SECS}s, output above is partial]");
     assert!(output.ends_with(&trailer), "{output}");
-    let files: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
-    assert_eq!(files.len(), 1);
-    let saved = std::fs::read_to_string(files[0].as_ref().unwrap().path()).unwrap();
-    assert!(saved.contains(BASH_TIMEOUT_REDACTED), "{saved}");
-    assert!(!saved.contains(BASH_TIMEOUT_SENTINEL), "{saved}");
+    assert!(!output.contains(BASH_TIMEOUT_SENTINEL), "{output}");
+    assert!(output.contains(OUTPUT_HOOKED_MSG), "{output}");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -713,7 +713,13 @@ fn bash_zero_output_override_finishes_on_exit() {
         &ctx,
     )
     .unwrap();
-    assert_eq!(output, FILE_TRUNCATED_MARKER);
+    let probe_bytes = BASH_PARTIAL_PROBE.len();
+    assert_eq!(
+        output,
+        format!(
+            "[truncated 1 lines, {probe_bytes} bytes; full output not saved: {NO_OFFLOAD_STORE_MSG}]"
+        )
+    );
 }
 
 #[test]
@@ -802,13 +808,11 @@ fn cancelled_bash_large_output_keeps_partial_marker_last() {
         err.rsplit_once('\n')
             .map_or(err.as_str(), |(_, marker)| marker),
     );
-    assert_eq!(
-        std::fs::read_to_string(only_offloaded_file(dir.path())).unwrap(),
-        format!(
-            "{}\n{BASH_PARTIAL_PROBE}",
-            "q".repeat(BASH_CANCEL_OUTPUT_BYTES)
-        )
+    let expected = format!(
+        "{}\n{BASH_PARTIAL_PROBE}\n",
+        "q".repeat(BASH_CANCEL_OUTPUT_BYTES)
     );
+    wait_for_offloaded(dir.path(), |saved| saved == expected);
 }
 
 const CODE_EXECUTION_BLOCKED_TOOL: &str = "blocked_interpreter_child";
@@ -923,9 +927,7 @@ fn code_execution_cancel_deferred_output_offloads() {
             .rsplit_once('\n')
             .map_or(output.as_str(), |(_, marker)| marker),
     );
-    let files = fs.files();
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].1, CODE_EXECUTION_CANCEL_BODY.as_bytes());
+    wait_for_in_memory_offload(&fs, format!("{CODE_EXECUTION_CANCEL_BODY}\n").as_bytes());
     let buf = recv_live_buf(&events_rx, "interpreter-cancel-output").unwrap();
     assert_eq!(
         buf.take().text().matches(BASH_PARTIAL_MARKER_HEAD).count(),
@@ -1062,13 +1064,8 @@ fn bash_large_output_offloads_into_in_memory_store() {
     .unwrap_err();
     assert!(err.contains("Exit code: 3"), "{err}");
     let expected: String = (1..=SEQ_LINES).map(|i| format!("{i}\n")).collect();
-    let files = fs.files();
-    assert_eq!(files.len(), 1);
-    let saved = &files[0].0;
+    let saved = wait_for_in_memory_offload(&fs, expected.as_bytes());
     assert!(saved.starts_with(&store_dir), "{}", saved.display());
     assert!(!saved.exists(), "nothing may reach the disk");
-    assert_eq!(
-        String::from_utf8(files[0].1.clone()).unwrap(),
-        expected.trim_end()
-    );
+    assert!(err.contains(&saved.display().to_string()), "{err}");
 }

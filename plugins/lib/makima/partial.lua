@@ -14,7 +14,8 @@ local replies = setmetatable({}, { __mode = "k" })
 
 --- Close {view} once and return raw output with a deferred marker trailer.
 --- {reason} is a cancel-hook reason ("cancelled" | "timeout") and {started_at}
---- the `os.time()` the tool began at.
+--- the `os.time()` the tool began at. Without {limits}, {out} is already
+--- within its limits and the marker goes right after it.
 function M.cut(view, out, reason, timeout_secs, started_at, limits)
   if replies[view] then
     return replies[view]
@@ -33,17 +34,16 @@ function M.cut(view, out, reason, timeout_secs, started_at, limits)
   view:append({ { marker, "dim" } })
   view:finish()
 
-  local output_limits = {}
-  for key, value in pairs(limits or {}) do
-    output_limits[key] = value
+  local reply = { llm_output = out, is_error = true, body = view.buf }
+  if limits then
+    reply.output_limits = {}
+    for key, value in pairs(limits) do
+      reply.output_limits[key] = value
+    end
+    reply.output_limits.trailer = marker
+  else
+    reply.llm_output = out == "" and marker or out .. "\n" .. marker
   end
-  output_limits.trailer = marker
-  local reply = {
-    llm_output = out,
-    output_limits = output_limits,
-    is_error = true,
-    body = view.buf,
-  }
   replies[view] = reply
   return reply
 end

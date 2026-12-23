@@ -125,6 +125,7 @@ The rules:
 | [`makima.credentials`](#makima-credentials) | Credential stores for plugins. |
 | [`makima.credentials.Store`](#makima-credentials-Store) | A credentials file: a provider's (its ctx's `credentials`) or a |
 | [`makima.Ctx`](#makima-Ctx) | A plugin's authority. |
+| [`makima.tool.OffloadLog`](#makima-tool-OffloadLog) | A file in the session's offload store that a tool appends output to |
 | [`makima.provider.LoginUi`](#makima-provider-LoginUi) | The `ui` a provider's `login(ctx, ui, config)` receives. |
 | [`makima.usage`](#makima-usage) | Provider-side quota snapshots. |
 | [`makima.text`](#makima-text) | Text transformation utilities. |
@@ -196,6 +197,27 @@ LuaCtx:tool_claim()
 Read attribution for a direct model call to an attached tool. Nested, named, and background calls get nil, as do other live contexts without a claim. This describes the answering request, not the tool state at the time of dispatch.
 
 **Returns:** (`table?`, `string?`) {turn_id, activation, current}; IDs are opaque strings. current is a point-in-time check that the turn and attachment are still live, not authority to commit a plugin-state change. Fence commits separately.
+
+---
+
+### `LuaCtx:offload_log()` {#LuaCtx-offload_log}
+
+```lua
+LuaCtx:offload_log()
+```
+
+Open a log in the session's offload store for output that outgrows a tool's reply, so the model can read it later. Writes are batched off the Lua thread and count against the offload limits: 8 MiB per file and 256 MiB per session. The write that passes a limit ends the file with a line that says where it was cut. Handler contexts only.
+
+**Returns:** ([`makima.tool.OffloadLog?`](#makima-tool-OffloadLog), `string?`) The log, or nil and an error when the call has no offload store.
+
+**Example:**
+
+```lua
+local log = assert(ctx:offload_log())
+log:write(line .. "\n")
+log:close()
+return "full output in " .. log.path
+```
 
 
 ## makima {#makima}
@@ -3563,9 +3585,14 @@ makima.fn.jobstart({cmd}, {opts?})
 ```
 
 Run a shell command in the background. The command runs through
+Run a shell command in the background. The command runs through
 `bash -c` on Unix, and on Windows through whatever `agent.shell` selects
 (Git Bash by default). You get back a job id that you can pass to
 `jobstop` or `jobwait` to control the process.
+
+Output nobody has read yet waits in a queue of up to 16 MiB per job.
+Past that the child blocks on write until `on_stdout` / `on_stderr` or
+`jobwait` drain it.
 
 Requires the `run` [plugin permission](#plugin-permissions).
 
@@ -3575,12 +3602,20 @@ Requires the `run` [plugin permission](#plugin-permissions).
 - `{opts?}` (`table?`) Optional settings:
   - `cwd` (`string?`) working directory (tilde is expanded).
   - `env` (`table?`) extra environment variables, `{ VAR = "value" }`.
-  - `on_stdout` (`function?`) called with `(job_id, line)` for each stdout line.
-  - `on_stderr` (`function?`) called with `(job_id, line)` for each stderr line.
+  - `on_stdout` (`function?`) called with `(job_id, line, "stdout", bytes)`
+    for each stdout line, the stream name third as in Neovim (which
+    passes a list of lines where makima passes one). `bytes` is the
+    line's length before `max_line_bytes` cut it, so it equals `#line`
+    unless the line was cut.
+  - `on_stderr` (`function?`) called with `(job_id, line, "stderr", bytes)`
+    for each stderr line.
   - `on_exit` (`function?`) called with `(job_id, code)` when the process finishes.
   - `owner` (`string?`) job lifetime. `"task"` (default) ends the job with
     the current call. `"plugin"` keeps it alive until the plugin unloads
     or reloads.
+  - `max_line_bytes` (`integer?`) longest line delivered, in bytes. A longer
+    line is cut at a UTF-8 boundary and ends in `...`, and its rest is
+    skipped without being read into memory (default and `0`: 64 MiB).
 
 **Returns:** (`integer`) Job id.
 
@@ -6000,6 +6035,55 @@ child is a plain plugin ctx.
 ```lua
 local ctx = ...
 require("fountain.provider").setup(ctx:with_name("fountain"))
+```
+
+
+## makima.tool.OffloadLog {#makima-tool-OffloadLog}
+
+A file in the session's offload store that a tool appends output to
+while it runs, from `ctx:offload_log()`. `path` is where the model
+can read it. The file appears with the first write.
+
+---
+
+### `OffloadLog:write()` {#OffloadLog-write}
+
+```lua
+OffloadLog:write({text})
+```
+
+Queue {text} for the log, verbatim: add the newline yourself. Bytes past
+the session's per-file limit or quota are dropped, and the log ends with
+a line that says where it was cut. A failed disk write shows up as the
+error of a later call.
+
+**Parameters:**
+
+- `{text}` (`string`) Bytes to append.
+
+**Returns:** (`boolean?`, `string?`) true, or nil and an error after `:close()` or a failed write.
+
+**Example:**
+
+```lua
+log:write(line .. "\n")
+```
+
+---
+
+### `OffloadLog:close()` {#OffloadLog-close}
+
+```lua
+OffloadLog:close()
+```
+
+Write out what is queued and close the file. Later writes fail. Safe to
+call more than once.
+
+**Example:**
+
+```lua
+log:close()
 ```
 
 
@@ -9364,6 +9448,12 @@ function M.check_markers(before, after)
 -- Shared per-tool output limit options, so the tools that support them
 -- cannot drift apart.
 M.DEFAULT_MAX_LINE_BYTES = DEFAULT_MAX_LINE_BYTES
+M.FULL_OUTPUT_MAX_BYTES = FULL_OUTPUT_MAX_BYTES
+M.FULL_OUTPUT_MAX_LINES = FULL_OUTPUT_MAX_LINES
+
+--- Appended where full-mode output passed the ceilings, which callers that
+--- promised the whole output report as an error.
+M.FULL_LIMIT_NOTE = "[output passed the full-mode limit of "
 
 --- Per-line cap, or nil for full output.
 function M.line_bytes(ctx)
@@ -9372,6 +9462,29 @@ function M.extend(spec)
 --- Returns max_lines, max_bytes: tool override when set, agent-wide otherwise.
 --- Full output returns nil, nil.
 function M.resolve(opts, ctx)
+
+--- Collects streamed lines within the model limits, holding no more than
+--- they allow while the lines arrive: every line while the output fits,
+--- then a fixed head and a sliding tail window. nil limits (full mode) fall
+--- back to the full-mode ceilings. With {ctx}, the collector opens
+--- `ctx:offload_log()` right before it drops its first line, writes every
+--- line to it from the start, and the cut reply names it.
+function M.collector(max_lines, max_bytes, ctx)
+
+--- Adds {line}. {bytes} is its length before a reader cut it, the fourth
+--- argument of a `jobstart` line callback, so the marker counts what the cut
+--- dropped too. Defaults to `#line`.
+function Collector:append(line, bytes)
+
+--- Whether the collector has dropped anything.
+function Collector:truncated()
+
+--- Writes out and closes the offload log, if one opened.
+function Collector:close()
+
+--- The collected text: every line while it fit, else the head, a marker
+--- naming what was dropped and where to find it, and the tail.
+function Collector:result()
 ```
 
 ### `require("makima.partial")`
@@ -9383,7 +9496,8 @@ function M.resolve(opts, ctx)
 
 --- Close {view} once and return raw output with a deferred marker trailer.
 --- {reason} is a cancel-hook reason ("cancelled" | "timeout") and {started_at}
---- the `os.time()` the tool began at.
+--- the `os.time()` the tool began at. Without {limits}, {out} is already
+--- within its limits and the marker goes right after it.
 function M.cut(view, out, reason, timeout_secs, started_at, limits)
 ```
 

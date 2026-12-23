@@ -1752,6 +1752,115 @@ case("output_limits_compact_mode_applies_model_caps", function()
   eq(output_limits.line_bytes(compact), 120, "agent-wide line-byte cap")
 end)
 
+local function collect(max_lines, max_bytes, lines, ctx)
+  local collector = require("makima.output_limits").collector(max_lines, max_bytes, ctx)
+  for _, line in ipairs(lines) do
+    collector:append(line)
+  end
+  return collector
+end
+
+-- A ctx whose offload log keeps its writes in memory.
+local function log_ctx(err)
+  local log = { path = "/offload/log.txt", written = {}, closed = false }
+  function log:write(text)
+    self.written[#self.written + 1] = text
+    return true
+  end
+  function log:close()
+    self.closed = true
+  end
+  local ctx = {}
+  function ctx:offload_log()
+    if err then
+      return nil, err
+    end
+    return log
+  end
+  return ctx, log
+end
+
+case("collector_keeps_every_line_while_it_fits", function()
+  local collector = collect(3, 1000, { "a", "b", "c" })
+  eq(collector:result(), "a\nb\nc")
+  assert(not collector:truncated(), "three lines fit three")
+end)
+
+case("collector_keeps_head_and_tail_and_counts_the_drop", function()
+  local collector = collect(4, 1000, { "a", "b", "c", "d", "e", "f" })
+  eq(collector:result(), "a\nb\n\n[truncated 2 lines, 5 bytes]\n\ne\nf")
+end)
+
+case("collector_tail_drops_lines_over_its_byte_budget", function()
+  local collector = collect(1000, 20, { "a", string.rep("x", 50), "b", string.rep("y", 50), "c" })
+  eq(collector:result(), "a\n\n[truncated 3 lines, 105 bytes]\n\nc")
+end)
+
+case("collector_counts_the_uncut_bytes_of_a_cut_line", function()
+  local collector = require("makima.output_limits").collector(1000, 4)
+  collector:append("abcd...", 600)
+  eq(collector:result(), "[truncated 1 lines, 600 bytes]")
+end)
+
+case("collector_retention_stays_within_limits", function()
+  local max_bytes = 500
+  local collector = require("makima.output_limits").collector(20, max_bytes)
+  for i = 1, 5000 do
+    collector:append(string.rep(string.char(97 + i % 26), (i * 7) % 40))
+    local held = collector.head and #collector.head + collector.tail_used or #table.concat(collector.lines, "\n")
+    assert(held <= max_bytes, "over the byte budget after line " .. i)
+  end
+end)
+
+case("collector_cuts_a_long_first_line_with_a_marker", function()
+  local line = string.rep("q", 100)
+  local collector = collect(1000, 80, { line })
+  local head = collector:result():match("^(.-)\n\n")
+  eq(head, string.rep("q", 6) .. "[line cut: first 6 of 100 bytes]")
+  eq(makima.text.truncation_marker(head), "preview")
+end)
+
+case("collector_zero_line_budget_keeps_only_the_marker", function()
+  eq(collect(0, 1000, { "a", "b" }):result(), "[truncated 2 lines, 3 bytes]")
+end)
+
+case("collector_full_mode_caps_lines", function()
+  local output_limits = require("makima.output_limits")
+  local collector = output_limits.collector(nil, nil)
+  for _ = 1, output_limits.FULL_OUTPUT_MAX_LINES + 1 do
+    collector:append("")
+  end
+  assert(collector:truncated(), "full mode stops at its line ceiling")
+end)
+
+case("collector_logs_every_line_once_it_cuts", function()
+  local ctx, log = log_ctx()
+  local collector = collect(2, 1000, { "a", "b" }, ctx)
+  eq(#log.written, 0, "no log while the output fits")
+  collector:append("c")
+  collector:append("d")
+  collector:close()
+  eq(table.concat(log.written), "a\nb\nc\nd\n")
+  assert(log.closed, "close closes the log")
+  eq(
+    collector:result(),
+    "a\n\n[truncated 2 lines, 5 bytes; full output in " .. log.path .. ", read it with read or grep]\n\nd"
+  )
+end)
+
+case("collector_names_a_log_it_could_not_open", function()
+  local err = "no offload store"
+  local collector = collect(1, 1000, { "a", "b" }, log_ctx(err))
+  eq(collector:result(), "a\n\n[truncated 1 lines, 2 bytes; full output not saved: " .. err .. "]")
+end)
+
+case("partial_cut_without_limits_appends_the_marker", function()
+  local partial = require("makima.partial")
+  local reply = partial.cut(partial_view(), "kept", "timeout", 30, os.time())
+  eq(reply.llm_output, "kept\n[timed out after 30s, output above is partial]")
+  eq(reply.output_limits, nil)
+end)
+
 if #failures > 0 then
   error(#failures .. " case(s) failed:\n\n" .. table.concat(failures, "\n\n"))
 end
