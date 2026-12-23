@@ -34,7 +34,7 @@ pub const MAX_OFFLOAD_SESSION_BYTES: u64 = 256 * 1024 * 1024;
 pub const OFFLOAD_FOOTER_PREFIX: &str = "[output truncated: ";
 pub const OFFLOAD_LOG_CUT_PREFIX: &str = "[output log cut after ";
 const CLIPPED_NOTE: &str = "; saved search results also contain clipped lines";
-const INSPECTION_ADVICE: &str = "inspect with read or grep; use bash for long lines";
+pub const INSPECTION_ADVICE: &str = "inspect with read or grep; use bash for long lines";
 const READ_UNSUPPORTED: &str = "secure offload reads are unsupported by this backend";
 const READ_CLOSED: &str = "the session's offload store is closed";
 const READ_NOT_REGULAR: &str = "offload artifact must be a regular file";
@@ -304,6 +304,11 @@ pub struct OffloadLog {
 impl OffloadLog {
     pub fn path(&self) -> PathBuf {
         self.store.backend.path(&self.name)
+    }
+
+    /// The output appended so far, without the footer that ends a cut log.
+    pub fn saved_bytes(&self) -> usize {
+        self.written
     }
 
     /// Closes the file. A later append would fail to create it again.

@@ -1796,12 +1796,13 @@ local function collect(max_lines, max_bytes, lines, ctx)
   return collector
 end
 
--- A ctx whose offload log keeps its writes in memory. {close_err} fails
--- its close.
-local function log_ctx(err, close_err)
-  local log = { path = "/offload/log.txt", written = {}, closed = false }
+-- A ctx whose offload log keeps its writes in memory, {limit} bytes of them
+-- at most. {close_err} fails its close.
+local function log_ctx(err, close_err, limit)
+  local log = { path = "/offload/log.txt", written = {}, saved_bytes = 0, closed = false }
   function log:write(text)
     self.written[#self.written + 1] = text
+    self.saved_bytes = math.min(self.saved_bytes + #text, limit or math.huge)
     return true
   end
   function log:close()
@@ -1829,6 +1830,8 @@ case("collector_keeps_every_line_while_it_fits", function()
   eq(collector:result(), "a\nb\nc")
   assert(not collector:truncated(), "three lines fit three")
 end)
+
+local INSPECTION_ADVICE = "; inspect with read or grep; use bash for long lines"
 
 -- Lines the marker takes with the blank line on each side of it.
 local MARKER_LINES = 3
@@ -1916,7 +1919,7 @@ case("collector_reply_stays_within_its_limits", function()
   }
   for name, shape in pairs(shapes) do
     for _, max_lines in ipairs({ 2, 3, 4, 5, 8, 2000 }) do
-      for max_bytes = 120, 260 do
+      for max_bytes = 140, 280 do
         local lines = {}
         for i = 1, shape[1] do
           lines[i] = string.rep("é", shape[2] // 2) .. i
@@ -1964,19 +1967,47 @@ case("collector_logs_every_line_once_it_cuts", function()
   assert(log.closed, "close closes the log")
   eq(
     collector:result(),
-    "a\n\n[truncated 5 lines, 11 bytes; full output in " .. log.path .. ", read it with read or grep]\n\ng"
+    "a\n\n[truncated 5 lines, 11 bytes; full output in " .. log.path .. INSPECTION_ADVICE .. "]\n\ng"
   )
 end)
 
-case("collector_reports_a_log_that_failed_on_close", function()
-  local close_err = "session offload quota reached"
-  local ctx, log = log_ctx(nil, close_err)
-  local collector = collect(1, 1000, { "a", "b" }, ctx)
+-- What the marker says about the log after seven bytes of output.
+local function log_note(ctx)
+  local collector = collect(1, 1000, { "aaa", "bbb" }, ctx)
   collector:close()
+  return collector:result():match("^%[truncated 2 lines, 7 bytes; (.*)%]$")
+end
+
+local QUOTA_ERR = "session offload quota reached"
+
+case("collector_names_a_complete_log", function()
+  eq(log_note((log_ctx())), "full output in /offload/log.txt" .. INSPECTION_ADVICE)
+end)
+
+case("collector_counts_what_a_cut_log_misses", function()
   eq(
-    collector:result(),
-    "[truncated 2 lines, 3 bytes; output log " .. log.path .. " is incomplete: " .. close_err .. "]"
+    log_note((log_ctx(nil, nil, 5))),
+    "5 bytes of the output saved to /offload/log.txt, 3 bytes not saved" .. INSPECTION_ADVICE
   )
+end)
+
+case("collector_counts_what_a_failed_log_misses", function()
+  eq(
+    log_note((log_ctx(nil, QUOTA_ERR, 5))),
+    "5 bytes of the output saved to /offload/log.txt, 3 bytes not saved (" .. QUOTA_ERR .. ")" .. INSPECTION_ADVICE
+  )
+end)
+
+case("collector_calls_a_log_with_replaced_bytes_complete", function()
+  local collector = require("makima.output_limits").collector(1, 1000, (log_ctx()))
+  for _, line in ipairs({ "\u{fffd}", "\u{fffd}" }) do
+    collector:append(line, utf8.len(line))
+  end
+  assert(collector:result():find("; full output in ", 1, true), collector:result())
+end)
+
+case("collector_names_no_file_when_nothing_was_saved", function()
+  eq(log_note((log_ctx(nil, QUOTA_ERR, 0))), "full output not saved: " .. QUOTA_ERR)
 end)
 
 case("collector_names_a_log_it_could_not_open", function()

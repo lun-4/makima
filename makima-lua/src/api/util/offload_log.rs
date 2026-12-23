@@ -36,6 +36,8 @@ struct State {
     /// Every byte taken so far. Past the file cap the log writes only its
     /// footer, so more than one byte over it is never held.
     accepted: usize,
+    /// How much of it is on disk.
+    saved: usize,
     flushing: bool,
     closed: bool,
     finished: bool,
@@ -83,9 +85,15 @@ impl Shared {
                 }
                 mem::take(&mut state.pending)
             };
-            if let Err(error) = self.log.lock_unpoisoned().append(&chunk) {
-                tracing::warn!(%error, bytes = chunk.len(), "offload log write failed");
-                self.state.lock_unpoisoned().error = Some(error.to_string());
+            let (appended, saved) = {
+                let mut log = self.log.lock_unpoisoned();
+                (log.append(&chunk), log.saved_bytes())
+            };
+            let mut state = self.state.lock_unpoisoned();
+            state.saved = saved;
+            if let Err(error) = appended {
+                tracing::warn!(%error, bytes = chunk.len(), saved, "offload log write failed");
+                state.error = Some(error.to_string());
             }
         }
     }
@@ -152,12 +160,17 @@ fn close(_lua: &Lua, this: &LuaOffloadLog) -> LuaResult<Pair<bool>> {
 
 fn offload_log_fields<F: UserDataFields<LuaOffloadLog>>(fields: &mut F) {
     fields.add_field_method_get("path", |_, this| Ok(this.path.clone()));
+    fields.add_field_method_get("saved_bytes", |_, this| {
+        Ok(this.shared.state.lock_unpoisoned().saved)
+    });
 }
 
 lua_class! {
     /// A file in the session's offload store that a tool appends output to
     /// while it runs, from `ctx:offload_log()`. `path` is where the model
-    /// can read it. The file appears with the first write.
+    /// can read it. The file appears with the first write. `saved_bytes` is
+    /// how much of the output is in it, final once `:close()` returned. It is
+    /// less than what was written when a limit or an error cut the log.
     "makima.tool.OffloadLog" => LuaOffloadLog, OFFLOAD_LOG_DOCS [write, close] fields offload_log_fields
 }
 
@@ -212,9 +225,14 @@ mod tests {
         let (lua, path) = lua_with_log(&dir);
         let chunk = "x".repeat(MAX_OFFLOAD_FILE_BYTES);
         lua.globals().set("CHUNK", chunk).unwrap();
-        lua.load("assert(log:write(CHUNK)) assert(log:write(CHUNK)) log:close()")
-            .exec()
+        let saved: usize = lua
+            .load("for _ = 1, 2 do assert(log:write(CHUNK)) end log:close() return log.saved_bytes")
+            .eval()
             .unwrap();
+        assert_eq!(
+            saved, MAX_OFFLOAD_FILE_BYTES,
+            "the footer is no saved output"
+        );
         let file = fs::read(&path).unwrap();
         let footer = String::from_utf8(file[MAX_OFFLOAD_FILE_BYTES..].to_vec()).unwrap();
         assert!(

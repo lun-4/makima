@@ -150,6 +150,57 @@ fn bash_flood_replies_with_head_and_tail_and_logs_every_line() {
     );
 }
 
+/// 1000-byte lines, one MiB of them past the 8 MiB one log may hold.
+#[cfg(unix)]
+const LOG_CAP_LINE_BYTES: usize = 1000;
+#[cfg(unix)]
+const LOG_CAP_LINES: usize = (MAX_OFFLOAD_FILE_BYTES + (1 << 20)) / LOG_CAP_LINE_BYTES;
+
+/// The longest line bash hands to the log whole, and one that is longer.
+#[cfg(unix)]
+const LOGGED_LINE_BYTES: usize = 1 << 20;
+#[cfg(unix)]
+const LONG_LINE_BYTES: usize = 2 * LOGGED_LINE_BYTES;
+
+/// The model decides from the reply whether the log can answer its question,
+/// so a log with a gap must not pass for the full output.
+#[cfg(unix)]
+#[test_case::test_case(
+    format!("seq -f %0{}g 1 {LOG_CAP_LINES}", LOG_CAP_LINE_BYTES - 1),
+    MAX_OFFLOAD_FILE_BYTES,
+    LOG_CAP_LINES * LOG_CAP_LINE_BYTES - MAX_OFFLOAD_FILE_BYTES;
+    "log_past_its_file_limit"
+)]
+#[test_case::test_case(
+    format!("head -c {LONG_LINE_BYTES} /dev/zero | tr '\\0' x; echo"),
+    LOGGED_LINE_BYTES + "...\n".len(),
+    LONG_LINE_BYTES - LOGGED_LINE_BYTES;
+    "line_past_the_reader_limit"
+)]
+fn bash_reply_counts_what_the_log_misses(command: String, saved: usize, missing: usize) {
+    let (reg, host) = builtins_host();
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+
+    let output = exec_with_ctx(&reg, "bash", json!({ "command": command }), &ctx).unwrap();
+
+    let marker = output
+        .lines()
+        .find(|line| line.starts_with("[truncated "))
+        .unwrap();
+    assert!(!marker.contains("full output"), "{marker}");
+    assert!(
+        marker.contains(&format!("; {saved} bytes of the output saved to ")),
+        "{marker}"
+    );
+    assert!(
+        marker.ends_with(&format!(
+            ", {missing} bytes not saved; {INSPECTION_ADVICE}]"
+        )),
+        "{marker}"
+    );
+}
+
 /// The value a script returns arrives as one long line after its prints, and
 /// is what the model asked for.
 #[test]

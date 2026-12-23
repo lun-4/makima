@@ -18,6 +18,8 @@ local UTF8_CONTINUATION = "^[\128-\191]"
 -- guards reject a cut line pasted back as file content.
 local LINE_CUT_FMT = "[line cut: %s %d of %d bytes]"
 local SEPARATOR = "\n\n"
+-- The words of `INSPECTION_ADVICE` in makima-agent/src/tools/offload.rs.
+local INSPECTION_ADVICE = "; inspect with read or grep; use bash for long lines"
 
 local M = {}
 
@@ -149,6 +151,9 @@ function M.collector(max_lines, max_bytes, ctx)
     lines = {},
     line_count = 0,
     byte_count = 0,
+    -- Bytes given to the log, and bytes a reader skipped before that.
+    logged = 0,
+    skipped = 0,
   }, Collector)
 end
 
@@ -178,7 +183,11 @@ local function push_tail(self, line, bytes)
 end
 
 local function log_write(self, text)
-  if not self.log or self.log_err then
+  if not self.log then
+    return
+  end
+  self.logged = self.logged + #text
+  if self.log_err then
     return
   end
   local ok, err = self.log:write(text)
@@ -230,12 +239,14 @@ end
 --- dropped too. It counts only when it is over `max_line_bytes`.
 function Collector:append(line, bytes)
   -- The reader skipped the end of a line it cut, so only its start is left.
-  local cut_by_reader = bytes ~= nil and bytes > (self.max_line_bytes or FULL_OUTPUT_MAX_BYTES)
+  local reader_cap = self.max_line_bytes or FULL_OUTPUT_MAX_BYTES
+  local cut_by_reader = bytes ~= nil and bytes > reader_cap
   bytes = cut_by_reader and bytes or #line
   if self.line_count == 0 then
     self.first_bytes = bytes
   end
   self.last_bytes, self.last_side = bytes, cut_by_reader and "first" or "last"
+  self.skipped = self.skipped + (cut_by_reader and bytes - reader_cap or 0)
   local fits = not self.head
     and self.line_count < self.max_lines
     and self.byte_count + added_bytes(self, bytes) <= self.max_bytes
@@ -276,18 +287,24 @@ function Collector:close()
   end
 end
 
--- Where the dropped lines can be read, for the marker.
+-- Where the dropped lines can be read, for the marker, and how much of the
+-- output is not there either.
 local function log_note(self)
-  if self.log and not self.log_err then
-    return "; full output in " .. self.log.path .. ", read it with read or grep"
+  local saved = self.log and self.log.saved_bytes or 0
+  if saved == 0 then
+    return self.log_err and "; full output not saved: " .. tostring(self.log_err) or ""
   end
-  if self.log then
-    return "; output log " .. self.log.path .. " is incomplete: " .. tostring(self.log_err)
+  local missing = self.logged - saved + self.skipped
+  if missing == 0 then
+    return "; full output in " .. self.log.path .. INSPECTION_ADVICE
   end
-  if self.log_err then
-    return "; full output not saved: " .. tostring(self.log_err)
-  end
-  return ""
+  return ("; %d bytes of the output saved to %s, %d bytes not saved%s%s"):format(
+    saved,
+    self.log.path,
+    missing,
+    self.log_err and " (" .. tostring(self.log_err) .. ")" or "",
+    INSPECTION_ADVICE
+  )
 end
 
 --- The collected text: every line while it fit, else the head, a marker

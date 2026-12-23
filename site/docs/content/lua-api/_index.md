@@ -228,7 +228,7 @@ Open a log in the session's offload store for output that outgrows a tool's repl
 local log = assert(ctx:offload_log())
 log:write(line .. "\n")
 log:close()
-return "full output in " .. log.path
+return log.saved_bytes .. " bytes saved to " .. log.path
 ```
 
 
@@ -6053,7 +6053,9 @@ require("fountain.provider").setup(ctx:with_name("fountain"))
 
 A file in the session's offload store that a tool appends output to
 while it runs, from `ctx:offload_log()`. `path` is where the model
-can read it. The file appears with the first write.
+can read it. The file appears with the first write. `saved_bytes` is
+how much of the output is in it, final once `:close()` returned. It is
+less than what was written when a limit or an error cut the log.
 
 ---
 

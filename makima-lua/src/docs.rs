@@ -102,7 +102,7 @@ const CONTEXT_DOCS: ModuleDoc = ModuleDoc {
             desc: "Open a log in the session's offload store for output that outgrows a tool's reply, so the model can read it later. Writes are batched off the Lua thread and count against the offload limits: 8 MiB per file and 256 MiB per session. The write that passes a limit ends the file with a line that says where it was cut. Handler contexts only.",
             params: &[],
             returns: "(makima.tool.OffloadLog?, string?) The log, or nil and an error when the call has no offload store or an output hook, which raw output must not bypass.",
-            example: "local log = assert(ctx:offload_log())\nlog:write(line .. \"\\n\")\nlog:close()\nreturn \"full output in \" .. log.path",
+            example: "local log = assert(ctx:offload_log())\nlog:write(line .. \"\\n\")\nlog:close()\nreturn log.saved_bytes .. \" bytes saved to \" .. log.path",
             guard: None,
         },
     ],

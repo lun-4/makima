@@ -11,6 +11,8 @@ use makima_agent::tools::hook::{
     HookCall, HookStage, OUTPUT_TEXT, OUTPUT_TRAILER, ToolHook, Verdict,
 };
 use makima_agent::tools::offload::OffloadStore;
+#[cfg(unix)]
+use makima_agent::tools::offload::{INSPECTION_ADVICE, MAX_OFFLOAD_FILE_BYTES};
 use makima_agent::tools::truncation::LINE_CUT_PREFIX;
 use makima_agent::tools::{
     BoxFuture, CallOrigin, Deadline, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult,
