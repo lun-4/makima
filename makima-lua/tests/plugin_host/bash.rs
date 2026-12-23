@@ -120,12 +120,8 @@ fn completed_bash_reports_plain_output() {
 #[cfg(unix)]
 const FLOOD_LINES: usize = 1_000_000;
 
-/// Room the cut marker and the log path take on top of the byte budget.
-#[cfg(unix)]
-const MARKER_SLACK_BYTES: usize = 512;
-
 /// A million lines, about 7 MB: the reply keeps the head and the tail within
-/// the byte budget and names the offload log, which holds every line.
+/// the limits and names the offload log, which holds every line.
 #[cfg(unix)]
 #[test]
 fn bash_flood_replies_with_head_and_tail_and_logs_every_line() {
@@ -138,7 +134,8 @@ fn bash_flood_replies_with_head_and_tail_and_logs_every_line() {
 
     assert!(output.starts_with("1\n2\n3\n"), "{}", &output[..64]);
     assert!(output.ends_with(&format!("\n{FLOOD_LINES}")));
-    assert!(output.len() <= ctx.config.max_output_bytes + MARKER_SLACK_BYTES);
+    assert!(output.len() <= ctx.config.max_output_bytes);
+    assert!(output.lines().count() <= ctx.config.max_output_lines);
     let expected: String = (1..=FLOOD_LINES).map(|n| format!("{n}\n")).collect();
     assert!(only_offloaded(dir.path()) == expected, "the log lost lines");
     let log = std::fs::read_dir(dir.path())
@@ -151,6 +148,29 @@ fn bash_flood_replies_with_head_and_tail_and_logs_every_line() {
         output.contains(&log.display().to_string()),
         "the reply names the log"
     );
+}
+
+/// The value a script returns arrives as one long line after its prints, and
+/// is what the model asked for.
+#[test]
+fn code_execution_shows_the_end_of_a_long_return_value() {
+    const RETURN_END: &str = "end of the value";
+    let (reg, host) = builtins_host();
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+    let code = format!("print('ok')\n'z' * 60000 + '{RETURN_END}'");
+
+    let output = exec_with_ctx(&reg, "code_execution", json!({ "code": code }), &ctx).unwrap();
+
+    assert!(
+        output.starts_with("ok\n"),
+        "{}",
+        output.lines().next().unwrap()
+    );
+    let last = output.lines().last().unwrap();
+    assert!(last.contains(&format!("z{RETURN_END}\"{LINE_CUT_PREFIX}last ")));
+    assert!(output.len() <= ctx.config.max_output_bytes);
+    assert!(output.len() > ctx.config.max_output_bytes / 3);
 }
 
 /// Guards the stale-cancelled-handle bug: `permission_scopes` must call

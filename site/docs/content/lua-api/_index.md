@@ -9491,7 +9491,7 @@ function M.collector(max_lines, max_bytes, ctx)
 
 --- Adds {line}. {bytes} is its length before a reader cut it, the fourth
 --- argument of a `jobstart` line callback, so the marker counts what the cut
---- dropped too. Defaults to `#line`.
+--- dropped too. It counts only when it is over `max_line_bytes`.
 function Collector:append(line, bytes)
 
 --- Whether nothing was printed.
@@ -9504,8 +9504,11 @@ function Collector:truncated()
 function Collector:close()
 
 --- The collected text: every line while it fit, else the head, a marker
---- naming what was dropped and where to find it, and the tail.
-function Collector:result()
+--- naming what was dropped and where to find it, and the tail, with {trailer}
+--- as the last line. A cut text stays within the limits, marker and {trailer}
+--- included. Those two are never cut, so when they alone pass the limits they
+--- are all there is.
+function Collector:result(trailer)
 
 --- Closes the log and returns the reply's text, with {trailer} as its last
 --- line, and the `output_limits` to return with it. The limits are nil once
