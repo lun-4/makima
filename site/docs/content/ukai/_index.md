@@ -80,6 +80,8 @@ The folder is a project now, and it is the project's *primary*: the one that cou
 
 `Enter` starts it. The project is copied to the desk, and the thread opens as soon as the copy is there. Close the laptop if you like.
 
+Commit or finish what you are writing first: the git history is checked, but the other files are sent as they are read. A file that something writes to during the copy can arrive half old and half new.
+
 The work happens in the copy on the desk, and nothing comes back by itself. Let the thread push a branch, or fetch from the desk with git.
 
 ## Start a thread
@@ -130,8 +132,10 @@ Hints at the bottom show the keys of each list. `1` to `4` or `Tab` switch betwe
 
 - **Threads**, newest first. `!` marks one that waits for you. Threads on a machine that is offline are grey, and open once it is back.
 - **Projects**, with their folders on each machine. If you moved the primary, press `l` and say where it is now. If the folder of a copy is gone, press `c` on it to copy it again. `x` on a copy shows the folder and asks before it deletes it. `p` on a copy makes it the primary, and the old primary becomes a copy. `x` on a project only forgets it.
-- **Machines**. `r` revokes one for good, for example a stolen laptop or a lost phone. It tells you first which others go with it: every machine that it had let in. `Space` keeps one of them.
+- **Machines**. `r` revokes one for good, for example a stolen laptop or a lost phone. It tells you first which others go with it: every machine that you only know through it. `Space` keeps one of them. It also lists what the revoked machines had revoked themselves, and `Space` lets one of those back in. The list changes with what you choose, and what it says is what happens.
 - **Plugins** of this machine's daemon, with what is wrong with them. See [ukai Plugins](/docs/ukai-plugins/).
+
+If you leave a thread before the message you just sent has arrived, it waits as the draft of that thread, with its images. A file that you edit in a thread while the connection breaks is saved once it is back. If that is not possible any more, makima tells you where your text is.
 
 If the folder of a thread is gone, you can still open the thread and read it, but nothing can run there. The thread says what helps: `l` if you moved the project, `c` to copy it again. After that it goes on where it stopped.
 
@@ -186,7 +190,7 @@ A few things to know about it:
 - **A thread never moves.** To go on elsewhere, start another one there.
 - **A machine that is off is off.** You see its threads in the list as they were, but you cannot read them until it is back.
 - **Nobody shares.** There are no accounts and no read-only access: whoever is in, is you.
-- **Versions should match.** Machines with very different versions of makima refuse to talk, and say so.
+- **Versions should match.** Machines with very different versions of makima refuse to talk, and say which one to update.
 - **A killed thread may leave something running.** If the system kills the process of a thread, for example because memory ran out, on Linux the command of a running tool ends with it. What that command had started may go on, and on macOS so does the command. In every other case all of it ends.
 - **A sleeping phone hears nothing.** The page shows what waits for you once you open it. It sends no push notifications.
 

@@ -891,8 +891,13 @@ fn perform(request: Request, shared: &Shared) -> Result<Value, RequestError> {
             shared.clients.cut_device(state.node);
             return Ok(Value::Null);
         }
-        Request::RevocationImpactOf { node, keep_nodes } => {
-            return Ok(json!(mesh.impact(&node, &keep_nodes)?));
+        Request::RevocationImpactOf {
+            node,
+            keep_nodes,
+            decline_revocations,
+        } => {
+            let choices = mesh.choices(&keep_nodes, &decline_revocations)?;
+            return Ok(json!(mesh.impact(&node, &choices)?));
         }
         Request::PlanCopy { project, to, from } => {
             return Ok(json!(copies.plan(&project, &to, from)?));
@@ -989,7 +994,10 @@ fn perform(request: Request, shared: &Shared) -> Result<Value, RequestError> {
             node,
             keep_nodes,
             decline_revocations,
-        } => value(mesh.revoke(&node, &keep_nodes, &decline_revocations)?),
+        } => {
+            let choices = mesh.choices(&keep_nodes, &decline_revocations)?;
+            value(mesh.revoke(&node, &choices)?)
+        }
         Request::ListProjects {} => {
             let mut missing = fleet.missing();
             let mut known = projects::list(state);

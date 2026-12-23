@@ -3,15 +3,15 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
-use std::path::{Path, PathBuf};
+use std::mem;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use std::{fs, io};
 
 use makima_agent::journal::Cursor;
+use makima_domain::id::MakimaId;
 use makima_protocol::method::{
-    BAR, COMMANDS_LIST, HANDOVER, HINTS, KEYMAPS, MCP_LIST, MODES_LIST, SESSION_SYNC,
+    BAR, COMMANDS_LIST, EDITOR_SAVE, HANDOVER, HINTS, KEYMAPS, MCP_LIST, MODES_LIST, SESSION_SYNC,
     SPLASH_UPDATE, STORAGE, SUBSCRIBE, SYNC, TOAST, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE,
     UNSUBSCRIBED, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE, WORKER_NOTICE,
 };
@@ -30,12 +30,12 @@ use serde::Serialize;
 use serde_json::{Value, from_value};
 use smol::Timer;
 use smol::future::{or, pending};
-use tempfile::TempDir;
 
 use super::asks::is_ask;
 use super::call::{ClickedChats, HostCall, HostRequest, PendingAnswer};
 use super::convert::command::menu;
 use super::convert::{list_picker, win_command, wire_event};
+use super::editor_copy::EditorCopy;
 use super::link::{Outbound, Peer};
 use super::port::{CallInbox, LuaPort, PortMessage};
 use super::session::{SessionReceiver, Subscribing, is_session_method, named_session};
@@ -49,6 +49,8 @@ use crate::command_menu::MenuSource;
 use crate::published::Published;
 use crate::{UiAction, WinCommand, WinEvent};
 
+/// What an editor exits with that could not be started.
+pub(super) const EDITOR_FAILED: i32 = -1;
 const NO_COPY: &str = "no local copy to edit";
 /// Before each attempt to get back to a worker. The frontend waits meanwhile,
 /// so it gives up after a few seconds.
@@ -97,6 +99,12 @@ pub(super) struct Client {
     /// What a worker that comes back has to hear again, by method.
     retained: BTreeMap<&'static str, String>,
     resuming: HashMap<RequestId, Resuming>,
+    /// Edits that the worker is to save, by request.
+    saving: HashMap<RequestId, Edit>,
+    /// Edits that go out again once the worker is back.
+    unsaved: Vec<Edit>,
+    /// Counts the connections, as a request is only answered over its own.
+    link: u64,
     /// The sessions whose agents this client let run.
     activated: HashSet<String>,
 }
@@ -134,6 +142,7 @@ struct ShownWindow {
 }
 
 enum TaskDone {
+    Edited(Edit),
     Answered(Result<String, CodecError>),
     WindowClosed(WindowId, u64),
 }
@@ -146,6 +155,18 @@ enum Wake {
     Disconnected,
     Silent,
     PortClosed,
+}
+
+/// What the user made of a file of the worker.
+struct Edit {
+    id: MakimaId,
+    copy: Arc<EditorCopy>,
+    /// `None` when the user changed nothing.
+    changed: Option<String>,
+    exit_code: i32,
+    /// Asked for the editor, over that connection.
+    request: RequestId,
+    link: u64,
 }
 
 impl Client {
@@ -179,6 +200,9 @@ impl Client {
             session_requests: HashMap::new(),
             retained: BTreeMap::new(),
             resuming: HashMap::new(),
+            saving: HashMap::new(),
+            unsaved: Vec::new(),
+            link: 0,
             activated: HashSet::new(),
         }
     }
@@ -213,6 +237,7 @@ impl Client {
                 Wake::Port(message) => self.on_port_message(message),
                 Wake::Detached => return self.leave().await,
                 Wake::Task(TaskDone::Answered(line)) => line.map(|line| self.send(line)),
+                Wake::Task(TaskDone::Edited(edit)) => self.save_edit(edit),
                 Wake::Task(TaskDone::WindowClosed(win, opened)) => {
                     self.windows
                         .retain(|id, window| *id != win || window.opened != opened);
@@ -266,6 +291,7 @@ impl Client {
     fn mind_silence(&mut self, heard: bool) {
         let is_due = !(self.pending.is_empty()
             && self.session_requests.is_empty()
+            && self.saving.is_empty()
             && self.resuming.is_empty());
         let minds = self
             .dialer
@@ -292,6 +318,8 @@ impl Client {
         }
         self.session_requests.clear();
         self.resuming.clear();
+        self.unsaved
+            .extend(self.saving.drain().map(|(_, edit)| edit));
         for (_, receiver) in self.sessions.values_mut() {
             receiver.disconnected();
         }
@@ -313,6 +341,7 @@ impl Client {
             return false;
         };
         self.silent = None;
+        self.link += 1;
         self.worker.out.close();
         self.fail_requests();
         for (_, window) in self.windows.drain() {
@@ -410,6 +439,9 @@ impl Client {
             let line = encode_sync(id.clone(), session_id.clone())?;
             self.resuming.insert(id, Resuming::Settled(session_id));
             self.send(line);
+        }
+        for edit in mem::take(&mut self.unsaved) {
+            self.save_edit(edit)?;
         }
         let id = self.next_request();
         let line = Message::Request(Request::new(id.clone(), SYNC, &())?).encode()?;
@@ -672,6 +704,8 @@ impl Client {
             if let Some((_, receiver)) = self.sessions.get_mut(&session) {
                 receiver.on_response(response);
             }
+        } else if let Some(edit) = self.saving.remove(id) {
+            self.on_saved(edit, response);
         } else if let Some(answer) = self.pending.remove(id) {
             answer.resolve(response);
         } else {
@@ -857,8 +891,9 @@ impl Client {
         id: RequestId,
         editor: ui::OpenEditor,
     ) -> Result<(), CodecError> {
-        let session_id = editor.session_id;
-        let copy = match smol::unblock(move || EditorCopy::create(editor)).await {
+        let (session_id, edit) = (editor.session_id, editor.edit);
+        let ui = self.ui.clone();
+        let copy = match smol::unblock(move || EditorCopy::create(editor, ui)).await {
             Ok(copy) => copy,
             Err(error) => {
                 let error = RpcError::new(INTERNAL_ERROR, format!("{NO_COPY}: {error}"));
@@ -866,22 +901,72 @@ impl Client {
                 return Ok(());
             }
         };
+        let copy = Arc::new(copy);
         let (reply_tx, reply) = flume::bounded(1);
         self.show(UiAction::EditCopy {
             session_id,
-            path: copy.path.clone(),
+            path: copy.path().to_owned(),
+            copy: Some(Arc::clone(&copy)),
             reply_tx,
         });
+        let link = self.link;
         self.tasks.push(Box::pin(async move {
-            let result = match reply.recv_async().await {
-                Ok(exit_code) => smol::unblock(move || copy.changed_content())
-                    .await
-                    .map(|content| ui::EditorResult { exit_code, content })
-                    .map_err(|error| RpcError::new(INTERNAL_ERROR, error)),
-                Err(_) => Err(RpcError::no_client_attached()),
+            let Ok(exit_code) = reply.recv_async().await else {
+                return answered(id, Err::<(), _>(RpcError::no_client_attached()));
             };
-            answered(id, result)
+            let read = Arc::clone(&copy);
+            let changed = smol::unblock(move || read.changed()).await;
+            TaskDone::Edited(Edit {
+                id: edit,
+                copy,
+                changed,
+                exit_code,
+                request: id,
+                link,
+            })
         }));
+        Ok(())
+    }
+
+    /// Has the worker save what the user made of its file. The copy stays until
+    /// it did.
+    fn save_edit(&mut self, edit: Edit) -> Result<(), CodecError> {
+        let Some(content) = &edit.changed else {
+            return self.end_edit(&edit, edit.exit_code);
+        };
+        let save = ui::EditorSave {
+            edit: edit.id,
+            content: content.clone(),
+        };
+        let id = self.next_request();
+        self.send(Message::Request(Request::new(id.clone(), EDITOR_SAVE, &save)?).encode()?);
+        self.saving.insert(id, edit);
+        Ok(())
+    }
+
+    fn on_saved(&mut self, edit: Edit, response: Response) {
+        let exit_code = match response.into_result::<()>() {
+            Ok(()) => {
+                edit.copy.saved();
+                edit.exit_code
+            }
+            Err(error) => {
+                edit.copy.refused(error.message);
+                EDITOR_FAILED
+            }
+        };
+        if let Err(error) = self.end_edit(&edit, exit_code) {
+            tracing::error!(%error, "the end of an edit did not encode");
+        }
+    }
+
+    /// Answers the request for an editor, unless another connection brought it:
+    /// nobody waits for it any more.
+    fn end_edit(&self, edit: &Edit, exit_code: i32) -> Result<(), CodecError> {
+        if edit.link == self.link {
+            let result = ui::EditorResult { exit_code };
+            self.send(encode_result(edit.request.clone(), &result)?);
+        }
         Ok(())
     }
 
@@ -988,47 +1073,6 @@ async fn forward_events(
         }
         if closed {
             return TaskDone::WindowClosed(win, opened);
-        }
-    }
-}
-
-/// A private copy of the worker's file. Removed when dropped.
-struct EditorCopy {
-    path: PathBuf,
-    original: String,
-    dir: TempDir,
-}
-
-impl EditorCopy {
-    fn create(editor: ui::OpenEditor) -> io::Result<Self> {
-        let original = editor.content;
-        // The name comes from the worker: it must not lead out of the copy's
-        // directory.
-        let name = Path::new(&editor.file_name)
-            .file_name()
-            .ok_or(io::ErrorKind::InvalidFilename)?;
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join(name);
-        fs::write(&path, &original)?;
-        Ok(Self {
-            path,
-            original,
-            dir,
-        })
-    }
-
-    /// `None` when the user changed nothing. A copy that cannot be sent stays
-    /// where it is, so the edits are not lost.
-    fn changed_content(self) -> Result<Option<String>, String> {
-        match fs::read_to_string(&self.path) {
-            Ok(content) => Ok((content != self.original).then_some(content)),
-            Err(error) => {
-                let _ = self.dir.keep();
-                Err(format!(
-                    "{error}, the edited copy is {}",
-                    self.path.display()
-                ))
-            }
         }
     }
 }

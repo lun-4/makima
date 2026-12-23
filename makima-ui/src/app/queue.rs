@@ -10,6 +10,7 @@ use makima_lua::{
     QueueEntryKind, SessionClient, Unanswered,
 };
 
+use super::late::Sent;
 use super::{Action, App, Notice, Status};
 
 use crate::components::input::Submission;
@@ -230,7 +231,12 @@ impl App {
             Err(Unanswered::Refused(error)) => SubmitOutcome::Rejected(error),
             late => {
                 let target = self.selected_agent_id();
-                self.once_answered(late, move |app, expanded| {
+                let sent = Sent {
+                    text: text.clone(),
+                    images: images.clone(),
+                    is_delivered: false,
+                };
+                self.once_taken(late, sent, move |app, expanded| {
                     let sent = images.clone();
                     let outcome = match expanded {
                         Ok(_) if app.selected_agent_id() != target => {
@@ -320,7 +326,12 @@ impl App {
             }
             Err(Unanswered::Refused(error)) => Err(error),
             late => {
-                self.once_answered(late, move |app, admission| match admission {
+                let waiting = Sent {
+                    text: sent.clone(),
+                    images: images.clone(),
+                    is_delivered: true,
+                };
+                self.once_taken(late, waiting, move |app, admission| match admission {
                     Ok(admission) => app.admitted(admission, display, images),
                     Err(error) => app.give_back(sent, images, &error),
                 });

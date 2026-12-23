@@ -5,7 +5,7 @@
 
 mod btw;
 mod image_paste;
-mod late;
+pub(crate) mod late;
 pub(crate) mod mode;
 mod mouse;
 mod notice;
@@ -3045,7 +3045,7 @@ impl App {
             .map(String::as_str)
             .eq([""])
         {
-            self.save_draft(String::new());
+            self.save_draft(Vec::new());
         }
     }
 

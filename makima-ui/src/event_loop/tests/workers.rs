@@ -3,16 +3,18 @@
 
 use std::convert::Infallible;
 
-use makima_lua::{Frontend, Handover, Leaving, ServedWorker};
+use makima_lua::{CloseReason, Frontend, Handover, Leaving, ServedWorker, Unanswered};
 use test_case::test_case;
 
 use super::views::spawn_child_chat;
 use super::*;
+use crate::app::late::Sent;
 use crate::components::{Action, DisplayRole};
 use crate::workers::WorkerProcess;
 use crossterm::event::{KeyCode, KeyEvent};
 
 const DRAFT: &str = "not sent yet";
+const SENT: &str = "sent, and nobody has it";
 const KILLED: &str = "killed by signal 9";
 const NO_WORKER: &str = "init.lua is broken";
 const MISSED: &str = "posted while the client was away";
@@ -34,6 +36,56 @@ fn ask(event_loop: &mut EventLoop<'_>, request: SessionRequest) -> UiReply {
     event_loop.handle_session_request(event_loop.focused, request, reply_tx);
     pump_until(event_loop, |_| !reply.is_empty());
     reply.recv().unwrap()
+}
+
+fn send_late(event_loop: &mut EventLoop<'_>, tab: usize) -> flume::Sender<Result<(), String>> {
+    let (reply, late) = Unanswered::late_for_test();
+    let sent = Sent {
+        text: SENT.to_owned(),
+        images: Vec::new(),
+        is_delivered: false,
+    };
+    let app = &mut event_loop.sessions[tab].app;
+    app.once_taken(Err(late), sent, |_, _: Result<(), String>| {});
+    reply
+}
+
+#[test]
+fn leaving_waits_a_moment_for_what_was_sent() {
+    with_event_loop(|event_loop| {
+        assert!(!event_loop.is_still_sending());
+        let reply = send_late(event_loop, 0);
+        assert!(event_loop.is_still_sending());
+        let notices = event_loop.sessions[0].app.notices();
+        let says = |notice: &Notice| notice.text.contains(STILL_SENDING);
+        assert!(notices.iter().any(says), "the user sees why");
+        let until = event_loop.leaving_by.unwrap();
+        assert!(until <= Instant::now() + SEND_TIMEOUT);
+        // The worker never answers.
+        event_loop.leaving_by = Some(Instant::now());
+        assert!(!event_loop.is_still_sending());
+
+        event_loop.leaving_by = None;
+        reply.send(Ok(())).unwrap();
+        assert!(event_loop.sessions[0].app.take_late_answers());
+        assert!(!event_loop.is_still_sending());
+    });
+}
+
+/// The tab goes, and what was sent from it is in the other one.
+#[test]
+fn a_closed_tab_tells_what_it_did_not_send() {
+    with_event_loop(|event_loop| {
+        let _reply = send_late(event_loop, 0);
+        assert!(!event_loop.blank_and_idle(0), "nothing takes this tab");
+        let other = test_runtime(model_named("other-model"));
+        let other = event_loop.push_runtime(other);
+        event_loop.set_focused(other);
+        let old = event_loop.remove_runtime(0);
+        event_loop.close(old, CloseReason::Parked);
+        let told = event_loop.sessions[0].app.last_notice().unwrap();
+        assert!(told.contains(SENT), "{told}");
+    });
 }
 
 #[test]

@@ -2418,9 +2418,13 @@ impl SessionClient {
         self.tell(SHELL_CANCEL, &ShellCancel { session_id, id });
     }
 
-    pub fn set_draft(&self, draft: Option<String>) {
-        let session_id = self.0.session_id.clone();
-        self.tell(SESSION_DRAFT, &DraftParams { session_id, draft });
+    pub fn set_draft(&self, draft: Option<String>, images: Vec<Value>) {
+        let params = DraftParams {
+            session_id: self.0.session_id.clone(),
+            draft,
+            images,
+        };
+        self.tell(SESSION_DRAFT, &params);
     }
 
     /// The projection has {title} after this, unless the worker is busy.

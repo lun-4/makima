@@ -77,8 +77,12 @@ requests! {
     // [`Invitation`].
     "_ukai/nodes/invite" => InvitePhone {},
     "_ukai/nodes/enroll" => Enroll { ticket: String },
-    // What a revocation would do while the user keeps some of the nodes that would go too.
-    "_ukai/nodes/impact" => RevocationImpactOf { node: String, keep_nodes: Vec<String> },
+    // What a revocation with the same choices would do.
+    "_ukai/nodes/impact" => RevocationImpactOf {
+        node: String,
+        keep_nodes: Vec<String>,
+        decline_revocations: Vec<String>,
+    },
     "_ukai/nodes/revoke" => RevokeNode {
         node: String,
         keep_nodes: Vec<String>,
@@ -205,8 +209,7 @@ pub struct Invitation {
 /// What revoking a node takes with it unless the user decides otherwise.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RevocationImpact {
-    /// Nodes it introduced, directly or through others that leave. They are revoked too unless
-    /// kept.
+    /// Nodes that only it or others that leave lead to. They are revoked too unless kept.
     pub introduced: Vec<String>,
     /// Nodes that it or the others that leave revoked. They stay revoked unless declined.
     pub revoked: Vec<String>,

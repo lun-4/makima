@@ -18,6 +18,7 @@ use crate::api::util::convert::json_to_lua;
 use crate::api::util::pair::{Pair, try_pair};
 use crate::published::Published;
 use crate::runtime::acting_client;
+use crate::wire::EditorCopy;
 
 pub(crate) use crate::ui_sink::NO_UI_ERR;
 
@@ -604,6 +605,9 @@ pub enum UiAction {
     EditCopy {
         session_id: Option<MakimaId>,
         path: PathBuf,
+        /// To be held until the editor is closed: the file goes with it, or
+        /// stays when nobody saved it.
+        copy: Option<Arc<EditorCopy>>,
         reply_tx: flume::Sender<i32>,
     },
     Session {

@@ -125,6 +125,9 @@ pub struct SessionMeta {
     pub context_size: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_draft: Option<String>,
+    /// The images of `input_draft`, as the frontend wrote them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub draft_images: Vec<serde_json::Value>,
     #[serde(default, skip_serializing)]
     pub thinking: Option<StoredThinking>,
     #[serde(default, skip_serializing)]
@@ -415,7 +418,11 @@ pub enum SessionRecord<M, U, T> {
     #[serde(rename = "post")]
     Post { d: StoredPost },
     #[serde(rename = "draft")]
-    Draft { text: Option<String> },
+    Draft {
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<serde_json::Value>,
+    },
     #[serde(rename = "title")]
     Title { title: String },
     #[serde(rename = "usage")]
@@ -1341,6 +1348,7 @@ where
                     cleared_turns.extend(turns.into_iter().map(|turn| (Some(agent), turn)));
                     if let Some(draft) = input_draft {
                         meta.input_draft = (!draft.is_empty()).then_some(draft);
+                        meta.draft_images.clear();
                         if !legacy_queue.is_empty() {
                             let root = agent_revisions
                                 .iter()
@@ -1357,7 +1365,10 @@ where
                     tool_outputs.insert(out_id, Arc::new(d));
                 }
                 SessionRecord::Post { d } => posts.push(d),
-                SessionRecord::Draft { text } => meta.input_draft = text,
+                SessionRecord::Draft { text, images } => {
+                    meta.input_draft = text;
+                    meta.draft_images = images;
+                }
                 SessionRecord::Title { title: next_title } => {
                     title = next_title;
                     title_set = true;

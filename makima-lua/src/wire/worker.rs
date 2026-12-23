@@ -1,10 +1,10 @@
 //! The worker's side: owns the window buffers and the reply channels Lua
 //! waits on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::future::pending;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,8 +21,8 @@ use makima_protocol::files::FilesCancel;
 use makima_protocol::frontend::WorkerNotice;
 use makima_protocol::hello::{ClientId, ClientsParams};
 use makima_protocol::method::{
-    APPEARANCE, BAR_CLICK, CLIENTS, CLOCK_FORMAT, COMMANDS_RUN, FILES_CANCEL, FILES_LIST,
-    KEYMAP_PRESS, PLAN_APPROVE, PLAN_EDIT, REWIND, SESSION_CLOSE, SESSION_COMPACT,
+    APPEARANCE, BAR_CLICK, CLIENTS, CLOCK_FORMAT, COMMANDS_RUN, EDITOR_SAVE, FILES_CANCEL,
+    FILES_LIST, KEYMAP_PRESS, PLAN_APPROVE, PLAN_EDIT, REWIND, SESSION_CLOSE, SESSION_COMPACT,
     SESSION_CONFIGURE, SESSION_DELETE, SESSION_OPEN, SESSION_SYNC, SHELL_RUN, SHUTDOWN,
     SPLASH_HIDE, SPLASH_SHOW, SPLASH_TAKEN, SUBSCRIBE, TOOL_CLICK, TOOL_REDRAWN, UI_ACTION,
     UNSUBSCRIBE, UNSUBSCRIBED, VIEWS, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
@@ -45,11 +45,11 @@ use serde::Serialize;
 use serde_json::{Value, from_value};
 use smol::Timer;
 use smol::future::or;
-use tempfile::NamedTempFile;
 use thiserror::Error;
 
 use super::asks::Asks;
 use super::call::{HostBridge, HostCall, answer_request};
+use super::client::EDITOR_FAILED;
 use super::convert::{wire_lines, wire_picker};
 use super::files::FileWalks;
 use super::host::{answer_guest, answer_host};
@@ -83,9 +83,11 @@ use crate::{
 const UPDATE_INTERVAL: Duration = Duration::from_millis(16);
 /// A larger file is not read into a message.
 const EDITOR_CONTENT_LIMIT: u64 = 8 * 1024 * 1024;
-const EDITOR_FAILED: i32 = -1;
 /// Followed by the path and the reason.
 const NOT_EDITED: &str = "could not edit";
+const UNKNOWN_EDIT: &str = "the session worker does not know of this edit any more";
+/// Clients that never come back leave them behind.
+const MOST_OPEN_EDITS: usize = 32;
 const CHANGED_MEANWHILE: &str = "it changed while the editor was open";
 const NO_PLAN: &str = "could not edit the plan: the agent works on none any more";
 const NOT_FOLLOWED: &str = "the client does not follow this session";
@@ -109,6 +111,7 @@ pub(super) struct Worker {
     bridge: HostBridge,
     usage: UsageService,
     edits: Tasks<EditNews>,
+    open_edits: VecDeque<OpenEdit>,
     shared: Shared,
     asks: Asks,
     /// One per session that was subscribed to, until its agents are gone.
@@ -171,9 +174,16 @@ enum PendingReply {
     Session(flume::Sender<UiReply>),
     Editor {
         file: EditedFile,
-        /// What the client got.
-        sent: String,
+        edit: MakimaId,
     },
+}
+
+/// What a client may still save, also after its connection broke.
+struct OpenEdit {
+    id: MakimaId,
+    path: PathBuf,
+    /// What the file has, as far as the client knows.
+    known: String,
 }
 
 /// A file on its way through a client's editor.
@@ -190,8 +200,13 @@ struct EditedFile {
 /// answer.
 enum EditNews {
     Read(EditedFile, Result<String, NotEditable>),
-    /// With the editor's exit code.
-    Saved(EditedFile, Result<i32, String>),
+    /// With what the file has now.
+    Saved {
+        edit: MakimaId,
+        by: ClientId,
+        request: RequestId,
+        saved: Result<String, String>,
+    },
 }
 
 /// What the worker has the stream of a session do, in order.
@@ -354,6 +369,7 @@ impl Worker {
             usage: UsageService::new(events.clone(), provider_stale),
             bridge: HostBridge::new(events, sessions, own_theme),
             edits: Tasks::new(),
+            open_edits: VecDeque::new(),
             shared: Shared::default(),
             asks: Asks::default(),
             ask_feeds: Tasks::new(),
@@ -444,11 +460,7 @@ impl Worker {
         }
         self.end_sessions(last).await;
         // What the user edited is saved even if the client is gone by now.
-        while let Some(news) = self.edits.next().await {
-            if let EditNews::Saved(file, saved) = news {
-                self.finish_edit(file, saved);
-            }
-        }
+        while self.edits.next().await.is_some() {}
         Alone {
             actions: self.actions,
             usage: self.usage,
@@ -839,8 +851,8 @@ impl Worker {
         }
     }
 
-    /// Reads the file for a client to edit. {reply} gets the editor's exit
-    /// code once the result is saved.
+    /// Reads the file for a client to edit, which saves it before {reply} gets
+    /// the editor's exit code.
     fn open_editor(
         &self,
         client: Option<ClientId>,
@@ -870,7 +882,9 @@ impl Worker {
     fn on_edit(&mut self, news: EditNews) -> Result<(), CodecError> {
         match news {
             EditNews::Read(file, Ok(content)) => {
+                let edit = MakimaId::generate();
                 let request = ui::OpenEditor {
+                    edit,
                     session_id: file.session_id,
                     agent: file.agent,
                     file_name: file
@@ -880,17 +894,61 @@ impl Worker {
                         .unwrap_or_default(),
                     content: content.clone(),
                 };
+                if self.open_edits.len() == MOST_OPEN_EDITS {
+                    self.open_edits.pop_front();
+                }
+                self.open_edits.push_back(OpenEdit {
+                    id: edit,
+                    path: file.path.clone(),
+                    known: content,
+                });
                 let asked_by = file.client;
-                let reply = PendingReply::Editor {
-                    file,
-                    sent: content,
-                };
+                let reply = PendingReply::Editor { file, edit };
                 self.request(asked_by, &ui::UiAction::OpenEditor(request), reply)?;
             }
             EditNews::Read(file, Err(error)) => self.finish_edit(file, Err(error.to_string())),
-            EditNews::Saved(file, saved) => self.finish_edit(file, saved),
+            EditNews::Saved {
+                edit,
+                by,
+                request,
+                saved,
+            } => {
+                let answer = match saved {
+                    Ok(content) => {
+                        let mut open = self.open_edits.iter_mut();
+                        if let Some(open) = open.find(|open| open.id == edit) {
+                            open.known = content;
+                        }
+                        encode_result(request, &())
+                    }
+                    Err(error) => encode_error(request, RpcError::new(INTERNAL_ERROR, error)),
+                };
+                // Over the next connection the client asks again.
+                if let Some(client) = self.client(by) {
+                    client.out.send(answer?);
+                }
+            }
         }
         Ok(())
+    }
+
+    fn save_edit(&self, by: ClientId, request: RequestId, save: ui::EditorSave) {
+        let ui::EditorSave { edit, content } = save;
+        let open = self.open_edits.iter().find(|open| open.id == edit);
+        let file = open.map(|open| (open.path.clone(), open.known.clone()));
+        self.edits.push(Box::pin(async move {
+            let saved = smol::unblock(move || -> Result<String, String> {
+                let (path, known) = file.ok_or(UNKNOWN_EDIT)?;
+                write_back(&path, &known, &content)?;
+                Ok(content)
+            });
+            EditNews::Saved {
+                edit,
+                by,
+                request,
+                saved: saved.await,
+            }
+        }));
     }
 
     fn finish_edit(&self, file: EditedFile, saved: Result<i32, String>) {
@@ -1121,6 +1179,10 @@ impl Worker {
                     if let Some(client) = self.clients.iter().find(|client| client.id == id) {
                         self.edit_plan(client, request.id, params);
                     }
+                    Ok(())
+                }
+                EDITOR_SAVE => {
+                    self.save_edit(id, request.id, from_value(request.params)?);
                     Ok(())
                 }
                 method if is_session_call(method) => self.forward(id, Message::Request(request)),
@@ -1431,16 +1493,10 @@ impl Worker {
                     None
                 }
             },
-            PendingReply::Editor { file, sent } => {
+            PendingReply::Editor { file, edit } => {
+                self.open_edits.retain(|open| open.id != edit);
                 match response.into_result::<ui::EditorResult>() {
-                    Ok(ui::EditorResult { exit_code, content }) => match content {
-                        Some(content) => self.edits.push(Box::pin(async move {
-                            let path = file.path.clone();
-                            let saved = smol::unblock(move || write_back(&path, &sent, &content));
-                            EditNews::Saved(file, saved.await.map(|()| exit_code))
-                        })),
-                        None => self.finish_edit(file, Ok(exit_code)),
-                    },
+                    Ok(ui::EditorResult { exit_code }) => self.finish_edit(file, Ok(exit_code)),
                     Err(error) if error.code == NO_CLIENT_ATTACHED_CODE => {
                         return tracing::debug!(%error, "client did not answer");
                     }
@@ -1471,6 +1527,7 @@ fn is_user_action(method: &str) -> bool {
             | COMMANDS_RUN
             | PLAN_APPROVE
             | PLAN_EDIT
+            | EDITOR_SAVE
             | REWIND
             | KEYMAP_PRESS
             | BAR_CLICK
@@ -1704,26 +1761,15 @@ fn editor_content(path: &Path) -> Result<String, NotEditable> {
     }
 }
 
-/// Saves the edited {content}, unless the file no longer has what was {sent}.
-/// Text that is not saved goes to a file of its own, which the error names:
-/// nobody else has it any more.
-fn write_back(path: &Path, sent: &str, content: &str) -> Result<(), String> {
-    let saved = match editor_content(path) {
-        Ok(current) if current == sent => fs::write(path, content).map_err(|e| e.to_string()),
+/// Saves the edited {content}, unless the file no longer has what is {known} of
+/// it. A client that heard no answer asks again, when it may be saved already.
+fn write_back(path: &Path, known: &str, content: &str) -> Result<(), String> {
+    match editor_content(path) {
+        Ok(current) if current == content && path.exists() => Ok(()),
+        Ok(current) if current == known => fs::write(path, content).map_err(|e| e.to_string()),
         Ok(_) => Err(CHANGED_MEANWHILE.to_owned()),
         Err(error) => Err(error.to_string()),
-    };
-    saved.map_err(|error| match rescue(content) {
-        Ok(rescued) => format!("{error}, the edited text is in {}", rescued.display()),
-        Err(lost) => format!("{error}, and the edited text is lost: {lost}"),
-    })
-}
-
-fn rescue(content: &str) -> io::Result<PathBuf> {
-    let mut file = NamedTempFile::new()?;
-    file.write_all(content.as_bytes())?;
-    let (_, path) = file.keep()?;
-    Ok(path)
+    }
 }
 
 /// A client on the receiving end of a [`WindowFeed`].

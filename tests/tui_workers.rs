@@ -370,6 +370,33 @@ fn a_project_is_trusted_by_the_user_alone(answer: &[u8], later: bool) {
     tui.wait_for_word(SHARED_INIT_RAN);
 }
 
+/// The worker still looks at the references in the message.
+#[test]
+fn what_was_sent_before_quitting_is_the_draft() {
+    let home = Home::new();
+    let init = "makima.api.register_expander('slow', function()
+        while true do makima.async.sleep(20) end
+    end)";
+    let config = home.path().join(".config").join(APP_DIR);
+    fs::write(config.join("init.lua"), init).unwrap();
+    let mut tui = open_tui(&home, &[]);
+    tui.wait_for_word(PROMPT_MARK);
+    tui.type_keys(b"@slow:x remember");
+    tui.wait_for_word("remember");
+    tui.type_keys(ENTER);
+    // It left the input, and has not arrived.
+    tui.wait_for_frame("remember", false);
+    tui.type_keys(INTERRUPT);
+    tui.wait_for_word("draft");
+    tui.wait_for_word("Warning");
+    assert!(tui.wait().success());
+
+    let id = home.session();
+    let tui = open_tui(&home, &[&format!("--continue={id}")]);
+    tui.wait_for_word("remember");
+    assert!(home.provider.turns.try_recv().is_err(), "it was sent");
+}
+
 /// A TUI that nobody wants any more takes its worker along.
 #[test]
 fn quitting_leaves_no_worker() {

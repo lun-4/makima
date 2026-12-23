@@ -24,11 +24,11 @@ export class Fates {
   }
 
   /** What there is to decide, after the user checked `checked` of what is on screen. */
-  async next(checked: string[], impactOf: (kept: string[]) => Promise<RevocationImpact>): Promise<Fate[]> {
+  async next(checked: string[], impactOf: (kept: string[], declined: string[]) => Promise<RevocationImpact>): Promise<Fate[]> {
     this.#remember(checked);
     const mine = ++this.#turn;
     const kept = this.kept(checked);
-    const { introduced, revoked } = await impactOf(kept);
+    const { introduced, revoked } = await impactOf(kept, [...this.#back]);
     const fates = [
       ...introduced.map((id) => ({ key: LET_IN + id, label: `Keep ${this.#named(id)}`, on: kept.includes(id) })),
       ...revoked.map((id) => ({ key: OUT + id, label: `Keep ${this.#named(id)} out`, on: !this.#back.has(id) })),

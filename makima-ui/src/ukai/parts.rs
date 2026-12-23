@@ -324,11 +324,18 @@ impl PickerItem for Fate {
     }
 }
 
+/// The machines that stay although they would go too, and those that come back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Decided {
+    pub(super) kept: Vec<String>,
+    pub(super) declined: Vec<String>,
+}
+
 /// A machine to revoke, with what the user decides about the others.
 pub(super) struct Revocation {
     node: String,
     picker: Box<ListPicker<Fate>>,
-    /// Who leaves changed, and what that means for the others is not known yet.
+    /// The user decided something, and what that means for the others is not known yet.
     outdated: bool,
 }
 
@@ -344,7 +351,7 @@ impl Revocation {
         }
     }
 
-    /// Whether somebody stays or goes now who did not before. Then the daemon has to be asked again.
+    /// Whether something was decided. Then the daemon has to be asked again.
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> bool {
         let key = match key.code {
             KeyCode::Char(' ') => KeyCode::Enter.into(),
@@ -353,7 +360,7 @@ impl Revocation {
         if let PickerAction::Toggle(at, kept) = self.picker.handle_key(key) {
             let mut fates = self.fates().to_vec();
             fates[at].kept = kept;
-            self.outdated |= fates[at].was_let_in;
+            self.outdated = true;
             self.show(fates);
         }
         self.outdated
@@ -372,10 +379,10 @@ impl Revocation {
         self.outdated
     }
 
-    /// Takes what the revocation means while `kept` stay, unless the user went on meanwhile. What was
-    /// decided so far stays decided.
-    pub(super) fn update(&mut self, kept: &[String], mut fates: Vec<Fate>) {
-        if self.kept_nodes() != kept {
+    /// Takes what the revocation means after that was `decided`, unless the user went on meanwhile.
+    /// What was decided so far stays decided.
+    pub(super) fn update(&mut self, decided: &Decided, mut fates: Vec<Fate>) {
+        if self.decided() != *decided {
             return;
         }
         for fate in &mut fates {
@@ -389,9 +396,11 @@ impl Revocation {
         self.show(fates);
     }
 
-    /// The machines that the user keeps although they would go too.
-    pub(super) fn kept_nodes(&self) -> Vec<String> {
-        self.nodes(true, true)
+    pub(super) fn decided(&self) -> Decided {
+        Decided {
+            kept: self.nodes(true, true),
+            declined: self.nodes(false, false),
+        }
     }
 
     fn nodes(&self, was_let_in: bool, kept: bool) -> Vec<String> {
@@ -407,10 +416,11 @@ impl Revocation {
     }
 
     pub(super) fn request(&self) -> Request {
+        let Decided { kept, declined } = self.decided();
         Request::RevokeNode {
             node: self.node.clone(),
-            keep_nodes: self.kept_nodes(),
-            decline_revocations: self.nodes(false, false),
+            keep_nodes: kept,
+            decline_revocations: declined,
         }
     }
 }

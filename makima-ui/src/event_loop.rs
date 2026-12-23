@@ -13,7 +13,7 @@ use makima_config::env::ClientEnv;
 use makima_domain::ModelId;
 use makima_domain::id::MakimaId;
 use makima_lua::session_host::{SHUTDOWN_LIMIT, session_has_content};
-use makima_lua::{AskNews, Handover, ShutdownResult, ToastEvent};
+use makima_lua::{AskNews, Handover, ToastEvent};
 use makima_storage::ordered_saves::OrderedSaves;
 use tracing::{info, warn};
 
@@ -70,6 +70,9 @@ const SAVE_TIMEOUT: Duration = Duration::from_secs(3);
 /// The worker keeps to its own limit, so this only guards against one that is
 /// stuck.
 const WORKER_SHUTDOWN_TIMEOUT: Duration = SHUTDOWN_LIMIT.saturating_add(Duration::from_secs(1));
+/// How long leaving waits for what the user just sent.
+const SEND_TIMEOUT: Duration = Duration::from_secs(3);
+const STILL_SENDING: &str = "Waiting until the session worker has what you sent";
 const WORKER_STUCK: &str = "the session worker did not finish in time";
 const NOT_LIVE_ERR: &str = "session not live";
 const NO_TABS_ERR: &str = "event loop needs at least one session";
@@ -216,6 +219,8 @@ pub(crate) struct EventLoop<'t> {
     reloaded: Reloaded,
     /// The workers that a reload waits for.
     starting: Option<Starting>,
+    /// When the user, who wants to leave, waits no longer for what was sent.
+    leaving_by: Option<Instant>,
     /// The one tab is a thread of a ukai daemon.
     visit: Option<Visit>,
 }
@@ -337,6 +342,7 @@ impl<'t> EventLoop<'t> {
             shown_notices,
             reloaded: Reloaded::default(),
             starting: None,
+            leaving_by: None,
             visit: None,
         }
     }
@@ -423,7 +429,10 @@ impl<'t> EventLoop<'t> {
             let leaving = self.sessions.iter().position(|rt| {
                 rt.app.exit_request != ExitRequest::None && !rt.notifications.waiting_for_drain()
             });
-            if let Some(i) = leaving {
+            if leaving.is_none() {
+                self.leaving_by = None;
+            }
+            if let Some(i) = leaving.filter(|_| !self.is_still_sending()) {
                 let reloads = self.visit.is_none()
                     && self.sessions[i].app.exit_request == ExitRequest::Reload;
                 let reload = match reloads {
@@ -748,6 +757,25 @@ impl<'t> EventLoop<'t> {
         Ok(dirty)
     }
 
+    /// Whether something that the user sent is on its way to a worker, which gets
+    /// a moment more while the user sees why. Then it is kept as a draft.
+    fn is_still_sending(&mut self) -> bool {
+        let mut runtimes = self.sessions.iter();
+        if !runtimes.any(|runtime| !runtime.worker_lost && runtime.app.is_sending()) {
+            return false;
+        }
+        let now = Instant::now();
+        let until = match self.leaving_by {
+            Some(until) => until,
+            None => {
+                let app = &mut self.sessions[self.focused].app;
+                app.notify(Notice::info(STILL_SENDING));
+                *self.leaving_by.insert(now + SEND_TIMEOUT)
+            }
+        };
+        now < until
+    }
+
     /// Every worker that still answers, once, with the title of a session it has.
     fn live_workers(&self) -> Vec<(String, TabCtx)> {
         let mut workers: Vec<(String, TabCtx)> = Vec::with_capacity(self.sessions.len());
@@ -766,10 +794,9 @@ impl<'t> EventLoop<'t> {
     fn shutdown(mut self) -> ShutdownReport {
         let started = Instant::now();
         let exit = self.sessions[self.focused].app.exit_request;
+        let mut unsaved = Vec::new();
         for rt in &mut self.sessions {
-            if !rt.lock_lost {
-                rt.app.persist_input();
-            }
+            unsaved.extend(rt.app.leave_input(!rt.lock_lost && !rt.worker_lost));
         }
         let workers = self.live_workers();
         let ended = smol::block_on(join_all(workers.iter().map(|(title, ctx)| async move {
@@ -781,20 +808,27 @@ impl<'t> EventLoop<'t> {
                     Err(WORKER_STUCK.to_owned())
                 },
             );
-            ended.await.unwrap_or_else(|error| {
+            ended.await.map_err(|error| {
                 warn!(title, %error, "a session may not be saved");
                 // One that is stuck gets no further time.
                 ctx.worker.end_by(Instant::now());
-                ShutdownResult {
-                    unsaved: vec![format!("{title:?} may not be saved: {error}")],
-                    ..ShutdownResult::default()
-                }
+                format!("{title:?} may not be saved: {error}")
             })
         })));
-        let mut unsaved = Vec::new();
         let mut deleted = Vec::new();
         let mut kept = Vec::new();
-        for (result, (title, ctx)) in ended.into_iter().zip(&workers) {
+        for (ended, (title, ctx)) in ended.into_iter().zip(&workers) {
+            let result = match ended {
+                Ok(result) => result,
+                Err(error) => {
+                    unsaved.push(error);
+                    let theirs = self.sessions.iter();
+                    let theirs =
+                        theirs.filter(|rt| !rt.lock_lost && rt.ctx.worker.is_same(&ctx.worker));
+                    unsaved.extend(theirs.filter_map(|rt| rt.app.not_kept()));
+                    continue;
+                }
+            };
             unsaved.extend(result.unsaved);
             deleted.extend(result.deleted);
             if result.kept {

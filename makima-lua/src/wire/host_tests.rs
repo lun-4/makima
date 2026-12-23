@@ -125,7 +125,7 @@ fn session_opens_runs_closes_and_opens_again_by_id(wire: bool) {
     client.port.activate_session(id.to_string());
     poll_until("the agents run", || client.runs(id).then_some(()));
 
-    session.set_draft(Some(DRAFT.into()));
+    session.set_draft(Some(DRAFT.into()), Vec::new());
     client.close(id, CloseReason::Parked).unwrap();
 
     assert!(is_free(&client.worker.storage, id));
@@ -284,7 +284,7 @@ fn sessions_of_a_vanished_client_are_saved_and_released() {
     client.open(stored(id)).unwrap();
     client.port.activate_session(id.to_string());
     let session = client.subscribe(id).unwrap();
-    session.set_draft(Some(DRAFT.into()));
+    session.set_draft(Some(DRAFT.into()), Vec::new());
 
     drop(client.loopback.take());
 
@@ -300,7 +300,7 @@ fn shutdown_answers_once_everything_is_saved(wire: bool) {
     let id = client.saved();
     client.open(stored(id)).unwrap();
     let session = client.subscribe(id).unwrap();
-    session.set_draft(Some(DRAFT.into()));
+    session.set_draft(Some(DRAFT.into()), Vec::new());
 
     let report = block_on_bounded(client.port.shutdown()).unwrap();
 

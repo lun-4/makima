@@ -129,10 +129,13 @@ impl EventLoop<'_> {
 
     /// Lets go of {runtime}'s session, which goes on to be saved and released
     /// off the loop.
-    fn close(&self, mut runtime: SessionRuntime, reason: CloseReason) {
+    pub(super) fn close(&mut self, mut runtime: SessionRuntime, reason: CloseReason) {
         // One still to be restored shows an empty box, not the saved draft.
-        if !runtime.lock_lost && !runtime.restore_pending {
-            runtime.app.persist_input();
+        if !runtime.restore_pending {
+            let can_keep = !runtime.lock_lost && !runtime.worker_lost;
+            for told in runtime.app.leave_input(can_keep) {
+                self.focused_app().notify(Notice::warn(told));
+            }
         }
         if runtime.worker_lost {
             return;
@@ -476,6 +479,7 @@ impl EventLoop<'_> {
             && !session.app.has_content()
             && session.app.state.projection.posts.is_empty()
             && session.app.input_box.buffer.value().is_empty()
+            && !session.app.is_sending()
     }
 
     fn report_placement(&mut self, target: RuntimeTarget, result: Result<(), Refusal>) {

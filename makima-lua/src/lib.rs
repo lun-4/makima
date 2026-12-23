@@ -104,10 +104,10 @@ pub use wire::Loopback;
 pub use wire::files::{FileFeed, WalkStatus};
 pub use wire::{
     ApprovalNews, AskAnswer, AskNews, Asked, AskedFor, BodySink, CapabilitiesAnswer, CommandEvent,
-    Frontend, FrontendSession, HostEnd, Late, Leaving, LoginTalk, LuaPort, McpReader, Passage,
-    Prompt, RestoreBatch, RewindOffer, ServedWorker, SessionClient, SessionNews, ShownConfig,
-    ShownModel, SplashFeed, Surfaces, ToolClickRequest, Unanswered, WorkerAddress, activation,
-    question,
+    EditorCopy, Frontend, FrontendSession, HostEnd, Late, Leaving, LoginTalk, LuaPort, McpReader,
+    Passage, Prompt, RestoreBatch, RewindOffer, ServedWorker, SessionClient, SessionNews,
+    ShownConfig, ShownModel, SplashFeed, Surfaces, ToolClickRequest, Unanswered, WorkerAddress,
+    activation, question,
 };
 
 pub use api::completion::{

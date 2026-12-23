@@ -1,71 +1,164 @@
-//! Which revocations count, given that a revoked node may have written some of them.
+//! Who leads to whom, and which revocations count, given that a revoked node may have written some
+//! of them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::entry::NodeId;
 
 /// The nodes each author declines to see revoked by the target, by author and target.
-pub(crate) type Revocations<'a> = BTreeMap<(NodeId, NodeId), &'a BTreeSet<NodeId>>;
+pub(crate) type Revocations<'a> = BTreeMap<Edge, &'a BTreeSet<NodeId>>;
 
 /// Who revoked whom.
-pub(crate) type Edge = (NodeId, NodeId);
+type Edge = (NodeId, NodeId);
 
-/// The nodes that are revoked.
+/// Who somebody let in, or came in through, by who says so.
 ///
-/// A revocation counts unless its author is revoked by one that counts, or whoever revoked its
-/// author declined it. Two nodes that revoke each other are both out if neither or both declined:
-/// any tie-break by stamp could be won by backdating.
-///
-/// An `implied` edge counts as long as the one that it follows from does.
-pub(crate) fn revoked(
-    revocations: &Revocations<'_>,
-    implied: &BTreeMap<Edge, Edge>,
-) -> BTreeSet<NodeId> {
-    let mut declining: BTreeMap<Edge, NodeId> = BTreeMap::new();
-    for ((author, target), declined) in revocations {
-        for node in *declined {
-            let answered = revocations
-                .get(&(*target, *author))
-                .is_some_and(|counter| *node == *author && counter.contains(target));
-            if !answered {
-                declining.insert((*target, *node), *author);
+/// This alone tells whom the owner trusts, who has a say in who is out, and who goes along with a
+/// revoked node, so that these cannot disagree.
+#[derive(Debug, Default)]
+pub(crate) struct Ways(BTreeMap<NodeId, BTreeSet<NodeId>>);
+
+impl Ways {
+    pub(crate) fn add(&mut self, from: NodeId, to: NodeId) {
+        self.0.entry(from).or_default().insert(to);
+    }
+
+    /// Everybody that somebody leads to.
+    pub(crate) fn ends(&self) -> BTreeSet<NodeId> {
+        self.0.values().flatten().copied().collect()
+    }
+
+    /// Everybody that there is a way to from `starts` which leads past nobody who is `out`.
+    pub(crate) fn reach(
+        &self,
+        starts: impl IntoIterator<Item = NodeId>,
+        out: &BTreeSet<NodeId>,
+    ) -> BTreeSet<NodeId> {
+        let mut pending: Vec<NodeId> = starts.into_iter().collect();
+        let mut found: BTreeSet<NodeId> = pending.iter().copied().collect();
+        while let Some(node) = pending.pop() {
+            for next in self.0.get(&node).into_iter().flatten() {
+                if !out.contains(next) && found.insert(*next) {
+                    pending.push(*next);
+                }
             }
         }
+        found
     }
+
+    /// Those of the `authors` that have a say if `counting` counts: nobody revoked them, and there
+    /// is a way to them past everybody who was. Whom they revoked themselves is not in their way,
+    /// because a machine may throw out the one that let it in.
+    fn heard(
+        &self,
+        owner: NodeId,
+        authors: &BTreeSet<NodeId>,
+        counting: &BTreeSet<Edge>,
+    ) -> BTreeSet<NodeId> {
+        let has_a_say = |author: &NodeId| {
+            let by_others = counting.iter().filter(|(by, _)| by != author);
+            let out: BTreeSet<NodeId> = by_others.map(|(_, target)| *target).collect();
+            !out.contains(author) && self.reach([owner], &out).contains(author)
+        };
+        authors.iter().copied().filter(has_a_say).collect()
+    }
+}
+
+/// That somebody who revoked the author of a revocation declines it.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct Decline {
+    by: NodeId,
+    revocation: Edge,
+}
+
+impl Decline {
+    /// It is part of a revocation too, and falls with that.
+    fn is_declined_by(&self, other: &Self) -> bool {
+        other.revocation == (self.by, self.revocation.0)
+    }
+}
+
+/// The nodes that are revoked in the directory of `owner`.
+///
+/// A revocation counts if its author has a say, unless somebody who has one too declined it while
+/// revoking that author. Nodes that revoke each other are all out if none or all of them declined:
+/// any tie-break by stamp could be won by backdating.
+///
+/// Whoever is only reached through somebody revoked has no say, or a stolen phone could let in a
+/// device that throws out whoever revokes the phone. The owner always reaches itself, so it keeps
+/// its say in its own directory until somebody revokes it by name.
+pub(crate) fn revoked(
+    owner: NodeId,
+    ways: &Ways,
+    revocations: &Revocations<'_>,
+) -> BTreeSet<NodeId> {
+    let authors: BTreeSet<NodeId> = revocations.keys().map(|(author, _)| *author).collect();
+    let mut declines: BTreeSet<Decline> = revocations
+        .iter()
+        .flat_map(|((by, author), declined)| {
+            declined.iter().map(|target| Decline {
+                by: *by,
+                revocation: (*author, *target),
+            })
+        })
+        .collect();
     loop {
-        let counts = |edge: &&Edge| !declining.contains_key(*edge);
-        let following = implied.iter().filter(|(_, from)| counts(from));
-        let counting = revocations
-            .keys()
-            .filter(counts)
-            .chain(following.map(|(edge, _)| edge))
-            .copied()
-            .collect();
-        let revoked = settle(counting);
-        let before = declining.len();
-        declining.retain(|_, author| !revoked.contains(author));
-        if declining.len() == before {
-            return revoked;
+        let standing = undisputed(&declines);
+        let declined: BTreeSet<Edge> = standing.iter().map(|one| one.revocation).collect();
+        let open = revocations.keys().copied().collect::<BTreeSet<Edge>>();
+        let open = &open - &declined;
+        let counting = settle(owner, ways, &authors, &open);
+        let heard = ways.heard(owner, &authors, &counting);
+        let known = declines.len();
+        declines.retain(|one| !standing.contains(one) || heard.contains(&one.by));
+        if declines.len() == known {
+            return counting.into_iter().map(|(_, target)| target).collect();
         }
     }
 }
 
-fn settle(mut open: Vec<Edge>) -> BTreeSet<NodeId> {
-    let mut revoked = BTreeSet::new();
+/// Those that nobody declined in turn, or only somebody whose own were declined. In a circle none
+/// of them holds.
+fn undisputed(declines: &BTreeSet<Decline>) -> BTreeSet<Decline> {
+    let mut hold = BTreeSet::new();
+    let mut fall = BTreeSet::new();
     loop {
-        let contested: BTreeSet<NodeId> = open.iter().map(|(_, target)| *target).collect();
-        let before = open.len();
-        open.retain(|(author, target)| {
-            let settled = !contested.contains(author);
-            if settled {
-                revoked.insert(*target);
+        let mut is_news = false;
+        for one in declines {
+            let mut against = declines.iter().filter(|other| one.is_declined_by(other));
+            if against.clone().any(|other| hold.contains(other)) {
+                is_news |= fall.insert(*one);
+            } else if against.all(|other| fall.contains(other)) {
+                is_news |= hold.insert(*one);
             }
-            !settled
-        });
-        open.retain(|(author, _)| !revoked.contains(author));
-        if open.len() == before {
-            revoked.extend(open.iter().map(|(_, target)| *target));
-            return revoked;
         }
+        if !is_news {
+            return hold;
+        }
+    }
+}
+
+/// Those of the `open` revocations that count. Whether one does depends on others, also in a
+/// circle, so this closes in from both sides: what counts for certain rules out authors, and only
+/// what is left may count. Those that are left in a circle all do.
+fn settle(
+    owner: NodeId,
+    ways: &Ways,
+    authors: &BTreeSet<NodeId>,
+    open: &BTreeSet<Edge>,
+) -> BTreeSet<Edge> {
+    let by_heard = |counting: &BTreeSet<Edge>| -> BTreeSet<Edge> {
+        let heard = ways.heard(owner, authors, counting);
+        let edges = open.iter().filter(|(author, _)| heard.contains(author));
+        edges.copied().collect()
+    };
+    let mut certain = BTreeSet::new();
+    loop {
+        let possible = by_heard(&certain);
+        let next = by_heard(&possible);
+        if next == certain {
+            return possible;
+        }
+        certain = next;
     }
 }

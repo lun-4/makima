@@ -201,7 +201,7 @@ fn durable_fork_restores_history_and_input(redo: bool) {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let journal = manager.journal();
         journal.bind_writer(writer.clone()).unwrap();
-        journal.set_draft(Some(OLD_DRAFT.into()));
+        journal.set_draft(Some(OLD_DRAFT.into()), Vec::new());
         journal.flush().await.unwrap();
         let root = manager
             .create_root(

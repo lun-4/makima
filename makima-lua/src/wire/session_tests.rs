@@ -470,7 +470,7 @@ fn records_without_an_event_wake_the_frontend_once() {
     let _ = open.client.sync().recv();
     assert!(open.client.take_changed());
     assert!(!open.client.take_changed());
-    journal.set_draft(Some(TEXT.into()));
+    journal.set_draft(Some(TEXT.into()), Vec::new());
     let _ = open.client.sync().recv();
     assert!(!open.client.take_changed(), "the frontend typed it");
 }

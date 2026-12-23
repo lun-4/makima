@@ -254,7 +254,10 @@ test("a machine that stays out stays out when the question comes back", async ()
   const first = on(await fates.next([], impact));
   assert.deepEqual(first, ["out laptop", "out camera"]);
   // The user lets the camera back in, and keeps the tablet for a moment.
-  await fates.next(["out laptop"], impact);
+  await fates.next(["out laptop"], (kept, declined) => {
+    assert.deepEqual([kept, declined], [[], ["camera"]], "both answers change what happens");
+    return impact(kept);
+  });
   assert.deepEqual(on(await fates.next(["out laptop", "in tablet"], impact)), ["in tablet"]);
   const again = on(await fates.next([], impact));
   assert.deepEqual(again, ["out laptop"]);
@@ -284,13 +287,14 @@ test("a question is read as the terminal client reads it", () => {
 /** A thread whose worker does what the test says. */
 function followed() {
   const said: string[] = [];
-  const asked: { method: string; done(value: unknown): void; failed(error: Error): void }[] = [];
+  const asked: { method: string; params: unknown; done(value: unknown): void; failed(error: Error): void }[] = [];
   let peer: Peer | undefined;
-  const ask = (method: string) => {
-    const answer = new Promise((done, failed) => asked.push({ method, done, failed }));
-    return { id: asked.length, answer };
+  let last = 0;
+  const ask = (method: string, params: unknown) => {
+    const answer = new Promise((done, failed) => asked.push({ method, params, done, failed }));
+    return { id: ++last, answer };
   };
-  const rpc = { ask, request: (method: string) => ask(method).answer, notify: () => {}, close: () => peer?.closed("left") };
+  const rpc = { ask, request: (method: string, params: unknown) => ask(method, params).answer, notify: () => {}, close: () => peer?.closed("left") };
   const daemon = {
     thread: () => ({ id: "t", machine: "m", online: true, folder_missing: false }),
     machine: () => "desk",
@@ -331,6 +335,67 @@ test("a message is kept while the thread is being opened", async () => {
   (await next("session/prompt")).failed(new RpcError(-1000, "no"));
   await new Promise(setImmediate);
   assert.match(said.at(-1) ?? "", /no. This was not sent:\nearly/);
+  thread.leave();
+});
+
+test("a command that was refused gives its text back", async () => {
+  const { thread, said, next, open, peer } = followed();
+  await open();
+  peer()?.notice("_makima/commands/list", { commands: [{ name: "/rename" }] });
+  thread.draft.send("/rename a long name");
+  (await next("_makima/commands/run")).failed(new RpcError(-1000, "no"));
+  await new Promise(setImmediate);
+  assert.match(said.at(-1) ?? "", /no. This was not sent:\n\/rename a long name/);
+  thread.leave();
+});
+
+test("an edit stays on the page until the worker has saved it", async () => {
+  const { thread, said, asked, next, open, peer } = followed();
+  await open();
+  const results: unknown[] = [];
+  const reply = { result: (value: unknown) => results.push(value), error: () => {} };
+  const edit = (id: string, content: string) =>
+    peer()?.request("_makima/ui/action", { type: "open_editor", edit: id, file_name: "plan.md", content }, reply);
+  edit("1", "before");
+  thread.write("mine");
+  peer()?.closed("cut");
+  while (!thread.lost) await new Promise(setImmediate);
+  assert.equal(thread.editor?.text, "mine");
+  assert.match(thread.editor?.problem ?? "", /Not connected/);
+
+  // Saved while there is no connection, so it goes out with the next one.
+  thread.saveEditor();
+  asked.length = 0;
+  thread.nudge();
+  await open();
+  while (thread.lost) await new Promise(setImmediate);
+  const save = await next("_makima/ui/editor/save");
+  assert.deepEqual(save.params, { edit: "1", content: "mine" });
+  assert.equal(thread.editor?.isDone, true);
+  save.failed(new RpcError(-1, "cut again"));
+  await new Promise(setImmediate);
+  assert.equal(thread.editor?.text, "mine");
+
+  // The worker is another one, and knows nothing of the edit.
+  asked.length = 0;
+  thread.saveEditor();
+  (await next("_makima/ui/editor/save")).failed(new RpcError(-32603, "unknown edit"));
+  await new Promise(setImmediate);
+  assert.match(thread.editor?.problem ?? "", /unknown edit. Your text is only here/);
+  edit("2", "before");
+  assert.equal(thread.editor?.text, "mine", "offered again for the same file");
+  edit("3", "somebody else's");
+  assert.equal(thread.editor?.text, "somebody else's");
+  assert.deepEqual(thread.editor?.earlier, [{ name: "plan.md", text: "mine" }]);
+
+  thread.write("both");
+  asked.length = 0;
+  thread.saveEditor();
+  (await next("_makima/ui/editor/save")).done(null);
+  await new Promise(setImmediate);
+  assert.equal(thread.editor, undefined);
+  assert.deepEqual(results, [{ exit_code: 0 }]);
+  assert.match(said.at(-1) ?? "", /plan.md was not saved:\nmine/);
   thread.leave();
 });
 

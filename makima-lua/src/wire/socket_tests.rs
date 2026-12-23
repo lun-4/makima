@@ -4,11 +4,13 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::Duration;
+use std::{fs, thread};
 
+use flume::RecvTimeoutError;
 use makima_agent::permissions::PermissionAnswer;
 use makima_agent::session::{AnswerRouter, PendingAnswer, SessionEventPump};
 use makima_agent::test_util::MockBackend;
@@ -30,6 +32,7 @@ use makima_protocol::rpc::{INVALID_PARAMS, INVALID_REQUEST, Notification, PARSE_
 use makima_protocol::session::{CloseReason, OpenParams, OpenReason, OpenSession};
 use makima_storage::session_lock;
 use serde_json::{Value, json, to_value};
+use tempfile::TempDir;
 use test_case::test_case;
 
 use super::*;
@@ -42,6 +45,8 @@ use crate::{
 };
 
 const LAPTOP: &str = "laptop";
+const BEFORE: &str = "as it was";
+const AFTER: &str = "as the user wants it";
 const PHONE: &str = "phone";
 const SESSION: &str = "session";
 const CALL: &str = "call";
@@ -699,6 +704,105 @@ fn posts(client: &SessionClient) -> Vec<String> {
         .iter()
         .map(|post| post.post.text.clone())
         .collect()
+}
+
+/// An editor for a file with [`BEFORE`] that a client has open.
+struct OpenedEditor {
+    _dir: TempDir,
+    file: PathBuf,
+    copy: PathBuf,
+    held: Option<Arc<EditorCopy>>,
+    done: flume::Sender<i32>,
+    reply: flume::Receiver<i32>,
+}
+
+impl OpenedEditor {
+    fn new(served: &Served, client: &Frontend) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("plan.md");
+        fs::write(&file, BEFORE).unwrap();
+        let (reply_tx, reply) = flume::bounded(1);
+        let open = UiAction::OpenEditor {
+            target: None,
+            path: file.clone(),
+            reply_tx,
+        };
+        served.host.send(open).unwrap();
+        let UiAction::EditCopy {
+            path,
+            copy,
+            reply_tx,
+            ..
+        } = client.actions().recv_timeout(HANG_GUARD).unwrap()
+        else {
+            panic!("expected an editor");
+        };
+        Self {
+            _dir: dir,
+            file,
+            copy: path,
+            held: copy,
+            done: reply_tx,
+            reply,
+        }
+    }
+
+    /// The user saves and closes the editor.
+    fn close(&mut self) {
+        fs::write(&self.copy, AFTER).unwrap();
+        self.done.send(0).unwrap();
+        self.held = None;
+    }
+}
+
+/// The line breaks while the user still writes, or with the text on its way.
+#[test_case(false ; "while the editor is open")]
+#[test_case(true ; "while it is saved")]
+fn an_edit_is_saved_although_the_line_was_cut(closes_first: bool) {
+    let served = Served::new();
+    let address = served.address();
+    let cable = Cable::to(address.port);
+    let client = cable.connect(&address, LAPTOP);
+    let mut editor = OpenedEditor::new(&served, &client);
+    if closes_first {
+        cable.lose();
+        editor.close();
+        cable.wait_until_lost();
+    }
+    cable.cut();
+    let over = editor.reply.recv_timeout(HANG_GUARD);
+    assert_eq!(over, Err(RecvTimeoutError::Disconnected), "no agent waits");
+    assert!(editor.copy.exists());
+    if !closes_first {
+        editor.close();
+    }
+    cable.plug_in();
+    poll_until("the edit to be saved", || {
+        (fs::read_to_string(&editor.file).unwrap() == AFTER).then_some(())
+    });
+    poll_until("the copy to go", || (!editor.copy.exists()).then_some(()));
+    assert!(client.actions().is_empty(), "nothing was wrong");
+}
+
+#[test]
+fn an_edit_outlives_its_worker() {
+    let served = Served::new();
+    let client = served.connect(LAPTOP);
+    let mut editor = OpenedEditor::new(&served, &client);
+    drop(served);
+    let actions = client.actions();
+    poll_until("the client to give up", || {
+        client.port().is_disconnected().then_some(())
+    });
+    assert!(editor.copy.exists(), "the editor has it open");
+    fs::write(&editor.copy, AFTER).unwrap();
+    editor.held = None;
+    let UiAction::Notice { text, .. } = actions.recv_timeout(HANG_GUARD).unwrap() else {
+        panic!("expected to hear of the edit");
+    };
+    assert!(text.contains(editor.copy.to_str().unwrap()), "{text}");
+    assert_eq!(fs::read_to_string(&editor.copy).unwrap(), AFTER);
+    fs::remove_dir_all(editor.copy.parent().unwrap()).unwrap();
 }
 
 /// The turn goes on while the client is away, and its records neither get lost

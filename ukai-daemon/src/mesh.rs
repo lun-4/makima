@@ -49,7 +49,11 @@ pub enum MeshError {
     #[error("the other node refused: {0}")]
     Refused(String),
     #[error("the other node speaks another version of ukai; update one of them")]
-    Version,
+    Unreadable,
+    #[error("{0} has an older version of ukai; update makima there")]
+    TheyAreOlder(String),
+    #[error("this machine has an older version of ukai than {0}; update makima here")]
+    WeAreOlder(String),
     #[error(
         "{node} speaks version {} of ukai/{contract} and this machine {}; update one of them",
         .theirs.major, .ours.major
@@ -150,7 +154,7 @@ fn send(link: &Outgoing, message: &Peer) -> bool {
 
 async fn receive(link: &flume::Receiver<String>) -> Result<Peer, MeshError> {
     let line = link.recv_async().await.map_err(|_| MeshError::Closed)?;
-    serde_json::from_str(&line).map_err(|_| MeshError::Version)
+    serde_json::from_str(&line).map_err(|_| MeshError::Unreadable)
 }
 
 fn refuse(link: &Link, reason: &str) -> MeshError {
@@ -529,10 +533,13 @@ impl Mesh {
             client_only,
         } = receive(&link.incoming).await?
         else {
-            return Err(MeshError::Version);
+            return Err(MeshError::Unreadable);
         };
-        if version != PEER_PROTOCOL_VERSION {
-            return Err(MeshError::Version);
+        if version < PEER_PROTOCOL_VERSION {
+            return Err(MeshError::TheyAreOlder(name));
+        }
+        if version > PEER_PROTOCOL_VERSION {
+            return Err(MeshError::WeAreOlder(name));
         }
         let newcomer = secret.is_some();
         if let Err(reason) = self
@@ -562,7 +569,7 @@ impl Mesh {
             }
             Peer::Refused { reason } => Err(MeshError::Refused(reason)),
             Peer::Hello { .. } | Peer::Digest { .. } | Peer::Entries { .. } => {
-                Err(MeshError::Version)
+                Err(MeshError::Unreadable)
             }
         }
     }
@@ -728,19 +735,27 @@ impl Mesh {
         NodeId::try_from(id.to_owned()).map_err(|_| MeshError::UnknownNode(id.to_owned()))
     }
 
-    fn nodes_of(&self, ids: &[String]) -> Result<BTreeSet<NodeId>, MeshError> {
-        ids.iter().map(|id| self.node(id)).collect()
+    pub(crate) fn choices(
+        &self,
+        keep_nodes: &[String],
+        decline_revocations: &[String],
+    ) -> Result<Choices, MeshError> {
+        let nodes = |ids: &[String]| -> Result<BTreeSet<NodeId>, MeshError> {
+            ids.iter().map(|id| self.node(id)).collect()
+        };
+        Ok(Choices {
+            keep_nodes: nodes(keep_nodes)?,
+            decline_revocations: nodes(decline_revocations)?,
+        })
     }
 
     pub(crate) fn impact(
         &self,
         id: &str,
-        keep_nodes: &[String],
+        choices: &Choices,
     ) -> Result<RevocationImpact, MeshError> {
         let node = self.node(id)?;
-        let kept = self.nodes_of(keep_nodes)?;
-        let directory = self.state.directory();
-        let impact = directory.impact(node, &kept);
+        let impact = self.state.directory().impact(node, choices);
         let ids = |nodes: Vec<NodeId>| nodes.iter().map(ToString::to_string).collect();
         Ok(RevocationImpact {
             introduced: ids(impact.introduced),
@@ -748,17 +763,7 @@ impl Mesh {
         })
     }
 
-    pub(crate) fn revoke(
-        &self,
-        id: &str,
-        keep_nodes: &[String],
-        decline_revocations: &[String],
-    ) -> Result<(), MeshError> {
-        let node = self.node(id)?;
-        let choices = Choices {
-            keep_nodes: self.nodes_of(keep_nodes)?,
-            decline_revocations: self.nodes_of(decline_revocations)?,
-        };
-        Ok(self.state.revoke(node, &choices)?)
+    pub(crate) fn revoke(&self, id: &str, choices: &Choices) -> Result<(), MeshError> {
+        Ok(self.state.revoke(self.node(id)?, choices)?)
     }
 }

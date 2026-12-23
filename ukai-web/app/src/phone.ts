@@ -40,7 +40,7 @@ type Kept = {
 };
 
 type Said =
-  | { type: "hello" }
+  | { type: "hello"; version: number; name: string }
   | { type: "welcome" }
   | { type: "refused"; reason: string }
   | { type: "digest" }
@@ -185,6 +185,14 @@ export class Phone {
     });
     const hello = await next();
     if (hello.type === "refused") throw refusal(hello.reason);
+    if (hello.type === "hello" && hello.version !== PEER_VERSION) {
+      const isOlder = hello.version < PEER_VERSION;
+      throw new Error(
+        isOlder
+          ? `${hello.name} has an older version of ukai: update makima there`
+          : `this page is older than ukai on ${hello.name}: put the new files where you got it from`,
+      );
+    }
     await say({ type: "welcome" });
     const welcome = await next();
     if (welcome.type === "refused") throw refusal(welcome.reason);

@@ -1,5 +1,7 @@
 //! What goes on once a worker that was too busy to answer at once has answered.
 
+use std::mem;
+
 use makima_lua::Unanswered;
 use makima_providers::ImageSource;
 
@@ -8,17 +10,60 @@ use super::{App, Notice};
 const WORKER_BUSY: &str = "The session worker is busy. This goes on once it has answered.";
 const WORKER_BUSY_KEY: &str = "worker_busy";
 
-/// Tells whether it is over.
-type Waiting = Box<dyn FnMut(&mut App) -> bool + Send>;
+/// A message that left the input box, for which there is no answer yet.
+pub(crate) struct Sent {
+    pub(crate) text: String,
+    pub(crate) images: Vec<ImageSource>,
+    /// The worker has it, and may have taken it. Else only this client knows of
+    /// it.
+    pub(crate) is_delivered: bool,
+}
+
+struct Waiting {
+    /// Tells whether it is over.
+    go_on: Box<dyn FnMut(&mut App) -> bool + Send>,
+    sent: Option<Sent>,
+}
 
 #[derive(Default)]
 pub(super) struct LateAnswers(Vec<Waiting>);
 
+impl LateAnswers {
+    /// What only this client knows of.
+    pub(super) fn unsent(&self) -> impl Iterator<Item = &Sent> + Clone {
+        let sent = self.0.iter().filter_map(|waiting| waiting.sent.as_ref());
+        sent.filter(|sent| !sent.is_delivered)
+    }
+}
+
 impl App {
     /// Has {then} go on with an answer, now or when it comes.
+    ///
+    /// For a message of the user use [`Self::once_taken`]: {then} is dropped
+    /// when the tab goes.
     pub(crate) fn once_answered<T: 'static>(
         &mut self,
         answer: Result<T, Unanswered<T>>,
+        then: impl FnOnce(&mut Self, Result<T, String>) + Send + 'static,
+    ) {
+        self.once(answer, None, then);
+    }
+
+    /// As [`Self::once_answered`], for the way of {sent} to its agent. When the
+    /// tab goes before the answer comes, [`Self::leave_input`] keeps it.
+    pub(crate) fn once_taken<T: 'static>(
+        &mut self,
+        answer: Result<T, Unanswered<T>>,
+        sent: Sent,
+        then: impl FnOnce(&mut Self, Result<T, String>) + Send + 'static,
+    ) {
+        self.once(answer, Some(sent), then);
+    }
+
+    fn once<T: 'static>(
+        &mut self,
+        answer: Result<T, Unanswered<T>>,
+        sent: Option<Sent>,
         then: impl FnOnce(&mut Self, Result<T, String>) + Send + 'static,
     ) {
         let mut late = match answer {
@@ -28,7 +73,7 @@ impl App {
         };
         self.notify(Notice::info(WORKER_BUSY).key(WORKER_BUSY_KEY));
         let mut then = Some(then);
-        self.late.0.push(Box::new(move |app| {
+        let go_on = Box::new(move |app: &mut Self| {
             let Some(answer) = late.poll() else {
                 return false;
             };
@@ -36,18 +81,52 @@ impl App {
                 then(app, answer);
             }
             true
-        }));
+        });
+        self.late.0.push(Waiting { go_on, sent });
+    }
+
+    /// Whether a message is on its way that nobody has answered for.
+    pub(crate) fn is_sending(&self) -> bool {
+        self.late.0.iter().any(|waiting| waiting.sent.is_some())
+    }
+
+    /// Puts what never reached the worker back in front of what is typed, and
+    /// hands out what may have.
+    pub(super) fn take_back_sent(&mut self) -> Vec<Sent> {
+        let sent = self.late.0.extract_if(.., |waiting| waiting.sent.is_some());
+        let (delivered, unsent): (Vec<Sent>, Vec<Sent>) = sent
+            .filter_map(|waiting| waiting.sent)
+            .partition(|sent| sent.is_delivered);
+        if unsent.is_empty() {
+            return delivered;
+        }
+        let typed = Sent {
+            text: self.input_box.buffer.value(),
+            images: self.input_box.take_pending_images(),
+            is_delivered: false,
+        };
+        let mut texts = Vec::with_capacity(unsent.len() + 1);
+        for Sent { text, images, .. } in unsent.into_iter().chain([typed]) {
+            if !text.is_empty() {
+                texts.push(text);
+            }
+            for image in images {
+                self.input_box.attach_image(image);
+            }
+        }
+        self.input_box.set_input(texts.join("\n"));
+        delivered
     }
 
     /// Goes on with whatever was answered meanwhile, and tells whether
     /// something was. An answer comes before the events that follow from it, so
     /// this runs before each of them is looked at.
     pub(crate) fn take_late_answers(&mut self) -> bool {
-        let waiting = std::mem::take(&mut self.late.0);
+        let waiting = mem::take(&mut self.late.0);
         let before = waiting.len();
         let mut still = Vec::with_capacity(before);
         for mut one in waiting {
-            if !one(self) {
+            if !(one.go_on)(self) {
                 still.push(one);
             }
         }
@@ -60,7 +139,7 @@ impl App {
 
     /// Puts what was sent and then refused back into the input, or shows it
     /// when the user writes something else by now.
-    pub(super) fn give_back(&mut self, text: String, images: Vec<ImageSource>, error: &str) {
+    pub(crate) fn give_back(&mut self, text: String, images: Vec<ImageSource>, error: &str) {
         if !self.input_box.is_empty() {
             return self.notify(Notice::error(format!(
                 "{error}. This was not sent:\n{text}"
@@ -76,11 +155,71 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use makima_providers::ImageMediaType;
+
     use super::super::tests::test_app;
     use super::*;
 
     const TEXT: &str = "what was typed";
+    const TYPED: &str = "typed since";
     const REFUSED: &str = "the agent is gone";
+
+    fn send(app: &mut App, text: &str, is_delivered: bool) -> flume::Sender<Result<(), String>> {
+        let (reply, late) = Unanswered::late_for_test();
+        let sent = Sent {
+            text: text.to_owned(),
+            images: vec![ImageSource::new(ImageMediaType::Png, "aW1n".into())],
+            is_delivered,
+        };
+        app.once_taken(Err(late), sent, |_, _: Result<(), String>| {
+            panic!("it is a draft, and was sent nevertheless")
+        });
+        reply
+    }
+
+    #[test]
+    fn what_is_on_its_way_when_the_tab_goes_is_the_draft() {
+        const DELIVERED: &str = "the worker has this";
+        let mut app = test_app();
+        let expanded = send(&mut app, TEXT, false);
+        let _admitted = send(&mut app, DELIVERED, true);
+        app.input_box.set_input(TYPED.into());
+        assert!(app.is_sending());
+        let draft = format!("{TEXT}\n{TYPED}");
+        // Also for when this process is killed.
+        app.persist_input();
+        app.refresh_session_projection();
+        assert_eq!(app.session_projection().draft(), Some(draft.as_str()));
+
+        let told = app.leave_input(true);
+        assert!(!app.is_sending());
+        assert_eq!(told.len(), 2);
+        assert!(told[0].contains(DELIVERED), "{told:?}");
+        assert!(
+            told[1].contains(TEXT) && !told[1].contains(TYPED),
+            "{told:?}"
+        );
+        let _ = expanded.send(Ok(()));
+        assert!(!app.take_late_answers());
+        app.refresh_session_projection();
+        let left = app.session_projection();
+        assert_eq!(left.draft(), Some(draft.as_str()));
+
+        let mut again = test_app();
+        let journal = again.journal().unwrap();
+        journal.set_draft(Some(draft.clone()), left.draft_images().to_vec());
+        again.restore_resumed_session();
+        assert_eq!(again.input_box.buffer.value(), draft);
+        assert_eq!(again.input_box.pending_images().len(), 1);
+    }
+
+    #[test]
+    fn what_cannot_be_kept_is_shown() {
+        let mut app = test_app();
+        let _expanded = send(&mut app, TEXT, false);
+        let told = app.leave_input(false).join("\n");
+        assert!(told.contains(TEXT) && told.contains("images: 1"), "{told}");
+    }
 
     #[test]
     fn an_answer_that_comes_late_is_gone_on_with_once() {

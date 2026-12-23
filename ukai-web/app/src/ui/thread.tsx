@@ -395,9 +395,9 @@ function Menu({ thread }: { thread: Thread }) {
 
 /** Opens what a worker would open in `$EDITOR`. */
 function Editor({ thread }: { thread: Thread }) {
-  const file = thread.editor?.file;
-  const [text, setText] = useState(file?.content ?? "");
-  if (!file) return null;
+  const { editor } = thread;
+  if (!editor) return null;
+  const { file, text, isDone, problem, earlier } = editor;
   return (
     <Dialog title={file.file_name} close={() => thread.closeEditor()} wide>
       <textarea
@@ -405,21 +405,33 @@ function Editor({ thread }: { thread: Thread }) {
         data-first
         spellCheck={false}
         value={text}
+        readOnly={isDone}
         aria-label={file.file_name}
-        onChange={(event) => setText(event.target.value)}
+        onChange={(event) => thread.write(event.target.value)}
         onKeyDown={(event) => {
           if (event.key === "s" && (event.ctrlKey || event.metaKey)) {
             event.preventDefault();
-            thread.closeEditor(text);
+            if (!isDone) thread.saveEditor();
           }
         }}
       />
+      {problem && (
+        <p className="problem" role="alert">
+          {problem}
+        </p>
+      )}
+      {earlier.map(({ name, text }, index) => (
+        <details key={index} open>
+          <summary>What you wrote into {name} before was not saved, and the file is another one now</summary>
+          <pre>{text}</pre>
+        </details>
+      ))}
       <footer>
         <button type="button" onClick={() => thread.closeEditor()}>
           Cancel
         </button>
-        <button type="button" className="good" onClick={() => thread.closeEditor(text)}>
-          Save
+        <button type="button" className="good" disabled={isDone} onClick={() => thread.saveEditor()}>
+          {isDone ? "Saving…" : "Save"}
         </button>
       </footer>
     </Dialog>

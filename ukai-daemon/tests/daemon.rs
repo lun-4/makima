@@ -555,6 +555,27 @@ fn hello(secret: Option<&str>) -> Value {
     json!({ "type": "hello", "version": PEER_VERSION, "name": "actor", "secret": secret })
 }
 
+#[test_case(PEER_VERSION - 1, "actor has an older version of ukai; update makima there" ; "the other one")]
+#[test_case(PEER_VERSION + 1, "this machine has an older version of ukai than actor; update makima here" ; "this one")]
+fn an_enrollment_names_the_machine_to_update(version: u32, says: &str) {
+    let laptop = Machine::new();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    let issuer = Actor::new(9);
+    let ticket = issuer.ticket();
+    let refused = thread::scope(|scope| {
+        let enrolling = scope.spawn(|| enroll(&mut at_laptop, &ticket));
+        let link = issuer.net.links().recv().unwrap();
+        hear(&link);
+        let mut hello = hello(None);
+        hello["version"] = json!(version);
+        say(&link, &hello);
+        enrolling.join().unwrap().unwrap_err()
+    });
+    assert!(refused.to_string().contains(says), "{refused}");
+    drop((at_laptop, issuer));
+    laptop_up.stop();
+}
+
 /// Wherever the newcomer is cut off, it gets in with the ticket that it has.
 #[test_case(0 ; "before its hello was answered")]
 #[test_case(1 ; "before it was welcomed")]
@@ -721,6 +742,7 @@ fn an_impact_covers_everybody_who_leaves() {
         let request = Request::RevocationImpactOf {
             node: phone_id.clone(),
             keep_nodes: kept.iter().map(|id| (*id).clone()).collect(),
+            decline_revocations: Vec::new(),
         };
         at_desk.request(&request).unwrap()
     };

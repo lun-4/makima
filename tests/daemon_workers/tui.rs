@@ -84,6 +84,49 @@ fn pm_tui_remote() {
     laptop.stop();
 }
 
+/// The worker still looks at the references in the message. Once it is done with that, nobody is
+/// there any more who would send it.
+#[test]
+fn what_was_not_sent_when_the_thread_was_left_is_its_draft() {
+    let mut desk = Machine::new();
+    let go = desk.home.place.0.join("go");
+    desk.home.set_init(&format!(
+        "makima.api.register_expander('slow', function()
+            while not makima.fs.read('{}') do makima.async.sleep(20) end
+            return 'released'
+        end)",
+        go.display()
+    ));
+    let new = New {
+        prompt: Some(PROMPT.to_owned()),
+        ..New::default()
+    };
+    desk.start(new).unwrap();
+    desk.home.provider.next_turn().finish(ANSWER);
+    let mut tui = open(&desk);
+    tui.wait_for_text(PROMPT);
+    tui.type_keys(ENTER);
+    tui.wait_for_text(BACK);
+    tui.wait_for_text(ANSWER);
+    tui.type_keys(b"@slow:x remember");
+    tui.type_keys(ENTER);
+    // It left the input, and has not arrived.
+    tui.wait_for_frame("remember", false);
+    tui.type_keys(LEAVE);
+    tui.wait_for_text("What you sent");
+    tui.wait_for_text("remember");
+    fs::write(&go, "").unwrap();
+    tui.type_keys(b"\x1b");
+    tui.wait_for_text(LIST);
+    tui.type_keys(ENTER);
+    tui.wait_for_text(BACK);
+    tui.wait_for_text(" remember");
+    assert!(desk.home.provider.turns.is_empty(), "it was sent");
+    tui.type_keys(LEAVE);
+    quit(tui);
+    desk.stop();
+}
+
 /// The question goes to every client, and its form is the one of the makima TUI.
 #[test]
 fn a_question_is_answered_in_the_tui() {

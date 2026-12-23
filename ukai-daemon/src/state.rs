@@ -361,12 +361,33 @@ mod tests {
                 .unwrap();
         });
         let before = looks.recv_timeout(PATIENCE);
+        // Another one that writes at the same time must not take the first change back.
+        let (begins, began) = flume::bounded(1);
+        let second = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || {
+                begins.send(()).unwrap();
+                state.write(vec![(key("q"), Body::Tombstone)]).unwrap();
+            })
+        };
+        began.recv_timeout(PATIENCE).unwrap();
         drop(go_on);
         writing.join().unwrap();
+        second.join().unwrap();
         looker.join().unwrap();
         // Only what this node says about itself: the change is not on the disk.
         assert_eq!(before, Ok((true, 1)));
-        assert_eq!(state.directory().digest().len(), 2);
+        assert_eq!(state.directory().digest().len(), 3);
+        drop(state);
+        let store = UkaiStore::open(root.path()).unwrap();
+        let state = State::load(store, "desk", Arc::new(|| 1)).unwrap();
+        let known = state.directory().digest();
+        for name in ["p", "q"] {
+            assert!(
+                known.iter().any(|(known, ..)| *known == key(name)),
+                "{name}"
+            );
+        }
     }
 
     #[test]

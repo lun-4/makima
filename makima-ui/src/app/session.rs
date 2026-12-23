@@ -17,9 +17,11 @@ use makima_domain::id::MakimaId;
 use makima_lua::RestoreBatch;
 use makima_lua::ToolHeader;
 use makima_lua::session_host::session_has_content;
-use makima_providers::{Message, estimate_message_tokens};
+use makima_providers::{ImageSource, Message, estimate_message_tokens};
 use makima_storage::session_state::StoredAgentLifecycle;
 use makima_storage::sessions::{ContextEntry, StoredPost, context_entries};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use makima_providers::ModelSettings;
 
@@ -31,6 +33,9 @@ mod test_support;
 const DORMANT_AGENT_TEXT: &str = "Dormant";
 const CLOSED_AGENT_TEXT: &str = "Closed";
 const RETIRED_AGENT_TEXT: &str = "Retired";
+const MAYBE_SENT: &str = "This may not have arrived. Look before you send it again";
+const KEPT_AS_DRAFT: &str = "This was not sent yet, and is the draft of its session now";
+const NOT_KEPT: &str = "This was not sent and could not be kept";
 
 impl App {
     #[cfg(test)]
@@ -78,39 +83,87 @@ impl App {
         session_has_content(&self.state.projection)
     }
 
+    /// Keeps what is typed, after what was sent and only this client knows of.
     pub(crate) fn persist_input(&mut self) {
         if self.restore_in_progress || self.rewind_pending {
             return;
         }
-        let lines = self.input_box.buffer.lines();
-        let typed = |draft: &str| draft.split('\n').eq(lines.iter().map(String::as_str));
-        if typed(self.state.projection.draft().unwrap_or("")) {
+        let is_draft = |draft: &str| draft.split('\n').eq(self.draft_lines());
+        if is_draft(self.state.projection.draft().unwrap_or("")) {
             self.sent_draft = None;
-        } else if !self.sent_draft.as_deref().is_some_and(typed) {
-            let draft = lines.join("\n");
-            self.save_draft(draft);
+        } else if !self.sent_draft.as_deref().is_some_and(is_draft) {
+            self.save_draft(Vec::new());
         }
     }
 
-    pub(super) fn save_draft(&mut self, draft: String) {
+    fn draft_lines(&self) -> impl Iterator<Item = &str> {
+        let unsent = self.late.unsent();
+        let is_empty = matches!(self.input_box.buffer.lines(), [only] if only.is_empty());
+        let shows_typed = !is_empty || unsent.clone().next().is_none();
+        let typed = shows_typed.then(|| self.input_box.buffer.lines());
+        let typed = typed.into_iter().flatten().map(String::as_str);
+        unsent.flat_map(|sent| sent.text.split('\n')).chain(typed)
+    }
+
+    pub(super) fn save_draft(&mut self, images: Vec<ImageSource>) {
+        let draft = self.draft_lines().collect::<Vec<_>>().join("\n");
         let saved = (!draft.is_empty()).then(|| draft.clone());
+        let images = images.iter().map(|image| json!(image)).collect();
         match &self.session_client {
             Some(client) => {
-                client.set_draft(saved);
+                client.set_draft(saved, images);
                 self.sent_draft = Some(draft);
             }
-            None => self.save_fixture_draft(saved),
+            None => self.save_fixture_draft(saved, images),
         }
     }
 
     #[cfg(not(test))]
-    fn save_fixture_draft(&self, _: Option<String>) {}
+    fn save_fixture_draft(&self, _: Option<String>, _: Vec<Value>) {}
 
     #[cfg(test)]
-    fn save_fixture_draft(&self, draft: Option<String>) {
+    fn save_fixture_draft(&self, draft: Option<String>, images: Vec<Value>) {
         if let Some(journal) = self.journal() {
-            journal.set_draft(draft);
+            journal.set_draft(draft, images);
         }
+    }
+
+    /// For when the tab goes. Everything that did not reach the worker becomes
+    /// the draft, with its images, which are too large to be kept with every
+    /// key. Hands out what the user has to know: a message that may have
+    /// arrived or not is no draft, or it would be sent twice.
+    pub(crate) fn leave_input(&mut self, can_keep: bool) -> Vec<String> {
+        self.take_late_answers();
+        let unsent = self.late.unsent().map(|sent| sent.text.as_str());
+        let unsent = unsent.collect::<Vec<_>>().join("\n");
+        let delivered = self.take_back_sent().into_iter();
+        let mut told: Vec<String> = delivered
+            .map(|sent| format!("{MAYBE_SENT}:\n{}", sent.text))
+            .collect();
+        if !can_keep {
+            told.extend(self.not_kept());
+            return told;
+        }
+        if !unsent.is_empty() {
+            told.push(format!("{KEPT_AS_DRAFT}:\n{unsent}"));
+        }
+        self.persist_input();
+        let images = self.input_box.pending_images();
+        let is_kept = images.is_empty() && self.state.projection.draft_images().is_empty();
+        if !is_kept && !self.restore_in_progress && !self.rewind_pending {
+            self.save_draft(images.to_vec());
+        }
+        told
+    }
+
+    /// What is typed, for when no draft can be kept.
+    pub(crate) fn not_kept(&self) -> Option<String> {
+        let typed = self.input_box.buffer.value();
+        let images = match self.input_box.pending_images().len() {
+            0 => String::new(),
+            count => format!(" (with images: {count})"),
+        };
+        (!self.input_box.is_empty()).then(|| format!("{NOT_KEPT}{images}:\n{typed}"))
     }
 
     pub(super) fn session_cost(&self) -> Option<f64> {
@@ -229,6 +282,12 @@ impl App {
             self.refresh_at_ref_labels(&draft);
             self.input_box.set_input(draft);
             self.input_box.buffer.move_to_end();
+        }
+        for image in self.state.projection.draft_images() {
+            match ImageSource::deserialize(image) {
+                Ok(image) => self.input_box.attach_image(image),
+                Err(error) => tracing::warn!(%error, "an image of the draft is not readable"),
+            }
         }
 
         let mut children: Vec<_> = view
@@ -381,6 +440,7 @@ impl App {
     pub(crate) fn redraw_session(&mut self) {
         let shown = self.chats[self.active_chat].agent_id;
         let typed = mem::replace(&mut self.input_box.buffer, TextBuffer::new(String::new()));
+        let images = self.input_box.take_pending_images();
         self.chats.truncate(1);
         // What streamed in so far would come once more after what is drawn.
         self.chats[0].flush();
@@ -389,6 +449,7 @@ impl App {
         self.active_chat = 0;
         self.restore_display();
         self.input_box.buffer = typed;
+        self.input_box.replace_pending_images(images);
         self.active_chat = shown
             .and_then(|agent| self.agent_chat_index.get(&agent).copied())
             .unwrap_or_default();

@@ -34,12 +34,15 @@ use crate::theme;
 
 use super::compose::{self, Compose, Field, Wish};
 use super::daemon::{Contact, Daemon, Heard, World, text_of};
-use super::parts::{Above, Choice, Deed, Fate, Purpose, Revocation, Rows, Wanted, date, size};
+use super::parts::{
+    Above, Choice, Decided, Deed, Fate, Purpose, Revocation, Rows, Wanted, date, size,
+};
 use super::reader::{self, Reader};
 use super::transcript::Said;
 use super::views::{self, Spot, Tab};
 
 const TITLE: &str = " ukai ";
+const UNSENT_TITLE: &str = " What you sent ";
 /// Ages are in minutes, and the daemon may be gone for a while.
 const REFRESH: Duration = Duration::from_secs(1);
 const OPENING: &str = "ukai-open";
@@ -80,10 +83,10 @@ pub(super) enum Answer {
     },
     Ticket(String),
     Invitation(Invitation),
-    /// What revoking {node} means while {kept} stay.
+    /// What revoking {node} means after that was {decided}.
     Impact {
         node: String,
-        kept: Vec<String>,
+        decided: Decided,
         impact: RevocationImpact,
     },
     /// Where the message goes that the form had at question {asked}.
@@ -362,6 +365,11 @@ impl Home {
             (Leaving::Thread(id), None) => self.awaited = Some(id),
             (Leaving::Again, None) => self.awaited = Some(thread.id.clone()),
         }
+        if !left.unsent.is_empty() {
+            let text = left.unsent.join("\n\n");
+            let lines = text.lines().map(str::to_owned).collect();
+            self.note(UNSENT_TITLE.to_owned(), lines, Some(text));
+        }
     }
 
     fn open_awaited(&mut self) {
@@ -502,8 +510,12 @@ impl Home {
                 let text = url.unwrap_or(ticket);
                 self.above = Some(Above::Code { text, opens });
             }
-            Answer::Impact { node, kept, impact } => {
-                self.confirm_revocation(node, &kept, &impact);
+            Answer::Impact {
+                node,
+                decided,
+                impact,
+            } => {
+                self.confirm_revocation(node, &decided, &impact);
             }
             Answer::Routed {
                 asked,
@@ -920,15 +932,20 @@ impl Home {
 
     // Machines and plugins
 
-    fn ask_impact(&mut self, node: String, kept: Vec<String>) {
+    fn ask_impact(&mut self, node: String, decided: Decided) {
         let request = Request::RevocationImpactOf {
             node: node.clone(),
-            keep_nodes: kept.clone(),
+            keep_nodes: decided.kept.clone(),
+            decline_revocations: decided.declined.clone(),
         };
-        self.ask(request, move |impact| Answer::Impact { node, kept, impact });
+        self.ask(request, move |impact| Answer::Impact {
+            node,
+            decided,
+            impact,
+        });
     }
 
-    fn confirm_revocation(&mut self, node: String, kept: &[String], impact: &RevocationImpact) {
+    fn confirm_revocation(&mut self, node: String, decided: &Decided, impact: &RevocationImpact) {
         let world = &self.world;
         let name = world.machine(&node).to_owned();
         let done = format!("Revoked {name}");
@@ -944,9 +961,9 @@ impl Home {
         if let Some(Above::Revoke { revocation, .. }) = &mut self.above
             && revocation.node() == node
         {
-            return revocation.update(kept, fates);
+            return revocation.update(decided, fates);
         }
-        if !kept.is_empty() {
+        if *decided != Decided::default() {
             // The question was taken back meanwhile.
             return;
         }
@@ -992,7 +1009,7 @@ impl Home {
                 if node.this {
                     return self.say("Revoke this machine from another one");
                 }
-                self.ask_impact(node.id.clone(), Vec::new());
+                self.ask_impact(node.id.clone(), Decided::default());
             }
             _ => {}
         }
@@ -1305,7 +1322,7 @@ impl Home {
                     return self.send(revocation.request(), done);
                 }
                 if key.code != KeyCode::Enter && revocation.handle_key(key) {
-                    self.ask_impact(revocation.node().to_owned(), revocation.kept_nodes());
+                    self.ask_impact(revocation.node().to_owned(), revocation.decided());
                 }
                 self.above = Some(Above::Revoke { revocation, done });
             }

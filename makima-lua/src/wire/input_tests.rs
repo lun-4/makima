@@ -749,12 +749,12 @@ fn an_aside_reports_until_it_ends_and_leaves_the_history_alone() {
 #[test_case(true; "loopback")]
 fn drafts_and_titles_reach_the_journal(wire: bool) {
     let Fixture { client, .. } = &Fixture::new(wire);
-    client.set_draft(Some(FIRST.into()));
+    client.set_draft(Some(FIRST.into()), Vec::new());
     client.set_title(SECOND.into());
     let projection = client.projection().unwrap();
     assert_eq!(projection.draft(), Some(FIRST));
     assert_eq!(projection.title(), SECOND);
-    client.set_draft(None);
+    client.set_draft(None, Vec::new());
     let _ = client.sync().recv();
     assert_eq!(client.projection().unwrap().draft(), None);
 }

@@ -238,8 +238,8 @@ export function Machines({ daemon, ask }: { daemon: Daemon; ask: Ask }) {
     const fates = new Fates((id) => `${daemon.machine(id)} (${id.slice(0, 8)})`);
     // Whoever stays takes others along, and what those had revoked is no question any more.
     const checks = (checked: string[]) =>
-      fates.next(checked, (keep_nodes) =>
-        daemon.ask<RevocationImpact>("_ukai/nodes/impact", { node: node.id, keep_nodes }),
+      fates.next(checked, (keep_nodes, decline_revocations) =>
+        daemon.ask<RevocationImpact>("_ukai/nodes/impact", { node: node.id, keep_nodes, decline_revocations }),
       );
     try {
       const first = await checks([]);

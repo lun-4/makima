@@ -13,6 +13,7 @@ use makima_lua::{
 use tracing::warn;
 
 use crate::agent::RuntimeChannels;
+use crate::app::late::Sent;
 use crate::app::{App, Msg, Notice, SubmitOutcome};
 use crate::app::{EMPTY_PROMPT_ERR, REPLACEMENT_IN_PROGRESS};
 use crate::components::{Action, SessionReplacementKind};
@@ -198,15 +199,17 @@ impl SessionRuntime {
             .ok_or(NOT_LIVE_ERR)?;
         let (events, agent) = (self.handles.events.clone(), root.agent);
         match self.app.lua_event_handle.expand_references(&text) {
-            Ok(text) => tell_late_refusal(&mut self.app, prompt(&events, agent, text))?,
+            Ok(text) => submit(&mut self.app, &events, agent, text)?,
             Err(Unanswered::Refused(error)) => return Err(error),
-            late => self.app.once_answered(late, move |app, text| {
-                let sent =
-                    text.and_then(|text| tell_late_refusal(app, prompt(&events, agent, text)));
-                if let Err(error) = sent {
-                    app.notify(Notice::error(error));
-                }
-            }),
+            late => {
+                let sent = sent(text.clone(), false);
+                self.app.once_taken(late, sent, move |app, expanded| {
+                    let sent = expanded.and_then(|text| submit(app, &events, agent, text));
+                    if let Err(error) = sent {
+                        app.give_back(text, Vec::new(), &error);
+                    }
+                });
+            }
         }
         self.reset_run_notifications();
         Ok(if takes_input_now(&root) {
@@ -313,18 +316,29 @@ fn prompt(
     })
 }
 
-/// Fails for a prompt that was refused, and tells the user when that comes
-/// late.
-fn tell_late_refusal(
+fn sent(text: String, is_delivered: bool) -> Sent {
+    Sent {
+        text,
+        images: Vec::new(),
+        is_delivered,
+    }
+}
+
+/// Fails for a prompt that was refused, and gives it back to the user when that
+/// comes late.
+fn submit(
     app: &mut App,
-    admission: Result<Admission, Unanswered<Admission>>,
+    events: &SessionClient,
+    agent: AgentId,
+    text: String,
 ) -> Result<(), String> {
+    let admission = prompt(events, agent, text.clone());
     if let Err(Unanswered::Refused(error)) = admission {
         return Err(error);
     }
-    app.once_answered(admission, |app, admission| {
+    app.once_taken(admission, sent(text.clone(), true), |app, admission| {
         if let Err(error) = admission {
-            app.notify(Notice::error(error));
+            app.give_back(text, Vec::new(), &error);
         }
     });
     Ok(())

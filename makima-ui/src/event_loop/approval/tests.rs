@@ -2250,6 +2250,7 @@ fn an_approval_waits_for_the_edit_of_its_plan() {
         let Ok(UiAction::EditCopy {
             session_id,
             path: copy,
+            copy: _kept,
             reply_tx,
         }) = loopback.actions().recv_timeout(WAIT)
         else {

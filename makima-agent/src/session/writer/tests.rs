@@ -1463,6 +1463,7 @@ fn journal_round_trip_all_record_kinds() {
                 },
                 Record::Draft {
                     text: Some("draft".into()),
+                    images: Vec::new(),
                 },
                 Record::Usage {
                     token_usage: TokenUsage::default(),

@@ -77,6 +77,7 @@ impl UiSink for Tab<'_, '_> {
             UiAction::EditCopy {
                 session_id,
                 path,
+                copy: _copy,
                 reply_tx,
             } => {
                 let index = session_id.map_or(Some(idx), |id| event_loop.position(id));

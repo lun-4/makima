@@ -816,7 +816,9 @@ fn observation_history_does_not_set_the_session_title() {
 fn restore_resumed_session_keeps_recovered_draft_inactive() {
     const DRAFT: &str = "q1\n\nq2";
     let mut app = test_app();
-    app.journal().unwrap().set_draft(Some(DRAFT.into()));
+    app.journal()
+        .unwrap()
+        .set_draft(Some(DRAFT.into()), Vec::new());
 
     app.restore_resumed_session();
     assert!(app.queue.is_empty());

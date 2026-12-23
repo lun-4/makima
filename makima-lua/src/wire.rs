@@ -17,6 +17,7 @@ mod client;
 mod command_tests;
 mod config;
 mod convert;
+mod editor_copy;
 pub(crate) mod files;
 mod host;
 #[cfg(test)]
@@ -79,6 +80,7 @@ pub use config::{ShownConfig, ShownModel};
 pub(crate) use convert::command::wire_candidate;
 pub use convert::input::{activation, question};
 pub(crate) use convert::input::{wire_content, wire_incarnation};
+pub use editor_copy::EditorCopy;
 #[cfg(debug_assertions)]
 use link::in_process;
 use link::{Connection, Peer};

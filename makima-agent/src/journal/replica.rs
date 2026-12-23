@@ -198,6 +198,7 @@ impl SessionJournalSnapshot {
         session.replace_context_events(self.context_events.to_vec());
         self.apply_session_fields(&mut session);
         session.meta.input_draft = self.draft().map(str::to_owned);
+        session.meta.draft_images = self.draft_images.to_vec();
         session
     }
 
@@ -303,14 +304,17 @@ impl SessionJournalSnapshot {
                     };
                 });
                 if let Some(draft) = input_draft {
-                    self.update_draft(Some(draft.as_str()).filter(|draft| !draft.is_empty()));
+                    self.update_draft(
+                        Some(draft.as_str()).filter(|draft| !draft.is_empty()),
+                        Vec::new(),
+                    );
                 }
             }
             SessionRecord::Out { id, d } => {
                 Arc::make_mut(&mut self.tool_outputs).insert(id, Arc::new(d));
             }
             SessionRecord::Post { d } => Arc::make_mut(&mut self.posts).push(d),
-            SessionRecord::Draft { text } => self.update_draft(text.as_deref()),
+            SessionRecord::Draft { text, images } => self.update_draft(text.as_deref(), images),
             SessionRecord::Title { title } => self.title = Some(Arc::from(title)),
             SessionRecord::Usage {
                 token_usage,

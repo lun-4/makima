@@ -191,7 +191,7 @@ impl Fixture {
             Op::Title(title) => self.journal.set_title(format!("title {title}")),
             Op::Draft(draft) => self
                 .journal
-                .set_draft(draft.map(|draft| format!("draft {draft}"))),
+                .set_draft(draft.map(|draft| format!("draft {draft}")), Vec::new()),
             Op::Output(id) => self.journal.record_tool_output(
                 &id.to_string(),
                 &ToolOutput::Plain("done".to_owned().into()),

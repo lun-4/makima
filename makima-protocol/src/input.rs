@@ -3,6 +3,7 @@
 
 use makima_domain::id::AgentId;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::queue::QueueEntry;
 use crate::rpc::RequestId;
@@ -187,6 +188,10 @@ pub struct DraftParams {
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<String>,
+    /// Handed back as they are when the session opens again. A frontend sends them once it leaves,
+    /// and not with every key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

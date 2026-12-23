@@ -1888,6 +1888,7 @@ fn compacted_history_metadata_round_trips_and_survives_draft_update() {
 
     let draft = SessionRecord::<Value, Value, Value>::Draft {
         text: Some(PENDING_DRAFT.into()),
+        images: Vec::new(),
     };
     append_jsonl(&dir, session.id, &encode_records(&[draft]).unwrap());
 
@@ -2634,13 +2635,17 @@ fn ui_records_restore_independent_fields_and_refresh_session_listing(clear: bool
     let mut updates: Vec<SessionRecord<Value, Value, Value>> = vec![
         SessionRecord::Draft {
             text: Some(DRAFT.into()),
+            images: vec![serde_json::json!({ "data": DRAFT })],
         },
         SessionRecord::Title {
             title: TITLE.into(),
         },
     ];
     if clear {
-        updates.push(SessionRecord::Draft { text: None });
+        updates.push(SessionRecord::Draft {
+            text: None,
+            images: Vec::new(),
+        });
     }
     append_jsonl(&dir, session.id, &encode_records(&updates).unwrap());
     let restored = TestSession::load(session.id, &dir).unwrap();
@@ -2648,6 +2653,7 @@ fn ui_records_restore_independent_fields_and_refresh_session_listing(clear: bool
         restored.meta.input_draft.as_deref(),
         (!clear).then_some(DRAFT)
     );
+    assert_eq!(restored.meta.draft_images.is_empty(), clear);
     assert_eq!(restored.title, TITLE);
     assert_eq!(restored.messages(), session.messages());
     assert_eq!(restored.state(), session.state());

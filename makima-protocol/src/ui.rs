@@ -71,7 +71,8 @@ pub enum UiAction {
     WinSaveView,
     /// Answered with a [`PickerResult`].
     OpenListPicker(ListPicker),
-    /// Answered with an [`EditorResult`].
+    /// Answered with an [`EditorResult`] once the user is done, and every
+    /// [`EditorSave`] before that.
     OpenEditor(OpenEditor),
     /// Answered with a [`SessionReply`](crate::session::SessionReply).
     Session {
@@ -153,6 +154,8 @@ pub struct PickerEventParams {
 /// Carries the content, not a path: the client may run on another machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenEditor {
+    /// Names the edit in [`EditorSave`], also over a later connection.
+    pub edit: MakimaId,
     /// Absent when no live agent asked, which a client may refuse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<MakimaId>,
@@ -167,7 +170,13 @@ pub struct OpenEditor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditorResult {
     pub exit_code: i32,
-    /// Absent when the content did not change.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
+}
+
+/// What the user made of the content. Refused when the file changed meanwhile,
+/// or when the worker knows nothing of the edit. The client keeps the text until
+/// it was answered, and may send it again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorSave {
+    pub edit: MakimaId,
+    pub content: String,
 }

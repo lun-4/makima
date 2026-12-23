@@ -618,6 +618,7 @@ pub fn membership(
             let impact: RevocationImpact = client.request(&Request::RevocationImpactOf {
                 node: node.clone(),
                 keep_nodes: keep.clone(),
+                decline_revocations: decline.clone(),
             })?;
             let nodes: Vec<NodeInfo> = client.request(&Request::ListNodes {})?;
             for line in impact_lines(&node, &impact, &keep, &decline, &nodes) {

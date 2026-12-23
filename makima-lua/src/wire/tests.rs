@@ -505,6 +505,7 @@ fn editor(action: UiAction) -> (PathBuf, flume::Sender<i32>) {
     let UiAction::EditCopy {
         session_id: None,
         path,
+        copy: _,
         reply_tx,
     } = action
     else {
@@ -562,10 +563,22 @@ fn a_file_that_cannot_travel_is_refused_with_the_reason(make: fn(&Path), reason:
     assert!(bridge.ui.is_empty(), "no editor opened");
 }
 
-/// The copy is gone by then, so the text must be somewhere.
+/// What an edit that was not saved says, and where the text is.
+fn kept(ui: &flume::Receiver<UiAction>) -> (String, PathBuf) {
+    let Ok(UiAction::Notice {
+        text,
+        level: NoticeLevel::Error,
+    }) = ui.recv_timeout(HANG_GUARD)
+    else {
+        panic!("expected to hear of the edit");
+    };
+    let path = text.rsplit(' ').next().unwrap().into();
+    (text, path)
+}
+
 #[test]
 fn an_edit_that_cannot_be_saved_is_kept() {
-    let (bridge, requests) = noticing_bridge();
+    let bridge = Bridge::start();
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("folder");
     fs::create_dir(&folder).unwrap();
@@ -579,10 +592,10 @@ fn an_edit_that_cannot_be_saved_is_kept() {
     fs::remove_dir(&folder).unwrap();
     reply_tx.send(EXIT_CODE).unwrap();
     assert_eq!(reply.recv_timeout(HANG_GUARD), Ok(-1));
-    let notice = next_notice(&requests);
-    let kept = notice.text.rsplit(' ').next().unwrap();
-    assert_eq!(fs::read_to_string(kept).unwrap(), AFTER);
-    fs::remove_file(kept).unwrap();
+    let (_, kept) = kept(&bridge.ui);
+    assert_eq!(kept, path);
+    assert_eq!(fs::read_to_string(&kept).unwrap(), AFTER);
+    fs::remove_dir_all(kept.parent().unwrap()).unwrap();
 }
 
 /// An agent may write the file while the user edits it, and its work must not
@@ -590,7 +603,7 @@ fn an_edit_that_cannot_be_saved_is_kept() {
 #[test_case(|file| fs::write(file, MEANWHILE).unwrap(), Some(MEANWHILE) ; "written")]
 #[test_case(|file| fs::remove_file(file).unwrap(), None ; "removed")]
 fn an_edit_does_not_overwrite_a_change_made_meanwhile(change: fn(&Path), expected: Option<&str>) {
-    let (bridge, requests) = noticing_bridge();
+    let bridge = Bridge::start();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join(FILE_NAME);
     fs::write(&file, BEFORE).unwrap();
@@ -605,11 +618,10 @@ fn an_edit_does_not_overwrite_a_change_made_meanwhile(change: fn(&Path), expecte
     reply_tx.send(EXIT_CODE).unwrap();
     assert_eq!(reply.recv_timeout(HANG_GUARD), Ok(-1));
     assert_eq!(fs::read_to_string(&file).ok().as_deref(), expected);
-    let notice = next_notice(&requests);
-    assert!(notice.text.contains("changed"), "{}", notice.text);
-    let kept = notice.text.rsplit(' ').next().unwrap();
-    assert_eq!(fs::read_to_string(kept).unwrap(), AFTER);
-    fs::remove_file(kept).unwrap();
+    let (text, kept) = kept(&bridge.ui);
+    assert!(text.contains("changed"), "{text}");
+    assert_eq!(fs::read_to_string(&kept).unwrap(), AFTER);
+    fs::remove_dir_all(kept.parent().unwrap()).unwrap();
 }
 
 /// The reply channels of one request of every kind.

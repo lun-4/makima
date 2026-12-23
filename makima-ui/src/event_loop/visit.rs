@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use color_eyre::Result;
 use crossterm::event::{Event, KeyEventKind};
+use flume::RecvTimeoutError;
 use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
 use makima_lua::{OpenParams, OpenReason, OpenSession, SessionEnd, SessionRequest, UiReply};
@@ -85,6 +86,8 @@ pub(crate) struct Left {
     pub(crate) to: Leaving,
     /// Why the thread ended, if it did.
     pub(crate) ended: Option<String>,
+    /// What became of messages that did not arrive in time.
+    pub(crate) unsent: Vec<String>,
 }
 
 /// A thread as the first frame needs it.
@@ -160,11 +163,17 @@ impl<'t> EventLoop<'t> {
         self.show_tabs();
         let result = self.run_until_exit();
         let runtime = &mut self.sessions[self.focused];
-        if !runtime.lock_lost {
-            runtime.app.persist_input();
-        }
+        let is_linked = |visit: &Visit| visit.link.0.lock_unpoisoned().is_none();
+        let can_keep =
+            !runtime.lock_lost && !runtime.worker_lost && self.visit.as_ref().is_none_or(is_linked);
+        let mut unsent = runtime.app.leave_input(can_keep);
         let deadline = Instant::now() + SAVE_TIMEOUT;
         runtime.app.lua_event_handle.settle_saves(deadline);
+        let settled = runtime.handles.events.sync().recv_deadline(deadline);
+        let is_late = settled == Err(RecvTimeoutError::Timeout);
+        if can_keep && (is_late || !self.visit.as_ref().is_none_or(is_linked)) {
+            unsent.extend(runtime.app.not_kept());
+        }
         runtime.app.command_palette.finish_theme_preview(false);
         let ended = runtime.handles.events.state().ended.clone();
         let asked = match runtime.app.exit_request {
@@ -178,6 +187,7 @@ impl<'t> EventLoop<'t> {
                 SessionEnd::Deleted => SESSION_DELETED_MSG.to_owned(),
                 SessionEnd::LockLost => LOCK_LOST_MSG.to_owned(),
             }),
+            unsent,
         })
     }
 

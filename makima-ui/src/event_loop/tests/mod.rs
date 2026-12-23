@@ -686,6 +686,7 @@ fn event_loop_on<'t>(
         shown_notices: ShownNotices::default(),
         reloaded: Reloaded::default(),
         starting: None,
+        leaving_by: None,
         visit: None,
     }
 }

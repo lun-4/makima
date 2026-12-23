@@ -1924,7 +1924,10 @@ fn switching_back_to_session_preserves_intervening_append() {
         load_session(&mut srv, &load, &params).await.unwrap();
         let handle = &srv.session.as_ref().unwrap().handle;
         assert_eq!(handle.projection().title(), OTHER_TITLE);
-        handle.manager.journal().set_draft(Some(NEW_DRAFT.into()));
+        handle
+            .manager
+            .journal()
+            .set_draft(Some(NEW_DRAFT.into()), Vec::new());
         handle.drain().await.unwrap();
         close_session(&mut srv).await;
 

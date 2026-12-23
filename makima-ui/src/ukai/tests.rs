@@ -13,7 +13,7 @@ use ukai_protocol::{
 use super::compose::{Compose, Field, NO_PROJECT, Wish};
 use super::daemon::{Contact, World, telling};
 use super::home::{ASKING_MODELS_AGAIN, Answer, DAEMON_LOST, Go, Home, LOOKING, NO_DAEMON};
-use super::parts::{Fate, Revocation, percent};
+use super::parts::{Decided, Fate, Revocation, percent};
 
 const DESK: &str = "desk-id";
 const LAPTOP: &str = "laptop-id";
@@ -266,7 +266,7 @@ fn a_revocation_asks_what_happens_to_the_others() {
     let mut screen = Screen::of(world());
     screen.home.take(Answer::Impact {
         node: "stolen".to_owned(),
-        kept: Vec::new(),
+        decided: Decided::default(),
         impact: RevocationImpact {
             introduced: vec![DESK.to_owned()],
             revoked: vec!["tablet".to_owned()],
@@ -287,10 +287,14 @@ fn a_revocation_asks_what_happens_to_the_others() {
     );
 
     // With the desk kept, somebody else turns up. An answer about another choice comes too late.
-    for (kept, revoked) in [(vec![], "late"), (vec![DESK.to_owned()], "camera")] {
+    let decided = Decided {
+        kept: vec![DESK.to_owned()],
+        declined: vec!["tablet".to_owned()],
+    };
+    for (decided, revoked) in [(Decided::default(), "late"), (decided, "camera")] {
         screen.home.take(Answer::Impact {
             node: "stolen".to_owned(),
-            kept,
+            decided,
             impact: RevocationImpact {
                 introduced: vec![DESK.to_owned()],
                 revoked: vec!["tablet".to_owned(), revoked.to_owned()],
@@ -310,7 +314,7 @@ fn a_revocation_without_consequences_only_asks_for_a_yes() {
     let mut screen = Screen::of(world());
     screen.home.take(Answer::Impact {
         node: DESK.to_owned(),
-        kept: Vec::new(),
+        decided: Decided::default(),
         impact: RevocationImpact {
             introduced: Vec::new(),
             revoked: Vec::new(),

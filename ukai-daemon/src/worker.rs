@@ -598,9 +598,16 @@ impl Control {
     }
 
     fn send(&self, line: String) -> Result<(), WorkerError> {
-        let lines = lock(&self.waiting.lines);
-        let lines = lines.as_ref().ok_or(WorkerError::Gone)?;
-        lines.send(line).map_err(|_| WorkerError::Gone)
+        let sent = {
+            let lines = lock(&self.waiting.lines);
+            lines.as_ref().ok_or(WorkerError::Gone)?.send(line)
+        };
+        sent.map_err(|_| {
+            // The task that reads hears of it a moment later. Until then whoever gets this error
+            // would take the worker for one that runs, and start no other.
+            self.waiting.end();
+            WorkerError::Gone
+        })
     }
 
     fn notify(&self, method: &str, params: &impl Serialize) -> Result<(), WorkerError> {
@@ -729,5 +736,31 @@ impl Waiting {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The task that reads has not heard of it yet: here there is none.
+    #[test]
+    fn a_worker_that_cannot_be_told_anything_does_not_run() {
+        let (to_worker, lines) = flume::unbounded();
+        let control = Control {
+            last_request: AtomicI64::new(0),
+            waiting: Arc::new(Waiting {
+                lines: Mutex::new(Some(to_worker)),
+                ..Waiting::default()
+            }),
+        };
+        assert!(control.send(String::new()).is_ok());
+        assert!(!control.waiting.over.load(Ordering::Acquire));
+        drop(lines);
+        assert!(matches!(
+            control.send(String::new()),
+            Err(WorkerError::Gone)
+        ));
+        assert!(control.waiting.over.load(Ordering::Acquire));
     }
 }

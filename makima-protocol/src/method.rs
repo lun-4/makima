@@ -210,6 +210,9 @@ pub const WIN_RESYNC: &str = "_makima/ui/win/resync";
 /// Client request, answered with `null` once the user is done and the plan is
 /// saved, or no editor opened: [`PlanEditParams`](crate::plan::PlanEditParams).
 pub const PLAN_EDIT: &str = "_makima/ui/plan/edit";
+/// Client request, answered with `null` once the text is in the file:
+/// [`EditorSave`](crate::ui::EditorSave).
+pub const EDITOR_SAVE: &str = "_makima/ui/editor/save";
 /// Client notification: [`SplashShow`](crate::splash::SplashShow).
 pub const SPLASH_SHOW: &str = "_makima/ui/splash/show";
 /// Worker notification: [`SplashUpdate`](crate::splash::SplashUpdate).

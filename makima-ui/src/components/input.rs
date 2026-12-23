@@ -398,6 +398,14 @@ impl InputBox {
         Some(sub)
     }
 
+    pub(crate) fn pending_images(&self) -> &[ImageSource] {
+        &self.pending_images
+    }
+
+    pub(crate) fn replace_pending_images(&mut self, images: Vec<ImageSource>) {
+        self.pending_images = images;
+    }
+
     pub(crate) fn take_pending_images(&mut self) -> Vec<ImageSource> {
         mem::take(&mut self.pending_images)
     }

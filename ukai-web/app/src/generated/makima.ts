@@ -409,7 +409,7 @@ export type ShellNews =
   | { type: "output"; content: string }
   | { type: "done"; output: string; is_error: boolean };
 
-export type DraftParams = { session_id: string; draft?: string };
+export type DraftParams = { session_id: string; draft?: string; images?: Array<unknown> };
 
 export type TitleParams = { session_id: string; title: string };
 
@@ -633,6 +633,8 @@ export const WIN_EVENT = "_makima/ui/win/event";
 export const WIN_RESYNC = "_makima/ui/win/resync";
 
 export const PLAN_EDIT = "_makima/ui/plan/edit";
+
+export const EDITOR_SAVE = "_makima/ui/editor/save";
 
 export const SPLASH_SHOW = "_makima/ui/splash/show";
 
@@ -1103,9 +1105,11 @@ export type PickerEvent =
 
 export type PickerEventParams = { picker: number; event: PickerEvent };
 
-export type OpenEditor = { session_id?: MakimaId; agent?: AgentId; file_name: string; content: string };
+export type OpenEditor = { edit: MakimaId; session_id?: MakimaId; agent?: AgentId; file_name: string; content: string };
 
-export type EditorResult = { exit_code: number; content?: string };
+export type EditorResult = { exit_code: number };
+
+export type EditorSave = { edit: MakimaId; content: string };
 
 export type AgentStatus =
   | "idle"

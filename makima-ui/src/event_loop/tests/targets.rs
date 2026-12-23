@@ -423,6 +423,7 @@ fn an_editor_for_a_closed_session_is_refused() {
             UiAction::EditCopy {
                 session_id: Some(MakimaId::generate()),
                 path: PathBuf::from("plan.md"),
+                copy: None,
                 reply_tx,
             },
         );
