@@ -197,6 +197,12 @@ case("no_match", function()
   eq(err, NO_MATCH)
 end)
 
+case("long_fragment_of_a_line_matches_across_spacing", function()
+  local words = string.rep("word ", 300) .. "last"
+  local content = "start " .. words:gsub(" ", "  ") .. " end"
+  eq(fr.replace(content, words, R, false), "start " .. R .. " end")
+end)
+
 case("ambiguous_multiple_matches", function()
   local result, err = fr.replace("let x = 1;\nlet x = 1;", "let x = 1;", "x", false)
   eq(result, nil)
