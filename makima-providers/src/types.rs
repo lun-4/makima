@@ -485,7 +485,6 @@ pub enum ProviderEvent {
 pub enum InvocationPurpose {
     Agent,
     Compaction,
-    Isolated,
     /// A temporary agent's own request: its conversation ends with the agent
     /// and is never resumed.
     Temporary,
@@ -503,7 +502,7 @@ pub struct Invocation {
     /// The conversation this one started from, on every request under it.
     pub previous: Option<ConversationLink>,
     /// The agent's working directory, for a provider whose backend runs
-    /// somewhere; `None` where the request has none, such as an isolated turn.
+    /// somewhere.
     pub cwd: Option<Arc<str>>,
 }
 

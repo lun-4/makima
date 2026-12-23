@@ -533,17 +533,6 @@ impl App {
 
     fn render_top_modals(&mut self, frame: &mut Frame, rects: &mut Vec<Rect>) {
         let full = frame.area();
-        let r = self
-            .btw_modal
-            .view(frame, full, self.theme_provider.generation());
-        if r.width > 0 {
-            self.hits.surface(Surface::Btw, r, true);
-            if let Some(hit) = self.btw_modal.scrollbar_hit() {
-                self.hits
-                    .push(hit.area, ClickTarget::Scrollbar(ScrollOwner::Btw));
-            }
-            rects.push(r);
-        }
         let r = self.help_modal.view(frame, full);
         if r.width > 0 {
             self.hits.surface(Surface::Help, r, true);

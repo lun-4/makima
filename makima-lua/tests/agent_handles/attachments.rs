@@ -1,5 +1,6 @@
 use super::*;
 use crate::support::BUNDLE;
+use makima_lua::test_support::{PluginHostTestExt, background_reply};
 
 const ATTACHED_TOOL: &str = "attachment_probe";
 
@@ -392,7 +393,7 @@ fn fork_calls_parent_attachment() {
     });
 }
 
-const BTW_QUESTION: &str = "side question";
+const BTW_QUESTION: &str = "/btw side question";
 
 const BTW_ANSWER: &str = "side answer";
 
@@ -403,7 +404,8 @@ const BTW_ANSWER: &str = "side answer";
 fn btw_sends_the_next_request_with_attachments() {
     smol::block_on(async {
         let registry = Arc::new(ToolRegistry::new());
-        let host = PluginHost::new(BUNDLE, registry.clone()).unwrap();
+        let mut host = PluginHost::new(BUNDLE, registry.clone()).unwrap();
+        host.load_builtin("btw");
         host.load_source("attachment_owner", ATTACHMENT_LUA)
             .unwrap();
         let (requests_tx, requests) = flume::unbounded();
@@ -454,7 +456,13 @@ fn btw_sends_the_next_request_with_attachments() {
         assert_eq!(
             bounded_at(
                 "attach",
-                run_command(&host.command_registry(), "/attachment", 0, Some(target)).recv_async()
+                run_command(
+                    &host.command_registry(),
+                    "/attachment",
+                    0,
+                    Some(target.clone())
+                )
+                .recv_async()
             )
             .await
             .unwrap(),
@@ -482,9 +490,16 @@ fn btw_sends_the_next_request_with_attachments() {
             bounded_at("normal turn", ticket.wait()).await,
             TurnOutcome::Completed { .. }
         ));
-        let answer = root
-            .ask_isolated(BTW_QUESTION.into(), Vec::new(), CancelToken::none())
-            .unwrap();
+        let answer = smol::spawn(
+            background_reply(
+                &host.command_registry(),
+                BTW_QUESTION,
+                Arc::default(),
+                target,
+            )
+            .await
+            .unwrap(),
+        );
         let btw = bounded_at("btw request", requests.recv_async())
             .await
             .unwrap();
@@ -494,13 +509,9 @@ fn btw_sends_the_next_request_with_attachments() {
         assert!(btw.messages.starts_with(&normal.messages));
         assert_eq!(btw.previous.as_ref().unwrap().shared, normal.messages.len());
         btw.reply.send(support::canned_reply(BTW_ANSWER)).unwrap();
-        assert!(
-            bounded_at(
-                "btw answer",
-                makima_agent::agent::isolated_turn::collect_answer(answer)
-            )
-            .await
-            .is_ok()
+        assert_eq!(
+            bounded_at("btw answer", answer).await.unwrap().as_deref(),
+            Some(BTW_ANSWER)
         );
         shutdown_manager(&manager).await;
     });

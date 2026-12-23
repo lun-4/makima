@@ -3,7 +3,6 @@
 //! `run_id` invalidates in-flight agent events. Only `record_run_start` and
 //! the cancel fence write it. Everything else only reads it.
 
-mod btw;
 mod image_paste;
 pub(crate) mod mode;
 mod mouse;
@@ -34,7 +33,6 @@ use crate::command_runtime::{CommandRuntime, PreparedCommandTarget};
 use crate::model_capabilities::ModelCapabilityCache;
 
 use crate::components::bar;
-use crate::components::btw_modal::BtwModal;
 #[cfg(test)]
 use crate::components::command::ParsedCommand;
 use crate::components::command::{CommandAction, CommandPalette, ConfirmedCommand};
@@ -423,7 +421,6 @@ pub struct App {
     pub(super) login_picker: LoginPicker,
     pub(super) mcp_picker: McpPicker,
     pub(super) help_modal: HelpModal,
-    pub(super) btw_modal: BtwModal,
     pub(super) float_mgr: FloatManager,
     pub(super) search_modal: SearchModal,
     pub(super) file_picker: FilePickerModal,
@@ -614,7 +611,6 @@ impl App {
         tool_display::init_assistant_label(&agent_config.identity_name);
         let mut state = SessionState::from_session(&session)?;
         state.adopt(&config);
-        let typewriter = ui_config.typewriter_ms_per_char;
         let mut input_box = InputBox::new(InputHistory::default(), ui_config.max_input_lines);
         let (history_tx, stored_history) = flume::bounded(1);
         let (recents_tx, stored_recents) = flume::bounded(1);
@@ -673,7 +669,6 @@ impl App {
             login_picker,
             mcp_picker: McpPicker::new(mcp_reader, mcp_config_errors),
             help_modal: HelpModal::new(),
-            btw_modal: BtwModal::new(typewriter),
             float_mgr: FloatManager::new(),
             search_modal: SearchModal::new(),
             file_picker: FilePickerModal::new(),
@@ -1465,10 +1460,6 @@ impl App {
                 .help_modal
                 .is_open()
                 .then(|| self.help_modal.content_len()),
-            ScrollOwner::Btw => self
-                .btw_modal
-                .is_open()
-                .then(|| self.btw_modal.content_len()),
             ScrollOwner::Float(id) => self.float_mgr.content_len(id),
         }
     }
@@ -1489,7 +1480,6 @@ impl App {
                 PickerId::File => self.file_picker.scroll_line(),
             },
             ScrollOwner::Help => self.help_modal.scroll_line(),
-            ScrollOwner::Btw => self.btw_modal.scroll_line(),
             ScrollOwner::Float(id) => self.float_mgr.scroll_line(id).unwrap_or(0),
         }
     }
@@ -1511,7 +1501,6 @@ impl App {
                 PickerId::File => self.file_picker.scroll_to_line(line),
             },
             ScrollOwner::Help => self.help_modal.scroll_to_line(line),
-            ScrollOwner::Btw => self.btw_modal.scroll_to_line(line),
             ScrollOwner::Float(id) => self.float_mgr.scroll_to_line(id, line),
         }
     }
@@ -1869,7 +1858,6 @@ impl App {
             Surface::Picker(PickerId::Search) => self.search_modal.scroll(delta),
             Surface::Picker(PickerId::File) => self.file_picker.scroll(delta),
             Surface::Help => self.help_modal.scroll(delta),
-            Surface::Btw => self.btw_modal.scroll(delta),
             Surface::Float(id) => self.float_mgr.scroll_window(id, delta),
             _ => {}
         }
@@ -2214,10 +2202,6 @@ impl App {
 
         if self.help_modal.is_open() {
             self.help_modal.handle_key(key);
-            return Some(vec![]);
-        }
-        if self.btw_modal.is_open() {
-            self.btw_modal.handle_key(key);
             return Some(vec![]);
         }
         if self.float_mgr.is_focused() && self.float_mgr.handle_key(key) {
@@ -3693,9 +3677,11 @@ impl App {
                     CommandOutcome::AgentTurn(turn) => {
                         actions.extend(self.submit_command_turn(turn, admission.as_deref()))
                     }
-                    CommandOutcome::IsolatedTurn(turn) => {
-                        actions.extend(self.submit_isolated_turn(turn, admission.as_deref()))
-                    }
+                    CommandOutcome::Background(command) => self.command_runtime.run_background(
+                        self.command_target.id(),
+                        admission,
+                        command,
+                    ),
                     CommandOutcome::FrontendFeedback(feedback) => {
                         self.present_frontend_feedback(feedback)
                     }
@@ -3828,20 +3814,6 @@ impl App {
                 self.login_picker.open();
                 vec![]
             }
-            BuiltinOperation::QuickQuestion {
-                question,
-                attachments,
-            } => {
-                let images = attachments
-                    .iter()
-                    .filter_map(|attachment| {
-                        ImageMediaType::from_mime(&attachment.media_type).map(|media_type| {
-                            ImageSource::new(media_type, Arc::clone(&attachment.data))
-                        })
-                    })
-                    .collect();
-                vec![Action::Btw(question.to_string(), images)]
-            }
             BuiltinOperation::ToggleYolo => self.toggle_coordinator_option(
                 makima_agent::session::options::YOLO_OPTION_ID,
                 self.permissions.is_yolo(),
@@ -3851,32 +3823,6 @@ impl App {
             BuiltinOperation::Trust => self.trust_folder(),
         };
         Ok((HostResponse::Completed, actions))
-    }
-
-    pub(crate) fn submit_isolated_turn(
-        &mut self,
-        turn: makima_commands::IsolatedTurn,
-        admission: Option<&PinnedCommandTarget>,
-    ) -> Vec<Action> {
-        let Some(admission) = admission else {
-            self.notify(Notice::error(CommandError::StaleTarget.to_string()));
-            return vec![];
-        };
-        if let Err(error) = admission.validate() {
-            self.notify(Notice::error(error));
-            return vec![];
-        }
-        let images = turn
-            .content
-            .attachments
-            .iter()
-            .filter_map(|attachment| {
-                ImageMediaType::from_mime(&attachment.media_type)
-                    .map(|media_type| ImageSource::new(media_type, Arc::clone(&attachment.data)))
-            })
-            .collect();
-        self.start_btw_on(&admission.target, turn.content.text.to_string(), images);
-        vec![]
     }
 
     pub(crate) fn present_frontend_feedback(
@@ -3956,10 +3902,9 @@ impl App {
         self.notify(Notice::info(format!("cd {}", path.display())));
     }
 
-    fn overlays(&self) -> [&dyn Overlay; 13] {
+    fn overlays(&self) -> [&dyn Overlay; 12] {
         [
             &self.help_modal,
-            &self.btw_modal,
             &self.float_mgr,
             &self.search_modal,
             &self.file_picker,
@@ -3974,10 +3919,9 @@ impl App {
         ]
     }
 
-    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 13] {
+    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 12] {
         [
             &mut self.help_modal,
-            &mut self.btw_modal,
             &mut self.float_mgr,
             &mut self.search_modal,
             &mut self.file_picker,
@@ -4305,7 +4249,6 @@ impl App {
             | self.tick_edge_scroll()
             | self.tick_error_expiry()
             | self.poll_image_paste()
-            | self.btw_modal.poll()
             | self.git_branch.poll()
             | self.mcp_picker.refresh()
             | self.model_picker.refresh()
@@ -4412,7 +4355,7 @@ impl App {
             self.permission_prompt.handle_paste(text);
             return;
         }
-        if self.help_modal.is_open() || self.btw_modal.is_open() {
+        if self.help_modal.is_open() {
             return;
         }
         if self.float_mgr.is_focused() {

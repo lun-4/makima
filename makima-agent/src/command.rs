@@ -173,9 +173,7 @@ impl SessionCommandHost {
                 })
             }
             request @ (HostRequest::Context(_)
-            | HostRequest::Builtin(
-                BuiltinOperation::Compact(_) | BuiltinOperation::QuickQuestion { .. },
-            )) => self.request(request),
+            | HostRequest::Builtin(BuiltinOperation::Compact(_))) => self.request(request),
             HostRequest::Builtin(operation) => Box::pin(async move {
                 Err(CommandError::Producer(Arc::from(format!(
                     "unsupported builtin operation: {operation:?}"
@@ -275,17 +273,6 @@ impl makima_commands::CommandHost for SessionCommandHost {
                     .await
                     .map_err(producer_error)?;
                 Ok(HostResponse::Completed)
-            }),
-            BuiltinOperation::QuickQuestion {
-                question,
-                attachments,
-            } => Box::pin(async move {
-                Ok(HostResponse::IsolatedTurn(makima_commands::IsolatedTurn {
-                    content: CommandContent {
-                        text: question,
-                        attachments,
-                    },
-                }))
             }),
             operation => Box::pin(async move {
                 Err(CommandError::Producer(Arc::from(format!(
@@ -448,8 +435,7 @@ impl CommandBehavior for BuiltinBehavior {
         &self,
         invocation: CommandInvocation,
     ) -> CommandFuture<Result<CommandOutcome, CommandError>> {
-        if self.id != makima_commands::BuiltinId::Btw && !invocation.content.attachments.is_empty()
-        {
+        if !invocation.content.attachments.is_empty() {
             return Box::pin(async {
                 Err(CommandError::Producer(Arc::from(LOCAL_COMMAND_ATTACHMENTS)))
             });
@@ -562,10 +548,6 @@ impl CommandBehavior for BuiltinBehavior {
                         .unwrap_or_else(|| makima_storage::paths::home().unwrap_or_default());
                     BuiltinOperation::ChangeDirectory { path }
                 }
-                makima_commands::BuiltinId::Btw => BuiltinOperation::QuickQuestion {
-                    question: Arc::from(arguments),
-                    attachments: invocation.content.attachments.clone(),
-                },
                 makima_commands::BuiltinId::Yolo => BuiltinOperation::ToggleYolo,
                 makima_commands::BuiltinId::Fast => {
                     let HostContextResponse::FastModeSupported(true) =
@@ -587,7 +569,6 @@ impl CommandBehavior for BuiltinBehavior {
             {
                 HostResponse::Completed => Ok(CommandOutcome::Completed),
                 HostResponse::AgentTurn(turn) => Ok(CommandOutcome::AgentTurn(turn)),
-                HostResponse::IsolatedTurn(turn) => Ok(CommandOutcome::IsolatedTurn(turn)),
                 HostResponse::ManualCompaction(instructions) => {
                     Ok(CommandOutcome::ManualCompaction(instructions))
                 }

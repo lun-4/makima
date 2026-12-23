@@ -558,6 +558,15 @@ browsing memory files or toggling settings.
     slash is added when missing).
   - `description` (`string`) Optional. Short description shown in the command palette.
   - `tui_only` (`boolean`) Required. If true, the command is available only in the interactive TUI.
+  - `images` (`boolean`) Optional, default false. Accept images with the
+    command. The handler gets them as `opts.images`, a
+    list of `{ media_type, data }` that `Agent:send`
+    takes as is. Otherwise a command with an image fails.
+  - `background` (`boolean`) Optional, default false. Run the handler beside the
+    session's other work, one such command at a time.
+    The next prompts do not wait for it, and cancelling
+    the prompt stops it. The TUI waits for no handler
+    either way.
   - `arguments` (`array`) Optional. A dense typed positional schema. Each
     descriptor has a unique non-empty `name` and a
     `type` of `string`, `integer`, `enum`, `file`,
@@ -616,7 +625,9 @@ browsing memory files or toggling settings.
     Retaining ctx does not extend its authority beyond
     the handler. Existing one-argument handlers still work.
     The command finishes when the handler returns, and
-    fails with the handler's error if it raises.
+    fails with the handler's error if it raises. A
+    string it returns is the command's reply: a notice
+    in the TUI, the answer to the prompt elsewhere.
     `opts.args` is
     the outer-trimmed original argument remainder. It
     keeps inner whitespace and source quotes. For typed
@@ -873,13 +884,14 @@ your handler.
 
 The command runs on the agent {ctx} is pinned to, through the frontend's
 own command target for it, the same way in every frontend: a model turn
-starts on that agent's session. Only `/btw` needs the TUI, because its
-answer has nowhere else to show. Inside another command's handler the
-nested command shares that handler's invocation, so one that needs more
-than its handler -- a model turn, a custom Markdown command, `/compact`,
-`/btw` -- reports an error instead of pretending it ran. Call it from a
-keybinding or an autocmd if you need those. Only a trusted ctx (command,
-keymap, autocmd) can run commands; delegated tool handlers cannot.
+starts on that agent's session. Only a `background` command needs the TUI,
+because its reply has nowhere else to show. Inside another command's
+handler the nested command shares that handler's invocation, so one that
+needs more than its handler -- a model turn, a custom Markdown command,
+`/compact`, a `background` command -- reports an error instead of
+pretending it ran. Call it from a keybinding or an autocmd if you need
+those. Only a trusted ctx (command, keymap, autocmd) can run commands;
+delegated tool handlers cannot.
 
 **Parameters:**
 
@@ -1372,15 +1384,14 @@ number, or a function read at prepare and after each `reload_auth` or
 (`id`, `max_output_tokens`, `context_window`), `system`, `messages`,
 `tools`, `thinking`, `fast`, `session_id` and `invocation`
 (`conversation_id`, `operation_id`, `attempt`, `purpose`, `agent_id`,
-`previous`, `cwd`). `cwd` is the agent's working directory, absent for an
-isolated turn. `purpose` is `compaction` for the requests of the temporary
-agents a compaction strategy runs, `temporary` for those of any other
-temporary agent, `isolated` for an isolated turn and `agent` otherwise. A
-temporary agent's conversation ends with it and is never resumed.
-`previous` is `{ id, relation, shared }` on every request of
+`previous`, `cwd`). `cwd` is the agent's working directory. `purpose` is
+`compaction` for the requests of the temporary agents a compaction strategy
+runs, `temporary` for those of any other temporary agent and `agent`
+otherwise. A temporary agent's conversation ends with it and is never
+resumed. `previous` is `{ id, relation, shared }` on every request of
 a conversation started from another: `relation` is `continues` (after a
-cancel or rewind) or `branches` (a fork, isolated turn or compaction
-summary), and the first `shared` messages equal those of the last request
+cancel or rewind) or `branches` (a fork or compaction summary), and the
+first `shared` messages equal those of the last request
 sent under `id`. `max_output_tokens` is what the model declares. `reason`
 is `cancelled`, `closed`, `compacted` or `rewound`; the host never uses an
 ended conversation id again, but a successor may name a `cancelled` or

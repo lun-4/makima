@@ -228,7 +228,7 @@ pub type CommandRunner =
     Arc<dyn Fn(String, u8, PinnedCommandTarget) -> TurnCompletionFuture + Send + Sync>;
 
 /// Runs the outcome of a plugin-run command that is neither finished nor
-/// failed: a model turn, compaction, an isolated turn or feedback.
+/// failed: a model turn, compaction, a background command or feedback.
 pub type OutcomeExecutor =
     Arc<dyn Fn(String, CommandOutcome, PinnedCommandTarget) -> TurnCompletionFuture + Send + Sync>;
 
@@ -285,7 +285,7 @@ pub fn command_runner(
 /// How print, SDK and ACP run a plugin-run command's outcome on the agent it
 /// was pinned to, as the TUI does: model turns are admitted on it and
 /// compaction is queued on it (through the frontend's own paths when that is
-/// the root), and feedback has nowhere to show. An isolated turn's answer
+/// the root), and feedback has nowhere to show. A background command's reply
 /// belongs to the prompt that asked for it, and a plugin-run one has no
 /// prompt to answer.
 pub fn headless_outcomes(handle: &InteractiveHandle) -> OutcomeExecutor {
@@ -385,7 +385,7 @@ pub(crate) fn detached_outcome(cmdline: &str, result: InputDispatch) -> Result<(
         InputDispatch::Dispatched(CommandOutcome::Completed) => Ok(()),
         InputDispatch::Dispatched(
             CommandOutcome::AgentTurn(_)
-            | CommandOutcome::IsolatedTurn(_)
+            | CommandOutcome::Background(_)
             | CommandOutcome::ManualCompaction(_)
             | CommandOutcome::FrontendFeedback(_),
         ) => Err(format!("{cmdline} {NEEDS_FRONTEND}")),
@@ -1072,11 +1072,13 @@ mod tests {
         "an agent turn has no frontend to run it"
     )]
     #[test_case::test_case(
-        InputDispatch::Dispatched(CommandOutcome::IsolatedTurn(makima_commands::IsolatedTurn {
-            content: CommandContent::from("why?"),
+        InputDispatch::Dispatched(CommandOutcome::Background(makima_commands::BackgroundCommand {
+            name: Arc::from("/nested"),
+            arguments: Arc::from("why?"),
+            reply: Box::pin(async { unreachable!("nothing runs it") }),
         })),
         Err(format!("/nested {NEEDS_FRONTEND}")) ;
-        "an isolated turn has no frontend to run it"
+        "a background command has no frontend to run it"
     )]
     #[test_case::test_case(
         InputDispatch::Dispatched(CommandOutcome::ManualCompaction(None)),

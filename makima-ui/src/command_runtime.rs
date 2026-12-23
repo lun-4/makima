@@ -11,8 +11,9 @@ use std::{
 use crate::components::arg_completion::{ModelArgSource, PathArgSource, ThemeArgSource};
 use makima_agent::command::{self, StandardCommands, StandardCompletions};
 use makima_commands::{
-    CommandContent, CommandError, CommandFuture, CommandHost, CommandOutcome, CommandRegistry,
-    HostRequest, HostResponse, PreparedTarget, ResolvedCommand, TargetCapabilities, TargetHandle,
+    BackgroundCommand, CommandContent, CommandError, CommandFuture, CommandHost, CommandOutcome,
+    CommandRegistry, HostRequest, HostResponse, PreparedTarget, ResolvedCommand,
+    TargetCapabilities, TargetHandle,
 };
 
 #[cfg(test)]
@@ -239,7 +240,23 @@ impl CommandRuntime {
             self.registry
                 .dispatch_command_with_depth(target, command, arguments, content, depth)
         };
-        self.send_outcome(target.id(), admission, future);
+        self.send_outcome(target.id(), admission.map(Box::new), future);
+    }
+
+    /// Runs {command} off the event loop, which hears its reply as the
+    /// outcome.
+    pub(crate) fn run_background(
+        &self,
+        target: makima_commands::InvocationTargetId,
+        admission: Option<Box<PinnedCommandTarget>>,
+        command: BackgroundCommand,
+    ) {
+        self.send_outcome(target, admission, async {
+            command
+                .reply
+                .await
+                .map_or_else(CommandOutcome::Failed, CommandOutcome::from)
+        });
     }
 
     /// The plugin command runner for {target}: the shared runner, whose
@@ -303,8 +320,8 @@ impl CommandRuntime {
     fn send_outcome(
         &self,
         target: makima_commands::InvocationTargetId,
-        admission: Option<PinnedCommandTarget>,
-        future: CommandFuture<CommandOutcome>,
+        admission: Option<Box<PinnedCommandTarget>>,
+        future: impl Future<Output = CommandOutcome> + Send + 'static,
     ) {
         let tx = self.event_tx.clone();
         smol::spawn(async move {
@@ -313,7 +330,7 @@ impl CommandRuntime {
                 .send_async(CommandEvent::Outcome {
                     target,
                     outcome,
-                    admission: admission.map(Box::new),
+                    admission,
                 })
                 .await;
         })

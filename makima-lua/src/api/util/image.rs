@@ -3,13 +3,14 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use makima_agent::{ImageMediaType, ImageSource};
-use serde::Deserialize;
+use makima_commands::CommandAttachment;
+use serde::{Deserialize, Serialize};
 
 const DATA_EMPTY_ERR: &str = "image 'data' is empty";
 
 /// `{ media_type = "image/png", data = <base64> }`: an image crosses the Lua
 /// boundary as data only, so no caller can name a file to read.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub(crate) struct LuaImage {
     media_type: String,
     data: String,
@@ -34,5 +35,14 @@ impl LuaImage {
             .decode(self.data.as_bytes())
             .map_err(|e| format!("image 'data' is not valid base64: {e}"))?;
         Ok(ImageSource::new(media_type, Arc::from(self.data)))
+    }
+}
+
+impl From<&CommandAttachment> for LuaImage {
+    fn from(attachment: &CommandAttachment) -> Self {
+        Self {
+            media_type: attachment.media_type.to_string(),
+            data: attachment.data.to_string(),
+        }
     }
 }

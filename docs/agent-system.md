@@ -172,7 +172,7 @@ TUI input, child input, Lua `Agent:send` with `when = "join"`, and print, SDK, a
 
 The actor orders submissions with configuration, working-directory changes, controls, and explicit turns. Those operations prevent later messages from joining earlier work across the operation. Every backend consumes pending inputs before an eligible model request, preserving separate messages, images, preambles, and presentation metadata. Admission and finish share actor-state synchronization so an input joins the open turn or receives a new ticket.
 
-`SubmitWhen::Queue` queues a distinct turn. `SubmitWhen::Idle` and `SubmitWhen::After` reject a busy actor. Compact requests and history edits use the FIFO but never become turns. `AgentRef::ask_isolated` takes a history snapshot and runs outside the queue, even during an active turn. It does not change conversation history.
+`SubmitWhen::Queue` queues a distinct turn. `SubmitWhen::Idle` and `SubmitWhen::After` reject a busy actor. Compact requests and history edits use the FIFO but never become turns.
 
 If the profile enables input hold and user input is pending after a failed turn or compaction, the actor records `StateChange::InputHold`. Held input does not continue on wake or recovery. The next accepted user submission releases the hold and queues a separate turn behind the held work. Cancellation can discard held input. `AgentRef::run_shell` runs in the selected agent's working directory. The `!` form records a `StateChange::Preamble` for that agent's next accepted user submission. Previously held turns and mailbox wakes do not consume it. `!!` records no preamble.
 
@@ -359,7 +359,7 @@ The bundled task plugin resolves durable task ids through the current manager. E
 
 ### Frontend roots
 
-Frontends use the manager-owned root and call agent-layer operations. `AgentRef` exposes `submit`, `wake`, `run_shell`, `ask_isolated`, and `begin_rewind`. `SessionCancellation` takes a `CancelScope`, and `AnswerRouter` delivers answers to the registered agent and request. `ResetSeed` defines a fresh session for frontends that support reset. The shared event pump delivers events to the Lua observer and frontend subscribers without recording session facts. SDK and ACP wait for the terminal journal flush before reporting the turn result.
+Frontends use the manager-owned root and call agent-layer operations. `AgentRef` exposes `submit`, `wake`, `run_shell`, and `begin_rewind`. `SessionCancellation` takes a `CancelScope`, and `AnswerRouter` delivers answers to the registered agent and request. `ResetSeed` defines a fresh session for frontends that support reset. The shared event pump delivers events to the Lua observer and frontend subscribers without recording session facts. SDK and ACP wait for the terminal journal flush before reporting the turn result.
 
 ## Known implementation caveats
 

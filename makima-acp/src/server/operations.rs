@@ -1,4 +1,4 @@
-//! Prompt work that is not a plain root turn: manual compaction, isolated turns and command turns.
+//! Prompt work that is not a plain root turn: manual compaction, background commands and command turns.
 
 use crate::translate;
 use agent_client_protocol_schema::AgentResponse;
@@ -14,15 +14,14 @@ use agent_client_protocol_schema::ToolCall;
 use agent_client_protocol_schema::ToolCallContent;
 use agent_client_protocol_schema::ToolCallStatus;
 use agent_client_protocol_schema::ToolKind;
-use flume::Receiver;
 use flume::Sender;
 use makima_agent::AgentInput;
 use makima_agent::CancelScope;
-use makima_agent::agent::isolated_turn::IsolatedTurnEvent;
 use makima_agent::cancel::CancelToken;
 use makima_agent::headless::WorkCancel;
 use makima_commands::AgentTurn;
-use makima_commands::IsolatedTurn;
+use makima_commands::BackgroundCommand;
+use makima_commands::CommandError;
 use makima_domain::LockExt;
 use makima_lua::orchestration::PinnedCommandTarget;
 use serde_json::Value;
@@ -36,9 +35,7 @@ use super::{
     send, session_ended_error, session_registration_error, session_update,
 };
 
-pub(super) const BTW_TITLE_QUESTION_LIMIT: usize = 80;
-
-pub(super) const ISOLATED_EVENT_STREAM_ENDED: &str = "isolated turn event stream ended";
+pub(super) const TITLE_ARGUMENTS_LIMIT: usize = 80;
 
 pub(super) async fn send_manual_compaction(
     session: &SessionState,
@@ -53,7 +50,7 @@ pub(super) async fn send_manual_compaction(
     let (trigger, cancel) = makima_agent::cancel::CancelToken::new();
     {
         let mut pending = session.pending.lock_unpoisoned();
-        if pending.operation.is_some() || pending.isolated.is_some() {
+        if pending.operation.is_some() || pending.background.is_some() {
             return Err(active_operation_error());
         }
         pending.operation = Some(PendingOperation {
@@ -181,20 +178,21 @@ pub(super) async fn send_manual_compaction(
     Ok(())
 }
 
-pub(super) fn send_isolated_turn(
+/// Runs {command} beside the session's turns. Its reply is a tool call of its
+/// own, so it stays apart from the text a turn streams meanwhile.
+pub(super) fn send_background_command(
     session: &SessionState,
     out_tx: &Sender<Value>,
     id: &RequestId,
-    turn: IsolatedTurn,
+    command: BackgroundCommand,
     admission: &PinnedCommandTarget,
 ) -> Result<(), AcpError> {
     admission.validate().map_err(session_registration_error)?;
-    let images = attachment_images(&turn.content.attachments);
     let operation_id = NEXT_OPERATION_ID.fetch_add(1, Ordering::Relaxed);
     let (trigger, cancel) = CancelToken::new();
-    let events = {
+    {
         let mut pending = session.pending.lock_unpoisoned();
-        if pending.isolated.is_some()
+        if pending.background.is_some()
             || pending
                 .operation
                 .as_ref()
@@ -202,98 +200,85 @@ pub(super) fn send_isolated_turn(
         {
             return Err(active_operation_error());
         }
-        let events = admission
-            .target
-            .ask_isolated(turn.content.text.to_string(), images, cancel)
-            .map_err(|error| AcpError::internal_error().data(Value::String(error.to_string())))?;
-        pending.isolated = Some(PendingOperation {
+        pending.background = Some(PendingOperation {
             id: operation_id,
             request_id: id.clone(),
-            kind: OperationKind::IsolatedTurn,
+            kind: OperationKind::BackgroundCommand,
             run_id: None,
             cancelling: false,
             cancel: Some(WorkCancel::Control(trigger)),
             joined: Vec::new(),
         });
-        events
-    };
+    }
     let pending = Arc::clone(&session.pending);
     let out_tx = out_tx.clone();
     let sid = SessionId::from(session.handle.session_id.to_string());
-    let mut question = turn.content.text.trim().chars();
-    let mut title = format!(
-        "/btw: {}",
-        question
-            .by_ref()
-            .take(BTW_TITLE_QUESTION_LIMIT)
-            .collect::<String>()
-    );
-    if question.next().is_some() {
-        title.push('…');
-    }
     smol::spawn(async move {
-        project_isolated_turn(events, &pending, operation_id, title, &out_tx, &sid).await;
+        let title = command_title(&command);
+        let reply = cancel.race(command.reply).await;
+        finish_background_command(&pending, operation_id, title, reply, &out_tx, &sid);
     })
     .detach();
     Ok(())
 }
 
-pub(super) async fn project_isolated_turn(
-    events: Receiver<IsolatedTurnEvent>,
+fn command_title(command: &BackgroundCommand) -> String {
+    let mut arguments = command.arguments.trim().chars();
+    let shown: String = arguments.by_ref().take(TITLE_ARGUMENTS_LIMIT).collect();
+    let cut = if arguments.next().is_some() {
+        "…"
+    } else {
+        ""
+    };
+    format!("{}: {shown}{cut}", command.name)
+}
+
+/// {reply} is `Err` when the command was cancelled.
+fn finish_background_command(
     pending: &PendingState,
     operation_id: u64,
     title: String,
+    reply: Result<Result<Option<Arc<str>>, CommandError>, String>,
     out_tx: &Sender<Value>,
     sid: &SessionId,
 ) {
-    let mut answer = String::new();
-    let result = loop {
-        match events.recv_async().await {
-            Ok(IsolatedTurnEvent::TextDelta(text)) => answer.push_str(&text),
-            Ok(IsolatedTurnEvent::ThinkingDelta(_)) => {}
-            Ok(IsolatedTurnEvent::Discard) => answer.clear(),
-            Ok(IsolatedTurnEvent::Done) => break Ok(StopReason::EndTurn),
-            Ok(IsolatedTurnEvent::Cancelled) => break Ok(StopReason::Cancelled),
-            Ok(IsolatedTurnEvent::Error(message)) => break Err(message),
-            Err(_) => break Err(ISOLATED_EVENT_STREAM_ENDED.into()),
-        }
-    };
-
     let mut pending = pending.lock_unpoisoned();
-    let Some(operation) = pending.isolated.take_if(|op| op.id == operation_id) else {
+    let Some(operation) = pending.background.take_if(|op| op.id == operation_id) else {
         return;
     };
-    let result = if operation.cancelling {
-        Ok(StopReason::Cancelled)
-    } else {
-        result
-    };
     let request_id = operation.request_id.clone();
+    let cancelled = operation.cancelling;
     drop(operation);
-    if !matches!(result, Ok(StopReason::Cancelled)) {
-        let (status, text) = match &result {
-            Ok(_) => (ToolCallStatus::Completed, answer),
-            Err(message) => (ToolCallStatus::Failed, message.clone()),
-        };
-        let call = ToolCall::new(format!("btw-{operation_id}"), title)
-            .kind(ToolKind::Think)
-            .status(status)
-            .content(vec![ToolCallContent::from(ContentBlock::Text(
-                TextContent::new(text),
-            ))]);
-        session_update(out_tx, sid, SessionUpdate::ToolCall(call));
-    }
-    match result {
-        Ok(reason) => respond_prompt(out_tx, request_id, reason),
-        Err(message) => send(
+    pending.settled.notify(usize::MAX);
+    let Some(reply) = reply.ok().filter(|_| !cancelled) else {
+        respond_prompt(out_tx, request_id, StopReason::Cancelled);
+        return;
+    };
+    let (status, text) = match &reply {
+        Ok(text) => (
+            ToolCallStatus::Completed,
+            text.as_deref().unwrap_or_default().to_owned(),
+        ),
+        Err(error) => (ToolCallStatus::Failed, error.to_string()),
+    };
+    let call = ToolCall::new(format!("command-{operation_id}"), title)
+        .kind(ToolKind::Think)
+        .status(status)
+        .content(vec![ToolCallContent::from(ContentBlock::Text(
+            TextContent::new(text.clone()),
+        ))]);
+    session_update(out_tx, sid, SessionUpdate::ToolCall(call));
+    if reply.is_ok() {
+        respond_prompt(out_tx, request_id, StopReason::EndTurn);
+    } else {
+        send(
             out_tx,
             Response::<AgentResponse>::new(
                 request_id,
-                Err(AcpError::internal_error().data(Value::String(message))),
+                Err(AcpError::internal_error().data(Value::String(text))),
             ),
-        ),
+        );
     }
-    pending.settled.notify(usize::MAX);
 }
 
 pub(super) async fn send_command_turn(

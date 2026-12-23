@@ -111,13 +111,6 @@ fn builtin_argument_descriptors_carry_completion_metadata() {
             .completion,
         CompletionPolicy::Replace
     );
-
-    let btw = BUILTIN_COMMANDS
-        .iter()
-        .find(|command| command.id == BuiltinId::Btw)
-        .unwrap()
-        .spec();
-    assert_eq!(btw.arguments, CommandArguments::named_raw(true, "question"));
 }
 
 fn variadic(mut argument: PositionalArgument) -> PositionalArgument {

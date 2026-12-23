@@ -255,21 +255,21 @@ fn enter_executes_new_command() {
 
 #[test]
 fn leading_whitespace_palette_command_preserves_arguments() {
-    let mut app = test_app();
+    let (mut app, probe, _producer) = rename_app();
 
-    let actions = type_and_submit(&mut app, "  /btw describe this");
+    type_and_submit(&mut app, "  /rename my title");
 
-    assert!(matches!(
-        actions.as_slice(),
-        [Action::Btw(question, images)] if question == "describe this" && images.is_empty()
-    ));
+    assert_eq!(
+        probe.recv_command(SETTLE_TIMEOUT),
+        Some(("/rename".into(), "my title".into(), 0))
+    );
 }
 
 #[test_case("/model test/some-model", "/model test/some-model" ; "name_with_argument")]
 #[test_case("/he", "/help" ; "partial_name")]
-#[test_case("  /btw \"two  words\" 'x'", "/btw \"two  words\" 'x'" ; "quoted_arguments")]
+#[test_case("  /rename \"two  words\" 'x'", "/rename \"two  words\" 'x'" ; "quoted_arguments")]
 fn up_arrow_recalls_palette_command(typed: &str, recalled: &str) {
-    let mut app = test_app();
+    let (mut app, _probe, _producer) = rename_app();
 
     type_and_submit(&mut app, typed);
     assert!(app.input_box.is_empty());
@@ -1125,6 +1125,25 @@ fn help_modal_consumes_keys_and_esc_closes() {
     assert!(!app.help_modal.is_open());
 }
 
+/// An app with the Lua command `/rename`, which takes raw arguments.
+fn rename_app() -> (
+    App,
+    makima_lua::test_support::RequestProbe,
+    makima_commands::Producer,
+) {
+    let dir = StateDir::from_path(env::temp_dir());
+    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (registry, producer) = lua_registry(TestLuaCommand {
+        handle: handle.clone(),
+        name: Arc::from("/rename"),
+        plugin: Arc::from("sessions"),
+        max_args: None,
+        completion: false,
+    });
+    let app = build_app_with_full(dir, None, registry, handle, UiConfig::default());
+    (app, probe, producer)
+}
+
 #[test]
 fn typed_slash_command_executes() {
     let mut app = test_app();
@@ -1138,16 +1157,7 @@ fn typed_slash_command_executes() {
 /// so a multiword raw command must still be routed to its plugin.
 #[test]
 fn typed_lua_command_with_args_executes() {
-    let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
-    let (registry, _producer) = lua_registry(TestLuaCommand {
-        handle: handle.clone(),
-        name: Arc::from("/rename"),
-        plugin: Arc::from("sessions"),
-        max_args: None,
-        completion: false,
-    });
-    let mut app = build_app_with_full(dir.clone(), None, registry, handle, UiConfig::default());
+    let (mut app, probe, _producer) = rename_app();
 
     let actions = type_and_submit(&mut app, "/rename my title");
 
@@ -1169,12 +1179,13 @@ fn run_cmdline_executes_builtin(cmdline: &str) {
 
 #[test]
 fn run_cmdline_splits_args_off_the_name() {
-    let mut app = test_app();
+    let (mut app, probe, _producer) = rename_app();
 
-    let actions = app.run_cmdline("/btw what is rust?", 0).unwrap();
+    app.run_cmdline("/rename my title", 0).unwrap();
 
-    assert!(
-        matches!(&actions[..], [Action::Btw(q, images)] if q == "what is rust?" && images.is_empty())
+    assert_eq!(
+        probe.recv_command(SETTLE_TIMEOUT),
+        Some(("/rename".into(), "my title".into(), 0))
     );
 }
 

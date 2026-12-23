@@ -21,7 +21,6 @@ pub(crate) struct Captured {
     pub(crate) system: String,
     pub(crate) tools: Value,
     pub(crate) options: ModelSettings,
-    pub(crate) invocation: Invocation,
 }
 
 /// Answers each request with the next scripted result, then with what
@@ -84,7 +83,7 @@ impl Provider for MockProvider {
         _: &'a flume::Sender<ProviderEvent>,
         options: ModelSettings,
         _: Option<&'a SessionRef>,
-        invocation: &'a Invocation,
+        _: &'a Invocation,
         _delivery: RequestDelivery,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
@@ -94,7 +93,6 @@ impl Provider for MockProvider {
                 system: system.to_owned(),
                 tools: tools.clone(),
                 options,
-                invocation: invocation.clone(),
             });
             let next = self.script.lock().unwrap().pop_front();
             next.or_else(|| self.fallback.map(|reply| Ok(reply())))

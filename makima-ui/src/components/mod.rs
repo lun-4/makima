@@ -1,6 +1,5 @@
 pub(crate) mod arg_completion;
 pub(crate) mod bar;
-pub(crate) mod btw_modal;
 pub(crate) mod code_view;
 mod coherent_completion;
 pub mod command;
@@ -188,7 +187,6 @@ pub enum Action {
     ToggleMcp(String, bool),
     OpenEditor(PathBuf),
     EditInputInEditor,
-    Btw(String, Vec<ImageSource>),
     Bell,
     Suspend,
 }

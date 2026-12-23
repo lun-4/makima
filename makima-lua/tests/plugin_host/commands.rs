@@ -152,6 +152,12 @@ fn bundled_commands_project_complete_metadata() {
                 false
             ),
             (
+                "/btw".into(),
+                "Ask a quick question (tools are never run, no history pollution)".into(),
+                Some("<question>".into()),
+                false
+            ),
+            (
                 "/build".into(),
                 "Switch to build mode (full tool access)".into(),
                 None,

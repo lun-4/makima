@@ -2,7 +2,6 @@ mod admission;
 pub mod compaction;
 mod history;
 mod instructions;
-pub mod isolated_turn;
 pub mod request_inputs;
 mod run;
 mod streaming;

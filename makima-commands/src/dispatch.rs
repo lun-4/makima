@@ -351,9 +351,23 @@ pub struct AgentTurn {
     pub prompt: Option<PromptReference>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IsolatedTurn {
-    pub content: CommandContent,
+/// A command that runs beside the session's other work. Polling {reply}
+/// starts it, dropping {reply} stops it, and it resolves to the text the
+/// command answered with, if any.
+pub struct BackgroundCommand {
+    pub name: Arc<str>,
+    pub arguments: Arc<str>,
+    pub reply: CommandFuture<Result<Option<Arc<str>>, CommandError>>,
+}
+
+impl fmt::Debug for BackgroundCommand {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BackgroundCommand")
+            .field("name", &self.name)
+            .field("arguments", &self.arguments)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -373,14 +387,23 @@ impl fmt::Display for FrontendFeedback {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum CommandOutcome {
     Completed,
     AgentTurn(AgentTurn),
-    IsolatedTurn(IsolatedTurn),
+    Background(BackgroundCommand),
     ManualCompaction(Option<String>),
     FrontendFeedback(FrontendFeedback),
     Failed(CommandError),
+}
+
+/// The outcome of a command that answered with {reply}.
+impl From<Option<Arc<str>>> for CommandOutcome {
+    fn from(reply: Option<Arc<str>>) -> Self {
+        reply.map_or(Self::Completed, |text| {
+            Self::FrontendFeedback(FrontendFeedback::Text(text))
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -394,7 +417,6 @@ pub enum HostResponse {
     Context(HostContextResponse),
     Completed,
     AgentTurn(AgentTurn),
-    IsolatedTurn(IsolatedTurn),
     ManualCompaction(Option<String>),
     FrontendFeedback(FrontendFeedback),
 }

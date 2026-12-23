@@ -55,6 +55,7 @@ use makima_storage::StorageError;
 use makima_storage::sessions::{SESSIONS_DIR, SessionError, SessionRecord};
 
 mod bars;
+mod btw;
 mod config;
 mod discovery;
 mod focus;

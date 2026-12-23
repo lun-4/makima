@@ -306,15 +306,14 @@ fn spec_error(message: impl fmt::Display) -> mlua::Error {
 /// (`id`, `max_output_tokens`, `context_window`), `system`, `messages`,
 /// `tools`, `thinking`, `fast`, `session_id` and `invocation`
 /// (`conversation_id`, `operation_id`, `attempt`, `purpose`, `agent_id`,
-/// `previous`, `cwd`). `cwd` is the agent's working directory, absent for an
-/// isolated turn. `purpose` is `compaction` for the requests of the temporary
-/// agents a compaction strategy runs, `temporary` for those of any other
-/// temporary agent, `isolated` for an isolated turn and `agent` otherwise. A
-/// temporary agent's conversation ends with it and is never resumed.
-/// `previous` is `{ id, relation, shared }` on every request of
+/// `previous`, `cwd`). `cwd` is the agent's working directory. `purpose` is
+/// `compaction` for the requests of the temporary agents a compaction strategy
+/// runs, `temporary` for those of any other temporary agent and `agent`
+/// otherwise. A temporary agent's conversation ends with it and is never
+/// resumed. `previous` is `{ id, relation, shared }` on every request of
 /// a conversation started from another: `relation` is `continues` (after a
-/// cancel or rewind) or `branches` (a fork, isolated turn or compaction
-/// summary), and the first `shared` messages equal those of the last request
+/// cancel or rewind) or `branches` (a fork or compaction summary), and the
+/// first `shared` messages equal those of the last request
 /// sent under `id`. `max_output_tokens` is what the model declares. `reason`
 /// is `cancelled`, `closed`, `compacted` or `rewound`; the host never uses an
 /// ended conversation id again, but a successor may name a `cancelled` or

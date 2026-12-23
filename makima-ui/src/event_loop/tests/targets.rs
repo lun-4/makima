@@ -11,7 +11,6 @@ enum ForwardedEffect {
     Model,
     OpenPicker,
     Turn,
-    IsolatedTurn,
     PickerConfirmation,
 }
 
@@ -21,7 +20,6 @@ enum ForwardedEffect {
 #[test_case(ForwardedEffect::Model; "model")]
 #[test_case(ForwardedEffect::OpenPicker; "open_picker")]
 #[test_case(ForwardedEffect::Turn; "turn")]
-#[test_case(ForwardedEffect::IsolatedTurn; "isolated_turn")]
 #[test_case(ForwardedEffect::PickerConfirmation; "picker_confirmation")]
 fn queued_command_rejects_reactivated_target(effect: ForwardedEffect) {
     with_event_loop(|event_loop| {
@@ -53,15 +51,6 @@ fn queued_command_rejects_reactivated_target(effect: ForwardedEffect) {
                 }),
                 admission: Some(Box::new(pinned.clone())),
             },
-            ForwardedEffect::IsolatedTurn => CommandEvent::Outcome {
-                target,
-                outcome: makima_commands::CommandOutcome::IsolatedTurn(
-                    makima_commands::IsolatedTurn {
-                        content: OBSERVATION.into(),
-                    },
-                ),
-                admission: Some(Box::new(pinned.clone())),
-            },
             _ => CommandEvent::Host {
                 target,
                 request: makima_commands::HostRequest::Builtin(match effect {
@@ -80,7 +69,7 @@ fn queued_command_rejects_reactivated_target(effect: ForwardedEffect) {
                         })
                     }
                     ForwardedEffect::OpenPicker => BuiltinOperation::OpenModelPicker,
-                    ForwardedEffect::Turn | ForwardedEffect::IsolatedTurn => unreachable!(),
+                    ForwardedEffect::Turn => unreachable!(),
                 }),
                 admission: Some(Box::new(pinned.clone())),
                 reply,
@@ -127,10 +116,7 @@ fn queued_command_rejects_reactivated_target(effect: ForwardedEffect) {
             }
         } else {
             event_loop.handle_command(event);
-            if !matches!(
-                effect,
-                ForwardedEffect::Turn | ForwardedEffect::IsolatedTurn
-            ) {
+            if !matches!(effect, ForwardedEffect::Turn) {
                 assert!(matches!(
                     response.recv_timeout(SESSION_OP_TIMEOUT).unwrap(),
                     Err(CommandError::StaleTarget)

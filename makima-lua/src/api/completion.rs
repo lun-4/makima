@@ -1256,6 +1256,8 @@ mod tests {
                         PositionalArgument::required("environment", ArgumentKind::String),
                     ])),
                     tui_only: false,
+                    images: false,
+                    background: false,
                     argument_completions: vec![Some(
                         crate::api::util::command::ArgumentCompletion {
                             completion: key,
