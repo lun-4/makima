@@ -1,6 +1,9 @@
 use super::*;
+use crate::components::{Action, TEST_MODEL_PROVIDER, key};
 use crate::model_id;
-use makima_providers::{ModelSelectionPatch, PreparedProvider};
+use makima_providers::test_util::offline_registry;
+use makima_providers::{ModelInfo, ModelSelectionPatch, PreparedProvider};
+use makima_storage::model::push_recent;
 use test_case::test_case;
 
 const STARTUP_MODEL_ID: &str = "tui-discovery-startup";
@@ -534,4 +537,43 @@ fn saved_provider_preparation_failure_uses_startup_without_retrying() {
         assert_eq!(attempts.try_recv().unwrap(), model_id(PREPARED_MODEL));
         assert!(attempts.is_empty());
     });
+}
+
+/// The popup reads the recents the model picker does, so its order survives a
+/// restart and follows a switch that lands while it is open.
+#[test]
+fn model_popup_ends_with_the_last_used_model() {
+    let models = ["last-run", "switched", "unused"].map(|id| ModelId::new(TEST_MODEL_PROVIDER, id));
+    let [last_run, switched, _] = &models;
+    let infos = models
+        .iter()
+        .map(|model| ModelInfo::id_only(model.id.to_string()))
+        .collect();
+    let providers = Arc::new(offline_registry(vec![(TEST_MODEL_PROVIDER, infos)]));
+    let popup_ends_with = |event_loop: &EventLoop<'_>, model: &ModelId| {
+        let palette = &event_loop.sessions[0].app.command_palette;
+        let rows = palette.argument_match_items();
+        rows.last()
+            .is_some_and(|row| *row.insertion == *model.to_string())
+    };
+    with_event_loop_runtime_providers(
+        &providers,
+        |harness| {
+            push_recent(&harness.ctx().storage, last_run).unwrap();
+            harness.runtime(harness.session())
+        },
+        |event_loop| {
+            for character in "/model ".chars() {
+                event_loop.handle_input(Event::Key(key(KeyCode::Char(character))));
+            }
+            pump_until(event_loop, |event_loop| {
+                popup_ends_with(event_loop, last_run)
+            });
+
+            event_loop.handle_action(0, Action::ChangeModel(switched.clone()));
+            pump_until(event_loop, |event_loop| {
+                popup_ends_with(event_loop, switched)
+            });
+        },
+    );
 }

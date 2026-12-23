@@ -1169,11 +1169,13 @@ impl App {
             .take(makima_storage::model::MAX_RECENTS)
             .collect();
         self.model_picker.set_recents(recents);
+        self.command_palette.refresh_model_arguments();
     }
 
     /// Applies the input history and recent models once they load off the
     /// UI thread. Models recorded meanwhile stay first. Neither is on screen
-    /// until the user opens it, and an open model picker repaints itself.
+    /// until the user opens it, and an open model picker or `/model` popup
+    /// repaints itself.
     fn poll_stored_state(&mut self) {
         self.input_box.poll_history();
         if let Some(stored) = self
@@ -4314,7 +4316,7 @@ impl App {
             | self.toasts.poll(self.toast_reader.load_full())
             | self.tick_file_picker()
             | self.tick_file_completion()
-            | self.command_palette.tick();
+            | self.command_palette.tick(self.model_picker.recents());
         dirty |= self.tick_chats();
         dirty |= self.sync_message_labels();
         while let Some(shown) = self.chats[0].take_splash_event() {
