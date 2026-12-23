@@ -239,7 +239,8 @@ impl Cli {
     /// `--allowed-tools` replaces the allowlist and rejects an unknown name;
     /// `--disallowed-tools` adds to the denylist unchecked, because plugins
     /// have yet to register their tools and MCP servers have yet to list
-    /// theirs. An MCP name goes in as its one key, whichever way it is spelled.
+    /// theirs. A name goes in under each of its readings: `srv__get` can be a
+    /// plugin's own tool or the tool `get` of a server `srv`.
     pub fn apply_tool_flags(&self, agent: &mut AgentConfig) -> Result<()> {
         if !self.allowed_tools.is_empty() {
             agent.allowed_tools = self
@@ -251,8 +252,12 @@ impl Cli {
         agent
             .disabled_tools
             .extend(self.disallowed_tools.iter().flat_map(|name| {
-                blocked_mcp_key(name)
-                    .map_or_else(|| Vec::from(tool_name_forms(name)), |key| vec![key])
+                match blocked_mcp_key(name) {
+                    // No plugin tool has a dot in its name, and the snake_case
+                    // of `srv.getAll` would be the key of another tool.
+                    Some(key) if name.contains('.') => vec![key],
+                    key => tool_name_forms(name).into_iter().chain(key).collect(),
+                }
             }));
         Ok(())
     }

@@ -7,6 +7,7 @@ use makima_agent::mcp::McpHandle;
 use makima_agent::mcp::config::RawHttpFields;
 use makima_agent::mcp::config::RawStdioFields;
 use makima_agent::mcp::config::RawTransport;
+use makima_agent::tools::ToolRegistry;
 use makima_config::MAX_SERVER_NAME_LEN;
 use makima_config::ProjectConfig;
 use std::collections::HashMap;
@@ -80,6 +81,7 @@ pub(super) async fn start_mcp(
         injected_servers(servers),
         params.command_registry.clone(),
         blocked,
+        ToolRegistry::global(),
     )
     .await?;
     if !errors.is_empty() {
@@ -87,7 +89,12 @@ pub(super) async fn start_mcp(
     }
     if let Some(handle) = handle.clone() {
         let blocked = blocked.to_vec();
-        smol::spawn(async move { handle.warn_unknown_blocked_tools(&blocked).await }).detach();
+        smol::spawn(async move {
+            handle
+                .warn_unknown_blocked_tools(&blocked, ToolRegistry::global())
+                .await;
+        })
+        .detach();
     }
     Ok(handle)
 }

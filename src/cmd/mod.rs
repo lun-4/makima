@@ -149,16 +149,18 @@ fn check_disallowed_tools(cli: &Cli, registry: &ToolRegistry) -> Result<()> {
 }
 
 /// Fails on an MCP tool in `disabled_tools` whose server no `mcp.toml` for
-/// `cwd` configures, disabled servers included. The tools of a server are
+/// `cwd` configures, disabled servers included. A name that `registry` has is
+/// that tool, whatever server it reads as. The tools of a server are
 /// known only once it connects, so they are checked in the session. A broken
 /// `mcp.toml` may be why a server is missing, so its errors come along.
 fn check_disallowed_servers(
     agent: &AgentConfig,
+    registry: &ToolRegistry,
     cwd: &Path,
     project_config: &ProjectConfig,
 ) -> Result<()> {
     let (config, config_errors) = load_mcp_config(cwd, project_config.clone());
-    check_configured_servers(&agent.disabled_tools, &config, &config_errors)
+    check_configured_servers(&agent.disabled_tools, registry, &config, &config_errors)
         .map_err(|error| eyre!(error))
 }
 
@@ -329,6 +331,9 @@ mod tests {
     use test_case::test_case;
 
     use makima_agent::mcp::{MCP_CONFIG_ERR, UNKNOWN_SERVER_ERR};
+    use makima_agent::tools::registry::ToolSource;
+    use makima_agent::tools::test_support::mock_tool;
+    use makima_agent::tools::{ToolAudience, is_tool_enabled};
     use makima_config::locations::PROJECT_DIR;
     use makima_config::{GatedFile, PluginsConfig, RawConfig};
     use makima_lua::ui_sink::{HeadlessUi, HostUi};
@@ -350,6 +355,9 @@ mod tests {
     const BACKGROUND_TIMEOUT_VALUE: u64 = 0;
     const INVALID_STORAGE_SERVER: &str = "http://not-a-ws-url";
     const MCP_SERVER: &str = "srv";
+    const NO_MCP: &str = "";
+    const SEPARATOR_TOOL: &str = "srv__native";
+    const SEPARATOR_TOOL_KEY: &str = "srv.native";
     const BROKEN_MCP: &str = "[mcp.srv\n";
     const PROJECT_MCP: &str =
         "[mcp.srv]\ncommand = [\"srv\"]\n\n[mcp.off]\ncommand = [\"off\"]\nenabled = false\n";
@@ -404,13 +412,14 @@ mod tests {
         }
     }
 
-    #[test_case("srv.get", "srv.get" ; "qualified")]
-    #[test_case("srv__get", "srv.get" ; "wire")]
-    #[test_case("mcp__srv__get", "srv.get" ; "claude_code")]
-    #[test_case("mcp__srv", "srv.*" ; "claude_code_server")]
-    fn mcp_disallowed_tools_go_in_as_one_key(name: &str, key: &str) {
+    #[test_case("srv.get", &["srv.get"] ; "qualified")]
+    #[test_case("srv.getAll", &["srv.getAll"] ; "qualified_with_capitals")]
+    #[test_case("srv__get", &["srv__get", "srv__get", "srv.get"] ; "wire")]
+    #[test_case("mcp__srv__get", &["mcp__srv__get", "mcp__srv__get", "srv.get"] ; "claude_code")]
+    #[test_case("mcp__srv", &["mcp__srv", "mcp__srv", "srv.*"] ; "claude_code_server")]
+    fn disallowed_tools_go_in_under_each_reading(name: &str, readings: &[&str]) {
         let config = overridden(&[], &[], &["--disallowed-tools", name]);
-        assert_eq!(config.agent.disabled_tools, [key]);
+        assert_eq!(config.agent.disabled_tools, readings);
     }
 
     #[test]
@@ -580,7 +589,41 @@ mod tests {
         let mcp_file = project.gated_path(GatedFile::Mcp).expect("trusted project");
         fs::write(&mcp_file, mcp_source).expect("mcp.toml");
         let config = overridden(&[], &[], &["--disallowed-tools", names]);
-        check_disallowed_servers(&config.agent, dir.path(), &project)
+        check_disallowed_servers(&config.agent, &separator_registry(), dir.path(), &project)
+    }
+
+    /// A registry with a plugin's {SEPARATOR_TOOL}, which also reads as the
+    /// tool `native` of {MCP_SERVER}.
+    fn separator_registry() -> ToolRegistry {
+        let registry = ToolRegistry::new();
+        let source = ToolSource::Lua {
+            plugin: "native".into(),
+        };
+        registry
+            .register(mock_tool(SEPARATOR_TOOL, ToolAudience::MAIN), source)
+            .expect("tool registers");
+        registry
+    }
+
+    #[test_case(PROJECT_MCP ; "beside_a_server_of_that_name")]
+    #[test_case(NO_MCP ; "without_a_server")]
+    fn a_plugin_tool_with_a_separator_is_blocked(mcp_source: &str) {
+        let flags = ["--disallowed-tools", SEPARATOR_TOOL];
+        let cli = Cli::parse_from(cli_args(&[], &[], &flags));
+        check_disallowed_tools(&cli, &separator_registry()).unwrap();
+        check_servers_with(mcp_source, SEPARATOR_TOOL).unwrap();
+        let blocked = overridden(&[], &[], &flags).agent.disabled_tools;
+        assert!(!is_tool_enabled(&blocked, SEPARATOR_TOOL), "{blocked:?}");
+    }
+
+    /// The dotted spelling names only the MCP tool, so the plugin's tool does
+    /// not answer for it.
+    #[test]
+    fn a_plugin_tool_does_not_stand_in_for_a_dotted_name() {
+        let message = check_servers_with(NO_MCP, SEPARATOR_TOOL_KEY)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains(UNKNOWN_SERVER_ERR), "{message}");
     }
 
     #[test_case("srv.get,srv__get,mcp__srv__get" ; "tool")]

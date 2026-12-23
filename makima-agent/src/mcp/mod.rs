@@ -63,7 +63,7 @@ pub use self::tool_search::TOOL_SEARCH_TOOL_NAME;
 use self::tool_search::{SearchQuery, render_results, split_loads, tool_search_definition};
 use self::transport::McpTransport;
 use crate::tools::schema::sanitize_tool_input_schema;
-use crate::tools::{CallOrigin, ToolFilter};
+use crate::tools::{CallOrigin, ToolFilter, ToolRegistry};
 
 const SEPARATOR: &str = ".";
 const WIRE_SEPARATOR: &str = "__";
@@ -922,13 +922,15 @@ async fn start_inner(
 /// revive one they disabled.
 ///
 /// Fails before starting anything when `blocked` (the config's
-/// `disabled_tools`) names a server that is neither configured nor declared.
+/// `disabled_tools`) names a server that is neither configured nor declared,
+/// unless the name is a tool in `tools`.
 pub async fn start_with_extra_and_commands(
     cwd: &Path,
     project_config: ProjectConfig,
     extra: Vec<(String, RawTransport)>,
     registry: CommandRegistry,
     blocked: &[String],
+    tools: &ToolRegistry,
 ) -> Result<(Option<McpHandle>, McpConfigErrors), String> {
     let owned_cwd = cwd.to_owned();
     let (mut config, config_errors) =
@@ -943,7 +945,7 @@ pub async fn start_with_extra_and_commands(
             }
         }
     }
-    check_configured_servers(blocked, &config, &config_errors)?;
+    check_configured_servers(blocked, tools, &config, &config_errors)?;
     Ok((
         start_with_config_inner(config, Some(registry)),
         config_errors,

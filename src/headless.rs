@@ -6,6 +6,7 @@ use makima_agent::command::CustomCommand;
 use makima_agent::mcp::McpHandle;
 use makima_agent::permissions::PluginRuleStore;
 use makima_agent::session::coordinator::SessionOptionCatalog;
+use makima_agent::tools::ToolRegistry;
 use makima_agent::{AgentConfig, PermissionsConfig};
 use makima_commands::CommandRegistry;
 use makima_config::{ProjectConfig, SessionDefaults};
@@ -52,7 +53,9 @@ pub(crate) async fn start_mcp(
     let (handle, errors) =
         makima_agent::mcp::start_with_commands(cwd, project_config, commands).await;
     if let Some(handle) = &handle {
-        handle.warn_unknown_blocked_tools(blocked).await;
+        handle
+            .warn_unknown_blocked_tools(blocked, ToolRegistry::global())
+            .await;
     }
     if !errors.is_empty() {
         eprintln!("MCP config error: {errors}");

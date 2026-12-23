@@ -357,7 +357,12 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
         }
     }
     super::check_disallowed_tools(&cli, ToolRegistry::global())?;
-    super::check_disallowed_servers(&stack.config.agent, &cwd, &trust.project_config)?;
+    super::check_disallowed_servers(
+        &stack.config.agent,
+        ToolRegistry::global(),
+        &cwd,
+        &trust.project_config,
+    )?;
 
     if cli.is_sdk_mode() || cli.print {
         let sdk = cli.is_sdk_mode();
@@ -508,6 +513,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                         super::check_disallowed_tools(&cli, ToolRegistry::global()),
                         super::check_disallowed_servers(
                             &stack.config.agent,
+                            ToolRegistry::global(),
                             &cwd,
                             &trust.project_config,
                         ),

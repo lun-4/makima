@@ -23,7 +23,7 @@ use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::permissions::PermissionManager;
 use makima_agent::session::SessionPersistence;
 use makima_agent::session::coordinator::ModelPreparer;
-use makima_agent::tools::FileWriteLocks;
+use makima_agent::tools::{FileWriteLocks, ToolRegistry};
 use makima_agent::{AgentConfig, AgentEvent, mcp};
 use makima_config::project::TrustQuestion;
 use makima_config::{ProjectConfig, SessionDefaults, UiConfig};
@@ -818,7 +818,8 @@ impl<'t> EventLoop<'t> {
             dirty = Dirty::YES;
         }
         if let Some(mcp) = &self.ctx.mcp_handle {
-            let unknown = mcp.unknown_blocked_tools(&self.ctx.config.disabled_tools);
+            let unknown =
+                mcp.unknown_blocked_tools(&self.ctx.config.disabled_tools, ToolRegistry::global());
             if startup::notice_unknown_blocked_tools(
                 &mut self.sessions[self.focused].app,
                 &unknown,

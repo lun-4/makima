@@ -937,6 +937,7 @@ fn unknown_server_after_the_merge_carries_the_config_error() {
         Vec::new(),
         CommandRegistry::new(),
         &[BLOCKED_TOOL.to_owned()],
+        &ToolRegistry::new(),
     ));
     let Err(message) = started else {
         panic!("an unknown server must fail the start");
