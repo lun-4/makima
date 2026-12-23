@@ -13,7 +13,7 @@ use crate::tools::ToolRegistry;
 /// Claude Code's spelling: `mcp__server__tool`, or `mcp__server` for the whole server.
 const CLAUDE_CODE_PREFIX: &str = "mcp__";
 /// The server whose own tools have wire names that start like Claude Code's.
-const CLAUDE_CODE_SERVER: &str = "mcp";
+const AMBIGUOUS_SERVER: &str = "mcp";
 const WHOLE_SERVER: &str = "*";
 const NO_SERVERS: &str = "none";
 const SERVER_NAME_HINT: &str = "Server names hold only ASCII letters, digits and '-'";
@@ -103,7 +103,7 @@ pub fn check_configured_servers(
     config: &McpConfig,
     config_errors: &McpConfigErrors,
 ) -> Result<(), String> {
-    if config.mcp.contains_key(CLAUDE_CODE_SERVER) {
+    if config.mcp.contains_key(AMBIGUOUS_SERVER) {
         check_claude_code_names(blocked, registry)?;
     }
     let keys = server_keys(blocked, registry);
@@ -117,7 +117,7 @@ pub fn check_configured_servers(
 }
 
 /// Fails on a name in Claude Code's spelling that is also the wire name of a
-/// tool of [`CLAUDE_CODE_SERVER`]: `mcp__srv__get` is `srv.get` in the one and
+/// tool of [`AMBIGUOUS_SERVER`]: `mcp__srv__get` is `srv.get` in the one and
 /// `mcp.srv__get` in the other. For use when that server is configured.
 fn check_claude_code_names(blocked: &[String], registry: &ToolRegistry) -> Result<(), String> {
     let mut ambiguous: Vec<String> = blocked
@@ -127,9 +127,8 @@ fn check_claude_code_names(blocked: &[String], registry: &ToolRegistry) -> Resul
             let tool = name.strip_prefix(CLAUDE_CODE_PREFIX)?;
             // The snake_case form of a name is in `blocked` without its key.
             let key = blocked_mcp_key(name).filter(|key| blocked.contains(key))?;
-            is_valid_wire_name(tool).then(|| {
-                format!("'{name}' means '{key}' or '{CLAUDE_CODE_SERVER}{SEPARATOR}{tool}'")
-            })
+            is_valid_wire_name(tool)
+                .then(|| format!("'{name}' means '{key}' or '{AMBIGUOUS_SERVER}{SEPARATOR}{tool}'"))
         })
         .collect();
     if ambiguous.is_empty() {
