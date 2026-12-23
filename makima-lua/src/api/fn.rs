@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::env;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -59,6 +59,21 @@ struct JobMeta {
     pid: u32,
     callbacks: JobCallbacks,
     event_rx: Option<flume::Receiver<JobEvent>>,
+}
+
+/// A child no thread waits for yet. Dropping it kills and reaps the child, so
+/// a start that fails halfway leaves nothing running.
+struct StartingChild(Option<Child>);
+
+impl Drop for StartingChild {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            kill_process_group(child.id());
+            // Windows leaves no zombies, and there the kill may not have run yet.
+            #[cfg(unix)]
+            let _ = child.wait();
+        }
+    }
 }
 
 /// How to spawn a job's process.
@@ -323,6 +338,7 @@ impl JobStore {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let mut starting = StartingChild(Some(child));
         let (event_tx, event_rx) = flume::unbounded();
 
         macro_rules! spawn_reader {
@@ -357,7 +373,8 @@ impl JobStore {
         thread::Builder::new()
             .name("job-wait".into())
             .spawn(move || {
-                let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+                let status = starting.0.take().and_then(|mut child| child.wait().ok());
+                let code = status.and_then(|status| status.code()).unwrap_or(-1);
                 reaped_by_waiter.store(true, Ordering::Release);
                 for reader in [stdout_handle, stderr_handle].into_iter().flatten() {
                     if reader.join().is_err() {
@@ -985,6 +1002,36 @@ mod tests {
 
         assert_eq!(result, None);
         assert!(err.is_some());
+    }
+
+    /// `cat` runs until its stdin closes, and the test holds that open.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_starting_child_kills_and_reaps_it() {
+        use rustix::io::Errno;
+        use rustix::process::{Pid, WaitOptions, waitpid};
+        use std::os::unix::process::CommandExt;
+
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let _stdin = child.stdin.take();
+        let pid = Pid::from_child(&child);
+        let (dropped_tx, dropped_rx) = flume::bounded(1);
+        thread::spawn(move || {
+            drop(StartingChild(Some(child)));
+            dropped_tx.send(()).unwrap();
+        });
+
+        dropped_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("the child was killed");
+        assert_eq!(
+            waitpid(Some(pid), WaitOptions::NOHANG).unwrap_err(),
+            Errno::CHILD
+        );
     }
 
     fn make_store() -> JobStore {
