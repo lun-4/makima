@@ -124,6 +124,21 @@ const HELIX_TO_TEXTMATE: &[(&str, &str)] = &[
         "markup.raw",
         "markup.raw, markup.raw.inline, markup.raw.block",
     ),
+    // Helix means the list marker, but TextMate's `markup.list` spans the whole
+    // item, which would leave inline code as the only uncoloured text in it.
+    // The trailing `.markdown` lets the numbered key outrank the plain one.
+    (
+        "markup.list",
+        "markup.list.numbered.bullet, markup.list punctuation.definition.list_item",
+    ),
+    (
+        "markup.list.numbered",
+        "markup.list.numbered.bullet.markdown, markup.list.numbered punctuation.definition.list_item",
+    ),
+    (
+        "markup.list.unnumbered",
+        "markup.list.unnumbered punctuation.definition.list_item",
+    ),
     ("markup.link.url", "markup.underline.link"),
     ("operator", "keyword.operator"),
 ];
@@ -1116,6 +1131,7 @@ mod tests {
     use super::*;
     use makima_agent::test_util::{ForbidStoreCalls, GateStore, HANG_GUARD, poll_until};
     use makima_storage::store::install;
+    use syntect::easy::HighlightLines;
     use test_case::test_case;
 
     const MAKIMA_BG: Color = Color::Rgb(0x12, 0x0c, 0x0c);
@@ -1322,6 +1338,41 @@ orange = "#ffb86c"
                 "scope {scope} should resolve correctly"
             );
         }
+    }
+
+    #[test_case(&[("markup.list", "cyan")], "- text `code`\n", "-" ; "unnumbered")]
+    #[test_case(&[("markup.list", "cyan")], "1. text `code`\n", "1." ; "numbered")]
+    #[test_case(&[("markup.list", "foreground"), ("markup.list.unnumbered", "cyan")], "- text `code`\n", "-" ; "unnumbered_key_wins")]
+    #[test_case(&[("markup.list", "foreground"), ("markup.list.numbered", "cyan")], "1. text `code`\n", "1." ; "numbered_key_wins")]
+    fn markdown_list_scope_colours_only_the_marker(
+        list_colours: &[(&str, &str)],
+        line: &str,
+        marker: &str,
+    ) {
+        let list_rules: String = list_colours
+            .iter()
+            .map(|(key, colour)| format!("\"{key}\" = {{ fg = \"{colour}\" }}\n"))
+            .collect();
+        let toml = format!(
+            r##"
+{list_rules}
+"markup.raw" = {{ fg = "foreground" }}
+"punctuation" = {{ fg = "foreground" }}
+[palette]
+foreground = "#f8f8f2"
+cyan = "#8be9fd"
+"##
+        );
+        let syntax_theme = Theme::from_toml(&toml).unwrap().syntax;
+        let markdown = makima_highlight::syntax_for_token("markdown");
+        let coloured: String = HighlightLines::new(markdown, &syntax_theme)
+            .highlight_line(line, makima_highlight::syntax_set())
+            .unwrap()
+            .into_iter()
+            .filter(|(style, _)| style.foreground == CYAN_COLOR)
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(coloured, marker);
     }
 
     #[test]

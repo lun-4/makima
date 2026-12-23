@@ -11,6 +11,8 @@ use makima_storage::session_state::{StoredAgentLifecycle, StoredAgentRecord, Sto
 use tracing::warn;
 
 impl AgentManagerHandle {
+    /// Retires a leaf at rest. One that is still detaching, as right after a
+    /// close, is waited for.
     pub async fn retire(
         &self,
         current: &CurrentManagedTurn,
@@ -35,24 +37,24 @@ impl AgentManagerHandle {
         let result = loop {
             let shutdown = self.0.shutdown_started.listen();
             let progress = self.0.journal.listen_for_progress();
-            let reaped = self.0.reaped.listen();
+            let detached = self.0.reaped.listen();
             {
                 let mut graph = self.lock_graph();
                 if graph.shutting_down {
                     return Err(ManagerError::GraphShutdown);
                 }
-                let prepared = if self.0.journal.agent_revision_blocked() {
-                    None
-                } else {
-                    match self.prepare_retirement(&graph, agent_id, current) {
-                        Ok(Some(prepared)) => Some(prepared),
-                        Ok(None) => return Ok(()),
-                        // It still leaves, after a close for example, and can retire after that.
-                        Err(ManagerError::Reactivation(ReactivationError::Cancelled)) => None,
-                        Err(error) => return Err(error),
-                    }
+                let ready = !self.0.journal.agent_revision_blocked() && {
+                    Self::authorize_retirement(&graph, agent_id, current)?;
+                    graph
+                        .nodes
+                        .get(&agent_id)
+                        .is_none_or(|node| !node.detach_pending)
                 };
-                if let Some((commit, work_idle)) = prepared {
+                if ready {
+                    let Some((commit, work_idle)) = self.prepare_retirement(&graph, agent_id)?
+                    else {
+                        return Ok(());
+                    };
                     match self.0.journal.begin_agent_revision(commit) {
                         Ok(None) => {
                             return self.finish_retirement(graph, agent_id, work_idle, Ok(()));
@@ -78,7 +80,7 @@ impl AgentManagerHandle {
                     }
                 }
             }
-            or(progress, or(reaped, shutdown)).await;
+            or(or(progress, detached), shutdown).await;
         };
         result
             .recv_async()
@@ -86,12 +88,13 @@ impl AgentManagerHandle {
             .map_err(|_| ManagerError::GraphShutdown)?
     }
 
-    pub(super) fn prepare_retirement(
-        &self,
+    /// Whether the turn in {current} may retire {agent_id}: it is running, and
+    /// the agent descends from its own.
+    fn authorize_retirement(
         graph: &GraphState,
         agent_id: AgentId,
         current: Option<&CurrentManagedTurn>,
-    ) -> Result<Option<(JournalCommit, work::WorkIdleGuard)>, ManagerError> {
+    ) -> Result<(), ManagerError> {
         if let Some(current) = current {
             if graph
                 .nodes
@@ -127,13 +130,18 @@ impl AgentManagerHandle {
                 cursor = parent;
             }
         }
+        Ok(())
+    }
+
+    fn prepare_retirement(
+        &self,
+        graph: &GraphState,
+        agent_id: AgentId,
+    ) -> Result<Option<(JournalCommit, work::WorkIdleGuard)>, ManagerError> {
         let node = graph
             .nodes
             .get(&agent_id)
             .ok_or(ManagerError::UnknownAgent(agent_id))?;
-        if node.detach_pending {
-            return Err(ReactivationError::Cancelled.into());
-        }
         if node.lifecycle == GraphLifecycle::Retired {
             return Ok(None);
         }

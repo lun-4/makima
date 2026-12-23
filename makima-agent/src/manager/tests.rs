@@ -5480,6 +5480,40 @@ fn temporary_agents_bypass_retention_quota() {
     });
 }
 
+/// A closed agent detaches in the background, here behind a tool call that has
+/// not finished. Retiring it right away waits for that instead of failing.
+#[test]
+fn retiring_a_closing_child_waits_for_it_to_detach() {
+    let (manager, _, current, gate) = active_root(AgentLimits::default());
+    smol::block_on(async {
+        let child = plain_child(&manager, &current, TestBackend::boxed())
+            .await
+            .unwrap();
+        let (finish_tool, tool_finished) = flume::bounded::<()>(1);
+        manager
+            .retain_tool_completion(child.id(), async move {
+                let _ = tool_finished.recv_async().await;
+            })
+            .unwrap();
+        let incarnation = child.incarnation().unwrap();
+        manager.close_subtree(child.id()).unwrap();
+        manager.detach_incarnation(&incarnation).unwrap();
+        yield_until(|| manager.lock_graph().nodes[&child.id()].detach_pending).await;
+
+        let mut retiring = Box::pin(manager.retire(&current, child.id()));
+        assert!(poll_once(&mut retiring).await.is_none());
+        finish_tool.send(()).unwrap();
+        retiring.await.unwrap();
+
+        assert_eq!(
+            child.snapshot().unwrap().graph_lifecycle,
+            GraphLifecycle::Retired
+        );
+        gate.release(1);
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
 #[test]
 fn closing_idle_child_retains_identity_quota_until_retired() {
     let limits = AgentLimits {
