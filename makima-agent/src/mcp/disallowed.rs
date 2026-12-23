@@ -3,7 +3,7 @@
 //! `tools::ToolFilter` holds the keys, so whatever it filters (the offer, the
 //! `tool_search` catalog and dispatch) treats every spelling alike.
 
-use makima_config::is_valid_server_name;
+use makima_config::{is_valid_server_name, is_valid_wire_name};
 use tracing::warn;
 
 use super::config::{McpConfig, McpConfigErrors, McpServerStatus};
@@ -25,7 +25,8 @@ pub const UNKNOWN_TOOL_WARNING: &str =
 /// `server__tool`, `mcp__server__tool`) or a whole server (`server.*`,
 /// `server__*`, `mcp__server`, `mcp__server__*`). `None` for any other name.
 /// A server part with `_` still makes a key, so that it fails as an unknown
-/// server; any other character outside a server name makes it no MCP name.
+/// server; any other character outside a server name makes it no MCP name. So
+/// does a tool part that no server can publish, like `get*`.
 pub fn blocked_mcp_key(name: &str) -> Option<String> {
     let (server, tool) = match name.strip_prefix(CLAUDE_CODE_PREFIX) {
         Some(rest) => rest
@@ -41,7 +42,7 @@ pub fn blocked_mcp_key(name: &str) -> Option<String> {
 
 fn is_mcp_pair(server: &str, tool: &str) -> bool {
     !server.is_empty()
-        && !tool.is_empty()
+        && (tool == WHOLE_SERVER || is_valid_wire_name(tool))
         && server
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -217,7 +218,6 @@ mod tests {
     #[test_case("srv__get", "srv.get" ; "wire")]
     #[test_case("mcp__srv__get", "srv.get" ; "claude_code")]
     #[test_case("srv__get__all", "srv.get__all" ; "wire_tool_with_separator")]
-    #[test_case("srv__tool.with.dots", "srv.tool.with.dots" ; "wire_tool_with_dots")]
     #[test_case("srv.tool__x", "srv.tool__x" ; "qualified_tool_with_separator")]
     #[test_case("srv.*", "srv.*" ; "qualified_server")]
     #[test_case("srv__*", "srv.*" ; "wire_server")]
@@ -235,6 +235,12 @@ mod tests {
     #[test_case("srv." ; "empty_tool")]
     #[test_case("__get" ; "empty_server")]
     #[test_case("Bash(./run.sh:*)" ; "claude_code_rule")]
+    #[test_case("srv__tool.with.dots" ; "wire_tool_with_dots")]
+    #[test_case("srv.tool.with.dots" ; "qualified_tool_with_dots")]
+    #[test_case("srv.get*" ; "tool_glob")]
+    #[test_case("mcp__srv__get mcp__srv__other" ; "space_separated")]
+    #[test_case("srv.get " ; "trailing_space")]
+    #[test_case("mcp__srv__get(id:*)" ; "claude_code_mcp_rule")]
     fn other_names_have_no_key(name: &str) {
         assert_eq!(blocked_mcp_key(name), None);
     }

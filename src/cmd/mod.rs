@@ -15,7 +15,7 @@ use makima_agent::mcp::{TOOL_SEARCH_TOOL_NAME, blocked_mcp_key, check_configured
 use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
 use makima_config::project::ProjectConfig;
-use makima_config::{AgentConfig, Config, PermissionsConfig, load_permissions};
+use makima_config::{AgentConfig, Config, PermissionsConfig, is_valid_wire_name, load_permissions};
 use makima_lua::{PluginError, PluginHost};
 use makima_storage::StateDir;
 use tracing::warn;
@@ -31,6 +31,8 @@ const CWD_ERR: &str = "cannot read the current directory (was it deleted?)";
 const UNMATCHED_RULE_WARNING: &str = "permission rule matches no tool in this project";
 const UNKNOWN_DISALLOWED_ERR: &str =
     "--disallowed-tools names a tool that no loaded plugin provides";
+const TOOL_NAME_HINT: &str = "Tool names hold only ASCII letters, digits, '-' and '_'. \
+     Only a bare '*' is a wildcard, as in 'server.*'";
 
 fn startup_cwd() -> Result<PathBuf> {
     env::current_dir().context(CWD_ERR)
@@ -141,11 +143,16 @@ fn check_disallowed_tools(cli: &Cli, registry: &ToolRegistry) -> Result<()> {
         .map(|entry| entry.name())
         .collect();
     available.sort_unstable();
-    bail!(
+    let mut message = format!(
         "{UNKNOWN_DISALLOWED_ERR}: '{}'. Available tools: {}",
         unknown.join("', '"),
         available.join(", ")
-    )
+    );
+    if !unknown.iter().all(|name| is_valid_wire_name(name)) {
+        message.push_str(". ");
+        message.push_str(TOOL_NAME_HINT);
+    }
+    bail!(message)
 }
 
 /// Fails on an MCP tool in `disabled_tools` whose server no `mcp.toml` for
@@ -568,6 +575,8 @@ mod tests {
     #[test_case("providers", UNKNOWN_DISALLOWED_ERR, "providers" ; "plugin_without_tools")]
     #[test_case("Bash(./run.sh:*)", UNKNOWN_DISALLOWED_ERR, "Bash(./run.sh:*)" ; "claude_code_rule")]
     #[test_case("srv__get,Bogus", UNKNOWN_DISALLOWED_ERR, "Bogus" ; "unknown_beside_mcp")]
+    #[test_case("mcp__srv__get mcp__srv__other", UNKNOWN_DISALLOWED_ERR, "mcp__srv__get mcp__srv__other" ; "mcp_space_separated")]
+    #[test_case("srv.get*", UNKNOWN_DISALLOWED_ERR, "srv.get*" ; "mcp_tool_glob")]
     fn other_disallowed_tools_fail(names: &str, error: &str, rejected: &str) {
         let message = check_disallowed(names).unwrap_err().to_string();
         assert!(
@@ -659,6 +668,13 @@ mod tests {
     fn unknown_server_error_leaves_out_a_clean_mcp_config() {
         let message = check_servers("nope.get").unwrap_err().to_string();
         assert!(!message.contains(MCP_CONFIG_ERR), "{message}");
+    }
+
+    #[test_case("srv.get*", true ; "glob")]
+    #[test_case(UNKNOWN_TOOL, false ; "valid_name")]
+    fn unknown_disallowed_tool_error_explains_an_impossible_name(name: &str, hint: bool) {
+        let message = check_disallowed(name).unwrap_err().to_string();
+        assert_eq!(message.contains(TOOL_NAME_HINT), hint, "{message}");
     }
 
     #[test]
