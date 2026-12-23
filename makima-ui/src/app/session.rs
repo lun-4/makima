@@ -376,6 +376,8 @@ impl App {
         let shown = self.chats[self.active_chat].agent_id;
         let typed = mem::replace(&mut self.input_box.buffer, TextBuffer::new(String::new()));
         self.chats.truncate(1);
+        // What streamed in so far would come once more after what is drawn.
+        self.chats[0].flush();
         self.chat_index.clear();
         self.agent_chat_index.clear();
         self.active_chat = 0;

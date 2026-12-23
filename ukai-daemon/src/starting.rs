@@ -396,13 +396,19 @@ impl Starter {
         }
     }
 
-    /// Refuses a thread that nobody can follow yet.
-    pub(crate) fn check_started(&self, id: &str) -> Result<(), StartError> {
-        let pending = lock(&self.pending).contains_key(id);
-        if pending {
-            Err(StartError::StillCopying)
-        } else {
-            Ok(())
+    /// Waits for a thread whose copy is there and whose worker starts. Refuses one that nobody can
+    /// follow yet.
+    pub(crate) async fn started(&self, id: &str) -> Result<(), StartError> {
+        loop {
+            let changed = self.changed.listen();
+            let state = lock(&self.pending)
+                .get(id)
+                .map(|pending| lock(&pending.state).clone());
+            match state {
+                None => return Ok(()),
+                Some(ThreadState::Working) => changed.await,
+                Some(_) => return Err(StartError::StillCopying),
+            }
         }
     }
 

@@ -21,6 +21,7 @@ mod views;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::iter;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -120,6 +121,7 @@ use makima_agent::journal::SessionJournal;
 #[cfg(test)]
 use makima_agent::session::writer::SessionWriter;
 use ratatui::layout::{Position, Rect};
+use ratatui::text::Line;
 
 const YOLO_ENABLED: &str = "YOLO mode enabled";
 const YOLO_DISABLED: &str = "YOLO mode disabled";
@@ -453,6 +455,8 @@ pub struct App {
     /// The config the root was seeded with, shown until the root answers.
     seed_config: Arc<ShownConfig>,
     pub exit_request: ExitRequest,
+    /// Says where a thread of a ukai daemon runs. Without one its row is not there.
+    pub(crate) banner: Option<Line<'static>>,
     pub(crate) exit_on_done: bool,
     pub(crate) queue: MessageQueue,
     #[cfg(test)]
@@ -461,6 +465,10 @@ pub struct App {
     pub(crate) root_actor: Option<AgentActorHandle>,
     pending_auth: VecDeque<AnswerKey>,
     pub(crate) run_id: u64,
+    /// The root runs already, and its next event says which run that is.
+    joining: bool,
+    /// The beginning of the message that streams in was missed.
+    partly_seen: bool,
     /// The model the in-flight turn started on. A turn captures its provider
     /// when it starts, so a model changed part-way through applies to the next
     /// turn; this is what lets the chat's view say so instead of naming a
@@ -694,6 +702,7 @@ impl App {
             tool_filter: ToolFilter::configured(agent_config),
             seed_config: shown,
             exit_request: ExitRequest::None,
+            banner: None,
             exit_on_done: false,
             queue: MessageQueue::default(),
             #[cfg(test)]
@@ -702,6 +711,8 @@ impl App {
             root_actor: None,
             pending_auth: VecDeque::new(),
             run_id: 0,
+            joining: false,
+            partly_seen: false,
             run_model: None,
             run_context_window: None,
             zones: ZoneRegistry::new(),
@@ -1079,8 +1090,8 @@ impl App {
             .plan_forms
             .remove(&target)
             .unwrap_or_else(|| (PlanForm::new(), false));
-        let previous = std::mem::replace(&mut self.plan_form, form);
-        let previous_pending = std::mem::replace(&mut self.plan_approval_pending, pending);
+        let previous = mem::replace(&mut self.plan_form, form);
+        let previous_pending = mem::replace(&mut self.plan_approval_pending, pending);
         self.plan_forms
             .insert(self.plan_form_target, (previous, previous_pending));
         self.plan_form_target = target;
@@ -3141,18 +3152,43 @@ impl App {
         let Some(presentation) = envelope.presentation() else {
             return;
         };
-        if envelope.subagent.is_none()
-            && matches!(
-                envelope.event,
-                AgentEvent::QueueItemConsumed { .. }
-                    | AgentEvent::ModelSwitched { .. }
-                    | AgentEvent::CompactionStarted { .. }
-                    | AgentEvent::CompactionDone { .. }
-            )
-            && presentation > self.run_id
-            && self.queue.accepts_actor_presentation(presentation)
-        {
+        if envelope.subagent.is_some() || !self.queue.accepts_actor_presentation(presentation) {
+            return;
+        }
+        let starts = matches!(
+            envelope.event,
+            AgentEvent::QueueItemConsumed { .. }
+                | AgentEvent::ModelSwitched { .. }
+                | AgentEvent::CompactionStarted { .. }
+                | AgentEvent::CompactionDone { .. }
+        );
+        if (mem::take(&mut self.joining) || starts) && presentation > self.run_id {
             self.record_run_start(presentation);
+        }
+    }
+
+    /// Follows a run that began while nobody here looked, or lets go of one
+    /// that ended meanwhile.
+    pub(crate) fn join_run(&mut self) {
+        let root = self.queue.root();
+        let Some(input) = root.and_then(|root| self.queue.input(root)) else {
+            return;
+        };
+        let runs = input.status != TurnStatus::Idle;
+        self.joining = runs;
+        self.partly_seen = runs;
+        if runs {
+            self.status = Status::Streaming;
+        } else if self.status == Status::Streaming {
+            self.status = Status::Idle;
+        }
+    }
+
+    /// Draws the message that was seen only in part, now that the projection
+    /// has all of it.
+    pub(crate) fn complete_partly_seen(&mut self) {
+        if mem::take(&mut self.partly_seen) {
+            self.redraw_session();
         }
     }
 
@@ -3979,7 +4015,7 @@ impl App {
         }
         // A submit arms the release once, even for the auto-idle path; consume
         // it here so it cannot leak into later promotions.
-        let released = std::mem::take(&mut self.submit_released);
+        let released = mem::take(&mut self.submit_released);
         while let Some((is_ask, blocked_by_modal, hold_until_submit)) = self
             .input_queue
             .front()
@@ -4114,7 +4150,7 @@ impl App {
 
     /// Drains the bell owed by a promotion/arrival. The event loop rings it.
     pub fn take_pending_bell(&mut self) -> bool {
-        std::mem::take(&mut self.pending_bell)
+        mem::take(&mut self.pending_bell)
     }
 
     /// A below-split input window that is *not* the active surface (queued).
@@ -4198,7 +4234,7 @@ impl App {
     pub(crate) fn tick_at(&mut self, now: Instant) -> Dirty {
         self.poll_stored_state();
         // `|` never short-circuits: every poller must run on every tick.
-        let mut dirty = std::mem::take(&mut self.pending_dirty)
+        let mut dirty = mem::take(&mut self.pending_dirty)
             | self.float_mgr.tick()
             | self.lua_picker.tick()
             | self.tick_edge_scroll()

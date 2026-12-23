@@ -40,8 +40,8 @@ const ELSEWHERE: &str = "elsewhere";
 const NEWER_PROTOCOL: u32 = 99;
 /// Says that it runs with the file `started`, until the test makes the file `go`.
 const WAITS: &str = "touch started; until [ -e go ]; do sleep 0.01; done; echo went";
-const ENTER: &[u8] = b"\r";
-const INTERRUPT: &[u8] = b"\x03";
+pub(super) const ENTER: &[u8] = b"\r";
+pub(super) const INTERRUPT: &[u8] = b"\x03";
 const PROMPT_MARK: &str = "❯";
 const ON_DAEMON: &str = "[daemon]";
 const TO_DAEMON: &str = "[to daemon, after";
@@ -532,6 +532,9 @@ fn rc_handoff_failure(halted: Side, step: &'static str, killed: Side, then: Then
         }
     };
     assert!(goes_on.request.contains(PROMPT));
+    if let Some(host) = &next_daemon {
+        host.wait_working(&session);
+    }
     finish_and_check(&home, goes_on, &session);
     assert_eq!(tab.session, session);
     if let Some(host) = next_daemon {

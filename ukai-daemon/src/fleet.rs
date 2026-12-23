@@ -495,7 +495,7 @@ impl Fleet {
     }
 
     async fn open_here(&self, thread: &str, client: &str) -> Answer<Pipe> {
-        self.starter.check_started(thread)?;
+        self.starter.started(thread).await?;
         self.threads.open(thread, client).await.map_err(failed)
     }
 

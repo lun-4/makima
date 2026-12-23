@@ -17,6 +17,9 @@ use ukai_protocol::{
 
 use super::*;
 
+#[path = "tui.rs"]
+mod tui;
+
 const TABLET: &str = "tablet";
 const QUESTION_TEXT: &str = "Which one?";
 

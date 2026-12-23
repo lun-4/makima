@@ -149,6 +149,7 @@ makima daemon [--listen ADDR] [--advertise URL] [--relay URL|off] [--no-discover
 makima daemon enroll --print-ticket
 makima daemon enroll <TICKET>
 makima daemon revoke <NODE> [--keep NODE]... [--decline NODE]... [--yes]
+makima ukai
 makima ukai nodes
 makima ukai project add [PATH] [--name NAME]
 makima ukai project list
@@ -184,8 +185,8 @@ A call that waits for your approval counts, so answer it. A call in the backgrou
 
 What to know once the daemon has the session:
 
-- Once you quit, nobody can answer its questions and approvals: it waits. Allow what it needs before you leave.
-- To get it back, open it with `makima -c <ID>`. That works once the daemon let go of it, which is after 15 minutes without work and without anybody watching, or when you stop the daemon.
+- Its questions and approvals wait until somebody answers. Run [`makima ukai`](/docs/ukai/) on any of your machines to look at it and answer.
+- To get it back into a makima of its own, open it with `makima -c <ID>`. That works once the daemon let go of it, which is after 15 minutes without work and without anybody watching, or when you stop the daemon.
 - While the daemon has it, no other makima can open or delete it, and `/reload` asks you to close its tab first. `/new` in its tab leaves it to the daemon and starts a fresh session.
 - If the daemon stops, the session stops with it, and goes on when the daemon starts again. A tool call that was cut off is reported to the model as interrupted.
 - When the daemon starts a session again, it does so with its own environment. API keys that only your shell has are missing there, so save them with `makima auth login`, or start the daemon with them.
@@ -222,7 +223,7 @@ If the machine has no copy of the project, the copy comes first, as with `projec
 
 `list` shows the threads of all your machines and what they are doing. A machine that is away shows up as `offline`, with its threads as last heard; a lost connection takes about 20 seconds to notice. `stop` ends the process behind a thread, and the next message starts it again. `models` lists what the providers of a machine offer.
 
-There is no screen for these threads yet. A thread that asks for approval waits, and `list` says `waits for you`. Until the TUI can open threads, allow what it needs on its machine beforehand, see [Permissions](/docs/permissions/).
+A thread that asks for approval waits, and `list` says `waits for you`. Run `makima ukai` without an action to open threads, answer them and do all of this on screen. The [ukai guide](/docs/ukai/) shows how.
 
 #### Plugins of the daemon
 

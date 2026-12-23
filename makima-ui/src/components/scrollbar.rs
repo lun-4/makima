@@ -9,7 +9,7 @@ pub const SCROLLBAR_THUMB: &str = "\u{2590}";
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
-pub(super) fn saturating_u16(value: usize) -> u16 {
+pub(crate) fn saturating_u16(value: usize) -> u16 {
     u16::try_from(value).unwrap_or(u16::MAX)
 }
 

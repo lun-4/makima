@@ -1,0 +1,370 @@
+//! The four lists: threads, projects, machines and plugins.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ratatui::style::Style;
+use ratatui::text::Line;
+use ukai_protocol::{
+    Ask, CopyInfo, EntryInfo, EntryState, ProjectInfo, ThreadInfo, ThreadState, TransferState,
+};
+
+use crate::animation::{animation_elapsed_ms, spinner_str};
+use crate::theme;
+
+use super::daemon::World;
+use super::parts::{Cell, date, percent, row, transfer};
+
+const MINUTE: u64 = 60;
+const HOUR: u64 = 60 * MINUTE;
+const DAY: u64 = 24 * HOUR;
+/// From here on names get more room.
+const WIDE: u16 = 120;
+const UNTITLED: &str = "(nothing said yet)";
+const MISSING: &str = "its folder is gone";
+const SHORT_ID: usize = 16;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum Tab {
+    #[default]
+    Threads,
+    Projects,
+    Machines,
+    Plugins,
+}
+
+impl Tab {
+    pub(super) const ALL: [Self; 4] =
+        [Self::Threads, Self::Projects, Self::Machines, Self::Plugins];
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Threads => "Threads",
+            Self::Projects => "Projects",
+            Self::Machines => "Machines",
+            Self::Plugins => "Plugins",
+        }
+    }
+
+    pub(super) fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|tab| *tab == self)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn step(self, by: usize) -> Self {
+        Self::ALL[(self.index() + by) % Self::ALL.len()]
+    }
+
+    pub(super) fn hints(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Threads => &[
+                ("Enter", "open"),
+                ("n", "new"),
+                ("m", "message"),
+                ("s", "stop"),
+                ("d", "delete"),
+            ],
+            Self::Projects => &[
+                ("a", "add folder"),
+                ("c", "copy"),
+                ("p", "make primary"),
+                ("l", "relocate"),
+                ("x", "remove"),
+            ],
+            Self::Machines => &[("t", "ticket"), ("e", "enroll"), ("r", "revoke")],
+            Self::Plugins => &[
+                ("Enter", "details"),
+                ("r", "reload"),
+                ("f", "release"),
+                ("c", "command"),
+            ],
+        }
+    }
+
+    /// What to show without a single row.
+    pub(super) fn empty(self) -> &'static str {
+        match self {
+            Self::Threads => "No threads yet. Press n to start one.",
+            Self::Projects => "No projects yet. Press a to add a folder.",
+            Self::Machines => "Only this machine so far. Press t for a ticket.",
+            Self::Plugins => "The daemon runs no plugins.",
+        }
+    }
+}
+
+/// A row of the projects.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Spot<'a> {
+    Project(&'a ProjectInfo),
+    Primary(&'a ProjectInfo),
+    Copy(&'a ProjectInfo, &'a CopyInfo),
+    /// On its way to a machine that has none yet, or it did not get there.
+    Coming(&'a ProjectInfo, &'a str),
+}
+
+impl<'a> Spot<'a> {
+    pub(super) fn project(self) -> &'a ProjectInfo {
+        match self {
+            Self::Project(project)
+            | Self::Primary(project)
+            | Self::Copy(project, _)
+            | Self::Coming(project, _) => project,
+        }
+    }
+
+    fn key(self) -> String {
+        let machine = match self {
+            Self::Project(_) => "",
+            Self::Primary(_) => "primary",
+            Self::Copy(_, copy) => &copy.place.machine,
+            Self::Coming(_, machine) => machine,
+        };
+        format!("{} {machine}", self.project().id)
+    }
+}
+
+pub(super) fn spots(world: &World) -> Vec<Spot<'_>> {
+    let of_project = |project| spots_of(world, project);
+    world.projects.iter().flat_map(of_project).collect()
+}
+
+fn spots_of<'a>(world: &'a World, project: &'a ProjectInfo) -> Vec<Spot<'a>> {
+    let copies = project.copies.iter().map(|copy| Spot::Copy(project, copy));
+    let has_copy = |machine: &str| {
+        project
+            .copies
+            .iter()
+            .any(|copy| copy.place.machine == *machine)
+    };
+    let coming = world
+        .copies
+        .iter()
+        .filter(|((of, machine), state)| {
+            let is_over = matches!(state, TransferState::Copied { .. });
+            *of == project.id && !is_over && !has_copy(machine)
+        })
+        .map(|((_, machine), _)| Spot::Coming(project, machine));
+    [Spot::Project(project), Spot::Primary(project)]
+        .into_iter()
+        .chain(copies)
+        .chain(coming)
+        .collect()
+}
+
+/// Names every row, so that the selection stays on its row in another list.
+pub(super) fn keys(world: &World, tab: Tab) -> Vec<String> {
+    match tab {
+        Tab::Threads => ids(world.threads.iter().map(|thread| &thread.id)),
+        Tab::Projects => spots(world).into_iter().map(Spot::key).collect(),
+        Tab::Machines => ids(world.nodes.iter().map(|node| &node.id)),
+        Tab::Plugins => ids(world.plugins.entries.iter().map(|entry| &entry.path)),
+    }
+}
+
+fn ids<'a>(ids: impl Iterator<Item = &'a String>) -> Vec<String> {
+    ids.cloned().collect()
+}
+
+pub(super) fn rows(world: &World, tab: Tab, width: u16) -> Vec<Line<'static>> {
+    match tab {
+        Tab::Threads => {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH);
+            let now = now.map_or(0, |now| now.as_secs());
+            let threads = world.threads.iter();
+            threads
+                .map(|thread| thread_row(world, thread, now, width))
+                .collect()
+        }
+        Tab::Projects => spots(world)
+            .into_iter()
+            .map(|spot| spot_row(world, spot, width))
+            .collect(),
+        Tab::Machines => machine_rows(world, width),
+        Tab::Plugins => {
+            let entries = world.plugins.entries.iter();
+            entries.map(|entry| plugin_row(entry, width)).collect()
+        }
+    }
+}
+
+pub(super) fn is_moving(world: &World) -> bool {
+    world.threads.iter().any(|thread| {
+        let works = matches!(
+            thread.state,
+            ThreadState::Working | ThreadState::Copying { .. }
+        );
+        thread.online && works
+    })
+}
+
+/// How a thread is: a mark, words and their style.
+pub(super) fn state_of(thread: &ThreadInfo) -> (&'static str, String, Style) {
+    let t = theme::current();
+    match &thread.state {
+        _ if !thread.online => ("○", "offline".to_owned(), t.tool_dim),
+        ThreadState::Copying { bytes, total } => {
+            let text = format!("copying {}%", percent(*bytes, *total));
+            (spinner_str(animation_elapsed_ms()), text, t.active)
+        }
+        ThreadState::Resting => (" ", "resting".to_owned(), t.tool_dim),
+        ThreadState::Idle => ("●", "idle".to_owned(), t.tool_dim),
+        ThreadState::Working => (
+            spinner_str(animation_elapsed_ms()),
+            "working".to_owned(),
+            t.active,
+        ),
+        ThreadState::Waiting { on } => {
+            let text = match on {
+                Ask::Permission => "asks permission",
+                Ask::Question => "asks a question",
+            };
+            ("!", text.to_owned(), t.todo_in_progress)
+        }
+        ThreadState::Failed { reason } => ("✖", format!("failed: {reason}"), t.error),
+    }
+}
+
+fn age(seconds: u64) -> String {
+    match seconds {
+        ..MINUTE => "now".to_owned(),
+        MINUTE..HOUR => format!("{}m", seconds / MINUTE),
+        HOUR..DAY => format!("{}h", seconds / HOUR),
+        _ => format!("{}d", seconds / DAY),
+    }
+}
+
+fn thread_row(world: &World, thread: &ThreadInfo, now: u64, width: u16) -> Line<'static> {
+    let t = theme::current();
+    let (mark, state, style) = state_of(thread);
+    let (text, dim) = match thread.online {
+        true => (t.item, t.item_desc),
+        false => (t.tool_dim, t.tool_dim),
+    };
+    let title = match thread.title.trim() {
+        "" => UNTITLED,
+        title => title,
+    };
+    let project = thread.project.as_deref();
+    let project = project.map_or("", |id| {
+        world.project(id).map_or(id, |project| &project.name)
+    });
+    let machine = world.machine(&thread.machine);
+    let (names, states) = if width < WIDE { (12, 15) } else { (24, 30) };
+    row(
+        vec![
+            Cell::fixed(mark, style, 1),
+            Cell::rest(title, text),
+            Cell::fixed(project, dim, names),
+            Cell::fixed(machine, dim, names),
+            Cell::fixed(state, style, states),
+            Cell::fixed(age(now.saturating_sub(thread.updated_at)), dim, 4),
+        ],
+        width,
+    )
+}
+
+fn spot_row(world: &World, spot: Spot<'_>, width: u16) -> Line<'static> {
+    let t = theme::current();
+    let project = spot.project();
+    let gone = |machine: &str| project.missing.iter().any(|missing| missing == machine);
+    let news = |machine: &str| {
+        let key = (project.id.clone(), machine.to_owned());
+        world.copies.get(&key).and_then(transfer)
+    };
+    let place = |kind: &str, machine: &str, path: String, extra: String| {
+        let (state, style) = match news(machine) {
+            Some(news) => news,
+            None if gone(machine) => (MISSING.to_owned(), t.error),
+            None => (extra, t.tool_dim),
+        };
+        let states = if width < WIDE { 26 } else { 44 };
+        row(
+            vec![
+                Cell::fixed(format!("  {kind}"), t.item_desc, 9),
+                Cell::fixed(world.machine(machine), t.item, 12),
+                Cell::rest(path, t.item_desc),
+                Cell::fixed(state, style, states),
+            ],
+            width,
+        )
+    };
+    match spot {
+        Spot::Project(project) => row(
+            vec![
+                Cell::rest(project.name.clone(), t.bold),
+                Cell::fixed(project.id.clone(), t.tool_dim, 16),
+            ],
+            width,
+        ),
+        Spot::Primary(project) => {
+            let at = &project.primary;
+            place("primary", &at.machine, at.path.clone(), String::new())
+        }
+        Spot::Copy(_, copy) => {
+            let at = &copy.place;
+            let mut copied = format!("copied {}", date(copy.copied_at_ms));
+            if width >= WIDE {
+                copied = format!("{copied} from {}", world.machine(&copy.from));
+            }
+            place("copy", &at.machine, at.path.clone(), copied)
+        }
+        Spot::Coming(_, machine) => place("copy", machine, String::new(), String::new()),
+    }
+}
+
+fn machine_rows(world: &World, width: u16) -> Vec<Line<'static>> {
+    let t = theme::current();
+    world
+        .nodes
+        .iter()
+        .map(|node| {
+            let (state, style) = match (node.this, node.online) {
+                (true, _) => ("this machine", t.item_desc),
+                (_, true) => ("online", t.todo_completed),
+                (_, false) => ("offline", t.tool_dim),
+            };
+            let id = if width < WIDE {
+                node.id.get(..SHORT_ID).unwrap_or(&node.id)
+            } else {
+                &node.id
+            };
+            let id_width = if width < WIDE { SHORT_ID as u16 } else { 64 };
+            row(
+                vec![
+                    Cell::rest(node.name.clone(), t.item),
+                    Cell::fixed(state, style, 12),
+                    Cell::fixed(id, t.tool_dim, id_width),
+                ],
+                width,
+            )
+        })
+        .collect()
+}
+
+fn plugin_row(entry: &EntryInfo, width: u16) -> Line<'static> {
+    let t = theme::current();
+    let (state, style) = match entry.state {
+        EntryState::Disabled => ("disabled", t.tool_dim),
+        EntryState::Refused => ("refused", t.error),
+        EntryState::Inactive => ("inactive", t.tool_dim),
+        EntryState::Loading => ("loading", t.active),
+        EntryState::Active => ("active", t.todo_completed),
+        EntryState::Unloading => ("unloading", t.active),
+        EntryState::Failed => ("failed", t.error),
+        EntryState::Quarantined => ("stuck", t.error),
+    };
+    let about = match &entry.diagnostic {
+        Some(diagnostic) => (diagnostic.replace('\n', " "), t.error),
+        None => (entry.package.clone(), t.tool_dim),
+    };
+    let names = if width < WIDE { 18 } else { 32 };
+    row(
+        vec![
+            Cell::fixed(entry.path.clone(), t.item, names),
+            Cell::fixed(state, style, 9),
+            Cell::rest(about.0, about.1),
+        ],
+        width,
+    )
+}

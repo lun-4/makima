@@ -5,6 +5,8 @@
 //! Linux only: the tests find the workers of a TUI in `/proc`.
 #![cfg(target_os = "linux")]
 
+#[path = "support/programs.rs"]
+mod programs;
 #[path = "support/terminal.rs"]
 mod terminal;
 
@@ -122,6 +124,8 @@ impl Drop for Home {
             let log = self.path().join(".local/logs").join(APP_DIR).join(LOG_FILE);
             let log = fs::read_to_string(log).unwrap_or_default();
             eprintln!("the log has:\n{log}");
+        } else {
+            programs::assert_no_provider_cli(self.path());
         }
     }
 }
@@ -172,7 +176,7 @@ impl Home {
         command
             .current_dir(self.project())
             .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("PATH", programs::path())
             .env("TERM", "xterm-256color")
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", home.join(".config"))

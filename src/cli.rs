@@ -456,10 +456,10 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<DaemonAction>,
     },
-    /// Talk to this machine's ukai daemon
+    /// Open the threads of all your machines, through this machine's ukai daemon
     Ukai {
         #[command(subcommand)]
-        action: UkaiAction,
+        action: Option<UkaiAction>,
     },
     /// Manage the session store (makima.db)
     Storage {

@@ -37,6 +37,8 @@ fn subagent_input_hint(is_subagent: bool, despawned: bool) -> Option<Line<'stati
 }
 
 struct ViewLayout {
+    /// The row for [`App::banner`], above everything.
+    banner_area: Rect,
     msg_area: Rect,
     bottom_area: Rect,
     defer_hint_area: Rect,
@@ -63,6 +65,9 @@ impl App {
         let render_chat = self.resolve_render_chat();
 
         self.render_background(frame);
+        if let Some(banner) = &self.banner {
+            frame.render_widget(banner, layout.banner_area);
+        }
         self.render_messages(frame, &layout, render_chat);
         self.render_bottom_panel(frame, &layout);
         self.render_splits(frame, &layout);
@@ -139,6 +144,8 @@ impl App {
 
     fn compute_layout(&self, area: Rect, form_visible: bool) -> ViewLayout {
         let permission_open = self.permission_active();
+        let banner = Constraint::Length(u16::from(self.banner.is_some()));
+        let [banner_area, area] = Layout::vertical([banner, Constraint::Min(1)]).areas(area);
 
         // Carve the full-width bar rows first so the split carving below only
         // ever deals with the content region between them. A manually
@@ -231,6 +238,7 @@ impl App {
         let input_area = areas[areas.len() - 1];
 
         ViewLayout {
+            banner_area,
             msg_area,
             bottom_area,
             defer_hint_area,
@@ -627,7 +635,11 @@ impl App {
             });
         }
 
-        for area in [layout.bar_top_area, layout.bar_bottom_area] {
+        for area in [
+            layout.banner_area,
+            layout.bar_top_area,
+            layout.bar_bottom_area,
+        ] {
             if area.height > 0 {
                 self.zones.push_overlay(area);
             }

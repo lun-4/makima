@@ -68,6 +68,9 @@ impl EventLoop<'_> {
         req: SessionRequest,
         reply_tx: flume::Sender<UiReply>,
     ) {
+        let Some(req) = self.ask_daemon(req, &reply_tx) else {
+            return;
+        };
         if let Some(reply) = self.session_request(idx, req, &reply_tx) {
             let _ = reply_tx.send(reply);
         }

@@ -46,6 +46,7 @@ mod tests;
 mod toast_timers;
 mod ui_actions;
 mod views;
+mod visit;
 mod wake;
 
 use actions::WakeOperation;
@@ -60,6 +61,7 @@ use spawn::{Greeting, StartWorker, TabCtx};
 use startup::ShownNotices;
 use toast_timers::ToastTimers;
 use views::PublishedViews;
+pub(crate) use visit::{Leaving, Left, Link, OpenedThread, Visit};
 use wake::{InternalEvent, Wake};
 
 /// How long the worker gets to answer for the last input history and settings.
@@ -197,6 +199,8 @@ pub(crate) struct EventLoop<'t> {
     views: PublishedViews,
     shown_notices: ShownNotices,
     reloaded: Reloaded,
+    /// The one tab is a thread of a ukai daemon.
+    visit: Option<Visit>,
 }
 
 impl<'t> EventLoop<'t> {
@@ -220,11 +224,8 @@ impl<'t> EventLoop<'t> {
         } = start;
         let focused = focused.min(tabs.len().saturating_sub(1));
         let (_, ctx, _) = tabs.get(focused).ok_or_else(|| eyre!(NO_TABS_ERR))?;
-        #[cfg(test)]
-        let test_ctx = ctx.clone();
         startup::apply_config_theme(ctx.ui_config.theme.as_deref(), &mut warnings);
         let notifier = terminal::TerminalNotifier::new(ctx.ui_config.notifications);
-        let (internal_tx, internal_rx) = flume::unbounded();
 
         let (tabs, greetings): (Vec<_>, Vec<_>) = tabs
             .into_iter()
@@ -241,17 +242,42 @@ impl<'t> EventLoop<'t> {
         }
 
         let mut event_loop = Self {
-            terminal,
-            sessions: runtimes,
             focused,
             session_picker,
+            ..Self::with_tabs(
+                terminal,
+                runtimes,
+                notifier,
+                start_worker,
+                input(),
+                shown_notices,
+            )
+        };
+        event_loop.show_tabs();
+        Ok(event_loop)
+    }
+
+    fn with_tabs(
+        terminal: &'t mut DefaultTerminal,
+        sessions: Vec<SessionRuntime>,
+        notifier: Option<terminal::TerminalNotifier>,
+        start_worker: StartWorker,
+        input: InputReader,
+        shown_notices: ShownNotices,
+    ) -> Self {
+        let (internal_tx, internal_rx) = flume::unbounded();
+        Self {
+            terminal,
+            focused: 0,
+            session_picker: false,
             last_focused: None,
             terminal_focused: false,
             notifier,
             start_worker,
             #[cfg(test)]
-            ctx: test_ctx,
-            input: input(),
+            ctx: sessions[0].ctx.clone(),
+            sessions,
+            input,
             internal_tx,
             internal_rx,
             next_wake_source: 0,
@@ -259,14 +285,22 @@ impl<'t> EventLoop<'t> {
             views: PublishedViews::default(),
             shown_notices,
             reloaded: Reloaded::default(),
-        };
-        event_loop.publish_appearance();
-        event_loop.sync_plan_forms();
-        for runtime in &mut event_loop.sessions {
+            visit: None,
+        }
+    }
+
+    /// Before the first frame of whatever shows sessions.
+    pub(crate) fn prepare_theme() {
+        startup::apply_config_theme(None, &mut Vec::new());
+    }
+
+    fn show_tabs(&mut self) {
+        self.publish_appearance();
+        self.sync_plan_forms();
+        for runtime in &mut self.sessions {
             runtime.sync_hold();
             runtime.activate_deferred();
         }
-        Ok(event_loop)
     }
 
     fn focused_app(&mut self) -> &mut App {
@@ -289,12 +323,21 @@ impl<'t> EventLoop<'t> {
 
     pub(crate) fn run(mut self, initial_prompt: Option<String>) -> Result<ShutdownReport> {
         self.start(initial_prompt);
+        let result = self.run_until_exit();
+        // After a fatal error too, the worker saves every session, kills MCP
+        // process groups and drains the storage writer before the process
+        // exits.
+        let report = self.shutdown();
+        result.map(|()| report)
+    }
+
+    fn run_until_exit(&mut self) -> Result<()> {
         // The first frame always paints. After that only a poller, an event or
         // an animation tick owes another.
         let mut dirty = Dirty::YES;
         let mut motion = Dirty::NO;
         let mut paint_due: Option<Instant> = None;
-        let result = loop {
+        loop {
             self.sync_plan_forms();
             dirty |= self.tick();
             if self.sessions[self.focused].app.take_pending_bell() {
@@ -328,7 +371,9 @@ impl<'t> EventLoop<'t> {
             if let Some(i) = self.sessions.iter().position(|rt| {
                 rt.app.exit_request != ExitRequest::None && !rt.notifications.waiting_for_drain()
             }) {
-                if self.sessions[i].app.exit_request == ExitRequest::Reload && !self.start_reload(i)
+                if self.visit.is_none()
+                    && self.sessions[i].app.exit_request == ExitRequest::Reload
+                    && !self.start_reload(i)
                 {
                     dirty = Dirty::YES;
                     continue;
@@ -371,12 +416,7 @@ impl<'t> EventLoop<'t> {
                 // paint to clear itself off the screen.
                 None => motion |= Dirty::from(paint_due.is_some_and(|due| Instant::now() >= due)),
             }
-        };
-        // After a fatal error too, the worker saves every session, kills MCP
-        // process groups and drains the storage writer before the process
-        // exits.
-        let report = self.shutdown();
-        result.map(|()| report)
+        }
     }
 
     /// Publishes the views and answers whether the focused session owes a
@@ -491,7 +531,11 @@ impl<'t> EventLoop<'t> {
             // The loop reads the projection and the views before it draws.
             Wake::Changed(_) => {}
             Wake::Command(i, event) => self.handle_command(i, event),
-            Wake::Resumed(i) => self.sessions[i].app.redraw_session(),
+            Wake::Resumed(i) => {
+                let app = &mut self.sessions[i].app;
+                app.redraw_session();
+                app.join_run();
+            }
             Wake::Internal(event) => self.handle_internal(event),
         }
         Ok(())
@@ -521,6 +565,7 @@ impl<'t> EventLoop<'t> {
                 kind,
                 result,
             } => self.handle_session_op(runtime, kind, result),
+            InternalEvent::Leave(to) => self.leave(to),
             InternalEvent::StorageFlash(message) => {
                 self.focused_app().notify(Notice::error(message))
             }
@@ -532,7 +577,7 @@ impl<'t> EventLoop<'t> {
     /// still drain their floats, or a plugin writing to a window nobody is
     /// looking at would lose the output.
     fn tick(&mut self) -> Dirty {
-        let mut dirty = Dirty::NO;
+        let mut dirty = self.follow_visit();
         let now = Instant::now();
         let mut login_actions: Vec<(usize, Vec<Action>)> = Vec::new();
         for (i, rt) in self.sessions.iter_mut().enumerate() {
@@ -558,6 +603,7 @@ impl<'t> EventLoop<'t> {
         let rt = &mut self.sessions[idx];
         rt.app.adopt_actor_presentation(&envelope);
         let current = is_current_top_level(rt.app.run_id, &envelope);
+        let completes = current && matches!(envelope.event, AgentEvent::TurnComplete(_));
         match &envelope.event {
             AgentEvent::QueueSettled => {
                 if current {
@@ -582,6 +628,9 @@ impl<'t> EventLoop<'t> {
             _ => {}
         }
         let actions = self.sessions[idx].app.update(Msg::Agent(envelope));
+        if completes {
+            self.sessions[idx].app.complete_partly_seen();
+        }
         self.dispatch(idx, actions);
         if self.sessions[idx].app.take_pending_bell() {
             terminal::ring_bell();

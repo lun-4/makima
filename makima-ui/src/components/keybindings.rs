@@ -169,6 +169,13 @@ pub mod key {
         modifiers: KeyModifiers::ALT,
         label: "Alt+H",
     };
+    /// From a thread of a ukai daemon, which goes on. `QUIT` would first cancel
+    /// what it does.
+    pub const LEAVE_THREAD: Bind = Bind {
+        code: KeyCode::Char('q'),
+        modifiers: KeyModifiers::ALT,
+        label: "Alt+Q",
+    };
     pub const DEFER_INPUT: Bind = Bind {
         code: KeyCode::Char('m'),
         modifiers: KeyModifiers::ALT,

@@ -221,6 +221,7 @@ impl SessionRuntime {
         if restores {
             self.app.restore_resumed_session();
         }
+        self.app.join_run();
         for warning in mem::take(&mut self.warnings) {
             self.app.notify(Notice::warn(warning));
         }

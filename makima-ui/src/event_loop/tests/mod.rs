@@ -682,6 +682,7 @@ fn event_loop_on<'t>(
         views: PublishedViews::default(),
         shown_notices: ShownNotices::default(),
         reloaded: Reloaded::default(),
+        visit: None,
     }
 }
 

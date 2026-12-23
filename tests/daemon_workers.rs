@@ -11,6 +11,8 @@
 mod fleet;
 #[path = "daemon_workers/plugins.rs"]
 mod plugins;
+#[path = "support/programs.rs"]
+mod programs;
 #[path = "daemon_workers/rc.rs"]
 mod rc;
 #[path = "support/terminal.rs"]
@@ -20,7 +22,10 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::mem;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr as UnixAddr, UnixListener};
 use std::path::PathBuf;
 use std::process::{self, Child, Command, Stdio};
 use std::sync::Arc;
@@ -72,7 +77,8 @@ const STARTED: &str = "thread started: ";
 const READY: &str = "the daemon is ready";
 const HANG_GUARD: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(10);
-const OFTEN: Duration = Duration::from_millis(5);
+/// How soon a daemon notices something. Each look reads files and its database.
+const OFTEN: Duration = Duration::from_millis(50);
 /// A dial to a node that is gone hangs for 15 seconds, so more of them would pile up.
 const REDIAL: Duration = Duration::from_millis(100);
 const NEVER: Duration = Duration::from_secs(3600);
@@ -207,6 +213,17 @@ fn serve(mut stream: TcpStream, started: &flume::Sender<Turn>) {
     }
 }
 
+/// Keeps `port` from the other tests until this process ends. It is free while a daemon restarts, and
+/// even another test that only tries it would then be in the way.
+fn reserve(port: u16) -> bool {
+    let name = UnixAddr::from_abstract_name(format!("makima-test-port-{port}")).unwrap();
+    let Ok(reservation) = UnixListener::bind_addr(&name) else {
+        return false;
+    };
+    mem::forget(reservation);
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+}
+
 /// Where one makima keeps everything, and the port of its store. A daemon that
 /// comes back has the same one, so an old worker could reach it.
 #[derive(Clone)]
@@ -221,7 +238,7 @@ impl Place {
             (process::id() % u32::from(PORTS / HOMES_PER_TEST)) as u16 * HOMES_PER_TEST + home;
         let port = (0..PORTS)
             .map(|next| FIRST_PORT + (first + next) % PORTS)
-            .find(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok());
+            .find(|port| reserve(*port));
         Self(root, port.unwrap())
     }
 
@@ -262,6 +279,7 @@ impl Place {
             ("XDG_STATE_HOME", at(".local/state")),
             ("XDG_DATA_HOME", at(".local/share")),
             ("XDG_CACHE_HOME", at(".cache")),
+            ("PATH", programs::path().into_string().unwrap()),
             ("no_proxy", "127.0.0.1,localhost".to_owned()),
             (API_KEY_ENV, "test".to_owned()),
         ]
@@ -298,6 +316,8 @@ impl Drop for Home {
             let log = self.place.0.join(".local/logs").join(APP_DIR);
             let log = fs::read_to_string(log.join(LOG_FILE)).unwrap_or_default();
             eprintln!("the log has:\n{log}");
+        } else {
+            programs::assert_no_provider_cli(&self.place.0);
         }
     }
 }
@@ -339,7 +359,6 @@ impl Home {
         command
             .current_dir(self.place.project())
             .env_clear()
-            .env("PATH", env::var_os("PATH").unwrap_or_default())
             .envs(self.place.env());
         command
     }
@@ -999,7 +1018,9 @@ fn a_turn_goes_on_after_an_orderly_restart() {
     assert_eq!(home.place.lease(&resting), None);
 
     let host = Host::start(&home.place);
-    home.provider.next_turn().finish(ANSWER);
+    let turn = home.provider.next_turn();
+    host.wait_working(&session);
+    turn.finish(ANSWER);
     host.wait_idle(&session);
     assert_eq!(host.info(&resting).state, ThreadState::Resting);
     host.stop();

@@ -51,6 +51,7 @@ const SMALL_FRAME: usize = 1 << 10;
 const SMALL_QUEUE: usize = 4 << 20;
 const BIG_NOTICE: usize = 1 << 20;
 const SHORT: Duration = Duration::from_millis(200);
+const CLOSED: &str = "nobody is at the other end";
 const STILL_OPEN: &str = "the worker keeps the connection";
 
 /// A host that does nothing by itself, behind a socket.
@@ -270,6 +271,55 @@ impl Cable {
             token: worker.token.clone(),
         };
         Frontend::connect(address, name, None).unwrap()
+    }
+}
+
+/// Leads through a cable, and keeps what its client says of it.
+struct Tunnel {
+    address: WorkerAddress,
+    told: Mutex<Vec<Option<String>>>,
+}
+
+impl Tunnel {
+    fn through(cable: &Cable, worker: &WorkerAddress) -> Arc<Self> {
+        Arc::new(Self {
+            address: WorkerAddress {
+                port: cable.port,
+                token: worker.token.clone(),
+            },
+            told: Mutex::default(),
+        })
+    }
+
+    fn wait_told(&self, lost: bool) {
+        poll_until("the client to tell of its passage", || {
+            let told = self.told.lock_unpoisoned();
+            told.last()
+                .is_some_and(|last| last.is_some() == lost)
+                .then_some(())
+        });
+    }
+}
+
+impl Passage for Tunnel {
+    fn open(&self) -> Result<(BufReader<TcpStream>, TcpStream), String> {
+        let told = |error: io::Error| error.to_string();
+        let mut stream =
+            TcpStream::connect((Ipv4Addr::LOCALHOST, self.address.port)).map_err(told)?;
+        // The hello may get lost too.
+        stream.set_read_timeout(Some(SHORT)).map_err(told)?;
+        let mut lines = BufReader::new(stream.try_clone().map_err(told)?);
+        let hello = hello(&self.address.token.0, PROTOCOL_VERSION) + "\n";
+        stream.write_all(hello.as_bytes()).map_err(told)?;
+        let mut answer = String::new();
+        if lines.read_line(&mut answer).map_err(told)? == 0 {
+            return Err(CLOSED.into());
+        }
+        Ok((lines, stream))
+    }
+
+    fn lost(&self, reason: Option<&str>) {
+        self.told.lock_unpoisoned().push(reason.map(str::to_owned));
     }
 }
 
@@ -701,6 +751,67 @@ fn a_client_that_comes_back_mid_turn_has_every_record_once() {
     let shown = client.projection().unwrap();
     assert_eq!(shown.context_events(), live.context_events());
     assert_eq!(shown.fold().unwrap(), live.fold().unwrap());
+}
+
+/// A daemon may be away for hours. Nobody waits for it meanwhile, and what was
+/// missed comes once it is back.
+#[test]
+fn a_frontend_never_gives_up_on_a_passage_and_waits_for_nothing_meanwhile() {
+    let sessions = Sessions::new();
+    let address = sessions.served.address();
+    let cable = Cable::to(address.port);
+    let tunnel = Tunnel::through(&cable, &address);
+    let phone = Frontend::through(Arc::clone(&tunnel) as _).unwrap();
+    let id = sessions.open(&phone);
+    let client = follow(&phone, &id.to_string());
+    let root = client.projection().unwrap().root_agent_id().unwrap();
+    sessions.post(id, "before");
+    client.sync().recv_timeout(HANG_GUARD).unwrap();
+
+    cable.cut();
+    tunnel.wait_told(true);
+    let told = |tunnel: &Tunnel| tunnel.told.lock_unpoisoned().len();
+    let attempts = told(&tunnel);
+    let asking = client.clone();
+    let prompted = block_on_bounded(smol::unblock(move || asking.prompt(prompt(root))));
+    assert!(prompted.is_err());
+    assert!(client.sync().recv_timeout(HANG_GUARD).is_err());
+    let refused = block_on_bounded(phone.port().list_sessions(true));
+    assert!(refused.is_err());
+    sessions.post(id, "meanwhile");
+    poll_until("another attempt", || {
+        (told(&tunnel) > attempts).then_some(())
+    });
+    assert!(!phone.port().is_disconnected());
+
+    cable.plug_in();
+    tunnel.wait_told(false);
+    client.sync().recv_timeout(HANG_GUARD).unwrap();
+    assert_eq!(posts(&client), ["before", "meanwhile"]);
+}
+
+/// The network may not tell for a while that the other end is gone.
+#[test]
+fn a_passage_that_falls_silent_counts_as_lost() {
+    let sessions = Sessions::new();
+    let address = sessions.served.address();
+    let cable = Cable::to(address.port);
+    let tunnel = Tunnel::through(&cable, &address);
+    let limits = WireLimits {
+        silence: SHORT * 5,
+        ..WireLimits::default()
+    };
+    let phone = Frontend::through_within(Arc::clone(&tunnel) as _, limits).unwrap();
+    let id = sessions.open(&phone);
+    let client = follow(&phone, &id.to_string());
+
+    cable.lose();
+    assert!(client.sync().recv_timeout(HANG_GUARD).is_err());
+    tunnel.wait_told(true);
+    // Whatever the client says on a new connection gets through again.
+    *cable.losing.lock_unpoisoned() = None;
+    tunnel.wait_told(false);
+    client.sync().recv_timeout(HANG_GUARD).unwrap();
 }
 
 /// The call that lets the agents run may be lost with the connection.

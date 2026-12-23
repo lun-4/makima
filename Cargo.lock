@@ -4339,6 +4339,8 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "ukai-client",
+ "ukai-protocol",
  "unicode-width",
  "wait-timeout",
  "windows-sys 0.61.2",
@@ -8649,6 +8651,7 @@ dependencies = [
  "makima-store-remote",
  "serde",
  "serde_json",
+ "test-case",
  "thiserror 2.0.20",
  "ukai-protocol",
 ]

@@ -19,9 +19,12 @@ use makima_agent::mcp::{TOOL_SEARCH_TOOL_NAME, internal_tool_name};
 use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
 use makima_config::project::ProjectConfig;
-use makima_config::{Config, PermissionsConfig, is_valid_server_name, load_permissions};
+use makima_config::{
+    Config, PermissionsConfig, StorageConfig, is_valid_server_name, load_permissions,
+};
 use makima_lua::{PluginError, PluginHost};
 use makima_storage::StateDir;
+use makima_ui::UkaiParams;
 use tracing::warn;
 
 use crate::cli::{
@@ -269,7 +272,15 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
                 projects_dir,
             )?;
         }
-        Some(Command::Ukai { action }) => {
+        Some(Command::Ukai { action: None }) => {
+            let state = select_store(&cli)?;
+            logging::init(&StorageConfig::default());
+            let cwd = startup_cwd()?;
+            makima_ui::run_ukai(UkaiParams { state, cwd }).context("run the ukai TUI")?;
+        }
+        Some(Command::Ukai {
+            action: Some(action),
+        }) => {
             let storage = StateDir::resolve().context("resolve state directory")?;
             ukai::run(
                 action,

@@ -84,8 +84,8 @@ use link::{Connection, Peer};
 pub use port::LuaPort;
 pub use session::{CapabilitiesAnswer, LoginTalk, RewindOffer, SessionClient, SessionNews};
 pub use session_call::{ApprovalNews, CommandEvent, Prompt};
-pub use socket::WorkerAddress;
-use socket::{Dialer, WireLimits, WorkerServer};
+use socket::{Dialer, Way, WireLimits, WorkerServer};
+pub use socket::{Passage, WorkerAddress};
 pub use splash::SplashFeed;
 pub use surface::{McpReader, Surfaces};
 use surface::{ModePush, Pushed, pushed, pushed_by_host};
@@ -218,12 +218,35 @@ impl Frontend {
         name: &str,
         gone: Option<flume::Receiver<Infallible>>,
     ) -> io::Result<Self> {
-        let dialer = Dialer {
-            address,
-            name: name.to_owned(),
+        Self::reach(Dialer {
+            way: Way::Address {
+                address,
+                name: name.to_owned(),
+            },
             limits: WireLimits::default(),
             gone,
-        };
+        })
+    }
+
+    /// Like [`Self::connect`], through {passage}. This frontend never gives the
+    /// worker up: while the passage is closed, every call that wants an answer
+    /// fails at once.
+    pub fn through(passage: Arc<dyn Passage>) -> io::Result<Self> {
+        Self::through_within(passage, WireLimits::default())
+    }
+
+    pub(crate) fn through_within(
+        passage: Arc<dyn Passage>,
+        limits: WireLimits,
+    ) -> io::Result<Self> {
+        Self::reach(Dialer {
+            way: Way::Passage(passage),
+            limits,
+            gone: None,
+        })
+    }
+
+    fn reach(dialer: Dialer) -> io::Result<Self> {
         let worker = smol::block_on(dialer.dial()).map_err(io::Error::other)?;
         let (entered, ready) = Entrance::new();
         thread::Builder::new()

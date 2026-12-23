@@ -1,6 +1,7 @@
 //! Terminal input on a dedicated thread so the event loop can wait for input,
 //! plugin UI actions, and agent events together.
 
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -20,10 +21,16 @@ enum Ctl {
 
 /// Reads crossterm events on its own thread and forwards them to a channel.
 /// On a read error the thread exits and the channel disconnects, which the
-/// event loop treats as fatal. Dropping the reader joins the thread so no
-/// input is consumed after the UI hands the terminal back.
+/// event loop treats as fatal. Clones share the thread. Dropping the last one
+/// joins it so no input is consumed after the UI hands the terminal back.
+#[derive(Clone)]
 pub(crate) struct InputReader {
     rx: flume::Receiver<Event>,
+    ctl_tx: flume::Sender<Ctl>,
+    _thread: Option<Arc<ReaderThread>>,
+}
+
+struct ReaderThread {
     ctl_tx: flume::Sender<Ctl>,
     join: Option<JoinHandle<()>>,
 }
@@ -39,7 +46,7 @@ impl InputReader {
         Self {
             rx,
             ctl_tx: flume::unbounded().0,
-            join: None,
+            _thread: None,
         }
     }
 
@@ -50,10 +57,14 @@ impl InputReader {
             .name("input-reader".into())
             .spawn(move || read_loop(&tx, &ctl_rx))
             .expect("failed to spawn input reader thread");
+        let thread = ReaderThread {
+            ctl_tx: ctl_tx.clone(),
+            join: Some(join),
+        };
         Self {
             rx,
             ctl_tx,
-            join: Some(join),
+            _thread: Some(Arc::new(thread)),
         }
     }
 
@@ -74,7 +85,7 @@ impl InputReader {
     }
 }
 
-impl Drop for InputReader {
+impl Drop for ReaderThread {
     fn drop(&mut self) {
         let _ = self.ctl_tx.send(Ctl::Stop);
         if let Some(join) = self.join.take()

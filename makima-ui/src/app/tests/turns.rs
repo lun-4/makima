@@ -823,3 +823,19 @@ fn stale_terminal_does_not_change_cancelled_turn_projection(event: AgentEvent) {
     assert!(Arc::ptr_eq(&before, &app.session_projection()));
     assert_eq!(before.root_history().unwrap().messages.len(), 2);
 }
+
+/// The projection has the message once it is whole, so its beginning may not
+/// stay behind when everything is drawn anew.
+#[test]
+fn text_that_streamed_in_before_a_redraw_does_not_come_again() {
+    const BEGINNING: &str = "cut off in the middle";
+    let mut app = streaming_app();
+    app.update(agent_msg(AgentEvent::TextDelta {
+        text: BEGINNING.into(),
+    }));
+    app.redraw_session();
+    let chat = app.main_chat();
+    chat.flush();
+    let mut shown = (0..chat.message_count()).filter_map(|index| chat.message_at(index));
+    assert!(!shown.any(|message| message.text.contains(BEGINNING)));
+}

@@ -50,6 +50,8 @@ const BROWSER_NOTICE: &str = "";
 const BUNDLED_KEY: &str = "zk-bundled-login-key";
 const MASKED_KEY: &str = "key: zk-b...-key, coding";
 const PLAN_PROVIDER_KEY_ENV: &str = "ZHIPU_API_KEY";
+/// Keeps the real Claude Code of whoever runs the tests out of them.
+const NO_CLAUDE_CODE: &str = "[claude-agent]\ncommand = \"/nowhere/claude\"\n";
 const PLAN_LOGIN_URL: &str = "https://z.ai/manage-apikey/apikey-list";
 const LOCAL_MODEL: &str = "llama-cpp/local-model";
 const LOCAL_HOST_ENV: &str = "LLAMA_CPP_HOST";
@@ -139,6 +141,12 @@ impl Fixture {
 
     fn with_plugin(plugin: &str, source: &str) -> Self {
         Self::with_plugin_state(plugin, source, TempDir::new().unwrap())
+    }
+
+    fn bundled() -> Self {
+        let state = TempDir::new().unwrap();
+        fs::write(state.path().join(PROVIDERS_FILE), NO_CLAUDE_CODE).unwrap();
+        Self::with_plugin_state(BUNDLED_PLUGIN, BUNDLED_SOURCE, state)
     }
 
     fn with_plugin_state(plugin: &str, source: &str, state: TempDir) -> Self {
@@ -326,7 +334,7 @@ fn default_auth_status_and_logout_use_credentials_file() {
 
 #[test]
 fn bundled_providers_keep_auto_detect_order() {
-    let fixture = Fixture::with_plugin(BUNDLED_PLUGIN, BUNDLED_SOURCE);
+    let fixture = Fixture::bundled();
     let ids: Vec<_> = fixture.states().into_iter().map(|(id, ..)| id).collect();
     assert_eq!(ids[..AUTO_DETECT_ORDER.len()], *AUTO_DETECT_ORDER);
 }
@@ -428,7 +436,7 @@ fn bundled_provider_logs_in_with_its_plan() {
     // SAFETY: nextest runs each test in its own process, so no other thread
     // reads the environment. A shared-process runner (`cargo test`) would race.
     unsafe { std::env::remove_var(PLAN_PROVIDER_KEY_ENV) };
-    let fixture = Fixture::with_plugin(BUNDLED_PLUGIN, BUNDLED_SOURCE);
+    let fixture = Fixture::bundled();
     let (answers, answers_rx) = scripted(&[PLAN, BROWSER_NOTICE, BUNDLED_KEY]);
 
     let (asked, login) = fixture.start_login(PLAN_PROVIDER, answers_rx);

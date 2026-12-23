@@ -1,0 +1,315 @@
+//! The ukai TUI in a real terminal, with threads on this machine and another
+//! one.
+
+use super::super::rc::{ENTER, INTERRUPT};
+use super::super::terminal::Tui;
+use super::*;
+
+const TAB: &[u8] = b"\t";
+const DOWN: &[u8] = b"\x1b[B";
+const LEAVE: &[u8] = b"\x1bq";
+/// On the row above a thread, while it is connected.
+const BACK: &str = "Alt+Q";
+const NOT_CONNECTED: &str = "not connected";
+const PERMISSION_TITLE: &str = " Permission Required ";
+/// Only below the list of threads.
+const LIST: &str = " delete";
+
+/// The TUI of {machine}, started in its project folder.
+fn open(machine: &Machine) -> Tui {
+    let mut command = machine.home.command();
+    command.env("TERM", "xterm-256color").arg("ukai");
+    Tui::open(command)
+}
+
+fn quit(mut tui: Tui) {
+    tui.wait_for_text(LIST);
+    tui.type_keys(b"q");
+    assert!(tui.wait().success());
+}
+
+/// Lists the threads of two machines and uses one on the other: replay, a
+/// message, permission, another client that answers, and a link that breaks.
+#[test]
+fn pm_tui_remote() {
+    let (mut desk, mut laptop) = pair();
+    let mut new = on(&desk.node);
+    new.prompt = Some(PROMPT.to_owned());
+    let id = laptop.start(new).unwrap().thread;
+    let turn = desk.home.provider.next_turn();
+    let mut tui = open(&laptop);
+    tui.wait_for_text(PROMPT);
+    tui.wait_for_text("working");
+    tui.type_keys(ENTER);
+    tui.wait_for_text(BACK);
+    turn.finish(ANSWER);
+    tui.wait_for_text(ANSWER);
+
+    tui.type_keys(b"and now?");
+    tui.type_keys(ENTER);
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains("and now?"));
+    turn.call("bash", &json!({ "command": "true" }));
+    tui.wait_for_text(PERMISSION_TITLE);
+    tui.type_keys(b"y");
+    let turn = desk.home.provider.next_turn();
+    turn.call("bash", &json!({ "command": "echo again" }));
+    tui.wait_for_text(PERMISSION_TITLE);
+    let mut near = desk.follow(&desk.node, &id, "desk");
+    let (asked, params) = near.wait_method(PERMISSION);
+    near.thread.answer(asked.unwrap(), &allow(&params)).unwrap();
+    tui.wait_for_text("answered on desk");
+    let turn = desk.home.provider.next_turn();
+
+    desk.host.daemon.set_reachable(false);
+    tui.wait_for_text(NOT_CONNECTED);
+    turn.finish("said meanwhile");
+    desk.host.wait_idle(&id);
+    desk.host.daemon.set_reachable(true);
+    tui.wait_for_text("said meanwhile");
+    tui.wait_for_text(BACK);
+
+    // Leaving stops nothing, also in the middle of a turn.
+    tui.type_keys(b"one more");
+    tui.type_keys(ENTER);
+    let turn = desk.home.provider.next_turn();
+    tui.type_keys(LEAVE);
+    tui.wait_for_text(LIST);
+    turn.finish("the end");
+    near.wait_record("the end");
+    drop(near);
+    quit(tui);
+    assert_eq!(desk.threads().len(), 1);
+    desk.stop();
+    laptop.stop();
+}
+
+/// The question goes to every client, and its form is the one of the makima TUI.
+#[test]
+fn a_question_is_answered_in_the_tui() {
+    let mut desk = Machine::new();
+    let new = New {
+        prompt: Some(PROMPT.to_owned()),
+        ..New::default()
+    };
+    desk.start(new).unwrap();
+    let mut tui = open(&desk);
+    tui.wait_for_text(PROMPT);
+    tui.type_keys(ENTER);
+    tui.wait_for_text(BACK);
+    let turn = desk.home.provider.next_turn();
+    turn.call("question", &a_question());
+    tui.wait_for_text(QUESTION_TEXT);
+    tui.type_keys(ENTER);
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains("left"));
+    turn.finish(ANSWER);
+    tui.wait_for_text(ANSWER);
+    tui.type_keys(LEAVE);
+    quit(tui);
+    desk.stop();
+}
+
+/// The form asks the daemon where a message goes, and shows it.
+#[test]
+fn routing() {
+    let (mut desk, mut laptop) = pair();
+    desk.add_project("app");
+    laptop.wait_for("the project", |laptop| {
+        (!laptop.projects().is_empty()).then_some(())
+    });
+    let mut tui = open(&laptop);
+    tui.wait_for_text(LIST);
+    tui.type_keys(b"n");
+    tui.wait_for_text("no project, an empty folder");
+    tui.type_keys(b"look at @project:app this");
+    tui.wait_for_text("primary");
+    tui.type_keys(ENTER);
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains("look at this") && !turn.request.contains("@project"));
+    turn.finish(ANSWER);
+    // The thread opens by itself, and says for good where it is.
+    tui.wait_for_text(ANSWER);
+    tui.wait_for_text("app on");
+    tui.type_keys(LEAVE);
+
+    // The other machine of the two gets a copy first.
+    tui.wait_for_text(LIST);
+    tui.type_keys(b"n");
+    tui.type_keys(b"@project:app run it here");
+    tui.wait_for_text("primary");
+    tui.type_keys(TAB);
+    tui.type_keys(TAB);
+    tui.type_keys(ENTER);
+    let nodes: Vec<NodeInfo> = laptop.ask(&Request::ListNodes {});
+    let here = nodes.iter().position(|node| node.this).unwrap();
+    for _ in 0..here {
+        tui.type_keys(DOWN);
+    }
+    tui.type_keys(ENTER);
+    tui.wait_for_text("will copy");
+    tui.type_keys(ENTER);
+    let turn = laptop.home.provider.next_turn();
+    assert!(turn.request.contains("run it here"));
+    turn.finish(ANSWER);
+    tui.wait_for_text(ANSWER);
+    tui.type_keys(LEAVE);
+    quit(tui);
+    assert_eq!(laptop.projects()[0].copies.len(), 1);
+    desk.stop();
+    laptop.stop();
+}
+
+/// Started in a folder that nobody knows, it offers to add it.
+#[test]
+fn project_lifecycle() {
+    let mut desk = Machine::new();
+    fs::write(desk.home.place.project().join("file"), "").unwrap();
+    let mut tui = open(&desk);
+    tui.wait_for_text("is not a project yet");
+    tui.type_keys(b"a");
+    let added = desk.wait_for("the project", |desk| desk.projects().pop());
+    assert_eq!(
+        Path::new(&added.primary.path),
+        desk.home.place.project().as_path()
+    );
+    tui.type_keys(b"2");
+    tui.wait_for_text(&added.id);
+    let moved = desk.home.place.0.join("moved");
+    fs::rename(desk.home.place.project(), &moved).unwrap();
+    tui.wait_for_text("its folder is gone");
+    tui.type_keys(b"l");
+    tui.wait_for_text("Its new folder there");
+    // To the start of the line, and delete to its end.
+    tui.type_keys(b"\x01\x0b");
+    tui.type_keys(moved.to_str().unwrap().as_bytes());
+    tui.type_keys(ENTER);
+    desk.wait_for("the new folder", |desk| {
+        (desk.projects()[0].primary.path == *moved.to_str().unwrap()).then_some(())
+    });
+    tui.type_keys(b"x");
+    tui.wait_for_text("Every folder stays where it is, on all machines.");
+    tui.type_keys(ENTER);
+    desk.wait_for("the project to go", |desk| {
+        desk.projects().is_empty().then_some(())
+    });
+    assert!(moved.join("file").exists());
+    tui.type_keys(b"1");
+    quit(tui);
+    desk.stop();
+}
+
+const PLUGIN: &str = r#"
+makima.setup({ always_yolo = true })
+makima.api.register_command({
+  name = "board", tui_only = true, description = "Opens a window",
+  handler = function(_, ctx)
+    local buf = makima.ui.buf()
+    buf:line("a window of the worker")
+    local win = makima.ui.open_win(buf, { title = " Board ", width = 40, height = 6 })
+    while true do
+      local ev = win:recv()
+      if not ev or ev.type == "close" then return end
+      if ev.type == "key" then
+        if ev.key == "q" then win:close() break end
+        buf:set_lines({ "it got " .. ev.key })
+      end
+    end
+    local picked = makima.ui.open_list_picker({ "alpha", "beta" }, { title = "Choose one" })
+    assert(makima.ui.post(ctx, "picked number " .. picked.index))
+  end,
+})
+"#;
+
+/// What the thread's worker draws and asks on the other machine works here.
+#[test]
+fn ui_bridge() {
+    let (desk, mut laptop) = pair();
+    desk.home.set_init(PLUGIN);
+    let mut new = on(&desk.node);
+    new.prompt = Some(PROMPT.to_owned());
+    let started = laptop.start(new).unwrap();
+    let info = laptop.wait_for("the thread", |laptop| laptop.thread(&started.thread));
+    fs::write(Path::new(&info.cwd).join("needle-in-there"), "").unwrap();
+    let mut tui = open(&laptop);
+    tui.wait_for_text(PROMPT);
+    tui.type_keys(ENTER);
+    tui.wait_for_text(BACK);
+    desk.home
+        .provider
+        .next_turn()
+        .call("bash", &json!({ "command": "echo printed there" }));
+    desk.home.provider.next_turn().finish(ANSWER);
+    tui.wait_for_text(ANSWER);
+    tui.wait_for_text("printed there");
+
+    tui.type_keys(b"/board");
+    tui.type_keys(ENTER);
+    tui.wait_for_text("a window of the worker");
+    tui.type_keys(b"k");
+    tui.wait_for_text("it got k");
+    tui.type_keys(b"q");
+    tui.wait_for_text("Choose one");
+    tui.type_keys(DOWN);
+    tui.type_keys(ENTER);
+    tui.wait_for_text("picked number 2");
+
+    // Files are those of the other machine.
+    tui.type_keys(b"@need");
+    // What was typed of it is drawn in another style.
+    tui.wait_for_text("le-in-there");
+    tui.type_keys(LEAVE);
+    quit(tui);
+    desk.stop();
+    laptop.stop();
+}
+
+/// The daemon goes and comes back under the list and under a thread.
+#[test]
+fn a_daemon_that_is_gone_is_said_and_found_again() {
+    let mut desk = Machine::new();
+    let home = desk.home.place.clone();
+    let new = New {
+        prompt: Some(PROMPT.to_owned()),
+        ..New::default()
+    };
+    let id = desk.start(new).unwrap().thread;
+    desk.home.provider.next_turn().finish(ANSWER);
+    desk.host.wait_idle(&id);
+    let mut tui = open(&desk);
+    tui.wait_for_text(PROMPT);
+    let Machine {
+        home: kept,
+        host,
+        cli,
+        ..
+    } = desk;
+    drop(cli);
+    host.stop();
+    tui.wait_for_text("The daemon of this machine is gone");
+    let host = Host::start(&home);
+    tui.wait_for_text(PROMPT);
+    tui.type_keys(ENTER);
+    tui.wait_for_text(ANSWER);
+    host.stop();
+    tui.wait_for_text(NOT_CONNECTED);
+    tui.wait_for_text(ANSWER);
+    let host = Host::start(&home);
+    tui.wait_for_text(BACK);
+    // Nothing runs that this would cancel first.
+    tui.type_keys(INTERRUPT);
+    quit(tui);
+    host.stop();
+    drop(kept);
+}
+
+#[test]
+fn without_a_daemon_the_tui_says_how_to_start_one() {
+    let home = Home::new();
+    let mut command = home.command();
+    command.env("TERM", "xterm-256color").arg("ukai");
+    let mut tui = Tui::open(command);
+    tui.wait_for_text("No daemon to talk to");
+    tui.type_keys(b"q");
+    assert!(tui.wait().success());
+}

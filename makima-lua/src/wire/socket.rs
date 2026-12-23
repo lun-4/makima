@@ -4,12 +4,12 @@
 
 use std::convert::Infallible;
 use std::io;
-use std::net::{Ipv4Addr, TcpListener as StdListener};
+use std::net::{Ipv4Addr, TcpListener as StdListener, TcpStream as StdStream};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_lite::future::{or, pending};
-use futures_lite::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
+use futures_lite::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader, Cursor};
 use futures_lite::{AsyncReadExt, AsyncWriteExt};
 use makima_protocol::hello::{
     ClientId, HelloParams, HelloRefusal, HelloResult, MAX_HELLO_BYTES, PROTOCOL_VERSION,
@@ -47,6 +47,11 @@ pub struct WireLimits {
     /// A peer that takes nothing for so long, while something waits for it,
     /// is dropped.
     pub stall_timeout: Duration,
+    /// How long a worker behind a [`Passage`] may say nothing while an answer is
+    /// due. Then it is asked for a sign of life, and after the same time again
+    /// the connection counts as lost: the network may take far longer to
+    /// notice, and the frontend waits meanwhile.
+    pub silence: Duration,
     /// How long a connection that ends waits for the peer to hang up too.
     pub linger: Duration,
     /// Connections that did not say hello yet. Past that a new one is closed
@@ -61,6 +66,7 @@ impl Default for WireLimits {
             queue_bytes: QUEUE_BYTES,
             hello_timeout: Duration::from_secs(10),
             stall_timeout: Duration::from_secs(30),
+            silence: Duration::from_secs(4),
             linger: Duration::from_secs(1),
             unwelcomed: 16,
         }
@@ -101,6 +107,9 @@ pub(super) enum DialError {
     /// Trying again would change nothing.
     #[error("the worker refused the connection: {0}")]
     Refused(RpcError),
+    /// Of a [`Passage`].
+    #[error("{0}")]
+    NoPassage(String),
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
@@ -291,10 +300,27 @@ impl Door {
     }
 }
 
+/// Leads to a worker that somebody else runs, such as a daemon on another machine.
+pub trait Passage: Send + Sync {
+    /// Blocks until there is a connection on which the worker said hello
+    /// already, or tells why there is none.
+    fn open(&self) -> Result<(io::BufReader<StdStream>, StdStream), String>;
+    /// The connection was lost, or not made again yet, for this reason. `None`
+    /// once the client has everything again.
+    fn lost(&self, reason: Option<&str>);
+}
+
+pub(super) enum Way {
+    Address {
+        address: WorkerAddress,
+        name: String,
+    },
+    Passage(Arc<dyn Passage>),
+}
+
 /// How a client gets to its worker, and back to it.
 pub(super) struct Dialer {
-    pub(super) address: WorkerAddress,
-    pub(super) name: String,
+    pub(super) way: Way,
     pub(super) limits: WireLimits,
     /// Closes once the worker's process is over. `None` where that shows only as
     /// refused connections.
@@ -312,10 +338,35 @@ impl Dialer {
         }
     }
 
+    /// A passage may be closed for hours, so its client goes on trying, and
+    /// meanwhile nobody waits for an answer.
+    pub(super) fn passage(&self) -> Option<&Arc<dyn Passage>> {
+        match &self.way {
+            Way::Address { .. } => None,
+            Way::Passage(passage) => Some(passage),
+        }
+    }
+
     pub(super) async fn dial(&self) -> Result<Peer, DialError> {
+        match &self.way {
+            Way::Address { address, name } => self.dial_address(address, name).await,
+            Way::Passage(passage) => {
+                let passage = Arc::clone(passage);
+                let (reader, writer) = smol::unblock(move || passage.open())
+                    .await
+                    .map_err(DialError::NoPassage)?;
+                let read = Cursor::new(reader.buffer().to_vec());
+                let writer = TcpStream::try_from(writer)?;
+                let reader = BufReader::new(read.chain(writer.clone()));
+                Ok(self.peer(reader, writer))
+            }
+        }
+    }
+
+    async fn dial_address(&self, address: &WorkerAddress, name: &str) -> Result<Peer, DialError> {
         let WireLimits { hello_timeout, .. } = self.limits;
         let (reader, writer) = timed(hello_timeout, async {
-            let port = self.address.port;
+            let port = address.port;
             let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
             stream.set_nodelay(true)?;
             Ok((BufReader::new(stream.clone()), stream))
@@ -324,8 +375,8 @@ impl Dialer {
         let (mut reader, mut writer) = (reader, writer);
         let hello = HelloParams {
             protocol_version: PROTOCOL_VERSION,
-            token: self.address.token.clone(),
-            client: self.name.clone(),
+            token: address.token.clone(),
+            client: name.to_owned(),
             owner: false,
         };
         let request = Request::new(HELLO_ID, HELLO, &hello).map_err(CodecError::from)?;
@@ -345,6 +396,10 @@ impl Dialer {
         response
             .into_result::<HelloResult>()
             .map_err(DialError::Refused)?;
+        Ok(self.peer(reader, writer))
+    }
+
+    fn peer(&self, reader: impl AsyncBufRead + Unpin + Send + 'static, writer: TcpStream) -> Peer {
         let (lines, out, carrying) = carry(reader, writer, self.limits);
         let (sending, sent) = flume::bounded(0);
         smol::spawn(async move {
@@ -352,11 +407,11 @@ impl Dialer {
             drop(sending);
         })
         .detach();
-        Ok(Peer {
+        Peer {
             lines,
             out,
             sent: Some(sent),
-        })
+        }
     }
 }
 

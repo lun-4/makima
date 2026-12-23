@@ -42,6 +42,8 @@ termini = { workspace = true }
 tempfile = { workspace = true }
 shell-words = { workspace = true }
 open = { workspace = true }
+ukai-client = { workspace = true }
+ukai-protocol = { workspace = true }
 
 
 [target.'cfg(windows)'.dependencies]

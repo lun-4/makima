@@ -11,7 +11,7 @@ pub(crate) mod help_modal;
 pub mod input;
 pub mod keybindings;
 pub(crate) mod list_picker;
-mod list_view;
+pub(crate) mod list_view;
 pub(crate) mod login_picker;
 pub(crate) mod lua_float;
 pub(crate) mod lua_picker;
@@ -33,7 +33,7 @@ pub(crate) mod theme_picker;
 pub(crate) mod thinking;
 pub(crate) mod toasts;
 pub(crate) mod tool_display;
-mod truncate;
+pub(crate) mod truncate;
 
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -9,7 +9,9 @@ mod thread;
 
 pub use self::{
     client::{Client, ClientError},
-    discovery::{DAEMON_FILE, DaemonFile, LOCK_FILE, NO_DAEMON, NoDaemon, find},
+    discovery::{
+        DAEMON_FILE, DaemonFile, LOCK_FILE, NO_DAEMON, NoDaemon, OtherVersion, Versions, find,
+    },
     sessions::{NOT_FOR_CLIENTS, answer_session},
     thread::{Door, LocalDoor, News, Thread},
 };

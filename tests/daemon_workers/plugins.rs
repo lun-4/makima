@@ -97,7 +97,10 @@ struct Cli(Ukai);
 
 impl Cli {
     fn new(home: &Home) -> Self {
-        Self(Ukai::connect(&home.place.state(), "test").unwrap())
+        let cli = Ukai::connect(&home.place.state(), "test").unwrap();
+        // An answer may have to wait for a worker to start.
+        cli.wait_at_most(HANG_GUARD).unwrap();
+        Self(cli)
     }
 
     fn ask<T: DeserializeOwned>(&mut self, request: &Request) -> Result<T, ClientError> {

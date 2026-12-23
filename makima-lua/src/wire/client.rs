@@ -4,8 +4,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fs, io};
 
 use makima_agent::journal::Cursor;
@@ -28,7 +29,7 @@ use makima_protocol::{key, status, ui};
 use serde::Serialize;
 use serde_json::{Value, from_value};
 use smol::Timer;
-use smol::future::or;
+use smol::future::{or, pending};
 use tempfile::TempDir;
 
 use super::asks::is_ask;
@@ -61,10 +62,18 @@ const REDIAL_DELAYS: [Duration; 7] = [
     Duration::from_millis(3200),
 ];
 
+const NO_SIGN_OF_LIFE: &str = "it does not answer";
+const HUNG_UP: &str = "the connection was lost";
+
 pub(super) struct Client {
     worker: Peer,
     /// Gets back to a worker behind a socket.
-    dialer: Option<Dialer>,
+    dialer: Option<Arc<Dialer>>,
+    /// Since when an answer is due from a worker behind a passage without a
+    /// word from it.
+    silent: Option<Silent>,
+    /// See [`WireLimits::silence`](super::socket::WireLimits::silence).
+    patience: Duration,
     /// Since the worker last had everything again.
     redials: usize,
     ui: flume::Sender<UiAction>,
@@ -90,6 +99,22 @@ pub(super) struct Client {
     resuming: HashMap<RequestId, Resuming>,
     /// The sessions whose agents this client let run.
     activated: HashSet<String>,
+}
+
+#[derive(Clone, Copy)]
+struct Silent {
+    since: Instant,
+    /// It was asked for a sign of life.
+    asked: bool,
+}
+
+/// What came of an attempt to get back to a worker.
+enum Dialed {
+    Done(Result<Peer, DialError>),
+    /// Made while the worker is away.
+    Call(PortMessage),
+    /// Trying again is no use.
+    Over,
 }
 
 /// What a request after a lost connection was for.
@@ -119,6 +144,7 @@ enum Wake {
     Port(PortMessage),
     Detached,
     Disconnected,
+    Silent,
     PortClosed,
 }
 
@@ -131,7 +157,11 @@ impl Client {
     ) -> Self {
         Self {
             worker,
-            dialer,
+            patience: dialer
+                .as_ref()
+                .map_or(Duration::MAX, |dialer| dialer.limits.silence),
+            dialer: dialer.map(Arc::new),
+            silent: None,
             redials: 0,
             ui,
             detached,
@@ -176,7 +206,9 @@ impl Client {
 
     pub(super) async fn serve(mut self) {
         loop {
-            let handled = match self.next_wake().await {
+            let wake = self.next_wake().await;
+            let heard = matches!(wake, Wake::Line(_));
+            let handled = match wake {
                 Wake::Line(line) => self.on_line(&line).await,
                 Wake::Port(message) => self.on_port_message(message),
                 Wake::Detached => return self.leave().await,
@@ -187,17 +219,25 @@ impl Client {
                     Ok(())
                 }
                 Wake::Disconnected => {
-                    if !self.reconnect().await {
+                    if !self.reconnect(HUNG_UP).await {
                         return;
                     }
                     self.resume()
                 }
+                Wake::Silent if self.silent.is_some_and(|silent| silent.asked) => {
+                    if !self.reconnect(NO_SIGN_OF_LIFE).await {
+                        return;
+                    }
+                    self.resume()
+                }
+                Wake::Silent => self.ask_for_a_sign(),
                 Wake::PortClosed => return,
             };
             if let Err(error) = handled {
                 tracing::error!(%error, "worker protocol failed, leaving the worker");
                 return;
             }
+            self.mind_silence(heard);
         }
     }
 
@@ -212,12 +252,37 @@ impl Client {
         }
     }
 
-    /// Fails what the lost worker was to answer, and gets back to it. False
-    /// when that is no use, or the frontend is gone meanwhile.
-    async fn reconnect(&mut self) -> bool {
-        let Some(dialer) = &self.dialer else {
-            return false;
-        };
+    fn ask_for_a_sign(&mut self) -> Result<(), CodecError> {
+        self.silent = Some(Silent {
+            since: Instant::now(),
+            asked: true,
+        });
+        let (reply, _) = flume::bounded(1);
+        self.on_port_message(PortMessage::Request(HostRequest::Sync { reply }))
+    }
+
+    /// Starts or stops waiting for a word from a worker behind a passage.
+    /// {heard} of it just now.
+    fn mind_silence(&mut self, heard: bool) {
+        let is_due = !(self.pending.is_empty()
+            && self.session_requests.is_empty()
+            && self.resuming.is_empty());
+        let minds = self
+            .dialer
+            .as_ref()
+            .is_some_and(|dialer| dialer.passage().is_some());
+        if !(minds && is_due) {
+            self.silent = None;
+        } else if heard || self.silent.is_none() {
+            self.silent = Some(Silent {
+                since: Instant::now(),
+                asked: false,
+            });
+        }
+    }
+
+    /// Fails what the lost worker was to answer.
+    fn fail_requests(&mut self) {
         for (_, answer) in self.pending.drain() {
             // Whoever subscribes learns that it failed.
             if let PendingAnswer::Subscribed(mirror, _) = answer {
@@ -230,29 +295,67 @@ impl Client {
         for (_, receiver) in self.sessions.values_mut() {
             receiver.disconnected();
         }
+    }
+
+    /// Does what a call can do without the worker, and fails the rest of it.
+    fn on_call_while_away(&mut self, message: PortMessage) {
+        // What it sends goes nowhere.
+        if let Err(error) = self.on_port_message(message) {
+            tracing::error!(%error, "a call did not encode");
+        }
+        self.fail_requests();
+    }
+
+    /// Fails what the lost worker was to answer, and gets back to it. False
+    /// when that is no use, or the frontend is gone meanwhile.
+    async fn reconnect(&mut self, reason: &str) -> bool {
+        let Some(dialer) = self.dialer.clone() else {
+            return false;
+        };
+        self.silent = None;
+        self.worker.out.close();
+        self.fail_requests();
         for (_, window) in self.windows.drain() {
             let _ = window.commands.send(WinCommand::Close);
         }
-        while let Some(delay) = REDIAL_DELAYS.get(self.redials) {
+        let passage = dialer.passage();
+        if let Some(passage) = passage {
+            passage.lost(Some(reason));
+        }
+        let last = REDIAL_DELAYS.last().filter(|_| passage.is_some());
+        while let Some(delay) = REDIAL_DELAYS.get(self.redials).or(last) {
             self.redials += 1;
-            let dialed = or(
-                or(
+            let mut dialing = pin!(async {
+                Timer::after(*delay).await;
+                dialer.dial().await
+            });
+            let dialed = loop {
+                let over = or(
                     async {
                         let _ = self.detached.recv_async().await;
-                        None
+                        Dialed::Over
                     },
                     async {
                         dialer.gone().await;
                         tracing::error!("the worker's process ended");
-                        None
+                        Dialed::Over
                     },
-                ),
-                async {
-                    Timer::after(*delay).await;
-                    Some(dialer.dial().await)
-                },
-            )
-            .await;
+                );
+                let call = async {
+                    if passage.is_none() {
+                        return pending().await;
+                    }
+                    let call = self.calls.next().await;
+                    call.map_or(Dialed::Over, Dialed::Call)
+                };
+                let dialed = async { Dialed::Done(dialing.as_mut().await) };
+                let next = or(over, or(dialed, call)).await;
+                match next {
+                    Dialed::Call(message) => self.on_call_while_away(message),
+                    Dialed::Done(dialed) => break Some(dialed),
+                    Dialed::Over => break None,
+                }
+            };
             match dialed {
                 Some(Ok(worker)) => {
                     tracing::info!(attempt = self.redials, "connected to the worker again");
@@ -265,6 +368,9 @@ impl Client {
                 }
                 Some(Err(error)) => {
                     tracing::warn!(%error, attempt = self.redials, "the worker is not back yet");
+                    if let Some(passage) = passage {
+                        passage.lost(Some(&error.to_string()));
+                    }
                 }
                 None => return false,
             }
@@ -339,6 +445,9 @@ impl Client {
         }
         if self.resuming.is_empty() {
             self.redials = 0;
+            if let Some(passage) = self.dialer.as_ref().and_then(|dialer| dialer.passage()) {
+                passage.lost(None);
+            }
         }
     }
 
@@ -351,6 +460,7 @@ impl Client {
     }
 
     async fn next_wake(&mut self) -> Wake {
+        let (silent, patience) = (self.silent, self.patience);
         let Self {
             worker,
             detached,
@@ -373,9 +483,19 @@ impl Client {
                         .await
                         .map_or(Wake::Disconnected, Wake::Line)
                 },
-                or(async { Wake::Task(next_done(tasks).await) }, async {
-                    calls.next().await.map_or(Wake::PortClosed, Wake::Port)
-                }),
+                or(
+                    async { Wake::Task(next_done(tasks).await) },
+                    or(
+                        async { calls.next().await.map_or(Wake::PortClosed, Wake::Port) },
+                        async {
+                            let Some(silent) = silent else {
+                                return pending().await;
+                            };
+                            Timer::at(silent.since + patience).await;
+                            Wake::Silent
+                        },
+                    ),
+                ),
             ),
         )
         .await

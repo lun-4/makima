@@ -379,6 +379,9 @@ mod tests {
         use makima_lua::test_support::PluginHostTestExt;
 
         let tmp = tempfile::tempdir().unwrap();
+        // Picking a model would start the real Claude Code of whoever runs the test.
+        // SAFETY: nextest runs each test in its own process, and no other thread is up yet.
+        unsafe { std::env::set_var("PATH", tmp.path()) };
         let storage = StateDir::from_path(tmp.path().join("state"));
         let project = tmp.path().join("project");
         let config_dir = project.join(PROJECT_DIR);

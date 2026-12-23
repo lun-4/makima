@@ -532,6 +532,9 @@ impl EventLoop<'_> {
     /// The tab holds typed prompts from here on, until the replacement lands
     /// or fails; a second replacement meanwhile is refused.
     pub(super) fn request_replacement(&mut self, idx: usize, kind: SessionReplacementKind) {
+        if self.refuses_replacement(idx, &kind) {
+            return;
+        }
         let runtime = &mut self.sessions[idx];
         if runtime.app.replacement_pending {
             return runtime.app.notify(Notice::warn(REPLACEMENT_IN_PROGRESS));

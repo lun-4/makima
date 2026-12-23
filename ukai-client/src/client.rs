@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use ukai_protocol::{Event, HELLO, Hello, PROTOCOL_VERSION, Request, Welcome};
 
-use crate::discovery::{DaemonFile, NoDaemon, find};
+use crate::discovery::{NoDaemon, OtherVersion, find};
 
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -22,6 +22,8 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 pub enum ClientError {
     #[error(transparent)]
     NoDaemon(#[from] NoDaemon),
+    #[error(transparent)]
+    OtherVersion(#[from] OtherVersion),
     #[error("{0}")]
     Daemon(#[from] RpcError),
     #[error("the daemon closed the connection")]
@@ -45,13 +47,14 @@ pub struct Client {
 impl Client {
     /// Finds this machine's daemon and says hello.
     pub fn connect(dir: &StateDir, name: &str) -> Result<Self, ClientError> {
-        let DaemonFile { port, token, .. } = find(dir)?;
+        let daemon = find(dir)?;
+        daemon.check_version()?;
         let hello = Hello {
             protocol_version: PROTOCOL_VERSION,
-            token,
+            token: daemon.token,
             client: name.to_owned(),
         };
-        Self::connect_with(port, &hello)
+        Self::connect_with(daemon.port, &hello)
     }
 
     pub fn connect_with(port: u16, hello: &Hello) -> Result<Self, ClientError> {

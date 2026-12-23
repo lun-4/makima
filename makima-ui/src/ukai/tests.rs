@@ -1,0 +1,448 @@
+//! What the screens show and what their keys do, without a daemon.
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use test_case::test_case;
+use ukai_protocol::{
+    Ask, CopyInfo, EntryInfo, EntryState, MachineChoice, Message, ModelInfo, NodeInfo, Place,
+    Placement, ProjectInfo, Route, ThreadInfo, ThreadState, TransferState,
+};
+
+use super::compose::{Compose, Field, NO_PROJECT, Wish};
+use super::daemon::{Contact, World, telling};
+use super::home::{Answer, DAEMON_LOST, Go, Home, LOOKING, NO_DAEMON};
+use super::parts::percent;
+
+const DESK: &str = "desk-id";
+const LAPTOP: &str = "laptop-id";
+const SHOP: &str = "prj_shop";
+const FOLDER: &str = "/work/shop";
+const SMALL: (u16, u16) = (80, 24);
+const BIG: (u16, u16) = (200, 60);
+
+fn node(id: &str, name: &str, this: bool, online: bool) -> NodeInfo {
+    NodeInfo {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        online,
+        this,
+    }
+}
+
+fn place(machine: &str, path: &str) -> Place {
+    Place {
+        machine: machine.to_owned(),
+        path: path.to_owned(),
+    }
+}
+
+fn thread(id: &str, title: &str, machine: &str, state: ThreadState) -> ThreadInfo {
+    ThreadInfo {
+        id: id.to_owned(),
+        machine: machine.to_owned(),
+        project: Some(SHOP.to_owned()),
+        cwd: FOLDER.to_owned(),
+        title: title.to_owned(),
+        updated_at: 0,
+        state,
+        attached: 0,
+        online: true,
+    }
+}
+
+fn world() -> World {
+    World {
+        contact: Contact::Up,
+        nodes: vec![
+            node(LAPTOP, "laptop", true, true),
+            node(DESK, "desk", false, true),
+        ],
+        projects: vec![ProjectInfo {
+            id: SHOP.to_owned(),
+            name: "shop".to_owned(),
+            primary: place(DESK, FOLDER),
+            copies: vec![CopyInfo {
+                place: place(LAPTOP, "/copies/shop"),
+                copied_at_ms: 0,
+                from: DESK.to_owned(),
+                created_by_ukai: true,
+            }],
+            missing: Vec::new(),
+        }],
+        threads: vec![
+            thread("one", "fix the tests", DESK, ThreadState::Working),
+            thread(
+                "two",
+                "rename things",
+                LAPTOP,
+                ThreadState::Waiting {
+                    on: Ask::Permission,
+                },
+            ),
+        ],
+        ..World::default()
+    }
+}
+
+struct Screen {
+    home: Home,
+}
+
+impl Screen {
+    fn of(world: World) -> Self {
+        let (daemon, heard) = telling(world);
+        Self {
+            home: Home::new(daemon, heard, FOLDER.into()),
+        }
+    }
+
+    fn key(&mut self, code: KeyCode) -> Option<Go> {
+        let key = KeyEvent::new(code, KeyModifiers::NONE);
+        self.home.handle(Event::Key(key))
+    }
+
+    fn keys(&mut self, keys: &str) {
+        for key in keys.chars() {
+            assert!(self.key(KeyCode::Char(key)).is_none());
+        }
+    }
+
+    fn draw(&mut self, (width, height): (u16, u16)) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| self.home.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows = buffer.content().chunks(usize::from(width));
+        rows.map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect()
+    }
+
+    fn text(&mut self) -> String {
+        self.draw(SMALL).join("\n")
+    }
+
+    /// The row with {text}.
+    fn row(&mut self, text: &str) -> String {
+        let rows = self.draw(SMALL);
+        let row = rows.iter().find(|row| row.contains(text));
+        row.unwrap_or_else(|| panic!("no '{text}' in\n{}", rows.join("\n")))
+            .clone()
+    }
+}
+
+#[test_case(SMALL ; "small")]
+#[test_case(BIG ; "big")]
+fn a_thread_shows_its_state_project_and_machine(size: (u16, u16)) {
+    let rows = Screen::of(world()).draw(size);
+    let row = |title: &str| rows.iter().find(|row| row.contains(title)).unwrap();
+    for part in ["shop", "desk", "working"] {
+        assert!(row("fix the tests").contains(part), "{part}: {rows:#?}");
+    }
+    for part in ["!", "laptop", "asks permission"] {
+        assert!(row("rename things").contains(part), "{part}: {rows:#?}");
+    }
+    let column = |title: &str| {
+        row(title)
+            .find("shop")
+            .map(|at| row(title)[..at].chars().count())
+    };
+    assert_eq!(column("fix the tests"), column("rename things"));
+}
+
+#[test_case(ThreadState::Copying { bytes: 1, total: 4 } => "copying 25%")]
+#[test_case(ThreadState::Waiting { on: Ask::Question } => "asks a question")]
+#[test_case(ThreadState::Resting => "resting")]
+#[test_case(ThreadState::Failed { reason: "disk".to_owned() } => "failed: disk")]
+fn a_thread_says_how_it_is(state: ThreadState) -> String {
+    let mut one = thread("one", "", DESK, state);
+    let text = super::views::state_of(&one).1;
+    one.online = false;
+    assert_eq!(super::views::state_of(&one).1, "offline");
+    text
+}
+
+/// The list is sorted anew all the time, and a key acts on what was selected.
+#[test]
+fn the_selection_stays_on_its_thread() {
+    let mut screen = Screen::of(world());
+    screen.key(KeyCode::Down);
+    let mut news = world();
+    news.threads.reverse();
+    let selected = |home: &Home| home.selected_thread().unwrap().id.clone();
+    assert_eq!(selected(&screen.home), "two");
+    screen.home.follow(news.into());
+    assert_eq!(selected(&screen.home), "two");
+}
+
+#[test]
+fn a_thread_goes_only_after_a_yes() {
+    let mut screen = Screen::of(world());
+    screen.keys("d");
+    let asked = screen.text();
+    assert!(asked.contains("Delete the thread?") && asked.contains("gone for good"));
+    screen.key(KeyCode::Esc);
+    assert!(!screen.text().contains("Delete the thread?"));
+}
+
+#[test]
+fn a_thread_on_an_offline_machine_does_not_open() {
+    let mut world = world();
+    world.nodes[1].online = false;
+    world.threads[0].online = false;
+    let mut screen = Screen::of(world);
+    assert!(screen.row("fix the tests").contains("offline"));
+    screen.key(KeyCode::Enter);
+    assert!(screen.text().contains("desk is offline"));
+}
+
+#[test_case(Contact::Looking, &[LOOKING] ; "at first")]
+#[test_case(
+    Contact::None("no ukai daemon runs; start one".to_owned()),
+    &[NO_DAEMON, "No ukai daemon runs; start one"] ; "none"
+)]
+#[test_case(
+    Contact::Lost { since: std::time::Instant::now(), reason: "closed".to_owned() },
+    &[DAEMON_LOST, "closed", "makima daemon"] ; "lost"
+)]
+fn without_a_daemon_there_is_one_page(contact: Contact, expected: &[&str]) {
+    let mut world = world();
+    world.contact = contact;
+    let mut screen = Screen::of(world);
+    let shown = screen.text();
+    for text in expected {
+        assert!(shown.contains(text), "{text}: {shown}");
+    }
+    assert!(!shown.contains("fix the tests"));
+    screen.keys("n");
+    assert!(screen.text().contains(expected[0]), "no key leads away");
+    assert!(matches!(screen.key(KeyCode::Char('q')), Some(Go::Quit)));
+}
+
+#[test]
+fn a_project_shows_where_it_is_and_what_is_gone() {
+    let mut world = world();
+    world.projects[0].missing = vec![LAPTOP.to_owned()];
+    let coming = TransferState::Copying { bytes: 1, total: 2 };
+    world
+        .copies
+        .insert((SHOP.to_owned(), "tablet-id".to_owned()), coming);
+    let mut screen = Screen::of(world);
+    screen.key(KeyCode::Char('2'));
+    let primary = screen.row("primary");
+    assert!(primary.contains("desk") && primary.contains(FOLDER));
+    assert!(screen.row("/copies/shop").contains("its folder is gone"));
+    assert!(screen.row("tablet-i").contains("copying 50%"));
+}
+
+#[test]
+fn removing_a_copy_names_the_folder_that_goes() {
+    let mut screen = Screen::of(world());
+    screen.key(KeyCode::Char('2'));
+    screen.key(KeyCode::Down);
+    screen.key(KeyCode::Down);
+    screen.keys("x");
+    let asked = screen.text();
+    assert!(asked.contains("laptop:/copies/shop"), "{asked}");
+    assert!(asked.contains("is deleted"), "{asked}");
+}
+
+#[test_case("/work/other", true ; "of nobody")]
+#[test_case(FOLDER, true ; "of another machine's project")]
+#[test_case("/copies/shop/src", false ; "inside of a copy")]
+#[test_case("/", false ; "root")]
+fn an_unknown_folder_is_offered(cwd: &str, offered: bool) {
+    let (daemon, heard) = telling(world());
+    let mut screen = Screen {
+        home: Home::new(daemon, heard, cwd.into()),
+    };
+    assert_eq!(screen.text().contains("is not a project yet"), offered);
+}
+
+#[test]
+fn a_plugin_shows_what_is_wrong_with_it() {
+    let mut world = world();
+    world.plugins.entries = vec![EntryInfo {
+        path: "group/child".to_owned(),
+        package: "mine".to_owned(),
+        state: EntryState::Failed,
+        released: false,
+        diagnostic: Some("line one\nline two".to_owned()),
+    }];
+    let mut screen = Screen::of(world);
+    screen.key(KeyCode::Char('4'));
+    assert!(screen.row("group/child").contains("failed"));
+    screen.key(KeyCode::Enter);
+    assert!(screen.text().contains("line two"));
+}
+
+fn route(machine: &str, place: Placement) -> Route {
+    Route {
+        text: String::new(),
+        project: Some(SHOP.to_owned()),
+        machine: machine.to_owned(),
+        machine_chosen: false,
+        warning: None,
+        machines: vec![MachineChoice {
+            machine: machine.to_owned(),
+            name: machine.to_owned(),
+            place,
+        }],
+    }
+}
+
+fn typed(form: &mut Compose, text: &str, world: &World) -> Option<Wish> {
+    let keys = text.chars();
+    let mut wish = None;
+    for key in keys {
+        let key = KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE);
+        wish = form.handle_key(key, world).or(wish);
+    }
+    wish
+}
+
+fn shown(form: &mut Compose, world: &World) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(SMALL.0, SMALL.1)).unwrap();
+    terminal
+        .draw(|frame| form.draw(frame, frame.area(), world))
+        .unwrap();
+    crate::components::buffer_text(terminal.backend().buffer())
+}
+
+fn press(form: &mut Compose, code: KeyCode, world: &World) -> Option<Wish> {
+    form.handle_key(KeyEvent::new(code, KeyModifiers::NONE), world)
+}
+
+/// A mention is a choice: it leaves the message once it is whole.
+#[test]
+fn a_mention_leaves_the_text_and_asks_the_daemon() {
+    let world = world();
+    let mut form = Compose::new(None);
+    let wish = typed(&mut form, "fix @project:shop it", &world);
+    let Some(Wish::Route(message)) = wish else {
+        panic!("{wish:?}");
+    };
+    assert_eq!(message.text, "@project:shop");
+    form.take_route(route(DESK, Placement::Primary));
+    let wish = press(&mut form, KeyCode::Enter, &world);
+    let expected = Message {
+        text: "fix it".to_owned(),
+        project: Some(SHOP.to_owned()),
+        machine: None,
+        machine_chosen: false,
+    };
+    assert_eq!(wish, Some(Wish::Start(expected)));
+}
+
+#[test]
+fn a_mention_can_be_picked_while_it_is_typed() {
+    let world = world();
+    let mut form = Compose::new(None);
+    assert_eq!(typed(&mut form, "go @des", &world), None);
+    assert!(shown(&mut form, &world).contains("@node:desk"));
+    let wish = press(&mut form, KeyCode::Tab, &world);
+    assert!(matches!(wish, Some(Wish::Route(message)) if message.text == "@node:desk"));
+    assert!(!shown(&mut form, &world).contains("@des"));
+}
+
+#[test_case(Placement::Primary, None => "desk · primary")]
+#[test_case(Placement::HasCopy, None => "desk · has copy")]
+#[test_case(Placement::WillCopy, Some(3 << 20) => "desk · will copy · 3.0 MiB")]
+#[test_case(Placement::Offline, None => "desk · offline")]
+#[test_case(Placement::Scratch, None => "desk ▾")]
+fn the_machine_says_what_it_takes_to_run_there(place: Placement, size: Option<u64>) -> String {
+    let world = world();
+    let mut form = Compose::new(Some(SHOP.to_owned()));
+    form.take_route(route(DESK, place));
+    assert_eq!(form.needs_copy().is_some(), size.is_some());
+    if let Some(size) = size {
+        form.take_copy(Ok(size));
+    }
+    let shown = shown(&mut form, &world);
+    let from = shown.find("desk").unwrap();
+    let text = shown[from..].split("  ").next().unwrap();
+    text.strip_suffix(" ▾")
+        .filter(|text| *text != "desk")
+        .unwrap_or(text)
+        .trim()
+        .to_owned()
+}
+
+/// A machine may take seconds to tell its models.
+#[test]
+fn models_that_come_late_meet_what_was_typed() {
+    let answer = |machine: Option<&str>| Answer::Models {
+        machine: machine.map(str::to_owned),
+        models: ["mock/fast", "mock/slow"]
+            .map(|id| ModelInfo {
+                id: id.to_owned(),
+                provider: "mock".to_owned(),
+            })
+            .into(),
+    };
+    let mut screen = Screen::of(world());
+    screen.keys("n");
+    screen.key(KeyCode::BackTab);
+    screen.key(KeyCode::Enter);
+    screen.keys("slow");
+    screen.home.take(answer(Some(DESK)));
+    assert!(!screen.text().contains("mock/"), "of another machine");
+    screen.home.take(answer(None));
+    let text = screen.text();
+    assert!(
+        text.contains("mock/slow") && !text.contains("mock/fast"),
+        "{text}"
+    );
+    screen.key(KeyCode::Enter);
+    assert!(screen.row("Model").contains("mock/slow"));
+
+    screen.home.take(answer(None));
+    assert!(!screen.text().contains("mock/fast"), "nobody asks any more");
+}
+
+/// Another project goes back to its primary, unless the user chose a machine.
+#[test]
+fn a_chosen_machine_outlives_another_project() {
+    let mut form = Compose::new(None);
+    let asked = form.choose(Field::Project, Some(SHOP.to_owned())).unwrap();
+    assert!(!asked.machine_chosen);
+    let mut chosen = route(LAPTOP, Placement::HasCopy);
+    chosen.machine_chosen = true;
+    let asked = form
+        .choose(Field::Machine, Some(LAPTOP.to_owned()))
+        .unwrap();
+    assert_eq!(asked.machine.as_deref(), Some(LAPTOP));
+    form.take_route(chosen);
+    let asked = form.choose(Field::Project, None).unwrap();
+    assert!(asked.machine_chosen && asked.project.is_none());
+}
+
+#[test]
+fn a_model_does_not_follow_to_another_machine() {
+    let mut form = Compose::new(None);
+    form.take_route(route(DESK, Placement::Scratch));
+    form.choose(Field::Model, Some("mock/slow".to_owned()));
+    form.take_route(route(DESK, Placement::Scratch));
+    assert_eq!(form.model.as_deref(), Some("mock/slow"));
+    form.take_route(route(LAPTOP, Placement::Scratch));
+    assert_eq!(form.model, None);
+}
+
+#[test]
+fn a_form_starts_on_the_project_of_the_folder() {
+    let (daemon, heard) = telling(world());
+    let mut screen = Screen {
+        home: Home::new(daemon, heard, "/copies/shop/src".into()),
+    };
+    screen.keys("n");
+    let shown = screen.text();
+    assert!(
+        shown.contains("shop ▾") && !shown.contains(NO_PROJECT),
+        "{shown}"
+    );
+}
+
+#[test_case(0, 0 => 0 ; "nothing known yet")]
+#[test_case(5, 4 => 100 ; "more than thought")]
+fn progress_is_never_absurd(bytes: u64, total: u64) -> u64 {
+    percent(bytes, total)
+}
