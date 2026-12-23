@@ -110,6 +110,10 @@ local function summary(agent, ctx, opts)
     -- near the end, so the results go first.
     if not strip.collapse_tool_results(messages, 0) then
       strip.drop_oldest_round(messages)
+      -- The reply to an empty history would still replace the session.
+      if #messages == 0 then
+        break
+      end
     end
   end
   fail(overflow.message or overflow.kind)

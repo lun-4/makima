@@ -291,14 +291,41 @@ case("summary_drops_oldest_round_on_overflow", function()
   )
 end)
 
+local function text_rounds(count)
+  local history = {}
+  for i = 1, count do
+    table.insert(history, text("user", "u" .. i))
+    table.insert(history, text("assistant", "a" .. i))
+  end
+  return history
+end
+
 case("summary_gives_up_after_three", function()
   local overflow = failed("context_overflow", OVERFLOW)
-  local agent, log = world({ text("user", "u1") }, { overflow, overflow, overflow })
+  local agent, log = world(text_rounds(4), { overflow, overflow, overflow })
   local ok, err = run("summary", agent)
   eq(ok, false)
   eq(err, OVERFLOW)
   eq(#log.spawns, 3)
   eq(log.replaced, nil)
+end)
+
+case("summary_fails_rather_than_drop_the_only_round", function()
+  local overflow = failed("context_overflow", OVERFLOW)
+  local call, answer = table.unpack(tool_round("t1", RESULT))
+  for _, c in ipairs({
+    { history = text_rounds(1), spawns = 1 },
+    { history = { text("user", "u1"), call, answer, text("assistant", "a1") }, spawns = 2 },
+  }) do
+    local replies = table.create(c.spawns, overflow)
+    table.insert(replies, completed(SUMMARY))
+    local agent, log = world(c.history, replies)
+    local ok, err = run("summary", agent)
+    eq(ok, false)
+    eq(err, OVERFLOW)
+    eq(#log.spawns, c.spawns)
+    eq(log.replaced, nil)
+  end
 end)
 
 case("setup_error_raises_failed_with_message", function()
@@ -457,7 +484,7 @@ end)
 
 case("auto_summarizes_once_after_the_instruct_fallback_failed", function()
   local overflow = failed("context_overflow", OVERFLOW)
-  local agent, log = world({ text("user", "u1") }, { truncated(INCOMPLETE), overflow, overflow, overflow })
+  local agent, log = world(text_rounds(4), { truncated(INCOMPLETE), overflow, overflow, overflow })
   local ok, err = run("auto", agent, { context_window = SMALL_WINDOW, request_tokens = TYPICAL_REQUEST })
   eq(ok, false)
   eq(err, OVERFLOW)
