@@ -304,7 +304,10 @@ mod tests {
     use super::*;
     use crate::theme::{InMemoryThemesProvider, ThemesProvider};
     use makima_markdown::render::CODE_BAR;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
     use ratatui::style::Color;
+    use ratatui::widgets::{Paragraph, Widget};
     use test_case::test_case;
 
     const TEST_WIDTH: u16 = 80;
@@ -495,6 +498,31 @@ mod tests {
             })
             .expect("box-drawing border span");
         assert_eq!(border_span.style, theme::current().table_border);
+    }
+
+    /// Cells are padded by the width that `makima-markdown` measures, so it has to be the
+    /// width that ratatui draws.
+    #[test_case("\u{26a0}\u{fe0f} partly"; "emoji_presentation")]
+    #[test_case("\u{644}\u{627} \u{644}\u{627} \u{644}\u{627}"; "arabic_ligatures")]
+    #[test_case("ﾃﾞｰﾀ ﾃﾞｰﾀ"; "halfwidth_sound_marks")]
+    #[test_case("a\tb\tc"; "tabs")]
+    fn table_borders_are_drawn_in_straight_columns(cell: &str) {
+        const BORDERS: &str = "╭┬╮├┼┤╰┴╯│";
+        let style = Style::default();
+        let table = format!("| {cell} | b |\n|---|---|\n| a | {cell} |");
+        for width in 17..40 {
+            let lines = text_to_lines(&table, "", style, style, width);
+            let area = Rect::new(0, 0, width, lines.len() as u16);
+            let mut drawn = Buffer::empty(area);
+            Paragraph::new(lines).render(area, &mut drawn);
+            let mut rows = (0..area.height).map(|y| {
+                (0..width)
+                    .filter(|&x| BORDERS.contains(drawn[(x, y)].symbol()))
+                    .collect::<Vec<_>>()
+            });
+            let top = rows.find(|borders| borders.len() == 3).unwrap();
+            assert!(rows.all(|borders| borders == top), "{drawn:?}");
+        }
     }
 
     #[test]
