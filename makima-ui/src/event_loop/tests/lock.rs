@@ -422,7 +422,7 @@ fn shutdown_retains_held_lock_through_storage_drain() {
     const FINAL_MESSAGE: &str = "final checkpoint";
 
     let mut harness = RuntimeHarness::new();
-    let mut runtime = harness.runtime(harness.session());
+    let mut runtime = harness.runtime(harness.session_with_message());
     let id = runtime.id();
     runtime.app.input_box.set_input(FINAL_MESSAGE.into());
     let LockSettlement::Held(lease) =
@@ -787,13 +787,12 @@ fn retired_writer_with_unsaved_records_stays_until_shutdown() {
     const UNSAVED: &str = "never saved";
     const RETIREMENT_NEVER_ENDED: &str = "the retirement task never finished";
     with_event_loop(|event_loop| {
-        let stored =
-            AppSession::load(event_loop.sessions[0].id(), &event_loop.ctx.storage).unwrap();
+        let session = event_loop.sessions[0].app.session_fixture();
         let store = GateStore::new(event_loop.ctx.storage.store().unwrap(), |call| match call {
             GateCall::Append(_) => Err(StoreError::Io(UNSAVED.into())),
             _ => Ok(()),
         });
-        let writer = SessionWriter::with_store(Arc::new(store), &stored);
+        let writer = SessionWriter::with_store(Arc::new(store), &session);
         assert!(
             smol::block_on(writer.append(vec![SessionRecord::Title {
                 title: UNSAVED.into(),
@@ -848,8 +847,8 @@ fn parked_tab_keeps_unsaved_records_through_an_outage(reconnects: bool) {
         let (fault, beaten) = installed.get().unwrap();
         let storage = event_loop.ctx.storage.clone();
         let id = event_loop.sessions[0].id();
-        let stored = AppSession::load(id, &storage).unwrap();
-        let writer = SessionWriter::open_session(&storage, &stored).unwrap();
+        let session = event_loop.sessions[0].app.session_fixture();
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
         let spare = event_loop
             .ctx
             .spawn_runtime(event_loop.blank_seed(None).0, None)
@@ -1113,8 +1112,7 @@ fn replacement_by_a_session_open_in_another_tab_focuses_it() {
             .spawn_runtime(event_loop.blank_seed(None).0, None)
             .unwrap();
         let idx = event_loop.push_runtime(spare);
-        let shown = event_loop.sessions[0].id();
-        let session = AppSession::load(shown, &event_loop.ctx.storage).unwrap();
+        let session = event_loop.sessions[0].app.session_fixture();
         event_loop.set_focused(idx);
         event_loop.sessions[idx].app.replacement_pending = true;
         let (reply_tx, reply_rx) = flume::bounded(1);
@@ -1275,15 +1273,14 @@ fn reset_request(event_loop: &EventLoop<'_>) -> SessionReplacementRequest {
     }
 }
 
-/// A second reset while the first one opens is refused, so no empty
-/// session is published and left behind.
+/// A second reset while the first one opens is refused, and no empty session
+/// is left behind.
 #[test]
 fn double_reset_leaves_no_orphan_session() {
     with_event_loop(|event_loop| {
         let storage = event_loop.ctx.storage.clone();
         let cwd = event_loop.ctx.workspace_cwd.clone();
         let ended = event_loop.sessions[0].id();
-        let before = AppSession::list(&cwd, &storage).unwrap().len();
         let (entered, release) = hold_next_claim(&storage);
         event_loop.request_replacement(0, reset_request(event_loop));
         event_loop.request_replacement(0, reset_request(event_loop));
@@ -1297,7 +1294,7 @@ fn double_reset_leaves_no_orphan_session() {
             event_loop.sessions[0].id() != ended
         });
         event_loop.join_retiring(Instant::now() + RETIREMENT_TIMEOUT);
-        assert_eq!(AppSession::list(&cwd, &storage).unwrap().len(), before + 1);
+        assert!(AppSession::list(&cwd, &storage).unwrap().is_empty());
     });
 }
 
@@ -1408,6 +1405,10 @@ fn open_held_implementation(
         &event_loop.ctx.workspace_cwd,
     );
     session.meta.input_draft = Some(IMPLEMENTATION_PROMPT.into());
+    session.set_parent(Some(ParentLink {
+        session: event_loop.sessions[idx].id(),
+        message: None,
+    }));
     let (reply_tx, reply_rx) = flume::bounded(1);
     let target = RuntimeTarget::Replace {
         runtime: event_loop.sessions[idx].handles.identity(),

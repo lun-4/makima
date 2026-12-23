@@ -23,7 +23,9 @@ use makima_agent::{AgentId, AgentMode, DoneReason, EventSender, ModeId, ToolOutp
 use makima_agent::{TurnCancellationReason, TurnOutcome};
 use makima_commands::TargetCapabilities;
 use makima_config::ToolKey;
-use makima_domain::{Effort, ModelId, ModelSelectionPatch, ModelSettingsPatch, StoredThinking};
+use makima_domain::{
+    Effort, ModelId, ModelSelectionPatch, ModelSettingsPatch, Post, PostLevel, StoredThinking,
+};
 use makima_lua::orchestration::{OrchestrationServices, TurnCompletion};
 use makima_lua::session_snapshot::HeadlessObserver;
 use makima_lua::{Bundle, PluginHost};
@@ -836,6 +838,20 @@ async fn within<T>(work: impl std::future::Future<Output = T>, failure: &str) ->
     .await
 }
 
+/// Gives the session its first content, with which a new one is saved.
+async fn save_with_post(session: &SessionState) {
+    const POST: &str = "shown in the session";
+    session.manager().journal().record_post(
+        session.handle.root().id(),
+        Post {
+            text: POST.into(),
+            level: PostLevel::Info,
+            agent: None,
+        },
+    );
+    session.handle.drain().await.unwrap();
+}
+
 fn take_operation(
     pending: &PendingState,
     operation_id: u64,
@@ -1088,6 +1104,7 @@ fn acp_install_binds_permissions_before_first_config_request(resumed: bool) {
         let current = server.session.as_ref().unwrap();
         assert!(current.handle.permissions.is_yolo());
         assert_eq!(current.handle.permissions.persisted_yolo(), Some(true));
+        save_with_post(current).await;
         let saved = StoredSession::load(id, &storage).unwrap();
         assert_eq!(saved.latest_state().unwrap().scopes[&None].yolo, Some(true));
         assert!(received.is_empty());
@@ -1899,7 +1916,9 @@ fn switching_back_to_session_preserves_intervening_append() {
         let (mut srv, _, _, _) = server_awaiting_answer();
         let request = serde_json::json!({ "params": { "cwd": cwd.path(), "mcpServers": [] }});
         new_session(&mut srv, &request, &params).await.unwrap();
-        let id = srv.session.as_ref().unwrap().handle.session_id.id();
+        let session = srv.session.as_ref().unwrap();
+        let id = session.handle.session_id.id();
+        save_with_post(session).await;
         new_session(&mut srv, &request, &params).await.unwrap();
 
         let store = params.storage.store().unwrap();

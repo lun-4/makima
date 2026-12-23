@@ -426,7 +426,11 @@ impl PreparedSession {
             if !smol::unblock(move || probe.owned()).await? {
                 return Err(OpenSessionError::LockLost(id));
             }
-            recovery.publish_staged(writer, guard.clone()).await?;
+            // A session taken over from its live handle keeps being written.
+            let saving = session.was_existing || current.is_some();
+            recovery
+                .publish_staged(writer, guard.clone(), saving)
+                .await?;
             if let Some(lease) = lease {
                 let coordinator = session.coordinator.clone();
                 *session.lock.lock_unpoisoned() =
@@ -676,13 +680,9 @@ pub async fn prepare(
                     .as_mut()
                     .ok_or_else(|| OpenSessionError::Compose(REUSE_UNAVAILABLE.into()))?;
                 let writer = Arc::new(SessionWriter::open_leased(storage, &stored, lease)?);
-                if let Err(error) = writer.append(Vec::new()).await {
-                    // A new session that could not publish, as during a
-                    // store outage, must not land empty once it is back.
-                    if !was_existing {
-                        drop(writer.close());
-                    }
-                    return Err(error.into());
+                if was_existing {
+                    // Upgrades an older log now, so a failure stops the open.
+                    writer.append(Vec::new()).await?;
                 }
                 writer
             }

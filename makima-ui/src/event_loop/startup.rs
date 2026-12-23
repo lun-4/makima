@@ -1,10 +1,12 @@
 use std::sync::{Arc, Once};
 
 use color_eyre::Result;
-use color_eyre::eyre::{Report, eyre};
+use color_eyre::eyre::eyre;
 use makima_agent::McpConfigErrors;
+use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::session::PrepareOptions;
 use makima_providers::{Model, PreparedProvider};
+use makima_storage::StateDir;
 
 use crate::AppSession;
 use crate::agent::pending::PendingProvider;
@@ -57,6 +59,19 @@ pub(super) fn apply_config_theme(theme: Option<&str>, warnings: &mut Vec<String>
     });
 }
 
+/// The session {tab} showed. One without content need not be in the store, so
+/// the tab seeds it again in case it is not.
+fn reload_tab(tab: &SessionJournalSnapshot, storage: &StateDir) -> Result<AppSession> {
+    let Some(model) = tab.model().filter(|_| !tab.has_content()) else {
+        return Ok(AppSession::load(tab.id, storage)?);
+    };
+    let mut session = AppSession::new(model.clone(), tab.cwd());
+    session.id = tab.id;
+    session.meta = tab.seed_meta().clone();
+    tab.apply_to(&mut session)?;
+    Ok(session)
+}
+
 /// Opens a runtime per startup session and plans the provider prepares they
 /// wait on: sessions on the startup `model` share `startup_pending`, the
 /// rest get one prepare each. A failure releases the runtimes opened so far.
@@ -68,18 +83,18 @@ pub(super) fn open_runtimes(
 ) -> Result<(Vec<SessionRuntime>, Vec<StartupPrepare>)> {
     let (sessions, reloading) = match sessions {
         StartupSessions::Open(session) => (vec![*session], false),
-        StartupSessions::Reload(ids) => {
+        StartupSessions::Reload(tabs) => {
             let storage = ctx.storage.clone();
             let loaded = smol::block_on(smol::unblock(move || {
-                ids.into_iter()
-                    .map(|id| AppSession::load(id, &storage))
-                    .collect::<Result<Vec<_>, _>>()
+                tabs.iter()
+                    .map(|tab| reload_tab(tab, &storage))
+                    .collect::<Result<Vec<_>>>()
             }));
             let sessions = loaded.map_err(|error| {
-                if session_store_disconnected(&error) {
+                if error.downcast_ref().is_some_and(session_store_disconnected) {
                     eyre!(disconnected_flash(RELOAD_ACTION))
                 } else {
-                    Report::new(error)
+                    error
                 }
             })?;
             (sessions, true)

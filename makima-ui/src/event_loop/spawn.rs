@@ -29,7 +29,7 @@ use makima_storage::StateDir;
 use crate::AppSession;
 use crate::agent::pending::PendingProvider;
 use crate::agent::{ProviderSlot, SystemPromptOverride, shared_queue::actor_queue};
-use crate::app::{App, session_has_content};
+use crate::app::App;
 use crate::command_runtime::CommandRuntime;
 use crate::model_capabilities::ModelCapabilityCache;
 
@@ -331,7 +331,7 @@ impl SpawnCtx {
             .warnings
             .extend_from_slice(prepared.warnings());
         app.app.trust_question = self.trust_question.clone();
-        let resumed = session_has_content(&app.app.state.projection);
+        let resumed = !app.app.is_blank();
         let lease = prepared.take_lease();
         Ok(PreparedSessionRuntime {
             app,
