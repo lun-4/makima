@@ -3549,9 +3549,9 @@ control. Use these to run shell commands, wait for output, and check
 whether programs are installed.
 
 ```lua
-local id = makima.fn.jobstart("git status", {
+local id = assert(makima.fn.jobstart("git status", {
   on_exit = function(code) print("done: " .. code) end,
-})
+}))
 ```
 
 ---
@@ -3566,6 +3566,11 @@ Run a shell command in the background. The command runs through
 `bash -c` on Unix, and on Windows through whatever `agent.shell` selects
 (Git Bash by default). You get back a job id that you can pass to
 `jobstop` or `jobwait` to control the process.
+
+When the process cannot start, for example because `cwd` or the program
+of an argument array does not exist, you get nil plus an error. A shell
+command that names a missing program does start: the shell reports it on
+stderr and exits with a nonzero code.
 
 Requires the `run` [plugin permission](#plugin-permissions).
 
@@ -3582,16 +3587,17 @@ Requires the `run` [plugin permission](#plugin-permissions).
     the current call. `"plugin"` keeps it alive until the plugin unloads
     or reloads.
 
-**Returns:** (`integer`) Job id.
+**Returns:** (`integer?`, `string?`) Job id, or nil plus an error.
 
 **Example:**
 
 ```lua
-local id = makima.fn.jobstart("ls -la", {
+local id, err = makima.fn.jobstart("ls -la", {
   cwd = "~/projects",
   on_stdout = function(_, line) print(line) end,
   on_exit = function(_, code) print("exit: " .. code) end,
 })
+if not id then print("could not start: " .. err) end
 ```
 
 ---
@@ -3626,8 +3632,12 @@ makima.fn.jobwait({job_id}, {timeout_ms?})
 ```
 
 Wait for a job to finish and collect its output. Returns a result
-table with `stdout`, `stderr`, and `exit_code`. Returns `nil` if the
-job does not finish before the timeout.
+table with `stdout`, `stderr`, and `exit_code`.
+
+Nil without an error means the timeout passed first and the job is still
+running. Nil plus an error means there is no job to wait for: the id is
+unknown, or the job has ended and its exit was already delivered to
+`on_exit` or an earlier `jobwait`.
 
 While waiting, the job's `on_stdout`, `on_stderr`, and `on_exit`
 callbacks fire as events arrive (like Neovim), so you can stream
@@ -3640,15 +3650,19 @@ Requires the `run` [plugin permission](#plugin-permissions).
 - `{job_id}` (`integer`) Job id returned by `jobstart`.
 - `{timeout_ms?}` (`integer?`) Maximum wait in milliseconds (default 30000).
 
-**Returns:** (`table?`) `{ stdout, stderr, exit_code }`, or nil on timeout.
+**Returns:** (`table?`, `string?`) `{ stdout, stderr, exit_code }`, nil on timeout, or nil plus an error.
 
 **Example:**
 
 ```lua
-local id = makima.fn.jobstart("echo hello")
-local result = makima.fn.jobwait(id, 5000)
+local id = assert(makima.fn.jobstart("echo hello"))
+local result, err = makima.fn.jobwait(id, 5000)
 if result then
   print(result.stdout)
+elseif err then
+  print("could not wait: " .. err)
+else
+  makima.fn.jobstop(id) -- timed out
 end
 ```
 
