@@ -153,11 +153,28 @@ jobs:
       - run: just lint
       - run: just build
 
+  # Runs on the self-hosted ci-luna Mac, so only for pushes to this
+  # repository's own branches; a PR from one of our branches is already
+  # covered by its push run. This if: only keeps other runs from queueing:
+  # a PR can edit its own workflow file, so the runner enforces the same
+  # rule itself (macos-ci-supervisor's job-started hook fails anything that
+  # is not a push to lun-4/maki).
   macos:
     name: Lint + Test (macOS)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: macos-latest
+    if: >-
+      github.repository == 'lun-4/maki' &&
+      github.event_name == 'push' &&
+      needs.changes.outputs.code == 'true'
+    runs-on: [self-hosted, macOS, ARM64, sandboxed]
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    # One runner: a newer push to the same branch replaces the queued or
+    # running job instead of waiting behind it.
+    concurrency:
+      group: macos-${{ github.ref }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
@@ -166,7 +183,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: just,cargo-nextest
-      - run: brew install ripgrep
+      # ripgrep and the Rust toolchain are preinstalled on the runner.
+      - run: rg --version && rustc --version
       - run: just lint
       # The release workflow runs the full suite on macOS.
       - run: cargo nextest run --profile ci-macos -p makima-agent -p makima-storage -p makima-store-remote -p makima-match -p makima-lua -p makima-ui --lib --test integration

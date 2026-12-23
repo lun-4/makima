@@ -77,15 +77,18 @@ jobs:
   build-other:
     name: Build (${{ matrix.target }})
     needs: create-release
+    # Tag pushes only; the macOS targets build on the self-hosted ci-luna Mac
+    # (x86_64 is cross-compiled from arm64).
+    if: github.repository == 'lun-4/maki'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-apple-darwin
-            runner: macos-15-intel
+            runner: [self-hosted, macOS, ARM64, sandboxed]
           - target: aarch64-apple-darwin
-            runner: macos-15
+            runner: [self-hosted, macOS, ARM64, sandboxed]
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
 
@@ -127,14 +130,18 @@ jobs:
 
   test-macos:
     name: Test (macOS)
-    runs-on: macos-latest
+    if: github.repository == 'lun-4/maki'
+    runs-on: [self-hosted, macOS, ARM64, sandboxed]
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
           tool: just,cargo-nextest
-      - run: brew install ripgrep
+      # ripgrep and the Rust toolchain are preinstalled on the runner.
+      - run: rg --version && rustc --version
       - run: just test
 
   publish:
