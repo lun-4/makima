@@ -55,6 +55,8 @@ use std::time::{Duration, Instant};
 
 const BASH_PROBE_COMMAND: &str = "printf '%s%s\\n' X Y";
 
+const JOB_BAD_CWD_ERR_PREFIX: &str = "cwd is not a directory: ";
+
 const SHELL_PROBE_OUTPUT: &str = "Ready";
 
 const SHELL_PROBE_ID: &str = "headless-shell-probe";

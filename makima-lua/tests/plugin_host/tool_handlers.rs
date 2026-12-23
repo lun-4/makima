@@ -631,9 +631,9 @@ fn ctx_set_deadline_times_out() {
             audiences = {{ "main" }},
             handler = function(input, ctx)
                 ctx:set_deadline(2)
-                makima.fn.jobstart("sleep 30", {{
+                assert(makima.fn.jobstart("sleep 30", {{
                     on_exit = function(_, _) ctx:finish("should-not-reach") end,
-                }})
+                }}))
                 return nil
             end
         }})"#,

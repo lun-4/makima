@@ -114,8 +114,8 @@ local function rtk_rewrite(command, ctx, rtk)
   end
 
   if rtk_available == nil then
-    local ok, id = pcall(makima.fn.jobstart, { rtk, "--version" })
-    if not ok then
+    local id = makima.fn.jobstart({ rtk, "--version" })
+    if not id then
       rtk_available = false
       return nil
     end
@@ -138,6 +138,9 @@ local function rtk_rewrite(command, ctx, rtk)
   end
 
   local id = makima.fn.jobstart({ rtk, "rewrite", command })
+  if not id then
+    return nil
+  end
   local result = makima.fn.jobwait(id, RTK_REWRITE_TIMEOUT_MS)
   if not result then
     makima.fn.jobstop(id)
@@ -598,7 +601,7 @@ makima.api.register_tool({
     })
     local script = SHELL == "powershell" and command == input.command and bh.qualify_powershell_command(command)
       or command
-    makima.fn.jobstart(script, {
+    local id, err = makima.fn.jobstart(script, {
       cwd = workdir,
       env = { GIT_TERMINAL_PROMPT = "0" },
       max_line_bytes = collected.max_line_bytes,
@@ -612,6 +615,9 @@ makima.api.register_tool({
         finish(code)
       end,
     })
+    if not id then
+      return { llm_output = "could not start " .. SHELL .. ": " .. err, is_error = true }
+    end
 
     -- Esc or deadline: hand back the lines streamed so far, so the model
     -- keeps what the user just watched instead of a bare error.
