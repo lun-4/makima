@@ -52,6 +52,26 @@ for _, c in ipairs(MATCH_STRATEGY_CASES) do
   end)
 end
 
+local SPACES = " \t\v\f\r\u{85}\u{A0}\u{1680}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}"
+  .. "\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}"
+-- Their UTF-8 bytes overlap with those of the spaces above.
+local SPACE_LOOKALIKES = "\u{84}\u{A1}à\u{1681}\u{200B}…\u{2060}、あ"
+
+case("every_space_character_counts_as_whitespace", function()
+  for space in SPACES:gmatch(utf8.charpattern) do
+    local content = "let" .. space .. "x" .. space .. space .. "= 1;"
+    eq(fr.replace(content, "let x = 1;", R, false), R, ("%q"):format(space))
+  end
+end)
+
+case("space_lookalikes_count_as_text", function()
+  for char in SPACE_LOOKALIKES:gmatch(utf8.charpattern) do
+    local result, err = fr.replace("let" .. char .. "x = 1;", "let x = 1;", R, false)
+    eq(result, nil, char)
+    eq(err, NO_MATCH, char)
+  end
+end)
+
 case("fuzzy_match_reindents_new_string", function()
   local content = "class Foo\n  def bar\n    baz(\n      a,\n    )\n  end\nend\n"
   local old = "def bar\n  baz(\n    a,\n  )\nend"

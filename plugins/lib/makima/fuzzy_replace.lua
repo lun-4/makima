@@ -15,6 +15,31 @@ local CONTEXT_AWARE_LINE_MIN = 3
 local CONTEXT_AWARE_MATCH_RATIO = 0.5
 local INDENT_PATTERN = "^[ \t]*"
 local NEWLINE_BYTE = string.byte("\n")
+-- Patterns work on bytes, so a class of the Unicode spaces would also match
+-- bytes of other characters. The pattern takes a whole character that begins
+-- like one of them, and the table tells which are spaces.
+local UNICODE_SPACE_CANDIDATE = "[\xC2\xE1-\xE3][\x80-\xBF]+"
+local UNICODE_SPACES = {
+  ["\u{85}"] = " ",
+  ["\u{A0}"] = " ",
+  ["\u{1680}"] = " ",
+  ["\u{2000}"] = " ",
+  ["\u{2001}"] = " ",
+  ["\u{2002}"] = " ",
+  ["\u{2003}"] = " ",
+  ["\u{2004}"] = " ",
+  ["\u{2005}"] = " ",
+  ["\u{2006}"] = " ",
+  ["\u{2007}"] = " ",
+  ["\u{2008}"] = " ",
+  ["\u{2009}"] = " ",
+  ["\u{200A}"] = " ",
+  ["\u{2028}"] = " ",
+  ["\u{2029}"] = " ",
+  ["\u{202F}"] = " ",
+  ["\u{205F}"] = " ",
+  ["\u{3000}"] = " ",
+}
 
 local function join_slice(lines, start, count)
   local block = {}
@@ -162,68 +187,11 @@ local ESCAPE_MAP = {
 }
 
 local function unescape(s)
-  local result = {}
-  local i = 1
-  local len = #s
-  while i <= len do
-    local ch = s:sub(i, i)
-    if ch ~= "\\" then
-      result[#result + 1] = ch
-      i = i + 1
-    else
-      local next = s:sub(i + 1, i + 1)
-      local mapped = ESCAPE_MAP[next]
-      if mapped then
-        result[#result + 1] = mapped
-        i = i + 2
-      elseif next == "" then
-        result[#result + 1] = "\\"
-        i = i + 1
-      else
-        result[#result + 1] = "\\"
-        result[#result + 1] = next
-        i = i + 2
-      end
-    end
-  end
-  return table.concat(result)
+  return (s:gsub("\\(.)", ESCAPE_MAP))
 end
 
 local function normalize_whitespace(s)
-  local result = {}
-  local prev_ws = false
-  for pos, cp in utf8.codes(s) do
-    local is_ws = cp == 0x20
-      or (cp >= 0x09 and cp <= 0x0D)
-      or cp == 0x85
-      or cp == 0xA0
-      or cp == 0x1680
-      or (cp >= 0x2000 and cp <= 0x200A)
-      or cp == 0x2028
-      or cp == 0x2029
-      or cp == 0x202F
-      or cp == 0x205F
-      or cp == 0x3000
-    if is_ws then
-      if not prev_ws and #result > 0 then
-        result[#result + 1] = " "
-      end
-      prev_ws = true
-    else
-      prev_ws = false
-      local next_pos = utf8.offset(s, 2, pos)
-      if next_pos then
-        result[#result + 1] = s:sub(pos, next_pos - 1)
-      else
-        result[#result + 1] = s:sub(pos)
-      end
-    end
-  end
-  local r = table.concat(result)
-  if r:sub(-1) == " " then
-    r = r:sub(1, -2)
-  end
-  return r
+  return trim((s:gsub(UNICODE_SPACE_CANDIDATE, UNICODE_SPACES):gsub("%s+", " ")))
 end
 
 local function strip_common_indent(lines)
