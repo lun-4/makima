@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::ops::AddAssign;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use jiff::Timestamp;
 use makima_domain::{
@@ -290,6 +291,10 @@ pub struct Model {
     pub context_window: u32,
     /// Offered at no charge, as the provider's descriptor says.
     pub free: bool,
+    /// The descriptor's own data, for the provider that wrote it. Reports leave
+    /// it out: it can name an account.
+    #[serde(skip)]
+    pub provider_data: Option<Arc<Value>>,
 }
 
 impl Model {
@@ -313,6 +318,7 @@ impl Model {
             max_output_tokens: info.max_output_tokens,
             context_window: info.context_window.unwrap_or(UNKNOWN_CONTEXT_WINDOW),
             free: info.free == Some(true),
+            provider_data: info.provider_data.clone().map(Arc::new),
         }
     }
 
@@ -730,6 +736,22 @@ mod tests {
         assert_eq!(value["thinking_support"], "yes");
         assert_eq!(value["fast_support"], true);
         assert!(value.get("max_output_tokens").is_none());
+    }
+
+    #[test]
+    fn a_report_leaves_out_what_the_provider_keeps_for_itself() {
+        let account = json!({ "account": "secret" });
+        let info = ModelInfo {
+            provider_data: Some(account.clone()),
+            ..ModelInfo::id_only("m".into())
+        };
+        let model = Model::from_info("p", &info, &ModelTiers::default());
+        assert_eq!(model.provider_data.as_deref(), Some(&account));
+        assert!(
+            !serde_json::to_string(&model.resolve(ModelSettings::default()))
+                .unwrap()
+                .contains("secret")
+        );
     }
 
     #[test_case(ModelTier::Strong, ModelTier::Weak, ModelTier::Weak ; "strong_child_capped_to_weak_parent")]

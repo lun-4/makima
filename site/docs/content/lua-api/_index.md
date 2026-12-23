@@ -1369,7 +1369,8 @@ a provider id's credentials belong to the plugin that registered it. An instance
 number, or a function read at prepare and after each `reload_auth` or
 `refresh_auth`, for a pool those can change) and
 `request_delivery_marker`. `request` has `model`
-(`id`, `max_output_tokens`, `context_window`), `system`, `messages`,
+(`id`, `max_output_tokens`, `context_window` and the descriptor's
+`provider_data` as discovery last gave it), `system`, `messages`,
 `tools`, `thinking`, `fast`, `session_id` and `invocation`
 (`conversation_id`, `operation_id`, `attempt`, `purpose`, `agent_id`,
 `previous`, `cwd`). `cwd` is the agent's working directory, absent for an

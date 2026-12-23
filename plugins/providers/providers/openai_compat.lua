@@ -91,6 +91,14 @@ local function lookup(models, id)
   return best
 end
 
+-- Descriptor {model} with the `provider_data` {request} comes with. Discovery
+-- can answer after `prepare`, and the instance outlives that.
+function M.current(model, request)
+  local out = table.clone(model)
+  out.provider_data = request.model.provider_data or model.provider_data
+  return out
+end
+
 -- {info} over the curated row it matches over `def.defaults`, then
 -- `def.adjust`.
 function M.describe(def, info)
@@ -385,7 +393,7 @@ function M.provider(def)
         return client.pool.rotate()
       end,
       stream = function(call_ctx, request, emit)
-        return M.stream(def, client, model, call_ctx, request, emit)
+        return M.stream(def, client, M.current(model, request), call_ctx, request, emit)
       end,
     }
     if def.fetch_usage then

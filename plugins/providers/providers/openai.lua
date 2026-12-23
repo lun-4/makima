@@ -667,7 +667,7 @@ function M.provider()
         end
       end,
       stream = function(call_ctx, request, emit)
-        return stream(state, config, model, call_ctx, request, emit)
+        return stream(state, config, compat.current(model, request), call_ctx, request, emit)
       end,
       -- Quota exists only for ChatGPT logins; API keys have none.
       fetch_usage = function(call_ctx)

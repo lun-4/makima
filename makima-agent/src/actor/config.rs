@@ -329,6 +329,7 @@ fn same_model(left: &Model, right: &Model) -> bool {
         && left.tier == right.tier
         && left.tool_examples == right.tool_examples
         && left.thinking_support == right.thinking_support
+        && left.provider_data == right.provider_data
         && left.vision == right.vision
         && left.fast_support == right.fast_support
         && left.max_output_tokens == right.max_output_tokens

@@ -267,6 +267,16 @@ t.case("fast_is_pending_until_the_plan_listing_answers", function()
   t.eq(after.supports_fast, false)
 end)
 
+t.case("a_request_follows_the_plan_listing_that_answers_after_prepare", function()
+  local ctx, instance = prepared({}, { id = "gpt-7-nova" }, tokens(), { responses_sse("ok") })
+  local after = request("gpt-7-nova", { fast = true, thinking = { kind = "effort", level = "max" } })
+  after.model.provider_data = plan_data(true, ACCOUNT, { "low", "max" })
+  assert(instance.stream(ctx, after, t.recorder()))
+  local sent = body(ctx.requests[1])
+  t.eq(sent.service_tier, "priority")
+  t.eq(sent.reasoning.effort, "max")
+end)
+
 t.case("fast_off_keeps_the_body_unchanged", function()
   local info = { id = "gpt-7-nova", provider_data = plan_data(true, ACCOUNT) }
   local fast_ctx = stream({}, info, tokens(), { responses_sse("ok") }, { fast = true })

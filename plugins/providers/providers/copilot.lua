@@ -525,7 +525,7 @@ function M.provider()
       local model = compat.describe(M.def, info)
       return {
         stream = function(call_ctx, request, emit)
-          return stream(state, model, call_ctx, request, emit)
+          return stream(state, compat.current(model, request), call_ctx, request, emit)
         end,
         -- A new login may change the token, its host and the models it
         -- grants.

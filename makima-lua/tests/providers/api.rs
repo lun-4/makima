@@ -503,6 +503,21 @@ fn prepare_may_adjust_the_model_but_not_its_id() {
     assert!(matches!(error, AgentError::Config { .. }), "{error}");
 }
 
+/// Discovery refreshes the descriptor of a model already prepared, and leaves
+/// its instance alone.
+#[test]
+fn a_request_carries_the_provider_data_its_model_has_now() {
+    let (_host, mut prepared) = prepare_fake(&marker_instance(
+        "",
+        r#"return { message = { role = "assistant",
+            content = { { type = "text", text = request.model.provider_data.knob } } } }"#,
+    ));
+    prepared.model.provider_data = Some(Arc::new(json!({ "knob": DELTA })));
+    let (events, _rx) = flume::unbounded();
+    let response = stream(&prepared, &events).unwrap();
+    assert_eq!(text(&response.message), DELTA);
+}
+
 #[test_case(
     "return nil, { status = 70000, message = 'bad status' }",
     |e| matches!(e, AgentError::Config { message } if message.contains("0 through 65535"))

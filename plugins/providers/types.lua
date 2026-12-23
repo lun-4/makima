@@ -68,13 +68,15 @@ export type Invocation = {
 
 -- `tools` holds `{ name, description, input_schema, input_examples? }`.
 -- `model.max_output_tokens` is the declared cap; `output_tokens` trims it to
--- this request's turn budget.
+-- this request's turn budget. `model.provider_data` is the descriptor's, which
+-- discovery may have changed since `prepare`.
 export type Request = {
   model: {
     id: string,
     output_tokens: number?,
     max_output_tokens: number?,
     context_window: number,
+    provider_data: Json?,
   },
   system: string,
   messages: { Message },
