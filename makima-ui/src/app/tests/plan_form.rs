@@ -1,6 +1,7 @@
 use super::*;
 use crate::BUNDLE;
 use crate::components::SessionReplacementKind;
+use makima_agent::journal::Draft;
 use makima_lua::{InputPrefix, PlanContent};
 use test_case::test_case;
 
@@ -2277,7 +2278,10 @@ fn load_session_requests_replacement_without_leaking_live_history() {
     ));
     assert!(Arc::ptr_eq(&app.session_projection(), &live));
 
-    assert_eq!(app.session_projection().draft(), Some(UNSENT_DRAFT));
+    assert_eq!(
+        app.session_projection().draft().map(Draft::text),
+        Some(UNSENT_DRAFT)
+    );
     assert_eq!(
         app.session_projection().root_history().unwrap().messages[0].user_text(),
         Some(LIVE_AGENT_TEXT)
@@ -2320,7 +2324,7 @@ fn saved_draft_follows_ctrl_c_and_its_undo() {
         app.update(msg);
         app.persist_input();
         app.refresh_session_projection();
-        assert_eq!(app.session_projection().draft(), expected);
+        assert_eq!(app.session_projection().draft().map(Draft::text), expected);
     }
 }
 

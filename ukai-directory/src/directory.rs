@@ -7,7 +7,7 @@ use ed25519_dalek::SigningKey;
 use crate::{
     clock::{Clock, Stamp},
     entry::{Body, Entry, EntryError, Key, Node, NodeId, SignedEntry},
-    revocation::{Revocations, Ways, revoked},
+    revocation::{Edge, Revocations, Ways, counting, revoked},
 };
 
 fn rank(entry: &Entry) -> (bool, Stamp, NodeId) {
@@ -39,12 +39,16 @@ pub struct Impact {
 struct Departure {
     /// The nodes that it takes out, the one that was asked for first.
     leaving: Vec<NodeId>,
-    /// Who was revoked without them.
+    /// Who was out already and stays out by the word of the owner.
+    taken_over: BTreeSet<NodeId>,
+    /// Who was out already, and is not to stay out by the word of those that leave.
+    declined: BTreeSet<NodeId>,
+    /// Who is out by the word of anybody else.
     before: BTreeSet<NodeId>,
-    /// Whom they had revoked, and whether that is taken over.
-    inherited: BTreeMap<NodeId, bool>,
     /// Where the owner holds on from now on.
     above: Option<NodeId>,
+    /// Whom the owner lets in from now on.
+    lets_in: BTreeSet<NodeId>,
 }
 
 /// The user's answers to an [`Impact`].
@@ -54,6 +58,12 @@ pub struct Choices {
     pub keep_nodes: BTreeSet<NodeId>,
     /// Revocations by the nodes that leave that are dropped with them.
     pub decline_revocations: BTreeSet<NodeId>,
+}
+
+impl Choices {
+    fn spare(&self, node: &NodeId) -> bool {
+        self.keep_nodes.contains(node) || self.decline_revocations.contains(node)
+    }
 }
 
 /// Those of the `offered` that the user keeps. Whoever stays anyway needs no word of the owner.
@@ -113,7 +123,11 @@ impl Directory {
 
     fn settle(&mut self) {
         let ways = self.ways();
-        self.revoked = revoked(self.owner, &ways, &self.revocations_without(&[]));
+        self.revoked = revoked(
+            self.owner,
+            &ways,
+            &self.revocations_without(&BTreeSet::new()),
+        );
         self.members = ways.reach([self.owner], &self.revoked);
     }
 
@@ -131,11 +145,11 @@ impl Directory {
         ways
     }
 
-    /// What everybody but the `leaving` revoked and declined.
-    fn revocations_without(&self, leaving: &[NodeId]) -> Revocations<'_> {
+    /// What everybody but the `silent` revoked and declined.
+    fn revocations_without(&self, silent: &BTreeSet<NodeId>) -> Revocations<'_> {
         self.held
             .values()
-            .filter(|held| !leaving.contains(&held.entry.author))
+            .filter(|held| !silent.contains(&held.entry.author))
             .filter_map(|held| match (&held.entry.key, &held.entry.body) {
                 (Key::Revocation { node }, Body::Revocation { declined, .. }) => {
                     Some(((held.entry.author, *node), declined))
@@ -245,17 +259,9 @@ impl Directory {
         Ok(signed)
     }
 
-    /// The entries that count, one per key: the newest of somebody that the owner would trust if
-    /// `revoked` were out. What a node wrote about itself only counts while nobody else did.
+    /// The entries that count, one per key: the newest of one of the `members` that is not `revoked`.
+    /// What a node wrote about itself only counts while nobody else did.
     fn winners<'a>(
-        &'a self,
-        revoked: &'a BTreeSet<NodeId>,
-    ) -> impl Iterator<Item = &'a Entry> + 'a {
-        let members = self.ways().reach([self.owner], revoked);
-        self.winners_among(members, revoked)
-    }
-
-    fn winners_among<'a>(
         &'a self,
         members: BTreeSet<NodeId>,
         revoked: &'a BTreeSet<NodeId>,
@@ -279,7 +285,7 @@ impl Directory {
 
     /// Everything that exists now: no tombstones, no revocations, and no revoked nodes.
     pub fn live(&self) -> impl Iterator<Item = (&Key, &Body)> {
-        self.winners_among(self.members.clone(), &self.revoked)
+        self.winners(self.members.clone(), &self.revoked)
             .filter(|entry| entry.body != Body::Tombstone)
             .map(|entry| (&entry.key, &entry.body))
     }
@@ -344,8 +350,9 @@ impl Directory {
         let kept = kept_of(&offered, choices);
         let Departure {
             leaving,
+            taken_over,
+            declined,
             before,
-            inherited,
             ..
         } = self.departure(node, choices, &kept);
         let is_open = |member: &NodeId| {
@@ -353,8 +360,8 @@ impl Directory {
         };
         Impact {
             introduced: offered.into_iter().filter(is_open).collect(),
-            revoked: inherited
-                .into_keys()
+            revoked: (&taken_over | &declined)
+                .into_iter()
                 .filter(|target| *target != self.owner && !choices.keep_nodes.contains(target))
                 // Somebody who stays revoked it too, so nobody can bring it back here.
                 .filter(|target| !before.contains(target))
@@ -368,36 +375,62 @@ impl Directory {
         all.into_iter().skip(1).collect()
     }
 
-    /// What happens when `node` leaves and the owner answers for the `kept`. Whoever nothing else
-    /// leads to leaves as well. That one may have revoked others that lead somewhere, so who counted
-    /// before depends on who leaves.
+    /// What happens when `node` leaves and the owner answers for the `kept`.
+    ///
+    /// Whoever is out stays out unless the user says otherwise. When those that leave are gone,
+    /// somebody else may lose the say who had revoked a third one. So this looks at what would come
+    /// of it, and holds everybody out who would be back. The same goes for whoever would throw the
+    /// owner out now.
     fn departure(&self, node: NodeId, choices: &Choices, kept: &BTreeSet<NodeId>) -> Departure {
+        let mut held_out = BTreeSet::new();
+        loop {
+            let departure = self.departure_with(node, choices, kept, &held_out);
+            let after = self.revoked_after(&departure);
+            let mut back = &self.revoked - &after;
+            if after.contains(&self.owner) && !self.revoked.contains(&self.owner) {
+                let authors = self.held.keys().map(|(_, author)| *author);
+                back.extend(authors.filter(|node| self.has_revoked_owner(*node)));
+            }
+            back.retain(|node| *node != self.owner && !choices.spare(node));
+            if back.is_subset(&held_out) {
+                return departure;
+            }
+            held_out.extend(back);
+        }
+    }
+
+    /// Whoever nothing else leads to leaves as well. That one may have revoked others that lead
+    /// somewhere, so who counted before depends on who leaves.
+    ///
+    /// Whoever stays out by the word of the owner has nothing to say either. The one who leaves may
+    /// have declined what that one had revoked, and that decline goes too.
+    fn departure_with(
+        &self,
+        node: NodeId,
+        choices: &Choices,
+        kept: &BTreeSet<NodeId>,
+        held_out: &BTreeSet<NodeId>,
+    ) -> Departure {
         let ways = self.ways();
         let mut leaving = vec![node];
         loop {
-            // The directory the user means when revoking them, also after they threw the others out.
-            let before = revoked(self.owner, &ways, &self.revocations_without(&leaving));
-            let inherited: BTreeMap<NodeId, bool> = leaving
+            let thrown_out = leaving
                 .iter()
                 .flat_map(|member| self.revocations_by(*member))
-                .filter(|target| !leaving.contains(target) && self.revoked.contains(target))
-                .map(|target| {
-                    let is_declined = target == self.owner
-                        || choices.keep_nodes.contains(&target)
-                        || choices.decline_revocations.contains(&target);
-                    (target, !is_declined)
-                })
-                .collect();
+                .filter(|target| self.revoked.contains(target));
+            let (declined, taken_over): (BTreeSet<NodeId>, BTreeSet<NodeId>) = thrown_out
+                .chain(held_out.iter().copied())
+                .filter(|target| !leaving.contains(target))
+                .partition(|target| *target == self.owner || choices.spare(target));
+            let silent: BTreeSet<NodeId> = leaving.iter().chain(&taken_over).copied().collect();
+            // The directory the user means when revoking them, also after they threw the others out.
+            let before = self.revoked_by_others(&silent, kept);
+            let cut_off = revoked(self.owner, &ways, &self.revocations_without(&silent));
             let gone: BTreeSet<NodeId> = before.iter().chain(&leaving).copied().collect();
-            let mut out = gone.clone();
-            let taken_over = inherited.iter().filter(|(_, taken_over)| **taken_over);
-            out.extend(taken_over.map(|(target, _)| *target));
+            let out = &gone | &taken_over;
             let staying = |out: &BTreeSet<NodeId>| {
-                let kept = kept.iter().filter(|node| !before.contains(node));
-                let starts = self
-                    .above(&leaving, out, &before)
-                    .into_iter()
-                    .chain(kept.copied());
+                let kept = kept.difference(&before).copied();
+                let starts = self.above(&leaving, out, &cut_off).into_iter().chain(kept);
                 ways.reach(starts.chain([self.owner]), out)
             };
             let (stay, stay_without) = (staying(&out), staying(&gone));
@@ -416,31 +449,98 @@ impl Directory {
                 })
                 .collect();
             if strays.is_empty() {
-                let above = self.above(&leaving, &out, &before);
                 return Departure {
+                    above: self.above(&leaving, &out, &cut_off),
+                    lets_in: &self.let_in_by(&leaving, &(&before | &taken_over))
+                        | &(kept - &before),
                     leaving,
+                    taken_over,
+                    declined,
                     before,
-                    inherited,
-                    above,
                 };
             }
             leaving.extend(strays);
         }
     }
 
+    /// Who is out by the word of anybody but the `silent`, once the owner has said that those are
+    /// out and that the `kept` are not.
+    fn revoked_by_others(
+        &self,
+        silent: &BTreeSet<NodeId>,
+        kept: &BTreeSet<NodeId>,
+    ) -> BTreeSet<NodeId> {
+        let mut ways = self.ways();
+        for node in kept {
+            ways.add(self.owner, *node);
+        }
+        let mut revocations = self.revocations_without(silent);
+        let nothing = BTreeSet::new();
+        let mut new: BTreeSet<Edge> = silent.iter().map(|node| (self.owner, *node)).collect();
+        new.retain(|edge| !revocations.contains_key(edge));
+        revocations.extend(new.iter().map(|edge| (*edge, &nothing)));
+        let counting = counting(self.owner, &ways, &revocations);
+        let by_others = counting.difference(&new);
+        by_others.map(|(_, target)| *target).collect()
+    }
+
+    /// Who is out once the owner has said what comes with a `departure`.
+    fn revoked_after(&self, departure: &Departure) -> BTreeSet<NodeId> {
+        let mut ways = self.ways();
+        for node in departure.lets_in.iter().chain(&departure.above) {
+            ways.add(self.owner, *node);
+        }
+        let said = self.says_out(departure);
+        let mut revocations = self.revocations_without(&BTreeSet::new());
+        let said = said.iter();
+        revocations.extend(said.map(|(target, declined)| ((self.owner, *target), declined)));
+        revoked(self.owner, &ways, &revocations)
+    }
+
+    /// Whom the owner revokes in a `departure`, and what it declines of theirs.
+    fn says_out(&self, departure: &Departure) -> BTreeMap<NodeId, BTreeSet<NodeId>> {
+        let nothing = BTreeSet::new();
+        let taken_over = departure.taken_over.iter().map(|target| (target, &nothing));
+        let leaving = departure.leaving.iter();
+        let leaving = leaving.map(|member| (member, &departure.declined));
+        taken_over
+            .chain(leaving)
+            .map(|(target, declined)| (*target, self.declined_with(*target, declined)))
+            .collect()
+    }
+
+    /// Whom those of the `leaving` that are heard had let in, and who stays. The owner lets them in
+    /// itself, whoever described them last, or they would leave with that one some day.
+    fn let_in_by(&self, leaving: &[NodeId], out: &BTreeSet<NodeId>) -> BTreeSet<NodeId> {
+        let members = self.ways().reach([self.owner], out);
+        let introductions = self.held.iter().filter_map(|((key, author), held)| {
+            let (Key::Node { node }, Body::Node(_)) = (key, &held.entry.body) else {
+                return None;
+            };
+            (leaving.contains(author) && members.contains(author)).then_some(*node)
+        });
+        let stays =
+            |node: &NodeId| *node != self.owner && !leaving.contains(node) && !out.contains(node);
+        introductions.filter(stays).collect()
+    }
+
+    fn has_revoked_owner(&self, node: NodeId) -> bool {
+        self.revocations_by(node).any(|target| target == self.owner)
+    }
+
     /// Where the owner has to hold on once everybody that it came in through leaves: one of those
     /// had come in somewhere too, and the rest is there. If there are several, one may be a friend
     /// of a thief and nobody can tell which, so they leave unless the user keeps them.
     ///
-    /// The owner that had lost its hold `before` does not get another one by this.
+    /// The owner that was `cut_off` by others already does not get another one by this.
     fn above(
         &self,
         leaving: &[NodeId],
         out: &BTreeSet<NodeId>,
-        before: &BTreeSet<NodeId>,
+        cut_off: &BTreeSet<NodeId>,
     ) -> Option<NodeId> {
         let own: BTreeSet<NodeId> = self.anchors(self.owner).collect();
-        if !own.is_subset(out) || own.is_subset(before) {
+        if !own.is_subset(out) || own.is_subset(cut_off) {
             return None;
         }
         let mut above: BTreeSet<NodeId> = leaving
@@ -461,11 +561,45 @@ impl Directory {
             })
     }
 
+    /// Whose revocations the owner declines by revoking `target`, besides what it `declined` now:
+    /// what it declined before, and that `target` threw the owner out. Without these, to revoke
+    /// somebody twice would bring back what was declined the first time.
+    fn declined_with(&self, target: NodeId, declined: &BTreeSet<NodeId>) -> BTreeSet<NodeId> {
+        let mut all = declined.clone();
+        let own = (Key::Revocation { node: target }, self.owner);
+        if let Some(Body::Revocation { declined, .. }) =
+            self.held.get(&own).map(|held| &held.entry.body)
+        {
+            all.extend(declined);
+        }
+        if self.has_revoked_owner(target) {
+            all.insert(self.owner);
+        }
+        all
+    }
+
+    /// The owner lets a node in, as it is `known` or without a name.
+    fn introduction(&self, node: NodeId, known: Option<&Body>) -> Body {
+        let (name, client_only) = match known {
+            Some(Body::Node(entry)) => (entry.name.clone(), entry.client_only),
+            _ => (node.to_string(), false),
+        };
+        Body::Node(Node {
+            name,
+            introduced_by: self.owner,
+            client_only,
+        })
+    }
+
     /// Revokes a node for good, together with the nodes it introduced that are not kept. `author` is
     /// the key of the owner.
     ///
     /// Everything they wrote that still counts is written again by this node first, so nothing the
     /// user keeps depends on a revoked signature.
+    ///
+    /// Changes nothing and fails when the owner itself would be out: the `choices` bring somebody
+    /// back who threw it out, or only one that leaves stood against somebody who declined the word of
+    /// the owner too.
     pub fn revoke(
         &mut self,
         node: NodeId,
@@ -473,89 +607,51 @@ impl Directory {
         author: &SigningKey,
         now_ms: u64,
     ) -> Result<Vec<SignedEntry>, EntryError> {
-        let keeper = self.owner;
-        if node == keeper {
+        if node == self.owner {
             return Err(EntryError::SelfRevocation);
         }
         // Once the node is out, what it writes no longer counts and must not be taken over.
         let kept = kept_of(&self.offered(node, choices), choices);
-        let Departure {
-            leaving,
-            before,
-            inherited,
-            above,
-        } = self.departure(node, choices, &kept);
-        let (inherited, declined): (Vec<_>, Vec<_>) = inherited
-            .into_iter()
-            .partition(|(_, taken_over)| *taken_over);
-        let declined: BTreeSet<NodeId> = declined.into_iter().map(|(target, _)| target).collect();
-        let mut taken_over = Vec::new();
-        let mut written_again: BTreeMap<Key, Body> = BTreeMap::new();
-        for entry in self.winners(&before) {
-            let is_adopted = leaving.contains(&entry.author)
-                && !matches!(&entry.key, Key::Node { node } if leaving.contains(node));
-            if is_adopted {
-                taken_over.push(entry.key.clone());
-            }
-            if is_adopted || matches!(&entry.key, Key::Node { node } if kept.contains(node)) {
-                written_again.insert(entry.key.clone(), entry.body.clone());
-            }
-        }
-        // The owner lets those in that it keeps, also if nobody ever described them.
-        for node in kept.difference(&before) {
-            let body = written_again
-                .entry(Key::Node { node: *node })
-                .or_insert(Body::Tombstone);
-            if *body == Body::Tombstone {
-                *body = Body::Node(Node {
-                    name: node.to_string(),
-                    introduced_by: keeper,
-                    client_only: false,
-                });
-            }
+        let departure = self.departure(node, choices, &kept);
+        let out = &departure.before | &departure.taken_over;
+        let members = self.ways().reach([self.owner], &out);
+        let counts = self.winners(members, &out);
+        let counts: BTreeMap<&Key, &Entry> = counts.map(|entry| (&entry.key, entry)).collect();
+        let mut adopted: BTreeMap<Key, Body> = counts
+            .values()
+            .filter(|entry| !matches!(entry.key, Key::Node { .. }))
+            .filter(|entry| departure.leaving.contains(&entry.author))
+            .map(|entry| (entry.key.clone(), entry.body.clone()))
+            .collect();
+        for node in &departure.lets_in {
+            let key = Key::Node { node: *node };
+            let known = counts.get(&key).map(|entry| &entry.body);
+            adopted.insert(key, self.introduction(*node, known));
         }
 
-        let mut written = Vec::new();
-        if let Some(node) = above {
-            written.push(self.write(Key::Anchor { node }, Body::Anchor, author, now_ms)?);
-        }
-        for (key, body) in written_again {
-            let body = match body {
-                Body::Node(entry) => Body::Node(Node {
-                    introduced_by: keeper,
-                    ..entry
-                }),
-                body => body,
+        let taken_over: Vec<Key> = adopted.keys().cloned().collect();
+        let mut entries: Vec<(Key, Body)> = Vec::new();
+        let above = departure.above;
+        entries.extend(above.map(|node| (Key::Anchor { node }, Body::Anchor)));
+        entries.extend(adopted);
+        for (target, declined) in self.says_out(&departure) {
+            let kept = match target == node {
+                true => taken_over.clone(),
+                false => Vec::new(),
             };
-            written.push(self.write(key, body, author, now_ms)?);
+            let body = Body::Revocation { kept, declined };
+            entries.push((Key::Revocation { node: target }, body));
         }
-        for (target, _) in inherited {
-            written.push(self.write(
-                Key::Revocation { node: target },
-                Body::Revocation {
-                    kept: Vec::new(),
-                    declined: BTreeSet::new(),
-                },
-                author,
-                now_ms,
-            )?);
+
+        let mut next = self.clone();
+        let written = entries
+            .into_iter()
+            .map(|(key, body)| next.write(key, body, author, now_ms))
+            .collect::<Result<_, _>>()?;
+        if next.is_revoked(self.owner) && !self.is_revoked(self.owner) {
+            return Err(EntryError::OwnerOut);
         }
-        for member in leaving {
-            let kept = if member == node {
-                taken_over.clone()
-            } else {
-                Vec::new()
-            };
-            written.push(self.write(
-                Key::Revocation { node: member },
-                Body::Revocation {
-                    kept,
-                    declined: declined.clone(),
-                },
-                author,
-                now_ms,
-            )?);
-        }
+        *self = next;
         Ok(written)
     }
 }

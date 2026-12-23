@@ -515,8 +515,7 @@ pub struct App {
     pub(crate) models: ModelFacts,
     /// Feeds the projection; a fixture without one reads its own journal.
     pub(crate) session_client: Option<SessionClient>,
-    /// The draft on its way to the projection.
-    pub(super) sent_draft: Option<String>,
+    kept_draft: session::KeptDraft,
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
     /// The stored recent models while they load off the UI thread.
     stored_recents: Option<flume::Receiver<Vec<ModelId>>>,
@@ -742,7 +741,7 @@ impl App {
             theme_provider,
             models,
             session_client: None,
-            sent_draft: None,
+            kept_draft: session::KeptDraft::default(),
             image_paste_rx: vec![],
             stored_recents: Some(stored_recents),
             trust_grant: None,
@@ -3037,16 +3036,8 @@ impl App {
 
     pub(crate) fn accept_submission(&mut self, sub: &Submission) {
         self.input_box.accept_submission(sub);
-        if self
-            .input_box
-            .buffer
-            .lines()
-            .iter()
-            .map(String::as_str)
-            .eq([""])
-        {
-            self.save_draft(Vec::new());
-        }
+        // Nobody else knows of one that is still on its way.
+        self.keep_draft(self.is_sending());
     }
 
     /// Tells the user in the transcript that the session goes on only in a new

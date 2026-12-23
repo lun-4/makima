@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use futures_lite::future::or;
 use makima_agent::actor::{ActorHistory, ConfigChange, ToolLifecycleTrigger};
+use makima_agent::journal::Draft;
 use makima_agent::manager::{ResidentAgent, SpawnPublication, SpawnRestoration};
 use makima_agent::permissions::PermissionManager;
 use makima_agent::plan_state;
@@ -749,12 +750,12 @@ fn an_aside_reports_until_it_ends_and_leaves_the_history_alone() {
 #[test_case(true; "loopback")]
 fn drafts_and_titles_reach_the_journal(wire: bool) {
     let Fixture { client, .. } = &Fixture::new(wire);
-    client.set_draft(Some(FIRST.into()), Vec::new());
+    client.set_draft(Some(FIRST.into()), None);
     client.set_title(SECOND.into());
     let projection = client.projection().unwrap();
-    assert_eq!(projection.draft(), Some(FIRST));
+    assert_eq!(projection.draft().map(Draft::text), Some(FIRST));
     assert_eq!(projection.title(), SECOND);
-    client.set_draft(None, Vec::new());
+    client.set_draft(None, None);
     let _ = client.sync().recv();
     assert_eq!(client.projection().unwrap().draft(), None);
 }

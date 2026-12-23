@@ -111,7 +111,9 @@ use crate::tool_calls::SessionSource;
 
 /// Changes of a tool buffer within one interval travel as one diff.
 const UPDATE_INTERVAL: Duration = Duration::from_millis(16);
-const WORKER_GONE: &str = "the session worker is gone";
+/// Why there is no answer from a worker that is gone. It may have done what it was
+/// asked for.
+pub const WORKER_GONE: &str = "the session worker is gone";
 /// What becomes of whatever the worker had not answered by then.
 const CONNECTION_LOST: &str =
     "the connection to the session worker was lost, so this may have happened or not";
@@ -2418,7 +2420,7 @@ impl SessionClient {
         self.tell(SHELL_CANCEL, &ShellCancel { session_id, id });
     }
 
-    pub fn set_draft(&self, draft: Option<String>, images: Vec<Value>) {
+    pub fn set_draft(&self, draft: Option<String>, images: Option<Vec<Value>>) {
         let params = DraftParams {
             session_id: self.0.session_id.clone(),
             draft,

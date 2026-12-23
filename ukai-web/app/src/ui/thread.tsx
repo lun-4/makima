@@ -4,7 +4,7 @@ import type { BufferSnapshot, PickerItem } from "../generated/makima.ts";
 import type { ProjectInfo } from "../generated/ukai.ts";
 import type { Item, Picture, Result } from "../journal.ts";
 import { useStore } from "./store.ts";
-import type { Thread, Tool } from "../thread.ts";
+import { fileOf, type Thread, type Tool } from "../thread.ts";
 import { Asks } from "./asks.tsx";
 import { Composer } from "./composer.tsx";
 import { Dialog, Pick, type Question, useSeconds } from "./parts.tsx";
@@ -396,10 +396,18 @@ function Menu({ thread }: { thread: Thread }) {
 /** Opens what a worker would open in `$EDITOR`. */
 function Editor({ thread }: { thread: Thread }) {
   const { editor } = thread;
+  // The browser asks before it closes or reloads the page.
+  useEffect(() => {
+    const ask = (event: BeforeUnloadEvent) => {
+      if (thread.hasUnsaved) event.preventDefault();
+    };
+    addEventListener("beforeunload", ask);
+    return () => removeEventListener("beforeunload", ask);
+  }, [thread]);
   if (!editor) return null;
   const { file, text, isDone, problem, earlier } = editor;
   return (
-    <Dialog title={file.file_name} close={() => thread.closeEditor()} wide>
+    <Dialog title={fileOf(file)} close={() => thread.closeEditor()} wide>
       <textarea
         className="editor"
         data-first
@@ -422,7 +430,7 @@ function Editor({ thread }: { thread: Thread }) {
       )}
       {earlier.map(({ name, text }, index) => (
         <details key={index} open>
-          <summary>What you wrote into {name} before was not saved, and the file is another one now</summary>
+          <summary>What you wrote into {name} before was not saved</summary>
           <pre>{text}</pre>
         </details>
       ))}

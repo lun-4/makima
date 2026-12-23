@@ -3,12 +3,12 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::time::SystemTime;
 use std::{fs, io};
 
 use makima_domain::LockExt;
-use makima_domain::id::{AgentId, MakimaId};
+use makima_domain::id::MakimaId;
 use makima_protocol::ui::OpenEditor;
 use tempfile::TempDir;
 
@@ -16,36 +16,59 @@ use crate::UiAction;
 use crate::api::top::NoticeLevel;
 
 const NOT_CONFIRMED: &str = "the session worker went away before it saved it";
-const OFFERED: &str = "This is what you wrote before, which was not saved yet";
-const FILE_CHANGED: &str = "the file is another one by now";
+const NOT_TAKEN: &str = "you closed the editor without saving it";
+const FILE_CHANGED: &str = "the file has something else in it by now";
 
-/// What the user edited in vain, for when the same file is opened again. The
+/// Every copy that nobody saved yet, for when the same file is opened again. The
 /// worker that asks then may be a new one.
-static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+static UNSAVED: Mutex<Vec<Unsaved>> = Mutex::new(Vec::new());
 
-/// A file as far as a client knows it. Only a session's files are told apart.
+/// The session tells which machine the path is on.
 #[derive(Clone, PartialEq)]
 struct FileOf {
     session: MakimaId,
-    agent: Option<AgentId>,
-    name: String,
+    path: String,
 }
 
-struct Kept {
-    file: FileOf,
+struct Unsaved {
+    file: Option<FileOf>,
+    /// As the user knows the file.
+    shown: String,
     original: String,
     path: PathBuf,
+    /// Somebody still has the [`EditorCopy`].
+    is_held: bool,
+}
+
+/// What the user wrote and nobody saved, for when this process ends. The copies
+/// stay.
+pub fn unsaved_edits() -> Vec<String> {
+    let all = UNSAVED.lock_unpoisoned();
+    let edited = all
+        .iter()
+        .filter(|copy| fs::read_to_string(&copy.path).is_ok_and(|text| text != copy.original));
+    edited
+        .map(|copy| not_saved(&copy.shown, NOT_CONFIRMED, &copy.path))
+        .collect()
+}
+
+/// An earlier edit that is in the copy when the editor opens. The user takes it
+/// by saving it there.
+struct Offer {
+    text: String,
+    written: SystemTime,
 }
 
 /// Goes when it is dropped, unless it has something that was not saved. Then it
 /// stays, and the user learns where it is.
 pub struct EditorCopy {
     path: PathBuf,
-    name: String,
+    /// As the user knows the file.
+    shown: String,
     file: Option<FileOf>,
     original: String,
+    offer: Option<Offer>,
     dir: Option<TempDir>,
-    is_saved: AtomicBool,
     refusal: Mutex<Option<String>>,
     ui: flume::Sender<UiAction>,
 }
@@ -55,7 +78,8 @@ impl EditorCopy {
         let OpenEditor {
             edit: _,
             session_id,
-            agent,
+            agent: _,
+            path: file,
             file_name,
             content: original,
         } = editor;
@@ -65,23 +89,27 @@ impl EditorCopy {
         let name = name.ok_or(io::ErrorKind::InvalidFilename)?;
         let dir = tempfile::tempdir()?;
         let path = dir.path().join(name);
-        let file = session_id.map(|session| FileOf {
-            session,
-            agent,
-            name: file_name.clone(),
-        });
-        let copy = Self {
+        fs::write(&path, &original)?;
+        let mut copy = Self {
             path,
-            name: file_name,
-            file,
+            shown: file.clone().unwrap_or(file_name),
+            file: session_id
+                .zip(file)
+                .map(|(session, path)| FileOf { session, path }),
             original,
+            offer: None,
             dir: Some(dir),
-            is_saved: AtomicBool::new(false),
             refusal: Mutex::default(),
             ui,
         };
-        let kept = copy.kept_before();
-        fs::write(&copy.path, kept.as_deref().unwrap_or(&copy.original))?;
+        copy.offer_kept();
+        UNSAVED.lock_unpoisoned().push(Unsaved {
+            file: copy.file.clone(),
+            shown: copy.shown.clone(),
+            original: copy.original.clone(),
+            path: copy.path.clone(),
+            is_held: true,
+        });
         Ok(copy)
     }
 
@@ -89,47 +117,89 @@ impl EditorCopy {
         &self.path
     }
 
-    /// What the user wrote into this file before and nobody saved.
-    fn kept_before(&self) -> Option<String> {
-        let file = self.file.as_ref()?;
+    /// Goes on with what the user wrote into this very file before, if nobody
+    /// saved it and the file is as it was. In any doubt the text stays where it
+    /// is.
+    fn offer_kept(&mut self) {
+        if self.file.is_none() {
+            return;
+        }
         let kept = {
-            let mut all = KEPT.lock_unpoisoned();
-            let at = all.iter().position(|kept| kept.file == *file)?;
-            all.swap_remove(at)
+            let mut all = UNSAVED.lock_unpoisoned();
+            let is_kept = |copy: &Unsaved| !copy.is_held && copy.file == self.file;
+            let Some(at) = all.iter().rposition(is_kept) else {
+                return;
+            };
+            all.remove(at)
         };
-        let text = fs::read_to_string(&kept.path).ok()?;
-        if text != self.original && kept.original != self.original {
-            self.tell(
-                NoticeLevel::Warn,
-                not_saved(&self.name, FILE_CHANGED, &kept.path),
+        let Ok(text) = fs::read_to_string(&kept.path) else {
+            return;
+        };
+        // Else the worker had saved it, and only the answer got lost.
+        if text != self.original {
+            if kept.original != self.original {
+                let level = NoticeLevel::Warn;
+                return self.tell(level, not_saved(&self.shown, FILE_CHANGED, &kept.path));
+            }
+            match self.write_offer(text) {
+                Ok(offer) => self.offer = Some(offer),
+                Err(error) => {
+                    let reason = error.to_string();
+                    // It may be half written.
+                    let _ = fs::write(&self.path, &self.original);
+                    self.tell(
+                        NoticeLevel::Warn,
+                        not_saved(&self.shown, &reason, &kept.path),
+                    );
+                    return UNSAVED.lock_unpoisoned().push(kept);
+                }
+            }
+            let text = format!(
+                "The editor has what you wrote into {} before, which was not saved yet",
+                self.shown
             );
-            return None;
+            self.tell(NoticeLevel::Info, text);
         }
         if let Some(dir) = kept.path.parent() {
-            // It goes on in this copy.
             let _ = fs::remove_dir_all(dir);
         }
-        // Else the worker had saved it, and only the answer got lost.
-        let is_news = text != self.original;
-        if is_news {
-            self.tell(NoticeLevel::Info, OFFERED.to_owned());
-        }
-        is_news.then_some(text)
+    }
+
+    fn write_offer(&self, text: String) -> io::Result<Offer> {
+        fs::write(&self.path, &text)?;
+        let file = fs::File::options().write(true).open(&self.path)?;
+        // Old, so that the editor cannot write it again at the same time.
+        file.set_modified(SystemTime::UNIX_EPOCH)?;
+        let written = file.metadata()?.modified()?;
+        Ok(Offer { text, written })
+    }
+
+    /// Whether this is an offer that the user did not take.
+    fn is_untaken(&self, text: &str) -> bool {
+        self.offer.as_ref().is_some_and(|offer| {
+            let written = fs::metadata(&self.path).and_then(|file| file.modified());
+            offer.text == text && written.is_ok_and(|written| written == offer.written)
+        })
     }
 
     /// What the user made of it. Of a file that cannot be read any more nothing
     /// can be saved.
     pub(super) fn changed(&self) -> Option<String> {
-        let text = fs::read_to_string(&self.path);
-        text.ok().filter(|text| *text != self.original)
+        let text = fs::read_to_string(&self.path).ok()?;
+        (text != self.original && !self.is_untaken(&text)).then_some(text)
     }
 
     pub(super) fn saved(&self) {
-        self.is_saved.store(true, Ordering::Release);
+        self.forget();
     }
 
     pub(super) fn refused(&self, reason: String) {
         *self.refusal.lock_unpoisoned() = Some(reason);
+    }
+
+    fn forget(&self) {
+        let mut all = UNSAVED.lock_unpoisoned();
+        all.retain(|copy| copy.path != self.path);
     }
 
     fn tell(&self, level: NoticeLevel, text: String) {
@@ -137,78 +207,87 @@ impl EditorCopy {
     }
 }
 
-fn not_saved(name: &str, reason: &str, path: &Path) -> String {
+fn not_saved(file: &str, reason: &str, path: &Path) -> String {
     format!(
-        "{name} was not saved: {reason}. Your text is in {}",
+        "{file} was not saved: {reason}. Your text is in {}",
         path.display()
     )
 }
 
 impl Drop for EditorCopy {
     fn drop(&mut self) {
-        if self.is_saved.load(Ordering::Acquire) {
+        let is_saved = {
+            let all = UNSAVED.lock_unpoisoned();
+            !all.iter().any(|copy| copy.path == self.path)
+        };
+        if is_saved {
             return;
         }
         let reason = match fs::read_to_string(&self.path) {
-            Ok(text) if text == self.original => return,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
-            Ok(_) => None,
+            Ok(text) if text == self.original => return self.forget(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return self.forget(),
+            Ok(text) => self.is_untaken(&text).then(|| NOT_TAKEN.to_owned()),
             Err(error) => Some(error.to_string()),
         };
-        let Some(dir) = self.dir.take() else {
-            return;
-        };
-        let _ = dir.keep();
+        if let Some(dir) = self.dir.take() {
+            let _ = dir.keep();
+        }
         let refusal = self
             .refusal
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
         let reason = reason.or_else(|| refusal.take());
         let reason = reason.unwrap_or_else(|| NOT_CONFIRMED.to_owned());
-        let text = not_saved(&self.name, &reason, &self.path);
+        let text = not_saved(&self.shown, &reason, &self.path);
         tracing::warn!(path = %self.path.display(), reason, "an edit was not saved");
         self.tell(NoticeLevel::Error, text);
-        if let Some(file) = self.file.take() {
-            KEPT.lock_unpoisoned().push(Kept {
-                file,
-                original: std::mem::take(&mut self.original),
-                path: self.path.clone(),
-            });
+        let mut all = UNSAVED.lock_unpoisoned();
+        if let Some(copy) = all.iter_mut().find(|copy| copy.path == self.path) {
+            copy.is_held = false;
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
-    const FILE: &str = "plan.md";
+    const FILE: &str = "/work/a/notes.md";
+    const NAMESAKE: &str = "/work/b/notes.md";
     const BEFORE: &str = "before";
     const AFTER: &str = "after";
     const OTHER: &str = "what somebody else wrote";
 
-    /// Opens the file of a session, and edits it.
-    fn open(session: MakimaId, content: &str) -> (EditorCopy, flume::Receiver<UiAction>) {
+    /// Opens a file of a session, and edits it.
+    fn open(
+        session: MakimaId,
+        file: Option<&str>,
+        content: &str,
+    ) -> (EditorCopy, flume::Receiver<UiAction>) {
         let (ui, told) = flume::unbounded();
         let editor = OpenEditor {
             edit: MakimaId::generate(),
             session_id: Some(session),
             agent: None,
-            file_name: FILE.to_owned(),
+            path: file.map(str::to_owned),
+            file_name: "notes.md".to_owned(),
             content: content.to_owned(),
         };
         (EditorCopy::create(editor, ui).unwrap(), told)
     }
 
     /// Where the text is that the user wrote for nothing.
-    fn edit_in_vain(session: MakimaId) -> PathBuf {
-        let (copy, told) = open(session, BEFORE);
+    fn edit_in_vain(session: MakimaId, file: Option<&str>) -> PathBuf {
+        let (copy, told) = open(session, file, BEFORE);
         let path = copy.path().to_owned();
         fs::write(&path, AFTER).unwrap();
         copy.refused(FILE_CHANGED.to_owned());
         drop(copy);
         let notice = next_notice(&told).unwrap();
         assert!(notice.contains(FILE_CHANGED) && notice.contains(path.to_str().unwrap()));
+        assert!(notice.starts_with(file.unwrap_or("notes.md")), "{notice}");
         assert_eq!(fs::read_to_string(&path).unwrap(), AFTER);
         path
     }
@@ -220,38 +299,101 @@ mod tests {
         }
     }
 
+    fn forget(kept: &Path) {
+        fs::remove_dir_all(kept.parent().unwrap()).unwrap();
+    }
+
     #[test]
-    fn what_was_not_saved_is_there_when_the_file_is_opened_again() {
+    fn what_was_not_saved_is_offered_when_the_file_is_opened_again() {
         let session = MakimaId::generate();
-        let lost = edit_in_vain(session);
-        let (copy, told) = open(session, BEFORE);
+        let lost = edit_in_vain(session, Some(FILE));
+        let (copy, told) = open(session, Some(FILE), BEFORE);
         assert!(!lost.exists());
+        assert_eq!(fs::read_to_string(copy.path()).unwrap(), AFTER);
+        assert!(next_notice(&told).unwrap().contains(FILE));
+        // The user leaves the editor without saving: that is no yes.
+        assert_eq!(copy.changed(), None);
+        let path = copy.path().to_owned();
+        drop(copy);
+        assert!(next_notice(&told).unwrap().contains(NOT_TAKEN));
+        assert_eq!(fs::read_to_string(&path).unwrap(), AFTER);
+
+        // And saves it as it is the next time.
+        let (copy, _told) = open(session, Some(FILE), BEFORE);
+        fs::write(copy.path(), AFTER).unwrap();
         assert_eq!(copy.changed().as_deref(), Some(AFTER));
-        assert_eq!(next_notice(&told).as_deref(), Some(OFFERED));
         copy.saved();
         let path = copy.path().to_owned();
         drop(copy);
         assert!(!path.exists());
-        assert!(open(session, BEFORE).0.changed().is_none());
+        let (copy, _told) = open(session, Some(FILE), BEFORE);
+        assert_eq!(fs::read_to_string(copy.path()).unwrap(), BEFORE);
+    }
+
+    /// They have the same name, and the same in them.
+    #[test_case(Some(FILE), Some(NAMESAKE), true ; "another folder")]
+    #[test_case(None, None, true ; "nobody knows which")]
+    #[test_case(Some(FILE), Some(FILE), false ; "another session")]
+    fn an_edit_does_not_go_to_another_file(
+        first: Option<&str>,
+        second: Option<&str>,
+        same_session: bool,
+    ) {
+        let session = MakimaId::generate();
+        let lost = edit_in_vain(session, first);
+        let session = match same_session {
+            true => session,
+            false => MakimaId::generate(),
+        };
+        let (copy, told) = open(session, second, BEFORE);
+        assert_eq!(fs::read_to_string(copy.path()).unwrap(), BEFORE);
+        assert!(next_notice(&told).is_none());
+        assert_eq!(fs::read_to_string(&lost).unwrap(), AFTER);
+        forget(&lost);
     }
 
     #[test]
     fn it_does_not_replace_what_somebody_else_wrote() {
         let session = MakimaId::generate();
-        let lost = edit_in_vain(session);
-        let (copy, told) = open(session, OTHER);
+        let lost = edit_in_vain(session, Some(FILE));
+        let (copy, told) = open(session, Some(FILE), OTHER);
         assert_eq!(fs::read_to_string(copy.path()).unwrap(), OTHER);
         let notice = next_notice(&told).unwrap();
         assert!(notice.contains(lost.to_str().unwrap()), "{notice}");
-        fs::remove_dir_all(lost.parent().unwrap()).unwrap();
+        forget(&lost);
+    }
+
+    /// The process may end while the text is on its way to the worker.
+    #[test]
+    fn what_nobody_saved_is_known_when_the_process_ends() {
+        let (copy, _told) = open(MakimaId::generate(), None, BEFORE);
+        let path = copy.path().to_owned();
+        let is_told = || {
+            let shown = path.to_str().unwrap();
+            unsaved_edits().iter().any(|told| told.contains(shown))
+        };
+        assert!(!is_told());
+        fs::write(&path, AFTER).unwrap();
+        assert!(is_told());
+        copy.saved();
+        assert!(!is_told());
+        drop(copy);
+
+        let lost = edit_in_vain(MakimaId::generate(), None);
+        let told = unsaved_edits();
+        assert!(
+            told.iter()
+                .any(|told| told.contains(lost.to_str().unwrap()))
+        );
+        forget(&lost);
     }
 
     /// Only the answer got lost.
     #[test]
     fn what_was_saved_after_all_is_no_question() {
         let session = MakimaId::generate();
-        let lost = edit_in_vain(session);
-        let (copy, told) = open(session, AFTER);
+        let lost = edit_in_vain(session, Some(FILE));
+        let (copy, told) = open(session, Some(FILE), AFTER);
         assert!(copy.changed().is_none() && !lost.exists());
         assert!(next_notice(&told).is_none());
     }

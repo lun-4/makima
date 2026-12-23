@@ -41,6 +41,7 @@ use makima_protocol::window::{
     Size, WindowCommand, WindowCommandParams, WindowEvent, WindowEventParams, WindowId, WindowOpen,
     WindowResync, WindowUpdate,
 };
+use makima_storage::paths::canonical_key;
 use serde::Serialize;
 use serde_json::{Value, from_value};
 use smol::Timer;
@@ -873,9 +874,14 @@ impl Worker {
             return self.finish_edit(file, Err(NotEditable::NoAgent.to_string()));
         }
         self.edits.push(Box::pin(async move {
-            let path = file.path.clone();
-            let content = smol::unblock(move || editor_content(&path)).await;
-            EditNews::Read(file, content)
+            // Where a link leads now is where the text goes, whatever becomes
+            // of the link meanwhile.
+            smol::unblock(move || {
+                let path = canonical_key(&file.path);
+                let content = editor_content(&path);
+                EditNews::Read(EditedFile { path, ..file }, content)
+            })
+            .await
         }));
     }
 
@@ -887,6 +893,7 @@ impl Worker {
                     edit,
                     session_id: file.session_id,
                     agent: file.agent,
+                    path: file.path.to_str().map(str::to_owned),
                     file_name: file
                         .path
                         .file_name()

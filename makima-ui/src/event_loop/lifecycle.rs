@@ -479,6 +479,7 @@ impl EventLoop<'_> {
             && !session.app.has_content()
             && session.app.state.projection.posts.is_empty()
             && session.app.input_box.buffer.value().is_empty()
+            && !session.app.has_images()
             && !session.app.is_sending()
     }
 

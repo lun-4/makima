@@ -161,6 +161,11 @@ pub struct OpenEditor {
     pub session_id: Option<MakimaId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentId>,
+    /// Where the file really is on the worker's machine, for the user to read and to tell whether
+    /// it is the one of an earlier edit of this session: the name or the content of two files may
+    /// be the same. Absent when that cannot be told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// File name without directories, so an editor can pick a syntax.
     pub file_name: String,
     /// Empty for a file that does not exist yet.

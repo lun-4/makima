@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use ed25519_dalek::SigningKey;
 use proptest::prelude::*;
+use test_case::test_case;
 use ukai_directory::{
     Body, Choices, Copy, Directory, Entry, EntryError, Key, Location, Node, NodeId, Project,
     SignedEntry, Stamp,
@@ -713,6 +714,175 @@ fn a_decline_falls_with_the_node_that_made_it() {
     assert!(desk.directory.is_revoked(id(4)));
 }
 
+/// The phone threw out the desk and the laptop, and the desk took both back.
+fn desk_that_revoked_a_thief() -> Device {
+    let mut desk = Device::founder(1);
+    let mut phone = desk.enroll(2);
+    desk.introduce(3);
+    pull(&mut phone, &desk);
+    phone.revoke(1, &Choices::default());
+    phone.revoke(3, &Choices::default());
+    pull(&mut desk, &phone);
+    let declining = Choices {
+        decline_revocations: [id(3)].into(),
+        ..Choices::default()
+    };
+    desk.revoke(2, &declining);
+    desk
+}
+
+#[test]
+fn what_was_declined_stays_declined_when_the_thief_is_revoked_again() {
+    let mut desk = desk_that_revoked_a_thief();
+    let impact = desk.directory.impact(id(2), &Choices::default());
+    assert_eq!((impact.introduced, impact.revoked), (vec![], vec![]));
+    desk.revoke(2, &Choices::default());
+    assert!(desk.directory.is_revoked(id(2)));
+    assert!(desk.directory.trusts(id(1)) && desk.directory.trusts(id(3)));
+}
+
+/// It had revoked the thief too, before the desk did or alone.
+#[test_case(true ; "after_the_desk")]
+#[test_case(false ; "alone")]
+fn a_thief_has_no_say_again_when_a_machine_that_revoked_it_leaves(desk_knows: bool) {
+    let mut desk = desk_that_revoked_a_thief();
+    let mut laptop = Device::new(3);
+    pull(&mut laptop, &desk);
+    laptop.anchor(1);
+    laptop.revoke(2, &keeping(&[1]));
+    let mut newcomer = laptop.enroll(4);
+    if !desk_knows {
+        // As if the desk had never heard of the thief before the laptop told it.
+        desk.directory = Directory::new(id(1));
+        for entry in laptop.directory.newer_than(&Vec::new()) {
+            let read = entry.verify().unwrap();
+            if !(read.author == id(1) && matches!(read.key, Key::Revocation { .. })) {
+                desk.directory.accept(entry).unwrap();
+            }
+        }
+    }
+    pull(&mut desk, &laptop);
+    desk.introduce(4);
+    assert!(desk.directory.is_revoked(id(2)) && desk.directory.trusts(id(3)));
+
+    desk.revoke(3, &Choices::default());
+    pull(&mut newcomer, &desk);
+    for device in [&desk, &newcomer] {
+        assert!(device.directory.is_revoked(id(2)) && device.directory.is_revoked(id(3)));
+        assert!(device.directory.trusts(id(1)) && device.directory.trusts(id(4)));
+    }
+}
+
+/// The thief threw the tablet out, which had thrown out whoever let both of them in.
+#[test]
+fn whoever_stays_out_does_not_decide_about_others() {
+    let mut camera = Device::founder(2);
+    let mut thief = camera.enroll(4);
+    let mut tablet = camera.enroll(5);
+    pull(&mut thief, &camera);
+    tablet.revoke(2, &Choices::default());
+    thief.revoke(5, &Choices::default());
+    let mut desk = Device::founder(1);
+    desk.introduce(4);
+    desk.introduce(5);
+    pull(&mut desk, &tablet);
+    pull(&mut desk, &thief);
+
+    let impact = desk.directory.impact(id(4), &Choices::default());
+    assert_eq!(
+        (impact.introduced, impact.revoked),
+        (vec![id(2)], vec![id(5)])
+    );
+    // It is back then, and what it says counts.
+    let declining = Choices {
+        decline_revocations: [id(5)].into(),
+        ..Choices::default()
+    };
+    let impact = desk.directory.impact(id(4), &declining);
+    assert_eq!((impact.introduced, impact.revoked), (vec![], vec![id(5)]));
+    desk.revoke(4, &Choices::default());
+    for gone in [2, 4, 5] {
+        assert!(desk.directory.is_revoked(id(gone)));
+    }
+}
+
+/// Only the camera had revoked the thief, and only the laptop leads to the camera. Without its word
+/// the thief would be back, and would throw the desk out.
+#[test]
+fn whoever_is_out_stays_out_when_another_one_leaves() {
+    let mut camera = Device::founder(2);
+    let mut laptop = camera.enroll(3);
+    let mut thief = laptop.enroll(4);
+    pull(&mut camera, &laptop);
+    camera.revoke(4, &Choices::default());
+    let mut desk = Device::founder(1);
+    desk.introduce(4);
+    pull(&mut thief, &desk);
+    thief.revoke(1, &Choices::default());
+    for device in [&thief, &laptop, &camera] {
+        pull(&mut desk, device);
+    }
+    assert!(desk.directory.trusts(id(1)) && desk.directory.is_revoked(id(4)));
+
+    let impact = desk.directory.impact(id(3), &Choices::default());
+    assert_eq!(
+        (impact.introduced, impact.revoked),
+        (vec![id(2)], vec![id(4)])
+    );
+    desk.revoke(3, &Choices::default());
+    for gone in [2, 3, 4] {
+        assert!(desk.directory.is_revoked(id(gone)), "{gone}");
+    }
+    assert!(desk.directory.trusts(id(1)));
+}
+
+#[test]
+fn whoever_threw_this_machine_out_cannot_be_kept() {
+    let mut desk = Device::founder(1);
+    let mut phone = desk.enroll(2);
+    let mut tablet = phone.enroll(3);
+    tablet.revoke(1, &keeping(&[2]));
+    pull(&mut desk, &tablet);
+    desk.revoke(3, &Choices::default());
+    let mut laptop = desk.enroll(4);
+    laptop.revoke(3, &Choices::default());
+    // Only the laptop's word is left, and to drop it brings the tablet back.
+    let mut other = Device::new(1);
+    for entry in laptop.directory.newer_than(&Vec::new()) {
+        let read = entry.verify().unwrap();
+        if !(read.author == id(1) && matches!(read.key, Key::Revocation { .. })) {
+            other.directory.accept(entry).unwrap();
+        }
+    }
+    assert!(other.directory.trusts(id(1)) && other.directory.is_revoked(id(3)));
+    let before = other.directory.digest();
+    let refused = other
+        .directory
+        .revoke(id(4), &keeping(&[3]), &key(1), NOW)
+        .unwrap_err();
+    assert!(matches!(refused, EntryError::OwnerOut));
+    assert_eq!(other.directory.digest(), before);
+    other.revoke(4, &Choices::default());
+    assert!(other.directory.trusts(id(1)) && other.directory.is_revoked(id(3)));
+}
+
+/// The thief wrote it last, but that is void since the laptop revoked it.
+#[test]
+fn what_a_thief_overwrote_is_still_taken_over_from_whoever_leaves() {
+    let mut desk = Device::founder(1);
+    let mut phone = desk.enroll(2);
+    let mut laptop = desk.enroll(3);
+    laptop.write(project("p"), at(3, "/good"), NOW);
+    pull(&mut phone, &laptop);
+    laptop.revoke(2, &Choices::default());
+    phone.write(project("p"), at(2, "/evil"), NOW * 9);
+    pull(&mut desk, &phone);
+    pull(&mut desk, &laptop);
+    assert_eq!(desk.directory.get(&project("p")), Some(&at(3, "/good")));
+    desk.revoke(3, &Choices::default());
+    assert_eq!(desk.directory.get(&project("p")), Some(&at(3, "/good")));
+}
+
 #[test]
 fn revoking_twice_takes_over_nothing_written_in_between() {
     let mut desk = Device::founder(1);
@@ -817,7 +987,13 @@ proptest! {
                         ..keeping(&keep)
                     };
                     let before = devices[by].directory.impact(id(seed), &choices);
-                    devices[by].revoke(seed, &choices);
+                    let author = key(devices[by].seed);
+                    let done = devices[by].directory.revoke(id(seed), &choices, &author, NOW);
+                    if done.is_err() {
+                        // When that may be is what the model is about.
+                        prop_assert!(matches!(done, Err(EntryError::OwnerOut)));
+                        continue;
+                    }
                     // What a revoked node decides does not count.
                     let counts = !devices[by].directory.is_revoked(id(devices[by].seed));
                     let decided = before.introduced.iter().chain(&before.revoked);

@@ -226,6 +226,12 @@ impl UkaiStore {
         })
     }
 
+    /// Every change of the tokens fails from now on.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn break_device_tokens(&self) -> Result<(), StoreError> {
+        self.write(|tx| tx.execute("DROP TABLE device_tokens", []).map(drop))
+    }
+
     /// Records a session as the daemon's, or updates its lease.
     pub fn own_session(&self, session: &OwnedSession) -> Result<(), StoreError> {
         let lease = session.lease.as_ref();

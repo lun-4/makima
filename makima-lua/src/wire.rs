@@ -80,13 +80,15 @@ pub use config::{ShownConfig, ShownModel};
 pub(crate) use convert::command::wire_candidate;
 pub use convert::input::{activation, question};
 pub(crate) use convert::input::{wire_content, wire_incarnation};
-pub use editor_copy::EditorCopy;
+pub use editor_copy::{EditorCopy, unsaved_edits};
 #[cfg(debug_assertions)]
 use link::in_process;
 use link::{Connection, Peer};
 pub use patience::{Late, Unanswered};
 pub use port::LuaPort;
-pub use session::{CapabilitiesAnswer, LoginTalk, RewindOffer, SessionClient, SessionNews};
+pub use session::{
+    CapabilitiesAnswer, LoginTalk, RewindOffer, SessionClient, SessionNews, WORKER_GONE,
+};
 pub use session_call::{ApprovalNews, CommandEvent, Prompt};
 use socket::{Dialer, Way, WireLimits, WorkerServer};
 pub use socket::{Passage, WorkerAddress};

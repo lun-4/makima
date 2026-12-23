@@ -1927,7 +1927,7 @@ fn switching_back_to_session_preserves_intervening_append() {
         handle
             .manager
             .journal()
-            .set_draft(Some(NEW_DRAFT.into()), Vec::new());
+            .set_draft(Some(NEW_DRAFT.into()), None);
         handle.drain().await.unwrap();
         close_session(&mut srv).await;
 

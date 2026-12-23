@@ -218,6 +218,11 @@ pub enum EntryError {
     FarFuture,
     #[error("a node cannot revoke itself")]
     SelfRevocation,
+    #[error(
+        "somebody who had revoked this machine would have a say again, and this machine would be out; \
+         keep others, or revoke it from another machine"
+    )]
+    OwnerOut,
     #[error("the entry's body does not belong to its key")]
     WrongBody,
     #[error("a node id is 64 hexadecimal digits")]

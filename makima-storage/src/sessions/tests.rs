@@ -1888,7 +1888,7 @@ fn compacted_history_metadata_round_trips_and_survives_draft_update() {
 
     let draft = SessionRecord::<Value, Value, Value>::Draft {
         text: Some(PENDING_DRAFT.into()),
-        images: Vec::new(),
+        images: None,
     };
     append_jsonl(&dir, session.id, &encode_records(&[draft]).unwrap());
 
@@ -2635,7 +2635,12 @@ fn ui_records_restore_independent_fields_and_refresh_session_listing(clear: bool
     let mut updates: Vec<SessionRecord<Value, Value, Value>> = vec![
         SessionRecord::Draft {
             text: Some(DRAFT.into()),
-            images: vec![serde_json::json!({ "data": DRAFT })],
+            images: Some(vec![serde_json::json!({ "data": DRAFT })]),
+        },
+        // The text changed, and the images did not.
+        SessionRecord::Draft {
+            text: Some(DRAFT.into()),
+            images: None,
         },
         SessionRecord::Title {
             title: TITLE.into(),
@@ -2644,7 +2649,7 @@ fn ui_records_restore_independent_fields_and_refresh_session_listing(clear: bool
     if clear {
         updates.push(SessionRecord::Draft {
             text: None,
-            images: Vec::new(),
+            images: Some(Vec::new()),
         });
     }
     append_jsonl(&dir, session.id, &encode_records(&updates).unwrap());

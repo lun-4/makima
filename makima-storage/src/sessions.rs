@@ -420,8 +420,9 @@ pub enum SessionRecord<M, U, T> {
     #[serde(rename = "draft")]
     Draft {
         text: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        images: Vec<serde_json::Value>,
+        /// Absent when they are the ones of the draft before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        images: Option<Vec<serde_json::Value>>,
     },
     #[serde(rename = "title")]
     Title { title: String },
@@ -1367,7 +1368,9 @@ where
                 SessionRecord::Post { d } => posts.push(d),
                 SessionRecord::Draft { text, images } => {
                     meta.input_draft = text;
-                    meta.draft_images = images;
+                    if let Some(images) = images {
+                        meta.draft_images = images;
+                    }
                 }
                 SessionRecord::Title { title: next_title } => {
                     title = next_title;

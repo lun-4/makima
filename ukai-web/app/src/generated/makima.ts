@@ -1105,7 +1105,7 @@ export type PickerEvent =
 
 export type PickerEventParams = { picker: number; event: PickerEvent };
 
-export type OpenEditor = { edit: MakimaId; session_id?: MakimaId; agent?: AgentId; file_name: string; content: string };
+export type OpenEditor = { edit: MakimaId; session_id?: MakimaId; agent?: AgentId; path?: string; file_name: string; content: string };
 
 export type EditorResult = { exit_code: number };
 

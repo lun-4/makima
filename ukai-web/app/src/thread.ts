@@ -3,7 +3,7 @@
 
 import { updated } from "./buffer.ts";
 import type { Daemon } from "./daemon.ts";
-import { Draft, type Picture } from "./draft.ts";
+import { type Desk, Draft, type Picture } from "./draft.ts";
 import look from "./generated/look.json" with { type: "json" };
 import {
   type Admitted,
@@ -92,6 +92,7 @@ import {
   SESSION_REFUSED_CODE,
   SESSION_REQUEST_PERMISSION,
   SESSION_STATE,
+  SESSION_SYNC,
   STATE_GET,
   STATE_SET,
   SUBSCRIBE,
@@ -196,6 +197,8 @@ export type Edit = {
   file: OpenEditor;
   reply: Reply;
   text: string;
+  /** Somebody in the worker waits until the user is done. */
+  isLive: boolean;
   /** The user wants it saved, and the worker has not said yet that it is. */
   isDone: boolean;
   problem: string | undefined;
@@ -205,6 +208,9 @@ export type Edit = {
 
 const textIn = (blocks: ContentBlock[]): string =>
   blocks.map((block) => (block.type === "text" ? block.text : "")).join("");
+
+/** The path, where there is one: many files are called the same. */
+export const fileOf = (file: OpenEditor): string => file.path ?? file.file_name;
 
 const EDIT_WAITS = "Not connected. Your text stays here, and can be saved once the connection is back.";
 
@@ -232,6 +238,8 @@ export class Thread extends Store {
   windows: Window[] = [];
   menu: Menu | undefined;
   editor: Edit | undefined;
+  /** What the worker wants to have edited next. */
+  #edits: { file: OpenEditor; reply: Reply }[] = [];
   toasts: ToastSnapshot["entries"] = [];
   bars: BarSnapshot["items"] = [];
   keymaps: KeymapEntry[] = [];
@@ -276,14 +284,17 @@ export class Thread extends Store {
     super();
     this.daemon = daemon;
     this.id = info.id;
-    this.draft = new Draft({
+    const desk: Desk = {
       say: (text, bad) => daemon.say(text, bad),
       changed: () => {
         this.changed();
         this.#closeOnceSent();
       },
       send: (text, pictures) => this.#send(text, pictures),
-    });
+    };
+    this.draft = daemon.drafts.get(this.id) ?? new Draft(desk);
+    this.draft.desk = desk;
+    daemon.drafts.delete(this.id);
     void this.#run();
   }
 
@@ -302,9 +313,11 @@ export class Thread extends Store {
 
   /** Nobody looks at it any more. What was sent goes out first. */
   leave(): void {
-    const { editor } = this;
-    if (editor && !editor.isDone && editor.text !== editor.file.content) {
-      this.daemon.say(`${editor.file.file_name} was not saved:\n${editor.text}`, true);
+    const { draft } = this;
+    // What was not sent is there again when the thread is.
+    if (draft.held === undefined && !draft.isEmpty) {
+      this.daemon.drafts.set(this.id, draft);
+      this.draft = new Draft(draft.desk);
     }
     this.draft.left = true;
     this.#closeOnceSent();
@@ -314,6 +327,10 @@ export class Thread extends Store {
     const isUnsent = this.draft.held !== undefined || this.#sent.size > 0 || this.editor?.isDone;
     if (!this.draft.left || this.#left || (isUnsent && !this.lost)) return;
     this.#left = true;
+    const { editor } = this;
+    if (editor && editor.text !== editor.file.content) this.#sayUnsaved(fileOf(editor.file), editor.text);
+    for (const { name, text } of editor?.earlier ?? []) this.#sayUnsaved(name, text);
+    this.editor = undefined;
     this.#wake?.();
     this.#rpc?.close();
   }
@@ -363,7 +380,11 @@ export class Thread extends Store {
       this.asks = [];
       this.menu = undefined;
       // Nobody else has what the user wrote.
-      if (this.editor) this.editor.problem ??= EDIT_WAITS;
+      this.#edits = [];
+      if (this.editor) {
+        this.editor.isLive = false;
+        this.editor.problem ??= EDIT_WAITS;
+      }
       this.windows = [];
       this.#walk = undefined;
       this.changed();
@@ -935,15 +956,21 @@ export class Thread extends Store {
     this.#sent.set(id, text);
     answer
       .then((outcome) => this.#outcome(outcome))
-      .catch((error) => this.#giveBack(id, error, text))
+      .catch((error) => this.#giveBack(id, error, text, `:\n${text}`))
       .finally(() => this.#confirm(id));
+    // The answer comes when the command ends. The worker takes one after the other, so once it
+    // answers this it has the command, and needs nobody here to go on.
+    this.#ask(SESSION_SYNC, { session_id: this.id }).then(
+      () => this.#confirm(id),
+      () => {},
+    );
   }
 
-  /** The field is empty by now, so the text comes with the reason. */
-  #giveBack(id: number, error: unknown, text: string): void {
+  /** The field is empty by now, so the text comes with the reason. `what` was asked for if the worker had it. */
+  #giveBack(id: number, error: unknown, text: string, what = ""): void {
     const isLost = error instanceof RpcError && error.code === LOST;
     // A link that breaks takes nothing back that the worker has.
-    if (!this.#sent.has(id)) return isLost ? undefined : this.daemon.say(textOf(error), true);
+    if (!this.#sent.has(id)) return isLost ? undefined : this.daemon.say(textOf(error) + what, true);
     const reason = isLost
       ? "The link broke, and this may not have arrived. Look before you send it again"
       : `${textOf(error)}. This was not sent`;
@@ -1035,25 +1062,55 @@ export class Thread extends Store {
     this.#tell(PICKER_EVENT, { picker, event: { type: "change", index } });
   }
 
-  /** What the user wrote before and nobody saved comes along. */
+  /** One after the other, as in a terminal. */
   #edit(file: OpenEditor, reply: Reply): void {
-    const before = this.editor;
-    const isNews = before !== undefined && ![before.file.content, file.content].includes(before.text);
+    if (this.editor?.isLive || this.editor?.isDone) {
+      this.#edits.push({ file, reply });
+      return;
+    }
+    const { editor: before } = this;
+    const isUnsaved = before !== undefined && ![before.file.content, file.content].includes(before.text);
+    // The name and the content of two files may be the same.
     const isSame =
-      before?.file.session_id === file.session_id &&
-      before?.file.agent === file.agent &&
-      before?.file.file_name === file.file_name &&
-      before?.file.content === file.content;
-    const goesOn = isNews && isSame;
-    const lost = isNews && !isSame ? [{ name: before.file.file_name, text: before.text }] : [];
+      file.path !== undefined &&
+      before?.file.path === file.path &&
+      before.file.session_id === file.session_id &&
+      before.file.content === file.content;
+    const goesOn = isUnsaved && isSame;
     this.editor = {
       file,
       reply,
       text: goesOn ? before.text : file.content,
+      isLive: true,
       isDone: false,
-      earlier: [...(before?.earlier ?? []), ...lost],
-      problem: goesOn ? "This is what you wrote before, which was not saved yet." : undefined,
+      earlier: [
+        ...(before?.earlier ?? []),
+        ...(isUnsaved && !isSame ? [{ name: fileOf(before.file), text: before.text }] : []),
+      ],
+      problem: goesOn ? `This is what you wrote into ${fileOf(file)} before, which was not saved yet.` : undefined,
     };
+  }
+
+  /** The editor is over, and what it had from before is nobody's any more. */
+  #endEdit(): void {
+    const { editor } = this;
+    this.editor = undefined;
+    for (const { name, text } of editor?.earlier ?? []) this.#sayUnsaved(name, text);
+    if (editor?.isLive) editor.reply.result({ exit_code: 0 });
+    const next = this.#edits.shift();
+    if (next) this.#edit(next.file, next.reply);
+    this.changed();
+    this.#closeOnceSent();
+  }
+
+  #sayUnsaved(name: string, text: string): void {
+    this.daemon.say(`${name} was not saved:\n${text}`, true);
+  }
+
+  /** What would be gone with this page. */
+  get hasUnsaved(): boolean {
+    const { editor } = this;
+    return editor !== undefined && (editor.text !== editor.file.content || editor.earlier.length > 0);
   }
 
   write(text: string): void {
@@ -1075,18 +1132,13 @@ export class Thread extends Store {
     const save: EditorSave = { edit: editor.file.edit, content: editor.text };
     this.#ask(EDITOR_SAVE, save).then(
       () => {
-        editor.reply.result({ exit_code: 0 });
-        editor.isDone = false;
-        if (this.editor === editor) this.editor = undefined;
-        for (const { name, text } of editor.earlier) this.daemon.say(`${name} was not saved:\n${text}`, true);
-        this.changed();
-        this.#closeOnceSent();
+        editor.file.content = editor.text;
+        if (this.editor === editor) this.#endEdit();
       },
       (error) => {
         if (error instanceof RpcError && error.code === LOST) return;
         editor.isDone = false;
         editor.problem = `${textOf(error)}. Your text is only here now: copy it, or open the file again.`;
-        if (this.draft.left) this.daemon.say(`${editor.file.file_name} was not saved:\n${editor.text}`, true);
         this.changed();
         this.#closeOnceSent();
       },
@@ -1095,9 +1147,7 @@ export class Thread extends Store {
 
   /** Without what the user wrote. */
   closeEditor(): void {
-    this.editor?.reply.result({ exit_code: 0 });
-    this.editor = undefined;
-    this.changed();
+    this.#endEdit();
   }
 
   windowEvent(win: number, event: WindowEvent): void {

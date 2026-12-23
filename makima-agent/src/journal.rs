@@ -254,12 +254,53 @@ pub struct SessionJournalSnapshot {
     rootless_history: Option<HistorySnapshot>,
     context_events: Arc<Vec<serde_json::Value>>,
     seed_meta: Arc<SessionMeta>,
-    draft: Option<Arc<str>>,
-    draft_images: Arc<[serde_json::Value]>,
+    draft: Draft,
     draft_changed: bool,
     usage: Arc<SessionUsage>,
     reducer: Option<ReducerCache>,
     prepared_installed: Option<Arc<AtomicBool>>,
+}
+
+/// A message that the user has not sent. It may be nothing but images.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Draft {
+    text: Arc<str>,
+    images: Arc<[serde_json::Value]>,
+}
+
+impl Draft {
+    fn new(text: Option<&str>, images: &[serde_json::Value]) -> Self {
+        Self {
+            text: text.unwrap_or_default().into(),
+            images: images.into(),
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// What the user attached, as the frontend wrote it.
+    pub fn images(&self) -> &[serde_json::Value] {
+        &self.images
+    }
+
+    fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.images.is_empty()
+    }
+
+    /// {images} is `None` when they stay as they are.
+    fn change(&mut self, text: Option<&str>, images: Option<&[serde_json::Value]>) {
+        self.text = text.unwrap_or_default().into();
+        if let Some(images) = images {
+            self.images = images.into();
+        }
+    }
+
+    fn write_to(&self, meta: &mut SessionMeta) {
+        meta.input_draft = (!self.text.is_empty()).then(|| self.text.to_string());
+        meta.draft_images = self.images.to_vec();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -304,18 +345,13 @@ impl SessionJournalSnapshot {
         &self.seed_meta
     }
 
-    pub fn draft(&self) -> Option<&str> {
-        self.draft.as_deref()
+    /// `None` when there is neither text nor an image.
+    pub fn draft(&self) -> Option<&Draft> {
+        Some(&self.draft).filter(|draft| !draft.is_empty())
     }
 
-    /// What the user attached to the draft, as the frontend wrote it.
-    pub fn draft_images(&self) -> &[serde_json::Value] {
-        &self.draft_images
-    }
-
-    fn update_draft(&mut self, draft: Option<&str>, images: Vec<serde_json::Value>) {
-        self.draft = draft.map(Arc::from);
-        self.draft_images = images.into();
+    fn update_draft(&mut self, text: Option<&str>, images: Option<&[serde_json::Value]>) {
+        self.draft.change(text, images);
         self.draft_changed = true;
     }
 
@@ -334,8 +370,10 @@ impl SessionJournalSnapshot {
         self.rootless_history = self.root.is_none().then(|| session.history_snapshot());
         self.context_events = Arc::new(session.context_events().to_vec());
         self.seed_meta = Arc::new(session.meta.clone());
-        self.draft = session.meta.input_draft.as_deref().map(Arc::from);
-        self.draft_images = session.meta.draft_images.as_slice().into();
+        self.draft = Draft::new(
+            session.meta.input_draft.as_deref(),
+            &session.meta.draft_images,
+        );
         self.draft_changed = false;
         self.usage = Arc::new(SessionUsage::from_session(session));
         self.tool_outputs = Arc::new(session.tool_outputs().clone());
@@ -459,8 +497,7 @@ impl SessionJournalSnapshot {
             rootless_history: None,
             context_events: Arc::default(),
             seed_meta: Arc::default(),
-            draft: None,
-            draft_images: Arc::default(),
+            draft: Draft::default(),
             draft_changed: false,
             usage: Arc::default(),
             reducer: None,
@@ -547,8 +584,7 @@ impl SessionJournalSnapshot {
             session.set_title(title.to_string());
         }
         if self.draft_changed {
-            session.meta.input_draft = self.draft().map(str::to_owned);
-            session.meta.draft_images = self.draft_images.to_vec();
+            self.draft.write_to(&mut session.meta);
         }
     }
 }
@@ -806,7 +842,7 @@ impl JournalPrepared {
             let snapshot = Arc::make_mut(&mut state.ready);
             Arc::make_mut(&mut snapshot.context_events).push(event.clone());
             if let Some(draft) = event["input_draft"].as_str() {
-                snapshot.update_draft(Some(draft).filter(|draft| !draft.is_empty()), Vec::new());
+                snapshot.update_draft(Some(draft), Some(&[]));
             }
             state.staged[index].histories.remove(agent);
             state.emitted_histories.insert(
@@ -1243,22 +1279,20 @@ impl SessionJournal {
         }
     }
 
-    pub fn set_draft(&self, draft: Option<String>, images: Vec<serde_json::Value>) {
-        let draft = draft.filter(|text| !text.is_empty());
+    /// {images} is `None` when they stay as they are: they are large, and the
+    /// text changes with every key.
+    pub fn set_draft(&self, text: Option<String>, images: Option<Vec<serde_json::Value>>) {
+        let text = text.filter(|text| !text.is_empty());
         let mut state = self.lock();
-        if state.ready.draft() == draft.as_deref() && state.ready.draft_images() == images {
+        let mut draft = state.ready.draft.clone();
+        draft.change(text.as_deref(), images.as_deref());
+        if state.ready.draft == draft {
             return;
         }
         let snapshot = Arc::make_mut(&mut state.ready);
-        snapshot.update_draft(draft.as_deref(), images.clone());
+        snapshot.update_draft(text.as_deref(), images.as_deref());
         snapshot.updated_at = now_epoch();
-        self.push_record(
-            &mut state,
-            SessionRecord::Draft {
-                text: draft,
-                images,
-            },
-        );
+        self.push_record(&mut state, SessionRecord::Draft { text, images });
     }
 
     pub fn usage(&self) -> SessionUsage {
@@ -2908,7 +2942,6 @@ impl SessionJournal {
         entry.snapshot.id = state.ready.id;
         entry.snapshot.updated_at = now_epoch();
         entry.snapshot.draft.clone_from(&state.ready.draft);
-        entry.snapshot.draft_images = Arc::clone(&state.ready.draft_images);
         entry.snapshot.draft_changed = state.ready.draft_changed;
         entry.snapshot.context_events = Arc::clone(&state.ready.context_events);
         entry.snapshot.title = state.ready.title.clone();

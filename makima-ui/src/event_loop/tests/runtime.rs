@@ -2,9 +2,11 @@ use super::*;
 use crate::BUNDLE;
 use crate::components::keybindings::key;
 use crate::repaint::Cadence;
+use makima_agent::journal::Draft;
 use makima_agent::plan_state::content_sha256;
 use makima_agent::{BufferSnapshot, SubmitWhen};
 use makima_lua::test_support::PluginHostTestExt;
+use makima_providers::{ImageMediaType, ImageSource};
 use test_case::test_case;
 
 fn reopen_app(
@@ -478,6 +480,42 @@ fn replacement_restore_effects_activate_once_after_publication() {
     );
 }
 
+/// Nothing was typed, only an image was pasted. It is there each time the user
+/// comes back, also when nothing is done with it.
+#[test]
+fn a_draft_of_nothing_but_an_image_comes_back_every_time() {
+    let harness = RuntimeHarness::new();
+    let mut runtime = harness
+        .ctx()
+        .spawn_runtime(harness.session(), None)
+        .unwrap();
+    let image = ImageSource::new(ImageMediaType::Png, "aW1n".into());
+    runtime.app.input_box.attach_image(image);
+    let id = runtime.id();
+    for visit in 0..3 {
+        assert!(runtime.app.leave_input(true).is_empty());
+        runtime.app.refresh_session_projection();
+        assert!(runtime.app.has_content(), "visit {visit}");
+        smol::block_on(runtime.handles.manager_and_root().0.journal().flush()).unwrap();
+        let stored = AppSession::load(id, &harness.ctx().storage).unwrap();
+        assert_eq!(stored.meta.draft_images.len(), 1, "visit {visit}");
+        release_runtime(runtime);
+        runtime = harness.ctx().spawn_runtime(stored, None).unwrap();
+        assert!(runtime.restore_pending, "visit {visit}");
+        runtime.activate_deferred();
+        assert_eq!(runtime.app.input_box.pending_images().len(), 1);
+        // Typing does not cost the image, whatever becomes of this process.
+        runtime.app.input_box.set_input(format!("visit {visit}"));
+        runtime.app.persist_input();
+        runtime.app.input_box.set_input(String::new());
+        runtime.app.persist_input();
+    }
+    runtime.app.input_box.take_pending_images();
+    runtime.app.persist_input();
+    runtime.app.refresh_session_projection();
+    assert!(!runtime.app.has_content(), "the user took it back");
+}
+
 #[test]
 fn empty_history_replacement_restores_and_checkpoints_draft() {
     const DRAFT: &str = "first prompt";
@@ -491,7 +529,10 @@ fn empty_history_replacement_restores_and_checkpoints_draft() {
     runtime.activate_deferred();
     assert_eq!(runtime.app.input_box.buffer.value(), DRAFT);
 
-    assert_eq!(runtime.app.state.projection.draft(), Some(DRAFT));
+    assert_eq!(
+        runtime.app.state.projection.draft().map(Draft::text),
+        Some(DRAFT)
+    );
     smol::block_on(runtime.handles.manager_and_root().0.journal().flush()).unwrap();
     let stored = AppSession::load(runtime.id(), &harness.ctx().storage).unwrap();
     assert_eq!(stored.meta.input_draft.as_deref(), Some(DRAFT));

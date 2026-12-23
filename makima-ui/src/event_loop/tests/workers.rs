@@ -200,6 +200,25 @@ fn a_reload_does_not_hold_up_the_loop() {
     });
 }
 
+/// The config may have changed again by the next one.
+#[test]
+fn a_reload_that_was_called_off_starts_over() {
+    with_event_loop(|event_loop| {
+        let workers = count_workers(event_loop);
+        event_loop.sessions[0].app.exit_request = ExitRequest::Reload;
+        assert_eq!(event_loop.follow_reload(0), Reload::Starting);
+        event_loop.forget_reload();
+        assert_eq!(finish_reload(event_loop, 0), Reload::Ready);
+        assert_eq!(workers.len(), 1);
+
+        assert_eq!(event_loop.follow_reload(0), Reload::Starting);
+        event_loop.sessions[0].app.clear_exit_request();
+        event_loop.forget_reload();
+        assert_eq!(finish_reload(event_loop, 0), Reload::Ready);
+        assert_eq!(workers.len(), 3);
+    });
+}
+
 /// A config that does not load any more leaves the running sessions alone.
 #[test]
 fn a_reload_without_new_workers_keeps_the_old_ones() {

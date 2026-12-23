@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 
 use makima_providers::ModelSettings;
 
+use super::late::Sent;
 use super::{App, Notice};
 
 #[cfg(test)]
@@ -33,9 +34,27 @@ mod test_support;
 const DORMANT_AGENT_TEXT: &str = "Dormant";
 const CLOSED_AGENT_TEXT: &str = "Closed";
 const RETIRED_AGENT_TEXT: &str = "Retired";
-const MAYBE_SENT: &str = "This may not have arrived. Look before you send it again";
+pub(super) const MAYBE_SENT: &str = "This may not have arrived. Look before you send it again";
 const KEPT_AS_DRAFT: &str = "This was not sent yet, and is the draft of its session now";
+const IMAGE_NOT_KEPT: &str =
+    "An image that you pasted was not read in time, and is not in the draft";
 const NOT_KEPT: &str = "This was not sent and could not be kept";
+
+/// The draft as this client wrote it last, or found it.
+#[derive(Default)]
+pub(super) struct KeptDraft {
+    text: String,
+    images: Vec<ImageSource>,
+    is_own: bool,
+    may_be_lost: bool,
+}
+
+pub(super) fn with_images(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        count => format!(" (with images: {count})"),
+    }
+}
 
 impl App {
     #[cfg(test)]
@@ -79,21 +98,100 @@ impl App {
         true
     }
 
+    /// Whether an image that the user pasted is not here yet.
+    pub(crate) fn reads_images(&self) -> bool {
+        !self.image_paste_rx.is_empty()
+    }
+
+    pub(crate) fn has_images(&self) -> bool {
+        self.reads_images() || !self.input_box.pending_images().is_empty()
+    }
+
     pub(crate) fn has_content(&self) -> bool {
         session_has_content(&self.state.projection)
     }
 
     /// Keeps what is typed, after what was sent and only this client knows of.
+    ///
+    /// Compares with what this client kept last, and not with the draft of the
+    /// session: another client that shows it writes one too, and one that types
+    /// nothing must not empty that.
     pub(crate) fn persist_input(&mut self) {
+        self.keep_draft(false);
+    }
+
+    /// {with_images} is for when they are not here much longer. They are large,
+    /// so they are not kept with every key.
+    pub(super) fn keep_draft(&mut self, with_images: bool) {
         if self.restore_in_progress || self.rewind_pending {
             return;
         }
-        let is_draft = |draft: &str| draft.split('\n').eq(self.draft_lines());
-        if is_draft(self.state.projection.draft().unwrap_or("")) {
-            self.sent_draft = None;
-        } else if !self.sent_draft.as_deref().is_some_and(is_draft) {
-            self.save_draft(Vec::new());
+        let images: Vec<ImageSource> = self
+            .late
+            .unsent()
+            .flat_map(|sent| &sent.images)
+            .chain(self.input_box.pending_images())
+            .cloned()
+            .collect();
+        let KeptDraft {
+            text,
+            images: kept,
+            may_be_lost,
+            ..
+        } = &self.kept_draft;
+        let is_same = |(one, two): (&ImageSource, &ImageSource)| Arc::ptr_eq(&one.data, &two.data);
+        let has_images = images.len() == kept.len() && images.iter().zip(kept).all(is_same);
+        let writes_images = *may_be_lost || !has_images && (with_images || images.is_empty());
+        if !writes_images && text.split('\n').eq(self.draft_lines()) {
+            return;
         }
+        let text = self.draft_lines().collect::<Vec<_>>().join("\n");
+        let draft = (!text.is_empty()).then(|| text.clone());
+        let written = writes_images.then(|| images.iter().map(|image| json!(image)).collect());
+        match &self.session_client {
+            Some(client) => client.set_draft(draft, written),
+            None => self.save_fixture_draft(draft, written),
+        }
+        self.kept_draft = KeptDraft {
+            text,
+            images: if writes_images {
+                images
+            } else {
+                mem::take(&mut self.kept_draft.images)
+            },
+            is_own: true,
+            may_be_lost: false,
+        };
+    }
+
+    /// What this client wrote may have got lost with the connection.
+    pub(crate) fn doubt_draft(&mut self) {
+        self.kept_draft.may_be_lost = self.kept_draft.is_own;
+    }
+
+    fn restore_draft(&mut self) {
+        let projection = Arc::clone(&self.state.projection);
+        let Some(draft) = projection.draft() else {
+            return;
+        };
+        let text = draft.text().to_owned();
+        self.refresh_at_ref_labels(&text);
+        self.input_box.set_input(text.clone());
+        self.input_box.buffer.move_to_end();
+        let images = draft.images().iter().filter_map(|image| {
+            ImageSource::deserialize(image)
+                .inspect_err(
+                    |error| tracing::warn!(%error, "an image of the draft is not readable"),
+                )
+                .ok()
+        });
+        let images: Vec<ImageSource> = images.collect();
+        self.input_box.replace_pending_images(images.clone());
+        self.kept_draft = KeptDraft {
+            text,
+            images,
+            ..KeptDraft::default()
+        };
     }
 
     fn draft_lines(&self) -> impl Iterator<Item = &str> {
@@ -105,24 +203,11 @@ impl App {
         unsent.flat_map(|sent| sent.text.split('\n')).chain(typed)
     }
 
-    pub(super) fn save_draft(&mut self, images: Vec<ImageSource>) {
-        let draft = self.draft_lines().collect::<Vec<_>>().join("\n");
-        let saved = (!draft.is_empty()).then(|| draft.clone());
-        let images = images.iter().map(|image| json!(image)).collect();
-        match &self.session_client {
-            Some(client) => {
-                client.set_draft(saved, images);
-                self.sent_draft = Some(draft);
-            }
-            None => self.save_fixture_draft(saved, images),
-        }
-    }
-
     #[cfg(not(test))]
-    fn save_fixture_draft(&self, _: Option<String>, _: Vec<Value>) {}
+    fn save_fixture_draft(&self, _: Option<String>, _: Option<Vec<Value>>) {}
 
     #[cfg(test)]
-    fn save_fixture_draft(&self, draft: Option<String>, images: Vec<Value>) {
+    fn save_fixture_draft(&self, draft: Option<String>, images: Option<Vec<Value>>) {
         if let Some(journal) = self.journal() {
             journal.set_draft(draft, images);
         }
@@ -134,11 +219,14 @@ impl App {
     /// arrived or not is no draft, or it would be sent twice.
     pub(crate) fn leave_input(&mut self, can_keep: bool) -> Vec<String> {
         self.take_late_answers();
+        let _ = self.poll_image_paste();
         let unsent = self.late.unsent().map(|sent| sent.text.as_str());
         let unsent = unsent.collect::<Vec<_>>().join("\n");
         let delivered = self.take_back_sent().into_iter();
         let mut told: Vec<String> = delivered
-            .map(|sent| format!("{MAYBE_SENT}:\n{}", sent.text))
+            .map(|Sent { text, images, .. }| {
+                format!("{MAYBE_SENT}{}:\n{text}", with_images(images.len()))
+            })
             .collect();
         if !can_keep {
             told.extend(self.not_kept());
@@ -147,11 +235,9 @@ impl App {
         if !unsent.is_empty() {
             told.push(format!("{KEPT_AS_DRAFT}:\n{unsent}"));
         }
-        self.persist_input();
-        let images = self.input_box.pending_images();
-        let is_kept = images.is_empty() && self.state.projection.draft_images().is_empty();
-        if !is_kept && !self.restore_in_progress && !self.rewind_pending {
-            self.save_draft(images.to_vec());
+        self.keep_draft(true);
+        if self.reads_images() {
+            told.push(IMAGE_NOT_KEPT.to_owned());
         }
         told
     }
@@ -159,10 +245,7 @@ impl App {
     /// What is typed, for when no draft can be kept.
     pub(crate) fn not_kept(&self) -> Option<String> {
         let typed = self.input_box.buffer.value();
-        let images = match self.input_box.pending_images().len() {
-            0 => String::new(),
-            count => format!(" (with images: {count})"),
-        };
+        let images = with_images(self.input_box.pending_images().len());
         (!self.input_box.is_empty()).then(|| format!("{NOT_KEPT}{images}:\n{typed}"))
     }
 
@@ -278,17 +361,7 @@ impl App {
         if let Some(id) = main.agent_id {
             self.agent_chat_index.insert(id, 0);
         }
-        if let Some(draft) = self.state.projection.draft().map(str::to_owned) {
-            self.refresh_at_ref_labels(&draft);
-            self.input_box.set_input(draft);
-            self.input_box.buffer.move_to_end();
-        }
-        for image in self.state.projection.draft_images() {
-            match ImageSource::deserialize(image) {
-                Ok(image) => self.input_box.attach_image(image),
-                Err(error) => tracing::warn!(%error, "an image of the draft is not readable"),
-            }
-        }
+        self.restore_draft();
 
         let mut children: Vec<_> = view
             .agents
@@ -441,6 +514,7 @@ impl App {
         let shown = self.chats[self.active_chat].agent_id;
         let typed = mem::replace(&mut self.input_box.buffer, TextBuffer::new(String::new()));
         let images = self.input_box.take_pending_images();
+        let kept = mem::take(&mut self.kept_draft);
         self.chats.truncate(1);
         // What streamed in so far would come once more after what is drawn.
         self.chats[0].flush();
@@ -450,6 +524,7 @@ impl App {
         self.restore_display();
         self.input_box.buffer = typed;
         self.input_box.replace_pending_images(images);
+        self.kept_draft = kept;
         self.active_chat = shown
             .and_then(|agent| self.agent_chat_index.get(&agent).copied())
             .unwrap_or_default();
@@ -517,7 +592,7 @@ fn posts_for(posts: &[StoredPost], agent: Option<AgentId>) -> Vec<&StoredPost> {
 #[cfg(test)]
 mod tests {
     use makima_agent::actor::{ConfigChange, ConfigPatch, HistoryChange};
-    use makima_agent::journal::SessionJournal;
+    use makima_agent::journal::{Draft, SessionJournal};
     use makima_agent::permissions::PermissionSnapshot;
     use makima_agent::{AgentId, HistorySnapshot, SubagentInfo, ToolOutput};
     use makima_domain::{Post, PostLevel};
@@ -681,7 +756,10 @@ mod tests {
         let before = app.session_projection().state.to_vec();
         app.persist_input();
         assert!(app.refresh_session_projection());
-        assert_eq!(app.session_projection().draft(), Some(TRANSCRIPT));
+        assert_eq!(
+            app.session_projection().draft().map(Draft::text),
+            Some(TRANSCRIPT)
+        );
         assert_eq!(app.session_projection().state.to_vec(), before);
         assert_eq!(
             app.root_config().settings.thinking,
@@ -757,6 +835,31 @@ mod tests {
                 fast: true,
             })
         );
+    }
+
+    /// Two clients show the same thread, and one of them types.
+    #[test]
+    fn a_client_that_types_nothing_leaves_the_draft_of_another_alone() {
+        let mut app = super::super::tests::test_app();
+        app.persist_input();
+        let journal = app.journal().unwrap();
+        journal.set_draft(Some(TRANSCRIPT.into()), None);
+        app.refresh_session_projection();
+        app.persist_input();
+        assert!(app.leave_input(true).is_empty());
+        let kept = journal.projection();
+        assert_eq!(kept.draft().map(Draft::text), Some(TRANSCRIPT));
+
+        app.input_box.set_input("mine".into());
+        app.persist_input();
+        // As if that got lost on the way.
+        journal.set_draft(None, None);
+        app.persist_input();
+        assert!(journal.projection().draft().is_none());
+        app.doubt_draft();
+        app.persist_input();
+        let kept = journal.projection();
+        assert_eq!(kept.draft().map(Draft::text), Some("mine"));
     }
 
     #[test]

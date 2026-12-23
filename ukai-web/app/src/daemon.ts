@@ -13,6 +13,7 @@ import {
   type ThreadInfo,
   type Welcome,
 } from "./generated/ukai.ts";
+import type { Draft } from "./draft.ts";
 import { Phone, Refused, type Ticket } from "./phone.ts";
 import { type Peer, Rpc, RpcError, textOf } from "./rpc.ts";
 import { Store } from "./store.ts";
@@ -39,6 +40,8 @@ export class Daemon extends Store {
   threads: ThreadInfo[] = [];
   /** Copies on their way, by project and machine. */
   copies = new Map<string, { project: string; machine: string; text: string }>();
+  /** What was typed into threads that nobody looks at now. */
+  drafts = new Map<string, Draft>();
   warning = "";
   said: Said | undefined;
   /** The page is no loopback one: it is on some web server, and this is a phone. */

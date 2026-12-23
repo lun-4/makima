@@ -87,7 +87,7 @@ pub fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Result<Ru
         let el = event_loop::EventLoop::new(&mut terminal, params)?;
         el.run(initial_prompt)?
     };
-    for notice in &report.unsaved {
+    for notice in report.unsaved.iter().chain(&makima_lua::unsaved_edits()) {
         eprintln!("Warning: {notice}");
     }
     for title in &report.kept {

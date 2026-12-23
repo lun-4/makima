@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 use makima_config::env::ClientEnv;
+use makima_lua::unsaved_edits;
 use makima_storage::StateDir;
 use ratatui::DefaultTerminal;
 
@@ -48,6 +49,14 @@ pub struct UkaiParams {
 
 /// Shows the threads until the user quits. They go on.
 pub fn run_ukai(params: UkaiParams) -> Result<()> {
+    let result = show_threads(params);
+    for edit in unsaved_edits() {
+        eprintln!("Warning: {edit}");
+    }
+    result
+}
+
+fn show_threads(params: UkaiParams) -> Result<()> {
     let UkaiParams { state, cwd } = params;
     let (_guard, mut terminal) = TerminalGuard::init()?;
     color_compat::init(&ClientEnv::of_global_file());

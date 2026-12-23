@@ -1,5 +1,6 @@
 use super::*;
 use crate::components::SessionReplacementKind;
+use makima_agent::journal::Draft;
 use makima_lua::session_host::session_has_content;
 use makima_storage::sessions::load_jsonl;
 use test_case::test_case;
@@ -816,15 +817,16 @@ fn observation_history_does_not_set_the_session_title() {
 fn restore_resumed_session_keeps_recovered_draft_inactive() {
     const DRAFT: &str = "q1\n\nq2";
     let mut app = test_app();
-    app.journal()
-        .unwrap()
-        .set_draft(Some(DRAFT.into()), Vec::new());
+    app.journal().unwrap().set_draft(Some(DRAFT.into()), None);
 
     app.restore_resumed_session();
     assert!(app.queue.is_empty());
     assert_eq!(app.input_box.buffer.value(), DRAFT);
 
-    assert_eq!(app.session_projection().draft(), Some(DRAFT));
+    assert_eq!(
+        app.session_projection().draft().map(Draft::text),
+        Some(DRAFT)
+    );
 }
 
 #[test]

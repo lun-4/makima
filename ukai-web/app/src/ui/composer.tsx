@@ -11,8 +11,12 @@ export function isTouch(): boolean {
 }
 
 export function Composer({ thread }: { thread: Thread }) {
-  const [text, setText] = useState("");
   const { draft } = thread;
+  const [text, setShown] = useState(draft.text);
+  const setText = (value: string) => {
+    draft.text = value;
+    setShown(value);
+  };
   const { pictures, held, reading } = draft;
   const waits = held !== undefined;
   const [choices, setChoices] = useState<Choice[]>([]);
@@ -35,7 +39,7 @@ export function Composer({ thread }: { thread: Thread }) {
   // It may have waited for an image, so the field is emptied when it goes and not when Enter is hit.
   useEffect(() => {
     if (!draft.sent) return;
-    setText("");
+    setShown(draft.text);
     setChoices([]);
     asked.current += 1;
   }, [draft, draft.sent]);

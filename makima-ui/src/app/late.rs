@@ -2,13 +2,15 @@
 
 use std::mem;
 
-use makima_lua::Unanswered;
+use makima_lua::{Unanswered, WORKER_GONE};
 use makima_providers::ImageSource;
 
+use super::session::{MAYBE_SENT, with_images};
 use super::{App, Notice};
 
 const WORKER_BUSY: &str = "The session worker is busy. This goes on once it has answered.";
 const WORKER_BUSY_KEY: &str = "worker_busy";
+const NOT_SENT: &str = "This was not sent";
 
 /// A message that left the input box, for which there is no answer yet.
 pub(crate) struct Sent {
@@ -140,21 +142,26 @@ impl App {
     /// Puts what was sent and then refused back into the input, or shows it
     /// when the user writes something else by now.
     pub(crate) fn give_back(&mut self, text: String, images: Vec<ImageSource>, error: &str) {
+        let is_gone = error == WORKER_GONE;
         if !self.input_box.is_empty() {
-            return self.notify(Notice::error(format!(
-                "{error}. This was not sent:\n{text}"
-            )));
+            let fate = if is_gone { MAYBE_SENT } else { NOT_SENT };
+            let images = with_images(images.len());
+            return self.notify(Notice::error(format!("{error}. {fate}{images}:\n{text}")));
         }
         self.input_box.set_input(text);
         for image in images {
             self.input_box.attach_image(image);
         }
-        self.notify(Notice::error(error));
+        self.notify(Notice::error(match is_gone {
+            true => format!("{error}. {MAYBE_SENT}"),
+            false => error.to_owned(),
+        }));
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use makima_agent::journal::Draft;
     use makima_providers::ImageMediaType;
 
     use super::super::tests::test_app;
@@ -189,7 +196,8 @@ mod tests {
         // Also for when this process is killed.
         app.persist_input();
         app.refresh_session_projection();
-        assert_eq!(app.session_projection().draft(), Some(draft.as_str()));
+        let kept = app.session_projection();
+        assert_eq!(kept.draft().map(Draft::text), Some(draft.as_str()));
 
         let told = app.leave_input(true);
         assert!(!app.is_sending());
@@ -203,11 +211,12 @@ mod tests {
         assert!(!app.take_late_answers());
         app.refresh_session_projection();
         let left = app.session_projection();
-        assert_eq!(left.draft(), Some(draft.as_str()));
+        let kept = left.draft().unwrap();
+        assert_eq!((kept.text(), kept.images().len()), (draft.as_str(), 1));
 
         let mut again = test_app();
         let journal = again.journal().unwrap();
-        journal.set_draft(Some(draft.clone()), left.draft_images().to_vec());
+        journal.set_draft(Some(draft.clone()), Some(kept.images().to_vec()));
         again.restore_resumed_session();
         assert_eq!(again.input_box.buffer.value(), draft);
         assert_eq!(again.input_box.pending_images().len(), 1);
@@ -246,9 +255,26 @@ mod tests {
         assert_eq!(app.input_box.buffer.value(), TEXT);
 
         app.input_box.set_input("something new".into());
-        app.give_back(TEXT.to_owned(), Vec::new(), REFUSED);
+        let image = ImageSource::new(ImageMediaType::Png, "aW1n".into());
+        app.give_back(TEXT.to_owned(), vec![image], REFUSED);
         assert_eq!(app.input_box.buffer.value(), "something new");
         let notice = app.last_notice().unwrap();
         assert!(notice.contains(REFUSED) && notice.contains(TEXT));
+        assert!(notice.contains(NOT_SENT) && notice.contains("images: 1"));
+    }
+
+    /// It ended between taking the message and saying so, or before.
+    #[test]
+    fn what_a_lost_worker_may_have_is_not_called_unsent() {
+        let mut app = test_app();
+        for typed in ["", "something new"] {
+            app.input_box.set_input(typed.into());
+            app.give_back(TEXT.to_owned(), Vec::new(), WORKER_GONE);
+            let notice = app.last_notice().unwrap();
+            assert!(
+                notice.contains(MAYBE_SENT) && !notice.contains(NOT_SENT),
+                "{notice}"
+            );
+        }
     }
 }

@@ -106,8 +106,8 @@ pub use wire::{
     ApprovalNews, AskAnswer, AskNews, Asked, AskedFor, BodySink, CapabilitiesAnswer, CommandEvent,
     EditorCopy, Frontend, FrontendSession, HostEnd, Late, Leaving, LoginTalk, LuaPort, McpReader,
     Passage, Prompt, RestoreBatch, RewindOffer, ServedWorker, SessionClient, SessionNews,
-    ShownConfig, ShownModel, SplashFeed, Surfaces, ToolClickRequest, Unanswered, WorkerAddress,
-    activation, question,
+    ShownConfig, ShownModel, SplashFeed, Surfaces, ToolClickRequest, Unanswered, WORKER_GONE,
+    WorkerAddress, activation, question, unsaved_edits,
 };
 
 pub use api::completion::{

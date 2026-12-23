@@ -9,7 +9,7 @@ use crate::entry::NodeId;
 pub(crate) type Revocations<'a> = BTreeMap<Edge, &'a BTreeSet<NodeId>>;
 
 /// Who revoked whom.
-type Edge = (NodeId, NodeId);
+pub(crate) type Edge = (NodeId, NodeId);
 
 /// Who somebody let in, or came in through, by who says so.
 ///
@@ -79,6 +79,16 @@ impl Decline {
 }
 
 /// The nodes that are revoked in the directory of `owner`.
+pub(crate) fn revoked(
+    owner: NodeId,
+    ways: &Ways,
+    revocations: &Revocations<'_>,
+) -> BTreeSet<NodeId> {
+    let counting = counting(owner, ways, revocations).into_iter();
+    counting.map(|(_, target)| target).collect()
+}
+
+/// The revocations that count in the directory of `owner`.
 ///
 /// A revocation counts if its author has a say, unless somebody who has one too declined it while
 /// revoking that author. Nodes that revoke each other are all out if none or all of them declined:
@@ -87,11 +97,11 @@ impl Decline {
 /// Whoever is only reached through somebody revoked has no say, or a stolen phone could let in a
 /// device that throws out whoever revokes the phone. The owner always reaches itself, so it keeps
 /// its say in its own directory until somebody revokes it by name.
-pub(crate) fn revoked(
+pub(crate) fn counting(
     owner: NodeId,
     ways: &Ways,
     revocations: &Revocations<'_>,
-) -> BTreeSet<NodeId> {
+) -> BTreeSet<Edge> {
     let authors: BTreeSet<NodeId> = revocations.keys().map(|(author, _)| *author).collect();
     let mut declines: BTreeSet<Decline> = revocations
         .iter()
@@ -112,7 +122,7 @@ pub(crate) fn revoked(
         let known = declines.len();
         declines.retain(|one| !standing.contains(one) || heard.contains(&one.by));
         if declines.len() == known {
-            return counting.into_iter().map(|(_, target)| target).collect();
+            return counting;
         }
     }
 }

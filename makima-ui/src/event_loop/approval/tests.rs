@@ -13,7 +13,7 @@ use makima_agent::actor::{
     PreparedPublication, TranscriptRequest,
 };
 use makima_agent::config_change::ConfigChangeError;
-use makima_agent::journal::{JournalChange, JournalCommit};
+use makima_agent::journal::{Draft, JournalChange, JournalCommit};
 use makima_agent::session::options::SessionOptionError;
 use makima_agent::test_util::poll_until;
 use makima_agent::tools::ToolRegistry;
@@ -2478,7 +2478,12 @@ fn typed_draft_append_preserves_committed_selection(fresh: bool) {
         app.input_box.set_input(DRAFT.into());
         checkpoint(event_loop, index);
         assert_eq!(
-            event_loop.sessions[index].app.state.projection.draft(),
+            event_loop.sessions[index]
+                .app
+                .state
+                .projection
+                .draft()
+                .map(Draft::text),
             Some(DRAFT)
         );
         assert_eq!(event_loop.sessions[index].id(), id);

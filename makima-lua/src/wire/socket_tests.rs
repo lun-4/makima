@@ -784,6 +784,85 @@ fn an_edit_is_saved_although_the_line_was_cut(closes_first: bool) {
     assert!(client.actions().is_empty(), "nothing was wrong");
 }
 
+/// Two folders have a file of the same name with the same in it, or none yet.
+#[cfg(unix)]
+#[test_case(Some(BEFORE) ; "that is there")]
+#[test_case(None ; "that does not exist yet")]
+fn an_edit_that_was_not_saved_is_offered_for_that_file_alone(before: Option<&str>) {
+    let worker = Fixture::new();
+    let (host, actions) = flume::unbounded();
+    let end = HostEnd {
+        actions,
+        ..HostEnd::from(&worker.plugins)
+    };
+    let end = end.with_sessions(worker.host.clone());
+    let served = Served::serving(host, end, WireLimits::default());
+    let client = served.connect(LAPTOP);
+    let opened = client.port().open_session(new_session());
+    let session = block_on_bounded(opened).unwrap().session_id;
+    let target = worker.live(session, |runtime| {
+        let (manager, root) = runtime.manager_and_root();
+        manager.reference(root)
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let [mine, other] = ["mine", "other"].map(|folder| dir.path().join(folder));
+    for folder in [&mine, &other] {
+        fs::create_dir(folder).unwrap();
+        if let Some(before) = before {
+            fs::write(folder.join("notes.md"), before).unwrap();
+        }
+    }
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&mine, &link).unwrap();
+    let file = mine.join("notes.md");
+    let content = |file: &PathBuf| fs::read_to_string(file).ok();
+    // Hands out what the editor shows, and what comes of what the user does there.
+    let edit = |path: PathBuf, act: &dyn Fn(&PathBuf)| {
+        let (reply_tx, reply) = flume::bounded(1);
+        let target = Some(target.clone());
+        let open = UiAction::OpenEditor {
+            target,
+            path,
+            reply_tx,
+        };
+        served.host.send(open).unwrap();
+        let (copy, done) = loop {
+            let action = client.actions().recv_timeout(HANG_GUARD).unwrap();
+            if let UiAction::EditCopy { path, reply_tx, .. } = action {
+                break (path, reply_tx);
+            }
+        };
+        let shown = fs::read_to_string(&copy).unwrap();
+        act(&copy);
+        done.send(0).unwrap();
+        (shown, reply.recv_timeout(HANG_GUARD).unwrap())
+    };
+    let write = |copy: &PathBuf| fs::write(copy, AFTER).unwrap();
+    let nothing = |_: &PathBuf| {};
+    let empty = before.unwrap_or_default().to_owned();
+
+    let lost = edit(file.clone(), &|copy| {
+        write(copy);
+        fs::write(&file, "somebody else was faster").unwrap();
+    });
+    assert_eq!(lost, (empty.clone(), -1));
+    match before {
+        Some(before) => fs::write(&file, before).unwrap(),
+        None => fs::remove_file(&file).unwrap(),
+    }
+
+    let namesake = other.join("notes.md");
+    assert_eq!(edit(namesake.clone(), &nothing), (empty, 0));
+    // The same file, by another way. To look at the offer does not take it.
+    let around = other.join("../mine/notes.md");
+    assert_eq!(edit(around, &nothing), (AFTER.to_owned(), 0));
+    assert_eq!(content(&file).as_deref(), before);
+    assert_eq!(edit(link.join("notes.md"), &write), (AFTER.to_owned(), 0));
+    assert_eq!(content(&file).as_deref(), Some(AFTER));
+    assert_eq!(content(&namesake).as_deref(), before);
+}
+
 #[test]
 fn an_edit_outlives_its_worker() {
     let served = Served::new();

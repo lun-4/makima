@@ -86,7 +86,9 @@ impl App {
             }
         }
         session.replace_context_events(snapshot.context_events().to_vec());
-        session.meta.input_draft = snapshot.draft().map(str::to_owned);
+        let draft = snapshot.draft();
+        session.meta.input_draft = draft.map(|draft| draft.text().to_owned());
+        session.meta.draft_images = draft.map_or_else(Vec::new, |draft| draft.images().to_vec());
         session
     }
 

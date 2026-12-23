@@ -5,6 +5,7 @@ use makima_agent::SessionMailbox;
 use makima_agent::SubmitWhen;
 use makima_agent::TurnAdmissionOptions;
 use makima_agent::actor::ActorEvent;
+use makima_agent::journal::Draft;
 use makima_lua::session_host::{PendingProvider, restore_warning};
 use makima_lua::tool_wake::admit_tool_wake;
 use makima_lua::{OpenParams, OpenReason, OpenSession};
@@ -739,7 +740,10 @@ fn rewind_picker_targets_viewed_child_after_navigation(navigate: bool) {
             let rt = &mut event_loop.sessions[0];
             let app = &mut rt.app;
             assert_eq!(app.main_chat().last_message_text(), REWIND_TARGET);
-            assert_eq!(app.state.projection.draft(), Some(CHILD_PROMPT));
+            assert_eq!(
+                app.state.projection.draft().map(Draft::text),
+                Some(CHILD_PROMPT)
+            );
             assert!(ticket.peek_result().is_none());
             assert!(child_ticket.peek_result().is_some());
             assert!(child_actor.pending_queue().is_empty());
@@ -801,7 +805,10 @@ fn rewind_persistence_failure_preserves_chat_draft_and_queue() {
             );
             assert_eq!(rt.app.main_chat().last_message_text(), REWIND_TARGET);
             assert_eq!(rt.app.input_box.buffer.value(), REWIND_DRAFT);
-            assert_eq!(rt.app.state.projection.draft(), Some(REWIND_DRAFT));
+            assert_eq!(
+                rt.app.state.projection.draft().map(Draft::text),
+                Some(REWIND_DRAFT)
+            );
             assert_eq!(rt.app.queue.focus(), Some(0));
             assert_eq!(rt.app.queue.text_messages(), [REWIND_QUEUED]);
             assert_eq!(actor.snapshot().queued, 1);

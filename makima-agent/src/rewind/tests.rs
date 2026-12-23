@@ -6,7 +6,7 @@ use crate::{
     DoneReason, HistorySnapshot, RunSettings, TurnCancellationReason, TurnOutcome, TurnProvenance,
     TurnResult,
     actor::{EffectiveAgentConfig, TurnAdmissionOptions},
-    journal::{JournalChange, JournalCommit, SessionJournal},
+    journal::{Draft, JournalChange, JournalCommit, SessionJournal},
     session::writer::{SessionWriter, StoredSession},
     test_util::MockBackend,
     tools::NullProvider,
@@ -201,7 +201,7 @@ fn durable_fork_restores_history_and_input(redo: bool) {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let journal = manager.journal();
         journal.bind_writer(writer.clone()).unwrap();
-        journal.set_draft(Some(OLD_DRAFT.into()), Vec::new());
+        journal.set_draft(Some(OLD_DRAFT.into()), None);
         journal.flush().await.unwrap();
         let root = manager
             .create_root(
@@ -287,7 +287,7 @@ fn durable_fork_restores_history_and_input(redo: bool) {
             Some(if redo { REPLACEMENT } else { SECOND })
         );
         assert_eq!(
-            journal.projection().draft(),
+            journal.projection().draft().map(Draft::text),
             reopened.meta.input_draft.as_deref()
         );
         assert_eq!(

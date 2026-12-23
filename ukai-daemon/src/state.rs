@@ -115,7 +115,7 @@ impl State {
         if !signed.is_empty() {
             self.keep(&signed)?;
             *self.directory() = next.clone();
-            self.forget_devices(&next)?;
+            self.forget_devices(&next);
         }
         Ok((signed, result))
     }
@@ -302,12 +302,14 @@ impl State {
         Ok(self.store.put_entries(&rows)?)
     }
 
-    /// Takes the tokens of devices away that were revoked.
-    fn forget_devices(&self, directory: &Directory) -> Result<(), StateError> {
+    /// Takes the tokens of devices away that were revoked. One that stays lets nobody in, as its
+    /// device is not trusted. So a failure must not hide the change, which others are to hear of.
+    fn forget_devices(&self, directory: &Directory) {
         for node in directory.revoked() {
-            self.store.revoke_device_tokens(&node.to_string())?;
+            if let Err(error) = self.store.revoke_device_tokens(&node.to_string()) {
+                tracing::error!(%node, %error, "the tokens of a revoked device are still there");
+            }
         }
-        Ok(())
     }
 }
 
@@ -388,6 +390,28 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// It counts at the next start, so whoever asked and the other nodes hear of it now.
+    #[test]
+    fn a_revocation_is_told_although_a_token_stays() {
+        let root = tempfile::tempdir().unwrap();
+        let store = UkaiStore::open(root.path()).unwrap();
+        let state = State::load(store, "desk", Arc::new(|| 1)).unwrap();
+        let phone = NodeId::of(&SigningKey::from_bytes(&[7; 32]));
+        let entry = Node {
+            name: "phone".to_owned(),
+            introduced_by: state.node,
+            client_only: true,
+        };
+        let entries = vec![(Key::Node { node: phone }, Body::Node(entry))];
+        state.write(entries).unwrap();
+        state.written.drain();
+        state.store.break_device_tokens().unwrap();
+
+        state.revoke(phone, &Choices::default()).unwrap();
+        assert!(!state.directory().trusts(phone));
+        assert_eq!(state.written.drain().flatten().count(), 1);
     }
 
     #[test]

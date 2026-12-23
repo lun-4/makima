@@ -432,6 +432,7 @@ impl<'t> EventLoop<'t> {
             if leaving.is_none() {
                 self.leaving_by = None;
             }
+            self.forget_reload();
             if let Some(i) = leaving.filter(|_| !self.is_still_sending()) {
                 let reloads = self.visit.is_none()
                     && self.sessions[i].app.exit_request == ExitRequest::Reload;
@@ -553,6 +554,15 @@ impl<'t> EventLoop<'t> {
         }
     }
 
+    /// Lets the new workers go when nobody waits for them any more, as when a turn
+    /// began meanwhile: the next reload is for what the config says then.
+    fn forget_reload(&mut self) {
+        let mut tabs = self.sessions.iter();
+        if !tabs.any(|tab| tab.app.exit_request == ExitRequest::Reload) {
+            self.starting = None;
+        }
+    }
+
     fn refuse_reload(&mut self, asked: usize, why: String) -> Reload {
         let app = &mut self.sessions[asked].app;
         app.clear_exit_request();
@@ -609,6 +619,7 @@ impl<'t> EventLoop<'t> {
             Wake::Command(i, event) => self.handle_command(i, event),
             Wake::Resumed(i) => {
                 let app = &mut self.sessions[i].app;
+                app.doubt_draft();
                 app.redraw_session();
                 app.join_run();
             }
@@ -761,7 +772,8 @@ impl<'t> EventLoop<'t> {
     /// a moment more while the user sees why. Then it is kept as a draft.
     fn is_still_sending(&mut self) -> bool {
         let mut runtimes = self.sessions.iter();
-        if !runtimes.any(|runtime| !runtime.worker_lost && runtime.app.is_sending()) {
+        let waits = |app: &App| app.is_sending() || app.reads_images();
+        if !runtimes.any(|runtime| !runtime.worker_lost && waits(&runtime.app)) {
             return false;
         }
         let now = Instant::now();

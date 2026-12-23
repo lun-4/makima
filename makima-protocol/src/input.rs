@@ -188,10 +188,9 @@ pub struct DraftParams {
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<String>,
-    /// Handed back as they are when the session opens again. A frontend sends them once it leaves,
-    /// and not with every key.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub images: Vec<Value>,
+    /// Handed back as they are when the session opens again. Absent when they stay as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -296,6 +296,7 @@ function followed() {
   };
   const rpc = { ask, request: (method: string, params: unknown) => ask(method, params).answer, notify: () => {}, close: () => peer?.closed("left") };
   const daemon = {
+    drafts: new Map<string, Draft>(),
     thread: () => ({ id: "t", machine: "m", online: true, folder_missing: false }),
     machine: () => "desk",
     say: (text: string) => said.push(text),
@@ -304,7 +305,8 @@ function followed() {
       return rpc;
     },
   };
-  const thread = new Thread(daemon as never, { id: "t" } as never);
+  const follow = () => new Thread(daemon as never, { id: "t" } as never);
+  const thread = follow();
   const next = async (method: string) => {
     for (;;) {
       const found = asked.find((one) => one.method === method);
@@ -319,7 +321,7 @@ function followed() {
     peer?.notice("_makima/journal", { session_id: "t", record: { t: "agent", d: { id: ROOT } } });
   };
   const event = (event: object) => peer?.notice("_makima/session/event", { session_id: "t", event });
-  return { thread, said, asked, next, open, event, peer: () => peer };
+  return { thread, follow, said, asked, next, open, event, peer: () => peer };
 }
 
 test("a message is kept while the thread is being opened", async () => {
@@ -349,54 +351,153 @@ test("a command that was refused gives its text back", async () => {
   thread.leave();
 });
 
-test("an edit stays on the page until the worker has saved it", async () => {
-  const { thread, said, asked, next, open, peer } = followed();
+test("the link goes once the worker has a command, and not when that ends", async () => {
+  const { thread, said, next, open, peer } = followed();
+  let isClosed = false;
   await open();
-  const results: unknown[] = [];
-  const reply = { result: (value: unknown) => results.push(value), error: () => {} };
-  const edit = (id: string, content: string) =>
-    peer()?.request("_makima/ui/action", { type: "open_editor", edit: id, file_name: "plan.md", content }, reply);
-  edit("1", "before");
+  const { closed } = peer() as Peer;
+  (peer() as Peer).closed = (reason) => {
+    isClosed = true;
+    closed(reason);
+  };
+  peer()?.notice("_makima/commands/list", { commands: [{ name: "/build" }] });
+  thread.draft.send("/build all");
+  const command = await next("_makima/commands/run");
+  thread.leave();
+  assert.equal(isClosed, false);
+  (await next("_makima/session/sync")).done(null);
+  await new Promise(setImmediate);
+  assert.equal(isClosed, true);
+  // The command went wrong while the user still looked.
+  command.failed(new RpcError(-1000, "no compiler"));
+  await new Promise(setImmediate);
+  assert.deepEqual(said, ["no compiler:\n/build all"]);
+});
+
+test("what was not sent is there again when the thread is", async () => {
+  const { thread, follow, said } = followed();
+  const [seen, late] = [slowly("seen"), slowly("late")];
+  thread.draft.text = "half a thought";
+  const added = [thread.draft.add([seen.file]), thread.draft.add([late.file])];
+  seen.read();
+  await added[0];
+  thread.leave();
+  late.read();
+  await added[1];
+  const again = follow();
+  assert.equal(again.draft.text, "half a thought");
+  assert.deepEqual(again.draft.pictures.map(({ name }) => name), ["seen", "late"]);
+  again.draft.desk.send = () => undefined;
+  again.draft.send("half a thought");
+  again.leave();
+  const last = follow();
+  assert.deepEqual([last.draft.text, last.draft.pictures, said], ["", [], []]);
+  last.leave();
+});
+
+/** A thread whose worker opens files, all of them called notes.md. */
+async function editing() {
+  const all = followed();
+  await all.open();
+  const results: string[] = [];
+  const opened = (edit: string, content: string, path?: string) =>
+    all.peer()?.request(
+      "_makima/ui/action",
+      { type: "open_editor", edit, session_id: "t", file_name: "notes.md", content, ...(path && { path }) },
+      { result: () => results.push(edit), error: () => {} },
+    );
+  const lose = async () => {
+    all.peer()?.closed("cut");
+    while (!all.thread.lost) await new Promise(setImmediate);
+  };
+  const back = async () => {
+    all.asked.length = 0;
+    all.thread.nudge();
+    await all.open();
+    while (all.thread.lost) await new Promise(setImmediate);
+  };
+  const settle = () => new Promise(setImmediate);
+  return { ...all, results, opened, lose, back, settle };
+}
+
+test("an edit stays on the page until the worker has saved it", async () => {
+  const { thread, said, asked, next, results, opened, lose, back, settle } = await editing();
+  opened("1", "before", "/a/notes.md");
   thread.write("mine");
-  peer()?.closed("cut");
-  while (!thread.lost) await new Promise(setImmediate);
+  await lose();
   assert.equal(thread.editor?.text, "mine");
   assert.match(thread.editor?.problem ?? "", /Not connected/);
 
   // Saved while there is no connection, so it goes out with the next one.
   thread.saveEditor();
-  asked.length = 0;
-  thread.nudge();
-  await open();
-  while (thread.lost) await new Promise(setImmediate);
+  await back();
   const save = await next("_makima/ui/editor/save");
   assert.deepEqual(save.params, { edit: "1", content: "mine" });
-  assert.equal(thread.editor?.isDone, true);
-  save.failed(new RpcError(-1, "cut again"));
-  await new Promise(setImmediate);
-  assert.equal(thread.editor?.text, "mine");
+  save.done(null);
+  await settle();
+  assert.equal(thread.editor, undefined);
+  assert.deepEqual([results, said], [[], []], "nobody waited, and nothing is wrong");
 
   // The worker is another one, and knows nothing of the edit.
-  asked.length = 0;
+  opened("2", "before", "/a/notes.md");
+  thread.write("again");
+  await lose();
+  await back();
   thread.saveEditor();
   (await next("_makima/ui/editor/save")).failed(new RpcError(-32603, "unknown edit"));
-  await new Promise(setImmediate);
+  await settle();
   assert.match(thread.editor?.problem ?? "", /unknown edit. Your text is only here/);
-  edit("2", "before");
-  assert.equal(thread.editor?.text, "mine", "offered again for the same file");
-  edit("3", "somebody else's");
-  assert.equal(thread.editor?.text, "somebody else's");
-  assert.deepEqual(thread.editor?.earlier, [{ name: "plan.md", text: "mine" }]);
-
-  thread.write("both");
+  opened("3", "before", "/a/notes.md");
+  assert.equal(thread.editor?.text, "again", "offered again for the same file");
+  assert.match(thread.editor?.problem ?? "", /\/a\/notes.md/);
   asked.length = 0;
   thread.saveEditor();
   (await next("_makima/ui/editor/save")).done(null);
-  await new Promise(setImmediate);
-  assert.equal(thread.editor, undefined);
-  assert.deepEqual(results, [{ exit_code: 0 }]);
-  assert.match(said.at(-1) ?? "", /plan.md was not saved:\nmine/);
+  await settle();
+  assert.deepEqual(results, ["3"]);
   thread.leave();
+});
+
+test("an edit does not go to another file of the same name and content", async () => {
+  for (const [first, second] of [["/a/notes.md", "/b/notes.md"], [undefined, undefined]]) {
+    const { thread, said, opened, lose, back } = await editing();
+    opened("1", "", first);
+    thread.write("for a");
+    await lose();
+    await back();
+    opened("2", "", second);
+    assert.equal(thread.editor?.text, "");
+    assert.deepEqual(thread.editor?.earlier, [{ name: first ?? "notes.md", text: "for a" }]);
+    assert.equal(thread.hasUnsaved, true);
+    // To cancel the one does not throw the other away.
+    thread.closeEditor();
+    assert.deepEqual(said, [`${first ?? "notes.md"} was not saved:\nfor a`]);
+    thread.leave();
+  }
+});
+
+test("a second editor waits for the first, and both are answered", async () => {
+  const { thread, results, opened, lose } = await editing();
+  opened("1", "one", "/a");
+  opened("2", "two", "/b");
+  assert.equal(thread.editor?.text, "one");
+  thread.closeEditor();
+  assert.deepEqual([thread.editor?.text, results], ["two", ["1"]]);
+  opened("3", "three", "/c");
+  await lose();
+  thread.closeEditor();
+  assert.equal(thread.editor, undefined, "the lost worker wants nothing any more");
+  thread.leave();
+});
+
+test("what nobody saved is said when the thread is left", async () => {
+  const { thread, said, opened, lose } = await editing();
+  opened("1", "before", "/a/notes.md");
+  thread.write("mine");
+  await lose();
+  thread.saveEditor();
+  thread.leave();
+  assert.deepEqual(said, ["/a/notes.md was not saved:\nmine"]);
 });
 
 test("a turn or a compaction that failed says so until something new begins", async () => {

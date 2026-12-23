@@ -25,6 +25,10 @@ function base64(bytes: Uint8Array): string {
 
 export class Draft {
   static readonly types = PICTURES;
+  /** Changes when the thread is left and opened again. */
+  desk: Desk;
+  /** What is in the field. */
+  text = "";
   pictures: Picture[] = [];
   /** The text of a message that goes out once every image is read. */
   held: string | undefined;
@@ -35,16 +39,19 @@ export class Draft {
   /** Nobody sees the field any more. */
   left = false;
   #count = 0;
-  #desk: Desk;
 
   constructor(desk: Desk) {
-    this.#desk = desk;
+    this.desk = desk;
+  }
+
+  get isEmpty(): boolean {
+    return !this.text && !this.pictures.length && !this.reading;
   }
 
   async add(files: Iterable<File>): Promise<void> {
     const all = [...files];
     this.reading += all.length;
-    this.#desk.changed();
+    this.desk.changed();
     for (const file of all) {
       try {
         const picture = await this.#read(file);
@@ -54,7 +61,7 @@ export class Draft {
       }
       this.reading -= 1;
       if (!this.reading && this.held !== undefined) this.#deliver(this.held);
-      this.#desk.changed();
+      this.desk.changed();
     }
   }
 
@@ -75,7 +82,7 @@ export class Draft {
   remove(gone: Picture): void {
     URL.revokeObjectURL(gone.url);
     this.pictures = this.pictures.filter((picture) => picture !== gone);
-    this.#desk.changed();
+    this.desk.changed();
   }
 
   /** Sends the message, now or once its images are read. */
@@ -83,19 +90,20 @@ export class Draft {
     if (this.held !== undefined) return;
     if (this.reading) this.held = text;
     else if (text || this.pictures.length) this.#deliver(text);
-    this.#desk.changed();
+    this.desk.changed();
   }
 
   /** The user wants to go on writing instead. */
   release(): void {
     this.held = undefined;
-    this.#desk.changed();
+    this.desk.changed();
   }
 
   #deliver(text: string): void {
-    const refusal = this.#desk.send(text, this.pictures);
+    const refusal = this.desk.send(text, this.pictures);
     if (refusal !== undefined) return this.#keep(refusal);
     this.held = undefined;
+    this.text = "";
     this.sent += 1;
     for (const picture of this.pictures) URL.revokeObjectURL(picture.url);
     this.pictures = [];
@@ -105,8 +113,8 @@ export class Draft {
   #keep(reason: string): void {
     const { held } = this;
     this.held = undefined;
-    if (held === undefined) return this.#desk.say(reason, true);
+    if (held === undefined) return this.desk.say(reason, true);
     const lost = this.left ? `:\n${held}` : "";
-    this.#desk.say(`${reason}. The message was not sent${lost}`, true);
+    this.desk.say(`${reason}. The message was not sent${lost}`, true);
   }
 }

@@ -1,5 +1,44 @@
-//! Random groups against what trust is supposed to mean. This looks for ways one step at a time and
-//! at each revocation by itself, so it shares no mistake with the directory.
+//! Random groups against a second reading of the rules. Nothing here asks a directory what it
+//! thinks: each node's facts come from the history of what it did and heard, and the answers from
+//! the rules below. Only then are they compared.
+//!
+//! What a node can say is that it let somebody in, that it came in through somebody, and that
+//! somebody is out. Whoever hears something keeps it, and the last word of a node about another one
+//! replaces its earlier ones. "I" is the node whose directory it is.
+//!
+//! 1. *Trust.* A step leads from a node to whoever it let in or came in through. I trust whoever I
+//!    can get to by steps that never touch somebody who is out.
+//! 2. *Say.* "X is out" counts if its author has a say: nobody else's word that counts says the
+//!    author is out, and I can get to the author without touching anybody who is out by the word of
+//!    others than the author. What the author said itself is not in its own way. If somebody threw
+//!    me out and that does not count any more, what I had said counts again.
+//! 3. *Circles.* When words decide about each other in a circle, all of them count.
+//! 4. *Declining.* Whoever says that X is out can decline what X said about others, which then does
+//!    not count. A decline is part of the word it came with: it does not hold if somebody else
+//!    declined that word. Of declines that are against each other in a circle none holds. One whose
+//!    author turns out to have no say is struck, and everything is looked at again without it.
+//! 5. *Leaving.* When I say that X is out, X and whoever leaves with it fall silent. Whoever they had
+//!    thrown out stays out by my word and is silent too, unless I decline that or keep it, and I am
+//!    never one of them. Whoever I could get to before and cannot any more leaves as well, also if
+//!    it was thrown out. This goes on until nobody is left behind. "Before" means by the word of
+//!    everybody who is not silent, with mine that those are out and that I let in whom I keep.
+//! 6. *Staying out.* Whoever is out before I say something is out after it, unless I decline that or
+//!    keep it: if somebody would be back because of what I say, it stays out by my word as in 5. The
+//!    same goes for everybody who had thrown me out, if one of them would succeed now.
+//! 7. *Keeping.* I let those in that would leave and that I keep, and whomever those that leave had
+//!    let in and who stays.
+//! 8. *Holding on.* If everybody I came in through is out by this, and was not already by the word of
+//!    those that are not silent, and those that leave had come in through exactly one other who
+//!    stays, I came in through that one from now on.
+//! 9. *Memory.* What I declined about X once stays declined when I say again that X is out, and so
+//!    does that X threw me out.
+//! 10. *Refusal.* If what I say would put me out, nothing happens. That takes a choice of mine, or
+//!     somebody who threw me out and declined what I had said about it: then we decline each other,
+//!     and nobody else is left to say who of us is right.
+//! 11. *Finding back.* If I hear that everybody I came in through is out, I follow whom those came
+//!     in through, past whoever is out too, to those who are not. If there is nobody, it may be one
+//!     I trusted that threw them out and let me in. Of several only those are left that did one of
+//!     both. If that is exactly one, I came in through it from now on.
 //!
 //! The seeds are fixed, so a run that passes always passes. `UKAI_MODEL_SEEDS=5000..90000` tries
 //! others.
@@ -9,7 +48,7 @@ use std::env;
 use std::ops::Range;
 
 use ed25519_dalek::SigningKey;
-use ukai_directory::{Body, Choices, Directory, Entry, Key, Node, NodeId, SignedEntry};
+use ukai_directory::{Body, Choices, Directory, Entry, EntryError, Key, Node, NodeId, SignedEntry};
 
 const SEEDS_ENV: &str = "UKAI_MODEL_SEEDS";
 const SEEDS: Range<u64> = 0..1500;
@@ -44,262 +83,629 @@ impl Random {
     }
 }
 
-struct Group {
-    keys: Vec<SigningKey>,
-    ids: Vec<NodeId>,
-    directories: Vec<Directory>,
-    log: Vec<String>,
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Verb {
+    LetIn,
+    CameThrough,
+    ThrewOut,
 }
 
-/// What the entries of one directory say, read without its help.
-struct Said {
-    ways: BTreeSet<(usize, usize)>,
-    revocations: BTreeMap<(usize, usize), Nodes>,
+/// Who said it, what, and about whom.
+type Saying = (usize, Verb, usize);
+
+/// Everything that one node heard and said, with when it was said and what came with it.
+#[derive(Clone, Default)]
+struct Facts(BTreeMap<Saying, (u64, Nodes)>);
+
+/// What is not decided yet, and how the rest was.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Verdict {
+    Open,
+    Holds,
+    Falls,
 }
 
-impl Said {
-    /// Everybody at the end of some path from `node` that meets nobody who is `out`.
-    fn walk(&self, node: usize, out: &Nodes, path: &mut Vec<usize>, met: &mut Nodes) {
-        met.insert(node);
-        path.push(node);
-        for (_, next) in self.ways.iter().filter(|(from, _)| *from == node) {
-            if !path.contains(next) && !out.contains(next) {
-                self.walk(*next, out, path, met);
-            }
-        }
-        path.pop();
+/// Decides one after the other until nothing more can be decided.
+fn decide<T: Copy + Ord>(
+    cases: impl IntoIterator<Item = T>,
+    look: impl Fn(T, &BTreeMap<T, Verdict>) -> Verdict,
+) -> BTreeMap<T, Verdict> {
+    let mut verdicts: BTreeMap<T, Verdict> = cases
+        .into_iter()
+        .map(|case| (case, Verdict::Open))
+        .collect();
+    loop {
+        let mut open = verdicts.iter().filter(|(_, is)| **is == Verdict::Open);
+        let decided = open.find_map(|(case, _)| {
+            let verdict = look(*case, &verdicts);
+            (verdict != Verdict::Open).then_some((*case, verdict))
+        });
+        match decided {
+            Some((case, verdict)) => verdicts.insert(case, verdict),
+            None => return verdicts,
+        };
+    }
+}
+
+impl Facts {
+    fn said(&self, verb: Verb) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let sayings = self.0.keys().filter(move |(_, said, _)| *said == verb);
+        sayings.map(|(by, _, about)| (*by, *about))
     }
 
-    fn met(&self, owner: usize, out: &Nodes) -> Nodes {
+    fn by(&self, verb: Verb, author: usize) -> Nodes {
+        let said = self.said(verb).filter(|(by, _)| *by == author);
+        said.map(|(_, about)| about).collect()
+    }
+
+    fn has(&self, by: usize, verb: Verb, about: usize) -> bool {
+        self.0.contains_key(&(by, verb, about))
+    }
+
+    /// Rule 1: whoever can be got to from `start` without touching those who are `out`.
+    fn reach(&self, start: usize, out: &Nodes) -> Nodes {
+        let mut path = vec![start];
         let mut met = Nodes::new();
-        self.walk(owner, out, &mut Vec::new(), &mut met);
+        self.walk(&mut path, out, &mut met);
         met
     }
+
+    fn walk(&self, path: &mut Vec<usize>, out: &Nodes, met: &mut Nodes) {
+        let here = *path.last().unwrap();
+        met.insert(here);
+        let steps = self.said(Verb::LetIn).chain(self.said(Verb::CameThrough));
+        for (_, next) in steps.filter(|(from, _)| *from == here) {
+            if !out.contains(&next) && !path.contains(&next) {
+                path.push(next);
+                self.walk(path, out, met);
+                path.pop();
+            }
+        }
+    }
+
+    /// Rule 2, if the `words` are those that count.
+    fn has_a_say(&self, me: usize, author: usize, words: &BTreeSet<(usize, usize)>) -> bool {
+        let others = words.iter().filter(|(by, _)| *by != author);
+        let out: Nodes = others.map(|(_, target)| *target).collect();
+        !out.contains(&author) && self.reach(me, &out).contains(&author)
+    }
+
+    /// Who is out.
+    fn out(&self, me: usize) -> Nodes {
+        let counts = self.counts(me).into_iter();
+        counts.map(|(_, target)| target).collect()
+    }
+
+    /// Rules 2 to 4: the words that count.
+    fn counts(&self, me: usize) -> BTreeSet<(usize, usize)> {
+        let words: BTreeSet<(usize, usize)> = self.said(Verb::ThrewOut).collect();
+        let mut declines: BTreeSet<(usize, usize, usize)> = BTreeSet::new();
+        for (by, author) in &words {
+            let (_, declined) = &self.0[&(*by, Verb::ThrewOut, *author)];
+            let about = declined
+                .iter()
+                .filter(|target| words.contains(&(*author, **target)));
+            declines.extend(about.map(|target| (*by, *author, *target)));
+        }
+        loop {
+            let held = decide(declines.iter().copied(), |(by, author, _), known| {
+                let against = known
+                    .iter()
+                    .filter(|((_, other, word), _)| (*other, *word) == (by, author));
+                let against: Vec<Verdict> = against.map(|(_, is)| *is).collect();
+                if against.contains(&Verdict::Holds) {
+                    Verdict::Falls
+                } else if against.iter().all(|is| *is == Verdict::Falls) {
+                    Verdict::Holds
+                } else {
+                    Verdict::Open
+                }
+            });
+            let held: Vec<(usize, usize, usize)> = declines
+                .iter()
+                .copied()
+                .filter(|decline| held[decline] == Verdict::Holds)
+                .collect();
+            let is_void =
+                |word: &(usize, usize)| held.iter().any(|(_, by, about)| (*by, *about) == *word);
+            let counts = decide(
+                words.iter().copied().filter(|word| !is_void(word)),
+                |(author, _), known| {
+                    let that = |wanted: &dyn Fn(Verdict) -> bool| {
+                        let words = known.iter().filter(|(_, is)| wanted(**is));
+                        words
+                            .map(|(word, _)| *word)
+                            .collect::<BTreeSet<(usize, usize)>>()
+                    };
+                    let at_least = that(&|is| is == Verdict::Holds);
+                    let at_most = that(&|is| is != Verdict::Falls);
+                    if self.has_a_say(me, author, &at_most) {
+                        Verdict::Holds
+                    } else if !self.has_a_say(me, author, &at_least) {
+                        Verdict::Falls
+                    } else {
+                        Verdict::Open
+                    }
+                },
+            );
+            let counts = counts.into_iter().filter(|(_, is)| *is != Verdict::Falls);
+            let counts: BTreeSet<(usize, usize)> = counts.map(|(word, _)| word).collect();
+            let struck = held
+                .iter()
+                .find(|(by, ..)| !self.has_a_say(me, *by, &counts));
+            match struck {
+                Some(decline) => declines.remove(decline),
+                None => return counts,
+            };
+        }
+    }
+
+    fn trusted(&self, me: usize) -> Nodes {
+        let out = self.out(me);
+        &self.reach(me, &out) - &out
+    }
+
+    fn without_words_of(&self, silent: &Nodes) -> Self {
+        let mut rest = self.clone();
+        rest.0
+            .retain(|(by, verb, _), _| *verb != Verb::ThrewOut || !silent.contains(by));
+        rest
+    }
+
+    /// Rule 5, and where rule 8 leads to, while the `held` stay out by my word anyway.
+    fn leaving(
+        &self,
+        me: usize,
+        node: usize,
+        keep: &Nodes,
+        spared: &Nodes,
+        held: &Nodes,
+    ) -> Leaving {
+        let is_out = self.out(me);
+        let mut leave = Nodes::from([node]);
+        loop {
+            let theirs = self.said(Verb::ThrewOut);
+            let theirs = theirs.filter(|(by, about)| leave.contains(by) && is_out.contains(about));
+            let theirs: Nodes = theirs.map(|(_, about)| about).collect();
+            let thrown_out = &(&theirs | held) - &leave;
+            let stay_out = &(&thrown_out - spared) - &Nodes::from([me]);
+            let silent = &leave | &stay_out;
+
+            let quiet = self.without_words_of(&silent);
+            let cut_off = quiet.out(me);
+            let mut then = quiet.clone();
+            for node in keep {
+                then.0.insert((me, Verb::LetIn, *node), (0, Nodes::new()));
+            }
+            let mut mine = BTreeSet::new();
+            for node in &silent {
+                if !quiet.has(me, Verb::ThrewOut, *node) {
+                    then.0
+                        .insert((me, Verb::ThrewOut, *node), (0, Nodes::new()));
+                    mine.insert((me, *node));
+                }
+            }
+            let by_others = &then.counts(me) - &mine;
+            let by_others: Nodes = by_others.into_iter().map(|(_, target)| target).collect();
+
+            let hold_on = |out: &Nodes| -> Option<usize> {
+                let came = self.by(Verb::CameThrough, me);
+                if !came.is_subset(out) || came.is_subset(&cut_off) {
+                    return None;
+                }
+                let above = leave
+                    .iter()
+                    .flat_map(|node| self.by(Verb::CameThrough, *node));
+                let above: Nodes = above
+                    .filter(|node| *node != me && !out.contains(node))
+                    .collect();
+                above.first().copied().filter(|_| above.len() == 1)
+            };
+            let lost = |out: &Nodes| -> Nodes {
+                let mut had = self.reach(me, &(&by_others - &leave));
+                had.remove(&me);
+                let mut left = self.reach(me, out);
+                for start in keep.difference(&by_others).copied().chain(hold_on(out)) {
+                    left.extend(self.reach(start, out));
+                }
+                &(&had - &left) - out
+            };
+            let gone = &by_others | &leave;
+            let all_out = &gone | &stay_out;
+            let left_behind = &lost(&gone) | &lost(&all_out);
+            if left_behind.is_empty() {
+                return Leaving {
+                    hold_on: hold_on(&all_out),
+                    leave,
+                    thrown_out,
+                    stay_out,
+                    by_others,
+                };
+            }
+            leave.extend(left_behind);
+        }
+    }
+
+    /// Rule 6: who leaves, and what I say then.
+    fn saying(&self, me: usize, node: usize, keep: &Nodes, spared: &Nodes) -> (Leaving, Says) {
+        let was_out = self.out(me);
+        let mut held = Nodes::new();
+        loop {
+            let leaving = self.leaving(me, node, keep, spared, &held);
+            let says = self.says(me, keep, &leaving);
+            let mut then = self.clone();
+            for ((verb, about), declined) in &says {
+                then.0.insert((me, *verb, *about), (0, declined.clone()));
+            }
+            let is_out = then.out(me);
+            let mut back = &was_out - &is_out;
+            if is_out.contains(&me) && !was_out.contains(&me) {
+                let words = self.said(Verb::ThrewOut);
+                back.extend(words.filter(|(_, about)| *about == me).map(|(by, _)| by));
+            }
+            back = &(&back - spared) - &Nodes::from([me]);
+            if back.is_subset(&held) {
+                return (leaving, says);
+            }
+            held.extend(back);
+        }
+    }
+
+    /// Rules 7 to 9.
+    fn says(&self, me: usize, keep: &Nodes, leaving: &Leaving) -> Says {
+        let Leaving {
+            leave,
+            thrown_out,
+            stay_out,
+            by_others,
+            hold_on,
+        } = leaving;
+        let mut says = Says::new();
+        let out = by_others | stay_out;
+        let heard = leave & &self.reach(me, &out);
+        for (by, about) in self.said(Verb::LetIn) {
+            let stays = about != me && !out.contains(&about) && !leave.contains(&about);
+            if heard.contains(&by) && !out.contains(&by) && stays {
+                says.insert((Verb::LetIn, about), Nodes::new());
+            }
+        }
+        for node in keep - by_others {
+            says.insert((Verb::LetIn, node), Nodes::new());
+        }
+        if let Some(node) = hold_on {
+            says.insert((Verb::CameThrough, *node), Nodes::new());
+        }
+        for target in leave | stay_out {
+            let mut declined = match leave.contains(&target) {
+                true => thrown_out - stay_out,
+                false => Nodes::new(),
+            };
+            if let Some((_, before)) = self.0.get(&(me, Verb::ThrewOut, target)) {
+                declined.extend(before);
+            }
+            if self.has(target, Verb::ThrewOut, me) {
+                declined.insert(me);
+            }
+            says.insert((Verb::ThrewOut, target), declined);
+        }
+        says
+    }
+
+    /// What the user is asked, and what is said once that is answered.
+    fn revoking(&self, me: usize, node: usize, keep: &Nodes, decline: &Nodes) -> Revoking {
+        let spared = decline | keep;
+        let (all, _) = self.saying(me, node, &Nodes::new(), &spared);
+        let would_leave = &all.leave - &Nodes::from([node]);
+        let kept = keep & &would_leave;
+        let (leaving, says) = self.saying(me, node, &kept, &spared);
+        let Leaving {
+            leave,
+            thrown_out,
+            by_others,
+            ..
+        } = leaving;
+        let mut revoked = &(&thrown_out - keep) - &by_others;
+        revoked.remove(&me);
+        Revoking {
+            introduced: &(&would_leave & &leave) | &(&kept - &by_others),
+            revoked,
+            says,
+        }
+    }
+
+    /// Rule 11, for a node that knew only what is in `before` a moment ago.
+    fn finds_back(&self, me: usize, before: &Self) -> Option<usize> {
+        let out = self.out(me);
+        let lost = self.by(Verb::CameThrough, me);
+        if lost.is_empty() || !lost.is_subset(&out) || out.contains(&me) {
+            return None;
+        }
+        let stands = |node: &usize| *node != me && !out.contains(node);
+        let let_me_in = |node: &usize| self.has(*node, Verb::LetIn, me);
+        let threw_them_out = |node: &usize| !self.by(Verb::ThrewOut, *node).is_disjoint(&lost);
+        let mut seen = lost.clone();
+        loop {
+            let past = seen.iter().filter(|node| !stands(node));
+            let next: Nodes = past
+                .flat_map(|node| before.by(Verb::CameThrough, *node))
+                .collect();
+            if next.is_subset(&seen) {
+                break;
+            }
+            seen.extend(next);
+        }
+        let mut found: Nodes = seen.into_iter().filter(stands).collect();
+        if found.is_empty() {
+            let known = before.reach(me, &before.out(me)).into_iter();
+            found = known
+                .filter(|node| stands(node) && threw_them_out(node) && let_me_in(node))
+                .collect();
+        }
+        if found.len() > 1 {
+            found.retain(|node| threw_them_out(node) || let_me_in(node));
+        }
+        found.first().copied().filter(|_| found.len() == 1)
+    }
+}
+
+/// What I say of whom, and what I decline with it.
+type Says = BTreeMap<(Verb, usize), Nodes>;
+
+struct Leaving {
+    leave: Nodes,
+    thrown_out: Nodes,
+    stay_out: Nodes,
+    by_others: Nodes,
+    hold_on: Option<usize>,
+}
+
+struct Revoking {
+    introduced: Nodes,
+    revoked: Nodes,
+    says: Says,
+}
+
+/// A directory and what it should know.
+struct Member {
+    key: SigningKey,
+    directory: Directory,
+    facts: Facts,
+}
+
+struct Group {
+    ids: Vec<NodeId>,
+    members: Vec<Member>,
+    time: u64,
+    log: Vec<String>,
 }
 
 impl Group {
     fn new(size: usize) -> Self {
-        let keys: Vec<SigningKey> = (1..=size)
-            .map(|seed| SigningKey::from_bytes(&[u8::try_from(seed).unwrap(); 32]))
+        let keys =
+            (1..=size).map(|seed| SigningKey::from_bytes(&[u8::try_from(seed).unwrap(); 32]));
+        let members: Vec<Member> = keys
+            .map(|key| Member {
+                directory: Directory::new(NodeId::of(&key)),
+                facts: Facts::default(),
+                key,
+            })
             .collect();
-        let ids: Vec<NodeId> = keys.iter().map(NodeId::of).collect();
-        let directories = ids.iter().map(|id| Directory::new(*id)).collect();
         let mut group = Self {
-            keys,
-            ids,
-            directories,
+            ids: members
+                .iter()
+                .map(|member| NodeId::of(&member.key))
+                .collect(),
+            members,
+            time: 0,
             log: Vec::new(),
         };
         for node in 0..size {
-            group.describe(node, node);
+            group.say(node, Verb::LetIn, node);
         }
         group
     }
 
-    fn write(&mut self, by: usize, key: Key, body: Body) {
-        let author = &self.keys[by];
-        self.directories[by].write(key, body, author, NOW).unwrap();
+    fn note(&mut self, by: usize, verb: Verb, about: usize, declined: Nodes) {
+        self.time += 1;
+        let facts = &mut self.members[by].facts;
+        facts.0.insert((by, verb, about), (self.time, declined));
     }
 
-    /// A word about itself, or an introduction.
-    fn describe(&mut self, by: usize, node: usize) {
-        let body = Body::Node(Node {
-            name: format!("node {node}"),
-            introduced_by: self.ids[by],
-            client_only: false,
-        });
-        let node = self.ids[node];
-        self.write(by, Key::Node { node }, body);
-    }
-
-    fn anchor(&mut self, by: usize, node: usize) {
-        let node = self.ids[node];
-        self.write(by, Key::Anchor { node }, Body::Anchor);
-    }
-
-    fn pull(&mut self, to: usize, from: usize, lost: usize, random: &mut Random) {
-        let digest = self.directories[to].digest();
-        let mut entries = self.directories[from].newer_than(&digest);
-        random.shuffle(&mut entries);
-        let before = self.directories[to].clone();
-        for entry in entries {
-            if !random.percent(lost) {
-                self.directories[to].accept(entry).unwrap();
+    /// Has a node say one thing by itself.
+    fn say(&mut self, by: usize, verb: Verb, about: usize) {
+        let node = self.ids[about];
+        let (key, body) = match verb {
+            Verb::LetIn => {
+                let body = Body::Node(Node {
+                    name: format!("node {about}"),
+                    introduced_by: self.ids[by],
+                    client_only: false,
+                });
+                (Key::Node { node }, body)
             }
-        }
-        if let Some(node) = self.directories[to].way_back(&before) {
-            self.write(to, Key::Anchor { node }, Body::Anchor);
-        }
+            Verb::CameThrough => (Key::Anchor { node }, Body::Anchor),
+            Verb::ThrewOut => unreachable!("it says more than that"),
+        };
+        let Member {
+            key: author,
+            directory,
+            ..
+        } = &mut self.members[by];
+        directory.write(key, body, author, NOW).unwrap();
+        self.note(by, verb, about, Nodes::new());
+    }
+
+    fn saying(&self, entry: &SignedEntry) -> Saying {
+        let Entry { key, author, .. } = entry.verify().unwrap();
+        let (verb, about) = match key {
+            Key::Node { node } => (Verb::LetIn, node),
+            Key::Anchor { node } => (Verb::CameThrough, node),
+            Key::Revocation { node } => (Verb::ThrewOut, node),
+            Key::Project { .. } | Key::Copy { .. } => unreachable!("nobody has one"),
+        };
+        (self.number(author), verb, self.number(about))
+    }
+
+    fn number(&self, id: NodeId) -> usize {
+        self.ids.iter().position(|other| *other == id).unwrap()
     }
 
     fn numbers(&self, ids: impl IntoIterator<Item = NodeId>) -> Nodes {
-        let number = |id| self.ids.iter().position(|other| *other == id).unwrap();
-        ids.into_iter().map(number).collect()
+        ids.into_iter().map(|id| self.number(id)).collect()
     }
 
     fn named(&self, nodes: &Nodes) -> BTreeSet<NodeId> {
         nodes.iter().map(|node| self.ids[*node]).collect()
     }
 
-    fn trusted(&self, by: usize) -> Nodes {
-        self.numbers(self.directories[by].trusted())
-    }
+    fn pull(&mut self, to: usize, from: usize, lost: usize, random: &mut Random) {
+        let digest = self.members[to].directory.digest();
+        let entries = self.members[from].directory.newer_than(&digest);
+        let mut entries: Vec<(Saying, SignedEntry)> = entries
+            .into_iter()
+            .map(|entry| (self.saying(&entry), entry))
+            .collect();
+        entries.sort_by_key(|(saying, _)| *saying);
 
-    fn revoked(&self, by: usize) -> Nodes {
-        self.numbers(self.directories[by].revoked())
-    }
+        let (before, theirs) = (self.members[to].facts.clone(), &self.members[from].facts);
+        let news = theirs.0.iter().filter(|(saying, (time, _))| {
+            let known = before.0.get(saying);
+            known.is_none_or(|(known, _)| known < time)
+        });
+        let news: Vec<(Saying, (u64, Nodes))> =
+            news.map(|(saying, said)| (*saying, said.clone())).collect();
+        let offered = entries.iter().map(|(saying, _)| saying);
+        assert!(
+            offered.eq(news.iter().map(|(saying, _)| saying)),
+            "{:#?}",
+            self.log
+        );
 
-    fn said(&self, to: usize) -> Said {
-        let entries = self.directories[to].newer_than(&Vec::new());
-        let mut said = Said {
-            ways: BTreeSet::new(),
-            revocations: BTreeMap::new(),
-        };
-        let number = |id| self.numbers([id]).pop_first().unwrap();
-        for entry in entries {
-            let Entry {
-                key, body, author, ..
-            } = entry.verify().unwrap();
-            let author = number(author);
-            match (key, body) {
-                // What somebody says about itself leads nowhere.
-                (Key::Node { node } | Key::Anchor { node }, _) if number(node) != author => {
-                    said.ways.insert((author, number(node)));
-                }
-                (Key::Revocation { node }, Body::Revocation { declined, .. }) => {
-                    let declined = self.numbers(declined);
-                    said.revocations.insert((author, number(node)), declined);
-                }
-                _ => {}
+        let mut heard: Vec<_> = entries.into_iter().zip(news).collect();
+        random.shuffle(&mut heard);
+        let member = &mut self.members[to];
+        let knew = member.directory.clone();
+        for ((_, entry), (saying, said)) in heard {
+            if !random.percent(lost) {
+                member.directory.accept(entry).unwrap();
+                member.facts.0.insert(saying, said);
             }
         }
-        said
+        let found = member.facts.finds_back(to, &before);
+        let way_back = member.directory.way_back(&knew);
+        let way_back = way_back.map(|node| self.number(node));
+        assert_eq!(way_back, found, "finding back: {:#?}", self.log);
+        if let Some(node) = found {
+            self.say(to, Verb::CameThrough, node);
+        }
     }
 
     fn revoke(&mut self, by: usize, node: usize, random: &mut Random) {
         let others = (0..self.ids.len()).filter(|other| ![by, node].contains(other));
-        let mut choices = Choices {
-            keep_nodes: self.named(&random.some_of(others, 25)),
-            ..Choices::default()
-        };
-        let ask = |group: &Self, choices: &Choices| {
-            let impact = group.directories[by].impact(group.ids[node], choices);
-            (
-                group.numbers(impact.introduced),
-                group.numbers(impact.revoked),
-            )
-        };
-        let (_, thrown_out) = ask(self, &choices);
-        choices.decline_revocations = self.named(&random.some_of(thrown_out, 40));
-        let (introduced, thrown_out) = ask(self, &choices);
-        let kept = self.numbers(choices.keep_nodes.iter().copied());
-        let declined = self.numbers(choices.decline_revocations.iter().copied());
-        let (trusted_before, revoked_before) = (self.trusted(by), self.revoked(by));
+        let keep = random.some_of(others, 25);
+        let facts = self.members[by].facts.clone();
+        let asked = facts.revoking(by, node, &keep, &Nodes::new());
+        let decline = random.some_of(asked.revoked, 40);
+        let Revoking {
+            introduced,
+            revoked,
+            says,
+        } = facts.revoking(by, node, &keep, &decline);
         self.log.push(format!(
-            "{by} revokes {node}, keeps {kept:?}, declines {declined:?}: {introduced:?} {thrown_out:?}"
+            "{by} revokes {node}, keeps {keep:?}, declines {decline:?}: {introduced:?} {revoked:?}"
         ));
+        let choices = Choices {
+            keep_nodes: self.named(&keep),
+            decline_revocations: self.named(&decline),
+        };
         let id = self.ids[node];
-        let author = &self.keys[by];
-        self.directories[by]
-            .revoke(id, &choices, author, NOW)
-            .unwrap();
-
-        let (trusted, revoked) = (self.trusted(by), self.revoked(by));
-        if revoked.contains(&by) {
-            // What a node decides that somebody threw out does not count.
+        let impact = self.members[by].directory.impact(id, &choices);
+        assert_eq!(
+            (
+                self.numbers(impact.introduced),
+                self.numbers(impact.revoked)
+            ),
+            (introduced.clone(), revoked.clone()),
+            "the impact: {:#?}",
+            self.log
+        );
+        let (trusted, was_out) = (facts.trusted(by), facts.out(by));
+        for ((verb, about), declined) in says {
+            self.note(by, verb, about, declined);
+        }
+        let Member {
+            key,
+            directory,
+            facts: now,
+        } = &mut self.members[by];
+        let done = directory.revoke(id, &choices, key, NOW);
+        let is_out = now.out(by);
+        if is_out.contains(&by) && !was_out.contains(&by) {
+            let declines_me = |(node, _): (usize, usize)| {
+                let word = facts.0.get(&(node, Verb::ThrewOut, by));
+                word.is_some_and(|(_, declined)| declined.contains(&node))
+            };
+            assert!(
+                !keep.is_empty()
+                    || !decline.is_empty()
+                    || facts.said(Verb::ThrewOut).any(declines_me),
+                "out by nobody's choice: {:#?}",
+                self.log
+            );
+            assert!(matches!(done, Err(EntryError::OwnerOut)), "{:#?}", self.log);
+            *now = facts;
             return;
         }
-        let mut told: Nodes = [node].into();
-        told.extend(introduced.difference(&kept));
-        told.extend(thrown_out.difference(&declined));
-        assert!(told.is_subset(&revoked), "not done: {:#?}", self.log);
-        let offered: Nodes = introduced.intersection(&kept).copied().collect();
-        let taken_back: Nodes = declined.intersection(&thrown_out).copied().collect();
-        // Whoever has a say again, or keeps it by the word of the user, may have revoked others. So
-        // may somebody who was out until now.
-        let said = self.said(by);
-        let mut speak: Nodes = trusted.difference(&trusted_before).copied().collect();
-        for node in kept {
-            speak.extend(said.met(node, &Nodes::new()));
+        done.unwrap();
+
+        // The rules themselves have to do what the user is told, and no more than that.
+        if is_out.contains(&by) {
+            return;
         }
-        speak.extend(revoked_before);
-        speak.extend(thrown_out);
-        let theirs = said.revocations.keys();
-        let targets = theirs.filter(|(author, _)| speak.contains(author));
-        let mut explained = Nodes::new();
-        for (_, target) in targets {
-            explained.extend(said.met(*target, &Nodes::new()));
-        }
-        let wanted: Nodes = offered.union(&taken_back).copied().collect();
-        let missing: Nodes = &(&wanted - &trusted) - &explained;
+        let mut told = &(&introduced - &keep) | &(&revoked - &decline);
+        told.insert(node);
+        assert!(told.is_subset(&is_out), "not done: {:#?}", self.log);
+        let back = &(&(&was_out - &is_out) - &(&keep | &decline)) - &Nodes::from([by]);
         assert!(
-            missing.is_disjoint(&offered) && missing.is_disjoint(&revoked),
-            "not kept, {missing:?}: {:#?}",
+            back.is_empty() || was_out.contains(&by),
+            "{back:?} are back: {:#?}",
             self.log
         );
-        explained.extend(told);
-        let lost: Nodes = trusted_before.difference(&trusted).copied().collect();
-        assert!(
-            lost.is_subset(&explained),
-            "more than announced, {lost:?}: {:#?}",
-            self.log
-        );
+        // What I had said before I was thrown out counts again, and nobody tells me that.
+        if keep.is_empty() && decline.is_empty() && !was_out.contains(&by) {
+            let lost = &trusted - &now.trusted(by);
+            assert!(lost.is_subset(&told), "not told, {lost:?}: {:#?}", self.log);
+        }
     }
 
     fn check(&self, by: usize) {
-        let said = self.said(by);
-        let (trusted, revoked) = (self.trusted(by), self.revoked(by));
-        let ways: Nodes = said
-            .met(by, &revoked)
-            .difference(&revoked)
-            .copied()
-            .collect();
-        assert_eq!(trusted, ways, "trust of {by}: {:#?}", self.log);
-
-        let may_be_declined = |author: usize, target: usize| {
-            let answers = said.revocations.iter();
-            answers
-                .filter(|((_, revoker), _)| *revoker == author)
-                .any(|(_, declined)| declined.contains(&target))
-        };
-        let certain: BTreeSet<(usize, usize)> = said
-            .revocations
-            .keys()
-            .copied()
-            .filter(|(author, target)| {
-                trusted.contains(author) && !may_be_declined(*author, *target)
-            })
-            .collect();
-        for (author, target) in &certain {
-            assert!(
-                revoked.contains(target),
-                "{by} ignores that {author} revoked {target}: {:#?}",
-                self.log
-            );
-        }
-        for target in &revoked {
-            let has_an_author = said.revocations.keys().any(|(author, other)| {
-                let by_others = certain.iter().filter(|(certain, _)| certain != author);
-                let out: Nodes = by_others.map(|(_, target)| *target).collect();
-                other == target && !out.contains(author) && said.met(by, &out).contains(author)
-            });
-            assert!(
-                has_an_author,
-                "{by} believes somebody without a say about {target}: {:#?}",
-                self.log
-            );
-        }
+        let Member {
+            directory, facts, ..
+        } = &self.members[by];
+        let (trusted, revoked) = (directory.trusted(), directory.revoked());
+        assert_eq!(
+            self.numbers(revoked),
+            facts.out(by),
+            "who is out for {by}: {:#?}",
+            self.log
+        );
+        assert_eq!(
+            self.numbers(trusted),
+            facts.trusted(by),
+            "whom {by} trusts: {:#?}",
+            self.log
+        );
     }
 
     /// The same entries in another order, some of them late.
     fn check_order(&self, by: usize, random: &mut Random) {
-        let mut entries: Vec<SignedEntry> = self.directories[by].newer_than(&Vec::new());
+        let same = &self.members[by].directory;
+        let mut entries: Vec<SignedEntry> = same.newer_than(&Vec::new());
         random.shuffle(&mut entries);
         let mut other = Directory::new(self.ids[by]);
         for entry in entries {
             other.accept(entry).unwrap();
         }
-        let same = &self.directories[by];
         assert!(other.trusted().eq(same.trusted()), "{:#?}", self.log);
         assert!(other.revoked().eq(same.revoked()), "{:#?}", self.log);
         assert!(other.live().eq(same.live()), "{:#?}", self.log);
@@ -315,7 +721,7 @@ fn seeds() -> Range<u64> {
 }
 
 #[test]
-fn trust_means_the_same_in_any_group_and_order() {
+fn a_directory_follows_the_rules_in_any_group_and_order() {
     for seed in seeds() {
         let mut random = Random(seed);
         let size = 3 + random.below(4);
@@ -327,8 +733,8 @@ fn trust_means_the_same_in_any_group_and_order() {
             match random.below(10) {
                 0..4 => {
                     group.log.push(format!("{one} lets {other} in"));
-                    group.describe(one, other);
-                    group.anchor(other, one);
+                    group.say(one, Verb::LetIn, other);
+                    group.say(other, Verb::CameThrough, one);
                     group.pull(other, one, 0, &mut random);
                     group.pull(one, other, 0, &mut random);
                 }
