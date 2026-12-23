@@ -945,14 +945,14 @@ makima.api.register_tool({
         body = { type = "string" }, is_error = { type = "boolean" }, trailer = { type = "string" },
     } },
     handler = function(input, ctx)
-        makima.fn.jobstart("true", {
+        assert(makima.fn.jobstart("true", {
             on_exit = function()
                 ctx:finish({
                     llm_output = input.body, is_error = input.is_error,
                     output_limits = { max_lines = 0, trailer = input.trailer },
                 })
             end,
-        })
+        }))
         return nil
     end,
 })
